@@ -765,6 +765,8 @@ tell a measured cost from a modelled one.
 `enabled` (default **false**), `sample_rate` (0..1, per candidate override map),
 `shapes` (enabled set), `candidates` (list of `EvalConfig` names, optionally
 `<name>@<variant>`), `end_to_end_candidates`,
+`consequence_implementer` (`implementer-opus-xhigh-control` — the `EvalConfig` name of the
+incumbent implementer consequence leg 2 runs, resolved when the leg runs),
 `max_concurrent` (1), `daily_budget_usd` (50.0 — the `auto_eval_redo_budget_usd` budget
 semantics, but **[S2]** *not* its reload tier: that field is restart-only, so `shadow_eval`
 is made green-tier by an explicit `_submodel_leaf_paths('shadow_eval', ShadowEvalConfig)`
@@ -963,6 +965,21 @@ for the reason vocabulary). Per-leaf capability→evidence bindings:
   paired against production's implementer metrics for the same task. G7:
   `contracts-machine-checked` — the leg link is a column, not a string convention. Modules:
   `orchestrator`, `orchestrator/evals`. Prereqs: ε2, θ1.
+
+  > **As built (task 5390).** Where this bullet and the code differ, the code is authoritative.
+  >
+  > - **Leg 1** runs through `orchestrator/src/orchestrator/evals/shadow_architect_runner.py::ArchitectShadowRunner`,
+  >   via `orchestrator/src/orchestrator/evals/shadow_invocation.py::run_shadow_architect_eval`, at
+  >   production's `max_turns.architect`.
+  > - **Leg 2** runs through `orchestrator/src/orchestrator/evals/shadow_runner.py::ConsequenceShadowRunner`,
+  >   with the incumbent named by `orchestrator/src/orchestrator/config.py::ShadowEvalConfig.consequence_implementer`.
+  > - **A candidate opens only the shapes that put its `EvalConfig.role` under test**
+  >   (`orchestrator/src/orchestrator/shadow_eval.py::shape_admits`).
+  > - **Leg 2 is not re-sampled:** it inherits leg 1's draw
+  >   (`orchestrator/src/orchestrator/shadow_eval.py::_sampled_out`).
+  > - **The consequence report line's `terminal_kind` split** is taken over the candidate's leg-1
+  >   population, joined to leg 2 by `parent_cell_id`
+  >   (`orchestrator/src/orchestrator/evals/shadow_report.py::_leg_one_terminal_kinds`).
 - **η — end-to-end shape** *(leaf, task **5391**)*. Through `run_end_to_end`, which already
   takes the two role configs separately, gated on `end_to_end_candidates`. **Signal:** a cell
   for a listed candidate runs both roles live and settles with `$/done` paired; an unlisted
@@ -1053,9 +1070,10 @@ Resolved at decompose on 2026-09-11 are struck through with their resolution; th
 5. ~~**Cross-project report aggregation.**~~ **RESOLVED** in θ1, task 5389: per-project
    `orchestrator eval-shadow report --config <project yaml>`, no merged view; the reasoning
    is in the θ1 CLI commit message.
-6. **Consequence leg 2 reviewer.** Whether leg 2 runs the reviewer (adds cost, gives
-   `review_blocking_issues`) or stops at verify. **Suggested resolution:** run it —
-   review outcome is half the signal for "better plan". Decide in ζ.
+6. ~~**Consequence leg 2 reviewer.**~~ **RESOLVED** in ζ, task 5390: leg 2 runs the reviewer,
+   keeping `run_eval`'s default review cycles; boundary row 9 pins it. The cost reasoning is in
+   the commit message of ζ's wiring step ("wiring binds one runner per shape; consequence leg 2
+   runs the reviewer").
 7. **One-step bound values.** The per-invocation `max_turns`/`budget_usd` under
    `one-step` and the iteration `slack`. **Suggested resolution:** turns and budget at
    one third of the whole-plan role defaults, slack of 3; ν records the chosen values
