@@ -701,7 +701,8 @@ Conventions:
   the same client_op_id. Stop at a second bare timeout and report it; do not vary the arguments.
 - "Unable to connect" means this server is unreachable, not that your arguments are wrong: every
   fused-memory call fails alike, so do not retry with other ids, tickets or tools. Report the
-  outage once and carry on with work that does not need it.
+  outage once, carry on with work that does not need it, and later probe get_wal_status before
+  resuming.
 
 Memory categories (primary store in parentheses):
 """
@@ -10514,12 +10515,12 @@ def create_mcp_server(
             timeout_seconds: Maximum seconds to wait.  Omitted, the wait is the
                 server's read deadline (``server.read_deadline_seconds``), which
                 ends before a Claude Code client's own 60 s deadline, so an
-                undecided ticket comes back as an open answer.  A larger value
-                outlives that client, which then reports a bare "The operation
-                timed out." instead of the answer.  ``0`` reads the ticket's
-                state without waiting.  A bare timeout says nothing about the
-                ticket: resolve the SAME ticket again, never another ticket and
-                never a re-submit.
+                undecided ticket comes back as an open answer.  A value at or
+                above that client's deadline outlives it, and the client then
+                reports a bare "The operation timed out." instead of the
+                answer.  ``0`` reads the ticket's state without waiting.  A bare
+                timeout says nothing about the ticket: resolve the SAME ticket
+                again, never another ticket and never a re-submit.
         """
         if not is_ticket_id(ticket):
             # Idempotent passthrough: if the caller passed a numeric task id,

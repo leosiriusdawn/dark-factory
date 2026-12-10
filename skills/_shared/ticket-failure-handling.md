@@ -22,12 +22,12 @@ resolve = resolve_ticket(ticket=ticket, project_root=...)
 
 Omit `timeout_seconds`.  The server's default wait ends before a Claude Code
 client's own deadline, so an undecided ticket comes back as an explicit open
-answer.  An explicit larger value gets a bare "The operation timed out." with
-no answer.  That is not a verdict on the ticket: resolve the **SAME** ticket
-again without a larger wait; never switch ticket ids and never re-submit.  To
-read the state of many tickets without waiting, pass `timeout_seconds=0`.  For
-any other fused-memory timeout or connection failure, follow the fused-memory
-server instructions.  See [Open statuses](#open-statuses-pending-awaiting_curation).
+answer.  An explicit value at or above that client deadline gets a bare "The
+operation timed out." with no answer.  That is not a verdict on the ticket:
+resolve the **SAME** ticket again without a larger wait; never switch ticket ids
+and never re-submit.  To read the state of many tickets without waiting, pass
+`timeout_seconds=0`.  For any other fused-memory timeout or connection failure,
+follow the fused-memory server instructions.  See [Open statuses](#open-statuses-pending-awaiting_curation).
 
 `resolve["status"]` is one of seven values.  OPEN (not decided yet):
 `"pending"` and `"awaiting_curation"`.  TERMINAL: `"created"`, `"combined"`,
