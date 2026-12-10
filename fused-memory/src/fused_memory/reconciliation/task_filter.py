@@ -77,11 +77,15 @@ _STATUS_PRIORITY: dict[TaskStatus, int] = {
     TaskStatus.MERGE_DEFERRED: 6,
     TaskStatus.CANCELLED: 7,
 }
-_UNRANKED_STATUSES = set(TaskStatus) - set(_STATUS_PRIORITY)
-if _UNRANKED_STATUSES:
-    raise ValueError(
-        f'_STATUS_PRIORITY ranks no {sorted(s.value for s in _UNRANKED_STATUSES)}'
-    )
+
+
+def _assert_every_status_ranked(table: dict[TaskStatus, int]) -> None:
+    unranked = set(TaskStatus) - set(table)
+    if unranked:
+        raise ValueError(f'_STATUS_PRIORITY ranks no {sorted(s.value for s in unranked)}')
+
+
+_assert_every_status_ranked(_STATUS_PRIORITY)
 
 _UNKNOWN_STATUS_RANK: int = max(_STATUS_PRIORITY.values()) + 1
 
@@ -1053,6 +1057,7 @@ def select_visible_active(
             format_filtered_task_tree).
         max_chars: Character budget for the full rendered output (same default
             as format_filtered_task_tree).
+        render_line: Renders each task line (active and cancelled).
 
     Returns:
         A (possibly empty) prefix list of task dicts that will all appear in
@@ -1093,6 +1098,7 @@ def render_active_section(
         tree: FilteredTaskTree to render.
         max_tasks: Maximum number of active tasks to include.
         max_chars: Maximum total character budget for the output string.
+        render_line: Renders each task line (active and cancelled).
 
     Returns:
         (visible_tasks, assembled_string) tuple.  visible_tasks is a (possibly
@@ -1176,6 +1182,7 @@ def format_filtered_task_tree(
         tree: FilteredTaskTree to render.
         max_tasks: Maximum number of active tasks to include.
         max_chars: Maximum total character budget for the output string.
+        render_line: Renders each task line (active and cancelled).
 
     Returns:
         Formatted string suitable for injection into a reconciliation prompt.

@@ -871,7 +871,7 @@ class TestFormatFilteredTaskTree:
             f'deps display is not being truncated'
         )
 
-    def test_format_filtered_task_tree_renders_onlyselect_visible_active_return(self):
+    def test_format_filtered_task_tree_renders_only_select_visible_active_return(self):
         """Under a clamp, format_filtered_task_tree renders exactly the tasks
         select_visible_active returns for the same budget, a strict prefix."""
         tasks = [_make_task(i, 'pending', f'Task {i}') for i in range(1, 11)]
@@ -891,7 +891,7 @@ class TestFormatFilteredTaskTree:
         assert rendered_ids == [str(task['id']) for task in visible]
         assert 0 < len(visible) < len(tasks)
 
-    def testrender_task_line_invoked_once_per_task_in_format_call(self):
+    def test_render_task_line_invoked_once_per_task_in_format_call(self):
         """format_filtered_task_tree must render each task line at most once.
 
         Counts render_line calls and asserts the total equals
@@ -921,11 +921,11 @@ class TestFormatFilteredTaskTree:
 
         call_count = [0]
 
-        def _countingrender_task_line(task):
+        def _counting_render_task_line(task):
             call_count[0] += 1
             return render_task_line(task)
 
-        format_filtered_task_tree(tree, render_line=_countingrender_task_line)
+        format_filtered_task_tree(tree, render_line=_counting_render_task_line)
 
         assert call_count[0] == expected_count, (
             f'render_line was called {call_count[0]} time(s); '
@@ -1218,7 +1218,7 @@ class TestRenderActiveSection:
         """
         call_count = [0]
 
-        def _countingrender_task_line(task):
+        def _counting_render_task_line(task):
             call_count[0] += 1
             return render_task_line(task)
 
@@ -1235,7 +1235,7 @@ class TestRenderActiveSection:
 
         # Single call — simulates assemble_payload using both outputs.
         visible_list, _assembled_str = render_active_section(
-            tree, render_line=_countingrender_task_line,
+            tree, render_line=_counting_render_task_line,
         )
 
         # The worker iterates all candidates (active_tasks[:max_tasks]) before
@@ -1298,7 +1298,7 @@ class TestRenderLineSeam:
         assert visible == section_visible
         assert 0 < len(visible) < len(tree.active_tasks)
         rendered = re.findall(r'^<<(\d+)>>$', section, re.MULTILINE)
-        assert rendered[:len(visible)] == [str(task['id']) for task in visible]
+        assert rendered == [str(task['id']) for task in [*visible, *tree.cancelled_tasks]]
 
 
 class TestUnavailableTaskTree:
@@ -1611,26 +1611,26 @@ class TestFilterTaskTreeClassifiesMergeDeferred:
 class TestRenderTaskLineAndFormatTaskList:
     """Tests for render_task_line and format_task_list helpers."""
 
-    def testrender_task_line_basic(self):
+    def test_render_task_line_basic(self):
         """render_task_line produces '- [id] (status) title deps=[]' format."""
         task = {'id': 1, 'status': 'pending', 'title': 'X', 'dependencies': []}
         result = render_task_line(task)
         assert result == '- [1] (pending) X deps=[]'
 
-    def testrender_task_line_truncates_deps_over_5(self):
+    def test_render_task_line_truncates_deps_over_5(self):
         """render_task_line truncates deps to first 5 items with '...' suffix."""
         task = {'id': 2, 'status': 'in-progress', 'title': 'Y', 'dependencies': list(range(1, 9))}
         result = render_task_line(task)
         assert result.endswith('deps=[1, 2, 3, 4, 5]...')
 
-    def testrender_task_line_deps_none_normalized(self):
+    def test_render_task_line_deps_none_normalized(self):
         """render_task_line treats deps=None as empty list."""
         task = {'id': 3, 'status': 'review', 'title': 'Z', 'dependencies': None}
         result = render_task_line(task)
         assert 'deps=[]' in result
         assert 'deps=None' not in result
 
-    def testrender_task_line_missing_fields(self):
+    def test_render_task_line_missing_fields(self):
         """render_task_line uses '?' defaults for missing id/status/title."""
         result = render_task_line({})
         assert result == '- [?] (?) ? deps=[]'
@@ -1647,7 +1647,7 @@ class TestRenderTaskLineAndFormatTaskList:
         expected = render_task_line(t1) + '\n' + render_task_line(t2)
         assert result == expected
 
-    def testrender_task_line_deps_truthy_non_list(self):
+    def test_render_task_line_deps_truthy_non_list(self):
         """render_task_line treats any truthy non-list deps value as empty list.
 
         When a task has 'dependencies' set to a truthy non-list value (int like 42,
