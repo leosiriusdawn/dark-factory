@@ -563,11 +563,14 @@ class InflightVerifyRun:
         """Record the verdict and decide adoption now, because the ``finally``
         runs before the chain exit and must know whether to keep the item's
         ephemeral worktree. Only a pass adopts: a low-disk skip does not, and
-        an exception never reaches here."""
+        an exception never reaches here.
+
+        Settling the verdict in the batch state is the loop guard (a red batch
+        nobody can be blamed for sends its members alone), so unlike the
+        telemetry steps a failure to settle it raises."""
         out = verify_task.result()
         facts, observation_id = self._record_verdict(out)
-        with self._recording('verdict not settled in the batch state'):
-            self._lane.chain_planning.note_verdict(self._own_members(), out is None, facts, observation_id)
+        self._lane.chain_planning.note_verdict(self._own_members(), out is None, facts, observation_id)
         self._lane.custody.note_verify_completed(out, self._slot, self._lease)
         self._chain_adopting = self._chain is not None and out is None
         self._verify_wt_handed_on = True
