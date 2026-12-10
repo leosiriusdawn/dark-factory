@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -24,6 +25,7 @@ from _memory_mutations_fixtures import (
 )
 
 from fused_memory.backends.mem0_client import split_managed_metadata
+from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.memory_metadata import ParentHasChildrenError
 from fused_memory.models.scope import Scope
 from fused_memory.services import memory_mutations
@@ -137,7 +139,7 @@ class TestServiceDelegateParity:
         (service, service_journal), (direct, direct_journal) = await _both_paths(
             mock_config, build_memory_service, open_journal, {_AMENDED: dict(DEFAULT_POINT_PAYLOAD)},
         )
-        amend = {
+        amend: dict[str, Any] = {
             'memory_id': _AMENDED, 'project_id': 'proj', 'content': 'amended text',
             'reason': 'parity', 'agent_id': 'recon-stage-1',
         }
@@ -272,7 +274,7 @@ class _Stormy:
     escalator: RecordingStormEscalator
     mem0: MagicMock
     journal: AsyncMock
-    config: object
+    config: FusedMemoryConfig
 
 
 class TestUpdateMemoryStormCounter:
@@ -528,7 +530,7 @@ class TestUpdateMemoryStormCounter:
 class _Children:
     """Builds a MemoryMutations whose Mem0 double reports given DIRECT children."""
 
-    config: object
+    config: FusedMemoryConfig
     journal: AsyncMock
     buffer: MagicMock
 

@@ -314,10 +314,8 @@ from fused_memory.services.consolidation_ops import (
 )
 from fused_memory.services.id_resolver import IdResolver, is_uuid_prefix
 from fused_memory.services.memory_metadata_policy import fold_fixable_topic
-from fused_memory.services.memory_service import (
-    MemoryService,
-    memory_not_found,
-)
+from fused_memory.services.memory_mutations import memory_not_found
+from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.read_telemetry import (
     caller_params,
     fallback_search_summary,
