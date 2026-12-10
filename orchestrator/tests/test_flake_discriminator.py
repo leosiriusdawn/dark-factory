@@ -2710,6 +2710,7 @@ class TestEvidenceCarriesTheFailingRunsPytestReport:
     ) -> None:
         from orchestrator import verify as verify_module
         from orchestrator.flake_ledger import EvidenceKind, FlakeVerdict
+        from orchestrator.verify import FailureKind, failure_sections, parse_pytest_failures
 
         undescribed_section = (
             '\n'
@@ -2742,7 +2743,11 @@ class TestEvidenceCarriesTheFailingRunsPytestReport:
         assert s.evidence is not None, s
         entry = s.evidence[FAILED_ID]
         assert (entry.kind, entry.first_line) == (EvidenceKind.error, 'RuntimeError: teardown broke')
-        assert entry.report == error_section
+        failures = parse_pytest_failures(output)
+        (error_failure,) = [f for f in failures if f.kind is FailureKind.ERROR]
+        assert entry.report == failure_sections(output, failures)[error_failure]
+        assert error_section in entry.report
+        assert 'connecting to the fixture database' not in entry.report
 
     def test_an_oversized_section_is_bounded_and_keeps_its_first_and_last_lines(
         self, tmp_path: Path,
