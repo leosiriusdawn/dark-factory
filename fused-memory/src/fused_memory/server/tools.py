@@ -314,10 +314,8 @@ from fused_memory.services.consolidation_ops import (
 )
 from fused_memory.services.id_resolver import IdResolver, is_uuid_prefix
 from fused_memory.services.memory_metadata_policy import fold_fixable_topic
-from fused_memory.services.memory_service import (
-    MemoryService,
-    memory_not_found,
-)
+from fused_memory.services.memory_mutations import memory_not_found
+from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.read_telemetry import (
     caller_params,
     fallback_search_summary,
@@ -989,7 +987,7 @@ def _validate_update_memory_arms(
     ``MemoryService.update_memory`` stays permissive for a direct in-process
     caller (recon Stage 1 dispatches it with ``_source`` set): the service
     layer's job is preventing SILENT loss, which
-    ``_apply_metadata_delta``'s protected-key carry-through does structurally
+    ``services/memory_mutations.py::apply_metadata_delta``'s protected-key carry-through does structurally
     for every caller, while this boundary is where a self-reported EXTERNAL
     caller's explicit destructive intent is refused. Do not "helpfully"
     duplicate these checks down into the service — two copies of a rule this

@@ -22,6 +22,7 @@ from _graph_access_fake import FakeGraphAccess
 from _injected_backends import injected_backends
 from _mem0_record_shapes import mem0_record
 from _memory_metadata_census_lines import census_messages
+from _memory_mutations_fixtures import DEFAULT_POINT_PAYLOAD, mem0_double
 from _qdrant_responses import missing_collection_404
 from _queued_write_fixtures import (
     enqueued,
@@ -59,26 +60,6 @@ from fused_memory.topic_slug import TOPIC_SLUG_MAX_LEN
 
 pytestmark = pytest.mark.medium
 
-# A realistic stored Qdrant point payload: the mem0-owned keys mem0's own
-# _update_memory recomputes-or-restores, plus this record's CUSTOM provenance
-# keys (the ones a naive content amend silently destroys).
-#
-# 'category' is deliberately present: EVERY mem0 record carries it (both
-# add_memory and add_system_record stamp it from the resolved MemoryCategory),
-# and Mem0Backend.search pushes it down to Qdrant as a payload filter. A
-# fixture that omitted it would model an unreal record and leave every
-# replace-mode test blind to a delta that drops the key.
-DEFAULT_POINT_PAYLOAD = {
-    'data': 'original content',
-    'hash': 'abc123hash',
-    'created_at': '2026-01-01T00:00:00+00:00',
-    'updated_at': '2026-01-02T00:00:00+00:00',
-    'user_id': 'testproject',
-    'category': 'observations_and_summaries',
-    'kind': 'canonical',
-    'src_project': 'dark_factory',
-    'topic': 'docs-prd-landing',
-}
 
 
 _MATCHING_SERVER_SETTINGS = FalkorServerSettings(
@@ -126,7 +107,6 @@ def _mocked_backends() -> dict[str, MagicMock]:
     from _fm_helpers import install_identity_mocks
 
     graphiti = MagicMock()
-    mem0 = MagicMock()
     graphiti.search = AsyncMock(return_value=[])
     graphiti.search_nodes = AsyncMock(return_value=[])
     graphiti.retrieve_episodes = AsyncMock(return_value=[])
@@ -145,43 +125,7 @@ def _mocked_backends() -> dict[str, MagicMock]:
     graphiti.read_server_settings = AsyncMock(return_value=_MATCHING_SERVER_SETTINGS)
     install_identity_mocks(graphiti)
 
-    mem0.search = AsyncMock(return_value={'results': []})
-    mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
-    mem0.get_all = AsyncMock(return_value={'results': []})
-    mem0.delete = AsyncMock(return_value={'message': 'deleted'})
-    # In-place update surface (task 3088). Without these the service's
-    # update_memory path would reach bare non-awaitable MagicMocks and fail
-    # with a confusing TypeError instead of a clean assertion.
-    mem0.update = AsyncMock(return_value={'message': 'Memory updated successfully!'})
-    mem0.set_payload = AsyncMock(return_value=True)
-    mem0.delete_payload = AsyncMock(return_value=True)
-    mem0.overwrite_payload = AsyncMock(return_value=True)
-    # Default read payload carries BOTH mem0-owned keys and custom provenance
-    # keys, so the preservation assertions have something to preserve.
-    mem0.get_point_by_id = AsyncMock(return_value=dict(DEFAULT_POINT_PAYLOAD))
-    # REQUIRED SETUP, not decoration — do not delete.  TWO independent
-    # consumers need this deterministic read surface, which is why the
-    # defaults are shared:
-    #
-    #  * leaf ε (task 3198) — `mem0` is a bare MagicMock, so the
-    #    canonical-uniqueness re-check at
-    #    `apply_memory_metadata_validation` would hit
-    #    `await mem0.count_by_metadata(...)` → `TypeError: object
-    #    MagicMock can't be used in 'await' expression`, breaking
-    #    already-green tests that merely write `canonical: True` (e.g.
-    #    TestMemoryMetadataValidationAtSeam::test_valid_metadata_round_trips_to_the_backend).
-    #  * leaf δ (task 3197) — `delete_memory`'s child gate awaits
-    #    `count_by_metadata` on EVERY mem0 delete, so without this every
-    #    pre-existing delete test would fail the same confusing way.
-    #
-    # `0` / `[]` are the correct default for both: "no incumbent" for ε, and
-    # CHILDLESS for δ — which also models the live corpus leaf α measured
-    # (`metadata.parent_id` has zero footprint, so no existing record has
-    # children).  `_mm_set_canonical_incumbent` and the child-gate tests
-    # override them per-test.
-    mem0.count_by_metadata = AsyncMock(return_value=0)
-    mem0.scroll_by_metadata = AsyncMock(return_value=[])
-    return {'graphiti': graphiti, 'mem0': mem0}
+    return {'graphiti': graphiti, 'mem0': mem0_double()}
 
 
 def _configure_mocked_queue(svc) -> None:
@@ -2323,7 +2267,8 @@ class TestFastPathPersistsSeamNormalizedValues:
     fast path historically did not, handing Qdrant ``dict(metadata_patch)``
     raw. Left alone, wiring the seam in would persist a list on two routes
     and the raw scalar on a third: a NEW split in exactly the semantics
-    ``TestMetadataFastPathEquivalence`` (below) exists to keep from drifting.
+    ``tests/test_memory_mutations.py::TestMetadataFastPathEquivalence`` exists
+    to keep from drifting.
     """
 
     _SUPERSEDED = '3f2504e0-4f89-11d3-9a0c-0305e82c3301'
@@ -2421,87 +2366,6 @@ class TestFastPathPersistsSeamNormalizedValues:
             )
 
         injected_backends(service).mem0.set_payload.assert_not_called()
-
-
-class TestMetadataFastPathEquivalence:
-    """The two fast paths must agree with ``_apply_metadata_delta``.
-
-    ``update_memory`` computes ``new_custom`` once, but only two of its four
-    write routes consume it (``mem0.update`` and ``overwrite_payload``). The
-    ``set_payload`` / ``delete_payload`` fast paths hand the raw patch / key
-    list to Qdrant and let it apply merge and delete SERVER-side — that is what
-    lets them skip a read-modify-write, and it is also a SECOND implementation
-    of the same semantics.
-
-    So the single-home guarantee is not structural here, it is an agreement
-    between two implementations, and this class is what turns that agreement
-    into a test. A rule added to ``_apply_metadata_delta`` that Qdrant's
-    primitives cannot reproduce (a second entry in
-    ``_FUSED_MEMORY_OWNED_METADATA_KEYS`` needing protection in MERGE mode,
-    say) would otherwise split the fast paths away from the combined path
-    silently — nothing else in the suite compares them.
-
-    Both models below are Qdrant's documented payload semantics, deliberately
-    restated in the test rather than mocked off the backend: mocking the
-    backend would only re-assert what the service passed it, which is what the
-    routing tests already do.
-    """
-
-    @staticmethod
-    def _qdrant_set_payload(payload: dict, patch: dict) -> dict:
-        """Qdrant ``set_payload``: shallow merge of *patch* over the point."""
-        return {**payload, **patch}
-
-    @staticmethod
-    def _qdrant_delete_payload(payload: dict, keys: list[str]) -> dict:
-        """Qdrant ``delete_payload``: drop exactly the named keys."""
-        return {k: v for k, v in payload.items() if k not in keys}
-
-    @staticmethod
-    def _via_delta(payload: dict, **delta) -> dict:
-        """The full payload the read-modify-overwrite route would have written."""
-        from fused_memory.backends.mem0_client import split_managed_metadata
-
-        managed, custom = split_managed_metadata(dict(payload))
-        return {
-            **managed,
-            **MemoryService._apply_metadata_delta(custom, **delta),
-        }
-
-    @pytest.mark.parametrize('patch', [
-        {'topic': 'cgl-eta'},                       # overwrite an existing key
-        {'parent_id': 'mem-9'},                     # add a new key
-        {'topic': 'cgl-eta', 'parent_id': 'mem-9'}, # both at once
-        {'category': 'procedural_knowledge'},       # a fused-memory-owned key
-    ], ids=['overwrite', 'add', 'both', 'protected_key'])
-    def test_set_payload_agrees_with_the_delta_helper(self, patch):
-        """merge + patch-only: Qdrant's server-side merge == the helper's."""
-        payload = dict(DEFAULT_POINT_PAYLOAD)
-
-        assert self._qdrant_set_payload(payload, patch) == self._via_delta(
-            payload,
-            metadata_patch=patch,
-            metadata_delete_keys=None,
-            metadata_mode='merge',
-        )
-
-    @pytest.mark.parametrize('keys', [
-        ['topic'],
-        ['topic', 'kind'],
-        ['not_present_at_all'],
-        ['category'],                               # a fused-memory-owned key
-        ['topic', 'category'],
-    ], ids=['one', 'several', 'absent', 'protected_key', 'mixed_with_protected'])
-    def test_delete_payload_agrees_with_the_delta_helper(self, keys):
-        """merge + delete-only: Qdrant's server-side delete == the helper's."""
-        payload = dict(DEFAULT_POINT_PAYLOAD)
-
-        assert self._qdrant_delete_payload(payload, keys) == self._via_delta(
-            payload,
-            metadata_patch=None,
-            metadata_delete_keys=keys,
-            metadata_mode='merge',
-        )
 
 
 class TestUpdateMemoryCombinedArms:
@@ -2749,282 +2613,6 @@ class TestUpdateMemoryReplacePreservesCategory:
         assert 'category' not in written, (
             f'a missing category must not be invented, got {written!r}'
         )
-
-
-class _FakeClock:
-    """Advanceable monotonic-ish clock — the 3600s window without sleeping."""
-
-    def __init__(self, now: float = 1_000_000.0) -> None:
-        self.now = now
-
-    def __call__(self) -> float:
-        return self.now
-
-    def advance(self, seconds: float) -> None:
-        self.now += seconds
-
-
-class TestUpdateMemoryStormCounter:
-    """INV-4 storm-escape for the silent-rewrite primitive (§4).
-
-    An agent stuck in a rewrite loop leaves no new records, no id churn and no
-    failed calls, so this alarm is the ONLY signal it produces. It is a
-    monitoring alarm, not a rate limiter: it never blocks the write.
-    """
-
-    @pytest.fixture
-    def stormy(self, service):
-        """A service with a fake clock and a stubbed escalator."""
-        clock = _FakeClock()
-        service._mem0_update_storm_time_provider = clock
-        service._mem0_update_storm_escalator = MagicMock()
-        service._mem0_update_storm_escalator.report_storm = MagicMock(return_value='esc-1')
-        return service, clock
-
-    async def _amend(self, service, agent_id='recon-stage-1', **kwargs):
-        return await service.update_memory(
-            memory_id='point-1', project_id='test',
-            content='amended text', reason='consolidation',
-            agent_id=agent_id, **kwargs,
-        )
-
-    @pytest.mark.asyncio
-    async def test_burst_reports_exactly_once(self, stormy):
-        """threshold calls in-window → one report, carrying the offending agent."""
-        service, _clock = stormy
-        threshold = service.config.mem0_update.storm_threshold
-
-        for _ in range(threshold):
-            await self._amend(service)
-
-        service._mem0_update_storm_escalator.report_storm.assert_called_once()
-        kwargs = service._mem0_update_storm_escalator.report_storm.call_args.kwargs
-        assert kwargs['agent_id'] == 'recon-stage-1'
-        assert kwargs['project_id'] == 'test'
-        assert kwargs['count'] == threshold
-        assert kwargs['threshold'] == threshold
-        assert kwargs['window_seconds'] == service.config.mem0_update.storm_window_seconds
-
-        # A sustained storm keeps writing but does not keep paging.
-        for _ in range(threshold):
-            await self._amend(service)
-        service._mem0_update_storm_escalator.report_storm.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_metadata_only_calls_never_count(self, stormy):
-        """§4's differential bar, made mechanical.
-
-        A mistagged patch is cheap to notice and cheap to correct; a runaway
-        silent content rewrite is neither. Counting patches would drown the
-        signal the counter exists to raise.
-        """
-        service, _clock = stormy
-        threshold = service.config.mem0_update.storm_threshold
-
-        for _ in range(threshold * 2):
-            await service.update_memory(
-                memory_id='point-1', project_id='test',
-                metadata_patch={'topic': 'x'}, agent_id='recon-stage-1',
-            )
-
-        service._mem0_update_storm_escalator.report_storm.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_counter_is_keyed_per_agent(self, stormy):
-        """Two busy-but-innocent agents must not sum into a false alarm."""
-        service, _clock = stormy
-        threshold = service.config.mem0_update.storm_threshold
-
-        # Each agent gets threshold-1 calls: individually innocent, jointly
-        # well past the bar. A shared counter would page here.
-        for i in range((threshold - 1) * 2):
-            await self._amend(service, agent_id=f'recon-stage-{i % 2}')
-
-        service._mem0_update_storm_escalator.report_storm.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_breaching_call_still_succeeds_and_is_journaled(self, stormy):
-        """Alarm, not rate limiter.
-
-        Blocking would fail a legitimate large consolidation cycle mid-run over
-        its own success count — and would do it precisely when the run is going
-        well.
-        """
-        service, _clock = stormy
-        journal = _journal_mock()
-        service._write_journal = journal
-        threshold = service.config.mem0_update.storm_threshold
-
-        result = None
-        for _ in range(threshold):
-            result = await self._amend(service)
-
-        assert result is not None
-        assert result['status'] == 'updated'
-        assert result['content_amended'] is True
-        assert injected_backends(service).mem0.update.await_count == threshold
-        assert journal.log_write_op.await_count == threshold
-
-    @pytest.mark.asyncio
-    async def test_calls_outside_the_window_are_evicted(self, stormy):
-        """A slow steady rate never trips it."""
-        service, clock = stormy
-        threshold = service.config.mem0_update.storm_threshold
-        window = service.config.mem0_update.storm_window_seconds
-
-        for _ in range(threshold * 3):
-            await self._amend(service)
-            clock.advance(window)
-
-        service._mem0_update_storm_escalator.report_storm.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_threshold_change_takes_effect_on_the_next_call(self, stormy):
-        """The green-tier leaf is only honest if it is read live per call.
-
-        A threshold captured once at construction would leave
-        mem0_update.storm_threshold registered as hot-reloadable while silently
-        ignoring reloads — restart-only in disguise.
-        """
-        service, _clock = stormy
-        service.config.mem0_update.storm_threshold = 3
-
-        await self._amend(service)
-        await self._amend(service)
-        service._mem0_update_storm_escalator.report_storm.assert_not_called()
-
-        service.config.mem0_update.storm_threshold = 2
-        await self._amend(service)
-        service._mem0_update_storm_escalator.report_storm.assert_called_once()
-        assert service._mem0_update_storm_escalator.report_storm.call_args.kwargs[
-            'threshold'
-        ] == 2
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize('recon', ['absent', 'disabled'])
-    async def test_alarm_survives_reconciliation_being_off(self, stormy, recon):
-        """The escape hatch must exist unconditionally.
-
-        Reconciliation-disabled is exactly the degraded configuration where an
-        unattended rewrite loop is least likely to be noticed any other way, so
-        an alarm that vanished with it would be missing when it matters most.
-        """
-        service, _clock = stormy
-        if recon == 'absent':
-            service.config.reconciliation = None
-        else:
-            service.config.reconciliation.enabled = False
-        threshold = service.config.mem0_update.storm_threshold
-
-        for _ in range(threshold):
-            await self._amend(service)
-
-        service._mem0_update_storm_escalator.report_storm.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_escalator_failure_never_reaches_the_caller(self, stormy, caplog):
-        """The belt to the escalator's braces.
-
-        The escalator is itself never-raise, but the service must not DEPEND on
-        that: the write has already landed by the time the alarm runs, so a
-        monitoring failure that propagated would turn a completed amendment
-        into a tool exception — telling the caller its write failed when it
-        did not, and inviting a retry that amends the record twice. Losing the
-        signal is strictly the lesser harm, and it is still logged.
-        """
-        service, _clock = stormy
-        service._mem0_update_storm_escalator.report_storm = MagicMock(
-            side_effect=RuntimeError('boom')
-        )
-        threshold = service.config.mem0_update.storm_threshold
-
-        result = None
-        with caplog.at_level(logging.ERROR):
-            for _ in range(threshold):
-                result = await self._amend(service)
-
-        assert result is not None
-        assert result['status'] == 'updated'
-        assert result['id'] == 'point-1'
-        assert result['content_amended'] is True
-        assert injected_backends(service).mem0.update.await_count == threshold
-        service._mem0_update_storm_escalator.report_storm.assert_called_once()
-        assert any(
-            'storm escalation failed' in r.getMessage() for r in caplog.records
-        ), 'the swallowed failure must still be logged, not silently dropped'
-
-    @pytest.mark.asyncio
-    async def test_dormant_agent_counters_are_evicted(self, stormy):
-        """Counters are keyed by an UNBOUNDED, caller-supplied ``agent_id``.
-
-        The gate is a self-reported prefix match, so a widened prefix admits
-        arbitrary suffixes (``recon-stage-1-run-<uuid>`` mints a fresh key
-        every run). Each counter self-prunes its deque, but without an eviction
-        sweep the counter OBJECTS accumulate for the process lifetime — small
-        each, unbounded in total, in a server that runs for weeks between
-        restarts.
-        """
-        service, clock = stormy
-        window = service.config.mem0_update.storm_window_seconds
-
-        for i in range(5):
-            await self._amend(service, agent_id=f'recon-stage-1-run-{i}')
-        assert len(service.mem0_update_storm_tracked_agents) == 5
-
-        # Every one of those agents has now gone quiet for a full window.
-        clock.advance(window + 1)
-        await self._amend(service, agent_id='recon-stage-2')
-
-        assert service.mem0_update_storm_tracked_agents == {'recon-stage-2'}, (
-            'a counter whose window has emptied carries no state that could '
-            'change a later decision, so it must not survive'
-        )
-
-    @pytest.mark.asyncio
-    async def test_a_malformed_storm_leaf_tracks_no_agent(self, stormy):
-        """A bad leaf disables the alarm; it must not also leak a key per agent.
-
-        The sweep never runs while the leaf is bad, so a counter minted per
-        agent BEFORE the config check would accumulate without bound for as
-        long as the leaf stays malformed.
-        """
-        service, _clock = stormy
-        service.config.mem0_update.storm_threshold = 'ten'
-
-        for i in range(3):
-            await self._amend(service, agent_id=f'recon-stage-1-run-{i}')
-
-        assert service.mem0_update_storm_tracked_agents == frozenset()
-
-    @pytest.mark.asyncio
-    async def test_eviction_does_not_disarm_a_live_burst(self, stormy):
-        """The sweep must only ever drop counters that have gone quiet."""
-        service, clock = stormy
-        threshold = service.config.mem0_update.storm_threshold
-        window = service.config.mem0_update.storm_window_seconds
-
-        # A slow burst from one agent, interleaved with chatter from throwaway
-        # agent_ids that each go dormant. The sweep runs on every amend.
-        for i in range(threshold - 1):
-            await self._amend(service, agent_id='recon-stage-1')
-            await self._amend(service, agent_id=f'throwaway-{i}')
-            clock.advance(window / (threshold * 2))
-
-        service._mem0_update_storm_escalator.report_storm.assert_not_called()
-        await self._amend(service, agent_id='recon-stage-1')
-
-        service._mem0_update_storm_escalator.report_storm.assert_called_once()
-        assert service._mem0_update_storm_escalator.report_storm.call_args.kwargs[
-            'agent_id'
-        ] == 'recon-stage-1'
-
-    def test_escalator_is_constructed_unconditionally(self, service):
-        """Owned by MemoryService — never borrowed from a conditional component."""
-        from fused_memory.middleware.mem0_update_storm_escalator import (
-            Mem0UpdateStormEscalator,
-        )
-
-        assert isinstance(service._mem0_update_storm_escalator, Mem0UpdateStormEscalator)
 
 
 @pytest.mark.skipif(
@@ -9073,19 +8661,17 @@ class TestMemoryMetadataValidationAtSeam:
     @pytest.mark.asyncio
     @pytest.mark.parametrize('entry_point', _MM_ENTRY_POINTS)
     async def test_storm_crossing_files_one_escalation_naming_the_writer(
-        self, service, entry_point, tmp_path
+        self, mock_config, build_memory_service, entry_point, tmp_path
     ):
         """The INV-4 escape: a drifting writer is heard, not logged into oblivion."""
+        mock_config.memory_metadata.unknown_key_storm_threshold = 1
+        service = _mocked_service(mock_config, build_memory_service)
         root = _mm_configure_project_root(service, tmp_path)
         filed = []
 
         def _fake_filer(project_root, *, project_id, agent_id, keys):
             filed.append((project_root, project_id, agent_id, list(keys)))
             return 'esc-memory-metadata-unknown-key-storm-1'
-
-        crossing = MagicMock()
-        crossing.record = MagicMock(return_value=True)
-        service._metadata_storm_detector = crossing
 
         with patch.object(memory_metadata_policy, 'file_unknown_key_storm_escalation', _fake_filer):
             await _mm_write(
@@ -9132,7 +8718,7 @@ class TestMemoryMetadataValidationAtSeam:
     @pytest.mark.asyncio
     @pytest.mark.parametrize('entry_point', _MM_ENTRY_POINTS)
     async def test_storm_escalation_is_filed_off_the_event_loop(
-        self, service, entry_point, tmp_path
+        self, mock_config, build_memory_service, entry_point, tmp_path
     ):
         """The filer does blocking FS I/O; it must not run ON the loop.
 
@@ -9146,6 +8732,8 @@ class TestMemoryMetadataValidationAtSeam:
         """
         import threading
 
+        mock_config.memory_metadata.unknown_key_storm_threshold = 1
+        service = _mocked_service(mock_config, build_memory_service)
         _mm_configure_project_root(service, tmp_path)
         loop_thread = threading.get_ident()
         filer_threads = []
@@ -9153,10 +8741,6 @@ class TestMemoryMetadataValidationAtSeam:
         def _fake_filer(project_root, *, project_id, agent_id, keys):
             filer_threads.append(threading.get_ident())
             return 'esc-x-1'
-
-        crossing = MagicMock()
-        crossing.record = MagicMock(return_value=True)
-        service._metadata_storm_detector = crossing
 
         with patch.object(memory_metadata_policy, 'file_unknown_key_storm_escalation', _fake_filer):
             await _mm_write(service, entry_point, metadata={'drifting_key': 1})
@@ -9175,19 +8759,32 @@ class TestMemoryMetadataValidationAtSeam:
         filer.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_detector_is_built_once_per_service(self, service):
-        """Process-lifetime state: counts survive across writes.
+    async def test_detector_is_built_once_per_service(
+        self, mock_config, build_memory_service, tmp_path
+    ):
+        """Process-lifetime state: counts survive across writes and write seams.
 
         A detector rebuilt per write would reset its window every time and
         could never reach the threshold — the storm escape would be dead code
-        that still looked wired up.
+        that still looked wired up.  One drift on the add path and one on the
+        update path cross a threshold of two only if both seams count into
+        the same detector.
         """
-        from fused_memory.services.memory_metadata_census import UnknownKeyStormDetector
+        mock_config.memory_metadata.unknown_key_storm_threshold = 2
+        service = _mocked_service(mock_config, build_memory_service)
+        _mm_configure_project_root(service, tmp_path)
+        filed = []
 
-        assert isinstance(service._metadata_storm_detector, UnknownKeyStormDetector)
-        before = service._metadata_storm_detector
-        await _mm_write(service, 'add_memory', metadata={'a_novel_key': 1})
-        assert service._metadata_storm_detector is before
+        def _fake_filer(project_root, *, project_id, agent_id, keys):
+            filed.append(agent_id)
+            return 'esc-memory-metadata-unknown-key-storm-1'
+
+        with patch.object(memory_metadata_policy, 'file_unknown_key_storm_escalation', _fake_filer):
+            await _mm_write(service, 'add_memory', metadata={'drifting_key': 1}, agent_id='claude-drifter')
+            assert filed == []
+            await _mm_write(service, 'update_memory', metadata={'drifting_key': 1}, agent_id='claude-drifter')
+
+        assert filed == ['claude-drifter']
 
     @pytest.mark.asyncio
     async def test_enforce_flag_is_read_per_call_not_cached(self, service):
@@ -11318,7 +10915,7 @@ class TestListDescendantIds:
     async def test_partial_visibility_reports_truncated(self, service):
         """THE load-bearing case.
 
-        A read-only walk cannot page past `_CHILD_SCAN_LIMIT` the way the
+        A read-only walk cannot page past `CHILD_SCAN_LIMIT` the way the
         cascade can — the cascade only ever sees the next page because
         deleting the previous one made it visible. So the enumeration has to
         be able to say "I could not see all of them"; silently returning the
@@ -11333,118 +10930,6 @@ class TestListDescendantIds:
 
         assert scan.truncated is True
         assert scan.ids == [_DM_CHILD_A]
-
-
-def _lci_children(svc, child_ids, *, count=None):
-    """Report *child_ids* as DIRECT children, mocked at the service seam.
-
-    Mocked one layer above `_dm_children` (which stubs the mem0 backend) so
-    the `limit=` the scan passes down is observable at all — the bound is a
-    `get_memories_by_metadata` keyword, invisible from the backend mock.
-
-    *count* defaults to ``len(child_ids)``; pass it explicitly to model a
-    count/scroll DISAGREEMENT (the `_CHILD_SCAN_LIMIT` bound, or a
-    concurrent write landing between the two reads).
-    """
-    svc.count_memories_by_metadata = AsyncMock(
-        return_value=len(child_ids) if count is None else count
-    )
-    svc.get_memories_by_metadata = AsyncMock(
-        return_value=[{'id': cid, 'created_at': None, 'metadata': {}} for cid in child_ids]
-    )
-
-
-class TestListChildIds:
-    """The DIRECT-children enumeration the consolidate op reparents from.
-
-    Deliberately not `list_descendant_ids`: consolidation re-points a
-    victim's immediate children onto the new canonical and then deletes only
-    that victim, so the boundary it needs is one level deep. A transitive
-    post-order walk would enumerate grandchildren the op never touches and
-    invite reparenting records whose parent is still alive.
-    """
-
-    @pytest.mark.asyncio
-    async def test_childless_target_costs_one_count_and_zero_scrolls(self, service):
-        """The cheap exact count short-circuits before any payload fetch.
-
-        The scroll pulls full payloads; the count is exact and cheap. A
-        consolidation pre-flights this once per supersede, so paying a
-        scroll for a listing that is empty by construction would be a real
-        per-victim cost for nothing.
-        """
-        _lci_children(service, [])
-
-        scan = await service.list_child_ids(_DM_PARENT, project_id='test')
-
-        assert scan == ([], False)
-        assert scan.truncated is False
-        service.get_memories_by_metadata.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_returns_child_ids_in_scroll_order(self, service):
-        grandchild = _dm_uuid('9a1')
-        _lci_children(service, [_DM_CHILD_A, _DM_CHILD_B, grandchild])
-
-        scan = await service.list_child_ids(_DM_PARENT, project_id='test')
-
-        assert scan.ids == [_DM_CHILD_A, _DM_CHILD_B, grandchild]
-        assert scan.truncated is False
-
-    @pytest.mark.asyncio
-    async def test_asks_exactly_one_question_bounded_by_the_scan_limit(self, service):
-        _lci_children(service, [_DM_CHILD_A])
-
-        await service.list_child_ids(_DM_PARENT, project_id='dark_factory')
-
-        count_args = service.count_memories_by_metadata.call_args
-        assert count_args.args[0] == 'dark_factory'
-        assert count_args.args[1] == {'parent_id': _DM_PARENT}
-        scroll_args = service.get_memories_by_metadata.call_args
-        assert scroll_args.args[0] == 'dark_factory'
-        assert scroll_args.args[1] == {'parent_id': _DM_PARENT}
-        assert scroll_args.kwargs['limit'] == MemoryService._CHILD_SCAN_LIMIT
-
-    @pytest.mark.asyncio
-    async def test_fan_out_past_the_scan_limit_reports_truncated(self, service):
-        """THE load-bearing case: a partial listing must not read as complete.
-
-        A caller that reparents the visible page and then deletes the parent
-        would silently orphan every child it could not see.
-        """
-        visible = [_dm_uuid(f'c{n:03x}') for n in range(MemoryService._CHILD_SCAN_LIMIT)]
-        _lci_children(service, visible, count=150)
-
-        scan = await service.list_child_ids(_DM_PARENT, project_id='test')
-
-        assert scan.truncated is True
-        assert scan.ids == visible
-
-    @pytest.mark.asyncio
-    async def test_count_scroll_disagreement_is_never_downgraded(self, service):
-        """A concurrent write between the two reads still reports truncated.
-
-        Reconciling the disagreement toward the smaller answer would turn a
-        "I could not see all of them" into a confident partial listing.
-        """
-        _lci_children(service, [_DM_CHILD_A, _DM_CHILD_B], count=3)
-
-        scan = await service.list_child_ids(_DM_PARENT, project_id='test')
-
-        assert scan.truncated is True
-        assert scan.ids == [_DM_CHILD_A, _DM_CHILD_B]
-
-    @pytest.mark.asyncio
-    async def test_scan_is_read_only(self, service):
-        journal = service.write_journal
-        buffer = _dm_event_buffer(service)
-        _lci_children(service, [_DM_CHILD_A])
-
-        await service.list_child_ids(_DM_PARENT, project_id='test')
-
-        injected_backends(service).mem0.delete.assert_not_awaited()
-        journal.log_write_op.assert_not_awaited()
-        buffer.push.assert_not_awaited()
 
 
 class TestQueueGroupIdToProjectId:

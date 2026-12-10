@@ -336,6 +336,7 @@ _MUTATOR_ALLOWED_FILES = frozenset({
     _BACKEND_OWNER,
     'services/episode_identity.py',
     'services/graph_mutations.py',
+    'services/memory_mutations.py',
     'services/corroboration_commentary.py',
 })
 _MUTATOR_ALLOWED_DIRS = ('backends/', 'arm_harness/')
@@ -518,6 +519,7 @@ class TestBoundary16OverTheTree:
             _BACKEND_OWNER,
             'services/episode_identity.py',
             'services/graph_mutations.py',
+            'services/memory_mutations.py',
             'reconciliation/degenerate_task_node_sweep.py',
             'maintenance/reindex.py',
         } <= rels
@@ -544,7 +546,9 @@ class TestBoundary16OverTheTree:
         }
         assert hits == {}
 
-    @pytest.mark.parametrize('collaborator', ['episode_identity.py', 'graph_mutations.py'])
+    @pytest.mark.parametrize(
+        'collaborator', ['episode_identity.py', 'graph_mutations.py', 'memory_mutations.py'],
+    )
     def test_a_service_collaborator_imports_no_service(self, collaborator):
         tree = ast.parse((_PACKAGE_ROOT / 'services' / collaborator).read_text())
         assert service_import_sites(tree, 'fused_memory.services') == []

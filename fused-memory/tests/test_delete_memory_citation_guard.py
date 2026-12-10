@@ -33,7 +33,7 @@ from _injected_backends import injected_backends
 
 from fused_memory.memory_metadata import ParentHasChildrenError
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import DescendantScan
+from fused_memory.services.memory_mutations import DescendantScan
 
 pytestmark = [pytest.mark.whole_tree_guard]
 
@@ -1746,7 +1746,7 @@ class TestCascadePreflightFailsClosedAndCostsNothingWhenInactive:
         """(a) The gate could not SEE the whole set, so it cannot prove the
         set is safe.
 
-        A read-only walk cannot page past _CHILD_SCAN_LIMIT — the cascade
+        A read-only walk cannot page past CHILD_SCAN_LIMIT — the cascade
         only ever sees the next page because deleting the previous one made
         it visible. Gating the visible subset would clear a cascade over
         records nobody checked.
