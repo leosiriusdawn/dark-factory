@@ -1221,6 +1221,10 @@ class TestDeriveVerifyPlanTaskRoleGuardFamily:
         ('test_command', 'asked'),
         [
             pytest.param('pytest /abs/tests/', [], id='absolute-target'),
+            pytest.param(
+                'uv run --directory orchestrator pytest /abs/tests/', [],
+                id='absolute-target-under-directory',
+            ),
             pytest.param('pytest ../x/tests/', [], id='escaping-target'),
             pytest.param(
                 'uv run --directory orchestrator pytest ../../x/', [],

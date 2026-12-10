@@ -550,6 +550,17 @@ def escapes_reader_root(path: str) -> bool:
     return posixpath.isabs(path) or path == '..' or path.startswith('../')
 
 
+def _resolved_target_paths(cmd: VerifyCmd) -> list[str]:
+    """*cmd*'s targets as normalised worktree-root-relative paths, each stripped of its ``::`` node id.
+
+    Each target is joined onto the command's effective cwd, so an absolute
+    target stays absolute; callers refuse such a path with
+    :func:`escapes_reader_root`.
+    """
+    cwd = posixpath.normpath(cmd.cwd_rel or '.')
+    return [posixpath.normpath(posixpath.join(cwd, target.split('::')[0])) for target in cmd.targets]
+
+
 def pytest_config_path_for_command(
     cmd: VerifyCmd,
     worktree_reader: Callable[[str], str | None],
@@ -600,7 +611,7 @@ def pytest_config_path_for_command(
     if any(_names_a_config_file(flag) for flag in cmd.base_flags):
         return None
     cwd = posixpath.normpath(cmd.cwd_rel or '.')
-    paths = [posixpath.normpath(posixpath.join(cwd, target.split('::')[0])) for target in cmd.targets]
+    paths = _resolved_target_paths(cmd)
     if escapes_reader_root(cwd) or any(escapes_reader_root(path) for path in paths):
         return None
     start_dirs = [
@@ -779,7 +790,7 @@ def widen_fallback_for_marker_deselection(
     # *worktree_reader* reads worktree-root-relative paths. Resolve before
     # probing, and reuse the resolved list in the reason so an operator sees the
     # same paths the rest of the plan record uses.
-    resolved = _targets_from_root(parsed)
+    resolved = [_root_relative(parsed.cwd_rel, target) for target in parsed.targets]
     deselecting = deselecting_expression_for_command(
         fallback.test_command, resolved, worktree_reader,
     )
@@ -794,12 +805,6 @@ def widen_fallback_for_marker_deselection(
         f'and are NOT executed by it'
     )
     return replace(fallback, test_command=render(replace(parsed, targets=()))), reason
-
-
-def _targets_from_root(parsed: VerifyCmd) -> list[str]:
-    """*parsed*'s targets joined onto its working directory, so they read from the worktree root."""
-    cwd_rel = parsed.cwd_rel
-    return [t if not cwd_rel or cwd_rel == '.' else f'{cwd_rel}/{t}' for t in parsed.targets]
 
 
 def _derive_module_runs(
@@ -1056,22 +1061,23 @@ def _collection_roots(mc: ModuleConfig) -> tuple[str, ...]:
     parsed = parse_config_command(mc.test_command)
     if parsed.tool is not ToolKind.PYTEST or parsed.raw is not None or not parsed.targets:
         return convention
-    roots: dict[str, None] = {}
-    for target in _targets_from_root(parsed):
-        path = posixpath.normpath(target.partition('::')[0])
-        if path == '.' or escapes_reader_root(path):
-            continue
-        roots[path] = None
-    return tuple(roots)
+    return tuple(dict.fromkeys(
+        path for path in _resolved_target_paths(parsed)
+        if path != '.' and not escapes_reader_root(path)
+    ))
 
 
 def whole_tree_guard_family(
-    directories: tuple[str, ...],
+    roots: tuple[str, ...],
     list_py_under: Callable[[str], list[str]] | None,
     worktree_reader: Callable[[str], str | None],
 ) -> tuple[str, ...]:
-    """The collectable tests under *directories* that :func:`is_whole_tree_guard_module` admits, sorted and deduplicated.
+    """The collectable tests at or under *roots* that :func:`is_whole_tree_guard_module` admits, sorted and deduplicated.
 
+    A root may be a directory or a single file. *list_py_under* maps each root
+    to candidate worktree-root-relative ``.py`` files at or under it; it may
+    pre-filter them (the narrow gate's lister keeps only the files a module
+    owns), because this function itself keeps only collectable guards.
     Only a listed file whose content marks it a guard is classified, so a
     touched test outside the family is classified once, by the diff alone.
     ``()`` when no *list_py_under* seam was supplied: nothing can be enumerated.
@@ -1079,7 +1085,7 @@ def whole_tree_guard_family(
     if list_py_under is None:
         return ()
     return tuple(sorted({
-        path for directory in directories for path in list_py_under(directory)
+        path for root in roots for path in list_py_under(root)
         if is_whole_tree_guard_module(worktree_reader(path)) and is_collectable_test_file(path)
     }))
 
