@@ -17,6 +17,7 @@ Imported by bare module name (``from _steward_shadow_doubles import ...``);
 
 from __future__ import annotations
 
+import shutil
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -110,6 +111,14 @@ def steward_cell(
     }
     fields.update(overrides)
     return ShadowCell(**fields)
+
+
+def fake_linked_worktree(worktree: Path) -> Path:
+    """A directory that reads as a linked git worktree: its ``.git`` is a gitdir file, as the write set requires."""
+    worktree.mkdir(parents=True, exist_ok=False)
+    admindir = worktree.parent / '.repo-git' / 'worktrees' / worktree.name
+    (worktree / '.git').write_text(f'gitdir: {admindir}\n')
+    return worktree
 
 
 def recorder_paths_of(kwargs: Mapping[str, Any]) -> tuple[Path, Path]:
@@ -209,8 +218,7 @@ class FakeWorkspace:
     async def create(self, project_root: Path, fixture: dict, sha: str) -> Path:
         if self.on_create is not None:
             self.on_create()
-        worktree = self.root / fixture['id']
-        worktree.mkdir(parents=True, exist_ok=False)
+        worktree = fake_linked_worktree(self.root / fixture['id'])
         self.created.append((fixture['id'], sha))
         return worktree
 
@@ -220,9 +228,9 @@ class FakeWorkspace:
     async def remove(self, project_root: Path, worktree: Path) -> None:
         self.removed.append(worktree)
         if worktree.exists():
-            worktree.rmdir()
+            shutil.rmtree(worktree)
 
     def list_lineage_dirs(self, project_root: Path) -> list[Path]:
         if not self.root.exists():
             return []
-        return sorted(path for path in self.root.iterdir() if path.is_dir())
+        return sorted(path for path in self.root.iterdir() if path.is_dir() and not path.name.startswith('.'))

@@ -8,8 +8,10 @@ are faked.
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from _steward_shadow_doubles import (
@@ -17,6 +19,7 @@ from _steward_shadow_doubles import (
     BriefingFactory,
     FakeStewardAgent,
     agent_result,
+    fake_linked_worktree,
     recorder_paths_of,
     steward_cell,
     steward_l0,
@@ -24,12 +27,14 @@ from _steward_shadow_doubles import (
 from _verify_result_doubles import real_verify_result
 from shared.cli_invoke import BUDGET_EXHAUSTED_SUBTYPE, AllAccountsCappedException
 from shared.eval_lane import SHADOW_FIXTURE_ID_RE
+from shared.testing import make_gate_mock
 from shared.testing_resume_rejection import measured_resume_rejection
 
 from orchestrator.agents.steward_digest import HandledL0
 from orchestrator.config import OrchestratorConfig, SandboxConfig
 from orchestrator.evals.live_fixture import build_live_fixture, live_verify_commands
 from orchestrator.evals.shadow_invocation import build_shadow_orch_config
+from orchestrator.evals.snapshots import read_worktree_head, reseed_eval_worktree
 from orchestrator.evals.steward_shadow import (
     StewardL0Outcome,
     StewardL0Run,
@@ -44,6 +49,8 @@ from orchestrator.shadow_types import StewardAction
 from orchestrator.steward_session_mode import StewardSessionMode
 from orchestrator.workflow_types import StewardReescalatedL1, StewardResolved
 
+pytestmark = pytest.mark.asyncio
+
 _NEW_HEAD = 'b' * 40
 
 
@@ -54,9 +61,7 @@ def _base(tmp_path: Path) -> OrchestratorConfig:
 
 
 def _worktree(tmp_path: Path) -> Path:
-    worktree = tmp_path / 'eval-worktrees' / f'shadow_4242_{"f" * 32}'
-    worktree.mkdir(parents=True)
-    return worktree
+    return fake_linked_worktree(tmp_path / 'eval-worktrees' / f'shadow_4242_{"f" * 32}')
 
 
 class _Verify:
@@ -95,6 +100,7 @@ class _Rig:
         self.verify = _Verify(verify_passed)
         self.head = _Head(head)
         self.briefings = BriefingFactory()
+        self.usage_gate: Any = None
 
     def request(
         self,
@@ -123,7 +129,7 @@ class _Rig:
         return await run_steward_l0(
             request,
             base_config=self.base,
-            usage_gate=None,
+            usage_gate=self.usage_gate,
             results_dir=self.results_dir,
             invoke_fn=self.agent,
             verify=self.verify,
@@ -321,11 +327,15 @@ class TestResult:
     async def test_a_rejected_resume_counts_a_fresh_fallback(self, tmp_path: Path):
         agent = FakeStewardAgent(replies=[measured_resume_rejection('sess-0')])
         rig = _Rig(tmp_path, agent=agent)
+        rig.usage_gate = make_gate_mock(before_invoke=AsyncMock(return_value='tok'))
         outcome = await rig.run(rig.request(
             arm='resume', carried_session_id='sess-0', carried_total_usd=1.0,
         ))
 
         assert len(agent.invocations) == 2
+        retry = agent.invocations[1]
+        assert 'resume_session_id' not in retry
+        assert retry['prompt'] == 'INITIAL esc-4242-1 handled=0'
         assert outcome.result is not None
         assert outcome.result.fresh_fallbacks == 1
         assert outcome.result.resumed_session is True
@@ -397,3 +407,45 @@ async def test_the_run_carries_its_session_for_the_runner(tmp_path: Path, arm: S
     outcome = await rig.run(rig.request(arm=arm))
     assert outcome.session_id == 'sess-1'
     assert outcome.reported_total_usd == 0.75
+
+
+def _git(cwd: Path, *args: str) -> str:
+    return subprocess.run(
+        ['git', *args], cwd=cwd, check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def _repo_with_two_commits(root: Path) -> tuple[str, str]:
+    root.mkdir()
+    _git(root, 'init', '-q')
+    _git(root, 'config', 'user.email', 't@example.com')
+    _git(root, 'config', 'user.name', 't')
+    (root / '.gitignore').write_text('.venv/\n')
+    (root / 'a.txt').write_text('one\n')
+    _git(root, 'add', '-A')
+    _git(root, 'commit', '-qm', 'one')
+    first = _git(root, 'rev-parse', 'HEAD')
+    (root / 'a.txt').write_text('two\n')
+    _git(root, 'commit', '-qam', 'two')
+    return first, _git(root, 'rev-parse', 'HEAD')
+
+
+@pytest.mark.medium
+class TestWorktreeHelpers:
+    async def test_a_reseed_restores_the_commit_and_keeps_ignored_dirs(self, tmp_path: Path):
+        repo = tmp_path / 'repo'
+        first, second = _repo_with_two_commits(repo)
+        (repo / 'a.txt').write_text('dirty\n')
+        (repo / 'stray.txt').write_text('untracked\n')
+        (repo / '.venv').mkdir()
+        (repo / '.venv' / 'keep').write_text('venv\n')
+
+        await reseed_eval_worktree(repo, first)
+
+        assert await read_worktree_head(repo) == first != second
+        assert (repo / 'a.txt').read_text() == 'one\n'
+        assert not (repo / 'stray.txt').exists()
+        assert (repo / '.venv' / 'keep').exists()
+
+    async def test_an_unreadable_head_is_none(self, tmp_path: Path):
+        assert await read_worktree_head(tmp_path) is None

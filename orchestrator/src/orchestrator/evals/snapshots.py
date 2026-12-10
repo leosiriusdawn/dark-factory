@@ -198,6 +198,25 @@ async def _run(cmd: list[str], cwd: Path) -> str:
     return stdout.decode().strip()
 
 
+async def read_worktree_head(worktree: Path) -> str | None:
+    """The commit *worktree* has checked out, or None when it cannot be read."""
+    try:
+        return await _run(['git', 'rev-parse', '--verify', 'HEAD'], cwd=worktree)
+    except (RuntimeError, OSError) as e:
+        logger.warning(f'Could not read HEAD of eval worktree {worktree}: {e}')
+        return None
+
+
+async def reseed_eval_worktree(worktree: Path, sha: str) -> None:
+    """Put *worktree* back at *sha*, detached, dropping tracked and untracked changes.
+
+    ``git clean -fd`` without ``-x`` keeps ignored directories, such as the
+    provisioned venv, so a reseeded worktree need not be set up again.
+    """
+    await _run(['git', 'checkout', '--detach', '--force', sha], cwd=worktree)
+    await _run(['git', 'clean', '-fd'], cwd=worktree)
+
+
 async def create_eval_worktree(
     project_root: Path | str,
     task_id: str,
