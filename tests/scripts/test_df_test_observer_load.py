@@ -8,36 +8,50 @@ stays on the gate.
 """
 from __future__ import annotations
 
+import os
 import subprocess
 from collections.abc import Collection
 from pathlib import Path
+from types import FrameType
 
 import pytest
 
+import df_pytest_interception as interception
 import df_test_observer
 from df_test_observer import FunctionId, ItemTrace, LoadRecord, ModuleOwner, NotObserving, Observer
 
 pytestmark = pytest.mark.medium
 
 _INI = '[pytest]\nasyncio_default_fixture_loop_scope = function\n'
+_GUARDED_KINDS = (interception.Read, interception.Probe, interception.Stat, interception.Listing, interception.Spawn)
 
 
 class _Collector:
-    """Arms the observer in the inner session and keeps what it delivered by the session's end."""
+    """Arms the observer in the inner session, keeps what it delivered by the session's end, and
+    records every file or process call a frame of the observer made after it was armed (I14)."""
 
     def __init__(self, repo_root: Path) -> None:
         self.repo_root = repo_root
         self.started: Observer | NotObserving | None = None
         self.items: dict[str, ItemTrace] = {}
         self.loads: tuple[LoadRecord, ...] = ()
+        self.observer_calls: list[interception.Call] = []
 
     def pytest_configure(self, config: pytest.Config) -> None:
         self.started = df_test_observer.arm(config, self.repo_root)
+        config.add_cleanup(interception.listen(_GUARDED_KINDS, self._on_call))
 
     def pytest_sessionfinish(self, session: pytest.Session) -> None:
         if isinstance(self.started, Observer):
             self.items = {record.nodeid: record for record in self.started.take()}
             self.loads = self.started.take_loads()
+
+    def _on_call(self, call: interception.Call, frame: FrameType | None) -> None:
+        while frame is not None:
+            if frame.f_code.co_filename == df_test_observer.__file__:
+                self.observer_calls.append(call)
+                return
+            frame = frame.f_back
 
 
 @pytest.fixture
@@ -260,3 +274,83 @@ def test_under_xdist_the_worker_is_the_workers_id(inner: pytest.Pytester, monkey
     collector = _observe(inner, 2, **{'pkg/shared': _SHARED, 'pkg/a': _A, 'pkg/b': _B, 'pkg/lazy': _LAZY, 'test_inner': _LOADING_TESTS})
     assert collector.loads
     assert {record.worker for record in collector.loads} == {'gw7'}
+
+
+_LISTER = '''\
+import os
+
+os.listdir({listed!r})
+os.path.exists({probed!r})
+'''
+
+_THREADED = '''\
+import os
+import threading
+
+thread = threading.Thread(target=os.listdir, args=({listed!r},))
+thread.start()
+thread.join()
+'''
+
+_ACCESSING_TESTS = '''\
+import os
+
+import pkg.lister
+import pkg.threaded
+
+
+def test_lists():
+    os.listdir({listed!r})
+'''
+
+_LAZILY_ACCESSING_TESTS = '''\
+def test_lazy():
+    import pkg.lister
+'''
+
+
+def _calls(record: LoadRecord) -> list[interception.Call]:
+    return [access.call for access in record.accesses]
+
+
+class TestAnAccessDuringALoadIsTheModules:
+    @pytest.fixture
+    def dirs(self, inner: pytest.Pytester) -> dict[str, str]:
+        made = {name: os.fspath(inner.mkdir(name)) for name in ('at_load', 'in_thread', 'in_test')}
+        return {**made, 'probed': os.fspath(inner.path / 'probed')}
+
+    @pytest.fixture
+    def collector(self, inner: pytest.Pytester, dirs: dict[str, str]) -> _Collector:
+        return _observe(inner, 1, **{
+            'pkg/lister': _LISTER.format(listed=dirs['at_load'], probed=dirs['probed']),
+            'pkg/threaded': _THREADED.format(listed=dirs['in_thread']),
+            'test_inner': _ACCESSING_TESTS.format(listed=dirs['in_test']),
+        })
+
+    def test_a_modules_listing_and_probe_are_its_own_with_the_working_directory(
+        self, collector: _Collector, dirs: dict[str, str],
+    ) -> None:
+        lister = _the_load_of(collector.loads, 'pkg/lister.py')
+        assert interception.Listing(dirs['at_load']) in _calls(lister)
+        assert interception.Probe(dirs['probed']) in _calls(lister)
+        assert {access.cwd for access in lister.accesses} == {os.getcwd()}
+
+    def test_a_thread_started_by_a_load_is_not_the_load(self, collector: _Collector, dirs: dict[str, str]) -> None:
+        assert ('pkg/threaded.py', '<module>') in _names(_the_load_of(collector.loads, 'pkg/threaded.py').functions)
+        for record in collector.loads:
+            assert interception.Listing(dirs['in_thread']) not in _calls(record), record.owner
+
+    def test_a_tests_own_listing_is_in_no_load(self, collector: _Collector, dirs: dict[str, str]) -> None:
+        for record in collector.loads:
+            assert interception.Listing(dirs['in_test']) not in _calls(record), record.owner
+
+
+def test_the_observer_opens_nothing_for_a_load_during_a_test(inner: pytest.Pytester) -> None:
+    listed = os.fspath(inner.mkdir('at_load'))
+    collector = _observe(inner, 1, **{
+        'pkg/lister': _LISTER.format(listed=listed, probed=listed), 'test_inner': _LAZILY_ACCESSING_TESTS,
+    })
+    lister = _the_load_of(collector.loads, 'pkg/lister.py')
+    assert lister.triggered_in == 'test_inner.py::test_lazy'
+    assert interception.Listing(listed) in _calls(lister)
+    assert collector.observer_calls == []
