@@ -57,6 +57,7 @@ def _result(
     failing: dict[census.Variable, dict[str, tuple[str, ...]]] | None = None,
     not_yet: tuple[tuple[str, str], ...] = (),
     flakes: tuple[tuple[str, str], ...] = (),
+    failing_plain: tuple[tuple[str, str], ...] = (),
 ) -> census.CensusResult:
     return census.CensusResult(
         head=head,
@@ -65,6 +66,7 @@ def _result(
         failing=failing or {},
         not_yet=not_yet,
         flakes=flakes,
+        failing_plain=failing_plain,
     )
 
 
@@ -96,10 +98,13 @@ class TestCensusRecordStore:
             failing={WD: {'orchestrator': ('tests/test_a.py::test_x',)}, HG: {'cost-class-off-gate-shared': ('tests/test_b.py::test_y[1]',)}},
             not_yet=(('beta', 'its audit session did not complete'),),
             flakes=(('orchestrator', 'tests/test_c.py::test_z'),),
+            failing_plain=(('orchestrator', 'tests/test_d.py::test_w'),),
         )
         record = _record(result)
         path = store.write(record)
-        assert json.loads(path.read_text())['format'] == 1
+        on_disk = json.loads(path.read_text())
+        assert on_disk['format'] == 1
+        assert on_disk['dispatcher']['failing_plain'] == [['orchestrator', 'tests/test_d.py::test_w']]
         assert store.newest() == record
 
     def test_a_hosts_entry_round_trips_in_the_same_shape(self, store: census.CensusStore) -> None:
@@ -127,6 +132,7 @@ class TestCensusRecordStore:
             (lambda payload: payload.__setitem__('format', 2), 'format'),
             (lambda payload: payload['dispatcher'].__setitem__('taken_at', '2026-12-01T06:00:00'), 'taken_at'),
             (lambda payload: payload['dispatcher']['failing'].pop('home-and-git'), 'failing'),
+            (lambda payload: payload['dispatcher'].pop('failing_plain'), 'failing_plain'),
         ],
     )
     def test_an_unreadable_record_names_the_file_and_the_field(self, store: census.CensusStore, mutate, field: str) -> None:
@@ -258,6 +264,12 @@ class TestCheckVerdict:
         assert len(verdict.remaining) == 1
         assert 'laptop' in verdict.remaining[0]
         assert 'alpha' in verdict.remaining[0]
+
+    def test_a_test_failing_plain_too_blocks_neither_check(self) -> None:
+        plain = (('alpha', 'tests/test_a.py::test_old'),)
+        record = _record(_result(failing_plain=plain), hosts={'laptop': _result(failing_plain=plain)})
+        assert _verdict(record, WD, hosts=('laptop',)).holds
+        assert _verdict(record, HG, hosts=('laptop',)).holds
 
     def test_a_host_off_the_roster_is_not_required(self) -> None:
         record = _record(_result(), hosts={'gone': _result(not_yet=(('alpha', 'timed out'),))})
@@ -616,6 +628,7 @@ class TestBaselines:
 BOTH = census.Switches.BOTH
 WD_ALONE = census.Switches.alone(WD)
 HG_ALONE = census.Switches.alone(HG)
+NEITHER = census.Switches.NEITHER
 
 
 class _FakeRunner:
@@ -659,6 +672,7 @@ class TestSwitches:
         assert BOTH.env == {TEMP_WORKDIR_ENV: '1', EMPTY_HOME_ENV: '1'}
         assert WD_ALONE.env == {TEMP_WORKDIR_ENV: '1', EMPTY_HOME_ENV: '0'}
         assert HG_ALONE.env == {TEMP_WORKDIR_ENV: '0', EMPTY_HOME_ENV: '1'}
+        assert NEITHER.env == {TEMP_WORKDIR_ENV: '0', EMPTY_HOME_ENV: '0'}
 
 
 class TestMeasureSite:
@@ -1096,7 +1110,7 @@ class TestRealSuiteRunner:
         project = Project(tmp_path / 'tree', {'alpha': command}, [])
         runner = _real_runner(project, tmp_path)
         site = _site(census.census_sites(project.config()), 'alpha')
-        for switches in (BOTH, WD_ALONE, HG_ALONE):
+        for switches in (BOTH, NEITHER, WD_ALONE, HG_ALONE):
             run = asyncio.run(runner.run(site, switches, None))
             assert run.completed, run.why
             assert run.failing == frozenset({TEST_X})
