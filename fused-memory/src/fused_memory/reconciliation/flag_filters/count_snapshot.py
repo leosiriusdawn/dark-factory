@@ -6,7 +6,7 @@ import logging
 import re
 from typing import Any
 
-from fused_memory.reconciliation.recon_prose_grammar import STATUS_WORD_ALTERNATION
+from fused_memory.reconciliation.recon_prose_grammar import COUNT_SNAPSHOT_WORD_ALTERNATION
 
 logger = logging.getLogger(__name__)
 
@@ -60,13 +60,13 @@ _INCORRECT_WORD_RE: re.Pattern[str] = re.compile(r'\bincorrect\b', re.IGNORECASE
 
 #: Count-group regex: matches ≥2 integers joined by separators that appear in
 #: task-count snapshot strings, optionally interleaved with one word from
-#: STATUS_WORD_ALTERNATION (recon_prose_grammar.py::STATUS_WORD_ALTERNATION).
+#: recon_prose_grammar.py::COUNT_SNAPSHOT_WORD_ALTERNATION.
 #:
 #: The pattern requires at least 2 integers (arity≥2) so that stray single-digit
 #: numerals (e.g. the '1' in 'off by 1') are structurally excluded from being
 #: treated as a count-pair operand.
 _COUNT_GROUP_RE: re.Pattern[str] = re.compile(
-    r'\d+(?:[\s,/]+(?:' + STATUS_WORD_ALTERNATION + r'[\s,/]+)?\d+)+',
+    r'\d+(?:[\s,/]+(?:' + COUNT_SNAPSHOT_WORD_ALTERNATION + r'[\s,/]+)?\d+)+',
     re.IGNORECASE,
 )
 

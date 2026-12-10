@@ -50,7 +50,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from fused_memory.reconciliation.recon_prose_grammar import STATUS_WORD_ALTERNATION
+from fused_memory.reconciliation.recon_prose_grammar import COUNT_SNAPSHOT_WORD_ALTERNATION
 from fused_memory.utils.store_mutation_preflight import assert_store_mutation_allowed
 
 if TYPE_CHECKING:
@@ -62,7 +62,7 @@ logger = logging.getLogger('cleanup_count_snapshots')
 # '/' (e.g. '1505 done / 148 cancelled', '3355 done, 290 cancelled').  The
 # delimiter keeps incidental two-token sentences such as
 # '2 review comments and 3 pending follow-ups' from matching.
-_COUNT_TOKEN = rf'\b\d+\s+{STATUS_WORD_ALTERNATION}\b'
+_COUNT_TOKEN = rf'\b\d+\s+{COUNT_SNAPSHOT_WORD_ALTERNATION}\b'
 COUNT_SNAPSHOT_RE: re.Pattern[str] = re.compile(
     _COUNT_TOKEN + r'[^,/\n]*[,/][^,/\n]*' + _COUNT_TOKEN,
     re.IGNORECASE,

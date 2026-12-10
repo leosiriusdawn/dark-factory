@@ -1056,7 +1056,8 @@ class TestModuleBoundary:
 
 
 # ---------------------------------------------------------------------------
-# STATUS_WORD_ALTERNATION — the task-status lexicon derived from TaskStatus (C3)
+# STATUS_WORD_ALTERNATION / COUNT_SNAPSHOT_WORD_ALTERNATION — lexicons derived
+# from TaskStatus (C3)
 # ---------------------------------------------------------------------------
 
 
@@ -1069,16 +1070,21 @@ def _status_respellings(status: TaskStatus) -> list[str]:
 
 
 class TestStatusWordAlternation:
-    """STATUS_WORD_ALTERNATION is generated from TaskStatus plus the named
-    non-status count-snapshot words, so a new member is covered automatically.
+    """STATUS_WORD_ALTERNATION is generated from TaskStatus alone, and
+    COUNT_SNAPSHOT_WORD_ALTERNATION from TaskStatus plus the non-status
+    count-snapshot words, so a new member is covered by both automatically.
     """
 
     @pytest.mark.parametrize('status', list(TaskStatus), ids=lambda s: s.value)
     def test_every_task_status_spelling_fullmatches(self, status: TaskStatus):
-        from fused_memory.reconciliation.recon_prose_grammar import STATUS_WORD_ALTERNATION
+        from fused_memory.reconciliation.recon_prose_grammar import (
+            COUNT_SNAPSHOT_WORD_ALTERNATION,
+            STATUS_WORD_ALTERNATION,
+        )
 
-        for spelling in _status_respellings(status):
-            assert re.fullmatch(STATUS_WORD_ALTERNATION, spelling, re.IGNORECASE), spelling
+        for alternation in (STATUS_WORD_ALTERNATION, COUNT_SNAPSHOT_WORD_ALTERNATION):
+            for spelling in _status_respellings(status):
+                assert re.fullmatch(alternation, spelling, re.IGNORECASE), spelling
 
     def test_hyphenated_respellings_include_the_named_examples(self):
         from fused_memory.reconciliation.recon_prose_grammar import STATUS_WORD_ALTERNATION
@@ -1086,15 +1092,15 @@ class TestStatusWordAlternation:
         for spelling in ('in_progress', 'infra hold', 'MERGE_DEFERRED'):
             assert re.fullmatch(STATUS_WORD_ALTERNATION, spelling, re.IGNORECASE), spelling
 
-    def test_every_extra_word_fullmatches(self):
+    @pytest.mark.parametrize('word', ['total', 'canceled'])
+    def test_count_words_match_only_the_count_snapshot_alternation(self, word: str):
         from fused_memory.reconciliation.recon_prose_grammar import (
-            COUNT_SNAPSHOT_EXTRA_WORDS,
+            COUNT_SNAPSHOT_WORD_ALTERNATION,
             STATUS_WORD_ALTERNATION,
         )
 
-        assert set(COUNT_SNAPSHOT_EXTRA_WORDS) == {'total', 'canceled'}
-        for word in COUNT_SNAPSHOT_EXTRA_WORDS:
-            assert re.fullmatch(STATUS_WORD_ALTERNATION, word, re.IGNORECASE), word
+        assert re.fullmatch(COUNT_SNAPSHOT_WORD_ALTERNATION, word, re.IGNORECASE)
+        assert re.fullmatch(STATUS_WORD_ALTERNATION, word, re.IGNORECASE) is None
 
     @pytest.mark.parametrize('word', ['stalled', 'open', 'infrahold-x', 'pendings'])
     def test_non_status_words_do_not_fullmatch(self, word: str):

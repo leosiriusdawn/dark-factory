@@ -266,7 +266,9 @@ def _word_alternation(words: list[str]) -> str:
     return '(?:' + '|'.join(spelled) + ')'
 
 
-STATUS_WORD_ALTERNATION: str = _word_alternation(
+STATUS_WORD_ALTERNATION: str = _word_alternation([status.value for status in TaskStatus])
+
+COUNT_SNAPSHOT_WORD_ALTERNATION: str = _word_alternation(
     [status.value for status in TaskStatus] + list(COUNT_SNAPSHOT_EXTRA_WORDS)
 )
 

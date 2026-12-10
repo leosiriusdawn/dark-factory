@@ -79,6 +79,8 @@ class TestIsCountSnapshot:
         '1505 done / 148 cancelled tasks',
         '1505 Done / 148 Cancelled tasks',
         '1 blocked ticket, please keep 2 pending items',
+        '12 total / 40 done',
+        '3 canceled, 40 done',
     ])
     def test_a_count_snapshot_matches(self, text):
         assert _mod.is_count_snapshot(text) is True
