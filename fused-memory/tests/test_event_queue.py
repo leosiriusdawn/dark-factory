@@ -376,12 +376,13 @@ async def test_shutdown_after_drain_leaves_no_dead_letters(
     """close() dead-letters nothing when the queue is already drained,
     regardless of shutdown_flush_seconds.
 
-    The drain is awaited on the queue's own accounting (_wait_for_drained)
-    BEFORE close() runs, so close() only ever performs a no-op flush here —
-    shutdown_flush_seconds is never consulted; see _wait_for_drained's
-    docstring for why that gate is airtight. Parametrized over 2.0 (the
-    file's dominant convention) and 0.0 to prove the outcome is independent
-    of the window rather than merely tolerant of a generous one:
+    The drain is awaited on the queue's own join() through
+    EventQueue._drain_for_test(timeout=None) BEFORE close() runs, so close()
+    finds nothing left to flush, and with an empty queue the outcome does not
+    depend on shutdown_flush_seconds. Parametrized over 2.0 (the file's
+    dominant convention) and 0.0 to
+    prove the outcome is independent of the window rather than merely
+    tolerant of a generous one:
 
     0.0 is not merely "small" — on CPython, asyncio.wait_for with timeout<=0
     does ensure_future(coro) then checks fut.done(), which is False for a
@@ -403,11 +404,14 @@ async def test_shutdown_after_drain_leaves_no_dead_letters(
         shutdown_flush_seconds=shutdown_flush_seconds,
     )
     await q.start()
-    for _ in range(50):
-        await q.enqueue(make_event())
-    await _wait_for_drained(q, 50)
-    await q.close()
-    # All events landed; no dead-letter residue.
+    try:
+        for _ in range(50):
+            await q.enqueue(make_event())
+        await q._drain_for_test(timeout=None)
+    finally:
+        await q.close()
+    assert q.stats()['events_committed'] == 50
+    assert q.stats()['dead_letters'] == 0
     stats = await real_buffer.get_buffer_stats('test-project')
     assert stats['size'] == 50
     dl_path = tmp_path / 'dl.jsonl'
@@ -418,8 +422,8 @@ async def test_shutdown_after_drain_leaves_no_dead_letters(
 async def test_graceful_shutdown_close_drains_in_flight_events(tmp_path, real_buffer):
     """close()'s own bounded flush drains events still in flight when called.
 
-    test_shutdown_after_drain_leaves_no_dead_letters (above) gates the drain
-    with _wait_for_drained before calling close(), so by the time close()
+    test_shutdown_after_drain_leaves_no_dead_letters (above) drains the queue
+    before calling close(), so by the time close()
     runs the queue is already empty and its
     ``asyncio.wait_for(self._queue.join(), timeout=self._shutdown_flush)``
     only ever performs a no-op flush. This test exercises the success branch
