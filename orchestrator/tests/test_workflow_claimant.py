@@ -15,6 +15,7 @@ Covers:
 from __future__ import annotations
 
 import ast
+import asyncio
 import dataclasses
 import os
 from datetime import UTC, datetime
@@ -56,7 +57,6 @@ def _make_workflow(
     project_root: Path,
     task_id: str = '101',
     run_id: str | None = 'run-abc123',
-    claimant_heartbeat_interval_secs: float = 60.0,
 ) -> TaskWorkflow:
     """Return a minimal TaskWorkflow with scheduler/git_ops mocked."""
     assignment = MagicMock()
@@ -70,7 +70,6 @@ def _make_workflow(
     config.fused_memory.url = 'http://localhost:8002'
     config.lock_depth = 2
     config.project_root = project_root
-    config.claimant_heartbeat_interval_secs = claimant_heartbeat_interval_secs
 
     scheduler = MagicMock()
     scheduler.set_task_status = AsyncMock(return_value=None)
@@ -154,15 +153,15 @@ async def test_dispatch_stamp_embeds_run_id_session_id_and_pid(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_the_workflow_no_longer_refreshes_its_own_heartbeat(tmp_path: Path):
-    wf = _make_workflow(project_root=tmp_path, claimant_heartbeat_interval_secs=0.01)
+async def test_the_dispatch_stamp_leaves_no_background_refresher(tmp_path: Path):
+    wf = _make_workflow(project_root=tmp_path)
+    before = asyncio.all_tasks()
+
     await _setup(wf)
 
-    cleanups = wf._on_terminal_cleanups()
-    for _name, cleanup in cleanups:
+    assert asyncio.all_tasks() - before == set()
+    for _name, cleanup in wf._on_terminal_cleanups():
         await cleanup(None)
-
-    assert 'stop_claimant_heartbeat' not in [name for name, _cleanup in cleanups]
     cast(MagicMock, wf.scheduler).set_task_claimant.assert_not_awaited()
 
 
