@@ -770,6 +770,27 @@ class TestHook:
         assert isinstance(child, UntracedChild), child
         assert child.command == (str(plain),) and str(plain) in child.reason
 
+    def test_a_removed_working_directory_changes_nothing_of_a_spawn_with_an_absolute_cwd(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        tracer = _fake_tracer(tmp_path)
+        gone = tmp_path / 'gone'
+        gone.mkdir()
+        monkeypatch.chdir(gone)
+        gone.rmdir()
+        claimed: Claimed = []
+        uninstall = install(tracer, _claiming(claimed))
+        try:
+            absolute = subprocess.run(['/bin/true'], cwd=str(tmp_path), check=False)
+            inherited = subprocess.run(['/bin/true'], check=False)
+        finally:
+            uninstall()
+
+        assert (absolute.returncode, inherited.returncode) == (0, 0)
+        [(_, started), (_, untraced)] = claimed
+        assert isinstance(started, StartedChild) and started.root_cwd == PurePosixPath(tmp_path), started
+        assert isinstance(untraced, UntracedChild) and 'FileNotFoundError' in untraced.reason, untraced
+
     def test_a_traced_path_search_runs_the_first_candidate_that_execs(self, tmp_path: Path) -> None:
         _file(tmp_path / 'bin1' / 'prog', text='#!/nonexistent/interpreter\n')
         _file(tmp_path / 'bin2' / 'prog', text='#!/bin/sh\necho good\n')

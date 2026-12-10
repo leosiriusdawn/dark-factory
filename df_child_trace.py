@@ -695,13 +695,20 @@ def _env_value(env: Sequence[bytes], name: bytes) -> bytes | None:
     return None
 
 
+@dataclass(frozen=True)
+class _Tracing:
+    """How one install traces: its Tracer and the directory its traces are written into."""
+
+    tracer: Tracer
+    directory: Path
+
+
 @dataclass(frozen=True, eq=False)
 class _Install:
-    """One install: its tracer, its claim, and the directory its traces are written into."""
+    """One install: how it traces, or why it does not, and its claim."""
 
-    tracer: Tracer | NotTracing
+    tracing: _Tracing | NotTracing
     claim: Claim
-    directory: Path | None
 
 
 class _Hook:
@@ -745,14 +752,14 @@ def install(tracer: Tracer | NotTracing, claim: Claim) -> Callable[[], None]:
     trace directory; the hook leaves when the last install does."""
     if _FORK_EXEC not in vars(subprocess):
         return lambda: None
-    directory = Path(tempfile.mkdtemp(prefix='df-child-trace-')) if isinstance(tracer, Tracer) else None
-    registered = _Install(tracer, claim, directory)
+    tracing = _Tracing(tracer, Path(tempfile.mkdtemp(prefix='df-child-trace-'))) if isinstance(tracer, Tracer) else tracer
+    registered = _Install(tracing, claim)
     _HOOK.add(registered)
 
     def uninstall() -> None:
         _HOOK.remove(registered)
-        if directory is not None:
-            shutil.rmtree(directory, ignore_errors=True)
+        if isinstance(tracing, _Tracing):
+            shutil.rmtree(tracing.directory, ignore_errors=True)
     return uninstall
 
 
@@ -775,29 +782,50 @@ def _hooked_fork_exec(
 def _spawn(
     registered: _Install, sink: Sink, original: Callable[..., int], first: tuple[Any, ...], rest: tuple[Any, ...],
 ) -> int:
-    args, executable_list, close_fds, fds_to_keep, cwd, env_list = first
+    args, _, close_fds, fds_to_keep, cwd, _ = first
     command = tuple(os.fsdecode(arg) for arg in args)
-    tracer, directory = registered.tracer, registered.directory
-    if isinstance(tracer, NotTracing) or directory is None:
+    traced = _traced(registered.tracing, command, first)
+    if isinstance(traced, Unwrapped):
         pid = original(*first, *rest)
-        sink(UntracedChild(command, tracer.reason if isinstance(tracer, NotTracing) else NO_CANDIDATE))
+        sink(UntracedChild(command, traced.reason))
         return pid
-    stem = directory / f"{os.environ.get('PYTEST_XDIST_WORKER', 'master')}-{os.getpid()}-{next(_HOOK.sequence)}.st"
-    trace = TracePaths(stem, stem.with_name(stem.name + '.lock'))
-    wrapped = wrapped_spawn(args, executable_list, cwd, env_list, tracer, trace)
-    if isinstance(wrapped, Unwrapped):
-        pid = original(*first, *rest)
-        sink(UntracedChild(command, wrapped.reason))
-        return pid
-    new_args, new_executables, new_env = wrapped
+    started, (new_args, new_executables, new_env) = traced
     pid = original(new_args, new_executables, close_fds, fds_to_keep, cwd, new_env, *rest)
-    sink(StartedChild(command, trace, _started_in(cwd), _oldpwd(env_list)))
+    sink(started)
     return pid
 
 
-def _started_in(cwd: _Arg | None) -> PurePosixPath:
-    here = os.getcwd()
-    return PurePosixPath(os.path.normpath(here if cwd is None else os.path.join(here, os.fsdecode(cwd))))
+def _traced(
+    tracing: _Tracing | NotTracing, command: tuple[str, ...], first: tuple[Any, ...],
+) -> tuple[StartedChild, tuple[list[bytes], tuple[bytes, ...], list[bytes]]] | Unwrapped:
+    """The child a traced spawn starts and the arguments that start it, all told before it is
+    spawned so nothing can raise once it runs; or Unwrapped, saying why it runs untraced."""
+    args, executable_list, _, _, cwd, env_list = first
+    if isinstance(tracing, NotTracing):
+        return Unwrapped(tracing.reason)
+    started_in = _started_in(cwd)
+    if isinstance(started_in, Unwrapped):
+        return started_in
+    stem = tracing.directory / f"{os.environ.get('PYTEST_XDIST_WORKER', 'master')}-{os.getpid()}-{next(_HOOK.sequence)}.st"
+    trace = TracePaths(stem, stem.with_name(stem.name + '.lock'))
+    wrapped = wrapped_spawn(args, executable_list, cwd, env_list, tracing.tracer, trace)
+    if isinstance(wrapped, Unwrapped):
+        return wrapped
+    return StartedChild(command, trace, started_in, _oldpwd(env_list)), wrapped
+
+
+def _started_in(cwd: _Arg | None) -> PurePosixPath | Unwrapped:
+    """The directory the child starts in, told before it is spawned so nothing can raise once it
+    runs: this process's directory is asked for only when *cwd* is not absolute, and one that
+    cannot be told (it was removed) leaves the spawn unwrapped."""
+    given = None if cwd is None else os.fsdecode(cwd)
+    if given is not None and given.startswith('/'):
+        return PurePosixPath(os.path.normpath(given))
+    try:
+        here = os.getcwd()
+    except OSError as exc:
+        return Unwrapped(f'the directory the child starts in cannot be told: {type(exc).__name__}: {exc}')
+    return PurePosixPath(os.path.normpath(here if given is None else os.path.join(here, given)))
 
 
 def _oldpwd(env_list: Sequence[bytes] | None) -> PurePosixPath | None:
