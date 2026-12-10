@@ -37,6 +37,7 @@ __all__ = [
     'open_cell_worktree',
     'refuse_other_shapes',
     'release_cell',
+    'remove_cell_directory',
 ]
 
 logger = logging.getLogger(__name__)
@@ -72,7 +73,7 @@ def _worktrees_in(cell_directory: Path) -> list[Path]:
     return [path for path in cell_directory.glob(_WORKTREE_GLOB) if path.is_dir()]
 
 
-async def _remove_cell(project_root: Path, cell_directory: Path) -> None:
+async def remove_cell_directory(project_root: Path, cell_directory: Path) -> None:
     """Remove the cell's worktree, if one was cut, then its directory, fixture included.
 
     When git refuses to let the worktree go, the directory is left whole, so
@@ -92,14 +93,14 @@ async def open_cell_worktree(project_root: Path, fixture: dict, base_sha: str) -
         worktree, _run_id = await create_eval_worktree(project_root, fixture['id'], base_sha)
         cell_fixture_path(worktree).write_text(json.dumps(fixture, indent=2))
     except Exception:
-        await _remove_cell(project_root, eval_worktree_root(project_root) / fixture['id'])
+        await remove_cell_directory(project_root, eval_worktree_root(project_root) / fixture['id'])
         raise
     return worktree
 
 
 async def release_cell(project_root: Path, worktree: Path) -> None:
     """Remove a prepared cell: its worktree, the meta root beside it and its fixture."""
-    await _remove_cell(project_root, worktree.parent)
+    await remove_cell_directory(project_root, worktree.parent)
 
 
 def charged_credits(

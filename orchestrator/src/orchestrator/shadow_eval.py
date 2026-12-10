@@ -45,6 +45,7 @@ from orchestrator.run_store import (
     ShadowStormRecord,
 )
 from orchestrator.shadow_scoring import ShadowReference, consequence_leg_warranted
+from orchestrator.shadow_steward import StewardCellResult
 from orchestrator.shadow_types import (
     CostBasis,
     PlanSource,
@@ -53,7 +54,7 @@ from orchestrator.shadow_types import (
     ShadowStormCause,
     ShadowSubject,
 )
-from orchestrator.workflow_types import STATE_TO_STATUS, WorkflowState
+from orchestrator.workflow_types import STATE_TO_STATUS, StewardL0, WorkflowState
 
 logger = logging.getLogger(__name__)
 
@@ -567,8 +568,10 @@ def runner_raised_reason(exc: BaseException) -> str:
 class CellRunOutcome:
     """What a runner reports when a cell's run ends; a completed run has its result.
 
-    ``served_model`` is the model string the provider (or harness) reported for
-    the role under test, ``None`` when the run could not observe it.
+    A completed run carries exactly one measurement: ``metrics`` for a phase
+    cell, ``steward`` for a steward cell. ``served_model`` is the model string
+    the provider (or harness) reported for the role under test, ``None`` when
+    the run could not observe it.
     """
 
     end: RunEnd
@@ -578,12 +581,18 @@ class CellRunOutcome:
     cost_credits: float = 0.0
     plan: dict | None = None
     served_model: str | None = None
+    steward: StewardCellResult | None = None
 
     def __post_init__(self) -> None:
-        if self.end is RunEnd.COMPLETED and (self.metrics is None or self.result_path is None):
+        if self.end is not RunEnd.COMPLETED:
+            return
+        measurements = (self.metrics is not None) + (self.steward is not None)
+        if measurements != 1 or self.result_path is None:
             raise ValueError(
-                f'CellRunOutcome: a completed run carries its metrics and result_path '
-                f'(got metrics={self.metrics!r}, result_path={self.result_path!r})'
+                f'CellRunOutcome: a completed run carries its metrics (or, for a steward cell, '
+                f'its steward result instead) and result_path '
+                f'(got metrics={self.metrics!r}, steward={self.steward!r}, '
+                f'result_path={self.result_path!r})'
             )
 
 
@@ -594,13 +603,15 @@ class CellRequest:
     ``task`` is the production task record the cell shadows. ``plan`` is the
     plan the cell executes: production's plan as it stood at the PLAN ->
     EXECUTE edge for an implementer cell, the candidate's plan for a
-    consequence leg 2, and ``None`` otherwise.
+    consequence leg 2, and ``None`` otherwise. ``steward`` is the L0 a steward
+    cell shadows.
     """
 
     cell: ShadowCell
     task: dict
     candidate: EvalConfig
     plan: dict | None = None
+    steward: StewardL0 | None = None
 
 
 class ShadowRunner(Protocol):
