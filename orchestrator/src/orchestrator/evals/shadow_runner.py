@@ -1,14 +1,15 @@
-"""The plan-executing shadow runners: the implementer shape and consequence leg 2.
+"""The workflow-cell shadow runners: the implementer shape, consequence leg 2 and the end-to-end shape.
 
 The implementer shape re-runs production's accepted plan with the candidate
 implementer; consequence leg 2 runs the candidate architect's plan with the
-incumbent implementer. Each runs in its own worktree.
+incumbent implementer; the end-to-end shape has the candidate plan live and
+execute its own plan. Each runs in its own worktree.
 
-Both implement ``shadow_eval.ShadowRunner`` (``plans/live-shadow-eval-prd.md``,
-tasks 5388 and 5390). A cell is prepared and released through
-``evals/shadow_cell.py`` and run through ``run_shadow_eval``. Neither runner
-holds state between calls or shares any across cells, so any number of cells
-run at once.
+All three implement ``shadow_eval.ShadowRunner`` (``plans/live-shadow-eval-prd.md``,
+tasks 5388, 5390 and 5391). A cell is prepared and released through
+``evals/shadow_cell.py`` and run through ``run_shadow_eval``, or
+``run_shadow_end_to_end`` for the end-to-end shape. No runner holds state
+between calls or shares any across cells, so any number of cells run at once.
 
 Waiting on a usage cap belongs to the borrowed gate and
 ``invoke_with_cap_retry``. A runner only reports how the run ended: a cell
@@ -52,13 +53,14 @@ from orchestrator.evals.shadow_cell import (
     refuse_other_shapes,
     release_cell,
 )
-from orchestrator.evals.shadow_invocation import run_shadow_eval
+from orchestrator.evals.shadow_invocation import run_shadow_end_to_end, run_shadow_eval
 from orchestrator.shadow_eval import CellRequest, CellRunOutcome, RunEnd
 from orchestrator.shadow_types import ShadowShape
 from orchestrator.time_sources import resolve_wall_time_source
 
 __all__ = [
     'ConsequenceShadowRunner',
+    'EndToEndShadowRunner',
     'ImplementerShadowRunner',
     'IncumbentImplementerUnresolved',
     'ProductionPlanMissing',
@@ -299,6 +301,61 @@ class ConsequenceShadowRunner:
             worktree, implementer, self._base_config, self._usage_gate, self._results,
         )
         return _run_outcome(request, implementer, result, metrics, self._results, served_model=None, cost_credits=0.0)
+
+    async def release(self, request: CellRequest, worktree: Path) -> None:
+        await release_cell(self._base_config.project_root, worktree)
+
+
+class EndToEndShadowRunner:
+    """Runs an end-to-end cell: the candidate plans live as architect and executes its plan as implementer."""
+
+    def __init__(
+        self,
+        base_config: OrchestratorConfig,
+        *,
+        usage_gate: UsageGate | None,
+        results: ResultStore,
+        verify_commands: Callable[[str], dict[str, str]] = live_verify_commands,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        self._clock = resolve_wall_time_source(clock)
+        self._base_config = base_config
+        self._usage_gate = usage_gate
+        self._results = results
+        self._verify_commands = verify_commands
+
+    async def prepare(self, request: CellRequest) -> Path:
+        refuse_other_shapes(self, ShadowShape.END_TO_END, request)
+        cell = request.cell
+        fixture = build_live_fixture(
+            request.task,
+            base_sha=cell.base_sha,
+            project_root=self._base_config.project_root,
+            plan=None,
+            verify_commands=self._verify_commands(cell.project_id),
+            shape=cell.shape,
+            cell_id=cell.cell_id,
+        )
+        return await open_cell_worktree(self._base_config.project_root, fixture, cell.base_sha)
+
+    async def run(self, request: CellRequest, worktree: Path) -> CellRunOutcome:
+        started_at = self._clock()
+        result = await run_shadow_end_to_end(
+            cell_fixture_path(worktree),
+            request.candidate,
+            request.candidate,
+            self._base_config,
+            worktree_path=worktree,
+            usage_gate=self._usage_gate,
+            store=self._results,
+            timeout_override=SHADOW_CELL_CEILING_MINUTES,
+        )
+        metrics = EvalMetrics.from_dict(result.metrics)
+        return _run_outcome(
+            request, request.candidate, result, metrics, self._results,
+            served_model=_served_model(metrics),
+            cost_credits=charged_credits(request, _candidate_tokens(metrics), started_at, self._clock()),
+        )
 
     async def release(self, request: CellRequest, worktree: Path) -> None:
         await release_cell(self._base_config.project_root, worktree)
