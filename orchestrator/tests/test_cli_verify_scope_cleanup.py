@@ -186,7 +186,11 @@ def _kill_leftover_scopes(fake: FakeScopeSystemd) -> None:
 
 
 class _RealVerifyTask:
-    """A real ``verify-task --request-id`` child whose one leg leaves an orphaned scope."""
+    """A real ``verify-task --request-id`` child whose one leg leaves an orphaned scope.
+
+    Its stderr goes to a file and its stdout to /dev/null, so no wait can block
+    on a pipe the test is not reading. Only stdin, the dispatch channel, is a pipe.
+    """
 
     def __init__(
         self, tmp_path: Path, repo: Path, head_sha: str, fake: FakeScopeSystemd,
@@ -203,32 +207,46 @@ class _RealVerifyTask:
         )
         self.pgid_file = pgid_file(GitOps(self.config.git, repo).worktree_base, request_id)
         self.orphan_pidfile = tmp_path / 'orphan.pid'
+        self._stderr_file = tmp_path / 'verify-task.stderr'
         self._fake = fake
         test_command = f'{orphan_command(self.orphan_pidfile)}; {leg_tail}'
-        self.child = subprocess.Popen(
-            [sys.executable, '-c', 'from orchestrator.cli import main; main()',
-             'verify-task', '--sha', head_sha,
-             '--spec', task_spec_to_json(task_verify_spec(head_sha, test_command)),
-             '--config', str(cfg_file), '--request-id', request_id],
-            env=_child_env(fake, **env_overrides),
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
+        with self._stderr_file.open('wb') as stderr:
+            self.child = subprocess.Popen(
+                [sys.executable, '-c', 'from orchestrator.cli import main; main()',
+                 'verify-task', '--sha', head_sha,
+                 '--spec', task_spec_to_json(task_verify_spec(head_sha, test_command)),
+                 '--config', str(cfg_file), '--request-id', request_id],
+                env=_child_env(fake, **env_overrides),
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=stderr,
+            )
+
+    def stderr(self) -> str:
+        return self._stderr_file.read_text(errors='replace')
 
     def wait_exit(self) -> tuple[int, str]:
         """Wait with the dispatch channel (stdin) still open; the exit code and stderr."""
-        try:
-            self.child.wait(timeout=_CHILD_EXIT_BOUND_SECS)
-        except subprocess.TimeoutExpired:
-            pytest.fail(f'verify-task did not exit within {_CHILD_EXIT_BOUND_SECS}s')
+        self._wait()
         return self.hang_up()
 
     def hang_up(self) -> tuple[int, str]:
         """Close the dispatch channel (EOF on stdin); the exit code and stderr."""
+        self._close_stdin()
+        self._wait()
+        return self.child.returncode, self.stderr()
+
+    def _wait(self) -> None:
         try:
-            _, stderr = self.child.communicate(timeout=_CHILD_EXIT_BOUND_SECS)
+            self.child.wait(timeout=_CHILD_EXIT_BOUND_SECS)
         except subprocess.TimeoutExpired:
-            pytest.fail(f'verify-task did not exit within {_CHILD_EXIT_BOUND_SECS}s')
-        return self.child.returncode, stderr.decode(errors='replace')
+            pytest.fail(
+                f'verify-task did not exit within {_CHILD_EXIT_BOUND_SECS}s; '
+                f'stderr: {self.stderr()[-3000:]}'
+            )
+
+    def _close_stdin(self) -> None:
+        if self.child.stdin is not None:
+            with contextlib.suppress(OSError):
+                self.child.stdin.close()
 
     def wait_for_leg_orphan(self) -> int:
         """The pid of the orphan the leg started, waited for on the child's own time."""
@@ -241,17 +259,14 @@ class _RealVerifyTask:
         return read_pidfile(self.orphan_pidfile)
 
     def stop(self) -> str:
-        """Kill the child's tree, then every scope nothing stopped, then reap; its stderr.
-
-        Killing the scopes first leaves no pipe holder to outlast the reap.
-        """
+        """Kill the child's tree, then every scope nothing stopped, then reap; its stderr."""
         if self.child.poll() is None:
             kill_process_tree(self.child.pid, backstop_pgid=self.child.pid)
         _kill_leftover_scopes(self._fake)
-        with contextlib.suppress(subprocess.TimeoutExpired, ValueError):
-            _, stderr = self.child.communicate(timeout=_CHILD_EXIT_BOUND_SECS)
-            return stderr.decode(errors='replace')
-        return ''
+        self._close_stdin()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            self.child.wait(timeout=_CHILD_EXIT_BOUND_SECS)
+        return self.stderr()
 
 
 def _holds_a_pid(path: Path) -> bool:
