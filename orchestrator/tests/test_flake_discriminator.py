@@ -2526,6 +2526,27 @@ class TestEveryVerdictNamingTestsCarriesFailureEvidence:
             FAILED_ID: FailureEvidence(EvidenceKind.failed, 'AssertionError: expected 3 rows'),
         }
 
+    def test_a_test_failing_twice_takes_its_first_described_failure(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import EvidenceKind, FailureEvidence, FlakeVerdict
+
+        undescribed_then_described = (
+            f'FAILED {FAILED_ID}\n'
+            f'ERROR {FAILED_ID} - RuntimeError: teardown broke\n'
+            f'ERROR {FAILED_ID} - RuntimeError: a later teardown line\n'
+            '1 failed, 2 errors, 21080 passed in 1500.00s\n'
+        )
+        s = self._confirm(verify_module, tmp_path, _failing_result(undescribed_then_described))
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        assert s.test_ids == (FAILED_ID,), s.test_ids
+        assert s.evidence is not None, s
+        assert dict(s.evidence) == {
+            FAILED_ID: FailureEvidence(EvidenceKind.error, 'RuntimeError: teardown broke'),
+        }
+
     def test_an_evidence_fault_costs_the_evidence_never_the_verdict(
         self, tmp_path: Path,
     ) -> None:
@@ -2545,6 +2566,30 @@ class TestEveryVerdictNamingTestsCarriesFailureEvidence:
         assert s.evidence is None, s.evidence
         warnings = [_fmt_log(call) for call in mock_logger.warning.call_args_list]
         assert any(FAILED_ID in line for line in warnings), warnings
+
+    def test_an_evidence_fault_in_a_mass_failure_logs_a_bounded_preview(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator import verify as verify_module
+
+        ids = [f'orchestrator/tests/test_x.py::test_{n:02d}' for n in range(12)]
+        mass = ''.join(f'ERROR {i} - RuntimeError: shared fixture broke\n' for i in ids)
+        with (
+            patch.object(
+                verify_module, 'FailureEvidence', MagicMock(side_effect=RuntimeError('boom')),
+            ),
+            patch.object(verify_module, 'logger') as mock_logger,
+        ):
+            s = self._confirm(verify_module, tmp_path, _failing_result(mass + '12 errors\n'))
+
+        assert s.test_ids == tuple(ids), s.test_ids
+        (line,) = [
+            _fmt_log(call) for call in mock_logger.warning.call_args_list
+            if 'failure evidence' in _fmt_log(call)
+        ]
+        assert ids[9] in line, line
+        assert ids[10] not in line, line
+        assert '(+2 more)' in line, line
 
 
 # ---------------------------------------------------------------------------

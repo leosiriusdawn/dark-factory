@@ -14177,20 +14177,23 @@ def _failure_evidence(
     the verdict it rides on.
     """
     try:
-        evidence: dict[str, FailureEvidence] = {}
-        for test_id in test_ids:
-            described = next(
-                (f for f in failures if f.node_id == test_id and f.first_line), None,
-            )
-            if described is not None:
-                evidence[test_id] = FailureEvidence(
-                    EvidenceKind(described.kind), described.first_line,
-                )
+        first_described: dict[str, PytestFailure] = {}
+        for failure in failures:
+            if failure.first_line:
+                first_described.setdefault(failure.node_id, failure)
+        evidence = {
+            test_id: FailureEvidence(EvidenceKind(described.kind), described.first_line)
+            for test_id in test_ids
+            if (described := first_described.get(test_id)) is not None
+        }
         return evidence or None
     except Exception:
+        shown = list(test_ids[:10])
+        extra = len(test_ids) - len(shown)
         logger.warning(
-            'confirm_isolated_rerun_verdict: could not build failure evidence for %s '
-            '— recording the verdict without it', list(test_ids), exc_info=True,
+            'confirm_isolated_rerun_verdict: could not build failure evidence for %s%s '
+            '— recording the verdict without it',
+            shown, f' (+{extra} more)' if extra else '', exc_info=True,
         )
         return None
 
