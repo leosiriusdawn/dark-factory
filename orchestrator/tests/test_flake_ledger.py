@@ -491,6 +491,7 @@ class TestFailureEvidence:
         held = FailureEvidence(kind=EvidenceKind.failed, first_line='x', report=report).report
 
         assert FAILURE_REPORT_MAX_CHARS == 4000
+        assert held is not None
         assert held == elide_middle_at_word(report, FAILURE_REPORT_MAX_CHARS)
         assert held.startswith(_REPORT_FIRST_LINE)
         assert held.endswith(_REPORT_LAST_LINE)
@@ -2023,6 +2024,7 @@ class TestRecentOccurrenceReport:
             None, None, EvidenceKind.failed, 'x', report=_oversized_report(),
         ).report
 
+        assert held is not None
         assert held == elide_middle_at_word(_oversized_report(), FAILURE_REPORT_MAX_CHARS)
         assert len(held) <= FAILURE_REPORT_MAX_CHARS
 

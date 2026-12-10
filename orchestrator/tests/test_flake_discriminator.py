@@ -2745,6 +2745,7 @@ class TestEvidenceCarriesTheFailingRunsPytestReport:
         assert (entry.kind, entry.first_line) == (EvidenceKind.error, 'RuntimeError: teardown broke')
         failures = parse_pytest_failures(output)
         (error_failure,) = [f for f in failures if f.kind is FailureKind.ERROR]
+        assert entry.report is not None, entry
         assert entry.report == failure_sections(output, failures)[error_failure]
         assert error_section in entry.report
         assert 'connecting to the fixture database' not in entry.report
