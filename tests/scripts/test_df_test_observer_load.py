@@ -14,6 +14,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from collections.abc import Collection
 from pathlib import Path
 from types import CodeType
@@ -664,6 +665,53 @@ def test_stop_leaves_no_local_event_for_a_later_holder_of_the_id(inner: pytest.P
     assert len(reader.codes) == 3
     for code in (*reader.codes, importlib.import_module.__code__):
         assert set(_local_events_of_free_ids(code).values()) == {0}, code
+
+
+_GATE = '''\
+import threading
+
+entered = threading.Event()
+release = threading.Event()
+codes = []
+'''
+
+_WAITS_WHILE_LOADING = '''\
+import sys
+
+from pkg import gate
+
+gate.codes.append(sys._getframe().f_code)
+gate.entered.set()
+gate.release.wait()
+'''
+
+
+def test_a_stop_while_another_thread_loads_leaves_its_load_whole_and_no_local_event(inner: pytest.Pytester) -> None:
+    inner.makepyfile(**{'pkg/gate': _GATE, 'pkg/waiting': _WAITS_WHILE_LOADING})
+    gate = importlib.import_module('pkg.gate')
+    observer = df_test_observer.start(inner.path)
+    assert isinstance(observer, Observer)
+    raised: list[BaseException] = []
+
+    def load() -> None:
+        try:
+            importlib.import_module('pkg.waiting')
+        except BaseException as exc:
+            raised.append(exc)
+            gate.entered.set()
+
+    thread = threading.Thread(target=load)
+    thread.start()
+    try:
+        gate.entered.wait()
+        observer.stop()
+    finally:
+        gate.release.set()
+        thread.join()
+        observer.stop()
+    assert raised == []
+    [code] = gate.codes
+    assert set(_local_events_of_free_ids(code).values()) == {0}
 
 
 class _ArmingWith(Collector):

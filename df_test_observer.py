@@ -216,6 +216,7 @@ class Observer:
         self._finished: list[ItemTrace] = []
         self._loads = _Loads()
         self._stop_listening: Callable[[], None] | None = None
+        self._arming = threading.RLock()
         self._armed = False
         self._attached = False
 
@@ -230,17 +231,22 @@ class Observer:
         return tuple(self._freeze_load(load) for load in self._loads.take())
 
     def stop(self) -> None:
-        """Release the tool id, its callbacks and the local events it set; a second stop does nothing."""
-        if not self._armed:
-            return
-        self._armed = False
+        """Release the tool id, its callbacks and the local events it set; a second stop does nothing.
+        A callback on another thread sets or clears local events only while armed and under
+        ``_arming``, so once disarmed under it no callback touches the id, and the codes listed
+        then are every code still holding a local event."""
+        with self._arming:
+            if not self._armed:
+                return
+            self._armed = False
+            open_loads = [load.code for load in self._loads.still_open()]
+            evented = (self._import_module, *self._import_callers.values(), *open_loads)
         self._current = None
         try:
             if self._stop_listening is not None:
                 self._stop_listening()
             self._monitoring.set_events(self._tool_id, 0)
-            open_loads = (load.code for load in self._loads.still_open())
-            for code in (self._import_module, *self._import_callers.values(), *open_loads):
+            for code in evented:
                 self._monitoring.set_local_events(self._tool_id, code, 0)
             for event in (*self._global_callbacks, *self._local_callbacks):
                 self._monitoring.register_callback(self._tool_id, event, None)
@@ -286,9 +292,10 @@ class Observer:
         if code.co_name == '<module>':
             self._open_load(code, sys._getframe(1).f_globals)
         if '__import__' in code.co_names and id(code) not in self._import_callers:
-            self._import_callers[id(code)] = code
-            events = self._monitoring.get_local_events(self._tool_id, code)
-            self._monitoring.set_local_events(self._tool_id, code, events | self._calls)
+            with self._arming:
+                if self._armed:
+                    self._import_callers[id(code)] = code
+                    self._change_local_events(code, add=self._calls)
         return self._on_resume(code, offset)
 
     def _on_resume(self, code: CodeType, offset: int) -> object:
@@ -345,9 +352,10 @@ class Observer:
         owner = self._load_owner(code, module)
         if owner is None:
             return
-        self._loads.push(_Load(code, owner, self._triggered_in()))
-        events = self._monitoring.get_local_events(self._tool_id, code)
-        self._monitoring.set_local_events(self._tool_id, code, events | self._load_end)
+        with self._arming:
+            if self._armed:
+                self._loads.push(_Load(code, owner, self._triggered_in()))
+                self._change_local_events(code, add=self._load_end)
         self._monitoring.restart_events()
 
     def _load_owner(self, code: CodeType, module: str) -> _FirstPartyFile | PackageOwner | None:
@@ -362,10 +370,19 @@ class Observer:
         return PackageOwner(module.partition('.')[0])
 
     def _end_load(self, code: CodeType) -> None:
-        if self._loads.end(code):
-            events = self._monitoring.get_local_events(self._tool_id, code)
-            self._monitoring.set_local_events(self._tool_id, code, events & ~self._load_end)
-            self._monitoring.restart_events()
+        load = self._loads.innermost()
+        if load is None or load.code is not code:
+            return
+        with self._arming:
+            self._loads.end()
+            if self._armed:
+                self._change_local_events(code, remove=self._load_end)
+        self._monitoring.restart_events()
+
+    def _change_local_events(self, code: CodeType, add: int = 0, remove: int = 0) -> None:
+        """Called armed and under ``_arming`` only, so the tool id is this observer's throughout."""
+        events = self._monitoring.get_local_events(self._tool_id, code)
+        self._monitoring.set_local_events(self._tool_id, code, (events | add) & ~remove)
 
     def _triggered_in(self) -> str:
         item = self._item
@@ -503,16 +520,13 @@ class _Loads:
     def push(self, load: _Load) -> None:
         self._open.setdefault(threading.get_ident(), []).append(load)
 
-    def end(self, code: CodeType) -> bool:
-        """Ends this thread's innermost load when *code* is its body."""
+    def end(self) -> None:
+        """Ends this thread's innermost load."""
         thread = threading.get_ident()
-        stack = self._open.get(thread)
-        if stack is None or stack[-1].code is not code:
-            return False
+        stack = self._open[thread]
         self._finished.append(stack.pop())
         if not stack:
             del self._open[thread]
-        return True
 
     def take(self) -> list[_Load]:
         finished, self._finished = self._finished, []
