@@ -220,19 +220,19 @@ def shape_enabled(shape: ShadowShape, enabled_shapes: frozenset[ShadowShape]) ->
     return shape in enabled_shapes
 
 
-# The role each shape puts under test; leg 2's implementer is the incumbent.
-# END_TO_END is absent, so it admits every role until task 5391 narrows it.
-_ROLE_UNDER_TEST: Mapping[ShadowShape, RoleUnderTest] = MappingProxyType({
-    ShadowShape.IMPLEMENTER: RoleUnderTest.IMPLEMENTER,
-    ShadowShape.ARCHITECT: RoleUnderTest.ARCHITECT,
-    ShadowShape.ARCHITECT_CONSEQUENCE: RoleUnderTest.ARCHITECT,
+# The candidate roles each shape measures; leg 2's implementer is the
+# incumbent. An end-to-end cell confirms survivors of either screen.
+_ADMITTED_ROLES: Mapping[ShadowShape, frozenset[RoleUnderTest]] = MappingProxyType({
+    ShadowShape.IMPLEMENTER: frozenset({RoleUnderTest.IMPLEMENTER}),
+    ShadowShape.ARCHITECT: frozenset({RoleUnderTest.ARCHITECT}),
+    ShadowShape.ARCHITECT_CONSEQUENCE: frozenset({RoleUnderTest.ARCHITECT}),
+    ShadowShape.END_TO_END: frozenset({RoleUnderTest.IMPLEMENTER, RoleUnderTest.ARCHITECT}),
 })
 
 
 def shape_admits(shape: ShadowShape, role: RoleUnderTest) -> bool:
     """Whether a candidate of *role* is measured by a *shape* cell."""
-    under_test = _ROLE_UNDER_TEST.get(shape)
-    return under_test is None or under_test is role
+    return role in _ADMITTED_ROLES[shape]
 
 
 def budget_exhausted(spent_usd: float, cap_usd: float) -> bool:
@@ -964,18 +964,13 @@ class ShadowCoordinator:
         task_id = _task_id_of(task)
         opened: list[str] = []
         for shape in shapes:
-            for name in self._candidates_for(shape):
+            for name in self._config.candidates:
                 cell_id = await self._try_open(
                     task, task_id, shape, name, production_plan=production_plan,
                 )
                 if cell_id is not None:
                     opened.append(cell_id)
         return opened
-
-    def _candidates_for(self, shape: ShadowShape) -> list[str]:
-        if shape is ShadowShape.END_TO_END:
-            return list(self._config.end_to_end_candidates)
-        return list(self._config.candidates)
 
     async def _try_open(
         self,
