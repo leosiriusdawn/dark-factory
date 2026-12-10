@@ -16,6 +16,7 @@ from legibility.detectors import AgentClass, CarrierKind, SignalClass
 from legibility_carrier_fixtures import (
     CLIENT_RENDERED_IDS,
     CLIENT_RENDERED_TURNS,
+    GUARD_TRIP_PATTERN,
     GUARD_TRIP_TEXT,
     LOCAL_COMMAND_STDOUT_TURN,
     PROSE_QUOTING_THE_SCHEMA,
@@ -106,17 +107,20 @@ class TestRecordHitsPerClass:
 
     def test_column_is_the_match_offset_within_the_stripped_line(self):
         hits = detectors.record_hits(
-            tool_result_record('tu-1', 'header line\n    see: Blocked: refused because X'),
+            tool_result_record('tu-1', 'header line\n    see: <tool_use_error>Blocked: refused because X'),
         )
 
         [hit] = hits.patterns[SignalClass.DF_GUARD]
-        assert hit.line == 'see: Blocked: refused because X'
+        assert hit.line == 'see: <tool_use_error>Blocked: refused because X'
         assert hit.column == 5
         assert hit.line[hit.column:hit.column + len(hit.pattern)].lower() == hit.pattern
 
     def test_column_survives_a_carrier_that_lowercasing_lengthens(self):
         # U+0130 lowercases to two code points, once per occurrence.
-        text = 'İ' * 100 + ' x\n' + 'İİİ ' + 'a' * 300 + ' Blocked: the stated reason ' + 'b' * 300
+        text = (
+            'İ' * 100 + ' x\n' + 'İİİ ' + 'a' * 300 + ' <tool_use_error>Blocked: the stated reason '
+            + 'b' * 300
+        )
 
         [hit] = detectors.record_hits(tool_result_record('tu-1', text)).patterns[SignalClass.DF_GUARD]
 
@@ -150,7 +154,7 @@ class TestRecordHitsPerClass:
     def test_df_guard_in_each_of_its_three_carriers(self, record, carrier):
         [hit] = detectors.record_hits(record).patterns[SignalClass.DF_GUARD]
 
-        assert hit.pattern == 'blocked:'
+        assert hit.pattern == GUARD_TRIP_PATTERN
         assert hit.carrier is carrier
 
     def test_interrupt_as_a_user_turn(self):
@@ -188,6 +192,45 @@ class TestRecordHitsPerClass:
         hits = detectors.record_hits(tool_result_record('tu-1', 'boom, exit code 2'))
 
         assert hits.errors == ()
+
+
+class TestGuardTripIsTheHarnessRefusal:
+    """df_guard's refusal literal is Claude Code's tool-call refusal prefix, not
+    a bare 'blocked:', which source, diffs, enums, logs and escalation prose
+    all carry (task 13520). Every measured shape arrived in a tool_result."""
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            pytest.param('+def _reasons(mark_blocked: AsyncMock) -> list[str]:', id='sighted_diff_identifier'),
+            pytest.param('            if exec_outcome == WorkflowOutcome.BLOCKED:', id='enum_member'),
+            pytest.param(
+                '"summary": "task 7316 blocked: declared plan file fused-memory/scripts/x.py untouched"',
+                id='escalation_summary_prose',
+            ),
+            pytest.param(
+                'WARNING  orchestrator.workflow:workflow.py:18898 Task 50 BLOCKED: Workflow error: boom',
+                id='orchestrator_log_line',
+            ),
+            pytest.param(
+                "evidence_quote: 'Blocked: sleep 90 followed by: tail -5 x.log'",
+                id='codebook_quote_without_its_tag',
+            ),
+        ],
+    )
+    def test_blocked_text_that_is_no_refusal_is_no_guard_trip(self, text):
+        hits = detectors.record_hits(tool_result_record('tu-1', text))
+
+        assert hits.count(SignalClass.DF_GUARD) == 0
+
+    def test_the_harness_refusal_is_one_guard_trip(self):
+        hits = detectors.record_hits(tool_result_record('tu-1', GUARD_TRIP_TEXT, is_error=True))
+
+        [hit] = hits.patterns[SignalClass.DF_GUARD]
+        assert hit.pattern == GUARD_TRIP_PATTERN
+        assert hit.carrier is CarrierKind.TOOL_RESULT
+        assert hit.column == 0
+        assert hit.line.startswith('<tool_use_error>Blocked: sleep 60')
 
 
 # ---------------------------------------------------------------------------
@@ -274,15 +317,15 @@ class TestCarrierScoping:
 
     def test_one_hit_per_pattern_per_carrier_on_its_first_line(self):
         record = tool_result_record('tu-1', (
-            'step 1: BLOCKED: gate a\n'
-            'step 2: BLOCKED: gate b\n'
+            'step 1: <tool_use_error>Blocked: gate a</tool_use_error>\n'
+            'step 2: <tool_use_error>Blocked: gate b</tool_use_error>\n'
             'step 3: done_gate_missing_files'
         ))
 
         hits = detectors.record_hits(record).patterns[SignalClass.DF_GUARD]
 
         assert [(h.pattern, h.line, h.column) for h in hits] == [
-            ('blocked:', 'step 1: BLOCKED: gate a', 8),
+            (GUARD_TRIP_PATTERN, 'step 1: <tool_use_error>Blocked: gate a</tool_use_error>', 8),
             ('done_gate_missing_files', 'step 3: done_gate_missing_files', 8),
         ]
 

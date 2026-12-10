@@ -220,6 +220,11 @@ GUARD_TRIP_TEXT = (
 real is_error tool_result: the one guard-trip text every legibility suite
 plants. It holds no other signal literal."""
 
+GUARD_TRIP_PATTERN = '<tool_use_error>blocked:'
+"""The df_guard literal :data:`GUARD_TRIP_TEXT` trips, spelled here rather than
+read from ``legibility.detectors.DF_GUARD_PATTERNS`` so the suites pin that
+table instead of echoing it."""
+
 CENSUS_MEMORY_CONTEXT_TURN = (
     '# Context\n\n'
     '## Project Context\n\n'

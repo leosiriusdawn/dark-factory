@@ -36,6 +36,7 @@ from legibility_carrier_fixtures import (
     CENSUS_QUOTE_OF_THE_ESCALATION_PAYLOAD,
     CLIENT_RENDERED_IDS,
     CLIENT_RENDERED_TURNS,
+    GUARD_TRIP_PATTERN,
     GUARD_TRIP_TEXT,
     HUMAN_TURNS_NAMING_AN_INJECTED_PROMPT,
     NON_HUMAN_ORIGIN_IDS,
@@ -929,7 +930,7 @@ class TestReingestedContentIsBucketAgnostic:
         ids=['user_turn', 'tool_result'],
     )
     def test_df_guard_still_hits_the_same_literal_in_dialogue(self, record):
-        assert [h['pattern'] for h in mod.iter_df_guards([record])] == ['blocked:']
+        assert [h['pattern'] for h in mod.iter_df_guards([record])] == [GUARD_TRIP_PATTERN]
 
     def test_not_found_ignores_foreign_material_carrying_a_harness_prompt(self):
         # The measured Read-of-source / transcript-dump shape: a tool_result
@@ -3151,38 +3152,40 @@ class TestScalarSignalExcerpts:
 
         _, body = _split_frontmatter(mod.render_digest(records, agent_class='interactive'))
 
-        pattern = 'blocked:'
-        col = GUARD_TRIP_TEXT.lower().find(pattern)
-        excerpt = GUARD_TRIP_TEXT[:col + len(pattern) + mod.SIGNAL_EXCERPT_TAIL_CHARS]
-        assert f'- (record 0) [{pattern}] {excerpt}...' in body.splitlines()
+        excerpt = GUARD_TRIP_TEXT[:len(GUARD_TRIP_PATTERN) + mod.SIGNAL_EXCERPT_TAIL_CHARS]
+        assert f'- (record 0) [{GUARD_TRIP_PATTERN}] {excerpt}...' in body.splitlines()
 
     def test_trip_deep_in_a_long_line_is_excerpted_around_the_match(self):
-        content = 'x' * 5000 + ' blocked: the stated reason ' + 'y' * 5000
-        col = content.lower().find('blocked:')
+        content = 'x' * 5000 + ' <tool_use_error>Blocked: the stated reason ' + 'y' * 5000
+        col = content.lower().find(GUARD_TRIP_PATTERN)
         records = [_with_session_meta(_tool_result('tu-g', content))]
 
         frontmatter_yaml, body = _split_frontmatter(mod.render_digest(records, agent_class='interactive'))
 
-        excerpt = content[col - mod.SIGNAL_EXCERPT_LEAD_CHARS:col + len('blocked:') + mod.SIGNAL_EXCERPT_TAIL_CHARS]
-        assert f'- (record 0) [blocked:] ...{excerpt}...' in body.splitlines()
+        end = col + len(GUARD_TRIP_PATTERN) + mod.SIGNAL_EXCERPT_TAIL_CHARS
+        excerpt = content[col - mod.SIGNAL_EXCERPT_LEAD_CHARS:end]
+        assert f'- (record 0) [{GUARD_TRIP_PATTERN}] ...{excerpt}...' in body.splitlines()
         assert yaml.safe_load(frontmatter_yaml)['truncated_items'] == 0
 
     def test_trip_opening_a_long_line_is_clipped_only_at_the_end(self):
-        content = 'Blocked: the stated reason ' + 'y' * 5000
+        content = '<tool_use_error>Blocked: the stated reason ' + 'y' * 5000
         records = [_with_session_meta(_tool_result('tu-g', content))]
 
         _, body = _split_frontmatter(mod.render_digest(records, agent_class='interactive'))
 
-        excerpt = content[:len('blocked:') + mod.SIGNAL_EXCERPT_TAIL_CHARS]
-        assert f'- (record 0) [blocked:] {excerpt}...' in body.splitlines()
+        excerpt = content[:len(GUARD_TRIP_PATTERN) + mod.SIGNAL_EXCERPT_TAIL_CHARS]
+        assert f'- (record 0) [{GUARD_TRIP_PATTERN}] {excerpt}...' in body.splitlines()
 
     def test_trip_ending_a_window_wide_tail_is_clipped_only_at_the_start(self):
-        content = 'x' * (mod.SIGNAL_EXCERPT_LEAD_CHARS + 1) + 'blocked:' + 'y' * mod.SIGNAL_EXCERPT_TAIL_CHARS
+        content = (
+            'x' * (mod.SIGNAL_EXCERPT_LEAD_CHARS + 1) + '<tool_use_error>Blocked:'
+            + 'y' * mod.SIGNAL_EXCERPT_TAIL_CHARS
+        )
         records = [_with_session_meta(_tool_result('tu-g', content))]
 
         _, body = _split_frontmatter(mod.render_digest(records, agent_class='interactive'))
 
-        assert f'- (record 0) [blocked:] ...{content[1:]}' in body.splitlines()
+        assert f'- (record 0) [{GUARD_TRIP_PATTERN}] ...{content[1:]}' in body.splitlines()
 
     def test_not_found_line_names_what_was_missing(self):
         content = 'cat: /x/missing.md: No such file or directory'
@@ -3191,6 +3194,23 @@ class TestScalarSignalExcerpts:
         _, body = _split_frontmatter(mod.render_digest(records, agent_class='interactive'))
 
         assert f'- (record 0) [no such file or directory] {content}' in body.splitlines()
+
+
+class TestSourceTextIsNoGuardTrip:
+    """The census sighting at render level (task 13520): a diff line naming
+    'mark_blocked: AsyncMock' rendered as a Guard Trip."""
+
+    def test_a_session_whose_only_blocked_text_is_a_diff_renders_no_guard_trip(self):
+        diff = (
+            'diff --git a/orchestrator/tests/test_x.py b/orchestrator/tests/test_x.py\n'
+            '+def _reasons(mark_blocked: AsyncMock) -> list[str]:'
+        )
+        records = [_with_session_meta(_tool_result('tu-d', diff))]
+
+        frontmatter_yaml, body = _split_frontmatter(mod.render_digest(records, agent_class='interactive'))
+
+        assert yaml.safe_load(frontmatter_yaml)['signal_counts']['df_guard'] == 0
+        assert f"## {mod.SECTION_HEADINGS['df_guard']}" not in body.splitlines()
 
 
 # ---------------------------------------------------------------------------
