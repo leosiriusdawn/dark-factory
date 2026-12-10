@@ -10003,6 +10003,122 @@ class TestCanonicalUniquenessAtSeam:
         assert 'canonical_on_non_mem0_write' not in _mm_census_codes(caplog)
 
 
+def _mm_rejection_lines(caplog):
+    return [
+        record.getMessage() for record in caplog.records
+        if 'memory_metadata.rejected' in record.getMessage()
+    ]
+
+
+class TestMetadataRejectionLegibility:
+    """Every refused write leaves exactly one ``memory_metadata.rejected`` line.
+
+    One per refusal, at each of the three enforce raise sites, and none for a
+    write that lands. An enforce-mode duplicate canonical also censuses.
+    """
+
+    _INCUMBENT = 'incumbent-uuid-1'
+
+    @staticmethod
+    def _stage_probe_outage(service):
+        _mm_set_canonical_incumbent(service, 'incumbent-uuid-1', topic='some-topic')
+        injected_backends(service).mem0.count_by_metadata.side_effect = TimeoutError(
+            'qdrant read timed out'
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('entry_point', _MM_ENTRY_POINTS)
+    async def test_a_shape_rejection_leaves_one_rejected_line(
+        self, service, entry_point, caplog
+    ):
+        from fused_memory.memory_metadata import MemoryMetadataValidationError
+
+        caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
+        service.config.memory_metadata.enforce = True
+
+        with pytest.raises(MemoryMetadataValidationError):
+            await _mm_write(service, entry_point, metadata={'topic': _MM_UNFOLDABLE_TOPIC})
+
+        [line] = _mm_rejection_lines(caplog)
+        assert 'codes=invalid_topic_slug' in line.split()
+        assert 'project_id=dark_factory' in line
+        assert 'agent_id=claude-task-3195' in line
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('entry_point', _MM_ENTRY_POINTS)
+    async def test_a_duplicate_canonical_censuses_and_leaves_one_rejected_line(
+        self, service, entry_point, caplog
+    ):
+        from fused_memory.memory_metadata import CanonicalUniquenessViolation
+
+        caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
+        service.config.memory_metadata.enforce = True
+        _mm_set_canonical_incumbent(service, self._INCUMBENT, topic='some-topic')
+
+        with pytest.raises(CanonicalUniquenessViolation):
+            await _mm_write(
+                service, entry_point,
+                metadata={'topic': 'some-topic', 'canonical': True},
+            )
+
+        assert 'canonical_uniqueness_violation' in _mm_census_codes(caplog)
+        [line] = _mm_rejection_lines(caplog)
+        assert 'codes=canonical_uniqueness_violation' in line.split()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('entry_point', _MM_ENTRY_POINTS)
+    async def test_a_probe_outage_under_enforce_leaves_one_rejected_line(
+        self, service, entry_point, caplog
+    ):
+        caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
+        service.config.memory_metadata.enforce = True
+        self._stage_probe_outage(service)
+
+        with pytest.raises(TimeoutError):
+            await _mm_write(
+                service, entry_point,
+                metadata={'topic': 'some-topic', 'canonical': True},
+            )
+
+        [line] = _mm_rejection_lines(caplog)
+        assert 'codes=canonical_uniqueness_check_unavailable' in line.split()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('entry_point', _MM_ENTRY_POINTS)
+    @pytest.mark.parametrize('case', ['shape', 'duplicate', 'probe_outage'])
+    async def test_warn_mode_lands_and_leaves_no_rejected_line(
+        self, service, entry_point, case, caplog
+    ):
+        caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
+        assert service.config.memory_metadata.enforce is False
+        metadata = {'topic': 'some-topic', 'canonical': True}
+        if case == 'shape':
+            metadata = {'topic': _MM_UNFOLDABLE_TOPIC}
+        elif case == 'duplicate':
+            _mm_set_canonical_incumbent(service, self._INCUMBENT, topic='some-topic')
+        else:
+            self._stage_probe_outage(service)
+
+        await _mm_write(service, entry_point, metadata=metadata)
+
+        _mm_backend_mock(service, entry_point).assert_awaited_once()
+        assert _mm_rejection_lines(caplog) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('entry_point', _MM_ENTRY_POINTS)
+    @pytest.mark.parametrize('topic', ['a-good-slug', 'foo_bar'])
+    async def test_a_landing_write_under_enforce_leaves_no_rejected_line(
+        self, service, entry_point, topic, caplog
+    ):
+        caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
+        service.config.memory_metadata.enforce = True
+
+        await _mm_write(service, entry_point, metadata={'topic': topic})
+
+        _mm_backend_mock(service, entry_point).assert_awaited_once()
+        assert _mm_rejection_lines(caplog) == []
+
+
 class TestCanonicalRoutingAtSeam:
     """`canonical: True` on a write that cannot reach Mem0 (task 3508).
 
