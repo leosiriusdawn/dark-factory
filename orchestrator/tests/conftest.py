@@ -1100,7 +1100,7 @@ def make_steward(tmp_path: Path):
         below (``test_steward.py``'s ``steward_max_attempts=1`` rides this channel)
       - ``task`` — the task dict; ``task_id`` is derived from ``task['id']`` so
         the two can never disagree
-      - ``event_store`` / ``cost_store`` — forwarded verbatim
+      - ``event_store`` / ``cost_store`` / ``shadow`` — forwarded verbatim
       - ``escalation_queue`` — substitutes a caller-built queue (e.g. a real
         filesystem-backed ``EscalationQueue``) for the mock one; when supplied,
         no mock queue is built and the caller's own ``queue_dir`` is left alone
@@ -1147,6 +1147,7 @@ def make_steward(tmp_path: Path):
         event_store=None,
         cost_store=None,
         escalation_queue=None,
+        shadow=None,
     ):
         from orchestrator.steward import TaskSteward
 
@@ -1239,6 +1240,7 @@ def make_steward(tmp_path: Path):
             usage_gate=None,
             event_store=event_store,
             cost_store=cost_store,
+            shadow=shadow,
         )
 
     return _make

@@ -23,10 +23,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import enum
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
+from types import MappingProxyType
 from typing import Literal, Protocol, TypeVar
 
 from shared.asyncio_tasks import cancel_bounded
@@ -39,6 +42,7 @@ from shared.task_transitions import (
 )
 
 from orchestrator.requeue_cause import RequeueCause
+from orchestrator.steward_session_mode import StewardSessionMode
 from orchestrator.unblock_types import BlockClass
 from orchestrator.verify_categories import FailureCategory
 
@@ -55,9 +59,11 @@ __all__ = [
     "StewardBudgetExhausted",
     "classify_failure",
     "StewardInterrupted",
+    "StewardL0",
     "StewardOutcome",
     "StewardReescalatedL1",
     "StewardResolved",
+    "StewardShadowSink",
     "StewardTerminalDecision",
     "StewardWait",
     "TerminalReport",
@@ -1099,6 +1105,52 @@ class ShadowPhaseSink(Protocol):
     """
 
     def notify_transition(self, task_id: str, prev: WorkflowState, new: WorkflowState) -> None: ...
+
+
+@dataclass(frozen=True)
+class StewardL0:
+    """One L0 production's steward is about to hand its agent, as the steward shadow hears it.
+
+    ``lineage_id`` names the ``TaskSteward`` instance (one per instance), so
+    the shadow can carry a session across that instance's L0s. ``task`` and
+    ``escalation`` are read-only copies taken at the handling, so a later
+    mutation of either record never reaches the shadow.
+    """
+
+    lineage_id: str
+    task_id: str
+    task: Mapping
+    escalation: Mapping
+    escalation_id: str
+    worktree: Path
+    production_mode: StewardSessionMode
+
+    def __post_init__(self) -> None:
+        for name in ('lineage_id', 'task_id', 'escalation_id'):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f'StewardL0: {name} must be non-blank (got {value!r})')
+        object.__setattr__(self, 'task', MappingProxyType(copy.deepcopy(dict(self.task))))
+        object.__setattr__(
+            self, 'escalation', MappingProxyType(copy.deepcopy(dict(self.escalation))),
+        )
+
+
+class StewardShadowSink(Protocol):
+    """Who hears production's steward work, for the steward shadow shape (task 5820).
+
+    Every method returns at once and never raises: the steward calls them on
+    its own handling path, and the shadow must never change what production
+    does.
+    """
+
+    def notify_steward_l0(self, l0: StewardL0) -> None: ...
+
+    def notify_steward_concluded(
+        self, lineage_id: str, escalation_id: str, outcome: StewardOutcome,
+    ) -> None: ...
+
+    def notify_steward_ended(self, lineage_id: str) -> None: ...
 
 
 # WorkflowState -> TaskStatus projection consumed by WorkflowStateMachine.transition.

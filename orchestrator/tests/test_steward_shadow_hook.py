@@ -9,6 +9,7 @@ published conclusion (``notify_steward_concluded``), and the instance's end
 from __future__ import annotations
 
 import asyncio
+import copy
 import shutil
 from dataclasses import replace
 from pathlib import Path
@@ -80,17 +81,9 @@ def _build(
     make_steward, queue: EscalationQueue, sink: _RecordingSink | None, *,
     mode: str = 'fresh_per_l0', event_store=None,
 ) -> TaskSteward:
-    """make_steward's build, re-constructed with a shadow sink (make_steward takes none)."""
-    base = make_steward(
+    return make_steward(
         escalation_queue=queue, config_overrides={'steward_session_mode': mode},
-        event_store=event_store,
-    )
-    if sink is None:
-        return base
-    return TaskSteward(
-        task_id=base.task_id, task=base.task, worktree=base.worktree, config=base.config,
-        mcp=base.mcp, escalation_queue=queue, briefing=base.briefing,
-        event_store=event_store, shadow=_sink_typed(sink),
+        event_store=event_store, shadow=None if sink is None else _sink_typed(sink),
     )
 
 
@@ -141,6 +134,7 @@ class TestNotifyL0:
         sink = _RecordingSink()
         steward = _build(make_steward, queue, sink, mode=mode)
         agent = _Agent(queue, sink)
+        task_at_handling = copy.deepcopy(steward.task)
 
         await agent.handle(steward, l0)
 
@@ -149,7 +143,7 @@ class TestNotifyL0:
         assert reported.task_id == '42'
         assert reported.escalation_id == l0.id
         assert reported.escalation == l0.to_dict()
-        assert reported.task == steward.task
+        assert reported.task == task_at_handling
         assert reported.worktree == steward.worktree
         assert reported.production_mode == mode
         assert reported.lineage_id
@@ -379,11 +373,15 @@ class TestInvocationEndData:
     async def test_resume_fallbacks_is_the_results_count(
         self, make_steward, queue, l0, fallbacks,
     ):
+        # The count is the shared cap-retry loop's own, so the loop is what is faked.
         events = MagicMock()
         steward = _build(make_steward, queue, None, event_store=events)
-        agent = _Agent(queue)
-        agent.result = replace(_make_result(), resume_fallbacks=fallbacks)
 
-        await agent.handle(steward, l0)
+        async def loop(*args, **kwargs) -> AgentResult:
+            queue.resolve(l0.id, 'handled')
+            return replace(_make_result(), resume_fallbacks=fallbacks)
+
+        with patch('orchestrator.steward.invoke_with_cap_retry', side_effect=loop):
+            await steward._handle_escalation(l0)
 
         assert _sole_invocation_end_data(events.emit)['resume_fallbacks'] == fallbacks

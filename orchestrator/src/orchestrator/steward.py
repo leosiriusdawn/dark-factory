@@ -50,6 +50,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import uuid
 from collections.abc import MutableMapping, MutableSet
 from dataclasses import dataclass
 from datetime import timedelta
@@ -59,6 +60,7 @@ from typing import TYPE_CHECKING
 from escalation.classify import closed_by_non_sweep_resolver
 from shared.account_reserve import WorkClass, WorkKind
 from shared.cli_invoke import (
+    BUDGET_EXHAUSTED_SUBTYPE,
     invoke_with_cap_retry,
     is_timed_out_with_progress,
 )
@@ -82,8 +84,10 @@ from orchestrator.workflow_types import (
     PublishedStewardOutcome,
     StewardBudgetExhausted,
     StewardInterrupted,
+    StewardL0,
     StewardReescalatedL1,
     StewardResolved,
+    StewardShadowSink,
     WorkflowState,
 )
 
@@ -162,6 +166,7 @@ class TaskSteward:
         config_dir: TaskConfigDir | None = None,
         event_store: EventStore | None = None,
         cost_store: CostStore | None = None,
+        shadow: StewardShadowSink | None = None,
     ):
         self.task_id = task_id
         self.task = task
@@ -174,6 +179,9 @@ class TaskSteward:
         self._config_dir = config_dir
         self.event_store = event_store
         self.cost_store = cost_store
+        self._shadow = shadow
+        # One lineage per instance: the steward shadow carries its session across exactly these L0s.
+        self._lineage_id = uuid.uuid4().hex
 
         self._session_id: str | None = None
         self._session_reported_total_usd: float | None = None
@@ -307,6 +315,20 @@ class TaskSteward:
             self._outcome_channel.put_nowait(
                 PublishedStewardOutcome(escalation.id, outcome),
             )
+        self._tell_shadow(
+            lambda sink: sink.notify_steward_concluded(self._lineage_id, escalation.id, outcome),
+        )
+
+    def _tell_shadow(self, call: Callable[[StewardShadowSink], None]) -> None:
+        """Hand the shadow sink one notification; the shadow never affects production."""
+        if self._shadow is None:
+            return
+        try:
+            call(self._shadow)
+        except Exception:
+            logger.exception(
+                'Steward for task %s: shadow sink raised; production continues', self.task_id,
+            )
 
     def _briefing_choice(self, escalation_id: str) -> StewardBriefingChoice:
         """How the next session on *escalation_id* starts, per ``choose_steward_briefing``.
@@ -335,6 +357,7 @@ class TaskSteward:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._task
             self._task = None
+        self._tell_shadow(lambda sink: sink.notify_steward_ended(self._lineage_id))
         logger.info(
             f'Steward stopped for task {self.task_id} '
             f'(invocations={self.metrics.invocations}, '
@@ -659,6 +682,16 @@ class TaskSteward:
             self._mark_capped(escalation.id)
             return
 
+        self._tell_shadow(lambda sink: sink.notify_steward_l0(StewardL0(
+            lineage_id=self._lineage_id,
+            task_id=self.task_id,
+            task=self.task,
+            escalation=escalation.to_dict(),
+            escalation_id=escalation.id,
+            worktree=self.worktree,
+            production_mode=self.config.steward_session_mode,
+        )))
+
         cwd = self.worktree
 
         # Prompt: initial (full briefing) vs continuation (just the escalation)
@@ -738,6 +771,8 @@ class TaskSteward:
                     'retry_aborted': result.retry_aborted,
                     'cost_basis': result.cost_basis.value,
                     'cost_delta_clamped': result.cost_delta_clamped,
+                    'budget_killed': result.subtype == BUDGET_EXHAUSTED_SUBTYPE,
+                    'resume_fallbacks': result.resume_fallbacks,
                 },
             )
 
