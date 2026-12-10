@@ -27,16 +27,19 @@ from df_child_trace import (
     FinishedTrace,
     NotTracing,
     ParsedTrace,
+    ShimNotBuilt,
     Sink,
     StartedChild,
     TracePaths,
     Tracer,
     UntracedChild,
+    build_shim,
     finish,
     install,
     parse_trace,
     wrapped_spawn,
 )
+from df_child_trace import main as child_trace_main
 from df_observation_file import ChildTrace
 
 pytestmark = pytest.mark.medium
@@ -726,3 +729,43 @@ class TestFinish:
 
     def test_the_bound_is_three_times_the_longest_wait_the_pilot_saw(self) -> None:
         assert FINAL_WAIT_SECONDS == 1.0
+
+
+class TestShimBuild:
+    def test_no_compiler_on_the_path_builds_nothing_and_says_which_were_looked_for(self, tmp_path: Path) -> None:
+        empty = tmp_path / 'empty-bin'
+        empty.mkdir()
+        out = tmp_path / 'out'
+        out.mkdir()
+
+        built = build_shim(out, path=str(empty))
+
+        assert isinstance(built, ShimNotBuilt)
+        assert 'cc' in built.reason and 'gcc' in built.reason and str(empty) in built.reason
+        assert list(out.iterdir()) == []
+
+    def test_the_command_line_reports_a_failed_build_as_one_stderr_line_and_exit_1(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        empty = tmp_path / 'empty-bin'
+        empty.mkdir()
+        monkeypatch.setenv('PATH', str(empty))
+
+        status = child_trace_main(['--build-shim', str(tmp_path)])
+
+        captured = capsys.readouterr()
+        expected = build_shim(tmp_path, path=str(empty))
+        assert isinstance(expected, ShimNotBuilt)
+        assert status == 1
+        assert captured.out == ''
+        assert captured.err == expected.reason + '\n'
+
+    @pytest.mark.parametrize('argv', [[], ['--build-shim'], ['--unknown', 'x']], ids=['nothing', 'no-dir', 'unknown'])
+    def test_a_malformed_command_line_is_a_usage_error(
+        self, argv: list[str], capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        with pytest.raises(SystemExit) as exited:
+            child_trace_main(argv)
+
+        assert exited.value.code == 2
+        assert 'usage' in capsys.readouterr().err
