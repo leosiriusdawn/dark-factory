@@ -25,7 +25,7 @@ from orchestrator.offline_lane_starvation import (
 A = 'tests/test_a.py::test_one'
 B = 'tests/test_b.py::test_two'
 T0 = datetime(2026, 12, 9, 20, 0, tzinfo=UTC)
-PYTEST_TIMEOUT = f'Failed: {pytest_timeout.PYTEST_FAILURE_MESSAGE % 10.0}'
+PYTEST_TIMEOUT_LINE = f'Failed: {pytest_timeout.PYTEST_FAILURE_MESSAGE % 10.0}'
 STARVED = WindowPressure(cpu_some_percent=57.1, io_some_percent=30.2)
 QUIET = WindowPressure(cpu_some_percent=12.0, io_some_percent=3.0)
 
@@ -148,8 +148,8 @@ class TestIsHarnessTimeout:
     @pytest.mark.parametrize(
         'line',
         [
-            PYTEST_TIMEOUT,
-            f'failed on teardown with "{PYTEST_TIMEOUT}"',
+            PYTEST_TIMEOUT_LINE,
+            f'failed on teardown with "{PYTEST_TIMEOUT_LINE}"',
             _qualified(OwnTimeExceeded(budget=5.0, reading=_READING)),
             _qualified(WallLimitExceeded(wall_limit=60.0, reading=_READING)),
             'textual.pilot.WaitForScreenTimeout: Timed out while waiting for widgets to process pending messages.',
@@ -167,7 +167,7 @@ class TestIsHarnessTimeout:
             "subprocess.TimeoutExpired: Command '['sleep', '9']' timed out after 5 seconds",
             'TimeoutError: x',
             'assert 12.56 < 5.0',
-            f'AssertionError: child said {PYTEST_TIMEOUT}',
+            f'AssertionError: child said {PYTEST_TIMEOUT_LINE}',
             'AssertionError: shared.testing_own_time.OwnTimeExceeded: after 4.00 s',
             'shared.testing_own_time.OwnTimeExceededElsewhere: x',
             '',
@@ -189,35 +189,35 @@ class TestIsHarnessTimeout:
 
 class TestExplainedByStarvation:
     def test_a_harness_timeout_in_a_starved_run_and_absence_from_another_is_explained(self) -> None:
-        runs = [_run('detect', failing={A: PYTEST_TIMEOUT}), _run('confirm', pressure=QUIET)]
+        runs = [_run('detect', failing={A: PYTEST_TIMEOUT_LINE}), _run('confirm', pressure=QUIET)]
         assert explained_by_starvation(A, runs)
 
     def test_none_entries_are_skipped(self) -> None:
-        assert explained_by_starvation(A, [_run('detect', failing={A: PYTEST_TIMEOUT}), None])
+        assert explained_by_starvation(A, [_run('detect', failing={A: PYTEST_TIMEOUT_LINE}), None])
 
     def test_a_failure_in_an_unstarved_run_is_real_evidence(self) -> None:
         runs = [
-            _run('detect', failing={A: PYTEST_TIMEOUT}),
-            _run('confirm', failing={A: PYTEST_TIMEOUT}, pressure=QUIET),
+            _run('detect', failing={A: PYTEST_TIMEOUT_LINE}),
+            _run('confirm', failing={A: PYTEST_TIMEOUT_LINE}, pressure=QUIET),
         ]
         assert not explained_by_starvation(A, runs)
 
     def test_a_failure_in_a_run_with_no_reading_is_not_explained(self) -> None:
         runs = [
-            _run('detect', failing={A: PYTEST_TIMEOUT}),
-            _run('confirm', failing={A: PYTEST_TIMEOUT}, pressure=None),
+            _run('detect', failing={A: PYTEST_TIMEOUT_LINE}),
+            _run('confirm', failing={A: PYTEST_TIMEOUT_LINE}, pressure=None),
         ]
         assert not explained_by_starvation(A, runs)
 
     def test_a_non_harness_failure_in_a_starved_run_is_not_explained(self) -> None:
         runs = [
-            _run('detect', failing={A: PYTEST_TIMEOUT}),
+            _run('detect', failing={A: PYTEST_TIMEOUT_LINE}),
             _run('confirm', failing={A: 'AssertionError: a'}),
         ]
         assert not explained_by_starvation(A, runs)
 
     def test_a_node_that_failed_in_no_run_is_not_explained(self) -> None:
-        runs = [_run('detect', failing={B: PYTEST_TIMEOUT}), _run('confirm')]
+        runs = [_run('detect', failing={B: PYTEST_TIMEOUT_LINE}), _run('confirm')]
         assert not explained_by_starvation(A, runs)
 
     def test_no_runs_explain_nothing(self) -> None:

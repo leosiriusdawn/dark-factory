@@ -331,10 +331,10 @@ class TestRecoveries:
         assert recovery.evidence_head == HEAD2
 
 
-PYTEST_TIMEOUT = f'Failed: {pytest_timeout.PYTEST_FAILURE_MESSAGE % 10.0}'
+PYTEST_TIMEOUT_LINE = f'Failed: {pytest_timeout.PYTEST_FAILURE_MESSAGE % 10.0}'
 
 
-def _failing(phase: str, cpu_some_percent: float | None, *, first_line: str = PYTEST_TIMEOUT, node: str = A) -> RunRecord:
+def _failing(phase: str, cpu_some_percent: float | None, *, first_line: str = PYTEST_TIMEOUT_LINE, node: str = A) -> RunRecord:
     """A *phase* run at HEAD1 failing *node* with *first_line*, in a window of *cpu_some_percent* host CPU some."""
     pressure = None if cpu_some_percent is None else WindowPressure(cpu_some_percent, 0.0)
     failures = (FailureRecord(node, 'failed', first_line),)

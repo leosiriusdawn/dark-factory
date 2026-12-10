@@ -517,7 +517,7 @@ async def test_scenario_40_a_clear_enqueued_before_the_fix_is_dropped_once_its_o
 
 # --- a test whose failures starvation of the lane explains owes nothing -------------------
 
-PYTEST_TIMEOUT = f'Failed: {pytest_timeout.PYTEST_FAILURE_MESSAGE % 10.0}'
+PYTEST_TIMEOUT_LINE = f'Failed: {pytest_timeout.PYTEST_FAILURE_MESSAGE % 10.0}'
 QUIET = WindowPressure(cpu_some_percent=12.0, io_some_percent=0.0)
 
 
@@ -528,7 +528,7 @@ def _window(cpu_some_percent: float) -> WindowPressure:
 async def _timed_out_then_cleared(lane: Lane, detect_cpu: float) -> PassEffect:
     """A's harness timeout in a detect of *detect_cpu* host CPU some, cleared by a quiet narrowed confirm."""
     at = lane.clock()
-    detect = _run('detect', HEAD1, at, failing=(A,), first_line=PYTEST_TIMEOUT, pressure=_window(detect_cpu))
+    detect = _run('detect', HEAD1, at, failing=(A,), first_line=PYTEST_TIMEOUT_LINE, pressure=_window(detect_cpu))
     confirm = _run('confirm', HEAD1, at, pressure=QUIET)
     return await lane.pass_with(HEAD1, Confirmed(ConfirmMode.NARROWED, (), (A,), ()), detect, confirm)
 
@@ -536,8 +536,8 @@ async def _timed_out_then_cleared(lane: Lane, detect_cpu: float) -> PassEffect:
 async def _timed_out_twice_then_green(lane: Lane, confirm_cpu: float) -> PassEffect:
     """A's harness timeout in a starved detect and in a confirm of *confirm_cpu*, then a green pass at that head."""
     at = lane.clock()
-    detect = _run('detect', HEAD1, at, failing=(A,), first_line=PYTEST_TIMEOUT, pressure=_window(57.1))
-    confirm = _run('confirm', HEAD1, at, failing=(A,), first_line=PYTEST_TIMEOUT, pressure=_window(confirm_cpu))
+    detect = _run('detect', HEAD1, at, failing=(A,), first_line=PYTEST_TIMEOUT_LINE, pressure=_window(57.1))
+    confirm = _run('confirm', HEAD1, at, failing=(A,), first_line=PYTEST_TIMEOUT_LINE, pressure=_window(confirm_cpu))
     await lane.pass_with(HEAD1, Confirmed(ConfirmMode.NARROWED, (A,), (), ()), detect, confirm)
     lane.clock.advance(minutes=10)
     return await lane.green()
