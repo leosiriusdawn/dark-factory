@@ -1,8 +1,6 @@
 """A virtual clock for restart-all-orchestrators.sh, whose deadlines read the
 file ORCH_RESTART_MONOTONIC_CLOCK names and whose waits are `sleep`, so
 virtual time advances only through the script's own sleeps.
-
-Imported as ``shared.testing_script_virtual_clock`` by both scripts/tests and tests/scripts.
 """
 from __future__ import annotations
 
