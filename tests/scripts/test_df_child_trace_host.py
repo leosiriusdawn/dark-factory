@@ -122,6 +122,7 @@ def test_the_childs_semantics_hold_under_the_tracer():
 '''
 
 
+@pytest.mark.timing(reason='row 34: TimeoutExpired reaches the test under the tracer')
 def test_row_34_exit_status_signals_and_timeouts_reach_the_test_unchanged(tmp_path: Path, shim: Path) -> None:
     result, _, tests = _observed(tmp_path, shim, {'test_inner.py': _SEMANTICS_TEST})
     _passed(result)
@@ -203,6 +204,7 @@ def test_row_33_a_child_still_running_when_its_test_ends_is_not_final(tmp_path: 
             os.kill(int(pidfile.read_text(encoding='utf-8')), signal.SIGKILL)
 
 
+@pytest.mark.timing(reason="the inner test's hang breaker: communicate() must return before it")
 def test_a_fire_and_forget_grandchild_does_not_hold_the_tests_pipes(tmp_path: Path, shim: Path) -> None:
     fifo = tmp_path / 'blocks.fifo'
     os.mkfifo(fifo)

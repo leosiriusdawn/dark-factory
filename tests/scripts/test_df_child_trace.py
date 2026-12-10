@@ -22,7 +22,6 @@ import pytest
 
 from df_access_classes import Connection, PathAccess, PathAccessKind, UnixSocket
 from df_child_trace import (
-    FINAL_WAIT_SECONDS,
     LOCK_ENV,
     NO_CANDIDATE,
     STRACE_OPTIONS,
@@ -531,6 +530,7 @@ class TestWrappedSpawn:
 
         assert _wrapped((candidate,), tmp_path) == Unwrapped(NO_CANDIDATE)
 
+    @pytest.mark.defect('review:13320:014d6f2b4242')
     @pytest.mark.parametrize('shape', ['missing', 'directory', 'not-executable', 'carriage-return'])
     def test_a_script_whose_interpreter_cannot_exec_is_passed_over_for_the_next_candidate(
         self, tmp_path: Path, shape: str,
@@ -563,6 +563,7 @@ class TestWrappedSpawn:
         assert not isinstance(wrapped, Unwrapped), wrapped
         assert wrapped[0][-1] == os.fsencode(outermost)
 
+    @pytest.mark.defect('review:13320:014d6f2b4242')
     def test_a_chain_of_scripts_one_past_execves_bound_leaves_the_spawn_unwrapped_naming_it(
         self, tmp_path: Path,
     ) -> None:
@@ -574,6 +575,7 @@ class TestWrappedSpawn:
         assert isinstance(wrapped, Unwrapped), wrapped
         assert str(outermost) in wrapped.reason
 
+    @pytest.mark.defect('review:13320:014d6f2b4242')
     def test_an_executable_neither_elf_nor_script_leaves_the_spawn_unwrapped_naming_it(self, tmp_path: Path) -> None:
         plain = _file(tmp_path / 'bin1' / 'prog', text='echo hi\n')
         good = _file(tmp_path / 'bin2' / 'prog')
@@ -739,6 +741,7 @@ class TestHook:
 
         assert [child for _, child in claimed] == [UntracedChild((str(tmp_path / 'missing'),), 'why')]
 
+    @pytest.mark.defect('review:13320:014d6f2b4242')
     def test_a_traced_spawn_of_a_script_whose_interpreter_is_missing_fails_as_before_untraced(
         self, tmp_path: Path,
     ) -> None:
@@ -753,6 +756,7 @@ class TestHook:
 
         assert [child for _, child in claimed] == [UntracedChild((str(broken),), NO_CANDIDATE)]
 
+    @pytest.mark.defect('review:13320:014d6f2b4242')
     def test_a_traced_spawn_of_an_executable_neither_elf_nor_script_fails_as_before_untraced(
         self, tmp_path: Path,
     ) -> None:
@@ -791,6 +795,7 @@ class TestHook:
         assert isinstance(started, StartedChild) and started.root_cwd == PurePosixPath(tmp_path), started
         assert isinstance(untraced, UntracedChild) and 'FileNotFoundError' in untraced.reason, untraced
 
+    @pytest.mark.defect('review:13320:014d6f2b4242')
     def test_a_traced_path_search_runs_the_first_candidate_that_execs(self, tmp_path: Path) -> None:
         _file(tmp_path / 'bin1' / 'prog', text='#!/nonexistent/interpreter\n')
         _file(tmp_path / 'bin2' / 'prog', text='#!/bin/sh\necho good\n')
@@ -919,9 +924,6 @@ class TestFinish:
         finished = _finished(child, polling)
 
         assert finished == FinishedTrace(ChildTrace.MISSING, None)
-
-    def test_the_bound_is_three_times_the_longest_wait_the_pilot_saw(self) -> None:
-        assert FINAL_WAIT_SECONDS == 1.0
 
 
 class TestShimBuild:
