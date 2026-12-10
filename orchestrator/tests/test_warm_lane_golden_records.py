@@ -25,7 +25,7 @@ the golden. Then copy every golden byte-for-byte into reify's
 """
 
 import json
-from datetime import UTC, datetime, tzinfo
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -58,15 +58,6 @@ GOLDEN_PLAN_FILES = ['orchestrator/src/example.py', 'orchestrator/tests/test_exa
 PREREQ_COMMIT = 'a1' * 20
 STEP_COMMIT = 'b2' * 20
 GOLDEN_PLAN_CLOCK = datetime(2026, 12, 4, 12, 0, tzinfo=UTC)
-
-
-class _GoldenClock(datetime):
-    """``datetime`` whose ``now`` is always ``GOLDEN_PLAN_CLOCK``."""
-
-    @classmethod
-    def now(cls, tz: tzinfo | None = None) -> datetime:
-        return GOLDEN_PLAN_CLOCK if tz is None else GOLDEN_PLAN_CLOCK.astimezone(tz)
-
 GOLDEN_PLAN_CALLS: list[tuple[str, dict[str, object]]] = [
     (
         'create_plan',
@@ -110,12 +101,11 @@ def _assert_matches_golden(name: str, produced: bytes, scratch: Path) -> None:
     )
 
 
-async def _produce_plan_bytes(worktree: Path, monkeypatch: pytest.MonkeyPatch) -> bytes:
-    monkeypatch.setattr(plan_tools, 'datetime', _GoldenClock)
+async def _produce_plan_bytes(worktree: Path) -> bytes:
     worktree.mkdir()
     artifacts = TaskArtifacts(worktree)
     artifacts.task_root.mkdir(parents=True)
-    server = plan_tools.create_server(artifacts)
+    server = plan_tools.create_server(artifacts, added_at_clock=lambda: GOLDEN_PLAN_CLOCK)
     async with Client(server) as client:
         for tool, arguments in GOLDEN_PLAN_CALLS:
             result = await client.call_tool(tool, arguments)
@@ -139,6 +129,6 @@ def test_lane_states_golden_lists_every_lane_state_member(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_plan_golden_is_plan_tools_writer_output(tmp_path, monkeypatch):
-    produced = await _produce_plan_bytes(tmp_path / 'lane', monkeypatch)
+async def test_plan_golden_is_plan_tools_writer_output(tmp_path):
+    produced = await _produce_plan_bytes(tmp_path / 'lane')
     _assert_matches_golden('plan.json', produced, tmp_path / 'produced')

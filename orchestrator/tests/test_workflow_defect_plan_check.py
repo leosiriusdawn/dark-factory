@@ -395,6 +395,14 @@ def _declared_refs(task: Mapping[str, Any]) -> list[str]:
     return [entry['ref'] for entry in task.get('metadata', {}).get(DEFECTS_METADATA_KEY, [])]
 
 
+def _latest_declaration(task: Mapping[str, Any]) -> str:
+    """When the briefed task's newest defect was declared: a step added then is in scope for every one of them."""
+    return max(
+        datetime.fromisoformat(entry['declared_at'])
+        for entry in task.get('metadata', {}).get(DEFECTS_METADATA_KEY, [])
+    ).isoformat()
+
+
 class _BriefedRefReproducingStub(ReplanningReviewStub):
     """The first review declares a defect; the replan reproduces exactly the refs its briefing carried."""
 
@@ -414,8 +422,9 @@ class _BriefedRefReproducingStub(ReplanningReviewStub):
             artifacts = agent_side_artifacts(cwd)
             plan = artifacts.read_plan()
             replanned = next(step for step in plan['steps'] if step['id'] == 'step-3')
-            replanned['reproduces'] = _declared_refs(self._recorder.replan_tasks[-1])
-            replanned['added_at'] = datetime.now(UTC).isoformat()
+            briefed = self._recorder.replan_tasks[-1]
+            replanned['reproduces'] = _declared_refs(briefed)
+            replanned['added_at'] = _latest_declaration(briefed)
             artifacts.write_plan(plan)
         return result
 

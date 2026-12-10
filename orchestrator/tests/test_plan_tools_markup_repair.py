@@ -503,6 +503,8 @@ def _alternate_writer_changed_the_cell(
             kwargs[name] = False
         elif name == 'reproduces':
             kwargs[name] = []
+        elif name == 'added_at_clock':
+            kwargs[name] = plan_tools.utc_now
         elif name == 'ref':
             kwargs[name] = _PROBE_DEFECT_REF
         elif name == 'owner':

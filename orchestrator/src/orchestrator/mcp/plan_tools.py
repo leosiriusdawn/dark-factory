@@ -467,11 +467,19 @@ def _reproduces_refusal(reproduces: Sequence[str]) -> dict[str, Any] | None:
     return None
 
 
-def _defect_step_fields(reproduces: Sequence[str] | None) -> dict[str, Any]:
+Clock = Callable[[], datetime]
+
+
+def utc_now() -> datetime:
+    """The wall clock, as an aware UTC time: the default :data:`Clock`."""
+    return datetime.now(UTC)
+
+
+def _defect_step_fields(reproduces: Sequence[str] | None, added_at_clock: Clock) -> dict[str, Any]:
     """The defect-test keys a step gets on add and on replace: its deduped refs and a fresh added_at."""
     return {
         defect_tests.STEP_REPRODUCES_KEY: list(dict.fromkeys(reproduces or ())),
-        defect_tests.STEP_ADDED_AT_KEY: datetime.now(UTC).isoformat(),
+        defect_tests.STEP_ADDED_AT_KEY: added_at_clock().isoformat(),
     }
 
 
@@ -590,6 +598,8 @@ def _add_plan_step(
     step_type: str,
     description: str,
     reproduces: list[str] | None = None,
+    *,
+    added_at_clock: Clock = utc_now,
 ) -> dict[str, Any]:
     plan, markup_facts = _read_plan_repaired(artifacts)
     if not plan:
@@ -618,7 +628,7 @@ def _add_plan_step(
         'description': description,
         'status': StepStatus.PENDING.value,
         'commit': None,
-        **_defect_step_fields(reproduces),
+        **_defect_step_fields(reproduces, added_at_clock),
     }
     plan.setdefault('steps', []).append(step)
     artifacts.write_plan_model(_step_set_edit(plan), mutex_held=True)
@@ -1279,6 +1289,8 @@ def _replace_plan_step(
     step_type: str,
     description: str,
     reproduces: list[str] | None = None,
+    *,
+    added_at_clock: Clock = utc_now,
 ) -> dict[str, Any]:
     plan, markup_facts = _read_plan_repaired(artifacts)
     if not plan:
@@ -1303,7 +1315,7 @@ def _replace_plan_step(
                     )
                 item['type'] = step_type
                 item['description'] = description
-                item.update(_defect_step_fields(reproduces))
+                item.update(_defect_step_fields(reproduces, added_at_clock))
                 artifacts.write_plan_model(_step_set_edit(plan), mutex_held=True)
                 return _with_markup_repairs(
                     _annotate_entry_paths({'status': 'ok', 'replaced': step_id}, artifacts, [item]),
@@ -1866,6 +1878,7 @@ def _describing_reasons(reasons: type[StrEnum]) -> Callable[[Callable[_P, _R]], 
 def create_server(
     artifacts: TaskArtifacts, granted_tools: frozenset[str] | None = None,
     caller_role: str | None = None, *, markup_outbox: bool = False,
+    added_at_clock: Clock = utc_now,
 ) -> FastMCP:
     """Create the plan-tools MCP server; the one home of its grant policy.
 
@@ -1881,8 +1894,12 @@ def create_server(
 
     *markup_outbox* spools the guard's escalation records under the task root
     instead of filing them, for a launch that cannot write the queue.
+
+    *added_at_clock* stamps each added or replaced step's ``added_at``.
     """
-    mcp, registered = _server_with_every_tool(artifacts, caller_role, markup_outbox=markup_outbox)
+    mcp, registered = _server_with_every_tool(
+        artifacts, caller_role, markup_outbox=markup_outbox, added_at_clock=added_at_clock,
+    )
     if granted_tools is not None:
         unknown = sorted(granted_tools - registered)
         if unknown:
@@ -1898,6 +1915,7 @@ def create_server(
 
 def _server_with_every_tool(
     artifacts: TaskArtifacts, caller_role: str | None = None, *, markup_outbox: bool = False,
+    added_at_clock: Clock = utc_now,
 ) -> tuple[FastMCP, frozenset[str]]:
     mcp = FastMCP('plan-tools')
     registered: list[str] = []
@@ -2000,7 +2018,9 @@ def _server_with_every_tool(
                 "must stay green".
             reproduces: The refs of declared defects this test step reproduces.
         """
-        return _add_plan_step(artifacts, step_id, step_type, description, reproduces)
+        return _add_plan_step(
+            artifacts, step_id, step_type, description, reproduces, added_at_clock=added_at_clock,
+        )
 
     @tool
     @accepts_markup_override
@@ -2371,7 +2391,9 @@ def _server_with_every_tool(
             reproduces: The refs of declared defects this test step
                 reproduces; omitted on replace means [].
         """
-        return _replace_plan_step(artifacts, step_id, step_type, description, reproduces)
+        return _replace_plan_step(
+            artifacts, step_id, step_type, description, reproduces, added_at_clock=added_at_clock,
+        )
 
     @tool
     @accepts_markup_override

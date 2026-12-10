@@ -40,8 +40,11 @@ def artifacts(tmp_path: Path) -> TaskArtifacts:
     return artifacts
 
 
-async def _call(artifacts: TaskArtifacts, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    async with Client(plan_tools.create_server(artifacts)) as client:
+async def _call(
+    artifacts: TaskArtifacts, name: str, arguments: dict[str, Any],
+    added_at_clock: plan_tools.Clock = plan_tools.utc_now,
+) -> dict[str, Any]:
+    async with Client(plan_tools.create_server(artifacts, added_at_clock=added_at_clock)) as client:
         result = await client.call_tool(name, arguments, raise_on_error=False)
     assert result.structured_content is not None
     return result.structured_content
@@ -135,32 +138,37 @@ class TestReproduces:
         assert _step(artifacts)['description'] == 'd'
 
 
+ADDED_AT = datetime(2026, 12, 2, 9, 0, tzinfo=UTC)
+REPLACED_AT = datetime(2026, 12, 2, 10, 0, tzinfo=UTC)
+
+
 class TestAddedAt:
-    async def test_add_plan_step_stamps_an_aware_utc_time_of_the_call(self, artifacts):
+    async def test_add_plan_step_stamps_the_clock_time(self, artifacts):
         await _create_plan(artifacts)
-        before = datetime.now(UTC)
 
-        await _add_step(artifacts)
+        await _call(artifacts, 'add_plan_step', {
+            'step_id': 'step-1', 'step_type': 'test', 'description': 'd',
+        }, added_at_clock=lambda: ADDED_AT)
 
-        after = datetime.now(UTC)
-        added_at = datetime.fromisoformat(_step(artifacts)['added_at'])
-        offset = added_at.utcoffset()
-        assert offset is not None
-        assert offset.total_seconds() == 0
-        assert before <= added_at <= after
+        assert _step(artifacts)['added_at'] == ADDED_AT.isoformat()
 
     async def test_replace_plan_step_restamps_it(self, artifacts):
         await _create_plan(artifacts)
-        await _add_step(artifacts)
-        original = datetime.fromisoformat(_step(artifacts)['added_at'])
+        await _call(artifacts, 'add_plan_step', {
+            'step_id': 'step-1', 'step_type': 'test', 'description': 'd',
+        }, added_at_clock=lambda: ADDED_AT)
 
         await _call(artifacts, 'replace_plan_step', {
             'step_id': 'step-1', 'step_type': 'impl', 'description': 'd2',
-        })
+        }, added_at_clock=lambda: REPLACED_AT)
 
-        restamped = datetime.fromisoformat(_step(artifacts)['added_at'])
-        assert restamped >= original
-        assert restamped.utcoffset() is not None
+        assert _step(artifacts)['added_at'] == REPLACED_AT.isoformat()
+
+    def test_the_default_clock_is_aware_utc(self):
+        offset = plan_tools.utc_now().utcoffset()
+
+        assert offset is not None
+        assert offset.total_seconds() == 0
 
 
 TICKET = 'tkt_01ABC'
