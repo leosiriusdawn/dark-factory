@@ -7498,7 +7498,7 @@ class Harness:
         primary cross-process liveness signal; task 13140 made the row its
         only signal. Pinned end-to-end through this function's caller by
         ``test_reconcile_stranded.py::TestReconcileStrandedInProgress::
-        test_stale_plan_lock_but_live_db_claimant_left_alone``.
+        test_fresh_row_claimant_left_alone``.
 
         For warm tasks the real worktree is the assigned pool lane, not
         ``worktree_base/<tid>``.  ``_resolve_task_worktree`` handles both cases.

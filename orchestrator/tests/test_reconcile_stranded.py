@@ -1123,7 +1123,7 @@ class TestReconcileStrandedInProgress:
         # The vestigial lock must be gone
         assert not lock_path.exists()
 
-    async def test_stale_plan_lock_but_live_db_claimant_left_alone(
+    async def test_fresh_row_claimant_left_alone(
         self, harness: Harness, caplog
     ):
         """Task-2588 regression pin.
