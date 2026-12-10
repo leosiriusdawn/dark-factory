@@ -29,7 +29,7 @@ from fused_memory.middleware.ticket_store import TicketStore
 from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.server.tools import create_mcp_server
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _SEEDED_REL = 'src/seeded.py'
 _SEEDED = 'class AlreadyLandedSymbol:\n    pass\n'
