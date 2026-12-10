@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 import yaml
-from shared.capability_manifest import load_capability_manifest
+from shared.capability_manifest import DeliveredCheckMeta, load_capability_manifest
 
 from fused_memory.server.manifest_stamping import (
     stamp_capability_manifests,
@@ -1381,6 +1381,142 @@ async def test_stamper_copies_a_sidecar_premise_verbatim(tmp_path):
     copied = {c['name']: c for c in _copied_checks(interceptor)}
     assert copied['seed_retired']['premise'] == premise
     assert 'premise' not in copied['future_symbol']
+
+
+# ---------------------------------------------------------------------------
+# A declared-filename reject is SUBSTITUTED by its prescribed kind='path'
+# descriptor, re-linted, rather than dropped (task 6035 item 3).
+# ---------------------------------------------------------------------------
+
+#: Declared by the producer, absent from the polarity seed tree.
+_POL_STRAND_REL = 'src/zeta_strand_module.py'
+_POL_STRAND_CHECK = ('strand_cap', 'zeta_strand_module', 'present', ['src/'])
+
+
+def _meta_entry(**fields):
+    """A copied ``metadata.delivered_checks`` entry, as the stamper persists it."""
+    return DeliveredCheckMeta.model_validate(fields).model_dump()
+
+
+_STRAND_REPLACED = _meta_entry(
+    name='strand_cap', kind='grep', pattern='zeta_strand_module', expect='present',
+    paths=['src/'],
+)
+_STRAND_SUBSTITUTE = _meta_entry(
+    name='strand_cap', kind='path', expect='present', paths=[_POL_STRAND_REL],
+)
+
+
+@pytest.mark.asyncio
+async def test_stamper_substitutes_the_path_check_a_declared_filename_reject_prescribes(
+    tmp_path,
+):
+    root = _polarity_git_repo(tmp_path / 'proj')
+    report, interceptor, _ = await _stamp_polarity(
+        root,
+        _polarity_sidecar_yaml('subst', 'alpha', [_POL_STRAND_CHECK]),
+        prd_stem='subst', label='alpha', files=[_POL_STRAND_REL],
+    )
+
+    assert _copied_checks(interceptor) == [_STRAND_SUBSTITUTE]
+    assert _STRAND_SUBSTITUTE['pattern'] is None
+    assert report['substitutions'] == [
+        {
+            'task_id': '401',
+            'label': 'alpha',
+            'name': 'strand_cap',
+            'code': 'filename_shaped',
+            'replaced': _STRAND_REPLACED,
+            'substitute': _STRAND_SUBSTITUTE,
+        }
+    ]
+    assert report['errors'] == []
+    [line] = [line for line in stamping_action_required(report) if 'strand_cap' in line]
+    assert 'plans/subst-prd.capability-manifest.yaml' in line
+    assert "kind='path'" in line
+    assert _POL_STRAND_REL in line
+    assert 'resync' in line
+
+
+@pytest.mark.asyncio
+async def test_stamper_drops_a_substitute_the_lint_also_rejects(tmp_path):
+    """The declared file already exists at main, so its path check would be
+    vacuous_present: the original is refused as before. The anchored pattern
+    keeps the tree-based filename rule (a search over the whole path) quiet,
+    so the declared-filename reject and its remedy are what fire."""
+    root = _polarity_git_repo(tmp_path / 'proj')
+    report, interceptor, _ = await _stamp_polarity(
+        root,
+        _polarity_sidecar_yaml('stale', 'alpha', [
+            ('other_cap', '^other$', 'present', ['src/']),
+        ]),
+        prd_stem='stale', label='alpha', files=[_POL_OTHER_REL],
+    )
+
+    interceptor.update_task.assert_not_called()
+    assert 'substitutions' not in report
+    joined = ' '.join(report['errors'])
+    assert 'other_cap' in joined
+    assert 'filename_shaped' in joined
+    assert 'vacuous_present' in joined
+
+
+@pytest.mark.asyncio
+async def test_stamper_copies_a_clean_sibling_alongside_a_substitution(tmp_path):
+    root = _polarity_git_repo(tmp_path / 'proj')
+    report, interceptor, _ = await _stamp_polarity(
+        root,
+        _polarity_sidecar_yaml('both', 'alpha', [
+            _POL_STRAND_CHECK,
+            ('clean_grep', _POL_FUTURE, 'present', [_POL_SEED_REL]),
+        ]),
+        prd_stem='both', label='alpha', files=[_POL_STRAND_REL, _POL_SEED_REL],
+    )
+
+    assert [(c['name'], c['kind']) for c in _copied_checks(interceptor)] == [
+        ('strand_cap', 'path'),
+        ('clean_grep', 'grep'),
+    ]
+    assert [entry['name'] for entry in report['substitutions']] == ['strand_cap']
+    assert report['errors'] == []
+
+
+@pytest.mark.asyncio
+async def test_stamper_copies_a_self_scoped_filename_check_unchanged_with_a_warning(
+    tmp_path,
+):
+    """Item 5's acceptance at the stamper: a WARN is never rewritten."""
+    panel = 'frontend/src/components/AlertsPanel.tsx'
+    root = _polarity_git_repo(tmp_path / 'proj')
+    report, interceptor, _ = await _stamp_polarity(
+        root,
+        _polarity_sidecar_yaml('panel', 'alpha', [
+            ('alerts-panel', 'AlertsPanel', 'present', [panel]),
+        ]),
+        prd_stem='panel', label='alpha', files=[panel],
+    )
+
+    assert [(c['name'], c['kind'], c['pattern']) for c in _copied_checks(interceptor)] == [
+        ('alerts-panel', 'grep', 'AlertsPanel'),
+    ]
+    assert [(w['name'], w['code']) for w in report['polarity_warnings']] == [
+        ('alerts-panel', 'filename_self_scoped'),
+    ]
+    assert 'substitutions' not in report
+
+
+@pytest.mark.asyncio
+async def test_stamper_clean_report_has_no_substitutions_key(tmp_path):
+    root = _polarity_git_repo(tmp_path / 'proj')
+    report, _, _ = await _stamp_polarity(
+        root,
+        _polarity_sidecar_yaml('plain', 'alpha', [
+            ('clean_grep', _POL_FUTURE, 'present', [_POL_SEED_REL]),
+        ]),
+        prd_stem='plain', label='alpha', files=[_POL_SEED_REL],
+    )
+
+    assert 'substitutions' not in report
 
 
 # ---------------------------------------------------------------------------

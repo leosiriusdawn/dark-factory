@@ -22,12 +22,7 @@ from mcp.server.fastmcp import Context, FastMCP
 from pydantic import StrictBool
 from shared.async_sqlite_base import CheckpointResult, apply_full_durability_pragmas, connect_daemon
 from shared.defects import DeclareEvent, MalformedDefectRef, OutcomeEvent
-from shared.delivered_check_polarity import (
-    GATE_REF,
-    extract_delivered_checks,
-    lint_delivered_checks,
-    polarity_error,
-)
+from shared.delivered_check_polarity import extract_delivered_checks
 from shared.project_id import normalize_project_id
 from shared.pure_gate_provenance import PURE_GATE_FROM_KEY
 from shared.task_metadata import TASK_METADATA_CAPABILITIES
@@ -80,6 +75,13 @@ from fused_memory.middleware.cross_project_provenance import (
     with_cross_project_provenance,
 )
 from fused_memory.middleware.deferral_gate import StatusWriteScope
+from fused_memory.middleware.delivered_check_polarity_gate import (
+    gate_release,
+    gate_submission,
+    gate_update,
+    lint_checks,
+    with_polarity_warnings,
+)
 from fused_memory.middleware.delivered_checks_guard import delivered_checks_error
 from fused_memory.middleware.deterministic_task_guard import (
     deterministic_task_error,
@@ -9736,6 +9738,11 @@ def create_mcp_server(
         Reconciliation may: attach memory_hints to the task, write completion
         knowledge to memory stores, or flag dependent tasks that need attention.
 
+        A ``pending`` write to a task stored ``deferred`` runs the
+        delivered_check polarity gate on its stored checks first, all-or-nothing
+        over a comma-separated batch (``DeliveredCheckPolarityViolation``, or
+        ``delivered_check_warnings``; ``docs/task-authoring.md`` §3.3).
+
         Pre-done hook: when ``FUSED_MEMORY_PREDONE_HOOK_<PROJECT_ID>`` is
         configured (where ``<PROJECT_ID>`` is the upper-cased project id
         derived from ``project_root``, e.g. ``FUSED_MEMORY_PREDONE_HOOK_REIFY``
@@ -9871,10 +9878,18 @@ def create_mcp_server(
                 ),
                 'error_type': 'ValidationError',
             }
+        _polarity = await gate_release(
+            [tid.strip() for tid in id.split(',') if tid.strip()],
+            status=status,
+            project_root=project_root,
+            read_task=lambda tid: task_interceptor.get_task(tid, project_root, tag),
+        )
+        if _polarity.rejection is not None:
+            return _polarity.rejection
         claimant_kwargs: dict[str, Any] = _maybe_kwargs(
             _CLAIMANT_WIRE_UNSET, claimant_run_id=claimant_run_id, heartbeat_at=heartbeat_at,
         )
-        return await task_interceptor.set_task_status(
+        result = await task_interceptor.set_task_status(
             task_id=id,
             status=status,
             project_root=project_root,
@@ -9892,6 +9907,7 @@ def create_mcp_server(
             ),
             **claimant_kwargs,
         )
+        return with_polarity_warnings(result, _polarity)
 
     @mcp.tool()
     @mcp_tool_errors()
@@ -9961,6 +9977,11 @@ def create_mcp_server(
         Returns ``{"ticket": "tkt_<id>"}`` so the caller can either poll or
         block via ``resolve_ticket``.  Does NOT call the Taskmaster backend
         directly — that happens asynchronously in the curator worker.
+
+        Off ``planning_mode``, ``metadata.delivered_checks`` passes the
+        delivered_check polarity gate first (``DeliveredCheckPolarityViolation``,
+        or ``delivered_check_warnings`` with ``task_id`` null;
+        ``docs/task-authoring.md`` §3.3).
 
         Callers should follow up with ``resolve_ticket`` to obtain the final
         task_id once the curator has decided (create / drop / combine).
@@ -10186,6 +10207,11 @@ def create_mcp_server(
         _dc_err = delivered_checks_error(metadata)
         if _dc_err is not None:
             return _dc_err
+        _polarity = await gate_submission(
+            metadata, project_root=project_root, planning_mode=planning_mode
+        )
+        if _polarity.rejection is not None:
+            return _polarity.rejection
 
         # Execution-class guard η: for recon-stage callers, require + validate
         # metadata.execution_class (declaration layer, PRD §8.5), then normalise
@@ -10443,7 +10469,7 @@ def create_mcp_server(
             log_gitignored_deliverable_flagged(_gitignored_finding)
         if _enumeration.stats is not None and interceptor_write_succeeded(result):
             result['enumeration_liveness'] = _enumeration.stats
-        return result
+        return with_polarity_warnings(result, _polarity)
 
     @mcp.tool()
     @mcp_tool_errors()
@@ -11057,11 +11083,13 @@ def create_mcp_server(
         capability. A batch containing any such check is rejected WHOLE with
         ``error_type='DeliveredCheckPolarityViolation'`` — nothing is flipped —
         and the payload names each offending check, its diagnosis code
-        (``vacuous_present`` / ``vacuous_absent`` / ``filename_shaped``, plus
-        the ``vacuous_present_self_referential`` and
-        ``vacuous_present_comment_only`` refinements) and the remedy. Repair
+        (``vacuous_present`` / ``vacuous_absent`` / ``filename_shaped`` /
+        ``unevaluable_descriptor``, plus the ``vacuous_present_self_referential``
+        and ``vacuous_present_comment_only`` refinements) and the remedy. Repair
         the descriptor and re-commit; ``shared.delivered_check_polarity`` holds
-        the rules and ``docs/task-authoring.md`` §3.3 the author-facing guide.
+        the rules, ``fused_memory.middleware.delivered_check_polarity_gate`` the
+        write-path gate every task write shares, and ``docs/task-authoring.md``
+        §3.3 the author-facing guide.
 
         The gate runs ONLY for ``target_status='pending'`` — the one status
         that releases a task for scheduling, and so the one at which its
@@ -11073,8 +11101,8 @@ def create_mcp_server(
         could not be evaluated at all (no git, root not a repo, unresolvable
         ref) is neither rejected nor silently passed: it is reported under the
         ``delivered_check_warnings`` response key, alongside the non-blocking
-        ``absent_overbroad`` warning (an over-broad ``expect=absent`` pattern
-        is genuinely undecidable at authoring time, so it is advisory by
+        ``absent_overbroad`` and ``filename_self_scoped`` warnings (each is
+        genuinely undecidable at authoring time, so it is advisory by
         design). Each entry is ``{task_id, name, code, severity, message}``.
         Like ``manifest_stamping``, the key is attached ONLY when non-empty,
         so a clean batch's response is byte-identical to the pre-gate one.
@@ -11151,77 +11179,29 @@ def create_mcp_server(
         tasks_data = await asyncio.gather(
             *[task_interceptor.get_task(tid, project_root) for tid in ids]
         )
-        # Delivered-check POLARITY gate (task 3500). A delivered_check is a
-        # dep-gate: the scheduler withholds a dependent until the producer's
-        # check reports DELIVERED. A check that is already GREEN when it is
-        # written gates nothing (its dependent dispatches as if unguarded);
-        # one that can NEVER go green wedges its dependent forever — and at
-        # runtime that is indistinguishable from a genuinely undelivered
-        # capability, which is what let the measured 5799 -> 5919 wedge sit
-        # unnoticed. The invariant, enforced here: a sound delivered_check
-        # FAILS at the authoring tree and PASSES once its producer lands.
-        #
-        # The reference tree is GATE_REF (main), the tree the runtime gate
-        # reads, and needs no commit-ordering premise: commit_planning runs
-        # BEFORE the batch lands, so main IS the pre-task tree. (That does
-        # not generalize backwards to an already-landed task — see
-        # shared.delivered_check_polarity's module docstring and the
-        # status-aware scripts/audit_delivered_checks.py.)
-        #
-        # Layered INTO the lock-charter loop above deliberately: the tasks
-        # are already fetched, so the lint costs no extra get_task reads, and
-        # running it AFTER the directory_locks check keeps the lock-charter
-        # rejection's precedence — the new gate must never mask the old one.
-        # `lint_delivered_checks` shells out to git and never raises, so it
-        # goes through asyncio.to_thread rather than blocking the MCP event
-        # loop.
+        # Delivered-check POLARITY gate (task 3500), layered into the
+        # lock-charter loop so it reuses the fetched tasks and never masks a
+        # lock-charter rejection. Rules and rationale:
+        # fused_memory.middleware.delivered_check_polarity_gate.
         polarity_warnings: list[dict[str, Any]] = []
         for tid, task in zip(ids, tasks_data, strict=False):
             meta = task.get('metadata') if isinstance(task, dict) else None
             dirs = directory_locks(extract_files(meta))
             if dirs:
                 return lock_charter_error(dirs, task_id=tid)
-
-            # Scoped to `pending`: it is the only target status that releases
-            # a task for scheduling, and so the only one at which its
-            # delivered_checks begin gating dependents. A `cancelled` or
-            # `deferred` commit releases nothing, so gating it would only
-            # block cleanup of exactly the mis-authored batch the author is
-            # discarding.
+            # Only `pending` releases a task for scheduling; gating a
+            # `cancelled`/`deferred` commit would only block cleanup.
             if target_status != 'pending':
                 continue
-            checks = extract_delivered_checks(meta)
-            if not checks:
-                continue
-            findings = await asyncio.to_thread(
-                lint_delivered_checks,
-                checks,
+            verdict = await lint_checks(
+                extract_delivered_checks(meta),
                 files=extract_files(meta),
-                repo_root=project_root,
-                ref=GATE_REF,
+                project_root=project_root,
+                task_id=tid,
             )
-            if any(f.severity == 'reject' for f in findings):
-                # All-or-nothing, before the flip — mirrors the lock-charter
-                # arm above. The caller is a live agent that can repair the
-                # descriptor and re-commit, which is why this wire point
-                # REJECTS where the capability-manifest stamper (contractually
-                # never-blocking) merely refuses to copy.
-                return polarity_error(findings, task_id=tid)
-            # 'warn' (undecidable at authoring time) and 'errored' (the check
-            # could not be EVALUATED — non-git root, git missing, ref
-            # unresolvable) are reported, never blocking: fail closed on a
-            # VERDICT, fail open on INFRASTRUCTURE. Attached to the response
-            # by the step-14 arm below.
-            polarity_warnings.extend(
-                {
-                    'task_id': tid,
-                    'name': f.check_name,
-                    'code': f.code,
-                    'severity': f.severity,
-                    'message': f.message,
-                }
-                for f in findings
-            )
+            if verdict.rejection is not None:
+                return verdict.rejection
+            polarity_warnings.extend(verdict.warnings)
 
         agent_id, _ = _resolve_identity(agent_id, None, ctx)
         result = await task_interceptor.set_task_status(
@@ -11264,19 +11244,9 @@ def create_mcp_server(
                 action_required = stamping_action_required(manifest_report)
                 if action_required:
                     result['manifest_stamping_action_required'] = action_required
-        # Non-blocking half of the polarity gate (task 3500), attached in the
-        # same CONDITIONAL shape as `manifest_stamping` directly above: only
-        # when non-empty, so a clean batch's response is byte-identical to the
-        # pre-gate one (several tests in test_task_tools.py assert
-        # `result == {'success': True}` exactly).
-        #
-        # Everything reaching this list has ALREADY been decided not to block:
-        # a 'warn' is undecidable at authoring time, and an 'errored' is an
-        # availability failure — git missing, root not a repo, ref
-        # unresolvable. An unevaluable check degrades toward the PRE-GATE
-        # status quo (the task commits; its dependent dispatches ungated),
-        # never toward the wedge this gate exists to prevent — but it is
-        # reported here rather than dropped, so it is never a silent pass.
+        # The polarity gate's non-blocking findings, attached only when
+        # non-empty, like `manifest_stamping` above, so a clean batch's
+        # response is unchanged.
         if polarity_warnings and isinstance(result, dict):
             result['delivered_check_warnings'] = polarity_warnings
         return result
@@ -11318,6 +11288,11 @@ def create_mcp_server(
         ``prompt`` is legacy: it routes through the LLM-driven Taskmaster
         path which can drift on re-rewrite. It will be removed once the
         sqlite cutover is complete.
+
+        The ``metadata.delivered_checks`` entries a write introduces or changes
+        pass the delivered_check polarity gate first, except on a done or
+        cancelled task (``DeliveredCheckPolarityViolation``, or
+        ``delivered_check_warnings``; ``docs/task-authoring.md`` §3.3).
 
         A call that supplies none of ``prompt``, ``metadata``, ``title``,
         ``description``, ``details``, ``priority`` or ``dependencies`` is
@@ -11485,6 +11460,14 @@ def create_mcp_server(
         _dc_err = delivered_checks_error(metadata)
         if _dc_err is not None:
             return _dc_err
+        _polarity = await gate_update(
+            metadata,
+            task_id=id,
+            project_root=project_root,
+            read_task=lambda: task_interceptor.get_task(id, project_root, tag),
+        )
+        if _polarity.rejection is not None:
+            return _polarity.rejection
 
         # Enumeration liveness gate (task 3056), update half: see the matching
         # submit_task call site and enumeration_guard's module docstring.
@@ -11523,7 +11506,7 @@ def create_mcp_server(
         )
         if _enumeration.stats is not None and interceptor_write_succeeded(result):
             result['enumeration_liveness'] = _enumeration.stats
-        return result
+        return with_polarity_warnings(result, _polarity)
 
     @mcp.tool()
     @mcp_tool_errors()
