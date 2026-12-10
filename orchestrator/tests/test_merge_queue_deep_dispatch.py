@@ -982,6 +982,13 @@ class TestRunInflightVerifyChainRedirect:
         seeds ``_verify_frontier_depth()`` so the ``chain_items`` arithmetic is
         exercised with a non-zero frontier rather than only at the origin.
         """
+        *scene, _links = await self._fixture_and_links(git_repo, chain_cap=chain_cap, frontier=frontier)
+        return tuple(scene)
+
+    async def _fixture_and_links(
+        self, git_repo: Path, *, chain_cap: int = 6, frontier: int = 0,
+    ):
+        """:meth:`_fixture`'s scene, then the buffered link requests by task id."""
         git_ops = _make_git_ops(git_repo, size=2)
         config = _make_config(git_repo, chain_cap=chain_cap)
         await _create_branch_editing(git_repo, 'task/101', 'a.txt', 'edit-101\n')
@@ -989,9 +996,8 @@ class TestRunInflightVerifyChainRedirect:
             await _create_branch_editing(git_repo, f'task/{tid}', fn, f'edit-{tid}\n')
         head = await _merge_commit_off_main(git_repo, 'task/101', '101')
         worker = _make_worker(git_ops)
-        worker._intake.replace_lane('normal', [
-            _make_req(tid, tid, config, git_repo) for tid in ('102', '103')
-        ])
+        links = {tid: _make_req(tid, tid, config, git_repo) for tid in ('102', '103')}
+        worker._intake.replace_lane('normal', list(links.values()))
         _seed_frontier(worker, frontier)
         item = _make_item(
             _make_req('101', '101', config, git_repo), head,
@@ -1000,7 +1006,7 @@ class TestRunInflightVerifyChainRedirect:
         placement = await place_and_build(worker, item)
         chain = placement.chain
         assert chain is not None and len(chain.links) == 2, 'fixture must build a chain'
-        return git_ops, worker, item, chain, head, _placed_facts(placement)
+        return git_ops, worker, item, chain, head, _placed_facts(placement), links
 
     async def test_verifies_the_chain_tip_inside_the_chain_lane(
         self, git_repo: Path, monkeypatch,
@@ -1320,16 +1326,15 @@ class TestRunInflightVerifyChainRedirect:
         buffered where they are: what holds a member off chains is its request
         being alone (merge_lane/batch_state.py), and a requeue keeps the request.
         """
-        git_ops, worker, item, chain, head, _facts = await self._fixture(git_repo)
+        git_ops, worker, item, chain, head, _facts, links = await self._fixture_and_links(git_repo)
         config = item.request.config
         _spy_post_merge_verify(monkeypatch, outcome=_fail_verify_result())
         await worker.verify_dispatch.run_inflight_verify(item, _local_lease(), chain=chain)
 
         built = _spy_build_chain(monkeypatch, passthrough=True)
         cancelled_tid, verified_tid = (tid for tid, _mc in chain.links)
-        buffered = {req.task_id: req for req in worker._intake.buffered('normal')}
         members = {
-            tid: _make_item(buffered[tid], head, _ephemeral_merge_wt(git_ops, f'alone-{tid}'))
+            tid: _make_item(links[tid], head, _ephemeral_merge_wt(git_ops, f'alone-{tid}'))
             for tid in (cancelled_tid, verified_tid)
         }
         for member in (item, *members.values()):
