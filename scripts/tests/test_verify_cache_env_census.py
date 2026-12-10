@@ -106,8 +106,9 @@ class TestCensusRecordStore:
         host = _result(taken_at=T0 - timedelta(days=3), switch=False, not_yet=(('alpha', 'timed out'),))
         record = _record(_result(), hosts={'laptop': host})
         store.write(record)
-        assert store.newest() == record
-        assert store.newest().hosts['laptop'] == host  # type: ignore[union-attr]
+        read = store.newest()
+        assert read == record
+        assert read is not None and read.hosts['laptop'] == host
 
     def test_newest_and_previous_by_taken_at(self, store: census.CensusStore) -> None:
         assert store.newest() is None
