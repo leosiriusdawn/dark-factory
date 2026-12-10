@@ -331,10 +331,39 @@ def _input_signature(tool_input: Any) -> str:
     could collapse two distinct long inputs onto the same prefix and
     produce a false-positive retry-loop group.
     """
+    return _canonical_signature(tool_input)
+
+
+def _canonical_signature(value: Any) -> str:
+    """Canonical, untruncated string form of any JSON-ish value: sorted-key
+    JSON, falling back to ``str`` for a value JSON cannot encode."""
     try:
-        return json.dumps(tool_input, sort_keys=True)
+        return json.dumps(value, sort_keys=True)
     except TypeError:
-        return str(tool_input)
+        return str(value)
+
+
+def _result_signatures_by_tool_use_id(
+    records: list[dict[str, Any]],
+) -> dict[str, str]:
+    """Map each tool_result's ``tool_use_id`` to the canonical signature of
+    its content. A result with no id is skipped, so an id-less result can
+    never join an id-less attempt."""
+    signatures = {}
+    for record in records:
+        if record.get('type') != 'user':
+            continue
+        content = message_content(record)
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict) or block.get('type') != 'tool_result':
+                continue
+            tool_use_id = block.get('tool_use_id')
+            if tool_use_id is None:
+                continue
+            signatures[tool_use_id] = _canonical_signature(block.get('content'))
+    return signatures
 
 
 def find_retry_loops(
@@ -381,6 +410,14 @@ def find_retry_loops(
     holds -- the same contract and the same resolver
     (:func:`_neighborhoods_to_partition`) as :func:`iter_genuine_errors`
     and :func:`iter_designed_outcomes`.
+
+    ``distinct_result_count`` is the number of DISTINCT canonical
+    tool_result contents among the group's calls, joined on the same
+    ``tool_use_id`` (a call with no id or no result contributes nothing).
+    It separates a re-read that observed change -- e.g. a verify-after-write
+    read-back -- from an unchanged retry, which task 5968 traced as the
+    source of a false "repeated the same query" census sighting. Like the
+    designed-outcome count it annotates, never suppresses.
     """
     # `str | None` in the key, not `str`: _iter_tool_use_blocks selects on
     # `type == 'tool_use'` only, so a malformed block with no 'name' yields a
@@ -410,10 +447,17 @@ def find_retry_loops(
         if n['designed_outcome'] is not None and n['tool_use_id'] is not None
     }
 
+    results_by_id = _result_signatures_by_tool_use_id(records)
+
     loops = []
     for (name, signature), members in groups.items():
         if len(members) < RETRY_MIN:
             continue
+        distinct_results = {
+            results_by_id[tool_use_id]
+            for _index, tool_use_id in members
+            if tool_use_id in results_by_id
+        }
         designed_count = 0
         pairs: list[tuple[int | None, str]] = []
         seen: set[tuple[int | None, str]] = set()
@@ -433,6 +477,7 @@ def find_retry_loops(
             'indices': [index for index, _id in members],
             'designed_outcome_count': designed_count,
             'designed_outcomes': pairs,
+            'distinct_result_count': len(distinct_results),
         })
     return loops
 
