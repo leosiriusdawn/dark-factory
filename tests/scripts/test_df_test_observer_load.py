@@ -16,7 +16,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Collection
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import CodeType
 from typing import Any
 
@@ -28,15 +28,15 @@ import df_observation_file
 import df_pytest_interception as interception
 import df_test_observer
 import df_verify_cache_plugin
-from df_test_observer import (
+from df_access_classes import Access, PathAccess, PathAccessKind
+from df_observation_file import (
     DynamicImport,
-    ItemTrace,
-    LoadRecord,
+    LoadObservation,
     ModuleOwner,
-    NotObserving,
-    Observer,
     PackageOwner,
+    TestObservation,
 )
+from df_test_observer import NotObserving, Observer
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -45,17 +45,17 @@ def inner(pytester: pytest.Pytester) -> pytest.Pytester:
     return prepare(pytester)
 
 
-def _loads_of(loads: Collection[LoadRecord], path: str) -> list[LoadRecord]:
+def _loads_of(loads: Collection[LoadObservation], path: str) -> list[LoadObservation]:
     return [record for record in loads if isinstance(record.owner, ModuleOwner) and record.owner.path == path]
 
 
-def _the_load_of(loads: Collection[LoadRecord], path: str) -> LoadRecord:
+def _the_load_of(loads: Collection[LoadObservation], path: str) -> LoadObservation:
     found = _loads_of(loads, path)
     assert len(found) == 1, (path, [record.owner for record in loads])
     return found[0]
 
 
-def _object_id(record: LoadRecord) -> str | None:
+def _object_id(record: LoadObservation) -> str | None:
     owner = record.owner
     assert isinstance(owner, ModuleOwner), owner
     return owner.object_id
@@ -346,6 +346,7 @@ import os
 
 os.listdir({listed!r})
 os.path.exists({probed!r})
+os.listdir(os.curdir)
 '''
 
 _THREADED = '''\
@@ -374,8 +375,16 @@ def test_lazy():
 '''
 
 
-def _calls(record: LoadRecord) -> list[interception.Call]:
-    return [access.call for access in record.accesses]
+def _accesses(record: LoadObservation) -> list[Access]:
+    return [observed.access for observed in record.accesses]
+
+
+def _listing(path: str) -> PathAccess:
+    return PathAccess(PurePosixPath(path), PathAccessKind.LISTING, True)
+
+
+def _probe(path: str, found: bool) -> PathAccess:
+    return PathAccess(PurePosixPath(path), PathAccessKind.PROBE, found)
 
 
 class TestAnAccessDuringALoadIsTheModules:
@@ -392,32 +401,32 @@ class TestAnAccessDuringALoadIsTheModules:
             'test_inner': _ACCESSING_TESTS.format(listed=dirs['in_test']),
         })
 
-    def test_a_modules_listing_and_probe_are_its_own_with_the_working_directory(
-        self, collector: Collector, dirs: dict[str, str],
-    ) -> None:
+    def test_a_modules_listing_and_probe_are_its_own(self, collector: Collector, dirs: dict[str, str]) -> None:
         lister = _the_load_of(collector.loads, 'pkg/lister.py')
-        assert interception.Listing(dirs['at_load']) in _calls(lister)
-        assert interception.Probe(dirs['probed']) in _calls(lister)
-        assert {access.cwd for access in lister.accesses} == {os.getcwd()}
+        assert _listing(dirs['at_load']) in _accesses(lister)
+        assert _probe(dirs['probed'], False) in _accesses(lister)
+
+    def test_a_relative_listing_at_load_is_anchored_at_the_working_directory(self, collector: Collector) -> None:
+        assert _listing(os.getcwd()) in _accesses(_the_load_of(collector.loads, 'pkg/lister.py'))
 
     def test_a_thread_started_by_a_load_is_not_the_load(self, collector: Collector, dirs: dict[str, str]) -> None:
         assert ('pkg/threaded.py', '<module>') in names(_the_load_of(collector.loads, 'pkg/threaded.py').functions)
         for record in collector.loads:
-            assert interception.Listing(dirs['in_thread']) not in _calls(record), record.owner
+            assert _listing(dirs['in_thread']) not in _accesses(record), record.owner
 
     def test_a_tests_own_listing_is_in_no_load(self, collector: Collector, dirs: dict[str, str]) -> None:
         for record in collector.loads:
-            assert interception.Listing(dirs['in_test']) not in _calls(record), record.owner
+            assert _listing(dirs['in_test']) not in _accesses(record), record.owner
 
 
-def test_the_observer_opens_nothing_for_a_load_during_a_test(inner: pytest.Pytester) -> None:
+def test_the_observer_opens_nothing_during_a_test_that_loads_a_module(inner: pytest.Pytester) -> None:
     listed = os.fspath(inner.mkdir('at_load'))
     collector = observe(inner, 1, **{
         'pkg/lister': _LISTER.format(listed=listed, probed=listed), 'test_inner': _LAZILY_ACCESSING_TESTS,
     })
     lister = _the_load_of(collector.loads, 'pkg/lister.py')
     assert lister.triggered_in == 'test_inner.py::test_lazy'
-    assert interception.Listing(listed) in _calls(lister)
+    assert _listing(listed) in _accesses(lister)
     assert collector.observer_calls == []
 
 
@@ -483,7 +492,7 @@ def _site(tmp_path_factory: pytest.TempPathFactory, inner: pytest.Pytester, **so
     return site
 
 
-def _owned_by(loads: Collection[LoadRecord], owner: object) -> list[LoadRecord]:
+def _owned_by(loads: Collection[LoadObservation], owner: object) -> list[LoadObservation]:
     return [record for record in loads if record.owner == owner]
 
 
@@ -510,8 +519,8 @@ class TestALibrarysWorkIsThePackages:
     def test_the_root_listing_is_the_packages_whichever_file_loaded_it(self, run: tuple[Collector, dict[str, str]]) -> None:
         collector, paths = run
         [extpkg] = _owned_by(collector.loads, PackageOwner('extpkg'))
-        assert interception.Listing(paths['root']) in _calls(extpkg)
-        assert interception.Listing(paths['later']) in _calls(extpkg)
+        assert _listing(paths['root']) in _accesses(extpkg)
+        assert _listing(paths['later']) in _accesses(extpkg)
         assert extpkg.triggered_in == df_test_observer.COLLECTION
 
     def test_a_library_loaded_by_a_library_has_no_record_of_its_own(self, run: tuple[Collector, dict[str, str]]) -> None:
@@ -522,13 +531,13 @@ class TestALibrarysWorkIsThePackages:
         collector, paths = run
         plugin = _the_load_of(collector.loads, 'pkg/plugin.py')
         [extpkg] = _owned_by(collector.loads, PackageOwner('extpkg'))
-        assert interception.Probe(paths['probed']) in _calls(plugin)
-        assert interception.Probe(paths['probed']) not in _calls(extpkg)
+        assert _probe(paths['probed'], False) in _accesses(plugin)
+        assert _probe(paths['probed'], False) not in _accesses(extpkg)
 
     def test_no_test_file_holds_the_root_listing(self, run: tuple[Collector, dict[str, str]]) -> None:
         collector, paths = run
         for path in ('test_d.py', 'test_e.py'):
-            assert interception.Listing(paths['root']) not in _calls(_the_load_of(collector.loads, path))
+            assert _listing(paths['root']) not in _accesses(_the_load_of(collector.loads, path))
 
 
 def test_a_library_loaded_during_a_test_names_the_test(inner: pytest.Pytester, tmp_path_factory: pytest.TempPathFactory) -> None:
@@ -537,7 +546,7 @@ def test_a_library_loaded_during_a_test_names_the_test(inner: pytest.Pytester, t
     collector = observe(inner, 1, test_inner=_IMPORTS_EXTLAZY_LAZILY)
     [extlazy] = _owned_by(collector.loads, PackageOwner('extlazy'))
     assert extlazy.triggered_in == 'test_inner.py::test_lazy'
-    assert interception.Listing(listed) in _calls(extlazy)
+    assert _listing(listed) in _accesses(extlazy)
 
 
 _STARTING_CONFTEST = '''\
@@ -614,7 +623,7 @@ class _StartedByTheConftest:
         self.started: object = None
         self.registered: object = None
         self.codes: list[CodeType] = []
-        self.loads: tuple[LoadRecord, ...] = ()
+        self.loads: tuple[LoadObservation, ...] = ()
 
     def pytest_sessionfinish(self, session: pytest.Session) -> None:
         conftest = sys.modules['conftest']
@@ -861,7 +870,7 @@ def imports_relatively():
 
 class TestWhatATestLoadedAndImportedDynamically:
     @pytest.fixture
-    def items(self, inner: pytest.Pytester, tmp_path_factory: pytest.TempPathFactory) -> dict[str, ItemTrace]:
+    def items(self, inner: pytest.Pytester, tmp_path_factory: pytest.TempPathFactory) -> dict[str, TestObservation]:
         _site(tmp_path_factory, inner, **{'extlazy2/__init__.py': _MODULE})
         collector = observe(inner, 5, **{
             **{f'pkg/{name}': _MODULE for name in ('dyn', 'other', 'lazy2', 'at_collection')},
@@ -869,30 +878,30 @@ class TestWhatATestLoadedAndImportedDynamically:
         })
         return {nodeid.removeprefix('test_inner.py::'): item for nodeid, item in collector.items.items()}
 
-    def test_what_import_module_and_dunder_import_returned_is_the_tests(self, items: dict[str, ItemTrace]) -> None:
+    def test_what_import_module_and_dunder_import_returned_is_the_tests(self, items: dict[str, TestObservation]) -> None:
         assert {
             DynamicImport('pkg.dyn', 'pkg/dyn.py'), DynamicImport('pkg.other', 'pkg/other.py'), DynamicImport('json', None),
         } <= set(items['test_dynamic'].dynamic_imports)
 
-    def test_each_route_names_the_module_the_name_resolved_to(self, items: dict[str, ItemTrace]) -> None:
+    def test_each_route_names_the_module_the_name_resolved_to(self, items: dict[str, TestObservation]) -> None:
         resolved = DynamicImport(os.path.__name__, None)
         assert items['test_by_another_modules_name'].dynamic_imports == (resolved, resolved)
 
-    def test_a_relative_dunder_import_is_not_named_by_its_bare_name(self, items: dict[str, ItemTrace]) -> None:
+    def test_a_relative_dunder_import_is_not_named_by_its_bare_name(self, items: dict[str, TestObservation]) -> None:
         assert 'dyn' not in {imported.name for imported in items['test_relative'].dynamic_imports}
 
-    def test_an_import_statement_is_not_dynamic(self, items: dict[str, ItemTrace]) -> None:
+    def test_an_import_statement_is_not_dynamic(self, items: dict[str, TestObservation]) -> None:
         assert items['test_plain'].dynamic_imports == ()
         assert items['test_lazy'].dynamic_imports == ()
 
-    def test_the_loads_a_test_started_are_its_in_start_order(self, items: dict[str, ItemTrace]) -> None:
+    def test_the_loads_a_test_started_are_its_in_start_order(self, items: dict[str, TestObservation]) -> None:
         assert {'pkg.dyn', 'pkg.other'} <= set(items['test_dynamic'].loads_started)
         assert [name for name in items['test_lazy'].loads_started if name in ('pkg.lazy2', 'extlazy2')] == ['pkg.lazy2', 'extlazy2']
 
-    def test_importing_a_loaded_module_starts_no_load(self, items: dict[str, ItemTrace]) -> None:
+    def test_importing_a_loaded_module_starts_no_load(self, items: dict[str, TestObservation]) -> None:
         assert items['test_plain'].loads_started == ()
 
-    def test_an_import_at_collection_is_in_no_item(self, items: dict[str, ItemTrace]) -> None:
+    def test_an_import_at_collection_is_in_no_item(self, items: dict[str, TestObservation]) -> None:
         for item in items.values():
             assert 'pkg.at_collection' not in item.loads_started
             assert 'pkg.at_collection' not in {imported.name for imported in item.dynamic_imports}

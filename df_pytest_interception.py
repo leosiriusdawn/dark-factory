@@ -408,7 +408,8 @@ class _Registry:
 _REGISTRY = _Registry()
 
 
-_ENTRY_POINT_WRAPPERS: set[CodeType] = set()
+#: Keyed by identity: equal code objects from two files stay two, and only the declared one is a wrapper.
+_ENTRY_POINT_WRAPPERS: dict[int, CodeType] = {}
 
 _Wrapper = TypeVar('_Wrapper', bound=Callable[..., Any])
 
@@ -417,12 +418,13 @@ def entry_point_wrapper(wrapper: _Wrapper) -> _Wrapper:
     """Declare *wrapper* a function that calls an intercepted entry point on its caller's behalf,
     as a test guard's wrapper does, so a frame running it is not where the call was made. The
     declaration is by code object: every closure of the same def is declared with it."""
-    _ENTRY_POINT_WRAPPERS.add(wrapper.__code__)
+    code = wrapper.__code__
+    _ENTRY_POINT_WRAPPERS[id(code)] = code
     return wrapper
 
 
 def is_entry_point_wrapper(code: CodeType) -> bool:
-    return code in _ENTRY_POINT_WRAPPERS
+    return _ENTRY_POINT_WRAPPERS.get(id(code)) is code
 
 
 def listen(kinds: Collection[type[Call]], listener: Listener) -> Callable[[], None]:
