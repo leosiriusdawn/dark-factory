@@ -3,8 +3,8 @@ imported is recorded under the module or package that did it, and every record i
 (plans/verify-result-cache-prd-a7-per-test.md, leaf O3: rows 30 and 31, I16).
 
 Like test_df_test_observer.py, every case drives an in-process inner pytest session
-(``pytester.runpytest_inprocess``) with the inner tree as the repository, so the module
-stays on the gate. The plugin's own start at import is seen in a fresh ``python -c`` child,
+(``pytester.runpytest_inprocess``, through ``df_test_observer_fixture``) with the inner tree as
+the repository, so the module stays on the gate. The plugin's own start at import is seen in a fresh ``python -c`` child,
 the only process where importing it is not already done.
 """
 from __future__ import annotations
@@ -16,10 +16,11 @@ import subprocess
 import sys
 from collections.abc import Collection
 from pathlib import Path
-from types import CodeType, FrameType
+from types import CodeType
 from typing import Any
 
 import pytest
+from df_test_observer_fixture import Collector, names, observe, prepare
 
 import df_access_classes
 import df_pytest_interception as interception
@@ -27,7 +28,6 @@ import df_test_observer
 import df_verify_cache_plugin
 from df_test_observer import (
     DynamicImport,
-    FunctionId,
     ItemTrace,
     LoadRecord,
     ModuleOwner,
@@ -38,57 +38,9 @@ from df_test_observer import (
 
 pytestmark = pytest.mark.medium
 
-_INI = '[pytest]\nasyncio_default_fixture_loop_scope = function\n'
-_GUARDED_KINDS = (interception.Read, interception.Probe, interception.Stat, interception.Listing, interception.Spawn)
-
-
-class _Collector:
-    """Arms the observer in the inner session, keeps what it delivered by the session's end, and
-    records every file or process call a frame of the observer made after it was armed (I14)."""
-
-    def __init__(self, repo_root: Path) -> None:
-        self.repo_root = repo_root
-        self.started: Observer | NotObserving | None = None
-        self.items: dict[str, ItemTrace] = {}
-        self.loads: tuple[LoadRecord, ...] = ()
-        self.observer_calls: list[interception.Call] = []
-        self.registered: object = None
-
-    def pytest_configure(self, config: pytest.Config) -> None:
-        self.started = df_test_observer.arm(config, self.repo_root)
-        config.add_cleanup(interception.listen(_GUARDED_KINDS, self._on_call))
-
-    def pytest_sessionfinish(self, session: pytest.Session) -> None:
-        self.registered = session.config.pluginmanager.get_plugin(df_test_observer.PLUGIN_NAME)
-        if isinstance(self.started, Observer):
-            self.items = {record.nodeid: record for record in self.started.take()}
-            self.loads = self.started.take_loads()
-
-    def _on_call(self, call: interception.Call, frame: FrameType | None) -> None:
-        while frame is not None:
-            if frame.f_code.co_filename == df_test_observer.__file__:
-                self.observer_calls.append(call)
-                return
-            frame = frame.f_back
-
-
 @pytest.fixture
 def inner(pytester: pytest.Pytester) -> pytest.Pytester:
-    pytester.makeini(_INI)
-    pytester.syspathinsert()
-    pytester.mkpydir('pkg')
-    return pytester
-
-
-def _observe(inner: pytest.Pytester, passed: int, **files: str) -> _Collector:
-    inner.makepyfile(**files)
-    collector = _Collector(inner.path)
-    inner.runpytest_inprocess(plugins=[collector]).assert_outcomes(passed=passed)
-    return collector
-
-
-def _names(functions: Collection[FunctionId]) -> set[tuple[str, str]]:
-    return {(function.path, function.qualname) for function in functions}
+    return prepare(pytester)
 
 
 def _loads_of(loads: Collection[LoadRecord], path: str) -> list[LoadRecord]:
@@ -187,38 +139,38 @@ def test_one():
 
 class TestAFirstPartyModulesLoadIsItsOwn:
     @pytest.fixture
-    def collector(self, inner: pytest.Pytester) -> _Collector:
-        return _observe(inner, 2, **{
+    def collector(self, inner: pytest.Pytester) -> Collector:
+        return observe(inner, 2, **{
             'pkg/shared': _SHARED, 'pkg/a': _A, 'pkg/b': _B, 'pkg/lazy': _LAZY, 'test_inner': _LOADING_TESTS,
         })
 
-    def test_each_loaded_module_has_one_record_of_its_own(self, collector: _Collector) -> None:
+    def test_each_loaded_module_has_one_record_of_its_own(self, collector: Collector) -> None:
         for path in ('pkg/a.py', 'pkg/b.py', 'pkg/lazy.py', 'test_inner.py'):
             _the_load_of(collector.loads, path)
 
-    def test_a_nested_load_is_the_nested_modules_and_not_its_importers(self, collector: _Collector) -> None:
-        b = _names(_the_load_of(collector.loads, 'pkg/b.py').functions)
-        a = _names(_the_load_of(collector.loads, 'pkg/a.py').functions)
+    def test_a_nested_load_is_the_nested_modules_and_not_its_importers(self, collector: Collector) -> None:
+        b = names(_the_load_of(collector.loads, 'pkg/b.py').functions)
+        a = names(_the_load_of(collector.loads, 'pkg/a.py').functions)
         assert {('pkg/b.py', 'b_only'), ('pkg/shared.py', 'shared')} <= b
         assert {('pkg/a.py', 'a_only'), ('pkg/shared.py', 'shared')} <= a
         assert not {('pkg/b.py', 'b_only'), ('pkg/b.py', '<module>')} & a
 
-    def test_loads_at_collection_say_so(self, collector: _Collector) -> None:
+    def test_loads_at_collection_say_so(self, collector: Collector) -> None:
         for path in ('pkg/a.py', 'pkg/b.py', 'test_inner.py'):
             assert _the_load_of(collector.loads, path).triggered_in == df_test_observer.COLLECTION
         assert df_test_observer.COLLECTION == 'collection'
 
-    def test_a_load_during_a_test_names_the_test_and_its_work_is_not_the_tests(self, collector: _Collector) -> None:
+    def test_a_load_during_a_test_names_the_test_and_its_work_is_not_the_tests(self, collector: Collector) -> None:
         lazy = _the_load_of(collector.loads, 'pkg/lazy.py')
         assert lazy.triggered_in == 'test_inner.py::test_lazy'
-        assert ('pkg/lazy.py', 'lazy_work') in _names(lazy.functions)
-        assert ('pkg/lazy.py', 'lazy_work') not in _names(collector.items['test_inner.py::test_lazy'].functions)
+        assert ('pkg/lazy.py', 'lazy_work') in names(lazy.functions)
+        assert ('pkg/lazy.py', 'lazy_work') not in names(collector.items['test_inner.py::test_lazy'].functions)
 
 
 def test_a_load_that_raises_ends_where_it_raised(inner: pytest.Pytester) -> None:
-    collector = _observe(inner, 1, **{'pkg/broken': _BROKEN, 'test_inner': _SURVIVING_A_BROKEN_IMPORT})
-    broken = _names(_the_load_of(collector.loads, 'pkg/broken.py').functions)
-    importer = _names(_the_load_of(collector.loads, 'test_inner.py').functions)
+    collector = observe(inner, 1, **{'pkg/broken': _BROKEN, 'test_inner': _SURVIVING_A_BROKEN_IMPORT})
+    broken = names(_the_load_of(collector.loads, 'pkg/broken.py').functions)
+    importer = names(_the_load_of(collector.loads, 'test_inner.py').functions)
     assert ('pkg/broken.py', 'before_raising') in broken
     assert ('test_inner.py', 'after_broken') in importer
     assert ('test_inner.py', 'after_broken') not in broken
@@ -285,30 +237,30 @@ class TestOnlyAModulesOwnBodyIsALoad:
     module's spec, as dataclasses and doctest do, and is not a load of the module."""
 
     @pytest.fixture
-    def collector(self, inner: pytest.Pytester) -> _Collector:
-        return _observe(inner, 5, **{
+    def collector(self, inner: pytest.Pytester) -> Collector:
+        return observe(inner, 5, **{
             'pkg/fx': _USED, 'pkg/dc': _DATACLASS_AT_LOAD, 'test_inner': _CODE_RUN_WITH_A_MODULES_GLOBALS,
         })
 
-    def test_a_module_body_that_defines_a_dataclass_is_one_load_of_its_own(self, collector: _Collector) -> None:
-        assert ('pkg/dc.py', 'dc_work') in _names(_the_load_of(collector.loads, 'pkg/dc.py').functions)
+    def test_a_module_body_that_defines_a_dataclass_is_one_load_of_its_own(self, collector: Collector) -> None:
+        assert ('pkg/dc.py', 'dc_work') in names(_the_load_of(collector.loads, 'pkg/dc.py').functions)
         assert _owned_by(collector.loads, PackageOwner('pkg')) == []
         assert _owned_by(collector.loads, PackageOwner('test_inner')) == []
 
     @pytest.mark.parametrize('nodeid', [
         'test_inner.py::test_exec_in_globals', 'test_inner.py::test_eval_in_globals', 'test_inner.py::test_a_doctest_example',
     ])
-    def test_code_run_with_a_modules_globals_is_the_tests(self, collector: _Collector, nodeid: str) -> None:
-        assert ('pkg/fx.py', 'used') in _names(collector.items[nodeid].functions)
+    def test_code_run_with_a_modules_globals_is_the_tests(self, collector: Collector, nodeid: str) -> None:
+        assert ('pkg/fx.py', 'used') in names(collector.items[nodeid].functions)
         assert collector.items[nodeid].loads_started == ()
         assert [record for record in collector.loads if record.triggered_in == nodeid] == []
 
-    def test_a_local_dataclass_starts_no_load(self, collector: _Collector) -> None:
+    def test_a_local_dataclass_starts_no_load(self, collector: Collector) -> None:
         nodeid = 'test_inner.py::test_local_dataclass'
         assert collector.items[nodeid].loads_started == ()
         assert [record for record in collector.loads if record.triggered_in == nodeid] == []
 
-    def test_a_frozen_stdlib_module_is_still_a_load(self, collector: _Collector) -> None:
+    def test_a_frozen_stdlib_module_is_still_a_load(self, collector: Collector) -> None:
         """The package's body returns before its submodule's starts, so each is a package load."""
         nodeid = 'test_inner.py::test_frozen_stdlib_load'
         started = collector.items[nodeid].loads_started
@@ -350,19 +302,19 @@ class TestEveryRecordOfOneContentIsKept:
     """I16: a record per load, kept beside every other record of the same file content."""
 
     @pytest.fixture
-    def collector(self, inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> _Collector:
+    def collector(self, inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> Collector:
         monkeypatch.delenv('PYTEST_XDIST_WORKER', raising=False)
-        return _observe(inner, 3, **{
+        return observe(inner, 3, **{
             'pkg/mod': _TWIN_BODY, 'pkg/twin': _TWIN_BODY, 'pkg/gone': _TWIN_BODY, 'test_inner': _RELOADING_TESTS,
         })
 
-    def test_a_reload_is_a_second_record_kept_beside_the_first(self, collector: _Collector) -> None:
+    def test_a_reload_is_a_second_record_kept_beside_the_first(self, collector: Collector) -> None:
         mods = _loads_of(collector.loads, 'pkg/mod.py')
         assert [record.triggered_in for record in mods] == [df_test_observer.COLLECTION, 'test_inner.py::test_reload']
         for record in mods:
-            assert ('pkg/mod.py', 'helper') in _names(record.functions)
+            assert ('pkg/mod.py', 'helper') in names(record.functions)
 
-    def test_the_object_id_is_gits_blob_id_of_the_file(self, collector: _Collector, inner: pytest.Pytester) -> None:
+    def test_the_object_id_is_gits_blob_id_of_the_file(self, collector: Collector, inner: pytest.Pytester) -> None:
         blob_id = subprocess.run(
             ['git', 'hash-object', 'pkg/mod.py'], cwd=inner.path, capture_output=True, text=True, check=True,
         ).stdout.strip()
@@ -372,17 +324,17 @@ class TestEveryRecordOfOneContentIsKept:
         assert _object_id(twin) == blob_id
         assert twin.owner != mods[0].owner
 
-    def test_a_file_gone_by_the_take_has_no_object_id(self, collector: _Collector) -> None:
+    def test_a_file_gone_by_the_take_has_no_object_id(self, collector: Collector) -> None:
         assert _object_id(_the_load_of(collector.loads, 'pkg/gone.py')) is None
 
-    def test_outside_xdist_the_worker_is_master(self, collector: _Collector) -> None:
+    def test_outside_xdist_the_worker_is_master(self, collector: Collector) -> None:
         assert collector.loads
         assert {record.worker for record in collector.loads} == {'master'}
 
 
 def test_under_xdist_the_worker_is_the_workers_id(inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv('PYTEST_XDIST_WORKER', 'gw7')
-    collector = _observe(inner, 2, **{'pkg/shared': _SHARED, 'pkg/a': _A, 'pkg/b': _B, 'pkg/lazy': _LAZY, 'test_inner': _LOADING_TESTS})
+    collector = observe(inner, 2, **{'pkg/shared': _SHARED, 'pkg/a': _A, 'pkg/b': _B, 'pkg/lazy': _LAZY, 'test_inner': _LOADING_TESTS})
     assert collector.loads
     assert {record.worker for record in collector.loads} == {'gw7'}
 
@@ -431,34 +383,34 @@ class TestAnAccessDuringALoadIsTheModules:
         return {**made, 'probed': os.fspath(inner.path / 'probed')}
 
     @pytest.fixture
-    def collector(self, inner: pytest.Pytester, dirs: dict[str, str]) -> _Collector:
-        return _observe(inner, 1, **{
+    def collector(self, inner: pytest.Pytester, dirs: dict[str, str]) -> Collector:
+        return observe(inner, 1, **{
             'pkg/lister': _LISTER.format(listed=dirs['at_load'], probed=dirs['probed']),
             'pkg/threaded': _THREADED.format(listed=dirs['in_thread']),
             'test_inner': _ACCESSING_TESTS.format(listed=dirs['in_test']),
         })
 
     def test_a_modules_listing_and_probe_are_its_own_with_the_working_directory(
-        self, collector: _Collector, dirs: dict[str, str],
+        self, collector: Collector, dirs: dict[str, str],
     ) -> None:
         lister = _the_load_of(collector.loads, 'pkg/lister.py')
         assert interception.Listing(dirs['at_load']) in _calls(lister)
         assert interception.Probe(dirs['probed']) in _calls(lister)
         assert {access.cwd for access in lister.accesses} == {os.getcwd()}
 
-    def test_a_thread_started_by_a_load_is_not_the_load(self, collector: _Collector, dirs: dict[str, str]) -> None:
-        assert ('pkg/threaded.py', '<module>') in _names(_the_load_of(collector.loads, 'pkg/threaded.py').functions)
+    def test_a_thread_started_by_a_load_is_not_the_load(self, collector: Collector, dirs: dict[str, str]) -> None:
+        assert ('pkg/threaded.py', '<module>') in names(_the_load_of(collector.loads, 'pkg/threaded.py').functions)
         for record in collector.loads:
             assert interception.Listing(dirs['in_thread']) not in _calls(record), record.owner
 
-    def test_a_tests_own_listing_is_in_no_load(self, collector: _Collector, dirs: dict[str, str]) -> None:
+    def test_a_tests_own_listing_is_in_no_load(self, collector: Collector, dirs: dict[str, str]) -> None:
         for record in collector.loads:
             assert interception.Listing(dirs['in_test']) not in _calls(record), record.owner
 
 
 def test_the_observer_opens_nothing_for_a_load_during_a_test(inner: pytest.Pytester) -> None:
     listed = os.fspath(inner.mkdir('at_load'))
-    collector = _observe(inner, 1, **{
+    collector = observe(inner, 1, **{
         'pkg/lister': _LISTER.format(listed=listed, probed=listed), 'test_inner': _LAZILY_ACCESSING_TESTS,
     })
     lister = _the_load_of(collector.loads, 'pkg/lister.py')
@@ -539,7 +491,7 @@ class TestALibrarysWorkIsThePackages:
     @pytest.fixture(params=[('test_d.py', 'test_e.py'), ('test_e.py', 'test_d.py')], ids=['d-first', 'e-first'])
     def run(
         self, request: pytest.FixtureRequest, inner: pytest.Pytester, tmp_path_factory: pytest.TempPathFactory,
-    ) -> tuple[_Collector, dict[str, str]]:
+    ) -> tuple[Collector, dict[str, str]]:
         later = os.fspath(inner.mkdir('listed_later'))
         probed = os.fspath(inner.path / 'probed')
         root = os.fspath(inner.path)
@@ -549,29 +501,29 @@ class TestALibrarysWorkIsThePackages:
             'extdep/sub.py': _EXTDEP_SUB,
         })
         inner.makepyfile(**{'pkg/plugin': _PLUGIN.format(probed=probed), 'test_d': _IMPORTS_EXTPKG, 'test_e': _IMPORTS_EXTPKG})
-        collector = _Collector(inner.path)
+        collector = Collector(inner.path)
         inner.runpytest_inprocess(*request.param, plugins=[collector]).assert_outcomes(passed=2)
         return collector, {'later': later, 'probed': probed, 'root': root}
 
-    def test_the_root_listing_is_the_packages_whichever_file_loaded_it(self, run: tuple[_Collector, dict[str, str]]) -> None:
+    def test_the_root_listing_is_the_packages_whichever_file_loaded_it(self, run: tuple[Collector, dict[str, str]]) -> None:
         collector, paths = run
         [extpkg] = _owned_by(collector.loads, PackageOwner('extpkg'))
         assert interception.Listing(paths['root']) in _calls(extpkg)
         assert interception.Listing(paths['later']) in _calls(extpkg)
         assert extpkg.triggered_in == df_test_observer.COLLECTION
 
-    def test_a_library_loaded_by_a_library_has_no_record_of_its_own(self, run: tuple[_Collector, dict[str, str]]) -> None:
+    def test_a_library_loaded_by_a_library_has_no_record_of_its_own(self, run: tuple[Collector, dict[str, str]]) -> None:
         collector, _ = run
         assert _owned_by(collector.loads, PackageOwner('extdep')) == []
 
-    def test_a_first_party_module_a_library_loads_is_its_own(self, run: tuple[_Collector, dict[str, str]]) -> None:
+    def test_a_first_party_module_a_library_loads_is_its_own(self, run: tuple[Collector, dict[str, str]]) -> None:
         collector, paths = run
         plugin = _the_load_of(collector.loads, 'pkg/plugin.py')
         [extpkg] = _owned_by(collector.loads, PackageOwner('extpkg'))
         assert interception.Probe(paths['probed']) in _calls(plugin)
         assert interception.Probe(paths['probed']) not in _calls(extpkg)
 
-    def test_no_test_file_holds_the_root_listing(self, run: tuple[_Collector, dict[str, str]]) -> None:
+    def test_no_test_file_holds_the_root_listing(self, run: tuple[Collector, dict[str, str]]) -> None:
         collector, paths = run
         for path in ('test_d.py', 'test_e.py'):
             assert interception.Listing(paths['root']) not in _calls(_the_load_of(collector.loads, path))
@@ -580,7 +532,7 @@ class TestALibrarysWorkIsThePackages:
 def test_a_library_loaded_during_a_test_names_the_test(inner: pytest.Pytester, tmp_path_factory: pytest.TempPathFactory) -> None:
     listed = os.fspath(inner.mkdir('listed'))
     _site(tmp_path_factory, inner, **{'extlazy/__init__.py': _EXTLAZY.format(listed=listed)})
-    collector = _observe(inner, 1, test_inner=_IMPORTS_EXTLAZY_LAZILY)
+    collector = observe(inner, 1, test_inner=_IMPORTS_EXTLAZY_LAZILY)
     [extlazy] = _owned_by(collector.loads, PackageOwner('extlazy'))
     assert extlazy.triggered_in == 'test_inner.py::test_lazy'
     assert interception.Listing(listed) in _calls(extlazy)
@@ -697,7 +649,7 @@ class TestWhatLoadsBeforeTheObserverIsListed:
 
     def test_the_rest_of_a_load_in_progress_at_the_start_is_recorded(self, reader: _StartedByTheConftest) -> None:
         _the_load_of(reader.loads, 'pkg/below.py')
-        assert ('conftest.py', 'conftest_tail') in _names(_the_load_of(reader.loads, 'conftest.py').functions)
+        assert ('conftest.py', 'conftest_tail') in names(_the_load_of(reader.loads, 'conftest.py').functions)
 
 
 def test_stop_leaves_no_local_event_for_a_later_holder_of_the_id(inner: pytest.Pytester) -> None:
@@ -708,13 +660,13 @@ def test_stop_leaves_no_local_event_for_a_later_holder_of_the_id(inner: pytest.P
         assert set(_local_events_of_free_ids(code).values()) == {0}, code
 
 
-class _ArmingWith(_Collector):
+class _ArmingWith(Collector):
     def __init__(self, repo_root: Path, given: Observer | NotObserving) -> None:
         super().__init__(repo_root)
         self.given = given
 
-    def pytest_configure(self, config: pytest.Config) -> None:
-        self.started = df_test_observer.arm(config, self.repo_root, started=self.given)
+    def arm(self, config: pytest.Config) -> Observer | NotObserving:
+        return df_test_observer.arm(config, self.repo_root, started=self.given)
 
 
 def _run_arming_with(inner: pytest.Pytester, given: Observer | NotObserving) -> tuple[_ArmingWith, pytest.RunResult]:
@@ -730,7 +682,7 @@ class TestArmAttachesAStartedObserver:
         inner.makepyfile(test_inner=_PLAIN_TEST)
 
     def test_with_none_started_arm_starts_one_and_attaches_it(self, inner: pytest.Pytester) -> None:
-        collector = _Collector(inner.path)
+        collector = Collector(inner.path)
         inner.runpytest_inprocess(plugins=[collector]).assert_outcomes(passed=1)
         assert isinstance(collector.started, Observer)
         assert collector.registered is collector.started
@@ -791,7 +743,7 @@ class TestWhatATestLoadedAndImportedDynamically:
     @pytest.fixture
     def items(self, inner: pytest.Pytester, tmp_path_factory: pytest.TempPathFactory) -> dict[str, ItemTrace]:
         _site(tmp_path_factory, inner, **{'extlazy2/__init__.py': _MODULE})
-        collector = _observe(inner, 3, **{
+        collector = observe(inner, 3, **{
             **{f'pkg/{name}': _MODULE for name in ('dyn', 'other', 'lazy2', 'at_collection')},
             'test_inner': _IMPORTING_TESTS,
         })
