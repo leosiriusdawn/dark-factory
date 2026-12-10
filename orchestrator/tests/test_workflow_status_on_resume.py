@@ -670,6 +670,61 @@ class TestStatusPreservationOnResume:
         assert 'gone.py' in on_disk['files']
         assert 'gone.py' not in [entry.get('path') for entry in on_disk.get('dropped_files') or []]
 
+    async def test_regrant_of_a_dropped_file_lands_when_resolved_before_the_wait(
+        self, config, git_ops, task_assignment, tmp_path,
+    ):
+        """The record that ended the round answers it even when resolved before the wait's entry scan (task 13175)."""
+        wt = (await git_ops.create_worktree(task_assignment.task_id)).path
+        queue = EscalationQueue(tmp_path / 'queue')
+        _submit_l0(queue, task_assignment.task_id, category='scope_violation')
+        workflow, _scheduler = _build_workflow(
+            config, git_ops, task_assignment, queue, wt,
+            steward_factory=_make_granting_steward(queue, task_assignment.task_id, ['gone.py']),
+        )
+        workflow.initial_plan = {
+            **dict(PLAN), 'dropped_files': [{'path': 'gone.py', 'reason': 'needed no change'}],
+        }
+        evrl_mock, _state = _make_evrl_returner([WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE])
+        _stub_resume_loop(workflow, evrl_mock)
+
+        assert (await workflow.run()).outcome == WorkflowOutcome.DONE
+
+        assert workflow.artifacts is not None
+        on_disk = workflow.artifacts.read_plan()
+        assert 'gone.py' in on_disk['files']
+        assert 'gone.py' in workflow.plan['files']
+
+    async def test_resume_implementer_sees_a_grant_already_folded_on_disk(
+        self, config, git_ops, task_assignment, tmp_path,
+    ):
+        """A grant the harness already wrote to plan.json reaches the resumed turn's files though no widen is due (task 13175)."""
+        wt = (await git_ops.create_worktree(task_assignment.task_id)).path
+        queue = EscalationQueue(tmp_path / 'queue')
+        _submit_l0(queue, task_assignment.task_id, category='scope_violation')
+        workflow, _scheduler = _build_workflow(
+            config, git_ops, task_assignment, queue, wt,
+            steward_factory=_make_granting_steward(queue, task_assignment.task_id, ['new.py']),
+        )
+        outcomes = [WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE]
+
+        async def harness_folds_on_disk_then_escalate() -> WorkflowOutcome:
+            if outcomes[0] is WorkflowOutcome.ESCALATED:
+                assert workflow.artifacts is not None
+                on_disk = workflow.artifacts.read_plan()
+                on_disk['files'] = [*on_disk['files'], 'new.py']
+                workflow.artifacts.write_plan(on_disk)
+            return outcomes.pop(0) if len(outcomes) > 1 else outcomes[0]
+
+        invoke_mock = _stub_resume_loop(workflow, AsyncMock(side_effect=harness_folds_on_disk_then_escalate))
+        files_at_resume: list[list[str]] = []
+        invoke_mock.side_effect = lambda *_a, **_k: (
+            files_at_resume.append(list(workflow.plan['files'])) or AgentResult(success=True, output='')
+        )
+
+        assert (await workflow.run()).outcome == WorkflowOutcome.DONE
+
+        assert files_at_resume and 'new.py' in files_at_resume[0]
+
     async def test_scope_violation_resume_does_not_write_back_a_stale_in_memory_file(
         self, config, git_ops, task_assignment, tmp_path,
     ):

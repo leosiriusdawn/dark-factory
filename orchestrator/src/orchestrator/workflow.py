@@ -3621,6 +3621,9 @@ class TaskWorkflow:
                     return refused
                 outcome = await self._execute_verify_review_loop()
                 if outcome == WorkflowOutcome.ESCALATED:
+                    # Read before the steward can act: a record pending when the
+                    # round ended answers it, however early it is resolved.
+                    ended_round = {e.id for e in self._check_escalations() if _is_gating_escalation(e)}
                     self._enter_phase(WorkflowState.ESCALATED)
                     await self._ensure_steward_started()
                     logger.info(f'Task {self.task_id}: waiting for escalation resolution')
@@ -3702,10 +3705,10 @@ class TaskWorkflow:
                     # expanded scope. granted_files is read from resolved
                     # escalation records, not from the prose in `carried`.
                     grants = await self._collect_granted_files(
-                        answering={item.escalation_id for item in carried if item.answered_this_round},
+                        answering=ended_round | {item.escalation_id for item in carried if item.answered_this_round},
                     )
                     if grants.granted:
-                        plan = self._live_plan_with_files()
+                        plan = self._adopt_live_plan()
                         current_files = plan.get('files', [])
                         new_files = current_files + grants.to_fold(plan)
                         # Fire whenever the grant actually WIDENS the file
@@ -11331,18 +11334,17 @@ class TaskWorkflow:
         )
         self.escalation_queue.submit(esc)
 
-    def _live_plan_with_files(self) -> dict:
-        """plan.json on disk when it declares files, else ``self.plan`` (task 13175).
+    def _adopt_live_plan(self) -> dict:
+        """Make ``self.plan`` plan.json on disk when it declares files, and return it (task 13175).
 
-        A reader that writes ``files`` back or gates on them uses this, so a
-        stale in-memory copy never outvotes a drop or ruling already on disk.
+        A reader that writes ``files`` back or gates on them adopts first, so a
+        stale in-memory copy never outvotes a drop or ruling already on disk,
+        and every later reader of ``self.plan`` sees the same generation.
         """
         live = self._live_plan() if self.artifacts is not None else {}
-        return live if live.get('files') else self.plan
-
-    def _adopt_live_plan_for_gate(self) -> None:
-        """The gate, the narrowing pass's ``before`` set and the MergeRequest's task_files read the plan.json generation on disk at submission (task 13175)."""
-        self.plan = self._live_plan_with_files()
+        if live.get('files'):
+            self.plan = live
+        return self.plan
 
     def _live_plan(self) -> dict:
         """plan.json as it is on disk NOW — what every prompt builder renders.
@@ -13414,7 +13416,7 @@ class TaskWorkflow:
         assert self.worktree is not None
         assert self.merge_queue is not None
 
-        self._adopt_live_plan_for_gate()
+        self._adopt_live_plan()
         # Decision-1 pre-merge subset check: refuse to merge a branch that
         # never touched the architect's declared plan files.  Before
         # escalating, give the architect ONE bounded chance to narrow the
