@@ -1740,17 +1740,19 @@ class TestDebtContext:
         with pytest.raises(dataclasses.FrozenInstanceError):
             cast(Any, _lane_context()).command = 'other'
 
-    def test_debt_trigger_has_exactly_three_members(self) -> None:
+    def test_debt_trigger_has_exactly_four_members(self) -> None:
         from orchestrator.flake_ledger import DebtTrigger
 
-        assert {t.value for t in DebtTrigger} == {'cleared', 'recovered', 'reported_chronic'}
+        assert {t.value for t in DebtTrigger} == {
+            'cleared', 'recovered', 'reported_chronic', 'suppressed',
+        }
 
     def test_only_the_call_site_and_the_trigger_are_required(self) -> None:
         from orchestrator.flake_ledger import DebtContext, DebtTrigger, FlakeCallSite
 
         ctx = DebtContext(
             call_site=FlakeCallSite.merge_gate,
-            trigger=DebtTrigger.cleared,
+            trigger=DebtTrigger.suppressed,
             evidence=(_occurrence(1),),
         )
         assert (ctx.command, ctx.heads, ctx.evidence) == (None, (), (_occurrence(1),))
@@ -2061,7 +2063,7 @@ class TestBuildDeflakeTaskArguments:
         row = _debt_row()
         evidence = (_occurrence(1), _occurrence(2))
         ctx = DebtContext(
-            call_site=FlakeCallSite.merge_gate, trigger=DebtTrigger.cleared, evidence=evidence,
+            call_site=FlakeCallSite.merge_gate, trigger=DebtTrigger.suppressed, evidence=evidence,
         )
         description = build_deflake_task_arguments(row, ctx)['description']
 
@@ -2082,11 +2084,43 @@ class TestBuildDeflakeTaskArguments:
         )
 
         row = _debt_row()
-        ctx = DebtContext(call_site=FlakeCallSite.merge_gate, trigger=DebtTrigger.cleared)
+        ctx = DebtContext(call_site=FlakeCallSite.merge_gate, trigger=DebtTrigger.suppressed)
 
         assert build_deflake_task_arguments(row, ctx)['description'] == (
             merge_gate_deflake_description(row)
         )
+
+    def test_a_merge_gate_context_stamps_the_suppressed_trigger(self) -> None:
+        from orchestrator.flake_ledger import (
+            DebtContext,
+            DebtTrigger,
+            EvidenceKind,
+            FlakeCallSite,
+            RecentOccurrence,
+            build_deflake_task_arguments,
+        )
+
+        row = _debt_row()
+        sha = _LANE_HEAD
+        ctx = DebtContext(
+            call_site=FlakeCallSite.merge_gate,
+            trigger=DebtTrigger.suppressed,
+            heads=(sha,),
+            evidence=(RecentOccurrence(None, sha, EvidenceKind.failed, 'AssertionError: x'),),
+        )
+        args = build_deflake_task_arguments(row, ctx)
+
+        assert args['title'] == (
+            f'Flake debt: {row.test_id} — passes_in_isolation after a merge-gate red was '
+            f'suppressed, cycle {row.open_count}'
+        )
+        assert args['metadata'] == {
+            **self._metadata(row),
+            'flake_debt_call_site': 'merge_gate',
+            'flake_debt_trigger': 'suppressed',
+        }
+        assert 'failed: AssertionError: x' in args['description']
+        assert sha[:12] in args['description']
 
     def test_building_with_a_context_opens_no_connection(self, monkeypatch) -> None:
         from orchestrator.flake_ledger import build_deflake_task_arguments
