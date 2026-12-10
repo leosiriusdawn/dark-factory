@@ -9,18 +9,21 @@ comparison arm. The within-L0 cap-hit resume is shared by both.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import get_args
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _steward_helpers import _make_escalation, _make_result
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from pydantic import ValidationError
 from shared.cli_invoke import AgentResult
 from shared.testing import make_gate_mock
 
 from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.agents.steward_digest import EarlierAttempts, HandledL0
 from orchestrator.config import OrchestratorConfig
+from orchestrator.steward_session_mode import STEWARD_SESSION_MODES, StewardSessionMode
 from orchestrator.workflow_types import StewardInterrupted, StewardResolved
 
 _SLEEP_PATCH = 'shared.cli_invoke.asyncio.sleep'
@@ -330,3 +333,21 @@ class TestModeIsReadAtUseTime:
 
         assert driver.dispatches[1]['resume_session_id'] == 'sess-1'
         assert driver.dispatches[1]['prompt'] == 'continuation prompt'
+
+
+@pytest.mark.usefixtures('code_default_config')
+class TestConfigVocabularyIsTheAlias:
+    """OrchestratorConfig takes steward_session_mode's vocabulary from STEWARD_SESSION_MODES."""
+
+    @pytest.mark.parametrize('mode', STEWARD_SESSION_MODES)
+    def test_every_mode_is_accepted(self, mode):
+        assert OrchestratorConfig(steward_session_mode=mode).steward_session_mode == mode
+
+    def test_the_field_admits_exactly_the_modes(self):
+        annotation = OrchestratorConfig.model_fields['steward_session_mode'].annotation
+        assert annotation is StewardSessionMode
+        assert get_args(annotation) == STEWARD_SESSION_MODES
+
+    def test_a_mode_outside_the_vocabulary_is_rejected(self):
+        with pytest.raises(ValidationError, match='steward_session_mode'):
+            OrchestratorConfig(steward_session_mode='carry')  # type: ignore[arg-type]
