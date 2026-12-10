@@ -71,9 +71,12 @@ if TYPE_CHECKING:
 class FakeMcp:
     """Minimal McpLifecycle stand-in."""
 
+    def __init__(self, url: str = 'http://localhost:9999') -> None:
+        self._url = url
+
     @property
     def url(self) -> str:
-        return 'http://localhost:9999'
+        return self._url
 
     def mcp_config_json(self, escalation_url: str | None = None) -> dict:
         return {'mcpServers': {}}
@@ -1411,9 +1414,10 @@ def _build_workflow_with_escalation(
     """Wire up a TaskWorkflow with an EscalationQueue attached.
 
     When ``spawn_merge_worker=False``, skips the MergeLane/asyncio.create_task
-    setup — use for tests that exercise _mark_blocked directly and never enqueue
-    merge work; omitting create_task avoids the 'Task was destroyed but it is
-    pending!' warning in pytest teardown.  ``queue`` lets a caller submit
+    setup: nothing consumes ``merge_queue``, so either the test never enqueues
+    merge work (e.g. it exercises _mark_blocked directly) or it answers each
+    request itself; omitting create_task avoids the 'Task was destroyed but it
+    is pending!' warning in pytest teardown.  ``queue`` lets a caller submit
     records, and build a steward that closes over the queue, before the
     workflow exists; ``steward_factory`` and ``stack_target`` go to the public
     constructor arguments of the same names.
