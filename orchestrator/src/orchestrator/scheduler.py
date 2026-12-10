@@ -1855,6 +1855,9 @@ class Scheduler:
         self._backfill_scan_cache: _BackfillScanCache | None = None
         self._mcp_session = mcp_session
         self._dispatched: set[str] = set()
+        # Claims held by nothing before them whose row _confirm_claim is still
+        # re-reading; held_task_ids withholds them from the claimant lease.
+        self._unconfirmed_claims: set[str] = set()
         # Tasks whose locks are a hold restore_hold took and no dispatch has
         # superseded since; _claim and release end the mark, so it never returns.
         self._restored_holds: set[str] = set()
@@ -8475,6 +8478,7 @@ class Scheduler:
             task_id, modules, built_on=plan.attempts, admitted_parks=admitted_parks,
         ):
             return _ClaimOutcome.LOCKS_REFUSED
+        held_before = self.is_actively_held(task_id)
         attempt = self._create_claim_attempt(task_id)
         try:
             acquired = self.lock_table.try_acquire(
@@ -8491,6 +8495,8 @@ class Scheduler:
             )
         self._dispatched.add(task_id)
         self._restored_holds.discard(task_id)
+        if not held_before:
+            self._unconfirmed_claims.add(task_id)
         return _ClaimOutcome.CLAIMED
 
     def _plan_claim(
@@ -8621,13 +8627,18 @@ class Scheduler:
         only when the winner is confirmed: a refused winner is unclaimed, and
         so is one whose confirmation raised or was cancelled.  A winner the
         store no longer holds dispatchable joins
-        ``ctx.dropped_at_confirmation``.
+        ``ctx.dropped_at_confirmation``.  Until it is judged, a claim held by
+        nothing before it is withheld from :meth:`held_task_ids`: the re-read
+        refuses a row with a live claimant, so a claimant lease stamp landing
+        before it would make this scheduler refuse its own claim.
         """
         try:
             outcome = await self._judge_claimed_row(ctx, task_id, snapshot_row)
         except BaseException:
             self._unclaim(task_id)
             raise
+        finally:
+            self._unconfirmed_claims.discard(task_id)
         if isinstance(outcome, _ConfirmedClaim):
             return outcome
         self._unclaim(task_id)
@@ -9762,26 +9773,35 @@ class Scheduler:
         )
 
     def held_task_ids(self) -> frozenset[str]:
-        """Every task this Scheduler holds in any form: dispatched, holding a
-        module lock (a recovered merge's restored hold included), or recently
-        cancelled (still inside the reconcile grace window).
+        """The tasks :meth:`is_actively_held` counts, less a claim still being confirmed (see :meth:`_confirm_claim`).
 
         The input of ``orchestrator/src/orchestrator/claimant_lease.py::ClaimantLease``.
+        A lock holder is enumerated from ``LockTable.snapshot_held_by_task``,
+        which omits a keyless holder; every keyless hold a dispatch takes is
+        also in the dispatched set, so this misses only a keyless hold taken
+        outside :meth:`_claim`.
         """
         cancelled = {tid for tid in self._workflow_cancel_at if self.workflow_cancel_recent(tid)}
-        return (
+        held = (
             frozenset(self._dispatched)
             | frozenset(self.lock_table.snapshot_held_by_task())
             | cancelled
         )
+        return held - self._unconfirmed_claims
 
     def is_actively_held(self, tid: str) -> bool:
-        """True if *tid* is in :meth:`held_task_ids`.
+        """True if *tid* is dispatched (a claim still being confirmed included),
+        holds a module lock, or was recently cancelled (still inside the
+        reconcile grace window).
 
         The single public liveness check a reconcile sweep should use before
         acting on a task.
         """
-        return tid in self.held_task_ids()
+        return (
+            tid in self._dispatched
+            or self.lock_table.is_held(tid)
+            or self.workflow_cancel_recent(tid)
+        )
 
     # --- Startup gate (task 2235, W10-α) ---
 

@@ -363,6 +363,11 @@ class TestWorkflowCancelGraceAndActivelyHeld:
         scheduler.lock_table.try_acquire('T1', ['backend'])
         assert scheduler.is_actively_held('T1') is True
 
+    def test_is_actively_held_true_for_a_keyless_lock_holder(self):
+        scheduler = Scheduler(OrchestratorConfig())
+        assert scheduler.lock_table.try_acquire('G', [])
+        assert scheduler.is_actively_held('G') is True
+
     def test_is_actively_held_true_when_only_recent_cancel_stamp(self):
         scheduler = Scheduler(OrchestratorConfig())
         scheduler.note_workflow_cancelled('T1')

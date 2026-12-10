@@ -14,11 +14,17 @@ Covers:
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from _park_test_helpers import make_task
+from shared.task_read import TaskAbsent, TaskFound, TaskRead
 
+from orchestrator.claimant_lease import ClaimantLease, Ownership
 from orchestrator.config import OrchestratorConfig
+from orchestrator.eligibility_clock import EligibilityClockStore
 from orchestrator.scheduler import Scheduler
 
 pytestmark = pytest.mark.medium
@@ -187,3 +193,106 @@ class TestSchedulerSetTaskClaimant:
         await scheduler.set_task_claimant(tid, heartbeat_at='2026-07-08T00:00:00+00:00')
 
         scheduler.dispatch_tool.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Task 10941 review: a claimant lease reconcile between a claim and its
+# confirmation must not stamp the claim, or the confirmation refuses it.
+# ---------------------------------------------------------------------------
+
+
+class _Board:
+    """One task store the scheduler reads and the claimant lease writes; a hook runs inside the confirmation read."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, scheduler: Scheduler, *rows: dict) -> None:
+        self.rows = {str(row['id']): dict(row) for row in rows}
+        self.claimant_writes: list[tuple[str, dict]] = []
+        self.during_confirmation: Callable[[], Awaitable[None]] | None = None
+        monkeypatch.setattr(scheduler, 'get_tasks', self._get_tasks)
+        monkeypatch.setattr(scheduler, 'get_statuses', self._get_statuses)
+        monkeypatch.setattr(scheduler, 'read_task', self._read_task)
+        monkeypatch.setattr(scheduler, 'get_status', self._get_status)
+        monkeypatch.setattr(scheduler, 'set_task_claimant', self._set_task_claimant)
+
+    async def _get_tasks(self, **_: object) -> list[dict]:
+        return [dict(row) for row in self.rows.values()]
+
+    async def _get_statuses(self, ids: list[str] | None = None) -> tuple[dict[str, str], None]:
+        return {tid: row['status'] for tid, row in self.rows.items() if ids is None or tid in ids}, None
+
+    async def _read_task(self, task_id: str) -> TaskRead:
+        if self.during_confirmation is not None:
+            hook, self.during_confirmation = self.during_confirmation, None
+            await hook()
+        row = self.rows.get(task_id)
+        return TaskAbsent() if row is None else TaskFound(dict(row))
+
+    async def _get_status(self, task_id: str) -> str | None:
+        row = self.rows.get(task_id)
+        return None if row is None else row['status']
+
+    async def _set_task_claimant(self, task_id: str, **fields: str | None) -> bool:
+        self.claimant_writes.append((task_id, dict(fields)))
+        self.rows[task_id].update(fields)
+        return True
+
+
+def _dispatching_scheduler(tmp_path: Path) -> Scheduler:
+    scheduler = Scheduler(
+        OrchestratorConfig(max_per_module=1),
+        state_snapshot_path=tmp_path / 'scheduler_state.json',
+        branch_work_reader=dict,
+        eligibility_clock_store=EligibilityClockStore(tmp_path / 'scheduler_eligibility.db'),
+    )
+    scheduler.finish_startup()
+    return scheduler
+
+
+@pytest.mark.real_dispatch_row_refresh
+@pytest.mark.asyncio
+async def test_a_lease_reconcile_between_claim_and_confirmation_leaves_the_claim_dispatchable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    scheduler = _dispatching_scheduler(tmp_path)
+    board = _Board(monkeypatch, scheduler, make_task('T', 'high', ['m.py']))
+    identity = 'run-1/claimant-lease/pid=1'
+    lease = ClaimantLease(
+        rows=scheduler,
+        ownership=lambda: Ownership(held=scheduler.held_task_ids()),
+        identity=lambda: identity,
+        interval_secs=60.0,
+    )
+    seen_while_confirming: list[frozenset[str]] = []
+
+    async def reconcile_while_confirming() -> None:
+        seen_while_confirming.append(scheduler.held_task_ids())
+        await lease.reconcile()
+
+    board.during_confirmation = reconcile_while_confirming
+
+    assignment = await scheduler.acquire_next()
+
+    assert len(seen_while_confirming) == 1, 'premise: the reconcile ran inside the confirmation read'
+    assert assignment is not None and assignment.task_id == 'T'
+    assert board.claimant_writes == []
+    assert seen_while_confirming == [frozenset()]
+    assert scheduler.is_actively_held('T')
+
+    await lease.reconcile()
+    assert board.rows['T']['claimant_run_id'] == identity
+
+
+@pytest.mark.real_dispatch_row_refresh
+@pytest.mark.asyncio
+async def test_a_keyless_dispatch_is_held_in_both_forms(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    scheduler = _dispatching_scheduler(tmp_path)
+    gate = make_task('G', 'high', [])
+    gate['metadata']['task_kind'] = 'deterministic'
+    _Board(monkeypatch, scheduler, gate)
+
+    assignment = await scheduler.acquire_next()
+
+    assert assignment is not None and assignment.task_id == 'G'
+    assert assignment.modules == []
+    assert 'G' in scheduler.held_task_ids()
+    assert scheduler.is_actively_held('G')
