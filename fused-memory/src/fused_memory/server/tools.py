@@ -171,10 +171,7 @@ from fused_memory.reconciliation.recon_prose_grammar import (
     is_mixed_temporal_framing,
     is_proposed_resolution_framing,
 )
-from fused_memory.reconciliation.task_filter import (
-    ACTIVE_TASK_STATUSES,
-    INACTIVE_TASK_STATUSES,
-)
+from fused_memory.reconciliation.task_filter import ACTIVE_TASK_STATUSES
 from fused_memory.server.consolidation import (
     ProposalLimits,
     build_consolidation_result,
@@ -3253,7 +3250,7 @@ def create_mcp_server(
                         'task_id': str(task.get('id')),
                         'status': status,
                         'paths': paths,
-                        'terminal': status in INACTIVE_TASK_STATUSES,
+                        'terminal': status in TERMINAL_STATUSES,
                     })
         # DEBUG, not INFO: this now runs on EVERY mem0 delete, so it is the
         # common path and must not be chatty by default. It is the only place
