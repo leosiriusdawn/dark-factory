@@ -1479,7 +1479,8 @@ class RealMergeItem:
     # rebased_head.py::rebased_head_item (plans/merge-lane-policy-prd.md D3).
     gate_rebase_of: str | None = None
     # The CAS retries a gate-rebased head spent before it was re-dispatched, set
-    # only by rebased_head.py::rebased_head_item, so one budget spans the request.
+    # by rebased_head.py::rebased_head_item and kept across every re-merge of the
+    # item by rebased_head.py::carry_cas_retries, so one budget spans the request.
     cas_retries: int = 0
 
 
