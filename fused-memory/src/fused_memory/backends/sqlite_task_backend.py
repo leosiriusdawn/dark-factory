@@ -3710,18 +3710,17 @@ class SqliteTaskBackend:
                 # the repair payload may not carry a done_provenance, since
                 # passthrough identity cannot be established against a blob
                 # that does not parse (_assert_passthrough_only_keys).
-                new_metadata = _merge_metadata(
-                    row['metadata'], json.dumps(incoming_metadata),
-                    mode=resolved_mode,
-                    project_root=project_root, tag=tag, task_id=tid,
-                )
-                # A corrupt stored blob has nothing to carry, so the replace
-                # stays the repair path.
                 stored_blob = coerce_task_metadata(row['metadata'])
                 if resolved_mode == 'replace' and stored_blob is not None:
-                    new_metadata = json.dumps(carry_machine_authored_metadata(
-                        stored_blob, json.loads(new_metadata),
-                    ))
+                    new_metadata = json.dumps(
+                        carry_machine_authored_metadata(stored_blob, incoming_metadata),
+                    )
+                else:
+                    new_metadata = _merge_metadata(
+                        row['metadata'], json.dumps(incoming_metadata),
+                        mode=resolved_mode,
+                        project_root=project_root, tag=tag, task_id=tid,
+                    )
                 # Validate the POST-MERGE blob so the deterministic
                 # cross-field invariant (I3) is caught on update, not only
                 # on submit. Warn-mode logs the census line and proceeds;
