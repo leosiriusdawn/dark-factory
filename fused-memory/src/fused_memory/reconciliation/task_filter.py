@@ -19,7 +19,7 @@ keeps holding-state members visible in reconciliation prompts until done.
 from __future__ import annotations
 
 import heapq
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, fields
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -727,7 +727,7 @@ def detect_task_dump_contamination(
 # --------------------------------------------------------------------------- #
 
 
-def _render_task_line(task: dict) -> str:
+def render_task_line(task: dict) -> str:
     """Render a single task dict as a prompt-ready line string.
 
     Format: '- [id] (status) title deps=[...]'
@@ -762,7 +762,7 @@ def format_task_list(tasks: list[Any]) -> str:
     Returns:
         Formatted string suitable for injection into a reconciliation prompt.
     """
-    return '\n'.join(_render_task_line(t) for t in tasks if isinstance(t, dict)) or 'No tasks.'
+    return '\n'.join(render_task_line(t) for t in tasks if isinstance(t, dict)) or 'No tasks.'
 
 
 def _retained_window_note(*, status: str, cap_name: str, cap: int, count: int, retained: list[dict]) -> str:
@@ -845,6 +845,8 @@ def _build_surrounding(
     tree: FilteredTaskTree,
     max_tasks: int,
     shown_override: int | None = None,
+    *,
+    render_line: Callable[[dict], str],
 ) -> tuple[str, str, str]:
     """Return (header, cancelled_section, summary_line) for the Active Task Tree block.
 
@@ -862,6 +864,7 @@ def _build_surrounding(
             Used by _select_visible_active_with_body to report the
             post-max_chars-clamp visible count rather than the pre-clamp
             len(tree.active_tasks[:max_tasks]).
+        render_line: Renders each cancelled task line.
 
     Returns:
         (header, cancelled_section, summary_line) as three strings.
@@ -877,7 +880,7 @@ def _build_surrounding(
     header = _format_header(shown, omitted_active, tree)
 
     if tree.cancelled_tasks:
-        cancelled_lines = '\n'.join(_render_task_line(t) for t in tree.cancelled_tasks)
+        cancelled_lines = '\n'.join(render_line(t) for t in tree.cancelled_tasks)
         note = _retained_window_note(
             status='cancelled',
             cap_name='MAX_CANCELLED_TASKS_RETAINED',
@@ -901,18 +904,29 @@ def _build_surrounding(
 # --------------------------------------------------------------------------- #
 
 
+@dataclass(frozen=True)
+class VisibleActiveSelection:
+    """The active tasks that survive the budget, with every rendered piece.
+
+    body is the rendered active-line block (with a truncation notice when
+    partial), and is None iff visible is empty.
+    """
+
+    visible: tuple[dict, ...]
+    body: str | None
+    header: str
+    cancelled_section: str
+    summary_line: str
+
+
 def _select_visible_active_with_body(
     tree: FilteredTaskTree,
     max_tasks: int = MAX_ACTIVE_TASKS_RENDERED,
     max_chars: int = 50_000,
-) -> tuple[list[dict], str | None, str, str, str]:
+    *,
+    render_line: Callable[[dict], str],
+) -> VisibleActiveSelection:
     """Internal worker: select visible active tasks and return the pre-rendered body.
-
-    Returns (visible_tasks, body_str, header, cancelled_section, summary_line)
-    where body_str is the fully rendered body string (with truncation notice when
-    partial), or None when no tasks fit the budget.  The surroundings tuple
-    (header, cancelled_section, summary_line) is always populated so callers
-    never need to call _build_surrounding independently.
 
     Both the public select_visible_active helper and format_filtered_task_tree
     (via render_active_section) call this worker, so task lines are rendered once
@@ -920,8 +934,8 @@ def _select_visible_active_with_body(
 
     Algorithm:
       1. Build surroundings via _build_surrounding (always, even for empty active).
-      2. Slice active = tree.active_tasks[:max_tasks]; return ([], None, ...) if empty.
-      3. Render all lines; if full result fits, return (active, body, ...).
+      2. Slice active = tree.active_tasks[:max_tasks]; return an empty selection if empty.
+      3. Render all lines; if full result fits, return all of active.
       4. Compute budget = max_chars - overhead; greedy fill + lazy pop run only
          when budget > 0 (kept_lines stays empty when budget <= 0).
       5. Greedy fill kept_lines while cumulative cost <= budget.
@@ -932,7 +946,9 @@ def _select_visible_active_with_body(
          _format_header exactly once.  Two terminal returns share the rebuilt
          header.
     """
-    header, cancelled_section, summary_line = _build_surrounding(tree, max_tasks)
+    header, cancelled_section, summary_line = _build_surrounding(
+        tree, max_tasks, render_line=render_line,
+    )
 
     active = tree.active_tasks[:max_tasks]
     # omitted_active is constant across this function (depends only on the
@@ -944,15 +960,15 @@ def _select_visible_active_with_body(
 
     if not active:
         # Empty-active early return: shown count is unchanged (0 either way).
-        return [], None, header, cancelled_section, summary_line
+        return VisibleActiveSelection((), None, header, cancelled_section, summary_line)
 
     # ── Fast path: full result fits in budget ── #
-    lines = [_render_task_line(t) for t in active]
+    lines = [render_line(t) for t in active]
     body = '\n'.join(lines) + '\n'
     full = header + body + cancelled_section + summary_line
     if len(full) <= max_chars:
         # visible == active: shown count is unchanged; no header rebuild needed.
-        return active, body, header, cancelled_section, summary_line
+        return VisibleActiveSelection(tuple(active), body, header, cancelled_section, summary_line)
 
     # ── Budget-capped path ── #
     kept_lines: list[str] = []
@@ -993,14 +1009,18 @@ def _select_visible_active_with_body(
     header = _format_header(final_shown, omitted_active, tree)
 
     if not kept_lines:
-        return [], None, header, cancelled_section, summary_line
-    return active[:len(kept_lines)], result_body, header, cancelled_section, summary_line
+        return VisibleActiveSelection((), None, header, cancelled_section, summary_line)
+    return VisibleActiveSelection(
+        tuple(active[:len(kept_lines)]), result_body, header, cancelled_section, summary_line,
+    )
 
 
 def select_visible_active(
     tree: FilteredTaskTree,
     max_tasks: int = MAX_ACTIVE_TASKS_RENDERED,
     max_chars: int = 50_000,
+    *,
+    render_line: Callable[[dict], str] = render_task_line,
 ) -> list[dict]:
     """Return the prefix of tree.active_tasks[:max_tasks] that survives the max_chars clamp.
 
@@ -1038,16 +1058,18 @@ def select_visible_active(
         A (possibly empty) prefix list of task dicts that will all appear in
         the output of format_filtered_task_tree(tree, max_tasks, max_chars).
     """
-    visible, _body, _header, _cancelled, _summary = _select_visible_active_with_body(
-        tree, max_tasks, max_chars
+    selection = _select_visible_active_with_body(
+        tree, max_tasks, max_chars, render_line=render_line,
     )
-    return visible
+    return list(selection.visible)
 
 
 def render_active_section(
     tree: FilteredTaskTree,
     max_tasks: int = MAX_ACTIVE_TASKS_RENDERED,
     max_chars: int = 50_000,
+    *,
+    render_line: Callable[[dict], str] = render_task_line,
 ) -> tuple[list[dict], str]:
     """Return (visible_tasks, assembled_string) for the Active Task Tree prompt slot.
 
@@ -1082,28 +1104,28 @@ def render_active_section(
         return [], f'{ACTIVE_TASK_TREE_HEADER}\n{unavailable}\n'
 
     active_slice = tree.active_tasks[:max_tasks]
-    visible, body, header, cancelled_section, summary_line = _select_visible_active_with_body(
-        tree, max_tasks, max_chars
+    selection = _select_visible_active_with_body(
+        tree, max_tasks, max_chars, render_line=render_line,
     )
+    header = selection.header
+    cancelled_section = selection.cancelled_section
+    summary_line = selection.summary_line
 
     if not active_slice:
-        return visible, header + 'No active tasks.\n' + cancelled_section + summary_line
+        return [], header + 'No active tasks.\n' + cancelled_section + summary_line
 
-    if not visible or body is None:
+    if selection.body is None:
         # Budget too tight for any task lines (budget<=0 or lazy loop drained all).
-        # visible is always [] in this branch (worker guarantees body is None iff
-        # visible is empty), but return [] explicitly to keep the contract clear:
-        # an empty assembled string → an empty visible list.
         return [], header + cancelled_section + summary_line
 
-    assembled = header + body + cancelled_section + summary_line
+    assembled = header + selection.body + cancelled_section + summary_line
     # Defensive guard: mirrors the guard in the former format_filtered_task_tree
     # body — if the budget algorithm drifts from the assembly, fall back safely.
     # Return [] for visible so callers never see tasks claimed present in a string
     # that doesn't actually contain their rendered lines.
     if len(assembled) > max_chars:
         return [], header + cancelled_section + summary_line
-    return visible, assembled
+    return list(selection.visible), assembled
 
 
 # --------------------------------------------------------------------------- #
@@ -1115,6 +1137,8 @@ def format_filtered_task_tree(
     tree: FilteredTaskTree,
     max_tasks: int = MAX_ACTIVE_TASKS_RENDERED,
     max_chars: int = 50_000,
+    *,
+    render_line: Callable[[dict], str] = render_task_line,
 ) -> str:
     """Render a FilteredTaskTree as a prompt-ready string.
 
@@ -1156,5 +1180,7 @@ def format_filtered_task_tree(
     Returns:
         Formatted string suitable for injection into a reconciliation prompt.
     """
-    _, assembled_str = render_active_section(tree, max_tasks, max_chars)
+    _, assembled_str = render_active_section(
+        tree, max_tasks, max_chars, render_line=render_line,
+    )
     return assembled_str
