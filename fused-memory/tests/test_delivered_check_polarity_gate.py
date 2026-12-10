@@ -11,12 +11,16 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fm_git_repos import _init_single_commit_repo
+
 from fused_memory.middleware.delivered_check_polarity_gate import (
     PolarityVerdict,
+    gate_release,
     gate_submission,
+    gate_update,
     lint_checks,
     with_polarity_warnings,
 )
@@ -174,3 +178,209 @@ class TestWithPolarityWarnings:
     )
     def test_an_error_or_non_dict_result_is_left_alone(self, result):
         assert with_polarity_warnings(result, PolarityVerdict(warnings=(_WARNING,))) is result
+
+
+def _task(status: str, *checks: dict, files: list[str] | None = None) -> dict:
+    metadata: dict = {'delivered_checks': list(checks)}
+    if files is not None:
+        metadata['files'] = files
+    return {'id': '42', 'status': status, 'metadata': metadata}
+
+
+def _reader(task: object):
+    async def read_task() -> object:
+        return task
+
+    return read_task
+
+
+class TestGateUpdate:
+    @pytest.mark.asyncio
+    async def test_a_write_without_delivered_checks_reads_nothing(self, seeded_root):
+        read_task = AsyncMock(return_value=_task('pending', _VACUOUS))
+
+        verdict = await gate_update(
+            {'files': ['src/seeded.py']},
+            task_id='42',
+            project_root=str(seeded_root),
+            read_task=read_task,
+        )
+
+        assert verdict == PolarityVerdict()
+        read_task.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_new_vacuous_check_on_a_pending_task_is_rejected(self, seeded_root):
+        verdict = await gate_update(
+            {'delivered_checks': [_VACUOUS]},
+            task_id='42',
+            project_root=str(seeded_root),
+            read_task=_reader(_task('pending', _check())),
+        )
+
+        assert verdict.rejection is not None
+        assert '(task 42)' in verdict.rejection['error']
+
+    @pytest.mark.asyncio
+    async def test_an_unchanged_echo_of_the_stored_checks_is_not_judged(self, seeded_root):
+        """Merge, additive and replace alike: only what the write introduces
+        or changes is judged, so echoing a stored vacuous check is clean."""
+        stored = _task('pending', _VACUOUS, _check())
+
+        verdict = await gate_update(
+            json.dumps({'delivered_checks': [_VACUOUS, _check()], 'note': 'retire a key'}),
+            task_id='42',
+            project_root=str(seeded_root),
+            read_task=_reader(stored),
+        )
+
+        assert verdict == PolarityVerdict()
+
+    @pytest.mark.asyncio
+    async def test_changing_a_stored_entry_to_a_vacuous_one_is_rejected(self, seeded_root):
+        stored = _task('pending', _check('cap'), _check('other', 'OtherNewSymbol'))
+
+        verdict = await gate_update(
+            {
+                'delivered_checks': [
+                    _check('cap', 'AlreadyLandedSymbol'),
+                    _check('other', 'OtherNewSymbol'),
+                ]
+            },
+            task_id='42',
+            project_root=str(seeded_root),
+            read_task=_reader(stored),
+        )
+
+        assert verdict.rejection is not None
+        assert [c['name'] for c in verdict.rejection['checks']] == ['cap']
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('status', ['done', 'cancelled'])
+    async def test_a_terminal_task_is_not_judged(self, seeded_root, status):
+        """For a landed producer main is no longer the pre-task tree, so the
+        2x2 inverts: a correct repair is green at main."""
+        verdict = await gate_update(
+            {'delivered_checks': [_VACUOUS]},
+            task_id='42',
+            project_root=str(seeded_root),
+            read_task=_reader(_task(status)),
+        )
+
+        assert verdict == PolarityVerdict()
+
+    @pytest.mark.asyncio
+    async def test_declared_files_fall_back_to_the_stored_ones(self, seeded_root):
+        strand = _check('strand', 'test_zeta_strand', paths=['tests/'])
+
+        verdict = await gate_update(
+            {'delivered_checks': [strand]},
+            task_id='42',
+            project_root=str(seeded_root),
+            read_task=_reader(_task('pending', files=['tests/test_zeta_strand.py'])),
+        )
+
+        assert verdict.rejection is not None
+        assert [c['code'] for c in verdict.rejection['checks']] == ['filename_shaped']
+
+    @pytest.mark.asyncio
+    async def test_declared_files_supplied_by_the_write_win(self, seeded_root):
+        strand = _check('strand', 'test_zeta_strand', paths=['tests/'])
+
+        verdict = await gate_update(
+            {'delivered_checks': [strand], 'files': ['src/other.py']},
+            task_id='42',
+            project_root=str(seeded_root),
+            read_task=_reader(_task('pending', files=['tests/test_zeta_strand.py'])),
+        )
+
+        assert verdict == PolarityVerdict()
+
+    @pytest.mark.asyncio
+    async def test_an_unreadable_stored_task_judges_the_incoming_entries(self, seeded_root):
+        verdict = await gate_update(
+            {'delivered_checks': [_VACUOUS]},
+            task_id='42',
+            project_root=str(seeded_root),
+            read_task=_reader(MagicMock()),
+        )
+
+        assert verdict.rejection is not None
+
+
+def _store(tasks: dict[str, dict]):
+    async def read_task(task_id: str) -> dict:
+        return tasks[task_id]
+
+    return read_task
+
+
+class TestGateRelease:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('status', ['done', 'in-progress', 'deferred', 'blocked'])
+    async def test_a_status_other_than_pending_reads_nothing(self, seeded_root, status):
+        read_task = AsyncMock(return_value=_task('deferred', _VACUOUS))
+
+        verdict = await gate_release(
+            ['42'], status=status, project_root=str(seeded_root), read_task=read_task
+        )
+
+        assert verdict == PolarityVerdict()
+        read_task.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_releasing_a_deferred_task_with_a_vacuous_check_is_rejected(
+        self, seeded_root
+    ):
+        verdict = await gate_release(
+            ['42'],
+            status='pending',
+            project_root=str(seeded_root),
+            read_task=_store({'42': _task('deferred', _VACUOUS)}),
+        )
+
+        assert verdict.rejection is not None
+        assert '(task 42)' in verdict.rejection['error']
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('stored_status', ['blocked', 'in-progress'])
+    async def test_a_task_not_stored_deferred_is_not_judged(self, seeded_root, stored_status):
+        verdict = await gate_release(
+            ['42'],
+            status='pending',
+            project_root=str(seeded_root),
+            read_task=_store({'42': _task(stored_status, _VACUOUS)}),
+        )
+
+        assert verdict == PolarityVerdict()
+
+    @pytest.mark.asyncio
+    async def test_one_vacuous_task_rejects_the_whole_batch(self, seeded_root):
+        verdict = await gate_release(
+            ['41', '43'],
+            status='pending',
+            project_root=str(seeded_root),
+            read_task=_store(
+                {'41': _task('deferred', _check()), '43': _task('deferred', _VACUOUS)}
+            ),
+        )
+
+        assert verdict.rejection is not None
+        assert '(task 43)' in verdict.rejection['error']
+
+    @pytest.mark.asyncio
+    async def test_warnings_accumulate_across_the_batch(self, non_git_root):
+        verdict = await gate_release(
+            ['41', '43'],
+            status='pending',
+            project_root=str(non_git_root),
+            read_task=_store(
+                {'41': _task('deferred', _check()), '43': _task('deferred', _check('b'))}
+            ),
+        )
+
+        assert verdict.rejection is None
+        assert [(w['task_id'], w['name'], w['severity']) for w in verdict.warnings] == [
+            ('41', 'cap', 'errored'),
+            ('43', 'b', 'errored'),
+        ]
