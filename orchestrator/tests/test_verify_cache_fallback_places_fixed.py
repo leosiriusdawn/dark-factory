@@ -5,9 +5,15 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from orchestrator.verify_cache.source_model import SourceModel, fallback_places, model
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+FIXED_FUNCTIONS = (
+    pytest.param('fused-memory/tests/_fm_httpx_leaks.py', 'track_async_httpx_clients', id='B1'),
+)
 
 
 def _source(path: str) -> SourceModel:
@@ -25,3 +31,15 @@ def test_the_spawn_seam_guard_holds_no_fallback_place():
     assert {'snapshot_spawn_seams', 'restore_spawn_seams'} <= source.functions.keys()
     places = fallback_places(source, path)
     assert places == (), f'fall-back places in {path}: {places!r}'
+
+
+@pytest.mark.parametrize(('path', 'qualname'), FIXED_FUNCTIONS)
+def test_the_fixed_function_is_not_a_fallback_place(path: str, qualname: str):
+    source = _source(path)
+
+    assert qualname in source.functions, f'{qualname} is not a function of {path}'
+    inside = [
+        place for place in fallback_places(source, path)
+        if place.qualname == qualname or place.qualname.startswith(f'{qualname}.')
+    ]
+    assert inside == [], f'fall-back places in {path}::{qualname}: {inside!r}'
