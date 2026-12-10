@@ -66,6 +66,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final, Protocol
 
+from shared.elision import elide_middle_at_word
 from shared.project_layout import runs_db
 from shared.sqlite_column_migration import add_column_if_missing_sync
 from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
@@ -193,14 +194,29 @@ class EvidenceKind(StrEnum):
     error = 'error'
 
 
+#: The most characters of a failing run's pytest report one evidence entry keeps.
+FAILURE_REPORT_MAX_CHARS: Final = 4000
+
+
+def bounded_failure_report(text: str | None) -> str | None:
+    """*text* within ``FAILURE_REPORT_MAX_CHARS``, its middle elided at word boundaries
+    when longer; ``None`` stays ``None``."""
+    return None if text is None else elide_middle_at_word(text, FAILURE_REPORT_MAX_CHARS)
+
+
 @dataclass(frozen=True)
 class FailureEvidence:
     """One test's failure, as the observer saw it: the kind, the first line of the
-    report, and where the full record lives when one was kept."""
+    report, where the full record lives when one was kept, and the failing run's own
+    pytest section for the test, bounded by :func:`bounded_failure_report`."""
 
     kind: EvidenceKind
     first_line: str
     record_dir: str | None = None
+    report: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'report', bounded_failure_report(self.report))
 
 
 @dataclass(frozen=True)
@@ -684,6 +700,8 @@ def _row_detail(reason: str | None, evidence: FailureEvidence | None) -> str:
             'first_line': evidence.first_line,
             'record_dir': evidence.record_dir,
         }
+        if evidence.report is not None:
+            detail['evidence']['report'] = evidence.report
     return json.dumps(detail) if detail else '{}'
 
 
@@ -1265,12 +1283,18 @@ class DebtTrigger(StrEnum):
 
 @dataclass(frozen=True)
 class RecentOccurrence:
-    """One recent red of the test, as its de-flake task lists it."""
+    """One recent red of the test, as its de-flake task lists it, with the failing run's
+    pytest report for the test when one was kept, bounded by
+    :func:`bounded_failure_report`."""
 
     pass_id: str | None
     head: str | None
     kind: EvidenceKind
     first_line: str
+    report: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'report', bounded_failure_report(self.report))
 
 
 DEBT_CONTEXT_EVIDENCE_LIMIT: Final = 5
@@ -1307,10 +1331,11 @@ def single_occurrence_context(
     head: str,
     kind: EvidenceKind,
     first_line: str,
+    report: str | None = None,
 ) -> DebtContext:
-    """The context of ONE observed red at *head*: that head, and that red as the only
-    evidence.  An empty *head* is stated as none in both places; an unknown *kind*
-    raises ``ValueError``."""
+    """The context of ONE observed red at *head*: that head, and that red, with its
+    *report* when one was kept, as the only evidence.  An empty *head* is stated as none
+    in both places; an unknown *kind* raises ``ValueError``."""
     return DebtContext(
         call_site=call_site,
         trigger=trigger,
@@ -1318,6 +1343,7 @@ def single_occurrence_context(
         evidence=(
             RecentOccurrence(
                 pass_id=None, head=head or None, kind=EvidenceKind(kind), first_line=first_line,
+                report=report,
             ),
         ),
     )
