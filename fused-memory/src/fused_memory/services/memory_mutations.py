@@ -1,4 +1,4 @@
-"""The Mem0 memory mutators and the parent-child hierarchy, each journaled and announced on the shared event sink."""
+"""The Mem0 memory mutators, journaled and announced on the shared event sink, and their read-only parent-child hierarchy pre-flights."""
 
 from __future__ import annotations
 
@@ -131,7 +131,7 @@ def apply_metadata_delta(
 
 
 class MemoryMutations:
-    """The Mem0 memory mutators: each journals one operation and reads only the collaborators it was built with."""
+    """The Mem0 memory mutators and their read-only hierarchy pre-flights; every write is journaled and announced, and reads only the collaborators it was built with."""
 
     def __init__(
         self,
@@ -421,7 +421,7 @@ class MemoryMutations:
                 break
             for child_id in fresh:
                 visited.add(child_id)
-                child_result = await self.delete_memory(
+                child_result = await self._delete_memory(
                     memory_id=child_id,
                     store='mem0',
                     project_id=project_id,
@@ -430,8 +430,8 @@ class MemoryMutations:
                     causation_id=causation_id,
                     _source=_source,
                     cascade=True,
-                    _visited=visited,
-                    _cascade_parent=memory_id,
+                    visited=visited,
+                    cascade_parent=memory_id,
                 )
                 # The child's OWN subtree went first, so its ids precede it
                 # here — the same deepest-first order the deletes actually
@@ -491,8 +491,6 @@ class MemoryMutations:
         _source: str = 'mcp_tool',
         *,
         cascade: bool = False,
-        _visited: set[str] | None = None,
-        _cascade_parent: str | None = None,
     ) -> dict:
         """Delete a memory from the specified store.
 
@@ -570,6 +568,26 @@ class MemoryMutations:
             ValueError: ``cascade=True`` was combined with a non-Mem0
                 store, which no store branch can honour.
         """
+        return await self._delete_memory(
+            memory_id, store, project_id, agent_id, session_id, causation_id, _source,
+            cascade=cascade, visited=None, cascade_parent=None,
+        )
+
+    async def _delete_memory(
+        self,
+        memory_id: str,
+        store: str,
+        project_id: str,
+        agent_id: str | None,
+        session_id: str | None,
+        causation_id: str | None,
+        _source: str,
+        *,
+        cascade: bool,
+        visited: set[str] | None,
+        cascade_parent: str | None,
+    ) -> dict:
+        """:meth:`delete_memory`, re-entered by :meth:`_cascade_delete_children` with its recursion state."""
         scope = Scope(project_id=project_id)
         source = SourceStore(store)
         # `cascade` is MEM0-ONLY, and an unhonourable request is refused
@@ -609,7 +627,7 @@ class MemoryMutations:
                     session_id=session_id,
                     causation_id=causation_id,
                     _source=_source,
-                    visited=_visited,
+                    visited=visited,
                 )
             else:
                 await self.refuse_if_children(memory_id, project_id=project_id)
@@ -622,7 +640,7 @@ class MemoryMutations:
             # delete is indistinguishable from a direct one in the
             # journal, and the PRD's "children deleted too,
             # journalled" signal is only half legible.
-            'cascade_parent_id': _cascade_parent,
+            'cascade_parent_id': cascade_parent,
         }
         async with self._journaled_op(
             'delete_memory', params, source=_source, project_id=project_id,
@@ -664,7 +682,7 @@ class MemoryMutations:
                 'memory_id': memory_id,
                 'store': store,
                 'cascade': cascade,
-                'cascade_parent_id': _cascade_parent,
+                'cascade_parent_id': cascade_parent,
                 'cascaded_child_ids': cascaded_child_ids,
             },
         ))
