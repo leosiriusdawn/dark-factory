@@ -32,6 +32,7 @@ import df_access_classes
 import df_pytest_cost_class
 import df_pytest_interception
 import df_pytest_isolation
+import df_test_environment
 import df_test_observer
 
 # Must sit strictly below the run's pytest-timeout per-test axe, so a wedged
@@ -49,7 +50,7 @@ _NESTED_INI = '[pytest]\n'
 
 _HARNESS_PLUGIN_FILES = (
     Path(df_pytest_isolation.__file__), Path(df_pytest_cost_class.__file__), Path(df_pytest_interception.__file__),
-    Path(df_access_classes.__file__), Path(df_test_observer.__file__),
+    Path(df_access_classes.__file__), Path(df_test_observer.__file__), Path(df_test_environment.__file__),
 )
 _HARNESS_FILES = frozenset({'pytest.ini', *(plugin_file.name for plugin_file in _HARNESS_PLUGIN_FILES)})
 
