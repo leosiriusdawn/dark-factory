@@ -213,6 +213,7 @@ from fused_memory.server.grouped_read import (
     group_search_results,
 )
 from fused_memory.server.guard_excerpt import excerpt_fields
+from fused_memory.server.link_ack import LINK_ACK_KEY, link_ack
 from fused_memory.server.manifest_root import resolve_manifest_root
 from fused_memory.server.manifest_stamping import (
     stamp_capability_manifests,
@@ -3661,6 +3662,31 @@ def create_mcp_server(
         overwrite. No agent class is force-stored (task 3134).
         Your own classification of a record is not triage's to replace.
 
+        LINKING A NOTE TO A PARENT. ``metadata={'parent_id': <id>}`` links the
+        write under an existing memory only together with a child ``kind``,
+        and only when ``parent_id`` is a non-empty string:
+
+        * ``kind: 'amendment'`` when the note adds to its parent; also set
+          ``x_contested: true`` when it says the parent is wrong, outdated or
+          different.
+        * ``kind: 'sighting'`` only for a pure restatement of the parent.
+        * ANY other kind, or no kind, leaves ``parent_id`` inert: the record is
+          stored as written, but the read path ignores the link and treats the
+          record as an ordinary peer. A ``parent_id`` that is not a non-empty
+          string leaves the link inert the same way.
+        * The read path finds children only among Mem0 records, so a write
+          that leaves none (a Graphiti-primary category without
+          ``dual_write``, or a failed Mem0 leg) also leaves the link inert.
+
+        A write carrying ``parent_id`` returns ``link`` in its ack:
+        ``{'status': 'child' | 'inert', 'reason': <why>}``. ``status`` is
+        ``child`` exactly when the stored ``kind`` is a child kind,
+        ``parent_id`` is a non-empty string AND the write has a Mem0 record
+        (or one queued for retry), otherwise ``inert``; ``reason`` says which
+        failed. ``child`` does not check that the parent exists. Nothing is
+        rejected or rewritten either way, and a write without ``parent_id``
+        carries no ``link`` field.
+
         To correct a memory, write the correction as a new memory with
         ``metadata={'supersedes': [<id>]}``: it is always stored standalone
         (never attached under the record it replaces), and each superseded
@@ -4344,6 +4370,9 @@ def create_mcp_server(
             )
         if topic_ordinal is not None:
             ack[TOPIC_ORDINAL_ACK_KEY] = topic_ordinal.to_ack()
+        link = link_ack(metadata, mem0_write_state=result.mem0_write_state)
+        if link is not None:
+            ack[LINK_ACK_KEY] = link.to_ack()
         if triage_decision is not None:
             # Purely ADDITIVE over the AddMemoryResponse: every existing caller
             # reads those fields and must keep working untouched.
