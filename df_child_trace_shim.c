@@ -5,7 +5,11 @@
    each process strace forks, this fork takes an exclusive flock on the file DF_CHILD_TRACE_LOCK
    names, once, held for the process's life and inherited by the grandchild tracer, so the test
    side can tell a trace is final by taking the lock; and it puts /dev/null on descriptors 0-2, so
-   the tracer never holds the test's pipes open. */
+   the tracer never holds the test's pipes open.
+
+   No strace-only form does this: strace has no option to drop its tracer's descriptors, and any
+   descriptor handed through strace to the traced program is inherited by the forked tracer too,
+   so only code that runs in the tracer after its fork can drop it. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <fcntl.h>
