@@ -308,13 +308,15 @@ fused-memory suites.
 Import constraint: STDLIB + PYTEST ONLY.  Every subproject conftest imports this
 module, so it must import cleanly inside every member venv — escalation's lacks
 aiosqlite and stubs ``shared`` in ``sys.modules``, so nothing under ``shared/src``
-may be depended on here.  The one first-party import is ``df_test_environment``,
-a root sibling under the same constraint that every conftest already imports.  That is why the protected clock paths below are
+may be depended on here.  That is why the protected clock paths below are
 LITERALS rather than an import of
 ``orchestrator.service_restart.FLEET_DEPLOY_CLOCK_RELPATH``, exactly as the
 stdlib watchdog and the bash script duplicate it; all four mirrors are pinned
 together by
 ``tests/scripts/test_orchestrator_watchdog.py::test_fleet_deploy_clock_path_matches_across_tiers``.
+
+The one first-party import is ``df_test_environment``, a root sibling under the
+same constraint that every conftest already imports.
 """
 
 from __future__ import annotations
