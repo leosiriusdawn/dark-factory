@@ -44,6 +44,9 @@ if TYPE_CHECKING:
 
 RECORD_ENV = 'DF_VERIFY_CACHE_RECORD'
 OBSERVE_ENV = 'DF_VERIFY_CACHE_OBSERVE'
+#: The absolute directory an observed session writes one observation file per worker into
+#: (df_observation_file.py), set by the audit runner (leaf O6b).
+OBSERVE_DIR_ENV = 'DF_VERIFY_CACHE_OBSERVE_DIR'
 RECORD_DIR_ENV = 'DF_VERIFY_CACHE_RECORD_DIR'
 ENFORCE_ENV = 'DF_VERIFY_CACHE_ENFORCE_REPO_STATE'
 ROLE_ENV = 'DF_VERIFY_ROLE'
@@ -57,7 +60,7 @@ REPO_ROOT = Path(__file__).resolve().parent
 
 #: The plugin's own environment contract, hidden from every test so its child
 #: processes neither record, enforce, replay nor observe; DF_VERIFY_ROLE is verify's, not ours.
-_SESSION_ONLY_ENV = (RECORD_ENV, RECORD_DIR_ENV, ENFORCE_ENV, COVERAGE_ENV, REPLAY_ENV, OBSERVE_ENV)
+_SESSION_ONLY_ENV = (RECORD_ENV, RECORD_DIR_ENV, ENFORCE_ENV, COVERAGE_ENV, REPLAY_ENV, OBSERVE_ENV, OBSERVE_DIR_ENV)
 
 PLUGIN_NAME = 'df-verify-cache'
 REPLAY_PLUGIN_NAME = 'df-verify-cache-replay'
@@ -162,13 +165,14 @@ class Access:
 @dataclass(frozen=True)
 class Modes:
     """What the environment asks of this session: record into *record_dir*,
-    enforce, replay the manifest at *replay*, trace the functions each test runs
-    (*observe_tests*), or none of these."""
+    enforce, replay the manifest at *replay*, observe each test (*observe_tests*)
+    and write the observations into *observation_dir*, or none of these."""
 
     record_dir: Path | None
     enforce: bool
     replay: Path | None
     observe_tests: bool = False
+    observation_dir: Path | None = None
 
     @property
     def records_or_enforces(self) -> bool:
@@ -276,9 +280,10 @@ def modes_from_environ(environ: Mapping[str, str]) -> Modes:
     """The session's modes; a malformed variable is a usage error naming it."""
     record = _switch(environ, RECORD_ENV)
     enforce = _switch(environ, ENFORCE_ENV) and environ.get(ROLE_ENV) == 'task'
+    observe_tests = _switch(environ, OBSERVE_ENV)
     return Modes(
         _record_dir(environ) if record else None, enforce, _replay_manifest_path(environ),
-        observe_tests=_switch(environ, OBSERVE_ENV),
+        observe_tests=observe_tests, observation_dir=_observation_dir(environ) if observe_tests else None,
     )
 
 
@@ -299,7 +304,11 @@ def arm_verify_cache_plugin(config: pytest.Config) -> None:
     if modes.observe_tests or modes.replay is not None:
         config.pluginmanager.register(_SessionEnvHidden(), _SESSION_ENV_HIDER_NAME)
     if modes.observe_tests:
-        df_test_observer.arm(config, REPO_ROOT, started=OBSERVER_STARTED_AT_IMPORT)
+        observer = df_test_observer.arm(
+            config, REPO_ROOT, started=OBSERVER_STARTED_AT_IMPORT, observations=modes.observation_dir,
+        )
+        if isinstance(observer, df_test_observer.Observer) and modes.observation_dir is None:
+            print(f'{PLUGIN_NAME}: observing without {OBSERVE_DIR_ENV}: no observation file is written', file=sys.stderr)
     if modes.replay is not None:
         config.pluginmanager.register(_ReplayPlugin(read_replay_manifest(modes.replay), config), REPLAY_PLUGIN_NAME)
 
@@ -1297,6 +1306,15 @@ def _record_dir(environ: Mapping[str, str]) -> Path:
     raw = environ.get(RECORD_DIR_ENV, '')
     if not os.path.isabs(raw):
         raise pytest.UsageError(f'{RECORD_ENV}=1 needs {RECORD_DIR_ENV} set to an absolute directory, got {raw!r}')
+    return Path(raw)
+
+
+def _observation_dir(environ: Mapping[str, str]) -> Path | None:
+    raw = environ.get(OBSERVE_DIR_ENV)
+    if raw is None:
+        return None
+    if not os.path.isabs(raw):
+        raise pytest.UsageError(f'{OBSERVE_DIR_ENV} names a directory by absolute path, got {raw!r}')
     return Path(raw)
 
 
