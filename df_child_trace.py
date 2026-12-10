@@ -6,11 +6,15 @@ One process-wide hook at ``subprocess._fork_exec`` (:func:`install`) rewrites a 
 argument vector so the child runs under strace; the test's view of its child is unchanged. This
 module is the one reader of the tracer's output: :func:`parse_trace` turns strace's text into
 df_access_classes values, each with the program its process last executed. A line it cannot read
-whole is kept as unparsed, never guessed into an access.
+whole is kept as unparsed, never guessed into an access. :func:`build_shim` compiles the shim
+(df_child_trace_shim.c beside this file), also as ``python df_child_trace.py --build-shim DIR``, and
+:func:`resolve` proves a built shim, strace and ptrace work together before any child is wrapped.
 """
 from __future__ import annotations
 
+import argparse
 import fcntl
+import hashlib
 import io
 import ipaddress
 import itertools
@@ -44,6 +48,11 @@ STRACE_OPTIONS = (
 )
 #: The variable naming the lock the shim holds in the tracer for its whole life; strace's env only.
 LOCK_ENV = 'DF_CHILD_TRACE_LOCK'
+SHIM_SOURCE = Path(__file__).with_name('df_child_trace_shim.c')
+_COMPILERS = ('cc', 'gcc')
+_COMPILE_FLAGS = ('-shared', '-fPIC', '-O2')
+_PROBE_TARGET = '/bin/true'
+_PROBE_TIMEOUT_SECONDS = 60
 _PRELOAD_ENV = 'LD_PRELOAD'
 #: The subprocess module's spawn below Popen, which the hook replaces, and its posix_spawn switch,
 #: forced off while hooked so every Popen child reaches the hook.
@@ -744,3 +753,92 @@ def _read_trace(child: StartedChild) -> ParsedTrace | None:
     except FileNotFoundError:
         return None
     return parse_trace(data, child.root_cwd)
+
+
+@dataclass(frozen=True)
+class BuiltShim:
+    """The compiled shim, by its absolute path."""
+
+    path: Path
+
+
+@dataclass(frozen=True)
+class ShimNotBuilt:
+    """Why the shim could not be compiled."""
+
+    reason: str
+
+
+def build_shim(directory: Path, *, path: str | None = None) -> BuiltShim | ShimNotBuilt:
+    """Compiles SHIM_SOURCE into *directory* under a name carrying the source's digest, with the
+    first of cc and gcc found on *path* (default: this process's PATH); an existing build of the
+    same source is reused, and a new one is renamed into place whole."""
+    search = os.environ.get('PATH', os.defpath) if path is None else path
+    compiler = next((found for name in _COMPILERS if (found := shutil.which(name, path=search)) is not None), None)
+    if compiler is None:
+        return ShimNotBuilt(f"no C compiler ({' or '.join(_COMPILERS)}) on PATH {search!r}")
+    source = SHIM_SOURCE.read_bytes()
+    target = directory.absolute() / f'df_child_trace_shim-{hashlib.sha256(source).hexdigest()[:16]}.so'
+    if target.is_file():
+        return BuiltShim(target)
+    directory.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(f'.{target.name}.{os.getpid()}.partial')
+    compiled = subprocess.run(
+        [compiler, *_COMPILE_FLAGS, '-o', str(partial), str(SHIM_SOURCE), '-ldl'],
+        capture_output=True, text=True, check=False,
+    )
+    if compiled.returncode != 0:
+        partial.unlink(missing_ok=True)
+        return ShimNotBuilt(f'{compiler} exited {compiled.returncode}: {_first_line(compiled.stderr)}')
+    os.replace(partial, target)
+    return BuiltShim(target)
+
+
+def resolve(shim: Path) -> Tracer | NotTracing:
+    """A Tracer only when one probe run of strace, with the tracer's own -DD --seccomp-bpf and
+    *shim* preloaded, exits 0 and its shim created the lock: so strace, ptrace, the seccomp
+    filter and the shim all work here. Otherwise NotTracing, saying why; a refused ptrace lands
+    here rather than in a child's result."""
+    if _FORK_EXEC not in vars(subprocess):
+        return NotTracing("this interpreter's subprocess module has no _fork_exec to hook")
+    if not _is_executable_file(os.fsencode(STRACE)):
+        return NotTracing(f'{STRACE} is not an executable file')
+    if not shim.is_file():
+        return NotTracing(f'the shim {shim} is not a file')
+    with tempfile.TemporaryDirectory(prefix='df-child-trace-probe-') as scratch:
+        lock = Path(scratch) / 'probe.lock'
+        env = {**os.environ, _PRELOAD_ENV: str(shim), LOCK_ENV: str(lock)}
+        try:
+            probed = subprocess.run(
+                [str(STRACE), '-DD', '-f', '--seccomp-bpf', '-qq', '-o', os.devnull,
+                 '-E', _PRELOAD_ENV, '-E', LOCK_ENV, '--', _PROBE_TARGET],
+                env=env, capture_output=True, text=True, timeout=_PROBE_TIMEOUT_SECONDS, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return NotTracing(f'the strace probe did not run: {type(exc).__name__}: {exc}')
+        if probed.returncode != 0:
+            return NotTracing(f'the strace probe exited {probed.returncode}: {_first_line(probed.stderr)}')
+        if not lock.exists():
+            return NotTracing(f'the strace probe ran but the shim {shim} took no lock')
+    return Tracer(STRACE, shim)
+
+
+def _first_line(text: str) -> str:
+    return next((line.strip() for line in text.splitlines() if line.strip()), '(no output)')
+
+
+def main(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(description='Build the child tracer shim.')
+    parser.add_argument('--build-shim', required=True, type=Path, metavar='DIR',
+                        help='compile the shim into DIR and print its absolute path')
+    arguments = parser.parse_args(argv)
+    built = build_shim(arguments.build_shim)
+    if isinstance(built, ShimNotBuilt):
+        print(built.reason, file=sys.stderr)
+        return 1
+    print(built.path)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
