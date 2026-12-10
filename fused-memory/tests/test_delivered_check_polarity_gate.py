@@ -310,8 +310,26 @@ class TestGateUpdate:
 
         assert verdict.rejection is not None
 
+    @pytest.mark.asyncio
+    async def test_a_failed_stored_read_is_logged_and_judges_the_incoming_entries(
+        self, seeded_root, caplog
+    ):
+        verdict = await gate_update(
+            {'delivered_checks': [VACUOUS]},
+            task_id='42',
+            project_root=str(seeded_root),
+            read_task=AsyncMock(side_effect=RuntimeError('store unavailable')),
+        )
+
+        assert verdict.rejection is not None
+        assert [
+            r.levelname for r in caplog.records if r.name == 'fused_memory.middleware.delivered_check_polarity_gate'
+        ] == ['WARNING']
+
 
 def _store(tasks: dict[str, dict]):
+    """A reader over *tasks*; an id it does not hold raises, as an unknown id does."""
+
     async def read_task(task_id: str) -> dict:
         return tasks[task_id]
 
@@ -387,3 +405,26 @@ class TestGateRelease:
             ('41', 'cap', 'errored'),
             ('43', 'b', 'errored'),
         ]
+
+    @pytest.mark.asyncio
+    async def test_a_task_whose_read_fails_is_left_unjudged(self, seeded_root):
+        verdict = await gate_release(
+            ['41', '999999'],
+            status='pending',
+            project_root=str(seeded_root),
+            read_task=_store({'41': _task('deferred', grep_check())}),
+        )
+
+        assert verdict == PolarityVerdict()
+
+    @pytest.mark.asyncio
+    async def test_a_failed_read_does_not_spare_a_vacuous_sibling(self, seeded_root):
+        verdict = await gate_release(
+            ['999999', '43'],
+            status='pending',
+            project_root=str(seeded_root),
+            read_task=_store({'43': _task('deferred', VACUOUS)}),
+        )
+
+        assert verdict.rejection is not None
+        assert '(task 43)' in verdict.rejection['error']

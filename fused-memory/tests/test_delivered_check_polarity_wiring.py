@@ -155,6 +155,26 @@ class TestUpdateTask:
 
         assert 'error' not in result, result
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'mode_args', [{}, {'metadata_mode': 'replace'}], ids=['default-merge', 'replace']
+    )
+    async def test_echoing_a_pending_tasks_stored_vacuous_check_succeeds(self, stack, mode_args):
+        """The echo filter compares against metadata that has been through the
+        store's round trip, so an unchanged entry is still never re-judged."""
+        task_id = await stack.seed('pending', metadata=_metadata(VACUOUS))
+
+        result = await stack.call(
+            'update_task',
+            id=str(task_id),
+            metadata={'files': _FILES, 'delivered_checks': [VACUOUS], 'note': 'unrelated'},
+            **mode_args,
+        )
+
+        assert 'error' not in result, result
+        stored = await _stored_metadata(stack, task_id)
+        assert (stored['delivered_checks'], stored['note']) == ([VACUOUS], 'unrelated')
+
 
 class TestSetTaskStatus:
     @pytest.mark.asyncio
@@ -185,6 +205,22 @@ class TestSetTaskStatus:
 
         assert result.get('error_type') == 'DeliveredCheckPolarityViolation', result
         assert [c['code'] for c in result['checks']] == ['unevaluable_descriptor']
+
+    @pytest.mark.asyncio
+    async def test_an_unknown_id_in_a_batch_gets_the_interceptors_own_error(self, stack):
+        """The gate cannot read an unknown id, so it leaves that id unjudged
+        and the reply is the interceptor's own: it flips the sound id, then
+        raises for the unknown one."""
+        task_id = await stack.seed('deferred', metadata=_metadata(grep_check()))
+
+        result = await stack.call('set_task_status', id=f'{task_id},999999', status='pending')
+
+        assert result == {
+            'error': 'TASKMASTER_TOOL_ERROR: No tasks found for ID(s): 999999',
+            'error_type': 'TaskNotFoundError',
+        }
+        statuses = await stack.interceptor.get_statuses(stack.root)
+        assert statuses[str(task_id)] == 'pending'
 
 
 class TestSubmitTask:
