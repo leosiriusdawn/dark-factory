@@ -25,6 +25,7 @@ from _dead_letter_helpers import (
     record_dead_letter_writes,
     seed_dead_letters,
 )
+from shared.testing_virtual_clock import virtual_clock_test
 
 from fused_memory.models.reconciliation import ReconciliationEvent
 from fused_memory.recon_state.dead_letter_writer import DeadLetterWriter
@@ -418,42 +419,40 @@ async def test_shutdown_after_drain_leaves_no_dead_letters(
     assert not dl_path.exists() or dl_path.read_text() == ''
 
 
-@pytest.mark.asyncio
-async def test_graceful_shutdown_close_drains_in_flight_events(tmp_path, real_buffer):
+@virtual_clock_test
+async def test_graceful_shutdown_close_drains_in_flight_events(tmp_path):
     """close()'s own bounded flush drains events still in flight when called.
 
     test_shutdown_after_drain_leaves_no_dead_letters (above) drains the queue
-    before calling close(), so by the time close()
-    runs the queue is already empty and its
-    ``asyncio.wait_for(self._queue.join(), timeout=self._shutdown_flush)``
-    only ever performs a no-op flush. This test exercises the success branch
-    that leaves uncovered: close() called against a genuinely NON-EMPTY
-    queue, which must still drain everything and dead-letter nothing.
+    before close(), so close()'s ``wait_for(self._queue.join(), ...)`` is a
+    no-op there. This test covers the success branch that leaves uncovered:
+    close() called against a genuinely NON-EMPTY queue, which must still drain
+    everything and dead-letter nothing.
 
-    Gates the buffer's push on an ``asyncio.Event`` (not a sleep) so the
-    overlap between "close() is awaiting queue.join()" and "events are still
-    being committed" is deterministic rather than timing-dependent:
-    ``push_started`` confirms the drainer has retrieved the first event and
-    is blocked inside push() *before* close() is even invoked, and asyncio's
-    FIFO ``call_soon`` scheduling guarantees ``close()``'s
-    ``wait_for(queue.join())`` call runs — and suspends, since all 5 events
-    are still unfinished — before the gate-release wakes the drainer. So
-    close() is proven to observe a genuinely non-empty queue, not one that
-    merely happened to drain first.
+    The buffer's push is gated on an ``asyncio.Event``: ``push_started``
+    confirms the drainer holds the first event before close() is invoked, and
+    FIFO ``call_soon`` scheduling runs close() into its suspended
+    ``wait_for(queue.join())`` before the gate release wakes the drainer.
+
+    On the virtual clock the 5.0s window advances only while the loop idles,
+    so it can lapse only if the drainer stops making progress, never under
+    host load. A real EventBuffer is not used: its aiosqlite thread would race
+    the clock's idle jump. Real-buffer persistence is covered by
+    test_enqueue_persists_to_buffer.
     """
     push_started = asyncio.Event()
     gate = asyncio.Event()
-    original_push = real_buffer.push
+    pushed: list[ReconciliationEvent] = []
 
     async def gated_push(event):
         push_started.set()
         await gate.wait()
-        return await original_push(event)
+        pushed.append(event)
 
-    real_buffer.push = gated_push
-
+    buffer = AsyncMock()
+    buffer.push = AsyncMock(side_effect=gated_push)
     q = EventQueue(
-        real_buffer,
+        buffer,
         dead_letter_path=tmp_path / 'dl.jsonl',
         maxsize=100,
         retry_initial_seconds=0.01,
@@ -461,23 +460,17 @@ async def test_graceful_shutdown_close_drains_in_flight_events(tmp_path, real_bu
         shutdown_flush_seconds=5.0,
     )
     await q.start()
-    for _ in range(5):
-        await q.enqueue(make_event())
-    # Wait for the drainer to pick up the first event and block inside
-    # push() — guarantees all 5 events are still unfinished when close() is
-    # invoked below.
+    events = [make_event() for _ in range(5)]
+    for event in events:
+        await q.enqueue(event)
     await push_started.wait()
     close_task = asyncio.create_task(q.close())
-    # close_task's first step was scheduled above, before gate.set() below
-    # schedules the drainer's resume — FIFO call_soon ordering means close()
-    # has already entered (and suspended in) wait_for(queue.join()) against
-    # a non-empty queue by the time the drainer wakes up and starts
-    # committing.
     gate.set()
     await close_task
 
-    stats = await real_buffer.get_buffer_stats('test-project')
-    assert stats['size'] == 5
+    assert [e.id for e in pushed] == [e.id for e in events]
+    assert q.stats()['events_committed'] == 5
+    assert q.stats()['dead_letters'] == 0
     dl_path = tmp_path / 'dl.jsonl'
     assert not dl_path.exists() or dl_path.read_text() == ''
 
