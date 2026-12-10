@@ -5305,6 +5305,18 @@ class OrchestratorConfig(BaseSettings):
             'escalation / task DB / fused-memory (task 4757).'
         ),
     )
+    claude_md_in_system_prompt: list[str] = Field(
+        default_factory=list,
+        description=(
+            'Dispatch roles (role.name) whose system prompt carries the session '
+            "directory's CLAUDE.md and ~/.claude/CLAUDE.md, with "
+            'CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 set so the CLI does not load them again. '
+            'Honoured by the TaskWorkflow, steward and deep-reviewer dispatches. The '
+            "default [] changes nothing. The collapsed key 'reviewer' is inert; use "
+            "'reviewer_comprehensive'. Composed in "
+            'shared/src/shared/claude_md_system_prompt.py (task 10454).'
+        ),
+    )
 
     # Auto-eval — when the optimistic path (B-skip or C-simple) blocks at
     # plan/execute/verify/review, automatically rerun the same task from the
@@ -6848,6 +6860,27 @@ class OrchestratorConfig(BaseSettings):
                 )
         return v
 
+    @field_validator('claude_md_in_system_prompt', mode='after')
+    @classmethod
+    def _warn_unknown_claude_md_roles(cls, v: list[str]) -> list[str]:
+        """WARN (never reject) on a role name no dispatch carries, as role_env_overrides does."""
+        live_role_names = KNOWN_ROLE_NAMES - RETIRED_ROLE_NAMES
+        for role_name in v:
+            if role_name in RETIRED_ROLE_NAMES:
+                logger.warning(
+                    'claude_md_in_system_prompt: retired role %r -- no dispatch site uses '
+                    'it, so this entry switches nothing on; remove it',
+                    role_name,
+                )
+            elif role_name not in live_role_names:
+                logger.warning(
+                    'claude_md_in_system_prompt: unrecognized role %r (known roles: %s) -- '
+                    'this entry switches nothing on; check for a typo',
+                    role_name,
+                    sorted(live_role_names),
+                )
+        return v
+
     @model_validator(mode='after')
     def _warn_billing_mode_route_disagreement(self) -> 'OrchestratorConfig':
         """WARN (never raise) when billing_mode disagrees with the key-carrying env routes.
@@ -7860,6 +7893,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # Flat field read at use by the brief, the EXECUTE cap and resolve_route off
         # the shared live object (task 5385), like pre_merge_reverify.
         'implementer_brief_variant',
+        # Read at each dispatch through invocation_scope off the shared live config (task 10454).
+        'claude_md_in_system_prompt',
         # EASY-backfill admission (task 3823 / PRD C7).  Explicit literals, not
         # a _submodel_leaf_paths group: these are FLAT top-level fields, not a
         # submodel.  Green-tier on purpose — PRD Open Q3 ships safety_factor
