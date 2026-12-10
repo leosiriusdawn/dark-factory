@@ -314,6 +314,9 @@ LITERALS rather than an import of
 stdlib watchdog and the bash script duplicate it; all four mirrors are pinned
 together by
 ``tests/scripts/test_orchestrator_watchdog.py::test_fleet_deploy_clock_path_matches_across_tiers``.
+
+The one first-party import is ``df_test_environment``, a root sibling under the
+same constraint that every conftest already imports.
 """
 
 from __future__ import annotations
@@ -338,6 +341,8 @@ from types import ModuleType
 from typing import Any, NamedTuple, assert_never
 
 import pytest
+
+from df_test_environment import masked_git_config
 
 # ---------------------------------------------------------------------------
 # Shared test-support plumbing for the liveness pins below
@@ -3018,7 +3023,7 @@ def git_redirect_env(env: Iterable[str]) -> list[str]:
 
 
 @pytest.fixture(autouse=True)
-def _df_git_env_hermetic():
+def _df_git_env_hermetic(pytestconfig: pytest.Config):
     """FIFTH DEFENCE — a leaked ``GIT_DIR`` can never redirect a test's git.
 
     Incident 2026-08-31.  ``git -C <path>`` READS as "act on <path>", but ``-C``
@@ -3057,16 +3062,25 @@ def _df_git_env_hermetic():
     a test that deliberately sets ``GIT_DIR`` for its own subprocess still sees
     it, and a leak is contained to the test that produced it instead of being
     silently repaired (which would hide the leaker from task 4966's hunt).
+
+    Under DF_TEST_EMPTY_HOME=1 the session's masked ``GIT_CONFIG_GLOBAL`` and
+    ``GIT_CONFIG_SYSTEM`` (``df_test_environment.py::masked_git_config``) are put
+    back after each scrub, so the mask holds across every test boundary
+    (plans/verify-result-cache-prd-a7-per-test.md A7.7, row 47).  With the switch
+    off the mapping is empty and nothing changes.
     """
+    masked = masked_git_config(pytestconfig)
     saved = {key: os.environ[key] for key in git_redirect_env(os.environ)}
     for key in saved:
         del os.environ[key]
+    os.environ.update(masked)
     try:
         yield
     finally:
         for key in git_redirect_env(os.environ):
             del os.environ[key]
         os.environ.update(saved)
+        os.environ.update(masked)
 
 
 # ---------------------------------------------------------------------------
