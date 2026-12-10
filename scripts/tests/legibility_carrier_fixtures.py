@@ -209,6 +209,22 @@ TRICKLE_CODER_PREAMBLE = (
 """Literal prefix of scripts/legibility/coder.py::build_prompt's
 harness-authored preamble."""
 
+GUARD_TRIP_TEXT = (
+    '<tool_use_error>Blocked: sleep 60 followed by: cat /tmp/rev8503_orch.txt tail -8. '
+    'To wait for a condition, use Monitor with an until-loop '
+    '(e.g. `until <check>; do sleep 2; done`). '
+    'To wait for a command you started, use run_in_background: true. '
+    'Do not chain shorter sleeps to work around this block.</tool_use_error>'
+)
+"""Claude Code's anti-polling sleep-guard refusal, verbatim as measured in a
+real is_error tool_result: the one guard-trip text every legibility suite
+plants. It holds no other signal literal."""
+
+GUARD_TRIP_PATTERN = '<tool_use_error>blocked:'
+"""The df_guard literal :data:`GUARD_TRIP_TEXT` trips, spelled here rather than
+read from ``legibility.detectors.DF_GUARD_PATTERNS`` so the suites pin that
+table instead of echoing it."""
+
 CENSUS_MEMORY_CONTEXT_TURN = (
     '# Context\n\n'
     '## Project Context\n\n'
