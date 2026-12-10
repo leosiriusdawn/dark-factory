@@ -18,7 +18,15 @@ import pytest
 
 import df_pytest_interception as interception
 import df_test_observer
-from df_test_observer import FunctionId, ItemTrace, LoadRecord, ModuleOwner, NotObserving, Observer
+from df_test_observer import (
+    FunctionId,
+    ItemTrace,
+    LoadRecord,
+    ModuleOwner,
+    NotObserving,
+    Observer,
+    PackageOwner,
+)
 
 pytestmark = pytest.mark.medium
 
@@ -354,3 +362,122 @@ def test_the_observer_opens_nothing_for_a_load_during_a_test(inner: pytest.Pytes
     assert lister.triggered_in == 'test_inner.py::test_lazy'
     assert interception.Listing(listed) in _calls(lister)
     assert collector.observer_calls == []
+
+
+_EXTPKG = '''\
+import os
+
+import extdep
+import pkg.plugin
+
+os.listdir({later!r})
+'''
+
+_EXTDEP = '''\
+import os
+
+os.listdir({root!r})
+
+import extdep.sub
+'''
+
+_EXTDEP_SUB = '''\
+def nested():
+    return 7
+
+
+nested()
+'''
+
+_PLUGIN = '''\
+import os
+
+os.path.exists({probed!r})
+'''
+
+_IMPORTS_EXTPKG = '''\
+import extpkg
+
+
+def test_one():
+    pass
+'''
+
+_EXTLAZY = '''\
+import os
+
+os.listdir({listed!r})
+'''
+
+_IMPORTS_EXTLAZY_LAZILY = '''\
+def test_lazy():
+    import extlazy
+'''
+
+
+def _site(tmp_path_factory: pytest.TempPathFactory, inner: pytest.Pytester, **sources: str) -> Path:
+    """A tree of third-party packages outside the inner repository, first on the inner sys.path."""
+    site = tmp_path_factory.mktemp('site')
+    for relative, source in sources.items():
+        path = site / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding='utf-8')
+    inner.syspathinsert(site)
+    return site
+
+
+def _owned_by(loads: Collection[LoadRecord], owner: object) -> list[LoadRecord]:
+    return [record for record in loads if record.owner == owner]
+
+
+class TestALibrarysWorkIsThePackages:
+    """Row 30: two test files import a package whose import lists the repository root once."""
+
+    @pytest.fixture(params=[('test_d.py', 'test_e.py'), ('test_e.py', 'test_d.py')], ids=['d-first', 'e-first'])
+    def run(
+        self, request: pytest.FixtureRequest, inner: pytest.Pytester, tmp_path_factory: pytest.TempPathFactory,
+    ) -> tuple[_Collector, dict[str, str]]:
+        later = os.fspath(inner.mkdir('listed_later'))
+        probed = os.fspath(inner.path / 'probed')
+        root = os.fspath(inner.path)
+        _site(tmp_path_factory, inner, **{
+            'extpkg/__init__.py': _EXTPKG.format(later=later),
+            'extdep/__init__.py': _EXTDEP.format(root=root),
+            'extdep/sub.py': _EXTDEP_SUB,
+        })
+        inner.makepyfile(**{'pkg/plugin': _PLUGIN.format(probed=probed), 'test_d': _IMPORTS_EXTPKG, 'test_e': _IMPORTS_EXTPKG})
+        collector = _Collector(inner.path)
+        inner.runpytest_inprocess(*request.param, plugins=[collector]).assert_outcomes(passed=2)
+        return collector, {'later': later, 'probed': probed, 'root': root}
+
+    def test_the_root_listing_is_the_packages_whichever_file_loaded_it(self, run: tuple[_Collector, dict[str, str]]) -> None:
+        collector, paths = run
+        [extpkg] = _owned_by(collector.loads, PackageOwner('extpkg'))
+        assert interception.Listing(paths['root']) in _calls(extpkg)
+        assert interception.Listing(paths['later']) in _calls(extpkg)
+        assert extpkg.triggered_in == df_test_observer.COLLECTION
+
+    def test_a_library_loaded_by_a_library_has_no_record_of_its_own(self, run: tuple[_Collector, dict[str, str]]) -> None:
+        collector, _ = run
+        assert _owned_by(collector.loads, PackageOwner('extdep')) == []
+
+    def test_a_first_party_module_a_library_loads_is_its_own(self, run: tuple[_Collector, dict[str, str]]) -> None:
+        collector, paths = run
+        plugin = _the_load_of(collector.loads, 'pkg/plugin.py')
+        [extpkg] = _owned_by(collector.loads, PackageOwner('extpkg'))
+        assert interception.Probe(paths['probed']) in _calls(plugin)
+        assert interception.Probe(paths['probed']) not in _calls(extpkg)
+
+    def test_no_test_file_holds_the_root_listing(self, run: tuple[_Collector, dict[str, str]]) -> None:
+        collector, paths = run
+        for path in ('test_d.py', 'test_e.py'):
+            assert interception.Listing(paths['root']) not in _calls(_the_load_of(collector.loads, path))
+
+
+def test_a_library_loaded_during_a_test_names_the_test(inner: pytest.Pytester, tmp_path_factory: pytest.TempPathFactory) -> None:
+    listed = os.fspath(inner.mkdir('listed'))
+    _site(tmp_path_factory, inner, **{'extlazy/__init__.py': _EXTLAZY.format(listed=listed)})
+    collector = _observe(inner, 1, test_inner=_IMPORTS_EXTLAZY_LAZILY)
+    [extlazy] = _owned_by(collector.loads, PackageOwner('extlazy'))
+    assert extlazy.triggered_in == 'test_inner.py::test_lazy'
+    assert interception.Listing(listed) in _calls(extlazy)
