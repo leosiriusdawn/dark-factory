@@ -445,6 +445,12 @@ _VERIFY_CACHE_LOSS = (
     ' — without it the suite\'s tests are never recorded for the per-test verify cache, '
     'and a task-role verify cannot enforce @pytest.mark.repo_state (task 5656)'
 )
+_TEST_ENVIRONMENT_IMPORT = 'from df_test_environment import arm_test_environment\n'
+_TEST_ENVIRONMENT_LOSS = (
+    ' — without it this suite ignores DF_TEST_TEMP_WORKDIR, so its tests keep the checkout '
+    'as their working directory while the census (plans/verify-result-cache-prd-a7-per-test.md A7.7) '
+    'counts them as moved'
+)
 
 
 def _conftest_sample(
@@ -457,6 +463,7 @@ def _conftest_sample(
         '    reject_unsafe_basetemp(config)\n'
         '    arm_test_root_isolation(config)\n'
         '    arm_verify_cache_plugin(config)\n'
+        '    arm_test_environment(config)\n'
     ),
 ) -> str:
     """A test-root conftest: the printed remediation and the self-tests' input."""
@@ -467,6 +474,7 @@ def _conftest_sample(
         f'{bootstrap}'
         '\n'
         'from df_pytest_isolation import arm_test_root_isolation, reject_unsafe_basetemp\n'
+        f'{_TEST_ENVIRONMENT_IMPORT}'
         f'{_VERIFY_CACHE_IMPORT}'
         '\n'
         '\n'
@@ -602,6 +610,14 @@ def _wiring_defects(source: str, conftest: Path) -> list[str]:
         defects.append('does not import arm_verify_cache_plugin from df_verify_cache_plugin' + _VERIFY_CACHE_LOSS)
     if configures and 'arm_verify_cache_plugin' not in called:
         defects.append('pytest_configure does not call arm_verify_cache_plugin(config)' + _VERIFY_CACHE_LOSS)
+    if not any(
+        isinstance(node, ast.ImportFrom) and node.module == 'df_test_environment'
+        and any(alias.name == 'arm_test_environment' for alias in node.names)
+        for node in ast.walk(tree)
+    ):
+        defects.append('does not import arm_test_environment from df_test_environment' + _TEST_ENVIRONMENT_LOSS)
+    if configures and 'arm_test_environment' not in called:
+        defects.append('pytest_configure does not call arm_test_environment(config)' + _TEST_ENVIRONMENT_LOSS)
 
     root_names = _repo_root_names(tree, conftest)
     if not root_names:
@@ -719,7 +735,11 @@ class TestEveryTestRootConftestIsWired:
         noticing (task 3797).
         """
         sample = _conftest_sample(
-            configure_body='    reject_unsafe_basetemp(config)\n    arm_verify_cache_plugin(config)\n',
+            configure_body=(
+                '    reject_unsafe_basetemp(config)\n'
+                '    arm_verify_cache_plugin(config)\n'
+                '    arm_test_environment(config)\n'
+            ),
         )
 
         defects = _wiring_defects(sample, REPO_ROOT / 'orchestrator' / 'tests' / 'conftest.py')
@@ -732,7 +752,11 @@ class TestEveryTestRootConftestIsWired:
     def test_the_detector_flags_a_pytest_configure_that_does_not_arm_the_verify_cache_plugin(self) -> None:
         """Self-test: the verify-cache arm rule fires on its own and says what the suite loses."""
         sample = _conftest_sample(
-            configure_body='    reject_unsafe_basetemp(config)\n    arm_test_root_isolation(config)\n',
+            configure_body=(
+                '    reject_unsafe_basetemp(config)\n'
+                '    arm_test_root_isolation(config)\n'
+                '    arm_test_environment(config)\n'
+            ),
         )
 
         defects = _wiring_defects(sample, REPO_ROOT / 'orchestrator' / 'tests' / 'conftest.py')
@@ -749,6 +773,31 @@ class TestEveryTestRootConftestIsWired:
 
         assert len(defects) == 1, f'only the verify-cache import rule should fire: {defects}'
         assert 'df_verify_cache_plugin' in defects[0] and _VERIFY_CACHE_LOSS in defects[0], defects
+
+    def test_the_detector_flags_a_pytest_configure_that_does_not_arm_the_test_environment(self) -> None:
+        """Self-test: the test-environment arm rule fires on its own and says what the suite loses."""
+        sample = _conftest_sample(
+            configure_body=(
+                '    reject_unsafe_basetemp(config)\n'
+                '    arm_test_root_isolation(config)\n'
+                '    arm_verify_cache_plugin(config)\n'
+            ),
+        )
+
+        defects = _wiring_defects(sample, REPO_ROOT / 'orchestrator' / 'tests' / 'conftest.py')
+
+        assert len(defects) == 1, f'only the test-environment arm rule should fire: {defects}'
+        assert 'arm_test_environment(config)' in defects[0], defects
+        assert _TEST_ENVIRONMENT_LOSS in defects[0], defects
+
+    def test_the_detector_flags_a_conftest_that_does_not_import_the_test_environment(self) -> None:
+        """Self-test: the import rule fires on its own, not only alongside the call rule."""
+        sample = _WIRING_SNIPPET.replace(_TEST_ENVIRONMENT_IMPORT, '')
+
+        defects = _wiring_defects(sample, REPO_ROOT / 'orchestrator' / 'tests' / 'conftest.py')
+
+        assert len(defects) == 1, f'only the test-environment import rule should fire: {defects}'
+        assert 'df_test_environment' in defects[0] and _TEST_ENVIRONMENT_LOSS in defects[0], defects
 
     def test_the_detector_flags_an_insert_of_the_repo_root(self) -> None:
         """Self-test: the namespace-package hazard is pinned STRUCTURALLY.

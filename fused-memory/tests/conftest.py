@@ -52,6 +52,7 @@ from df_pytest_isolation import (
     arm_usage_gate_sweep_confinement,
     reject_unsafe_basetemp,
 )
+from df_test_environment import arm_test_environment
 from df_verify_cache_plugin import arm_verify_cache_plugin
 
 # Make this file's directory importable by test modules so
@@ -130,6 +131,7 @@ def pytest_configure(config):
     arm_test_root_isolation(config)
     arm_cost_class_enforcement(config)
     arm_verify_cache_plugin(config)
+    arm_test_environment(config)
     arm_leaked_drain_process_guard(config)
     from _fm_httpx_leaks import track_async_httpx_clients
     from shared import usage_gate
