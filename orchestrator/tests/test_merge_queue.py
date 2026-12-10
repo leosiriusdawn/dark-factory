@@ -5313,28 +5313,27 @@ class TestSpeculativeMergeWorker:
     async def test_chain_invalidation_with_cap_no_leak(
         self, git_ops: GitOps, config: OrchestratorConfig,
     ) -> None:
-        """Guard (step-7): cap is balanced when N fails verify and counted N+1
-        verifies normally afterward.
+        """Guard (step-7): cap is balanced when N fails verify and the speculative
+        N+1 it carried is chain-invalidated, re-merged and verified afterward.
 
-        N+1 is non-speculative (item.speculative=False), so the chain-invalidation
-        branch ('previous_failed'/'chain_invalidated') never fires for it.  N's
-        failure does NOT advance main, so N+1.base_sha == current_main and
-        Mechanism 2 ('main_advanced') also does not fire.  N+1 passes through the
-        normal verify path.
+        N+1 arrives while N is mid-verify, so it attaches speculatively to N's
+        merge commit (late-arrival attach, task 1862): it holds the speculation
+        permit and no cap permit.  N's failure chain-invalidates N+1, which is
+        re-merged onto main, then verifies and lands.
 
-        The test confirms the ON-DRAIN cap release fires before any branching, so
-        the cap is balanced regardless.  M completing is the primary non-deadlock
-        proof; the _cap_is_full check is an independent early signal.
+        The test confirms the ON-DRAIN release of N's counted cap permit, so the
+        cap is balanced.  M completing is the primary non-deadlock proof; the
+        _cap_is_full check is an independent early signal.
 
         Scenario:
           N   — non-speculative, counted (cap_permit acquired)
                 — verify gated then FAILS → n_failed=True, main NOT advanced
-          N+1 — non-speculative, counted (submitted after N's spec window closed)
-                — verifies NORMALLY (no chain-invalidation, no main_advanced)
+          N+1 — speculative on N's merge commit, no cap permit
+                — chain-invalidated by N's failure, re-merged onto main, verifies
           M   — submitted after N+1 → primary proof cap is balanced (no deadlock)
 
         Assertions:
-          (1) N resolves 'blocked' (verify failure); N+1 resolves 'done' (normal verify).
+          (1) N resolves 'blocked' (verify failure); N+1 resolves 'done' (re-merged).
           (2) M resolves 'done' (cap balanced — merger not stuck at acquire).
         """
         from orchestrator.merge_lane.worker import _MERGE_AHEAD_BOUND
@@ -5368,17 +5367,16 @@ class TestSpeculativeMergeWorker:
             await queue.put(req_n)
             await wait_responsive(n_verify_entered.wait(), label='n_verify_entered')
 
-            # Submit N+1 on the non-speculative blocking-get path (spec window closed)
+            # Submit N+1 while N is mid-verify: it attaches speculatively to N's commit
             await queue.put(req_n1)
 
-            # Wait for N+1 to land in the verifier queue before releasing the gate
-            deadline = time.monotonic() + 15
-            while time.monotonic() < deadline:
-                if worker._verifier_queue.qsize() >= 1:
-                    break
-                await asyncio.sleep(0.05)
-            else:
-                pytest.fail('N+1 never appeared in verifier queue within 15 s')
+            # Wait, with no deadline, until N+1 is on the verifier queue: its
+            # progress is a git merge, which a starved host slows without bound.
+            await LaneRun(worker_task).until(
+                lambda: lane_state(worker, req_n1.request_id) == 'awaiting_verify',
+                label='ci-n1 awaiting verify behind gated ci-n',
+                unresolved=(req_n, req_n1),
+            )
 
             # Release N's gate — N fails verify → n_failed=True → N+1 is chain-invalidated
             gate_open.set()
@@ -5387,7 +5385,7 @@ class TestSpeculativeMergeWorker:
 
         assert outcome_n.status == 'blocked', f'N must be blocked (verify fail): {outcome_n}'
         assert outcome_n1.status == 'done', (
-            f'N+1 must be done (normal verify after N failed): {outcome_n1}'
+            f'N+1 must be done (chain-invalidated, re-merged onto main, verified): {outcome_n1}'
         )
 
         # Early cap check via the public locked() API

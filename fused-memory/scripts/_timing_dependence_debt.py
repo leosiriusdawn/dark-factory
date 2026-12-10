@@ -32,7 +32,7 @@
 TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     # orchestrator/tests
     'orchestrator/tests/test_merge_queue_request_liveness.py': 46,
-    'orchestrator/tests/test_merge_queue.py': 34,
+    'orchestrator/tests/test_merge_queue.py': 32,
     'orchestrator/tests/test_steward_outcome.py': 35,
     'orchestrator/tests/test_verify_boundary_harness.py': 30,
     'orchestrator/tests/test_deterministic_runner.py': 29,
