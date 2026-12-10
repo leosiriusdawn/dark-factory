@@ -8670,6 +8670,7 @@ class TestGetMem0DeletionTombstone:
 # --- Mem0 metadata vocabulary validation at the write seam (task 3195, leaf β) ---
 
 _MM_UUID = '3f2504e0-4f89-11d3-9a0c-0305e82c3301'
+_MM_UNFOLDABLE_TOPIC = '!!!'
 _MM_CENSUS_LOGGER = 'fused_memory.services.memory_metadata_census'
 
 
@@ -8925,7 +8926,7 @@ class TestMemoryMetadataValidationAtSeam:
         caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
         assert service.config.memory_metadata.enforce is False
 
-        await _mm_write(service, entry_point, metadata={'topic': 'bad_slug'})
+        await _mm_write(service, entry_point, metadata={'topic': _MM_UNFOLDABLE_TOPIC})
 
         _mm_backend_mock(service, entry_point).assert_awaited_once()
         assert 'invalid_topic_slug' in _mm_census_codes(caplog)
@@ -8937,7 +8938,7 @@ class TestMemoryMetadataValidationAtSeam:
 
         service.config.memory_metadata.enforce = True
         with pytest.raises(MemoryMetadataValidationError):
-            await _mm_write(service, entry_point, metadata={'topic': 'bad_slug'})
+            await _mm_write(service, entry_point, metadata={'topic': _MM_UNFOLDABLE_TOPIC})
         _mm_backend_mock(service, entry_point).assert_not_called()
 
     @pytest.mark.asyncio
@@ -8958,7 +8959,7 @@ class TestMemoryMetadataValidationAtSeam:
         service.config.memory_metadata.enforce = True
 
         with pytest.raises(MemoryMetadataValidationError):
-            await _mm_write(service, 'add_memory', metadata={'topic': 'bad_slug'})
+            await _mm_write(service, 'add_memory', metadata={'topic': _MM_UNFOLDABLE_TOPIC})
 
         journal.log_mem0_intent.assert_not_called()
 
@@ -8981,7 +8982,7 @@ class TestMemoryMetadataValidationAtSeam:
         service.config.memory_metadata.enforce = True
 
         with pytest.raises(MemoryMetadataValidationError):
-            await _mm_write(service, 'add_system_record', metadata={'topic': 'bad_slug'})
+            await _mm_write(service, 'add_system_record', metadata={'topic': _MM_UNFOLDABLE_TOPIC})
 
         journal.log_backend_op.assert_not_called()
         journal.log_mem0_intent.assert_not_called()
@@ -9007,7 +9008,7 @@ class TestMemoryMetadataValidationAtSeam:
 
         with pytest.raises(MemoryMetadataValidationError):
             await _mm_write(service, entry_point, metadata={
-                'kind': 'invented_kind_xyz', 'topic': 'bad_slug',
+                'kind': 'invented_kind_xyz', 'topic': _MM_UNFOLDABLE_TOPIC,
             })
 
     @pytest.mark.asyncio
@@ -9062,7 +9063,7 @@ class TestMemoryMetadataValidationAtSeam:
         await _mm_write(
             service, 'add_memory',
             category='entities_and_relations',
-            metadata={'topic': 'bad_slug'},
+            metadata={'topic': _MM_UNFOLDABLE_TOPIC},
         )
         injected_backends(service).mem0.add.assert_not_called()
         assert 'invalid_topic_slug' in _mm_census_codes(caplog)
@@ -9196,10 +9197,10 @@ class TestMemoryMetadataValidationAtSeam:
         """
         from fused_memory.memory_metadata import MemoryMetadataValidationError
 
-        await _mm_write(service, 'add_memory', metadata={'topic': 'bad_slug'})
+        await _mm_write(service, 'add_memory', metadata={'topic': _MM_UNFOLDABLE_TOPIC})
         service.config.memory_metadata.enforce = True
         with pytest.raises(MemoryMetadataValidationError):
-            await _mm_write(service, 'add_memory', metadata={'topic': 'bad_slug'})
+            await _mm_write(service, 'add_memory', metadata={'topic': _MM_UNFOLDABLE_TOPIC})
 
 
 #: A pre-image that is FATAL-invalid under the vocabulary as it sits.
@@ -9279,7 +9280,7 @@ class TestUpdateMemoryValidatesTheDeltaNotTheCorpus:
         with pytest.raises(MemoryMetadataValidationError) as excinfo:
             await service.update_memory(
                 memory_id=self._POINT, project_id='dark_factory',
-                metadata_patch={'topic': 'Not A Slug'},
+                metadata_patch={'topic': _MM_UNFOLDABLE_TOPIC},
             )
 
         assert 'invalid_topic_slug' in {v.code for v in excinfo.value.violations}
@@ -9418,7 +9419,7 @@ class TestUpdateMemoryValidatesTheDeltaNotTheCorpus:
             await service.update_memory(
                 memory_id=self._POINT, project_id='dark_factory',
                 content='new text',
-                metadata_patch={'topic': 'Not A Slug'},
+                metadata_patch={'topic': _MM_UNFOLDABLE_TOPIC},
             )
 
         assert 'invalid_topic_slug' in {v.code for v in excinfo.value.violations}
@@ -9630,7 +9631,7 @@ class TestCanonicalUniquenessAtSeam:
             ({'kind': 'cycle_summary'}, None),
             ({'canonical': False, 'topic': 'some-topic'}, None),
             ({'canonical': True}, 'canonical_without_topic'),
-            ({'canonical': True, 'topic': 'bad_slug'}, 'invalid_topic_slug'),
+            ({'canonical': True, 'topic': _MM_UNFOLDABLE_TOPIC}, 'invalid_topic_slug'),
         ],
     )
     async def test_no_round_trip_on_the_ordinary_path(

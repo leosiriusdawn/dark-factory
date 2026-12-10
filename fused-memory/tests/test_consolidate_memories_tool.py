@@ -499,7 +499,7 @@ class TestValidationIsRefusedBeforeAnyWrite:
         """
         svc = make_service()
 
-        result = await call_consolidate(svc, topic='memory_consolidation')
+        result = await call_consolidate(svc, topic='!!!')
 
         assert result.get('hint')
 
