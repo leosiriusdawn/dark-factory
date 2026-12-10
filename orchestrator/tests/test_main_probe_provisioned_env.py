@@ -17,12 +17,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from _git_fixtures import seed_repo
-from _provisioning_marker import PROVISION, provisioned_role
+from _git_fixtures import README_SEED, RepoSeed, seed_repo
+from _provisioning_marker import PROVISION, provisioned_config, provisioned_role
 
 from orchestrator import verify as verify_module
-from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
-from orchestrator.git_ops import GitOps
+from orchestrator.config import ModuleConfig
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_categories import FailureCategory
 from orchestrator.verify_evidence import (
@@ -87,20 +86,13 @@ def _fresh_probe_caches() -> Iterator[None]:
     verify_module.clear_main_probe_caches()
 
 
-def _probe_repo(tmp_path: Path, provision: str) -> tuple[OrchestratorConfig, GitOps, str]:
-    repo = seed_repo(tmp_path / 'repo')
-    config = OrchestratorConfig(
-        project_root=repo,
-        git=GitConfig(
-            main_branch='main', branch_prefix='task/', remote='origin',
-            worktree_dir='.worktrees', push_after_advance=False,
-        ),
-        verify_cold_preprovision_command=provision,
-    )
+def _seeded_main(tmp_path: Path, seed: RepoSeed = README_SEED) -> tuple[Path, str]:
+    """A seed repo and its main SHA."""
+    repo = seed_repo(tmp_path / 'repo', seed)
     main_sha = subprocess.run(
         ['git', 'rev-parse', 'HEAD'], cwd=repo, capture_output=True, text=True, check=True,
     ).stdout.strip()
-    return config, GitOps(config.git, repo), main_sha
+    return repo, main_sha
 
 
 async def _guard(
@@ -115,7 +107,21 @@ async def _guard(
     Main reports *failing*'s red iff *main_red_when* holds for the role its tree
     was provisioned under (None: never provisioned).
     """
-    config, git_ops, main_sha = _probe_repo(tmp_path, provision)
+    repo, main_sha = _seeded_main(tmp_path)
+    verdict, seen = await _guard_on(repo, main_sha, failing, main_red_when=main_red_when, provision=provision)
+    return verdict, main_sha, seen
+
+
+async def _guard_on(
+    repo: Path,
+    main_sha: str,
+    failing: VerifyResult,
+    *,
+    main_red_when: Callable[[str | None], bool],
+    provision: str,
+) -> tuple[tuple[bool, str], list[str | None]]:
+    """``_guard`` on an existing *repo* at *main_sha*, so successive calls share its probe caches."""
+    config, git_ops = provisioned_config(repo, provision)
     answer = _main_side(failing)
     seen: list[str | None] = []
 
@@ -135,9 +141,9 @@ async def _guard(
         patch.object(verify_module, 'run_verification', side_effect=_fake_run),
     ):
         verdict = await verify_module.verify_failure_is_preexisting_on_main(
-            tmp_path, config, MODULES, TASK_FILES, failing, git_ops, role='task',
+            repo, config, MODULES, TASK_FILES, failing, git_ops, role='task',
         )
-    return verdict, main_sha, seen
+    return verdict, seen
 
 
 def _unprovisioned(role: str | None) -> bool:
@@ -184,20 +190,140 @@ class TestTaskRoleMainProbeIsProvisioned:
         ), caplog.text
 
 
-@pytest.mark.asyncio
-async def test_the_merge_role_main_baseline_probes_a_tree_provisioned_under_merge(tmp_path: Path):
-    config, git_ops, main_sha = _probe_repo(tmp_path, PROVISION)
+FAILED_PROVISION = 'exit 3'
+RED_ID = 'pkg/tests/test_a.py::test_red'
+
+
+def _red_with_ids() -> VerifyResult:
+    return VerifyResult(
+        passed=False, test_output='', lint_output='', type_output='', summary='Failures: tests',
+        category='test_failure', failing_test_ids=[RED_ID],
+    )
+
+
+async def _main_baseline_twice(
+    tmp_path: Path, provision: str, *, red_module_prefixes: frozenset[str] | None = None,
+) -> tuple[list[frozenset[str] | None], list[str | None]]:
+    """``main_baseline_failing_ids`` asked twice at one main SHA; each answer, and the role each probe run saw."""
+    repo, main_sha = _seeded_main(tmp_path)
+    config, git_ops = provisioned_config(repo, provision)
     seen: list[str | None] = []
 
     async def _fake_scoped(worktree: Path, cfg, module_configs, **kwargs) -> VerifyResult:
         seen.append(provisioned_role(worktree))
-        return VerifyResult(
-            passed=False, test_output='', lint_output='', type_output='', summary='Failures: tests',
-            category='test_failure', failing_test_ids=['pkg/tests/test_a.py::test_red'],
+        return _red_with_ids()
+
+    async def _fake_run(worktree: Path, cfg, module_config=None, **kwargs) -> VerifyResult:
+        seen.append(provisioned_role(worktree))
+        return _red_with_ids()
+
+    with (
+        patch.object(verify_module, 'run_scoped_verification', side_effect=_fake_scoped),
+        patch.object(verify_module, 'run_verification', side_effect=_fake_run),
+    ):
+        baselines = [
+            await verify_module.main_baseline_failing_ids(
+                config, MODULES, git_ops, main_sha, red_module_prefixes=red_module_prefixes,
+            )
+            for _ in range(2)
+        ]
+    return baselines, seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('red_module_prefixes', [None, frozenset({'pkg'})], ids=['whole-tree', 'red-module'])
+class TestTheMergeRoleMainBaseline:
+    async def test_probes_a_tree_provisioned_under_merge_and_caches_its_answer(
+        self, tmp_path: Path, red_module_prefixes: frozenset[str] | None,
+    ):
+        baselines, seen = await _main_baseline_twice(tmp_path, PROVISION, red_module_prefixes=red_module_prefixes)
+
+        assert seen == ['merge'], 'the second ask is answered from the baseline cache'
+        assert baselines == [frozenset({RED_ID})] * 2
+
+    async def test_an_unprovisioned_tree_answers_its_caller_but_is_never_cached(
+        self, tmp_path: Path, red_module_prefixes: frozenset[str] | None,
+    ):
+        baselines, seen = await _main_baseline_twice(
+            tmp_path, FAILED_PROVISION, red_module_prefixes=red_module_prefixes,
         )
 
-    with patch.object(verify_module, 'run_scoped_verification', side_effect=_fake_scoped):
-        baseline = await verify_module.main_baseline_failing_ids(config, MODULES, git_ops, main_sha)
+        assert seen == [None, None], 'an answer measured in an unprovisioned tree must not answer the next ask'
+        assert baselines == [frozenset({RED_ID})] * 2
 
-    assert seen == ['merge']
-    assert baseline == frozenset({'pkg/tests/test_a.py::test_red'})
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('provision', 'expected_seen'),
+    [(PROVISION, ['task']), (FAILED_PROVISION, [None, None])],
+    ids=['provisioned-is-cached', 'unprovisioned-is-not'],
+)
+async def test_a_signature_verdict_is_cached_only_from_a_provisioned_tree(
+    tmp_path: Path, provision: str, expected_seen: list[str | None],
+):
+    repo, main_sha = _seeded_main(tmp_path)
+    verdicts: list[tuple[bool, str]] = []
+    seen: list[str | None] = []
+    for _ in range(2):
+        verdict, call_seen = await _guard_on(
+            repo, main_sha, SIGNATURE_SHAPE, main_red_when=lambda role: True, provision=provision,
+        )
+        verdicts.append(verdict)
+        seen.extend(call_seen)
+
+    assert verdicts == [(True, main_sha)] * 2
+    assert seen == expected_seen
+
+
+MU_TEST_FILE = 'pkg/tests/test_x.py'
+MU_NODE = f'{MU_TEST_FILE}::test_a'
+MU_JUNIT = 'tests.test_x::test_a'
+MU_SEED = RepoSeed(
+    files=(('README.md', '# Test\n'), (MU_TEST_FILE, 'def test_a(): pass\n')), message='Initial commit',
+)
+
+
+def _mu_red() -> VerifyResult:
+    return VerifyResult(
+        passed=False, test_output=f'FAILED {MU_NODE} - AssertionError\n1 failed, 9 passed in 1.00s\n',
+        lint_output='', type_output='', summary='Failures: tests failed', category='test_failure',
+        failing_test_ids=[MU_JUNIT], failing_test_ids_by_module={'pkg': [MU_JUNIT]},
+        failing_leg_categories=['test_failure'],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('provision', 'expected_seen'),
+    [(PROVISION, ['merge'] * 3), (FAILED_PROVISION, [None] * 6)],
+    ids=['provisioned-is-cached', 'unprovisioned-is-not'],
+)
+async def test_the_mu_fork_flake_gate_reruns_in_a_merge_provisioned_tree_and_caches_only_from_one(
+    tmp_path: Path, provision: str, expected_seen: list[str | None],
+):
+    """Each guard call probes main's red-module baseline once, then re-runs the red test in isolation on main
+    once per ``verify.py::_SWEEP_CONFIRM_MAX_ATTEMPTS`` (2) while it stays red: three runs per uncached call."""
+    repo, main_sha = _seeded_main(tmp_path, MU_SEED)
+    config, git_ops = provisioned_config(repo, provision)
+    seen: list[str | None] = []
+
+    async def _fake_run(worktree: Path, cfg, module_config=None, **kwargs) -> VerifyResult:
+        seen.append(provisioned_role(worktree))
+        return _mu_red()
+
+    async def _no_signature_probe(*args, **kwargs) -> VerifyResult:
+        raise AssertionError('the signature probe must not run on the mu fork')
+
+    with (
+        patch.object(verify_module, 'run_verification', side_effect=_fake_run),
+        patch.object(verify_module, 'run_scoped_verification', side_effect=_no_signature_probe),
+    ):
+        verdicts = [
+            await verify_module.verify_failure_is_preexisting_on_main(
+                repo, config, MODULES, None, _mu_red(), git_ops, role='merge',
+            )
+            for _ in range(2)
+        ]
+
+    assert verdicts == [(True, main_sha)] * 2
+    assert seen == expected_seen

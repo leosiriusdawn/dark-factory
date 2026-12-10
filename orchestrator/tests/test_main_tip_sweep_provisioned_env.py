@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 import pytest
 from _git_fixtures import seed_repo
-from _provisioning_marker import PROVISION, provisioned_role
+from _provisioning_marker import PROVISION, provisioned_config, provisioned_role
 from _seed_script_stubs import (
     CURRENT_LOCKING_SEED_SCRIPT,
     commit_seed_script,
@@ -25,7 +25,7 @@ from _seed_script_stubs import (
 )
 
 from orchestrator import verify as verify_module
-from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.main_tip_sweep_cadence import SweepSeedMode
 from orchestrator.verify import VerifyResult
@@ -162,15 +162,7 @@ async def _confirm(
     was provisioned under (None: never provisioned).
     """
     repo = _confirm_repo(tmp_path)
-    config = OrchestratorConfig(
-        project_root=repo,
-        git=GitConfig(
-            main_branch='main', branch_prefix='task/', remote='origin',
-            worktree_dir='.worktrees', push_after_advance=False,
-        ),
-        verify_cold_preprovision_command=provision,
-    )
-    git_ops = GitOps(config.git, repo)
+    config, git_ops = provisioned_config(repo, provision)
     seen: list[str | None] = []
 
     async def _fake_run_verification(worktree: Path, cfg, module_config=None, **kwargs):
