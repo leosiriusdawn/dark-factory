@@ -31,6 +31,7 @@ from shared.delivered_check_polarity import (
     lint_delivered_checks,
     polarity_error,
 )
+from shared.mcp_envelope import write_failure_reason
 from shared.task_statuses import TERMINAL, TaskStatus
 
 from fused_memory.middleware.lock_charter_guard import extract_files
@@ -194,7 +195,8 @@ async def _stored(read: Callable[[], Awaitable[object]]) -> tuple[object, dict[s
 
 def with_polarity_warnings(result: Any, verdict: PolarityVerdict) -> Any:
     """*result* plus the verdict's warnings, when there are any and *result*
-    is a dict that does not report an error; otherwise *result* itself."""
-    if not verdict.warnings or not isinstance(result, dict) or 'error' in result:
+    is a successful write's reply by ``shared.mcp_envelope.write_failure_reason``;
+    otherwise *result* itself."""
+    if not verdict.warnings or write_failure_reason(result) is not None:
         return result
     return {**result, _WARNINGS_KEY: list(verdict.warnings)}

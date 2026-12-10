@@ -154,15 +154,32 @@ class TestWithPolarityWarnings:
 
         assert with_polarity_warnings(result, PolarityVerdict()) is result
 
+    def test_an_update_tasks_record_reply_is_a_successful_write(self):
+        record = {'id': '42', 'status': 'pending'}
+
+        result = with_polarity_warnings(record, PolarityVerdict(warnings=(_WARNING,)))
+
+        assert result == {**record, 'delivered_check_warnings': [_WARNING]}
+
     @pytest.mark.parametrize(
         'result',
         [
             pytest.param({'error': 'boom', 'error_type': 'X'}, id='error-dict'),
+            pytest.param(
+                {'success': False, 'error_type': 'StatusWriteNotPersisted', 'message': 'lost'},
+                id='success-false-without-error-key',
+            ),
+            pytest.param(
+                {'success': False, 'results': [{'task_id': '42', 'result': {'error': 'x'}}]},
+                id='failed-batch',
+            ),
+            pytest.param({}, id='empty-dict'),
             pytest.param(['not', 'a', 'dict'], id='non-dict'),
             pytest.param(None, id='none'),
         ],
     )
-    def test_an_error_or_non_dict_result_is_left_alone(self, result):
+    def test_a_reply_that_is_not_a_successful_write_is_left_alone(self, result):
+        """The attach rule is ``shared.mcp_envelope.write_failure_reason``'s."""
         assert with_polarity_warnings(result, PolarityVerdict(warnings=(_WARNING,))) is result
 
 

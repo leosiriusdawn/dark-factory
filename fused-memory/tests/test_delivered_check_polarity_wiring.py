@@ -10,6 +10,7 @@ pinned in test_delivered_check_polarity_gate.py.
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import subprocess
 from collections.abc import AsyncIterator
@@ -271,3 +272,29 @@ class TestCommitPlanning:
         ]
         statuses = await stack.interceptor.get_statuses(stack.root)
         assert statuses[str(task_id)] == 'pending'
+
+
+class TestCommitPlanningWarnings:
+    @pytest.mark.asyncio
+    async def test_a_failed_batch_reply_carries_no_warnings(self, monkeypatch, tmp_path):
+        """commit_planning attaches warnings by the same rule as the other
+        three tools: never to a reply that is not a successful write."""
+        monkeypatch.setattr('fused_memory.server.tools.resolve_main_checkout', lambda p: str(p))
+        not_a_repo = tmp_path / 'not-a-repo'
+        not_a_repo.mkdir()
+        interceptor = AsyncMock()
+        interceptor.get_task = AsyncMock(
+            return_value={'id': '50', 'status': 'deferred', 'metadata': json.loads(_metadata(grep_check()))}
+        )
+        failed = {'success': False, 'results': [{'task_id': '50', 'result': {'error': 'refused'}}]}
+        interceptor.set_task_status = AsyncMock(return_value=copy.deepcopy(failed))
+        server = create_mcp_server(AsyncMock(), task_interceptor=interceptor)
+
+        result = tool_result_dict(
+            await server._tool_manager.call_tool(
+                'commit_planning', {'project_root': str(not_a_repo), 'task_ids': '50'}
+            )
+        )
+
+        interceptor.set_task_status.assert_awaited_once()
+        assert result == failed, result

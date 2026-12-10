@@ -76,6 +76,7 @@ from fused_memory.middleware.cross_project_provenance import (
 )
 from fused_memory.middleware.deferral_gate import StatusWriteScope
 from fused_memory.middleware.delivered_check_polarity_gate import (
+    PolarityVerdict,
     gate_release,
     gate_submission,
     gate_update,
@@ -11244,12 +11245,7 @@ def create_mcp_server(
                 action_required = stamping_action_required(manifest_report)
                 if action_required:
                     result['manifest_stamping_action_required'] = action_required
-        # The polarity gate's non-blocking findings, attached only when
-        # non-empty, like `manifest_stamping` above, so a clean batch's
-        # response is unchanged.
-        if polarity_warnings and isinstance(result, dict):
-            result['delivered_check_warnings'] = polarity_warnings
-        return result
+        return with_polarity_warnings(result, PolarityVerdict(warnings=tuple(polarity_warnings)))
 
     @mcp.tool()
     @mcp_tool_errors()
