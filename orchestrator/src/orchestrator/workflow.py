@@ -6158,11 +6158,14 @@ class TaskWorkflow:
             build_prompt = build_fresh_prompt
 
         if before_plan is None:
+            check = partial(self._validate_prerequisites_or_block, 'initial plan')
             if outcome := await self._run_architect_for_plan(build_prompt):
                 return outcome
-            if outcome := await self._validate_prerequisites_or_block('initial plan'):
+            if outcome := await check():
                 return outcome
-            if outcome := await self._gate_plan_on_declared_defects(PlanCheckSite.PLAN, 'initial plan'):
+            if outcome := await self._gate_plan_on_declared_defects(
+                PlanCheckSite.PLAN, 'initial plan', revalidate=check,
+            ):
                 return outcome
         elif outcome := await self._revise_plan_keeping_done_steps(
             before_plan, build_prompt, revalidation_changed_files, text_drift,
@@ -6532,12 +6535,12 @@ class TaskWorkflow:
         changed_files: list[str], text_drift: TaskTextDrift | None,
     ) -> WorkflowOutcome | None:
         """Until β, the prerequisite check and the declared-defect plan check pass, every exit puts *before* back, so the next dispatch revalidates under β instead of taking the completion pass or fresh-plan branch."""
+        check = partial(self._check_revised_plan, before, changed_files, text_drift)
         try:
             outcome = (
                 await self._run_architect_for_plan(build_prompt)
-                or await self._enforce_done_step_integrity(before, changed_files, text_drift)
-                or await self._validate_prerequisites_or_block('initial plan')
-                or await self._gate_plan_on_declared_defects(PlanCheckSite.PLAN, 'initial plan')
+                or await check()
+                or await self._gate_plan_on_declared_defects(PlanCheckSite.PLAN, 'initial plan', revalidate=check)
             )
         except BaseException:
             self._restore_plan_under_exception(before)
@@ -6545,6 +6548,15 @@ class TaskWorkflow:
         if outcome is not None:
             self._restore_plan(before)
         return outcome
+
+    async def _check_revised_plan(
+        self, before: dict, changed_files: list[str], text_drift: TaskTextDrift | None,
+    ) -> WorkflowOutcome | None:
+        """β, then the prerequisite check, over the plan an architect pass left on the revalidation branch."""
+        return (
+            await self._enforce_done_step_integrity(before, changed_files, text_drift)
+            or await self._validate_prerequisites_or_block('initial plan')
+        )
 
     def _restore_plan_under_exception(self, before: dict) -> None:
         """Restore *before* while another exception propagates, logging a restore failure instead of raising it over that exception."""
@@ -7347,12 +7359,13 @@ class TaskWorkflow:
         return record
 
     async def _gate_plan_on_declared_defects(
-        self, site: PlanCheckSite, context: str,
+        self, site: PlanCheckSite, context: str, *,
+        revalidate: Callable[[], Awaitable[WorkflowOutcome | None]],
     ) -> WorkflowOutcome | None:
         """The I5 plan gate at a plan or replan site: None lets the plan proceed, else the task is blocked.
 
-        A refused plan gets at most one repair pass here, which must leave the
-        prerequisites valid and is checked again.
+        A refused plan gets at most one repair pass, held to *revalidate* (the
+        site's own post-architect checks) and then checked again.
         """
         repaired = False
         while (record := await self._record_plan_check(site, repaired=repaired)) is not None:
@@ -7360,7 +7373,7 @@ class TaskWorkflow:
                 return None
             if record.action is not PlanCheckAction.REPAIR or not await self._repair_defect_plan(record.check):
                 return await self._block_on_plan_check(record, context)
-            if outcome := await self._validate_prerequisites_or_block(context):
+            if outcome := await revalidate():
                 return outcome
             repaired = True
         return None
@@ -10071,9 +10084,12 @@ class TaskWorkflow:
                     'Architect replan produced no valid steps',
                     detail=f'Replan content:\n{clip_document(plan_dump)}',
                 )
-            if outcome := await self._validate_prerequisites_or_block('replan'):
+            check = partial(self._validate_prerequisites_or_block, 'replan')
+            if outcome := await check():
                 return outcome
-            if outcome := await self._gate_plan_on_declared_defects(PlanCheckSite.REPLAN, 'replan'):
+            if outcome := await self._gate_plan_on_declared_defects(
+                PlanCheckSite.REPLAN, 'replan', revalidate=check,
+            ):
                 return outcome
             self.artifacts.stamp_plan_provenance(
                 self.session_id, task_text_fp=stamped_fp, base_commit=stamped_base,
