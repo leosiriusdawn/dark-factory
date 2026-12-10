@@ -5,9 +5,12 @@ and 6.6 (every change is a ``merge_batch_state`` row, replayed at start).
 """
 from __future__ import annotations
 
+import json
+import sqlite3
 import uuid
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, ClassVar, Protocol, TypeVar
@@ -32,6 +35,7 @@ from orchestrator.merge_lane.culprit_scan import (
     ScanVerdict,
 )
 from orchestrator.merge_lane.ports import EscalationPort
+from orchestrator.merge_lane.types import EscalationRecord
 
 __all__ = [
     'Alone',
@@ -40,6 +44,10 @@ __all__ = [
     'BatchStateStore',
     'BatchStateViolation',
     'Conviction',
+    'MAX_SKIPPED_ROWS',
+    'RebuildFailure',
+    'RebuildReport',
+    'TAIL_LIMIT',
     'Kind',
     'MemberTip',
     'RowChange',
@@ -73,6 +81,24 @@ class RowChange(StrEnum):
     BLOCKED = 'blocked'
     CONVICTED = 'convicted'
     FORGOTTEN = 'forgotten'
+
+
+class RebuildFailure(StrEnum):
+    READ_FAILED = 'read_failed'
+    CHECKPOINT_UNDECODABLE = 'checkpoint_undecodable'
+    TOO_MANY_SKIPPED = 'too_many_skipped'
+    TAIL_FULL = 'tail_full'
+
+
+#: Rows the rebuild reads after the newest checkpoint; a tail this long fails it
+#: (checkpoint_every is at most 1,000, so only failed checkpoint writes reach it).
+TAIL_LIMIT = 5000
+#: Undecodable tail rows a rebuild skips and counts before it fails.
+MAX_SKIPPED_ROWS = 5
+_WRITE_FAILURE_STREAK = 3
+_SENTINEL_TASK = '__merge_batch_state__'
+#: What a store raises when it cannot be read: sqlite, the disk, a corrupt data column.
+_STORE_ERRORS = (sqlite3.Error, OSError, json.JSONDecodeError)
 
 
 class BatchStateViolation(ValueError):
@@ -349,6 +375,77 @@ def _verdict_from_wire(data: object, at: str) -> ScanVerdict:
     )
 
 
+def _alone_from_wire(data: object, at: str) -> Alone:
+    row = _mapping(data, at)
+    return Alone(reason=_member(AloneReason, row, at, 'reason'), red_set=_field(row, at, 'red_set', str, optional=True))
+
+
+def _conviction_to_wire(conviction: Conviction) -> dict[str, Any]:
+    return {
+        'tip': conviction.tip,
+        'evidence': _evidence_to_wire(conviction.evidence),
+        'checks': _checks_to_wire(conviction.checks),
+    }
+
+
+def _conviction_from_wire(data: object, at: str) -> Conviction:
+    row = _mapping(data, at)
+    return Conviction(
+        tip=_field(row, at, 'tip', str, optional=True),
+        evidence=_evidence_from_wire(_field(row, at, 'evidence', dict), _path(at, 'evidence')),
+        checks=_checks_from_wire(row, at, 'checks'),
+    )
+
+
+def _tables_to_wire(tables: _Tables) -> dict[str, Any]:
+    return {
+        'alone': {rid: {'reason': a.reason.value, 'red_set': a.red_set} for rid, a in tables.alone.items()},
+        'cleared': dict(tables.cleared),
+        'releases': dict(tables.releases),
+        'convictions': {rid: _conviction_to_wire(c) for rid, c in tables.convictions.items()},
+        'scans': [_scan_to_wire(scan) for scan in tables.scans.values()],
+    }
+
+
+def _keyed(data: Mapping[str, Any], key: str, kind: type) -> dict[str, Any]:
+    table = _field(data, '', key, dict)
+    for rid, value in table.items():
+        if type(value) is not kind:
+            raise MergeEvidenceDecodeError(f'{key}.{rid}', value, f'expected {kind.__name__}')
+    return dict(table)
+
+
+def _tables_from_wire(data: object) -> _Tables:
+    row = _mapping(data, '')
+    scans = (_scan_from_wire(raw, f'scans[{i}]') for i, raw in enumerate(_field(row, '', 'scans', list)))
+    return _Tables(
+        alone={rid: _alone_from_wire(raw, f'alone.{rid}') for rid, raw in _keyed(row, 'alone', dict).items()},
+        cleared=_keyed(row, 'cleared', str),
+        releases=_keyed(row, 'releases', int),
+        convictions={
+            rid: _conviction_from_wire(raw, f'convictions.{rid}') for rid, raw in _keyed(row, 'convictions', dict).items()
+        },
+        scans={scan.observation_id: scan for scan in scans},
+    )
+
+
+def _checkpoint_age(checkpoint: Mapping[str, Any], now: float) -> float:
+    raw = checkpoint.get('timestamp')
+    try:
+        return now - datetime.fromisoformat(str(raw)).timestamp()
+    except ValueError:
+        raise MergeEvidenceDecodeError('timestamp', raw, 'not an ISO-8601 time') from None
+
+
+def _drop_unrecovered(tables: _Tables, recovered: Collection[str]) -> None:
+    """State for a request that was not recovered is dropped, and so is a scan none of whose members was."""
+    for table in (tables.alone, tables.cleared, tables.releases, tables.convictions):
+        for rid in [rid for rid in table if rid not in recovered]:
+            del table[rid]
+    for obs in [obs for obs, scan in tables.scans.items() if not any(m.request_id in recovered for m in scan.members)]:
+        del tables.scans[obs]
+
+
 # ---------------------------------------------------------------------------
 # The changes: each is one row, written and then applied by the one transition
 # ---------------------------------------------------------------------------
@@ -611,6 +708,46 @@ def _apply(tables: _Tables, row: Mapping[str, Any]) -> None:
     _decode_change(row).apply(tables)
 
 
+def _replay(tables: _Tables, tail: Sequence[Mapping[str, Any]]) -> tuple[int, int]:
+    """Apply each decodable tail row; returns (rows applied, rows skipped)."""
+    applied = skipped = 0
+    for event in tail:
+        try:
+            change = _decode_change(event.get('data'))
+        except MergeEvidenceDecodeError:
+            skipped += 1
+            continue
+        change.apply(tables)
+        applied += 1
+    return applied, skipped
+
+
+@dataclass(frozen=True)
+class RebuildReport:
+    """What one start's rebuild did; written as the ``merge_batch_state_rebuild`` row."""
+
+    ok: bool
+    reason: RebuildFailure | None
+    checkpoint_age_secs: float | None
+    rows_applied: int
+    rows_skipped: int
+
+    def to_row(self) -> dict[str, Any]:
+        return {
+            'ok': self.ok,
+            'reason': None if self.reason is None else self.reason.value,
+            'checkpoint_age_secs': self.checkpoint_age_secs,
+            'rows_applied': self.rows_applied,
+            'rows_skipped': self.rows_skipped,
+        }
+
+
+class _RebuildFailed(Exception):
+    def __init__(self, reason: RebuildFailure, detail: str) -> None:
+        super().__init__(detail)
+        self.reason = reason
+
+
 # ---------------------------------------------------------------------------
 # The owner
 # ---------------------------------------------------------------------------
@@ -634,8 +771,17 @@ class BatchState:
         self._tables = _Tables()
         self._tested: dict[str, str | None] = {}
         self._kept: dict[str, Kind] = {}
+        self._kept_at_checkpoint: set[str] = set()
+        self._changes_since_checkpoint = 0
+        self._write_failures = 0
+        self._rebuilt_ok: bool | None = None
 
     # -- reads ---------------------------------------------------------------
+
+    @property
+    def rebuilt_ok(self) -> bool | None:
+        """Whether this start's rebuild succeeded; None before it ran."""
+        return self._rebuilt_ok
 
     def alone(self, request_id: str) -> bool:
         return request_id in self._tables.alone
@@ -742,6 +888,53 @@ class BatchState:
             raise BatchStateViolation('convicted', 'no conviction is pending', f'{request_id=}')
         self._commit(_ConvictedChange(request_id, self.kind(request_id, conviction.tip)))
 
+    # -- restart -------------------------------------------------------------
+
+    def rebuild(self, recovered: Collection[str]) -> RebuildReport:
+        """Restore the state from the newest checkpoint, the rows after it and the *recovered* requests (6.6)."""
+        if self._store is None:
+            report = RebuildReport(ok=True, reason=None, checkpoint_age_secs=None, rows_applied=0, rows_skipped=0)
+        else:
+            report = self._rebuild_from(self._store, recovered)
+            self._write(EventType.merge_batch_state_rebuild, report.to_row())
+            self._checkpoint()
+        self._rebuilt_ok = report.ok
+        return report
+
+    def _rebuild_from(self, store: BatchStateStore, recovered: Collection[str]) -> RebuildReport:
+        try:
+            tables, age, applied, skipped = self._restored(store)
+        except _RebuildFailed as failed:
+            self._tables = _Tables()
+            self._file_l1(f'merge batch state rebuild failed: {failed.reason.value}', str(failed))
+            return RebuildReport(ok=False, reason=failed.reason, checkpoint_age_secs=None, rows_applied=0,
+                                 rows_skipped=0)
+        _drop_unrecovered(tables, recovered)
+        self._tables = tables
+        return RebuildReport(ok=True, reason=None, checkpoint_age_secs=age, rows_applied=applied,
+                             rows_skipped=skipped)
+
+    def _restored(self, store: BatchStateStore) -> tuple[_Tables, float | None, int, int]:
+        try:
+            checkpoint = store.fetch_newest(EventType.merge_batch_state_checkpoint)
+            after_id = 0 if checkpoint is None else int(checkpoint['id'])
+            tail = store.fetch_events_after([EventType.merge_batch_state], after_id, TAIL_LIMIT)
+        except _STORE_ERRORS as exc:
+            raise _RebuildFailed(RebuildFailure.READ_FAILED, f'a read raised: {exc!r}') from exc
+        if len(tail) >= TAIL_LIMIT:
+            raise _RebuildFailed(RebuildFailure.TAIL_FULL, f'{len(tail)} rows after the checkpoint fill the read')
+        try:
+            tables = _Tables() if checkpoint is None else _tables_from_wire(checkpoint.get('data'))
+            age = None if checkpoint is None else _checkpoint_age(checkpoint, self._now())
+        except MergeEvidenceDecodeError as exc:
+            raise _RebuildFailed(RebuildFailure.CHECKPOINT_UNDECODABLE, f'checkpoint: {exc}') from exc
+        applied, skipped = _replay(tables, tail)
+        if skipped > MAX_SKIPPED_ROWS:
+            raise _RebuildFailed(
+                RebuildFailure.TOO_MANY_SKIPPED, f'{skipped} of {len(tail)} rows could not be decoded',
+            )
+        return tables, age, applied, skipped
+
     # -- internals -----------------------------------------------------------
 
     def _open_scan(self, observation_id: str) -> ScanInput:
@@ -759,6 +952,45 @@ class BatchState:
 
     def _commit(self, change: _Change) -> None:
         row = change.to_row()
-        if self._store is not None:
-            self._store.emit_checked(EventType.merge_batch_state, data=row)
+        self._write(EventType.merge_batch_state, row)
         _apply(self._tables, row)
+        self._changes_since_checkpoint += 1
+        if self._changes_since_checkpoint >= self._settings.checkpoint_every:
+            self._checkpoint()
+
+    def _checkpoint(self) -> None:
+        """Write the persisted tables, and drop the kept kinds no outcome callback read since the last one."""
+        self._write(EventType.merge_batch_state_checkpoint, _tables_to_wire(self._tables))
+        self._changes_since_checkpoint = 0
+        for rid in self._kept_at_checkpoint & self._kept.keys():
+            del self._kept[rid]
+        self._kept_at_checkpoint = set(self._kept)
+
+    def _write(self, event_type: EventType, data: dict[str, Any]) -> None:
+        if self._store is None:
+            return
+        if self._store.emit_checked(event_type, data=data):
+            self._write_failures = 0
+            return
+        self._write_failures += 1
+        if self._write_failures == _WRITE_FAILURE_STREAK:
+            self._file_l1(
+                f'merge batch state: {_WRITE_FAILURE_STREAK} row writes failed in a row',
+                f'the last failed write was a {event_type.value} row; the state still changes in memory',
+            )
+
+    def _file_l1(self, summary: str, detail: str) -> None:
+        self._escalations.file(EscalationRecord(
+            task_id=_SENTINEL_TASK,
+            agent_role='orchestrator-merge-batch-state',
+            severity='blocking',
+            level=1,
+            category='infra_issue',
+            summary=summary,
+            detail=detail,
+            suggested_action=(
+                'The merge lane batch state (alone, cleared, scans) restarted empty or may not survive '
+                'the next restart, as every restart did before task 11051; batching continues. Check '
+                'the events db the orchestrator writes.'
+            ),
+        ))
