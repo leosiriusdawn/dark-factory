@@ -743,16 +743,23 @@ async def test_dead_letter_rotation_drops_beyond_keep(tmp_path):
     )
     await q.start()
     try:
-        # Enqueue many events to trigger 3+ rotations.
-        for _ in range(15):
-            await q.enqueue(make_event())
-        await q._drain_for_test(timeout=5.0)
+        events = [make_event() for _ in range(15)]
+        for event in events:
+            await q.enqueue(event)
+        await q._drain_for_test(timeout=None)
 
-        # (c) .jsonl.2 may exist (keep_rotations=2 means keep up to .2).
-        #     .jsonl.3 must NOT exist (dropped beyond keep_rotations).
+        assert (tmp_path / 'dead_letter.jsonl.2').exists(), (
+            'the rotation cascade must reach the keep_rotations=2 limit'
+        )
         over_limit = tmp_path / 'dead_letter.jsonl.3'
         assert not over_limit.exists(), (
             'dead_letter.jsonl.3 must not exist when keep_rotations=2'
+        )
+
+        ids = [record['event']['id'] for record in q.read_dead_letters()]
+        assert 0 < len(ids) < len(events)
+        assert ids == [e.id for e in reversed(events)][:len(ids)], (
+            'only the newest records survive, newest first'
         )
 
     finally:
