@@ -687,7 +687,7 @@ class TestArmAttachesAStartedObserver:
         assert isinstance(collector.started, Observer)
         assert collector.registered is collector.started
 
-    def test_an_observer_another_session_held_is_not_shared(self, inner: pytest.Pytester) -> None:
+    def test_an_observer_an_ended_session_stopped_is_not_reused(self, inner: pytest.Pytester) -> None:
         given = df_test_observer.start(inner.path)
         assert isinstance(given, Observer)
         try:
@@ -700,6 +700,23 @@ class TestArmAttachesAStartedObserver:
         assert isinstance(second.started, Observer)
         assert second.started is not given
         assert second.registered is second.started
+
+    def test_an_observer_a_live_session_holds_is_not_attached_to_another(self, inner: pytest.Pytester) -> None:
+        given = df_test_observer.start(inner.path)
+        assert isinstance(given, Observer)
+        on_second: object = None
+        try:
+            first, second = inner.parseconfig(), inner.parseconfig()
+            on_first = df_test_observer.arm(first, inner.path, started=given)
+            on_second = df_test_observer.arm(second, inner.path, started=given)
+        finally:
+            for observer in (given, on_second):
+                if isinstance(observer, Observer):
+                    observer.stop()
+        assert on_first is given
+        assert first.pluginmanager.get_plugin(df_test_observer.PLUGIN_NAME) is given
+        assert on_second is not given
+        assert second.pluginmanager.get_plugin(df_test_observer.PLUGIN_NAME) is not given
 
     def test_a_not_observing_given_is_returned_unchanged_and_not_said_again(self, inner: pytest.Pytester) -> None:
         given = NotObserving('given by the test')

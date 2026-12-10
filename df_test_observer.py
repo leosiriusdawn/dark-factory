@@ -152,14 +152,14 @@ def arm(
     """Attach *started* to *config*'s session until its cleanup, or, when it is None or another
     session already holds it, start an observer of first-party code under *repo_root* and attach
     that. A NotObserving is returned unchanged; one this session cannot use is stopped."""
-    unattached = started if isinstance(started, Observer) and started._unattached() else None
+    attachable = started if isinstance(started, Observer) and started._attachable() else None
     if config.pluginmanager.has_plugin(PLUGIN_NAME):
-        if unattached is not None:
-            unattached.stop()
+        if attachable is not None:
+            attachable.stop()
         return _not_observing(f'this session already has a {PLUGIN_NAME} plugin, which keeps observing')
     if isinstance(started, NotObserving):
         return started
-    observer = start(repo_root) if unattached is None else unattached
+    observer = start(repo_root) if attachable is None else attachable
     if isinstance(observer, Observer):
         observer._attach(config)
     return observer
@@ -263,7 +263,7 @@ class Observer:
             self.stop()
             raise
 
-    def _unattached(self) -> bool:
+    def _attachable(self) -> bool:
         return self._armed and not self._attached
 
     def _attach(self, config: pytest.Config) -> None:
