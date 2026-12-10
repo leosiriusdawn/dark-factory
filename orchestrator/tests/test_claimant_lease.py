@@ -112,6 +112,33 @@ class TestConfigDefaultsDeriveFromTheLivenessRule:
         assert config.claimant_liveness_ttl_secs == CLAIMANT_LIVENESS.dispatch_ttl.total_seconds()
 
 
+class TestConfigKnobsKeepTheLivenessRule:
+    @pytest.mark.parametrize(
+        ('interval', 'dispatch_ttl', 'broken'),
+        [
+            (400.0, 300.0, 'at least 2 heartbeat intervals'),
+            (60.0, 100.0, 'at least 2 heartbeat intervals'),
+            (60.0, 900.0, 'stranded TTL must be at least the dispatch TTL'),
+        ],
+    )
+    def test_knobs_that_break_the_rule_are_refused(self, tmp_path, interval, dispatch_ttl, broken):
+        with pytest.raises(ValueError, match=broken):
+            OrchestratorConfig(
+                project_root=tmp_path,
+                claimant_heartbeat_interval_secs=interval,
+                claimant_liveness_ttl_secs=dispatch_ttl,
+            )
+
+    @pytest.mark.parametrize(('interval', 'dispatch_ttl'), [(30.0, 60.0), (60.0, 600.0), (120.0, 600.0)])
+    def test_knobs_within_the_rule_are_accepted(self, tmp_path, interval, dispatch_ttl):
+        config = OrchestratorConfig(
+            project_root=tmp_path,
+            claimant_heartbeat_interval_secs=interval,
+            claimant_liveness_ttl_secs=dispatch_ttl,
+        )
+        assert (config.claimant_heartbeat_interval_secs, config.claimant_liveness_ttl_secs) == (interval, dispatch_ttl)
+
+
 class TestOwnership:
     def test_workflow_owned_tasks_are_held(self):
         ownership = Ownership(held=frozenset({'a'}), by_workflow=frozenset({'w'}))

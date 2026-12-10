@@ -72,6 +72,7 @@ from shared.task_claimant import (
     DEFAULT_CLAIMANT_HEARTBEAT_TTL,
     ClaimantLivenessRule,
     carries_claimant,
+    claimant_liveness_violation,
     compose_claimant_run_id,
     has_live_claimant,
     is_hygiene_tier_claimant,
@@ -440,6 +441,24 @@ class TestClaimantLivenessRule:
         message = str(excinfo.value)
         assert 'stranded_missed_beats=5' in message
         assert 'dispatch_missed_beats=6' in message
+
+    @pytest.mark.parametrize(
+        ('interval', 'dispatch', 'stranded', 'broken'),
+        [
+            (60, 119, 600, 'at least 2 heartbeat intervals'),
+            (60, 300, 299, 'stranded TTL must be at least the dispatch TTL'),
+        ],
+    )
+    def test_the_predicate_names_the_broken_clause(self, interval, dispatch, stranded, broken):
+        violation = claimant_liveness_violation(
+            timedelta(seconds=interval), timedelta(seconds=dispatch), timedelta(seconds=stranded),
+        )
+        assert violation is not None and broken in violation
+
+    def test_the_predicate_accepts_the_rule_itself(self):
+        assert claimant_liveness_violation(
+            CLAIMANT_LIVENESS.heartbeat_interval, CLAIMANT_LIVENESS.dispatch_ttl, CLAIMANT_LIVENESS.stranded_ttl,
+        ) is None
 
     def test_equal_dispatch_and_stranded_beats_are_legal(self):
         rule = ClaimantLivenessRule(timedelta(seconds=30), dispatch_missed_beats=4, stranded_missed_beats=4)

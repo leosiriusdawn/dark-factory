@@ -40,6 +40,7 @@ __all__ = [
     'DEFAULT_CLAIMANT_HEARTBEAT_TTL',
     'ClaimantLivenessRule',
     'carries_claimant',
+    'claimant_liveness_violation',
     'compose_claimant_run_id',
     'has_live_claimant',
     'is_hygiene_tier_claimant',
@@ -50,6 +51,29 @@ __all__ = [
     'ledger_covers_claimant',
     'violates_terminal_claimant_invariant',
 ]
+
+
+def claimant_liveness_violation(
+    heartbeat_interval: timedelta, dispatch_ttl: timedelta, stranded_ttl: timedelta,
+) -> str | None:
+    """Why a heartbeat cadence and the two TTLs that read it break the liveness rule, or None.
+
+    The rule's one statement: :class:`ClaimantLivenessRule` checks its own values with it,
+    and an orchestrator's config checks the cadence and dispatch TTL an operator set.
+    """
+    if dispatch_ttl < 2 * heartbeat_interval:
+        return (
+            'the dispatch gate must tolerate at least one late heartbeat, so the dispatch TTL '
+            f'must be at least 2 heartbeat intervals; got a dispatch TTL of {dispatch_ttl} '
+            f'for a heartbeat interval of {heartbeat_interval}'
+        )
+    if stranded_ttl < dispatch_ttl:
+        return (
+            'the stranded TTL must be at least the dispatch TTL, so no claim the dispatch gate '
+            f'still honours is reported abandoned; got a stranded TTL of {stranded_ttl} '
+            f'< a dispatch TTL of {dispatch_ttl}'
+        )
+    return None
 
 
 @dataclass(frozen=True)
@@ -65,17 +89,11 @@ class ClaimantLivenessRule:
     stranded_missed_beats: int
 
     def __post_init__(self) -> None:
-        if self.dispatch_missed_beats < 2:
+        violation = claimant_liveness_violation(self.heartbeat_interval, self.dispatch_ttl, self.stranded_ttl)
+        if violation is not None:
             raise ValueError(
-                'the dispatch gate must tolerate at least one late heartbeat, so it needs '
-                f'dispatch_missed_beats >= 2; got dispatch_missed_beats={self.dispatch_missed_beats}'
-            )
-        if self.stranded_missed_beats < self.dispatch_missed_beats:
-            raise ValueError(
-                'the stranded TTL must be at least the dispatch TTL, so no claim the dispatch gate '
-                'still honours is reported abandoned; got '
-                f'stranded_missed_beats={self.stranded_missed_beats} < '
-                f'dispatch_missed_beats={self.dispatch_missed_beats}'
+                f'{violation} (dispatch_missed_beats={self.dispatch_missed_beats}, '
+                f'stranded_missed_beats={self.stranded_missed_beats})'
             )
 
     @property

@@ -12,6 +12,7 @@ import stat
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
+from datetime import timedelta
 from itertools import pairwise
 from pathlib import Path, PurePosixPath
 from types import UnionType
@@ -43,7 +44,11 @@ from shared.project_layout import (
     scheduler_overrides_db,
 )
 from shared.secret_env import redact_secret_env_values
-from shared.task_claimant import CLAIMANT_LIVENESS
+from shared.task_claimant import (
+    CLAIMANT_LIVENESS,
+    DEFAULT_CLAIMANT_HEARTBEAT_TTL,
+    claimant_liveness_violation,
+)
 from shared.task_metadata import KNOWN_ROLE_NAMES, RETIRED_ROLE_NAMES
 
 from orchestrator.agents.review_briefing import ReviewBriefing
@@ -6903,6 +6908,23 @@ class OrchestratorConfig(BaseSettings):
                 self,
                 'fused_memory',
                 self.fused_memory.model_copy(update={'project_id': derived}),
+            )
+        return self
+
+    @model_validator(mode='after')
+    def _claimant_knobs_keep_the_liveness_rule(self) -> 'OrchestratorConfig':
+        """The heartbeat cadence and dispatch TTL an operator sets must still satisfy
+        ``shared/src/shared/task_claimant.py::claimant_liveness_violation`` against the
+        shared stranded TTL, as the rule's own defaults do."""
+        violation = claimant_liveness_violation(
+            timedelta(seconds=self.claimant_heartbeat_interval_secs),
+            timedelta(seconds=self.claimant_liveness_ttl_secs),
+            DEFAULT_CLAIMANT_HEARTBEAT_TTL,
+        )
+        if violation is not None:
+            raise ValueError(
+                f'claimant_heartbeat_interval_secs={self.claimant_heartbeat_interval_secs} and '
+                f'claimant_liveness_ttl_secs={self.claimant_liveness_ttl_secs}: {violation}'
             )
         return self
 
