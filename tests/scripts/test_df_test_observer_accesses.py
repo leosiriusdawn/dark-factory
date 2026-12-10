@@ -316,6 +316,103 @@ class TestDirectoryEnumeration:
         assert _rows(_at(tests[route].accesses, listing)) == {Row.TRACKED_DIRECTORY_LISTING}
 
 
+_CALLING_TESTS = '''\
+import linecache
+import os
+import subprocess
+
+import pytest
+
+ROOT = {root!r}
+
+
+def test_shell_string():
+    subprocess.run('true', shell=True, check=True)
+
+
+def test_bare_name_on_the_spawns_path():
+    subprocess.run(['git'], env={{'PATH': os.path.join(ROOT, 'bin')}}, check=True)
+
+
+def test_bare_name_on_no_path():
+    with pytest.raises(FileNotFoundError):
+        subprocess.run(['df-no-such-program'], env={{'PATH': os.path.join(ROOT, 'nowhere')}})
+
+
+def test_relative_name_at_the_childs_cwd():
+    subprocess.run(['./prog'], cwd=os.path.join(ROOT, 'tools'), check=True)
+
+
+def test_dir_fd():
+    tree = os.open(os.path.join(ROOT, 'tree'), os.O_RDONLY)
+    try:
+        os.close(os.open('a.txt', os.O_RDONLY, dir_fd=tree))
+    finally:
+        os.close(tree)
+
+
+def test_source_lines():
+    linecache.getline(os.path.join(ROOT, 'data.txt'), 1)
+'''
+
+_PROGRAM = '#!/bin/sh\nexit 0\n'
+
+
+def _calling_site(test: str) -> FunctionId:
+    return FunctionId('test_inner.py', test, _def_line(_CALLING_TESTS, f'def {test}():'))
+
+
+class TestWhatEachCallAccesses:
+    """A spawn reads the program its child executes, resolved as the child's exec resolves it;
+    a dir_fd anchors a relative path at its directory; a linecache lookup reads its file."""
+
+    @pytest.fixture
+    def tests(self, inner: pytest.Pytester) -> dict[str, TestObservation]:
+        for program in ('bin/git', 'tools/prog'):
+            path = inner.path / program
+            path.parent.mkdir()
+            path.write_text(_PROGRAM, encoding='utf-8')
+            path.chmod(0o755)
+        inner.makepyfile(test_inner=_CALLING_TESTS.format(root=os.fspath(inner.path)))
+        track(inner)
+        return _tests(_run(inner, passed=6))
+
+    def test_a_shell_string_reads_the_shell(self, tests: dict[str, TestObservation]) -> None:
+        shell = PathAccess(P('/bin/sh'), READ, True)
+        sites = [observed.site for observed in _at(tests['test_shell_string'].accesses, shell)]
+        assert sites == [_calling_site('test_shell_string')]
+
+    @pytest.mark.parametrize(('test', 'program'), [
+        ('test_bare_name_on_the_spawns_path', 'bin/git'),
+        ('test_relative_name_at_the_childs_cwd', 'tools/prog'),
+    ])
+    def test_a_spawned_name_resolves_on_the_spawns_own_path_or_at_its_childs_cwd(
+        self, tests: dict[str, TestObservation], inner: pytest.Pytester, test: str, program: str,
+    ) -> None:
+        read = PathAccess(P(inner.path / program), READ, True)
+        assert _at(tests[test].accesses, read) == [ObservedAccess(read, _calling_site(test), Row.TRACKED_FILE)]
+
+    def test_a_name_on_no_path_is_unplaced_with_its_site(self, tests: dict[str, TestObservation]) -> None:
+        [unplaced] = tests['test_bare_name_on_no_path'].unplaced
+        assert unplaced.site == _calling_site('test_bare_name_on_no_path')
+        assert 'df-no-such-program' in unplaced.described
+        assert "resolves to no program on the spawn's PATH" in unplaced.reason
+
+    def test_a_relative_open_at_a_dir_fd_is_anchored_at_its_directory(
+        self, tests: dict[str, TestObservation], inner: pytest.Pytester,
+    ) -> None:
+        read = PathAccess(P(inner.path / 'tree' / 'a.txt'), READ, True)
+        assert _at(tests['test_dir_fd'].accesses, read) == [
+            ObservedAccess(read, _calling_site('test_dir_fd'), Row.TRACKED_FILE),
+        ]
+
+    def test_a_linecache_lookup_reads_its_file(self, tests: dict[str, TestObservation], inner: pytest.Pytester) -> None:
+        read = PathAccess(P(inner.path / 'data.txt'), READ, True)
+        assert _at(tests['test_source_lines'].accesses, read) == [
+            ObservedAccess(read, _calling_site('test_source_lines'), Row.TRACKED_FILE),
+        ]
+
+
 _GUARD_CONFTEST = '''\
 import subprocess
 
