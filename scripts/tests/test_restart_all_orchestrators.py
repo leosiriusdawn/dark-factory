@@ -2208,6 +2208,7 @@ def _assert_lease_current_unit_walks_ordered_units(tmp_path, *, spawn_latency_se
     """Returns how many interpreter starts the sweep made."""
     fleet_dir = tmp_path / "fleet"
     lease_path = tmp_path / "lease.json"
+    trace_path = tmp_path / "drain-poll-trace.tsv"
     bin_dir, state_path = _make_fake_systemctl(
         tmp_path,
         running_units=[UNIT_R, UNIT_S],
@@ -2216,11 +2217,12 @@ def _assert_lease_current_unit_walks_ordered_units(tmp_path, *, spawn_latency_se
     if spawn_latency_secs is not None:
         _install_spawn_latency(bin_dir, spawn_latency_secs)
 
-    result = _run_script(
-        bin_dir, state_path, fleet_dir,
+    result = _run_sweep_while_progressing(
+        bin_dir, state_path, fleet_dir, trace_path,
         env={
             "RESTART_VERIFY_TIMEOUT": "5",
             "ORCH_FLEET_LEASE": str(lease_path),
+            "ORCH_DRAIN_POLL_TRACE_FILE": str(trace_path),
             "SELF_UNIT": UNIT_R,
         },
     )
