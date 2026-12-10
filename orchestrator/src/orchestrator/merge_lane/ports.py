@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import time
-from collections.abc import Awaitable, Callable, Collection, Coroutine
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Mapping
 from pathlib import Path
 from typing import Any, Literal, Protocol, TypeVar
 
@@ -140,15 +140,20 @@ class VerifyPort(Protocol):
 
 
 class ClockPort(Protocol):
-    """The worker's clocks, its sleep and bounded wait, and its merge-worktree progress probes."""
+    """The worker's clocks, its sleep, bounded wait and deadlines, and its merge-worktree progress probes.
+
+    The progress probes (``newest_content_mtime``, ``verify_cpu_ticks``) are awaited on the
+    lane's event loop, so an implementation must not block it: any host I/O they do runs off
+    the loop thread.
+    """
 
     def now(self) -> float: ...
 
     def monotonic(self) -> float: ...
 
-    def newest_content_mtime(self, root: Path) -> float | None: ...
+    async def newest_content_mtime(self, root: Path) -> float | None: ...
 
-    def verify_cpu_ticks(self, root: Path) -> int | None: ...
+    async def verify_cpu_ticks(self, root: Path) -> int | None: ...
 
     async def sleep(self, secs: float) -> None: ...
 
@@ -169,6 +174,16 @@ class ClockPort(Protocol):
         """
         ...
 
+    def deadline(self, secs: float) -> asyncio.Timeout:
+        """An ``async with`` deadline *secs* from now on this clock.
+
+        Its OWN expiry surfaces as ``TimeoutError`` at the context's exit,
+        as ``asyncio.timeout``'s does; a cancel from outside stays
+        ``CancelledError``. ``SpeculativeMergeWorker._build_deep_chain``'s
+        narrow ``except TimeoutError`` depends on exactly that split.
+        """
+        ...
+
 
 class EscalationPort(Protocol):
     """Where the worker files an escalation of its own."""
@@ -176,6 +191,25 @@ class EscalationPort(Protocol):
     def file(self, record: EscalationRecord) -> str | None:
         """File *record*; returns the escalation id, or ``None`` when nothing was filed."""
         ...
+
+
+class MergeFinalizedSink(Protocol):
+    """Who hears how every request this lane merges settled (task 5388): the shadow coordinator.
+
+    The payload is ``{'task_id': ..., **TerminalOutcomeRecord.merge_finalized_data(...)}``
+    (``merge_lane/intake.py::notify_merge_finalized``). It is called from the
+    request future's done-callback, so an implementation never raises and never blocks.
+    """
+
+    def notify_merge_finalized(self, payload: Mapping[str, Any]) -> None: ...
+
+
+class _NullFinalizedSink:
+    def notify_merge_finalized(self, payload: Mapping[str, Any]) -> None:
+        """Hear nothing: the lane of a process that runs no shadow evaluation."""
+
+
+NULL_FINALIZED_SINK: MergeFinalizedSink = _NullFinalizedSink()
 
 
 class ContainmentPredicate(Protocol):
@@ -240,9 +274,9 @@ class ProductionVerifier:
 class ProductionClock:
     """``ClockPort`` on the real clocks.
 
-    ``content_mtime`` and ``cpu_ticks`` resolve ``liveness.newest_content_mtime``
-    and ``liveness.verify_tree_cpu_ticks`` the way the verify resolvers do,
-    for the same reason.
+    ``content_mtime`` and ``cpu_ticks`` resolve ``liveness.newest_content_mtime`` and
+    ``liveness.verify_tree_cpu_ticks`` as the verify resolvers do, for the same reason;
+    both are blocking host I/O (a ``/proc`` walk, a worktree walk), so they run off the loop thread.
     """
 
     content_mtime: Resolver[Callable[[Path], float | None]]
@@ -254,11 +288,11 @@ class ProductionClock:
     def monotonic(self) -> float:
         return time.monotonic()
 
-    def newest_content_mtime(self, root: Path) -> float | None:
-        return self.content_mtime()(root)
+    async def newest_content_mtime(self, root: Path) -> float | None:
+        return await asyncio.to_thread(self.content_mtime(), root)
 
-    def verify_cpu_ticks(self, root: Path) -> int | None:
-        return self.cpu_ticks()(root)
+    async def verify_cpu_ticks(self, root: Path) -> int | None:
+        return await asyncio.to_thread(self.cpu_ticks(), root)
 
     async def sleep(self, secs: float) -> None:
         await asyncio.sleep(secs)
@@ -268,6 +302,9 @@ class ProductionClock:
     ) -> set[asyncio.Future[Any]]:
         done, _ = await asyncio.wait(aws, timeout=timeout)
         return done
+
+    def deadline(self, secs: float) -> asyncio.Timeout:
+        return asyncio.timeout(secs)
 
 
 @dataclasses.dataclass(frozen=True)

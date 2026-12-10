@@ -514,7 +514,8 @@ architect, burn an agent, and land an L2 anyway.
 
 The dispatch gate reads the task **as it stands at dispatch**, so a marker or
 a `metadata.files` list stamped **after** creation (the `files_tagged_at`
-shape) is honoured too — a submit-time gate structurally cannot see those.
+shape of the retired module tagger's historical stamps) is honoured too — a
+submit-time gate structurally cannot see those.
 
 **Merely CITING another project's paths in prose is not a scope error.** A
 task whose description references `orchestrator/src/foo.py` as evidence, as
@@ -627,6 +628,10 @@ per-kind fields are mutually exclusive and cross-validated):
   script: str,                     # required iff kind="script"
   args: [str],                     # optional, kind="script" only
   timeout_secs: int,                # required (>0) iff kind="script"
+
+  # any kind — the dated claim a world-claim check rests on; never part of
+  # the verdict (see "Dated premises on world-claim checks" below)
+  premise: {stated: str, as_of: "YYYY-MM-DD"},  # optional, any kind
 }
 ```
 
@@ -787,6 +792,7 @@ the blocked dependent is only re-pended.
 | ≥1 check FAILED, streak reaches `grace_cycles` | Born-at-L2 `dependency_capability` escalation naming the failed check/pattern-or-script/dep id/`main` SHA and the check's owner and declaration sites (`delivered_check_owner`); dependent → `blocked`; streak cleared (re-fires on a later re-crossing) |
 | A check ERRORS (git/script failure) or exceeds `check_timeout_secs` | Fail-safe wait — dep left uncached, **no** streak bump on either counter, retried next tick |
 | `delivered_checks.enabled = false` | Gate entirely inert — no sweep, no cache, no streaks, no escalation; the dep gate takes its legacy arm-off path as if the metadata didn't exist |
+| An open `dependency_capability` record's cited dep is no longer a dependency of the blocked task, no longer terminal, or no longer declares the check | Not the scheduler: the deterministic recon sweep dismisses the record as `stale-premise` and re-pends the dependent (see "Stale-premise carve-out" below) |
 
 The born-at-L2 escalation (`agent_role='orchestrator-scheduler'`,
 `severity='critical'`) bypasses the auto-watcher and routes straight to a
@@ -879,6 +885,67 @@ NOT see the field directly — they hold a plan plus a task id, or a diff, not t
 task record. They inherit the constraint through the plan the architect authors
 from it.
 
+**Dated premises on world-claim checks**
+
+Most checks assert a CHANGE their producer lands. A world-claim check asserts
+a standing fact about the tree instead, one the producer does not itself make
+true. The canonical case is `expect: absent`, and the measured rot was a
+manifest check asserting "neither file exists" that stayed in force after both
+files existed. Nothing in such a check says when its claim was last true, so it
+rots silently. A world-claim check SHOULD carry a dated `premise` naming the
+claim and the day it was verified (INV-9):
+
+```
+premise: {stated: "neither scripts/a.sh nor scripts/b.sh exists", as_of: "2026-08-24"}
+```
+
+`stated` is non-blank text, and `as_of` is a strict `YYYY-MM-DD` string
+(`shared/src/shared/delivered_check_premise.py::CheckPremise`). Any kind may
+carry a premise, whatever its `expect`. An undated check never warns.
+
+- **Warn, never block.** On each delivered-check sweep, a premise whose `as_of`
+  is more than `delivered_checks.premise_recheck_after_days` days old files ONE
+  info L0 escalation (`agent_role='orchestrator-delivered-check-premise'`,
+  category `risk_identified`) against the task that DECLARES the check, naming
+  the check, the claim and its age. That role is not a mechanical one, so the
+  info-L0 router hands the record to the curator rather than closing it. There
+  is at most one escalation per (task, check name, `as_of`)
+  (`orchestrator/src/orchestrator/delivered_check_premise_warn.py::PremiseRecheckWarner`).
+  That holds across ticks and orchestrator restarts, and after the record is
+  resolved, for as long as the record stays in the escalation archive: about
+  30 days (`escalation/src/escalation/archive.py::DEFAULT_RETENTION_DAYS`).
+  Once the archive has pruned it, a premise that is still overdue and was
+  never re-dated can warn again.
+  The sweep reads only a terminal producer that some pending task still
+  depends on, so a premise warns only while the gate is still evaluating its
+  check. Once every dependent has dispatched, the premise is never read again.
+  A premise on a `kind: manual` sidecar check is accepted, but a manual check
+  is never copied into `metadata.delivered_checks`, so it never warns.
+  The check's verdict and its dependents' dispatch never change. Even a
+  malformed stored premise is ignored for the verdict
+  (`shared/src/shared/capability_manifest.py::DeliveredCheckMeta.predicate_of`).
+  A future `as_of` is never overdue.
+- **The remedy is the recheck.** Re-verify the stated claim, then re-date
+  `as_of` on BOTH the sidecar and the task record. If the claim has rotted, fix
+  or drop the check instead. Re-dating mints a new dedupe key, so the next lapse
+  warns again, while resolving the escalation without re-dating stays silent
+  until the archive prunes the record. On
+  the task record, `update_task` takes the whole list: `delivered_checks` is one
+  top-level key, and `metadata_mode='merge'` replaces it wholesale, so send
+  every entry.
+- **A malformed premise is rejected at the write boundary.** `submit_task` and
+  `update_task` validate every `delivered_checks` entry synchronously
+  (`fused-memory/src/fused_memory/middleware/delivered_checks_guard.py::delivered_checks_error`).
+  They return `error_type: "ValidationError"` naming
+  `metadata.delivered_checks[i]`, the entry's name and the failing field (for
+  example `premise.as_of`), plus a structured `invalid_entries` list. Nothing is
+  filed or written.
+- **Copied and shown.** `commit_planning`'s manifest stamper copies a sidecar
+  premise into `metadata.delivered_checks` with the rest of the descriptor
+  (`shared/src/shared/capability_manifest.py::metadata_check_entry`). The
+  implementing agent's briefing shows it on the check's bullet as
+  ``premise: `<stated>` (as of <as_of>)``.
+
 **Config knobs** (`delivered_checks.*`, all green-tier hot-reloadable):
 
 | Knob | Default | Meaning |
@@ -888,13 +955,28 @@ from it.
 | `check_timeout_secs` | `120` | Per-check wall-clock timeout; a hung check maps to the same fail-safe outcome as a runner error |
 | `max_checks_per_tick` | `50` | Per-tick fan-out budget across all checked deps |
 | `max_record_fetches_per_tick` | `50` | Per-tick fetch budget for terminal dep records, which the delivered-check gate and the scheduled self-deploy hold read (`docs/deterministic-runner.md` §2). Lowering it slows the cold-cache warm-up after a restart; one slot per tick is kept for never-cached deps |
+| `premise_recheck_after_days` | `14` | Age in days past which a check's `premise.as_of` is overdue and files one info escalation against the declaring task (see "Dated premises on world-claim checks"). Must be ≥ 1. Never changes a verdict |
 
 **Manual re-pend recipe:** exactly like the external-dep gate, a dependent
 blocked by this escalation is **not auto-re-pended**. Once the underlying
 capability actually lands on `main` (or the check itself is fixed), an
 operator must manually set the dependent back to `pending` to reopen it —
-resolving the escalation records the human decision but does not by itself
+a `close_only` resolution records the human decision but does not by itself
 unblock the task.
+
+**Stale-premise carve-out** (task 3048): the record's premise is that its
+cited dependency (`delivered_check_owner.task_id`) is still one of the blocked
+task's dependencies, is still terminal, and still declares the check. When any
+of the three stops holding, the escalation-revalidation pass
+(`orchestrator/src/orchestrator/dep_capability_premise.py::StalePremiseSweep`,
+run by the deterministic recon sweep every
+`deterministic_recon_sweep_interval_secs`, kill switch
+`escalation_revalidation_enabled`) dismisses the record with resolution class
+`stale-premise` and re-pends the dependent (`resolution_action='resume'`). Its
+dependency gate then holds it behind its current dependencies, and the
+delivered-check gate files afresh if a check on a current terminal dependency
+still fails. A record without `delivered_check_owner`, or one a pending L2 or a
+declared pin holds, is never swept.
 
 ### 3.4 The follow-up holder (`metadata.followup_holder`)
 
@@ -2053,26 +2135,28 @@ effort/budget_usd/max_turns).
 `orchestrator.agents.roles.ROLES` (e.g. `implementer`,
 `reviewer_comprehensive`), not a collapsed config key.
 `resettled_adjudicator` is also a pinnable full dispatch name, though it is
-outside `ROLES`. `reviewer`, `triage`, and `module_tagger` are accepted by
+outside `ROLES`. `reviewer` and `module_tagger` are accepted by
 the shape guard (`KNOWN_ROLE_NAMES` is a superset covering `ROLES`, the
-dispatch identities outside it such as `resettled_adjudicator`, and
-`ModelsConfig`'s collapsed keys) but are accepted-but-**inert** as
-override keys — the resolver's layer-1 reader keys strictly on the literal
-`role_name` it was invoked with, never the collapsed config key, so an
-override authored under one of these three collapsed keys silently never
-matches at resolve time.
+dispatch identities outside it such as `resettled_adjudicator`,
+`ModelsConfig`'s collapsed key `reviewer`, and the retired names in
+`shared.task_metadata.RETIRED_ROLE_NAMES`) but are accepted-but-**inert**
+as override keys — the resolver's layer-1 reader keys strictly on the
+literal `role_name` it was invoked with, never a collapsed config key, and
+no dispatch site uses a retired name, so an override authored under either
+silently never matches at resolve time.
 
 The full known-role set today (`shared.task_metadata.KNOWN_ROLE_NAMES`):
 
 ```
 architect, implementer, debugger, reviewer, reviewer_comprehensive,
-merger, steward, triage, module_tagger, deep_reviewer, judge, simple_task,
+merger, steward, module_tagger, deep_reviewer, judge, simple_task,
 resettled_adjudicator
 ```
 
-Of these, `reviewer`, `triage`, and `module_tagger` are the accepted-but-
-inert collapsed-config-key names — never use them as a `model_overrides`
-key if you want the pin to actually take effect.
+Of these, `reviewer` is the accepted-but-inert collapsed config key, and
+`module_tagger` is a retired name (accepted and inert, kept for historical
+pins only) — never use either as a `model_overrides` key if you want the
+pin to actually take effect.
 
 ---
 
@@ -2119,14 +2203,14 @@ human_decomposed, grammar_confirmed, invariants, optimistic_path,
 capability_manifest, curator_action, curator_justification, combined_at,
 dedupe_skipped, gate_escalated_at, gate_escalated_preconditions,
 before_done_ran_at, before_done_verified_at,
-before_done_verified_pid, files_tagged_at, files_tagged_empty,
+before_done_verified_pid, files_tagged_at,
 source_finding_id, stage1_finding_id, origin_finding_id,
 related_memory_ids, related_tasks, spawned_from, program, program_stream,
 stream, cross_repo, cross_repo_project, human_curator_gate,
 human_curator_adjudicated_at, last_blocked_at, merge_first_enqueued_at,
 merge_phase_liveness, recurrence, execution_class, pure_gate_from, merge_lane, pending_since,
 pending_since_backfilled, claimant_exception, audit_trail_rotation,
-plan_text_fp, plan_authored_at,
+plan_text_fp, plan_authored_at, premise_correction,
 main_health_signature, ptodo_fingerprints, superseded_by,
 cancel_dispositions, trigger_chain, predicate_recheck, predicate_verdict,
 filed_from_project, review_suggestions_not_filed
@@ -3157,6 +3241,31 @@ event carrying the advisory plus `writer_source` (`update_task` or
 rewriting a planned task's text, which no caller is told about. Contract:
 `plans/task-amendment-delivery-prd.md` §9 C7.
 
+### Correcting a refuted premise
+
+An architect that refutes a premise of the task text while still planning
+the real remedy records it with the `record_premise_correction` plan tool.
+After planning, the orchestrator prepends a correction block to the task's
+description, and replaces the title when the architect gave a corrected one.
+The write is a compare-and-swap `update_task` against the text the architect
+read, and it records what it applied in `metadata.premise_correction`
+(`{corrections: [...], title_before}`). The plan's text fingerprint is
+re-stamped from the corrected text when the pass confirmed the plan, or when
+the plan was already current against the text the correction was composed on;
+then the correction does not itself force a re-plan. A pass that did not
+confirm otherwise keeps the plan's old stamp, and its base commit, so the next
+dispatch still revalidates drift no architect confirmed against. On a task
+already planned once, whose `metadata.plan_text_fp` is stamped, the write draws
+one `amendment_advisory` and one `task_text_amended` event as above; its
+`will_replan` prediction is false only when that re-stamp happened, and true
+otherwise. If the text changed concurrently, the write is skipped and the next
+architect pass retries it. The swap guards only the description and details, so
+the stored title is re-read just before the write: a retitle that landed since
+dispatch stands, and the correction block is still written. The composition and idempotency rules are in
+`orchestrator/src/orchestrator/premise_correction.py`, the stamp rule in
+`orchestrator/src/orchestrator/workflow.py::TaskWorkflow._stamp_architect_plan`
+(task 4560).
+
 ### Declared files follow moved code
 
 When a landing on main moves top-level definitions out of a `.py` file, or
@@ -3339,7 +3448,7 @@ and its substantive question are out of scope.
 
 ### Enforcement
 
-`fused-memory/src/fused_memory/reconciliation/audit_trail_rotation.py` is
+`fused-memory/src/fused_memory/recon_state/audit_trail_rotation.py` is
 the harness side of this rule. It runs after every reconciliation-stage
 `update_task` lands, touches only `description` and `metadata`, and
 reports its outcome in the response's `audit_trail_rotation` field:

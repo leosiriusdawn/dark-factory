@@ -161,7 +161,7 @@ class TestMarkerLifecycle:
         task id, so it is registered in MARKER_LIFECYCLE ONLY — MARKER_LIFECYCLE
         is a SUPERSET of the record_kind vocabulary, not a mirror of it.
         """
-        from fused_memory.reconciliation.recon_ledger import MARKER_KINDS as LEDGER_GC_KINDS
+        from fused_memory.recon_state.recon_ledger import MARKER_KINDS as LEDGER_GC_KINDS
 
         assert 'mem0_tombstone' not in LEDGER_GC_KINDS
         assert 'mem0_tombstone' not in m.MARKER_KINDS
@@ -169,7 +169,7 @@ class TestMarkerLifecycle:
     def test_ledger_gc_kinds_is_subset_of_marker_kinds(self):
         """recon_ledger.MARKER_KINDS (the GC-on-terminal marker subset) is a
         subset of the full record_kind vocabulary."""
-        from fused_memory.reconciliation.recon_ledger import MARKER_KINDS as LEDGER_GC_KINDS
+        from fused_memory.recon_state.recon_ledger import MARKER_KINDS as LEDGER_GC_KINDS
 
         assert set(LEDGER_GC_KINDS) <= set(m.MARKER_KINDS)
 
@@ -178,7 +178,7 @@ class TestMarkerLifecycle:
         recon_ledger.MARKER_KINDS exactly — i.e. exactly stage1_flag_marker,
         stage2_persistence_marker, and flag_for_stage2 are GC'd on terminal
         task; stage1_flag_suppression and cycle_summary are NOT."""
-        from fused_memory.reconciliation.recon_ledger import MARKER_KINDS as LEDGER_GC_KINDS
+        from fused_memory.recon_state.recon_ledger import MARKER_KINDS as LEDGER_GC_KINDS
 
         gc_kinds = {
             kind
@@ -239,7 +239,7 @@ class TestMem0TombstoneDeleters:
 
         Imports the stage modules lazily, inside the test body (costs ~20s
         cold) rather than at module scope, matching this file's existing
-        `from fused_memory.reconciliation.recon_ledger import MARKER_KINDS`
+        `from fused_memory.recon_state.recon_ledger import MARKER_KINDS`
         idiom (see test_mem0_tombstone_is_in_neither_marker_kinds_constant
         above) — recon_self_model itself must stay import-light.
         """

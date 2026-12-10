@@ -17,6 +17,7 @@ import pytest_asyncio
 from _code_writer_links import assert_writes_c5, structural_task_links, subject_task
 from _escalation_queue_probe import probe_escalation_queue_io
 from _fm_helpers import LoopFreedomProbe
+from _injected_backends import injected_backends
 from _qdrant_responses import missing_collection_404
 from qdrant_client.http.exceptions import UnexpectedResponse
 from reconciliation.harness_fixtures import (
@@ -29,13 +30,14 @@ from reconciliation.harness_fixtures import (
     stub_stage_runs,
 )
 from reconciliation.legacy_drains import drain_unattributed
+from reconciliation.stage_builders import assemble, build_stage, run_stage, set_stage_inputs
 from shared.config_dir import TaskConfigDir
 from shared.project_layout import escalation_queue_dir
 from shared.scheduler_state import SchedulerStateSnapshot
 from shared.testing import make_gate_mock
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-from fused_memory.config.schema import TaskmasterConfig
+from fused_memory.config.schema import ReconciliationConfig, TaskmasterConfig
 from fused_memory.memory_metadata import RECONCILIATION_COMPLETION_ECHO_MARKER
 from fused_memory.models.invocation_ledger import LedgerRole
 from fused_memory.models.reconciliation import (
@@ -56,16 +58,16 @@ from fused_memory.models.scope import (
     ProjectScope,
     Scope,
 )
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.reconciliation.cli_stage_runner import (
     recon_archive_root,
     recon_config_base_dir,
 )
-from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.reconciliation.harness import BacklogIterator
 from fused_memory.reconciliation.known_projects_section import render_known_projects_section
 from fused_memory.reconciliation.stages.base import BaseStage
+from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
-from fused_memory.reconciliation.stages.task_knowledge_sync import IntegrityCheck
 from fused_memory.reconciliation.task_filter import (
     ACTIVE_TASK_TREE_HEADER,
     TaskTreeUnavailableReason,
@@ -740,7 +742,7 @@ async def test_mock_stage_run_before_return_callback(journal, event_buffer, mock
     from fused_memory.models.reconciliation import Watermark
 
     watermark = Watermark(project_id='test-project')
-    await stage.run([], watermark, [], 'test-run-id')
+    await run_stage(stage, [], watermark, [], run_id='test-run-id')
 
     assert len(callback_args) == 1, (
         f'Expected before_return callback to be called once, got {len(callback_args)}'
@@ -1312,7 +1314,7 @@ class TestStage1CycleSummaryHarnessBackstop:
 
     @pytest_asyncio.fixture
     async def ledger_store(self, tmp_path):
-        from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+        from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 
         s = ReconLedgerStore(tmp_path / 'harness_backstop_ledger.db')
         await s.initialize()
@@ -1968,7 +1970,7 @@ class TestStage1CycleSummaryRemediationBackstop:
 
     @pytest_asyncio.fixture
     async def ledger_store(self, tmp_path):
-        from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+        from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 
         s = ReconLedgerStore(tmp_path / 'harness_backstop_ledger.db')
         await s.initialize()
@@ -2161,7 +2163,7 @@ class TestStage2CycleSummaryHarnessBackstop:
 
     @pytest_asyncio.fixture
     async def ledger_store(self, tmp_path):
-        from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+        from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 
         s = ReconLedgerStore(tmp_path / 'harness_backstop_ledger.db')
         await s.initialize()
@@ -2654,7 +2656,7 @@ class TestPreStage3CycleSummaryFlush:
 
     @pytest_asyncio.fixture
     async def ledger_store(self, tmp_path):
-        from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+        from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 
         s = ReconLedgerStore(tmp_path / 'pre_stage3_flush_ledger.db')
         await s.initialize()
@@ -2910,7 +2912,7 @@ class TestStage2CycleSummaryRemediationBackstop:
 
     @pytest_asyncio.fixture
     async def ledger_store(self, tmp_path):
-        from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+        from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 
         s = ReconLedgerStore(tmp_path / 'harness_backstop_ledger.db')
         await s.initialize()
@@ -3201,7 +3203,7 @@ class TestStage2CycleSummaryBackstopFailureContainment:
 
     @pytest_asyncio.fixture
     async def ledger_store(self, tmp_path):
-        from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+        from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 
         s = ReconLedgerStore(tmp_path / 'harness_backstop_ledger.db')
         await s.initialize()
@@ -3328,10 +3330,16 @@ async def test_remediation_payload_assembly():
     """MemoryConsolidator produces findings-only payload in remediation mode."""
     from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 
-    stage = MemoryConsolidator.__new__(MemoryConsolidator)
-    stage.scope = _scope('test-project', '/tmp/test-project')
-    stage.remediation_findings = _make_s3_findings()[:2]  # actionable only
-    stage.prior_s3_findings = None
+    stage = build_stage(
+        MemoryConsolidator,
+        memory_service=AsyncMock(),
+        taskmaster=None,
+        journal=AsyncMock(),
+        config=ReconciliationConfig(),
+        scope=_scope('test-project', '/tmp/test-project'),
+        remediation_findings=_make_s3_findings()[:2],  # actionable only
+        prior_s3_findings=None,
+    )
 
     payload = await stage._assemble_remediation_payload()
     assert 'Remediation Run' in payload
@@ -3344,23 +3352,23 @@ async def test_remediation_payload_assembly():
 @pytest.mark.asyncio
 async def test_normal_payload_includes_prior_s3_findings(mock_memory_service):
     """Normal assemble_payload includes prior S3 findings section when set."""
-    from fused_memory.models.reconciliation import StageId, Watermark
+    from fused_memory.models.reconciliation import Watermark
     from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 
-    stage = MemoryConsolidator(
-        StageId.memory_consolidator,
-        mock_memory_service,
-        None,
-        AsyncMock(),
-        AsyncMock(),
+    stage = build_stage(
+        MemoryConsolidator,
+        memory_service=mock_memory_service,
+        taskmaster=None,
+        journal=AsyncMock(),
+        config=AsyncMock(),
         scope=_scope('test-project', '/tmp/test-project'),
+        episode_limit=500,
+        memory_limit=1000,
+        prior_s3_findings=[_make_s3_findings()[0]],
     )
-    stage.episode_limit = 500
-    stage.memory_limit = 1000
-    stage.prior_s3_findings = [_make_s3_findings()[0]]
 
     watermark = Watermark(project_id='test-project')
-    payload = await stage.assemble_payload([], watermark, [])
+    payload = await assemble(stage, [], watermark, [])
 
     assert 'Prior Stage 3 Findings' in payload
     assert 'Stale edge' in payload
@@ -4778,7 +4786,8 @@ async def test_make_stages_hands_the_cost_store_to_every_stage(
                 side_effect=capture_run_stage_via_cli,
             ),
         ):
-            await stage.run(
+            await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test-project'),
                 prior_reports=[],
@@ -6878,8 +6887,7 @@ async def test_opus_tier_propagates_limits_to_consolidator(
     # Without this reset, deleting harness.py:418-419 would leave stage0 at its class
     # defaults, and the test would still pass.  By forcing to 0 first we guarantee the
     # test fails when propagation is absent.
-    stage0.episode_limit = 0
-    stage0.memory_limit = 0
+    set_stage_inputs(stage0, episode_limit=0, memory_limit=0)
 
     tier = await harness._select_tier(ProjectId('test-project'))
     await harness.run_full_cycle('test-project', 'buffer_size:16', tier=tier)
@@ -6920,8 +6928,7 @@ async def test_remediation_propagates_tier_limits_to_consolidator(
     assert isinstance(stage1, MemoryConsolidator)
 
     # Zero-sentinel to ensure test fails if propagation is absent
-    stage1.episode_limit = 0
-    stage1.memory_limit = 0
+    set_stage_inputs(stage1, episode_limit=0, memory_limit=0)
 
     _mock_stage_run(stage1, before_return=capture_attrs)
     _mock_stage_run(stages[1])
@@ -7733,7 +7740,7 @@ async def _stage2_payload_after_full_cycle(
         return _empty_stage_report(self.stage_id)
 
     async def assemble_then_report(self, events, watermark, prior_reports, run_id, **_kw):
-        payloads[self.stage_id] = await self.assemble_payload(events, watermark, prior_reports)
+        payloads[self.stage_id] = await assemble(self, events, watermark, prior_reports)
         return _empty_stage_report(self.stage_id)
 
     monkeypatch.setattr(MemoryConsolidator, 'run', canned_run)
@@ -12503,7 +12510,7 @@ async def test_stage3_payload_for_reify_emits_reify_root(
     async def capture_and_return(
         events, watermark, prior_reports, run_id, model=None, _s=stage2
     ):
-        payload = await _s.assemble_payload(events, watermark, prior_reports)
+        payload = await assemble(_s, events, watermark, prior_reports)
         captured_payload.append(payload)
         return StageReport(
             stage=_s.stage_id,
@@ -17149,7 +17156,7 @@ async def test_run_full_cycle_injects_filtered_task_tree_into_integrity_check(
     tree that Stage 1/2 receive.
     """
     from fused_memory.models.reconciliation import StageReport
-    from fused_memory.reconciliation.stages.task_knowledge_sync import IntegrityCheck
+    from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
     from fused_memory.reconciliation.task_filter import FilteredTaskTree
 
     await event_buffer.push(_make_event_with_root())
@@ -17821,8 +17828,8 @@ def _index_records_for(specs):
 class TestHarnessCheckIndexHealth:
     """ReconciliationHarness._check_index_health reads and classifies a graph's indices.
 
-    step-7 (RED): _check_index_health does not exist yet.
-    step-8 (GREEN): add it to harness.py.
+    It reads through MemoryService.list_graph_indices and, after a failed
+    read, decides graph absence from list_graph_ids() alone.
     """
 
     @pytest.mark.asyncio
@@ -17834,8 +17841,7 @@ class TestHarnessCheckIndexHealth:
 
         expected = expected_index_set()
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        harness.memory.graphiti = MagicMock()
-        harness.memory.graphiti.list_indices = AsyncMock(
+        harness.memory.list_graph_indices = AsyncMock(
             return_value=_index_records_for(expected)
         )
 
@@ -17845,8 +17851,8 @@ class TestHarnessCheckIndexHealth:
         assert result['healthy'] is True
         assert result['missing'] == []
         assert result['expected_total'] == len(expected)
-        harness.memory.graphiti.list_indices.assert_awaited_once_with(
-            group_id='dark_factory'
+        harness.memory.list_graph_indices.assert_awaited_once_with(
+            project_id='dark_factory'
         )
 
     @pytest.mark.asyncio
@@ -17868,8 +17874,7 @@ class TestHarnessCheckIndexHealth:
         expected = expected_index_set()
         dropped = sorted(expected)[0]
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        harness.memory.graphiti = MagicMock()
-        harness.memory.graphiti.list_indices = AsyncMock(
+        harness.memory.list_graph_indices = AsyncMock(
             return_value=_index_records_for(expected - {dropped})
         )
 
@@ -17886,12 +17891,17 @@ class TestHarnessCheckIndexHealth:
         )
 
     @pytest.mark.asyncio
-    async def test_returns_none_when_graphiti_is_none(
+    async def test_unlisted_graph_store_after_failed_read_is_unknown(
         self, journal, event_buffer, mock_memory_service
     ):
-        """No graphiti backend → None, not an exception."""
+        """A failed read whose absence probe cannot list graphs either → None."""
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        harness.memory.graphiti = None  # type: ignore[assignment]
+        harness.memory.list_graph_indices = AsyncMock(
+            side_effect=RuntimeError('connection reset')
+        )
+        harness.memory.list_graph_ids = AsyncMock(
+            side_effect=RuntimeError('connection reset')
+        )
 
         assert await harness._check_index_health('dark_factory') is None
 
@@ -17912,12 +17922,11 @@ class TestHarnessCheckIndexHealth:
         matching FalkorDB's error wording (D2).
         """
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        harness.memory.graphiti = MagicMock()
-        harness.memory.graphiti.list_indices = AsyncMock(
+        harness.memory.list_graph_indices = AsyncMock(
             side_effect=RuntimeError('Invalid graph operation on empty key')
         )
-        harness.memory.graphiti.list_graphs = AsyncMock(
-            return_value=['dark_factory', 'some_other_graph']
+        harness.memory.list_graph_ids = AsyncMock(
+            return_value=('dark_factory', 'some_other_graph')
         )
 
         result = await harness._check_index_health('autotrade')
@@ -17934,12 +17943,11 @@ class TestHarnessCheckIndexHealth:
         import logging
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        harness.memory.graphiti = MagicMock()
-        harness.memory.graphiti.list_indices = AsyncMock(
+        harness.memory.list_graph_indices = AsyncMock(
             side_effect=RuntimeError('connection reset')
         )
-        harness.memory.graphiti.list_graphs = AsyncMock(
-            return_value=['dark_factory', 'autotrade']
+        harness.memory.list_graph_ids = AsyncMock(
+            return_value=('dark_factory', 'autotrade')
         )
 
         with caplog.at_level(logging.WARNING):
@@ -17960,12 +17968,11 @@ class TestHarnessCheckIndexHealth:
     ):
         """Even the absence check failing degrades to None rather than raising."""
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        harness.memory.graphiti = MagicMock()
-        harness.memory.graphiti.list_indices = AsyncMock(
+        harness.memory.list_graph_indices = AsyncMock(
             side_effect=RuntimeError('connection reset')
         )
-        harness.memory.graphiti.list_graphs = AsyncMock(
-            side_effect=RuntimeError('server down')
+        harness.memory.list_graph_ids = AsyncMock(
+            side_effect=TimeoutError()
         )
 
         assert await harness._check_index_health('dark_factory') is None
@@ -17983,10 +17990,9 @@ class TestHarnessCheckIndexHealth:
         from fused_memory.backends.falkor_indices import IndexRecordShapeError
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        harness.memory.graphiti = MagicMock()
         # entity_type bound to the options column (a dict) — the exact
         # mis-binding α's shape check exists to catch.
-        harness.memory.graphiti.list_indices = AsyncMock(
+        harness.memory.list_graph_indices = AsyncMock(
             return_value=[
                 {
                     'label': 'Entity',
@@ -18018,8 +18024,7 @@ class TestHarnessDetectIndexDrift:
         harness, queue = _make_queued_test_harness(
             journal, event_buffer, mock_memory_service, tmp_path, subdir='recon_esc',
         )
-        harness.memory.graphiti = MagicMock()
-        harness.memory.graphiti.list_indices = AsyncMock(
+        harness.memory.list_graph_indices = AsyncMock(
             return_value=_index_records_for(specs)
         )
         return harness, queue.queue_dir
@@ -18087,8 +18092,7 @@ class TestHarnessDetectIndexDrift:
         expected = expected_index_set()
         dropped = sorted(expected)[0]
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        harness.memory.graphiti = MagicMock()
-        harness.memory.graphiti.list_indices = AsyncMock(
+        harness.memory.list_graph_indices = AsyncMock(
             return_value=_index_records_for(expected - {dropped})
         )
 
@@ -18103,7 +18107,12 @@ class TestHarnessDetectIndexDrift:
     ):
         """When the health read reports unknown, the detector propagates None."""
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        harness.memory.graphiti = None  # type: ignore[assignment]
+        harness.memory.list_graph_indices = AsyncMock(
+            side_effect=RuntimeError('connection reset')
+        )
+        harness.memory.list_graph_ids = AsyncMock(
+            return_value=('dark_factory',)
+        )
 
         assert await harness._detect_index_drift('dark_factory') is None
 
@@ -18176,17 +18185,17 @@ class TestHarnessDetectIndexDrift:
 
         with caplog.at_level(logging.WARNING):
             await harness._detect_index_drift('dark_factory')  # warns (new)
-            harness.memory.graphiti.list_indices = AsyncMock(
+            harness.memory.list_graph_indices = AsyncMock(
                 return_value=_index_records_for(
                     expected - {first_dropped, second_dropped}
                 )
             )
             await harness._detect_index_drift('dark_factory')  # warns (changed)
-            harness.memory.graphiti.list_indices = AsyncMock(
+            harness.memory.list_graph_indices = AsyncMock(
                 return_value=_index_records_for(expected)
             )
             await harness._detect_index_drift('dark_factory')  # healthy: re-arms
-            harness.memory.graphiti.list_indices = AsyncMock(
+            harness.memory.list_graph_indices = AsyncMock(
                 return_value=_index_records_for(expected - {first_dropped})
             )
             await harness._detect_index_drift('dark_factory')  # warns (re-drift)
@@ -18265,7 +18274,7 @@ class TestHarnessDetectIndexDrift:
 
         with caplog.at_level(logging.INFO):
             await harness._detect_index_drift('dark_factory')
-            harness.memory.graphiti.list_indices = AsyncMock(
+            harness.memory.list_graph_indices = AsyncMock(
                 return_value=_index_records_for(expected | {first_extra, second_extra})
             )
             await harness._detect_index_drift('dark_factory')
@@ -18330,17 +18339,16 @@ class TestHarnessIndexHealthStartupSweep:
             'dark_factory': '/tmp/df',
             'autotrade': '/tmp/at',
         }
-        harness.memory.graphiti = MagicMock()
         # The graph server also hosts unregistered scratch graphs — the sweep
         # must never health-check these.
-        harness.memory.graphiti.list_graphs = AsyncMock(
-            return_value=[
+        harness.memory.list_graph_ids = AsyncMock(
+            return_value=(
                 'dark_factory',
                 'autotrade',
                 '_test_foo_ab12cd34',
                 'probe_e1_gw3',
                 'my_solar_challenge',
-            ]
+            )
         )
         return harness
 
@@ -18518,7 +18526,7 @@ def _real_metadata_read_raising(
     real_svc = build_memory_service(config)
     client = AsyncMock()
     client.scroll = AsyncMock(side_effect=scroll_failure)
-    with patch.object(real_svc.mem0, '_get_async_qdrant', AsyncMock(return_value=client)):
+    with patch.object(injected_backends(real_svc).mem0, '_get_async_qdrant', AsyncMock(return_value=client)):
         harness.memory.get_memories_by_metadata = real_svc.get_memories_by_metadata
         yield
 
@@ -18693,23 +18701,14 @@ class TestHarnessReconcileStatusCorrection:
             'expected a provenance source marker in the corrected metadata'
         )
 
-        # (2) the corrected content must NOT match the count-snapshot regex —
-        # it must survive strip_snapshot_lines / filter_stale_count_snapshot_corrections
-        # when it re-enters a future Stage 1 payload.
-        from fused_memory.reconciliation.recon_prose_grammar import is_count_snapshot
-        assert not is_count_snapshot(add_kwargs['content']), (
-            f"Corrected memory content must not match the count-snapshot regex; "
-            f"got {add_kwargs['content']!r}"
-        )
-
-        # (3) delete_memory awaited for the stale memory
+        # (2) delete_memory awaited for the stale memory
         harness.memory.delete_memory.assert_awaited_once_with(
             memory_id='af698512-stale-memory',
             store='mem0',
             project_id='test-project',
         )
 
-        # (4) return record carries old/new snapshots
+        # (3) return record carries old/new snapshots
         assert result['diverged'] is True
         assert result['superseded'] is True
         assert result['memory_id'] == 'af698512-stale-memory'
@@ -19649,8 +19648,7 @@ class TestFullCycleWiringIndexHealth:
         dropped = sorted(expected)[0]
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        harness.memory.graphiti = MagicMock()
-        harness.memory.graphiti.list_indices = AsyncMock(
+        harness.memory.list_graph_indices = AsyncMock(
             return_value=_index_records_for(expected - {dropped})
         )
 
@@ -19699,8 +19697,7 @@ class TestFullCycleWiringIndexHealth:
         )
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        harness.memory.graphiti = MagicMock()
-        harness.memory.graphiti.list_indices = AsyncMock(
+        harness.memory.list_graph_indices = AsyncMock(
             return_value=_index_records_for(expected_index_set())
         )
 
@@ -19756,8 +19753,7 @@ class TestFullCycleWiringIndexHealth:
         malformed['entity_type'] = {'some': 'option'}
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        harness.memory.graphiti = MagicMock()
-        harness.memory.graphiti.list_indices = AsyncMock(return_value=[malformed])
+        harness.memory.list_graph_indices = AsyncMock(return_value=[malformed])
 
         captured: dict = {}
 

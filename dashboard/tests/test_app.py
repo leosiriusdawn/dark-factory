@@ -557,9 +557,10 @@ _TASK_ROW_KEYS = frozenset({
     'loops', 'attempts', 'lane', 'phase', 'lane_state', 'runtime_offline',
     'runtime_status', 'claimant_run_id', 'heartbeat_at', 'stranded',
     'created_at', 'created_at_source',
-    'meta_files', 'train', 'external_deps', 'prd', 'started', 'deps',
+    'train', 'external_deps', 'prd', 'started', 'deps',
 })
-"""One active ``TaskRow``'s keys: ``_build_task_row``'s plus ``started`` and ``deps``.
+"""One active wire ``TaskRow``'s keys: ``_build_task_row``'s, less the in-process-only
+``meta_files``, plus ``started`` and ``deps``.
 
 A literal rather than a derivation, so that adding a field to the wire is a
 deliberate edit here.
@@ -595,7 +596,7 @@ def test_the_snapshot_rows_on_the_wire_are_the_shaped_task_rows(client):
     planning = record_to_json(PlanningDeferral(deferred_at=stamped, stamped_at=stamped))
     canned = CannedMCP(
         rows=[
-            _raw_row(task_id, status, metadata={
+            _raw_row(task_id, status, dependencies=['2'] if task_id == 1 else [], metadata={
                 'files': ['a.py'], 'prd': 'plans/x.md', 'deferral': planning,
             })
             for task_id, status in pairs
@@ -614,6 +615,10 @@ def test_the_snapshot_rows_on_the_wire_are_the_shaped_task_rows(client):
         keys = _DEFERRED_TASK_ROW_KEYS if row['status'] == 'deferred' else _TASK_ROW_KEYS
         assert set(row) == keys, sorted(set(row) ^ keys)
         assert not set(row) & _RAW_ONLY_KEYS
+    wire_deps = [dep for row in wire_rows for dep in row['deps']]
+    assert wire_deps, 'no canned row carried a dependency, so the dep shape went unchecked'
+    for dep in wire_deps:
+        assert set(dep) == {'id', 'done'}, dep
 
 
 def test_tasks_surfaces_offline_marker_when_mcp_unreachable(client):

@@ -151,6 +151,10 @@ queue:
   retry_base_seconds: ${QUEUE_RETRY_BASE:5}
   retry_max_delay_seconds: ${QUEUE_RETRY_MAX_DELAY:300}
   write_timeout_seconds: ${QUEUE_WRITE_TIMEOUT:120}
+  # A queued write that overruns its attempt budget gets double the budget on
+  # its next attempt, up to this cap. Graphiti's add_episode pipeline runs under
+  # this cap too. Restart-only, like the rest of queue.*.
+  write_timeout_max_seconds: ${QUEUE_WRITE_TIMEOUT_MAX:480}
   backend_read_timeout_seconds: ${BACKEND_READ_TIMEOUT:30}
   backend_write_timeout_seconds: ${BACKEND_WRITE_TIMEOUT:120}
   search_timeout_seconds: ${SEARCH_TIMEOUT:30}
@@ -451,7 +455,7 @@ reconciliation:
   #
   # The fit is deliberately conservative and comes from two points on two
   # different tiers — re-derive it from live data with
-  # `python -m fused_memory.reconciliation.throughput --db ... --project ...`
+  # `python -m fused_memory.recon_state.throughput --db ... --project ...`
   # rather than trusting it indefinitely.
   conditional_trigger_ratio: 0.6
   # Task 4278 (recon lever 3). Folds repeat task_status_changed events (except
@@ -558,7 +562,8 @@ reconciliation:
     wait_for_reset: true
     probe_interval_secs: 300
     max_probe_interval_secs: 1800
-    accounts_file: "${DARK_FACTORY_ROOT:/home/leo/src/dark-factory}/config/usage-accounts.yaml"
+    # A relative path resolves against the dark-factory checkout (shared/src/shared/config_models.py::UsageCapConfig).
+    accounts_file: "${USAGE_ACCOUNTS_FILE:config/usage-accounts.yaml}"
 
 curator:
   # Relative registry paths resolve against taskmaster.project_root (the

@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _fm_helpers import MockEdge, mock_search_backends
+from _injected_backends import injected_backends
 
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.scope import Scope
@@ -38,7 +39,7 @@ def _mem0_item(**fields: object) -> dict:
 
 
 async def _search_mem0_hit(service, item: dict):
-    service.mem0.search = AsyncMock(return_value={'results': [item]})
+    injected_backends(service).mem0.search = AsyncMock(return_value={'results': [item]})
     results = await service.search(
         query='who wrote this', project_id=_WRITTEN_UNDER.project_id, stores=['mem0'],
     )
@@ -114,7 +115,7 @@ class TestMem0HitAttribution:
 
 
 async def _search_graph_hit(service, edge: MockEdge):
-    service.graphiti.search = AsyncMock(return_value=[edge])
+    injected_backends(service).graphiti.search = AsyncMock(return_value=[edge])
     results = await service.search(
         query='Redis dependencies', project_id=_WRITTEN_UNDER.project_id, stores=['graphiti'],
     )
@@ -178,10 +179,10 @@ def _canonical_scroll_row() -> dict:
 class TestTopicPinnedCanonicalAttribution:
     @pytest.mark.asyncio
     async def test_pinned_canonical_carries_writer_task_and_scope(self, service):
-        service.mem0.search = AsyncMock(
+        injected_backends(service).mem0.search = AsyncMock(
             return_value={'results': [_topic_sibling(n) for n in range(1, 10)]}
         )
-        service.mem0.scroll_by_metadata = AsyncMock(return_value=[_canonical_scroll_row()])
+        injected_backends(service).mem0.scroll_by_metadata = AsyncMock(return_value=[_canonical_scroll_row()])
 
         results = await service.search(
             query='which harness layout does the gate decision rule accept',

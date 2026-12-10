@@ -201,10 +201,16 @@ class CostStore(AsyncSqliteBase):
 
         async with CostStore(path) as store:
             await store.save_invocation(...)
+
+    The store shares runs.db with synchronous writers on the event-loop thread
+    (``orchestrator/src/orchestrator/run_store.py::RunStore``), so no write may
+    hold a transaction while waiting for the loop: the connection is
+    autocommit and every write is one statement.  See
+    ``shared/tests/test_cost_store.py::TestNoWriteTransactionOutlivesItsStatement``.
     """
 
     def __init__(self, db_path: Path) -> None:
-        super().__init__(db_path, busy_timeout_ms=30000)
+        super().__init__(db_path, busy_timeout_ms=30000, autocommit=True)
 
     @property
     def _schema(self) -> str:
@@ -230,7 +236,6 @@ class CostStore(AsyncSqliteBase):
         await super().open()
         try:
             await self._migrate_invocations_columns()
-            await self._require_conn().commit()
         except BaseException:
             await self.close()
             raise
@@ -242,7 +247,7 @@ class CostStore(AsyncSqliteBase):
         Idempotent, and a no-op on a fresh DB.  Pre-existing rows read NULL for
         the new columns, meaning "not recorded".  No ``PRAGMA user_version``
         ladder, per the rule in ``shared/src/shared/sqlite_column_migration.py``.
-        The caller commits.
+        Each ALTER commits itself on the autocommit connection.
         """
         conn = self._require_conn()
         for column, ddl in _ADDED_INVOCATION_COLUMNS:
@@ -252,10 +257,8 @@ class CostStore(AsyncSqliteBase):
     # -- internal helpers -----------------------------------------------------
 
     async def _execute(self, sql: str, params: tuple[Any, ...]) -> None:
-        """Execute a single statement and commit."""
-        conn = self._require_conn()
-        await conn.execute(sql, params)
-        await conn.commit()
+        """Execute one statement, committed by the autocommit connection in the same worker-thread hop."""
+        await self._require_conn().execute(sql, params)
 
     # -- public write API -----------------------------------------------------
 

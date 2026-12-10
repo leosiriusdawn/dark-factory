@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- fused-memory's topic-cluster soft-blocks no longer route writers to finished gate tasks. The four seeded hints that named done gates 3011, 2973, 3342 and 3417 now name the canonical entries those corpora were consolidated into, by full uuid, and offer the same three outcomes as the pytest-xdist hint: `allow_near_duplicate`, skip, or `escalate_blocker`. `ProceduralTopicCluster` gains an optional `gate`, a project-qualified `QualifiedTaskRef` rendered `project_id:N`. `add_memory` reads it from the live task registry when a block fires and puts it in the block's new `gate` key, with a routing clause in the hint, only while the task is open. A done, absent or unverifiable gate is left out and logged as a `topic_cluster_gate.not_routed` WARNING (task 5541).
 - `resolve_issue` now refuses the `escalation-watcher-auto` and executor identities any `close_only`, `resume`, `restart` or `abandon` of a pending cancel-children residue record, or of an L2 whose cascade reaches one, with code `cancel_children_residue_requires_late_disposition` and a structured `cancel_children_residue` list of `{escalation_id, task_id}`. Before, a `stale_task_scoped` close quoting `status=cancelled` cascade-closed the residue record with its children never dispositioned. `claim_policy_class` refuses the executor the same records with the same code, so it holds no claim it could never spend, and such a claim would refuse the coordinator `claimed_by_executor` for `CLAIM_TTL`. Header-less callers and the coordinator are unaffected (task 12940).
 - The `escalation-watcher-auto` rotation now promotes a cancel-children residue record (a `scope_violation` with `cancel_children` set) to its own 1-member L2 per cancelled parent, root_cause `cancel-children-residue:<parent>`, with explicit `severity='blocking'`. Before, its cancelled subject let the rotation close it as stale, resume it or file it as work, leaving the parent's children undecided. The rotation also never closes an L2 holding one under the `stale_task_scoped` carve-out. Whoever resolves that L2 runs `/cancel-with-children <parent> --late`, then closes the L2; its cascade closes the residue record (task 12874).
 - The cancel-with-children gate now enforces: `fused-memory/config/config.yaml` ships `cancel_children.enforce: true`. A cancel of a task with live children must carry a disposition for each one (`children={...}`, keyed by child id), or it is refused `cancel_children_undispositioned`; the refusal lists the children and points at `/cancel-with-children`. Before, such a cancel went through and only journalled a `cancel_children_would_refuse` row, leaving the backstop to file a residue record. A running fused-memory takes the shipped value at its next staleness redeploy, or at once on an operator `reload_config` (the leaf is hot-reloadable). The schema default stays observe until task 8148 removes the leaf (task 8147).
@@ -26,6 +27,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - fused-memory's task-mention scan (`fused_memory/utils/canonical_labels.py::scan_content`) now refuses digits glued to a letter or underscore (`task 8c7e163fcf` and `reify:8c7e163` yield nothing, no longer Task 8 and reify:8), reads every number of a `tasks A, B and C` / `tasks A/B` list after the plural task word (not only the first), and, given a project registry, reads `Reify task N` and `in reify, task N` as `reify:N` instead of the local Task N. Write-time derived referents (`utils/referent_resolution.py::resolve_referents`) change accordingly; without a registry the project-name reading is off (task 10082).
 
 ### Added
+
+#### A premise the architect refuted is written back to the task text (task 4560)
+
+A new architect-only plan tool, `record_premise_correction(premise, evidence,
+correction, corrected_task_title)`, records a premise of the task text that
+planning refuted in plan.json `premise_corrections`. After planning, the
+orchestrator prepends a correction block to the task's description, and
+replaces its title when a corrected one was given, through
+`Scheduler.amend_task_text`: a compare-and-swap `update_task` against the text
+the architect read. What it applied is kept in the new blessed metadata key
+`premise_correction` (`{corrections, title_before}`), so a correction is
+written once. The plan's text fingerprint is re-stamped from the corrected
+text when the pass confirmed the plan or the plan was already current against
+the text the correction was composed on, so the write-back does not itself
+force a re-plan; an unconfirmed pass otherwise keeps the plan's old stamp and
+base commit, so drift no architect confirmed against is still revalidated
+(`workflow.py::TaskWorkflow._stamp_architect_plan`). A stale or failed
+write is skipped with a WARNING and retried by the next architect pass. A
+retitle that landed since dispatch stands: the swap guards only the description
+and details, so the stored title is re-read and the corrected title dropped when
+it moved. Later
+architect dispatches, the steward and reviewers are briefed with the corrected
+text (`docs/task-authoring.md` §9 "Correcting a refuted premise").
 
 #### The steward heals a confirmed main break through `ensure_main_fix_task` (task 8795)
 

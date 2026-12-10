@@ -32,6 +32,7 @@ import yaml
 from escalation.queue import EscalationQueue
 from fused_memory.config.schema import ConsolidationAutoConfig, ReconciliationConfig
 from fused_memory.models.reconciliation import StageId, StageReport
+from fused_memory.recon_state.recon_ledger import SERVICE_SCOPE_PROJECT_ID, ReconLedgerStore
 from fused_memory.reconciliation import recon_pool_map
 from fused_memory.reconciliation.consolidation_adjudicator import Decision
 from fused_memory.reconciliation.consolidation_adjudicator_calibration import (
@@ -61,7 +62,6 @@ from fused_memory.reconciliation.consolidation_proposal import (
     ProposalState,
     outcome_from_record,
 )
-from fused_memory.reconciliation.recon_ledger import SERVICE_SCOPE_PROJECT_ID, ReconLedgerStore
 from fused_memory.reconciliation.stages.memory_consolidator import write_stage1_cycle_summary
 from fused_memory.reconciliation.stages.task_knowledge_sync import write_stage2_cycle_summary
 from fused_memory_test_helpers import load_fused_memory_test_helper

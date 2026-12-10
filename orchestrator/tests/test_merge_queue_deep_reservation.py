@@ -40,6 +40,7 @@ from _merge_lane_fakes import (
     make_lane,
     passes,
     raises,
+    real_paced_verify_clock,
     running_lane,
 )
 from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, MERGE_RESULT_TIMEOUT, wait_responsive
@@ -91,13 +92,11 @@ def _scene(
     )
 
 
-def _deep(
-    chain_cap: int = 3, *, reservation_timeout: float = 1e9, build_timeout: float = 300.0,
-) -> MergeDeepConfig:
+def _deep(chain_cap: int = 3, *, reservation_timeout: float = 1e9) -> MergeDeepConfig:
     """Deep chains switched on by *chain_cap* and bounded at that many items by
     the one-row depth table ``[(0.0, chain_cap)]``."""
     return MergeDeepConfig(
-        chain_cap=chain_cap, chain_build_timeout_secs=build_timeout,
+        chain_cap=chain_cap, chain_build_timeout_secs=300.0,
         chain_reservation_timeout_secs=reservation_timeout,
         depth_table=[DepthRow(0.0, max(chain_cap, 2))],
     )
@@ -202,6 +201,7 @@ async def _deep_round(
     s_script: VerifyScript,
     extra: tuple[str, ...] = (),
     awaited: bool = False,
+    clock: FakeClock | None = None,
     **lane_kwargs: Any,
 ) -> AsyncIterator[_Round]:
     """Run a lane until S has dispatched with *followers* buffered behind it;
@@ -218,7 +218,7 @@ async def _deep_round(
     ]
     verifier = _FirstVerifyScripted({'S': s_script})
     queue: asyncio.Queue[Any] = asyncio.Queue()
-    clock = healthy_verify_clock()
+    clock = healthy_verify_clock() if clock is None else clock
     lane = make_lane(
         scene.git_ops, queue, verifier=verifier, clock=clock,
         speculation_depth=2, remote_runners=remotes, event_store=scene.events,
@@ -1183,17 +1183,18 @@ class TestCAnItemBehindTheChainStacksOnTheChainTip:
         verifier = FakeVerifier()
         async with _running(
             scene, verifier=verifier, remotes=remotes, speculation_depth=3,
+            clock=real_paced_verify_clock(),
         ) as run:
             run.put(reqs['H'])
-            await wait_responsive(head_entered.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT, label='H verify under way on head-host')
+            await run.lane_run.reaches(head_entered, label='H verify under way on head-host', unresolved=(reqs['H'],))
             run.put(reqs['S'], reqs['F1'], reqs['F2'])
-            await wait_responsive(s_entered.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT, label="S's tip verify under way on s-host")
+            await run.lane_run.reaches(s_entered, label="S's tip verify under way on s-host", unresolved=tuple(reqs[n] for n in ('H', 'S', 'F1', 'F2')))
             (row,) = _reservations(run.lane)
             assert (row['owner_task_id'], row['link_task_ids']) == ('S', ['F1', 'F2'])
             assert s_host.calls == [row['tip']]
 
             run.put(reqs['X'])
-            await wait_responsive(x_entered.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT, label="X's verify under way on spare")
+            await run.lane_run.reaches(x_entered, label="X's verify under way on spare", unresolved=tuple(reqs[n] for n in ('H', 'S', 'F1', 'F2', 'X')))
             assert not release_s.is_set()
             assert await _first_parent(scene, spare.calls[0]) == row['tip']
             assert run.lane.check_frozen_prefix_invariant(await _main_sha(scene)) == []
@@ -1289,8 +1290,11 @@ async def _raises(real_build: _FirstBuild, *args: Any, **kwargs: Any) -> Any:
     raise RuntimeError('chain build exploded')
 
 
-async def _never_returns(real_build: _FirstBuild, *args: Any, **kwargs: Any) -> Any:
-    await asyncio.Event().wait()
+def _expires_its_deadline(clock: FakeClock) -> _FirstBuild:
+    async def _expires(real_build: _FirstBuild, *args: Any, **kwargs: Any) -> Any:
+        clock.expire_deadline()
+        await asyncio.get_running_loop().create_future()
+    return _expires
 
 
 def _entry_tree(lane: MergeLane, request: MergeRequest) -> dict[str, Any]:
@@ -1424,17 +1428,20 @@ class TestHTheChainBuildsInsideTheVerifyTask:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture, failure: str,
     ) -> None:
-        build_timeout = 0.2 if failure == 'timeout' else 300.0
-        scene = _scene(tmp_path, monkeypatch, merge_deep=_deep(build_timeout=build_timeout))
-        _patch_first_build(monkeypatch, _raises if failure == 'raise' else _never_returns)
+        clock = healthy_verify_clock()
+        scene = _scene(tmp_path, monkeypatch, merge_deep=_deep())
+        _patch_first_build(
+            monkeypatch, _raises if failure == 'raise' else _expires_its_deadline(clock),
+        )
         caplog.set_level(logging.WARNING, logger='orchestrator.merge_lane')
         release_s, s_entered = asyncio.Event(), asyncio.Event()
         async with _deep_round(
             scene, ('F1', 'F2'), s_script=hangs_until(release_s, entered=s_entered),
+            clock=clock,
         ) as rnd:
             lane, reqs = rnd.lane, rnd.reqs
             await wait_responsive(s_entered.wait(), label="S's own verify under way")
-            scene.config.merge_deep.chain_build_timeout_secs = 300.0
+            assert clock.deadlines[:1] == [300.0]
             assert _reservations(lane) == []
             s_tree = _entry_tree(lane, reqs['S'])
             assert [m['task_id'] for m in s_tree['members'] if m['own']] == ['S']

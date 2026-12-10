@@ -5,8 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from orchestrator.agents.triage import suggestion_hash
 from orchestrator.review_issue_contract import LocationKind, location_kind_of
+from orchestrator.review_suggestions.dedup import suggestion_hash
 
 _DETAIL_FIELDS = ('reviewer', 'severity', 'category', 'location', 'suggested_fix')
 

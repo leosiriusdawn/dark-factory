@@ -26,6 +26,7 @@ from orchestrator.merge_lane.worker import (
     WORKTREE_MISSING_REASON_PREFIX,
     MergeOutcome,
 )
+from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 from orchestrator.workflow import (
     TaskWorkflow,
     WorkflowCancelled,
@@ -56,6 +57,7 @@ def _make_workflow(
     config.steward_completion_timeout = 300.0
     config.project_root = tmp_path / 'proj'
     config.git.branch_prefix = 'task/'  # task ν: real str prefix for QueuedBranch.parse
+    config.narrow_merge_gate = NarrowMergeGateConfig()  # gate off: enqueue spawns no git in the absent project_root
 
     scheduler = MagicMock()
     scheduler.set_task_status = AsyncMock()
@@ -241,7 +243,11 @@ async def _submit_then_cancel(
         wf._submit_to_merge_queue('task/x', pre_rebased=False)
     )
     try:
-        await asyncio.wait_for(wf.merge_queue.get(), timeout=2)
+        request = await asyncio.wait_for(wf.merge_queue.get(), timeout=2)
+        assert request.lane_assignment is None, (
+            f'intake assigned a lane ({request.lane_assignment!r}), so the '
+            'enqueue read git: the fixture left narrow_merge_gate on'
+        )
         cancel_event.set()
         with pytest.raises(WorkflowCancelled) as excinfo:
             await asyncio.wait_for(submit, timeout=2)

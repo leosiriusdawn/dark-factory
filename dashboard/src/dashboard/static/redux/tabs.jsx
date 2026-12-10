@@ -19,7 +19,7 @@ const { orchEmptyLabel } = window.DF_ORCH_FILTER || { orchEmptyLabel: () => 'No 
 // a chart with no bands rather than fail. index.html's load order is the
 // enforced contract, pinned per-module by test_index_html.py: both scripts are
 // asserted served-200 and asserted to load before this file.
-const { strandBadgeState, agentCellState, locksCellState, schedulerLocksDatum } = window.DF_TASK_ROW_CELLS;
+const { strandBadgeState, agentCellState, locksCellState, schedulerLocksDatum, titledDeps } = window.DF_TASK_ROW_CELLS;
 // The Datum readers. Module scope, no fallback, bound under datum.js's own
 // names — see the CANONICAL note in datum.js's header.
 const { plainDatum, derivedDatum, servedDatum, datumView } = window.DF_DATUM;
@@ -222,8 +222,8 @@ function ChipList({ items, renderChip, maxInline = 2, persistKey, expandLayout =
   );
 }
 
-function DepsCell({ task }) {
-  const sorted = [...(task.deps || [])].sort((a, b) => Number(a.done) - Number(b.done)); // incomplete first
+function DepsCell({ task, rowById }) {
+  const sorted = titledDeps(task, rowById).sort((a, b) => Number(a.done) - Number(b.done)); // incomplete first
   return <ChipList items={sorted} renderChip={(d) => <DepChip key={d.id} dep={d} />} maxInline={2} persistKey={`df.deps.${task.id}`} />;
 }
 
@@ -293,6 +293,7 @@ function OrchTab({ projectFilter, search }) {
       {matches.map(o => {
         const census = projectCensus(DF, o.project);
         const filter = getFilter(o.pid);
+        const rowById = new Map((projectRows(DF, o.project).value || []).map(row => [row.id, row]));
         const { rows, placeholder, notes } = viewRows(projectRows(DF, o.project), terminalWindowOf(o.project), filter);
         const filtered = rows.filter(matchesSearch);
 
@@ -381,7 +382,7 @@ function OrchTab({ projectFilter, search }) {
                             <td className="mono" style={{ color: 'var(--fg-2)', fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{rtCell(t.lane)}</td>
                             <td style={{ color: 'var(--fg-2)', fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{rtCell(t.phase)}</td>
                             <td style={{ color: 'var(--fg-2)', fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{rtCell(t.lane_state)}</td>
-                            <td><DepsCell task={t} /></td>
+                            <td><DepsCell task={t} rowById={rowById} /></td>
                             <td><LocksCell task={t} datum={schedulerLocksDatum(DF.SCHEDULER, o.project, DF.__receipt)} /></td>
                             <td>
                               <span className={`badge ${

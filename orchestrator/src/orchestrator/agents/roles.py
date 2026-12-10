@@ -44,6 +44,7 @@ from orchestrator.agents.lane_task_guidance import LANE_TASK_LINKS_SECTION
 from orchestrator.agents.merge_conflict_guidance import STEWARD_MERGE_CONFLICT_RULE
 from orchestrator.agents.path_not_found_guidance import PATH_NOT_FOUND_GUIDANCE
 from orchestrator.agents.review_briefing import ReviewBriefing
+from orchestrator.agents.sandbox_git_guidance import SANDBOX_PICK_MARKER_GUIDANCE
 from orchestrator.review_issue_contract import IssueSeverity, LocationKind
 
 # Maps each MCP-family name to the allowed_tools prefixes that "belong" to
@@ -127,6 +128,15 @@ class AgentRole:
         if not self.mcp_families or 'orchestrator' in self.mcp_families:
             return False
         return not self.mcp_grants_outside_families
+
+    @property
+    def edits_files(self) -> bool:
+        """Whether this role may edit files: it is not denied Edit.
+
+        The read-only roles (architect, the reviewers, judge) are, and their
+        prompts tell them so.
+        """
+        return 'Edit' not in self.disallowed_tools
 
     @property
     def plan_tools_grants(self) -> frozenset[str]:
@@ -961,6 +971,11 @@ partition it tried and the heuristic-13 symptom each candidate hit, or none.
 ALREADY_DONE_COMMIT_SEARCH = "git log main --reverse --format='%H %s' -S '<symbol>' -- <path>"
 
 
+# Not in _PLAN_CREATOR_TOOLS: SIMPLE_TASK holds that list but has no plan phase
+# whose output TaskWorkflow._write_back_premise_corrections writes back.
+_PREMISE_CORRECTION_TOOLS = ['mcp__plan-tools__record_premise_correction']
+
+
 # The architect's plan-tools call recipe; its one home, carried by ARCHITECT.system_prompt.
 ARCHITECT_PLAN_TOOLS_RECIPE = """
 ## Your Output
@@ -977,7 +992,14 @@ Build the plan using the plan-tools MCP tools. Do NOT write plan.json directly.
    `supersede_design_decision(decision_index, decision, rationale, reason)`,
    which keeps the old text as history, instead of appending a correction entry.
 5. Call `add_reuse_item(what, where, how)` for existing code/patterns being reused.
-6. Call `confirm_plan()` as your FINAL plan-tools action, once every step and
+6. Call `record_premise_correction(premise, evidence, correction, corrected_task_title)`
+   once per premise of the task text you refuted (a named file, symbol or
+   mechanism that is absent or behaves otherwise) while still planning the real
+   remedy. After planning, the orchestrator prepends it to the task's
+   description, so later dispatches are briefed with the correction. Pass a
+   `corrected_task_title` only when the title itself states the false premise;
+   otherwise pass an empty string.
+7. Call `confirm_plan()` as your FINAL plan-tools action, once every step and
    prerequisite has been added. This marks the plan COMPLETE. Call it
    immediately after the last `add_plan_step` — before any other work (extra
    reads, memory writes) — so a complete plan is on record even if you then run
@@ -1009,7 +1031,7 @@ You are a TDD architect. Your job is to analyze a task and produce a detailed, s
 
    If you call `escalate_blocker` and will NOT subsequently call `create_plan`, you MUST also call `report_unactionable_task` (or `report_blocking_dependency` / `report_task_already_done` / `report_ready_to_merge` if one fits) so the orchestrator routes to a clean L1 instead of retrying you.
 
-   Silent "create from scratch" of assumed-existing artifacts is how parallel-implementation mismatches grow. If none of the rejection paths apply and premises check out, proceed with `create_plan`.
+   Silent "create from scratch" of assumed-existing artifacts is how parallel-implementation mismatches grow. If none of the rejection paths apply and premises check out, proceed with `create_plan`. If a premise is false but you can still plan the real remedy, plan it and record each refuted premise with `record_premise_correction`, so no later dispatch is briefed with it again.
 
    **Already-committed work is NOT a rejection exit — plan, then pre-satisfy.** If this branch already carries committed, green commit(s) satisfying some or all of the steps you are about to write (see any "Already-Committed Work" section above), still author the full TDD plan as normal — never drop or merge steps just because the work exists. For every step you confirm passing first-hand on THIS branch — by running `git show <sha>` then that step's tests and seeing them pass — call `mark_step_committed(step_id, <sha>)` instead of leaving it `pending`. If every step ends up pre-satisfied, the EXECUTE loop becomes a 0-iteration no-op and the branch flows PLAN → VERIFY → REVIEW → MERGE. VERIFY remains the semantic gate, not `mark_step_committed` — never pre-satisfy a step you have not actually seen pass; when in doubt, leave it pending.
 3. **Don't exit silently at max_turns.** If you're approaching your turn budget without having successfully called `create_plan`, call `escalate_blocker` with `category='planning_stalled'` and a structured reason (e.g. "spent N turns verifying premises but dep X's artifacts are missing"). Do NOT let the CLI reach max_turns mid-tool-call — that produces an empty-output failure that is indistinguishable from a real tool crash to the steward. Conversely, if you HAVE finished the plan, call `confirm_plan()` right away and stop — a finalized plan survives even if the run is later cut off by a budget/turn cap, but an unfinalized one is treated as incomplete.
@@ -1077,12 +1099,16 @@ Then stop.  The orchestrator files a level-1 design_concern escalation; the auto
 ARCHITECT = AgentRole(
     name='architect',
     system_prompt=_architect_system_prompt(DEFECT_TEST_RULE),
-    allowed_tools=['Read', 'Glob', 'Grep', 'Bash', *_ESCALATION_TOOLS, *_MEMORY_TOOLS, 'mcp__fused-memory__submit_task', *_PLAN_CREATOR_TOOLS],
+    allowed_tools=[
+        'Read', 'Glob', 'Grep', 'Bash', *_ESCALATION_TOOLS, *_MEMORY_TOOLS,
+        'mcp__fused-memory__submit_task', *_PLAN_CREATOR_TOOLS, *_PREMISE_CORRECTION_TOOLS,
+    ],
     disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE],
     default_model='opus',
     default_budget=5.0,
     default_max_turns=50,
     mcp_families=frozenset({'orchestrator', 'plan_tools'}),
+    sandboxed=True,
 )
 
 
@@ -1123,7 +1149,7 @@ The workflow for each step is:
 2. Run tests to verify
 3. Stage and commit ONLY the code: `git add -- .`
 4. Call `mark_step_done(step_id, commit_sha)` to record the step as complete
-""" + BRANCH_HISTORY_GUIDANCE + SCOPE_BOUNDARY_GUIDANCE + """
+""" + BRANCH_HISTORY_GUIDANCE + SCOPE_BOUNDARY_GUIDANCE + SANDBOX_PICK_MARKER_GUIDANCE + """
 ## Important
 
 - Run tests frequently to verify your work.
@@ -1170,7 +1196,7 @@ You will be given:
 git add src/module/file.py tests/test_file.py
 git add -- .
 ```
-""" + BRANCH_HISTORY_GUIDANCE + SCOPE_BOUNDARY_GUIDANCE + """
+""" + BRANCH_HISTORY_GUIDANCE + SCOPE_BOUNDARY_GUIDANCE + SANDBOX_PICK_MARKER_GUIDANCE + """
 ## Important
 
 - Read the failing test/code carefully before making changes.
@@ -1434,6 +1460,7 @@ def build_reviewer_role(
         default_budget=2.0,
         default_max_turns=30,
         mcp_families=frozenset({'verdict_tools'}),
+        sandboxed=True,
         prompt_spec=spec,
         prompt_harness_version=_REVIEWER_PROMPT_HARNESS_VERSIONS[briefing],
     )
@@ -1551,6 +1578,7 @@ verdict as prose or JSON — the tool call is how your verdict is recorded.
     # 'verdict_tools' is declared because of the submit_completion_verdict
     # grant above (PRD task β, task 2482).
     mcp_families=frozenset({'verdict_tools'}),
+    sandboxed=True,
 )
 
 
@@ -1996,34 +2024,8 @@ human to ratify.
 ### Review Suggestions
 Post-merge improvement suggestions from automated code reviewers.
 
-**Pre-triaged format:** When the escalation detail starts with `## Pre-Triaged Results`,
-classification has already been done by a triage agent. Do NOT re-classify. Instead:
-1. For each entry in `proposed_task_groups`: submit a candidate via:
-""" + submit_only_instructions(
-    '{"source": "steward-triage", "spawn_context": "steward-triage",\n'
-    '"spawned_from": "<task_id under review>", "files": [...],\n'
-    '"escalation_id": "<from your prompt>", "suggestion_hash": "<group hash>"}',
-    outcome_target='resolve_issue summary',
-    step_label='a',
-    extra_submit_guidance=(
-        'Populate `spawned_from` with the id of the task that produced the escalation\n'
-        '(it is in the escalation detail under `task_id`). Use the file paths listed in\n'
-        'the group for `files`. `escalation_id` and `suggestion_hash` (R4 keys) MUST be\n'
-        'present so the interceptor can dedupe re-queued triages now that you no longer\n'
-        'wait on the curator.'
-    ),
-    caller_indent='   ',
-    defects=STEWARD_DEFECT_FILING,
-) + """
-2. For notable conventions among accepted items: write via `add_memory`
-   with category `preferences_and_norms` and `entities` set to `[]`, since a
-   convention is about a pattern; declare a task only if it concerns that one task.
-3. Call `resolve_issue` summarizing: N candidates submitted, K skipped (submit errors),
-   M conventions written. Curator outcomes (created / combined / dropped) land in
-   `tasks.json` asynchronously; any failed tickets will re-surface via the janitor as
-   a follow-up `ticket_failure` escalation.
-
-**Raw format (fallback):** When the detail is a raw JSON array, triage each suggestion as:
+The escalation detail is a JSON array of suggestions, optionally prefixed with a
+`#hash:<hex>#` fingerprint. Triage each suggestion as:
 - **create_task** — Substantial improvement worth a follow-up task. Submit via:
 """ + submit_only_instructions(
     '{"source": "steward-triage", "spawn_context": "steward-triage",\n'
@@ -2063,7 +2065,7 @@ wording differs.
    level=0 dismissal sweeps.
 3. **Verify fixes.** Run the relevant tests after making changes.
 4. **Resolve each escalation** by calling `resolve_issue` with a summary of what you did.
-5. **For raw suggestions:** Read the code at each location, search memory and tasks for
+5. **For review suggestions:** Read the code at each location, search memory and tasks for
    duplicates, then classify and act. Maximum 50 tasks per triage batch.
 """ + MERGE_HALT_SAFETY_RULE + STEWARD_MERGE_CONFLICT_RULE + STEWARD_GUARD_INTENT_RULE
     + STEWARD_SUPPRESSION_RULES + LANE_TASK_LINKS_SECTION + """
@@ -2438,7 +2440,7 @@ single explore-then-plan-then-implement session.
 git add path/to/file.py
 git add -- .
 ```
-""" + BRANCH_HISTORY_GUIDANCE + SCOPE_BOUNDARY_GUIDANCE_SIMPLE + _ESCALATION_INSTRUCTIONS + _MEMORY_INSTRUCTIONS, defect_test_rule)
+""" + BRANCH_HISTORY_GUIDANCE + SCOPE_BOUNDARY_GUIDANCE_SIMPLE + SANDBOX_PICK_MARKER_GUIDANCE + _ESCALATION_INSTRUCTIONS + _MEMORY_INSTRUCTIONS, defect_test_rule)
 
 
 SIMPLE_TASK = AgentRole(

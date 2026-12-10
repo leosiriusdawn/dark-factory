@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock, MagicMock
 import openai
 import pytest
 import pytest_asyncio
+from _injected_backends import injected_backends
 from _mem0_intent_fixtures import (
     EMBEDDINGS_REQUEST,
     mem0_intent_row,
@@ -56,22 +57,26 @@ async def recovery_journal(tmp_path):
     yield journal
 
 
-async def _start_with_mocked_backends(svc: MemoryService) -> MemoryService:
-    """Give *svc* mocked backends and a real DurableWriteQueue; its journal is whatever it was built with."""
-    # Mock backends so we never hit real FalkorDB/Qdrant
-    svc.graphiti = MagicMock()
-    svc.graphiti.initialize = AsyncMock()
-    svc.graphiti.add_episode = AsyncMock(return_value=None)
-    svc.graphiti.close = AsyncMock()
-    svc.graphiti._require_client = MagicMock()
+def _mocked_backends() -> dict[str, MagicMock]:
+    """Graphiti/Mem0 doubles as constructor keywords, so we never hit real FalkorDB/Qdrant."""
+    graphiti = MagicMock()
+    graphiti.initialize = AsyncMock()
+    graphiti.add_episode = AsyncMock(return_value=None)
+    graphiti.close = AsyncMock()
+    graphiti._require_client = MagicMock()
 
-    svc.mem0 = MagicMock()
-    svc.mem0.search = AsyncMock(return_value={'results': []})
-    svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
-    svc.mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
-    svc.mem0.get_all = AsyncMock(return_value={'results': []})
-    svc.mem0.delete = AsyncMock(return_value={'message': 'deleted'})
-    svc.mem0.close = AsyncMock()
+    mem0 = MagicMock()
+    mem0.search = AsyncMock(return_value={'results': []})
+    mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
+    mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
+    mem0.get_all = AsyncMock(return_value={'results': []})
+    mem0.delete = AsyncMock(return_value={'message': 'deleted'})
+    mem0.close = AsyncMock()
+    return {'graphiti': graphiti, 'mem0': mem0}
+
+
+async def _start_with_mocked_backends(svc: MemoryService) -> MemoryService:
+    """Start *svc*, built over ``_mocked_backends()``, with a real DurableWriteQueue."""
 
     # Real initialize — opens the DurableWriteQueue's real SQLite store
     await svc.initialize()
@@ -83,7 +88,7 @@ async def recovery_service(mock_config, build_memory_service, recovery_journal):
     """MemoryService with real DurableWriteQueue + real WriteJournal, mocked backends."""
     # Real WriteJournal so intent bracketing + recovery hit real SQLite
     svc = await _start_with_mocked_backends(
-        build_memory_service(mock_config, write_journal=recovery_journal)
+        build_memory_service(mock_config, write_journal=recovery_journal, **_mocked_backends())
     )
 
     yield svc
@@ -101,6 +106,7 @@ async def registered_recovery_service(
         mock_config,
         write_journal=recovery_journal,
         known_projects={'dark_factory': str(tmp_path)},
+        **_mocked_backends(),
     ))
 
     yield svc
@@ -129,7 +135,7 @@ class TestAddMemoryIntentBracketing:
             seen['pending'] = await journal.get_incomplete_mem0_intents()
             return {'results': [{'id': 'mem0-1'}]}
 
-        svc.mem0.add = AsyncMock(side_effect=_assert_pending_at_call_time)
+        injected_backends(svc).mem0.add = AsyncMock(side_effect=_assert_pending_at_call_time)
 
         long_content = 'remember to always pin dependencies exactly ' * 8  # > 200 chars
         result = await svc.add_memory(
@@ -162,7 +168,7 @@ class TestAddMemoryIntentBracketing:
         journal = svc._write_journal
         assert journal is not None
 
-        svc.mem0.add = AsyncMock(side_effect=RuntimeError('mem0 down'))
+        injected_backends(svc).mem0.add = AsyncMock(side_effect=RuntimeError('mem0 down'))
 
         result = await svc.add_memory(
             content='always run black before commit',
@@ -187,7 +193,7 @@ class TestAddMemoryIntentBracketing:
         """Under the pinned infer=False a zero-id return inserted nothing, so the
         intent is 'failed' — replayable — rather than 'completed'."""
         svc = recovery_service
-        svc.mem0.add = AsyncMock(return_value={'results': []})
+        injected_backends(svc).mem0.add = AsyncMock(return_value={'results': []})
 
         result = await svc.add_memory(
             content='always run black before commit',
@@ -227,7 +233,7 @@ class TestAddMemoryIntentBracketing:
                 causation_id='cause-digest',
             )
 
-        assert svc.mem0.add.await_count == 1
+        assert injected_backends(svc).mem0.add.await_count == 1
         assert SourceStore.graphiti in result.stores_queued
         assert SourceStore.mem0 in result.stores_written
         mem0_beops = [
@@ -284,7 +290,7 @@ class TestAddMemoryTransientDeferral:
         self, recovery_service, recovery_journal
     ):
         svc = recovery_service
-        svc.mem0.add = AsyncMock(side_effect=rate_limit_error())
+        injected_backends(svc).mem0.add = AsyncMock(side_effect=rate_limit_error())
 
         result = await svc.add_memory(
             content=_DEFERRED_CONTENT,
@@ -315,7 +321,7 @@ class TestAddMemoryTransientDeferral:
         self, recovery_service, recovery_journal
     ):
         svc = recovery_service
-        svc.mem0.add = AsyncMock(side_effect=rate_limit_error())
+        injected_backends(svc).mem0.add = AsyncMock(side_effect=rate_limit_error())
 
         result = await svc.add_memory(
             content=_DEFERRED_CONTENT,
@@ -342,7 +348,7 @@ class TestAddMemoryTransientDeferral:
         self, recovery_service, recovery_journal, error
     ):
         svc = recovery_service
-        svc.mem0.add = AsyncMock(side_effect=error)
+        injected_backends(svc).mem0.add = AsyncMock(side_effect=error)
 
         result = await svc.add_memory(
             content='always run black before commit',
@@ -362,9 +368,9 @@ class TestAddMemoryTransientDeferral:
         journal = _IntentDroppingJournal(tmp_path / 'dropping-wj')
         await journal.initialize()
         svc = await _start_with_mocked_backends(
-            build_memory_service(mock_config, write_journal=journal)
+            build_memory_service(mock_config, write_journal=journal, **_mocked_backends())
         )
-        svc.mem0.add = AsyncMock(side_effect=rate_limit_error())
+        injected_backends(svc).mem0.add = AsyncMock(side_effect=rate_limit_error())
         try:
             result = await svc.add_memory(
                 content='always run black before commit',
@@ -382,7 +388,7 @@ class TestAddMemoryTransientDeferral:
         self, recovery_service
     ):
         svc = recovery_service
-        svc.mem0.add = AsyncMock(side_effect=rate_limit_error())
+        injected_backends(svc).mem0.add = AsyncMock(side_effect=rate_limit_error())
 
         result = await svc.add_memory(
             content='we chose sqlite for the journal because it is local',
@@ -401,7 +407,7 @@ class TestAddMemoryTransientDeferral:
     ):
         svc = recovery_service
         failing_add = AsyncMock(side_effect=rate_limit_error())
-        svc.mem0.add = failing_add
+        injected_backends(svc).mem0.add = failing_add
         await svc.add_memory(
             content=_DEFERRED_CONTENT,
             category='procedural_knowledge',
@@ -413,7 +419,7 @@ class TestAddMemoryTransientDeferral:
         original = failing_add.call_args.kwargs
         (intent,) = await recovery_journal.get_mem0_intents()
         landing_add = AsyncMock(return_value={'results': [{'id': 'mem0-late'}]})
-        svc.mem0.add = landing_add
+        injected_backends(svc).mem0.add = landing_add
 
         summary = await svc.retry_due_mem0_intents(
             now=datetime.datetime.fromisoformat(intent['next_attempt_at'])
@@ -446,7 +452,7 @@ class TestAddMemoryTransientDeferral:
     ):
         svc = recovery_service
         superseded = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
-        svc.mem0.add = AsyncMock(side_effect=rate_limit_error())
+        injected_backends(svc).mem0.add = AsyncMock(side_effect=rate_limit_error())
         await svc.add_memory(
             content=_DEFERRED_CONTENT,
             category='procedural_knowledge',
@@ -454,7 +460,7 @@ class TestAddMemoryTransientDeferral:
             metadata={'supersedes': [superseded]},
         )
         (intent,) = await recovery_journal.get_mem0_intents()
-        svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-late'}]})
+        injected_backends(svc).mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-late'}]})
         landed: list[tuple[Any, Mem0AddOutcome]] = []
 
         async def on_landed(row, outcome):
@@ -475,14 +481,14 @@ class TestAddMemoryTransientDeferral:
     @pytest.mark.asyncio
     async def test_a_reissue_returns_a_typed_outcome(self, recovery_service, recovery_journal):
         svc = recovery_service
-        svc.mem0.add = AsyncMock(side_effect=rate_limit_error())
+        injected_backends(svc).mem0.add = AsyncMock(side_effect=rate_limit_error())
         await svc.add_memory(
             content=_DEFERRED_CONTENT,
             category='procedural_knowledge',
             project_id='dark_factory',
         )
         (intent,) = await recovery_journal.get_mem0_intents()
-        svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-late'}]})
+        injected_backends(svc).mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-late'}]})
 
         outcome = await svc.reissue_mem0_intent(intent)
 
@@ -491,7 +497,7 @@ class TestAddMemoryTransientDeferral:
     @pytest.mark.asyncio
     async def test_the_tool_payload_carries_the_pending_store(self, recovery_service):
         svc = recovery_service
-        svc.mem0.add = AsyncMock(side_effect=rate_limit_error())
+        injected_backends(svc).mem0.add = AsyncMock(side_effect=rate_limit_error())
 
         result = await svc.add_memory(
             content='always run black before commit',
@@ -535,7 +541,7 @@ class TestTheServiceOwnsItsRetryPolicy:
         (record,) = _escalation_records(tmp_path)
         assert record['category'] == 'mem0_write_retry_backlog'
         assert filed == [record['id']]
-        svc.mem0.add.assert_not_awaited()
+        injected_backends(svc).mem0.add.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_a_retry_pass_files_no_backlog_escalation(
@@ -646,11 +652,11 @@ class TestRecoverMem0Intents:
         await journal.log_backend_op(
             write_op_id=write_op_id, backend='mem0', operation='add', success=True
         )
-        svc.mem0.add.reset_mock()
+        injected_backends(svc).mem0.add.reset_mock()
 
         summary = await svc.recover_mem0_intents()
 
-        svc.mem0.add.assert_not_called()
+        injected_backends(svc).mem0.add.assert_not_called()
         assert await journal.get_incomplete_mem0_intents() == []
         completed = await journal.get_mem0_intents(status='completed')
         assert [r['id'] for r in completed] == [intent_id]
@@ -683,16 +689,16 @@ class TestRecoverMem0Intents:
             success=False,
             error='timeout',
         )
-        svc.mem0.add.reset_mock()
-        svc.mem0.add.return_value = {'results': [{'id': 'reissued-1'}]}
+        injected_backends(svc).mem0.add.reset_mock()
+        injected_backends(svc).mem0.add.return_value = {'results': [{'id': 'reissued-1'}]}
 
         summary = await svc.recover_mem0_intents()
 
         # Re-issued exactly once with the reconstructed content / Scope / metadata.
         # Scope canonicalizes project_id (dashes -> underscores), exactly as the
         # original add_memory write did, so the re-issue is faithful to it.
-        svc.mem0.add.assert_called_once()
-        call_kwargs = svc.mem0.add.call_args.kwargs
+        injected_backends(svc).mem0.add.assert_called_once()
+        call_kwargs = injected_backends(svc).mem0.add.call_args.kwargs
         assert call_kwargs['content'] == 'reissue me faithfully'
         assert call_kwargs['scope'].project_id == 'proj_x'
         assert call_kwargs['scope'].agent_id == 'agent-a'
@@ -723,12 +729,12 @@ class TestRecoverMem0Intents:
             payload_digest='dig-headline',
         )
         # NO backend_op at all — killed before/inside the await.
-        svc.mem0.add.reset_mock()
+        injected_backends(svc).mem0.add.reset_mock()
 
         summary = await svc.recover_mem0_intents()
 
         # A non-idempotent add is NOT blindly re-issued.
-        svc.mem0.add.assert_not_called()
+        injected_backends(svc).mem0.add.assert_not_called()
         assert await journal.get_incomplete_mem0_intents() == []
         dead = await journal.get_mem0_intents(status='dead')
         assert [r['id'] for r in dead] == [intent_id]
@@ -762,7 +768,7 @@ class TestRecoverMem0Intents:
             success=False,
             error='first failure',
         )
-        svc.mem0.add = AsyncMock(side_effect=RuntimeError('reissue boom'))
+        injected_backends(svc).mem0.add = AsyncMock(side_effect=RuntimeError('reissue boom'))
 
         summary = await svc.recover_mem0_intents()
 
@@ -805,7 +811,7 @@ class TestRecoverMem0Intents:
             success=False,
             error='RateLimitError: 429',
         )
-        svc.mem0.add = AsyncMock(side_effect=rate_limit_error())
+        injected_backends(svc).mem0.add = AsyncMock(side_effect=rate_limit_error())
 
         summary = await svc.recover_mem0_intents()
 
@@ -868,13 +874,13 @@ class TestRecoverMem0Intents:
             success=False,
             error='timeout',
         )
-        svc.mem0.add.reset_mock()
+        injected_backends(svc).mem0.add.reset_mock()
 
         # Process dies after the re-issue lands but before the 'completed' stamp.
         monkeypatch.setattr(recovery_journal, 'resolve_mem0_intent', AsyncMock())
         await svc.recover_mem0_intents()
 
-        assert svc.mem0.add.await_count == 1
+        assert injected_backends(svc).mem0.add.await_count == 1
         pending = await recovery_journal.get_incomplete_mem0_intents()
         assert [r['id'] for r in pending] == [intent_id]
 
@@ -882,7 +888,7 @@ class TestRecoverMem0Intents:
         monkeypatch.undo()
         second = await svc.recover_mem0_intents()
 
-        assert svc.mem0.add.await_count == 1
+        assert injected_backends(svc).mem0.add.await_count == 1
         assert second == {
             'scanned': 1,
             'reconciled': 1,
@@ -902,7 +908,7 @@ class TestRecoverMem0Intents:
         intent_id = await _seed_failed_only_intent(
             recovery_journal, metadata={'supersedes': [_SUPERSEDED]}
         )
-        svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'reissued-1'}]})
+        injected_backends(svc).mem0.add = AsyncMock(return_value={'results': [{'id': 'reissued-1'}]})
         landed: list[tuple[Any, Mem0AddOutcome]] = []
 
         async def on_landed(row, outcome):
@@ -938,7 +944,7 @@ class TestRecoverMem0Intents:
     ):
         svc = recovery_service
         await _seed_failed_only_intent(recovery_journal)
-        svc.mem0.add = AsyncMock(side_effect=rate_limit_error())
+        injected_backends(svc).mem0.add = AsyncMock(side_effect=rate_limit_error())
         on_landed = AsyncMock()
 
         summary = await svc.recover_mem0_intents(on_landed=on_landed)
@@ -964,7 +970,7 @@ class TestRecoverMem0Intents:
         first = await svc.recover_mem0_intents()
         assert first['scanned'] == 1
 
-        svc.mem0.add.reset_mock()
+        injected_backends(svc).mem0.add.reset_mock()
         second = await svc.recover_mem0_intents()
 
         assert second == {
@@ -974,7 +980,7 @@ class TestRecoverMem0Intents:
             'deferred': 0,
             'dead_lettered': 0,
         }
-        svc.mem0.add.assert_not_called()
+        injected_backends(svc).mem0.add.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -1004,14 +1010,14 @@ class TestAReissueCallsTheMethodItsIntentNames:
             agent_id='recon-stage-task_knowledge_sync',
             session_id='sess-1',
         )
-        svc.mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-late'}]})
+        injected_backends(svc).mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-late'}]})
 
         summary = await svc.retry_due_mem0_intents(
             now=retry_at + datetime.timedelta(seconds=1)
         )
 
         assert summary.landed == 1
-        svc.mem0.add_system_record.assert_awaited_once_with(
+        injected_backends(svc).mem0.add_system_record.assert_awaited_once_with(
             content=_SYSTEM_RECORD_CONTENT,
             scope=Scope(
                 project_id='dark_factory',
@@ -1020,7 +1026,7 @@ class TestAReissueCallsTheMethodItsIntentNames:
             ),
             metadata=metadata,
         )
-        svc.mem0.add.assert_not_awaited()
+        injected_backends(svc).mem0.add.assert_not_awaited()
         assert (await mem0_intent_row(recovery_journal, intent_id))['status'] == 'completed'
 
     @pytest.mark.asyncio
@@ -1033,7 +1039,7 @@ class TestAReissueCallsTheMethodItsIntentNames:
             status=Mem0IntentStatus.RETRYING,
             write_method=Mem0WriteMethod.ADD_SYSTEM_RECORD,
         )
-        svc.mem0.add_system_record = AsyncMock(return_value={'results': []})
+        injected_backends(svc).mem0.add_system_record = AsyncMock(return_value={'results': []})
 
         outcome = await svc.reissue_mem0_intent(
             await mem0_intent_row(recovery_journal, intent_id)
@@ -1056,8 +1062,8 @@ class TestAReissueCallsTheMethodItsIntentNames:
         summary = await svc.recover_mem0_intents()
 
         assert summary['reissued'] == 1
-        svc.mem0.add_system_record.assert_awaited_once()
-        svc.mem0.add.assert_not_awaited()
+        injected_backends(svc).mem0.add_system_record.assert_awaited_once()
+        injected_backends(svc).mem0.add.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_an_intent_naming_no_known_method_is_dead_lettered_not_reissued(
@@ -1075,8 +1081,8 @@ class TestAReissueCallsTheMethodItsIntentNames:
         )
 
         assert summary.dead_lettered == 1
-        svc.mem0.add.assert_not_awaited()
-        svc.mem0.add_system_record.assert_not_awaited()
+        injected_backends(svc).mem0.add.assert_not_awaited()
+        injected_backends(svc).mem0.add_system_record.assert_not_awaited()
         row = await mem0_intent_row(recovery_journal, intent_id)
         assert row['status'] == 'dead'
         assert 'bogus' in row['reason']
@@ -1122,7 +1128,7 @@ class TestAddSystemRecordWriteAheadIntent:
             seen['pending'] = await recovery_journal.get_incomplete_mem0_intents()
             return {'results': [{'id': 'sys-1'}]}
 
-        svc.mem0.add_system_record = AsyncMock(side_effect=_capture_pending)
+        injected_backends(svc).mem0.add_system_record = AsyncMock(side_effect=_capture_pending)
 
         result = await _add_system_record(svc)
 
@@ -1149,7 +1155,7 @@ class TestAddSystemRecordWriteAheadIntent:
         self, recovery_service, recovery_journal, error
     ):
         svc = recovery_service
-        svc.mem0.add_system_record = AsyncMock(side_effect=error)
+        injected_backends(svc).mem0.add_system_record = AsyncMock(side_effect=error)
 
         result = await _add_system_record(svc)
 
@@ -1164,7 +1170,7 @@ class TestAddSystemRecordWriteAheadIntent:
         self, recovery_service, recovery_journal
     ):
         svc = recovery_service
-        svc.mem0.add_system_record = AsyncMock(return_value={'results': []})
+        injected_backends(svc).mem0.add_system_record = AsyncMock(return_value={'results': []})
 
         await _add_system_record(svc)
 
@@ -1186,7 +1192,7 @@ class TestAddSystemRecordWriteAheadIntent:
         self, recovery_service, recovery_journal, error
     ):
         svc = recovery_service
-        svc.mem0.add_system_record = AsyncMock(side_effect=error)
+        injected_backends(svc).mem0.add_system_record = AsyncMock(side_effect=error)
 
         result = await _add_system_record(svc)
 
@@ -1215,12 +1221,12 @@ class TestAddSystemRecordWriteAheadIntent:
     ):
         svc = recovery_service
         failing = AsyncMock(side_effect=rate_limit_error())
-        svc.mem0.add_system_record = failing
+        injected_backends(svc).mem0.add_system_record = failing
         await _add_system_record(svc)
         original = failing.call_args.kwargs
         (intent,) = await recovery_journal.get_mem0_intents()
         landing = AsyncMock(return_value={'results': [{'id': 'sys-late'}]})
-        svc.mem0.add_system_record = landing
+        injected_backends(svc).mem0.add_system_record = landing
 
         summary = await svc.retry_due_mem0_intents(
             now=datetime.datetime.fromisoformat(intent['next_attempt_at'])
@@ -1233,7 +1239,7 @@ class TestAddSystemRecordWriteAheadIntent:
             scope=original['scope'],
             metadata=original['metadata'],
         )
-        svc.mem0.add.assert_not_awaited()
+        injected_backends(svc).mem0.add.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_the_deferred_event_is_tagged_pending_not_empty(self, recovery_service):
@@ -1241,9 +1247,9 @@ class TestAddSystemRecordWriteAheadIntent:
         buffer = _RecordingEventBuffer()
         svc.set_event_buffer(buffer)
 
-        svc.mem0.add_system_record = AsyncMock(side_effect=rate_limit_error())
+        injected_backends(svc).mem0.add_system_record = AsyncMock(side_effect=rate_limit_error())
         await _add_system_record(svc)
-        svc.mem0.add_system_record = AsyncMock(side_effect=RuntimeError('qdrant down'))
+        injected_backends(svc).mem0.add_system_record = AsyncMock(side_effect=RuntimeError('qdrant down'))
         await _add_system_record(svc)
 
         deferred, failed = (event.payload for event in buffer.events)

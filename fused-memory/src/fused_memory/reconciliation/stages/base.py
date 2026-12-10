@@ -45,7 +45,7 @@ if TYPE_CHECKING:
 
     from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
     from fused_memory.models.scope import ProjectScope
-    from fused_memory.reconciliation.journal import ReconciliationJournal
+    from fused_memory.recon_state.journal import ReconciliationJournal
     from fused_memory.services.memory_service import MemoryService
 
 logger = logging.getLogger(__name__)
@@ -504,7 +504,7 @@ class BaseStage:
         ``harness.py::ReconciliationHarness.run_full_cycle`` and
         ``::_run_remediation_pass`` write the row terminal (``complete_run``,
         ``_record_*_run``) before their finally-GC, and every recovery pass selects only 'running' rows
-        (``journal.py::ReconciliationJournal.get_stale_runs`` /
+        (``recon_state/journal.py::ReconciliationJournal.get_stale_runs`` /
         ``get_running_runs``). Nothing revisits such a dir, so this copy is the
         only archival its transcripts get. A boot-time orphan sweep over recon
         config dirs (task 4906) would retire this hook.

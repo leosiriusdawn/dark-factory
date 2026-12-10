@@ -19,7 +19,7 @@ import math
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
@@ -41,11 +41,14 @@ from orchestrator.flake_ledger import (
     read_debt,
 )
 from orchestrator.flake_report import (
+    BackstopAnchor,
     DebtReportRow,
     FlakeLedgerReport,
     GateBlindCounter,
     OwnerStatuses,
     SystemicCounter,
+    backstop_age,
+    backstop_since,
     build_configured_report,
     corroborate_owners,
     format_age,
@@ -95,10 +98,24 @@ def _token(text: str) -> str:
 
 
 @dataclass(frozen=True)
+class RecordCover:
+    """Which existing records answer an alarm: those filed under *sentinel* and, when
+    *evidence_ref* is set, carrying an evidence entry whose ``ref`` equals it."""
+
+    sentinel: str
+    evidence_ref: str | None = None
+
+    def admits(self, esc: Escalation) -> bool:
+        return self.evidence_ref is None or any(
+            entry.get('ref') == self.evidence_ref for entry in esc.evidence
+        )
+
+
+@dataclass(frozen=True)
 class HealthAlarm:
     """One ledger-health condition, ready to file.  *sentinel* is the record's task_id
-    and the dedup key: one record per subject per window.  A record of any
-    *also_covered_by* sentinel answers the alarm too."""
+    and the dedup key: one record per subject per window.  A record that any
+    *also_covered_by* cover admits answers the alarm too."""
 
     category: EscalationCategory
     sentinel: str
@@ -106,7 +123,18 @@ class HealthAlarm:
     detail: str
     suggested_action: str
     evidence: tuple[EvidenceEntry, ...]
-    also_covered_by: tuple[str, ...] = ()
+    also_covered_by: tuple[RecordCover, ...] = ()
+
+    @property
+    def covers(self) -> tuple[RecordCover, ...]:
+        return _alarm_covers(self.sentinel, self.also_covered_by)
+
+
+def _alarm_covers(
+    sentinel: str, also_covered_by: tuple[RecordCover, ...],
+) -> tuple[RecordCover, ...]:
+    """Every cover that answers an alarm filed under *sentinel*."""
+    return (RecordCover(sentinel), *also_covered_by)
 
 
 @dataclass(frozen=True)
@@ -218,7 +246,7 @@ def _systemic_alarm(call_site: str, sy: SystemicCounter, peak_start: datetime) -
                 'ref': 'orchestrator flake-ledger',
             },
         ),
-        also_covered_by=(f'{stem}{bucket - 1}',),
+        also_covered_by=(RecordCover(f'{stem}{bucket - 1}'),),
     )
 
 
@@ -247,7 +275,8 @@ class _OwnerUnreadable(Exception):
 
 
 def non_convergence_candidates(report: FlakeLedgerReport) -> list[DebtReportRow]:
-    """Every open row past the age backstop, oldest first.
+    """Every open row past the age backstop, in cycle-opening order (``opened_at``), which
+    is not the order of their backstop ages.
 
     Only from a measured report whose batch owner read succeeded.  An unowned row whose
     owner filing is still on the due list is the drain's to report, so it is left out.
@@ -265,18 +294,51 @@ def non_convergence_candidates(report: FlakeLedgerReport) -> list[DebtReportRow]
     ]
 
 
-def non_convergence_sentinel(debt: DebtRow) -> str:
-    """The class-2 record's task_id: one record per debt row per cycle."""
+def _cycle_sentinel(debt: DebtRow) -> str:
+    """The class-2 task_id before task 13174 keyed it on the owner: one per debt cycle."""
     return f'flake-ledger-non-convergence-{_token(debt.test_id)}-cycle-{debt.open_count}'
 
 
+def non_convergence_sentinel(debt: DebtRow) -> str:
+    """The class-2 record's task_id: one record per debt row per cycle and owner."""
+    cycle = _cycle_sentinel(debt)
+    if debt.owner_task_id is None:
+        return f'{cycle}-unowned'
+    return f'{cycle}-owner-{_token(debt.owner_task_id)}'
+
+
+def _owner_ref(owner_task_id: str | None) -> str:
+    """The class-2 record's evidence ``ref`` naming the owner it was filed for."""
+    return f'owner_task_id={owner_task_id or "none"}'
+
+
+def _pre_owner_cover(debt: DebtRow) -> RecordCover:
+    """Covers records filed before task 13174 keyed the identity on the owner, which name
+    their owner only in that evidence ref."""
+    return RecordCover(_cycle_sentinel(debt), evidence_ref=_owner_ref(debt.owner_task_id))
+
+
+def _non_convergence_also_covered_by(debt: DebtRow) -> tuple[RecordCover, ...]:
+    return (_pre_owner_cover(debt),)
+
+
+def _non_convergence_covers(debt: DebtRow) -> tuple[RecordCover, ...]:
+    """Every cover that answers *debt*'s class-2 alarm: the pre-filter's set, and the
+    alarm's ``covers`` at filing, from the same two parts."""
+    return _alarm_covers(non_convergence_sentinel(debt), _non_convergence_also_covered_by(debt))
+
+
+def _cycle_identity(debt: DebtRow) -> tuple[str, int, str | None, str | None]:
+    """The cycle, its owner and its backstop clock: what a live re-read must still match."""
+    return (debt.opened_at, debt.open_count, debt.owner_task_id, debt.owner_assigned_at)
+
+
 async def _same_open_cycle(db_path: Path, debt: DebtRow) -> DebtRow | None:
-    """*debt*'s row re-read live, or ``None`` unless it is still the same open cycle."""
+    """*debt*'s row re-read live, or ``None`` unless :func:`_cycle_identity` still holds."""
     live = await asyncio.to_thread(read_debt, db_path, debt.test_id)
     if live is None or live.resolved_at is not None:
         return None
-    same = (live.opened_at, live.open_count, live.owner_task_id)
-    return live if same == (debt.opened_at, debt.open_count, debt.owner_task_id) else None
+    return live if _cycle_identity(live) == _cycle_identity(debt) else None
 
 
 def _origin(owner: dict | None) -> dict[str, str]:
@@ -291,25 +353,32 @@ def _origin(owner: dict | None) -> dict[str, str]:
 
 
 def _non_convergence_alarm(
-    debt: DebtRow, age_delta: timedelta | None, owner: dict | None, age_days: int, now: datetime,
+    debt: DebtRow, owner: dict | None, age_days: int, now: datetime,
 ) -> HealthAlarm:
-    age = format_age(age_delta)
+    age = format_age(backstop_age(debt, now))
     if debt.owner_task_id is None:
         owner_text = 'no owner: no live task owns this row and no owner filing is pending'
     else:
         liveness = owner_liveness(None if owner is None else owner.get('status'))
         owner_text = f'task {debt.owner_task_id}, {_OWNER_LABEL[liveness]}'
+    since = backstop_since(debt)
+    if since.anchor is BackstopAnchor.OWNER_ASSIGNED_AT:
+        clock = f'since the ledger assigned owner task {debt.owner_task_id} at {since.stamp}'
+        cycle = f'open_count {debt.open_count}, cycle opened at {debt.opened_at}'
+    else:
+        clock = f'since its cycle opened at {since.stamp}'
+        cycle = f'open_count {debt.open_count}; no owner assignment recorded'
     origin = _origin(owner)
     return HealthAlarm(
         category=EscalationCategory.FLAKE_LEDGER_NON_CONVERGENCE,
         sentinel=non_convergence_sentinel(debt),
         summary=(
-            f'Flake debt not converging: {debt.test_id} open {age} '
+            f'Flake debt not converging: {debt.test_id} stalled {age} '
             f'(cycle {debt.open_count}, backstop {age_days}d)'
         ),
         detail=(
-            f'{debt.test_id} has held open flake debt for {age}, past the {age_days} days age '
-            f'backstop (open_count {debt.open_count}, opened at {debt.opened_at}). Owner: '
+            f'{debt.test_id} has stalled for {age} {clock}, past the {age_days} days age '
+            f'backstop ({cycle}). Owner: '
             f'{owner_text}. Origin read off the owner: call site '
             f'{origin[DEBT_CALL_SITE_KEY]}, trigger {origin[DEBT_TRIGGER_KEY]}, '
             f'command {origin[DEBT_COMMAND_KEY]}. A test that re-enters debt after a fix '
@@ -323,13 +392,18 @@ def _non_convergence_alarm(
         evidence=(
             {
                 'observation': (
-                    f'{debt.test_id} open {age} > {age_days}d, open_count {debt.open_count}, '
+                    f'{debt.test_id} stalled {age} > {age_days}d, open_count {debt.open_count}, '
                     f'owner {owner_text}'
                 ),
-                'measured_at': f'opened_at={debt.opened_at}; read at {now.isoformat()}',
-                'ref': f'owner_task_id={debt.owner_task_id or "none"}',
+                'measured_at': (
+                    f'age from {since.anchor}; opened_at={debt.opened_at}; '
+                    f'owner_assigned_at={debt.owner_assigned_at or "not recorded"}; '
+                    f'read at {now.isoformat()}'
+                ),
+                'ref': _owner_ref(debt.owner_task_id),
             },
         ),
+        also_covered_by=_non_convergence_also_covered_by(debt),
     )
 
 
@@ -364,7 +438,7 @@ async def _corroborated_alarm(
         if attempt.owner_read is None:
             raise _OwnerUnreadable(debt.owner_task_id)
         owner = attempt.owner_read.task
-    return _non_convergence_alarm(debt, row.age, owner, age_days, now)
+    return _non_convergence_alarm(debt, owner, age_days, now)
 
 
 # --- filing --------------------------------------------------------------------
@@ -392,15 +466,24 @@ class _PassFiler:
         self._deduped = 0
 
     def _covered(
-        self, queue: EscalationQueue, sentinels: tuple[str, ...], category: EscalationCategory,
+        self, queue: EscalationQueue, covers: tuple[RecordCover, ...],
+        category: EscalationCategory,
     ) -> bool:
-        """A pending L2 or an own terminal record of any of *sentinels* already answers the
-        alarm: a resolved record still covers its window, or the next pass would re-file it."""
-        return any(
-            any(esc.level == 2 for esc in self._pending.get(sentinel, ()))
-            or queue.newest_terminal_by_task(sentinel, category, _is_own_record) is not None
-            for sentinel in sentinels
+        """A pending L2 or an own terminal record that any of *covers* admits already
+        answers the alarm: a resolved record still covers its window, or the next pass
+        would re-file it."""
+        return any(self._covered_by(queue, cover, category) for cover in covers)
+
+    def _covered_by(
+        self, queue: EscalationQueue, cover: RecordCover, category: EscalationCategory,
+    ) -> bool:
+        pending = self._pending.get(cover.sentinel, ())
+        if any(esc.level == 2 and cover.admits(esc) for esc in pending):
+            return True
+        terminal = queue.newest_terminal_by_task(
+            cover.sentinel, category, lambda esc: _is_own_record(esc) and cover.admits(esc),
         )
+        return terminal is not None
 
     def uncovered(self, rows: list[DebtReportRow]) -> list[DebtReportRow]:
         """The class-2 *rows* no record covers yet; the covered ones count as deduped."""
@@ -411,7 +494,7 @@ class _PassFiler:
             row for row in rows
             if not self._covered(
                 queue,
-                (non_convergence_sentinel(row.debt),),
+                _non_convergence_covers(row.debt),
                 EscalationCategory.FLAKE_LEDGER_NON_CONVERGENCE,
             )
         ]
@@ -432,7 +515,7 @@ class _PassFiler:
                 alarm.summary,
             )
             return
-        if self._covered(self._queue, (alarm.sentinel, *alarm.also_covered_by), alarm.category):
+        if self._covered(self._queue, alarm.covers, alarm.category):
             self._deduped += 1
             return
         self._queue.submit(

@@ -1161,7 +1161,7 @@ class TestEscalationResolutionClass:
     def test_resolution_classes_contains_exactly_the_legal_values(self):
         """RESOLUTION_CLASSES contains exactly {'benign', 'actionable',
         'moot-terminal-subject', 'stale-strand', 'addressed', 'observation-consumed',
-        'converted', 'status-info', 'note-to-file'} — no extras.
+        'converted', 'status-info', 'note-to-file', 'stale-premise'} — no extras.
 
         'moot-terminal-subject' is the distinct, non-benign stamp the task-2724
         revalidation sweep writes.
@@ -1178,17 +1178,21 @@ class TestEscalationResolutionClass:
 
         'note-to-file' is the filer-declared note-to-file class of
         plans/plan-deviation-recording-prd.md D2.
+
+        'stale-premise' is the class the task-3048 sweep stamps when it dismisses a
+        dependency_capability record whose cited-dependency premise was withdrawn.
         """
         assert (
             frozenset({
                 'benign', 'actionable', 'moot-terminal-subject', 'stale-strand',
                 'addressed', 'observation-consumed', 'converted', 'status-info',
-                'note-to-file',
+                'note-to-file', 'stale-premise',
             })
             == RESOLUTION_CLASSES
         )
         assert 'moot-terminal-subject' in RESOLUTION_CLASSES
         assert 'stale-strand' in RESOLUTION_CLASSES
+        assert 'stale-premise' in RESOLUTION_CLASSES
 
     # --- (c) round-trip to_dict/from_dict and to_json/from_json ---
 

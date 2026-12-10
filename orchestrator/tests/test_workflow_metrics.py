@@ -91,7 +91,9 @@ def test_a_failed_invocation_keeps_its_usage_too():
 
     metrics.record_invocation(result, route, backend='zcode')
 
-    assert metrics.failed_invocations == (FailedInvocation('debugger', 'zcode', result),)
+    assert metrics.failed_invocations == (
+        FailedInvocation('debugger', 'zcode', result, invocation_index=0),
+    )
     assert metrics.invocation_usages == (
         InvocationUsage(route, TokenUsage(input_tokens=7, output_tokens=3), 4, 0.125),
     )
@@ -151,7 +153,9 @@ def test_a_failed_invocation_is_kept_with_its_role_and_backend():
 
     metrics.record_invocation(result, _route('debugger', 'glm'), backend='zcode')
 
-    assert metrics.failed_invocations == (FailedInvocation('debugger', 'zcode', result),)
+    assert metrics.failed_invocations == (
+        FailedInvocation('debugger', 'zcode', result, invocation_index=0),
+    )
     assert metrics.failed_invocations[0].result is result
 
 
@@ -175,8 +179,28 @@ def test_failures_keep_dispatch_order_and_an_earlier_record_never_changes():
     held = metrics.failed_invocations
     metrics.record_invocation(second, _route('debugger', 'glm'), backend='zcode')
 
-    assert held == (FailedInvocation('implementer', 'claude', first),)
+    assert held == (FailedInvocation('implementer', 'claude', first, invocation_index=0),)
     assert metrics.failed_invocations == (
-        FailedInvocation('implementer', 'claude', first),
-        FailedInvocation('debugger', 'zcode', second),
+        FailedInvocation('implementer', 'claude', first, invocation_index=0),
+        FailedInvocation('debugger', 'zcode', second, invocation_index=1),
     )
+
+
+def test_each_failure_points_at_its_own_usage():
+    metrics = WorkflowMetrics()
+    r1 = AgentResult(success=True, output='')
+    r2 = AgentResult(success=False, output='debugger refused', api_error_status=429)
+    r3 = AgentResult(success=True, output='')
+    r4 = AgentResult(success=False, output='implementer refused', api_error_status=503)
+
+    metrics.record_invocation(r1, _route('implementer', 'opus'), backend='claude')
+    metrics.record_invocation(r2, _route('debugger', 'opus'), backend='claude')
+    metrics.record_invocation(r3, _route('reviewer', 'sonnet'), backend='claude')
+    metrics.record_invocation(r4, _route('implementer', 'opus'), backend='claude')
+
+    assert metrics.failed_invocations == (
+        FailedInvocation('debugger', 'claude', r2, invocation_index=1),
+        FailedInvocation('implementer', 'claude', r4, invocation_index=3),
+    )
+    for failure in metrics.failed_invocations:
+        assert metrics.invocation_usages[failure.invocation_index].route.role_name == failure.role

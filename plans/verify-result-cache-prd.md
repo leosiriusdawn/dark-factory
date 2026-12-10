@@ -19,6 +19,8 @@ provenance of the studies they cite, not live counts.
 
 > **Amended 2026-12-07** (task 13049): the audit now charges per-test replays, and § Per-test tier (DF)'s claim that keys "self-heal on every miss" is corrected there.
 
+> **Amended 2026-12-08** (A7, Leo): the per-test level is being redesigned in two stages. Stage 1, `plans/verify-result-cache-prd-a7-per-test.md`, observes tests inside the audit pass and reports on them; observing changes nothing at a verify. It also changes two things about every test run: the working directory and the home directory. The enforcement mode of § "Per-test tier (DF)", boundary row 17 and open question 4 are superseded there; the recording lane command of A3 stays switched off. Everything else in this plan stands until stage 2, whose starting point is `plans/verify-result-cache-prd-a7-stage2-design-record.md`.
+
 ## Goal
 
 A verify replays a recorded green verdict for every **unit** whose inputs are
@@ -212,6 +214,10 @@ event ran on the workstation. G3: no new substrate; the amendment removes one pl
 G4: the multihost PRD's scope guard is answered by R-cache-1 and R-cache-2 together. G6: the ten
 points are a projection (above). G7 `corroborate-before-acting`: the runner keys its own tree,
 and the dispatcher re-reads the registry before it uses a hit.
+
+## Amendment — 2026-12-08: the per-test level, stage 1 (A7)
+
+The amendment is `plans/verify-result-cache-prd-a7-per-test.md`. It continues this plan's numbering: invariants I11 to I21, boundary rows 26 to 51, open questions 9 to 16. Its decisions are in its section A7.11 and take numbers in the plan's list only with stage 2.
 
 ## Background
 
@@ -814,7 +820,7 @@ points with an injected registry path.
 | # | Scenario | Preconditions | Postconditions |
 |---|---|---|---|
 | 1 | first gate records | empty registry, mode `on`, green tree | all units `ran_green`; registry holds one entry per unit; event lists units |
-| 2 | disjoint change replays | entry for `alpha`; change only `beta/` | `alpha` legs `cache_hit` with evidence id; `beta` `ran_green`; wall < run 1 |
+| 2 | disjoint change replays | entry for `alpha`; change only `beta/` | `alpha` legs `cache_hit` with evidence id; `beta` `ran_green`; run 2's leg executions are a strict sub-multiset of run 1's: no `alpha` leg runs and none re-runs (amended task 13396: measured as leg executions, not time) |
 | 3 | dep change misses | change `alpha/src` | `beta` misses (closure), `alpha` misses |
 | 4 | root input change misses all | edit `uv.lock` | every unit misses |
 | 5 | toolchain change misses all | pyright version bump in lockfile | every unit misses |

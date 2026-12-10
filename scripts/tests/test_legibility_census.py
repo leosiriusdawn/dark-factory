@@ -56,7 +56,6 @@ from legibility import (
     disposition,
     embeddings,
     filing_policy,
-    finding_area,
     invariants,
     landing_gate,
     prescreen,
@@ -91,6 +90,8 @@ from shared.cap_markers import (
 from shared.finding_key import finding_key
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.testing_mcp_stub import StubMcpServer
+
+from shared import finding_area
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 

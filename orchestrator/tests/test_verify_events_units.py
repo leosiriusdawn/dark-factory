@@ -19,7 +19,7 @@ from _task_workflow_scene import (
     task_workflow,
 )
 
-from orchestrator import verify_evidence
+from orchestrator import main_probe_units, verify_evidence
 from orchestrator.artifacts import ReviewAggregation
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
@@ -27,13 +27,20 @@ from orchestrator.git_ops import GitOps
 from orchestrator.verify import VerifyResult, run_scoped_verification, run_verification
 from orchestrator.verify_admission_record import AdmissionLeg
 from orchestrator.verify_cache.modes import CacheMode
+from orchestrator.verify_categories import FailureCategory
 from orchestrator.verify_evidence import (
+    UnitFailure,
     UnitOutcome,
     UnitTier,
     VerifyUnit,
     module_leg_unit,
 )
-from orchestrator.verify_plan import ScopeKind, VerifyPlan, derive_verify_plan
+from orchestrator.verify_plan import (
+    ScopeKind,
+    VerifyPlan,
+    derive_verify_plan,
+    task_selection_record,
+)
 from orchestrator.verify_runner import (
     UNSCOPED_TYPECHECK_FAILED_CATEGORY,
     LocalRunner,
@@ -41,6 +48,13 @@ from orchestrator.verify_runner import (
     build_merge_verify_spec,
     result_from_dict,
     result_to_dict,
+)
+from orchestrator.verify_selection import (
+    FLOOR_SELECTOR,
+    FileSelection,
+    SelectionReason,
+    TaskSelectionRecord,
+    selection_of,
 )
 from orchestrator.workflow import WorkflowOutcome
 
@@ -123,6 +137,42 @@ class TestPlanHash:
         assert (result.plan_hash is None) is not has_plan
 
 
+RUFF_F401_ONLY = """\
+F401 [*] `os` imported but unused
+ --> a.py:1:8
+  |
+1 | import os
+  |        ^^
+  |
+help: Remove unused import: `os`
+
+Found 1 error.
+[*] 1 fixable with the `--fix` option.
+"""
+
+RUFF_F401_AND_E741 = """\
+F401 [*] `os` imported but unused
+ --> a.py:1:8
+  |
+1 | import os
+  |        ^^
+2 | l = 1
+  |
+help: Remove unused import: `os`
+
+E741 Ambiguous variable name: `l`
+ --> a.py:2:1
+  |
+1 | import os
+2 | l = 1
+  | ^
+  |
+
+Found 2 errors.
+[*] 1 fixable with the `--fix` option.
+"""
+
+
 def _module_unit(module: str, leg: str, outcome: UnitOutcome) -> VerifyUnit:
     return VerifyUnit(
         unit=f'module:{module}:{leg}', tier=UnitTier.MODULE, key=None,
@@ -142,11 +192,66 @@ class TestUnitsOnResult:
     async def test_each_leg_that_ran_is_a_unit_with_its_outcome(self, tmp_path):
         result = await self._green_test_red_lint(tmp_path)
 
+        # `false` prints nothing, so its leg's own hint is the empty-output hint ''.
         assert result.units == (
             _module_unit('alpha', 'test', UnitOutcome.RAN_GREEN),
-            _module_unit('alpha', 'lint', UnitOutcome.RAN_RED),
+            dataclasses.replace(
+                _module_unit('alpha', 'lint', UnitOutcome.RAN_RED),
+                failure=UnitFailure(category=FailureCategory.LINT_ERROR, cause_hint=''),
+            ),
         )
         assert result.cache_mode is CacheMode.OFF
+
+    @pytest.mark.asyncio
+    async def test_each_red_unit_carries_its_own_leg_failure(self, tmp_path):
+        module = ModuleConfig(
+            prefix='alpha',
+            test_command='true',
+            lint_command="sh -c 'printf \"a.py:1:1: F401 unused\\nFound 1 error.\\n\"; exit 1'",
+            type_check_command=(
+                "sh -c 'printf \"/x/a.py:3:5 - error: bad\\n1 error, 0 warnings, 0 informations \\n\"; exit 1'"
+            ),
+        )
+
+        result = await run_verification(tmp_path, OrchestratorConfig(), module, role='merge')
+
+        assert result.units is not None
+        failures = {unit.unit: unit.failure for unit in result.units}
+        assert failures == {
+            'module:alpha:test': None,
+            'module:alpha:lint': UnitFailure(FailureCategory.LINT_ERROR, 'Found 1 error.'),
+            'module:alpha:type': UnitFailure(FailureCategory.TYPE_ERROR, '1 error, 0 warnings, 0 informations'),
+        }
+        assert result.cause_hint == 'Found 1 error. | 1 error, 0 warnings, 0 informations'
+
+    @staticmethod
+    async def _ruff_lint_run(worktree: Path, ruff_output: str) -> VerifyResult:
+        worktree.mkdir(parents=True, exist_ok=True)
+        (worktree / 'ruff.out').write_text(ruff_output)
+        module = ModuleConfig(
+            prefix='alpha', test_command=None, lint_command="sh -c 'cat ruff.out; exit 1'",
+            type_check_command=None,
+        )
+        return await run_verification(worktree, OrchestratorConfig(), module, role='merge')
+
+    @pytest.mark.asyncio
+    async def test_a_lint_unit_hint_is_ruffs_error_tally_not_its_fixable_footer(self, tmp_path):
+        result = await self._ruff_lint_run(tmp_path, RUFF_F401_AND_E741)
+
+        assert result.units is not None
+        (lint,) = result.units
+        assert lint.failure == UnitFailure(FailureCategory.LINT_ERROR, 'Found 2 errors.')
+        assert result.cause_hint == '[*] 1 fixable with the `--fix` option.'
+
+    @pytest.mark.asyncio
+    async def test_a_non_fixable_error_added_to_a_unit_red_on_main_is_not_reproduced(self, tmp_path):
+        branch = await self._ruff_lint_run(tmp_path / 'branch', RUFF_F401_AND_E741)
+        main = await self._ruff_lint_run(tmp_path / 'main', RUFF_F401_ONLY)
+        reds = main_probe_units.lint_type_reds(branch.units, ['alpha'])
+        assert reds is not None
+
+        assert not main_probe_units.reproduced_on_main(reds, main.units)
+        assert main_probe_units.reproduced_on_main(reds, branch.units)
 
     @pytest.mark.asyncio
     async def test_units_round_trip_the_wire_codec(self, tmp_path):
@@ -250,6 +355,93 @@ class TestUnitVocabulary:
         fields = verify_evidence.verify_event_fields(_result(units=units))
 
         assert [unit['reason'] for unit in fields['units']] == ['hit', None]
+
+
+_TYPE_FAILURE = UnitFailure(
+    category=FailureCategory.TYPE_ERROR, cause_hint='1 error, 0 warnings, 0 informations',
+)
+
+
+class TestUnitFailure:
+    def test_a_red_unit_failure_round_trips_the_verify_result_codec(self):
+        unit = dataclasses.replace(_module_unit('alpha', 'type', UnitOutcome.RAN_RED), failure=_TYPE_FAILURE)
+
+        rebuilt = result_from_dict(json.loads(json.dumps(result_to_dict(_result(units=(unit,))))))
+
+        assert rebuilt.units is not None
+        assert rebuilt.units == (unit,)
+        (rebuilt_unit,) = rebuilt.units
+        assert rebuilt_unit.failure is not None
+        assert isinstance(rebuilt_unit.failure.category, FailureCategory)
+
+    def test_a_wire_unit_from_an_older_remote_rebuilds_without_a_failure(self):
+        wire = result_to_dict(_result())
+        wire['units'] = [{
+            'unit': 'module:alpha:type', 'tier': 'module', 'key': None,
+            'outcome': 'ran_red', 'evidence_event_id': None,
+        }]
+
+        units = result_from_dict(wire).units
+
+        assert units is not None
+        (unit,) = units
+        assert unit.failure is None
+
+    def test_only_a_ran_red_unit_carries_a_failure(self):
+        with pytest.raises(ValueError, match=r'module:alpha:type.*ran_green'):
+            VerifyUnit(
+                unit='module:alpha:type', tier=UnitTier.MODULE, key=None,
+                outcome=UnitOutcome.RAN_GREEN, failure=_TYPE_FAILURE,
+            )
+
+    def test_an_unknown_failure_category_is_refused_by_name(self):
+        wire = result_to_dict(_result())
+        wire['units'] = [{
+            'unit': 'module:alpha:type', 'tier': 'module', 'key': None,
+            'outcome': 'ran_red', 'evidence_event_id': None,
+            'failure': {'category': 'bogus_category', 'cause_hint': ''},
+        }]
+
+        with pytest.raises(ValueError, match='bogus_category'):
+            result_from_dict(wire)
+
+    def test_a_unit_without_a_failure_has_no_failure_field(self):
+        assert 'failure' not in _module_unit('alpha', 'type', UnitOutcome.RAN_RED).to_dict()
+
+    def test_a_unit_with_a_failure_wires_its_category_and_hint(self):
+        unit = dataclasses.replace(_module_unit('alpha', 'type', UnitOutcome.RAN_RED), failure=_TYPE_FAILURE)
+
+        assert unit.to_dict()['failure'] == {
+            'category': 'type_error', 'cause_hint': '1 error, 0 warnings, 0 informations',
+        }
+
+    def test_a_module_leg_unit_carries_the_failure_it_is_given(self):
+        assert module_leg_unit('scripts', 'type', 1, failure=_TYPE_FAILURE).failure == _TYPE_FAILURE
+
+
+class TestWithoutLegs:
+    def test_dropping_the_test_leg_keeps_lint_and_type(self):
+        stripped = verify_evidence.without_legs(_ALPHA, {verify_evidence.Leg.TEST})
+
+        assert stripped is not None
+        assert (stripped.test_command, stripped.lint_command, stripped.type_check_command) == (
+            None, _ALPHA.lint_command, _ALPHA.type_check_command,
+        )
+
+    def test_the_prefix_and_every_non_command_field_survive(self):
+        module = dataclasses.replace(_ALPHA, verify_command_timeout_secs=77.0, verify_env={"K": "v"})
+
+        stripped = verify_evidence.without_legs(module, {verify_evidence.Leg.LINT})
+
+        assert stripped == dataclasses.replace(module, lint_command=None)
+
+    def test_dropping_every_leg_with_a_command_is_none(self):
+        module = dataclasses.replace(_ALPHA, type_check_command=None)
+
+        assert verify_evidence.without_legs(module, {verify_evidence.Leg.TEST, verify_evidence.Leg.LINT}) is None
+
+    def test_dropping_nothing_is_the_same_config(self):
+        assert verify_evidence.without_legs(_ALPHA, ()) == _ALPHA
 
 
 def _tally(**overrides: Any) -> verify_evidence.PerTestTally:
@@ -371,11 +563,13 @@ class TestMergeVerifyEventCarriesUnits:
 
         (row,) = store.fetch_events_by_type(EventType.merge_verify)
         data = row['data']
+        red_failure = {'failure': {'category': 'unknown_test_failure', 'cause_hint': ''}}
         assert sorted(data['units'], key=lambda unit: unit['unit']) == [
             {
                 'unit': f'module:{module}:{leg}', 'tier': 'module', 'key': None,
                 'outcome': 'ran_red' if (module, leg) == ('beta', 'test') else 'ran_green',
                 'evidence_event_id': None, 'reason': None,
+                **(red_failure if (module, leg) == ('beta', 'test') else {}),
             }
             for module in ('alpha', 'beta') for leg in ('lint', 'test', 'type')
         ]
@@ -410,6 +604,73 @@ class TestMergeVerifyEventCarriesUnits:
             f'module:{module}:{leg}' for module in ('alpha', 'beta') for leg in ('test', 'lint', 'type')
         }
         assert {unit.outcome for unit in result.units} == {UnitOutcome.RAN_GREEN}
+
+
+class TestRunKey:
+    def test_the_event_slice_carries_the_run_key(self):
+        assert verify_evidence.verify_event_fields(_result(run_key='k1'))['run_key'] == 'k1'
+        assert verify_evidence.verify_event_fields(_result())['run_key'] is None
+
+    def test_without_a_verdict_the_run_key_is_none(self):
+        assert verify_evidence.verify_event_fields(None)['run_key'] is None
+
+    def test_the_workflow_verify_row_carries_the_run_key(self):
+        data = verify_evidence.workflow_verify_event_data(
+            True, tip_sha='a' * 40, base_sha=None, branch='task/t1',
+            result=_result(run_key='k1'), site=verify_evidence.VerifySite.IMPLEMENT, runner='local',
+        )
+        assert data['run_key'] == 'k1'
+
+    def test_the_run_key_stays_off_the_remote_wire(self):
+        wire = result_to_dict(_result(run_key='k1'))
+        assert 'run_key' not in wire
+        assert result_from_dict(wire).run_key is None
+
+    def test_results_differing_only_in_run_key_compare_equal(self):
+        assert _result(run_key='k1') == _result(run_key='k2')
+
+    @pytest.mark.asyncio
+    async def test_a_broken_unscoped_gate_keeps_the_scoped_run_key(self, tmp_path):
+        config = OrchestratorConfig(
+            project_root=tmp_path, merge_verify_breadth='full', verify_cold_preprovision_command='',
+        )
+        modules = [_module('alpha')]
+
+        async def run_scoped(*_args: Any, **_kwargs: Any) -> VerifyResult:
+            return _result(run_key='k1')
+
+        runner = LocalRunner(
+            tmp_path, config, modules, None,
+            run_scoped=run_scoped, run_unscoped=_unscoped_gate(broken=True, failing=('alpha',)),
+        )
+
+        result = await runner.run_merge_verify('a' * 40, build_merge_verify_spec(config, modules, None))
+
+        assert result.category == UNSCOPED_TYPECHECK_FAILED_CATEGORY
+        assert result.run_key == 'k1'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('broken_gate', [False, True], ids=['clean_gate', 'broken_gate'])
+    async def test_the_merge_verify_row_carries_the_local_verdicts_run_key(self, tmp_path, broken_gate):
+        config = OrchestratorConfig(
+            project_root=tmp_path, merge_verify_breadth='full', verify_cold_preprovision_command='',
+        )
+        modules = [_module('alpha')]
+        store = EventStore(tmp_path / 'runs.db', run_id='r')
+
+        async def run_scoped(*_args: Any, **_kwargs: Any) -> VerifyResult:
+            return _result(run_key='k1')
+
+        local = LocalRunner(
+            tmp_path, config, modules, None, run_scoped=run_scoped,
+            run_unscoped=_unscoped_gate(broken=broken_gate, failing=('alpha',) if broken_gate else ()),
+        )
+        pool = VerifyRunnerPool([local], event_store=store, task_id='12332')
+
+        result = await pool.dispatch('a' * 40, build_merge_verify_spec(config, modules, None))
+
+        (row,) = store.fetch_events_by_type(EventType.merge_verify)
+        assert (row['data']['run_key'], result.run_key) == ('k1', 'k1')
 
 
 class TestAggregatedUnits:
@@ -462,6 +723,12 @@ def _admission_leg(*, waited_secs: float, flock_wait_secs: float) -> AdmissionLe
     )
 
 
+def _selection_dict(result: VerifyResult) -> dict[str, Any]:
+    selection = result.task_selection
+    assert selection is not None
+    return selection.to_dict()
+
+
 def _workflow_verify_rows(store: EventStore) -> list[dict[str, Any]]:
     return [row['data'] for row in store.fetch_events_by_type(EventType.workflow_verify)]
 
@@ -479,7 +746,7 @@ class TestImplementSiteWorkflowVerify:
             units=(module_leg_unit('alpha', 'test', 1),),
         )
         passing = _result(
-            plan=plan, duration_secs=12.5,
+            plan=plan, duration_secs=12.5, run_key='k-implement',
             units=(module_leg_unit('alpha', 'test', 0), module_leg_unit('alpha', 'lint', 0)),
             admission_legs=(_admission_leg(waited_secs=3.0, flock_wait_secs=1.5),),
         )
@@ -504,9 +771,11 @@ class TestImplementSiteWorkflowVerify:
             'slot_wait_secs': 4.5,
             'site': 'implement',
             'runner': 'local',
+            'selection': _selection_dict(passing),
             'plan_hash': verify_evidence.plan_hash(plan),
             'cache_mode': 'off',
             'units': [unit.to_dict() for unit in passing.units or ()],
+            'run_key': 'k-implement',
         }]
 
 
@@ -545,9 +814,11 @@ class TestPreMergeSiteWorkflowVerify:
             'slot_wait_secs': None,
             'site': 'pre_merge',
             'runner': 'local',
+            'selection': _selection_dict(verdict),
             'plan_hash': verify_evidence.plan_hash(plan),
             'cache_mode': 'off',
             'units': [unit.to_dict() for unit in verdict.units or ()],
+            'run_key': None,
         }]
         wastes = [row['data'] for row in store.fetch_events_by_type(EventType.waste_detected)]
         expect_waste = not passed and not timed_out
@@ -567,3 +838,82 @@ class TestPreMergeSiteWorkflowVerify:
 
         verify.assert_not_awaited()
         assert _workflow_verify_rows(store) == []
+
+
+_NARROWED = ModuleConfig(prefix='alpha', test_command='uv run --project alpha pytest alpha/tests')
+_SIBLING = ModuleConfig(prefix='beta', test_command='uv run --project beta pytest beta/tests')
+_REPLAYED = ModuleConfig(prefix='gamma', test_command='uv run --project gamma pytest gamma/tests')
+_TOUCHED_TEST = 'alpha/tests/test_core.py'
+_GUARD_MEMBER = 'alpha/tests/test_guard.py'
+_NARROWED_OUT = 'alpha/tests/test_other.py'
+_SELECTION_TREE = {
+    _GUARD_MEMBER: 'import pytest\npytestmark = pytest.mark.whole_tree_guard\n\n\ndef test_tree():\n    pass\n',
+    _NARROWED_OUT: 'def test_other():\n    pass\n',
+    _TOUCHED_TEST: 'def test_core():\n    pass\n',
+}
+
+
+def _selection_result(**overrides: Any) -> VerifyResult:
+    plan = derive_verify_plan(
+        [_ALPHA_SOURCE, _TOUCHED_TEST, 'gamma/tests/test_g.py'], [_NARROWED, _SIBLING, _REPLAYED], None,
+        _SELECTION_TREE.get, role='task',
+        list_pkg_tests=lambda prefix: sorted(_SELECTION_TREE) if prefix == 'alpha' else [],
+    )
+    units = (
+        module_leg_unit('alpha', 'test', 0),
+        VerifyUnit(
+            unit=verify_evidence.module_leg_name('gamma', 'test'), tier=UnitTier.MODULE, key='k',
+            outcome=UnitOutcome.CACHE_HIT, evidence_event_id=41,
+        ),
+    )
+    return _result(**{'plan': plan.to_dict(), 'units': units, 'duration_secs': 3.0, **overrides})
+
+
+def _row(result: VerifyResult | None, site: verify_evidence.VerifySite) -> dict[str, Any]:
+    return verify_evidence.workflow_verify_event_data(
+        True, tip_sha='cafef00d', base_sha='deadbeef', branch='task/8403', result=result, site=site, runner='local',
+    )
+
+
+class TestWorkflowVerifySelection:
+    @pytest.mark.parametrize('site', [verify_evidence.VerifySite.IMPLEMENT, verify_evidence.VerifySite.PRE_MERGE])
+    def test_the_row_carries_the_task_selection_record(self, site):
+        result = _selection_result()
+
+        data = _row(result, site)
+
+        expected = task_selection_record(result.plan, result.units, FLOOR_SELECTOR)
+        assert expected is not None
+        assert data['selection'] == expected.to_dict()
+
+    @pytest.mark.parametrize(('path', 'expected'), [
+        (_TOUCHED_TEST, FileSelection(True, SelectionReason.TOUCHED_KEPT, None)),
+        (_GUARD_MEMBER, FileSelection(True, SelectionReason.REPO_WIDE_KEPT, None)),
+        (_NARROWED_OUT, FileSelection(False, SelectionReason.NARROWED_OUT, None)),
+        ('beta/tests/test_b.py', FileSelection(False, SelectionReason.POLICY_LEG_NOT_RUN, None)),
+        ('gamma/tests/test_g.py', FileSelection(False, SelectionReason.CACHED, None)),
+    ])
+    def test_the_row_decodes_per_file(self, path, expected):
+        data = _row(_selection_result(), verify_evidence.VerifySite.IMPLEMENT)
+
+        assert selection_of(TaskSelectionRecord.from_dict(data['selection']), path) == expected
+
+    def test_a_vouch_without_a_verdict_carries_a_null_selection(self):
+        data = _row(None, verify_evidence.VerifySite.MCP_MERGE_REQUEST)
+
+        assert 'selection' in data
+        assert data['selection'] is None
+
+    def test_a_verdict_without_a_plan_carries_a_null_selection(self):
+        data = _row(_selection_result(plan=None), verify_evidence.VerifySite.IMPLEMENT)
+
+        assert 'selection' in data
+        assert data['selection'] is None
+
+    def test_the_row_is_json_native(self):
+        data = _row(_selection_result(), verify_evidence.VerifySite.IMPLEMENT)
+
+        assert json.loads(json.dumps(data)) == data
+
+    def test_the_slice_shared_with_merge_verify_carries_no_selection(self):
+        assert 'selection' not in verify_evidence.verify_event_fields(_selection_result())

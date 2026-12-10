@@ -136,8 +136,8 @@ cp fused-memory/.env.example fused-memory/.env
 
 | File | Loaded by | Key vars |
 |---|---|---|
-| `.env` (repo root) | The orchestrator process (`load_dotenv()` at its `WorkingDirectory`, the repo root — every `orchestrator run` and every `orchestrator-*.service` unit) | `OPENAI_API_KEY`; `CLAUDE_OAUTH_TOKEN_*` (optional pool — see below); `DARK_FACTORY_ROOT` if you did not clone to `/home/leo/src/dark-factory` |
-| `fused-memory/.env` | The fused-memory systemd unit (`dotenv` from its own `WorkingDirectory`) | `OPENAI_API_KEY` (**required**); `FALKORDB_URI` / `QDRANT_URL` (optional — sensible defaults below); `DARK_FACTORY_ROOT` if applicable |
+| `.env` (repo root) | The orchestrator process (`load_dotenv()` at its `WorkingDirectory`, the repo root — every `orchestrator run` and every `orchestrator-*.service` unit) | `OPENAI_API_KEY`; `CLAUDE_OAUTH_TOKEN_*` (optional pool — see below) |
+| `fused-memory/.env` | The fused-memory systemd unit (`dotenv` from its own `WorkingDirectory`) | `OPENAI_API_KEY` (**required**); `FALKORDB_URI` / `QDRANT_URL` (optional — sensible defaults below) |
 
 The two files mirror each other (`.env.example` and
 `fused-memory/.env.example` both carry the same core keys, since
@@ -154,14 +154,10 @@ them in sync, or symlink one to the other.
 - **`RECON_ESCALATION_PORT`** — defaults to `8103`; fused-memory's own
   reconciliation-integrity escalation queue port. Leave it alone unless it
   collides with something else on your host.
-- **`DARK_FACTORY_ROOT`** — **set this if you cloned dark-factory to
-  anywhere other than `/home/leo/src/dark-factory`.** Both
-  `fused-memory/config/config.yaml`'s `usage_cap.accounts_file` and
-  `orchestrator/src/orchestrator/defaults.yaml`'s equivalent hardcode
-  `${DARK_FACTORY_ROOT:/home/leo/src/dark-factory}/config/usage-accounts.yaml`
-  as their fallback — without the env var on a different path, they'll try
-  to read a file that isn't there, which leaves the pool empty (see "Optional:
-  multi-account OAuth pool" below for the single-user routes).
+- **`USAGE_ACCOUNTS_FILE`** — optional. The shipped configs read the account
+  roster from `config/usage-accounts.yaml` in the checkout the code runs from,
+  wherever you cloned it. Set this only to use a different roster (see
+  "Optional: multi-account OAuth pool" below for the single-user routes).
 - **Side-tooling keys** (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`,
   `PERPLEXITY_API_KEY`, `HF_DOWNLOAD_TOKEN`, `RUNPOD_API_KEY`) appear
   commented out in `.env.example` for optional eval harnesses and auxiliary
@@ -721,8 +717,27 @@ ssh options, and prints one row per contract requirement: `requirement`,
 `verdict` (`ok`, `fail`, `warn` or `waived`), `observed` and `needed`. A
 `waived` row failed a requirement the host's roster entry waives, and does not
 fail the check. It exits 0 iff no row fails, 1 when one does, and 2 on a usage
-or roster error. Its
-`network` row is `RemoteRunner.health()`'s `ssh <host> true` under the same
+or roster error.
+
+The reference is observed under the orchestrator daemon's environment, not
+your shell's: the environ of the live main process of
+`orchestrator-dark-factory.service`, with Python env selection scrubbed as
+verify scrubs every local verify spawn
+(`scripts/deploy/verify_host_reference.py::read_daemon_environment`). So a
+`node` or `uv` that only your shell's PATH reaches does not become the
+version a host is held to. To have another process stand for the daemon (an
+orchestrator run outside systemd, or another project's unit), set
+`VERIFY_HOST_DAEMON_PID` to its pid, e.g.
+`systemctl --user show -p MainPID --value <unit>`. Where your shell sees a
+fact differently, the table names both values in lines after the rows, and
+`--json` always carries both as its top-level `reference` object. A daemon
+environment that cannot be read (unit not loaded, not running, environ
+unreadable, a `VERIFY_HOST_DAEMON_PID` naming no process) exits 2; the check
+never falls back to your shell's facts. `verify_host_contract.py render`, and
+so `provision_verify_host.sh`, takes `host.env`'s `REF_*` values the same way
+and, rather than fall back, exits 1 with nothing written.
+
+The checker's `network` row is `RemoteRunner.health()`'s `ssh <host> true` under the same
 options, so it fails fast on an unreachable host where a hand-run ssh
 without `ConnectTimeout`/`ServerAlive*` would hang. Its `wrapper` row runs
 the shim probe: with `ORCH_GATE_BIN=/bin/echo` the wrapper must print its
@@ -953,16 +968,20 @@ The runner list the orchestrator dispatches to lives on the **dispatching**
 workstation, never on the remote host. The remote's per-host yaml (above) has
 no knowledge of the pool it belongs to; the workstation is what decides which
 hosts participate. That list is the project's entries in the roster file
-(above). A project with no roster entry can declare it inline instead: either
-the `verify_runners:` block in the dispatching project's own
-`dark-factory-orchestrator.yaml`, or `ORCH_VERIFY_RUNNERS` in the
-orchestrator's environment (the same entries as JSON). It cannot use both a
-roster entry and an inline list. The environment ranks above the yaml
-(`config.py::OrchestratorConfig.settings_customise_sources`), and keeps a
-private host name out of a tracked file. Each inline entry carries the values
-of one host's project entry in the roster.
+(above). A project with no roster entry can declare it inline instead, with
+`ORCH_VERIFY_RUNNERS` in the orchestrator's environment (the same entries as
+JSON). Keep hosts out of the project's tracked `dark-factory-orchestrator.yaml`:
+a host name there is public, and the roster or `ORCH_VERIFY_RUNNERS` keeps it
+private. On precedence, `ORCH_VERIFY_RUNNERS` ranks above the yaml
+(`config.py::OrchestratorConfig.settings_customise_sources`). How a roster
+entry and an inline list combine is in "The roster file" above.
+Each inline entry carries what the roster splits between one host's entry and
+that host's project entry.
 
-Entry shape (`VerifyRunnerConfig`):
+Entry shape (`VerifyRunnerConfig`; the `verify_runners` list below is the shape
+the loaded config carries, one entry per roster host that names the project.
+Its fields come partly from the host entry and partly from that host's project
+entry; `config/verify-hosts.example.yaml` shows which field goes where):
 
 ```yaml
 verify_runners:
@@ -989,8 +1008,8 @@ verify_drift_check_every_n_lands: 20   # companion setting: periodic remote/loca
                                         # verdict cross-check cadence
 ```
 
-Worked example, the `dark_factory` project of the example roster's
-`example-verify-host`:
+Worked example, the loaded `verify_runners` for the `dark_factory` project of
+the example roster's `example-verify-host`:
 
 ```yaml
 verify_runners:
@@ -1007,11 +1026,12 @@ verify_drift_check_every_n_lands: 20
 
 Four operator-facing facts:
 
-- **`enabled: false` is the kill switch — no need to delete the block.**
+- **`enabled: false` is the kill switch — no need to delete the entry.**
   Every consumer reads runners through the `enabled_verify_runners`
   property (never `verify_runners` directly), which already filters to
-  `enabled=True`. Disabling a runner is a one-line edit, and the config
-  keeps its history of what's been tried.
+  `enabled=True`. In the roster `enabled` sits on the host's entry, so it
+  takes that host out of every project's pool on this workstation; to drop
+  it for one project only, remove that project's entry under the host.
 - **`verify_runners` is restart-only, not hot-reloadable.** A config
   reload accepts the edit into the file but reports it under
   `restart_required` — see `OPERATIONS.md`'s config-reload tiers. Don't

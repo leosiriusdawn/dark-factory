@@ -42,6 +42,7 @@ from orchestrator.merge_lane.post_merge_verify import (
 from orchestrator.merge_lane.reverify_gate_decision import DecidedGate
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
 from orchestrator.merge_lane.verify_failure_outcome import TRANSIENT_INFRA_REASON_PREFIX
+from orchestrator.merge_verify_facts import ChainMembers, MergeVerifyDispatchFacts
 from orchestrator.narrow_gate_class import MergeGateResolution, MissReason
 from orchestrator.narrow_gate_plan import NarrowGateDecision
 from orchestrator.verify import (
@@ -671,6 +672,53 @@ class TestDecidedGate:
 
         assert 'decided_gate' in str(refused.value) and other in str(refused.value)
         assert lane.recorder.decisions == []
+
+
+class _ChainRecorder:
+    """A passing scoped verify that records whether, and which, chain task ids it was handed."""
+
+    def __init__(self) -> None:
+        self.chains: list[tuple[str, ...] | None] = []
+        self.handed_a_chain: list[bool] = []
+
+    async def __call__(self, *_args: Any, **options: Any) -> VerifyResult:
+        self.handed_a_chain.append('chain_task_ids' in options)
+        self.chains.append(options.get('chain_task_ids'))
+        return passes().result
+
+
+_CHAIN = ChainMembers(request_ids=('req-7', 'req-8'), task_ids=('7', '8'))
+
+
+@pytest.mark.asyncio
+class TestTheChainReachesEveryLocalVerify:
+    """Task 12332: the verify outcome store records a merge run's chain from the dispatch facts."""
+
+    @pytest.mark.parametrize('remote', [False, True], ids=['local_gate', 'cross_check_anchor'])
+    async def test_the_dispatch_facts_chain_reaches_run_scoped(self, scene: _Scene, remote: bool) -> None:
+        recorder = _ChainRecorder()
+        options: dict[str, Any] = {'runner': FakeRemoteRunner('laptop')} if remote else {}
+
+        outcome = await scene.verify(
+            FakeVerifier(delegates_to(recorder)),
+            dispatch_facts=MergeVerifyDispatchFacts(members=_CHAIN), **options,
+        )
+
+        assert outcome is None
+        assert recorder.chains and set(recorder.chains) == {('7', '8')}
+
+    @pytest.mark.parametrize(
+        'facts', [None, MergeVerifyDispatchFacts()], ids=['no_facts', 'facts_without_members'],
+    )
+    async def test_without_a_known_chain_run_scoped_gets_no_chain_keyword(
+        self, scene: _Scene, facts: MergeVerifyDispatchFacts | None,
+    ) -> None:
+        recorder = _ChainRecorder()
+
+        outcome = await scene.verify(FakeVerifier(delegates_to(recorder)), dispatch_facts=facts)
+
+        assert outcome is None
+        assert recorder.handed_a_chain and not any(recorder.handed_a_chain)
 
 
 _HOMES = {

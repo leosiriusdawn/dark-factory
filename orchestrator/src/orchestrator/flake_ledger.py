@@ -20,7 +20,9 @@ Three tables in the project's existing ``data/orchestrator/runs.db``:
 Living in the shared ``orchestrator`` package, on a DB every client project already
 has, is what hands this facility to all 8 projects with ZERO provisioning: the tables
 appear on first write via ``CREATE TABLE IF NOT EXISTS``, with no migration to sequence
-(§5.2).
+(§5.2).  The one schema change past the original §5.3 schema is a guarded additive
+column, ``flake_debt.owner_assigned_at`` (task 13188), which :func:`_open` adds to an
+older ledger.
 
 TWO BINDING CONTRACTS, both machine-checked:
 
@@ -65,6 +67,7 @@ from pathlib import Path
 from typing import Any, Final, Protocol
 
 from shared.project_layout import runs_db
+from shared.sqlite_column_migration import add_column_if_missing_sync
 from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
 from shared.task_metadata import DoneProvenance, parse_metadata
 from shared.task_statuses import TERMINAL, owner_liveness
@@ -108,7 +111,8 @@ CREATE TABLE IF NOT EXISTS flake_debt (         -- ONE row per test; the set the
     open_count              INTEGER NOT NULL DEFAULT 1,
     prior_resolved_at       TEXT,               -- previous cycle — feeds the recurrence trigger
     prior_resolving_commit  TEXT,               -- cited verbatim in the regressed_after_resolution L2
-    last_occurrence_at      TEXT NOT NULL
+    last_occurrence_at      TEXT NOT NULL,
+    owner_assigned_at       TEXT                -- LEDGER-OWNED: when the current owner was claimed; NULL if unowned or claimed before this column existed
 );
 
 CREATE TABLE IF NOT EXISTS flake_debt_due (     -- the drain's work list: one row per (test, observation) owed an open_debt call
@@ -403,6 +407,7 @@ class DebtRow:
     prior_resolved_at: str | None
     prior_resolving_commit: str | None
     last_occurrence_at: str
+    owner_assigned_at: str | None = None
 
 
 def ledger_db_path(project_root: Path) -> Path:
@@ -468,6 +473,9 @@ def _open(db_path: Path) -> sqlite3.Connection:
     conn = _connect(db_path)
     try:
         conn.executescript(_SCHEMA)
+        if add_column_if_missing_sync(conn, 'flake_debt', 'owner_assigned_at', 'TEXT'):
+            conn.commit()
+            logger.info('flake_ledger: added flake_debt.owner_assigned_at to %s', db_path)
     except BaseException:
         conn.close()
         raise
@@ -1622,6 +1630,7 @@ def _to_debt_row(row: sqlite3.Row) -> DebtRow:
         prior_resolved_at=row['prior_resolved_at'],
         prior_resolving_commit=row['prior_resolving_commit'],
         last_occurrence_at=row['last_occurrence_at'],
+        owner_assigned_at=row['owner_assigned_at'],
     )
 
 
@@ -1744,10 +1753,18 @@ class _OwnerClaimLost(RuntimeError):
 
 
 def _write_owner_task_id(
-    db_path: Path, test_id: str, owner_task_id: str, *, expected_owner: str | None,
+    db_path: Path,
+    test_id: str,
+    owner_task_id: str,
+    *,
+    expected_owner: str | None,
+    assigned_at: str,
 ) -> None:
-    """CLAIM *test_id*'s debt row for *owner_task_id*, conditionally on
+    """CLAIM *test_id*'s debt row for *owner_task_id* at *assigned_at*, conditionally on
     *expected_owner* still being what is on disk.
+
+    The claim instant lands in ``owner_assigned_at`` in the same statement as the owner,
+    so the two can never disagree: the age backstop measures the owner's tenure from it.
 
     Exists so :func:`_ensure_owner_task` never hand-rolls an UPDATE at a call site —
     contract 1 of the module docstring ("writes go only through this API") applies
@@ -1782,15 +1799,15 @@ def _write_owner_task_id(
     try:
         if expected_owner is None:
             cursor = conn.execute(
-                'UPDATE flake_debt SET owner_task_id = ? '
+                'UPDATE flake_debt SET owner_task_id = ?, owner_assigned_at = ? '
                 'WHERE test_id = ? AND owner_task_id IS NULL',
-                (owner_task_id, test_id),
+                (owner_task_id, assigned_at, test_id),
             )
         else:
             cursor = conn.execute(
-                'UPDATE flake_debt SET owner_task_id = ? '
+                'UPDATE flake_debt SET owner_task_id = ?, owner_assigned_at = ? '
                 'WHERE test_id = ? AND owner_task_id = ?',
-                (owner_task_id, test_id, expected_owner),
+                (owner_task_id, assigned_at, test_id, expected_owner),
             )
         conn.commit()
         if cursor.rowcount == 0:
@@ -1886,10 +1903,14 @@ async def _ensure_owner_task(
     row: DebtRow,
     *,
     task_client: FlakeLedgerTaskClient | None,
+    stamp: str,
     owner_read: OwnerRead | None = None,
     context: DebtContext | None = None,
 ) -> DebtRow:
     """Enforce §5.9's invariant for *row*, returning the row as it stands afterwards.
+
+    *stamp* is the :func:`open_debt` call's canonical instant, recorded as the claim time
+    of an owner filed here; a kept owner keeps its own.
 
     > Any test in the flaky ledger has a non-terminal de-flake task explicitly
     > responsible both for fixing the root defect and for removing the test from the
@@ -2080,7 +2101,9 @@ async def _ensure_owner_task(
     # claimed the row in between.  See `_write_owner_task_id`.
     prior_owner = row.owner_task_id or None
     try:
-        _write_owner_task_id(db_path, row.test_id, new_id, expected_owner=prior_owner)
+        _write_owner_task_id(
+            db_path, row.test_id, new_id, expected_owner=prior_owner, assigned_at=stamp,
+        )
     except _OwnerClaimLost:
         # The task exists server-side and nothing will ever reference it, so the warning
         # NAMES it: that string is the only trace a human can search for.  Deliberately
@@ -2137,9 +2160,9 @@ async def _ensure_owner_task(
             row.test_id,
             project_id,
         )
-    # No re-read.  After a ROWCOUNT-CHECKED conditional UPDATE, `new_id` is exactly what
-    # is in that column on disk — so patching the one column this function owns is not a
-    # "local copy" of the row, it is the row.
+    # No re-read.  After a ROWCOUNT-CHECKED conditional UPDATE, `new_id` and `stamp` are
+    # exactly what is in those columns on disk — so patching the two columns this function
+    # owns is not a "local copy" of the row, it is the row.
     #
     # This used to `read_debt` and fall back to `replace(...)` only on a `None` return,
     # which was wrong in both directions: `read_debt` returns `None` for a DEGRADED READ
@@ -2150,7 +2173,7 @@ async def _ensure_owner_task(
     # eliminate one function away.  It also cost a THIRD connection on the owned path
     # (upsert, UPDATE, re-read), each paying the full five-pragma durability triad on
     # the merge path — the cost `TestOneConnectionPerCall` exists to bound.
-    return replace(row, owner_task_id=new_id)
+    return replace(row, owner_task_id=new_id, owner_assigned_at=stamp)
 # Stay well under SQLite's SQLITE_MAX_VARIABLE_NUMBER (999 on older builds, 32766 on
 # modern ones -- measured 32766 on SQLite 3.50.4 here) -- the test universe a report
 # covers is unbounded, so a single `IN (...)` over it is not safely bounded.  500 and the
@@ -2437,7 +2460,7 @@ async def open_debt(
         conn = _open(db_path)
         try:
             # ONE statement, deliberately.  SQL evaluates every SET right-hand side against
-            # the PRE-UPDATE row, so all four CASE guards observe the OLD `resolved_at`
+            # the PRE-UPDATE row, so every CASE guard observes the OLD `resolved_at`
             # even though the same clause sets it to NULL — which is what lets a re-entry
             # (was resolved) and an ordinary repeat (still open) be distinguished without a
             # prior SELECT.  Verified empirically on SQLite 3.50.4: open_count=2,
@@ -2451,8 +2474,8 @@ async def open_debt(
             # wrote it, and it must survive the re-open verbatim for η's
             # regressed_after_resolution citation.
             #
-            # A re-entry DISCHARGES the resolved cycle's owner (`owner_task_id` -> NULL);
-            # a repeat keeps it.  Left on the re-opened row, the done owner would let a
+            # A re-entry DISCHARGES the resolved cycle's owner (`owner_task_id` and its
+            # claim instant `owner_assigned_at` -> NULL); a repeat keeps both.  Left on the re-opened row, the done owner would let a
             # concurrent lane's `resolve_debt` — a compare-and-set on exactly that owner —
             # close the new cycle it never worked on: a phantom cycle, open_count +2, and a
             # duplicate L2.  With the column NULL, ζ's fresh claim (`owner_task_id IS
@@ -2471,6 +2494,8 @@ async def open_debt(
                 '                        THEN resolved_at ELSE prior_resolved_at END, '
                 '    owner_task_id     = CASE WHEN resolved_at IS NOT NULL '
                 '                        THEN NULL ELSE owner_task_id END, '
+                '    owner_assigned_at = CASE WHEN resolved_at IS NOT NULL '
+                '                        THEN NULL ELSE owner_assigned_at END, '
                 '    resolved_at       = NULL',
                 (test_id, project_id, stamp, stamp),
             )
@@ -2511,7 +2536,7 @@ async def open_debt(
     try:
         return await _ensure_owner_task(
             db_path, project_id, debt_row,
-            task_client=task_client, owner_read=owner_read, context=context,
+            task_client=task_client, stamp=stamp, owner_read=owner_read, context=context,
         )
     except Exception:
         logger.warning(

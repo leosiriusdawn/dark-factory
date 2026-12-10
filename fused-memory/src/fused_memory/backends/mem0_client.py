@@ -269,7 +269,7 @@ class Mem0Backend:
     ATTRIBUTABILITY.  Every one of those timeouts NAMES itself — the operation
     and the budget it blew.  ``asyncio.wait_for``'s own ``TimeoutError``
     stringifies EMPTY, so a bare one reaches an operator's log, and
-    ``MemoryService._store_failure_diagnostics['error']``, as no text at all.
+    ``services/store_records.py::store_failure_diagnostics['error']``, as no text at all.
     Propagating a fault while discarding the one detail that attributes it is
     only half a fix, so both halves are enforced in one place: every timed
     call on this class goes through :meth:`_timed_read` / :meth:`_timed_write`
@@ -1779,6 +1779,45 @@ class Mem0Backend:
             if_absent=qmodels.QueryResponse(points=[]),
         )
         return {str(point.id): float(point.score) for point in response.points}
+
+    async def nearest_points(
+        self,
+        scope: Scope,
+        vector: Sequence[float],
+        *,
+        limit: int,
+        score_threshold: float | None = None,
+        category: str | None = None,
+    ) -> list[tuple[str, float]]:
+        """The *limit* points nearest *vector* in *scope*'s collection, as ``(id, score)``.
+
+        The public ANN read for operator scripts, which never reach the Qdrant
+        client themselves. *category*, when given, keeps the neighbours to
+        records carrying that payload category; *score_threshold* drops
+        points scoring below it. Best match first, as Qdrant ranks them. An
+        unprovisioned collection reads as no neighbours.
+        """
+        from qdrant_client.http import models as qmodels
+
+        query_filter = None if category is None else qmodels.Filter(must=[
+            qmodels.FieldCondition(key='category', match=qmodels.MatchValue(value=category)),
+        ])
+        collection_name = scope.mem0_collection_name(self.config.mem0.collection_prefix)
+        client = await self._get_async_qdrant()
+        response = await self._timed_collection_read(
+            client.query_points(
+                collection_name=collection_name,
+                query=list(vector),
+                limit=limit,
+                score_threshold=score_threshold,
+                query_filter=query_filter,
+                with_payload=False,
+            ),
+            'nearest_points',
+            collection_name,
+            if_absent=qmodels.QueryResponse(points=[]),
+        )
+        return [(str(point.id), float(point.score)) for point in response.points]
 
     async def close(self) -> None:
         """Drop the cached AsyncMemory instances and release the two Qdrant clients this backend owns.

@@ -9,12 +9,12 @@ reliable about where the model runs.
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 from _campaign_gate_helpers import eval_base_config
 from _eval_workflow_cell import executor_task, stub_workflow_cell
+from _terminal_report_doubles import ended
 from shared.vllm_bridge_route import bridge_upstream
 
 from orchestrator.evals import configs, runner
@@ -146,7 +146,7 @@ def _stub_done_cell(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     workflow = MagicMock()
 
     async def run():
-        return SimpleNamespace(outcome=WorkflowOutcome.DONE)
+        return ended(WorkflowOutcome.DONE)
 
     workflow.run = run
     stub_workflow_cell(monkeypatch, executor_task(tmp_path), workflow)

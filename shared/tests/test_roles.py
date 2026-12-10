@@ -21,7 +21,7 @@ from shared.roles import (
     config_role,
     merge_role_table,
 )
-from shared.task_metadata import KNOWN_ROLE_NAMES
+from shared.task_metadata import KNOWN_ROLE_NAMES, RETIRED_ROLE_NAMES
 
 
 class TestVocabulary:
@@ -34,7 +34,11 @@ class TestVocabulary:
         assert set(RoleName) == ORCHESTRATOR_ROLES | FUSED_MEMORY_ROLES
 
     def test_dispatchable_roles_and_reviewer_variants_are_the_role_wire_contract(self) -> None:
-        assert {r.value for r in DISPATCHABLE_ROLES} | REVIEWER_VARIANTS == KNOWN_ROLE_NAMES
+        assert (
+            {r.value for r in DISPATCHABLE_ROLES} | REVIEWER_VARIANTS | RETIRED_ROLE_NAMES
+            == KNOWN_ROLE_NAMES
+        )
+        assert RETIRED_ROLE_NAMES.isdisjoint({r.value for r in RoleName})
 
 
 class TestConfigRole:
@@ -67,13 +71,18 @@ class TestConfigRole:
 
     @pytest.mark.parametrize(
         'dispatch_name',
-        ['reviewer_', 'reviewerx', 'Architect', ''],
+        ['reviewer_', 'reviewerx', 'Architect', '', 'triage'],
     )
     def test_names_outside_the_vocabulary_are_rejected(self, dispatch_name: str) -> None:
         with pytest.raises(UnknownRole) as caught:
             config_role(dispatch_name)
         assert caught.value.value == dispatch_name
         assert repr(dispatch_name) in str(caught.value)
+
+    @pytest.mark.parametrize('retired', sorted(RETIRED_ROLE_NAMES))
+    def test_a_retired_role_has_no_config_role(self, retired: str) -> None:
+        with pytest.raises(UnknownRole):
+            config_role(retired)
 
     def test_resettled_adjudicator_is_its_own_dispatchable_config_role(self) -> None:
         role = config_role('resettled_adjudicator')

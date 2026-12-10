@@ -14,6 +14,8 @@ convention (see plans/capability-delivered-checks-prd.md §Contract):
   - TestDeliveredCheckMeta / TestMechanicalCheckKinds / TestMetadataRegistration:
     the metadata.delivered_checks registered sub-model and the derived
     MECHANICAL_CHECK_KINDS vocabulary its consumers import.
+  - TestDescriptorPremise: the optional dated premise both descriptor models
+    carry, and metadata_check_entry, the one sidecar → metadata copy (task 4700).
 
 Every test that reads the committed tree or the git index — the exemplar
 sidecar, the checked-in corpus sweeps, the real-index modes — lives in the
@@ -54,9 +56,11 @@ from shared.capability_manifest import (
     ManifestCapability,
     ManifestTask,
     load_capability_manifest,
+    metadata_check_entry,
     parse_capability_manifest,
     sidecar_path,
 )
+from shared.delivered_check_premise import CheckPremise
 from shared.task_metadata import parse_metadata
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
@@ -1609,3 +1613,126 @@ class TestMetadataRegistration:
                 direction='write',
                 enforce=True,
             )
+
+
+class TestDescriptorPremise:
+    PREMISE = {'stated': 's', 'as_of': '2026-08-24'}
+    PATH_ABSENT = {'name': 'c', 'kind': 'path', 'expect': 'absent', 'paths': ['a.py']}
+
+    def test_metadata_entry_carries_a_validated_premise(self):
+        check = DeliveredCheckMeta.model_validate({**self.PATH_ABSENT, 'premise': self.PREMISE})
+        assert isinstance(check.premise, CheckPremise)
+        assert check.premise.as_of == '2026-08-24'
+
+    @pytest.mark.parametrize(
+        'raw',
+        [
+            {'kind': 'path', 'expect': 'absent', 'paths': ['a.py']},
+            {'kind': 'grep', 'pattern': 'Foo', 'expect': 'absent'},
+            {'kind': 'manual'},
+        ],
+        ids=['path', 'grep', 'manual'],
+    )
+    def test_sidecar_check_carries_a_validated_premise(self, raw):
+        check = DeliveredCheck.model_validate({**raw, 'premise': self.PREMISE})
+        assert isinstance(check.premise, CheckPremise)
+
+    def test_malformed_premise_is_rejected_at_the_premise(self):
+        with pytest.raises(ValidationError) as exc_info:
+            DeliveredCheckMeta.model_validate(
+                {**self.PATH_ABSENT, 'premise': {'stated': 's', 'as_of': '2026-8-24'}}
+            )
+        assert exc_info.value.errors()[0]['loc'][0] == 'premise'
+
+    def test_dump_without_premise_omits_the_key(self):
+        dumped = DeliveredCheckMeta.model_validate(self.PATH_ABSENT).model_dump()
+        assert 'premise' not in dumped
+        assert dumped == {
+            'name': 'c',
+            'kind': 'path',
+            'pattern': None,
+            'expect': 'absent',
+            'paths': ['a.py'],
+            'script': None,
+            'args': [],
+            'timeout_secs': None,
+        }
+
+    def test_dump_with_premise_carries_it(self):
+        check = DeliveredCheckMeta.model_validate({**self.PATH_ABSENT, 'premise': self.PREMISE})
+        assert check.model_dump()['premise'] == {'stated': 's', 'as_of': '2026-08-24'}
+
+    def test_parse_metadata_write_enforce_round_trips_the_premise(self):
+        entry = {**self.PATH_ABSENT, 'premise': self.PREMISE}
+        model, _warnings = parse_metadata(
+            {'delivered_checks': [entry]}, direction='write', enforce=True
+        )
+        assert model.model_dump()['delivered_checks'][0]['premise'] == self.PREMISE
+
+    def test_parse_metadata_write_enforce_rejects_a_malformed_premise(self):
+        entry = {**self.PATH_ABSENT, 'premise': {'stated': 's', 'as_of': 'last week'}}
+        with pytest.raises(ValidationError):
+            parse_metadata({'delivered_checks': [entry]}, direction='write', enforce=True)
+
+    def test_metadata_check_entry_copies_the_premise(self):
+        sidecar = DeliveredCheck.model_validate(
+            {'kind': 'path', 'expect': 'absent', 'paths': ['a.py'], 'premise': self.PREMISE}
+        )
+        assert metadata_check_entry('cap', sidecar) == {
+            'name': 'cap',
+            'kind': 'path',
+            'pattern': None,
+            'expect': 'absent',
+            'paths': ['a.py'],
+            'script': None,
+            'args': [],
+            'timeout_secs': None,
+            'premise': {'stated': 's', 'as_of': '2026-08-24'},
+        }
+
+    @pytest.mark.parametrize(
+        'sidecar',
+        [
+            DeliveredCheck(kind='grep', pattern='Foo', expect='present', paths=['orchestrator']),
+            DeliveredCheck(kind='script', script='scripts/x.sh', args=['--a'], timeout_secs=30),
+        ],
+        ids=['grep', 'script'],
+    )
+    def test_metadata_check_entry_matches_the_legacy_field_for_field_copy(self, sidecar):
+        assert sidecar.kind != 'manual'
+        legacy = DeliveredCheckMeta(
+            name='cap',
+            kind=sidecar.kind,
+            pattern=sidecar.pattern,
+            expect=sidecar.expect,
+            paths=sidecar.paths,
+            script=sidecar.script,
+            args=sidecar.args,
+            timeout_secs=sidecar.timeout_secs,
+        ).model_dump()
+        assert metadata_check_entry('cap', sidecar) == legacy
+
+    def test_metadata_check_entry_refuses_a_manual_check(self):
+        with pytest.raises(ValidationError):
+            metadata_check_entry('cap', DeliveredCheck(kind='manual', reason='by hand'))
+
+
+    def test_predicate_of_ignores_a_malformed_premise(self):
+        raw = {**self.PATH_ABSENT, 'premise': {'stated': '', 'as_of': 'yesterday'}}
+        check = DeliveredCheckMeta.predicate_of(raw)
+        assert isinstance(check, DeliveredCheckMeta)
+        assert check.premise is None
+
+    def test_predicate_of_still_rejects_a_malformed_predicate(self):
+        with pytest.raises(ValidationError):
+            DeliveredCheckMeta.predicate_of(
+                {'name': 'c', 'kind': 'grep', 'expect': 'present', 'premise': self.PREMISE}
+            )
+
+    def test_predicate_of_still_rejects_an_unknown_key(self):
+        with pytest.raises(ValidationError):
+            DeliveredCheckMeta.predicate_of({**self.PATH_ABSENT, 'typo': 'x'})
+
+    def test_predicate_of_a_well_formed_premise_equals_the_premise_less_check(self):
+        with_premise = DeliveredCheckMeta.predicate_of({**self.PATH_ABSENT, 'premise': self.PREMISE})
+        assert with_premise == DeliveredCheckMeta.model_validate(self.PATH_ABSENT)

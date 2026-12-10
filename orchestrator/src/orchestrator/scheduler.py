@@ -112,6 +112,7 @@ from orchestrator.config import (
     coerce_tier,
 )
 from orchestrator.delivered_check_owner import derive_check_owner
+from orchestrator.delivered_check_premise_warn import PremiseRecheckWarner
 from orchestrator.delivered_checks import (
     ChecksAtCommit,
     DeliveredCheckResult,
@@ -1195,6 +1196,16 @@ class SchedulerFacade(Protocol):
     async def update_task(
         self, task_id: str, metadata: str | dict, *, append: bool = ...,
     ) -> bool: ...
+    async def amend_task_text(
+        self,
+        task_id: str,
+        /,
+        *,
+        description: str,
+        title: str | None,
+        metadata: dict,
+        expected_text_fp: str,
+    ) -> bool: ...
     async def dispatch_tool(
         self, name: str, arguments: dict, *, timeout: float = ...,
     ) -> dict: ...
@@ -2127,6 +2138,7 @@ class Scheduler:
         # deliberately never written here and is re-run every sweep (see
         # the FAILED branch below).
         self._delivered_check_cache: dict[tuple[str, str, str], bool] = {}
+        self._premise_recheck_warner = PremiseRecheckWarner()
         # The main SHA the cache above was last pruned/keyed against. None
         # before the first sweep that finds at least one checked dep.
         self._delivered_check_sha: str | None = None
@@ -3724,11 +3736,30 @@ class Scheduler:
         ``get_task`` fetch upstream in ``_phase_backfill_terminal_dep_records``,
         which logs a bounded WARNING for it) is likewise skipped — a
         conscious fail-OPEN, not a silent gap; see the skip site below.
+
+        The overdue-premise warning (task 4700) runs only after the projection
+        is fixed and swallows its own failures, so it cannot change a verdict.
         """
         sweep = await self._read_delivered_checks(
             pending_tasks, status_map, tasks_by_id, terminal_dep_records,
         )
-        return await self._apply_delivered_check_sweep(sweep, status_map)
+        projection = await self._apply_delivered_check_sweep(sweep, status_map)
+        self._warn_overdue_premises(sweep)
+        return projection
+
+    def _warn_overdue_premises(self, sweep: DeliveredCheckSweep) -> None:
+        if sweep.main_sha is None:
+            return
+        try:
+            self._premise_recheck_warner.warn(
+                self.escalation_queue,
+                sweep.checked_deps,
+                today=self._wall_now().date(),
+                recheck_after_days=self.config.delivered_checks.premise_recheck_after_days,
+                main_sha=sweep.main_sha,
+            )
+        except Exception:
+            logger.warning('delivered_check premise recheck warning failed', exc_info=True)
 
     async def _read_delivered_checks(
         self,
@@ -4693,8 +4724,8 @@ class Scheduler:
             Explicit merge mode forwarded to fused-memory (#1827 contract).
             ``'merge'`` (default): shallow last-write-wins — omitted keys are
             preserved, supplied keys overwrite wholesale.  This is the #4271
-            fix: no-append callers (prd-tagger, module-tagger, auto-eval
-            back-link) now preserve sibling keys like _causation_id and
+            fix: no-append callers (prd-tagger, auto-eval back-link) now
+            preserve sibling keys like _causation_id and
             memory_hints instead of silently clobbering them.  Passing
             ``'merge'`` together with ``append=True`` is a contradiction and
             raises :class:`ValueError` — see the ``append`` parameter below.
@@ -4751,6 +4782,39 @@ class Scheduler:
             'project_root': self._project_root,
             'metadata_mode': mode,
         }
+        return await self._dispatch_update_task(task_id, arguments)
+
+    async def amend_task_text(
+        self,
+        task_id: str,
+        /,
+        *,
+        description: str,
+        title: str | None,
+        metadata: dict,
+        expected_text_fp: str,
+    ) -> bool:
+        """Replace the task's description (and title, unless None) with a metadata merge.
+
+        A compare-and-swap: fused-memory's ``update_task`` refuses the write
+        when the stored description and details no longer fingerprint to
+        *expected_text_fp* (task 4650). Returns False on that refusal, any
+        other rejection, or a transport failure.
+        """
+        arguments: dict = {
+            'id': task_id,
+            'project_root': self._project_root,
+            'description': description,
+            'metadata': json.dumps(metadata),
+            'metadata_mode': 'merge',
+            'expected_text_fp': expected_text_fp,
+        }
+        if title is not None:
+            arguments['title'] = title
+        return await self._dispatch_update_task(task_id, arguments)
+
+    async def _dispatch_update_task(self, task_id: str, arguments: dict) -> bool:
+        """Send fused-memory ``update_task``; True only when it neither errored nor rejected."""
         try:
             result = await self.dispatch_tool(
                 'update_task',
@@ -4768,7 +4832,7 @@ class Scheduler:
             # HTTP/mcp_call wire path, content = result['result'] is the CallToolResult
             # dict, so content.get('error_type') is always None — the fields are one
             # level deeper.  Delegate to extract_structured_rejection(result) which
-            # correctly unwraps both shapes (mirrors set_task_status at :1608).
+            # correctly unwraps both shapes (mirrors set_task_status).
             if (rej := extract_structured_rejection(result)) is not None:
                 logger.error('Failed to update task %s: rejected %r', task_id, rej)
                 return False
@@ -10647,13 +10711,13 @@ class Scheduler:
     ) -> list[str]:
         """The ONLY call site that assigns into ``self._module_cache``.
 
-        Every derive-and-cache path (``_get_modules``, both the success and
-        acquire-failure branches of ``handle_blast_radius_expansion``,
-        ``seed_modules``) routes through here so the cache has a single
-        writer.  Before task 2122, ``_get_modules`` derived
-        without caching while ``handle_blast_radius_expansion`` and
-        ``Harness._tag_task_modules`` each wrote ``_module_cache`` directly —
-        three independent writers that could diverge.  The terminal/redispatch
+        Every derive-and-cache path (``_get_modules`` and both the success
+        and acquire-failure branches of ``handle_blast_radius_expansion``)
+        routes through here so the cache has a single writer.  Before task
+        2122, ``_get_modules`` derived without caching while
+        ``handle_blast_radius_expansion`` and the retired harness module
+        tagger each wrote ``_module_cache`` directly — three independent
+        writers that could diverge.  The terminal/redispatch
         eviction sweep's ``self._module_cache.pop(tid_str, None)`` is a
         delete, not a write, and does not violate this invariant.
 
@@ -10718,17 +10782,3 @@ class Scheduler:
         if not files:
             return []
         return derive_modules(files, self.config.lock_depth, task_id=str(task.get('id', '')))
-
-    def seed_modules(self, task_id: str, files: list[str]) -> list[str]:
-        """Public entry point for the harness module-tagger.
-
-        Derives modules from *files* via ``derive_modules`` (the α strip
-        applies) and, when non-empty, writes them through the single
-        cache-writing seam (``_write_module_cache``).  An empty derivation
-        (an all-directory charter) is NOT cached — parity with
-        ``_get_modules``'s fall-through to the task-<id> fallback.
-        """
-        derived = derive_modules(files, self.config.lock_depth, task_id=task_id)
-        if derived:
-            self._write_module_cache(task_id, derived, source_files=None)
-        return derived

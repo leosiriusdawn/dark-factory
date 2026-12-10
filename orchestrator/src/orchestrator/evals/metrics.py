@@ -18,14 +18,14 @@ from orchestrator.agents.token_pricing import FALLBACK_PRICE, TokenUsage, price_
 from orchestrator.config import ENV_OVERRIDE_ROLES
 from orchestrator.routing import configured_model
 from orchestrator.shadow_types import ReferenceKind
-from orchestrator.workflow_types import WorkflowOutcome
 
 from .cell_sandbox import CellSandbox
 from .measurement import UnmeasuredRecord, workflow_invocation_errors
+from .outcome import EvalOutcome
 from .plan_predicates import is_scorable_plan
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Iterable, Mapping, Sequence
 
     # TYPE_CHECKING only, deliberately: this module must not gain a RUNTIME
     # import of orchestrator.artifacts. read_decline_artifacts below reaches
@@ -127,6 +127,19 @@ class ReviewRoundRecord(TypedDict):
 
     blocking: int
     suggestions: int
+
+
+class ProviderRefusalRecord(TypedDict):
+    """The persisted, JSON-safe form of one candidate-role invocation the provider refused."""
+
+    role: str
+    status: int
+    message: str
+    # Candidate-role invocations returned after this one; 0 means it was the run's last.
+    later_candidate_invocations: int
+
+
+REFUSAL_MESSAGE_CHARS = 2000
 
 
 class RoleUsage(TypedDict):
@@ -377,11 +390,12 @@ class EvalMetrics:
     # The key is written unconditionally; see docs/eval-replay-frame.md.
     replay_frame: str | None = None
 
-    # What this cell's sandboxed agents ran under (evals/cell_sandbox.py::CellSandbox).
-    # None means an architect cell, whose agents are all unsandboxed roles, or a
-    # cell recorded before task 9849. Since that task an architect cell of a
-    # fixture from another project does run with that project's agent env
-    # (evals/fixture_agent_env.py).
+    # What this cell's sandboxed agents ran under (evals/cell_sandbox.py::CellSandbox),
+    # for an architect cell its architect (task 3262). None means a cell
+    # recorded before task 9849, an architect cell recorded before task 3262,
+    # or one whose config could not be built. Since task 9849 an architect
+    # cell of a fixture from another project runs with that project's agent
+    # env (evals/fixture_agent_env.py).
     sandbox_backend: CellSandbox | None = None
 
     # Per role, the distinct routes its invocations ran on. None means not
@@ -397,6 +411,9 @@ class EvalMetrics:
     # The sum of role_usage over the roles whose spend is the candidate's
     # (candidate_usage); None exactly when role_usage is.
     candidate_usage: RoleUsage | None = None
+    # The candidate roles' refusals that carried an HTTP status (candidate_refusals);
+    # None means not recorded (a cell before task 7994, or an unreadable failure record).
+    candidate_refusals: list[ProviderRefusalRecord] | None = None
 
     # Live shadow eval (plans/live-shadow-eval-prd.md C1/C4): the shadow_cells row
     # is the record's home and this is its pointer. None on every non-shadow cell
@@ -557,6 +574,49 @@ def workflow_taint_stamps(failures: tuple[FailedInvocation, ...]) -> TaintStamps
         raise TypeError(f'not a tuple of failed invocations: {failures!r}')
     records = workflow_invocation_errors(failures)
     return TaintStamps(invocation_errors=records or None, cap_tainted=bool(records))
+
+
+def candidate_refusals(
+    usages: tuple[InvocationUsage, ...], failures: tuple[FailedInvocation, ...], role: RoleUnderTest,
+) -> list[ProviderRefusalRecord]:
+    """In dispatch order, each of *failures* that a provider refused with an HTTP status
+    while running one of *role*'s candidate workflow roles, counting the candidate-role
+    *usages* that returned after it.
+
+    Raises TypeError for an argument that is not a tuple, and ValueError for a failure
+    whose ``invocation_index`` does not name a usage of its own role.
+    """
+    for name, value in (('invocation usages', usages), ('failed invocations', failures)):
+        if not isinstance(value, tuple):
+            raise TypeError(f'not a tuple of {name}: {value!r}')
+    candidate_roles = CANDIDATE_WORKFLOW_ROLES[role]
+    return [
+        ProviderRefusalRecord(
+            role=f.role, status=f.result.api_error_status,
+            message=(f.result.output or '')[:REFUSAL_MESSAGE_CHARS],
+            later_candidate_invocations=_later_candidate_invocations(usages, f, candidate_roles),
+        )
+        for f in failures
+        if f.role in candidate_roles and f.result.api_error_status is not None
+    ]
+
+
+def _later_candidate_invocations(
+    usages: tuple[InvocationUsage, ...], failure: FailedInvocation, candidate_roles: frozenset[str],
+) -> int:
+    index = failure.invocation_index
+    usage_role = usages[index].route.role_name if 0 <= index < len(usages) else None
+    if usage_role != failure.role:
+        raise ValueError(
+            f'failed invocation {index} ran {failure.role!r}, '
+            f'but its usage is {usage_role or "no usage"!r}',
+        )
+    return sum(1 for usage in usages[index + 1:] if usage.route.role_name in candidate_roles)
+
+
+def terminal_refusal(refusals: Sequence[ProviderRefusalRecord]) -> ProviderRefusalRecord | None:
+    """The refusal of the run's last candidate invocation, or None when that invocation was not refused."""
+    return next((r for r in refusals if r['later_candidate_invocations'] == 0), None)
 
 
 def _parse_terminal_stamp(value: object) -> datetime | None:
@@ -756,7 +816,7 @@ def is_null_work(m: EvalMetrics) -> bool:
 def reached_done(outcome: str) -> bool:
     """Did the cell's workflow reach DONE? The one predicate the persisted composite
     and the report's hard gate both read."""
-    return outcome == WorkflowOutcome.DONE.value
+    return outcome == EvalOutcome.DONE
 
 
 def compute_composite(m: EvalMetrics) -> float:

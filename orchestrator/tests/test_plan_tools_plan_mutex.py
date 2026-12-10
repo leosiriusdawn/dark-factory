@@ -33,6 +33,7 @@ from orchestrator.mcp.plan_tools import (
     _mark_step_committed,
     _mark_step_done,
     _record_descoped_step,
+    _record_premise_correction,
     _record_step_deviation,
     _remove_plan_step,
     _replace_plan_step,
@@ -189,6 +190,13 @@ _CENSUS = [
         ] == [('step-1', head)] and '_rescoped_at' in plan,
         after_stamped=PlanState.PARTIAL,
     ), id='record_descoped_step'),
+    pytest.param(_Case(
+        mutate=lambda ta, head: _record_premise_correction(ta, 'P', 'E', 'C'),
+        landed=lambda plan, head: plan['premise_corrections'] == [
+            {'premise': 'P', 'evidence': 'E', 'correction': 'C', 'corrected_task_title': ''},
+        ],
+        after_stamped=PlanState.STAMPED,
+    ), id='record_premise_correction'),
     pytest.param(_Case(
         mutate=lambda ta, head: _update_plan_metadata(ta, analysis='new'),
         landed=lambda plan, head: plan['analysis'] == 'new',

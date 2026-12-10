@@ -298,3 +298,133 @@ class TestUpdateMemory:
         service.update_memory.assert_awaited_once()
         assert reply == {'error': 'no such memory', 'error_type': 'MemoryNotFound'}
         interceptor.get_task_facts.assert_not_awaited()
+
+
+class TestRetiredReconStatusGates:
+    """A reconciliation-stage write naming a task's status is stored, and its reply carries the live status.
+
+    Boundary row B15 and its three sibling gates (plans/live-task-facts-at-recall-prd.md C6):
+    the sentence's status word is history, the ``task_facts`` echo is the live answer.
+    """
+
+    RECON_AGENT = 'recon-stage-memory_consolidator'
+
+    @staticmethod
+    async def _add_memory(server: FastMCP, content: str) -> dict[str, Any]:
+        return await server._tool_manager.call_tool('add_memory', {
+            'content': content, 'category': 'temporal_facts',
+            'project_id': PROJECT, 'agent_id': TestRetiredReconStatusGates.RECON_AGENT,
+        })
+
+    @staticmethod
+    async def _add_episode(server: FastMCP, content: str) -> dict[str, Any]:
+        return await server._tool_manager.call_tool('add_episode', {
+            'content': content, 'project_id': PROJECT, 'agent_id': TestRetiredReconStatusGates.RECON_AGENT,
+        })
+
+    @staticmethod
+    def _assert_stored(reply: dict[str, Any], write: AsyncMock, content: str) -> None:
+        assert 'error' not in reply and 'error_type' not in reply, reply
+        write.assert_awaited_once()
+        assert write.await_args is not None
+        assert write.await_args.kwargs['content'] == content
+
+    @staticmethod
+    def _assert_live_status(reply: dict[str, Any], task_id: str, status: str) -> None:
+        [entry] = reply['task_facts']['tasks']
+        assert (entry['ref'], entry['lookup'], entry['status']) == (f'{PROJECT}:{task_id}', 'found', status), entry
+
+    @staticmethod
+    async def _merged_task(store: TaskFactsStore) -> str:
+        task_id = await store.add('Ship the fix')
+        store.merge(task_id, 'abc123def')
+        return task_id
+
+    @staticmethod
+    async def _in_progress_task(store: TaskFactsStore, interceptor: AsyncMock) -> str:
+        task_id = await store.add('Ship the fix', status='in-progress')
+        # Reproduces the retired premature-completion gate's trigger, so a revived gate fails these tests.
+        interceptor.get_statuses = AsyncMock(return_value={task_id: 'in-progress'})
+        return task_id
+
+    @pytest.mark.asyncio
+    async def test_b15_add_memory_framing_a_live_status_as_current_is_stored(self, store: TaskFactsStore):
+        task_id = await self._merged_task(store)
+        content = f'Task {task_id} is currently in-progress'
+        service = TestAddMemory._service()
+        server, _ = served(store, service)
+
+        reply = await self._add_memory(server, content)
+
+        self._assert_stored(reply, service.add_memory, content)
+        self._assert_live_status(reply, task_id, 'done')
+
+    @pytest.mark.asyncio
+    async def test_add_memory_naming_two_statuses_for_one_task_is_stored(self, store: TaskFactsStore):
+        task_id = await self._merged_task(store)
+        content = f'Task {task_id} is pending; task {task_id} is done'
+        service = TestAddMemory._service()
+        server, _ = served(store, service)
+
+        reply = await self._add_memory(server, content)
+
+        self._assert_stored(reply, service.add_memory, content)
+        self._assert_live_status(reply, task_id, 'done')
+
+    @pytest.mark.asyncio
+    async def test_add_memory_claiming_an_unfinished_task_landed_is_stored(self, store: TaskFactsStore):
+        service = TestAddMemory._service()
+        server, interceptor = served(store, service)
+        task_id = await self._in_progress_task(store, interceptor)
+        content = f'Task {task_id} has landed'
+
+        reply = await self._add_memory(server, content)
+
+        self._assert_stored(reply, service.add_memory, content)
+        self._assert_live_status(reply, task_id, 'in-progress')
+
+    @pytest.mark.asyncio
+    async def test_add_memory_of_a_task_count_snapshot_is_stored(self, store: TaskFactsStore):
+        content = '3 blocked, 18 done'
+        service = TestAddMemory._service()
+        server, _ = served(store, service)
+
+        reply = await self._add_memory(server, content)
+
+        self._assert_stored(reply, service.add_memory, content)
+
+    @pytest.mark.asyncio
+    async def test_b15_add_episode_framing_a_live_status_as_current_is_ingested(self, store: TaskFactsStore):
+        task_id = await self._merged_task(store)
+        content = f'Task {task_id} is currently in-progress'
+        service = TestAddEpisode._service()
+        server, _ = served(store, service)
+
+        reply = await self._add_episode(server, content)
+
+        self._assert_stored(reply, service.add_episode, content)
+        self._assert_live_status(reply, task_id, 'done')
+
+    @pytest.mark.asyncio
+    async def test_add_episode_naming_two_statuses_for_one_task_is_ingested(self, store: TaskFactsStore):
+        task_id = await self._merged_task(store)
+        content = f'Task {task_id} is pending; task {task_id} is done'
+        service = TestAddEpisode._service()
+        server, _ = served(store, service)
+
+        reply = await self._add_episode(server, content)
+
+        self._assert_stored(reply, service.add_episode, content)
+        self._assert_live_status(reply, task_id, 'done')
+
+    @pytest.mark.asyncio
+    async def test_add_episode_claiming_an_unfinished_task_landed_is_ingested(self, store: TaskFactsStore):
+        service = TestAddEpisode._service()
+        server, interceptor = served(store, service)
+        task_id = await self._in_progress_task(store, interceptor)
+        content = f'Task {task_id} has landed'
+
+        reply = await self._add_episode(server, content)
+
+        self._assert_stored(reply, service.add_episode, content)
+        self._assert_live_status(reply, task_id, 'in-progress')

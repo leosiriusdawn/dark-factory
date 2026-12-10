@@ -13,6 +13,7 @@ import glob
 import os
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -26,6 +27,7 @@ from subprocess import Popen
 
 import pytest
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_virtual_clock import run_on_virtual_clock
 
 import df_pytest_interception as interception
 from df_pytest_cost_class import (
@@ -159,6 +161,29 @@ class TestSmallScopeRaises:
         assert scope.violations == []
 
 
+async def _sleep_twice(seconds: float) -> None:
+    await asyncio.sleep(seconds)
+    await asyncio.sleep(seconds)
+
+
+async def _block_for(seconds: float) -> None:
+    time.sleep(seconds)
+
+
+@pytest.mark.defect('followup:8398:classifier-accuracy-loopback-wrappers-sleep')
+class TestVirtualClockSleeps:
+    def test_an_asyncio_sleep_on_the_virtual_clock_costs_nothing(self) -> None:
+        with _raising() as scope:
+            run_on_virtual_clock(asyncio.sleep(2))
+            run_on_virtual_clock(_sleep_twice(60))
+        assert scope.violations == []
+
+    def test_a_blocking_sleep_on_the_virtual_clock_is_still_charged(self) -> None:
+        with _raising() as scope, pytest.raises(CostClassViolation):
+            run_on_virtual_clock(_block_for(0.06))
+        assert [v.kind for v in scope.violations] == [CallKind.SLEEP]
+
+
 class TestHigherClasses:
     def test_a_medium_scope_admits_git_and_a_first_party_script(self, tmp_path: Path) -> None:
         script = tmp_path / 'x.sh'
@@ -188,6 +213,84 @@ class TestHigherClasses:
     def test_a_medium_scope_runs_a_faked_toolchain(self, fake_uv_path: str) -> None:
         with _raising(MEDIUM) as scope:
             assert subprocess.run(['uv', 'run'], env={'PATH': fake_uv_path}, check=False).returncode == 0
+        assert scope.violations == []
+
+
+_SERVE_UNTIL_STDIN_CLOSES = (
+    'import socket, sys\n'
+    'server = socket.create_server(("127.0.0.1", 0))\n'
+    'print(server.getsockname()[1], flush=True)\n'
+    'sys.stdin.read()\n'
+)
+_SERVE_FROM_OUTSIDE_THIS_TREE = (
+    'import os, socket, sys, time\n'
+    'if os.fork():\n'
+    '    os._exit(0)\n'
+    'os.setsid()\n'
+    'server = socket.create_server(("127.0.0.1", 0))\n'
+    'print(server.getsockname()[1], os.getpid(), flush=True)\n'
+    'os.close(1)\n'
+    'time.sleep(60)\n'
+)
+
+
+def _refused_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', 0))
+        return probe.getsockname()[1]
+
+
+def _parent_pid(pid: int) -> int:
+    status = Path(f'/proc/{pid}/status').read_text().splitlines()
+    return int(next(line for line in status if line.startswith('PPid:')).split()[1])
+
+
+@pytest.mark.defect('followup:8398:classifier-accuracy-loopback-wrappers-sleep')
+class TestLoopbackListeners:
+    def test_an_in_process_listener_is_medium(self, listener: tuple[str, int]) -> None:
+        with _raising(MEDIUM) as scope, socket.create_connection(listener):
+            pass
+        assert scope.violations == []
+
+    def test_a_port_nothing_listens_on_is_medium_and_refused(self) -> None:
+        with _raising(MEDIUM) as scope, pytest.raises(ConnectionRefusedError):
+            socket.create_connection(('127.0.0.1', _refused_port()))
+        assert scope.violations == []
+
+    def test_a_listener_a_child_process_holds_is_medium(self) -> None:
+        child = subprocess.Popen(
+            [sys.executable, '-c', _SERVE_UNTIL_STDIN_CLOSES], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        )
+        assert child.stdin is not None and child.stdout is not None
+        try:
+            port = int(child.stdout.readline())
+            with _raising(MEDIUM) as scope, socket.create_connection(('127.0.0.1', port)):
+                pass
+        finally:
+            child.stdin.close()
+            child.wait(timeout=30)
+        assert scope.violations == []
+
+    def test_a_listener_a_stranger_holds_requires_large(self) -> None:
+        daemonised = subprocess.run(
+            [sys.executable, '-c', _SERVE_FROM_OUTSIDE_THIS_TREE],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True, timeout=30, check=True,
+        )
+        port, pid = (int(field) for field in daemonised.stdout.split())
+        try:
+            assert _parent_pid(pid) != os.getpid(), 'the daemonised server was reparented into this process'
+            with _raising(MEDIUM), pytest.raises(CostClassViolation, match='requires large'):
+                socket.create_connection(('127.0.0.1', port))
+        finally:
+            os.kill(pid, signal.SIGKILL)
+
+    def test_a_port_another_thread_bound_outside_any_scope_is_this_processes(self) -> None:
+        servers: list[socket.socket] = []
+        thread = threading.Thread(target=lambda: servers.append(socket.create_server(('127.0.0.1', 0))))
+        thread.start()
+        thread.join()
+        with servers[0] as server, _raising(MEDIUM) as scope, socket.create_connection(server.getsockname()):
+            pass
         assert scope.violations == []
 
 
@@ -237,7 +340,8 @@ class TestModesAndRecording:
         ):
             calling_line = sys._getframe().f_lineno + 1
             os.system('true')
-        assert (record[0].filename, record[0].lineno) == (__file__, calling_line)
+        warning = record.pop(CostClassWarning)
+        assert (warning.filename, warning.lineno) == (__file__, calling_line)
 
     def test_off_lets_the_call_proceed_silently_and_still_records(self) -> None:
         with cost_class_scope(declared=SMALL, mode=Mode.OFF, label='inner') as scope, warnings.catch_warnings():

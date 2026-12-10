@@ -9,15 +9,21 @@ Every present channel is composed the way production writes it: DF's own
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import shutil
 import stat
 import sys
 import tempfile
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Coroutine
 from pathlib import Path
 
 import pytest
+from _audit_stall import AuditStall, stalling_first_audit_event
+from _orch_helpers import MERGE_RESULT_TIMEOUT, wait_responsive
+from _poll_responsive import poll_responsive
 
 from orchestrator.verify_categories import FailureCategory, IncompleteRunCause
 from orchestrator.verify_classify import classify_failure
@@ -27,6 +33,7 @@ from orchestrator.verify_event_channel import (
     VerifyEventChannel,
     VerifyEventLog,
     allocate_verify_event_log,
+    allocate_verify_event_log_off_loop,
     encode_channel_open,
     parse_verify_event_channel,
     read_verify_event_channel,
@@ -588,6 +595,154 @@ def test_a_missing_temp_dir_fails_open_to_a_masked_channel(
     with allocate_verify_event_log(role='task') as log:
         assert log.path is None
         assert log.export_into({VERIFY_EVENT_LOG_ENV: 'ambient'})[VERIFY_EVENT_LOG_ENV] == ''
+
+
+# allocate_verify_event_log_off_loop: every channel filesystem op off the event loop
+
+CHANNEL_FILE_FRAGMENT = 'df-verify-events-'
+
+
+async def _create(directory: Path, arm: Callable[[], None]) -> None:
+    arm()
+    async with allocate_verify_event_log_off_loop(role='task', directory=directory):
+        pass
+
+
+async def _read(directory: Path, arm: Callable[[], None]) -> None:
+    async with allocate_verify_event_log_off_loop(role='task', directory=directory) as log:
+        arm()
+        await log.read_off_loop()
+
+
+async def _remove(directory: Path, arm: Callable[[], None]) -> None:
+    async with allocate_verify_event_log_off_loop(role='task', directory=directory):
+        arm()
+
+
+@pytest.mark.parametrize(
+    ('event', 'leg'),
+    [('tempfile.mkstemp', _create), ('open', _read), ('os.remove', _remove)],
+    ids=['create', 'read', 'remove'],
+)
+@pytest.mark.asyncio
+async def test_each_channel_filesystem_op_runs_off_the_event_loop(
+    tmp_path: Path, event: str, leg: Callable[[Path, Callable[[], None]], Coroutine[None, None, None]],
+) -> None:
+    loop_thread = threading.get_ident()
+    armed: list[AuditStall] = []
+    with contextlib.ExitStack() as stalls:
+        def arm() -> None:
+            armed.append(stalls.enter_context(stalling_first_audit_event(
+                event, path_fragment=CHANNEL_FILE_FRAGMENT, loop_thread=loop_thread,
+            )))
+
+        task = asyncio.create_task(leg(tmp_path, arm))
+        await poll_responsive(
+            lambda: bool(armed) and armed[0].reached(),
+            timeout=MERGE_RESULT_TIMEOUT, label=f'the channel {event} to be reached',
+        )
+        [stall] = armed
+        assert not stall.blocked_loop, f'the channel {event} ran on the event loop thread'
+        stall.release()
+        await wait_responsive(task, timeout=MERGE_RESULT_TIMEOUT, label=f'the leg to end once its {event} is released')
+
+
+async def _yield_to_the_loop(times: int) -> None:
+    for _ in range(times):
+        await asyncio.sleep(0)
+
+
+def _channel_files(directory: Path) -> list[Path]:
+    return list(directory.glob(f'{CHANNEL_FILE_FRAGMENT}*'))
+
+
+@pytest.mark.asyncio
+async def test_a_leg_cancelled_while_its_channel_is_being_created_leaves_no_channel(
+    tmp_path: Path,
+) -> None:
+    async def leg() -> None:
+        async with allocate_verify_event_log_off_loop(role='task', directory=tmp_path):
+            pytest.fail('the leg body ran although the leg was cancelled while its channel was being created')
+
+    with stalling_first_audit_event(
+        'tempfile.mkstemp', path_fragment=CHANNEL_FILE_FRAGMENT, loop_thread=threading.get_ident(),
+    ) as stall:
+        task = asyncio.create_task(leg())
+        await poll_responsive(stall.reached, timeout=MERGE_RESULT_TIMEOUT, label='the channel create to be reached')
+        assert not stall.blocked_loop, 'the channel create ran on the event loop thread'
+        task.cancel()
+        await _yield_to_the_loop(5)
+
+        assert not task.done(), 'the leg ended while its channel was still being created'
+        stall.release()
+        await wait_responsive(asyncio.wait([task]), timeout=MERGE_RESULT_TIMEOUT, label='the cancelled leg to end')
+
+    assert task.cancelled()
+    assert _channel_files(tmp_path) == []
+
+
+@pytest.mark.asyncio
+async def test_a_leg_cancelled_again_while_its_channel_is_being_removed_ends_only_once_it_is_gone(
+    tmp_path: Path,
+) -> None:
+    paths: list[Path] = []
+    in_body = asyncio.Event()
+
+    async def leg() -> None:
+        async with allocate_verify_event_log_off_loop(role='task', directory=tmp_path) as log:
+            assert log.path is not None
+            paths.append(log.path)
+            in_body.set()
+            await asyncio.Event().wait()
+
+    task = asyncio.create_task(leg())
+    await wait_responsive(in_body.wait(), timeout=MERGE_RESULT_TIMEOUT, label='the leg to reach its body')
+    with stalling_first_audit_event(
+        'os.remove', path_fragment=CHANNEL_FILE_FRAGMENT, loop_thread=threading.get_ident(),
+    ) as stall:
+        task.cancel()
+        await poll_responsive(stall.reached, timeout=MERGE_RESULT_TIMEOUT, label='the channel remove to be reached')
+        assert not stall.blocked_loop, 'the channel remove ran on the event loop thread'
+        task.cancel()
+        await _yield_to_the_loop(5)
+
+        assert not task.done(), 'the leg ended while its channel was still being removed'
+        stall.release()
+        await wait_responsive(asyncio.wait([task]), timeout=MERGE_RESULT_TIMEOUT, label='the leg to end once its channel is removed')
+
+    assert task.cancelled()
+    [path] = paths
+    assert not path.exists()
+
+
+@pytest.mark.asyncio
+async def test_the_off_loop_allocator_yields_a_headed_channel_and_removes_it_on_exit(
+    tmp_path: Path,
+) -> None:
+    async with allocate_verify_event_log_off_loop(role='merge', directory=tmp_path) as log:
+        assert isinstance(log, VerifyEventLog)
+        assert log.path is not None
+        path = log.path
+        assert path.parent == tmp_path
+        [line] = path.read_bytes().splitlines()
+        written = json.loads(line)
+        assert written['event'] == 'channel_open'
+        assert written['role'] == 'merge'
+        assert written['verify_id'] == log.verify_id
+        assert (await log.read_off_loop()).present is True
+        assert log.export_into({'A': '1'}) == {'A': '1', VERIFY_EVENT_LOG_ENV: str(path)}
+
+    assert not path.exists()
+
+
+@pytest.mark.asyncio
+async def test_the_off_loop_allocator_fails_open_to_a_masked_channel(tmp_path: Path) -> None:
+    async with allocate_verify_event_log_off_loop(role='task', directory=tmp_path / 'missing') as log:
+        assert log.path is None
+        assert log.export_into({VERIFY_EVENT_LOG_ENV: '/tmp/x', 'A': '1'}) == {
+            'A': '1', VERIFY_EVENT_LOG_ENV: '',
+        }
+        assert await log.read_off_loop() == VerifyEventChannel()
 
 
 # classify_failure: C3 rule 4 (present channel decides SEMAPHORE_TIMEOUT) and

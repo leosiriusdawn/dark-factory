@@ -11,11 +11,14 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from _serial_recovery_helpers import ORCH_SHAPED_PYPROJECT, ROOT_SHAPED_PYPROJECT, addopts_values
+from _verify_virtual_clock import virtual_clock_leg_io
 from _xdist_crash_fixtures import (
+    NESTED_CRASH_QUOTING_NODEID,
     NESTED_RUN_FAILED_NODEID,
     PYTEST_INTERNALERROR_QUOTES_BAILOUT_OUTPUT,
     PYTEST_Q_COMPLETE_ONE_FAILED_OUTPUT,
     PYTEST_Q_NESTED_RUN_IN_CAPTURED_STDOUT_OUTPUT,
+    PYTEST_TRACEBACK_QUOTES_NESTED_CRASH_OUTPUT,
     PYTEST_V_ASSERTION_QUOTES_BAILOUT_OUTPUT,
     PYTEST_V_NESTED_BAILOUT_IN_CAPTURED_STDOUT_OUTPUT,
     XDIST_BAILOUT_COMPLETE_SESSION_OUTPUT,
@@ -43,6 +46,7 @@ from _xdist_crash_fixtures import (
     XDIST_WORKER_CRASH_OUTPUT,
     XDIST_WORKER_REPLACED_OUTPUT,
 )
+from shared.testing_virtual_clock import virtual_clock_test
 
 from orchestrator import verify, verify_plan
 from orchestrator.config import ModuleConfig, OrchestratorConfig
@@ -2100,6 +2104,14 @@ class TestParsePytestFailures:
             'FAILED tests/a.py::test_x - worker crashed\n'
         )
         assert self._parse(output) == [('tests/a.py::test_x', 'failed', 'worker crashed')]
+
+    def test_a_nested_runs_crash_notice_quoted_in_a_traceback_names_no_failure(self):
+        failures = verify.parse_pytest_failures(PYTEST_TRACEBACK_QUOTES_NESTED_CRASH_OUTPUT)
+        assert verify.node_ids_of(failures) == [NESTED_CRASH_QUOTING_NODEID]
+
+    def test_a_crash_notice_in_a_failed_lines_reason_names_only_that_line(self):
+        output = "FAILED tests/a.py::test_x - RuntimeError: worker 'gw1' crashed while running 'tests/t.py::x'\n"
+        assert verify.node_ids_of(verify.parse_pytest_failures(output)) == ['tests/a.py::test_x']
 
     def test_order_follows_position_across_interleaved_surfaces(self):
         output = (
@@ -12653,7 +12665,7 @@ class TestRunVerificationThreadsEachLegsOwnDuration:
         assert m is not None, f'no "after N.NNs" clause for signal {signal}: {summary!r}'
         return float(m.group(1))
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_killed_lint_leg_reports_the_lint_legs_survival_time(self, tmp_path: Path):
         """Only lint is killed, and it is the SLOW leg: test/type finish
         immediately.  A cross-wire to either of them reports ~0.00s."""
@@ -12663,18 +12675,17 @@ class TestRunVerificationThreadsEachLegsOwnDuration:
                 return -9, '', False  # SIGKILL: not one diagnostic emitted
             return 0, '', False
 
-        with patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
+        with virtual_clock_leg_io(), patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
             result = await run_verification(tmp_path, self._config(tmp_path), max_retries=0)
 
         assert not result.passed
         assert result.category == 'infra_kill'
         assert 'lint leg killed by signal 9' in result.summary
         assert 'lint issues' not in result.summary
-        # >= 0.25 is comfortably above the other two legs (~0.00s) and immune
-        # to scheduler jitter and the ``:.2f`` rounding.
+        # On the virtual clock lint reads exactly 0.30s and the other legs 0.00s.
         assert self._reported_duration(result.summary, 9) >= 0.25, result.summary
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_two_killed_legs_each_report_their_own_duration(self, tmp_path: Path):
         """The strict wiring test: distinct signals AND distinct durations, so
         a swap between any two of the three kwargs is detectable."""
@@ -12686,19 +12697,19 @@ class TestRunVerificationThreadsEachLegsOwnDuration:
                 return -9, '', False   # SIGKILL, immediate
             return 0, '', False
 
-        with patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
+        with virtual_clock_leg_io(), patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
             result = await run_verification(tmp_path, self._config(tmp_path), max_retries=0)
 
         assert result.category == 'infra_kill'
         assert 'test leg killed by signal 9' in result.summary
         assert 'type leg killed by signal 15' in result.summary
         assert 'lint' not in result.summary, 'the passing leg must not be named'
-        # test died instantly; type survived 0.40s.  Cross-wiring the kwargs
-        # swaps these two numbers.
+        # On the virtual clock test reads exactly 0.00s and type 0.40s, so
+        # cross-wiring the kwargs swaps these two numbers.
         assert self._reported_duration(result.summary, 9) < 0.25, result.summary
         assert self._reported_duration(result.summary, 15) >= 0.35, result.summary
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_control_a_genuine_lint_failure_is_worded_as_today(self, tmp_path: Path):
         """REGRESSION GUARD: the durations change nothing for a leg that
         actually produced a verdict."""
@@ -12708,7 +12719,7 @@ class TestRunVerificationThreadsEachLegsOwnDuration:
                 return 1, 'Found 1 error.\n', False
             return 0, '', False
 
-        with patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
+        with virtual_clock_leg_io(), patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
             result = await run_verification(tmp_path, self._config(tmp_path), max_retries=0)
 
         assert not result.passed
@@ -12716,7 +12727,7 @@ class TestRunVerificationThreadsEachLegsOwnDuration:
         assert result.category != 'infra_kill'
         assert SIGNAL_KILL_SUMMARY_MARKER not in result.summary
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_a_lint_failure_beside_a_green_test_leg_records_the_test_leg_as_passed(
         self, tmp_path: Path,
     ):
@@ -12725,21 +12736,21 @@ class TestRunVerificationThreadsEachLegsOwnDuration:
                 return 1, 'x.py:1:1: F401 unused import\n', False
             return 0, '19639 passed in 2351s\n' if cmd == '__test_cmd__' else '', False
 
-        with patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
+        with virtual_clock_leg_io(), patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
             result = await run_verification(tmp_path, self._config(tmp_path), max_retries=0)
 
         assert result.test_leg_failed is False
         assert '19639 passed' in result.test_output
         assert '## Test Output' not in result.failure_report()
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_a_failed_test_leg_is_recorded_as_failed(self, tmp_path: Path):
         async def fake_run_cmd(cmd, cwd, timeout, env=None, log_path=None, **kwargs):
             if cmd == '__test_cmd__':
                 return 1, '....\n19638 passed, 1 error in 2351s\n', False
             return 0, '', False
 
-        with patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
+        with virtual_clock_leg_io(), patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd):
             result = await run_verification(tmp_path, self._config(tmp_path), max_retries=0)
 
         assert result.test_leg_failed is True

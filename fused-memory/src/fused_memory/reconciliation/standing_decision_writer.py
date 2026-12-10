@@ -394,8 +394,8 @@ async def write_entity_standing_decision(
 
     # Decision-time edge-count fingerprint — loud-fail (no row) on a sampling
     # error rather than persisting a poisoned count.
-    edges = await memory_service.graphiti.get_valid_edges_for_node(
-        entity_uuid, group_id=project_id
+    edges = await memory_service.valid_edges_for_node(
+        entity_uuid, project_id=project_id
     )
     edge_count_at_decision = len(edges)
 
@@ -478,7 +478,7 @@ async def expire_entity_standing_decision(
     field — ``grounds``, ``decided_at`` (the row's ``created_at``),
     ``edge_count_at_decision``, ``evidence``, and ``expires_at`` — is preserved
     unchanged, so only ``state`` + ``expiry_reason`` transition. *record* is a
-    :class:`~fused_memory.reconciliation.recon_ledger.ReconLedgerRecord`
+    :class:`~fused_memory.recon_state.recon_ledger.ReconLedgerRecord`
     (duck-typed to avoid an import cycle).
     """
     payload = json.loads(record.payload_json)

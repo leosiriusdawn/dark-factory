@@ -38,9 +38,9 @@ from shared.merge_subject import MergeSubject, parse_merge_subject
 from shared.task_complexity import is_simple_complexity
 from shared.tasks_db_readonly import TaskDbUnreadable, connect_ro
 
-from orchestrator.agents.triage import has_simple_task_blocker
 from orchestrator.evals.snapshots import _run as _git_run
 from orchestrator.evals.snapshots import get_diff_between_commits
+from orchestrator.simple_task_gate import has_simple_task_blocker
 
 logger = logging.getLogger(__name__)
 
@@ -243,7 +243,7 @@ def classify_path(candidate: CompletedTaskCandidate) -> str:
 
     Reuses the production simple-task fast-path definition so the stratifier's
     path axis matches how the orchestrator would actually have routed the task
-    (``orchestrator.agents.triage``): the path is ``'simple'`` iff
+    (``orchestrator.simple_task_gate``): the path is ``'simple'`` iff
     ``complexity`` normalises to ``'simple'`` (case-insensitive, whitespace-
     stripped) AND no hard-blocker contradiction token
     (migration/architecture/integration test/design…new/implement…new feature)

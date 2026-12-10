@@ -1,0 +1,633 @@
+"""The implementer shadow runner: production's plan run as a frozen-plan cell in its own detached worktree (task 5388).
+
+The runner reads no plan: it freezes the one the request carries, production's
+plan as the coordinator read it at the PLAN -> EXECUTE edge (task 13285).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import dataclasses
+import json
+import logging
+import math
+import subprocess
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
+
+import pytest
+from _briefing_helpers import MEMORY_TRANSPORT
+from _git_fixtures import seed_repo
+from _workflow_helpers import PLAN, AgentStub
+from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS, AgentResult
+from shared.usage_gate import UsageGate
+
+from orchestrator.agents.token_pricing import TokenUsage
+from orchestrator.config import OrchestratorConfig, load_config
+from orchestrator.evals import runner
+from orchestrator.evals.configs import EvalConfig
+from orchestrator.evals.outcome import EXCLUDED_OUTCOMES, EvalOutcome
+from orchestrator.evals.results import EvalResult, ResultStore
+from orchestrator.evals.shadow_runner import (
+    ImplementerShadowRunner,
+    ProductionPlanMissing,
+    ShapeNotWired,
+    fresh_plan,
+)
+from orchestrator.evals.snapshots import create_eval_worktree, eval_worktree_root
+from orchestrator.run_store import ShadowCell
+from orchestrator.shadow_eval import CellRequest, RunEnd
+from orchestrator.shadow_types import CostBasis, ShadowCellState, ShadowShape
+
+pytestmark = pytest.mark.medium
+
+_GATES = {'test': 'true', 'lint': 'true', 'typecheck': 'true'}
+_CANDIDATE = EvalConfig('probe', 'claude', 'sonnet', 'high')
+_OTHER_CANDIDATE = EvalConfig('other-probe', 'claude', 'haiku', 'high')
+_MIMO = EvalConfig('mimo-arm', 'claude', 'mimo-v2.6-pro', 'high')
+_GLM = EvalConfig('glm-arm', 'claude', 'glm-5.3', 'high')
+_TASK = {'id': '4242', 'title': PLAN['title'], 'description': PLAN['analysis'], 'metadata': {}}
+_OPENED_AT = datetime(2026, 12, 8, tzinfo=UTC)
+
+
+def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(['git', *args], cwd=repo, check=check, capture_output=True, text=True)
+
+
+def _production_plan() -> dict:
+    return copy.deepcopy({**PLAN, 'task_id': '4242'})
+
+
+def _cell(
+    base_sha: str, *, shape: ShadowShape = ShadowShape.IMPLEMENTER, candidate: EvalConfig = _CANDIDATE,
+    cost_basis: CostBasis = CostBasis.METERED,
+) -> ShadowCell:
+    return ShadowCell(
+        cell_id=uuid4().hex,
+        project_id='dark_factory',
+        task_id='4242',
+        shape=shape,
+        candidate=candidate.name,
+        incumbent='incumbent',
+        stratum=('df', 'small', 'feature'),
+        base_sha=base_sha,
+        state=ShadowCellState.OPENED,
+        cost_basis=cost_basis,
+        configured_model=candidate.model,
+        opened_at=_OPENED_AT,
+        settle_deadline=_OPENED_AT + timedelta(hours=48),
+    )
+
+
+class _Rig:
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.repo = seed_repo(tmp_path / 'repo')
+        self.base_sha = _git(self.repo, 'rev-parse', 'HEAD').stdout.strip()
+        config_path = tmp_path / 'orch.yaml'
+        config_path.write_text(
+            f'project_root: {self.repo}\n'
+            'test_command: "true"\nlint_command: "true"\ntype_check_command: "true"\n'
+        )
+        monkeypatch.setenv('ORCH_CONFIG_PATH', str(config_path))
+        monkeypatch.setenv('ORCH_PROJECT_ROOT', str(self.repo))
+        self.base: OrchestratorConfig = load_config(config_path)
+        self.results = ResultStore(tmp_path / 'results')
+        self.gate: UsageGate | None = None
+
+    def runner(
+        self, *, clock: Callable[[], datetime] | None = None, verify_commands: dict[str, str] | None = None,
+    ) -> ImplementerShadowRunner:
+        gates = verify_commands or _GATES
+        return ImplementerShadowRunner(
+            self.base,
+            usage_gate=self.gate,
+            results=self.results,
+            verify_commands=lambda _project: dict(gates),
+            clock=clock,
+        )
+
+    def request(
+        self,
+        *,
+        shape: ShadowShape = ShadowShape.IMPLEMENTER,
+        candidate: EvalConfig = _CANDIDATE,
+        cost_basis: CostBasis = CostBasis.METERED,
+        plan: dict | None = None,
+    ) -> CellRequest:
+        return CellRequest(
+            cell=_cell(self.base_sha, shape=shape, candidate=candidate, cost_basis=cost_basis),
+            task=dict(_TASK),
+            candidate=candidate,
+            plan=plan if plan is not None else _production_plan(),
+        )
+
+    def worktrees(self) -> str:
+        return _git(self.repo, 'worktree', 'list', '--porcelain').stdout
+
+
+@pytest.fixture
+def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Rig:
+    return _Rig(tmp_path, monkeypatch)
+
+
+def _fixture_of(worktree: Path) -> Path:
+    return worktree.parent / 'fixture.json'
+
+
+@pytest.mark.asyncio
+async def test_prepare_cuts_a_detached_worktree_at_the_base_with_the_production_plan(rig: _Rig) -> None:
+    request = rig.request()
+    cell_id = request.cell.cell_id
+
+    worktree = await rig.runner().prepare(request)
+
+    assert worktree.parent == eval_worktree_root(rig.repo) / f'shadow_4242_{cell_id}'
+    assert worktree.name.startswith('run-')
+    assert _git(worktree, 'rev-parse', 'HEAD').stdout.strip() == rig.base_sha
+    assert _git(worktree, 'symbolic-ref', '-q', 'HEAD', check=False).returncode != 0
+    assert cell_id not in _git(rig.repo, 'for-each-ref').stdout
+    fixture = runner.load_task(_fixture_of(worktree))
+    assert fixture['id'] == f'shadow_4242_{cell_id}'
+    assert request.plan is not None
+    assert fixture['plan'] == {**fresh_plan(request.plan), 'task_id': fixture['id']}
+
+
+@pytest.mark.asyncio
+async def test_prepare_freezes_the_plan_the_request_carries(rig: _Rig) -> None:
+    carried = _production_plan()
+    carried['steps'][0] = {
+        **carried['steps'][0], 'status': 'done', 'commit': 'a' * 40,
+        'deviations': [{'kind': 'other', 'observed': 'production saw this'}],
+    }
+    carried['steps'].append({'id': 'step-3', 'type': 'impl', 'description': 'only in the carried plan'})
+    carried['prerequisites'] = [{'id': 'pre-1', 'status': 'done', 'commit': 'b' * 40}]
+    request = rig.request(plan=carried)
+
+    worktree = await rig.runner().prepare(request)
+
+    fixture = runner.load_task(_fixture_of(worktree))
+    assert fixture['plan'] == {**fresh_plan(carried), 'task_id': fixture['id']}
+
+
+def test_a_fresh_plan_reopens_every_item_without_touching_its_input() -> None:
+    production = _production_plan()
+    production['steps'][0] = {**production['steps'][0], 'status': 'done', 'commit': 'a' * 40}
+    production['prerequisites'] = [{'id': 'pre-1', 'status': 'done', 'commit': 'b' * 40}]
+    before = copy.deepcopy(production)
+
+    fresh = fresh_plan(production)
+
+    assert production == before
+    items = [*fresh['prerequisites'], *fresh['steps']]
+    assert [(item['status'], item['commit']) for item in items] == [('pending', None)] * 3
+    assert [item['id'] for item in items] == ['pre-1', 'step-1', 'step-2']
+
+
+def test_a_fresh_plan_carries_none_of_productions_deviation_records() -> None:
+    production = _production_plan()
+    deviation = {'kind': 'wrong_inference', 'observed': 'production saw this', 'action_taken': 'and did this'}
+    production['steps'][0] = {**production['steps'][0], 'status': 'done', 'deviations': [deviation]}
+    production['prerequisites'] = [{'id': 'pre-1', 'status': 'done', 'deviations': [deviation]}]
+    before = copy.deepcopy(production)
+
+    fresh = fresh_plan(production)
+
+    assert production == before
+    assert [item for item in [*fresh['prerequisites'], *fresh['steps']] if 'deviations' in item] == []
+
+
+@pytest.mark.asyncio
+async def test_a_missing_production_plan_is_refused_before_any_worktree_exists(rig: _Rig) -> None:
+    with pytest.raises(ProductionPlanMissing, match='4242'):
+        await rig.runner().prepare(dataclasses.replace(rig.request(), plan=None))
+
+    assert not eval_worktree_root(rig.repo).exists()
+
+
+@pytest.mark.asyncio
+async def test_an_architect_shape_is_not_wired(rig: _Rig) -> None:
+    with pytest.raises(ShapeNotWired, match='architect'):
+        await rig.runner().prepare(rig.request(shape=ShadowShape.ARCHITECT))
+
+    assert not eval_worktree_root(rig.repo).exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('followup:5388:esc-5388-2-shadow-runner')
+async def test_release_removes_the_worktree_the_fixture_and_the_cell_directory(rig: _Rig) -> None:
+    request = rig.request()
+    shadow = rig.runner()
+    worktree = await shadow.prepare(request)
+
+    await shadow.release(request, worktree)
+
+    assert str(worktree) not in rig.worktrees()
+    assert not worktree.exists()
+    assert not _fixture_of(worktree).exists()
+    assert worktree.parent == eval_worktree_root(rig.repo) / f'shadow_4242_{request.cell.cell_id}'
+    assert not worktree.parent.exists()
+
+
+@pytest.mark.asyncio
+async def test_a_worktree_git_refuses_to_remove_keeps_its_cell_directory(rig: _Rig) -> None:
+    request = rig.request()
+    shadow = rig.runner()
+    worktree = await shadow.prepare(request)
+    _git(rig.repo, 'worktree', 'lock', str(worktree))
+
+    try:
+        await shadow.release(request, worktree)
+
+        assert str(worktree) in rig.worktrees()
+        assert worktree.is_dir()
+        assert worktree.parent.is_dir()
+    finally:
+        _git(rig.repo, 'worktree', 'unlock', str(worktree))
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('followup:5388:esc-5388-2-shadow-runner')
+async def test_a_prepare_that_cannot_write_its_fixture_leaves_no_cell_directory(rig: _Rig) -> None:
+    request = rig.request()
+    cell_directory = eval_worktree_root(rig.repo) / f'shadow_4242_{request.cell.cell_id}'
+    (cell_directory / 'fixture.json').mkdir(parents=True)
+
+    with pytest.raises(IsADirectoryError):
+        await rig.runner().prepare(request)
+
+    assert str(cell_directory) not in rig.worktrees()
+    assert not cell_directory.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('followup:5388:esc-5388-2-shadow-runner')
+async def test_a_prepare_whose_base_git_cannot_check_out_leaves_no_cell_directory(rig: _Rig) -> None:
+    request = rig.request()
+    request = dataclasses.replace(request, cell=dataclasses.replace(request.cell, base_sha='0' * 40))
+    cell_directory = eval_worktree_root(rig.repo) / f'shadow_4242_{request.cell.cell_id}'
+
+    with pytest.raises(RuntimeError, match='git worktree add'):
+        await rig.runner().prepare(request)
+
+    assert not cell_directory.exists()
+
+
+async def _cut_then_refuse(project_root: Path, fixture_id: str, base_sha: str) -> tuple[Path, str]:
+    """create_eval_worktree that registers the worktree, then raises as its HEAD check does."""
+    await create_eval_worktree(project_root, fixture_id, base_sha)
+    raise RuntimeError(f'create_eval_worktree: HEAD mismatch for {fixture_id}')
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('followup:5388:esc-5388-2-shadow-runner')
+async def test_a_prepare_refused_after_its_worktree_was_cut_leaves_no_cell_directory(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr('orchestrator.evals.shadow_runner.create_eval_worktree', _cut_then_refuse)
+    request = rig.request()
+    cell_directory = eval_worktree_root(rig.repo) / f'shadow_4242_{request.cell.cell_id}'
+
+    with pytest.raises(RuntimeError, match='HEAD mismatch'):
+        await rig.runner().prepare(request)
+
+    assert str(cell_directory) not in rig.worktrees()
+    assert not cell_directory.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('followup:5388:esc-5388-2-shadow-runner')
+async def test_two_cells_of_one_task_are_prepared_and_released_apart(rig: _Rig) -> None:
+    shadow = rig.runner()
+    first, second = rig.request(), rig.request(candidate=_OTHER_CANDIDATE)
+
+    first_wt, second_wt = await asyncio.gather(shadow.prepare(first), shadow.prepare(second))
+
+    assert first_wt.parent != second_wt.parent
+    assert _fixture_of(first_wt) != _fixture_of(second_wt)
+    await shadow.release(first, first_wt)
+    assert not first_wt.parent.exists()
+    assert second_wt.parent.is_dir()
+    assert second_wt.is_dir()
+    assert _fixture_of(second_wt).is_file()
+    assert str(second_wt) in rig.worktrees()
+
+
+class _RecordingEval:
+    """Stands in for run_shadow_eval: records its call and answers *outcome*."""
+
+    def __init__(self, outcome: str, metrics: dict[str, Any] | None = None) -> None:
+        self.outcome = outcome
+        self.metrics = metrics or {}
+        self.calls: list[dict[str, Any]] = []
+
+    async def __call__(self, task_path: Path, config: EvalConfig, base_config: OrchestratorConfig,
+                       **kwargs: Any) -> EvalResult:
+        self.calls.append({'task_path': task_path, 'config': config, 'base_config': base_config, **kwargs})
+        fixture = json.loads(task_path.read_text())
+        worktree = kwargs['worktree_path']
+        return EvalResult(
+            task_id=fixture['id'], config_name=config.name, outcome=self.outcome,
+            metrics=self.metrics, worktree_path=str(worktree), run_id=worktree.name,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('gated', [True, False], ids=['borrowed-gate', 'ungated'])
+async def test_run_forwards_the_borrowed_gate_and_the_cap_wait_ceiling(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch, gated: bool,
+) -> None:
+    rig.gate = MagicMock(spec=UsageGate) if gated else None
+    fake = _RecordingEval('done')
+    monkeypatch.setattr('orchestrator.evals.shadow_runner.run_shadow_eval', fake)
+    request = rig.request()
+    shadow = rig.runner()
+    worktree = await shadow.prepare(request)
+
+    await shadow.run(request, worktree)
+
+    [call] = fake.calls
+    assert call['usage_gate'] is rig.gate
+    assert call['timeout_override'] == math.ceil(DEFAULT_CAP_WAIT_SANITY_SECS / 60)
+    assert call['task_path'] == _fixture_of(worktree)
+    assert call['worktree_path'] == worktree
+    assert call['config'] is request.candidate
+    assert call['base_config'] is rig.base
+    assert call['store'] is rig.results
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('outcome', 'end'), [
+    (EvalOutcome.CAP_PATIENCE_SPENT, RunEnd.USAGE_CAP),
+    (EvalOutcome.PROVIDER_LIMIT, RunEnd.PROVIDER_LIMIT),
+    (EvalOutcome.DONE, RunEnd.COMPLETED),
+    (EvalOutcome.BLOCKED, RunEnd.COMPLETED),
+    (EvalOutcome.TIMEOUT, RunEnd.COMPLETED),
+    ('provider_limit', RunEnd.PROVIDER_LIMIT),
+])
+async def test_the_eval_outcome_maps_to_the_run_end(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch, outcome: str, end: RunEnd,
+) -> None:
+    metrics = {
+        'cost_usd': 1.25,
+        'tests_pass': True,
+        'dispatched_models': {'implementer': [{
+            'model': 'sonnet', 'served_model_id': 'claude-sonnet-served', 'source_layer': 'role',
+            'rule_id': None, 'configured_model': 'sonnet', 'rejected': [],
+        }]},
+    }
+    monkeypatch.setattr(
+        'orchestrator.evals.shadow_runner.run_shadow_eval', _RecordingEval(outcome, metrics),
+    )
+    request = rig.request()
+    shadow = rig.runner()
+    worktree = await shadow.prepare(request)
+
+    run = await shadow.run(request, worktree)
+
+    assert run.end is end
+    assert run.metrics is not None
+    assert run.metrics.cost_usd == 1.25
+    assert run.metrics.tests_pass is True
+    assert run.result_path is not None
+    assert run.result_path.parent == rig.results.directory
+    assert run.cost_usd == 1.25
+    assert run.served_model == 'claude-sonnet-served'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', sorted(EXCLUDED_OUTCOMES))
+async def test_no_excluded_outcome_ends_as_a_completed_run(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch, outcome: EvalOutcome,
+) -> None:
+    monkeypatch.setattr('orchestrator.evals.shadow_runner.run_shadow_eval', _RecordingEval(outcome))
+
+    run = await _run(rig.runner(), rig.request())
+
+    assert run.end is not RunEnd.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_a_real_cell_runs_the_frozen_production_plan_to_completion(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agents = AgentStub()
+    monkeypatch.setattr('orchestrator.workflow.invoke_agent', agents.invoke_agent)
+    monkeypatch.setattr(
+        MEMORY_TRANSPORT, AsyncMock(side_effect=ConnectionRefusedError(111, 'Connection refused')),
+    )
+    request = rig.request()
+    shadow = rig.runner()
+    worktree = await shadow.prepare(request)
+
+    run = await shadow.run(request, worktree)
+
+    assert run.end is RunEnd.COMPLETED
+    assert 'architect' not in agents.calls
+    assert 'implementer' in agents.calls
+    assert run.result_path is not None
+    assert json.loads(run.result_path.read_text())['outcome'] == 'done'
+    await shadow.release(request, worktree)
+    assert str(worktree) not in rig.worktrees()
+
+
+_SHADOW_RUNNER_LOGGER = 'orchestrator.evals.shadow_runner'
+_IMPLEMENTER_TOKENS = {'input_tokens': 1_000, 'cache_create_tokens': 200, 'cache_read_tokens': 5_000, 'output_tokens': 300}
+_IMPLEMENTER_CREDITS = 552_500
+_DEBUGGER_TOKENS = {'input_tokens': 100, 'cache_create_tokens': 0, 'cache_read_tokens': 1_000, 'output_tokens': 50}
+_DEBUGGER_CREDITS = 62_500
+_NON_CANDIDATE_TOKENS = {'input_tokens': 1_000_000, 'cache_create_tokens': 0, 'cache_read_tokens': 0, 'output_tokens': 1_000_000}
+_ROLE_TOKENS = {'implementer': _IMPLEMENTER_TOKENS, 'debugger': _DEBUGGER_TOKENS}
+
+
+def _candidate_usage(usage: TokenUsage) -> dict[str, Any]:
+    return {
+        'invocations': 1, 'turns': 1, 'cost_usd': 0.0, 'cost_source': 'price_table',
+        **dataclasses.asdict(usage),
+    }
+
+
+def _refusal(status: int, later: int = 0) -> dict[str, Any]:
+    return {
+        'role': 'implementer', 'status': status,
+        'message': f'API Error: {status} {{"error":{{"message":"uncaptured"}}}}',
+        'later_candidate_invocations': later,
+    }
+
+
+def _clock(*instants: datetime) -> Callable[[], datetime]:
+    return iter(instants).__next__
+
+
+def _subscription(rig: _Rig, candidate: EvalConfig) -> CellRequest:
+    return rig.request(candidate=candidate, cost_basis=CostBasis.SUBSCRIPTION)
+
+
+async def _run(shadow: ImplementerShadowRunner, request: CellRequest):
+    worktree = await shadow.prepare(request)
+    return await shadow.run(request, worktree)
+
+
+@pytest.mark.asyncio
+async def test_a_real_mimo_cell_is_charged_for_its_implementer_and_debugger_tokens_only(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    agents = AgentStub()
+
+    async def with_tokens(*args: Any, **kwargs: Any):
+        this_call = len(agents.calls)
+        result = await agents.invoke_agent(*args, **kwargs)
+        return dataclasses.replace(result, **_ROLE_TOKENS.get(agents.calls[this_call], _NON_CANDIDATE_TOKENS))
+
+    monkeypatch.setattr('orchestrator.workflow.invoke_agent', with_tokens)
+    monkeypatch.setattr(
+        MEMORY_TRANSPORT, AsyncMock(side_effect=ConnectionRefusedError(111, 'Connection refused')),
+    )
+    marker = tmp_path / 'failed-once'
+    fail_once = {**_GATES, 'test': f'test -e {marker} || {{ touch {marker}; exit 1; }}'}
+
+    run = await _run(rig.runner(verify_commands=fail_once), _subscription(rig, _MIMO))
+
+    assert {'debugger', 'judge'} <= set(agents.calls)
+    assert any(role.startswith('reviewer') for role in agents.calls)
+    n_impl, n_dbg = agents.calls.count('implementer'), agents.calls.count('debugger')
+    assert run.cost_credits == n_impl * _IMPLEMENTER_CREDITS + n_dbg * _DEBUGGER_CREDITS
+
+
+@pytest.mark.asyncio
+async def test_a_mimo_refusal_the_run_recovered_from_is_scored_not_braked(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agents = AgentStub()
+    refused = AgentResult(success=False, output='API Error: 503 upstream', api_error_status=503)
+
+    async def first_implementer_refused(*args: Any, **kwargs: Any):
+        this_call = len(agents.calls)
+        result = await agents.invoke_agent(*args, **kwargs)
+        first_implementer = (
+            agents.calls[this_call] == 'implementer' and 'implementer' not in agents.calls[:this_call]
+        )
+        return refused if first_implementer else result
+
+    monkeypatch.setattr('orchestrator.workflow.invoke_agent', first_implementer_refused)
+    monkeypatch.setattr(
+        MEMORY_TRANSPORT, AsyncMock(side_effect=ConnectionRefusedError(111, 'Connection refused')),
+    )
+
+    run = await _run(rig.runner(verify_commands={**_GATES, 'test': 'false'}), _subscription(rig, _MIMO))
+
+    assert 'debugger' in agents.calls
+    assert run.result_path is not None
+    persisted = json.loads(run.result_path.read_text())
+    assert persisted['outcome'] != 'done'
+    assert run.end is RunEnd.COMPLETED
+    [record] = persisted['metrics']['candidate_refusals']
+    assert (record['role'], record['status']) == ('implementer', 503)
+    assert record['later_candidate_invocations'] >= 1
+
+
+@pytest.mark.asyncio
+async def test_a_metered_cell_is_charged_no_credits(rig: _Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    metrics = {'candidate_usage': _candidate_usage(TokenUsage(**_IMPLEMENTER_TOKENS))}
+    monkeypatch.setattr('orchestrator.evals.shadow_runner.run_shadow_eval', _RecordingEval('done', metrics))
+
+    run = await _run(rig.runner(), rig.request())
+
+    assert run.cost_credits == 0.0
+
+
+_ABSENT = object()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('candidate', 'cost_basis', 'outcome', 'refusals', 'end'), [
+    (_MIMO, CostBasis.SUBSCRIPTION, EvalOutcome.BLOCKED, [_refusal(403)], RunEnd.CREDITS_EXHAUSTED),
+    (_MIMO, CostBasis.SUBSCRIPTION, EvalOutcome.PROVIDER_LIMIT, [_refusal(429)], RunEnd.CREDITS_EXHAUSTED),
+    (_MIMO, CostBasis.SUBSCRIPTION, EvalOutcome.TIMEOUT, [_refusal(503)], RunEnd.CREDITS_EXHAUSTED),
+    (_MIMO, CostBasis.SUBSCRIPTION, EvalOutcome.DONE, [_refusal(429)], RunEnd.COMPLETED),
+    (_MIMO, CostBasis.SUBSCRIPTION, EvalOutcome.CAP_PATIENCE_SPENT, [_refusal(429)], RunEnd.USAGE_CAP),
+    (_MIMO, CostBasis.SUBSCRIPTION, EvalOutcome.BLOCKED, [], RunEnd.COMPLETED),
+    (_MIMO, CostBasis.SUBSCRIPTION, EvalOutcome.PROVIDER_LIMIT, _ABSENT, RunEnd.PROVIDER_LIMIT),
+    (_MIMO, CostBasis.SUBSCRIPTION, EvalOutcome.BLOCKED, [_refusal(503, later=2)], RunEnd.COMPLETED),
+    (_MIMO, CostBasis.SUBSCRIPTION, EvalOutcome.PROVIDER_LIMIT, [_refusal(429, later=1)], RunEnd.PROVIDER_LIMIT),
+    (_GLM, CostBasis.SUBSCRIPTION, EvalOutcome.PROVIDER_LIMIT, [_refusal(429)], RunEnd.PROVIDER_LIMIT),
+    (_CANDIDATE, CostBasis.METERED, EvalOutcome.PROVIDER_LIMIT, [_refusal(429)], RunEnd.PROVIDER_LIMIT),
+])
+async def test_a_refused_subscription_run_ends_by_its_plans_classifier(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch,
+    candidate: EvalConfig, cost_basis: CostBasis, outcome: str, refusals: object, end: RunEnd,
+) -> None:
+    metrics: dict[str, Any] = {'candidate_usage': _candidate_usage(TokenUsage())}
+    if refusals is not _ABSENT:
+        metrics['candidate_refusals'] = refusals
+    monkeypatch.setattr('orchestrator.evals.shadow_runner.run_shadow_eval', _RecordingEval(outcome, metrics))
+
+    run = await _run(rig.runner(), rig.request(candidate=candidate, cost_basis=cost_basis))
+
+    assert run.end is end
+
+
+def _shadow_runner_records(caplog: pytest.LogCaptureFixture, level: int) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == _SHADOW_RUNNER_LOGGER and r.levelno == level]
+
+
+@pytest.mark.asyncio
+async def test_a_credits_exhausted_end_logs_the_captured_refusal(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger=_SHADOW_RUNNER_LOGGER)
+    refusal = _refusal(403)
+    metrics = {'candidate_usage': _candidate_usage(TokenUsage()), 'candidate_refusals': [refusal]}
+    monkeypatch.setattr('orchestrator.evals.shadow_runner.run_shadow_eval', _RecordingEval('blocked', metrics))
+    request = _subscription(rig, _MIMO)
+
+    run = await _run(rig.runner(), request)
+
+    [warning] = _shadow_runner_records(caplog, logging.WARNING)
+    assert request.cell.cell_id in warning
+    assert '403' in warning
+    assert refusal['message'] in warning
+    assert str(run.result_path) in warning
+
+
+@pytest.mark.asyncio
+async def test_a_subscription_cell_without_candidate_usage_is_unmeasured(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger=_SHADOW_RUNNER_LOGGER)
+    monkeypatch.setattr('orchestrator.evals.shadow_runner.run_shadow_eval', _RecordingEval('done', {}))
+    request = _subscription(rig, _MIMO)
+
+    run = await _run(rig.runner(), request)
+
+    assert run.cost_credits == 0.0
+    [warning] = _shadow_runner_records(caplog, logging.WARNING)
+    assert request.cell.cell_id in warning
+    assert 'unmeasured' in warning
+
+
+_GLM_USAGE = TokenUsage(input_tokens=1_000, cache_create_tokens=200, cache_read_tokens=5_000, output_tokens=300)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('started_at', 'ended_at', 'credits', 'coefficient'), [
+    (datetime(2026, 12, 7, 12, 0, tzinfo=UTC), datetime(2026, 12, 7, 12, 30, tzinfo=UTC), 1.199, '0.5'),
+    (datetime(2026, 12, 7, 7, 0, tzinfo=UTC), datetime(2026, 12, 7, 7, 30, tzinfo=UTC), 2.398, '1.0'),
+])
+async def test_the_runner_charges_at_its_own_clock(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    started_at: datetime, ended_at: datetime, credits: float, coefficient: str,
+) -> None:
+    caplog.set_level(logging.INFO, logger=_SHADOW_RUNNER_LOGGER)
+    metrics = {'candidate_usage': _candidate_usage(_GLM_USAGE)}
+    monkeypatch.setattr('orchestrator.evals.shadow_runner.run_shadow_eval', _RecordingEval('done', metrics))
+
+    run = await _run(rig.runner(clock=_clock(started_at, ended_at)), _subscription(rig, _GLM))
+
+    assert run.cost_credits == pytest.approx(credits)
+    [info] = _shadow_runner_records(caplog, logging.INFO)
+    assert f'coefficient {coefficient}' in info

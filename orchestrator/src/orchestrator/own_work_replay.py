@@ -28,11 +28,15 @@ from orchestrator.branch_stack import (
     StackBaseLedger,
     StackBaseRead,
     StackRecordState,
-    abort_recovery_hint,
     conflicted_paths,
 )
 from orchestrator.rebase_drops import run_rebase_reporting_drops
-from orchestrator.rebase_recovery import guarded_abort, operation_still_in_progress
+from orchestrator.rebase_recovery import (
+    RECOVERY_GIT,
+    abort_recovery_hint,
+    guarded_abort,
+    operation_still_in_progress,
+)
 from orchestrator.ref_ledger import GitReadError, GitRunner, git_out
 
 
@@ -154,7 +158,7 @@ async def _range_to_replay(
 
 #: GIT_EDITOR outranks ``core.editor``, so only the environment keeps an
 #: editor the orchestrator inherited from opening on the replayed message.
-_CONTINUE_KEEPING_THE_MESSAGE = ('env', 'GIT_EDITOR=true', 'git', 'rebase', '--continue')
+_CONTINUE_KEEPING_THE_MESSAGE = ('env', 'GIT_EDITOR=true', *RECOVERY_GIT, 'rebase', '--continue')
 
 
 async def continue_own_work_replay(
@@ -173,14 +177,15 @@ async def abort_own_work_replay(run: GitRunner, paused: OwnWorkReplay) -> OwnWor
     """Abort a PAUSED replay.  The record is written only at completion, so it
     is left as it was; ABORTED means the branch is back on its old tip."""
     replay = _paused_range(paused, 'abort')
-    rc, _, err = await guarded_abort('rebase', replay.worktree, run)
-    problem = await _left_after_abort(run, replay)
+    aborted = await guarded_abort('rebase', replay.worktree, run)
+    problem = await _left_after_abort(run, replay, wedged=aborted.wedged)
     if problem is None:
         return replay.result(ReplayOutcome.ABORTED)
     return replay.result(
         ReplayOutcome.ABORT_FAILED,
         detail=(
-            f'{problem} (git rebase --abort exited {rc}: {err.strip() or "no output"}). '
+            f'{problem} (git rebase --abort exited {aborted.rc}: '
+            f'{aborted.stderr.strip() or "no output"}). '
             f'{abort_recovery_hint(replay.worktree)}'
         ),
     )
@@ -195,11 +200,11 @@ def _paused_range(replay: OwnWorkReplay, verb: str) -> _Range:
     )
 
 
-async def _left_after_abort(run: GitRunner, replay: _Range) -> str | None:
-    """What is wrong after an abort, or None when nothing is in progress and
-    HEAD is back on the old tip."""
-    if await asyncio.to_thread(operation_still_in_progress, replay.worktree):
-        return f'the rebase is still in progress in {replay.worktree}'
+async def _left_after_abort(run: GitRunner, replay: _Range, *, wedged: bool) -> str | None:
+    """What is wrong after an abort, or None when it did not wedge and HEAD is
+    back on the old tip."""
+    if wedged:
+        return f'the rebase is still in progress in {replay.worktree}, or it could not be inspected'
     try:
         head = await _head(run, replay.worktree)
     except GitReadError as exc:

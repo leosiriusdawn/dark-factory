@@ -10,12 +10,18 @@ naming the await that holds the slot. The wedges here are the two real shapes:
 a terminal-cleanup entry and the body drain, each in its own child task of a
 real ``CancellationScope``. When the zombie finally does unwind it must neither
 release the slot again nor touch a fresh dispatch of the same task.
+
+Every scenario runs on ``shared.testing_virtual_clock``'s virtual clock,
+because the backstop's poll and bound timing is the behaviour under test, and a
+host stall must not reorder the product's bounds against the test's own
+``BARRIER`` waits.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -27,6 +33,7 @@ from _cancel_immune import ignore_cancels_until
 from _workflow_helpers import _build_harness
 from escalation.categories import EscalationCategory
 from escalation.queue import EscalationQueue
+from shared.testing_virtual_clock import virtual_clock_test
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
@@ -41,6 +48,7 @@ HARD_CANCEL_POLLS = 2
 FORCE_RELEASE_POLLS = 3
 CLEANUP_GRACE = 10.0
 BARRIER = 5.0
+HOST_STALL = 0.04
 CANCEL_IMMUNE_FILE = '_cancel_immune.py'
 
 
@@ -193,7 +201,7 @@ async def _value_is_exactly_one(sem: asyncio.Semaphore) -> bool:
         sem.release()
 
 
-@pytest.mark.asyncio
+@virtual_clock_test
 async def test_watcher_force_releases_a_slot_wedged_in_a_terminal_cleanup_entry(rig: _Rig):
     workflow, wedge = rig.wedged_in_cleanup()
     sem = asyncio.Semaphore(0)
@@ -237,7 +245,7 @@ async def test_watcher_force_releases_a_slot_wedged_in_a_terminal_cleanup_entry(
     assert slot.done()
 
 
-@pytest.mark.asyncio
+@virtual_clock_test
 async def test_watcher_force_releases_a_slot_wedged_draining_its_body(rig: _Rig):
     workflow, wedge = rig.wedged_in_body_drain()
     sem = asyncio.Semaphore(0)
@@ -259,7 +267,7 @@ async def test_watcher_force_releases_a_slot_wedged_draining_its_body(rig: _Rig)
     assert slot.done()
 
 
-@pytest.mark.asyncio
+@virtual_clock_test
 async def test_zombie_finally_after_force_release_is_a_no_op(rig: _Rig):
     workflow, wedge = rig.wedged_in_cleanup()
     sem = asyncio.Semaphore(0)
@@ -283,7 +291,7 @@ async def test_zombie_finally_after_force_release_is_a_no_op(rig: _Rig):
     assert rig.reports == [], "the zombie's late report was recorded"
 
 
-@pytest.mark.asyncio
+@virtual_clock_test
 async def test_zombie_unwinding_beside_a_redispatch_leaves_the_redispatch_alone(
     rig: _Rig, monkeypatch: pytest.MonkeyPatch,
 ):
@@ -340,11 +348,9 @@ async def test_zombie_unwinding_beside_a_redispatch_leaves_the_redispatch_alone(
     )
 
 
-@pytest.mark.asyncio
-async def test_a_claimant_clear_that_never_returns_does_not_stall_the_force_release(
-    rig: _Rig, monkeypatch: pytest.MonkeyPatch,
-):
-    bound = 0.2
+async def _force_release_past_a_stranded_claimant_clear(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch, *, bound: float,
+) -> None:
     monkeypatch.setattr(rig.harness, '_FORCE_RELEASE_CLAIMANT_CLEAR_SECS', bound)
     stranded = rig.wedge()
 
@@ -371,3 +377,27 @@ async def test_a_claimant_clear_that_never_returns_does_not_stall_the_force_rele
             assert len(rig.emitted(EventType.workflow_slot_force_released)) == 1
     finally:
         await rig.retire()
+
+
+@pytest.mark.timing(reason='a host stall is real time passing inside one loop step, which only a real sleep simulates')
+def _terminal_statuses_after_a_host_stall(seconds: float) -> Callable[..., Awaitable[tuple[dict[str, str], None]]]:
+    async def _get_statuses(*_args: object, **_kwargs: object) -> tuple[dict[str, str], None]:
+        time.sleep(seconds)
+        return {TID: 'done'}, None
+
+    return _get_statuses
+
+
+@virtual_clock_test
+async def test_a_claimant_clear_that_never_returns_does_not_stall_the_force_release(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch,
+):
+    await _force_release_past_a_stranded_claimant_clear(rig, monkeypatch, bound=0.2)
+
+
+@virtual_clock_test
+async def test_a_host_stall_before_the_claimant_clear_bound_arms_does_not_stall_the_force_release(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(rig.scheduler, 'get_statuses', _terminal_statuses_after_a_host_stall(HOST_STALL))
+    await _force_release_past_a_stranded_claimant_clear(rig, monkeypatch, bound=BARRIER - HOST_STALL / 2)

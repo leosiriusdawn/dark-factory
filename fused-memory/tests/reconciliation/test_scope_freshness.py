@@ -28,15 +28,24 @@ the FIRST amendment round's own fixes):
 Task 10086 (plans/live-task-facts-at-recall-prd.md C5):
 
 - TestPrecheckWritesLinkTheirSubject  (both writes declare the subject task, name no status)
+
+Task 9734 (PRD S13 γ):
+
+- TestPrecheckLogsCrossProjectDrift   (CROSS_PROJECT_SCOPE_FAMILY's drift log)
 """
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
 from _code_writer_links import assert_writes_c5, subject_task
+
+from fused_memory.reconciliation.flag_identity import FamilyMatch
+
+_FOREIGN_CITE = {'project_id': 'dark_factory', 'task_id': '2405', 'title': 'x'}
 
 
 class TestIsCrossProjectScopeCorrection:
@@ -166,6 +175,71 @@ class TestIsCrossProjectScopeCorrection:
             ],
         }
         assert is_cross_project_scope_correction(finding, 'autopilot_video') is True
+
+    def test_the_cross_project_vocabulary_is_a_canonical_family(self):
+        from fused_memory.reconciliation.scope_freshness import CROSS_PROJECT_SCOPE_FAMILY
+
+        assert CROSS_PROJECT_SCOPE_FAMILY.match is FamilyMatch.CANONICAL
+
+    @pytest.mark.parametrize('respelled', ['Cross-Project', 'project_cross', 'CROSS PROJECT'])
+    def test_a_respelled_cross_project_flag_type_is_a_member(self, respelled):
+        from fused_memory.reconciliation.scope_freshness import (
+            is_cross_project_scope_correction,
+        )
+
+        finding = {'flag_type': respelled, 'cited_tasks': [_FOREIGN_CITE]}
+        assert is_cross_project_scope_correction(finding, 'autopilot_video') is True
+
+    def test_a_spelling_outside_the_family_is_not_a_member(self):
+        from fused_memory.reconciliation.scope_freshness import (
+            is_cross_project_scope_correction,
+        )
+
+        finding = {'flag_type': 'cross_project_scope_mismatch', 'cited_tasks': [_FOREIGN_CITE]}
+        assert is_cross_project_scope_correction(finding, 'autopilot_video') is False
+
+
+class TestPrecheckLogsCrossProjectDrift:
+    """precheck_scope_correction_freshness logs a cross_project spelling miss."""
+
+    @pytest.mark.asyncio
+    async def test_possible_drift_log_names_the_family_and_the_outside_spelling(self, caplog):
+        from fused_memory.reconciliation.scope_freshness import (
+            precheck_scope_correction_freshness,
+        )
+
+        memory_service = AsyncMock()
+        memory_service.get_memories_by_metadata.return_value = []
+        outside = {
+            'flag_type': 'cross_project_scope_mismatch',
+            'description': 'scope correction thread',
+            'cited_tasks': [_FOREIGN_CITE],
+        }
+        findings: list[Any] = [outside, 'not-a-finding']
+
+        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+            result = await precheck_scope_correction_freshness(
+                memory_service=memory_service,
+                taskmaster=AsyncMock(),
+                project_id='autopilot_video',
+                resolve_project_root=lambda pid: f'/roots/{pid}',
+                run_id='run-1',
+                findings=findings,
+            )
+
+        drift = [
+            r.getMessage()
+            for r in caplog.records
+            if 'scope_freshness_filter_possible_drift' in r.getMessage()
+        ]
+        assert len(drift) == 1, drift
+        assert drift[0].startswith('reconciliation.scope_freshness_filter_possible_drift ')
+        assert 'family=cross_project' in drift[0]
+        assert "unmatched_flag_types=['cross_project_scope_mismatch']" in drift[0]
+        assert result.to_reinvestigate == findings
+        assert result.stats['scope_freshness_reinvestigated'] == 2, (
+            'a non-dict finding must not push the batch onto the catastrophic fallback'
+        )
 
 
 class TestScopeSignature:

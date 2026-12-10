@@ -457,29 +457,44 @@ def _carriers(ports: Ports, field: str) -> tuple[liveness.TaskRow, ...]:
     return _from_store(ports.db, lambda: liveness.read_tasks_carrying(ports.db, field))
 
 
-def _result_strings(answer: Mapping[str, object], tool: str, field: str) -> frozenset[str]:
+def _result_strings(
+    answer: Mapping[str, object], tool: str, field: str, *, nullable: bool = False
+) -> frozenset[str]:
     """Every record's str *field* in an escalation read's ``{'result': [...]}`` answer.
 
-    A record without one means the server's compact projection changed shape;
-    dropping it would read as an empty queue or history, so it is a failure.
+    A record lacking *field*, or holding a non-str value there, means the
+    server's compact projection changed shape; dropping it would read as an
+    empty queue or history, so it is a failure.  Under *nullable*, a record
+    whose *field* is null is skipped.
     """
     records = answer.get('result')
     if not isinstance(records, list):
         raise SweepFailure(FailureStage.ESCALATION, f'{tool} answered {answer!r}, not a result list')
+    expected = 'str or null' if nullable else 'str'
     values = []
     for record in records:
-        value = record.get(field) if isinstance(record, dict) else None
+        present = isinstance(record, dict) and field in record
+        value = record[field] if present else None
+        if present and value is None and nullable:
+            continue
         if not isinstance(value, str):
-            raise SweepFailure(FailureStage.ESCALATION, f'{tool} answered a record with no str `{field}`: {record!r}')
+            raise SweepFailure(
+                FailureStage.ESCALATION, f'{tool} answered a record with no {expected} `{field}`: {record!r}'
+            )
         values.append(value)
     return frozenset(values)
 
 
 def pending_escalation_ids(escalation: ToolCall) -> frozenset[str]:
-    """The ``task_id`` of every pending escalation: one ``get_pending_escalations`` call."""
+    """The ``task_id`` of every pending escalation filed about a task: one ``get_pending_escalations`` call.
+
+    A null ``task_id`` belongs to a record about no task, such as fused-memory's
+    reconciliation-backlog family, which task 9322 keeps null.  It holds no
+    finding's slot.
+    """
     tool = 'get_pending_escalations'
     answer = _call(escalation, FailureStage.ESCALATION, tool, {'compact': True})
-    return _result_strings(answer, tool, 'task_id')
+    return _result_strings(answer, tool, 'task_id', nullable=True)
 
 
 def escalation_ids_filed_under(escalation: ToolCall, key: FindingKey) -> frozenset[str]:

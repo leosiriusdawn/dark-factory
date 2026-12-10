@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _episode_identity_fixtures import build_reconciler, quiet_graphiti, run_locked
 from _fm_helpers import MockAddEpisodeResult, MockEdge, install_identity_mocks
+from _injected_backends import injected_backends
 from _queued_write_fixtures import envelope, episode_write
 
 from fused_memory.config.schema import TaskmasterConfig
@@ -443,8 +444,8 @@ def _service(
         taskmaster=AsyncMock(),
         known_projects={GROUP: '/srv/dark-factory'} if known_projects is None else known_projects,
     )
-    install_identity_mocks(svc.graphiti)
-    svc.graphiti.update_edge = AsyncMock(return_value={})
+    install_identity_mocks(injected_backends(svc).graphiti)
+    injected_backends(svc).graphiti.update_edge = AsyncMock(return_value={})
     _tm(svc).get_dependency_edges = AsyncMock(return_value=ground_truth)
     return svc
 
@@ -456,8 +457,8 @@ def _untasked_service(mock_config, build_memory_service) -> MemoryService:
         taskmaster=None,
         known_projects={GROUP: '/srv/dark-factory'},
     )
-    install_identity_mocks(svc.graphiti)
-    svc.graphiti.update_edge = AsyncMock(return_value={})
+    install_identity_mocks(injected_backends(svc).graphiti)
+    injected_backends(svc).graphiti.update_edge = AsyncMock(return_value={})
     return svc
 
 
@@ -494,7 +495,8 @@ def _tm(svc: MemoryService | _Rig) -> AsyncMock:
 
 
 def _update_edge(svc: MemoryService | _Rig) -> AsyncMock:
-    return cast(AsyncMock, svc.graphiti.update_edge)
+    graphiti = svc.graphiti if isinstance(svc, _Rig) else injected_backends(svc).graphiti
+    return cast(AsyncMock, graphiti.update_edge)
 
 
 def _result(facts: dict[str, str], *, field: str = 'edges') -> MockAddEpisodeResult:
@@ -513,7 +515,7 @@ async def _write(
 ) -> object:
     """Run one queued add_episode write whose extraction yields *facts*."""
     result = _result(facts, field=field)
-    svc.graphiti.add_episode = AsyncMock(return_value=result)
+    injected_backends(svc).graphiti.add_episode = AsyncMock(return_value=result)
     return await svc._execute_graphiti_write(
         episode_write(
             envelope=envelope(group_id=group_id),
@@ -675,7 +677,7 @@ class TestWritePath:
             await _write(svc, BAD_FACTS)
 
         svc = _service(mock_config, build_memory_service)
-        svc.graphiti.update_edge = AsyncMock(side_effect=exc)
+        injected_backends(svc).graphiti.update_edge = AsyncMock(side_effect=exc)
         with pytest.raises(exc):
             await _write(svc, BAD_FACTS)
 

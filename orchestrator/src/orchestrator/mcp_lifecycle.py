@@ -280,6 +280,7 @@ def verdict_tools_mcp_server(
     python_executable: str | None = None,
     meta_root: Path | None = None,
     task_root: Path | None = None,
+    markup_outbox: bool = False,
 ) -> dict:
     """Return a stdio MCP server config dict for the verdict-tools server.
 
@@ -335,6 +336,10 @@ def verdict_tools_mcp_server(
             the same relocated artifacts root as the orchestrator. When
             ``None`` (default), no ``--meta-root`` flag is emitted.
         task_root: Optional task-lifetime root passed as ``--task-root``.
+        markup_outbox: Emit ``--markup-outbox`` after the verdict role, so the
+            server spools its markup escalation records under the task root
+            rather than filing them. For a sandboxed invocation, whose server
+            cannot write the main checkout's escalation queue (task 3262).
 
     Returns:
         Claude Code MCP server config dict with ``command`` and ``args``.
@@ -342,7 +347,10 @@ def verdict_tools_mcp_server(
     return _stdio_mcp_server(
         'orchestrator.mcp.verdict_tools', orch_project_dir, worktree,
         python_executable=python_executable, meta_root=meta_root, task_root=task_root,
-        extra_args=('--verdict-role', role),
+        extra_args=(
+            '--verdict-role', role,
+            *(('--markup-outbox',) if markup_outbox else ()),
+        ),
     )
 
 

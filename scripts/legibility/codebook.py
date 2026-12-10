@@ -39,8 +39,10 @@ if __name__ == "__main__":
 if (_SHARED_SRC := str(Path(__file__).resolve().parents[2] / "shared" / "src")) not in sys.path:
     sys.path.insert(0, _SHARED_SRC)
 
-from legibility import finding_area, invariants
+from legibility import invariants
 from shared.finding_key import KEY_PATTERN, is_finding_key
+
+from shared import finding_area
 
 logger = logging.getLogger("legibility.codebook")
 

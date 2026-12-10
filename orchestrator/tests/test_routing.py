@@ -111,15 +111,12 @@ class TestRoutingAllowlistReloadDisposition:
         """A reload that WIDENS routing.allowed_models (adds back a model
         already in use) applies cleanly: reloaded=True, the leaf lands in
         applied, live is updated in place."""
-        # module_tagger defaults to 'haiku' (task 2540 flip); pin it to an
-        # already-allowed model in `live` so this config -- whose allowlist
-        # deliberately omits 'haiku' before the widening reload -- is valid.
         live = OrchestratorConfig(
-            models=ModelsConfig(architect='opus', module_tagger='sonnet'),
+            models=ModelsConfig(architect='opus'),
             routing=RoutingConfig(allowed_models=['sonnet', 'opus']),
         )
         fresh = OrchestratorConfig(
-            models=ModelsConfig(architect='opus', module_tagger='sonnet'),
+            models=ModelsConfig(architect='opus'),
             routing=RoutingConfig(allowed_models=['haiku', 'sonnet', 'opus']),
         )
         report = apply_reload(live, fresh)

@@ -46,7 +46,8 @@ def compute_candidate_key(
     h.update(normalized_title.encode())
     h.update(b'|')
     h.update(normalized_files.encode())
-    # 16-char sha256-hex shape — canonical owner: orchestrator.agents.triage.sha256_16.
+    # 16-char sha256-hex shape — canonical owner:
+    # orchestrator/src/orchestrator/review_suggestions/dedup.py::sha256_16.
     # Any change to length or algorithm must be mirrored there and at the
     # other mirror site, curator_types.py::CandidateTask.payload_hash.
     # TaskCurator._normalize_key delegates here and is not a mirror.

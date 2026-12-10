@@ -23,6 +23,7 @@ import logging
 import os
 import signal
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -173,6 +174,77 @@ class TestRunnerGrepKind:
         result = await run_delivered_check(check, project_root='/proj', runner=runner)
 
         assert result is expected
+
+
+class TestRunnerPremiseNeverChangesVerdict:
+    """A check's premise annotates it and never changes its verdict (task 4700).
+
+    The grep finds no match (rc 1), so an ``expect='absent'`` check is
+    DELIVERED and an ``expect='present'`` one FAILED, whatever its premise.
+    """
+
+    OLD_PREMISE = {
+        'stated': 'nothing still names the legacy shim',
+        'as_of': '2020-01-01',
+    }
+    MALFORMED_PREMISE = {'stated': '', 'as_of': 'last year'}
+
+    @staticmethod
+    async def _no_match(argv, **kwargs):
+        return (1, '', '')
+
+    @staticmethod
+    def _grep(expect: str, **extra: object) -> dict[str, object]:
+        return {'name': 'cap', 'kind': 'grep', 'pattern': 'LegacyShim', 'expect': expect, **extra}
+
+    async def _verdict(self, check: dict[str, object]) -> DeliveredCheckResult:
+        return await run_delivered_check(check, project_root='/proj', runner=self._no_match)
+
+    @pytest.mark.asyncio
+    async def test_an_overdue_premise_leaves_an_absent_check_delivered(self):
+        assert await self._verdict(self._grep('absent')) is DeliveredCheckResult.DELIVERED
+        assert (
+            await self._verdict(self._grep('absent', premise=self.OLD_PREMISE))
+            is DeliveredCheckResult.DELIVERED
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_malformed_stored_premise_leaves_an_absent_check_delivered(self):
+        assert (
+            await self._verdict(self._grep('absent', premise=self.MALFORMED_PREMISE))
+            is DeliveredCheckResult.DELIVERED
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_malformed_stored_premise_leaves_a_present_check_failed(self):
+        assert (
+            await self._verdict(self._grep('present', premise=self.MALFORMED_PREMISE))
+            is DeliveredCheckResult.FAILED
+        )
+
+
+class TestRunnerMalformedDescriptor:
+    """A descriptor that is not a valid check maps to ERRORED and runs nothing."""
+
+    @staticmethod
+    async def _never_runs(argv, **kwargs):
+        raise AssertionError(f'a malformed descriptor must not run {argv!r}')
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'check',
+        [['name', 'cap'], 'cap', None, 7],
+        ids=['list', 'str', 'none', 'int'],
+    )
+    async def test_a_non_mapping_descriptor_is_errored(self, check: Any) -> None:
+        result = await run_delivered_check(check, project_root='/proj', runner=self._never_runs)
+        assert result is DeliveredCheckResult.ERRORED
+
+    @pytest.mark.asyncio
+    async def test_an_invalid_mapping_descriptor_is_errored(self) -> None:
+        check = {'name': 'cap', 'kind': 'grep', 'expect': 'present'}
+        result = await run_delivered_check(check, project_root='/proj', runner=self._never_runs)
+        assert result is DeliveredCheckResult.ERRORED
 
 
 # ---------------------------------------------------------------------------
@@ -2022,6 +2094,18 @@ class TestDeliveredChecksConfig:
         assert 'delivered_checks.enabled' in RELOADABLE_FIELDS
         assert 'delivered_checks.grace_cycles' in RELOADABLE_FIELDS
         assert 'delivered_checks.check_timeout_secs' in RELOADABLE_FIELDS
+
+    # --- task 4700 knob: premise_recheck_after_days ---
+
+    def test_default_premise_recheck_after_days_is_14(self):
+        assert DeliveredChecksConfig().premise_recheck_after_days == 14
+
+    def test_premise_recheck_after_days_rejects_zero(self):
+        with pytest.raises(ValidationError):
+            DeliveredChecksConfig(premise_recheck_after_days=0)
+
+    def test_premise_recheck_after_days_is_hot_reloadable(self):
+        assert 'delivered_checks.premise_recheck_after_days' in RELOADABLE_FIELDS
 
 
 # ---------------------------------------------------------------------------

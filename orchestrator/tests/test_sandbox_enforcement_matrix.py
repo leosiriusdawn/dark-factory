@@ -54,10 +54,15 @@ from shared.sandbox.landlock import (
 from shared.sandbox.landlock import build_landlock_command, is_landlock_available
 from shared.testing_own_time import run_on_own_time
 
-from orchestrator.agents.write_set import compute_write_set, ensure_sandbox_dirs
+from orchestrator.agents.write_set import (
+    compute_write_set,
+    ensure_sandbox_dirs,
+    sandbox_tool_env,
+)
 from orchestrator.artifacts import MARKUP_OUTBOX, TaskArtifacts
 from orchestrator.mcp import markup_journal, plan_tools
 from orchestrator.mcp_lifecycle import plan_tools_mcp_server
+from orchestrator.stale_pick_markers import clear_stale_pick_markers
 
 pytestmark = pytest.mark.medium
 
@@ -255,6 +260,7 @@ class _Scaffold:
     uv_data: Path
     tree_sitter_cache: Path
     cache_sibling: Path
+    home_npm: Path
     claude_fleet: Path
     settings_json: Path
 
@@ -270,7 +276,8 @@ def _run_sandboxed(
     must-pre-exist carve-outs OUTSIDE the sandbox via the real
     ``ensure_sandbox_dirs()``, feed its ``writable_paths()`` into
     ``build_landlock_command()`` as ``writable_extras`` (never a hand-rolled
-    path list — INV-5), and run with ``HOME`` redirected to the scaffold's
+    path list — INV-5), and run with the real ``sandbox_tool_env()`` cache
+    redirects overlaid on the env and ``HOME`` redirected to the scaffold's
     hermetic fake home.
     """
     write_set = compute_write_set(
@@ -285,7 +292,7 @@ def _run_sandboxed(
     return subprocess.run(
         cmd,
         cwd=str(cwd or scaffold.worktree),
-        env={**os.environ, 'HOME': str(scaffold.home)},
+        env={**os.environ, **sandbox_tool_env(write_set), 'HOME': str(scaffold.home)},
         capture_output=True,
         text=True,
         timeout=_RUN_TIMEOUT,
@@ -451,6 +458,9 @@ def landlock_matrix_scaffold():
         cache_sibling = home / '.cache' / 'other-tool'
         cache_sibling.mkdir(parents=True)
         claude_fleet = home / '.claude' / 'fleet'
+        # Row 08c: ~/.npm exists, so its denied half is a true EACCES.
+        home_npm = home / '.npm'
+        home_npm.mkdir()
 
         # Row 9: ~/.claude/settings.json is a file directly under ~/.claude/
         # (NOT under the fleet/ carve-out), so it is outside the write set —
@@ -486,7 +496,7 @@ def landlock_matrix_scaffold():
             plan_symlink=plan_symlink, plan_target=plan_target,
             uv_cache=uv_cache, uv_data=uv_data,
             tree_sitter_cache=tree_sitter_cache, cache_sibling=cache_sibling,
-            claude_fleet=claude_fleet, settings_json=settings_json,
+            home_npm=home_npm, claude_fleet=claude_fleet, settings_json=settings_json,
         )
     finally:
         shutil.rmtree(base, ignore_errors=True)
@@ -581,7 +591,7 @@ class TestSandboxEnforcementMatrix:
         assert not target.exists()
         _assert_denied(result, side_effect_verified=True)
 
-    # -- Group 3: git operations (rows 2/6/12) ----------------------------
+    # -- Group 3: git operations (rows 2/6/12/28) -------------------------
 
     def test_row02_worktree_commit_allowed(self, landlock_matrix_scaffold):
         scaffold = landlock_matrix_scaffold
@@ -611,6 +621,50 @@ class TestSandboxEnforcementMatrix:
         )
         for token in noise_tokens:
             assert token not in result.stderr, result.stderr
+
+    def test_row28_sandboxed_rebase_marker_cleared_outside_sandbox(
+        self, landlock_matrix_scaffold,
+    ):
+        scaffold = landlock_matrix_scaffold
+        _git(
+            ['commit', '--author=Picked Author <picked@test.invalid>',
+             '--date=2001-01-01T00:00:00', '-m', 'row28 picked commit'],
+            scaffold.worktree,
+        )
+        (scaffold.main / 'main-1.txt').write_text('main 1\n')
+        _git(['add', 'main-1.txt'], scaffold.main)
+        _git(['commit', '-m', 'row28 main advance 1'], scaffold.main)
+
+        rebase = _run_sandboxed(scaffold, ['git', 'rebase', 'main'])
+        assert rebase.returncode == 0, rebase.stderr
+        verify_marker = ['git', 'rev-parse', '-q', '--verify', 'CHERRY_PICK_HEAD']
+        residue = subprocess.run(
+            verify_marker, cwd=scaffold.worktree, capture_output=True, text=True,
+        )
+        assert residue.returncode == 0, (
+            'a sandboxed replaying rebase no longer leaves CHERRY_PICK_HEAD on '
+            'this host git; the orchestrator-side clear may be retirable (see '
+            'docs/shared-repo-git-maintenance.md, "Pseudo-refs a sandboxed git '
+            'cannot delete")'
+        )
+
+        assert clear_stale_pick_markers(scaffold.worktree) == ('CHERRY_PICK_HEAD',)
+        cleared = subprocess.run(
+            verify_marker, cwd=scaffold.worktree, capture_output=True, text=True,
+        )
+        assert cleared.returncode != 0, cleared.stdout
+
+        (scaffold.worktree / 'after.txt').write_text('after\n')
+        _git(['add', 'after.txt'], scaffold.worktree)
+        commit = _run_sandboxed(scaffold, ['git', 'commit', '-m', 'row28 own commit'])
+        assert commit.returncode == 0, commit.stderr
+        assert _git(['log', '-1', '--format=%an'], scaffold.worktree) == 'Landlock Matrix Test'
+
+        (scaffold.main / 'main-2.txt').write_text('main 2\n')
+        _git(['add', 'main-2.txt'], scaffold.main)
+        _git(['commit', '-m', 'row28 main advance 2'], scaffold.main)
+        merge = _run_sandboxed(scaffold, ['git', 'merge', '--no-edit', 'main'])
+        assert merge.returncode == 0, merge.stderr
 
     # -- Group 4: child-tree + uv-cache (rows 7/8) ------------------------
 
@@ -681,6 +735,37 @@ class TestSandboxEnforcementMatrix:
         # not silently hand sandboxed roles every other tool cache.
         assert 'sibling_denied' in result.stdout, result.stdout
         assert not sibling_marker.exists()
+
+    def test_row08c_npm_cache_redirect_writable_home_npm_ro(
+        self, landlock_matrix_scaffold,
+    ):
+        # Task 4840: an extension of the uv/tree-sitter cache group, like 08b.
+        # npm's cache is redirected (sandbox_tool_env) under the task root
+        # .task-meta/task-<id>/ rather than granted at ~/.npm. The tool must be
+        # able to create its own cache root there from inside the sandbox,
+        # while ~/.npm stays read-only.
+        scaffold = landlock_matrix_scaffold
+        redirect_root = scaffold.task_root / 'npm-cache'
+        assert not redirect_root.exists()
+
+        probe = uuid.uuid4().hex
+        home_npm_marker = scaffold.home_npm / probe
+        inner = [
+            '/bin/sh', '-c',
+            (
+                f'(mkdir -p "$npm_config_cache" && touch "$npm_config_cache/{probe}" '
+                '&& echo redirect_ok || echo redirect_denied) && '
+                f'(touch "$HOME/.npm/{probe}" 2>/dev/null && echo home_npm_ok || echo home_npm_denied) && '
+                'echo end'
+            ),
+        ]
+        result = _run_sandboxed(scaffold, inner)
+        assert result.returncode == 0, result.stderr
+        assert 'end' in result.stdout
+        assert 'redirect_ok' in result.stdout, result.stdout
+        assert (redirect_root / probe).exists()
+        assert 'home_npm_denied' in result.stdout, result.stdout
+        assert not home_npm_marker.exists()
 
     # -- Group 5: ~/.claude narrowing (rows 9/10) -------------------------
 

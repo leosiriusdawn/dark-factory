@@ -14,7 +14,9 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 from shared.config_models import UsageCapConfig
+from shared.project_layout import USAGE_ACCOUNTS_FILE_ENV, USAGE_ACCOUNTS_RELPATH
 
+from fused_memory.attempt_budget import AttemptBudgetPolicy
 from fused_memory.config.checkout_anchor import anchor_at_checkout
 from fused_memory.config.overlay import (
     OVERLAY_ENV_VAR,
@@ -23,6 +25,7 @@ from fused_memory.config.overlay import (
     load_overlay,
     merge_overlay,
 )
+from fused_memory.config.qualified_task_ref import QualifiedTaskRef
 from fused_memory.config.request_attempts import RequestAttemptsConfig
 from fused_memory.config.retired_keys import drop_retired_keys
 from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
@@ -190,6 +193,9 @@ _MIRROR_FORCE_EXIT_BUDGET = 75.0
 _MIRROR_SYSTEMD_TIMEOUT_STOP_SECS = 90.0
 
 
+LoggerLevelName = Literal['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL']
+
+
 class ServerConfig(BaseModel):
     """Server configuration."""
 
@@ -236,6 +242,16 @@ class ServerConfig(BaseModel):
     recon_report_port: int = Field(
         default=8003,
         description='Second uvicorn port for the recon_report MCP namespace (PRD §12 OQ1)',
+    )
+    log_levels: dict[str, LoggerLevelName] = Field(
+        default_factory=dict,
+        description=(
+            "Maps a logger's dotted name to a level. Applied once at startup, after the "
+            'code-owned pins in server/main.py, so an entry overrides them. Restart-tier: '
+            'reload_config reports a change under restart_required. Also settable from the '
+            'environment as the JSON value of SERVER__LOG_LEVELS. Recipe: OPERATIONS.md '
+            "§\"Raising one fused-memory logger's level\"."
+        ),
     )
 
     @model_validator(mode='after')
@@ -676,6 +692,7 @@ class QueueConfig(BaseModel):
         'APITimeoutError',
     ])
     write_timeout_seconds: float = Field(default=120.0)
+    write_timeout_max_seconds: float = Field(default=480.0)
     backend_read_timeout_seconds: float = Field(default=30.0)
     backend_write_timeout_seconds: float = Field(default=120.0)
     search_timeout_seconds: float = Field(default=15.0)
@@ -687,6 +704,13 @@ class QueueConfig(BaseModel):
     @classmethod
     def _anchor_data_dir(cls, value: str) -> str:
         return anchor_at_checkout(value)
+
+    @model_validator(mode='after')
+    def _validate_attempt_budget(self) -> 'QueueConfig':
+        AttemptBudgetPolicy(
+            base_s=self.write_timeout_seconds, max_s=self.write_timeout_max_seconds,
+        )
+        return self
 
     @model_validator(mode='after')
     def _validate_transient_max_attempts(self) -> 'QueueConfig':
@@ -1016,10 +1040,10 @@ class ProceduralTopicCluster(BaseModel):
     near-duplicate guard that this topic guard complements (see
     ``procedural_knowledge_near_dup_guard_enabled`` on ``ReconciliationConfig``)
     remains ``procedural_knowledge``-only. A blocked write routes the writer
-    to consolidate/update the existing entries or add context to the human gate
-    task named in ``hint`` -- instead of accumulating another paraphrased,
-    below-cosine-threshold restatement the semantic near-dup guard cannot catch
-    (task 2845). ``extra='forbid'`` so a mistyped cluster key fails loud at config
+    to the hint's outcomes (override with allow_near_duplicate, skip, or
+    escalate) or, while ``gate`` names an open task, to that gate -- instead of
+    accumulating another paraphrased, below-cosine-threshold restatement the
+    semantic near-dup guard cannot catch (task 2845). ``extra='forbid'`` so a mistyped cluster key fails loud at config
     load/reload, never silently matches nothing.
 
     The ``sufficient_phrases`` arm (task 3054) exists because hits do NOT
@@ -1085,8 +1109,16 @@ class ProceduralTopicCluster(BaseModel):
     hint: str = Field(
         default='',
         description=(
-            'Optional remediation hint (e.g. the human gate task to route to). '
+            'Optional remediation hint. Name a gate task in `gate`, never here. '
             'When empty, the guard substitutes a module-default hint.'
+        ),
+    )
+    gate: QualifiedTaskRef | None = Field(
+        default=None,
+        description=(
+            'The open human gate task this cluster routes blocked writers to, '
+            'project-qualified. add_memory renders it into the block ONLY while the '
+            'live task registry reports it non-terminal. Never name a gate in `hint` prose.'
         ),
     )
 
@@ -1157,6 +1189,37 @@ class ProceduralTopicCluster(BaseModel):
         return v
 
 
+def _adjudicated_topic_hint(
+    *, summary: str, entries: str, query: str, context: str = '', coda: str = '',
+) -> str:
+    """A seed hint for a consolidated dark_factory topic, in the three-outcome shape.
+
+    The same outcomes as the pytest-xdist seed and
+    ``server/topic_cluster_store.py::_consolidated_topic_hint``. A per-cluster
+    hint replaces the guard's default, so it must carry the override and the
+    escalation itself, naming only tools every dispatched role holds. Each
+    segment is a whole sentence or more; the empty ones are dropped.
+    """
+    segments = (
+        f'Known dark_factory topic ({summary}), already consolidated into {entries}.',
+        f"To check, run search(query='{query}', project_id='dark_factory') and look "
+        'for a result whose id is a uuid named here -- a bare-uuid query will not '
+        'find it, since search is semantic, not an id lookup.',
+        context,
+        'Do NOT add another entry.',
+        '(1) Your content is genuinely DISTINCT from what is recorded there -- re-send '
+        "this write with metadata={'allow_near_duplicate': True}, which is open to "
+        'every agent.',
+        '(2) It duplicates or extends what is recorded there -- SKIP the write. '
+        'Consolidation belongs to a curation sitting running '
+        'skills/curate-fused-memories, not to you.',
+        '(3) It CONTRADICTS what is recorded there, or you are unsure -- escalate with '
+        'escalate_blocker (or escalate_info if you are merely unsure).',
+        coda,
+    )
+    return ' '.join(segment for segment in segments if segment)
+
+
 def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
     """Seed the known-contradictory/recurring procedural_knowledge topic clusters.
 
@@ -1166,17 +1229,14 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
     closes task 2974 -- it is the topic that originally motivated the guard
     (9 duplicates consolidated into canonical memory 8bb3eb15) but was never
     itself seeded. Two clusters (task 3013) seed architect-related families:
-    report_task_already_done / main-reachable-commit, registered
-    prospectively ahead of still-open gate 3011; and plan-revalidation after
-    requeue/lock, gated to already-adjudicated task 2973 (canonical Mem0
-    entries 6a96a020 / 974b0adb). The fourth (task 3435) seeds the
-    "``ruff format`` is not an enforced gate; only ``ruff check`` / pyright
-    gate commits" family, registered prospectively ahead of still-blocked
-    gate 3342 -- the first cluster whose corpus spans BOTH
-    ``procedural_knowledge`` and ``preferences_and_norms`` (11 + 3 of its 14
-    entries), which is how it grew uncaught. The fifth (task 3862) seeds
-    the "``npx pyright`` aborts with npm EACCES on /home/leo/.npm/_cacache"
-    family, registered prospectively ahead of still-blocked gate 3417 -- the
+    report_task_already_done / main-reachable-commit; and plan-revalidation
+    after requeue/lock (canonical Mem0 entries 6a96a020 / 974b0adb). The
+    fourth (task 3435) seeds the "``ruff format`` is not an enforced gate;
+    only ``ruff check`` / pyright gate commits" family -- the first cluster
+    whose corpus spans BOTH ``procedural_knowledge`` and
+    ``preferences_and_norms`` (11 + 3 of its 14 entries), which is how it
+    grew uncaught. The fifth (task 3862) seeds the "``npx pyright`` aborts
+    with npm EACCES on /home/leo/.npm/_cacache" family -- the
     first cluster whose 21 members CONTRADICT EACH OTHER on causation rather
     than merely paraphrasing one another, which is why its phrases are keyed
     on the invariant symptom instead of the adjudicated correct diagnosis.
@@ -1317,11 +1377,8 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
             # (unlike the now-retired venv-shadowing cluster, whose short
             # generic tokens had to be narrowed twice before it was deleted
             # outright -- see the module docstring) is needed. Registered
-            # prospectively:
-            # gate task 3011's 12-entry cluster is still open awaiting a
-            # consolidation ruling, but this guard is forward-looking (it only
-            # blocks NEW near-dup writes), so seeding it now stops that cluster
-            # from growing further while 3011 is parked.
+            # prospectively: this guard is forward-looking (it only blocks NEW
+            # near-dup writes), so seeding it stops that cluster from growing.
             #
             # SUFFICIENCY (task 3054): only the PRIVATE handler name
             # '_handle_already_done_report' qualifies this cluster alone. The
@@ -1337,7 +1394,7 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
             # --is-ancestor' is a generic git command: a plain git-ancestry
             # note must stay unblocked (test_does_not_match_unrelated_merge_
             # base_note exists precisely to pin that), and promoting it would
-            # mis-route genuine git notes to gate 3011. 'main-reachable' is
+            # block genuine git notes as this topic. 'main-reachable' is
             # likewise too generic standalone. Each still counts normally
             # toward min_phrase_hits.
             phrases=[
@@ -1348,11 +1405,15 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
             ],
             sufficient_phrases=['_handle_already_done_report'],
             min_phrase_hits=2,
-            hint=(
-                'Known-contradictory topic (architect report_task_already_done '
-                'requires a main-reachable commit) gated to human task 3011. Do '
-                'NOT add another entry -- update/consolidate the existing entries, '
-                'or add context to gate task 3011.'
+            hint=_adjudicated_topic_hint(
+                summary='architect report_task_already_done requires a main-reachable commit',
+                entries='three subcase entries: 7a9b4757-3cb8-40a1-a7bc-dc349d0ddccd (complete '
+                'work not on main: author a normal plan), '
+                '74542b31-8ad5-40e9-830f-798328572d8a (partial uncommitted WIP: restore '
+                'it and re-plan) and '
+                '8c7b99dc-1c11-4428-a6fb-afbf1f4c890a (a clean fast-forward, verified '
+                'and reviewed: a merge-landing desync)',
+                query='architect report_task_already_done main-reachable commit',
             ),
         ),
         ProceduralTopicCluster(
@@ -1393,15 +1454,14 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
             # subsystems -- so an ordinary note about lane recycling ('after a
             # lane reseed, worktrees/.task-meta/<lane>/ is rewritten by ...')
             # reached min_phrase_hits on those two phrases ALONE, with no plan
-            # involved at all. That write would have been soft-blocked and
-            # routed to gate 2973, whose hint tells the writer to consolidate
-            # into canonical entries describing the OTHER two sub-cases -- a
-            # remediation instruction that is simply wrong for the note that
-            # tripped it. Unlike every other seeded phrase this one was also
-            # not drawn verbatim from a cited canonical entry (this sub-case
-            # has none). Anchoring on '.task/plan.json' instead keeps the
-            # sub-case blockable while requiring the note to actually be about
-            # a plan, which is the failure the gate adjudicates.
+            # involved at all. That write would have been soft-blocked by a
+            # hint about entries describing lost plans -- a remediation
+            # instruction that is simply wrong for the note that tripped it.
+            # Unlike every other seeded phrase this one was also not drawn
+            # verbatim from a cited canonical entry (this sub-case has none).
+            # Anchoring on '.task/plan.json' instead keeps the sub-case
+            # blockable while requiring the note to actually be about a plan,
+            # which is the failure this cluster covers.
             #
             # NESTING EXCLUSION (the invariant asserted over every seeded
             # cluster): 'warm-lane reseed' is omitted because 'lane reseed'
@@ -1421,18 +1481,18 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
                 'lane reseed',
             ],
             min_phrase_hits=2,
-            hint=(
-                'Known-recurring topic (architect plan-revalidation after a '
-                'requeue rebase, a lock loss, or a warm-lane reseed that left '
-                '.task/plan.json a dangling symlink) gated to human task 2973 '
-                '-- see canonical memory 6a96a020-6193-4a7e-82a6-4f27bcf5378e '
-                '(plan.json gitignore wipe) and 974b0adb-ed54-44bd-aa12-'
-                'aeaeae8b3ea6 (lost-plan reconstruction). The reseed sub-case '
-                'has no canonical entry yet, so if that is what you are writing '
-                'up, add it as context on gate task 2973 rather than merging it '
-                'into either entry above. Do NOT add another entry -- '
-                'update/consolidate the existing entries, or add context to '
-                'gate task 2973.'
+            hint=_adjudicated_topic_hint(
+                summary='architect plan-revalidation after a requeue rebase, a lock loss, or a '
+                'warm-lane reseed that left .task/plan.json a dangling symlink',
+                entries='canonical memories 6a96a020-6193-4a7e-82a6-4f27bcf5378e (plan.json '
+                'gitignore wipe) and 974b0adb-ed54-44bd-aa12-aeaeae8b3ea6 (lost-plan '
+                'reconstruction)',
+                query='architect plan-revalidation lost .task/plan.json after requeue or lane reseed',
+                context=(
+                    'The warm-lane reseed sub-case has its own entry, '
+                    '469817b9-0f8f-41f8-8f13-ac00ecdfc2fb: a reseed note restating it is '
+                    'case (2) below, and only a genuinely new reseed finding is case (1).'
+                ),
             ),
         ),
         ProceduralTopicCluster(
@@ -1480,8 +1540,8 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
             # ACCEPTED RESIDUAL (mirroring the bare '-n0' note above): a
             # routine note naming both tools ("I ran ruff check and ruff
             # format before committing") reaches 2 hits. Accepted, because
-            # the block is SOFT and merely routes the writer to gate 3342,
-            # and because raising min_phrase_hits to 3 is not available -- no
+            # the block is SOFT and overridable, and because raising
+            # min_phrase_hits to 3 is not available -- no
             # third phrase co-occurs across the corpus, so a 3-hit cluster
             # would MISS most of the 14 real entries and become exactly the
             # silent no-op guard this module treats as strictly worse than a
@@ -1490,11 +1550,10 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
             # tuner can tell it apart from a regression and cannot narrow it
             # away silently.
             #
-            # Registered prospectively while gate 3342 is still blocked,
-            # following the task-3013 precedent: the guard is forward-looking
-            # (it only blocks NEW near-dup writes), so seeding now stops the
-            # cluster growing further while the consolidation ruling is
-            # parked. 11 of the 14 entries are procedural_knowledge -- the
+            # Registered prospectively, following the task-3013 precedent:
+            # the guard is forward-looking (it only blocks NEW near-dup
+            # writes), so seeding stops the cluster growing further. 11 of
+            # the 14 entries are procedural_knowledge -- the
             # category the guard covers today -- so the seed bites
             # immediately; the preferences_and_norms half activates when
             # companion task 3430's category generalization lands.
@@ -1506,13 +1565,12 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
                 'not format-clean',
             ],
             min_phrase_hits=2,
-            hint=(
-                'Known-recurring topic (`ruff format` is not an enforced gate; '
-                'only `ruff check` / pyright gate commits) gated to human task '
-                '3342, whose ~14-entry cluster spans BOTH procedural_knowledge '
-                'and preferences_and_norms and is still awaiting a consolidation '
-                'ruling. Do NOT add another entry -- update/consolidate the '
-                'existing entries, or add context to gate task 3342.'
+            hint=_adjudicated_topic_hint(
+                summary='`ruff format` is not an enforced gate; only `ruff check` / pyright '
+                'gate commits',
+                entries='canonical memory a1792a9a-b15e-4c27-b905-77a739267000 and '
+                'CONTRIBUTING.md section 3',
+                query='ruff format is not an enforced gate',
             ),
         ),
         ProceduralTopicCluster(
@@ -1614,9 +1672,9 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
             #     symptom and the matcher has no negative-phrase arm. No
             #     phrase separates them either -- the discriminating
             #     vocabulary lives only in the excluded entry. Accepted
-            #     because the block is SOFT and routes to 3417, whose
-            #     description documents this very exclusion, so the writer
-            #     lands on the right reading.
+            #     because the block is SOFT and the canonical entry itself
+            #     flags the `npx --offline` hang as a distinct failure, so
+            #     the writer lands on the right reading.
             #     (test_known_residual_excluded_offline_hang_entry_matches)
             # (2) a pyright version-pin note ('.venv/bin/pyright is 1.1.408
             #     while npx pyright resolves 1.1.411') scores 2. Judged
@@ -1636,9 +1694,9 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
             #     this host shares /home/leo. Measured against the live seed: a
             #     pump-web-ui `npm ci` note (3 hits), a know-live toolchain
             #     note (3 hits) and an autopilot-video `npx tsc` note (2 hits,
-            #     no pyright at all) are all BLOCKED and routed to dark-factory
-            #     gate 3417, whose "consolidate into the pyright entries"
-            #     instruction is wrong for that writer. Per task 3162's
+            #     no pyright at all) are all BLOCKED under this dark-factory
+            #     cluster, whose pyright remediation is wrong for that
+            #     writer. Per task 3162's
             #     2026-08-10 audit these are precisely the gap projects
             #     (know-live, autopilot-video, pump-web-ui,
             #     solar-challenge-platform).
@@ -1674,13 +1732,10 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
             #     to proceed.
             #     (test_known_residual_cross_project_npm_eacces_note_matches)
             #
-            # Registered PROSPECTIVELY while gate 3417 is still blocked behind
-            # 3524, following the task-3013 and task-3435 precedents: the
-            # guard is forward-looking (it only blocks NEW writes, never
-            # existing entries), so seeding now stops the cluster growing
-            # while the consolidation ruling is parked. Consolidating or
-            # editing the 21 members is deliberately NOT done here -- that is
-            # 3417's content-shaping judgment call.
+            # Registered PROSPECTIVELY, following the task-3013 and task-3435
+            # precedents: the guard is forward-looking (it only blocks NEW
+            # writes, never existing entries), so seeding stops the cluster
+            # growing.
             phrases=[
                 'npx pyright',
                 'EACCES',
@@ -1691,33 +1746,35 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
                 'sudo chown -R 1000:1000',
             ],
             min_phrase_hits=2,
-            hint=(
-                'Known-contradictory topic (`npx pyright` aborting with npm '
-                'EACCES on /home/leo/.npm/_cacache) gated to human task 3417, '
-                'whose still-growing cluster is awaiting a consolidation '
-                'ruling. The cluster DISAGREES WITH ITSELF, so read this before '
-                'writing: the `sudo chown -R 1000:1000 /home/leo/.npm` remedy '
-                'several existing entries prescribe is a CONFIRMED NO-OP -- the '
-                'tree is already drwxrwxr-x leo:leo and every agent role runs as '
-                'uid 1000, and npm emits that text for any EACCES it cannot '
-                'explain. The verified cause is the landlock write set: '
-                "compute_write_set()'s ALLOW-LIST has no ~/.npm row "
-                '(orchestrator/src/orchestrator/agents/write_set.py), so '
-                'npm cannot write _cacache/_logs and aborts before exec\'ing '
-                'pyright. Task 3162 owns the fix. Do NOT add another entry -- '
-                'update/consolidate the existing entries, or add context to gate '
-                'task 3417. '
-                'CROSS-PROJECT WRITERS: if your note is NOT about dark-factory '
-                "`npx pyright` -- e.g. it is npm EACCES in pump-web-ui, "
-                'know-live, autopilot-video or solar-challenge-platform -- then '
-                'this is a KNOWN FALSE POSITIVE, not a duplicate. This guard is '
-                'not yet project-scoped and /home/leo/.npm, _cacache and EACCES '
-                'are host-wide npm vocabulary shared by every project on this '
-                'host. Do NOT consolidate into gate 3417 and do NOT drop your '
-                "write: re-submit it unchanged with metadata={'allow_near_"
-                "duplicate': True}. Those per-project toolchain-cache-redirect "
-                'gaps are a DIFFERENT failure class (see memory f9c9ea2a) and '
-                'belong to task 3162, not 3417.'
+            hint=_adjudicated_topic_hint(
+                summary='`npx pyright` aborting with npm EACCES on /home/leo/.npm/_cacache',
+                entries='canonical memory edebfc8e-03c4-41f7-815d-aa5527b26b17',
+                query='npx pyright npm EACCES agent sandbox',
+                context=(
+                    'Its older entries DISAGREE WITH EACH OTHER, so read this before '
+                    'writing: the `sudo chown -R 1000:1000 /home/leo/.npm` remedy '
+                    'several of them prescribe is a CONFIRMED NO-OP -- the tree is '
+                    'already drwxrwxr-x leo:leo and every agent role runs as uid 1000, '
+                    'and npm emits that text for any EACCES it cannot explain. The '
+                    "verified cause is the landlock write set: compute_write_set()'s "
+                    'ALLOW-LIST has no ~/.npm row '
+                    '(orchestrator/src/orchestrator/agents/write_set.py), so npm cannot '
+                    "write _cacache/_logs and aborts before exec'ing pyright. "
+                    'dark_factory:3162 owns the fix.'
+                ),
+                coda=(
+                    'CROSS-PROJECT WRITERS: if your note is NOT about dark-factory '
+                    '`npx pyright` -- e.g. it is npm EACCES in pump-web-ui, know-live, '
+                    'autopilot-video or solar-challenge-platform -- then this is a KNOWN '
+                    'FALSE POSITIVE, not a duplicate. This guard is not yet '
+                    'project-scoped and /home/leo/.npm, _cacache and EACCES are '
+                    'host-wide npm vocabulary shared by every project on this host. Do '
+                    "NOT drop your write: re-submit it unchanged with metadata="
+                    "{'allow_near_duplicate': True}. Those per-project "
+                    'toolchain-cache-redirect gaps are a DIFFERENT failure class (see '
+                    'memory f9c9ea2a-d8d2-43ab-a267-9f6740d290fe) and belong to '
+                    'dark_factory:3162, not to this topic.'
+                ),
             ),
         ),
     ]
@@ -3041,19 +3098,9 @@ class PathScopeAdjudicatorConfig(BaseModel):
 
 
 def _default_curator_usage_cap() -> UsageCapConfig:
-    """Construct the curator's default :class:`UsageCapConfig`.
-
-    Reads ``USAGE_ACCOUNTS_FILE`` if set (aligns with the orchestrator / eval
-    runner), otherwise falls back to the canonical shared accounts file. The
-    fused-memory server inherits the unset shell env, so it gets the shared
-    G→F→E→C→D pool used by the orchestrator — see memory note
-    ``project_eval_account_isolation.md``.
-    """
+    """USAGE_ACCOUNTS_FILE if set, else the checkout's tracked roster, which UsageCapConfig anchors at the checkout."""
     return UsageCapConfig(
-        accounts_file=os.environ.get(
-            'USAGE_ACCOUNTS_FILE',
-            '/home/leo/src/dark-factory/config/usage-accounts.yaml',
-        ),
+        accounts_file=os.environ.get(USAGE_ACCOUNTS_FILE_ENV, USAGE_ACCOUNTS_RELPATH),
     )
 
 

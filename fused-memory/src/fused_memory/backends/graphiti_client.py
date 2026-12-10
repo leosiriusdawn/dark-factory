@@ -37,6 +37,7 @@ from graphiti_core.llm_client.config import LLMConfig as GraphitiLLMConfig
 from graphiti_core.nodes import EpisodeType, EpisodicNode
 from openai import AsyncOpenAI
 
+from fused_memory.backends.edge_detail import EdgeDetail, read_edge_detail
 from fused_memory.backends.episode_toolcall_leak_scan import (
     EpisodeToolcallLeakScan,
     read_episode_toolcall_leaks,
@@ -1364,6 +1365,7 @@ class GraphitiBackend:
         self._graph_access: GraphAccess | None = None
         self._read_timeout: float = config.queue.backend_read_timeout_seconds
         self._write_timeout: float = config.queue.backend_write_timeout_seconds
+        self._episode_timeout: float = config.queue.write_timeout_max_seconds
         # First-write provisioning runs INSIDE the triggering write's own budget
         # (the durable queue's whole-write wait_for), so it gets the read budget:
         # spending the write budget there would let a hung index read time out
@@ -1469,6 +1471,12 @@ class GraphitiBackend:
         """``await_within`` under this backend's WRITE budget."""
         return await await_within(
             awaitable, store=STORE, op=op, budget_s=self._write_timeout,
+        )
+
+    async def _timed_episode_write(self, awaitable: Awaitable[_T], op: str) -> _T:
+        """``await_within`` under the longest a queued attempt may run."""
+        return await await_within(
+            awaitable, store=STORE, op=op, budget_s=self._episode_timeout,
         )
 
     # --- Per-request driver routing ---
@@ -1866,6 +1874,10 @@ class GraphitiBackend:
         ``extraction_category`` selects the extraction route of the backend's
         LLM client (llm_clients.py::CategoryRoutedLLMClient).
 
+        The whole LLM pipeline runs under ``queue.write_timeout_max_seconds``,
+        the longest a queued attempt may run, so the queue's escalated attempt
+        budget is never undercut by a shorter inner one.
+
         ``unverified_claim`` (task 3142) prefixes ``source_description`` with
         ``'[unverified_claim] '``, exactly as ``temporal_context`` prefixes it
         with ``'[temporal:X] '``. It is applied OUTERMOST so the caveat is the
@@ -1903,7 +1915,7 @@ class GraphitiBackend:
             source_description = f'[unverified_claim] {source_description}'
         try:
             with extraction_category_scope(extraction_category):
-                return await self._timed_write(
+                return await self._timed_episode_write(
                     client.add_episode(
                         name=name,
                         episode_body=content,
@@ -2736,7 +2748,7 @@ class GraphitiBackend:
         ``ACTIVE_EDGE_PREDICATE``.  This one answers a different question:
         "would deleting this node DESTROY ANYTHING?"  It is therefore
         deliberately UNTYPED and UNFILTERED, because
-        :meth:`delete_entity_node` issues a bare
+        ``_detach_delete_entity_node`` issues a bare
         ``MATCH (n:Entity {uuid: $uuid}) DETACH DELETE n`` that removes EVERY
         relationship — invalidated ``RELATES_TO`` temporal history and
         Episodic ``MENTIONS`` included.  A guard authorising a destructive
@@ -3313,7 +3325,7 @@ class GraphitiBackend:
 
         The MENTIONS sibling of :meth:`redirect_node_edges`: same merge-time
         endpoint move, different relationship type. That one is RELATES_TO-typed
-        in all three of its phases, and :meth:`delete_entity_node` then issues a
+        in all three of its phases, and ``_detach_delete_entity_node`` then issues a
         bare DETACH DELETE that destroys EVERY remaining link — so without this
         method a merge silently destroyed the loser's episode provenance
         (task 4986 loss mode 1).
@@ -3529,7 +3541,7 @@ class GraphitiBackend:
            redirect_node_mentions.
         4. Census what the delete is about to destroy that step 2/3 did not
            relocate, via count_foreign_relationships (best-effort).
-        5. Delete the deprecated node via delete_entity_node.
+        5. Delete the deprecated node via _detach_delete_entity_node.
         6. Collapse any parallel duplicate edges left on the surviving node via
            dedup_valid_edges_for_node (task 2118 — redirect_node_edges mints a
            fresh uuid per redirected edge, but the survivor may already hold
@@ -3538,7 +3550,7 @@ class GraphitiBackend:
            duplicates).
         7. Rebuild the surviving node's summary via refresh_entity_summary.
 
-        STEP 3 MUST PRECEDE STEP 5. ``delete_entity_node`` issues a bare
+        STEP 3 MUST PRECEDE STEP 5. ``_detach_delete_entity_node`` issues a bare
         ``MATCH (n:Entity {uuid: $uuid}) DETACH DELETE n``, which destroys EVERY
         remaining relationship — so a MENTIONS relocation ordered after it has
         nothing left to move, and the loser's episode provenance is simply gone
@@ -3602,7 +3614,7 @@ class GraphitiBackend:
         )
 
         # Relocate Episodic MENTIONS provenance. MUST precede the delete:
-        # delete_entity_node's DETACH DELETE destroys every remaining link, so
+        # _detach_delete_entity_node's DETACH DELETE destroys every remaining link, so
         # a relocation ordered after it would have nothing left to move.
         mentions_redirected = await self.redirect_node_mentions(
             deprecated_uuid, surviving_uuid, group_id=group_id,
@@ -3631,7 +3643,7 @@ class GraphitiBackend:
             residual = None
 
         # Delete the deprecated node
-        await self.delete_entity_node(deprecated_uuid, group_id=group_id)
+        await self._detach_delete_entity_node(deprecated_uuid, group_id=group_id)
 
         # Collapse parallel duplicates left on the survivor by the redirect above
         duplicate_edges_removed = await self.dedup_valid_edges_for_node(
@@ -3675,7 +3687,7 @@ class GraphitiBackend:
         2. Guard: if the node has any valid active edges and force=False, raises
            ActiveEdgesError with the edge count.
         3. Collect valid-edge neighbours BEFORE deletion (edges vanish after DETACH DELETE).
-        4. Delete the node via delete_entity_node.
+        4. Delete the node via _detach_delete_entity_node.
         5. Refresh each neighbour's summary via refresh_entity_summary.
 
         Args:
@@ -3710,7 +3722,7 @@ class GraphitiBackend:
         neighbours = await self.get_connected_entity_uuids(uuid, group_id=group_id)
 
         # 4. Delete the node
-        await self.delete_entity_node(uuid, group_id=group_id)
+        await self._detach_delete_entity_node(uuid, group_id=group_id)
 
         # 5. Refresh each neighbour's summary — best-effort.
         # The node is already deleted (irreversible), so a refresh failure must not
@@ -3745,12 +3757,17 @@ class GraphitiBackend:
         }
 
     @_canonicalize_group_args
-    async def delete_entity_node(self, uuid: str, *, group_id: str) -> None:
+    async def _detach_delete_entity_node(self, uuid: str, *, group_id: str) -> None:
         """Delete an Entity node and all remaining relationships.
 
         Validates that the node exists first, then issues DETACH DELETE.
         Pre-check uses ro_query since it performs no writes; the DETACH DELETE
         itself uses graph.query.
+
+        Private: only merge_entities and delete_entity call it, after their
+        guards and neighbour collection. Its INFO line keeps the text
+        ``delete_entity_node: deleted node=`` because the OPERATIONS.md
+        ``kept_graph_shrank`` recipe counts merges and deletes by that string.
 
         Args:
             uuid: UUID of the Entity node to delete.
@@ -3765,14 +3782,14 @@ class GraphitiBackend:
         check_result = await graph.ro_query(
             'MATCH (n:Entity {uuid: $uuid}) RETURN n.name, n.summary',
             {'uuid': uuid},
-            op='delete_entity_node',
+            op='_detach_delete_entity_node',
         )
         if not check_result.result_set:
             raise NodeNotFoundError(f'Entity node not found: {uuid}')
         await graph.query(
             'MATCH (n:Entity {uuid: $uuid}) DETACH DELETE n',
             {'uuid': uuid},
-            op='delete_entity_node',
+            op='_detach_delete_entity_node',
         )
         logger.info('delete_entity_node: deleted node=%s', uuid)
 
@@ -3925,8 +3942,9 @@ class GraphitiBackend:
 
         ``edge_count`` DELIBERATELY KEEPS ITS PRE-4986 MEANING — valid
         RELATES_TO only — because two consumers read it for something other
-        than ranking. ``reconciliation/degenerate_task_node_sweep.py`` deletes
-        a placeholder node on ``int(match['edge_count']) == 0``, so folding
+        than ranking. ``reconciliation/degenerate_task_node_sweep.py`` asks
+        ``MemoryService.delete_entity`` to delete a placeholder node on
+        ``int(match['edge_count']) == 0``, so folding
         MENTIONS in would silently change WHICH nodes that sweep destroys;
         ``maintenance/task_family_census.py`` reports it per variant in an
         operator-facing line that would silently start counting episodes.
@@ -4365,7 +4383,7 @@ class GraphitiBackend:
                 (the referent repair pass, which catches the refusal and books
                 the finding ``'unrepairable'`` rather than ``'failed'`` — the
                 backend did not fail, it declined).
-                ``MemoryService.ensure_entity_node`` does not call this method;
+                ``services/graph_mutations.py::GraphMutations.ensure_entity_node`` does not call this method;
                 it mints through :meth:`_mint_entity_node` after its own
                 pre-read.
 
@@ -4409,7 +4427,7 @@ class GraphitiBackend:
         duplicate-name pair the identity gate exists to prevent. Its two
         callers establish it differently:
         ``GraphitiBackend.ensure_entity_node`` after its resolver returns None,
-        and ``services/memory_service.py::MemoryService.ensure_entity_node``
+        and ``services/graph_mutations.py::GraphMutations.ensure_entity_node``
         after its guard-2 pre-read returns ``[]``.
 
         Provisions indices first (PRD D6, ``docs/prds/falkordb-index-provisioning.md``):
@@ -5201,6 +5219,13 @@ class GraphitiBackend:
             raise EdgeNotFoundError(f'RELATES_TO edge not found: {uuid}')
         row = result.result_set[0]
         return (row[0] or '', row[1] or '')
+
+    @_canonicalize_group_args
+    async def get_edge_detail(self, edge_uuid: str, *, group_id: str) -> EdgeDetail:
+        """The edge *edge_uuid*, active or retired: see edge_detail.py::read_edge_detail."""
+        return await read_edge_detail(
+            OpBoundReader(self.graph_access.graph(group_id), op='get_edge_detail'), edge_uuid,
+        )
 
     @_canonicalize_group_args
     async def get_edges_by_uuids(

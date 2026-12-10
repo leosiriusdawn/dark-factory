@@ -24,6 +24,7 @@ from _gate_fixtures import (
 )
 from _git_fixtures import seed_repo
 from _orch_helpers import pydantic_spec, wait_responsive
+from _poll_responsive import poll_responsive
 from _verify_cache_fixtures import (
     LOG_MODES,
     MARKERS_ENV,
@@ -4814,14 +4815,14 @@ class TestCheckEnvSkipsUnreadToolchainProbes:
 
 @pytest.mark.asyncio
 class TestCaptureEnvFingerprintProbeTimeout:
-    """A HUNG probe must not hold the merge-verify lease and both host slots.
+    """A HUNG probe must not hang its env check forever.
 
-    check_env runs inside _run_drift_check's merge_verify_lease block, after
-    both allocator slots are taken, and _maybe_run_drift_check fires it with
-    asyncio.create_task and no timeout of its own — so nothing above would ever
-    reclaim those resources.  The local seam is a bare create_subprocess_exec +
-    communicate(), and the committed probe set includes `npx pyright
-    --version`, which on a cold npm cache reaches the npm registry.
+    The drift check (merge_lane/drift.py::DriftCheck) fires check_env with
+    asyncio.create_task at the tick that owes a check, with no timeout of its
+    own, so nothing above would ever reclaim that task.  The local seam is a
+    bare create_subprocess_exec + communicate(), and the committed probe set
+    includes `npx pyright --version`, which on a cold npm cache reaches the
+    npm registry.
     """
 
     def _hanging_run(self, *, hangs=()):
@@ -4864,7 +4865,7 @@ class TestCaptureEnvFingerprintProbeTimeout:
         assert fp.extra_probes['uv'] == 'uv 1.0.0'
 
     async def test_capture_returns_promptly_under_a_hung_probe(self, monkeypatch):
-        """The whole point: the lease is released rather than parked forever."""
+        """The whole point: the env check ends rather than hanging forever."""
         from orchestrator import verify_runner as vr
         monkeypatch.setattr(vr, '_PROBE_TIMEOUT_SECS', 0.05)
         started = time.monotonic()
@@ -4875,8 +4876,8 @@ class TestCaptureEnvFingerprintProbeTimeout:
         elapsed = time.monotonic() - started
         assert elapsed < 5.0, (
             f'capture took {elapsed:.1f}s under a hung probe — the bound did '
-            f'not apply, and in production this would hold the merge-verify '
-            f'lease and both verify host slots for that whole time'
+            f'not apply, and in production the env check task would hang '
+            f'for that whole time'
         )
 
     async def test_hung_toolchain_probe_does_not_raise(self, monkeypatch):
@@ -6288,20 +6289,11 @@ def _gated_verify(gate, result, *, on_finish=None):
     return AsyncMock(side_effect=_body)
 
 
-class _LegDoneRecorder:
-    """An ``on_leg_done`` sink: logs ``('done', runner.name)`` and sets that leg's Event."""
-
-    def __init__(self, log=None):
-        self.log = [] if log is None else log
-        self.ended = {'local': asyncio.Event(), 'laptop': asyncio.Event()}
-
-    async def __call__(self, runner):
-        self.log.append(('done', runner.name))
-        self.ended[runner.name].set()
-
-    @property
-    def done(self):
-        return [entry[1] for entry in self.log if entry[0] == 'done']
+async def _until_awaited(fake):
+    """Wait, bounded, until the AsyncMock *fake* has been awaited, then let the loop settle."""
+    await poll_responsive(lambda: fake.await_count > 0, timeout=_LEG_WAIT_SECS, label='leg ran')
+    for _ in range(3):
+        await asyncio.sleep(0)
 
 
 @pytest.mark.asyncio
@@ -6330,27 +6322,22 @@ class TestDriftDetectorConcurrentLegs:
             result = await asyncio.wait_for(check, _LEG_WAIT_SECS)
         assert result.verdict == DriftVerdict.AGREE
 
-    async def test_on_leg_done_reports_the_remote_leg_before_the_local_leg_completes(self):
+    async def test_the_remote_leg_ends_while_the_local_leg_still_runs(self):
         from orchestrator.verify_runner import DriftDetector, DriftVerdict
-        pool, local_fake, _ = _make_drift_pool()
+        pool, local_fake, remote_fake = _make_drift_pool()
         local_gate = asyncio.Event()
         local_fake.run_merge_verify = _gated_verify(local_gate, _make_pass_result())
-        recorder = _LegDoneRecorder()
         event_store = MagicMock()
         detector = DriftDetector(pool, event_store=event_store, escalation_queue=MagicMock())
         check = asyncio.create_task(
-            detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()), on_leg_done=recorder)
+            detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         )
         try:
-            await wait_responsive(
-                recorder.ended['laptop'].wait(), timeout=_LEG_WAIT_SECS,
-                label='remote leg reported done',
-            )
-            assert recorder.done == ['laptop']
+            await _until_awaited(remote_fake.run_merge_verify)
+            assert not check.done()
         finally:
             local_gate.set()
             result = await asyncio.wait_for(check, _LEG_WAIT_SECS)
-        assert recorder.done == ['laptop', 'local']
         assert result.verdict == DriftVerdict.AGREE
         event_store.emit.assert_called_once()
         (event_type,), kwargs = event_store.emit.call_args
@@ -6360,7 +6347,7 @@ class TestDriftDetectorConcurrentLegs:
             'local_category', 'remote_category',
         }
 
-    async def test_unavailable_remote_is_benched_before_its_slot_is_reported_done(self):
+    async def test_unavailable_remote_is_benched_while_the_local_leg_still_runs(self):
         from orchestrator.verify_runner import DriftDetector, DriftVerdict, RunnerUnavailable
         log: list[tuple[str, ...]] = []
         pool, local_fake, remote_fake = _make_drift_pool(
@@ -6371,23 +6358,21 @@ class TestDriftDetectorConcurrentLegs:
             local_gate, _make_pass_result(), on_finish=lambda: log.append(('local finished',)),
         )
         remote_fake.run_merge_verify = AsyncMock(side_effect=RunnerUnavailable('down'))
-        recorder = _LegDoneRecorder(log)
         event_store, escalation_queue = MagicMock(), MagicMock()
         detector = DriftDetector(pool, event_store=event_store, escalation_queue=escalation_queue)
         check = asyncio.create_task(
-            detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()), on_leg_done=recorder)
+            detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         )
         try:
-            await wait_responsive(
-                recorder.ended['laptop'].wait(), timeout=_LEG_WAIT_SECS,
-                label='remote leg reported done',
+            await poll_responsive(
+                lambda: ('bench', 'laptop') in log, timeout=_LEG_WAIT_SECS,
+                label='remote leg benched',
             )
             assert ('local finished',) not in log
         finally:
             local_gate.set()
             result = await asyncio.wait_for(check, _LEG_WAIT_SECS)
-        assert log.index(('bench', 'laptop')) < log.index(('done', 'laptop'))
-        assert log.index(('local finished',)) < log.index(('done', 'local'))
+        assert log == [('bench', 'laptop'), ('local finished',)]
         assert result.verdict == DriftVerdict.INCONCLUSIVE
         assert [event for event, _ in _emitted(event_store)] == [EventType.drift_check_no_result]
         escalation_queue.submit.assert_not_called()
@@ -6401,21 +6386,17 @@ class TestDriftDetectorConcurrentLegs:
         remote_gate = asyncio.Event()
         local_fake.run_merge_verify = AsyncMock(side_effect=RunnerUnavailable('local down'))
         remote_fake.run_merge_verify = _gated_verify(remote_gate, _make_pass_result())
-        recorder = _LegDoneRecorder()
         check = asyncio.create_task(
-            DriftDetector(pool).check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()), on_leg_done=recorder)
+            DriftDetector(pool).check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         )
         try:
-            await wait_responsive(
-                recorder.ended['local'].wait(), timeout=_LEG_WAIT_SECS,
-                label='local leg reported done',
-            )
+            await _until_awaited(local_fake.run_merge_verify)
+            assert not check.done()
         finally:
             remote_gate.set()
             result = await asyncio.wait_for(check, _LEG_WAIT_SECS)
         remote_fake.run_merge_verify.assert_awaited_once()
         assert benched == []
-        assert sorted(recorder.done) == ['laptop', 'local']
         assert result.verdict == DriftVerdict.INCONCLUSIVE
 
     async def test_unexpected_leg_exception_is_raised_after_both_legs_finish(self):
@@ -6424,20 +6405,16 @@ class TestDriftDetectorConcurrentLegs:
         remote_gate = asyncio.Event()
         local_fake.run_merge_verify = AsyncMock(side_effect=ValueError('boom'))
         remote_fake.run_merge_verify = _gated_verify(remote_gate, _make_pass_result())
-        recorder = _LegDoneRecorder()
         check = asyncio.create_task(
-            DriftDetector(pool).check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()), on_leg_done=recorder)
+            DriftDetector(pool).check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         )
         try:
-            await wait_responsive(
-                recorder.ended['local'].wait(), timeout=_LEG_WAIT_SECS,
-                label='local leg reported done',
-            )
+            await _until_awaited(local_fake.run_merge_verify)
+            assert not check.done(), 'the check must wait for the remote leg before raising'
         finally:
             remote_gate.set()
         with pytest.raises(ValueError, match='boom'):
             await asyncio.wait_for(check, _LEG_WAIT_SECS)
-        assert sorted(recorder.done) == ['laptop', 'local']
         remote_fake.run_merge_verify.assert_awaited_once()
 
 
@@ -7607,7 +7584,7 @@ class TestEnvProbeLocalSeamMatchesVerifySeam:
         """ROUTING: with local_run omitted, check_env must use the scrubbed seam.
 
         The seam existing is not enough — the production call site
-        (merge_drift._run_drift_check) is the ONLY caller that relies on the
+        (merge_lane/drift.py::DriftCheck) is the ONLY caller that relies on the
         ``local_run=None`` default, so a seam the default does not reach fixes
         nothing.
         """
@@ -8202,7 +8179,7 @@ class TestRemoteRunnerCancelVerify:
 
     async def _cancel_mid_verify(self, *, config_path=None, cancel_rc=0, probe_rc=1, probe_error=None):
         """Cancel a real dispatch while its verify ssh is held; return (cancel rc, recorded argvs, runner)."""
-        from orchestrator.verify_runner import RunnerUnavailable
+        from orchestrator.verify_runner import VerifyCancelledByDispatcher
 
         calls: list[list[str]] = []
         entered, release = asyncio.Event(), asyncio.Event()
@@ -8234,7 +8211,7 @@ class TestRemoteRunnerCancelVerify:
         await entered.wait()
         rc = await runner.cancel_verify()
         release.set()
-        with pytest.raises(RunnerUnavailable):
+        with pytest.raises(VerifyCancelledByDispatcher):
             await dispatch
         return rc, calls, runner
 
@@ -8630,7 +8607,7 @@ class TestRemoteRunnerSshKeepalive:
             _SSH_BASE_OPTS,
             SSH_SERVER_ALIVE_COUNT_MAX,
             SSH_SERVER_ALIVE_INTERVAL,
-            RunnerUnavailable,
+            VerifyCancelledByDispatcher,
         )
 
         expected = VerifyResult(passed=True, test_output='', lint_output='', type_output='', summary='ok')
@@ -8647,7 +8624,7 @@ class TestRemoteRunnerSshKeepalive:
         # Site 3: cancel_verify() of that in-flight verify
         await runner.cancel_verify()
         verify_release.set()
-        with pytest.raises(RunnerUnavailable):
+        with pytest.raises(VerifyCancelledByDispatcher):
             await dispatch
         # Site 4: probe_clean()
         await runner.probe_clean()
@@ -8685,7 +8662,7 @@ class TestRemoteRunnerSshKeepalive:
             GIT_PUSH_SSH_CONFIG,
             SSH_SERVER_ALIVE_COUNT_MAX,
             SSH_SERVER_ALIVE_INTERVAL,
-            RunnerUnavailable,
+            VerifyCancelledByDispatcher,
         )
 
         block = [
@@ -8705,7 +8682,7 @@ class TestRemoteRunnerSshKeepalive:
         await verify_entered.wait()
         await runner.cancel_verify()
         verify_release.set()
-        with pytest.raises(RunnerUnavailable):
+        with pytest.raises(VerifyCancelledByDispatcher):
             await dispatch
         await runner.probe_clean()
 

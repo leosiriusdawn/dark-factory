@@ -1885,7 +1885,7 @@ class TestCommittedEnvProbesDeployed:
     ):
         """Landing the block is safe NOW: no runners means no drift check runs.
 
-        _maybe_run_drift_check returns early on empty enabled_verify_runners,
+        DriftCheck.note_landing returns early on empty enabled_verify_runners,
         so these probes cost nothing until Lever C is turned on.  If this ever
         goes red, the probe block became live and needs a deliberate look.
         """

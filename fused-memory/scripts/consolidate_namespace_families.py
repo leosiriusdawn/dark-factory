@@ -67,6 +67,12 @@ count of exactly 0 recomputed at run time, never trusted from a stale
 manifest. The PRD's own S7 wording is left to the ι human-review step
 (shared-doc scope), not edited by this task.
 
+Every collection merge, empty-collection drop and junk-key GRAPH.DELETE that
+``--apply`` hands an item to is journaled as one ``write_ops`` row on the
+run's write journal. The Qdrant writes go through a script-owned client from
+``fused_memory.maintenance._utils.open_qdrant_client``; the collection drain
+reads through the run's Mem0Backend.
+
 Scope: this script + its test suite are MOCK-unit only (MagicMock graphs,
 AsyncMock Qdrant client) -- no live FalkorDB/Qdrant, and no assertion of
 embedding byte-fidelity or ``GRAPH.LIST`` cleanliness. Those are the LIVE
@@ -96,6 +102,7 @@ from fused_memory.backends.mem0_client import (
     DEFAULT_SCROLL_MAX_PAGES,
     ScrollPageBudgetExhausted,
 )
+from fused_memory.maintenance._utils import MaintenanceStores, open_qdrant_client
 from fused_memory.maintenance.cross_graph_move import (
     SubgraphEdgeResult,
     create_moved_episode,
@@ -104,6 +111,7 @@ from fused_memory.maintenance.cross_graph_move import (
     delete_source_node,
     recreate_subgraph_relationships,
 )
+from fused_memory.services.journaled_ops import JournaledOp, journaled_op
 from fused_memory.utils.store_mutation_preflight import assert_store_mutation_allowed
 
 logger = logging.getLogger('consolidate_namespace_families')
@@ -951,14 +959,23 @@ async def delete_empty_collection(qdrant_client: Any, collection: str, point_cou
 
 async def run(
     args: Any,
-    memory_service: Any,
+    stores: MaintenanceStores,
     *,
+    open_qdrant=open_qdrant_client,
     limit: int = 1000,
     max_pages: int = DEFAULT_SCROLL_MAX_PAGES,
 ) -> dict:
     """Enumerate/scroll/count every configured family, collection, junk key,
     and empty-collection candidate and, with ``args.apply``, perform the
     merges + guarded deletions.
+
+    The graphs are read and moved through ``stores.graphiti`` and each
+    collection is drained through ``stores.mem0``. The counts, upserts and
+    collection drops go through the one raw client *open_qdrant* opens over
+    ``stores.config`` for the run. Under ``--apply`` each item handed to
+    ``merge_collection``, ``delete_junk_key`` or ``delete_empty_collection``
+    is journaled as one write_ops row on ``stores.write_journal``; an item
+    that ends UNRESOLVED there is journaled as a failure naming why.
 
     Dry-run (``args.apply`` falsy) performs ZERO mutations: every section's
     ``disposition`` is a PREVIEW of what ``--apply`` would do, computed from
@@ -1009,8 +1026,8 @@ async def run(
     # of them would leave the other three phases unprotected; this is the only
     # single site that covers all four, and the only one where the probe is
     # once per RUN rather than once per item. It also sits above
-    # ``_get_async_qdrant()`` below, so a refused run never even opens the
-    # Qdrant transport.
+    # ``open_qdrant`` below, so a refused run never even opens the Qdrant
+    # transport.
     if args.apply:
         assert_store_mutation_allowed(
             operation='consolidate_namespace_families --apply',
@@ -1026,8 +1043,22 @@ async def run(
             ),
         )
 
-    graphiti = memory_service.graphiti
-    qdrant_client = await memory_service.mem0._get_async_qdrant()
+    async with open_qdrant(stores.config) as qdrant_client:
+        return await _consolidate(
+            args, stores, qdrant_client, limit=limit, max_pages=max_pages,
+        )
+
+
+async def _consolidate(
+    args: Any,
+    stores: MaintenanceStores,
+    qdrant_client: Any,
+    *,
+    limit: int,
+    max_pages: int,
+) -> dict:
+    """``run``'s four sections, in order, over the opened raw client."""
+    graphiti = stores.graphiti
 
     # --- 1. Graph-family merges (identity rewrite) -------------------------
     graph_family_items: list[dict] = []
@@ -1093,10 +1124,22 @@ async def run(
         # was written, matching the "reported UNRESOLVED rather than acted
         # on" contract (module docstring).
         if args.apply and not capped:
-            summary = await merge_collection(
-                memory_service.mem0, qdrant_client, source, target, canonical_user_id,
-                page_size=limit, max_pages=max_pages,
-            )
+            async with journaled_op(
+                stores.write_journal,
+                'consolidate_namespace_families_collection_merge',
+                {'source': source, 'target': target},
+                source='maintenance',
+                project_id=canonical_user_id,
+            ) as op:
+                summary = await merge_collection(
+                    stores.mem0, qdrant_client, source, target, canonical_user_id,
+                    page_size=limit, max_pages=max_pages,
+                )
+                op.result_summary = summary
+                if summary['enumeration_incomplete']:
+                    op.fail('enumeration_incomplete')
+                elif summary['delete_failed']:
+                    op.fail('delete_failed')
             item.update(summary)
             # A drain that died mid-merge upserted only part of the source,
             # and a merge whose terminal delete failed left the source behind
@@ -1132,7 +1175,15 @@ async def run(
             })
             continue
         if args.apply:
-            disposition = await delete_junk_key(graphiti, key, node_count)
+            async with journaled_op(
+                stores.write_journal,
+                'consolidate_namespace_families_junk_key_delete',
+                {'key': key, 'node_count': node_count},
+                source='maintenance',
+                project_id=None,
+            ) as op:
+                disposition = await delete_junk_key(graphiti, key, node_count)
+                _journal_disposition(op, disposition)
         else:
             disposition = 'DELETE' if node_count == 0 else 'UNRESOLVED'
         junk_key_items.append({
@@ -1164,7 +1215,15 @@ async def run(
             })
             continue
         if args.apply:
-            disposition = await delete_empty_collection(qdrant_client, collection, point_count)
+            async with journaled_op(
+                stores.write_journal,
+                'consolidate_namespace_families_empty_collection_delete',
+                {'collection': collection, 'point_count': point_count},
+                source='maintenance',
+                project_id=None,
+            ) as op:
+                disposition = await delete_empty_collection(qdrant_client, collection, point_count)
+                _journal_disposition(op, disposition)
         else:
             disposition = 'DELETE' if point_count == 0 else 'UNRESOLVED'
         empty_collection_items.append({
@@ -1177,6 +1236,14 @@ async def run(
         graph_family_items, collection_items, junk_key_items, empty_collection_items,
         dry_run=not args.apply,
     )
+
+
+def _journal_disposition(op: JournaledOp, disposition: str) -> None:
+    """Record a guarded delete's *disposition* on its journal row: an
+    UNRESOLVED item deleted nothing, so its row is a failure."""
+    op.result_summary = {'disposition': disposition}
+    if disposition == 'UNRESOLVED':
+        op.fail('UNRESOLVED')
 
 
 # ---------------------------------------------------------------------------
@@ -1231,7 +1298,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
-    """Parse CLI args, build a live MemoryService, and run the consolidation."""
+    """Parse CLI args, open the run's stores, and run the consolidation."""
     logging.basicConfig(
         level=logging.INFO,
         format='%(asctime)s %(name)s %(levelname)s %(message)s',
@@ -1244,11 +1311,11 @@ def main() -> int:
 
     async def _run_live() -> dict:
         from fused_memory.config.schema import FusedMemoryConfig
-        from fused_memory.maintenance._utils import maintenance_service
+        from fused_memory.maintenance._utils import maintenance_stores
 
         config = FusedMemoryConfig()
-        async with maintenance_service(config=config) as (_, memory):
-            return await run(args, memory, limit=args.limit, max_pages=args.max_pages)
+        async with maintenance_stores(config=config) as stores:
+            return await run(args, stores, limit=args.limit, max_pages=args.max_pages)
 
     report = asyncio.run(_run_live())
     print(json.dumps(report, indent=2, default=str))

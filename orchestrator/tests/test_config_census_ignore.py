@@ -287,9 +287,7 @@ def test_no_specs_yields_no_findings():
 
 # --- (c) citation liveness ----------------------------------------------------
 #
-# Policy adopted from docs/stale-status-snapshot-sweep.md §"Standing invariants"
-# (the stale status-snapshot edge sweep)
-# — invalidate ONLY on a positively-terminal answer, so the audit can under-fire
+# Policy: invalidate ONLY on a positively-terminal answer, so the audit can under-fire
 # but can never invent a violation out of missing data.  check-config is an
 # offline tool routinely pointed at another project's YAML from a machine
 # without that project's .taskmaster/, so absence must mean "cannot know".

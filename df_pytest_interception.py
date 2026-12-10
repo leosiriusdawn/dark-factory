@@ -96,7 +96,10 @@ class Bind(_SocketCall):
 
 @dataclass(frozen=True)
 class Sleep:
+    """A sleep of *seconds*; *loop* is the running event loop an ``asyncio.sleep`` waits on, None for a blocking sleep."""
+
     seconds: float
+    loop: asyncio.AbstractEventLoop | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -199,6 +202,13 @@ def _bound(sock: socket.socket, *_: Any, **__: Any) -> Bind | None:
 
 def _sleep(seconds: float, *_: Any, **__: Any) -> Sleep:
     return Sleep(seconds)
+
+
+def _loop_sleep(seconds: float, *_: Any, **__: Any) -> Sleep:
+    try:
+        return Sleep(seconds, loop=asyncio.get_running_loop())
+    except RuntimeError:
+        return Sleep(seconds)
 
 
 _RECURSIVE_WILDCARD = '**'
@@ -328,8 +338,8 @@ _ENTRY_POINTS: tuple[_EntryPoint, ...] = (
     _EntryPoint(socket.socket, 'connect_ex', Connect, _connect),
     _EntryPoint(socket.socket, 'bind', Bind, _bound, after=True),
     _EntryPoint(time, 'sleep', Sleep, _sleep),
-    _EntryPoint(asyncio, 'sleep', Sleep, _sleep),
-    _EntryPoint(asyncio.tasks, 'sleep', Sleep, _sleep),
+    _EntryPoint(asyncio, 'sleep', Sleep, _loop_sleep),
+    _EntryPoint(asyncio.tasks, 'sleep', Sleep, _loop_sleep),
     _EntryPoint(os, 'walk', Walk, _os_walk),
     _EntryPoint(pathlib.Path, 'walk', Walk, _path_walk),
     _EntryPoint(pathlib.Path, 'glob', Walk, _path_glob),

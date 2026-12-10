@@ -38,7 +38,8 @@ test_command: "<TEST_CMD>"
 lint_command: "<LINT_CMD>"
 type_check_command: "<TYPECHECK_CMD>"
 
-# OS sandbox for the sandboxed roles (implementer, debugger, simple_task).
+# OS sandbox for the sandboxed roles: the sandboxed=True set in dark-factory's
+# orchestrator/src/orchestrator/agents/roles.py.
 # REQUIRED: dark-factory's orchestrator/src/orchestrator/defaults.yaml ships
 # `enabled: false`, so without this block those roles run unconfined. Why
 # landlock is pinned rather than `auto`: dark-factory docs/sandbox-fleet-status.md.

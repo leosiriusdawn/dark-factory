@@ -358,8 +358,14 @@ class InflightVerifyRun:
             f'worktree={self._merge_wt.name})'
         )
         verify_base = await self._publish_verify_base()
+        clock = self._lane.clock
+        started_at = clock.monotonic()
         self._verify_task = asyncio.ensure_future(self._launch(verify_base))
-        return await self._await_verdict(self._verify_task)
+        watch = VerifyProgressWatch.start(
+            started_at, cpu_ticks=await clock.verify_cpu_ticks(self._merge_wt),
+            content_mtime=await clock.newest_content_mtime(self._merge_wt),
+        )
+        return await self._await_verdict(self._verify_task, watch)
 
     async def _build_planned_chain(self) -> None:
         """Build the chain the dispatch planned, publish it, and retarget onto its tip.
@@ -505,23 +511,28 @@ class InflightVerifyRun:
         return probe_secs
 
     async def _await_verdict(
-        self, verify_task: asyncio.Task[MergeOutcome | None],
+        self, verify_task: asyncio.Task[MergeOutcome | None], watch: VerifyProgressWatch,
     ) -> _Verdict | InflightVerifyResult:
         """Poll the verify every VERIFY_ABANDON_POLL_SECS for its verdict or an
         abort trigger: abandon before halt before no progress, so a waiter
         that gave up wins over a simultaneous halt.
 
-        The progress watch is seeded before the first await on both lease
-        kinds, so a coasting remote lease gets no free budget window; what
-        counts as progress lives once, at
+        The caller seeds *watch* after launching the verify and before the
+        first poll, on both lease kinds, so a coasting remote lease gets no
+        free budget window; what counts as progress lives once, at
         orchestrator/src/orchestrator/merge_lane/liveness.py::VerifyProgressWatch.
+
+        The probes' wall-clock bound (docs/legibility/design-invariants.md
+        INV-8): each probe is a walk run off the loop thread
+        (orchestrator/src/orchestrator/merge_lane/ports.py::ClockPort), and at
+        most one is in flight per verify, because the seed is answered before
+        the first poll and each poll awaits observe's probes before its next
+        wait. A walk takes O(entries below merge_wt) and nothing cuts it
+        short: while it runs, this loop's verdict, abandon and halt checks
+        wait for it, and a cancelled run leaves that one walk to finish on its
+        worker thread.
         """
         lane, clock = self._lane, self._lane.clock
-        watch = VerifyProgressWatch.start(
-            clock.monotonic(),
-            cpu_ticks=clock.verify_cpu_ticks(self._merge_wt),
-            content_mtime=clock.newest_content_mtime(self._merge_wt),
-        )
         probe_secs = self._progress_probe_secs()
         while True:
             done = await clock.wait_for_any(
@@ -534,7 +545,7 @@ class InflightVerifyRun:
             if lane.halt.is_operator_halted:
                 return await self._abort_operator_halt()
             now = clock.monotonic()
-            watch = watch.observe(
+            watch = await watch.observe(
                 now,
                 dispatch_live=remote_dispatch_live(self._lease),
                 probe_every_secs=probe_secs,

@@ -92,6 +92,7 @@ from orchestrator.verify_runner import (
     RemoteRunner,
     RunnerUnavailable,
     UnscopedTypecheckSpec,
+    VerifyCancelledByDispatcher,
     result_to_json,
 )
 from orchestrator.verify_spec_shared import VerifyCommand
@@ -1372,7 +1373,7 @@ class TestHostSymmetry:
 
         assert await merge_runner.cancel_verify() == 0
         merge_release.set()
-        with pytest.raises(RunnerUnavailable):
+        with pytest.raises(VerifyCancelledByDispatcher):
             await merging
         await allocator.release(lease)
         assert not call.done()

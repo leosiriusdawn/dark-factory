@@ -306,6 +306,8 @@ def _public_group_arg_methods() -> set[str]:
 # `get_edges_by_uuids` (task 6137) joined because it resolves a graph key via
 # _graph_for, as its single-edge sibling get_edge_text does.
 #
+# `get_edge_detail` (task 5451) joined for the same reason as get_edge_text.
+#
 # `get_node_names_by_uuids` (task 10080) joined for the same reason as its
 # single-node sibling get_node_text.
 #
@@ -353,7 +355,7 @@ _ALL_GROUP_ARG_SWEEP_CASES = [
     ('redirect_node_mentions', ('d1', 's1'), {'group_id': _PATH_SHAPED}),
     ('merge_entities', ('d1', 's1'), {'group_id': _PATH_SHAPED}),
     ('delete_entity', ('n1',), {'group_id': _PATH_SHAPED}),
-    ('delete_entity_node', ('n1',), {'group_id': _PATH_SHAPED}),
+    ('_detach_delete_entity_node', ('n1',), {'group_id': _PATH_SHAPED}),
     ('get_node_text', ('n1',), {'group_id': _PATH_SHAPED}),
     ('get_node_names_by_uuids', (['n1'],), {'group_id': _PATH_SHAPED}),
     ('resolve_entity_by_name', ('Foo',), {'group_id': _PATH_SHAPED}),
@@ -372,6 +374,7 @@ _ALL_GROUP_ARG_SWEEP_CASES = [
     ('update_node_summary', ('n1', 's'), {'group_id': _PATH_SHAPED}),
     ('update_node_name', ('n1', 'Name'), {'group_id': _PATH_SHAPED}),
     ('get_edge_text', ('e1',), {'group_id': _PATH_SHAPED}),
+    ('get_edge_detail', ('e1',), {'group_id': _PATH_SHAPED}),
     ('get_edge_invalid_at', ('e1',), {'group_id': _PATH_SHAPED}),
     ('get_edges_by_uuids', (['e1'],), {'group_id': _PATH_SHAPED}),
     ('update_node_embedding', ('n1', [0.1]), {'group_id': _PATH_SHAPED}),
@@ -403,7 +406,7 @@ class TestCompletenessSweep:
     """
 
     def test_sweep_and_positive_path_tests_cover_every_public_group_arg_method(self):
-        swept = {case[0] for case in _ALL_GROUP_ARG_SWEEP_CASES}
+        swept = {case[0] for case in _ALL_GROUP_ARG_SWEEP_CASES if not case[0].startswith('_')}
 
         assert swept | _POSITIVE_PATH_COVERED == _public_group_arg_methods()
 

@@ -16,6 +16,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from types import FrameType
@@ -166,6 +167,25 @@ class TestCoroutines:
         with interception.listening({interception.Sleep}, _recorder(recorded)):
             await asyncio.sleep(0)
         assert [call for call, _ in recorded] == [interception.Sleep(seconds=0)]
+
+    async def test_an_asyncio_sleep_carries_the_running_loop(self) -> None:
+        recorded: Recorded = []
+        with interception.listening({interception.Sleep}, _recorder(recorded)):
+            await asyncio.sleep(0)
+        (sleep,) = _calls(recorded, interception.Sleep)
+        assert isinstance(sleep, interception.Sleep)
+        assert sleep.loop is asyncio.get_running_loop()
+
+    async def test_a_blocking_sleep_carries_no_loop(self) -> None:
+        recorded: Recorded = []
+        with interception.listening({interception.Sleep}, _recorder(recorded)):
+            time.sleep(0)
+        (sleep,) = _calls(recorded, interception.Sleep)
+        assert isinstance(sleep, interception.Sleep)
+        assert sleep.loop is None
+
+    async def test_sleep_equality_ignores_the_loop(self) -> None:
+        assert interception.Sleep(seconds=0, loop=asyncio.get_running_loop()) == interception.Sleep(seconds=0)
 
 
 class TestLifetimeAndThreads:

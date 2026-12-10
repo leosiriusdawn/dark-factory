@@ -1223,3 +1223,76 @@ section and an earlier one differ, this section stands. The evidence window stay
    over 3 minutes, and it stops and escalates.
 
 Left as decomposed: the two-day live check (task 12434).
+
+## 14. Amendment 2026-12-08 (Leo): decision D13 is reopened for the cache's per-test level; the composition is designed later
+
+**What Leo ruled.** On 2026-12-07 he learned that this plan's decision D13 switches the verify cache off
+for merge-verify test runs while the schedule is on. His words: "I do not want this. I expected the cache
+and the rotating test schedule to be complementary." He reopened D13 for the cache's *per-test level*: the
+cache acting on single tests, as against a module's whole test run. On 2026-12-08 he ruled that the
+redesign of that level is staged.
+
+**What this section changes now: nothing in this plan's behaviour.**
+
+- D13, invariant S9, the stop rule (K11, section 6.9, L5, L7), the bound and every pass mark stand as
+  written. No task of this plan gains a dependency on a task of the cache plan, and the schedule's turn-on
+  (task 12450) is not held.
+- How the schedule and the per-test level compose is designed in **stage 2** of the cache plan's amendment
+  A7. Stage 2 is opened by a milestone that comes to Leo once stage 1 has fourteen days of data (A7.10).
+  Stage 1 observes tests inside the cache's background audit pass and reports; it skips no test, and
+  its observing changes no merge verify (A7.2). Its two test-environment changes (A7.7) do change every
+  test run, this plan's merge verifies included; they have their own census and switches there.
+- D13's own text is amended in stage 2, not here. Until then it reads as it does.
+
+**One work item now, so that the two can be sized together.**
+
+- *What.* The `schedule` block that every merge verify records (section 6.5) gains one code per enumerated
+  file: the file's run reason (one of the nine of `merge_test_schedule/model.py::RunReason`, or "left
+  out"), and for a file whose reason is `VALUE`, whether it was also bound-due or on its rotation turn at
+  that dispatch. One character per file, about 3,250 characters, fixed-size.
+- *Why the two extra facts.* The planner decides `VALUE` before it tests the bound and the rotation turn
+  (`merge_test_schedule/plan.py::_decide`, first match), so the reason alone does not say whether a file
+  would also have been forced to run. Stage 2 needs that to size any form in which a test's stored result
+  stands in for a run.
+- *Who reads it.* The cache plan's stage-1 report (A7.6), which joins each test's would-be key with its
+  file's run reason at each merge verify. This plan's own readout is unchanged; the schedule computes
+  nothing new from the code.
+- *Who builds it.* Task 12427 (leaf A2, "record at the gate"), whose text is amended before it is
+  dispatched. The two extra facts are computed in `merge_test_schedule/plan.py::_decide` and carried on
+  `FileDecision`, so the task's declared files gain `plan.py`; they hold neither it nor `model.py` today.
+  If task 12427 is in progress or has landed when this section is committed: a follow-up leaf A2b, "record
+  each file's run reason in the schedule block", with the same content, depending on 12427. Its signal:
+  a real `merge_verify` row carries the code for every enumerated file, and the cache's report stops
+  printing "no producer has written here" for its run-reason figure.
+- The code changes no decision, no selection and no stored state: it is one more field on an event.
+
+**What stage 2 starts from.** A full draft of the seam exists and is kept as stage 2's starting text:
+`plans/verify-result-cache-prd.evidence/stage2-drafts/` holds it (the draft of this section, thirteen
+rules and twelve boundary rows) with the cache-side draft and the critics' findings. It is **not in
+force**, and it has known defects, listed in
+`plans/verify-result-cache-prd-a7-stage2-design-record.md`. In brief, that draft proposed, and Leo ruled
+on its main lines:
+
+- a *safe form* first, in which a test may stand on a stored result only in a file whose run reason is
+  `VALUE` and that is neither bound-due nor on its rotation turn, and a file with such a test is never
+  credited as run; and a *deep form* second, behind its own switch and his decision on the data (ruled
+  2026-12-07, "safe then deep");
+- a wrong stored result demotes the one test, and such leaks are counted apart from this plan's own, at
+  an accepted 0.5 per 100 landings, so that this plan's stop rule is not changed (ruled 2026-12-07 and
+  2026-12-08);
+- no special case for a train's verify, the solo re-verify or the gate re-verify (ruled 2026-12-08).
+
+Those rulings stand as rulings. The text that would carry them out is reassessed at the capstone.
+
+**Gates.**
+
+- **G1 (consumer named).** The per-file code: the cache plan's stage-1 report (its leaf R3).
+- **G2.** The work item's signal is the real `merge_verify` row above.
+- **G3.** Verified on main at `cd0b610fb3`: `plan.py::_decide` returns `VALUE` before `BOUND` and
+  `ROTATION`; `model.py::RunReason` has nine values; `plan.py::FileDecision` carries one `run` reason per
+  file. Not on main: the `schedule` block itself and `merge_test_schedule/record.py` (task 12427, pending).
+- **G4.** One seam, owned here: the code in the block. The cache plan owns its report.
+- **G6.** No figure is claimed. About 3,250 characters is this plan's own count of enumerated files.
+- **G7 (advisory).** One fact, one home (INV-9): the run reason is recorded once, on the event; the cache's
+  report reads it and keeps no copy. Readers prove their producer (INV-13): the report prints "no producer
+  has written here" until the block exists.

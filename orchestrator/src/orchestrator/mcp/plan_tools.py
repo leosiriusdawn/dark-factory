@@ -7,8 +7,10 @@ step's text proved wrong via ``record_step_deviation``.  On revalidation
 (blast-radius requeue), the architect uses ``update_plan_metadata``,
 ``remove_plan_step``, ``replace_plan_step``, and ``confirm_plan`` to
 update an existing plan without recreating it from scratch,
-``supersede_design_decision`` when a recorded decision proves wrong, and
-``record_descoped_step`` when it genuinely drops a done step.  All writes
+``supersede_design_decision`` when a recorded decision proves wrong,
+``record_descoped_step`` when it genuinely drops a done step, and
+``record_premise_correction`` when it refutes a premise of the task text.
+All writes
 go through ``TaskArtifacts`` methods, preserving ``_session_id`` and
 enforcing correct schema.
 
@@ -59,7 +61,7 @@ from shared.mcp_markup_middleware import (
 from shared.mcp_missing_arguments import MissingArgumentMiddleware
 from shared.plan_deviation import DeviationRecord, UnknownDeviationKind
 
-from orchestrator import plan_decisions, plan_descope, quarantine_provenance
+from orchestrator import plan_decisions, plan_descope, premise_correction, quarantine_provenance
 from orchestrator.artifacts import (
     MARKUP_OUTBOX,
     Plan,
@@ -676,6 +678,38 @@ def _supersede_design_decision(
             'superseded_versions': len(versions),
         },
         markup_facts,
+    )
+
+
+@_plan_mutation
+def _record_premise_correction(
+    artifacts: TaskArtifacts,
+    premise: str,
+    evidence: str,
+    correction: str,
+    corrected_task_title: str = '',
+) -> dict[str, Any]:
+    plan, markup_facts = _read_plan_repaired(artifacts)
+    if not plan:
+        return {'status': 'error', 'message': 'No plan exists. Call create_plan first.'}
+
+    try:
+        entry = premise_correction.PremiseCorrection(
+            premise=premise,
+            evidence=evidence,
+            correction=correction,
+            corrected_task_title=corrected_task_title,
+        )
+    except premise_correction.InvalidPremiseCorrection as exc:
+        return _with_markup_repairs(
+            {'status': 'error', 'message': str(exc), 'field': exc.field}, markup_facts,
+        )
+
+    key = premise_correction.PREMISE_CORRECTIONS_PLAN_KEY
+    plan[key] = premise_correction.with_correction(plan.get(key), entry)
+    artifacts.write_plan_model(_body_edit(plan), mutex_held=True)
+    return _with_markup_repairs(
+        {'status': 'ok', 'premise_corrections': len(plan[key])}, markup_facts,
     )
 
 
@@ -1852,6 +1886,34 @@ def _server_with_every_tool(
         # Flat str parameters DELIBERATELY, as drop_plan_file: only flat
         # strings get MarkupGuardMiddleware's inbound coverage.
         return _supersede_design_decision(artifacts, decision_index, decision, rationale, reason)
+
+    @tool
+    @accepts_markup_override
+    def record_premise_correction(
+        premise: str,
+        evidence: str,
+        correction: str,
+        corrected_task_title: str = '',
+    ) -> dict[str, Any]:
+        """Record a premise of the task text that you refuted while still planning its real remedy.
+
+        After planning, the orchestrator prepends it to the task description,
+        so every later dispatch is briefed with the correction. Recording the
+        same premise, evidence and correction again replaces the entry.
+
+        Args:
+            premise: What the task text claims, quoted or closely paraphrased.
+            evidence: What you measured that refutes it.
+            correction: What is actually true, and the remedy you planned.
+            corrected_task_title: A replacement task title. Pass it only when
+                the title itself states the false premise; otherwise leave it
+                empty.
+        """
+        # Flat str parameters DELIBERATELY, as drop_plan_file: only flat
+        # strings get MarkupGuardMiddleware's inbound coverage.
+        return _record_premise_correction(
+            artifacts, premise, evidence, correction, corrected_task_title,
+        )
 
     @tool
     @accepts_markup_override

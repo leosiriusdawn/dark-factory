@@ -29,6 +29,7 @@ from _fm_helpers import (
     extract_params,
 )
 from _graph_access_fake import FakeGraphAccess
+from _injected_backends import injected_backends
 from falkordb.asyncio import FalkorDB
 from graphiti_core.errors import EdgeNotFoundError
 
@@ -616,7 +617,7 @@ class TestMemoryServiceReassignEdge:
     def service(self, mock_config, build_memory_service):
         """MemoryService with a mocked graphiti backend."""
         svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
-        svc.graphiti.reassign_edge = AsyncMock(return_value={
+        injected_backends(svc).graphiti.reassign_edge = AsyncMock(return_value={
             'uuid': 'edge-uuid',
             'which_end': 'source',
             'old_endpoint_uuid': 'old-uuid',
@@ -626,6 +627,7 @@ class TestMemoryServiceReassignEdge:
             'refreshed_nodes': ['old-uuid', 'new-uuid'],
         })
         svc.durable_queue = MagicMock()
+        svc.durable_queue.started = False
         svc.durable_queue.enqueue = AsyncMock(return_value=1)
         return svc
 
@@ -639,7 +641,7 @@ class TestMemoryServiceReassignEdge:
             which_end='source',
             project_id='dark_factory',
         )
-        service.graphiti.reassign_edge.assert_awaited_once_with(
+        injected_backends(service).graphiti.reassign_edge.assert_awaited_once_with(
             'edge-uuid', 'new-uuid', which_end='source', group_id='dark_factory',
         )
         assert result['status'] == 'reassigned'
@@ -683,15 +685,17 @@ class TestMemoryServiceReassignEdge:
     async def test_emits_memory_updated_event(self, service):
         """A memory_updated ReconciliationEvent is emitted for the edge."""
         from fused_memory.models.reconciliation import EventType
-        service._emit_event = AsyncMock()
+        buffer = MagicMock()
+        buffer.push = AsyncMock()
+        service.set_event_buffer(buffer)
         await service.reassign_edge(
             edge_uuid='edge-uuid',
             new_endpoint_uuid='new-uuid',
             which_end='source',
             project_id='dark_factory',
         )
-        service._emit_event.assert_awaited_once()
-        event = service._emit_event.call_args[0][0]
+        buffer.push.assert_awaited_once()
+        event = buffer.push.await_args.args[0]
         assert event.type == EventType.memory_updated
         assert event.payload.get('edge_uuid') == 'edge-uuid'
         assert event.payload.get('store') == 'graphiti'
@@ -702,7 +706,7 @@ class TestMemoryServiceReassignEdge:
         already equals the current one) changed nothing in the graph, so it must
         NOT emit a memory_updated event (which would trigger spurious downstream
         reconciliation). The call still succeeds and returns the no-op audit."""
-        service.graphiti.reassign_edge = AsyncMock(return_value={
+        injected_backends(service).graphiti.reassign_edge = AsyncMock(return_value={
             'uuid': 'edge-uuid',
             'which_end': 'source',
             'old_endpoint_uuid': 'same-uuid',
@@ -711,14 +715,16 @@ class TestMemoryServiceReassignEdge:
             'moved': False,
             'refreshed_nodes': [],
         })
-        service._emit_event = AsyncMock()
+        buffer = MagicMock()
+        buffer.push = AsyncMock()
+        service.set_event_buffer(buffer)
         result = await service.reassign_edge(
             edge_uuid='edge-uuid',
             new_endpoint_uuid='same-uuid',
             which_end='source',
             project_id='dark_factory',
         )
-        service._emit_event.assert_not_awaited()
+        buffer.push.assert_not_awaited()
         assert result['status'] == 'reassigned'
         assert result['moved'] is False
 
@@ -726,7 +732,7 @@ class TestMemoryServiceReassignEdge:
     async def test_backend_failure_is_journaled(self, service):
         """When the backend raises, the journal is still called with success=False
         and the error is re-raised."""
-        service.graphiti.reassign_edge = AsyncMock(
+        injected_backends(service).graphiti.reassign_edge = AsyncMock(
             side_effect=ValueError('edge not found')
         )
         mock_journal = service.write_journal

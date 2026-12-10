@@ -578,6 +578,7 @@ class TestPlanEvent:
         assert _at(q_leg.arrived_at) < min(_at(p_leg_of['p5'].arrived_at), _at(p_leg_of['p6'].arrived_at))
         assert max(_at(leg.granted_at) for leg in p_result.admission_legs) < _at(q_leg.granted_at)
 
+    @pytest.mark.large
     async def test_a_file_scoped_leg_records_its_scope_kind(self, tmp_path):
         worktree = _worktree(tmp_path, 'wt')
         (worktree / 'pkg').mkdir()
