@@ -1033,10 +1033,11 @@ _ADMITTED_ROLES = {
 }
 
 
-@pytest.mark.parametrize('shape', list(ShadowShape), ids=lambda shape: shape.value)
-@pytest.mark.parametrize(
-    'role', sorted(CANDIDATE_ROLES, key=lambda role: role.value), ids=lambda role: role.value,
-)
+_CANDIDATE_ROLES = sorted(CANDIDATE_ROLES, key=lambda role: role.value)
+
+
+@pytest.mark.parametrize('shape', list(ShadowShape), ids=[shape.value for shape in ShadowShape])
+@pytest.mark.parametrize('role', _CANDIDATE_ROLES, ids=[role.value for role in _CANDIDATE_ROLES])
 def test_every_shape_admits_exactly_its_candidate_roles(shape: ShadowShape, role: RoleUnderTest):
     assert shape_admits(shape, role) is (role in _ADMITTED_ROLES[shape])
 
