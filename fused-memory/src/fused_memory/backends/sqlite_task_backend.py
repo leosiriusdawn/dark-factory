@@ -148,7 +148,11 @@ logger = logging.getLogger(__name__)
 #       plans/instruments-honesty-prd.md decision 3); stamped by add_task,
 #       backfilled only by scripts/backfill_task_created_at.py. See
 #       ``_migrate_v5_to_v6``.
-_SCHEMA_VERSION = 6
+#   v7: one-shot ``metadata.pending_since`` back-fill again, for the pending
+#       rows an ``update_task`` replace left anchorless before it carried the
+#       stored anchor (task 13268). No column or index change. See
+#       ``_migrate_v6_to_v7``.
+_SCHEMA_VERSION = 7
 
 # Per-process dedup set for the malformed-metadata WARNING below.  `_row_to_task`
 # is invoked once per row on every `get_tasks` / `get_task` call, so a project
@@ -389,6 +393,9 @@ async def _migrate(
       stamped 6. A store the self-gating v3 → v4 step held below v4 still
       gains both columns, unstamped, because ``add_task`` names them on every
       INSERT; its version catches up through this ladder once the index lands.
+    * v6 → v7: see :func:`_migrate_v6_to_v7` — the same one-shot
+      ``metadata.pending_since`` back-fill as v4 → v5 (task 13268). Only a
+      store that reached v6 runs it.
 
     Each ALTER step is column-presence-guarded, so a fresh DB whose
     ``TASK_STORE_DDL`` already created every column runs all steps as no-op
@@ -498,9 +505,13 @@ async def _migrate(
 
     if version == 5:
         await _migrate_v5_to_v6(conn)
-    else:
+        version = 6
+    elif version < 5:
         await _add_created_at_columns(conn)
         await conn.commit()
+
+    if version == 6:
+        await _migrate_v6_to_v7(conn)
 
 
 async def _migrate_v1_to_v2(conn: aiosqlite.Connection) -> None:
@@ -998,8 +1009,8 @@ def _usable_timestamp(value: Any) -> bool:
     (INV-5 ``no-lockstep-duplication``, heuristic 11 SPOT):
     :func:`stamp_pending_since` applies it to the anchor it FINDS — a blank,
     ``None`` or non-string value reads as ABSENT and is re-stamped — and
-    :func:`_migrate_v4_to_v5` applies it both to the anchor it finds and to
-    the ``updated_at`` it would seed FROM.
+    :func:`_backfill_anchorless_pending` applies it both to the anchor it finds
+    and to the ``updated_at`` it would seed FROM.
 
     That second use is why this is one shared predicate rather than two
     spellings of the same idea. ``updated_at`` is NOT NULL yet can still hold
@@ -1011,12 +1022,12 @@ def _usable_timestamp(value: Any) -> bool:
     return isinstance(value, str) and value.strip() != ''
 
 
-async def _migrate_v4_to_v5(conn: aiosqlite.Connection) -> None:
-    """v4 -> v5 (task 3816, PRD §C1 back-fill): seed ``metadata.pending_since``.
+async def _backfill_anchorless_pending(conn: aiosqlite.Connection, *, step: str) -> None:
+    """Seed ``metadata.pending_since`` on every anchorless pending row; never commits.
 
-    One shot, at migration: every task currently ``pending`` with no
-    parseable anchor gets ``pending_since = updated_at`` and
-    ``pending_since_backfilled = True``. Logs the count of rows touched.
+    Every task currently ``pending`` with no parseable anchor gets
+    ``pending_since = updated_at`` and ``pending_since_backfilled = True``.
+    Logs the count of rows touched, naming the schema *step* that ran it.
 
     Seeding from ``updated_at`` gives the true filing time for a
     never-touched task and a younger-than-truth anchor for a previously
@@ -1027,10 +1038,10 @@ async def _migrate_v4_to_v5(conn: aiosqlite.Connection) -> None:
     key so that distortion is countable and auditable rather than invisible.
 
     Structured after :func:`_migrate_v2_to_v3` — bulk SELECT, accumulate, one
-    ``executemany``, one counted log line, stamp, commit — for the reason
-    that step already documents: on a large legacy tasks table N sequential
+    ``executemany``, one counted log line — for the reason that step already
+    documents: on a large legacy tasks table N sequential
     round-trips would delay the first read after connection-open. Unlike it,
-    this step performs NO ``ALTER``; it is a pure metadata back-fill.
+    it performs NO ``ALTER``; it is a pure metadata back-fill.
 
     Never raises on row data. A corrupt or non-dict blob is skipped and
     counted, because a connection-open migration that raised on one bad row
@@ -1085,16 +1096,30 @@ async def _migrate_v4_to_v5(conn: aiosqlite.Connection) -> None:
         )
 
     logger.info(
-        'sqlite_task_backend: schema v4->v5 migration -- metadata.pending_since '
+        'sqlite_task_backend: schema %s migration -- metadata.pending_since '
         'backfilled from updated_at for anchorless pending rows; '
         'rows_backfilled=%d skipped_corrupt_metadata=%d '
-        'skipped_unusable_updated_at=%d (task 3816; every backfilled row is '
-        'marked pending_since_backfilled so the deliberate under-aging stays '
-        'countable)',
-        len(updates), skipped_corrupt, skipped_unusable_updated_at,
+        'skipped_unusable_updated_at=%d (every backfilled row is marked '
+        'pending_since_backfilled so the deliberate under-aging stays countable)',
+        step, len(updates), skipped_corrupt, skipped_unusable_updated_at,
     )
 
+
+async def _migrate_v4_to_v5(conn: aiosqlite.Connection) -> None:
+    """v4 -> v5 (task 3816, PRD §C1): :func:`_backfill_anchorless_pending` for the legacy population."""
+    await _backfill_anchorless_pending(conn, step='v4->v5')
     await conn.execute('PRAGMA user_version = 5')
+    await conn.commit()
+
+
+async def _migrate_v6_to_v7(conn: aiosqlite.Connection) -> None:
+    """v6 -> v7 (task 13268): :func:`_backfill_anchorless_pending` once more.
+
+    It repairs the pending rows an ``update_task`` replace left anchorless
+    before the replace carried the stored anchor.
+    """
+    await _backfill_anchorless_pending(conn, step='v6->v7')
+    await conn.execute('PRAGMA user_version = 7')
     await conn.commit()
 
 
@@ -1215,9 +1240,9 @@ def stamp_pending_since(
     exactly its ``mode='merge'`` semantics for a single-key patch, so sibling
     preservation is identical with no double parse and no dead branch.
 
-    ``pending_since_backfilled`` is NOT written here — it is the one-shot
-    v4 -> v5 migration's marker alone, so it keeps identifying the
-    back-filled population (PRD D4).
+    ``pending_since_backfilled`` is NOT written here — it is the schema
+    back-fill's marker alone (:func:`_backfill_anchorless_pending`), so it
+    keeps identifying the back-filled population (PRD D4).
 
     ASSUMES ``metadata_raw`` has already been sanitized at the caller
     boundary by :func:`strip_machine_authored_metadata`. The transition table
@@ -1281,7 +1306,8 @@ def stamp_pending_since(
 
 # The wait-anchor keys are MACHINE-authored: ``pending_since`` is written only
 # by :func:`stamp_pending_since` at the status chokepoints, and
-# ``pending_since_backfilled`` only by the one-shot v4 -> v5 migration.  A
+# ``pending_since_backfilled`` only by the schema back-fill
+# (:func:`_backfill_anchorless_pending`).  A
 # caller-supplied value for either is a forgery and is stripped at every
 # caller -> store boundary by :func:`strip_machine_authored_metadata`.
 #
@@ -1339,7 +1365,7 @@ def strip_machine_authored_metadata(
     ``audit_fields`` and ``stamp_audit_metadata``'s ``fields`` — so the
     authority rule is uniformly enforced (heuristic 10) rather than being a
     per-site judgement call. The two MACHINE writers are deliberately NOT
-    routed through it: ``_migrate_v4_to_v5`` legitimately writes both keys,
+    routed through it: ``_backfill_anchorless_pending`` legitimately writes both keys,
     and :func:`stamp_pending_since`'s return value IS the authority.
 
     STRIPS rather than raising, unlike the neighbouring ``done_provenance``
@@ -1401,7 +1427,7 @@ def strip_machine_authored_metadata(
     message = (
         'task_metadata.machine_authored_key_stripped task_id=%s tag=%s'
         ' project_root=%s keys=%s — these keys are written only by the'
-        ' status chokepoints and the v4->v5 back-fill; a caller-supplied'
+        ' status chokepoints and the schema back-fill; a caller-supplied'
         ' value is ignored'
     )
     args = (task_id if task_ref is None else task_ref, tag, project_root, forged)

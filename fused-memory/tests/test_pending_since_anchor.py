@@ -1142,7 +1142,7 @@ class TestPendingSinceIsMachineAuthored:
         """Case C: the D4 census marker must identify exactly one population.
 
         MEASURED stored verbatim. ``pending_since_backfilled`` marks the rows
-        the one-shot v4 -> v5 migration anchored from ``updated_at``, so the
+        the schema back-fills (v4 -> v5, v6 -> v7) anchored from ``updated_at``, so the
         under-aging distortion D4 accepted stays countable. A caller able to
         set it makes that census meaningless.
         """
