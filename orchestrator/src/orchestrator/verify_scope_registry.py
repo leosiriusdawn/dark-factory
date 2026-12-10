@@ -19,7 +19,6 @@ import fcntl
 import json
 import logging
 import os
-import re
 import shutil
 import subprocess
 import threading
@@ -30,9 +29,10 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
+from shared.verify_scope_tag import parse_verify_scope_unit
+
 logger = logging.getLogger(__name__)
 
-SCOPE_UNIT_PREFIX = 'df-verify-'
 SCOPE_KILL_ACTIONS: tuple[tuple[str, ...], ...] = (('kill', '--signal=SIGKILL'), ('stop',))
 REGISTRY_DIR_NAME = '.verify_scope_runs'
 
@@ -40,7 +40,6 @@ _SYSTEMCTL_TIMEOUT_SECS = 10.0
 _LOCK_RETRY_SECS = 0.1
 _OPEN_ATTEMPTS = 3
 _LIVE_SCOPE_STATES = frozenset({'active', 'activating', 'deactivating'})
-_VERIFY_SCOPE_UNIT = re.compile(re.escape(SCOPE_UNIT_PREFIX) + r'[A-Za-z0-9_.-]+\.scope')
 
 
 def registry_dir(worktree_base: Path) -> Path:
@@ -49,7 +48,7 @@ def registry_dir(worktree_base: Path) -> Path:
 
 
 def is_verify_scope_unit(unit: str) -> bool:
-    return _VERIFY_SCOPE_UNIT.fullmatch(unit) is not None
+    return parse_verify_scope_unit(unit) is not None
 
 
 class StopCause(StrEnum):
@@ -170,7 +169,10 @@ class ScopeRun:
     def record(self, unit: str) -> None:
         """Record *unit* before it is spawned, so a dead run's sweep can find it."""
         if not is_verify_scope_unit(unit):
-            raise ValueError(f'refusing to record {unit!r}: not a {SCOPE_UNIT_PREFIX}*.scope unit')
+            raise ValueError(
+                f'refusing to record {unit!r}: not a df-verify-<tag>-<instance>.scope name '
+                '(shared.verify_scope_tag.parse_verify_scope_unit)'
+            )
         scope = _RecordedScope(unit, time.time())
         with self._lock:
             if self._closed:
