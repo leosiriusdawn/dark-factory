@@ -17,6 +17,8 @@ from nested_pytest_session import run_nested_pytest
 
 from df_test_environment import TEMP_WORKDIR_ENV, temp_workdir, temp_workdir_requested
 
+pytestmark = pytest.mark.whole_tree_guard
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 _RECORDER = """\
