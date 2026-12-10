@@ -1,11 +1,33 @@
 #!/usr/bin/env python3
-"""The test-environment census (plans/verify-result-cache-prd-a7-per-test.md A7.7, A7.15 row 46, A7.20)."""
+"""The test-environment census: which tests fail only with both test-environment switches on
+(plans/verify-result-cache-prd-a7-per-test.md A7.7, A7.15 row 46, A7.16, A7.20).
+
+A7.7 gives each test its own temp working directory (DF_TEST_TEMP_WORKDIR) and, separately, an
+empty home and masked git configuration (DF_TEST_EMPTY_HOME). Before either is turned on for
+every verify, this census runs every suite at main's head with both on: each audit module's
+merge-gate test leg, and each enabled cost-class-off-gate lane entry. A test that fails then,
+did not fail in that site's own run at the same head, and fails again on a re-run is counted
+against the switch whose run alone reproduces it, or against both when neither alone does.
+A site whose run does not complete is "not yet", never counted.
+
+The record is the interface. Each census writes one JSON file under
+<main checkout>/data/verify_cache/env_census/ (CensusRecord, format 1): the dispatcher's result
+and each remote verify host's (C2 fills those). The checks `--check working-directory` (piW)
+and `--check home-and-git` (piH) read only that record and answer 0, 75 or 1
+(scripts/_predicate_exit.py). A test failing at one site in two censuses running is filed
+through verify_cache/defect_filing.py.
+
+The lane runs it once a day; every line it prints is a comment, and it exits non-zero only
+when it could not run:
+
+    PROJECT_ROOT="$PWD" uv run --project orchestrator python scripts/verify_cache_env_census.py --every-hours 24 --config dark-factory-orchestrator.yaml
+"""
 
 from __future__ import annotations
 
 import json
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -19,7 +41,7 @@ from orchestrator.predicate_output import PREDICATE_NOTE_MAX_PAYLOAD_CHARS
 from orchestrator.verify_cache import observation_store
 from orchestrator.verify_cache.audit_nodes import PytestNode, parse_node
 from orchestrator.verify_cache.audit_run import AUDIT_COMMAND, audit_modules, unlinked
-from orchestrator.verify_cache.defect_filing import DefectTable
+from orchestrator.verify_cache.defect_filing import DefectRow, DefectTable, Filed, FilingRun
 from orchestrator.verify_cache.observation_store import (
     MalformedPassRecord,
     ObservationStore,
@@ -42,6 +64,8 @@ TEMP_WORKDIR_ENV, EMPTY_HOME_ENV = _switch_env_names()
 RECORD_FORMAT = 1
 #: The lane entries that run each module's tests the merge gate leaves out (large and host cost classes).
 COST_CLASS_ENTRY_PREFIX = 'cost-class-off-gate-'
+#: The repo guard whose presence says a tree holds the working-directory switch (W1).
+WORKING_DIRECTORY_SWITCH_TEST = 'tests/repo_guards/test_test_working_directory_is_temp.py'
 #: How old the newest census may be for a check to pass.
 CENSUS_MAX_AGE = timedelta(days=2)
 #: How old a remote verify host's result may be for a check to pass.
@@ -693,6 +717,93 @@ async def _attributed(site: Site, confirmed: tuple[str, ...], runner: SuiteRunne
         variable: tuple(test for test in confirmed if test in tests or test in by_neither)
         for variable, tests in counted.items()
     }
+
+
+# --- one census run ------------------------------------------------------------------
+
+
+class Filer(Protocol):
+    async def __call__(
+        self, rows: Sequence[DefectRow], cap: int, since_last_filing_hours: float, run: FilingRun,
+    ) -> Filed: ...
+
+
+@dataclass(frozen=True)
+class CensusInputs:
+    """What one census reads: the tree it measures, its main checkout, the tree's config, and the records."""
+
+    tree: Path
+    main_checkout: Path
+    config: OrchestratorConfig
+    stores: CensusStores
+
+
+@dataclass(frozen=True)
+class CensusSeams:
+    """Where a census reaches a process or a server: the suite runner, the provision, the filer and the head."""
+
+    runner: SuiteRunner
+    provision: Callable[[], Awaitable[bool]]
+    filer: Filer
+    head: Callable[[], str]
+
+
+async def run_census(inputs: CensusInputs, seams: CensusSeams, every_hours: float, now: datetime) -> int:
+    """Take a census of *inputs*' tree when one is due and its audit pass allows it, write its record,
+    and print what it found; 0 unless it could not run."""
+    try:
+        head = seams.head()
+    except (OSError, ValueError, RuntimeError) as exc:
+        say(f'the census could not run: no head for {inputs.tree}: {exc}')
+        return EXIT_ERROR
+    comparison = census_gate(inputs.stores, head, every_hours, now)
+    if not isinstance(comparison, Comparison):
+        return comparison
+    sites = census_sites(inputs.config)
+    if not any(isinstance(site, ModuleSite) for site in sites):
+        say(f'the census could not run: no module under {inputs.tree} declares a test command')
+        return EXIT_ERROR
+    if not await seams.provision():
+        return EXIT_ERROR
+    outcomes = {
+        site.name: await measure_site(site, baseline_of(site, comparison, inputs.stores.lane, now), seams.runner)
+        for site in sites
+    }
+    result = _census_result(head, now, (inputs.tree / WORKING_DIRECTORY_SWITCH_TEST).is_file(), outcomes)
+    try:
+        path = inputs.stores.census.write(CensusRecord(census_id_of(result), result, {}))
+    except OSError as exc:
+        say(f'the census could not write its record: {exc}')
+        return EXIT_ERROR
+    _report(result, path)
+    return 0
+
+
+def _census_result(head: str, taken_at: datetime, holds_switch: bool, outcomes: Mapping[str, SiteOutcome]) -> CensusResult:
+    return CensusResult(
+        head=head,
+        taken_at=taken_at,
+        holds_working_directory_switch=holds_switch,
+        failing={
+            variable: {site: outcome.failing[variable] for site, outcome in outcomes.items() if outcome.failing[variable]}
+            for variable in Variable
+        },
+        not_yet=tuple((site, outcome.not_yet) for site, outcome in outcomes.items() if outcome.not_yet is not None),
+        flakes=tuple((site, test) for site, outcome in outcomes.items() for test in outcome.flakes),
+    )
+
+
+def _report(result: CensusResult, path: Path) -> None:
+    say(f'census of head {result.head} taken {_iso(result.taken_at)}, recorded in {path}')
+    for variable, sites in result.failing.items():
+        for site, tests in sites.items():
+            say(f'{site}: {len(tests)} tests fail only with {variable} on')
+            for test in tests:
+                say(f'  {test}')
+    for site, reason in result.not_yet:
+        say(f'{site}: not yet ({reason})')
+    for site, test in result.flakes:
+        say(f'{site}: flake, failed once with both switches on and passed its re-run: {test}')
 
 
 def say(line: str) -> None:
