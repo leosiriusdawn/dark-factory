@@ -5,10 +5,14 @@
 A7.7 gives each test its own temp working directory (DF_TEST_TEMP_WORKDIR) and, separately, an
 empty home and masked git configuration (DF_TEST_EMPTY_HOME). Before either is turned on for
 every verify, this census runs every suite at main's head with both on: each audit module's
-merge-gate test leg, and each enabled cost-class-off-gate lane entry. A test that fails then,
-did not fail in that site's own run at the same head, and fails again on a re-run is counted
-against the switch whose run alone reproduces it, or against both when neither alone does.
-A site whose run does not complete is "not yet", never counted.
+merge-gate test leg, and each enabled cost-class-off-gate lane entry. Each test that fails then
+is compared at the same head without the switches: a module's suite re-runs its failures with
+neither switch on, and a cost-class-off-gate entry is compared with its own lane pass at the
+head. A test that fails there too is failing on main or flaking: it is named under
+failing_plain and counted against neither switch. One that passes there is re-run with both on;
+if it fails again it is counted against the switch whose run alone reproduces it, or against
+both when neither alone does. A site whose run, or its module's plain re-run, does not complete
+is "not yet", never counted.
 
 The record is the interface. Each census writes one JSON file under
 <main checkout>/data/verify_cache/env_census/ (CensusRecord, format 1): the dispatcher's result
@@ -22,9 +26,9 @@ when it could not run:
 
     PROJECT_ROOT="$PWD" uv run --project orchestrator python scripts/verify_cache_env_census.py --every-hours 24 --config dark-factory-orchestrator.yaml
 
-Its entry must follow verify-cache-audit and every cost-class-off-gate-* entry in
-git.offline_lane_commands: the lane runs its entries in that order at one head, and a site whose
-comparison pass at the head is missing answers "not yet".
+Its entry must follow every cost-class-off-gate-* entry in git.offline_lane_commands: the lane
+runs its entries in that order at one head, and an entry with no lane pass at the head answers
+"not yet".
 """
 
 from __future__ import annotations
