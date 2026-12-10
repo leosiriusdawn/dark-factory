@@ -183,7 +183,13 @@ _CARGO_CLI_ERROR_RE = re.compile(
 _TEST_FAILURE_TRAILING_RE = re.compile(r'^.+\s+FAILED\s*$', re.MULTILINE)
 _TEST_FAILURE_LEADING_RE = re.compile(r'^FAILED\s', re.MULTILINE)
 
-_NPM_ERROR_RE = re.compile(r'npm\s+(ERR!|error)', re.MULTILINE)
+# npm writes every line of its own error report at column 0: `npm ERR! `
+# (npm <= 9) or `npm error ` (npm 10, measured 10.9.9); `(?!\S)` admits
+# npm 10's bare `npm error` line. A mid-line occurrence NAMES the condition
+# rather than reporting it, e.g. a pytest parametrize id `[npm ERR! oops]` on
+# an xdist node-id or PASSED line (task 10905). The full line is matched
+# because verify.py's cause-hint ladder quotes group(0).
+NPM_ERROR_LINE_RE = re.compile(r'^npm (?:ERR!|error)(?!\S).*$', re.MULTILINE)
 _FLOCK_ERROR_RE = re.compile(r'^flock:', re.MULTILINE)
 _TREE_SITTER_GENERATE_RE = re.compile(r'tree-sitter generate', re.MULTILINE)
 
@@ -1398,7 +1404,7 @@ def _classify_cargo(output: str) -> FailureCategory:
 # ---------------------------------------------------------------------------
 
 _NPX_PATTERNS: list[tuple[re.Pattern[str], FailureCategory]] = [
-    (_NPM_ERROR_RE, FailureCategory.NPM_ERROR),
+    (NPM_ERROR_LINE_RE, FailureCategory.NPM_ERROR),
 ]
 
 
@@ -1550,7 +1556,7 @@ _CLASSIFY_PATTERNS: list[tuple[re.Pattern[str], FailureCategory]] = [
     (_PYTEST_INTERNALERROR_RE, FailureCategory.PYTEST_INTERNALERROR),
     (_TEST_FAILURE_TRAILING_RE, FailureCategory.TEST_FAILURE),
     (_TEST_FAILURE_LEADING_RE, FailureCategory.TEST_FAILURE),
-    (_NPM_ERROR_RE, FailureCategory.NPM_ERROR),
+    (NPM_ERROR_LINE_RE, FailureCategory.NPM_ERROR),
     (_FLOCK_ERROR_RE, FailureCategory.FLOCK_ERROR),
     (_TREE_SITTER_GENERATE_RE, FailureCategory.TREE_SITTER_GENERATE_ERROR),
 ]
