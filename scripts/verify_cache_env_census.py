@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
-from typing import TypeVar
+from typing import ClassVar, Protocol, TypeVar
 
 from _predicate_exit import EXIT_ERROR, EXIT_NOT_YET
 from orchestrator.config import LaneCommand, ModuleConfig, OrchestratorConfig
@@ -608,6 +608,91 @@ def _entry_baseline(name: str, head: str, lane: RunRecordStore, now: datetime) -
             f'(ended by {detect.ended_by})',
         )
     return Baseline(frozenset(failure.node for failure in detect.failures))
+
+
+# --- measuring one site (A7.15 row 46) -------------------------------------------
+
+
+@dataclass(frozen=True)
+class Switches:
+    """Which test-environment variables a run turns on; every run sets both explicitly."""
+
+    on: frozenset[Variable]
+
+    BOTH: ClassVar[Switches]
+
+    @classmethod
+    def alone(cls, variable: Variable) -> Switches:
+        return cls(frozenset({variable}))
+
+    @property
+    def env(self) -> dict[str, str]:
+        return {variable.env_name: '1' if variable in self.on else '0' for variable in Variable}
+
+
+Switches.BOTH = Switches(frozenset(Variable))
+
+
+@dataclass(frozen=True)
+class SiteRun:
+    """One run of a site: whether its session reached a verdict, the tests it named failing, and why it did not complete."""
+
+    completed: bool
+    failing: frozenset[str]
+    why: str = ''
+
+
+class SuiteRunner(Protocol):
+    async def run(self, site: Site, switches: Switches, tests: tuple[str, ...] | None) -> SiteRun:
+        """Run *site* with *switches*: whole when *tests* is None, else narrowed to *tests*."""
+        ...
+
+
+def _no_failures() -> dict[Variable, tuple[str, ...]]:
+    return {variable: () for variable in Variable}
+
+
+@dataclass(frozen=True)
+class SiteOutcome:
+    """What one site's measurement counts against each variable, the flakes it saw, or why it is not yet measured."""
+
+    failing: Mapping[Variable, tuple[str, ...]] = field(default_factory=_no_failures)
+    flakes: tuple[str, ...] = ()
+    not_yet: str | None = None
+
+
+async def measure_site(site: Site, baseline: Baseline | NotYet, runner: SuiteRunner) -> SiteOutcome:
+    """Row 46 on one site: run it whole with both variables on, re-run what newly failed, and attribute
+    what failed twice to the variable whose run alone reproduces it. Nothing is counted unreproduced (INV-3)."""
+    if isinstance(baseline, NotYet):
+        return SiteOutcome(not_yet=baseline.reason)
+    whole = await runner.run(site, Switches.BOTH, None)
+    if not whole.completed:
+        return SiteOutcome(not_yet=f'its whole run with both switches on did not complete: {whole.why}')
+    candidates = tuple(sorted(whole.failing - baseline.failing))
+    if not candidates:
+        return SiteOutcome()
+    rerun = await runner.run(site, Switches.BOTH, candidates)
+    if not rerun.completed:
+        return SiteOutcome(not_yet=f'the re-run of its new failures with both switches on did not complete: {rerun.why}')
+    confirmed = tuple(test for test in candidates if test in rerun.failing)
+    flakes = tuple(test for test in candidates if test not in rerun.failing)
+    failing = await _attributed(site, confirmed, runner) if confirmed else _no_failures()
+    return SiteOutcome(failing=failing, flakes=flakes)
+
+
+async def _attributed(site: Site, confirmed: tuple[str, ...], runner: SuiteRunner) -> dict[Variable, tuple[str, ...]]:
+    """Each variable's share of *confirmed*: what its alone-run named failing or could not clear; a test
+    neither alone-run reproduces needs both, so it counts against both."""
+    counted: dict[Variable, tuple[str, ...]] = {}
+    for variable in Variable:
+        alone = await runner.run(site, Switches.alone(variable), confirmed)
+        counted[variable] = tuple(test for test in confirmed if not alone.completed or test in alone.failing)
+    by_neither = {test for test in confirmed if not any(test in tests for tests in counted.values())}
+    return {
+        variable: tuple(test for test in confirmed if test in tests or test in by_neither)
+        for variable, tests in counted.items()
+    }
 
 
 def say(line: str) -> None:
