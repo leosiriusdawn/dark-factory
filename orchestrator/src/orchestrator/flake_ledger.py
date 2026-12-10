@@ -58,6 +58,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import sqlite3
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, fields, replace
@@ -66,7 +67,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final, Protocol
 
-from shared.elision import elide_middle_at_word
+from shared.elision import elide_middle_at_word, elision_marker
 from shared.project_layout import runs_db
 from shared.sqlite_column_migration import add_column_if_missing_sync
 from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
@@ -198,10 +199,42 @@ class EvidenceKind(StrEnum):
 FAILURE_REPORT_MAX_CHARS: Final = 4000
 
 
-def bounded_failure_report(text: str | None) -> str | None:
-    """*text* within ``FAILURE_REPORT_MAX_CHARS``, its middle elided at word boundaries
-    when longer; ``None`` stays ``None``."""
-    return None if text is None else elide_middle_at_word(text, FAILURE_REPORT_MAX_CHARS)
+_CAPTURED_OUTPUT_HEADER_RE: Final = re.compile(r'^-+ Captured .+ -+$', re.MULTILINE)
+
+
+def bounded_failure_report(text: object) -> str | None:
+    """*text* within ``FAILURE_REPORT_MAX_CHARS`` (see :func:`_traceback_first`);
+    ``None`` stays ``None``, and anything but text is dropped to ``None`` with a
+    warning, so a malformed report costs only itself."""
+    if text is None:
+        return None
+    if not isinstance(text, str):
+        logger.warning(
+            'flake_ledger: dropping a failure report that is a %s, not text', type(text).__name__,
+        )
+        return None
+    return _traceback_first(text)
+
+
+def _traceback_first(report: str) -> str:
+    """*report*, elided at word boundaries to ``FAILURE_REPORT_MAX_CHARS`` with its
+    traceback kept before its captured output: the captured output is middle-elided
+    into the room the traceback leaves, and a traceback over the bound on its own is
+    middle-elided, its captured output reduced to the counted marker."""
+    if len(report) <= FAILURE_REPORT_MAX_CHARS:
+        return report
+    header = _CAPTURED_OUTPUT_HEADER_RE.search(report)
+    if header is None:
+        return elide_middle_at_word(report, FAILURE_REPORT_MAX_CHARS)
+    traceback, captured = report[: header.start()], report[header.start() :]
+    captured_marker = elision_marker(len(captured))
+    room = FAILURE_REPORT_MAX_CHARS - len(traceback)
+    if room > len(captured_marker):
+        return traceback + elide_middle_at_word(captured, room)
+    return (
+        elide_middle_at_word(traceback, FAILURE_REPORT_MAX_CHARS - len(captured_marker))
+        + captured_marker
+    )
 
 
 @dataclass(frozen=True)

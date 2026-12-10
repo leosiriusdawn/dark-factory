@@ -445,6 +445,33 @@ def _oversized_report() -> str:
     )
 
 
+_INNERMOST_ERROR_LINES = 'E       AssertionError: expected 3 rows\nE       assert 4 == 3\n'
+
+
+def _traceback(frames: int) -> str:
+    """A pytest section's traceback through *frames* helper frames, its ``E`` lines last."""
+    return (
+        '____________________ test_one ____________________\n'
+        '\n'
+        '    def test_one(seeded_db):\n'
+        + 'tests/test_a.py:12: in helper\n' * frames
+        + '>       assert count_rows(seeded_db) == 3\n'
+        + _INNERMOST_ERROR_LINES
+        + '\n'
+        'tests/test_a.py:12: AssertionError\n'
+    )
+_LAST_CAPTURED_LINE = 'WARNING  db:db.py:40 the last captured line'
+
+
+def _captured_log(lines: int) -> str:
+    """A pytest captured-log block of *lines* log lines, ending with a distinct line."""
+    return (
+        '------------------------------ Captured log call ------------------------------\n'
+        + 'INFO     db:db.py:31 polling the seed table\n' * lines
+        + _LAST_CAPTURED_LINE
+    )
+
+
 class TestFailureEvidence:
     """Per-test failure evidence a suppression may carry (offline-lane PRD D6)."""
 
@@ -490,11 +517,56 @@ class TestFailureEvidence:
         report = _oversized_report()
         held = FailureEvidence(kind=EvidenceKind.failed, first_line='x', report=report).report
 
-        assert FAILURE_REPORT_MAX_CHARS == 4000
         assert held is not None
         assert held == elide_middle_at_word(report, FAILURE_REPORT_MAX_CHARS)
         assert held.startswith(_REPORT_FIRST_LINE)
         assert held.endswith(_REPORT_LAST_LINE)
+        assert len(held) <= FAILURE_REPORT_MAX_CHARS
+
+    def test_a_long_captured_log_is_elided_before_the_traceback(self) -> None:
+        from shared.elision import elide_middle_at_word
+
+        from orchestrator.flake_ledger import (
+            FAILURE_REPORT_MAX_CHARS,
+            EvidenceKind,
+            FailureEvidence,
+        )
+
+        traceback = _traceback(FAILURE_REPORT_MAX_CHARS // 60)
+        assert FAILURE_REPORT_MAX_CHARS // 2 < len(traceback) < FAILURE_REPORT_MAX_CHARS
+        captured = _captured_log(FAILURE_REPORT_MAX_CHARS // 40)
+        held = FailureEvidence(
+            kind=EvidenceKind.failed, first_line='x', report=traceback + captured,
+        ).report
+
+        assert held is not None
+        assert _INNERMOST_ERROR_LINES in held, 'the E lines survive a long captured log'
+        assert held == traceback + elide_middle_at_word(
+            captured, FAILURE_REPORT_MAX_CHARS - len(traceback),
+        )
+        assert held.endswith(_LAST_CAPTURED_LINE)
+        assert len(held) <= FAILURE_REPORT_MAX_CHARS
+
+    def test_a_traceback_over_the_bound_alone_is_middle_elided_and_its_log_counted_away(
+        self,
+    ) -> None:
+        from shared.elision import elision_marker
+
+        from orchestrator.flake_ledger import (
+            FAILURE_REPORT_MAX_CHARS,
+            EvidenceKind,
+            FailureEvidence,
+        )
+
+        traceback = _oversized_report() + '\n'
+        captured = _captured_log(10)
+        held = FailureEvidence(
+            kind=EvidenceKind.failed, first_line='x', report=traceback + captured,
+        ).report
+
+        assert held is not None
+        assert held.startswith(_REPORT_FIRST_LINE)
+        assert held.endswith(f'{_REPORT_LAST_LINE}\n{elision_marker(len(captured))}')
         assert len(held) <= FAILURE_REPORT_MAX_CHARS
 
 
@@ -884,6 +956,22 @@ class TestFlakeSuppressionFromWire:
         rt = flake_suppression_from_wire(d)
         assert rt is not None and rt.evidence is not None
         assert [e.report for e in rt.evidence.values()] == [None, None]
+
+    @pytest.mark.parametrize('bad_report', [12345, ['E   boom'], {'text': 'E   boom'}])
+    def test_a_non_text_wire_report_costs_only_that_report(self, caplog, bad_report) -> None:
+        from orchestrator.flake_ledger import flake_suppression_from_wire
+
+        s = self._evidenced()
+        assert s.evidence is not None
+        d = self._wire(s)
+        d['evidence']['a::t1']['report'] = bad_report
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.flake_ledger'):
+            rt = flake_suppression_from_wire(d)
+
+        assert rt is not None and rt.evidence is not None
+        assert rt.evidence == s.evidence, 'every entry survives, the bad one without its report'
+        assert self._warnings(caplog)
 
     def test_an_oversized_wire_report_comes_back_bounded(self) -> None:
         from shared.elision import elide_middle_at_word

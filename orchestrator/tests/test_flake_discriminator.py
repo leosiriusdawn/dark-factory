@@ -2353,27 +2353,28 @@ def _expected_evidence() -> dict:
     }
 
 
+def _confirm_evidence(
+    verify_module, tmp_path: Path, failing: VerifyResult, *,
+    rerun: AsyncMock | None = None, call_site: str = 'merge_gate',
+    materialize: bool = True,
+):
+    if materialize:
+        _materialize(tmp_path, 'orchestrator/tests/test_x.py')
+    rv = rerun if rerun is not None else AsyncMock(return_value=_result(True))
+    with patch.object(verify_module, 'run_verification', rv):
+        return asyncio.run(
+            verify_module.confirm_isolated_rerun_verdict(
+                tmp_path, _make_config(tmp_path), [_module_config('orchestrator')],
+                failing, call_site=call_site, role=_role_asked_at(call_site),
+            )
+        )
+
+
 class TestEveryVerdictNamingTestsCarriesFailureEvidence:
     """Every verdict that names tests carries each described test's failure kind
     and first line, parsed from the FAILING result rather than the re-run, so the
     recorder can hand it to the de-flake task. A test the parse cannot describe
     has no entry, and a verdict describing none carries ``None``."""
-
-    def _confirm(
-        self, verify_module, tmp_path: Path, failing: VerifyResult, *,
-        rerun: AsyncMock | None = None, call_site: str = 'merge_gate',
-        materialize: bool = True,
-    ):
-        if materialize:
-            _materialize(tmp_path, 'orchestrator/tests/test_x.py')
-        rv = rerun if rerun is not None else AsyncMock(return_value=_result(True))
-        with patch.object(verify_module, 'run_verification', rv):
-            return asyncio.run(
-                verify_module.confirm_isolated_rerun_verdict(
-                    tmp_path, _make_config(tmp_path), [_module_config('orchestrator')],
-                    failing, call_site=call_site, role=_role_asked_at(call_site),
-                )
-            )
 
     def test_passes_in_isolation_at_the_merge_gate_carries_the_evidence(
         self, tmp_path: Path,
@@ -2381,7 +2382,7 @@ class TestEveryVerdictNamingTestsCarriesFailureEvidence:
         from orchestrator import verify as verify_module
         from orchestrator.flake_ledger import FlakeVerdict
 
-        s = self._confirm(verify_module, tmp_path, _failing_result(EVIDENCE_TEST_OUTPUT))
+        s = _confirm_evidence(verify_module, tmp_path, _failing_result(EVIDENCE_TEST_OUTPUT))
 
         assert s.verdict is FlakeVerdict.passes_in_isolation, s
         assert s.evidence is not None, s
@@ -2397,7 +2398,7 @@ class TestEveryVerdictNamingTestsCarriesFailureEvidence:
             f'FAILED {FAILED_ID} - AssertionError: expected 4 rows\n'
             '1 failed in 1.00s\n',
         ))
-        s = self._confirm(
+        s = _confirm_evidence(
             verify_module, tmp_path, _failing_result(EVIDENCE_TEST_OUTPUT), rerun=rerun,
         )
 
@@ -2431,7 +2432,7 @@ class TestEveryVerdictNamingTestsCarriesFailureEvidence:
         rerun = AsyncMock(
             return_value=_result(True, category=arrange.get('rerun_category', '')),
         )
-        s = self._confirm(
+        s = _confirm_evidence(
             verify_module, tmp_path,
             _failing_result(EVIDENCE_TEST_OUTPUT, failing_leg_categories=legs),
             rerun=rerun, materialize=arrange.get('materialize', True),
@@ -2462,7 +2463,7 @@ class TestEveryVerdictNamingTestsCarriesFailureEvidence:
         from orchestrator import verify as verify_module
         from orchestrator.flake_ledger import FlakeVerdict
 
-        s = self._confirm(verify_module, tmp_path, _failing_result(**failing_kwargs))
+        s = _confirm_evidence(verify_module, tmp_path, _failing_result(**failing_kwargs))
 
         assert s.verdict is FlakeVerdict.unconfirmable, s
         assert s.unconfirmable_reason == reason, s
@@ -2473,7 +2474,7 @@ class TestEveryVerdictNamingTestsCarriesFailureEvidence:
         from orchestrator import verify as verify_module
         from orchestrator.flake_ledger import FlakeVerdict
 
-        s = self._confirm(
+        s = _confirm_evidence(
             verify_module, tmp_path, _failing_result(EVIDENCE_TEST_OUTPUT),
             rerun=AsyncMock(side_effect=RuntimeError('boom')),
         )
@@ -2487,7 +2488,7 @@ class TestEveryVerdictNamingTestsCarriesFailureEvidence:
         from orchestrator import verify as verify_module
         from orchestrator.flake_ledger import FlakeCallSite, FlakeVerdict
 
-        s = self._confirm(
+        s = _confirm_evidence(
             verify_module, tmp_path, _failing_result(EVIDENCE_TEST_OUTPUT),
             call_site='main_probe',
         )
@@ -2503,7 +2504,7 @@ class TestEveryVerdictNamingTestsCarriesFailureEvidence:
         from orchestrator import verify as verify_module
         from orchestrator.flake_ledger import FlakeVerdict
 
-        s = self._confirm(verify_module, tmp_path, _failing_result(TEST_OUTPUT))
+        s = _confirm_evidence(verify_module, tmp_path, _failing_result(TEST_OUTPUT))
 
         assert s.verdict is FlakeVerdict.passes_in_isolation, s
         assert s.evidence is None, s.evidence
@@ -2517,7 +2518,7 @@ class TestEveryVerdictNamingTestsCarriesFailureEvidence:
             f'FAILED {SECOND_FAILED_ID}\n'
             '2 failed, 21081 passed in 1500.00s\n'
         )
-        s = self._confirm(verify_module, tmp_path, _failing_result(mixed))
+        s = _confirm_evidence(verify_module, tmp_path, _failing_result(mixed))
 
         assert s.verdict is FlakeVerdict.passes_in_isolation, s
         assert s.test_ids == (FAILED_ID, SECOND_FAILED_ID), s.test_ids
@@ -2538,7 +2539,7 @@ class TestEveryVerdictNamingTestsCarriesFailureEvidence:
             f'ERROR {FAILED_ID} - RuntimeError: a later teardown line\n'
             '1 failed, 2 errors, 21080 passed in 1500.00s\n'
         )
-        s = self._confirm(verify_module, tmp_path, _failing_result(undescribed_then_described))
+        s = _confirm_evidence(verify_module, tmp_path, _failing_result(undescribed_then_described))
 
         assert s.verdict is FlakeVerdict.passes_in_isolation, s
         assert s.test_ids == (FAILED_ID,), s.test_ids
@@ -2559,7 +2560,7 @@ class TestEveryVerdictNamingTestsCarriesFailureEvidence:
             ),
             patch.object(verify_module, 'logger') as mock_logger,
         ):
-            s = self._confirm(verify_module, tmp_path, _failing_result(EVIDENCE_TEST_OUTPUT))
+            s = _confirm_evidence(verify_module, tmp_path, _failing_result(EVIDENCE_TEST_OUTPUT))
 
         assert s.verdict is FlakeVerdict.passes_in_isolation, s
         assert s.test_ids == (FAILED_ID, SECOND_FAILED_ID), s.test_ids
@@ -2580,7 +2581,7 @@ class TestEveryVerdictNamingTestsCarriesFailureEvidence:
             ),
             patch.object(verify_module, 'logger') as mock_logger,
         ):
-            s = self._confirm(verify_module, tmp_path, _failing_result(mass + '12 errors\n'))
+            s = _confirm_evidence(verify_module, tmp_path, _failing_result(mass + '12 errors\n'))
 
         assert s.test_ids == tuple(ids), s.test_ids
         (line,) = [
@@ -2635,12 +2636,15 @@ def _sections_by_node_id(test_output: str) -> dict[str, str]:
     }
 
 
+_OVERSIZED_FIRST_LINE = '    def test_y(seeded_db):'
+_OVERSIZED_ERROR_LINE = 'E       AssertionError: expected 3 rows'
+_OVERSIZED_LAST_LINE = 'WARNING  orchestrator.db:db.py:40 the last captured line'
+
+
 class TestEvidenceCarriesTheFailingRunsPytestReport:
     """Each evidence entry carries its test's own FAILURES/ERRORS section from the
     FAILING output, taken from the same parsed failure its kind and first line come
     from, bounded by ``FAILURE_REPORT_MAX_CHARS``."""
-
-    _confirm = TestEveryVerdictNamingTestsCarriesFailureEvidence._confirm
 
     @staticmethod
     def _without_reports(evidence) -> dict:
@@ -2661,7 +2665,7 @@ class TestEvidenceCarriesTheFailingRunsPytestReport:
         from orchestrator import verify as verify_module
         from orchestrator.flake_ledger import FlakeVerdict
 
-        s = self._confirm(
+        s = _confirm_evidence(
             verify_module, tmp_path, _failing_result(SECTIONED_EVIDENCE_TEST_OUTPUT),
         )
 
@@ -2697,7 +2701,7 @@ class TestEvidenceCarriesTheFailingRunsPytestReport:
         from orchestrator import verify as verify_module
         from orchestrator.flake_ledger import FlakeVerdict
 
-        s = self._confirm(
+        s = _confirm_evidence(
             verify_module, tmp_path, _failing_result(SECTIONED_EVIDENCE_TEST_OUTPUT),
             rerun=rerun,
         )
@@ -2737,7 +2741,7 @@ class TestEvidenceCarriesTheFailingRunsPytestReport:
             f'ERROR {FAILED_ID} - RuntimeError: teardown broke\n'
             '1 failed, 1 error, 21080 passed in 1500.00s\n'
         )
-        s = self._confirm(verify_module, tmp_path, _failing_result(output))
+        s = _confirm_evidence(verify_module, tmp_path, _failing_result(output))
 
         assert s.verdict is FlakeVerdict.passes_in_isolation, s
         assert s.evidence is not None, s
@@ -2750,40 +2754,67 @@ class TestEvidenceCarriesTheFailingRunsPytestReport:
         assert error_section in entry.report
         assert 'connecting to the fixture database' not in entry.report
 
-    def test_an_oversized_section_is_bounded_and_keeps_its_first_and_last_lines(
-        self, tmp_path: Path,
-    ) -> None:
-        from orchestrator import verify as verify_module
+    @staticmethod
+    def _oversized_output(traceback_frames: int, captured_lines: int) -> str:
         from orchestrator.flake_ledger import FAILURE_REPORT_MAX_CHARS
 
-        first_line = '    def test_y(seeded_db):'
-        last_line = 'WARNING  orchestrator.db:db.py:40 the last captured line'
         output = (
             '=================================== FAILURES ===================================\n'
             '____________________________________ test_y ____________________________________\n'
-            f'\n{first_line}\n'
-            + 'orchestrator/tests/test_x.py:12: in helper\n' * (FAILURE_REPORT_MAX_CHARS // 20)
-            + 'E       AssertionError: expected 3 rows\n'
+            f'\n{_OVERSIZED_FIRST_LINE}\n'
+            + 'orchestrator/tests/test_x.py:12: in helper\n' * traceback_frames
+            + f'{_OVERSIZED_ERROR_LINE}\n'
             '------------------------------ Captured log call -------------------------------\n'
-            f'{last_line}\n'
+            + 'INFO     orchestrator.db:db.py:31 polling the seed table\n' * captured_lines
+            + f'{_OVERSIZED_LAST_LINE}\n'
             '=========================== short test summary info ============================\n'
             f'FAILED {FAILED_ID} - AssertionError: expected 3 rows\n'
             '1 failed, 21081 passed in 1500.00s\n'
         )
         assert len(_sections_by_node_id(output)[FAILED_ID]) > FAILURE_REPORT_MAX_CHARS
+        return output
 
-        s = self._confirm(verify_module, tmp_path, _failing_result(output))
+    def test_an_oversized_traceback_keeps_its_first_line_and_its_error(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FAILURE_REPORT_MAX_CHARS
+
+        output = self._oversized_output(FAILURE_REPORT_MAX_CHARS // 20, 1)
+
+        s = _confirm_evidence(verify_module, tmp_path, _failing_result(output))
 
         assert s.evidence is not None, s
         report = s.evidence[FAILED_ID].report or ''
         assert len(report) <= FAILURE_REPORT_MAX_CHARS
-        assert report.lstrip('\n').startswith(first_line)
-        assert report.rstrip('\n').endswith(last_line)
+        assert report.lstrip('\n').startswith(_OVERSIZED_FIRST_LINE)
+        assert _OVERSIZED_ERROR_LINE in report
+        assert _OVERSIZED_LAST_LINE not in report
+
+    def test_a_long_captured_log_keeps_the_whole_traceback_before_it(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FAILURE_REPORT_MAX_CHARS
+
+        output = self._oversized_output(FAILURE_REPORT_MAX_CHARS // 70, FAILURE_REPORT_MAX_CHARS // 40)
+        section = _sections_by_node_id(output)[FAILED_ID]
+        traceback = section[: section.index('---------- Captured log call')]
+        assert FAILURE_REPORT_MAX_CHARS // 2 < len(traceback) < FAILURE_REPORT_MAX_CHARS
+
+        s = _confirm_evidence(verify_module, tmp_path, _failing_result(output))
+
+        assert s.evidence is not None, s
+        report = s.evidence[FAILED_ID].report or ''
+        assert len(report) <= FAILURE_REPORT_MAX_CHARS
+        assert report.startswith(traceback)
+        assert _OVERSIZED_ERROR_LINE in report
+        assert report.rstrip('\n').endswith(_OVERSIZED_LAST_LINE)
 
     def test_summary_lines_without_sections_carry_no_report(self, tmp_path: Path) -> None:
         from orchestrator import verify as verify_module
 
-        s = self._confirm(verify_module, tmp_path, _failing_result(EVIDENCE_TEST_OUTPUT))
+        s = _confirm_evidence(verify_module, tmp_path, _failing_result(EVIDENCE_TEST_OUTPUT))
 
         assert s.evidence is not None, s
         assert [e.report for e in s.evidence.values()] == [None, None]
