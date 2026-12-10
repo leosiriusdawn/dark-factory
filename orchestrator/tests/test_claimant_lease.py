@@ -469,6 +469,47 @@ class TestALateStampOnAWorkflowOwnedTask:
         assert rows.writes[-1] == ('t', _STAMP)
         assert rows.rows['t'] == _STAMP
 
+    @pytest.mark.defect('followup:10941:767341d8e8fdc629')
+    @virtual_clock_test
+    async def test_a_late_stamp_seen_by_a_reconcile_cancelled_mid_clear_is_still_overridden(self):
+        rows, owned = FakeClaimantRows(), _Owned()
+        lease = _lease(rows, owned, call_timeout_secs=20.0)
+        release_t = asyncio.Event()
+        rows.write_hook = _strand_the_first_write('t', release_t)
+        try:
+            owned.set(held={'t', 'u'})
+            await lease.reconcile()
+            owned.set(held={'u'}, by_workflow={'t'})
+            await lease.reconcile()
+            owned.workflows['t'] = _WORKFLOW
+            rows.rows['t'] = dict(_WORKFLOW_STAMP)
+        finally:
+            release_t.set()
+        await _yield_until(lambda: rows.rows.get('t', {}).get('claimant_run_id') == _IDENTITY)
+        assert rows.rows['u'] == _STAMP
+
+        clear_stranded, release_u = asyncio.Event(), asyncio.Event()
+
+        async def strand_the_clear(task_id: str) -> None:
+            if task_id == 'u':
+                clear_stranded.set()
+                await ignore_cancels_until(release_u)
+
+        rows.write_hook = strand_the_clear
+        owned.set(by_workflow={'t'})
+        cancelled_reconcile = asyncio.create_task(lease.reconcile())
+        try:
+            await clear_stranded.wait()
+            cancelled_reconcile.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled_reconcile
+        finally:
+            release_u.set()
+
+        await lease.reconcile()
+
+        assert rows.rows['t'] == _WORKFLOW_STAMP
+
 
 class TestRefresh:
     @pytest.mark.asyncio

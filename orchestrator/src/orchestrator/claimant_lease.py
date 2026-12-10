@@ -176,8 +176,8 @@ class ClaimantLease:
             for task_id in released:
                 del self._claims[task_id]
             finished = self._forget_finished_stamps()
-            await self._for_each(sorted(released | (finished.keys() - ownership.held)), self._clear)
             self._record_workflow_claims(ownership.by_workflow, finished)
+            await self._for_each(sorted(released | (finished.keys() - ownership.held)), self._clear)
             overridden = sorted(
                 task_id for task_id in ownership.by_workflow
                 if self._claims.get(task_id) is _Claim.OVERRIDDEN and task_id not in self._stamps_in_flight
