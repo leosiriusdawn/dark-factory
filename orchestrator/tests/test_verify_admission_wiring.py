@@ -91,6 +91,51 @@ class TestVerifyAdmissionAcquireWiring:
 
     @pytest.mark.real_verify_admission
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("code_default_config")
+    async def test_the_slot_is_released_before_the_test_legs_capture_directory_is_removed(self, tmp_path):
+        test_capture_dirs: list = []
+        at_release: list = []
+
+        @contextlib.contextmanager
+        def fake_acquire(role, *, slots_dir, n, wait=True):
+            try:
+                yield True
+            finally:
+                at_release.append([d.exists() for d in test_capture_dirs])
+
+        async def spy_run_cmd(cmd, cwd, timeout, env=None, log_path=None, **kwargs):
+            if admission_leg_for_cmd(cmd) == 'test':
+                test_capture_dirs.append(kwargs['capture'].directory)
+            return 0, '', False
+
+        config = OrchestratorConfig(
+            verify_admission_slots_dir=str(tmp_path / 'slots'),
+            verify_admission_task_slots=1,
+        )
+        worktree = tmp_path / 'wt'
+        worktree.mkdir()
+
+        with patch('orchestrator.verify.acquire_task_slot', side_effect=fake_acquire), \
+                patch('orchestrator.verify._run_cmd', side_effect=spy_run_cmd):
+            await run_verification(
+                worktree=worktree,
+                config=config,
+                module_config=admission_module_config(),
+                role='task',
+                attempt_id=None,
+            )
+
+        assert at_release == [[True]], (
+            'the admission slot must be released before the leg\'s capture teardown, whose '
+            '`rm -rf` child (verify_command_resources.py::allocate_command_capture -> '
+            f'tree_removal.py::remove_tree) is not the command\'s; got {at_release!r}'
+        )
+        assert [d.exists() for d in test_capture_dirs] == [False], (
+            'the test leg\'s capture directory must be removed once run_verification returns'
+        )
+
+    @pytest.mark.real_verify_admission
+    @pytest.mark.asyncio
     async def test_disabled_no_acquire_no_dir_byte_identical_cmd(self, tmp_path):
         captured_cmds: list[str] = []
 
