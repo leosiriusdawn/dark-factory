@@ -550,6 +550,17 @@ def escapes_reader_root(path: str) -> bool:
     return posixpath.isabs(path) or path == '..' or path.startswith('../')
 
 
+def _resolved_target_paths(cmd: VerifyCmd) -> list[str]:
+    """*cmd*'s targets as normalised worktree-root-relative paths, each stripped of its ``::`` node id.
+
+    Each target is joined onto the command's effective cwd, so an absolute
+    target stays absolute; callers refuse such a path with
+    :func:`escapes_reader_root`.
+    """
+    cwd = posixpath.normpath(cmd.cwd_rel or '.')
+    return [posixpath.normpath(posixpath.join(cwd, target.split('::')[0])) for target in cmd.targets]
+
+
 def pytest_config_path_for_command(
     cmd: VerifyCmd,
     worktree_reader: Callable[[str], str | None],
@@ -600,7 +611,7 @@ def pytest_config_path_for_command(
     if any(_names_a_config_file(flag) for flag in cmd.base_flags):
         return None
     cwd = posixpath.normpath(cmd.cwd_rel or '.')
-    paths = [posixpath.normpath(posixpath.join(cwd, target.split('::')[0])) for target in cmd.targets]
+    paths = _resolved_target_paths(cmd)
     if escapes_reader_root(cwd) or any(escapes_reader_root(path) for path in paths):
         return None
     start_dirs = [
@@ -779,11 +790,7 @@ def widen_fallback_for_marker_deselection(
     # *worktree_reader* reads worktree-root-relative paths. Resolve before
     # probing, and reuse the resolved list in the reason so an operator sees the
     # same paths the rest of the plan record uses.
-    cwd_rel = parsed.cwd_rel
-    resolved = [
-        t if not cwd_rel or cwd_rel == '.' else f'{cwd_rel}/{t}'
-        for t in parsed.targets
-    ]
+    resolved = [_root_relative(parsed.cwd_rel, target) for target in parsed.targets]
     deselecting = deselecting_expression_for_command(
         fallback.test_command, resolved, worktree_reader,
     )
@@ -806,7 +813,7 @@ def _derive_module_runs(
     worktree_reader: Callable[[str], str | None],
     role: Literal['merge', 'task'] = 'task',
     *,
-    list_pkg_tests: Callable[[str], list[str]] | None = None,
+    list_py_under: Callable[[str], list[str]] | None = None,
 ) -> list[PlannedRun]:
     """Derive one ModuleConfig's PlannedRuns — one per (module, tool) slot.
 
@@ -828,8 +835,10 @@ def _derive_module_runs(
     the task-role pytest floor's policy fork. At ``role == 'task'``, ANY
     touched SOURCE/STRUCTURAL file under the prefix fires the floor — whether
     or not collectable test files were touched in the same diff — and the
-    floor runs those touched tests plus the owning module's whole-tree guard
-    family (:func:`_task_role_production_pytest_run`). Only a test-tree-ONLY
+    floor runs those touched tests plus the whole-tree guard family under the
+    paths the module's own test_command collects (:func:`_collection_roots`,
+    :func:`_task_role_production_pytest_run`; docs/task-role-pytest-floor.md).
+    Only a test-tree-ONLY
     diff keeps plain FILE_SCOPED selection (R3's
     "touched-test-only diffs keep file-scoped selection"). ``role ==
     'merge'`` is unchanged in every cell (R4): it keeps the legacy
@@ -998,7 +1007,7 @@ def _derive_module_runs(
         elif role == 'task' and production_trigger is not None:
             runs.append(_task_role_production_pytest_run(
                 mc.prefix, mc.test_command, production_trigger, collectable_tests,
-                whole_tree_guard_family(mc.prefix, list_pkg_tests, worktree_reader),
+                whole_tree_guard_family(_collection_roots(mc), list_py_under, worktree_reader),
                 worktree_reader,
             ))
         elif collectable_tests:
@@ -1044,23 +1053,41 @@ def _derive_module_runs(
     return runs
 
 
+def _collection_roots(mc: ModuleConfig) -> tuple[str, ...]:
+    """The worktree-root-relative paths *mc*'s test_command collects, else ``<prefix>/tests``."""
+    convention = (f'{mc.prefix}/tests',)
+    if not mc.test_command:
+        return convention
+    parsed = parse_config_command(mc.test_command)
+    if parsed.tool is not ToolKind.PYTEST or parsed.raw is not None or not parsed.targets:
+        return convention
+    return tuple(dict.fromkeys(
+        path for path in _resolved_target_paths(parsed)
+        if path != '.' and not escapes_reader_root(path)
+    ))
+
+
 def whole_tree_guard_family(
-    prefix: str,
-    list_pkg_tests: Callable[[str], list[str]] | None,
+    roots: tuple[str, ...],
+    list_py_under: Callable[[str], list[str]] | None,
     worktree_reader: Callable[[str], str | None],
 ) -> tuple[str, ...]:
-    """*prefix*'s collectable tests that :func:`is_whole_tree_guard_module` admits, sorted.
+    """The collectable tests at or under *roots* that :func:`is_whole_tree_guard_module` admits, sorted and deduplicated.
 
+    A root may be a directory or a single file. *list_py_under* maps each root
+    to candidate worktree-root-relative ``.py`` files at or under it; it may
+    pre-filter them (the narrow gate's lister keeps only the files a module
+    owns), because this function itself keeps only collectable guards.
     Only a listed file whose content marks it a guard is classified, so a
     touched test outside the family is classified once, by the diff alone.
-    ``()`` when no *list_pkg_tests* seam was supplied: nothing can be enumerated.
+    ``()`` when no *list_py_under* seam was supplied: nothing can be enumerated.
     """
-    if list_pkg_tests is None:
+    if list_py_under is None:
         return ()
-    return tuple(sorted(
-        path for path in list_pkg_tests(prefix)
+    return tuple(sorted({
+        path for root in roots for path in list_py_under(root)
         if is_whole_tree_guard_module(worktree_reader(path)) and is_collectable_test_file(path)
-    ))
+    }))
 
 
 def _task_role_production_pytest_run(
@@ -2065,7 +2092,7 @@ def derive_verify_plan(
     worktree_reader: Callable[[str], str | None],
     role: Literal['merge', 'task'] = 'task',
     *,
-    list_pkg_tests: Callable[[str], list[str]] | None = None,
+    list_py_under: Callable[[str], list[str]] | None = None,
     fallback_test_floor: bool = True,
     screen: TaskScreen | None = None,
 ) -> VerifyPlan:
@@ -2098,12 +2125,11 @@ def derive_verify_plan(
     the consumer tests of a touched behavioural artifact join its pytest slot
     (:func:`_with_consumer_tests`) — except when the diff's source is owned by
     no passed module (:func:`_source_owned_by_no_module`), which keeps every
-    module at its 'no files under prefix' run for the caller's full fan-out. *list_pkg_tests*
-    (same contract as :func:`reverse_dependent_test_targets`' seam: a module
-    prefix to the worktree-root-relative ``.py`` files under its tests tree,
-    collectable or not) is how the task-role floor enumerates a module's
-    whole-tree guard family; without it that floor stays the owning-module
-    full suite.
+    module at its 'no files under prefix' run for the caller's full fan-out. *list_py_under*
+    (a worktree-root-relative path to the root-relative ``.py`` files at or
+    under it, collectable or not) is how the task-role floor enumerates a
+    module's whole-tree guard family; without it that floor stays the
+    owning-module full suite.
 
     Fallback branch (*module_configs* empty): a single synthetic
     ``'__fallback__'`` module is derived from *config*'s global commands via
@@ -2186,7 +2212,7 @@ def derive_verify_plan(
                     _with_consumer_tests(
                         _derive_module_runs(
                             mc, existing_files, worktree_reader, role=role,
-                            list_pkg_tests=list_pkg_tests,
+                            list_py_under=list_py_under,
                         ),
                         mc, demand.get(mc.prefix), worktree_reader,
                     ),

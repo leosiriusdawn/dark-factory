@@ -84,8 +84,8 @@ CONTENTS = {
 }
 
 
-def list_pkg_tests(prefix: str) -> list[str]:
-    if prefix != 'orchestrator':
+def list_py_under(path: str) -> list[str]:
+    if path != 'orchestrator/tests':
         return []
     return sorted({TOUCHED_TEST, *GUARD_FAMILY, BYSTANDER})
 
@@ -93,7 +93,7 @@ def list_pkg_tests(prefix: str) -> list[str]:
 def task_plan(files: list[str], modules: list[ModuleConfig] | None = None, **kwargs: Any) -> VerifyPlan:
     return derive_verify_plan(
         files, [ARTIFACT_ORCH_MC] if modules is None else modules, kwargs.pop('config', None), CONTENTS.get,
-        role='task', list_pkg_tests=kwargs.pop('list_pkg_tests', list_pkg_tests), **kwargs,
+        role='task', list_py_under=kwargs.pop('list_py_under', list_py_under), **kwargs,
     )
 
 
@@ -123,7 +123,7 @@ SCENARIOS: dict[str, VerifyPlan] = {
     'production_touching_a_guard': task_plan([SOURCE, GUARD_A]),
     'test_only': task_plan([TOUCHED_TEST]),
     'conftest': task_plan(['orchestrator/tests/conftest.py', SOURCE]),
-    'no_guard_family': task_plan([SOURCE, TOUCHED_TEST], list_pkg_tests=None),
+    'no_guard_family': task_plan([SOURCE, TOUCHED_TEST], list_py_under=None),
     'screened': screened_plan(),
     'consumers_with_floor': task_plan([SOURCE, UNBLOCK_SKILL]),
     'consumers_only': task_plan([UNBLOCK_SKILL]),

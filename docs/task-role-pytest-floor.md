@@ -22,6 +22,19 @@ every test module whose module-level `pytestmark` carries the
 `shared/src/shared/whole_tree_guard_family.py`:
 `::is_whole_tree_guard_module` decides it.
 
+A module's family is drawn from every path its own test_command collects: the
+pytest targets, resolved against the command's working directory, or
+`<prefix>/tests` when the command names none. So the family is drawn from the
+paths the module's own test_command names, and the scripts leg's family spans
+both scripts/tests and tests/scripts. Two cases reach past what that command
+collects: a command naming no target falls back to the `<prefix>/tests`
+convention, while pytest itself collects from its testpaths or rootdir; and a
+`file.py::node` target contributes the whole file, not only the named node. The enumeration's home is
+`orchestrator/src/orchestrator/verify_plan.py::whole_tree_guard_family`. The
+narrow merge gate (docs/narrow-merge-gate.md) still enumerates each module from
+its own prefix: it runs every module, so it already runs the tests/scripts
+guards under the tests/scripts leg.
+
 Enrolment sets no timeout; the per-test ceiling is a separate axis, sized by
 need. A member that sweeps a tree carries the sweep ceiling,
 `shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT`.
@@ -39,17 +52,9 @@ The full-suite floor survives as the fallback in two cases:
 
 Its reason then ends ` — not narrowed: <why>`.
 
-Known gap: a module's family is enumerated from `<prefix>/tests` only, so the
-scripts leg's family is scripts/tests alone. Until task 8402 gave scripts/tests
-a family, a scripts/ diff fell back to the full scripts suite, tests/scripts
-included; now the marked tests/scripts guards do not run at task role for it,
-so for that leg this is a coverage regression, caught only at the merge gate.
-Task 8503 owns the fix;
-`tests/scripts/test_task_role_floor_narrows_every_leg.py::test_the_scripts_floor_runs_the_tests_scripts_guards`
-is a strict xfail that turns red when it lands. Two of those tests/scripts
-guards, the atomic-write renamer guard and the repo-wide guard-family census,
-now run at every task-role verify as merge screen checks in
-`scripts/merge_screen.yaml` (task 12420), so for them the gap is closed.
+The merge screen checks the tests/scripts module owns (task 12420) still run in
+that module's own slot, so a scripts production diff runs those few modules in
+both legs.
 
 Known gap: task 5654 moved the whole-tree gates out of shared/tests, scripts/tests
 and tests/scripts into tests/repo_guards. While they lived in shared/tests they
@@ -57,9 +62,9 @@ were shared family members, so a shared-only production diff ran them at task
 role. Now they belong to no member's family, and a task-role leg runs only the
 touched tests plus its own family, so no production diff runs them at task role.
 They still run at every merge gate: tests/repo_guards declares
-`verify_cache: never`, and `merge_verify_breadth: full` runs every module. This
-is distinct from task 8503's gap, which concerns enumerating a family across
-directories. The follow-up to plan the tests/repo_guards leg on task-role
+`verify_cache: never`, and `merge_verify_breadth: full` runs every module. No
+other module's test_command collects tests/repo_guards, so enumerating a family
+by collection does not reach it. The follow-up to plan the tests/repo_guards leg on task-role
 production diffs was filed by task 5654.
 
 Merge role is unchanged. Under `merge_verify_breadth: full` the merge gate still
@@ -86,7 +91,8 @@ runs the full suite.
   `tests/scripts/test_task_role_floor_narrows_every_leg.py` derives the
   task-role plan of the orchestrator, shared, fused-memory and scripts legs
   from the real module configs, and pins that none of them falls back to the
-  full suite.
+  full suite. The scripts leg's narrowed selection is pinned to include
+  tests/scripts guards as well as scripts/tests ones.
 - **Coverage stays monotone in the diff.** A co-committed test only adds a
   target. That is the property task 3294 restored.
 

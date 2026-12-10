@@ -857,7 +857,7 @@ def _selection_result(**overrides: Any) -> VerifyResult:
     plan = derive_verify_plan(
         [_ALPHA_SOURCE, _TOUCHED_TEST, 'gamma/tests/test_g.py'], [_NARROWED, _SIBLING, _REPLAYED], None,
         _SELECTION_TREE.get, role='task',
-        list_pkg_tests=lambda prefix: sorted(_SELECTION_TREE) if prefix == 'alpha' else [],
+        list_py_under=lambda path: sorted(_SELECTION_TREE) if path == 'alpha/tests' else [],
     )
     units = (
         module_leg_unit('alpha', 'test', 0),

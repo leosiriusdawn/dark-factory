@@ -182,6 +182,43 @@ class TestRoleBreadthExecutionGoldens:
         )
 
     @pytest.mark.asyncio
+    async def test_task_role_family_spans_every_directory_the_test_command_collects(
+        self, tmp_path: Path,
+    ):
+        """Task 8503: through the real worktree lister, a scripts-shaped
+        module's family includes the guards under BOTH of its collected
+        directories, and no unmarked test joins it."""
+        guard_source = 'import pytest\npytestmark = pytest.mark.whole_tree_guard\n\ndef test_g():\n    pass\n'
+        tree = {
+            'scripts/tests/test_s_guard.py': guard_source,
+            'tests/scripts/test_t_guard.py': guard_source,
+            'tests/scripts/test_t_plain.py': 'def test_plain():\n    pass\n',
+            'scripts/tool.py': 'def tool():\n    return 1\n',
+        }
+        for relative, content in tree.items():
+            path = tmp_path / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        mc = ModuleConfig(
+            prefix='scripts',
+            test_command='uv run --project shared pytest tests/scripts/ scripts/tests/',
+        )
+        config = OrchestratorConfig(project_root=tmp_path)
+        config._module_configs = {'scripts': mc}
+
+        mock_run_verification = _run_verification_spy()
+        with patch.object(verify, 'run_verification', new=mock_run_verification):
+            result = await run_scoped_verification(
+                tmp_path, config, [mc], task_files=['scripts/tool.py'], role='task',
+            )
+
+        assert result.passed
+        (executed,) = _executed_module_configs(mock_run_verification)
+        assert executed.test_command is not None
+        targets = parse_config_command(executed.test_command).targets
+        assert sorted(targets) == ['scripts/tests/test_s_guard.py', 'tests/scripts/test_t_guard.py'], targets
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize('role', ['task', 'merge'])
     async def test_docs_only_diff_zero_run_verification_calls(
         self, tmp_path: Path, role: Literal['task', 'merge'],
@@ -574,7 +611,7 @@ class TestTaskRoleMixedDiffNarrowedExecution:
         """(c) The narrowed run is the owning module's OWN command scoped to the
         touched test plus the guard module, and every target is a FILE.
 
-        Pure — fake ``worktree_reader``/``list_pkg_tests`` seams, no tmp_path,
+        Pure — fake ``worktree_reader``/``list_py_under`` seams, no tmp_path,
         no subprocess, no mocking.
 
         Anti-tautology: before task 7253 this same diff took the task-3294
@@ -588,14 +625,14 @@ class TestTaskRoleMixedDiffNarrowedExecution:
             _TREE_GUARD_PATH: _TREE_GUARD_CONTENT,
         }
 
-        def list_pkg_tests(prefix: str) -> list[str]:
-            if prefix != 'orchestrator':
+        def list_py_under(path: str) -> list[str]:
+            if path != 'orchestrator/tests':
                 return []
             return [_TOUCHED_TEST_PATH, _TREE_GUARD_PATH, 'orchestrator/tests/test_bystander.py']
 
         plan = derive_verify_plan(
             _MIXED_3033_DIFF, [mc], None, contents.get, role='task',
-            list_pkg_tests=list_pkg_tests,
+            list_py_under=list_py_under,
         )
         run = next(
             (

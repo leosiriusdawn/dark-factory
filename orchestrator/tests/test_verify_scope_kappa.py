@@ -266,7 +266,7 @@ class TestModuleConfigPlanAuthority:
         # does, so the family really is found empty rather than unlisted.
         expected_plan = verify_plan.derive_verify_plan(
             existing_files, module_configs, config, _real_worktree_reader(tmp_path),
-            list_pkg_tests=lambda pkg: ['mymod/tests/test_thing.py'] if pkg == 'mymod' else [],
+            list_py_under=lambda path: ['mymod/tests/test_thing.py'] if path == 'mymod/tests' else [],
         )
 
         executed = _executed_module_configs(mock_run_verification)

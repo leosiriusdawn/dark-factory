@@ -13,6 +13,7 @@ import json
 import logging
 import math
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -10029,21 +10030,31 @@ def _worktree_reader(
     return _read
 
 
-def _worktree_pkg_test_lister(worktree: Path) -> Callable[[str], list[str]]:
-    """Build a ``verify_plan`` ``list_pkg_tests`` seam bound to *worktree*.
+def worktree_py_lister(worktree: Path) -> Callable[[str], list[str]]:
+    """Build ``derive_verify_plan``'s ``list_py_under`` seam bound to *worktree*.
 
-    Maps a module prefix to every ``.py`` file under ``worktree/<pkg>/tests``
-    as worktree-relative POSIX paths. Which of them pytest can collect is the
-    consumer's decision, made in ``verify_plan``: the reverse-dependency
-    widening and ``derive_verify_plan``'s task-role whole-tree guard-family
-    enumeration.
+    Maps a worktree-root-relative path to the ``.py`` files at or under it, as
+    worktree-relative POSIX paths; a path that escapes the worktree
+    (``orchestrator/src/orchestrator/verify_plan.py::escapes_reader_root``)
+    maps to ``[]``. Which of them pytest can collect is the consumer's
+    decision, made in ``verify_plan``.
     """
-    def _list(pkg: str) -> list[str]:
-        tests_dir = worktree / pkg / 'tests'
-        if not tests_dir.is_dir():
+    def _list(path: str) -> list[str]:
+        if verify_plan.escapes_reader_root(posixpath.normpath(path)):
             return []
-        return [p.relative_to(worktree).as_posix() for p in tests_dir.rglob('*.py')]
+        target = worktree / path
+        if target.is_file():
+            return [posixpath.normpath(path)] if path.endswith('.py') else []
+        if not target.is_dir():
+            return []
+        return [p.relative_to(worktree).as_posix() for p in target.rglob('*.py')]
     return _list
+
+
+def _worktree_pkg_test_lister(worktree: Path) -> Callable[[str], list[str]]:
+    """Build ``reverse_dependent_test_targets``' ``list_pkg_tests`` seam: a module prefix to the ``.py`` files under ``worktree/<pkg>/tests``."""
+    py_under = worktree_py_lister(worktree)
+    return lambda pkg: py_under(f'{pkg}/tests')
 
 
 # A PlannedRun renders into its leg's ModuleConfig attribute,
@@ -11167,7 +11178,7 @@ async def _run_scoped_verification_body(
                 plan = verify_plan.derive_verify_plan(
                     existing_files, module_configs, config,
                     _worktree_reader(worktree, cache=_content_cache), role=role,
-                    list_pkg_tests=_worktree_pkg_test_lister(worktree),
+                    list_py_under=worktree_py_lister(worktree),
                     screen=screen,
                 )
                 scoped = _executed_module_configs_from_plan(module_configs, plan)

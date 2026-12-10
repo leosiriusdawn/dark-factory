@@ -2061,7 +2061,7 @@ class TestDeriveModuleRunsWidensOnFullDeselection:
     def test_arm_3_task_role_production_floor_is_unchanged(self):
         """CONTROL: the task-3294 floor keeps its own reason, not the new one.
 
-        Derived with no ``list_pkg_tests``, so this pins the floor's fallback
+        Derived with no ``list_py_under``, so this pins the floor's fallback
         leg (task 7253): no guard family to narrow to, hence the full suite."""
         plan = derive_verify_plan(
             SOURCE_ONLY_DIFF, [_mc('orchestrator')], None, _synthetic_reader, role='task',
