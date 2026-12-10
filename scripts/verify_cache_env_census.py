@@ -115,13 +115,11 @@ CENSUS_MAX_AGE = timedelta(days=2)
 HOST_RESULT_MAX_AGE = timedelta(days=7)
 #: How much of one remaining item the checks' JSON verdict quotes.
 _SHOWN_ITEM_MAX_CHARS = 120
-WAITING_NOTE_NAME = 'waiting.json'
 _RECORD_PREFIX = 'census-'
 _RECORD_KEYS = frozenset({'format', 'census_id', 'dispatcher', 'hosts'})
 _RESULT_KEYS = frozenset(
     {'head', 'taken_at', 'holds_working_directory_switch', 'failing', 'not_yet', 'flakes', 'failing_plain'},
 )
-_WAITING_KEYS = frozenset({'at', 'head', 'reason', 'due_since'})
 
 _T = TypeVar('_T')
 
@@ -288,36 +286,8 @@ class CensusRecord:
         )
 
 
-@dataclass(frozen=True)
-class WaitingNote:
-    """Why the census did not run when it was due: when it last waited, at which head, and since when it has been due."""
-
-    at: datetime
-    head: str
-    reason: str
-    due_since: datetime
-
-    def to_json(self) -> dict[str, object]:
-        return {
-            'at': self.at.astimezone(UTC).isoformat(),
-            'head': self.head,
-            'reason': self.reason,
-            'due_since': self.due_since.astimezone(UTC).isoformat(),
-        }
-
-    @classmethod
-    def from_json(cls, payload: object, where: str) -> WaitingNote:
-        fields = wire_fields(payload, _WAITING_KEYS, where)
-        return cls(
-            at=_aware_time(fields, 'at', where),
-            head=typed_field(fields, 'head', str, where),
-            reason=typed_field(fields, 'reason', str, where),
-            due_since=_aware_time(fields, 'due_since', where),
-        )
-
-
 class CensusRecordUnreadable(Exception):
-    """A census record or waiting note that cannot be read; the message names the file and the field."""
+    """A census record that cannot be read; the message names the file and the field."""
 
     def __init__(self, path: Path, why: str) -> None:
         self.path = path
@@ -327,7 +297,7 @@ class CensusRecordUnreadable(Exception):
 
 @dataclass(frozen=True)
 class CensusStore:
-    """The census records of one main checkout, one file per census, and the waiting note beside them."""
+    """The census records of one main checkout, one file per census."""
 
     root: Path
 
@@ -350,14 +320,6 @@ class CensusStore:
             return []
         return sorted(self.root.glob(f'{_RECORD_PREFIX}*.json'))
 
-    def write_waiting(self, note: WaitingNote) -> None:
-        atomic_write_text(self.root / WAITING_NOTE_NAME, json.dumps(note.to_json(), indent=2) + '\n', mkdir=True)
-
-    def waiting(self) -> WaitingNote | None:
-        path = self.root / WAITING_NOTE_NAME
-        if not path.is_file():
-            return None
-        return _read(path, WaitingNote.from_json, 'WaitingNote')
 
 
 def _read(path: Path, parse: Callable[[object, str], _T], what: str) -> _T:
@@ -422,16 +384,14 @@ class CheckVerdict:
 
 
 def check_verdict(
-    record: CensusRecord | None, waiting: WaitingNote | None, variable: Variable, now: datetime, hosts: Sequence[str],
+    record: CensusRecord | None, variable: Variable, now: datetime, hosts: Sequence[str],
 ) -> CheckVerdict:
     """*variable*'s check on the newest census *record*: each enabled verify runner in *hosts* needs a result too."""
     if record is None:
-        return CheckVerdict(variable, None, (f'no census has been taken{_waiting_clause(waiting)}',))
+        return CheckVerdict(variable, None, ('no census has been taken',))
     require_switch = variable is Variable.HOME_AND_GIT
     dispatcher = record.dispatcher
     items = list(remaining(dispatcher, variable, now, CENSUS_MAX_AGE, require_switch))
-    if items and now - dispatcher.taken_at > CENSUS_MAX_AGE and _newer(waiting, dispatcher):
-        items[0] += _waiting_clause(waiting)
     for host in hosts:
         result = record.hosts.get(host)
         if result is None:
@@ -441,20 +401,10 @@ def check_verdict(
     return CheckVerdict(variable, record, tuple(items))
 
 
-def _newer(waiting: WaitingNote | None, result: CensusResult) -> bool:
-    return waiting is not None and waiting.at > result.taken_at
-
-
-def _waiting_clause(waiting: WaitingNote | None) -> str:
-    if waiting is None:
-        return ''
-    return f'; due since {_iso(waiting.due_since)}, last waited {_iso(waiting.at)}: {waiting.reason}'
-
-
 def run_check(store: CensusStore, variable: Variable, now: datetime, hosts: Sequence[str]) -> int:
     """Print each remaining item, then the compact JSON verdict; 0 when the check passes, 75 while not yet, 1 when unreadable."""
     try:
-        verdict = check_verdict(store.newest(), store.waiting(), variable, now, hosts)
+        verdict = check_verdict(store.newest(), variable, now, hosts)
     except CensusRecordUnreadable as exc:
         print(f'cannot read the census record: {exc}', flush=True)
         return EXIT_ERROR
