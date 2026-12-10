@@ -2224,7 +2224,7 @@ async def main_baseline_failing_ids(
     this sha) answers any request; per-module entries answer the modules
     they cover. No probe, no worktree.
 
-    Cache miss: probes bare main inside ONE
+    Cache miss: probes bare main inside ONE merge-role provisioned
     ``ephemeral_worktree(WorktreeKind.MAIN_PROBE, ..., warm_seed=True)`` —
     a leaseless, local-only probe that NEVER routes through
     :class:`~orchestrator.verify_runner.HostAllocator` or
@@ -2279,15 +2279,19 @@ def _host_failure_categories(result: 'VerifyResult') -> list[str]:
 
 
 async def _on_main_probe_worktree(
+    config: 'OrchestratorConfig',
     git_ops: object,
     main_sha: str,
     body: Callable[[Path], Awaitable[_ProbeOutcome]],
     *,
+    role: 'CallerVerifyRole',
     log_label: str,
 ) -> _ProbeOutcome | None:
     """*body*'s answer in a MAIN_PROBE worktree of *main_sha*; None when the worktree or *body* raised.
 
-    *log_label* names the caller in the failure log line.
+    The tree is provisioned under *role* before *body* runs, so an environment
+    gap cannot read as a red main (tasks 6917, 13540). *log_label* names the
+    caller in the failure log line.
 
     warm_seed=True: the probe shares the rolling warm-lane CoW base with the
     ordinary task verifies it adjudicates, so any warm-base artifact bias is
@@ -2298,8 +2302,8 @@ async def _on_main_probe_worktree(
     from orchestrator.git_ops import EphemeralWorktreeError, WorktreeKind
 
     try:
-        async with git_ops.ephemeral_worktree(  # type: ignore[union-attr]
-            WorktreeKind.MAIN_PROBE, main_sha, warm_seed=True,
+        async with _provisioned_ephemeral_worktree(
+            config, cast('GitOps', git_ops), WorktreeKind.MAIN_PROBE, main_sha, warm_seed=True, role=role,
         ) as worktree:
             return await body(worktree)
     except EphemeralWorktreeError as e:
@@ -2325,10 +2329,11 @@ async def _whole_tree_main_baseline(
         return _hit
 
     probe_result = await _on_main_probe_worktree(
-        git_ops, main_sha,
+        config, git_ops, main_sha,
         lambda worktree: run_scoped_verification(
             worktree, config, module_configs, task_files=None, max_retries=0, role='merge',
         ),
+        role='merge',
         log_label='main_baseline_failing_ids',
     )
     if probe_result is None:
@@ -2449,7 +2454,9 @@ async def _run_modules_on_main(
             *(_probe(worktree, mc) for mc in module_configs), return_exceptions=True,
         )
 
-    results = await _on_main_probe_worktree(git_ops, main_sha, _probe_each, log_label=log_label)
+    results = await _on_main_probe_worktree(
+        config, git_ops, main_sha, _probe_each, role='merge', log_label=log_label,
+    )
     if results is None:
         return None
     ran: list[VerifyResult] = []
@@ -11682,11 +11689,12 @@ async def _wholly_preexisting_after_flake_gate(
     # map to its subproject.
     rerun_modules = verify_plan.effective_merge_module_configs(config, module_configs)
     observation = await _on_main_probe_worktree(
-        git_ops, main_sha,
+        config, git_ops, main_sha,
         lambda probe_worktree: confirm_isolated_rerun_verdict(
             probe_worktree, config, rerun_modules, failing_result,
             call_site=FlakeCallSite.main_probe, role=role,
         ),
+        role=role,
         log_label='verify_failure_is_preexisting_on_main mu-fork flake gate',
     )
     if observation is None:
@@ -12022,8 +12030,8 @@ async def _signature_probe_verdict(
     # periodic cold control plus the cold '_mainsweepconfirm-' confirm
     # worktree (task 5812, superseding 2026-08-12 — cold here would
     # cost 30-45min per probe on the contagion-guard hot path).
-    async with git_ops.ephemeral_worktree(  # type: ignore[union-attr]
-        WorktreeKind.MAIN_PROBE, main_sha, warm_seed=True,
+    async with _provisioned_ephemeral_worktree(
+        config, cast('GitOps', git_ops), WorktreeKind.MAIN_PROBE, main_sha, warm_seed=True, role=role,
     ) as tmp_path:
         # A task-role probe re-runs only the modules red in the failing
         # verify, each scoped as the full plan scopes it: module level is
@@ -12168,7 +12176,9 @@ async def _probe_units_on_main(
             worktree, config, module_configs, task_files=task_files, max_retries=0, role='task', only_units=units,
         )
 
-    result = await _on_main_probe_worktree(git_ops, main_sha, _run, log_label='verify_failure_is_preexisting_on_main')
+    result = await _on_main_probe_worktree(
+        config, git_ops, main_sha, _run, role='task', log_label='verify_failure_is_preexisting_on_main',
+    )
     return None if result is None else result.units
 
 
