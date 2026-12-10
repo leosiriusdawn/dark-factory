@@ -88,9 +88,38 @@ _EVENTS = frozenset({
     ('sessionfinish', None),
 })
 
+_ARMING_CONFTEST = (
+    'import sys\n'
+    'from pathlib import Path\n'
+    '\n'
+    'sys.path.insert(0, str(Path(__file__).resolve().parent))\n'
+    '\n'
+    'import df_test_environment\n'
+    '\n'
+    '\n'
+    'def pytest_configure(config):\n'
+    '    df_test_environment.arm_test_environment(config)\n'
+)
 
-def test_the_switch_is_the_variable_the_census_sets() -> None:
-    assert TEMP_WORKDIR_ENV == 'DF_TEST_TEMP_WORKDIR'
+_OWN_DIRECTORY_PROBE = """\
+import os
+from pathlib import Path
+
+
+def test_runs_in_its_own_empty_directory_under_the_basetemp(tmp_path_factory):
+    cwd = Path.cwd().resolve()
+    assert cwd.is_relative_to(tmp_path_factory.getbasetemp().resolve()), cwd
+    assert os.listdir(cwd) == [], cwd
+"""
+
+#: A run from the repo root arms once per test root it collects: the root conftest, then each subproject's.
+_ARMED_TWICE_TREE = {
+    'conftest.py': _ARMING_CONFTEST,
+    'sub/conftest.py': _ARMING_CONFTEST,
+    'sub/test_probe.py': _OWN_DIRECTORY_PROBE,
+}
+
+_TRIVIAL_PROBE = 'def test_passes():\n    pass\n'
 
 
 @pytest.mark.parametrize(('environ', 'requested'), [
@@ -198,6 +227,35 @@ def test_a_switch_value_other_than_0_or_1_ends_the_session_with_a_usage_error(
     output = result.stdout + result.stderr
     assert result.returncode == pytest.ExitCode.USAGE_ERROR, output
     assert 'DF_TEST_TEMP_WORKDIR' in output, output
+
+
+@pytest.mark.large
+def test_a_session_that_arms_from_two_test_roots_registers_the_workdirs_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(TEMP_WORKDIR_ENV, '1')
+
+    result = run_nested_pytest(tmp_path / 'armed_twice', _ARMED_TWICE_TREE)
+
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert '1 passed' in output, output
+
+
+@pytest.mark.large
+def test_a_session_without_the_tmpdir_plugin_ends_with_a_usage_error_naming_the_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(TEMP_WORKDIR_ENV, '1')
+
+    result = run_nested_pytest(
+        tmp_path / 'no_tmpdir', {'conftest.py': _ARMING_CONFTEST, 'test_probe.py': _TRIVIAL_PROBE},
+        targets=('-p', 'no:tmpdir', 'test_probe.py'),
+    )
+
+    output = result.stdout + result.stderr
+    assert result.returncode == pytest.ExitCode.USAGE_ERROR, output
+    assert 'DF_TEST_TEMP_WORKDIR=1 needs the session tmp_path_factory' in output, output
 
 
 def _records(root: Path) -> dict[tuple[str, str | None], dict[str, Any]]:
