@@ -19,7 +19,9 @@ handed.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+import functools
+import logging
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -29,16 +31,23 @@ from shared.delivered_check_polarity import (
     lint_delivered_checks,
     polarity_error,
 )
+from shared.task_statuses import TERMINAL, TaskStatus
 
 from fused_memory.middleware.lock_charter_guard import extract_files
+from fused_memory.middleware.metadata_dict import raw_metadata_dict
 
 __all__ = [
     'PolarityVerdict',
+    'gate_release',
     'gate_submission',
+    'gate_update',
     'lint_checks',
     'with_polarity_warnings',
 ]
 
+logger = logging.getLogger(__name__)
+
+_SOURCE = 'delivered_check_polarity_gate'
 _WARNINGS_KEY = 'delivered_check_warnings'
 
 
@@ -99,6 +108,88 @@ async def gate_submission(
         project_root=project_root,
         task_id=None,
     )
+
+
+async def gate_update(
+    metadata: str | dict[str, Any] | None,
+    *,
+    task_id: str,
+    project_root: str,
+    read_task: Callable[[], Awaitable[object]],
+) -> PolarityVerdict:
+    """Judge an ``update_task`` write: only the entries it introduces or changes.
+
+    An incoming entry equal to a stored one is an echo under any metadata
+    mode and is never re-judged. A done or cancelled task is not judged at
+    all: for a landed producer ``main`` is no longer the pre-task tree, so
+    a correct repair is green there. Declared files are the write's own
+    ``metadata.files`` when it carries that key, else the stored ones.
+    """
+    incoming = extract_delivered_checks(metadata)
+    if not incoming:
+        return PolarityVerdict()
+    status, stored_metadata = await _stored(read_task)
+    if isinstance(status, str) and status in TERMINAL:
+        return PolarityVerdict()
+    stored_checks = extract_delivered_checks(stored_metadata)
+    introduced = [entry for entry in incoming if entry not in stored_checks]
+    written = raw_metadata_dict(metadata, source=_SOURCE)
+    return await lint_checks(
+        introduced,
+        files=extract_files(written if 'files' in written else stored_metadata),
+        project_root=project_root,
+        task_id=task_id,
+    )
+
+
+async def gate_release(
+    task_ids: Sequence[str],
+    *,
+    status: str,
+    project_root: str,
+    read_task: Callable[[str], Awaitable[object]],
+) -> PolarityVerdict:
+    """Judge a ``set_task_status`` to ``pending`` of tasks stored ``deferred``.
+
+    All-or-nothing over the batch: the first rejection is returned before
+    anything is flipped. Tasks in any other stored status are not judged.
+    """
+    if status != TaskStatus.PENDING:
+        return PolarityVerdict()
+    stored = await asyncio.gather(
+        *(_stored(functools.partial(read_task, task_id)) for task_id in task_ids)
+    )
+    warnings: list[dict[str, Any]] = []
+    for task_id, (stored_status, stored_metadata) in zip(task_ids, stored, strict=True):
+        if stored_status != TaskStatus.DEFERRED:
+            continue
+        verdict = await lint_checks(
+            extract_delivered_checks(stored_metadata),
+            files=extract_files(stored_metadata),
+            project_root=project_root,
+            task_id=task_id,
+        )
+        if verdict.rejection is not None:
+            return verdict
+        warnings.extend(verdict.warnings)
+    return PolarityVerdict(warnings=tuple(warnings))
+
+
+async def _stored(read: Callable[[], Awaitable[object]]) -> tuple[object, dict[str, Any]]:
+    """The stored task's ``(status, metadata)``; ``(None, {})`` when the read
+    fails or returns no task dict, so the write is judged on its own."""
+    try:
+        task = await read()
+    except Exception:
+        logger.warning(
+            'delivered_check polarity gate: could not read the stored task; '
+            'judging the write alone',
+            exc_info=True,
+        )
+        return None, {}
+    if not isinstance(task, dict):
+        return None, {}
+    return task.get('status'), raw_metadata_dict(task.get('metadata'), source=_SOURCE)
 
 
 def with_polarity_warnings(result: Any, verdict: PolarityVerdict) -> Any:
