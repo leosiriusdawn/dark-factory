@@ -258,6 +258,28 @@ def _local_verdict(sha: str = 'local-sha', request_id: str = 'req-local') -> Vou
     return VouchingVerdict(request_id=request_id, merge_sha=sha, host='local')
 
 
+def _remote_double(name: str, verify: AsyncMock) -> MagicMock:
+    remote = MagicMock()
+    remote.name = name
+    remote.is_local = False
+    remote.run_merge_verify = verify
+    return remote
+
+
+@dataclasses.dataclass
+class _ManualWindow:
+    """The drift check's sleep port: it records each window asked for, sets *asked*, and ends when *elapse* is set."""
+
+    requested: list[float] = dataclasses.field(default_factory=list)
+    asked: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+    elapse: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+
+    async def __call__(self, secs: float) -> None:
+        self.requested.append(secs)
+        self.asked.set()
+        await self.elapse.wait()
+
+
 @dataclasses.dataclass
 class _DriftScene:
     """A :class:`DriftCheck` over a git_ops double and a REAL allocator with a 'laptop' double.
@@ -281,6 +303,7 @@ class _DriftScene:
     halt: bool = False
     benched: list[str] = dataclasses.field(default_factory=list)
     slot_when_benched: list[str] = dataclasses.field(default_factory=list)
+    window: _ManualWindow = dataclasses.field(default_factory=_ManualWindow)
 
     @classmethod
     def build(
@@ -298,10 +321,7 @@ class _DriftScene:
         config.setdefault('merge_verify_breadth', 'full')
         config.setdefault('verify_drift_check_every_n_lands', 1)
         config.setdefault('verify_env_probes', _LEVER_C_OFF)
-        remote = MagicMock()
-        remote.name = 'laptop'
-        remote.is_local = False
-        remote.run_merge_verify = remote_verify or AsyncMock(return_value=_PASS)
+        remote = _remote_double('laptop', remote_verify or AsyncMock(return_value=_PASS))
         quarantine: set[str] = set()
         return cls(
             config=registry_config(
@@ -336,7 +356,14 @@ class _DriftScene:
             escalation_queue=lambda: self.escalations,
             on_unavailable=lambda name, _exc: self._bench(name),
             halted=lambda: self.halt,
+            sleep=self.window,
         ))
+
+    def add_remote(self, name: str, verify: AsyncMock) -> MagicMock:
+        """A second remote *name* beside the laptop; build checks after adding it."""
+        remote = _remote_double(name, verify)
+        self.allocator = HostAllocator([self.remote, remote], quarantine=self.quarantine)
+        return remote
 
     def _bench(self, name: str) -> None:
         """The lane's sink as the scene's allocator sees it: *name* is quarantined; its slot state then is noted."""
@@ -1050,10 +1077,12 @@ def _laptop_hangs_then(gate: asyncio.Event, entered: asyncio.Event, *then: Verif
     return AsyncMock(side_effect=_body)
 
 
-def _owed_sample(*, remote: VerifyResult | None = _ACCEPTED, local: VerifyResult | None = None) -> DriftCheckState:
+def _owed_sample(
+    *, remote: VerifyResult | None = _ACCEPTED, local: VerifyResult | None = None, first_host: str = 'laptop',
+) -> DriftCheckState:
     return DriftCheckState(land_count=1, owed=True, sample=DriftSample(
         merge_sha='drift-sha', task_id='task-sampled', request_id='req-laptop',
-        first_host='laptop', local=local, remote=remote,
+        first_host=first_host, local=local, remote=remote,
     ))
 
 
@@ -1261,6 +1290,129 @@ class TestANarrowerFirstLegRunsOnItsOwnHost:
 
 
 # ---------------------------------------------------------------------------
+# task 7316: a remote leg moves off a host it cannot claim to an eligible remote
+# ---------------------------------------------------------------------------
+
+
+def _parity_remote_runners(scene: _DriftScene) -> list[str]:
+    return [d['remote_runner'] for d in scene.event_store.data_for(EventType.verdict_parity_ok)]
+
+
+@pytest.mark.asyncio
+class TestARemoteLegMovesOffAnUnclaimableHost:
+    """A quarantined or retired first host hands its owed leg to an eligible remote, persisted."""
+
+    async def test_a_quarantined_first_host_moves_the_leg_to_an_eligible_remote(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path, merge_verify_breadth='scoped')
+        scene.quarantine.add('laptop')
+        desktop = scene.add_remote('desktop', AsyncMock(return_value=_PASS))
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
+            await _finished(await scene.land(scene.check(), _laptop_verdict()))
+
+        desktop.run_merge_verify.assert_awaited_once()
+        assert desktop.run_merge_verify.await_args.args[0] == 'drift-sha'
+        scene.remote.run_merge_verify.assert_not_awaited()
+        assert _parity_remote_runners(scene) == ['desktop']
+        assert any(
+            r.levelno == logging.INFO and 'from laptop' in r.getMessage()
+            and 'quarantined' in r.getMessage() and 'to desktop' in r.getMessage()
+            for r in caplog.records
+        ), 'the move must say from where, why and to where'
+        assert scene.store.load() == DriftCheckState(land_count=1)
+        assert {h['slot_state'] for h in scene.allocator.host_states()} == {'free'}
+
+    async def test_a_busy_first_host_is_claimable_so_nothing_moves(self, tmp_path: Path) -> None:
+        scene = _DriftScene.build(tmp_path, merge_verify_breadth='scoped')
+        desktop = scene.add_remote('desktop', AsyncMock(return_value=_PASS))
+        merge = scene.allocator.acquire_remote(name='laptop')
+        assert merge is not None
+
+        legs = await scene.land(scene.check(), _laptop_verdict())
+        assert legs is not None
+        await _settle()
+        desktop.run_merge_verify.assert_not_awaited()
+        assert not legs.done()
+
+        await scene.allocator.release(merge)
+        await _finished(legs)
+
+        scene.remote.run_merge_verify.assert_awaited_once()
+        desktop.run_merge_verify.assert_not_awaited()
+        assert _parity_remote_runners(scene) == ['laptop']
+
+    async def test_the_move_persists_across_a_restart(self, tmp_path: Path) -> None:
+        state_path = tmp_path / 'drift_check_state.json'
+        scene = _DriftScene.build(tmp_path, state_path=state_path, merge_verify_breadth='scoped')
+        scene.quarantine.add('laptop')
+        gate, entered = asyncio.Event(), asyncio.Event()
+        desktop = scene.add_remote('desktop', _laptop_hangs_then(gate, entered, _PASS))
+        before = scene.check()
+
+        assert await scene.land(before, _laptop_verdict()) is not None
+        await wait_responsive(entered.wait(), timeout=_WAIT_SECS, label='desktop leg entered')
+        await before.stop()
+
+        persisted = DriftStateStore(state_path).load().sample
+        assert persisted is not None and persisted.remote_moved_to == 'desktop'
+
+        scene.allocator.clear_quarantine('laptop')
+        scene.store = DriftStateStore(state_path)
+        await _finished(scene.check().resume(scene.config))
+
+        assert desktop.run_merge_verify.await_count == 2
+        scene.remote.run_merge_verify.assert_not_awaited()
+        assert _parity_remote_runners(scene) == ['desktop']
+
+    async def test_a_moved_legs_red_reruns_on_the_moved_host(self, tmp_path: Path) -> None:
+        scene = _DriftScene.build(tmp_path, merge_verify_breadth='scoped')
+        scene.quarantine.add('laptop')
+        desktop = scene.add_remote('desktop', _laptop_runs(_LAPTOP_RED, _PASS))
+
+        await _finished(await scene.land(scene.check(), _laptop_verdict()))
+
+        assert _outcomes(scene) == [EventType.drift_check_flaked]
+        first, again = desktop.run_merge_verify.await_args_list
+        assert again == first
+        scene.remote.run_merge_verify.assert_not_awaited()
+        assert scene.benched == []
+
+    async def test_a_first_host_no_longer_a_verify_host_moves_to_the_eligible_remote(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path, merge_verify_breadth='scoped')
+        scene.store.save(_owed_sample(first_host='retired', remote=None, local=_PASS))
+
+        await _finished(scene.check().resume(scene.config))
+
+        scene.remote.run_merge_verify.assert_awaited_once()
+        assert _parity_remote_runners(scene) == ['laptop']
+
+    async def test_with_no_eligible_remote_a_retired_host_holds_the_leg_with_a_reason(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path, merge_verify_breadth='scoped')
+        scene.quarantine.add('laptop')
+        scene.store.save(_owed_sample(first_host='retired', remote=None, local=_PASS))
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
+            await _finished(scene.check().resume(scene.config))
+
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+        assert any(
+            r.levelno == logging.INFO and 'retired is no longer a verify host' in r.getMessage()
+            for r in caplog.records
+        )
+        scene.remote.run_merge_verify.assert_not_awaited()
+        sample = scene.store.load().sample
+        assert sample is not None
+        assert (sample.pending_legs, sample.remote_moved_to) == ((DriftLeg.REMOTE,), None)
+        assert {h['slot_state'] for h in scene.allocator.host_states()} == {'free'}
+
+
+# ---------------------------------------------------------------------------
 # task 11001: a held leg (halt, unseedable lane) stays owed; no result resamples
 # ---------------------------------------------------------------------------
 
@@ -1357,6 +1509,234 @@ class TestAHeldLegStaysOwed:
         assert scene.parity_events() == 1
         assert verifier.entered_count == 2
         assert scene.store.load() == DriftCheckState(land_count=1)
+
+
+# ---------------------------------------------------------------------------
+# task 7316: a check that stays owed for another whole cadence is reported
+# ---------------------------------------------------------------------------
+
+
+def _lane_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage() for r in caplog.records
+        if r.name == 'orchestrator.merge_lane' and r.levelno == logging.WARNING
+    ]
+
+
+async def _land_and_finish(scene: _DriftScene, check: DriftCheck, verdict: VouchingVerdict, **kw: Any) -> None:
+    legs = await scene.land(check, verdict, **kw)
+    if legs is not None:
+        await _finished(legs)
+
+
+@pytest.mark.asyncio
+class TestAStarvedCheckWarns:
+    """Each whole cadence an owed check misses is one WARNING naming what it waits on."""
+
+    async def test_an_unsampled_check_warns_at_each_whole_cadence_it_stays_owed(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path, verify_drift_check_every_n_lands=2)
+        check = scene.check()
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            owed_landings = []
+            for n in range(1, 6):
+                await _land_and_finish(scene, check, _local_verdict(f'l{n}'))
+                owed_landings.append(scene.store.load().owed_landings)
+            assert owed_landings == [0, 0, 1, 2, 3]
+            (starved,) = _lane_warnings(caplog)
+            assert 'owed for 2 counted landings' in starved
+            assert 'cadence 2' in starved
+            assert "no landing has rested on a remote host's verdict on main" in starved
+            assert 'hosts: local (free); laptop (free)' in starved
+
+            await _land_and_finish(scene, check, _local_verdict('l6'))
+
+        assert scene.store.load().owed_landings == 4
+        assert len(_lane_warnings(caplog)) == 2
+        assert 'owed for 4 counted landings' in _lane_warnings(caplog)[1]
+
+    async def test_a_held_sampled_check_warns_naming_its_commit_legs_and_host(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path, verify_drift_check_every_n_lands=2)
+        verifier = FakeVerifier()
+        check = scene.check(verifier)
+        scene.halt = True
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            await _land_and_finish(scene, check, _local_verdict('l1'))
+            await _land_and_finish(scene, check, _local_verdict('l2'))
+            await _land_and_finish(scene, check, _laptop_verdict())
+            assert _lane_warnings(caplog) == []
+            await _land_and_finish(scene, check, _local_verdict('l3'))
+
+            (starved,) = _lane_warnings(caplog)
+            assert 'owed for 2 counted landings' in starved
+            assert 'drift-sha' in starved
+            assert "['local']" in starved
+            assert 'laptop' in starved
+            assert 'no leg holds a slot' in starved
+            assert verifier.entered_count == 0
+
+            scene.halt = False
+            await _land_and_finish(scene, check, _local_verdict('l4'), counted=False)
+
+            assert scene.parity_events() == 1
+            assert scene.store.load() == DriftCheckState(land_count=4, owed=False, owed_landings=0)
+
+            await _land_and_finish(scene, check, _local_verdict('l5'))
+            await _land_and_finish(scene, check, _local_verdict('l6'))
+
+        assert scene.store.load() == DriftCheckState(land_count=6, owed=True, owed_landings=0)
+        assert len(_lane_warnings(caplog)) == 1, 'a new owed check starts a new episode'
+
+    async def test_a_starved_check_whose_leg_is_verifying_says_where_it_runs(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path)
+        gate, entered = asyncio.Event(), asyncio.Event()
+        check = scene.check(FakeVerifier(default=hangs_until(gate, entered=entered)))
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            legs = await scene.land(check, _laptop_verdict())
+            await wait_responsive(entered.wait(), timeout=_WAIT_SECS, label='drift local leg entered')
+            await scene.land(check, _local_verdict('l1'))
+
+            (starved,) = _lane_warnings(caplog)
+            assert "a leg is running on ['local']" in starved
+            assert 'local (busy' in starved
+
+            gate.set()
+            await _finished(legs)
+
+        assert _outcomes(scene) == [EventType.verdict_parity_ok]
+
+    async def test_an_uncounted_landing_never_advances_the_count(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path, verify_drift_check_every_n_lands=2)
+        check = scene.check()
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            for n in range(1, 4):
+                await _land_and_finish(scene, check, _local_verdict(f'l{n}'))
+            assert scene.store.load().owed_landings == 1
+            for n in range(4, 8):
+                await _land_and_finish(scene, check, _local_verdict(f'l{n}'), counted=False)
+
+        assert scene.store.load().owed_landings == 1
+        assert _lane_warnings(caplog) == []
+
+
+# ---------------------------------------------------------------------------
+# task 7316: a leg's slot claim that outlasts one merge verify's budget is reported
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestAnOverdueSlotWaitWarns:
+    """A leg still waiting for its slot after one merge verify's budget gets one WARNING."""
+
+    @pytest.mark.defect('review:7316:8f74bf0a0c17')
+    async def test_the_window_is_the_merge_verify_cold_budget_not_the_warm_fallback(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _DriftScene.build(
+            tmp_path, merge_verify_cold_command_timeout_secs=5400, verify_command_timeout_secs=1800,
+        )
+        merge = scene.allocator.acquire_local(lambda: None)
+        assert merge is not None
+
+        legs = await scene.land(scene.check(), _laptop_verdict())
+        await scene.window.asked.wait()
+
+        assert scene.window.requested == [5400]
+        await scene.allocator.release(merge)
+        await _finished(legs)
+
+    async def test_an_overdue_local_wait_warns_once_and_the_leg_still_runs(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path)
+        merge = scene.allocator.acquire_local(lambda: None)
+        assert merge is not None
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            legs = await scene.land(scene.check(), _laptop_verdict())
+            assert legs is not None
+            await scene.window.asked.wait()
+            scene.window.elapse.set()
+            await _settle()
+
+            (overdue,) = _lane_warnings(caplog)
+            assert 'drift-sha' in overdue
+            assert 'local leg' in overdue
+            assert 'local (busy)' in overdue
+            assert f'{scene.window.requested[0]:.0f}s' in overdue
+            assert not legs.done() and scene.slot('local') == 'busy'
+
+            await scene.allocator.release(merge)
+            await _finished(legs)
+
+        assert _outcomes(scene) == [EventType.verdict_parity_ok]
+        assert len(_lane_warnings(caplog)) == 1
+
+    async def test_a_claim_granted_in_time_warns_nothing(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path)
+        merge = scene.allocator.acquire_local(lambda: None)
+        assert merge is not None
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            legs = await scene.land(scene.check(), _laptop_verdict())
+            await scene.window.asked.wait()
+            await scene.allocator.release(merge)
+            await _finished(legs)
+            scene.window.elapse.set()
+            await _settle()
+
+        assert _outcomes(scene) == [EventType.verdict_parity_ok]
+        assert _lane_warnings(caplog) == []
+
+    async def test_a_free_slot_warns_nothing(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path)
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            await _finished(await scene.land(scene.check(), _laptop_verdict()))
+            scene.window.elapse.set()
+            await _settle()
+
+        assert _outcomes(scene) == [EventType.verdict_parity_ok]
+        assert _lane_warnings(caplog) == []
+
+    async def test_an_overdue_remote_wait_warns_naming_the_remote_host(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path, merge_verify_breadth='scoped')
+        merge = scene.allocator.acquire_remote(name='laptop')
+        assert merge is not None
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            legs = await scene.land(scene.check(), _laptop_verdict())
+            assert legs is not None
+            await scene.window.asked.wait()
+            scene.window.elapse.set()
+            await _settle()
+
+            (overdue,) = _lane_warnings(caplog)
+            assert 'remote leg' in overdue
+            assert 'laptop (busy)' in overdue
+
+            await scene.allocator.release(merge)
+            await _finished(legs)
+
+        assert _outcomes(scene) == [EventType.verdict_parity_ok]
+        assert len(_lane_warnings(caplog)) == 1
 
 
 # ---------------------------------------------------------------------------
