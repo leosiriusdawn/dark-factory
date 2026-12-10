@@ -370,6 +370,8 @@ def test_a_suppressed_reds_failure_text_reaches_its_deflake_task(tmp_path):
     runner wire, the dispatcher's recorder and one drain pass.  The detect run is
     pytest's own ``-q`` output, whose short summary trims the reason to the terminal
     width, so the expected first line is whatever the parse gives, compared verbatim.
+    The failing source line, which pytest prints on the FAILURES section's ``>`` line
+    and not as the first line, reaches the task and the row through the report.
     """
     worktree = tmp_path / 'worktree'
     worktree.mkdir()
@@ -417,6 +419,10 @@ def test_a_suppressed_reds_failure_text_reaches_its_deflake_task(tmp_path):
     assert row.test_id == expected.node_id
     evidence = json.loads(row.detail)['evidence']
     assert (evidence['kind'], evidence['first_line']) == ('failed', expected.first_line)
+    failing_source = "assert os.environ.get('PROBE_FAIL') != '1'"
+    assert f'>       {failing_source}' in detect_output, detect_output
+    assert failing_source in block['description'], block['description']
+    assert failing_source in evidence['report'], evidence['report']
 
 
 ROOT_PROBE_REL = 'tests/test_root_probe.py'

@@ -58,6 +58,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import sqlite3
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, fields, replace
@@ -66,6 +67,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final, Protocol
 
+from shared.elision import elide_middle_at_word, elision_marker
 from shared.project_layout import runs_db
 from shared.sqlite_column_migration import add_column_if_missing_sync
 from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
@@ -193,14 +195,61 @@ class EvidenceKind(StrEnum):
     error = 'error'
 
 
+#: The most characters of a failing run's pytest report one evidence entry keeps.
+FAILURE_REPORT_MAX_CHARS: Final = 4000
+
+
+_CAPTURED_OUTPUT_HEADER_RE: Final = re.compile(r'^-+ Captured .+ -+$', re.MULTILINE)
+
+
+def bounded_failure_report(text: object) -> str | None:
+    """*text* within ``FAILURE_REPORT_MAX_CHARS`` (see :func:`_traceback_first`);
+    ``None`` stays ``None``, and anything but text is dropped to ``None`` with a
+    warning, so a malformed report costs only itself."""
+    if text is None:
+        return None
+    if not isinstance(text, str):
+        logger.warning(
+            'flake_ledger: dropping a failure report that is a %s, not text', type(text).__name__,
+        )
+        return None
+    return _traceback_first(text)
+
+
+def _traceback_first(report: str) -> str:
+    """*report*, elided at word boundaries to ``FAILURE_REPORT_MAX_CHARS`` with its
+    traceback kept before its captured output: the captured output is middle-elided
+    into the room the traceback leaves, and a traceback over the bound on its own is
+    middle-elided, its captured output reduced to the counted marker."""
+    if len(report) <= FAILURE_REPORT_MAX_CHARS:
+        return report
+    header = _CAPTURED_OUTPUT_HEADER_RE.search(report)
+    if header is None:
+        return elide_middle_at_word(report, FAILURE_REPORT_MAX_CHARS)
+    traceback, captured = report[: header.start()], report[header.start() :]
+    captured_marker = elision_marker(len(captured))
+    room = FAILURE_REPORT_MAX_CHARS - len(traceback)
+    if room > len(captured_marker):
+        return traceback + elide_middle_at_word(captured, room)
+    return (
+        elide_middle_at_word(traceback, FAILURE_REPORT_MAX_CHARS - len(captured_marker))
+        + captured_marker
+    )
+
+
 @dataclass(frozen=True)
 class FailureEvidence:
     """One test's failure, as the observer saw it: the kind, the first line of the
-    report, and where the full record lives when one was kept."""
+    report, where the full record lives when one was kept, and the failing run's own
+    pytest section for the test, bounded by :func:`bounded_failure_report`."""
 
     kind: EvidenceKind
     first_line: str
     record_dir: str | None = None
+    report: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'report', bounded_failure_report(self.report))
 
 
 @dataclass(frozen=True)
@@ -684,6 +733,8 @@ def _row_detail(reason: str | None, evidence: FailureEvidence | None) -> str:
             'first_line': evidence.first_line,
             'record_dir': evidence.record_dir,
         }
+        if evidence.report is not None:
+            detail['evidence']['report'] = evidence.report
     return json.dumps(detail) if detail else '{}'
 
 
@@ -1265,12 +1316,18 @@ class DebtTrigger(StrEnum):
 
 @dataclass(frozen=True)
 class RecentOccurrence:
-    """One recent red of the test, as its de-flake task lists it."""
+    """One recent red of the test, as its de-flake task lists it, with the failing run's
+    pytest report for the test when one was kept, bounded by
+    :func:`bounded_failure_report`."""
 
     pass_id: str | None
     head: str | None
     kind: EvidenceKind
     first_line: str
+    report: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'report', bounded_failure_report(self.report))
 
 
 DEBT_CONTEXT_EVIDENCE_LIMIT: Final = 5
@@ -1307,10 +1364,11 @@ def single_occurrence_context(
     head: str,
     kind: EvidenceKind,
     first_line: str,
+    report: str | None = None,
 ) -> DebtContext:
-    """The context of ONE observed red at *head*: that head, and that red as the only
-    evidence.  An empty *head* is stated as none in both places; an unknown *kind*
-    raises ``ValueError``."""
+    """The context of ONE observed red at *head*: that head, and that red, with its
+    *report* when one was kept, as the only evidence.  An empty *head* is stated as none
+    in both places; an unknown *kind* raises ``ValueError``."""
     return DebtContext(
         call_site=call_site,
         trigger=trigger,
@@ -1318,6 +1376,7 @@ def single_occurrence_context(
         evidence=(
             RecentOccurrence(
                 pass_id=None, head=head or None, kind=EvidenceKind(kind), first_line=first_line,
+                report=report,
             ),
         ),
     )
@@ -1430,16 +1489,28 @@ def _deflake_title(row: DebtRow, observation: str) -> str:
 
 
 def _evidence_block(evidence: Sequence[RecentOccurrence]) -> str:
-    """The recent occurrences, in the order given (most recent last); ``''`` for none."""
+    """The recent occurrences, in the order given (most recent last), each followed by
+    its report when one was kept; ``''`` for none."""
     if not evidence:
         return ''
     lines = [f'Recent occurrences (at most {DEBT_CONTEXT_EVIDENCE_LIMIT}, most recent last):\n']
-    lines += [
-        f'  pass {e.pass_id or NOT_RECORDED}  head {(e.head or NOT_RECORDED)[:12]}  '
-        f'{EvidenceKind(e.kind).value}: {e.first_line}\n'
-        for e in evidence
-    ]
+    for e in evidence:
+        lines.append(
+            f'  pass {e.pass_id or NOT_RECORDED}  head {(e.head or NOT_RECORDED)[:12]}  '
+            f'{EvidenceKind(e.kind).value}: {e.first_line}\n'
+        )
+        if e.report is not None:
+            lines.append(_report_block(e.report))
     return ''.join(lines)
+
+
+def _report_block(report: str) -> str:
+    """An occurrence's *report* beneath its line: a label, then every line indented."""
+    label = (
+        f"    The failing run's pytest report for this test "
+        f'(at most {FAILURE_REPORT_MAX_CHARS} characters):\n'
+    )
+    return label + ''.join(f'      {line}\n' for line in report.splitlines())
 
 
 def _field_lines(fields_: Sequence[tuple[str, object]]) -> str:

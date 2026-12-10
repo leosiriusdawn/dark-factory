@@ -623,7 +623,8 @@ async def record_merge_flake_suppression(
 
 def _merge_gate_debt_contexts(s: FlakeSuppression, merge_sha: str) -> dict[str, DebtContext]:
     """The merge gate's :class:`DebtContext` for each test *s* names that it carries
-    evidence for: the merge sha as the head, and that one failure as the evidence.
+    evidence for: the merge sha as the head, and that one failure as the evidence,
+    its pytest report riding along when the observer kept one.
 
     NEVER RAISES: a malformed entry is logged and costs that test its context, never
     its debt; unreadable evidence costs every context.
@@ -648,6 +649,7 @@ def _merge_gate_debt_contexts(s: FlakeSuppression, merge_sha: str) -> dict[str, 
                 head=merge_sha,
                 kind=entry.kind,
                 first_line=entry.first_line,
+                report=entry.report,
             )
         except Exception:
             logger.warning(
