@@ -1003,7 +1003,9 @@ for the reason vocabulary). Per-leaf capability→evidence bindings:
   > - **The runner** is `orchestrator/src/orchestrator/evals/shadow_runner.py::EndToEndShadowRunner`,
   >   via `orchestrator/src/orchestrator/evals/shadow_invocation.py::run_shadow_end_to_end`. Like
   >   every shadow runner it cuts the cell's worktree in `prepare()`, and `run_end_to_end` adopts
-  >   it through its `worktree_path`, planning live there and never resuming a plan found in it.
+  >   it through its `worktree_path`. It hands the workflow no initial plan, so the architect plans
+  >   live only because the worktree's lane root holds no plan.json: `run_end_to_end` refuses an
+  >   adopted worktree that holds one, which its workflow would otherwise resume.
   > - **One candidate drives both roles:** the cell's architect and implementer are both the
   >   candidate's model, backend and effort. Pairing a candidate with an incumbent for the other
   >   role is the consequence instrument, not this one.

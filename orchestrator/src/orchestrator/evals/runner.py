@@ -629,9 +629,13 @@ async def run_end_to_end(
     :meth:`ResultStore.packaged`). A caller running the cell under another
     profile — the shadow profile — passes it as *profile* (``None``: the
     corpus profile). *worktree_path* adopts a prepared worktree (its name is
-    the run id; ``None`` creates one), and the architect still plans live in
-    it: unlike :func:`run_eval`, a plan found there is never resumed.
+    the run id; ``None`` creates one). The workflow is handed no initial plan,
+    so it would resume any plan.json already in the worktree's lane root: an
+    adopted worktree holding one is refused with ValueError before anything
+    is spent.
     """
+    if worktree_path is not None:
+        _refuse_planned_worktree(worktree_path)
     cell_profile = profile or _corpus_profile()
     task = load_task(task_path)
     return await _run_workflow_cell(
@@ -652,6 +656,16 @@ async def run_end_to_end(
         store=store or ResultStore.packaged(),
         task_gate=cell_profile.task_gate,
     )
+
+
+def _refuse_planned_worktree(worktree: Path) -> None:
+    """Raise ValueError when *worktree*'s lane root already holds a plan.json for its workflow to resume."""
+    plan_path = open_eval_artifacts(worktree).artifact_path('plan.json')
+    if plan_path.exists():
+        raise ValueError(
+            f'run_end_to_end adopts no planned worktree: {plan_path} exists, and its '
+            f'workflow would resume that plan instead of planning live'
+        )
 
 
 async def _run_workflow_cell(

@@ -259,13 +259,10 @@ async def test_run_shadow_end_to_end_runs_its_cell_under_the_architect_config(
 
 
 @pytest.mark.asyncio
-async def test_run_shadow_end_to_end_adopts_its_worktree_and_plans_live_in_it(
+async def test_run_shadow_end_to_end_adopts_its_worktree_and_hands_the_workflow_no_plan(
     tmp_path: Path, monkeypatch,
 ) -> None:
     wt = tmp_path / 'shadow_4242_cell'
-    stale_plan = open_eval_artifacts(wt).artifact_path('plan.json')
-    stale_plan.parent.mkdir(parents=True)
-    stale_plan.write_text(json.dumps(_shadow_fixture(tmp_path)['plan']))
     architect = EvalConfig('arch', 'claude', 'opus', 'high')
 
     kwargs = await _build_workflow_kwargs_from(
@@ -279,6 +276,27 @@ async def test_run_shadow_end_to_end_adopts_its_worktree_and_plans_live_in_it(
     assert isinstance(create_eval_worktree, AsyncMock)
     create_eval_worktree.assert_not_awaited()
     assert kwargs['initial_plan'] is None
+
+
+@pytest.mark.asyncio
+async def test_run_shadow_end_to_end_refuses_a_worktree_whose_plan_its_workflow_would_resume(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    wt = tmp_path / 'shadow_4242_cell'
+    stale_plan = open_eval_artifacts(wt).artifact_path('plan.json')
+    stale_plan.parent.mkdir(parents=True)
+    stale_plan.write_text(json.dumps(_shadow_fixture(tmp_path)['plan']))
+    monkeypatch.setattr(runner, 'load_task', lambda _path: _shadow_fixture(tmp_path))
+    build_workflow = MagicMock(side_effect=_Sentinel)
+    monkeypatch.setattr(runner, 'build_workflow', build_workflow)
+
+    with pytest.raises(ValueError, match='adopts no planned worktree'):
+        await run_shadow_end_to_end(
+            tmp_path / 'task.json', _IMPL, _IMPL, OrchestratorConfig(project_root=tmp_path),
+            worktree_path=wt, usage_gate=None,
+        )
+
+    build_workflow.assert_not_called()
 
 
 @pytest.mark.asyncio
