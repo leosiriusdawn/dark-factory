@@ -14,7 +14,7 @@ from shared.testing_own_time import OwnTimeExceeded, Reading, WallLimitExceeded
 from orchestrator.offline_lane_records import FailureRecord, RunRecord, WindowPressure
 from orchestrator.offline_lane_starvation import (
     STARVED_CPU_SOME_PERCENT,
-    PressureTotals,
+    HostStallSnapshot,
     explained_by_starvation,
     host_pressure_totals,
     is_harness_timeout,
@@ -29,8 +29,8 @@ PYTEST_TIMEOUT_LINE = f'Failed: {pytest_timeout.PYTEST_FAILURE_MESSAGE % 10.0}'
 STARVED = WindowPressure(cpu_some_percent=57.1, io_some_percent=30.2)
 QUIET = WindowPressure(cpu_some_percent=12.0, io_some_percent=3.0)
 
-_BEFORE = PressureTotals(at_secs=0, cpu_some_us=0, io_some_us=0)
-_AFTER = PressureTotals(at_secs=100, cpu_some_us=60_000_000, io_some_us=25_000_000)
+_BEFORE = HostStallSnapshot(at_secs=0, cpu_some_us=0, io_some_us=0)
+_AFTER = HostStallSnapshot(at_secs=100, cpu_some_us=60_000_000, io_some_us=25_000_000)
 
 
 def _qualified(exc: BaseException) -> str:
@@ -77,24 +77,24 @@ class TestWindowPressure:
         ids=['no-before', 'no-after', 'neither'],
     )
     def test_a_missing_side_gives_no_reading(
-        self, before: PressureTotals | None, after: PressureTotals | None
+        self, before: HostStallSnapshot | None, after: HostStallSnapshot | None
     ) -> None:
         assert window_pressure(before, after) is None
 
     @pytest.mark.parametrize('at_secs', [0, -5])
     def test_a_window_with_no_elapsed_time_gives_no_reading(self, at_secs: float) -> None:
-        assert window_pressure(_BEFORE, PressureTotals(at_secs, 1, 1)) is None
+        assert window_pressure(_BEFORE, HostStallSnapshot(at_secs, 1, 1)) is None
 
     @pytest.mark.parametrize(
         'after',
-        [PressureTotals(100, -1, 0), PressureTotals(100, 0, -1)],
+        [HostStallSnapshot(100, -1, 0), HostStallSnapshot(100, 0, -1)],
         ids=['cpu-backwards', 'io-backwards'],
     )
-    def test_a_counter_that_went_backwards_gives_no_reading(self, after: PressureTotals) -> None:
+    def test_a_counter_that_went_backwards_gives_no_reading(self, after: HostStallSnapshot) -> None:
         assert window_pressure(_BEFORE, after) is None
 
     def test_a_reading_is_clamped_at_one_hundred_percent(self) -> None:
-        after = PressureTotals(at_secs=10, cpu_some_us=11_000_000, io_some_us=10_500_000)
+        after = HostStallSnapshot(at_secs=10, cpu_some_us=11_000_000, io_some_us=10_500_000)
         assert window_pressure(_BEFORE, after) == WindowPressure(100.0, 100.0)
 
 
@@ -111,7 +111,7 @@ class TestHostPressureTotals:
 
         totals = host_pressure_totals(read=files.__getitem__, clock=lambda: 42.5)
 
-        assert totals == PressureTotals(at_secs=42.5, cpu_some_us=123_456, io_some_us=789)
+        assert totals == HostStallSnapshot(at_secs=42.5, cpu_some_us=123_456, io_some_us=789)
 
     def test_an_unreadable_file_gives_no_totals(self) -> None:
         def read(name: str) -> str:

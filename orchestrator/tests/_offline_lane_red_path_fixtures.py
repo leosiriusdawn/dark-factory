@@ -80,7 +80,7 @@ from orchestrator.offline_lane_records import (
     RunRecordStore,
 )
 from orchestrator.offline_lane_runs import RUN_ALL_INFRA_SCRIPT, RUN_OFFLINE_DEEP_SCRIPT
-from orchestrator.offline_lane_starvation import PressureTotals
+from orchestrator.offline_lane_starvation import HostStallSnapshot
 from orchestrator.scheduler import Scheduler
 
 A = 'tests/test_a.py::test_one'
@@ -741,13 +741,13 @@ class ScriptedPressure:
         self._cpu_some_us = 0
         self._window_open = False
 
-    def __call__(self) -> PressureTotals:
+    def __call__(self) -> HostStallSnapshot:
         if self._window_open:
             percent = self._percents.pop(0) if self._percents else 0.0
             self._at_secs += self.WINDOW_SECS
             self._cpu_some_us += round(percent * self.WINDOW_SECS * 10_000)
         self._window_open = not self._window_open
-        return PressureTotals(at_secs=self._at_secs, cpu_some_us=self._cpu_some_us, io_some_us=0)
+        return HostStallSnapshot(at_secs=self._at_secs, cpu_some_us=self._cpu_some_us, io_some_us=0)
 
 
 class RedPathLane:

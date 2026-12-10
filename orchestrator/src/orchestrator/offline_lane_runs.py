@@ -48,8 +48,8 @@ from orchestrator.offline_lane_records import (
     classify_exit,
 )
 from orchestrator.offline_lane_starvation import (
+    HostStallSnapshot,
     PressureMeter,
-    PressureTotals,
     host_pressure_totals,
     window_pressure,
 )
@@ -316,7 +316,7 @@ async def _within_bound(
             await _terminate_group(proc)
 
 
-def _pressure_reading(meter: PressureMeter, lane_pass: LanePass, phase: Phase) -> PressureTotals | None:
+def _pressure_reading(meter: PressureMeter, lane_pass: LanePass, phase: Phase) -> HostStallSnapshot | None:
     """One reading of *meter*; a meter that fails is logged and reads as none, never failing the sub-run."""
     try:
         return meter()

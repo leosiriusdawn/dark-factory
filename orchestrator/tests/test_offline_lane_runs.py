@@ -25,7 +25,7 @@ from orchestrator.offline_lane_runs import (
     launch,
     provision_worktree,
 )
-from orchestrator.offline_lane_starvation import PressureMeter, PressureTotals
+from orchestrator.offline_lane_starvation import HostStallSnapshot, PressureMeter
 
 pytestmark = pytest.mark.medium
 
@@ -153,15 +153,15 @@ class _ScriptedMeter:
     """Answers a window of 60% CPU and 25% IO some stall over 100 s, one reading per call."""
 
     def __init__(self) -> None:
-        self._readings: Iterator[PressureTotals] = iter(
-            [PressureTotals(0, 0, 0), PressureTotals(100, 60_000_000, 25_000_000)]
+        self._readings: Iterator[HostStallSnapshot] = iter(
+            [HostStallSnapshot(0, 0, 0), HostStallSnapshot(100, 60_000_000, 25_000_000)]
         )
 
-    def __call__(self) -> PressureTotals | None:
+    def __call__(self) -> HostStallSnapshot | None:
         return next(self._readings)
 
 
-def _broken_meter() -> PressureTotals | None:
+def _broken_meter() -> HostStallSnapshot | None:
     raise RuntimeError('psi went away')
 
 

@@ -34,7 +34,7 @@ _MICROSECONDS_PER_SECOND: Final = 1_000_000
 
 
 @dataclass(frozen=True)
-class PressureTotals:
+class HostStallSnapshot:
     """The host's cumulative CPU and IO some stall, in microseconds, at a monotonic instant."""
 
     at_secs: float
@@ -42,7 +42,7 @@ class PressureTotals:
     io_some_us: int
 
 
-PressureMeter: TypeAlias = Callable[[], PressureTotals | None]
+PressureMeter: TypeAlias = Callable[[], HostStallSnapshot | None]
 
 
 def _some_total(read: Callable[[str], str], name: str) -> int | None:
@@ -54,7 +54,7 @@ def host_pressure_totals(
     *,
     read: Callable[[str], str] = read_pressure,
     clock: Callable[[], float] = time.monotonic,
-) -> PressureTotals | None:
+) -> HostStallSnapshot | None:
     """The host's some-stall totals now; None, never an exception, when they cannot be read."""
     try:
         cpu = _some_total(read, 'cpu')
@@ -63,14 +63,14 @@ def host_pressure_totals(
         return None
     if cpu is None or io is None:
         return None
-    return PressureTotals(at_secs=clock(), cpu_some_us=cpu, io_some_us=io)
+    return HostStallSnapshot(at_secs=clock(), cpu_some_us=cpu, io_some_us=io)
 
 
 def _percent(stall_us: int, elapsed_us: float) -> float:
     return min(100.0, 100.0 * stall_us / elapsed_us)
 
 
-def window_pressure(before: PressureTotals | None, after: PressureTotals | None) -> WindowPressure | None:
+def window_pressure(before: HostStallSnapshot | None, after: HostStallSnapshot | None) -> WindowPressure | None:
     """The mean stall percentages between two readings; None when they do not bound a window."""
     if before is None or after is None:
         return None
