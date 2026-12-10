@@ -6076,13 +6076,14 @@ class Harness:
         abort on this edge case.
 
         Before reading any row, in both modes, the sweep reconciles the
-        claimant lease (``claimant_lease.py::ClaimantLease``), bounded, so the
-        holds this process has (a merge request acquired since the last lease
-        tick, a restored hold, a cancel-grace) reach the row it reads; at
-        startup that is a near no-op after step 1c0a1, retrying any stamp
-        1c0a1 gave up on.  The reconcile is best effort: whatever the row
-        says, ``_reconcile_one_stranded``'s ``_holds_task`` veto leaves every
-        task this process holds in memory.
+        claimant lease (``claimant_lease.py::ClaimantLease``), bounded by
+        ``_CLAIMANT_RECONCILE_BOUND_SECS``.  For this sweep the reconcile's
+        stamps change nothing: ``_reconcile_one_stranded``'s ``_holds_task``
+        veto already leaves every task this process holds in memory, whatever
+        the row says.  What it buys is the clear: a hold released since the
+        last lease tick loses its lease stamp before the row is read, so the
+        same pass can recover the task instead of waiting a stranded TTL.  At
+        startup it also retries any stamp step 1c0a1 gave up on.
         """
         await self._reconcile_claimant_bounded('stranded sweep')
         statuses, err = await self.scheduler.get_statuses()
@@ -6631,17 +6632,16 @@ class Harness:
             (``report_pins_recovery`` -> ``escalation.pins.classify_pins``),
             not a local ``bool(report.open_escalations)`` re-derivation, so
             this applier and ``_shape`` cannot disagree about what pins
-            (E7/INV-5).  The two ``deploy_phase`` / ``_holds_task``
-            guards beside it are NOT policy: they carry facts the
-            ``_RECOVERY`` table structurally cannot express, and are labelled
-            as such in-code.
+            (E7/INV-5).  The ``deploy_phase`` guard beside it is NOT policy:
+            it carries a fact the ``_RECOVERY`` table structurally cannot
+            express, and is labelled as such in-code.
           - merge-deferred guard (below): task is train-parked (PRD § 9.8);
             the worktree must survive intact for the train-merge worker.
             Mirrors the open-L1 veto pattern — explicit early-return as
             belt-and-suspenders on top of the _RECONCILE_SWEEP_STATUSES filter.
           - process-local hold veto (both modes, below): ``_holds_task``,
             this process's veto over its own holds, taken before
-            recovery_for is paid for.
+            recovery_for is paid for and re-checked once it returns.
         """
         # PRD § 9.8 — train-parked tasks must never be reverted or have their
         # worktree cleaned up; the train-merge worker owns their lifecycle.
@@ -6689,6 +6689,14 @@ class Harness:
         # (including the citation-guard and stale-marker/prior-incarnation
         # checks) that used to live here.
         report, action = await self._get_ground_truth().recovery_for(tid)
+
+        # The entry veto above, re-checked at use, for a hold taken while
+        # get_task and recovery_for were awaiting (a merge request intake, a
+        # dispatch).  Every arm below acts on this report, and none reaching
+        # an action awaits anything before it, so one re-check here covers
+        # them all.
+        if self._holds_task(tid):
+            return None
 
         # θ1's _RECOVERY table only maps ON_MAIN/GONE_WITH_MERGE_MARKER to
         # MARK_DONE for TaskStatus.IN_PROGRESS — it carries no row for a
@@ -7370,10 +7378,10 @@ class Harness:
         # that used to sit here indistinguishably.  What was removed is the
         # POLICY RE-DERIVATION (the `bool(report.open_escalations)` copy below,
         # now the resolver's own shared answer — E7/INV-5).  What stays, and
-        # why, is stated on each survivor: both are facts the `_RECOVERY` table
-        # structurally CANNOT express, not second opinions about its output.
+        # why, is stated on the survivor: a fact the `_RECOVERY` table
+        # structurally CANNOT express, not a second opinion about its output.
         #
-        # BELT AND BRACES #1 — a deploy phase the table deliberately leaves
+        # BELT AND BRACES — a deploy phase the table deliberately leaves
         # unmapped.  Deploy-phase-tracked in-progress tasks are never
         # auto-recovered by this generic reaper (review amendment, task 2243
         # W10-θ2 reviewer_comprehensive #2). θ1's _RECOVERY table (task_ground_truth.py)
@@ -7396,13 +7404,6 @@ class Harness:
         # task_kind != 'deterministic' exclusion on this path (unlike the
         # 'blocked' branch above).
         if report.deploy_phase is not None:
-            return None
-
-        # BELT AND BRACES #2 — the entry veto (_holds_task, above), re-checked
-        # at use for a hold taken while the awaits above ran, such as a merge
-        # request intake.  It guards only the generic revert below, not the
-        # earlier arms.
-        if self._holds_task(tid):
             return None
 
         # THE VETO — and no longer a local re-derivation of it (task 3541,
@@ -15153,7 +15154,7 @@ class Harness:
             # signal now only means "ask the classifier", and the classifier
             # judges the FILER: promotion proceeds ONLY when the record lands in
             # `dead_l0`, i.e. when both identities are known and DIFFERENT.
-            # Every unprovable case — an unstamped legacy record, an
+            # Every unprovable case — an unstamped legacy record, a
             # holder whose row carries no identity, a
             # non-`compose_claimant_run_id`-shaped value on either side — falls
             # to QUEUE_HANDOFF and therefore to today's deferral.  The chain
@@ -15636,8 +15637,8 @@ class Harness:
             )
         self._file_slot_wedged_l1(task_id, status, polls, modules, stuck)
 
-    # How long the force-release backstop and the startup step wait for a
-    # claimant lease reconcile before moving on. The lease bounds each row call
+    # How long the force-release backstop, the startup step and the stranded
+    # sweep wait for a claimant lease reconcile before moving on. The lease bounds each row call
     # itself; this outer bound keeps a backlog of them (or a reconcile queued
     # behind one) from stalling the backstop that exists for wedges, or startup.
     _CLAIMANT_RECONCILE_BOUND_SECS: float = 20.0
@@ -18438,9 +18439,12 @@ class Harness:
 
         The status-agnostic half of the resume gate (task 3540 / PRD
         ``plans/task-escalation-state-graph-prd.md`` D8, spec E9). It reads
-        only the row, through ``shared.task_claimant.has_live_claimant``: the
-        claimant lease (``claimant_lease.py::ClaimantLease``) puts every hold
-        this process has on it (task 13140).
+        only the row, through ``shared.task_claimant.has_live_claimant``
+        (task 13140). The claimant lease (``claimant_lease.py::ClaimantLease``)
+        stamps this process's holds onto the row, but best effort. Unlike the
+        stranded sweep, whose ``_holds_task`` veto leaves every in-memory hold,
+        this gate has no process-local veto yet; that gap is the defect
+        esc-13140-3 routed to the deferred-suggestion path.
 
         The TTL is the dispatch gate's knob, ``config.claimant_liveness_ttl_secs``,
         whose default is ``CLAIMANT_LIVENESS.dispatch_ttl`` and which

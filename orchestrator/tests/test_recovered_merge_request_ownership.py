@@ -35,10 +35,10 @@ from _startup_harness import (
     recovered_request,
 )
 from escalation.queue import EscalationQueue
-from shared.task_claimant import CLAIMANT_LIVENESS
 
 from orchestrator.claimant_lease import lease_claimant_run_id
 from orchestrator.harness import Harness
+from orchestrator.task_ground_truth import TaskGroundTruth
 
 pytestmark = pytest.mark.medium
 
@@ -146,16 +146,59 @@ class TestRecoveredRequestOwnsItsTask:
         assert len(_pending_writes(scheduler_double)) == 1
 
     @pytest.mark.parametrize('mid_run', [False, True], ids=['startup', 'mid_run'])
-    async def test_the_sweep_stamps_an_in_flight_request_onto_the_row_before_reading_it(
+    async def test_the_sweep_stamps_an_in_flight_request_onto_the_row(
         self, harness: Harness, scheduler_double: MagicMock, row: dict, mid_run: bool,
     ) -> None:
         _hold_recovery_slot(harness)
 
+        before = datetime.now(UTC)
         await harness._reconcile_stranded_in_progress(mid_run=mid_run)
+        after = datetime.now(UTC)
 
         assert row['claimant_run_id'] == lease_claimant_run_id(_RUN_ID)
-        stamped_age = datetime.now(UTC) - datetime.fromisoformat(row['heartbeat_at'])
-        assert stamped_age < CLAIMANT_LIVENESS.dispatch_ttl
+        assert before <= datetime.fromisoformat(row['heartbeat_at']) <= after
+        assert _pending_writes(scheduler_double) == []
+
+    @pytest.mark.parametrize('mid_run', [False, True], ids=['startup', 'mid_run'])
+    async def test_the_sweep_clears_a_released_holds_stamp_and_reverts_it_in_the_same_pass(
+        self, harness: Harness, scheduler_double: MagicMock, row: dict, mid_run: bool,
+    ) -> None:
+        future = _hold_recovery_slot(harness)
+        await harness._reconcile_stranded_in_progress(mid_run=mid_run)
+        assert row['claimant_run_id'] == lease_claimant_run_id(_RUN_ID)
+        future.set_result(None)
+        await asyncio.sleep(0)
+
+        await harness._reconcile_stranded_in_progress(mid_run=mid_run)
+
+        assert len(_pending_writes(scheduler_double)) == 1
+
+    @pytest.mark.parametrize('mid_run', [False, True], ids=['startup', 'mid_run'])
+    async def test_sweep_leaves_a_task_whose_request_arrives_while_recovery_is_derived(
+        self, harness: Harness, scheduler_double: MagicMock, mid_run: bool,
+    ) -> None:
+        derive = TaskGroundTruth.recovery_for
+
+        async def derive_then_take_a_request(resolver: TaskGroundTruth, tid: str):
+            derived = await derive(resolver, tid)
+            _hold_recovery_slot(harness)
+            return derived
+
+        with patch.object(TaskGroundTruth, 'recovery_for', derive_then_take_a_request):
+            await harness._reconcile_stranded_in_progress(mid_run=mid_run)
+
+        assert _pending_writes(scheduler_double) == []
+
+    @pytest.mark.parametrize('mid_run', [False, True], ids=['startup', 'mid_run'])
+    async def test_sweep_leaves_a_claim_still_being_confirmed(
+        self, harness: Harness, scheduler_double: MagicMock, row: dict, mid_run: bool,
+    ) -> None:
+        scheduler_double._dispatched.add(_TID)
+        scheduler_double._unconfirmed_claims.add(_TID)
+
+        await harness._reconcile_stranded_in_progress(mid_run=mid_run)
+
+        assert row['claimant_run_id'] == 'run-1/session-1/pid=1'
         assert _pending_writes(scheduler_double) == []
 
     @pytest.mark.parametrize('hold', ['registry_only', 'restored_hold'])

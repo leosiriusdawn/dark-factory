@@ -214,8 +214,8 @@ class _StoreScheduler:
         return self.workflow_cancel_recent(str(tid))
 
     def held_task_ids(self) -> frozenset[str]:
-        """This stand-in tracks no dispatched-set or module-lock table, so it holds nothing."""
-        return frozenset()
+        """The tasks :meth:`is_actively_held` counts: this stand-in tracks no dispatched-set or module-lock table, so its cancel-grace tasks."""
+        return frozenset(tid for tid in self._workflow_cancel_at if self.workflow_cancel_recent(tid))
 
 
 # ---------------------------------------------------------------------------
