@@ -1934,7 +1934,7 @@ def _make_ru_worker(*, escalate_after_n=2, escalation_queue=_DEFAULT_EQ):
 
 def _make_ru_entry(
     worker, host_name, *, reason='ssh timeout', merge_wt=None, spec_warm=False,
-    kind: RunnerUnavailableKind = 'transport', identity=None,
+    kind: RunnerUnavailableKind = 'transport', identity=None, cas_retries=0,
 ):
     """Build an InflightEntry whose verify_task yields RUNNER_UNAVAILABLE.
 
@@ -1957,6 +1957,7 @@ def _make_ru_entry(
             ``TestRunInflightVerifyRunnerUnavailableSpecWarm``), so a caller
             passing True is exercising the chokepoint's routing contract, not a
             live path.
+        cas_retries: the CAS retries the item's request has already spent.
     """
     import asyncio
 
@@ -1996,6 +1997,7 @@ def _make_ru_entry(
         merge_wt=MagicMock() if merge_wt is None else merge_wt,
         base_sha='base123',
         speculative=False,
+        cas_retries=cas_retries,
     )
     worker._register_item(item, initial=ItemLifecycleState.VERIFYING)
 
@@ -2262,6 +2264,34 @@ class TestFinalizeInflightRunnerUnavailableWorktreeLedger:
         fake_alloc.quarantine_and_release.assert_awaited_once()
         assert worker._intake.pending_redispatch()[0] == remerged
         assert not entry.item.request.result.done()
+
+    async def test_ru_redispatch_keeps_the_cas_retries_its_request_spent(self, tmp_path):
+        """The re-merged replacement resumes its request's one CAS budget (task 6269).
+
+        The stubbed ``_remerge`` returns an item that spent nothing, as a fresh
+        merge does, so only the RU branch's budget carry can put the count back.
+        """
+        from orchestrator.merge_lane.worker import RealMergeItem
+
+        worker, eq, fake_alloc = _make_ru_worker(escalate_after_n=99)
+        worker._running = True
+        old_wt = tmp_path / '_merge-old'
+        old_wt.mkdir()
+        entry = _make_ru_entry(worker, 'laptop', merge_wt=old_wt, cas_retries=3)
+        remerged = RealMergeItem(
+            request=entry.item.request,
+            merge_result=MagicMock(merge_commit='cafebabecafebabe0000'),
+            merge_wt=tmp_path / '_merge-new',
+            base_sha='base456',
+            speculative=False,
+        )
+
+        with patch.object(worker, '_remerge', new=AsyncMock(return_value=remerged)):
+            await worker._finalize_inflight(entry)
+
+        (parked,) = worker._intake.pending_redispatch()
+        assert isinstance(parked, RealMergeItem)
+        assert (parked.cas_retries, parked.merge_wt) == (3, remerged.merge_wt)
 
     async def test_ru_redispatch_ledger_does_not_accumulate(self, tmp_path):
         """N successive RU re-dispatches must not grow the ledger by N entries."""

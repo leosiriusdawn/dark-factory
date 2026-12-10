@@ -2363,7 +2363,7 @@
     "orchestrator/tests/test_merge_queue_main_health.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_queue_main_health_deferred.py": {"patch_targets": ["main_health_probe.verify_failure_is_preexisting_on_main", "verify_dispatch.run_post_merge_verify", "verify_failure_outcome.spawn_main_health_probe"], "private_reads": 18},
     "orchestrator/tests/test_merge_queue_metrics.py": {"patch_targets": [], "private_reads": 0},
-    "orchestrator/tests/test_merge_queue_multihost_wiring.py": {"patch_targets": ["worker.run_scoped_verification"], "private_reads": 136},
+    "orchestrator/tests/test_merge_queue_multihost_wiring.py": {"patch_targets": ["worker.run_scoped_verification"], "private_reads": 139},
     "orchestrator/tests/test_merge_queue_no_landings_breaker.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_queue_observation.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_queue_orphan_reaper.py": {"patch_targets": [], "private_reads": 12},

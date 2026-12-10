@@ -1,0 +1,18 @@
+{
+  "task_id": "6269",
+  "reason": "review amendment, test coverage: a RUNNER_UNAVAILABLE re-merge test whose item spent 3 CAS retries pins that the replacement keeps them, so routing that re-merge site back to a bare _remerge cannot silently restart the request's budget. It drives _finalize_inflight with the same worker reads as its sibling RU ledger tests",
+  "measures": [
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_merge_queue_multihost_wiring.py",
+      "baseline": 136,
+      "current": 139
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6077,
+      "current": 6080
+    }
+  ]
+}
