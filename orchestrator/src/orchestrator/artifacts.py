@@ -688,6 +688,8 @@ class ArtifactRoot(Enum):
 _REVIEW_ARCHIVE_PREFIX = 'reviews-'
 _REVIEW_ARCHIVE_FAMILY = f'{_REVIEW_ARCHIVE_PREFIX}<label>/'
 _RETIRED_LINEAGES_KEY = 'retired_lineages'
+#: Every task-lifetime allowance counter in review_state.json; a fresh allowance zeroes them all.
+_LIFETIME_COUNTER_KEYS = ('amendment_rounds_total', 'review_cycles_total', 'defect_plan_repairs_total')
 _RETIRED_REVIEWS_DIR = 'retired-reviews'
 
 
@@ -910,6 +912,11 @@ def recorded_reviewer_fingerprint(record: object) -> str | None:
         return None
     fingerprint = record.get('reviewer_fingerprint')
     return fingerprint if isinstance(fingerprint, str) else None
+
+
+def _zero_lifetime_counters(state: dict[str, Any]) -> None:
+    for key in _LIFETIME_COUNTER_KEYS:
+        state[key] = 0
 
 
 class TaskArtifacts:
@@ -1616,7 +1623,7 @@ class TaskArtifacts:
         self._write_json('review_state.json', state)
 
     def clear_review_counters(self) -> None:
-        """Reset the task-lifetime amendment/review counters to zero.
+        """Reset the task-lifetime amendment, review and defect plan-repair counters to zero.
 
         The operator/resume-path reset hook (task 2749 amendment).  The
         lifetime counters intentionally survive re-dispatches so restart
@@ -1642,22 +1649,26 @@ class TaskArtifacts:
         left intact — a genuine re-pend that changed the tree misses it
         anyway, and an unchanged tree with an unchanged config legitimately
         still skips.
+
+        The ``defect_tests.max_plan_repairs`` allowance resets with the other
+        two: an operator re-pend is the one explicit grant of a fresh task
+        lifetime, and a re-pended task whose plan the I5 gate refused would
+        otherwise block again without a repair pass. The quarantine retires
+        it too, because the fresh branch is planned afresh.
         """
         state = self.read_review_state()
-        state['amendment_rounds_total'] = 0
-        state['review_cycles_total'] = 0
+        _zero_lifetime_counters(state)
         self._write_json('review_state.json', state)
 
     def record_retired_lineage(self, record: Mapping[str, Any], *, zero_counters: bool) -> None:
-        """Append *record* to ``retired_lineages`` and, when *zero_counters*, zero both lifetime counters, in one write.
+        """Append *record* to ``retired_lineages`` and, when *zero_counters*, zero every lifetime counter, in one write.
 
         The verdict cache is preserved. A non-list ``retired_lineages`` is
         replaced.
         """
         state = self.read_review_state()
         if zero_counters:
-            state['amendment_rounds_total'] = 0
-            state['review_cycles_total'] = 0
+            _zero_lifetime_counters(state)
         existing = state.get(_RETIRED_LINEAGES_KEY)
         state[_RETIRED_LINEAGES_KEY] = [*(existing if isinstance(existing, list) else []), dict(record)]
         self._write_json('review_state.json', state)

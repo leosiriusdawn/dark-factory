@@ -2835,6 +2835,27 @@ class TestDefectPlanRepairsCounter:
 
         assert TaskArtifacts(worktree).get_defect_plan_repairs_total() == 1
 
+    def test_the_operator_reset_grants_a_fresh_repair(self, artifacts: TaskArtifacts):
+        artifacts.set_review_counters(defect_plan_repairs_total=1)
+
+        artifacts.clear_review_counters()
+
+        assert artifacts.get_defect_plan_repairs_total() == 0
+
+    def test_a_retired_lineage_that_zeroes_counters_zeroes_it(self, artifacts: TaskArtifacts):
+        artifacts.set_review_counters(defect_plan_repairs_total=1)
+
+        artifacts.record_retired_lineage({'branch': 'task/1'}, zero_counters=True)
+
+        assert artifacts.get_defect_plan_repairs_total() == 0
+
+    def test_a_retired_lineage_that_keeps_counters_keeps_it(self, artifacts: TaskArtifacts):
+        artifacts.set_review_counters(defect_plan_repairs_total=1)
+
+        artifacts.record_retired_lineage({'branch': None}, zero_counters=False)
+
+        assert artifacts.get_defect_plan_repairs_total() == 1
+
 
 _LANE_ARTIFACT_WRITERS: dict[str, Callable[[TaskArtifacts], None]] = {
     'plan.json': lambda a: a.write_plan({'steps': [{'id': 'step-1', 'status': 'pending', 'commit': None}]}),
