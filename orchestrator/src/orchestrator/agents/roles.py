@@ -45,6 +45,7 @@ from orchestrator.agents.merge_conflict_guidance import STEWARD_MERGE_CONFLICT_R
 from orchestrator.agents.path_not_found_guidance import PATH_NOT_FOUND_GUIDANCE
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.agents.sandbox_git_guidance import SANDBOX_PICK_MARKER_GUIDANCE
+from orchestrator.grant_edits import CLOSE_UNCHANGED_TOOL
 from orchestrator.review_issue_contract import IssueSeverity, LocationKind
 
 # Maps each MCP-family name to the allowed_tools prefixes that "belong" to
@@ -483,6 +484,11 @@ _PLAN_STATUS_TOOLS = [
 _RECORD_STEP_DEVIATION = 'record_step_deviation'
 _PLAN_DEVIATION_TOOLS = [
     'mcp__plan-tools__' + _RECORD_STEP_DEVIATION,
+]
+
+# Implementer-only: an architect drops through drop_plan_file, and the debugger never receives grant steps.
+_GRANT_CLOSURE_TOOLS = [
+    'mcp__plan-tools__' + CLOSE_UNCHANGED_TOOL,
 ]
 
 # Only the writers whose sessions end at a scope-request boundary
@@ -1160,7 +1166,7 @@ The workflow for each step is:
 IMPLEMENTER = AgentRole(
     name='implementer',
     system_prompt=_implementer_system_prompt(DEFECT_TEST_RULE),
-    allowed_tools=['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', *_ESCALATION_TOOLS, *_MEMORY_TOOLS, 'mcp__fused-memory__submit_task', *_PLAN_STATUS_TOOLS, *_PLAN_DEVIATION_TOOLS, *_SCOPE_REQUEST_TOOLS],
+    allowed_tools=['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', *_ESCALATION_TOOLS, *_MEMORY_TOOLS, 'mcp__fused-memory__submit_task', *_PLAN_STATUS_TOOLS, *_PLAN_DEVIATION_TOOLS, *_GRANT_CLOSURE_TOOLS, *_SCOPE_REQUEST_TOOLS],
     disallowed_tools=[*_NO_TASK_STATUS_WRITE],
     default_model='opus',
     default_budget=10.0,

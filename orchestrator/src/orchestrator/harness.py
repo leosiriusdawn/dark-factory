@@ -178,6 +178,7 @@ from orchestrator.fleet_heartbeat import (
 )
 from orchestrator.fm_retry import is_fm_null_sentinel
 from orchestrator.git_ops import GitOps, classify_worktree_entry
+from orchestrator.grant_edits import scope_grants
 from orchestrator.l0_promotion import promote_l0_to_l1
 from orchestrator.landing_reject_emission import LandingRejectRecorder, LandingRejectSite
 from orchestrator.lane_detach_refusal import LaneDetachRefusal, file_lane_detach_refusal
@@ -18708,23 +18709,16 @@ class Harness:
             return None
         try:
             # Union across the task's WHOLE resolved history, order-preserving
-            # — a verbatim structural mirror of _collect_granted_files. Not
-            # just the resolving record: a grant from an earlier resolution
-            # would otherwise be dropped on a later re-pend, silently
-            # narrowing a scope the steward already widened. A still-PENDING
-            # record is a request, not a grant, and is skipped.
+            # — both folds (this one and _collect_granted_files) read the same
+            # grant_edits.scope_grants. Not just the resolving record: a grant
+            # from an earlier resolution would otherwise be dropped on a later
+            # re-pend, silently narrowing a scope the steward already widened.
+            # A still-PENDING record is a request, not a grant, and is skipped.
             # Off the event loop: get_by_task is a glob + full archive rglob +
             # a JSON parse per candidate (see "COST GATE" above).
             records = await asyncio.to_thread(queue.get_by_task, task_id)
-            seen: set[str] = set()
-            granted: list[str] = []
-            for esc in records:
-                if esc.status != 'resolved':
-                    continue
-                for f in esc.granted_files:
-                    if f not in seen:
-                        seen.add(f)
-                        granted.append(f)
+            grants = scope_grants(records, resolving={escalation.id})
+            granted = list(grants.granted)
             if not granted:
                 return None
 
@@ -18749,7 +18743,7 @@ class Harness:
             with arts.plan_mutex():
                 plan = arts.read_plan()
                 current = plan.get('files') or []
-                union = current + [f for f in granted if f not in current]
+                union = current + grants.to_fold(plan)
                 if union == current:
                     # The overwhelmingly common case (a resume with no NEW
                     # files): costs neither a plan rewrite nor an update_task
