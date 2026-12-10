@@ -278,7 +278,7 @@ class TestClearedAndOutcomes:
         reqs = await _requests(scene, *_BATCH)
         verifier = TreeKeyedVerifier(red_with())
         async with running(scene, verifier) as run:
-            verifier.observe = lambda: _cleared_in_snapshot(run)
+            verifier.observe = lambda: tuple(_cleared_in_snapshot(run).get(name) for name in ('B2', 'B3'))
             run.put(*reqs.values())
             statuses = await _statuses(run, reqs)
 
@@ -287,8 +287,7 @@ class TestClearedAndOutcomes:
         assert [(row['request_id'], row['tip'], row['kind']) for row in batch_rows(scene, 'cleared')] == [
             (reqs[name].request_id, tips[reqs[name].request_id], 'new') for name in ('B2', 'B3')
         ]
-        (seen,) = _calls_of(verifier, 'B2')
-        assert (seen['B2'], seen['B3']) == (True, True)
+        assert _calls_of(verifier, 'B2') == [(True, True)]
         assert chain_items(scene, 'B2') == [2]
         assert _landed(scene) == {
             reqs['S'].request_id: 'new', reqs['B1'].request_id: 'new',
@@ -299,10 +298,10 @@ class TestClearedAndOutcomes:
         self, tmp_path: Path,
     ) -> None:
         """B2 and B3 are cleared as above; N1, red, waited behind the first
-        batch. B2's batch over B3 and N1 is red: B2 and B3 were cleared at the
-        tips it merged, so they are new again and not alone (row 47), while N1
-        goes alone. B2 batches B3 again and both land as new; N1 is blocked
-        alone and records no landing."""
+        batch and dispatches next, batching B2 and B3. That batch is red: B2
+        and B3 were cleared at the tips it merged, so they are new again and
+        not alone (row 47), while N1 goes alone. B2 batches B3 again and both
+        land as new; N1 is blocked alone and records no landing."""
         scene = deep_scene(tmp_path, advance_fails_at=3)
         reqs = await _requests(scene, *_BATCH, 'N1')
         async with running(scene, TreeKeyedVerifier(red_with('N1'))) as run:
@@ -310,7 +309,7 @@ class TestClearedAndOutcomes:
             statuses = await _statuses(run, reqs)
 
         assert statuses == {**dict.fromkeys(_BATCH, 'done'), 'N1': 'blocked'}
-        red_set = observation_ids(scene, 'B2')[0]
+        red_set = observation_ids(scene, 'N1')[0]
         (uncleared,) = batch_rows(scene, 'uncleared')
         assert sorted(uncleared['request_ids']) == sorted(_ids(reqs, 'B2', 'B3'))
         assert uncleared['red_set'] == red_set
@@ -318,7 +317,8 @@ class TestClearedAndOutcomes:
         assert (alone['request_ids'], alone['red_set'], alone['reason']) == (
             [reqs['N1'].request_id], red_set, 'unscannable',
         )
-        assert chain_items(scene, 'B2') == [3, 2]
+        assert chain_items(scene, 'N1') == [3, 1]
+        assert chain_items(scene, 'B2') == [2]
         assert _landed(scene) == {reqs[name].request_id: 'new' for name in _BATCH}
 
     async def test_a_dropped_request_records_no_landing(self, tmp_path: Path) -> None:

@@ -2802,6 +2802,13 @@ async def reconcile_landed_outbox(
     return report
 
 
+def _delivered_landing(result: asyncio.Future[Any]) -> bool:
+    """Whether a done request *result* delivered a landing: resolved, not cancelled, status 'done'."""
+    if result.cancelled() or result.exception() is not None:
+        return False
+    return result.result().status == 'done'
+
+
 def _conflict_evidence(merge_result: MergeResult) -> ConflictEvidence | None:
     """What a conflicted merge records; ``None`` when git could not name its paths."""
     if merge_result.conflicted_paths is None:
@@ -5502,6 +5509,7 @@ class SpeculativeMergeWorker:
             is_reserved=self._chain_reservations.holds,
             task_priority=task_priority,
             finalized_sink=shadow_coordinator,
+            on_outcome=lambda request: self._note_outcome(request),
         )
         # Persistent queue.get() future — kept alive across iterations to
         # avoid the lost-item hazard of cancelling an in-flight get().
@@ -14576,9 +14584,25 @@ class SpeculativeMergeWorker:
             'deep chain walk: landed %d of %d chained link(s) on top of %s',
             landed, len(chain.links), head_sha[:8],
         )
+        self._clear_unlanded_links(chain, landed)
         self._end_chain_reservation(
             entry.item.request.request_id, all_landed=landed == len(chain.links),
         )
+
+    def _clear_unlanded_links(self, chain: ChainResult, landed: int) -> None:
+        """A green batch's links the walk did not land are cleared at the tips it
+        merged (plans/merge-pool-batches-prd.md 6.4); a link already resolved is not."""
+        unlanded = list(zip(chain.link_request_ids, chain.link_tips, strict=True))[landed:]
+        for request_id, tip in unlanded:
+            live = self._live_items.get(request_id)
+            if live is not None and not _request_of(live).result.done():
+                self._batch_state.clear(request_id, tip)
+
+    def _note_outcome(self, request: MergeRequest) -> None:
+        """A request's outcome was delivered: the batch state records a landing with its kind."""
+        if isinstance(request, GroupMergeRequest):
+            return
+        self._batch_state.note_outcome(request.request_id, landed=_delivered_landing(request.result))
 
     def _expire_chain_reservations(self) -> None:
         """Release every chain reservation past its deadline (the WARNING is

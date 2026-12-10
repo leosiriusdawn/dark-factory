@@ -276,6 +276,16 @@ class RelaneRefused:
     refusal: Literal['not_docs_only']
 
 
+def _no_outcome_listener(request: MergeRequest) -> None:
+    return None
+
+
+def _tell_outcome(
+    listener: Callable[[MergeRequest], None], request: MergeRequest, _result: asyncio.Future[Any],
+) -> None:
+    listener(request)
+
+
 class MergeIntake:
     """The merger's per-lane buffers, the front-priority redispatch park and the
     two-layer suffix-conflict tracker over the buffered suffix.
@@ -305,11 +315,14 @@ class MergeIntake:
         is_reserved: Callable[[str], bool],
         task_priority: TaskPriorityLookup | None = None,
         finalized_sink: MergeFinalizedSink = NULL_FINALIZED_SINK,
+        on_outcome: Callable[[MergeRequest], None] = _no_outcome_listener,
     ) -> None:
         self._queue = queue
         self._is_reserved = is_reserved
         # Task 5388: hears how each request first sighted here settled.
         self._finalized_sink = finalized_sink
+        # Task 11051: hears each request first sighted here once its outcome is delivered.
+        self._on_outcome = on_outcome
         self._lanes = lanes
         self._lifecycle = lifecycle
         self._halt = halt
@@ -467,6 +480,7 @@ class MergeIntake:
             item.result.add_done_callback(
                 functools.partial(notify_merge_finalized, self._finalized_sink, item),
             )
+            item.result.add_done_callback(functools.partial(_tell_outcome, self._on_outcome, item))
         self._lifecycle.advance_if_at(
             rid, ItemLifecycleState.QUEUED, ItemLifecycleState.LANE_BUFFERED, live_obj=item,
         )

@@ -452,7 +452,7 @@ class _Store:
 
     def __init__(self, inner: EventStore) -> None:
         self.inner = inner
-        self.newest_raises = False
+        self.newest_raises: Exception | None = None
         self.tail_full = False
         self.writes: list[bool] = []
 
@@ -462,8 +462,8 @@ class _Store:
         return self.inner.emit_checked(event_type, data=data)
 
     def fetch_newest(self, event_type: EventType) -> dict | None:
-        if self.newest_raises:
-            raise OSError('disk gone')
+        if self.newest_raises is not None:
+            raise self.newest_raises
         return self.inner.fetch_newest(event_type)
 
     def fetch_events_after(self, event_types: Collection[EventType], after_id: int, limit: int) -> list[dict]:
@@ -629,7 +629,12 @@ def _plant_skips(store: EventStore, store_port: _Store) -> None:
 
 
 def _newest_raises(store: EventStore, store_port: _Store) -> None:
-    store_port.newest_raises = True
+    store_port.newest_raises = OSError('disk gone')
+
+
+def _newest_raises_a_fault_of_its_own(store: EventStore, store_port: _Store) -> None:
+    """A store that is no database at all (an EventStore subclass that never opened one) raises its own error."""
+    store_port.newest_raises = AttributeError("'_FakeEventStore' object has no attribute 'db_path'")
 
 
 def _tail_full(store: EventStore, store_port: _Store) -> None:
@@ -639,9 +644,10 @@ def _tail_full(store: EventStore, store_port: _Store) -> None:
 _FAILURES = pytest.mark.parametrize(('break_it', 'reason'), [
     (_plant_checkpoint_garbage, RebuildFailure.CHECKPOINT_UNDECODABLE),
     (_newest_raises, RebuildFailure.READ_FAILED),
+    (_newest_raises_a_fault_of_its_own, RebuildFailure.READ_FAILED),
     (_plant_skips, RebuildFailure.TOO_MANY_SKIPPED),
     (_tail_full, RebuildFailure.TAIL_FULL),
-], ids=['checkpoint_undecodable', 'read_raises', 'too_many_skipped', 'tail_full'])
+], ids=['checkpoint_undecodable', 'read_raises', 'read_raises_its_own_fault', 'too_many_skipped', 'tail_full'])
 
 
 class TestRebuildFailure:

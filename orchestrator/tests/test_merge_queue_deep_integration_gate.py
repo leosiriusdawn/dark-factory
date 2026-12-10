@@ -2683,7 +2683,12 @@ class TestRow11TimeoutMargin:
 # RED for the absence of ``_verdict_from_tree`` (step-08).
 # ═══════════════════════════════════════════════════════════════════════════
 
-_ROW3_BAD_TASK = '103'
+# The culprit is the red chain's LAST member: the links verify alone before
+# the requeued owner, in order, so 106 is the last of the red set to verify
+# alone and its block releases nobody. A culprit earlier in the set would make
+# the members after it new requests again (the release rule,
+# merge_lane/batch_state.py), and they would batch again (task 11051).
+_ROW3_BAD_TASK = '106'
 _ROW3_BAD_FILE = f'f{_ROW3_BAD_TASK}.txt'
 _ROW3_CAP = 6
 _ROW3_FOLLOWERS = 7
@@ -2808,10 +2813,10 @@ class TestRow3RedChainIsolatesTheBadItem:
           2. REASONS.  A marked member's round records no depth reason, and
              every other round records exactly ``choose_depth``'s, over the
              window ``on_tip_result`` folds from the sized rounds alone.
-          3. THE CLEAN MEMBERS LAND ALONE.  Items 1, 2, 4, 5 and 6 each land on
+          3. THE CLEAN MEMBERS LAND ALONE.  Items 1 to 5 each land on
              their own un-chained round, in order, one main commit each, and
              none carries ``landed_via_chain``.
-          4. THE CULPRIT BLOCKS, THEN DEEP RESUMES.  Item 3 fails its OWN
+          4. THE CULPRIT BLOCKS, THEN DEEP RESUMES.  Item 6 fails its OWN
              un-chained verify and blocks through the ordinary path; the two
              items the red chain never held then chain together and land.
         """
@@ -2886,7 +2891,7 @@ class TestRow3RedChainIsolatesTheBadItem:
         alone_landings = [
             r for r in rounds if r['advanced'] and r['chain'] is None
         ]
-        clean_members = ['101', '102', '104', '105', '106']
+        clean_members = ['101', '102', '103', '104', '105']
         assert [r['req'].task_id for r in alone_landings] == clean_members, (
             f'expected the clean members to land on their own rounds; got '
             f'{[(r["req"].task_id, r["round"]) for r in alone_landings]!r}'
@@ -2914,11 +2919,11 @@ class TestRow3RedChainIsolatesTheBadItem:
             )
 
         # ── 4. the culprit blocks, then deep resumes ─────────────────────────
-        blocking = rounds[3]
+        blocking = rounds[6]
         assert blocking['req'].task_id == _ROW3_BAD_TASK
         assert blocking['chain'] is None, (
             'the culprit must be isolated by its OWN un-chained verify, but '
-            f'round 4 dispatched a chain of {1 + len(blocking["chain"].links)} items'
+            f'round 7 dispatched a chain of {1 + len(blocking["chain"].links)} items'
         )
         assert blocking['outcome'] is not None
         assert blocking['outcome'].status == 'blocked', (
@@ -2967,7 +2972,7 @@ class TestRow3RedChainIsolatesTheBadItem:
         residue at all, so the whole-registry surfaces the mid-run checkpoints
         cannot assert are asserted here exactly once.
         """
-        innocents = ('104', '105', '106')
+        innocents = ('103', '104', '105')
         streams: list[dict[str, list[str]]] = []
 
         def _snapshot(scene: _GateScene, _rec: dict) -> None:
@@ -2986,7 +2991,7 @@ class TestRow3RedChainIsolatesTheBadItem:
             for tid, _sha in rec['chain'].links
         }
         assert set(innocents) <= chained_at_least_once, (
-            f'the claim is vacuous unless 104-106 were really chained behind '
+            f'the claim is vacuous unless 103-105 were really chained with '
             f'the red item; chains held {sorted(chained_at_least_once)!r}'
         )
 
@@ -3042,7 +3047,7 @@ class TestRow3RedChainIsolatesTheBadItem:
         produces a plausible-looking walk too.  Keyed on an absent file
         the very first round must chain all six items, pass, and land the whole
         prefix, so the redness in the row above is demonstrably caused by
-        item 3's content and by nothing else in the fixture.
+        item 6's content and by nothing else in the fixture.
         """
         scene = await _make_gate_scene(
             git_repo, tmp_path, monkeypatch,

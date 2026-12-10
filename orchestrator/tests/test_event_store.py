@@ -1552,7 +1552,9 @@ class TestBatchStateReads:
         written = store.emit_checked(EventType.merge_batch_state, data={'change': 'alone'})
 
         assert written is True
-        assert store.fetch_newest(EventType.merge_batch_state)['data'] == {'change': 'alone'}
+        newest = store.fetch_newest(EventType.merge_batch_state)
+        assert newest is not None
+        assert newest['data'] == {'change': 'alone'}
 
     def test_emit_checked_says_the_write_failed(self, tmp_path: Path) -> None:
         store = EventStore(tmp_path / 'events.db', 'run-a')

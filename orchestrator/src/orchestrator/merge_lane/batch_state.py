@@ -5,8 +5,6 @@ and 6.6 (every change is a ``merge_batch_state`` row, replayed at start).
 """
 from __future__ import annotations
 
-import json
-import sqlite3
 import uuid
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -97,8 +95,6 @@ TAIL_LIMIT = 5000
 MAX_SKIPPED_ROWS = 5
 _WRITE_FAILURE_STREAK = 3
 _SENTINEL_TASK = '__merge_batch_state__'
-#: What a store raises when it cannot be read: sqlite, the disk, a corrupt data column.
-_STORE_ERRORS = (sqlite3.Error, OSError, json.JSONDecodeError)
 
 
 class BatchStateViolation(ValueError):
@@ -919,7 +915,10 @@ class BatchState:
             checkpoint = store.fetch_newest(EventType.merge_batch_state_checkpoint)
             after_id = 0 if checkpoint is None else int(checkpoint['id'])
             tail = store.fetch_events_after([EventType.merge_batch_state], after_id, TAIL_LIMIT)
-        except _STORE_ERRORS as exc:
+        except Exception as exc:
+            # The store is a port: whatever its read raises (sqlite, the disk, a
+            # corrupt data column, a store that is no database) is a failed read,
+            # and a failed read starts the state empty rather than stopping the lane.
             raise _RebuildFailed(RebuildFailure.READ_FAILED, f'a read raised: {exc!r}') from exc
         if len(tail) >= TAIL_LIMIT:
             raise _RebuildFailed(RebuildFailure.TAIL_FULL, f'{len(tail)} rows after the checkpoint fill the read')
