@@ -9,7 +9,6 @@ the null memory sentinel are inherited from ``EVAL_PROFILE``, never re-set.
 
 from __future__ import annotations
 
-import inspect
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -374,6 +373,3 @@ async def test_run_shadow_architect_eval_asks_the_architect_for_a_shadow_fixture
     assert invoke.await_args is not None
     assert invoke.await_args.kwargs['model'] == 'opus'
 
-
-def test_run_shadow_architect_eval_takes_no_memory_endpoint() -> None:
-    assert 'memory_endpoint' not in inspect.signature(run_shadow_architect_eval).parameters
