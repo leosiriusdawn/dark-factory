@@ -11,6 +11,7 @@ from __future__ import annotations
 import collections
 import os
 import signal
+import subprocess
 import sys
 from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
@@ -20,6 +21,7 @@ from df_test_observer_fixture import Collector, prepare, track
 from nested_pytest_session import run_nested_pytest
 
 import df_test_observer
+import df_verify_cache_plugin
 from df_access_classes import Access, Connection, PathAccess, PathAccessKind, Row, UnixSocket
 from df_observation_file import (
     FORMAT,
@@ -796,3 +798,88 @@ def test_an_xdist_session_writes_one_file_per_worker(tmp_path: Path, monkeypatch
     assert ran
     nodeids = [test.nodeid for observed in files for test in observed.tests]
     assert sorted(nodeids) == sorted(f'test_spread.py::test_{index}' for index in range(8))
+
+
+_PLUGIN_ARMING_CONFTEST = '''\
+from df_verify_cache_plugin import arm_verify_cache_plugin
+
+
+def pytest_configure(config):
+    arm_verify_cache_plugin(config)
+'''
+
+
+class _DirectoryProbe:
+    """Records, from inside the inner test, whether the directory variable is visible to it and
+    to a child it spawns, and which monitoring tool ids are held."""
+
+    def __init__(self) -> None:
+        self.variable_seen = True
+        self.child_saw = ''
+        self.tool_names: list[str | None] = []
+
+    def pytest_runtest_call(self, item: pytest.Item) -> None:
+        variable = df_verify_cache_plugin.OBSERVE_DIR_ENV
+        self.variable_seen = variable in os.environ
+        self.child_saw = subprocess.run(
+            [sys.executable, '-c', 'import os, sys; print(os.environ.get(sys.argv[1]))', variable],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        self.tool_names = _tool_names()
+
+
+def _tool_names() -> list[str | None]:
+    monitoring = sys.monitoring
+    return [monitoring.get_tool(tool) for tool in range(6)]
+
+
+class TestThePluginArmsTheFile:
+    """The audit runner (leaf O6b) names the directory through df_verify_cache_plugin.OBSERVE_DIR_ENV."""
+
+    @pytest.fixture
+    def armed(self, inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> pytest.Pytester:
+        monkeypatch.setenv('PYTEST_XDIST_WORKER', 'gw5')
+        inner.makeconftest(_PLUGIN_ARMING_CONFTEST)
+        inner.makepyfile(test_inner='def test_one():\n    pass\n')
+        return inner
+
+    @staticmethod
+    def _run(inner: pytest.Pytester) -> tuple[_DirectoryProbe, pytest.RunResult]:
+        probe = _DirectoryProbe()
+        return probe, inner.runpytest_inprocess(plugins=[probe])
+
+    def test_an_observed_session_writes_its_workers_file_into_the_named_directory(
+        self, armed: pytest.Pytester, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        observations = tmp_path_factory.mktemp('observations')
+        monkeypatch.setenv(df_verify_cache_plugin.OBSERVE_ENV, '1')
+        monkeypatch.setenv(df_verify_cache_plugin.OBSERVE_DIR_ENV, os.fspath(observations))
+        probe, result = self._run(armed)
+        result.assert_outcomes(passed=1)
+        [observed] = read_observation_dir(observations)
+        assert observed.header.worker == 'gw5'
+        assert [test.nodeid for test in observed.tests] == ['test_inner.py::test_one']
+        assert not probe.variable_seen
+        assert probe.child_saw == 'None'
+        assert os.environ[df_verify_cache_plugin.OBSERVE_DIR_ENV] == os.fspath(observations)
+
+    def test_a_relative_directory_is_a_usage_error_naming_the_variable(
+        self, armed: pytest.Pytester, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(df_verify_cache_plugin.OBSERVE_ENV, '1')
+        monkeypatch.setenv(df_verify_cache_plugin.OBSERVE_DIR_ENV, 'observations')
+        _, result = self._run(armed)
+        assert result.ret == pytest.ExitCode.USAGE_ERROR
+        assert df_verify_cache_plugin.OBSERVE_DIR_ENV in result.stderr.str()
+
+    def test_a_directory_without_observation_writes_nothing_and_takes_no_tool_id(
+        self, armed: pytest.Pytester, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        observations = tmp_path_factory.mktemp('observations')
+        monkeypatch.delenv(df_verify_cache_plugin.OBSERVE_ENV, raising=False)
+        monkeypatch.setenv(df_verify_cache_plugin.OBSERVE_DIR_ENV, os.fspath(observations))
+        before = _tool_names()
+        probe, result = self._run(armed)
+        result.assert_outcomes(passed=1)
+        assert probe.tool_names == before
+        assert list(observations.iterdir()) == []
