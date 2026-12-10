@@ -732,7 +732,14 @@ with two deliberately different contracts:
   - **`update_task`**: only the entries the write introduces or changes (an
     unchanged echo is never re-judged, under any `metadata_mode`), and never on
     a `done` or `cancelled` task, whose landed capability makes a correct
-    repair green at `main`.
+    repair green at `main`. Stored status is the gate's only sign that a
+    producer has landed. A producer that landed without reaching `done` is
+    still judged, and a correct repair to it is refused as
+    `vacuous_present`. Two such cases: a task `blocked` with a stale charter
+    because its own check failed at `main`, and a train member put back to
+    `pending` after the train advanced `main`. To repair one, first stamp
+    it `done` with `found_on_main` provenance and then write the repair, or
+    drop the check.
   - **`submit_task`** on the curator path. A `planning_mode` task is judged
     when it is released.
   - **`set_task_status`** to `pending` of a task stored `deferred`:
@@ -759,7 +766,10 @@ a `git ls-tree` rc ≠ 0 there blames the descriptor, the
 `unevaluable_descriptor` reject.
 
 **Response keys**, each attached **only when non-empty** so a clean call's
-response stays byte-identical to what it was before the gate existed:
+response stays byte-identical to what it was before the gate existed.
+`delivered_check_warnings` is attached only to a reply that
+`shared/src/shared/mcp_envelope.py::write_failure_reason` counts as a
+successful write, so a refused or failed write never carries it:
 
 | Key | On | Carries |
 |---|---|---|
