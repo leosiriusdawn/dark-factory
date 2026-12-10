@@ -6080,7 +6080,15 @@ class Harness:
         skips the flip with a WARNING log so operators can spot the race and
         the next sweep retries; reconciliation is best-effort and must not
         abort on this edge case.
+
+        Before reading any row, in both modes, the sweep reconciles the
+        claimant lease (``claimant_lease.py::ClaimantLease``), bounded, so every
+        hold this process has (a merge request acquired since the last lease
+        tick, a restored hold, a cancel-grace) is on the row it reads; at
+        startup that is a near no-op after step 1c0a1, retrying any stamp
+        1c0a1 gave up on.
         """
+        await self._reconcile_claimant_bounded('stranded sweep')
         statuses, err = await self.scheduler.get_statuses()
         reverted = 0
         marked_done = 0
