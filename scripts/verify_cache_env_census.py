@@ -985,10 +985,7 @@ def _report_hosts(hosts: Mapping[str, HostResult], taken_at: datetime) -> None:
         if isinstance(result, HostUnreached):
             say(f'host {name}: could not reach ({result.cause}): {result.reason}')
         elif result.taken_at != taken_at:
-            say(
-                f'host {name}: carried from {_iso(result.taken_at)}: it is settled, no older than '
-                f'{_days(HOST_RESULT_MAX_AGE)} and taken with the switch main holds',
-            )
+            say(f'host {name}: carried from {_iso(result.taken_at)}: it is settled and not yet due again')
         else:
             failing = sorted({test for sites in result.failing.values() for tests in sites.values() for test in tests})
             say(f'host {name}: verified at head {result.head}: {_host_finding(result, failing)}')
