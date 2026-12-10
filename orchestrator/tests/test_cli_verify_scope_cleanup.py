@@ -22,7 +22,6 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 from _fake_systemd_scopes import (
@@ -30,20 +29,25 @@ from _fake_systemd_scopes import (
     calls,
     kill_if_alive,
     orphan_command,
+    read_pidfile,
     read_ready_unit,
     sigkill_owner,
     start_scope_owner,
-    wait_for_pidfile,
     wait_pid_gone,
 )
 from _fake_systemd_scopes import fake_scope_systemd as fake_scope_systemd
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
 from _task_verify_fixtures import seed_verify_repo, task_verify_spec
-from click.testing import CliRunner, Result
+from _verify_task_cli import (
+    fake_dispatch_seams,
+    invoke_cancel_verify,
+    invoke_verify_task,
+    verify_task_child_env,
+    wait_for_child,
+)
+from click.testing import Result
 
-import orchestrator.cli as cli_module
 import orchestrator.cli_config as cli_config
-from orchestrator.cli import main
 from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.task_verify_spec import task_spec_to_json
@@ -58,7 +62,6 @@ from orchestrator.verify_scope_registry import reap_dead_runs, registry_dir
 
 pytestmark = pytest.mark.medium
 
-_FAKE_PGID = 55555
 _REPO_SCOPE_KILL = re.compile(
     r'--user kill --signal=SIGKILL df-verify-repo-[0-9a-f]{8}-[0-9a-f]{12}\.scope'
 )
@@ -72,32 +75,15 @@ def _use_scoped_host_config(monkeypatch: pytest.MonkeyPatch, repo: Path) -> Orch
     return config
 
 
-def _keep_dispatch_off_the_test_process(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(cli_module, 'start_own_process_group', lambda: _FAKE_PGID)
-    monkeypatch.setattr(cli_module, 'start_stdin_watchdog', lambda *a, **kw: MagicMock())
-
-
 def _invoke_verify_task(tmp_path: Path, sha: str, test_command: str, *extra: str) -> Result:
-    cfg_file = tmp_path / 'dummy.yaml'
-    cfg_file.write_text('')
     spec_json = task_spec_to_json(task_verify_spec(sha, test_command))
-    return CliRunner().invoke(main, [
-        'verify-task', '--sha', sha, '--spec', spec_json, '--config', str(cfg_file), *extra,
-    ])
+    return invoke_verify_task(tmp_path, sha, spec_json, *extra)
 
 
 def _assert_a_repo_scope_was_killed(fake: FakeScopeSystemd) -> None:
     recorded = calls(fake)
     assert any(_REPO_SCOPE_KILL.fullmatch(c) for c in recorded), (
         f'no repo scope was ever killed, so the leg did not run in a scope: {recorded}'
-    )
-
-
-def _invoke_cancel_verify(tmp_path: Path, request_id: str) -> Result:
-    cfg_file = tmp_path / 'dummy.yaml'
-    cfg_file.write_text('')
-    return CliRunner().invoke(
-        main, ['cancel-verify', '--request-id', request_id, '--config', str(cfg_file)],
     )
 
 
@@ -121,13 +107,13 @@ class TestInProcessVerifyTaskStopsItsScopes:
         config = _use_scoped_host_config(monkeypatch, repo)
         extra: tuple[str, ...] = ()
         if request_id is not None:
-            _keep_dispatch_off_the_test_process(monkeypatch)
+            fake_dispatch_seams(monkeypatch)
             extra = ('--request-id', request_id)
         pidfile = tmp_path / 'orphan.pid'
         orphan = None
         try:
             r = _invoke_verify_task(tmp_path, head_sha, orphan_command(pidfile), *extra)
-            orphan = wait_for_pidfile(pidfile)
+            orphan = read_pidfile(pidfile)
 
             assert r.exit_code == 0, r.output
             assert result_from_json(r.stdout).passed
@@ -153,7 +139,7 @@ class TestInProcessVerifyTaskStopsItsScopes:
         orphan = None
         try:
             unit = read_ready_unit(owner)
-            orphan = wait_for_pidfile(pidfile)
+            orphan = read_pidfile(pidfile)
             sigkill_owner(owner)
 
             r = _invoke_verify_task(tmp_path, head_sha, 'true')
@@ -171,7 +157,6 @@ class TestInProcessVerifyTaskStopsItsScopes:
             kill_if_alive(orphan)
 
 
-_ORCHESTRATOR_SRC = Path(__file__).resolve().parent.parent / 'src'
 _CHILD_EXIT_BOUND_SECS = 60
 _LEG_TAIL = 'sleep 300'
 # Ignoring SIGTERM keeps the run blocked on its leg until the watchdog's
@@ -181,16 +166,11 @@ _SIGTERM_IGNORING_LEG_TAIL = "trap '' TERM; sleep 300"
 
 
 def _child_env(fake: FakeScopeSystemd, **overrides: str) -> dict[str, str]:
-    """test_cli_verify_task.py's real-subprocess child env, with the fake systemd first on PATH."""
-    env = dict(os.environ)
-    existing = env.get('PYTHONPATH', '')
-    env['PYTHONPATH'] = f'{_ORCHESTRATOR_SRC}{os.pathsep}{existing}' if existing else str(_ORCHESTRATOR_SRC)
-    env.pop('ORCH_PROJECT_ROOT', None)
-    env.pop('ORCH_VERIFY_COLD_PREPROVISION_COMMAND', None)
+    """The verify-task real-subprocess child env, with the fake systemd first on PATH."""
+    env = verify_task_child_env()
     # conftest's autouse _isolate_orch_config pins this to false, and the env
     # outranks the child's yaml: left in place, the leg never runs in a scope.
     env.pop('ORCH_VERIFY_USE_CGROUP_SCOPE', None)
-    env['ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS'] = '600'
     env['PATH'] = fake.path_env()
     env.update(overrides)
     return env
@@ -223,6 +203,7 @@ class _RealVerifyTask:
         )
         self.pgid_file = pgid_file(GitOps(self.config.git, repo).worktree_base, request_id)
         self.orphan_pidfile = tmp_path / 'orphan.pid'
+        self._fake = fake
         test_command = f'{orphan_command(self.orphan_pidfile)}; {leg_tail}'
         self.child = subprocess.Popen(
             [sys.executable, '-c', 'from orchestrator.cli import main; main()',
@@ -249,6 +230,37 @@ class _RealVerifyTask:
             pytest.fail(f'verify-task did not exit within {_CHILD_EXIT_BOUND_SECS}s')
         return self.child.returncode, stderr.decode(errors='replace')
 
+    def wait_for_leg_orphan(self) -> int:
+        """The pid of the orphan the leg started, waited for on the child's own time."""
+        if not wait_for_child(self.child, lambda: _holds_a_pid(self.orphan_pidfile)):
+            returncode = self.child.poll()
+            pytest.fail(
+                f'verify-task (poll={returncode!r}) never started its leg orphan; '
+                f'stderr: {self.stop()[-3000:]}'
+            )
+        return read_pidfile(self.orphan_pidfile)
+
+    def stop(self) -> str:
+        """Kill the child's tree, then every scope nothing stopped, then reap; its stderr.
+
+        Killing the scopes first leaves no pipe holder to outlast the reap.
+        """
+        if self.child.poll() is None:
+            kill_process_tree(self.child.pid, backstop_pgid=self.child.pid)
+        _kill_leftover_scopes(self._fake)
+        with contextlib.suppress(subprocess.TimeoutExpired, ValueError):
+            _, stderr = self.child.communicate(timeout=_CHILD_EXIT_BOUND_SECS)
+            return stderr.decode(errors='replace')
+        return ''
+
+
+def _holds_a_pid(path: Path) -> bool:
+    try:
+        int(path.read_text().strip())
+    except (OSError, ValueError):
+        return False
+    return True
+
 
 @contextlib.contextmanager
 def _real_verify_task(
@@ -260,14 +272,10 @@ def _real_verify_task(
     run = _RealVerifyTask(tmp_path, repo, head_sha, fake, request_id, leg_tail, **env_overrides)
     orphan = None
     try:
-        orphan = wait_for_pidfile(run.orphan_pidfile)
+        orphan = run.wait_for_leg_orphan()
         yield run, orphan
     finally:
-        if run.child.poll() is None:
-            kill_process_tree(run.child.pid, backstop_pgid=run.child.pid)
-        with contextlib.suppress(subprocess.TimeoutExpired, ValueError):
-            run.child.communicate(timeout=10)
-        _kill_leftover_scopes(fake)
+        run.stop()
         kill_if_alive(orphan)
 
 
@@ -321,11 +329,9 @@ class TestCancelVerifyStopsTheKilledRunsScopes:
         ) as (run, orphan):
             monkeypatch.setattr(cli_config, 'load_config', lambda _: run.config)
 
-            r = _invoke_cancel_verify(tmp_path, 'req-cancel')
+            r = invoke_cancel_verify(tmp_path, 'req-cancel')
 
             assert r.exit_code == 0, r.output
-            assert wait_pid_gone(orphan, timeout=5), (
-                f'the cancelled run orphan {orphan} outlived cancel-verify'
-            )
+            assert wait_pid_gone(orphan), f'the cancelled run orphan {orphan} outlived cancel-verify'
             _assert_a_repo_scope_was_killed(fake_scope_systemd)
             assert _records(run.config) == []

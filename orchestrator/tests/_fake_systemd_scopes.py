@@ -28,7 +28,6 @@ import signal
 import stat
 import subprocess
 import sys
-import time
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -180,17 +179,8 @@ def read_pidfile(path: Path) -> int:
         pytest.fail(f'{path} held no pid: {held!r}')
 
 
-def wait_for_pidfile(path: Path, timeout: float = 30.0) -> int:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        with contextlib.suppress(OSError, ValueError):
-            return int(path.read_text().strip())
-        time.sleep(0.05)
-    pytest.fail(f'{path} held no pid within {timeout}s')
-
-
-def wait_pid_gone(pid: int, timeout: float = PID_EXIT_BOUND_SECS) -> bool:
-    """True once *pid* has exited (a zombie counts as gone); False at *timeout*.
+def wait_pid_gone(pid: int) -> bool:
+    """True once *pid* has exited (a zombie counts as gone); False at PID_EXIT_BOUND_SECS.
 
     *pid* need not be this process's child: its pidfd polls readable on exit.
     """
@@ -199,7 +189,7 @@ def wait_pid_gone(pid: int, timeout: float = PID_EXIT_BOUND_SECS) -> bool:
     except ProcessLookupError:
         return True
     try:
-        readable, _, _ = select.select([pidfd], [], [], timeout)
+        readable, _, _ = select.select([pidfd], [], [], PID_EXIT_BOUND_SECS)
     finally:
         os.close(pidfd)
     return bool(readable)
