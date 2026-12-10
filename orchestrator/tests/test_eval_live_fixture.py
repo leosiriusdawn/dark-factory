@@ -244,7 +244,7 @@ class TestBuildLiveFixtureRefuses:
     @pytest.mark.parametrize(
         'shape', ['Implementer', 'consequence', '', 'plan', 'end_to_end']
     )
-    def test_unrecognised_shape_names_the_four_valid_values(self, tmp_path, shape):
+    def test_unrecognised_shape_names_every_valid_value(self, tmp_path, shape):
         with pytest.raises(ValueError) as excinfo:
             self._build(tmp_path, shape=shape)
         message = str(excinfo.value)

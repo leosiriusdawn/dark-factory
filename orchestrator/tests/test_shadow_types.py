@@ -17,18 +17,21 @@ from orchestrator.shadow_types import (
     ShadowCellState,
     ShadowShape,
     ShadowStormCause,
+    ShadowSubject,
+    StewardAction,
 )
 
 
 class TestShadowShape:
     """The closed cell-shape vocabulary (PRD C1) and the shape→plan rule."""
 
-    def test_exactly_the_four_c1_values(self):
+    def test_exactly_the_c1_values_with_steward_appended_last(self):
         assert [s.value for s in ShadowShape] == [
             'implementer',
             'architect',
             'architect-consequence',
             'end-to-end',
+            'steward',
         ]
 
     def test_member_is_a_plain_str_and_json_round_trips(self):
@@ -46,6 +49,7 @@ class TestShadowShape:
             ('architect', ShadowShape.ARCHITECT),
             ('architect-consequence', ShadowShape.ARCHITECT_CONSEQUENCE),
             ('end-to-end', ShadowShape.END_TO_END),
+            ('steward', ShadowShape.STEWARD),
         ],
     )
     def test_string_coercion_recovers_the_member(self, raw, member):
@@ -60,10 +64,57 @@ class TestShadowShape:
             (ShadowShape.ARCHITECT_CONSEQUENCE, True),
             (ShadowShape.ARCHITECT, False),
             (ShadowShape.END_TO_END, False),
+            (ShadowShape.STEWARD, False),
         ],
     )
     def test_requires_plan_is_total_over_the_vocabulary(self, shape, requires_plan):
         assert shape.requires_plan is requires_plan
+
+    @pytest.mark.parametrize(
+        'shape,subject',
+        [
+            (ShadowShape.IMPLEMENTER, ShadowSubject.PHASE),
+            (ShadowShape.ARCHITECT, ShadowSubject.PHASE),
+            (ShadowShape.ARCHITECT_CONSEQUENCE, ShadowSubject.PHASE),
+            (ShadowShape.END_TO_END, ShadowSubject.PHASE),
+            (ShadowShape.STEWARD, ShadowSubject.L0),
+        ],
+    )
+    def test_subject_is_total_over_the_vocabulary(self, shape, subject):
+        assert shape.subject is subject
+
+
+class TestShadowSubject:
+    """What a cell shadows: a workflow phase, or one production L0."""
+
+    def test_values(self):
+        assert [s.value for s in ShadowSubject] == ['phase', 'l0']
+
+    def test_phase_settles_against_a_landing_or_nothing(self):
+        assert ShadowSubject.PHASE.reference_kinds == frozenset({
+            ReferenceKind.LANDED,
+            ReferenceKind.NONE,
+        })
+
+    def test_l0_settles_against_the_four_l0_dispositions(self):
+        assert ShadowSubject.L0.reference_kinds == frozenset({
+            ReferenceKind.L0_RESOLVED,
+            ReferenceKind.L0_DISMISSED,
+            ReferenceKind.L0_ESCALATED,
+            ReferenceKind.L0_ABANDONED,
+        })
+
+    def test_the_two_reference_vocabularies_partition_reference_kind(self):
+        phase = ShadowSubject.PHASE.reference_kinds
+        l0 = ShadowSubject.L0.reference_kinds
+        assert not (phase & l0)
+        assert phase | l0 == frozenset(ReferenceKind)
+
+    @pytest.mark.parametrize(
+        'subject,guarded', [(ShadowSubject.PHASE, True), (ShadowSubject.L0, False)],
+    )
+    def test_only_a_phase_subject_is_cost_ratio_guarded(self, subject, guarded):
+        assert subject.cost_ratio_guarded is guarded
 
 
 def test_cost_basis_values():
@@ -180,7 +231,37 @@ def test_storm_cause_values():
 
 
 def test_reference_kind_values():
-    assert [k.value for k in ReferenceKind] == ['landed', 'none']
+    assert [k.value for k in ReferenceKind] == [
+        'landed',
+        'none',
+        'l0_resolved',
+        'l0_dismissed',
+        'l0_escalated',
+        'l0_abandoned',
+    ]
+
+
+def test_only_landed_carries_a_sha():
+    assert {k for k in ReferenceKind if k.carries_sha} == {ReferenceKind.LANDED}
+
+
+def test_steward_action_values():
+    assert [a.value for a in StewardAction] == ['resolve', 'dismiss', 'escalate', 'none']
+
+
+@pytest.mark.parametrize(
+    'kind,action',
+    [
+        (ReferenceKind.LANDED, None),
+        (ReferenceKind.NONE, None),
+        (ReferenceKind.L0_RESOLVED, StewardAction.RESOLVE),
+        (ReferenceKind.L0_DISMISSED, StewardAction.DISMISS),
+        (ReferenceKind.L0_ESCALATED, StewardAction.ESCALATE),
+        (ReferenceKind.L0_ABANDONED, StewardAction.NONE),
+    ],
+)
+def test_steward_action_is_total_over_reference_kind(kind, action):
+    assert kind.steward_action is action
 
 
 def test_plan_source_values():
@@ -191,9 +272,11 @@ _ALL_MEMBERS: list[StrEnum] = [
     member
     for enum_cls in (
         ShadowShape,
+        ShadowSubject,
         CostBasis,
         ShadowCellState,
         ReferenceKind,
+        StewardAction,
         PlanSource,
         ShadowStormCause,
     )
