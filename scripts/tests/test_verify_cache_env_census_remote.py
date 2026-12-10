@@ -186,6 +186,38 @@ class TestEscalationPool:
         assert 'hosts' in reading.reason
 
 
+class _Session:
+    def __init__(self, call_tool: _FakeCallTool) -> None:
+        self._call_tool = call_tool
+
+    async def call_tool(self, name: str, arguments: Mapping[str, object]) -> dict:
+        return await self._call_tool(name, arguments)
+
+
+class _Sessions:
+    """Opens a new session on each call, recording the base URL it was given; every session answers through *call_tool*."""
+
+    def __init__(self, call_tool: _FakeCallTool) -> None:
+        self.call_tool = call_tool
+        self.opened: list[str] = []
+
+    def __call__(self, base_url: str) -> remote.ToolSession:
+        self.opened.append(base_url)
+        return _Session(self.call_tool)
+
+
+class TestEscalationPoolOf:
+    def test_each_read_opens_its_own_session_at_the_configured_escalation_server(self, tmp_path: Path) -> None:
+        config = Project(tmp_path, {'alpha': 'pytest a'}, [], escalation={'host': 'orch.test', 'port': 8123}).config()
+        call_tool = _FakeCallTool(_tool_body({'hosts': [_host('box')]}))
+        sessions = _Sessions(call_tool)
+        pool = remote.EscalationPool.of(config, open_session=sessions)
+        assert asyncio.run(pool.read()) == {'box': FREE}
+        assert asyncio.run(pool.read()) == {'box': FREE}
+        assert sessions.opened == ['http://orch.test:8123'] * 2
+        assert call_tool.calls == [('get_merge_queue', {})] * 2
+
+
 SHA = 'b' * 40
 GATE = DeployedSha(sha='d' * 40, indeterminate=False, dirty_wire_path=False)
 SWITCHES = {'DF_SWITCH_A': '1', 'DF_SWITCH_B': '1'}
@@ -266,7 +298,7 @@ class _Remote:
 
     def __init__(
         self, tmp_path: Path, *, config: OrchestratorConfig | None = None, reading: remote.PoolReading | None = None,
-        host: _FakeHost | None = None, gate: DeployedSha | None = GATE,
+        host: _FakeHost | None = None,
     ) -> None:
         self.log: list[str] = []
         self.config = config or _config(tmp_path / 'project')
@@ -276,7 +308,7 @@ class _Remote:
         self.built_for: list[str] = []
         self.archive_root = tmp_path / 'verify-logs'
         self.hosts = remote.RemoteHosts(
-            config=self.config, pool=self.pool, build_runner=self._build, gate=gate, archive_root=self.archive_root,
+            config=self.config, pool=self.pool, build_runner=self._build, gate=GATE, archive_root=self.archive_root,
         )
 
     def _build(self, target: VerifyRunnerConfig) -> _FakeHost:
@@ -376,12 +408,66 @@ class TestRemoteHostsDispatch:
         assert 'persistent_merge_worktree' in verdict.reason
         assert census.log == []
 
-    def test_no_gate_is_never_dispatched(self, tmp_path: Path) -> None:
-        census = _Remote(tmp_path, gate=None)
-        verdict = census.verify()
-        assert isinstance(verdict, remote.Unreached)
-        assert verdict.cause is Cause.NO_GATE
-        assert not census.dispatched
+
+class _FirstUse:
+    """FirstUseHosts over a fake gate capture, a fake pool and a fake host, recording what each was built from."""
+
+    def __init__(self, tmp_path: Path, gate: DeployedSha | None = GATE) -> None:
+        self.log: list[str] = []
+        self.gate = gate
+        self.config = _config(tmp_path / 'project')
+        self.main_checkout = tmp_path / 'main'
+        self.host = _FakeHost(self.log)
+        self.pools_for: list[OrchestratorConfig] = []
+        self.runners_for: list[tuple[OrchestratorConfig, DeployedSha]] = []
+        self.hosts = remote.FirstUseHosts(
+            self.config, self.main_checkout,
+            capture_gate=self._capture, open_pool=self._open_pool, runner_builder=self._runner_builder,
+        )
+
+    def _capture(self) -> DeployedSha | None:
+        self.log.append('capture')
+        return self.gate
+
+    def _open_pool(self, config: OrchestratorConfig) -> _FakePool:
+        self.pools_for.append(config)
+        return _FakePool(self.log)
+
+    def _runner_builder(self, config: OrchestratorConfig, gate: DeployedSha):
+        self.runners_for.append((config, gate))
+        return lambda target: self.host
+
+    def verify(self) -> remote.HostVerdict:
+        return asyncio.run(self.hosts.verify(_declared(self.config, 'box'), SHA, SWITCHES))
+
+
+class TestFirstUseHosts:
+    def test_nothing_is_captured_or_opened_before_the_first_verify(self, tmp_path: Path) -> None:
+        first_use = _FirstUse(tmp_path)
+        assert first_use.log == []
+        assert first_use.pools_for == []
+        assert first_use.runners_for == []
+
+    def test_the_gate_is_captured_once_and_every_host_runs_from_it_archiving_under_the_main_checkout(self, tmp_path: Path) -> None:
+        first_use = _FirstUse(tmp_path)
+        assert first_use.verify() == _nothing_failing()
+        assert first_use.verify() == _nothing_failing()
+        assert first_use.log == ['capture', *['read', 'ensure_gate', 'run_merge_verify'] * 2]
+        assert first_use.pools_for == [first_use.config]
+        assert first_use.runners_for == [(first_use.config, GATE)]
+        assert [archive_root for _, _, _, archive_root in first_use.host.verifies] == [
+            first_use.main_checkout / 'data' / 'verify-logs',
+        ] * 2
+
+    def test_no_gate_dispatches_no_host_and_is_captured_once(self, tmp_path: Path) -> None:
+        first_use = _FirstUse(tmp_path, gate=None)
+        for _ in range(2):
+            verdict = first_use.verify()
+            assert isinstance(verdict, remote.Unreached)
+            assert verdict.cause is Cause.NO_GATE
+        assert first_use.log == ['capture']
+        assert first_use.pools_for == []
+        assert first_use.runners_for == []
 
 
 def _flake_suppression(*test_ids: str) -> FlakeSuppression:
@@ -424,6 +510,22 @@ class TestVerdictConversion:
             unsettled=None,
             flakes=(),
         )
+
+    def test_a_red_verify_names_a_module_that_collected_no_junit_beside_the_named_failures(self, tmp_path: Path) -> None:
+        result = _verify_result(
+            False, failing_test_ids_by_module={'alpha': ['tests.test_a::test_x']}, failing_test_ids=['tests.test_a::test_x'],
+        )
+        verdict = self._verdict(tmp_path, result)
+        assert isinstance(verdict, remote.Verified)
+        assert verdict.failing == {'alpha': ('tests.test_a::test_x',)}
+        assert verdict.unsettled is not None
+        assert 'beta' in verdict.unsettled
+        assert 'alpha' not in verdict.unsettled
+        assert 'junit' in verdict.unsettled
+
+    def test_a_green_verify_with_a_module_that_collected_no_junit_is_settled(self, tmp_path: Path) -> None:
+        result = _verify_result(True, failing_test_ids_by_module={'alpha': []})
+        assert self._verdict(tmp_path, result) == _nothing_failing()
 
     @pytest.mark.parametrize('by_module', [None, {'alpha': [], 'beta': []}])
     def test_a_red_verify_naming_no_test_is_unsettled_with_its_category_and_summary(self, tmp_path: Path, by_module) -> None:

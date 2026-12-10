@@ -18,7 +18,7 @@ import asyncio
 import importlib
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, assert_never
@@ -126,6 +126,14 @@ class PoolReader(Protocol):
 CallTool = Callable[[str, Mapping[str, object]], Awaitable[dict]]
 
 
+class ToolSession(Protocol):
+    async def call_tool(self, name: str, arguments: Mapping[str, object]) -> dict: ...
+
+
+def _census_session(base_url: str) -> ToolSession:
+    return McpSession(base_url, client_name=_CLIENT_NAME)
+
+
 @dataclass(frozen=True)
 class EscalationPool:
     """The running orchestrator's host pool, read through its escalation MCP server."""
@@ -133,9 +141,15 @@ class EscalationPool:
     call_tool: CallTool
 
     @classmethod
-    def of(cls, config: OrchestratorConfig) -> EscalationPool:
+    def of(cls, config: OrchestratorConfig, open_session: Callable[[str], ToolSession] = _census_session) -> EscalationPool:
+        """The pool at *config*'s escalation server. Each read opens its own session: reads can be a host's full
+        verify apart, and a server restarted in between has forgotten an older session."""
         base_url = f'http://{config.escalation.host}:{config.escalation.port}'
-        return cls(McpSession(base_url, client_name=_CLIENT_NAME).call_tool)
+
+        async def call_tool(name: str, arguments: Mapping[str, object]) -> dict:
+            return await open_session(base_url).call_tool(name, arguments)
+
+        return cls(call_tool)
 
     async def read(self) -> PoolReading:
         try:
@@ -223,9 +237,13 @@ def _failing_by_site(verdict: RunnerVerdict) -> dict[str, tuple[str, ...]]:
 def _unsettled(verdict: RunnerVerdict, failing: Mapping[str, tuple[str, ...]]) -> str | None:
     if verdict.trivial:
         return 'the host ran nothing, so its pass is not a pass'
-    if not verdict.passed and not failing:
-        return f'the host verify is red naming no failing test ({verdict.category}): {verdict.summary}'
-    return None
+    if verdict.passed:
+        return None
+    notes = [] if failing else [f'the host verify is red naming no failing test ({verdict.category}): {verdict.summary}']
+    unnamed = sorted(prefix for prefix, outcome in verdict.modules.items() if outcome.failing_test_ids is None)
+    if unnamed:
+        notes.append(f'{", ".join(unnamed)} collected no junit, so a failure there names no test')
+    return '; '.join(notes) or None
 
 
 def _flakes(verdict: RunnerVerdict) -> tuple[str, ...]:
@@ -237,22 +255,15 @@ def _flakes(verdict: RunnerVerdict) -> tuple[str, ...]:
 
 @dataclass(frozen=True)
 class RemoteHosts:
-    """Full verifies on remote verify hosts, each through verify-host-preflight's full-gate dispatch.
-
-    *gate* is None when this process cannot read the commit it runs, and then no host is dispatched.
-    """
+    """Full verifies on remote verify hosts, each through verify-host-preflight's full-gate dispatch, its gate
+    built from *gate*."""
 
     config: OrchestratorConfig
     pool: PoolReader
-    build_runner: BuildRunner | None
-    gate: DeployedSha | None
+    build_runner: BuildRunner
+    gate: DeployedSha
     archive_root: Path
     clock: Callable[[], float] = time.monotonic
-
-    @classmethod
-    def of(cls, config: OrchestratorConfig, main_checkout: Path) -> _FirstUseHosts:
-        """The production hosts; nothing reads git, or reaches a host or a server, before the first verify."""
-        return _FirstUseHosts(config, main_checkout)
 
     async def verify(self, host: VerifyRunnerConfig, sha: str, env: Mapping[str, str]) -> HostVerdict:
         """*host*'s verdict on one full verify of *sha* with *env* added over the project's verify_env."""
@@ -261,11 +272,6 @@ class RemoteHosts:
             target, _ = preflight_targets(self.config, host.name, None)
         except PreflightRefused as exc:
             return Unreached(UnreachedCause.REFUSED, str(exc))
-        if self.gate is None or self.build_runner is None:
-            return Unreached(
-                UnreachedCause.NO_GATE,
-                'this process cannot read the commit it runs, and the remote gate is built from that sha',
-            )
         refused = admission(await self.pool.read(), target.name)
         if refused is not None:
             return refused
@@ -277,29 +283,46 @@ class RemoteHosts:
         return verdict_of(await dispatch.on(target.name, self.build_runner(target)))
 
 
-@dataclass
-class _FirstUseHosts:
-    """The production RemoteHosts, built at the first verify: its gate is this process's own deployed sha."""
-
-    config: OrchestratorConfig
-    main_checkout: Path
-    _hosts: RemoteHosts | None = None
-
-    async def verify(self, host: VerifyRunnerConfig, sha: str, env: Mapping[str, str]) -> HostVerdict:
-        if self._hosts is None:
-            gate = await asyncio.to_thread(_own_deployed_sha)
-            self._hosts = RemoteHosts(
-                config=self.config,
-                pool=EscalationPool.of(self.config),
-                build_runner=None if gate is None else production_runner_builder(self.config, gate),
-                gate=gate,
-                archive_root=verify_logs_dir(self.main_checkout),
-            )
-        return await self._hosts.verify(host, sha, env)
-
-
 def _own_deployed_sha() -> DeployedSha | None:
     """The commit this process's verify wire path came from, as cli.py::verify_host_preflight reads it."""
     return capture_deployed_sha(
         resolve_code_checkout(), lambda: importlib.import_module('orchestrator.verify_host_preflight'),
     )
+
+
+_NO_GATE = Unreached(
+    UnreachedCause.NO_GATE, 'this process cannot read the commit it runs, and the remote gate is built from that sha',
+)
+
+
+@dataclass
+class FirstUseHosts:
+    """The production remote hosts. Nothing reads git, or reaches a host or a server, before the first verify,
+    which captures the gate once for every host: this process's own deployed sha. When that cannot be read, no
+    host is dispatched."""
+
+    config: OrchestratorConfig
+    main_checkout: Path
+    capture_gate: Callable[[], DeployedSha | None] = _own_deployed_sha
+    open_pool: Callable[[OrchestratorConfig], PoolReader] = EscalationPool.of
+    runner_builder: Callable[[OrchestratorConfig, DeployedSha], BuildRunner] = production_runner_builder
+    _hosts: RemoteHosts | Unreached | None = field(default=None, init=False)
+
+    async def verify(self, host: VerifyRunnerConfig, sha: str, env: Mapping[str, str]) -> HostVerdict:
+        """*host*'s verdict on one full verify of *sha* with *env* added over the project's verify_env."""
+        hosts = await self._built()
+        if isinstance(hosts, Unreached):
+            return hosts
+        return await hosts.verify(host, sha, env)
+
+    async def _built(self) -> RemoteHosts | Unreached:
+        if self._hosts is None:
+            gate = await asyncio.to_thread(self.capture_gate)
+            self._hosts = _NO_GATE if gate is None else RemoteHosts(
+                config=self.config,
+                pool=self.open_pool(self.config),
+                build_runner=self.runner_builder(self.config, gate),
+                gate=gate,
+                archive_root=verify_logs_dir(self.main_checkout),
+            )
+        return self._hosts

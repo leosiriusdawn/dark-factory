@@ -116,8 +116,8 @@ from shared.project_layout import CheckoutRootError, main_checkout_of
 from shared.safe_io import atomic_write_text
 from verify_cache_env_census_remote import (
     GATE_SITE,
+    FirstUseHosts,
     HostVerdict,
-    RemoteHosts,
     Unreached,
     UnreachedCause,
 )
@@ -1238,7 +1238,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         provision=functools.partial(provision, tree, config),
         filer=functools.partial(file_rows, config.fused_memory.url),
         head=functools.partial(checkout_head, tree),
-        hosts=RemoteHosts.of(config, main_checkout).verify,
+        hosts=FirstUseHosts(config, main_checkout).verify,
     )
     inputs = CensusInputs(tree, main_checkout, config, CensusStores.of(main_checkout))
     return asyncio.run(run_census(inputs, seams, args.every_hours, now))
