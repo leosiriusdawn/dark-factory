@@ -8,11 +8,14 @@ stays on the gate.
 """
 from __future__ import annotations
 
+import importlib
 import os
 import subprocess
+import sys
 from collections.abc import Collection
 from pathlib import Path
-from types import FrameType
+from types import CodeType, FrameType
+from typing import Any
 
 import pytest
 
@@ -44,12 +47,14 @@ class _Collector:
         self.items: dict[str, ItemTrace] = {}
         self.loads: tuple[LoadRecord, ...] = ()
         self.observer_calls: list[interception.Call] = []
+        self.registered: object = None
 
     def pytest_configure(self, config: pytest.Config) -> None:
         self.started = df_test_observer.arm(config, self.repo_root)
         config.add_cleanup(interception.listen(_GUARDED_KINDS, self._on_call))
 
     def pytest_sessionfinish(self, session: pytest.Session) -> None:
+        self.registered = session.config.pluginmanager.get_plugin(df_test_observer.PLUGIN_NAME)
         if isinstance(self.started, Observer):
             self.items = {record.nodeid: record for record in self.started.take()}
             self.loads = self.started.take_loads()
@@ -481,3 +486,172 @@ def test_a_library_loaded_during_a_test_names_the_test(inner: pytest.Pytester, t
     [extlazy] = _owned_by(collector.loads, PackageOwner('extlazy'))
     assert extlazy.triggered_in == 'test_inner.py::test_lazy'
     assert interception.Listing(listed) in _calls(extlazy)
+
+
+_STARTING_CONFTEST = '''\
+import sys
+
+import df_test_observer
+
+from pkg import above
+
+CODES = [sys._getframe().f_code]
+
+
+def conftest_tail():
+    return 8
+
+
+STARTED = df_test_observer.start({root!r})
+
+from pkg import below
+
+conftest_tail()
+
+
+def pytest_configure(config):
+    df_test_observer.arm(config, {root!r}, started=STARTED)
+'''
+
+_ABOVE = '''\
+def above():
+    return 9
+
+
+above()
+'''
+
+_BELOW = '''\
+def below():
+    return 10
+
+
+below()
+'''
+
+_STOPPER = '''\
+import sys
+
+import conftest
+
+conftest.CODES.append(sys._getframe().f_code)
+conftest.STARTED.stop()
+'''
+
+_PLAIN_TEST = '''\
+def test_one():
+    pass
+'''
+
+_STOPS_WHILE_LOADING = '''\
+def test_stops():
+    import pkg.stopper
+'''
+
+
+class _StartedByTheConftest:
+    """Arms nothing: reads, by the session's end, what the inner conftest started and attached."""
+
+    def __init__(self) -> None:
+        self.started: object = None
+        self.registered: object = None
+        self.codes: list[CodeType] = []
+        self.loads: tuple[LoadRecord, ...] = ()
+
+    def pytest_sessionfinish(self, session: pytest.Session) -> None:
+        conftest = sys.modules['conftest']
+        self.started, self.codes = conftest.STARTED, list(conftest.CODES)
+        self.registered = session.config.pluginmanager.get_plugin(df_test_observer.PLUGIN_NAME)
+        if isinstance(self.registered, Observer):
+            self.loads = self.registered.take_loads()
+
+
+def _run_started_by_the_conftest(inner: pytest.Pytester, passed: int, **files: str) -> _StartedByTheConftest:
+    inner.makeconftest(_STARTING_CONFTEST.format(root=os.fspath(inner.path)))
+    inner.makepyfile(**{'pkg/above': _ABOVE, 'pkg/below': _BELOW, **files})
+    reader = _StartedByTheConftest()
+    inner.runpytest_inprocess(plugins=[reader]).assert_outcomes(passed=passed)
+    return reader
+
+
+def _local_events(code: CodeType) -> dict[int, int]:
+    monitoring: Any = getattr(sys, 'monitoring', None)
+    return {tool: monitoring.get_local_events(tool, code) for tool in df_test_observer.TOOL_IDS}
+
+
+class TestWhatLoadsBeforeTheObserverIsListed:
+    """Row 31 at the observer's seam: a conftest imports a first-party helper above the start."""
+
+    @pytest.fixture
+    def reader(self, inner: pytest.Pytester) -> _StartedByTheConftest:
+        return _run_started_by_the_conftest(inner, 1, test_inner=_PLAIN_TEST)
+
+    def test_the_session_holds_the_observer_the_conftest_started(self, reader: _StartedByTheConftest) -> None:
+        assert isinstance(reader.started, Observer)
+        assert reader.registered is reader.started
+
+    def test_a_module_loaded_above_the_start_is_listed_and_one_below_is_not(self, reader: _StartedByTheConftest) -> None:
+        assert isinstance(reader.started, Observer)
+        assert {'pkg/above.py', 'conftest.py'} <= reader.started.loaded_before
+        assert 'pkg/below.py' not in reader.started.loaded_before
+
+    def test_the_rest_of_a_load_in_progress_at_the_start_is_recorded(self, reader: _StartedByTheConftest) -> None:
+        _the_load_of(reader.loads, 'pkg/below.py')
+        assert ('conftest.py', 'conftest_tail') in _names(_the_load_of(reader.loads, 'conftest.py').functions)
+
+
+def test_stop_leaves_no_local_event_for_a_later_holder_of_the_id(inner: pytest.Pytester) -> None:
+    """free_tool_id does not clear local events (CPython 3.13.9): a later holder would inherit them."""
+    reader = _run_started_by_the_conftest(inner, 1, test_inner=_STOPS_WHILE_LOADING)
+    assert len(reader.codes) == 2
+    for code in (*reader.codes, importlib.import_module.__code__):
+        assert set(_local_events(code).values()) == {0}, code
+
+
+class _ArmingWith(_Collector):
+    def __init__(self, repo_root: Path, given: Observer | NotObserving) -> None:
+        super().__init__(repo_root)
+        self.given = given
+
+    def pytest_configure(self, config: pytest.Config) -> None:
+        self.started = df_test_observer.arm(config, self.repo_root, started=self.given)
+
+
+def _run_arming_with(inner: pytest.Pytester, given: Observer | NotObserving) -> tuple[_ArmingWith, pytest.RunResult]:
+    collector = _ArmingWith(inner.path, given)
+    result = inner.runpytest_inprocess(plugins=[collector])
+    result.assert_outcomes(passed=1)
+    return collector, result
+
+
+class TestArmAttachesAStartedObserver:
+    @pytest.fixture(autouse=True)
+    def plain(self, inner: pytest.Pytester) -> None:
+        inner.makepyfile(test_inner=_PLAIN_TEST)
+
+    def test_with_none_started_arm_starts_one_and_attaches_it(self, inner: pytest.Pytester) -> None:
+        collector = _Collector(inner.path)
+        inner.runpytest_inprocess(plugins=[collector]).assert_outcomes(passed=1)
+        assert isinstance(collector.started, Observer)
+        assert collector.registered is collector.started
+
+    def test_an_observer_another_session_held_is_not_shared(self, inner: pytest.Pytester) -> None:
+        given = df_test_observer.start(inner.path)
+        assert isinstance(given, Observer)
+        try:
+            first, _ = _run_arming_with(inner, given)
+            second, _ = _run_arming_with(inner, given)
+        finally:
+            given.stop()
+        assert first.started is given
+        assert first.registered is given
+        assert isinstance(second.started, Observer)
+        assert second.started is not given
+        assert second.registered is second.started
+
+    def test_a_not_observing_given_is_returned_unchanged_and_not_said_again(self, inner: pytest.Pytester) -> None:
+        given = NotObserving('given by the test')
+        collector, result = _run_arming_with(inner, given)
+        assert collector.started is given
+        assert collector.registered is None
+        assert not [line for line in result.errlines if line.startswith('df-test-observer: not observing:')]
