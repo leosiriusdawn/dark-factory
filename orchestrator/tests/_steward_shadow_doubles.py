@@ -158,16 +158,23 @@ class FakeStewardAgent:
     Each invocation pops the next entry of ``replies``, when there is one; an
     entry is either an ``AgentResult``, a callable building one from the
     kwargs, or an exception to raise. Before replying it records ``calls`` to
-    the recorder file its kwargs name.
+    the recorder file its kwargs name. ``started`` is set on every invocation;
+    when ``block`` is set, each invocation waits on it before replying, so a
+    test can observe a run in flight.
     """
 
     calls: Sequence[tuple[str, Mapping[str, Any]]] = ()
     replies: list[Any] = field(default_factory=list)
     default: AgentResult = field(default_factory=agent_result)
     invocations: list[dict[str, Any]] = field(default_factory=list)
+    block: asyncio.Event | None = None
+    started: asyncio.Event = field(default_factory=asyncio.Event)
 
     async def __call__(self, **kwargs: Any) -> AgentResult:
         self.invocations.append(kwargs)
+        self.started.set()
+        if self.block is not None:
+            await self.block.wait()
         reply = self.replies.pop(0) if self.replies else self.default
         if isinstance(reply, BaseException):
             raise reply
