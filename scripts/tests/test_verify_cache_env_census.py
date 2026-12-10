@@ -20,9 +20,10 @@ from orchestrator.offline_lane_records import (
     RunRecord,
     RunRecordStore,
 )
+from orchestrator.verify import parse_pytest_failures
 from orchestrator.verify_cache import observation_store
-from orchestrator.verify_cache.audit_run import AUDIT_COMMAND
-from orchestrator.verify_cache.defect_filing import DefectTable
+from orchestrator.verify_cache.audit_run import AUDIT_COMMAND, unlinked
+from orchestrator.verify_cache.defect_filing import DefectRow, DefectTable, Filed, FilingRun
 from orchestrator.verify_cache.observation_store import (
     CpuTimes,
     ModulePass,
@@ -739,3 +740,138 @@ class TestMeasureSite:
         runner = _FakeRunner()
         assert _measure(alpha, runner) == census.SiteOutcome(failing={WD: (), HG: ()})
         assert len(runner.calls) == 1
+
+
+class _RecordingFiler:
+    """Records each filing call and answers it as filed nothing, or raises *raises*."""
+
+    def __init__(self, raises: Exception | None = None) -> None:
+        self.raises = raises
+        self.calls: list[tuple[tuple[DefectRow, ...], int, float, FilingRun]] = []
+
+    async def __call__(self, rows, cap: int, since_last_filing_hours: float, run: FilingRun) -> Filed:
+        self.calls.append((tuple(rows), cap, since_last_filing_hours, run))
+        if self.raises is not None:
+            raise self.raises
+        return Filed(outcomes=(), server_answered=True, lookup_failure=None, submitted=0)
+
+
+SWITCH_TEST = 'tests/repo_guards/test_test_working_directory_is_temp.py'
+ENTRY_CWD = 'shared'
+
+
+class _Census:
+    """One census setting: a project tree, its main checkout's records, and recording fakes at every process seam."""
+
+    def __init__(self, tmp_path: Path, answers=None, *, provisioned: bool = True, modules: dict[str, str] | None = None) -> None:
+        self.project = _Project(
+            tmp_path / 'tree',
+            {'alpha': 'pytest a', 'beta': 'pytest b'} if modules is None else modules,
+            [_lane_entry(ENTRY, ENTRY_CWD), _lane_entry('warm-lane-bash')],
+        )
+        self.records = _Records(tmp_path / 'main')
+        self.runner = _FakeRunner(answers)
+        self.filer = _RecordingFiler()
+        self.provisioned = provisioned
+        self.provisions = 0
+
+    async def provision(self) -> bool:
+        self.provisions += 1
+        return self.provisioned
+
+    def inputs(self) -> census.CensusInputs:
+        return census.CensusInputs(
+            tree=self.project.root, main_checkout=self.records.main, config=self.project.config(), stores=self.records.stores,
+        )
+
+    def seams(self) -> census.CensusSeams:
+        return census.CensusSeams(runner=self.runner, provision=self.provision, filer=self.filer, head=lambda: HEAD)
+
+    def run(self, now: datetime = LATER, every_hours: float = 24.0) -> int:
+        return asyncio.run(census.run_census(self.inputs(), self.seams(), every_hours, now))
+
+
+def _row46_census(tmp_path: Path) -> _Census:
+    answers = {
+        ('alpha', BOTH, True): frozenset({'tests/test_a.py::test_flake', 'tests/test_a.py::test_cwd', 'tests/test_a.py::test_old'}),
+        ('alpha', BOTH, False): frozenset({'tests/test_a.py::test_cwd'}),
+        ('alpha', WD_ALONE, False): frozenset({'tests/test_a.py::test_cwd'}),
+        (ENTRY, BOTH, True): frozenset(),
+    }
+    setting = _Census(tmp_path, answers)
+    setting.records.audit_pass(AUDIT_AT, failures=('alpha::tests/test_a.py::test_old',))
+    setting.records.pass_record(AUDIT_AT + timedelta(minutes=1), modules={'alpha': True, 'beta': False})
+    setting.records.lane_pass(ENTRY, AUDIT_AT)
+    return setting
+
+
+class TestRunCensus:
+    def test_row_46_end_to_end(self, tmp_path: Path, capsys) -> None:
+        setting = _row46_census(tmp_path)
+        assert setting.run() == 0
+        record = setting.records.census.newest()
+        assert record is not None
+        result = record.dispatcher
+        assert result.head == HEAD
+        assert result.taken_at == LATER
+        assert result.failing[WD] == {'alpha': ('tests/test_a.py::test_cwd',)}
+        assert result.failing[HG] == {}
+        assert [site for site, _ in result.not_yet] == ['beta']
+        assert result.flakes == (('alpha', 'tests/test_a.py::test_flake'),)
+        assert record.hosts == {}
+        assert setting.provisions == 1
+        assert {call[0] for call in setting.runner.calls} == {'alpha', ENTRY}
+
+    def test_a_census_that_is_not_due_measures_nothing(self, tmp_path: Path) -> None:
+        setting = _row46_census(tmp_path)
+        setting.records.census.write(_record(_result(taken_at=LATER - timedelta(hours=1))))
+        assert setting.run() == 0
+        assert setting.runner.calls == []
+        assert setting.provisions == 0
+        assert setting.filer.calls == []
+        assert len(list(setting.records.census.root.glob('census-*.json'))) == 1
+
+    @pytest.mark.parametrize('holds', [True, False])
+    def test_the_switch_flag_follows_the_tree(self, tmp_path: Path, holds: bool) -> None:
+        setting = _row46_census(tmp_path)
+        if holds:
+            guard = setting.project.root / SWITCH_TEST
+            guard.parent.mkdir(parents=True)
+            guard.write_text('')
+        assert setting.run() == 0
+        record = setting.records.census.newest()
+        assert record is not None
+        assert record.dispatcher.holds_working_directory_switch is holds
+
+    def test_the_output_names_everything_and_the_lane_parses_no_failure(self, tmp_path: Path, capsys) -> None:
+        setting = _row46_census(tmp_path)
+        assert setting.run() == 0
+        out = capsys.readouterr().out
+        assert out.splitlines()
+        assert all(line.startswith('# ') for line in out.splitlines())
+        assert parse_pytest_failures(out) == ()
+        assert unlinked('tests/test_a.py::test_cwd') in out
+        assert unlinked('tests/test_a.py::test_flake') in out
+        assert 'beta' in out
+
+    def test_a_failed_provision_cannot_run(self, tmp_path: Path) -> None:
+        setting = _row46_census(tmp_path)
+        setting.provisioned = False
+        assert setting.run() == census.EXIT_ERROR
+        assert setting.records.census.newest() is None
+        assert setting.runner.calls == []
+
+    def test_a_config_with_no_module_cannot_run(self, tmp_path: Path, capsys) -> None:
+        setting = _Census(tmp_path, modules={})
+        setting.records.audit_pass(AUDIT_AT)
+        assert setting.run() == census.EXIT_ERROR
+        assert setting.records.census.newest() is None
+        assert 'no module' in capsys.readouterr().out
+
+    def test_an_unwritable_census_root_cannot_run(self, tmp_path: Path) -> None:
+        setting = _row46_census(tmp_path)
+        root = setting.records.census.root
+        root.parent.mkdir(parents=True)
+        root.write_text('not a directory')
+        assert setting.run() == census.EXIT_ERROR
+        assert setting.filer.calls == []
