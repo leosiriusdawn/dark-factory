@@ -319,6 +319,7 @@ class TestDirectoryEnumeration:
 _CALLING_TESTS = '''\
 import linecache
 import os
+import socket
 import subprocess
 
 import pytest
@@ -353,6 +354,14 @@ def test_dir_fd():
 
 def test_source_lines():
     linecache.getline(os.path.join(ROOT, 'data.txt'), 1)
+
+
+def test_abstract_unix_socket():
+    name = '\\0df-test-observer-' + str(os.getpid())
+    with socket.socket(socket.AF_UNIX) as server, socket.socket(socket.AF_UNIX) as client:
+        server.bind(name)
+        server.listen()
+        client.connect(name)
 '''
 
 _PROGRAM = '#!/bin/sh\nexit 0\n'
@@ -364,7 +373,8 @@ def _calling_site(test: str) -> FunctionId:
 
 class TestWhatEachCallAccesses:
     """A spawn reads the program its child executes, resolved as the child's exec resolves it;
-    a dir_fd anchors a relative path at its directory; a linecache lookup reads its file."""
+    a dir_fd anchors a relative path at its directory; a linecache lookup reads its file; an
+    abstract unix address names no path."""
 
     @pytest.fixture
     def tests(self, inner: pytest.Pytester) -> dict[str, TestObservation]:
@@ -375,7 +385,7 @@ class TestWhatEachCallAccesses:
             path.chmod(0o755)
         inner.makepyfile(test_inner=_CALLING_TESTS.format(root=os.fspath(inner.path)))
         track(inner)
-        return _tests(_run(inner, passed=6))
+        return _tests(_run(inner, passed=7))
 
     def test_a_shell_string_reads_the_shell(self, tests: dict[str, TestObservation]) -> None:
         shell = PathAccess(P('/bin/sh'), READ, True)
@@ -410,6 +420,11 @@ class TestWhatEachCallAccesses:
         read = PathAccess(P(inner.path / 'data.txt'), READ, True)
         assert _at(tests['test_source_lines'].accesses, read) == [
             ObservedAccess(read, _calling_site('test_source_lines'), Row.TRACKED_FILE),
+        ]
+
+    def test_an_abstract_unix_address_is_a_socket_with_no_path(self, tests: dict[str, TestObservation]) -> None:
+        assert _of_type(tests['test_abstract_unix_socket'].accesses, UnixSocket) == [
+            ObservedAccess(UnixSocket(None), _calling_site('test_abstract_unix_socket'), Row.OTHER_CONNECTION),
         ]
 
 
