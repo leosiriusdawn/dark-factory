@@ -5,7 +5,7 @@ Task 3816, PRD ``plans/scheduler-dispatch-scoring-and-lock-layer-prd.md`` §C1
 and CONSUMED by the orchestrator scheduler's age term (task beta) and the
 watchdog idle clock (task delta); this file owns the producer side.
 
-Three layers, deliberately separated:
+The layers, deliberately separated:
 
 * :class:`TestStampPendingSinceTransitionTable` drives the pure helper
   ``stamp_pending_since`` with no database at all — the full C1 transition
@@ -15,13 +15,17 @@ Three layers, deliberately separated:
   (PRD :496-498).
 * :class:`TestPendingSinceBatchIdentity` drives the interceptor's CSV branch,
   the shape ``commit_planning`` uses.
+* :class:`TestAnchorlessPendingRepair` opens a real store file a schema step
+  behind and reads it back with plain sqlite: the one-shot v6 -> v7 repair.
 """
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import logging
+import sqlite3
 from datetime import datetime, timedelta
 from unittest.mock import create_autospec
 
@@ -1275,3 +1279,97 @@ class TestPendingSinceIsMachineAuthored:
             'mint an unknown_key census line on every write: '
             f'{sorted(_MACHINE_AUTHORED_METADATA_KEYS - _BLESSED_METADATA_KEYS)}'
         )
+
+
+class TestAnchorlessPendingRepair:
+    """The v6 -> v7 back-fill re-anchors the pending rows a replace left anchorless.
+
+    Before task 13268 a whole-blob ``update_task`` replace dropped the stored
+    anchor, and only a fresh ``* -> pending`` landing re-stamps one, so those
+    rows scored at age 0 for the rest of their wait. Each distinct
+    ``updated_at`` below catches a back-fill stamping one shared clock.
+    """
+
+    _ROWS = (
+        (1, 'pending', json.dumps({'source': 'prd-decomposition', 'files': ['a.py']}),
+         '2026-12-06T16:23:46.000Z'),
+        (2, 'pending', json.dumps({'pending_since': '2026-12-01T00:00:00.000Z'}),
+         '2026-12-07T00:00:00.000Z'),
+        (3, 'done', json.dumps({'source': 'agent-followup'}), '2026-12-08T00:00:00.000Z'),
+        (4, 'pending', 'NOT_JSON', '2026-12-09T00:00:00.000Z'),
+        (5, 'pending', None, '2026-12-10T00:00:00.000Z'),
+    )
+    _UPDATED_AT = {task_id: updated_at for task_id, _, _, updated_at in _ROWS}
+
+    def _seed(self, project_root) -> None:
+        full_store(
+            tasks_db(project_root),
+            user_version=6,
+            rows=[
+                {
+                    'tag': 'master', 'id': task_id, 'title': f'task {task_id}',
+                    'status': status, 'metadata': metadata, 'updated_at': updated_at,
+                }
+                for task_id, status, metadata, updated_at in self._ROWS
+            ],
+        )
+
+    @staticmethod
+    async def _open(tmp_path, project_root) -> None:
+        backend = SqliteTaskBackend(TaskmasterConfig(project_root=str(tmp_path)))
+        await backend.start()
+        try:
+            await backend.get_tasks(project_root=str(project_root))
+        finally:
+            await backend.close()
+
+    @staticmethod
+    def _read(project_root) -> tuple[dict[int, str | None], int]:
+        with contextlib.closing(sqlite3.connect(tasks_db(project_root))) as conn:
+            metadata = dict(conn.execute('SELECT id, metadata FROM tasks ORDER BY id'))
+            user_version = conn.execute('PRAGMA user_version').fetchone()[0]
+        return metadata, user_version
+
+    @staticmethod
+    def _v6_to_v7_lines(caplog) -> list[str]:
+        return [r.getMessage() for r in caplog.records if 'v6->v7' in r.getMessage()]
+
+    @pytest.mark.asyncio
+    async def test_anchorless_pending_rows_are_anchored_from_updated_at(
+        self, tmp_path, caplog
+    ):
+        project_root = tmp_path / 'proj'
+        self._seed(project_root)
+        before, _ = self._read(project_root)
+
+        with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
+            await self._open(tmp_path, project_root)
+
+        after, user_version = self._read(project_root)
+        for task_id in (1, 5):
+            repaired = json.loads(after[task_id] or 'null')
+            assert repaired['pending_since'] == self._UPDATED_AT[task_id]
+            assert repaired['pending_since_backfilled'] is True
+        repaired_siblings = json.loads(after[1] or 'null')
+        assert repaired_siblings['source'] == 'prd-decomposition'
+        assert repaired_siblings['files'] == ['a.py']
+        for task_id in (2, 3, 4):
+            assert after[task_id] == before[task_id], f'row {task_id} must be untouched'
+        assert user_version == 7
+
+        lines = self._v6_to_v7_lines(caplog)
+        assert len(lines) == 1, f'expected exactly one v6->v7 line; got {lines}'
+        assert 'rows_backfilled=2' in lines[0]
+
+    @pytest.mark.asyncio
+    async def test_a_second_open_repairs_nothing(self, tmp_path, caplog):
+        project_root = tmp_path / 'proj'
+        self._seed(project_root)
+        await self._open(tmp_path, project_root)
+        after_first, _ = self._read(project_root)
+
+        with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
+            await self._open(tmp_path, project_root)
+
+        assert self._read(project_root)[0] == after_first
+        assert self._v6_to_v7_lines(caplog) == []
