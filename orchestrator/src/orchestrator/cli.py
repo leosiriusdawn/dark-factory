@@ -47,7 +47,13 @@ from orchestrator.verify_cancel import (
     write_pgid_file,
     write_worktree_path,
 )
-from orchestrator.verify_scope_registry import StopCause, reap_dead_runs, registry_dir, scope_run
+from orchestrator.verify_scope_registry import (
+    ScopeRun,
+    StopCause,
+    reap_dead_runs,
+    registry_dir,
+    scope_run,
+)
 
 if TYPE_CHECKING:
     from orchestrator.git_ops import GitOps
@@ -981,6 +987,46 @@ class _RemoteVerifyContext(NamedTuple):
 _SpecT = TypeVar('_SpecT')
 
 
+def _start_dispatch_watchdog(
+    pgid: int, scopes: ScopeRun,
+) -> tuple[threading.Event, threading.Thread]:
+    """Start the connection-death watchdog (task 2308 γ); return its fired flag and thread.
+
+    The watchdog ties this process's lifetime to the ssh dispatch channel on
+    fd 0. It fires on stdin EOF (channel closed) or heartbeat starvation (hard
+    partition), killing the build subtree and self-exiting instead of
+    surviving as a setsid orphan. It kills *pgid*, the pgid file's group, so a
+    concurrent cancel-verify still tree-kills coherently.
+
+    The fire callback sets the flag as its FIRST action, strictly before any
+    signal is sent, so the flag always happens-before the kill that unblocks
+    _run_cmd's awaited subprocess. Without it, a killed build command returns
+    a normal (if failed) VerifyResult up through the body, and the main
+    thread can print it and exit 0 in a race against fire_watchdog_kill's own
+    grace-period sleep + os._exit(1), observed as flaky exit codes on the same
+    watchdog-fired outcome (task 2309 boundary gate).
+    :func:`_hand_exit_to_fired_watchdog` reads the flag.
+
+    The kill reaches only /proc descendants and ends in os._exit, which skips
+    the scope-run close, so the callback stops the run's scopes first.
+    """
+    heartbeat_timeout = _env_float(WATCHDOG_HEARTBEAT_TIMEOUT_ENV, WATCHDOG_HEARTBEAT_TIMEOUT_SECS)
+    grace_secs = _env_float('ORCH_WATCHDOG_KILL_GRACE_SECS', WATCHDOG_KILL_GRACE_SECS)
+    fired = threading.Event()
+
+    def _on_watchdog_fire(trigger: WatchdogTrigger) -> None:
+        fired.set()
+        try:
+            scopes.stop_all(StopCause.WATCHDOG)
+        finally:
+            fire_watchdog_kill(pgid, trigger=trigger, grace_secs=grace_secs)
+
+    thread = start_stdin_watchdog(
+        pgid, heartbeat_timeout=heartbeat_timeout, fire=_on_watchdog_fire
+    )
+    return fired, thread
+
+
 def _run_remote_verify(
     config: OrchestratorConfig,
     spec_json: str,
@@ -994,14 +1040,17 @@ def _run_remote_verify(
 ) -> None:
     """The prologue and exit contract every remote verify subcommand shares.
 
-    Parses ``--spec``, joins its own process group and writes
-    the pgid file (with ``--request-id``), enters *preflight*, starts the
-    stdin watchdog, then runs *body*.  Prints one VerifyResult JSON to stdout
-    and exits 0 whenever it has one (even ``passed=False``); exits 1 on bad
-    input, an infrastructure error or a SIGTERM/SIGHUP (which cancels *body*
-    so every cleanup still runs).  *preflight* yields a VerifyResult to
-    emit instead of running *body*, or None to proceed; whatever it holds is
-    released first on the way out.
+    Parses ``--spec``, joins its own process group and writes the pgid file
+    (with ``--request-id``), enters *preflight*, enters the run's scope
+    record, starts the stdin watchdog, then runs *body*.  Prints one
+    VerifyResult JSON to stdout and exits 0 whenever it has one (even
+    ``passed=False``); exits 1 on bad input, an infrastructure error or a
+    SIGTERM/SIGHUP (which cancels *body* so every cleanup still runs).  A
+    failure while entering the preflight, the scope record or the watchdog is
+    an infrastructure error like one in *body*.  *preflight* yields a
+    VerifyResult to emit instead of running *body*, or None to proceed.
+    Everything entered after the pgid file is released on every path out,
+    and the pgid file is removed last.
     """
     from orchestrator.git_ops import GitOps
     from orchestrator.verify_runner import result_to_json
@@ -1020,71 +1069,32 @@ def _run_remote_verify(
     # Cancellation support: write pgid file before starting work so that a
     # concurrent `cancel-verify --request-id X` can locate and kill this process.
     pgf: Path | None = None
+    pgid: int | None = None
     if request_id is not None:
         pgf = pgid_file(git_ops.worktree_base, request_id)
         pgid = start_own_process_group()
         write_pgid_file(pgf, pgid)
     ctx = _RemoteVerifyContext(config, git_ops, pgf)
 
-    preflight_hold = contextlib.ExitStack()
-    preflight_result = (
-        preflight_hold.enter_context(preflight(ctx)) if preflight is not None else None
-    )
-    if preflight_result is not None:
-        preflight_hold.close()
+    hold = contextlib.ExitStack()
+    if pgf is not None:
         # Always remove the pgid file so cancel-verify knows this run is done.
-        if pgf is not None:
-            remove_pgid_file(pgf)
-        # Any preflight result exits 0: stdout is the only channel to
-        # RemoteRunner, which reads a non-zero exit as RunnerUnavailable and
-        # discards the result.
-        click.echo(result_to_json(preflight_result))
-        return
-
-    # Every scope a leg starts is recorded in this run and stopped when it
-    # ends; entering also stops the scopes of this project's dead runs. A
-    # remote host runs no orchestrator, so nothing else would (task 7805).
-    scope_hold = contextlib.ExitStack()
-    scopes = scope_hold.enter_context(
-        scope_run(registry_dir(git_ops.worktree_base), project=str(config.project_root))
-    )
-
-    # Connection-death watchdog (task 2308 γ): ties this process's lifetime to
-    # the ssh dispatch channel on fd 0. Fires on stdin EOF (channel closed) or
-    # heartbeat starvation (hard partition), killing the build subtree and
-    # self-exiting instead of surviving as a setsid orphan. Same pgid as the
-    # pgid file, so a concurrent cancel-verify still tree-kills coherently.
-    #
-    # watchdog_fired is set as the FIRST action of the fire callback --
-    # strictly before any signal is sent -- so it always happens-before the
-    # kill that unblocks _run_cmd's awaited subprocess. Without this flag,
-    # a killed build command returns a normal (if failed) VerifyResult up
-    # through the body, and the main thread can reach the click.echo/return
-    # below and exit 0 in a race against fire_watchdog_kill's own grace-period
-    # sleep + os._exit(1) -- observed as flaky exit codes on the same
-    # watchdog-fired outcome (task 2309 boundary gate).
+        # Registered first, so it runs last, even if a later exit raises.
+        hold.callback(remove_pgid_file, pgf)
     watchdog_fired: threading.Event | None = None
     watchdog_thread: threading.Thread | None = None
-    if request_id is not None:
-        heartbeat_timeout = _env_float(WATCHDOG_HEARTBEAT_TIMEOUT_ENV, WATCHDOG_HEARTBEAT_TIMEOUT_SECS)
-        grace_secs = _env_float('ORCH_WATCHDOG_KILL_GRACE_SECS', WATCHDOG_KILL_GRACE_SECS)
-        watchdog_fired = threading.Event()
-
-        def _on_watchdog_fire(trigger: WatchdogTrigger) -> None:
-            watchdog_fired.set()
-            # The kill below reaches only /proc descendants and ends in
-            # os._exit, which skips the scope-run close: stop the scopes first.
-            try:
-                scopes.stop_all(StopCause.WATCHDOG)
-            finally:
-                fire_watchdog_kill(pgid, trigger=trigger, grace_secs=grace_secs)
-
-        watchdog_thread = start_stdin_watchdog(
-            pgid, heartbeat_timeout=heartbeat_timeout, fire=_on_watchdog_fire
-        )
-
     try:
-        result = asyncio.run(_cancel_on_termination_signals(body(ctx, spec)))
+        result = hold.enter_context(preflight(ctx)) if preflight is not None else None
+        if result is None:
+            # Every scope a leg starts is recorded in this run and stopped when it
+            # ends; entering also stops the scopes of this project's dead runs. A
+            # remote host runs no orchestrator, so nothing else would (task 7805).
+            scopes = hold.enter_context(
+                scope_run(registry_dir(git_ops.worktree_base), project=str(config.project_root))
+            )
+            if pgid is not None:
+                watchdog_fired, watchdog_thread = _start_dispatch_watchdog(pgid, scopes)
+            result = asyncio.run(_cancel_on_termination_signals(body(ctx, spec)))
     except asyncio.CancelledError:
         click.echo('Error: verify cancelled by a termination signal', err=True)
         sys.exit(1)
@@ -1092,13 +1102,12 @@ def _run_remote_verify(
         click.echo(f'Error: {e}', err=True)
         sys.exit(1)
     finally:
-        scope_hold.close()
-        preflight_hold.close()
-        # Always remove the pgid file so cancel-verify knows this run is done.
-        if pgf is not None:
-            remove_pgid_file(pgf)
+        hold.close()
         _hand_exit_to_fired_watchdog(watchdog_fired, watchdog_thread)
 
+    # Any result exits 0, a preflight verdict included: stdout is the only
+    # channel to RemoteRunner, which reads a non-zero exit as RunnerUnavailable
+    # and discards the result.
     click.echo(result_to_json(result))
 
 

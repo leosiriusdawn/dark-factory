@@ -1137,7 +1137,7 @@ def test_verify_merge_watchdog_fire_callback_forwards_trigger(tmp_path, monkeypa
     fire_watchdog_kill reports the branch identity on stderr, so it has to
     carry that identity through. It must also keep setting watchdog_fired
     strictly before anything else: that happens-before is load-bearing (see
-    the comment above the callback in cli.py) and threading a new argument
+    cli.py::_start_dispatch_watchdog) and threading a new argument
     through must not reorder it. Both are asserted from one ordered log.
     """
     from orchestrator.verify_cancel import WatchdogTrigger
