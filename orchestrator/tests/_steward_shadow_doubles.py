@@ -12,7 +12,7 @@ Imported by bare module name (``from _steward_shadow_doubles import ...``);
 - ``FakeWorkspace`` stands in for the eval worktree operations of the steward
   runner, and ``FakeRunL0`` for its one-L0 run.
 - ``steward_l0`` and ``steward_cell`` build the values a steward cell is
-  opened from.
+  opened from; ``l0_of_cell`` the L0 a request for any shape's cell carries.
 """
 
 from __future__ import annotations
@@ -34,7 +34,13 @@ from orchestrator.mcp.escalation_recorder import SERVER_NAME, record_call
 from orchestrator.run_store import ShadowCell
 from orchestrator.shadow_eval import RunEnd
 from orchestrator.shadow_steward import StewardCellResult
-from orchestrator.shadow_types import CostBasis, ShadowCellState, ShadowShape, StewardAction
+from orchestrator.shadow_types import (
+    CostBasis,
+    ShadowCellState,
+    ShadowShape,
+    ShadowSubject,
+    StewardAction,
+)
 from orchestrator.steward_session_mode import (
     STEWARD_SESSION_MODES,
     StewardSessionMode,
@@ -122,6 +128,14 @@ def steward_cell(
     return ShadowCell(**fields)
 
 
+def l0_of_cell(cell: ShadowCell, *, worktree: Path) -> StewardL0 | None:
+    """The L0 a ``CellRequest`` for *cell* carries: one for an L0-subject shape, none for a phase shape."""
+    if cell.shape.subject is not ShadowSubject.L0:
+        return None
+    assert cell.escalation_id is not None
+    return steward_l0(cell.escalation_id, worktree=worktree, task_id=cell.task_id)
+
+
 def fake_linked_worktree(worktree: Path) -> Path:
     """A directory that reads as a linked git worktree: its ``.git`` is a gitdir file, as the write set requires."""
     worktree.mkdir(parents=True, exist_ok=False)
@@ -175,11 +189,10 @@ class FakeStewardAgent:
         self.started.set()
         if self.block is not None:
             await self.block.wait()
-        reply = self.replies.pop(0) if self.replies else self.default
-        if isinstance(reply, BaseException):
-            raise reply
-        if callable(reply):
-            reply = reply(kwargs)
+        scripted = self.replies.pop(0) if self.replies else self.default
+        if isinstance(scripted, BaseException):
+            raise scripted
+        reply: AgentResult = scripted if isinstance(scripted, AgentResult) else scripted(kwargs)
         if reply.success:
             record_to, _snapshot = recorder_paths_of(kwargs)
             for tool, arguments in self.calls:

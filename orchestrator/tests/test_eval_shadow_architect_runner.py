@@ -18,6 +18,7 @@ from uuid import uuid4
 import pytest
 from _briefing_helpers import MEMORY_TRANSPORT
 from _git_fixtures import seed_repo
+from _steward_shadow_doubles import l0_of_cell
 from _workflow_helpers import PLAN
 from shared.cli_invoke import AgentResult, AllAccountsCappedException
 from shared.eval_lane import SHADOW_FIXTURE_ID_RE
@@ -162,8 +163,9 @@ class _Rig:
         candidate: EvalConfig | None = None, cost_basis: CostBasis = CostBasis.METERED,
     ) -> CellRequest:
         candidate = candidate or _candidate()
+        cell = _cell(self.base_sha, shape, candidate, cost_basis)
         return CellRequest(
-            cell=_cell(self.base_sha, shape, candidate, cost_basis), task=dict(_TASK), candidate=candidate,
+            cell=cell, task=dict(_TASK), candidate=candidate, steward=l0_of_cell(cell, worktree=self.repo),
         )
 
     def worktrees(self) -> str:

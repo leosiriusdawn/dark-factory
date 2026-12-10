@@ -26,6 +26,7 @@ from uuid import uuid4
 import pytest
 from _briefing_helpers import MEMORY_TRANSPORT
 from _git_fixtures import seed_repo
+from _steward_shadow_doubles import l0_of_cell
 from _workflow_helpers import PLAN, AgentStub
 from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS, AgentResult
 from shared.usage_gate import UsageGate
@@ -157,11 +158,13 @@ class _Rig:
         cost_basis: CostBasis = CostBasis.METERED,
         plan: dict | None = None,
     ) -> CellRequest:
+        cell = _cell(self.base_sha, shape=shape, candidate=candidate, cost_basis=cost_basis)
         return CellRequest(
-            cell=_cell(self.base_sha, shape=shape, candidate=candidate, cost_basis=cost_basis),
+            cell=cell,
             task=dict(_TASK),
             candidate=candidate,
             plan=plan if plan is not None else _production_plan(),
+            steward=l0_of_cell(cell, worktree=self.repo),
         )
 
     def worktrees(self) -> str:
