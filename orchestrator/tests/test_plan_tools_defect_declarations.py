@@ -222,6 +222,8 @@ class TestDeclareNotReproducible:
         result = await _not_reproducible(artifacts, owner=owner)
 
         assert result['status'] == 'error'
+        assert 'allowed_reasons' not in result
+        assert 'owner' in result['message']
         assert _declarations(artifacts) == ()
 
     async def test_a_malformed_ref_is_refused(self, artifacts):
@@ -250,6 +252,8 @@ class TestDeclareWithdrawn:
         result = await _withdrawn(artifacts, reason=WithdrawalCode.DUPLICATE_OF.value)
 
         assert result['status'] == 'error'
+        assert 'allowed_reasons' not in result
+        assert 'requires ref' in result['message']
         assert _declarations(artifacts) == ()
 
     async def test_duplicate_of_records_the_duplicated_ref(self, artifacts):
@@ -358,20 +362,3 @@ class TestDeclarationsOnThePlan:
         assert (await declare(artifacts))['status'] == 'ok'
 
         assert artifacts.read_plan()['_finalized_at'] == confirmed_at
-
-
-@pytest.mark.parametrize(
-    ('tool_name', 'reasons'),
-    [
-        ('declare_not_reproducible', ExemptionReason),
-        ('declare_withdrawn', WithdrawalCode),
-        ('retire_defect_test', RetirementCode),
-    ],
-)
-async def test_each_declaration_tool_describes_every_allowed_reason(artifacts, tool_name, reasons):
-    async with Client(plan_tools.create_server(artifacts)) as client:
-        (tool,) = [tool for tool in await client.list_tools() if tool.name == tool_name]
-
-    assert tool.description is not None
-    for reason in reasons:
-        assert reason.value in tool.description

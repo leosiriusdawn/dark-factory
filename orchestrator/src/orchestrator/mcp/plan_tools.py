@@ -1182,21 +1182,29 @@ def _remove_plan_step(
     )
 
 
+def _declaration_refusal(exc: ValidationError, reason: str, reasons: type[StrEnum]) -> dict[str, Any]:
+    """The refusal of a declaration pydantic rejected; it names the allowed reasons only when *reason* is not one."""
+    allowed = [member.value for member in reasons]
+    if reason in allowed:
+        return {'status': 'error', 'message': f'The declaration is refused: {exc}'}
+    return {
+        'status': 'error',
+        'message': f'The declaration is refused: reason {reason!r} is not one of {allowed}. {exc}',
+        'allowed_reasons': allowed,
+    }
+
+
 def _declaration_added(
     plan: dict[str, Any],
     build: Callable[[], defect_tests.PlanDeclaration],
+    reason: str,
     reasons: type[StrEnum],
 ) -> dict[str, Any]:
     """Record the declaration *build* makes on *plan* and answer ok, or answer its refusal and leave *plan* alone."""
     try:
         event = build()
     except ValidationError as exc:
-        allowed = [reason.value for reason in reasons]
-        return {
-            'status': 'error',
-            'message': f'The declaration is refused; the allowed reasons are {allowed}. {exc}',
-            'allowed_reasons': allowed,
-        }
+        return _declaration_refusal(exc, reason, reasons)
     plan[defect_tests.PLAN_DEFECT_DECLARATIONS_KEY] = defect_tests.with_plan_declaration(
         plan.get(defect_tests.PLAN_DEFECT_DECLARATIONS_KEY) or [], event,
     )
@@ -1215,6 +1223,7 @@ def _declare_not_reproducible(
         lambda: DeclareClosure.model_validate({
             'ref': ref, 'closure': {'kind': 'exemption', 'reason': reason, 'owner': owner},
         }),
+        reason,
         ExemptionReason,
     )
     if response['status'] == 'ok':
@@ -1235,6 +1244,7 @@ def _declare_withdrawn(
             'ref': ref,
             'closure': {'kind': 'withdrawal', 'reason': {'reason': reason, 'ref': duplicate_of}},
         }),
+        reason,
         WithdrawalCode,
     )
     if response['status'] == 'ok':
@@ -1254,6 +1264,7 @@ def _retire_defect_test(
         lambda: DeclareRetirement.model_validate({
             'retirement': {'ref': ref, 'reason': {'reason': reason, 'ref': superseded_by}},
         }),
+        reason,
         RetirementCode,
     )
     if response['status'] == 'ok':
@@ -1838,6 +1849,20 @@ def _markup_fact_sink(
 # ---------------------------------------------------------------------------
 
 
+_REASONS_PLACEHOLDER = '{reasons}'
+
+
+def _describing_reasons(reasons: type[StrEnum]) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
+    """Render *reasons*' values into the tool docstring's ``{reasons}`` placeholder, so the description is the enum."""
+
+    def render(fn: Callable[_P, _R]) -> Callable[_P, _R]:
+        listed = ', '.join(member.value for member in reasons)
+        fn.__doc__ = (fn.__doc__ or '').replace(_REASONS_PLACEHOLDER, listed)
+        return fn
+
+    return render
+
+
 def create_server(
     artifacts: TaskArtifacts, granted_tools: frozenset[str] | None = None,
     caller_role: str | None = None, *, markup_outbox: bool = False,
@@ -2350,6 +2375,7 @@ def _server_with_every_tool(
 
     @tool
     @accepts_markup_override
+    @_describing_reasons(ExemptionReason)
     def declare_not_reproducible(ref: str, reason: str, owner: dict[str, Any]) -> dict[str, Any]:
         """Declare on the plan that a declared defect cannot be proven by a test.
 
@@ -2359,14 +2385,14 @@ def _server_with_every_tool(
 
         Args:
             ref: The declared defect's ref.
-            reason: One of nondeterministic_environment, needs_external_system,
-                no_runnable_harness.
+            reason: One of {reasons}.
             owner: Who owes the proof: {"type": "task" | "ticket", "id": <id>}.
         """
         return _declare_not_reproducible(artifacts, ref, reason, owner)
 
     @tool
     @accepts_markup_override
+    @_describing_reasons(WithdrawalCode)
     def declare_withdrawn(ref: str, reason: str, duplicate_of: str | None = None) -> dict[str, Any]:
         """Declare on the plan that a declared defect is not one to prove.
 
@@ -2376,7 +2402,7 @@ def _server_with_every_tool(
 
         Args:
             ref: The declared defect's ref.
-            reason: One of not_a_defect, test_was_wrong, duplicate_of.
+            reason: One of {reasons}.
             duplicate_of: The ref this defect duplicates; required with
                 reason duplicate_of and refused otherwise.
         """
@@ -2384,6 +2410,7 @@ def _server_with_every_tool(
 
     @tool
     @accepts_markup_override
+    @_describing_reasons(RetirementCode)
     def retire_defect_test(ref: str, reason: str, superseded_by: str | None = None) -> dict[str, Any]:
         """Declare on the plan that this change removes a proven defect's test.
 
@@ -2393,7 +2420,7 @@ def _server_with_every_tool(
 
         Args:
             ref: The proven defect's ref.
-            reason: One of feature_removed, superseded_by, test_relocated.
+            reason: One of {reasons}.
             superseded_by: The ref whose test supersedes this one; required
                 with reason superseded_by and refused otherwise.
         """
