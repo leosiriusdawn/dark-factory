@@ -1041,13 +1041,13 @@ def topic_slug_folded_violation(raw: str, folded: str) -> MetadataViolation:
     return _violation(
         'topic',
         TOPIC_SLUG_FOLDED_CODE,
-        f'topic {raw!r} is not a slug; it was folded to {folded!r} and '
-        f'written under that',
+        f'topic {raw!r} is not a slug; folded to {folded!r} before '
+        f'validation',
         fatal=False,
     )
 
 
-def _unfixable_topic_reason(topic: str) -> str:
+def _topic_fold_outcome(topic: str) -> str:
     folded = fold_topic_text(topic)
     if is_valid_topic_slug(folded):
         return f'it folds to {folded!r}, which the write seams apply'
@@ -1171,7 +1171,7 @@ def validate_memory_metadata(meta: dict[str, Any]) -> list[MetadataViolation]:
                 f'topic {topic!r} must be lowercase letters and digits in '
                 f'hyphen-joined runs, with no underscores, dots, spaces or '
                 f'capitals, at most {TOPIC_SLUG_MAX_LEN} chars (TOPIC_SLUG_RE '
-                f'{TOPIC_SLUG_RE.pattern!r}); {_unfixable_topic_reason(topic)}',
+                f'{TOPIC_SLUG_RE.pattern!r}); {_topic_fold_outcome(topic)}',
                 fatal=True,
             ))
 

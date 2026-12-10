@@ -324,6 +324,10 @@ async def apply_memory_metadata_validation(
     4. **Reject** — but ONLY when ``enforce`` is on AND at least one
        violation is fatal.  Unknown keys are never fatal, so flipping
        ``enforce`` cannot turn the 1,627-key long tail into an outage.
+       Every enforce raise in this seam, here and in obligation 5, is
+       immediately preceded by ``memory_metadata_census.py::emit_rejection``,
+       so each refused write leaves exactly one ``memory_metadata.rejected``
+       line; a new raise site must keep that pairing.
     5. **Re-check ``canonical`` UNIQUENESS** (task 3198, leaf ε) via
        :func:`check_canonical_uniqueness`, which raises its own
        :class:`CanonicalUniquenessViolation`.  It runs AFTER the reject arm
