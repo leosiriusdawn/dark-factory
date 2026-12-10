@@ -584,7 +584,13 @@ import sys
 
 import conftest
 
-conftest.CODES.append(sys._getframe().f_code)
+
+def imports_by_name():
+    return __import__('json')
+
+
+imports_by_name()
+conftest.CODES.extend([sys._getframe().f_code, imports_by_name.__code__])
 conftest.STARTED.stop()
 '''
 
@@ -655,7 +661,7 @@ class TestWhatLoadsBeforeTheObserverIsListed:
 def test_stop_leaves_no_local_event_for_a_later_holder_of_the_id(inner: pytest.Pytester) -> None:
     """free_tool_id does not clear local events (CPython 3.13.9): a later holder would inherit them."""
     reader = _run_started_by_the_conftest(inner, 1, **{'pkg/stopper': _STOPPER, 'test_inner': _STOPS_WHILE_LOADING})
-    assert len(reader.codes) == 2
+    assert len(reader.codes) == 3
     for code in (*reader.codes, importlib.import_module.__code__):
         assert set(_local_events_of_free_ids(code).values()) == {0}, code
 
