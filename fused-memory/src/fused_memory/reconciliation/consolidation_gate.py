@@ -3,7 +3,7 @@
 ## The two defects this module fixes
 
 **Defect 1 — the gate-filing instruction is silent on the target END STATE.**
-:func:`fused_memory.reconciliation.recon_self_model.render_source_completion_section`
+:func:`fused_memory.recon_state.recon_self_model.render_source_completion_section`
 is today the whole instruction a recon stage gets for filing a consolidation
 gate, and it prescribes no end-state shape, no enumeration policy and no
 re-search guard.  Every gate therefore invents its own (dark-factory gates

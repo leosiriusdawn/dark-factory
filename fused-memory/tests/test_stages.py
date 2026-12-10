@@ -57,6 +57,12 @@ from fused_memory.models.reconciliation import (
     Watermark,
 )
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
+from fused_memory.recon_state.standing_decision_constants import (
+    CATEGORY_STANDING_DECISION_STORM,
+    GROUNDS_STRUCTURAL_SIZE_CONFLATION,
+    SUPPRESSION_STORM_THRESHOLD_PER_CYCLE,
+    SUPPRESSION_STREAK_THRESHOLD_CYCLES,
+)
 from fused_memory.reconciliation.blocked_gate_audit_section import BLOCKED_GATE_AUDIT_HEADER
 from fused_memory.reconciliation.cli_stage_runner import (
     DISALLOW_BUILTIN,
@@ -126,12 +132,6 @@ from fused_memory.reconciliation.stages.task_knowledge_sync import (
     _sweep_stale_mem0_flag_markers,
     retire_flag_markers_for_terminal_task,
     select_tasks_needing_hint_attention,
-)
-from fused_memory.reconciliation.standing_decision_constants import (
-    CATEGORY_STANDING_DECISION_STORM,
-    GROUNDS_STRUCTURAL_SIZE_CONFLATION,
-    SUPPRESSION_STORM_THRESHOLD_PER_CYCLE,
-    SUPPRESSION_STREAK_THRESHOLD_CYCLES,
 )
 from fused_memory.reconciliation.task_filter import (
     MAX_CANCELLED_TASKS_RETAINED,

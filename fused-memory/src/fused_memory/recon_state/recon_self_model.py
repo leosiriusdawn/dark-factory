@@ -15,9 +15,9 @@ its rendered sections at a later task (ξ). Those prompts currently import
 nothing from harness.py/flag_dedup.py/recon_ledger.py, so — to stay safely
 importable from the prompt-import path without pulling in aiosqlite
 (recon_ledger's dependency) or other reconciliation internals — this module
-imports ONLY reconciliation.recon_pool_map,
-reconciliation.standing_decision_constants and
-reconciliation.graphiti_degradation_probe (all pure leaves — see those
+imports ONLY recon_state.recon_pool_map,
+recon_state.standing_decision_constants and
+recon_state.graphiti_degradation_probe (all pure leaves — see those
 modules' docstrings; standing_decision_constants and
 graphiti_degradation_probe import only
 `from __future__ import annotations`, so they pull no reconciliation
@@ -52,16 +52,16 @@ from bisect import bisect_left
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from fused_memory.reconciliation.graphiti_degradation_probe import (
+from fused_memory.recon_state.graphiti_degradation_probe import (
     NEGATIVE_SET_VERDICT,
 )
-from fused_memory.reconciliation.recon_pool_map import (
+from fused_memory.recon_state.recon_pool_map import (
     CYCLE_SUMMARY_KIND,
     CYCLE_SUMMARY_STAGE_TO_RECON_POOL,
     STAGE1_CYCLE_SUMMARY_RECON_POOL,
     STAGE2_CYCLE_SUMMARY_RECON_POOL,
 )
-from fused_memory.reconciliation.standing_decision_constants import (
+from fused_memory.recon_state.standing_decision_constants import (
     GROUNDS_STRUCTURAL_SIZE_CONFLATION,
     MEM0_KIND_INVESTIGATION_OUTCOME,
     RECORD_KIND_ENTITY_STANDING_DECISION,

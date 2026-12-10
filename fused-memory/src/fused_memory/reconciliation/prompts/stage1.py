@@ -4,6 +4,18 @@ import json
 
 from fused_memory.memory_metadata import render_metadata_vocabulary_guidance
 from fused_memory.models.reconciliation import FindingSeverity
+from fused_memory.recon_state.recon_pool_map import (
+    CYCLE_SUMMARY_KIND,
+    CYCLE_SUMMARY_RECORD_TYPE_LEDGER_STAMP,
+)
+from fused_memory.recon_state.recon_self_model import (
+    MCP_DELETE_MEMORY_DELETER,
+    format_mem0_tombstone_deleters,
+    render_entity_standing_decision_schema_section,
+    render_marker_lifecycle_section,
+    render_source_completion_section,
+    render_suppression_schema_section,
+)
 from fused_memory.reconciliation.consolidation_gate import (
     render_consolidation_gate_section,
 )
@@ -35,18 +47,6 @@ from fused_memory.reconciliation.prompts import (
     get_recon_report_tool_guidance,
     render_escalation_boundary_note,
     render_finding_provenance_section,
-)
-from fused_memory.reconciliation.recon_pool_map import (
-    CYCLE_SUMMARY_KIND,
-    CYCLE_SUMMARY_RECORD_TYPE_LEDGER_STAMP,
-)
-from fused_memory.reconciliation.recon_self_model import (
-    MCP_DELETE_MEMORY_DELETER,
-    format_mem0_tombstone_deleters,
-    render_entity_standing_decision_schema_section,
-    render_marker_lifecycle_section,
-    render_source_completion_section,
-    render_suppression_schema_section,
 )
 from fused_memory.reconciliation.stage1_stall_detector import (
     STAGE1_GATE_BACKLOG_STALL_THRESHOLD_SECS,

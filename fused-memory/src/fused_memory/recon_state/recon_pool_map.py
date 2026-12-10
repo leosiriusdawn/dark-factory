@@ -1,7 +1,7 @@
 """Canonical stage -> recon_pool map for per-cycle reconciliation summaries.
 
 LEAF module: must NOT import anything from ``fused_memory`` (not even
-``fused_memory.reconciliation``). That rule is enforced, not just documented:
+``fused_memory.recon_state``). That rule is enforced, not just documented:
 ``tests/test_mem0_tombstone.py::TestReconPoolMapIsImportFreeLeaf`` imports this
 module in a fresh interpreter and fails if doing so loads any other
 ``fused_memory.*`` module.
@@ -19,7 +19,7 @@ reconciliation/stages/task_knowledge_sync.py — because importing the
 per-stage constants directly from services/memory_service.py created a real
 circular import (memory_consolidator -> task_knowledge_sync ->
 services.live_workflow_detector -> services/__init__ -> memory_service).
-This module sits below all of that: reconciliation/__init__.py is
+This module sits below all of that: recon_state/__init__.py is
 import-free, and this module imports nothing, so every one of those three
 call sites can import from here without re-creating the cycle. Do NOT change
 any of these string values — the ops prune script and the summary_pool trim

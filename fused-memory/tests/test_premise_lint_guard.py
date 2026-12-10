@@ -14,7 +14,7 @@ mis-modeled recon's run_id and marker-deletion mechanics.
 from __future__ import annotations
 
 from fused_memory.middleware.premise_lint_guard import premise_lint_error
-from fused_memory.reconciliation.graphiti_degradation_probe import (
+from fused_memory.recon_state.graphiti_degradation_probe import (
     NEGATIVE_SET_VERDICT,
 )
 

@@ -274,9 +274,9 @@ if TYPE_CHECKING:
     from fused_memory.middleware.curator_escalator import CuratorEscalator
     from fused_memory.middleware.path_scope_adjudicator import PathScopeAdjudicator
     from fused_memory.middleware.ticket_store import TicketStore
+    from fused_memory.recon_state.backlog_policy import BacklogPolicy
+    from fused_memory.recon_state.bulk_reset_guard import BulkResetGuard
     from fused_memory.recon_state.event_queue import EventQueue
-    from fused_memory.reconciliation.backlog_policy import BacklogPolicy
-    from fused_memory.reconciliation.bulk_reset_guard import BulkResetGuard
     from fused_memory.reconciliation.targeted import TargetedReconciler
     from fused_memory.services.write_journal import WriteJournal
 

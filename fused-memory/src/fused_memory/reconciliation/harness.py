@@ -47,10 +47,10 @@ from fused_memory.models.scope import (
     configured_known_projects_map,
     configured_primary_root,
 )
+from fused_memory.recon_state.backlog_policy import BacklogPolicy
 from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.recon_state.journal import ReconciliationJournal
 from fused_memory.reconciliation.active_runs import ActiveRunRegistry
-from fused_memory.reconciliation.backlog_policy import BacklogPolicy
 from fused_memory.reconciliation.cli_stage_runner import (
     announce_recon_archive_root,
     gc_run_config_dir,

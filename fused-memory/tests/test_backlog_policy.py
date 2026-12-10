@@ -19,12 +19,12 @@ from _fm_helpers import pydantic_spec, submit_and_resolve
 from shared.project_layout import escalation_queue_dir
 
 from fused_memory.config.schema import FusedMemoryConfig
-from fused_memory.recon_state.event_buffer import EventBuffer
-from fused_memory.reconciliation import backlog_policy
-from fused_memory.reconciliation.backlog_policy import (
+from fused_memory.recon_state import backlog_policy
+from fused_memory.recon_state.backlog_policy import (
     _POLICY_ONLY_KEYS,
     BacklogPolicy,
 )
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.utils.orchestrator_detector import (
     is_orchestrator_live_for,
     orchestrator_started_at,
@@ -565,7 +565,7 @@ async def test_watchdog_wedge_survives_count_buffered_failure(tmp_path, caplog):
     'wedge_callback raised'), so ZERO escalations get written for ANY project,
     including explicitly-registered active ones. Fail loud AND inclusive.
     """
-    logger_name = 'fused_memory.reconciliation.backlog_policy'
+    logger_name = 'fused_memory.recon_state.backlog_policy'
     roots = {}
     for name in ('explicit', 'seeded'):
         root = tmp_path / f'{name}_root'
@@ -614,7 +614,7 @@ async def test_watchdog_wedge_survives_one_projects_orchestrator_probe_failure(
     ENOLCK on an NFS root without lockd). Projects are routed in sorted order,
     so the broken one goes first and would starve the healthy one.
     """
-    logger_name = 'fused_memory.reconciliation.backlog_policy'
+    logger_name = 'fused_memory.recon_state.backlog_policy'
     broken_root = tmp_path / 'a_broken_root'
     healthy_root = tmp_path / 'b_healthy_root'
     broken_root.mkdir()
@@ -654,7 +654,7 @@ async def test_rejection_branch_warning_is_throttled(event_buffer, tmp_path, cap
     repeats inside the window are DEBUG; a rejection still happening a window
     later warns again.
     """
-    logger_name = 'fused_memory.reconciliation.backlog_policy'
+    logger_name = 'fused_memory.recon_state.backlog_policy'
     project_root = tmp_path / 'proj_root'
     project_root.mkdir()
 
@@ -706,7 +706,7 @@ async def test_rejection_branch_logs_why_no_escalation_was_written(
     causes must be discriminated: an unregistered project_root vs. no live
     orchestrator for a root we do have.
     """
-    logger_name = 'fused_memory.reconciliation.backlog_policy'
+    logger_name = 'fused_memory.recon_state.backlog_policy'
 
     # (a) No registered root at all.
     policy = BacklogPolicy(event_buffer, _StubQueue(), lambda _: True)
@@ -1356,7 +1356,7 @@ class TestOnJudgeUnhalt:
         a record that stays pending forever: the exact silent rot this feature
         exists to remove, merely relabelled as success.
         """
-        logger_name = 'fused_memory.reconciliation.backlog_policy'
+        logger_name = 'fused_memory.recon_state.backlog_policy'
         project_root = tmp_path / 'proj_root'
         esc_dir = project_root / 'data' / 'escalations'
         esc_dir.mkdir(parents=True)
@@ -1401,7 +1401,7 @@ class TestOnJudgeUnhalt:
     async def test_unregistered_project_returns_empty_and_logs(
         self, event_buffer, caplog,
     ):
-        logger_name = 'fused_memory.reconciliation.backlog_policy'
+        logger_name = 'fused_memory.recon_state.backlog_policy'
         policy = BacklogPolicy(event_buffer, _StubQueue(), lambda _: True)
 
         with caplog.at_level(logging.INFO, logger=logger_name):

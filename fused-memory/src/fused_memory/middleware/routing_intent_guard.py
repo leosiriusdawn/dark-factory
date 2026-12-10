@@ -21,7 +21,7 @@ targets (task 2332-style routing-intent churn) and the dominant filing path
   non-normal ``task_kind`` needs no lint.
 - ``metadata.execution_class`` is ``'operational'`` or ``'decision'`` (the
   non-``'code_tdd'`` members of
-  :data:`fused_memory.reconciliation.recon_self_model.EXECUTION_CLASSES`,
+  :data:`fused_memory.recon_state.recon_self_model.EXECUTION_CLASSES`,
   imported rather than redefined so this exemption set can never drift from
   the canonical vocabulary) — an honest non-code declaration is not a
   mismatch to flag.
@@ -135,7 +135,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
-from fused_memory.reconciliation.recon_self_model import EXECUTION_CLASSES
+from fused_memory.recon_state.recon_self_model import EXECUTION_CLASSES
 
 logger = logging.getLogger(__name__)
 

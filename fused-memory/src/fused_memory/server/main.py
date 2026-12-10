@@ -740,10 +740,10 @@ async def run_server():
 
     if recon_stores is not None:
         from fused_memory.middleware.task_interceptor import TaskInterceptor
+        from fused_memory.recon_state.backlog_policy import BacklogPolicy
+        from fused_memory.recon_state.bulk_reset_guard import BulkResetGuard
         from fused_memory.recon_state.event_buffer import EventBuffer
         from fused_memory.recon_state.event_queue import EventQueue
-        from fused_memory.reconciliation.backlog_policy import BacklogPolicy
-        from fused_memory.reconciliation.bulk_reset_guard import BulkResetGuard
         from fused_memory.reconciliation.harness import (
             ReconciliationHarness,
             build_reconciliation_usage_gate,

@@ -15,14 +15,14 @@ entirely unaffected — ``premise_lint_error`` returns ``None`` immediately.
 
 For a recon-stage caller, ``description``, ``prompt``, ``title``, and
 ``details`` are ALL scanned via
-:func:`fused_memory.reconciliation.recon_self_model.premise_lint`.
+:func:`fused_memory.recon_state.recon_self_model.premise_lint`.
 ``submit_task``'s own docstring names ``prompt`` as "Task description for
 AI generation" — its primary content field — and ``details`` as "Task
 details / implementation notes", which recon-authored remediation tasks
 commonly use to carry substantial mechanism prose; a false premise stated
 in ANY of these four fields (with the others clean or empty) must be
 caught, so linting ``description`` alone would leave three channels
-unchecked. Any :class:`~fused_memory.reconciliation.recon_self_model.Violation`
+unchecked. Any :class:`~fused_memory.recon_state.recon_self_model.Violation`
 returned for any field causes a hard rejection naming the violated
 invariant(s) and carrying each violation's detail text — this is the
 single source of truth for what counts as a known-false premise, so the
@@ -72,7 +72,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fused_memory.reconciliation.recon_self_model import Violation, premise_lint
+from fused_memory.recon_state.recon_self_model import Violation, premise_lint
 
 __all__ = [
     'premise_lint_error',

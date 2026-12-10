@@ -16,7 +16,7 @@ from _code_writer_links import assert_writes_c5
 
 from fused_memory.models.memory import AddMemoryResponse
 from fused_memory.recon_state.recon_ledger import ReconLedgerStore
-from fused_memory.reconciliation.standing_decision_constants import (
+from fused_memory.recon_state.standing_decision_constants import (
     EXPIRY_REASON_GROWTH,
     EXPIRY_REASON_MERGE,
     GROUNDS_STRUCTURAL_SIZE_CONFLATION,

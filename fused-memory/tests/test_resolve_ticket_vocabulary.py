@@ -33,8 +33,8 @@ from fused_memory.middleware.ticket_store import (
     TicketStatus,
     TicketStore,
 )
+from fused_memory.recon_state import recon_self_model
 from fused_memory.recon_state.event_buffer import EventBuffer
-from fused_memory.reconciliation import recon_self_model
 from fused_memory.reconciliation.prompts.stage2 import build_stage2_system_prompt
 from fused_memory.server.read_deadline import ReadDeadline
 from fused_memory.server.tools import create_mcp_server

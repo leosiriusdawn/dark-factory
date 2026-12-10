@@ -24,7 +24,7 @@ independent per-kind counters with independent thresholds:
   - ``in_progress_to_pending`` (default 100/60 s): allows the 27-task
     startup stranded-task reconcile while still catching pathological runaways.
 
-Architecture mirrors :class:`~fused_memory.reconciliation.backlog_policy.BacklogPolicy`:
+Architecture mirrors :class:`~fused_memory.recon_state.backlog_policy.BacklogPolicy`:
   - Constructed with config knobs (enabled, done_threshold,
     in_progress_threshold, window_seconds, …).
   - Passed into :class:`~fused_memory.middleware.task_interceptor.TaskInterceptor`.

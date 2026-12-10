@@ -32,8 +32,8 @@ from fused_memory.models.invocation_ledger import InvocationLedger, LedgerRole
 from fused_memory.models.memory import MemoryResult
 from fused_memory.models.reconciliation import VerificationResult, VerificationVerdict
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
+from fused_memory.recon_state.backlog_policy import BacklogVerdict
 from fused_memory.recon_state.journal import ReconciliationJournal
-from fused_memory.reconciliation.backlog_policy import BacklogVerdict
 from fused_memory.reconciliation.targeted import TargetedReconciler
 from fused_memory.reconciliation.verify import CodebaseVerifier
 

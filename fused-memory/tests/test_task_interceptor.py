@@ -7637,7 +7637,7 @@ def bulk_reset_guard():
     integration tests (done→pending and in-progress→pending) both trip the
     guard with a 4-task CSV, matching the original single-threshold=3 behaviour.
     """
-    from fused_memory.reconciliation.bulk_reset_guard import BulkResetGuard
+    from fused_memory.recon_state.bulk_reset_guard import BulkResetGuard
 
     return BulkResetGuard(
         done_threshold=3,

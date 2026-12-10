@@ -67,11 +67,11 @@ from fused_memory.models.scope import (
     Scope,
     configured_primary_root,
 )
+from fused_memory.recon_state.recon_pool_map import (
+    CYCLE_SUMMARY_TTL_DAYS,
+)
 from fused_memory.reconciliation.flag_record_contract import (
     enforce_flag_record_write_contract,
-)
-from fused_memory.reconciliation.recon_pool_map import (
-    CYCLE_SUMMARY_TTL_DAYS,
 )
 from fused_memory.reconciliation.summary_pool import decode_cycle_summary_agent_outcome
 from fused_memory.routing.classifier import WriteClassifier

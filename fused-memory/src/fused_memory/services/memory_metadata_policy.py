@@ -22,7 +22,7 @@ from fused_memory.memory_metadata import (
     validate_memory_metadata,
 )
 from fused_memory.models.scope import configured_primary_root
-from fused_memory.reconciliation.recon_pool_map import (
+from fused_memory.recon_state.recon_pool_map import (
     CYCLE_SUMMARY_KIND,
     CYCLE_SUMMARY_STAGE_TO_RECON_POOL,
 )
@@ -41,7 +41,7 @@ logger = logging.getLogger(__name__)
 
 # Canonical stage -> recon_pool map for per-cycle reconciliation summaries
 # (metadata.kind == 'cycle_summary'), imported above from the leaf module
-# reconciliation/recon_pool_map.py (task 2140) so this map and the per-stage
+# recon_state/recon_pool_map.py (task 2140) so this map and the per-stage
 # _STAGE1_CYCLE_SUMMARY_RECON_POOL / _STAGE2_CYCLE_SUMMARY_RECON_POOL
 # constants in reconciliation/stages/*.py are literally the same object —
 # see recon_pool_map.py for why importing it here doesn't recreate the

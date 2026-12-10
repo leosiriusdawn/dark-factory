@@ -48,6 +48,12 @@ import re
 
 import pytest
 
+from fused_memory.recon_state.recon_self_model import (
+    ENTITY_STANDING_DECISIONS_HEADING,
+    INVESTIGATION_OUTCOME_RECORDS_HEADING,
+    render_entity_standing_decision_schema_section,
+    render_investigation_outcome_section,
+)
 from fused_memory.reconciliation import cli_stage_runner
 from fused_memory.reconciliation.prompts.stage1 import STAGE1_SYSTEM_PROMPT
 from fused_memory.reconciliation.prompts.stage2 import (
@@ -55,12 +61,6 @@ from fused_memory.reconciliation.prompts.stage2 import (
     build_stage2_system_prompt,
 )
 from fused_memory.reconciliation.prompts.stage3 import STAGE3_SYSTEM_PROMPT
-from fused_memory.reconciliation.recon_self_model import (
-    ENTITY_STANDING_DECISIONS_HEADING,
-    INVESTIGATION_OUTCOME_RECORDS_HEADING,
-    render_entity_standing_decision_schema_section,
-    render_investigation_outcome_section,
-)
 from fused_memory.server.recon_report import (
     STAGE_GATED_REPORT_TOOL_HOLDERS,
     STAGE_GATED_REPORT_TOOLS,

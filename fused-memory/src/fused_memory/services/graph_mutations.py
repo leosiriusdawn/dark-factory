@@ -26,7 +26,7 @@ from fused_memory.models.reconciliation import (
     EventType,
     ReconciliationEvent,
 )
-from fused_memory.reconciliation.standing_decision_constants import (
+from fused_memory.recon_state.standing_decision_constants import (
     EXPIRY_REASON_MERGE,
     STATE_ACTIVE,
 )

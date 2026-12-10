@@ -3764,7 +3764,7 @@ async def test_harness_init_seeds_backlog_policy_project_roots(
 
     Built here rather than via ``_make_test_harness``, which passes no policy.
     """
-    from fused_memory.reconciliation.backlog_policy import BacklogPolicy
+    from fused_memory.recon_state.backlog_policy import BacklogPolicy
 
     reify_root = tmp_path / 'reify'
     df_root = tmp_path / 'dark_factory'
@@ -4282,7 +4282,7 @@ class TestNotifyJudgeHaltDedupeToken:
         self, journal, event_buffer, mock_memory_service,
     ):
         """Rejection verdict → sentinel unset, next halted tick retries."""
-        from fused_memory.reconciliation.backlog_policy import BacklogVerdict
+        from fused_memory.recon_state.backlog_policy import BacklogVerdict
 
         harness, on_judge_halt = self._harness(
             journal, event_buffer, mock_memory_service,
@@ -4303,7 +4303,7 @@ class TestNotifyJudgeHaltDedupeToken:
         self, journal, event_buffer, mock_memory_service,
     ):
         """Rate-limited escalation (no file written) → sentinel unset."""
-        from fused_memory.reconciliation.backlog_policy import BacklogVerdict
+        from fused_memory.recon_state.backlog_policy import BacklogVerdict
 
         harness, on_judge_halt = self._harness(
             journal, event_buffer, mock_memory_service,
@@ -4324,7 +4324,7 @@ class TestNotifyJudgeHaltDedupeToken:
         self, journal, event_buffer, mock_memory_service,
     ):
         """A real file written → sentinel SET, second call is a no-op."""
-        from fused_memory.reconciliation.backlog_policy import BacklogVerdict
+        from fused_memory.recon_state.backlog_policy import BacklogVerdict
 
         harness, on_judge_halt = self._harness(
             journal, event_buffer, mock_memory_service,
@@ -4346,7 +4346,7 @@ class TestNotifyJudgeHaltDedupeToken:
         self, journal, event_buffer, mock_memory_service, caplog,
     ):
         """A halt that escalated to nothing must say so — loud over silent."""
-        from fused_memory.reconciliation.backlog_policy import BacklogVerdict
+        from fused_memory.recon_state.backlog_policy import BacklogVerdict
 
         harness, on_judge_halt = self._harness(
             journal, event_buffer, mock_memory_service,
@@ -4380,8 +4380,8 @@ class TestNotifyJudgeHaltDedupeToken:
         exists to raise. First failure loud, repeats DEBUG, loud again a
         window later.
         """
+        from fused_memory.recon_state.backlog_policy import BacklogVerdict
         from fused_memory.reconciliation import harness as harness_mod
-        from fused_memory.reconciliation.backlog_policy import BacklogVerdict
 
         harness, on_judge_halt = self._harness(
             journal, event_buffer, mock_memory_service,

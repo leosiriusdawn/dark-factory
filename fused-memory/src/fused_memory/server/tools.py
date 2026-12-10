@@ -341,9 +341,9 @@ if TYPE_CHECKING:
     from shared.usage_gate import UsageGate
 
     from fused_memory.middleware.task_interceptor import TaskInterceptor
+    from fused_memory.recon_state.backlog_policy import BacklogPolicy
     from fused_memory.recon_state.event_queue import EventQueue
     from fused_memory.recon_state.journal import ReconciliationJournal
-    from fused_memory.reconciliation.backlog_policy import BacklogPolicy
     from fused_memory.reconciliation.harness import ReconciliationHarness
     from fused_memory.server.markup_residue_spool import MarkupResidueSpool
     from fused_memory.services.write_journal import WriteJournal
@@ -5316,7 +5316,7 @@ def create_mcp_server(
         A miss now carries an optional ``tombstone`` key (task 3041) when the
         record was DELIBERATELY deleted by a tombstone-writing delete path —
         one of the deleter tags listed at
-        ``reconciliation/recon_self_model.py::MEM0_TOMBSTONE_DELETERS``. Its
+        ``recon_state/recon_self_model.py::MEM0_TOMBSTONE_DELETERS``. Its
         presence proves the record is gone on purpose — naming the deleter
         (``deleter``), the run that performed the deletion
         (``deleting_run_id``, distinct from the victim's own ``run_id``), when,
@@ -5334,7 +5334,7 @@ def create_mcp_server(
         delete paths write no tombstone at all. The maintained enumeration
         of them is the module docstring of
         ``reconciliation/mem0_tombstone.py``, and
-        ``reconciliation/recon_self_model.py::render_cycle_summary_section``
+        ``recon_state/recon_self_model.py::render_cycle_summary_section``
         restates it for agents. (2) Even a written tombstone
         expires after ``mem0_tombstone.MEM0_TOMBSTONE_TTL_DAYS``. The
         lookup is guarded and never runs on the hit branch, so it can only add

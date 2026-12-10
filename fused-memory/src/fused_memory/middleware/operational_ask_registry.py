@@ -21,7 +21,7 @@ present, so such asks still reach the architect.
 
 Execution-class demotion (task δ): a candidate whose
 ``metadata.execution_class`` is ``"operational"`` or ``"decision"`` (see
-``fused_memory.reconciliation.recon_self_model.EXECUTION_CLASSES``) is NO
+``fused_memory.recon_state.recon_self_model.EXECUTION_CLASSES``) is NO
 LONGER routed here — ``match_candidate`` returns ``None`` for it EARLY,
 before the ``_CODE_CHANGE_TITLE_SIGNALS`` guard and the substring loop below.
 The submit boundary ``operational_routing_guard.inject_operational_routing``

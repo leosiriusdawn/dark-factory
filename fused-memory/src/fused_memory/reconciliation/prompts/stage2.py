@@ -16,15 +16,24 @@ from fused_memory.middleware.task_text_write_guard import (
 from fused_memory.recon_state.audit_trail_rotation import (
     render_audit_trail_rotation_section,
 )
+from fused_memory.recon_state.graphiti_degradation_probe import (
+    render_graphiti_degradation_probe_section,
+)
+from fused_memory.recon_state.recon_self_model import (
+    render_cycle_summary_section,
+    render_entity_standing_decision_schema_section,
+    render_execution_class_section,
+    render_investigation_outcome_section,
+    render_source_completion_section,
+    render_task_creation_accounting_section,
+    render_task_hints_update_accounting_section,
+)
 from fused_memory.reconciliation.blocked_gate_audit_section import BLOCKED_GATE_AUDIT_HEADER
 from fused_memory.reconciliation.consolidation_gate import (
     render_consolidation_gate_section,
 )
 from fused_memory.reconciliation.enumeration_guard import (
     render_enumeration_guard_section,
-)
-from fused_memory.reconciliation.graphiti_degradation_probe import (
-    render_graphiti_degradation_probe_section,
 )
 from fused_memory.reconciliation.live_workflow_section import (
     NOT_LIVE_TOKEN,
@@ -54,15 +63,6 @@ from fused_memory.reconciliation.prompts import (
     render_entity_standing_decision_write_section,
     render_escalation_boundary_note,
     render_finding_provenance_section,
-)
-from fused_memory.reconciliation.recon_self_model import (
-    render_cycle_summary_section,
-    render_entity_standing_decision_schema_section,
-    render_execution_class_section,
-    render_investigation_outcome_section,
-    render_source_completion_section,
-    render_task_creation_accounting_section,
-    render_task_hints_update_accounting_section,
 )
 from fused_memory.reconciliation.stale_gate_citation_guard import (
     render_gate_citation_section,

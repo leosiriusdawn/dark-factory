@@ -26,7 +26,7 @@ from _code_writer_links import assert_writes_c5
 
 from fused_memory.models.reconciliation import StageId, StageReport
 from fused_memory.recon_state.recon_ledger import ReconLedgerStore
-from fused_memory.reconciliation.recon_pool_map import STAGE1_CYCLE_SUMMARY_RECON_POOL
+from fused_memory.recon_state.recon_pool_map import STAGE1_CYCLE_SUMMARY_RECON_POOL
 from fused_memory.reconciliation.stages.memory_consolidator import (
     STAGE1_CYCLE_SUMMARY_POOL_CAP,
 )

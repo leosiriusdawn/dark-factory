@@ -77,14 +77,14 @@ from fused_memory.memory_metadata import (
     TOPIC_SLUG_MAX_LEN,
     render_metadata_vocabulary_guidance,
 )
+from fused_memory.recon_state.recon_pool_map import CYCLE_SUMMARY_KIND
+from fused_memory.recon_state.recon_self_model import render_cycle_summary_section
 from fused_memory.reconciliation.prompts.stage1 import STAGE1_SYSTEM_PROMPT
 from fused_memory.reconciliation.prompts.stage2 import (
     STAGE2_SYSTEM_PROMPT,
     build_stage2_system_prompt,
 )
 from fused_memory.reconciliation.prompts.stage3 import STAGE3_SYSTEM_PROMPT
-from fused_memory.reconciliation.recon_pool_map import CYCLE_SUMMARY_KIND
-from fused_memory.reconciliation.recon_self_model import render_cycle_summary_section
 
 # Roles are DERIVED from the splice, never restated as a literal tuple: adding a
 # tenth role must not fail a test about the metadata vocabulary.

@@ -136,7 +136,7 @@ WIDE; ALL discrimination lives in the predicates below.
 Import posture
 --------------
 NEAR-LEAF: imports only ``recon_state.recon_ledger`` (for the store's row
-type and record_kind) and the import-free leaf ``reconciliation.recon_pool_map``
+type and record_kind) and the import-free leaf ``recon_state.recon_pool_map``
 (for the two cycle_summary metadata discriminators) — both of which
 ``reconciliation.summary_pool`` also imports. It must NOT import
 ``summary_pool`` (which imports this module for the trim-path tombstone
@@ -160,7 +160,7 @@ from fused_memory.recon_state.recon_ledger import (
     RECORD_KIND_MEM0_TOMBSTONE,
     ReconLedgerRecord,
 )
-from fused_memory.reconciliation.recon_pool_map import (
+from fused_memory.recon_state.recon_pool_map import (
     CYCLE_SUMMARY_KIND,
     CYCLE_SUMMARY_RECORD_TYPE_LEDGER_STAMP,
 )

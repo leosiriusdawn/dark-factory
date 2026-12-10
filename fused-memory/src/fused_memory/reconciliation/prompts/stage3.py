@@ -1,11 +1,11 @@
 """System prompt for Stage 3: Cross-System Integrity Check."""
 
 from fused_memory.models.reconciliation import FindingSeverity
+from fused_memory.recon_state.graphiti_degradation_probe import (
+    render_graphiti_degradation_probe_section,
+)
 from fused_memory.reconciliation.dangling_citation import (
     DANGLING_CROSS_RUN_CITATION_FLAG_TYPE,
-)
-from fused_memory.reconciliation.graphiti_degradation_probe import (
-    render_graphiti_degradation_probe_section,
 )
 from fused_memory.reconciliation.policies import CONTAMINATION_CEILING_RETIRED_PROJECTS
 from fused_memory.reconciliation.prompts import (
