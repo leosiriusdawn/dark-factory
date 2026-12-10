@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -1014,3 +1016,115 @@ class TestFiling:
         out = capsys.readouterr().out
         assert 'not filed' in out
         assert unlinked(missing) in out
+
+
+_STUB = """
+import json, os, pathlib, sys
+here = pathlib.Path(sys.argv[1])
+names = ('DF_TEST_TEMP_WORKDIR', 'DF_TEST_EMPTY_HOME', 'DF_VERIFY_ROLE')
+(here / 'env.json').write_text(json.dumps({name: os.environ.get(name) for name in names}))
+(here / 'cwd.txt').write_text(os.getcwd())
+sys.stdout.write((here / 'output.txt').read_text())
+sys.exit(int((here / 'rc').read_text()))
+"""
+
+_FAILED_OUTPUT = 'FAILED tests/test_a.py::test_x - AssertionError: boom\n== 1 failed in 0.1s ==\n'
+
+
+def _stub_dir(tmp_path: Path, name: str, output: str = _FAILED_OUTPUT, rc: int = 1) -> tuple[Path, str]:
+    """A directory holding the stub's answer, and the command that runs the stub on it."""
+    script = tmp_path / 'stub_session.py'
+    script.write_text(_STUB)
+    directory = tmp_path / 'stubs' / name
+    directory.mkdir(parents=True)
+    (directory / 'output.txt').write_text(output)
+    (directory / 'rc').write_text(str(rc))
+    return directory, f'{sys.executable} {script} {directory}'
+
+
+def _real_runner(project: _Project, tmp_path: Path) -> census.RealSuiteRunner:
+    log_dir = tmp_path / 'logs'
+    log_dir.mkdir()
+    return census.RealSuiteRunner(project.root, project.config(), log_dir)
+
+
+class TestRealSuiteRunner:
+    @pytest.mark.medium
+    def test_a_module_run_carries_exactly_the_switches_and_parses_the_failure(self, tmp_path: Path) -> None:
+        stub, command = _stub_dir(tmp_path, 'alpha')
+        project = _Project(tmp_path / 'tree', {'alpha': command}, [])
+        runner = _real_runner(project, tmp_path)
+        site = _site(census.census_sites(project.config()), 'alpha')
+        for switches in (BOTH, WD_ALONE, HG_ALONE):
+            run = asyncio.run(runner.run(site, switches, None))
+            assert run.completed, run.why
+            assert run.failing == frozenset({'tests/test_a.py::test_x'})
+            seen = json.loads((stub / 'env.json').read_text())
+            assert {name: seen[name] for name in switches.env} == switches.env
+
+    @pytest.mark.medium
+    def test_a_module_run_that_reaches_no_verdict_is_incomplete(self, tmp_path: Path) -> None:
+        _, command = _stub_dir(tmp_path, 'alpha', output='Traceback: collection blew up\n', rc=2)
+        project = _Project(tmp_path / 'tree', {'alpha': command}, [])
+        run = asyncio.run(_real_runner(project, tmp_path).run(_site(census.census_sites(project.config()), 'alpha'), BOTH, None))
+        assert not run.completed
+        assert run.why
+
+    @pytest.mark.medium
+    def test_a_lane_entry_runs_in_its_cwd_without_the_verify_role(self, tmp_path: Path, monkeypatch) -> None:
+        monkeypatch.delenv('DF_VERIFY_ROLE', raising=False)
+        stub, command = _stub_dir(tmp_path, 'entry')
+        project = _Project(tmp_path / 'tree', {'alpha': 'pytest a'}, [_lane_entry(ENTRY, 'sub', command=command)])
+        (project.root / 'sub').mkdir()
+        runner = _real_runner(project, tmp_path)
+        site = _site(census.census_sites(project.config()), ENTRY)
+        for switches in (BOTH, HG_ALONE):
+            run = asyncio.run(runner.run(site, switches, None))
+            assert run.completed, run.why
+            assert run.failing == frozenset({'tests/test_a.py::test_x'})
+            seen = json.loads((stub / 'env.json').read_text())
+            assert {name: seen[name] for name in switches.env} == switches.env
+            assert seen['DF_VERIFY_ROLE'] is None
+        assert Path((stub / 'cwd.txt').read_text()) == project.root / 'sub'
+
+
+def _checkout(tmp_path: Path, **settings: object) -> _Project:
+    project = _Project(tmp_path / 'checkout', {'alpha': 'pytest a'}, [], **settings)
+    subprocess.run(['git', 'init', '-q', str(project.root)], check=True)
+    return project
+
+
+class TestMain:
+    @pytest.mark.medium
+    def test_check_reads_the_main_checkouts_census_and_the_runner_roster(self, tmp_path: Path, capsys) -> None:
+        project = _checkout(tmp_path)
+        store = census.CensusStore.of(project.root)
+        store.write(_record(_result(taken_at=datetime.now(UTC) - timedelta(hours=1))))
+        assert census.main(['--check', 'working-directory', '--config', str(project.config_path)]) == 0
+        assert json.loads(capsys.readouterr().out.splitlines()[-1])['verdict'] == 'pass'
+
+    @pytest.mark.medium
+    def test_check_requires_each_enabled_verify_runner(self, tmp_path: Path, capsys) -> None:
+        runners = [
+            {'name': 'laptop', 'ssh_host': 'laptop', 'git_remote': 'laptop', 'enabled': True},
+            {'name': 'spare', 'ssh_host': 'spare', 'git_remote': 'spare', 'enabled': False},
+        ]
+        project = _checkout(tmp_path, verify_runners=runners)
+        census.CensusStore.of(project.root).write(_record(_result(taken_at=datetime.now(UTC) - timedelta(hours=1))))
+        assert census.main(['--check', 'home-and-git', '--config', str(project.config_path)]) == 75
+        lines = capsys.readouterr().out.splitlines()
+        assert len(lines) == 2
+        assert 'laptop' in lines[0]
+
+    @pytest.mark.parametrize(
+        'argv',
+        [
+            ['--every-hours', '24', '--check', 'working-directory'],
+            [],
+            ['--check', 'nothing'],
+        ],
+    )
+    def test_usage_errors_exit_1(self, argv: list[str]) -> None:
+        with pytest.raises(SystemExit) as caught:
+            census.main(argv)
+        assert caught.value.code == census.EXIT_ERROR == 1
