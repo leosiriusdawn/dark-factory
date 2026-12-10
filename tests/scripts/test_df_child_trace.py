@@ -1,0 +1,349 @@
+"""The child tracer (``df_child_trace``): A7.2 "Child processes" of plans/verify-result-cache-prd-a7-per-test.md.
+
+Merge-gate cases: no strace and no compiler is spawned here. The trace parser reads RECORDED strace
+output, captured on the reference host with strace 6.8 and the tracer's own option set
+(``/usr/bin/strace -DD -f --seccomp-bpf -q -y -x -s 4096 -e
+trace=%file,%process,chdir,fchdir,connect,bind,getdents64 -o <file> -- <command>``) in a scratch
+tree at /tmp/13320-cap/repo, trimmed to the lines each case reads. The real tracer runs in
+test_df_child_trace_host.py.
+"""
+from __future__ import annotations
+
+from pathlib import PurePosixPath
+
+import pytest
+
+from df_access_classes import Connection, PathAccess, PathAccessKind, UnixSocket
+from df_child_trace import ParsedTrace, parse_trace
+
+pytestmark = pytest.mark.medium
+
+P = PurePosixPath
+REPO = P('/tmp/13320-cap/repo')
+READ, PROBE, LISTING = PathAccessKind.READ, PathAccessKind.PROBE, PathAccessKind.LISTING
+
+#: `/bin/sh run.sh` in REPO, run.sh being: cat data.txt; cd sub && cat inner.txt; ls . > /dev/null;
+#: mkdir newdir; echo hi > out.txt; rm out.txt; mv data.txt data2.txt; cat missing.txt; (cd .. && cat data.txt).
+SHELL_RUN = rb'''204124 execve("/bin/sh", ["/bin/sh", "run.sh"], 0x7ffee467da90 /* 94 vars */) = 0
+204124 newfstatat(AT_FDCWD</tmp/13320-cap/repo>, "/tmp/13320-cap/repo", {st_mode=S_IFDIR|0775, st_size=4096, ...}, 0) = 0
+204124 openat(AT_FDCWD</tmp/13320-cap/repo>, "run.sh", O_RDONLY) = 3</tmp/13320-cap/repo/run.sh>
+204124 newfstatat(AT_FDCWD</tmp/13320-cap/repo>, "/home/leo/.cargo/bin/cat", 0x7ffff4efaf60, 0) = -1 ENOENT (No such file or directory)
+204124 newfstatat(AT_FDCWD</tmp/13320-cap/repo>, "/usr/bin/cat", {st_mode=S_IFREG|0755, st_size=39384, ...}, 0) = 0
+204124 vfork( <unfinished ...>
+204641 execve("/usr/bin/cat", ["cat", "data.txt"], 0x5930ceb14588 /* 94 vars */ <unfinished ...>
+204124 <... vfork resumed>)             = 204641
+204124 wait4(-1,  <unfinished ...>
+204641 <... execve resumed>)            = 0
+204641 openat(AT_FDCWD</tmp/13320-cap/repo>, "data.txt", O_RDONLY) = 3</tmp/13320-cap/repo/data.txt>
+204641 exit_group(0)                    = ?
+204641 +++ exited with 0 +++
+204124 <... wait4 resumed>[{WIFEXITED(s) && WEXITSTATUS(s) == 0}], 0, NULL) = 204641
+204124 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=204641, si_uid=1000, si_status=0, si_utime=0, si_stime=0} ---
+204124 wait4(-1, 0x7ffff4efaebc, WNOHANG, NULL) = -1 ECHILD (No child processes)
+204124 chdir("/tmp/13320-cap/repo/sub") = 0
+204124 openat(AT_FDCWD</tmp/13320-cap/repo/sub>, "/dev/null", O_WRONLY|O_CREAT|O_TRUNC, 0666) = 3</dev/null>
+204124 newfstatat(AT_FDCWD</tmp/13320-cap/repo/sub>, "/usr/bin/ls", {st_mode=S_IFREG|0755, st_size=142312, ...}, 0) = 0
+204124 vfork( <unfinished ...>
+204663 execve("/usr/bin/ls", ["ls", "."], 0x5930ceb14aa8 /* 94 vars */) = 0
+204124 <... vfork resumed>)             = 204663
+204124 wait4(-1,  <unfinished ...>
+204663 statx(AT_FDCWD</tmp/13320-cap/repo/sub>, ".", AT_STATX_SYNC_AS_STAT|AT_NO_AUTOMOUNT, STATX_MODE, {stx_mask=STATX_TYPE|STATX_MODE|STATX_NLINK|STATX_UID|STATX_GID|STATX_ATIME|STATX_INO|STATX_SIZE|STATX_BLOCKS|STATX_MNT_ID, stx_attributes=0, stx_mode=S_IFDIR|0775, stx_size=4096, ...}) = 0
+204663 openat(AT_FDCWD</tmp/13320-cap/repo/sub>, ".", O_RDONLY|O_NONBLOCK|O_CLOEXEC|O_DIRECTORY) = 3</tmp/13320-cap/repo/sub>
+204663 getdents64(3</tmp/13320-cap/repo/sub>, 0x62a5a84e2d20 /* 3 entries */, 32768) = 80
+204663 getdents64(3</tmp/13320-cap/repo/sub>, 0x62a5a84e2d20 /* 0 entries */, 32768) = 0
+204663 exit_group(0)                    = ?
+204663 +++ exited with 0 +++
+204124 <... wait4 resumed>[{WIFEXITED(s) && WEXITSTATUS(s) == 0}], 0, NULL) = 204663
+204124 vfork( <unfinished ...>
+204727 execve("/usr/bin/mkdir", ["mkdir", "newdir"], 0x5930ceb150e8 /* 94 vars */ <unfinished ...>
+204124 <... vfork resumed>)             = 204727
+204727 <... execve resumed>)            = 0
+204727 mkdir("newdir", 0777)            = 0
+204727 exit_group(0)                    = ?
+204727 +++ exited with 0 +++
+204124 openat(AT_FDCWD</tmp/13320-cap/repo/sub>, "out.txt", O_WRONLY|O_CREAT|O_TRUNC, 0666) = 3</tmp/13320-cap/repo/sub/out.txt>
+204124 vfork( <unfinished ...>
+204750 execve("/usr/bin/rm", ["rm", "out.txt"], 0x5930ceb17558 /* 94 vars */ <unfinished ...>
+204124 <... vfork resumed>)             = 204750
+204750 <... execve resumed>)            = 0
+204750 unlinkat(AT_FDCWD</tmp/13320-cap/repo/sub>, "out.txt", 0) = 0
+204750 exit_group(0)                    = ?
+204750 +++ exited with 0 +++
+204124 vfork( <unfinished ...>
+204755 execve("/usr/bin/mv", ["mv", "data.txt", "data2.txt"], 0x5930ceb17b98 /* 94 vars */ <unfinished ...>
+204124 <... vfork resumed>)             = 204755
+204755 <... execve resumed>)            = 0
+204755 renameat2(AT_FDCWD</tmp/13320-cap/repo/sub>, "data.txt", AT_FDCWD</tmp/13320-cap/repo/sub>, "data2.txt", RENAME_NOREPLACE) = -1 ENOENT (No such file or directory)
+204755 exit_group(1)                    = ?
+204755 +++ exited with 1 +++
+204124 vfork( <unfinished ...>
+204789 execve("/usr/bin/cat", ["cat", "missing.txt"], 0x5930ceb18398 /* 94 vars */ <unfinished ...>
+204124 <... vfork resumed>)             = 204789
+204789 <... execve resumed>)            = 0
+204789 openat(AT_FDCWD</tmp/13320-cap/repo/sub>, "missing.txt", O_RDONLY) = -1 ENOENT (No such file or directory)
+204789 exit_group(1)                    = ?
+204789 +++ exited with 1 +++
+204124 clone(child_stack=NULL, flags=CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|SIGCHLD, child_tidptr=0x7ee60f314a10) = 204794
+204124 wait4(-1,  <unfinished ...>
+204794 chdir("/tmp/13320-cap/repo")     = 0
+204794 execve("/usr/bin/cat", ["cat", "data.txt"], 0x5930ceb187c8 /* 94 vars */) = 0
+204794 openat(AT_FDCWD</tmp/13320-cap/repo>, "data.txt", O_RDONLY) = 3</tmp/13320-cap/repo/data.txt>
+204794 exit_group(0)                    = ?
+204794 +++ exited with 0 +++
+204124 <... wait4 resumed>[{WIFEXITED(s) && WEXITSTATUS(s) == 0}], 0, NULL) = 204794
+204124 exit_group(0)                    = ?
+204124 +++ exited with 0 +++
+'''
+
+#: `/bin/sh -c 'cat secret.txt data.txt/x; test -r data.txt; readlink link.txt'` in REPO, secret.txt mode 000.
+SHELL_PROBES = rb'''543250 execve("/bin/sh", ["/bin/sh", "-c", "cat secret.txt data.txt/x 2>/dev/null; test -r data.txt; readlink link.txt >/dev/null; true"], 0x7fff67fb95c8 /* 94 vars */) = 0
+543250 vfork( <unfinished ...>
+543387 execve("/usr/bin/cat", ["cat", "secret.txt", "data.txt/x"], 0x5d88e50d7a78 /* 94 vars */ <unfinished ...>
+543250 <... vfork resumed>)             = 543387
+543387 <... execve resumed>)            = 0
+543387 openat(AT_FDCWD</tmp/13320-cap/repo>, "secret.txt", O_RDONLY) = -1 EACCES (Permission denied)
+543387 openat(AT_FDCWD</tmp/13320-cap/repo>, "data.txt/x", O_RDONLY) = -1 ENOTDIR (Not a directory)
+543387 exit_group(1)                    = ?
+543387 +++ exited with 1 +++
+543250 faccessat2(AT_FDCWD</tmp/13320-cap/repo>, "data.txt", R_OK, AT_EACCESS) = 0
+543250 vfork( <unfinished ...>
+543466 execve("/usr/bin/readlink", ["readlink", "link.txt"], 0x5d88e50d7e48 /* 94 vars */ <unfinished ...>
+543250 <... vfork resumed>)             = 543466
+543466 <... execve resumed>)            = 0
+543466 readlink("link.txt", "data.txt", 64) = 8
+543466 exit_group(0)                    = ?
+543466 +++ exited with 0 +++
+543250 exit_group(0)                    = ?
+543250 +++ exited with 0 +++
+'''
+
+#: `python3 -I -c` in REPO: os.access('sub/../data.txt'); fork; the child: os.access('data.txt'),
+#: os.chdir('sub'), os.access('inner.txt'), os.access('../data.txt'), os._exit(3); then os.access('data.txt').
+PYTHON_FORK = rb'''543630 execve("/usr/bin/python3", ["/usr/bin/python3", "-I", "-c", "import os\nos.access(\"sub/../data.txt\", os.R_OK)\npid = os.fork()\nif pid == 0:\n    os.access(\"data.txt\", os.R_OK); os.chdir(\"sub\"); os.access(\"inner.txt\", os.R_OK); os.access(\"../data.txt\", os.F_OK); os._exit(3)\nos.waitpid(pid, 0)\nos.access(\"data.txt\", os.F_OK)"], 0x7ffe7cd03070 /* 94 vars */) = 0
+543630 access("sub/../data.txt", R_OK)  = 0
+543630 clone(child_stack=NULL, flags=CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|SIGCHLD, child_tidptr=0x74855f99e350) = 543877
+543630 wait4(543877,  <unfinished ...>
+543877 access("data.txt", R_OK)         = 0
+543877 chdir("sub")                     = 0
+543877 access("inner.txt", R_OK)        = 0
+543877 access("../data.txt", F_OK)      = 0
+543877 exit_group(3)                    = ?
+543877 +++ exited with 3 +++
+543630 <... wait4 resumed>[{WIFEXITED(s) && WEXITSTATUS(s) == 3}], 0, NULL) = 543877
+543630 access("data.txt", F_OK)         = 0
+543630 exit_group(0)                    = ?
+543630 +++ exited with 0 +++
+'''
+
+#: `python3 -I child.py` in REPO: a loopback server, connects over inet, inet6, a unix path and an
+#: abstract name, stats of awkward names, an over-long open, a subprocess.run(['true']) PATH search.
+PYTHON_CHILD = rb'''267301 execve("/usr/bin/python3", ["/usr/bin/python3", "-I", "child.py"], 0x7fff4f287188 /* 94 vars */) = 0
+267301 readlink("/usr/bin/python3", "python3.12", 4096) = 10
+267301 readlink("/usr/bin/python3.12", 0x7ffd1c8ae010, 4096) = -1 EINVAL (Invalid argument)
+267301 bind(3<socket:[1484973231]>, {sa_family=AF_INET, sin_port=htons(0), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+267301 connect(4<socket:[1484973232]>, {sa_family=AF_INET, sin_port=htons(36043), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+267301 connect(4<socket:[1484973233]>, {sa_family=AF_INET6, sin6_port=htons(36043), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "::1", &sin6_addr), sin6_scope_id=0}, 28) = -1 ECONNREFUSED (Connection refused)
+267301 connect(5<socket:[1484973234]>, {sa_family=AF_UNIX, sun_path="/tmp/13320-cap/no.sock"}, 25) = -1 ENOENT (No such file or directory)
+267301 connect(6<socket:[1484973236]>, {sa_family=AF_UNIX, sun_path=@"abstract-name"}, 16) = -1 ECONNREFUSED (Connection refused)
+267301 newfstatat(AT_FDCWD</tmp/13320-cap/repo>, "q\"uote\\back", 0x7ffd1c8b3290, 0) = -1 ENOENT (No such file or directory)
+267301 newfstatat(AT_FDCWD</tmp/13320-cap/repo>, "\x62\x61\x64\xff\x62\x79\x74\x65", 0x7ffd1c8b32f0, 0) = -1 ENOENT (No such file or directory)
+267301 newfstatat(AT_FDCWD</tmp/13320-cap/repo>, "tab\there", 0x7ffd1c8b32f0, 0) = -1 ENOENT (No such file or directory)
+267301 newfstatat(AT_FDCWD</tmp/13320-cap/repo>, "\xc3\xa9", 0x7ffd1c8b32f0, 0) = -1 ENOENT (No such file or directory)
+267301 openat(AT_FDCWD</tmp/13320-cap/repo>, "''' + b'a' * 4096 + rb'''"..., O_RDONLY|O_CLOEXEC) = -1 ENAMETOOLONG (File name too long)
+267301 access("data.txt", R_OK)         = 0
+267301 vfork( <unfinished ...>
+267650 execve("/home/leo/.cargo/bin/true", ["true"], 0x7ffd1c8b3988 /* 94 vars */) = -1 ENOENT (No such file or directory)
+267650 execve("/usr/local/bin/true", ["true"], 0x7ffd1c8b3988 /* 94 vars */) = -1 ENOENT (No such file or directory)
+267650 execve("/usr/bin/true", ["true"], 0x7ffd1c8b3988 /* 94 vars */ <unfinished ...>
+267301 <... vfork resumed>)             = 267650
+267301 wait4(267650,  <unfinished ...>
+267650 <... execve resumed>)            = 0
+267650 exit_group(0)                    = ?
+267650 +++ exited with 0 +++
+267301 <... wait4 resumed>[{WIFEXITED(s) && WEXITSTATUS(s) == 0}], 0, NULL) = 267650
+267301 exit_group(0)                    = ?
+267301 +++ exited with 0 +++
+'''
+
+#: `python3 -I -c` in REPO: fd = os.open('sub', O_DIRECTORY); os.fchdir(fd); open('inner.txt');
+#: a socket bound to ('127.0.0.1', 47613) (from a second run, spliced in); os.listdir('.').
+PYTHON_FCHDIR = rb'''288862 execve("/usr/bin/python3", ["/usr/bin/python3", "-I", "-c", "..."], 0x7ffd373cc030 /* 94 vars */) = 0
+288862 openat(AT_FDCWD</tmp/13320-cap/repo>, "sub", O_RDONLY|O_CLOEXEC|O_DIRECTORY) = 3</tmp/13320-cap/repo/sub>
+288862 fchdir(3</tmp/13320-cap/repo/sub>) = 0
+288862 readlinkat(3</tmp/13320-cap/repo/sub>, "inner.txt", 0x7ffcb109aba0, 4096) = -1 EINVAL (Invalid argument)
+288862 faccessat2(3</tmp/13320-cap/repo/sub>, "inner.txt", R_OK, 0) = 0
+288862 bind(3<socket:[1485718546]>, {sa_family=AF_INET, sin_port=htons(47613), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+288862 bind(4<socket:[1485219247]>, {sa_family=AF_INET6, sin6_port=htons(0), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "::1", &sin6_addr), sin6_scope_id=0}, 28) = 0
+288862 exit_group(0)                    = ?
+288862 +++ exited with 0 +++
+'''
+
+#: `/bin/sh -c 'kill -9 $$'` in REPO.
+SHELL_KILLED = rb'''288830 execve("/bin/sh", ["/bin/sh", "-c", "kill -9 $$"], 0x7ffcf7afe068 /* 94 vars */) = 0
+288830 newfstatat(AT_FDCWD</tmp/13320-cap/repo>, ".", {st_mode=S_IFDIR|0775, st_size=4096, ...}, 0) = 0
+288830 kill(288830, SIGKILL)            = ?
+288830 +++ killed by SIGKILL +++
+'''
+
+
+def _parsed(data: bytes) -> ParsedTrace:
+    return parse_trace(data, REPO)
+
+
+def _by_program(parsed: ParsedTrace) -> dict[str | None, list[object]]:
+    grouped: dict[str | None, list[object]] = {}
+    for access, program in parsed.accesses:
+        grouped.setdefault(program, []).append(access)
+    return grouped
+
+
+class TestPaths:
+    def test_a_read_mode_open_is_a_read_by_the_program_its_pid_last_executed(self) -> None:
+        parsed = _parsed(SHELL_RUN)
+
+        assert (PathAccess(REPO / 'data.txt', READ, True), '/usr/bin/cat') in parsed.accesses
+        assert (PathAccess(REPO / 'run.sh', READ, True), '/bin/sh') in parsed.accesses
+
+    def test_only_a_missing_entry_is_not_found(self) -> None:
+        shell = _parsed(SHELL_RUN).accesses
+        probes = _parsed(SHELL_PROBES).accesses
+
+        assert (PathAccess(REPO / 'sub/missing.txt', READ, False), '/usr/bin/cat') in shell
+        assert (PathAccess(REPO / 'data.txt/x', READ, False), '/usr/bin/cat') in probes
+        assert (PathAccess(REPO / 'secret.txt', READ, True), '/usr/bin/cat') in probes
+
+    def test_the_stat_access_and_readlink_families_are_probes(self) -> None:
+        shell = _parsed(SHELL_RUN).accesses
+        probes = _parsed(SHELL_PROBES).accesses
+        dirfd = _parsed(PYTHON_FCHDIR).accesses
+
+        assert (PathAccess(P('/home/leo/.cargo/bin/cat'), PROBE, False), '/bin/sh') in shell
+        assert (PathAccess(REPO / 'sub', PROBE, True), '/usr/bin/ls') in shell
+        assert (PathAccess(REPO / 'data.txt', PROBE, True), '/bin/sh') in probes
+        assert (PathAccess(REPO / 'link.txt', PROBE, True), '/usr/bin/readlink') in probes
+        assert (PathAccess(REPO / 'sub/inner.txt', PROBE, True), '/usr/bin/python3') in dirfd
+        assert [access for access, _ in dirfd].count(PathAccess(REPO / 'sub/inner.txt', PROBE, True)) == 1
+
+    def test_an_exec_reads_its_program_and_a_failed_path_candidate_is_a_missing_probe(self) -> None:
+        parsed = _parsed(PYTHON_CHILD)
+
+        assert (PathAccess(P('/usr/bin/python3'), READ, True), None) in parsed.accesses
+        assert (PathAccess(P('/usr/bin/true'), READ, True), '/usr/bin/python3') in parsed.accesses
+        assert (PathAccess(P('/home/leo/.cargo/bin/true'), PROBE, False), '/usr/bin/python3') in parsed.accesses
+        assert (PathAccess(P('/usr/local/bin/true'), PROBE, False), '/usr/bin/python3') in parsed.accesses
+
+    def test_a_directory_open_is_a_probe_and_its_entries_a_listing(self) -> None:
+        shell = _parsed(SHELL_RUN).accesses
+        dirfd = _parsed(PYTHON_FCHDIR).accesses
+
+        assert (PathAccess(REPO / 'sub', LISTING, True), '/usr/bin/ls') in shell
+        assert (PathAccess(REPO / 'sub', PROBE, True), '/usr/bin/python3') in dirfd
+        assert (PathAccess(REPO / 'sub', READ, True), '/usr/bin/ls') not in shell
+
+    def test_writes_and_namespace_changes_are_not_accesses(self) -> None:
+        paths = {access.path for access, _ in _parsed(SHELL_RUN).accesses if isinstance(access, PathAccess)}
+
+        assert P('/dev/null') not in paths
+        assert REPO / 'sub/out.txt' not in paths
+        assert REPO / 'sub/newdir' not in paths
+        assert REPO / 'sub/data.txt' not in paths
+        assert REPO / 'sub/data2.txt' not in paths
+
+    def test_a_relative_path_follows_chdir_and_a_forked_pid_starts_in_its_parents_directory(self) -> None:
+        parsed = _parsed(PYTHON_FORK)
+
+        assert [access for access, _ in parsed.accesses if isinstance(access, PathAccess)] == [
+            PathAccess(P('/usr/bin/python3'), READ, True),
+            PathAccess(REPO / 'data.txt', PROBE, True),
+            PathAccess(REPO / 'sub', PROBE, True),
+            PathAccess(REPO / 'sub/inner.txt', PROBE, True),
+        ]
+
+    def test_fchdir_moves_the_directory_of_a_later_relative_path(self) -> None:
+        parsed = _parsed(PYTHON_FCHDIR + b'288862 access("later.txt", F_OK) = -1 ENOENT (No such file or directory)\n')
+
+        assert (PathAccess(REPO / 'sub/later.txt', PROBE, False), '/usr/bin/python3') in parsed.accesses
+
+    def test_an_unfinished_call_and_its_resumption_are_one_access(self) -> None:
+        parsed = _parsed(
+            b'9 execve("/usr/bin/cat", ["cat", "a.txt"], 0x7ffd /* 3 vars */) = 0\n'
+            b'9 openat(AT_FDCWD</tmp/13320-cap/repo>, "a.txt", O_RDONLY <unfinished ...>\n'
+            b'10 exit_group(0) = ?\n'
+            b'9 <... openat resumed>) = -1 ENOENT (No such file or directory)\n'
+        )
+
+        assert parsed.accesses == (
+            (PathAccess(P('/usr/bin/cat'), READ, True), None),
+            (PathAccess(REPO / 'a.txt', READ, False), '/usr/bin/cat'),
+        )
+        assert parsed.unparsed == ()
+
+
+class TestNetwork:
+    def test_connects_are_connections_or_unix_sockets(self) -> None:
+        accesses = [access for access, _ in _parsed(PYTHON_CHILD).accesses]
+
+        assert Connection('127.0.0.1', 36043) in accesses
+        assert Connection('::1', 36043) in accesses
+        assert UnixSocket(P('/tmp/13320-cap/no.sock')) in accesses
+        assert UnixSocket(None) in accesses
+
+    def test_an_inet_bind_to_a_named_port_is_a_bound_port(self) -> None:
+        assert _parsed(PYTHON_FCHDIR).bound_ports == frozenset({47613})
+        assert _parsed(PYTHON_CHILD).bound_ports == frozenset()
+
+
+class TestProcesses:
+    def test_exit_and_kill_lines_end_their_pids(self) -> None:
+        shell = _parsed(SHELL_RUN)
+        killed = _parsed(SHELL_KILLED)
+
+        assert shell.pids == shell.ended == frozenset({204124, 204641, 204663, 204727, 204750, 204755, 204789, 204794})
+        assert killed.pids == killed.ended == frozenset({288830})
+
+    def test_a_pid_without_an_exit_line_is_seen_but_not_ended(self) -> None:
+        cut = PYTHON_FORK.split(b'543877 exit_group(3)')[0]
+
+        parsed = _parsed(cut)
+
+        assert parsed.pids == frozenset({543630, 543877})
+        assert parsed.ended == frozenset()
+
+
+class TestUnreadable:
+    def test_a_truncated_string_is_kept_unparsed_and_never_guessed(self) -> None:
+        parsed = _parsed(PYTHON_CHILD)
+
+        [unparsed] = [line for line in parsed.unparsed if 'ENAMETOOLONG' in line]
+        assert unparsed.startswith('267301 openat(')
+        assert not any(isinstance(access, PathAccess) and access.path.name.startswith('aaaa')
+                       for access, _ in parsed.accesses)
+
+    def test_an_undecodable_path_is_kept_unparsed(self) -> None:
+        parsed = _parsed(PYTHON_CHILD)
+
+        assert any(r'\xff' in line for line in parsed.unparsed)
+        assert len(parsed.unparsed) == 2
+
+    def test_escapes_decode(self) -> None:
+        paths = {access.path for access, _ in _parsed(PYTHON_CHILD).accesses if isinstance(access, PathAccess)}
+
+        assert REPO / 'q"uote\\back' in paths
+        assert REPO / 'tab\there' in paths
+        assert REPO / 'é' in paths
+
+    def test_a_resumption_without_its_start_is_kept_unparsed(self) -> None:
+        parsed = _parsed(b'7 <... openat resumed>) = 3\n')
+
+        assert parsed.unparsed == ('7 <... openat resumed>) = 3',)
+        assert parsed.accesses == ()
+
+
+def test_each_access_of_a_program_appears_once_in_first_seen_order() -> None:
+    parsed = _parsed(SHELL_RUN)
+
+    assert len(parsed.accesses) == len(set(parsed.accesses))
+    cat = _by_program(parsed)['/usr/bin/cat']
+    assert cat.index(PathAccess(REPO / 'data.txt', READ, True)) < cat.index(
+        PathAccess(REPO / 'sub/missing.txt', READ, False))
+    assert parsed.accesses[0] == (PathAccess(P('/bin/sh'), READ, True), None)
