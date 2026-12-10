@@ -1,4 +1,4 @@
-"""Tests for script_virtual_clock: the `sleep` shim restart-all-orchestrators.sh
+"""Tests for shared.testing_script_virtual_clock: the `sleep` shim restart-all-orchestrators.sh
 resolves through PATH, advancing a clock file instead of sleeping.
 
 Every test spawns the shim the way the script does, `bash -c` with the shim's
@@ -10,8 +10,9 @@ import os
 import re
 
 import pytest
-from script_virtual_clock import install_virtual_clock
+
 from shared.testing_own_time import run_on_own_time
+from shared.testing_script_virtual_clock import install_virtual_clock
 
 pytestmark = pytest.mark.medium
 
