@@ -203,7 +203,6 @@ from orchestrator.merge_lane.post_merge_verify import (
     run_post_merge_verify,
 )
 from orchestrator.merge_lane.rebased_head import (
-    carry_cas_retries,
     is_gate_reanchor,
     rebased_head_commits,
     rebased_head_item,
@@ -294,6 +293,7 @@ from orchestrator.merge_lane.types import (
     VerifyInFlight,
     VerifyInFlightKind,
     VerifyWorktreeHandle,
+    carry_cas_retries,
     chain_links_vouch,
     fell_to_main,
     item_merge_wt,
@@ -15670,10 +15670,11 @@ class SpeculativeMergeWorker:
         """The CAS rebased *candidate* onto a main that moved under it.
 
         True when a successor already carried the candidate onto main.
-        Otherwise the rebased tree's gate re-verify is launched and parked on
-        ``entry.gate`` (:meth:`_park_gate`), or the request blocked when the
-        rebase finds its retry budget spent, and this returns False with no
-        await after the park, so the caller sees the gate the moment this returns.
+        Otherwise :meth:`_park_gate_or_block_exhausted` either parks the rebased
+        tree's gate re-verify on ``entry.gate`` or, when the rebase finds the
+        retry budget spent, blocks the request.  Either way this returns False
+        with no await after the park, so the caller sees the gate the moment
+        this returns.
 
         The pre-rebase commit is recorded dead before the gate runs. If the
         gate clears it as ``GateClearance.docs_delta``, the commit is released
@@ -15702,10 +15703,10 @@ class SpeculativeMergeWorker:
             notify_merger=False,
         )
         self._speculation_controller.on_base_invalidated(current_sha, LiveTip(tip.rebased_sha, req))
-        await self._park_gate(entry, candidate, tip)
+        await self._park_gate_or_block_exhausted(entry, candidate, tip)
         return False
 
-    async def _park_gate(
+    async def _park_gate_or_block_exhausted(
         self, entry: InflightEntry, candidate: LandingCandidate, tip: RebasedTip,
     ) -> None:
         """Spend a retry for the rebase to *tip*, then park its gate re-verify on ``entry.gate``.
@@ -15753,7 +15754,7 @@ class SpeculativeMergeWorker:
 
         None when the request is already resolved: the gate failed, or the
         request was cancelled while it ran.  The rebase already spent its retry
-        when the gate was opened (:meth:`_land_rebased_or_park_gate`).
+        when the gate was opened (:meth:`_park_gate_or_block_exhausted`).
         """
         candidate = gate.candidate
         req = candidate.item.request
@@ -15770,7 +15771,7 @@ class SpeculativeMergeWorker:
             self._record_unlanded_rebase(gate.rebased_sha, req.task_id)
             self._resolve_or_drop_abandoned(req, cleared)
             return None
-        if await self._gate_outlived_request(gate):
+        if await self._retire_if_cancelled_during_gate(gate):
             return None
         logger.info(
             'Task %s: gate cleared (%s); advancing with rebased SHA %.8s (retry %d/%d)',
@@ -15806,12 +15807,13 @@ class SpeculativeMergeWorker:
             gate_clearance=GateClearance.reverified,
         )
 
-    async def _gate_outlived_request(self, gate: PendingGate) -> bool:
-        """True when *gate*'s request was cancelled while the gate ran.
+    async def _retire_if_cancelled_during_gate(self, gate: PendingGate) -> bool:
+        """Retire *gate*'s request if it was cancelled while the gate ran; True when it was.
 
         Main has not moved and no CAS is in flight, so the request leaves as a
         failed gate does: the candidate's worktree is released, its rebased
-        commit is recorded dead, and the request leaves the lane.
+        commit is recorded dead, and the request leaves the lane.  False leaves
+        the request untouched.
         """
         candidate = gate.candidate
         req = candidate.item.request
@@ -15834,7 +15836,7 @@ class SpeculativeMergeWorker:
         rebased tree alone, a dispatch-time re-merge included (D3).
 
         False when the head did not dispatch: its request was cancelled while
-        the gate ran (:meth:`_gate_outlived_request`), or
+        the gate ran (:meth:`_retire_if_cancelled_during_gate`), or
         :meth:`_rebased_head_worktree` re-queued it.
         The merge-ahead cap permit is taken after the last await, so no
         cancellation strands it, and no await sits between the last park and
@@ -15842,7 +15844,7 @@ class SpeculativeMergeWorker:
         """
         candidate = gate.candidate
         req = candidate.item.request
-        if await self._gate_outlived_request(gate):
+        if await self._retire_if_cancelled_during_gate(gate):
             return False
         merge_wt = await self._rebased_head_worktree(gate)
         if merge_wt is None:

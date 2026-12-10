@@ -22,7 +22,6 @@ from orchestrator.merge_lane.types import (
     LandingCandidate,
     RealMergeItem,
     RemergeBase,
-    SpeculativeItem,
 )
 
 _GATE_KILL_SITES = frozenset({DeadBaseSite.GATE_REBASED, DeadBaseSite.GATE_REANCHOR})
@@ -58,17 +57,6 @@ def rebased_head_item(
         gate_rebase_of=candidate.cursor.sha,
         cas_retries=candidate.cursor.spent,
     )
-
-
-def carry_cas_retries(replacement: SpeculativeItem, *, prior: SpeculativeItem) -> SpeculativeItem:
-    """A re-merge of *prior*'s request keeps the CAS retries that request already spent.
-
-    Only the budget travels, because ``gate_rebase_of`` names a commit the re-merge discarded.
-    """
-    match replacement, prior:
-        case RealMergeItem(), RealMergeItem(cas_retries=spent):
-            return dataclasses.replace(replacement, cas_retries=spent)
-    return replacement
 
 
 def _is_rebased_head(entry: InflightEntry) -> bool:

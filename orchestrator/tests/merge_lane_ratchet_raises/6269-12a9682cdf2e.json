@@ -1,0 +1,12 @@
+{
+  "task_id": "6269",
+  "reason": "review amendment, module purpose: carry_cas_retries moves from rebased_head.py to types.py beside RealMergeItem.cas_retries, the field it keeps across every re-merge. A pure move: types.py rises by the one branch rebased_head.py loses, and the cluster total holds",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py",
+      "baseline": 122,
+      "current": 123
+    }
+  ]
+}

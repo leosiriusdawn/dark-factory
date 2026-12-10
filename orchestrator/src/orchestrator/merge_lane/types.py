@@ -1480,7 +1480,7 @@ class RealMergeItem:
     gate_rebase_of: str | None = None
     # The CAS retries a gate-rebased head spent before it was re-dispatched, set
     # by rebased_head.py::rebased_head_item and kept across every re-merge of the
-    # item by rebased_head.py::carry_cas_retries, so one budget spans the request.
+    # item by carry_cas_retries, so one budget spans the request.
     cas_retries: int = 0
 
 
@@ -1537,6 +1537,19 @@ def item_merge_wt(item: SpeculativeItem) -> Path | None:
             return None
         case _:
             assert_never(item)
+
+
+def carry_cas_retries(replacement: SpeculativeItem, *, prior: SpeculativeItem) -> SpeculativeItem:
+    """A re-merge of *prior*'s request keeps the CAS retries that request already spent.
+
+    Every re-merge of a built item passes through here, whatever voided it, so
+    a request's one CAS budget spans all of its merges.  Only the budget
+    travels, because ``gate_rebase_of`` names a commit the re-merge discarded.
+    """
+    match replacement, prior:
+        case RealMergeItem(), RealMergeItem(cas_retries=spent):
+            return dataclasses.replace(replacement, cas_retries=spent)
+    return replacement
 
 
 @dataclass
