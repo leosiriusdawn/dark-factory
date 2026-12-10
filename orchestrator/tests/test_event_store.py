@@ -1544,6 +1544,7 @@ _DEFECT_EVENT_DATA = {
         'defect_refs': ['human:7052:1'],
         'action': 'repair',
         'defect_plan_repairs_total': 0,
+        'live_records': True,
     },
     'defect_proof': {'ref': 'human:7052:1', 'result': 'proven'},
     'defect_keep_check': {'refs': ['human:7052:1'], 'kept': True},

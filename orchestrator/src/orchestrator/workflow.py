@@ -6879,7 +6879,8 @@ class TaskWorkflow:
 
         # Enforce sends a plan that misses a declared defect to the architect
         # path, whose own plan check repairs or blocks it (PRD I5).
-        record = await self._record_plan_check(PlanCheckSite.REVALIDATION_SKIP, repaired=False)
+        await self._deliver_plan_declarations()
+        record = await self._check_plan(PlanCheckSite.REVALIDATION_SKIP, repaired=False)
         if record is not None and record.action is PlanCheckAction.FALL_THROUGH:
             logger.info(
                 'Task %s: revalidation skip declined — the plan does not reproduce declared defects %s',
@@ -7110,9 +7111,12 @@ class TaskWorkflow:
                 'SIMPLE_TASK plan expansion',
             )
 
-        # Post-hoc record only: enforce keeps a task with an open defect off
-        # this path in _should_run_simple_task.
-        await self._record_plan_check(PlanCheckSite.SIMPLE_TASK, repaired=False)
+        # The delivery is the only path by which SIMPLE_TASK's plan
+        # declarations reach the task. The check is recorded only: enforce
+        # keeps a task with an open defect off this path in
+        # _should_run_simple_task.
+        await self._deliver_plan_declarations()
+        await self._check_plan(PlanCheckSite.SIMPLE_TASK, repaired=False)
         await self._stamp_optimistic_path('simple_task')
 
         if self.event_store:
@@ -7314,43 +7318,56 @@ class TaskWorkflow:
         )
         return False
 
-    async def _live_defect_metadata(self) -> dict:
-        metadata = (await self._task_with_live_defect_records()).get('metadata')
-        return metadata if isinstance(metadata, dict) else {}
+    async def _live_defect_metadata(self) -> tuple[dict, bool]:
+        """The task's defect metadata, and whether it was read live rather than from the dispatch snapshot."""
+        task, live = await self._read_task_defect_records()
+        metadata = task.get('metadata')
+        return (metadata if isinstance(metadata, dict) else {}), live
 
-    async def _record_plan_check(
-        self, site: PlanCheckSite, *, repaired: bool,
-    ) -> PlanCheckRecord | None:
-        """Copy the plan's defect declarations to the task, then check the plan against the task's live defects (PRD I5).
+    async def _deliver_plan_declarations(self) -> None:
+        """Copy the plan's closures and retirements that the task's records lack to the task, in every mode.
 
-        The copy runs in every mode: declarations are contract writes, not a
-        gate. None when the mode is off or the check has nothing to say;
-        otherwise the record, emitted as ``defect_plan_check``.
+        A contract write, not a gate: it is the only path by which an
+        architect's or SIMPLE_TASK's declare_not_reproducible,
+        declare_withdrawn and retire_defect_test reach the task.
         """
         assert self.artifacts is not None
-        plan = self.artifacts.read_plan()
-        metadata = await self._live_defect_metadata()
+        metadata, _ = await self._live_defect_metadata()
         undelivered = undelivered_plan_declarations(
-            plan_defect_declarations(plan), declared_defects(metadata), recorded_retirements(metadata),
+            plan_defect_declarations(self.artifacts.read_plan()),
+            declared_defects(metadata), recorded_retirements(metadata),
         )
         if undelivered:
             await send_defect_events(
                 self.scheduler.dispatch_tool, project_root=str(self.config.project_root),
                 task_id=self.task_id, events=undelivered,
             )
-            metadata = await self._live_defect_metadata()
+
+    async def _check_plan(self, site: PlanCheckSite, *, repaired: bool) -> PlanCheckRecord | None:
+        """Check the plan against the task's defect records (PRD I5) and emit the ``defect_plan_check`` record.
+
+        None when the mode is off or the check has nothing to say. A check
+        that could only read the dispatch snapshot says so on its record and
+        does not act.
+        """
+        assert self.artifacts is not None
         settings = self.config.defect_tests
+        if settings.mode is DefectTestsMode.OFF:
+            return None
+        plan = self.artifacts.read_plan()
+        metadata, live = await self._live_defect_metadata()
         defects = declared_defects(metadata)
-        if settings.mode is DefectTestsMode.OFF or not plan_check_applies(plan, defects):
+        if not plan_check_applies(plan, defects):
             return None
         check = plan_reproduces_declared_defects(plan, defects)
         repairs_total = self.artifacts.get_defect_plan_repairs_total()
         action = plan_check_action(
             check, mode=settings.mode, site=site, repairs_total=repairs_total,
-            max_repairs=settings.max_plan_repairs, repaired=repaired,
+            max_repairs=settings.max_plan_repairs, repaired=repaired, live_records=live,
         )
         record = PlanCheckRecord(
-            site=site, mode=settings.mode, check=check, action=action, repairs_total=repairs_total,
+            site=site, mode=settings.mode, check=check, action=action,
+            repairs_total=repairs_total, live_records=live,
         )
         if self.event_store:
             self.event_store.emit(
@@ -7362,41 +7379,46 @@ class TaskWorkflow:
         self, site: PlanCheckSite, context: str, *,
         revalidate: Callable[[], Awaitable[WorkflowOutcome | None]],
     ) -> WorkflowOutcome | None:
-        """The I5 plan gate at a plan or replan site: None lets the plan proceed, else the task is blocked.
+        """The I5 plan gate at a plan or replan site: None lets the plan proceed, else the outcome that ends planning.
 
         A refused plan gets at most one repair pass, held to *revalidate* (the
-        site's own post-architect checks) and then checked again.
+        site's own post-architect checks) and then checked again. The plan's
+        declarations are delivered before each check.
         """
         repaired = False
-        while (record := await self._record_plan_check(site, repaired=repaired)) is not None:
-            if record.action is PlanCheckAction.PROCEED:
+        while True:
+            await self._deliver_plan_declarations()
+            record = await self._check_plan(site, repaired=repaired)
+            if record is None or record.action is PlanCheckAction.PROCEED:
                 return None
-            if record.action is not PlanCheckAction.REPAIR or not await self._repair_defect_plan(record.check):
+            if record.action is not PlanCheckAction.REPAIR:
                 return await self._block_on_plan_check(record, context)
+            if outcome := await self._repair_defect_plan(record.check):
+                return outcome
             if outcome := await revalidate():
                 return outcome
             repaired = True
-        return None
 
-    async def _repair_defect_plan(self, check: PlanCheck) -> bool:
-        """One architect pass over the plan *check* refused; True when it left a confirmed plan with steps.
+    async def _repair_defect_plan(self, check: PlanCheck) -> WorkflowOutcome | None:
+        """One architect pass over the plan *check* refused, routed as a first pass is; None once it left a confirmed plan with steps.
 
-        The repair is counted before it runs, so a run that dies mid-repair
-        still spends the task-lifetime allowance.
+        The refused plan is reopened first, so only the repair's own
+        ``confirm_plan`` completes it: otherwise a repair run that failed
+        would be salvaged as the refused plan's confirmation. The repair is
+        counted before it runs, so a run that dies mid-repair still spends
+        the task-lifetime allowance. A repair that ends in a requeue (a
+        provider 5xx) is refunded: it never got to answer *check*.
         """
-        assert self.artifacts is not None and self.worktree is not None
-        self.artifacts.set_review_counters(
-            defect_plan_repairs_total=self.artifacts.get_defect_plan_repairs_total() + 1,
-        )
+        assert self.artifacts is not None
+        spent = self.artifacts.get_defect_plan_repairs_total()
+        self.artifacts.set_review_counters(defect_plan_repairs_total=spent + 1)
+        self.artifacts.reopen_plan()
         live_task = await self._task_with_live_defect_records()
         build_prompt = partial(self.briefing.build_defect_plan_repair_prompt, live_task, check)
-        try:
-            await self._invoke(ARCHITECT, build_prompt, self.worktree)
-        except Exception:
-            logger.warning('Task %s: the defect plan repair invocation failed', self.task_id, exc_info=True)
-            return False
-        self.plan = self.artifacts.read_plan()
-        return bool(self.plan.get('steps')) and bool(self.plan.get('_finalized_at'))
+        outcome = await self._run_architect_for_plan(build_prompt)
+        if outcome is WorkflowOutcome.REQUEUED:
+            self.artifacts.set_review_counters(defect_plan_repairs_total=spent)
+        return outcome
 
     async def _block_on_plan_check(self, record: PlanCheckRecord, context: str) -> WorkflowOutcome:
         refs = ', '.join(record.check.defect_refs)
@@ -20656,6 +20678,11 @@ class TaskWorkflow:
 
     async def _task_with_live_defect_records(self) -> dict:
         """The dispatch task with its defect records as the store holds them now, else as dispatched."""
+        task, _ = await self._read_task_defect_records()
+        return task
+
+    async def _read_task_defect_records(self) -> tuple[dict, bool]:
+        """:meth:`_task_with_live_defect_records`, and whether the store answered (False: the dispatch snapshot)."""
         fresh: object = None
         try:
             fresh = await self.scheduler.get_task(self.task_id)
@@ -20667,7 +20694,7 @@ class TaskWorkflow:
                 'Task %s: could not re-read its defect records (%s); using the dispatch snapshot',
                 self.task_id, unreadable,
             )
-        return with_live_defect_records(self.task, fresh)
+        return with_live_defect_records(self.task, fresh), unreadable is None
 
     async def _defect_records_await_a_ruling(self) -> bool:
         """Whether the live task holds a defect closure or retirement that only a review can rule on (PRD B8, B23)."""

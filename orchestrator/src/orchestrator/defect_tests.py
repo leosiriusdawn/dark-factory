@@ -54,6 +54,7 @@ class _StepView:
 
     is_test: bool
     is_pending_impl: bool
+    is_done: bool
     reproduces: frozenset[str]
     added_at: datetime | None
 
@@ -92,6 +93,7 @@ def _step_view(step: Mapping[str, object]) -> _StepView:
     return _StepView(
         is_test=step_type == StepType.TEST,
         is_pending_impl=step_type == StepType.IMPL and step.get('status') == StepStatus.PENDING,
+        is_done=step.get('status') == StepStatus.DONE,
         reproduces=_refs(step.get(STEP_REPRODUCES_KEY)),
         added_at=_aware_time(step.get(STEP_ADDED_AT_KEY)),
     )
@@ -123,10 +125,11 @@ def plan_reproduces_declared_defects(
     For each open defect, only steps added since its declaration count. One of
     them must be a test step whose ``reproduces`` holds the ref (done or not),
     and it must precede the first pending impl step among them; done impl
-    steps are never out of order. A step naming a ref the task does not
-    declare is an unknown ref. Of several outcomes the plan earns, the
-    report is the first of missing, reproduces_after_fix, unknown_ref, with
-    the sorted refs that earned it.
+    steps are never out of order. A step not yet done naming a ref the task
+    does not declare is an unknown ref; a done step's refs are not, because
+    no plan tool can change that step any more. Of several outcomes the
+    plan earns, the report is the first of missing, reproduces_after_fix,
+    unknown_ref, with the sorted refs that earned it.
     """
     views = _step_views(plan)
     declared = tuple(defects)
@@ -136,7 +139,7 @@ def plan_reproduces_declared_defects(
             refs_by_outcome[_open_defect_outcome(views, defect)].add(defect.ref)
     declared_refs = {defect.ref for defect in declared}
     refs_by_outcome[PlanCheckOutcome.UNKNOWN_REF].update(
-        ref for view in views for ref in view.reproduces if ref not in declared_refs
+        ref for view in views if not view.is_done for ref in view.reproduces if ref not in declared_refs
     )
     for outcome in _OUTCOME_PRECEDENCE:
         if refs_by_outcome[outcome]:
@@ -271,16 +274,20 @@ def plan_check_action(
     repairs_total: int,
     max_repairs: int,
     repaired: bool,
+    live_records: bool,
 ) -> PlanCheckAction:
     """The I5 plan-gate policy: what *site* does with *check* under *mode* and the repair budget.
 
-    Only enforce acts on a failed check. A plan or replan is repaired at most
+    Only enforce acts on a failed check, and only on one made against the
+    task's live defect records: a check against the dispatch snapshot
+    (*live_records* False) may miss a defect declared since dispatch, so it
+    proceeds and is only recorded. A plan or replan is repaired at most
     once per gate call (*repaired*) and while the task-lifetime
     *repairs_total* is under *max_repairs*, else blocked. The revalidation
     skip falls through to the architect path; the simple path is vetoed
     up front (:func:`vetoes_simple_path`) and here only recorded.
     """
-    if check.outcome is PlanCheckOutcome.OK or mode is not DefectTestsMode.ENFORCE:
+    if check.outcome is PlanCheckOutcome.OK or mode is not DefectTestsMode.ENFORCE or not live_records:
         return PlanCheckAction.PROCEED
     enforced = _ENFORCED_ACTION_BY_SITE[site]
     if enforced is not None:
@@ -299,13 +306,14 @@ def vetoes_simple_path(mode: DefectTestsMode, defects: Iterable[DefectDeclaratio
 
 @dataclass(frozen=True)
 class PlanCheckRecord:
-    """One plan check as the ``defect_plan_check`` event records it."""
+    """One plan check as the ``defect_plan_check`` event records it; *live_records* False means it read the dispatch snapshot."""
 
     site: PlanCheckSite
     mode: DefectTestsMode
     check: PlanCheck
     action: PlanCheckAction
     repairs_total: int
+    live_records: bool
 
     def event_data(self) -> dict[str, object]:
         return {
@@ -315,4 +323,5 @@ class PlanCheckRecord:
             'defect_refs': list(self.check.defect_refs),
             'action': self.action.value,
             'defect_plan_repairs_total': self.repairs_total,
+            'live_records': self.live_records,
         }

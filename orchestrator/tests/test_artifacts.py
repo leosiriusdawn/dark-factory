@@ -748,6 +748,22 @@ class TestBumpRevalidationStamp:
         assert after.lifecycle.session_id == 'planner'
 
 
+class TestReopenPlan:
+    def test_it_clears_the_confirmation_and_keeps_the_steps(self, artifacts: TaskArtifacts):
+        artifacts.write_plan(dict(CONFIRMED_PLAN_WITH_STEPS))
+
+        artifacts.reopen_plan()
+
+        reopened = artifacts.read_plan()
+        assert '_finalized_at' not in reopened
+        assert reopened['steps'] == CONFIRMED_PLAN_WITH_STEPS['steps']
+
+    def test_without_a_plan_it_writes_nothing(self, artifacts: TaskArtifacts):
+        artifacts.reopen_plan()
+
+        assert artifacts.read_plan_model() is None
+
+
 class TestSetPlanFiles:
     """Tests for ``set_plan_files`` — the orchestrator-side plan.files widen
     used by the resume-path scope-grant consumer (task 2505)."""

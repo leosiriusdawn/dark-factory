@@ -1748,6 +1748,13 @@ class TaskArtifacts:
                     return self.write_plan_model(Plan.from_json(document), mutex_held=True)
         return Plan.from_json(document) if document is not None else None
 
+    def reopen_plan(self) -> None:
+        """Clear the plan's confirmation, so only a fresh ``confirm_plan`` completes it again; a no-op without a plan."""
+        with self.plan_mutex():
+            document, _ = self._read_normalized_plan()
+            if document is not None:
+                self.write_plan_model(Plan.from_json(document).restructured(), mutex_held=True)
+
     def peek_plan_model(self) -> Plan | None:
         """The plan exactly as :meth:`read_plan_model` would return it, but never repaired on disk.
 

@@ -47,7 +47,7 @@ from shared.defects import (
 )
 from shared.governed_exceptions import Debt, TicketRef
 
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import PlanConfirmation, TaskArtifacts
 from orchestrator.config import OrchestratorConfig
 from orchestrator.defect_tests_config import DefectTestsConfig, DefectTestsMode
 from orchestrator.event_store import EventStore, EventType
@@ -103,7 +103,8 @@ def _write_plan(
     })
 
 
-Architect = Callable[[TaskArtifacts], None]
+Architect = Callable[[TaskArtifacts], AgentResult | None]
+_ARCHITECT_SUCCESS = AgentResult(success=True, output='done', cost_usd=1.0, duration_ms=1000, turns=3)
 
 
 @dataclass
@@ -175,8 +176,7 @@ def _make(
 
     async def dispatch(_role, build_prompt, *_args, **_kwargs) -> AgentResult:
         await build_prompt()
-        scripted.pop(0)(artifacts)
-        return AgentResult(success=True, output='done', cost_usd=1.0, duration_ms=1000, turns=3)
+        return scripted.pop(0)(artifacts) or _ARCHITECT_SUCCESS
 
     invoke = AsyncMock(side_effect=dispatch)
     wf._invoke = invoke  # type: ignore[method-assign]
@@ -206,10 +206,23 @@ def _repair_still_missing(artifacts: TaskArtifacts) -> None:
     _write_plan(artifacts, confirmed_at=_REPAIR_CONFIRMED_AT)
 
 
-def _check_record(*, site: str, mode: str, outcome: str, refs: Sequence[str], action: str, repairs: int) -> dict:
+def _repair_hits_a_server_error(_artifacts: TaskArtifacts) -> AgentResult:
+    return AgentResult(
+        success=False, output='API Error: 500', cost_usd=0.0, duration_ms=10, turns=0,
+        api_error_status=500, subtype='error_during_execution',
+    )
+
+
+def _repair_reports_ready_to_merge(artifacts: TaskArtifacts) -> None:
+    artifacts.write_ready_to_merge('c0ffee', 'the branch already fixes it')
+
+
+def _check_record(
+    *, site: str, mode: str, outcome: str, refs: Sequence[str], action: str, repairs: int, live: bool = True,
+) -> dict:
     return {
         'site': site, 'mode': mode, 'outcome': outcome, 'defect_refs': list(refs),
-        'action': action, 'defect_plan_repairs_total': repairs,
+        'action': action, 'defect_plan_repairs_total': repairs, 'live_records': live,
     }
 
 
@@ -263,6 +276,40 @@ class TestPlanSite:
         assert f.invoke.await_count == 1
         f.briefing.build_defect_plan_repair_prompt.assert_not_awaited()
         assert [record['action'] for record in f.plan_checks()] == ['block']
+
+    async def test_enforce_does_not_act_on_a_check_against_the_dispatch_snapshot(self, tmp_path: Path):
+        f = _make(tmp_path, DefectTestsMode.ENFORCE, architects=[_missing_plan])
+        f.scheduler.get_task = AsyncMock(side_effect=RuntimeError('task store down'))  # type: ignore[method-assign]
+
+        assert await f.wf._plan() is WorkflowOutcome.PLANNED
+
+        assert f.plan_checks() == [_check_record(
+            site='plan', mode='enforce', outcome='missing', refs=[REF], action='proceed', repairs=0, live=False,
+        )]
+        f.briefing.build_defect_plan_repair_prompt.assert_not_awaited()
+        f.mark_blocked.assert_not_awaited()
+
+    async def test_a_repair_ended_by_a_server_error_requeues_without_spending_the_budget(self, tmp_path: Path):
+        f = _make(tmp_path, DefectTestsMode.ENFORCE, architects=[_missing_plan, _repair_hits_a_server_error])
+        requeue = AsyncMock(return_value=WorkflowOutcome.REQUEUED)
+        f.wf._requeue_on_server_error = requeue  # type: ignore[method-assign]
+
+        assert await f.wf._plan() is WorkflowOutcome.REQUEUED
+
+        requeue.assert_awaited_once()
+        assert f.artifacts.get_defect_plan_repairs_total() == 0
+        f.mark_blocked.assert_not_awaited()
+
+    async def test_a_repair_that_reports_ready_to_merge_is_routed_as_a_first_pass_is(self, tmp_path: Path):
+        f = _make(tmp_path, DefectTestsMode.ENFORCE, architects=[_missing_plan, _repair_reports_ready_to_merge])
+        ready = AsyncMock(return_value=WorkflowOutcome.DONE)
+        f.wf._handle_ready_to_merge_report = ready  # type: ignore[method-assign]
+
+        assert await f.wf._plan() is WorkflowOutcome.DONE
+
+        ready.assert_awaited_once()
+        assert f.artifacts.get_defect_plan_repairs_total() == 1
+        f.mark_blocked.assert_not_awaited()
 
     async def test_off_records_nothing_and_repairs_nothing(self, tmp_path: Path):
         f = _make(tmp_path, DefectTestsMode.OFF, architects=[_missing_plan])
@@ -331,7 +378,7 @@ _REVIEW_DEFECT = {
 
 
 class _RepairKeepingStub(ReplanningReviewStub):
-    """The first review declares a defect; the replan reproduces nothing and a repair changes nothing."""
+    """The first review declares a defect; the replan reproduces nothing and a repair only re-confirms the plan."""
 
     def __init__(self) -> None:
         super().__init__(blocking_issue=_REVIEW_DEFECT)
@@ -341,7 +388,9 @@ class _RepairKeepingStub(ReplanningReviewStub):
         if 'Repair the plan for declared defects' in prompt:
             self.repairs += 1
             artifacts = agent_side_artifacts(cwd)
-            artifacts.write_plan(artifacts.read_plan())
+            kept = artifacts.read_plan_model()
+            assert kept is not None
+            artifacts.write_plan_model(kept.confirmed(at=_REPAIR_CONFIRMED_AT, by=PlanConfirmation.ARCHITECT))
             return AgentResult(success=True, output='Plan kept', cost_usd=0.40)
         return await super().invoke_agent(prompt, system_prompt, cwd, *args, **kwargs)
 

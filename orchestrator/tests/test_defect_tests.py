@@ -227,6 +227,11 @@ class TestPlanReproducesDeclaredDefects:
             outcome=PlanCheckOutcome.UNKNOWN_REF, defect_refs=(UNDECLARED_REF,),
         )
 
+    def test_a_done_step_reproducing_an_undeclared_ref_is_not_unknown(self):
+        done = plan(step('test', status='done', reproduces=(UNDECLARED_REF,)), step('impl'))
+
+        assert check(done) == ok()
+
     def test_a_step_reproducing_a_declared_closed_ref_is_not_unknown(self):
         closed = plan(step('test', reproduces=(REF,)), step('impl'))
 
@@ -461,10 +466,11 @@ def action(
     repairs_total: int = 0,
     max_repairs: int = 1,
     repaired: bool = False,
+    live_records: bool = True,
 ) -> PlanCheckAction:
     return plan_check_action(
         check_result, mode=mode, site=site, repairs_total=repairs_total,
-        max_repairs=max_repairs, repaired=repaired,
+        max_repairs=max_repairs, repaired=repaired, live_records=live_records,
     )
 
 
@@ -510,6 +516,10 @@ class TestPlanCheckAction:
     def test_a_zero_budget_blocks_at_once(self):
         assert action(max_repairs=0) is PlanCheckAction.BLOCK
 
+    @pytest.mark.parametrize('site', list(PlanCheckSite), ids=str)
+    def test_enforce_does_not_act_on_a_check_against_the_dispatch_snapshot(self, site):
+        assert action(site=site, live_records=False) is PlanCheckAction.PROCEED
+
 
 class TestVetoesSimplePath:
     def test_enforce_with_an_open_defect_vetoes(self):
@@ -536,6 +546,7 @@ class TestPlanCheckRecord:
             check=PlanCheck(outcome=PlanCheckOutcome.MISSING, defect_refs=(REF, SECOND_REF)),
             action=PlanCheckAction.REPAIR,
             repairs_total=1,
+            live_records=True,
         )
 
         data = record.event_data()
@@ -547,5 +558,6 @@ class TestPlanCheckRecord:
             'defect_refs': [REF, SECOND_REF],
             'action': 'repair',
             'defect_plan_repairs_total': 1,
+            'live_records': True,
         }
         assert json.loads(json.dumps(data)) == data
