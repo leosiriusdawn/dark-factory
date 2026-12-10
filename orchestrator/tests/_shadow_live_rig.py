@@ -627,8 +627,8 @@ class LiveShadow:
         self._baseline: Production | None = None
         monkeypatch.setattr('orchestrator.workflow.invoke_agent', self.agents.invoke_agent)
         monkeypatch.setattr(shadow_wiring, 'ImplementerShadowRunner', _gated_runner)
-        monkeypatch.setattr(shadow_wiring, 'ArchitectShadowRunner', _architect_runner(self.agents), raising=False)
-        monkeypatch.setattr(shadow_wiring, 'ConsequenceShadowRunner', _consequence_runner, raising=False)
+        monkeypatch.setattr(shadow_wiring, 'ArchitectShadowRunner', _architect_runner(self.agents))
+        monkeypatch.setattr(shadow_wiring, 'ConsequenceShadowRunner', _consequence_runner)
         monkeypatch.setattr(
             'orchestrator.evals.shadow_runner.cleanup_eval_worktree', self._read_log_then_cleanup,
         )

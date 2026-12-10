@@ -119,7 +119,7 @@ class ArchitectShadowRunner:
     async def prepare(self, request: CellRequest) -> Path:
         cell = request.cell
         if cell.shape is not ShadowShape.ARCHITECT:
-            raise ShapeNotWired(type(self).__name__, ShadowShape.ARCHITECT, cell.shape)
+            raise ShapeNotWired(type(self).__name__, (ShadowShape.ARCHITECT,), cell.shape)
         fixture = build_live_fixture(
             request.task,
             base_sha=cell.base_sha,

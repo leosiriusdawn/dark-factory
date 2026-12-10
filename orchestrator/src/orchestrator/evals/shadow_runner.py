@@ -25,7 +25,7 @@ import copy
 import json
 import logging
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
@@ -93,10 +93,11 @@ _RUN_ENDS: Mapping[str, RunEnd] = MappingProxyType({
 
 
 class ShapeNotWired(ValueError):
-    """The cell's shape is not the one shape *runner* runs."""
+    """The cell's shape is not among the shapes *runner* runs."""
 
-    def __init__(self, runner: str, wired: ShadowShape, shape: ShadowShape) -> None:
-        super().__init__(f'{runner} runs the {wired.value} shape only (got {shape.value!r})')
+    def __init__(self, runner: str, wired: Collection[ShadowShape], shape: ShadowShape) -> None:
+        names = ', '.join(sorted(each.value for each in wired)) or 'no'
+        super().__init__(f'{runner} runs the {names} shape(s) only (got {shape.value!r})')
         self.shape = shape
 
 
@@ -243,7 +244,7 @@ def _run_outcome(
 
 def _refuse_other_shapes(runner: object, wired: ShadowShape, request: CellRequest) -> None:
     if request.cell.shape is not wired:
-        raise ShapeNotWired(type(runner).__name__, wired, request.cell.shape)
+        raise ShapeNotWired(type(runner).__name__, (wired,), request.cell.shape)
 
 
 def _planned_fixture(
