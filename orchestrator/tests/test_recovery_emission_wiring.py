@@ -55,7 +55,6 @@ from orchestrator.task_ground_truth import (
     BranchState,
     BranchStateKind,
     Claimant,
-    ClaimantSource,
     EscalationRef,
     RecoveryAction,
     TruthReport,
@@ -171,7 +170,6 @@ def _pinned_hold(
 def _live_claimant() -> Claimant:
     return Claimant(
         run_id=compose_claimant_run_id('run-live', 'sess', 1), heartbeat_at=_iso(secs_ago=5.0),
-        source=ClaimantSource.DB,
     )
 
 

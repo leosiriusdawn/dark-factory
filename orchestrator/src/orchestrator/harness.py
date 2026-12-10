@@ -64,11 +64,7 @@ from shared.repo_paths import (
 )
 from shared.storm_counter import StormCounter
 from shared.systemd_listeners import take_systemd_listeners
-from shared.task_claimant import (
-    DEFAULT_CLAIMANT_HEARTBEAT_TTL,
-    compose_claimant_run_id,
-    has_live_claimant,
-)
+from shared.task_claimant import compose_claimant_run_id, has_live_claimant
 from shared.task_fields import is_deterministic
 from shared.task_metadata import RoutingState
 from shared.task_submit import SubmittedTask
@@ -340,7 +336,6 @@ from orchestrator.systemd_inspect import (
 from orchestrator.task_ground_truth import (
     ON_MAIN_BRANCH_KINDS,
     BranchStateKind,
-    ClaimantSource,
     RecoveryAction,
     TaskGroundTruth,
     leave_reason,
@@ -6015,7 +6010,6 @@ class Harness:
                 self.scheduler,
                 self._escalation_queue,
                 self._resolve_task_worktree,
-                heartbeat_ttl=DEFAULT_CLAIMANT_HEARTBEAT_TTL,
             )
             self._ground_truth = existing
         return existing
@@ -6032,8 +6026,8 @@ class Harness:
         """Sweep stranded in-progress tasks back to pending (or done).
 
         Examines every task that is currently in-progress and checks whether
-        it has a live claimant via plan.lock / owner_pid.  Any task without a
-        live claimant is reverted to pending so the scheduler can re-acquire it.
+        its row carries a live claimant (``TaskGroundTruth.recovery_for``).
+        Any task without a live claimant is reverted to pending so the scheduler can re-acquire it.
 
         At startup (``mid_run=False``) this is called AFTER
         ``_recover_crashed_tasks()`` (which may unlink plan.lock for recovered
@@ -7246,7 +7240,7 @@ class Harness:
             #
             # Dispatch + dedup (task 2243, W10-θ2): action ==
             # RE_FILE_ESCALATION (recovery_for's row g) already means no live
-            # claimant on the row (or a legacy plan.lock) and no
+            # claimant on the row and no
             # escalation open at any level — both folded by the resolver in
             # place of the old in-sweep _escalation_events /
             # workflow_cancel_recent / get_by_task guards.  Once filed, the
@@ -7454,37 +7448,13 @@ class Harness:
                 )
             return None
 
-        # BELT AND BRACES #3 — R3, the applier-side fact `_shape` cannot
-        # carry.  `_shape` sees only `live_claimant is not None`; it cannot see
-        # that a PLAN_LOCK-sourced claimant proves nothing mid-run.
-        #
-        # A live claimant is a deliberate leave-alone (task 2243, W10-θ2
-        # step-16 — this blanket check replaces the applier's own owner_pid
-        # re-derivation, now retired), EXCEPT the R3 mid-run exception: a
-        # plan.lock's owner_pid is almost always the harness's OWN pid (it
-        # stamps the lock on behalf of whichever workflow it runs), so an
-        # alive owner_pid there proves nothing about whether that workflow
-        # is still running — is_actively_held (already checked above, and
-        # already False here) is the authoritative live signal mid-run, so a
-        # PLAN_LOCK-sourced claimant must still fall through to recovery
-        # mid-run (a workflow that exited without releasing the lock). A
-        # startup sweep (mid_run=False) has no such live-tracking fallback,
-        # so a fresh plan.lock is trusted at face value there. A DB- or
-        # in-memory-sourced claimant has no such false-positive mode and
-        # always leaves alone regardless of mid_run.
-        live_claimant = report.live_claimant
-        if live_claimant is not None:
-            plan_lock_mid_run_exception = (
-                mid_run and live_claimant.source == ClaimantSource.PLAN_LOCK
-            )
-            if not plan_lock_mid_run_exception:
-                return None
+        if report.live_claimant is not None:
+            return None
 
-        # 'in-progress', not on main, no live claimant (or the mid-run R3
-        # plan.lock exception above): revert to pending.  Shared with the
-        # is_ancestor==True degenerate-provisioning-branch guards above so a
-        # never-advanced branch (the 2992 strand) is recovered, not left to
-        # sit.
+        # 'in-progress', not on main, no live claimant: revert to pending.
+        # Shared with the is_ancestor==True degenerate-provisioning-branch
+        # guards above so a never-advanced branch (the 2992 strand) is
+        # recovered, not left to sit.
         return await self._revert_in_progress_if_no_live_claimant(
             tid, mid_run=mid_run, metadata=metadata, status=status,
         )
@@ -7527,16 +7497,12 @@ class Harness:
         whose DB claimant was fresh but whose plan.lock was stale or not
         visible cross-process, and reverted/un-claimed it out from under its
         own live owner. Task 2243 (W10-θ2) fixed this whole class by making
-        ``recovery_for``'s DB-claimant resolution (``_resolve_live_claimant``,
-        task_ground_truth.py:368-376) the primary cross-process liveness
-        signal, consulted BEFORE plan.lock — see the paragraph above. Guarded
-        by two regression pins so a future refactor cannot silently reorder
-        DB-claimant-vs-plan.lock precedence without tripping them:
-        ``test_task_ground_truth.py::TestDeriveTruthLiveClaimant::
-        test_fresh_db_claimant_precedes_stale_plan_lock`` (resolver-level)
-        and ``test_reconcile_stranded.py::TestReconcileStrandedInProgress::
-        test_stale_plan_lock_but_live_db_claimant_left_alone`` (sweep-level,
-        end-to-end through this function's caller).
+        ``recovery_for``'s DB-claimant resolution
+        (``task_ground_truth.py::TaskGroundTruth._resolve_live_claimant``) the
+        primary cross-process liveness signal; task 13140 made the row its
+        only signal. Pinned end-to-end through this function's caller by
+        ``test_reconcile_stranded.py::TestReconcileStrandedInProgress::
+        test_stale_plan_lock_but_live_db_claimant_left_alone``.
 
         For warm tasks the real worktree is the assigned pool lane, not
         ``worktree_base/<tid>``.  ``_resolve_task_worktree`` handles both cases.

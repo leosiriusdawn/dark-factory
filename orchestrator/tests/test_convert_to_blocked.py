@@ -57,7 +57,6 @@ from orchestrator.task_ground_truth import (
     BranchState,
     BranchStateKind,
     Claimant,
-    ClaimantSource,
     EscalationRef,
     RecoveryAction,
     TruthReport,
@@ -184,7 +183,7 @@ class TestConvertToBlockedTable:
         report = self._report(
             branch_state=_branch(kind),
             live_claimant=Claimant(
-                run_id=compose_claimant_run_id('r', 's', 1), heartbeat_at=None, source=ClaimantSource.DB,
+                run_id=compose_claimant_run_id('r', 's', 1), heartbeat_at=None,
             ),
             open_escalations=[PIN_REFS[1]],
         )

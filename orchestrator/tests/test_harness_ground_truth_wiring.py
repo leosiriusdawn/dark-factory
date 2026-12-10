@@ -19,7 +19,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from _landing_evidence_helpers import stub_landing_commit_check
-from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL
+from shared.task_claimant import CLAIMANT_LIVENESS
 
 from orchestrator.harness import Harness
 from orchestrator.task_ground_truth import (
@@ -86,15 +86,12 @@ class TestGetGroundTruthWiring:
         assert resolver.scheduler is harness.scheduler
         assert resolver.worktree_resolver == harness._resolve_task_worktree
 
-    def test_heartbeat_ttl_is_the_shared_claimant_ttl(self, harness: Harness):
-        """The harness binds the shared claimant TTL explicitly rather than
-        riding TaskGroundTruth's default; identity proves it is the single
-        definition, not an equal local copy."""
+    def test_heartbeat_ttl_is_the_stranded_ttl_of_the_liveness_rule(self, harness: Harness):
         harness._escalation_queue = MagicMock(name='live_escalation_queue')
 
         resolver = harness._get_ground_truth()
 
-        assert resolver.heartbeat_ttl is DEFAULT_CLAIMANT_HEARTBEAT_TTL
+        assert resolver.heartbeat_ttl == CLAIMANT_LIVENESS.stranded_ttl
 
     def test_memoizes_across_calls_once_queue_is_stable(self, harness: Harness):
         """Once _escalation_queue is stable (the steady-state post-startup

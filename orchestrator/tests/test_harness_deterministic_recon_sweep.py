@@ -1366,11 +1366,8 @@ def _make_stranded_reaper_harness(tmp_path: Path) -> Harness:
     # evidence" invariant (docstring above).
     h.git_ops.resolve_branch_sha = AsyncMock(return_value=None)
     # TaskGroundTruth.derive_truth (task 2243, W10-θ2) resolves a worktree
-    # path via _resolve_task_worktree for both _resolve_live_claimant's
-    # plan.lock read and worktree_present — a bare MagicMock chain there
-    # isn't a real Path, so json.loads(<MagicMock>.read_text()) blows up
-    # with TypeError instead of gracefully reading "no lock file". Route
-    # through a real (never-created) tmp_path so `.exists()` cleanly
+    # path via _resolve_task_worktree for worktree_present — a bare
+    # MagicMock chain there isn't a real Path. Route through a real (never-created) tmp_path so `.exists()` cleanly
     # returns False, matching this fixture's "no worktree" invariant.
     h.git_ops.warm_lane_pool = None
     h.git_ops.worktree_base = tmp_path / 'worktrees'

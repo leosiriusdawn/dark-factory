@@ -31,7 +31,6 @@ from _orch_helpers import (
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
-from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.delivered_checks import (
     DeliveredChecksBlock,
@@ -62,16 +61,10 @@ async def _reconcile_stranded(
     )
 
 
-def _stage_valid_looking_lock(harness: Harness, tid: str) -> Path:
-    """Stage an in-progress *tid* whose plan.lock sits where the resolver READS it (task 4028)."""
+def _stage_an_unreadable_row(harness: Harness, tid: str) -> None:
+    """Stage an in-progress *tid* whose row read raises an unexpected TypeError."""
     harness.scheduler.get_statuses = AsyncMock(return_value=({tid: 'in-progress'}, None))
-    worktree_path = harness.git_ops.worktree_base / tid
-    worktree_path.mkdir(parents=True)
-    lock_dir = _resolver_lock_dir(worktree_path, tid)
-    lock_dir.mkdir(parents=True)
-    lock_path = lock_dir / 'plan.lock'
-    lock_path.write_text(f'{{"session_id": "{tid}-xyz", "owner_pid": 1}}')
-    return lock_path
+    harness.scheduler.get_task = AsyncMock(side_effect=TypeError('unexpected'))
 
 
 def _bind_queue(harness: Harness, path: Path) -> EscalationQueue:
@@ -118,26 +111,6 @@ def _bind_landed_row(tmp_path: Path, *, task_id: str, advanced_sha: str) -> None
         landed_at=1.0,
     ))
     MergeProvenance.bind(outbox)
-
-
-def _resolver_lock_dir(worktree: Path, tid: str) -> Path:
-    """The directory the stranded sweep actually READS *tid*'s plan.lock from.
-
-    ``<worktree_base>/.task-meta/task-<tid>`` — plan.lock is task-scoped, so
-    it lives in the task root (``TaskArtifacts.task_root_for``), where the
-    sole production writer (``TaskWorkflow``) puts it and where
-    ``TaskGroundTruth._resolve_live_claimant`` reads it (tasks 4028, 3155).
-    Mirrors ``_plan_lock_artifacts`` in test_task_ground_truth.py.
-
-    Every fixture whose lock CONTENT must be INTERPRETED — live vs dead
-    ``owner_pid``, fresh vs expired ``locked_at``, malformed JSON — must
-    stage it here.  A lock anywhere else is invisible to the resolver, so
-    such a test would pass vacuously: it would assert the revert-to-pending
-    that lock ABSENCE produces, never reaching ``_pid_alive`` /
-    ``_lock_fresh`` / the ``except (ValueError, OSError)`` degradation arm at
-    all.
-    """
-    return TaskArtifacts.task_root_for(worktree.parent, tid)
 
 
 def _vestigial_lock_dir(worktree: Path) -> Path:
@@ -1116,55 +1089,6 @@ class TestReconcileStrandedInProgress:
         assert calls[0].args[0] == '5'
         assert calls[0].args[1] == 'pending'
 
-    async def test_in_progress_with_live_owner_pid_left_alone(
-        self, harness: Harness, tmp_path: Path, caplog
-    ):
-        """In-progress task with plan.lock pointing to live PID → untouched, no revert logged."""
-        harness.scheduler.get_statuses.return_value = ({'7': 'in-progress'}, None)  # type: ignore[attr-defined]
-        # Create the worktree, plus a plan.lock containing our own (live) PID
-        # WHERE THE RESOLVER READS IT — the live-pid content is the whole
-        # premise here, so it must be visible (task 4028).
-        worktree_path = harness.git_ops.worktree_base / '7'
-        worktree_path.mkdir(parents=True)
-        lock_dir = _resolver_lock_dir(worktree_path, '7')
-        lock_dir.mkdir(parents=True)
-        lock_path = lock_dir / 'plan.lock'
-        lock_path.write_text(json.dumps({
-            'session_id': '7-abcd1234',
-            'locked_at': datetime.now(UTC).isoformat(),
-            'owner_pid': os.getpid(),
-        }))
-
-        with caplog.at_level(logging.INFO, logger='orchestrator.harness'):
-            await harness._reconcile_stranded_in_progress()
-
-        # Must NOT revert
-        harness.scheduler.set_task_status.assert_not_called()  # type: ignore[attr-defined]
-        # Lock file must still exist
-        assert lock_path.exists()
-        # No revert must have been logged ('reverted task' matches the stable log format)
-        assert not any('reverted task' in r.message for r in caplog.records)
-
-    @pytest.mark.parametrize('owner_pid', [10**20, True], ids=['unrepresentable', 'json-true'])
-    async def test_corrupt_owner_pid_reads_as_no_claimant_and_reverts(
-        self, harness: Harness, scheduler_double: MagicMock, owner_pid: object
-    ):
-        """One corrupt lock degrades to 'no plan-lock claimant'; startup step 2d survives."""
-        scheduler_double.get_statuses.return_value = ({'43': 'in-progress'}, None)
-        worktree_path = harness.git_ops.worktree_base / '43'
-        worktree_path.mkdir(parents=True)
-        lock_dir = _resolver_lock_dir(worktree_path, '43')
-        lock_dir.mkdir(parents=True)
-        (lock_dir / 'plan.lock').write_text(json.dumps({
-            'session_id': '43-abcd1234',
-            'locked_at': datetime.now(UTC).isoformat(),
-            'owner_pid': owner_pid,
-        }))
-
-        await harness._reconcile_stranded_in_progress()
-
-        scheduler_double.set_task_status.assert_called_once_with('43', 'pending')
-
     async def test_revert_unlinks_the_vestigial_worktree_lock(
         self, harness: Harness
     ):
@@ -1177,9 +1101,7 @@ class TestReconcileStrandedInProgress:
         test_vestigial_worktree_lock_is_inert_and_unlinked).  What this pins
         is the physical side-effect: the applier's defensive
         `lock_path.unlink(missing_ok=True)` leaves no `<worktree>/.task/
-        plan.lock` behind.  No `_pid_alive` patch: `orchestrator.harness.
-        _pid_alive` is no longer called on this path (the resolver has its
-        own, in task_ground_truth), so patching it influenced no branch.
+        plan.lock` behind.
         """
         harness.scheduler.get_statuses.return_value = ({'8': 'in-progress'}, None)  # type: ignore[attr-defined]
 
@@ -1208,37 +1130,16 @@ class TestReconcileStrandedInProgress:
     ):
         """Task-2588 regression pin.
 
-        plan.lock/owner_pid forensics alone would call this task unclaimed
-        (dead owner_pid — same staging as test_stale_plan_lock_cleared_and_
-        reverted above) — the pre-2243 sweep's actual root cause for the
-        2588 un-claim (a live task reverted out from under its own live
-        claimant). But get_task returns a FRESH db claimant
-        (claimant_run_id + heartbeat within
-        shared.task_claimant.DEFAULT_CLAIMANT_HEARTBEAT_TTL), so
-        recovery_for's live_claimant resolution defers to the db signal and
-        classifies LEAVE: _revert_in_progress_if_no_live_claimant must
-        never be dispatched — no revert, no un-claim, lock preserved.
+        plan.lock/owner_pid forensics were the pre-2243 sweep's root cause for
+        the 2588 un-claim (a live task reverted out from under its own live
+        claimant). get_task returns a FRESH db claimant (claimant_run_id +
+        heartbeat within shared.task_claimant.CLAIMANT_LIVENESS.stranded_ttl),
+        so recovery_for classifies LEAVE:
+        _revert_in_progress_if_no_live_claimant must never be dispatched — no
+        revert, no un-claim.
         """
         harness.scheduler.get_statuses.return_value = ({'62': 'in-progress'}, None)  # type: ignore[attr-defined]
-        # Dead-PID staging: plan.lock/owner_pid forensics alone would read
-        # "stale".  The owner pid below is dead by construction (2**31 - 1,
-        # beyond any real pid_max).
-        # Staged where the resolver READS it (task 4028): "the db claimant
-        # PRECEDES the stale plan.lock" only means something if the lock is
-        # actually visible to the resolver that is supposed to skip it.
-        worktree_path = harness.git_ops.worktree_base / '62'
-        worktree_path.mkdir(parents=True)
-        lock_dir = _resolver_lock_dir(worktree_path, '62')
-        lock_dir.mkdir(parents=True)
-        lock_path = lock_dir / 'plan.lock'
-        lock_path.write_text(json.dumps({
-            'session_id': '62-dead0001',
-            'locked_at': datetime.now(UTC).isoformat(),
-            'owner_pid': 2**31 - 1,
-        }))
-
-        # But the DB row carries a fresh claimant — the live cross-process
-        # signal task 2243 made primary over plan.lock/owner_pid forensics.
+        # The DB row carries a fresh claimant: the only liveness signal.
         harness.scheduler.get_task = AsyncMock(  # type: ignore[attr-defined]
             return_value={
                 'status': 'in-progress',
@@ -1253,8 +1154,6 @@ class TestReconcileStrandedInProgress:
 
         # Must NOT revert or un-claim.
         harness.scheduler.set_task_status.assert_not_called()  # type: ignore[attr-defined]
-        # plan.lock must be preserved.
-        assert lock_path.exists()
         # Worktree must not be cleaned up.
         harness.git_ops.cleanup_worktree.assert_not_called()  # type: ignore[attr-defined]
         # No revert must have been logged ('reverted task' matches the
@@ -1369,26 +1268,12 @@ class TestReconcileStrandedInProgress:
     @pytest.mark.parametrize(
         'lock_contents,task_id',
         [
-            # A lock that WOULD read as a live claimant if it sat where the
-            # resolver reads: well-formed JSON, this process's own (alive)
-            # owner_pid, locked_at = now.  Staged at the vestigial worktree
-            # address instead it changes NOTHING — the task still reverts and
-            # the file is still gone afterwards.  That inertness IS the
-            # invariant this parametrization pins.
-            #
-            # This single case replaces six former ones (corrupt-json,
-            # missing-/null-/non-numeric-owner-pid, non-dict-json,
-            # live-pid-as-string; task 4028).  Each staged different CONTENT
-            # at an address the sweep never reads and asserted the identical
-            # outcome, making them indistinguishable duplicates of one
-            # another — while their comments still narrated resolver logic
-            # (``int('abc')`` raising ValueError, ``locked_at`` outside
-            # heartbeat_ttl) that nothing in this file reaches any more.
-            # Resolver-side format degradation is covered where the resolver
-            # actually reads, in test_task_ground_truth.py:
-            # TestDeriveTruthLiveClaimant's corrupt-JSON / non-UTF-8 /
-            # non-dict / malformed-owner_pid / stale-locked_at cases, plus the
-            # TestClaimantRunIdIsComposedOrNone family.
+            # A well-formed lock with this process's own (alive) owner_pid and
+            # locked_at = now, staged at the vestigial worktree address. It
+            # changes NOTHING — the task still reverts and the file is still
+            # gone afterwards.  That inertness IS the invariant this
+            # parametrization pins: liveness is read from the row alone
+            # (task 13140).
             pytest.param('LIVE_FRESH', 9, id='lock-present-any-content'),
             # No lock at all — the no-lock revert branch.  Kept as a PAIR
             # because int-vs-str task id is the one axis these two genuinely
@@ -1648,31 +1533,15 @@ class TestReconcileStrandedInProgress:
         assert not lock_path.exists()
         harness.scheduler.set_task_status.assert_called_once_with(str(tid), 'pending')  # type: ignore[attr-defined]
 
-    async def test_stale_lock_worktree_cleaned_when_not_recovered(
+    async def test_unclaimed_worktree_cleaned_when_not_recovered(
         self, harness: Harness
     ):
-        """In-progress task with stale plan.lock (dead PID), not in _recovered_plans
+        """In-progress task with no live claimant, not in _recovered_plans
         → cleanup_worktree called (removing entire worktree dir), task reverted."""
         tid = 32
         harness.scheduler.get_statuses.return_value = ({str(tid): 'in-progress'}, None)  # type: ignore[attr-defined]
-        # The owner pid below is dead by construction (2**31 - 1, beyond any
-        # real pid_max).  Belt-and-braces here: the expired locked_at below
-        # already decides staleness on its own.
-
-        # Create the worktree, plus a plan.lock referencing a synthetic dead
-        # PID where the RESOLVER reads it (task 4028) — the expired
-        # locked_at is what makes _lock_fresh return False, which is the
-        # stale-lock premise this test names.
         worktree_path = harness.git_ops.worktree_base / str(tid)
         worktree_path.mkdir(parents=True)
-        lock_dir = _resolver_lock_dir(worktree_path, str(tid))
-        lock_dir.mkdir(parents=True)
-        lock_path = lock_dir / 'plan.lock'
-        lock_path.write_text(json.dumps({
-            'session_id': f'{tid}-dead',
-            'locked_at': '2026-01-01T00:00:00+00:00',
-            'owner_pid': 2**31 - 1,
-        }))
         # _recovered_plans is empty (default)
 
         await harness._reconcile_stranded_in_progress()
@@ -1792,47 +1661,27 @@ class TestReconcileStrandedInProgress:
     async def test_unexpected_exception_propagates_out_of_reconcile(
         self, harness: Harness
     ):
-        """TypeError from json.loads must propagate — not be silently swallowed.
+        """An unexpected per-task exception must propagate — not be silently swallowed into a revert."""
+        _stage_an_unreadable_row(harness, '15')
 
-        The plan.lock read now lives in ``TaskArtifacts.read_plan_lock``
-        (orchestrator/artifacts.py), reached from
-        ``TaskGroundTruth._resolve_live_claimant``.  Its degradation arm is
-        deliberately NARROW — ``except (ValueError, OSError)`` — so a
-        TypeError from ``json.loads`` is NOT absorbed as "lock unreadable,
-        treat as stale": it propagates out of the sweep, set_task_status is
-        never called, and the lock survives.  A blanket ``except Exception:``
-        there would swallow it and silently revert the task.
-
-        The patch targets ``orchestrator.artifacts.json.loads`` — the module
-        that actually performs the read (task 4028; it formerly named
-        ``orchestrator.harness``, which still bit only because both names
-        resolve to the one shared ``json`` module object).
-        """
-        lock_path = _stage_valid_looking_lock(harness, '15')
-
-        with patch('orchestrator.artifacts.json.loads', side_effect=TypeError('unexpected')), pytest.raises(TypeError, match='unexpected'):
+        with pytest.raises(TypeError, match='unexpected'):
             await harness._reconcile_stranded_in_progress()
 
-        # No revert must have happened
         harness.scheduler.set_task_status.assert_not_called()  # type: ignore[attr-defined]
-        # Lock file must not have been deleted
-        assert lock_path.exists(), 'Lock file must survive when an unexpected exception propagates'
 
     async def test_unexpected_exception_is_recorded_into_a_supplied_collector(
         self, harness: Harness
     ):
         """With a collector (the startup caller) the same TypeError is an entry failure."""
-        lock_path = _stage_valid_looking_lock(harness, '15')
+        _stage_an_unreadable_row(harness, '15')
         set_status = AsyncMock()
         harness.scheduler.set_task_status = set_status
         failures = EntryFailures('Reconcile')
 
-        with patch('orchestrator.artifacts.json.loads', side_effect=TypeError('unexpected')):
-            await harness._reconcile_stranded_in_progress(failures=failures)
+        await harness._reconcile_stranded_in_progress(failures=failures)
 
         assert [(f.entry, f.exception_type) for f in failures.failures] == [('15', 'TypeError')]
         set_status.assert_not_called()
-        assert lock_path.exists()
 
     async def test_already_merged_branch_marked_done_with_provenance(
         self, harness: Harness
@@ -3174,75 +3023,8 @@ class TestReconcileOneStrandedStaleEvidenceConflict:
 
 
 # ---------------------------------------------------------------------------
-# R3: mid_run alive owner_pid (this run's harness PID) → fall through (Stage 3)
+# R3: mid_run cancel-window grace
 # ---------------------------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_mid_run_alive_owner_pid_not_in_dispatch_recovers(
-    harness: Harness, tmp_path: Path,
-):
-    """R3 fix: in mid_run sweep, an alive owner_pid that isn't in the
-    dispatch table represents a workflow that exited without releasing the
-    lock — the sweep must fall through to recovery rather than skip.
-
-    Pre-fix: ``if owner_alive: continue`` skipped these tasks forever
-    because harness.pid (this PID) is alive throughout the run.
-    """
-    harness.scheduler._dispatched = set()  # type: ignore[attr-defined]
-    harness.scheduler.lock_table = mock_lock_table()  # type: ignore[attr-defined]
-
-    harness.scheduler.get_statuses.return_value = (  # type: ignore[attr-defined]
-        {'400': 'in-progress'}, None,
-    )
-
-    # Create a worktree, plus a plan.lock pointing to OUR pid (harness.pid)
-    # WHERE THE RESOLVER READS IT (task 4028).  Visibility is what makes this
-    # a live PLAN_LOCK-sourced claimant, and therefore what makes the R3
-    # mid-run exception (harness.py, plan_lock_mid_run_exception) the branch
-    # under test rather than the plain no-claimant revert.
-    worktree_path = harness.git_ops.worktree_base / '400'
-    worktree_path.mkdir(parents=True)
-    lock_dir = _resolver_lock_dir(worktree_path, '400')
-    lock_dir.mkdir(parents=True)
-    (lock_dir / 'plan.lock').write_text(json.dumps({
-        'session_id': '400-x', 'locked_at': datetime.now(UTC).isoformat(),
-        'owner_pid': os.getpid(),
-    }))
-
-    changed = await harness._reconcile_stranded_in_progress(mid_run=True)
-
-    # Stage 3: must fall through to revert (was skipped pre-fix).
-    assert changed == 1
-    harness.scheduler.set_task_status.assert_called_once_with('400', 'pending')  # type: ignore[attr-defined]
-
-
-@pytest.mark.asyncio
-async def test_startup_alive_owner_pid_left_alone(harness: Harness):
-    """At startup (mid_run=False), an alive owner_pid still skips recovery.
-
-    R3 only changes mid_run behaviour — the startup path retains the
-    historical skip-on-alive contract.
-    """
-    harness.scheduler.get_statuses.return_value = (  # type: ignore[attr-defined]
-        {'401': 'in-progress'}, None,
-    )
-
-    # Staged where the resolver READS it (task 4028) — an alive owner_pid can
-    # only "skip recovery" if the lock carrying it is actually visible.
-    worktree_path = harness.git_ops.worktree_base / '401'
-    worktree_path.mkdir(parents=True)
-    lock_dir = _resolver_lock_dir(worktree_path, '401')
-    lock_dir.mkdir(parents=True)
-    (lock_dir / 'plan.lock').write_text(json.dumps({
-        'session_id': '401-x', 'locked_at': datetime.now(UTC).isoformat(),
-        'owner_pid': os.getpid(),
-    }))
-
-    changed = await harness._reconcile_stranded_in_progress(mid_run=False)
-
-    assert changed == 0
-    harness.scheduler.set_task_status.assert_not_called()  # type: ignore[attr-defined]
-
 
 @pytest.mark.asyncio
 async def test_mid_run_cancel_window_grace(harness: Harness, tmp_path: Path):
@@ -3796,72 +3578,24 @@ def _attach_reconcile_pool(harness: Harness, size: int = 2) -> WarmLanePool:
 
 
 @pytest.mark.asyncio
-async def test_reconcile_stale_lock_uses_lane_path(harness: Harness):
+async def test_reconcile_revert_cleans_the_lane_path(harness: Harness):
     """_reconcile_one_stranded resolves the worktree via the pool assignment.
 
-    When a WarmLanePool is attached and task '42' is assigned to '_lane-0',
-    the lock-state classification must inspect TASK 42's lock — which lives
-    at base/'.task-meta'/'task-42'/plan.lock, whichever lane the task ran in
-    (task 3155) — and no lane-keyed address.  After finding it stale,
-    cleanup_worktree must be called with (base/'_lane-0', '42').
-
-    The addresses are made to DISCRIMINATE, so this is not settled by the
-    cleanup_worktree call args alone (those come from _resolve_task_worktree,
-    not from the lock read):
-
-      * the TASK-root lock is alive-but-EXPIRED (this process's own
-        owner_pid, locked_at far outside heartbeat_ttl) -> _lock_fresh False
-        -> no live claimant -> revert;
-      * the two lane-keyed roots — the lane's own base/'.task-meta'/'_lane-0'
-        and the cold base/'.task-meta'/'42' — each hold a lock that is alive
-        AND FRESH; reading either would resolve a live PLAN_LOCK claimant,
-        classify LEAVE, and skip the revert entirely.
-
-    So a regression to any lane-keyed address turns the set_task_status
-    assertion below red, not just the cleanup-path one.  Neither _pid_alive
-    is patched: every lock carries os.getpid(), so liveness is genuinely true
-    everywhere and locked_at is the only discriminator.
+    When a WarmLanePool is attached and unclaimed task '42' is assigned to
+    '_lane-0', the revert must call cleanup_worktree with
+    (base/'_lane-0', '42'), never with the cold path base/'42'.
     """
     pool = _attach_reconcile_pool(harness, size=2)
     base = harness.git_ops.worktree_base
     lane_path = base / '_lane-0'
     cold_path = base / '42'
-
-    # The task's lock, at its RESOLVER address: live owner_pid, but locked_at
-    # is far outside heartbeat_ttl -> stale -> no live claimant.
     lane_path.mkdir(parents=True, exist_ok=True)
-    lock_dir = _resolver_lock_dir(lane_path, '42')
-    lock_dir.mkdir(parents=True)
-    lock_path = lock_dir / 'plan.lock'
-    lock_path.write_text(json.dumps({
-        'session_id': '42-stale',
-        'locked_at': '2026-01-01T00:00:00+00:00',
-        'owner_pid': os.getpid(),
-    }))
-
-    # TRIPWIRES: both lane-keyed roots, each holding a lock that is live AND
-    # fresh.  Nothing must ever read these.
-    for worktree in (lane_path, cold_path):
-        tripwire_dir = TaskArtifacts.meta_root_for(base, worktree.name)
-        tripwire_dir.mkdir(parents=True)
-        (tripwire_dir / 'plan.lock').write_text(json.dumps({
-            'session_id': '42-live',
-            'locked_at': datetime.now(UTC).isoformat(),
-            'owner_pid': os.getpid(),
-        }))
-
-    # Restore the assignment so the pool knows '42' lives in '_lane-0'
     pool.restore_assignment('42', lane_path)
-
-    # is_ancestor False → skip the found-on-main path, go to lock-state branch
     harness.git_ops.is_ancestor = AsyncMock(return_value=False)  # type: ignore[attr-defined]
 
     await harness._reconcile_one_stranded('42', 'in-progress', mid_run=False)
 
-    # Task must be reverted to pending — i.e. the STALE lane lock was the one
-    # read, not the fresh cold-path tripwire.
     harness.scheduler.set_task_status.assert_called_once_with('42', 'pending')  # type: ignore[attr-defined]
-    # cleanup_worktree must have been called with the LANE path, not base/'42'
     cleanup_calls = harness.git_ops.cleanup_worktree.call_args_list  # type: ignore[attr-defined]
     cleanup_paths = [c.args[0] for c in cleanup_calls]
     assert lane_path in cleanup_paths, (
@@ -4873,8 +4607,7 @@ class TestReconcileSweepSummaryAlwaysSpeaks:
 #
 # The surgical change is the PREDICATE only.  The rest of the tail STAYS, and
 # these tests pin why: the log-mode downgrade must still hold a pinned strand
-# (demand-1), and the R3 mid-run PLAN_LOCK exception is a fact `_shape`
-# structurally cannot express.
+# (demand-1).
 # ---------------------------------------------------------------------------
 
 
@@ -5001,100 +4734,6 @@ class TestInProgressApplierConsumesTheSharedPredicate:
             'the tail arm is belt-and-braces for a future refactor, not a '
             'second live emission path'
         )
-
-
-@pytest.mark.asyncio
-class TestMidRunPlanLockExceptionSurvives:
-    """R3: a fact `_shape` structurally cannot express, so the tail keeps it.
-
-    A plan.lock's `owner_pid` is usually the harness's OWN pid, so a live lock
-    proves nothing mid-run — while `_shape` sees only `live_claimant is not
-    None`.  Deleting the applier tail wholesale would drop this recovery path.
-    """
-
-    @staticmethod
-    def _stage_live_plan_lock(harness: Harness, tid: str) -> None:
-        worktree = harness.git_ops.worktree_base / tid
-        worktree.mkdir(parents=True, exist_ok=True)
-        lock_dir = _resolver_lock_dir(worktree, tid)
-        lock_dir.mkdir(parents=True, exist_ok=True)
-        (lock_dir / 'plan.lock').write_text(json.dumps({
-            'session_id': f'{tid}-x',
-            'locked_at': datetime.now(UTC).isoformat(),
-            'owner_pid': os.getpid(),
-        }))
-
-    async def test_mid_run_plan_lock_claimant_with_no_records_reverts(
-        self, harness: Harness, tmp_path: Path,
-    ):
-        _bind_queue(harness, tmp_path / 'esc_r3_empty')
-        _off_main_in_progress(harness, '3545')
-        self._stage_live_plan_lock(harness, '3545')
-
-        result = await _reconcile_stranded(
-            harness, '3545', 'in-progress', mid_run=True,
-        )
-
-        assert result == 'reverted'
-        harness.scheduler.set_task_status.assert_awaited_once_with('3545', 'pending')  # type: ignore[attr-defined]
-
-    async def test_mid_run_plan_lock_claimant_with_a_pinning_record_holds(
-        self, harness: Harness, tmp_path: Path,
-    ):
-        _off_main_in_progress(harness, '3546')
-        _submit_open(harness, tmp_path, '3546')
-        self._stage_live_plan_lock(harness, '3546')
-
-        result = await _reconcile_stranded(
-            harness, '3546', 'in-progress', mid_run=True,
-        )
-
-        assert result is None
-        harness.scheduler.set_task_status.assert_not_called()  # type: ignore[attr-defined]
-
-    async def test_mid_run_plan_lock_claimant_with_an_info_record_reverts(
-        self, harness: Harness, tmp_path: Path,
-    ):
-        """THE reachable disposition the tail's predicate actually decides.
-
-        A live claimant sends the report to the table's LEAVE default, so this
-        shape reaches the guard tail with a non-empty `open_escalations` — the
-        one live route that does.  Today the tail's `bool(open_escalations)`
-        copy holds it, which pins a strand on an ANNOTATION and silently
-        overrides the R3 mid-run PLAN_LOCK recovery path.  With the shared
-        predicate the record does not pin, and R3 recovers the strand exactly
-        as it does when no record is open at all.
-        """
-        _off_main_in_progress(harness, '3547')
-        _submit_open(harness, tmp_path, '3547', severity='info', level=0)
-        self._stage_live_plan_lock(harness, '3547')
-
-        result = await _reconcile_stranded(
-            harness, '3547', 'in-progress', mid_run=True,
-        )
-
-        assert result == 'reverted'
-        harness.scheduler.set_task_status.assert_awaited_once_with('3547', 'pending')  # type: ignore[attr-defined]
-
-    async def test_mid_run_plan_lock_claimant_with_a_dead_l0_still_holds(
-        self, harness: Harness, tmp_path: Path,
-    ):
-        """Fail-safe: a plan.lock with no run_id resolves an UNKNOWN identity.
-
-        `classify_pins` may only convert an L0 when it can PROVE the filing
-        incarnation dead.  It cannot here — neither side carries a composed
-        identity — so the record stays a QUEUE_HANDOFF and the hold survives.
-        """
-        _off_main_in_progress(harness, '3548')
-        _submit_open(harness, tmp_path, '3548', level=0)
-        self._stage_live_plan_lock(harness, '3548')
-
-        result = await _reconcile_stranded(
-            harness, '3548', 'in-progress', mid_run=True,
-        )
-
-        assert result is None
-        harness.scheduler.set_task_status.assert_not_called()  # type: ignore[attr-defined]
 
 
 # ---------------------------------------------------------------------------
