@@ -104,6 +104,7 @@ from orchestrator.mcp.stored_markup_journal import (
     STORED_MARKUP_FACT,
     StoredMarkupJournalMiddleware,
 )
+from orchestrator.plan_step_vocabulary import StepStatus, StepType
 from orchestrator.scope_drift import InvalidScopeRequest, ScopeRequest, pending_scope_paths
 
 logger = logging.getLogger(__name__)
@@ -433,7 +434,7 @@ def _step_set_edit(plan: dict[str, Any]) -> Plan:
 # ---------------------------------------------------------------------------
 
 
-STEP_TYPES: frozenset[str] = frozenset({'test', 'impl'})
+STEP_TYPES: frozenset[str] = frozenset(step_type.value for step_type in StepType)
 
 
 def _step_type_refusal(step_type: str) -> dict[str, Any] | None:
@@ -615,7 +616,7 @@ def _add_plan_step(
         'id': step_id,
         'type': step_type,
         'description': description,
-        'status': 'pending',
+        'status': StepStatus.PENDING.value,
         'commit': None,
         **_defect_step_fields(reproduces),
     }
@@ -656,7 +657,7 @@ def _add_prerequisite(
     prerequisite = {
         'id': prereq_id,
         'description': description,
-        'status': 'pending',
+        'status': StepStatus.PENDING.value,
         'commit': None,
         'tests': [],
     }
@@ -974,12 +975,12 @@ def _mark_step_done(
         )
     # The repair write-back has already landed, so the re-read inside
     # update_step_status picks up the repaired document.
-    artifacts.update_step_status(step_id, 'done', commit=commit_sha)
+    artifacts.update_step_status(step_id, StepStatus.DONE.value, commit=commit_sha)
     return _with_markup_repairs(
         {
             'status': 'ok',
             'step_id': step_id,
-            'new_status': 'done',
+            'new_status': StepStatus.DONE.value,
             'commit': commit_sha,
         },
         markup_facts,
@@ -1158,7 +1159,7 @@ def _remove_plan_step(
         items = plan.get(collection, [])
         for i, item in enumerate(items):
             if isinstance(item, dict) and item.get('id') == step_id:
-                if item.get('status') == 'done':
+                if item.get('status') == StepStatus.DONE:
                     return _with_markup_repairs(
                         {
                             'status': 'error',
@@ -1279,7 +1280,7 @@ def _replace_plan_step(
     for collection in ('prerequisites', 'steps'):
         for item in plan.get(collection, []):
             if isinstance(item, dict) and item.get('id') == step_id:
-                if item.get('status') == 'done':
+                if item.get('status') == StepStatus.DONE:
                     return _with_markup_repairs(
                         {
                             'status': 'error',

@@ -29,6 +29,7 @@ from shared.defects import (
 
 from orchestrator.defect_records import readable_records
 from orchestrator.defect_tests_config import DefectTestsMode
+from orchestrator.plan_step_vocabulary import StepStatus, StepType
 
 #: The plan.json step key listing the refs of the declared defects a test step reproduces.
 STEP_REPRODUCES_KEY = 'reproduces'
@@ -38,10 +39,6 @@ STEP_ADDED_AT_KEY = 'added_at'
 PLAN_DEFECT_DECLARATIONS_KEY = 'defect_declarations'
 
 PlanDeclaration = DeclareClosure | DeclareRetirement
-
-_TEST_STEP = 'test'
-_IMPL_STEP = 'impl'
-_PENDING_STEP = 'pending'
 
 #: Most fundamental omission first: a PlanCheck carries one outcome.
 _OUTCOME_PRECEDENCE = (
@@ -93,8 +90,8 @@ def _refs(value: object) -> frozenset[str]:
 def _step_view(step: Mapping[str, object]) -> _StepView:
     step_type = step.get('type')
     return _StepView(
-        is_test=step_type == _TEST_STEP,
-        is_pending_impl=step_type == _IMPL_STEP and step.get('status') == _PENDING_STEP,
+        is_test=step_type == StepType.TEST,
+        is_pending_impl=step_type == StepType.IMPL and step.get('status') == StepStatus.PENDING,
         reproduces=_refs(step.get(STEP_REPRODUCES_KEY)),
         added_at=_aware_time(step.get(STEP_ADDED_AT_KEY)),
     )
