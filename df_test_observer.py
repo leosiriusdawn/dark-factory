@@ -368,33 +368,34 @@ class Observer:
             if endpoint is not None:
                 self._bound_ports.add(endpoint[1])
             return
-        load = self._loads.innermost()
-        window = self._current
-        if load is None and window is None:
+        target = self._recording_into()
+        if target is None:
             return
         untraced = _untraced_route(call)
+        if untraced is not None:
+            target.children.append((*untraced, self._site(frame)))
         recorded = _recorded(call)
-        if load is not None:
-            if untraced is not None:
-                load.children.append((*untraced, self._site(frame)))
-            if recorded is not None:
-                load.accesses[recorded] = None
-        elif window is not None:
-            if untraced is not None:
-                window.children.append((*untraced, self._site(frame)))
-            if recorded is not None:
-                window.accesses[recorded, self._site(frame)] = None
+        if recorded is None:
+            return
+        if isinstance(target, _Load):
+            target.accesses[recorded] = None
+        else:
+            target.accesses[recorded, self._site(frame)] = None
 
     def _claim_child(self, frame: FrameType | None) -> df_child_trace.Sink | None:
         """The child tracer's claim: a subprocess child started inside a load or a window is
         recorded there with its site; one started outside both (the observer's own git) is not."""
-        load = self._loads.innermost()
-        window = self._current
-        children = load.children if load is not None else None if window is None else window.children
-        if children is None:
+        target = self._recording_into()
+        if target is None:
             return None
-        site = self._site(frame)
+        children, site = target.children, self._site(frame)
         return lambda child: children.append((ChildRoute.SUBPROCESS, child, site))
+
+    def _recording_into(self) -> _Load | _Window | None:
+        """Where this thread's work is recorded now: its innermost load, else the window on top,
+        else nowhere."""
+        load = self._loads.innermost()
+        return load if load is not None else self._current
 
     def _site(self, frame: FrameType | None) -> FunctionId | None:
         """The innermost frame whose code is first-party and not a declared entry-point wrapper."""
