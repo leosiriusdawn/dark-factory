@@ -16,6 +16,11 @@ FIXED_FUNCTIONS = (
     pytest.param(
         'orchestrator/src/orchestrator/config.py', 'MergeDeepConfig._validate_depth_table', id='B2',
     ),
+    pytest.param(
+        'fused-memory/src/fused_memory/services/mem0_write_retry.py',
+        'Mem0RetryPolicy.__post_init__',
+        id='B3',
+    ),
 )
 
 
