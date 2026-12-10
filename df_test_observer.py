@@ -8,6 +8,10 @@ runs during an item. The monitoring callbacks add each code object that starts t
 run to the window on top. When the item ends its windows are frozen into an
 ``ItemTrace``, which ``Observer.take`` drains. A code object is named only then, lexically, so the
 observer makes no filesystem call once armed. Importing this module has no side effect.
+
+Loading a first-party module opens a load window on the loading thread from its body's start to
+its return or unwind, and what that thread runs meanwhile is the load's, not the item's;
+``Observer.take_loads`` drains the finished loads as ``LoadRecord`` values.
 """
 from __future__ import annotations
 
@@ -17,7 +21,7 @@ import os
 import sys
 import threading
 from collections.abc import Callable, Generator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from types import CodeType, FrameType, MappingProxyType
 from typing import Any
@@ -30,6 +34,10 @@ TOOL_IDS = (3, 4)
 
 #: The code objects a window saw, keyed by identity: equal code objects from two files must both stay.
 _Codes = dict[int, CodeType]
+
+#: Where a load happened when no item's protocol was open.
+COLLECTION = 'collection'
+_NOT_A_WORKER = 'master'
 
 
 @dataclass(frozen=True)
@@ -65,6 +73,26 @@ class ItemTrace:
     functions: frozenset[FunctionId]
     thread_functions: frozenset[FunctionId]
     fixtures: Mapping[FixtureWork, frozenset[FunctionId]]
+
+
+@dataclass(frozen=True)
+class ModuleOwner:
+    """A first-party module, by its repository-relative POSIX path and git's blob id of its file."""
+
+    path: str
+    object_id: str | None
+
+
+@dataclass(frozen=True)
+class LoadRecord:
+    """What one load of a module ran and accessed, the item it happened in (or COLLECTION),
+    and the xdist worker it happened on."""
+
+    owner: ModuleOwner
+    triggered_in: str
+    worker: str
+    functions: frozenset[FunctionId]
+    accesses: tuple[object, ...]
 
 
 @dataclass(frozen=True)
@@ -110,12 +138,18 @@ class Observer:
         self._first_party = first_party
         self._disable = monitoring.DISABLE
         events = monitoring.events
-        self._callbacks: Mapping[int, Callable[..., object]] = MappingProxyType({
-            events.PY_START: self._on_start, events.PY_RESUME: self._on_start, events.PY_THROW: self._on_throw,
+        self._global_callbacks: Mapping[int, Callable[..., object]] = MappingProxyType({
+            events.PY_START: self._on_start, events.PY_RESUME: self._on_resume, events.PY_THROW: self._on_throw,
+            events.PY_UNWIND: self._on_unwind,
         })
+        self._local_callbacks: Mapping[int, Callable[..., object]] = MappingProxyType({
+            events.PY_RETURN: self._on_return,
+        })
+        self._load_end = events.PY_RETURN
         self._current: _Codes | None = None
         self._item: _OpenItem | None = None
         self._finished: list[ItemTrace] = []
+        self._loads = _Loads()
         self._armed = False
 
     def take(self) -> tuple[ItemTrace, ...]:
@@ -123,15 +157,21 @@ class Observer:
         finished, self._finished = tuple(self._finished), []
         return finished
 
+    def take_loads(self) -> tuple[LoadRecord, ...]:
+        """Every load finished since the last take, in the order they finished."""
+        return tuple(self._freeze_load(load) for load in self._loads.take())
+
     def stop(self) -> None:
-        """Release the tool id and its callbacks; a second stop does nothing."""
+        """Release the tool id, its callbacks and the local events it set; a second stop does nothing."""
         if not self._armed:
             return
         self._armed = False
         self._current = None
         try:
             self._monitoring.set_events(self._tool_id, 0)
-            for event in self._callbacks:
+            for load in self._loads.still_open():
+                self._monitoring.set_local_events(self._tool_id, load.code, 0)
+            for event in (*self._global_callbacks, *self._local_callbacks):
                 self._monitoring.register_callback(self._tool_id, event, None)
         finally:
             self._monitoring.free_tool_id(self._tool_id)
@@ -141,23 +181,58 @@ class Observer:
         self._monitoring.use_tool_id(self._tool_id, TOOL_NAME)
         self._armed = True
         try:
-            for event, callback in self._callbacks.items():
+            for event, callback in (*self._global_callbacks.items(), *self._local_callbacks.items()):
                 self._monitoring.register_callback(self._tool_id, event, callback)
-            self._monitoring.set_events(self._tool_id, functools.reduce(operator.or_, self._callbacks))
+            self._monitoring.set_events(self._tool_id, functools.reduce(operator.or_, self._global_callbacks))
         except BaseException:
             self.stop()
             raise
 
     def _on_start(self, code: CodeType, offset: int) -> object:
-        current = self._current
-        if current is not None:
-            current[id(code)] = code
+        if code.co_name == '<module>':
+            self._open_load(code, sys._getframe(1).f_globals)
+        return self._on_resume(code, offset)
+
+    def _on_resume(self, code: CodeType, offset: int) -> object:
+        load = self._loads.innermost()
+        codes = self._current if load is None else load.codes
+        if codes is not None:
+            codes[id(code)] = code
         return self._disable
 
     def _on_throw(self, code: CodeType, offset: int, exception: BaseException) -> None:
         """Never returns DISABLE: PY_THROW cannot be disabled, and asking raises ValueError into the
         monitored code (the test's own ``close()`` or ``cancel()``) and removes the callback."""
-        self._on_start(code, offset)
+        self._on_resume(code, offset)
+
+    def _on_return(self, code: CodeType, offset: int, value: object) -> None:
+        self._end_load(code)
+
+    def _on_unwind(self, code: CodeType, offset: int, exception: BaseException) -> None:
+        """Never returns DISABLE, as PY_UNWIND cannot be disabled either (see ``_on_throw``)."""
+        self._end_load(code)
+
+    def _open_load(self, code: CodeType, namespace: Mapping[str, Any]) -> None:
+        """A module body run with a spec, other than the script's, is an import."""
+        if namespace.get('__spec__') is None or namespace.get('__name__') == '__main__':
+            return
+        path = self._first_party.repo_path(code.co_filename)
+        if path is None:
+            return
+        self._loads.push(_Load(code, _FirstPartyFile(path, code.co_filename), self._triggered_in()))
+        events = self._monitoring.get_local_events(self._tool_id, code)
+        self._monitoring.set_local_events(self._tool_id, code, events | self._load_end)
+        self._monitoring.restart_events()
+
+    def _end_load(self, code: CodeType) -> None:
+        if self._loads.end(code):
+            events = self._monitoring.get_local_events(self._tool_id, code)
+            self._monitoring.set_local_events(self._tool_id, code, events & ~self._load_end)
+            self._monitoring.restart_events()
+
+    def _triggered_in(self) -> str:
+        item = self._item
+        return COLLECTION if item is None else item.nodeid
 
     @pytest.hookimpl(wrapper=True, tryfirst=True)
     def pytest_runtest_protocol(self, item: pytest.Item, nextitem: pytest.Item | None) -> Generator[None, object, object]:
@@ -211,6 +286,10 @@ class Observer:
             MappingProxyType({work: self._functions(codes) for work, codes in open_item.fixtures.items()}),
         )
 
+    def _freeze_load(self, load: _Load) -> LoadRecord:
+        owner = ModuleOwner(load.owner.path, None)
+        return LoadRecord(owner, load.triggered_in, _NOT_A_WORKER, self._functions(load.codes), ())
+
     def _functions(self, codes: _Codes) -> frozenset[FunctionId]:
         named = (self._first_party.function(code) for code in codes.copy().values())
         return frozenset(function for function in named if function is not None)
@@ -244,6 +323,56 @@ class _OpenItem:
 
     def tearing_down(self, fixturedef: pytest.FixtureDef[Any]) -> bool:
         return self._stack[-1].teardown_of is fixturedef
+
+
+@dataclass(frozen=True)
+class _FirstPartyFile:
+    path: str
+    filename: str
+
+
+@dataclass(frozen=True, eq=False)
+class _Load:
+    """A module load while its body runs: the body, its owner, and what the loading thread ran."""
+
+    code: CodeType
+    owner: _FirstPartyFile
+    triggered_in: str
+    codes: _Codes = field(default_factory=dict)
+
+
+class _Loads:
+    """Which load, if any, the calling thread's work belongs to: the loads open on each thread,
+    innermost last, and those finished since the last take, in the order they finished."""
+
+    def __init__(self) -> None:
+        self._open: dict[int, list[_Load]] = {}
+        self._finished: list[_Load] = []
+
+    def innermost(self) -> _Load | None:
+        stack = self._open.get(threading.get_ident())
+        return None if stack is None else stack[-1]
+
+    def push(self, load: _Load) -> None:
+        self._open.setdefault(threading.get_ident(), []).append(load)
+
+    def end(self, code: CodeType) -> bool:
+        """Ends this thread's innermost load when *code* is its body."""
+        thread = threading.get_ident()
+        stack = self._open.get(thread)
+        if stack is None or stack[-1].code is not code:
+            return False
+        self._finished.append(stack.pop())
+        if not stack:
+            del self._open[thread]
+        return True
+
+    def take(self) -> list[_Load]:
+        finished, self._finished = self._finished, []
+        return finished
+
+    def still_open(self) -> list[_Load]:
+        return [load for stack in tuple(self._open.values()) for load in tuple(stack)]
 
 
 def _work(fixturedef: pytest.FixtureDef[Any], phase: Phase) -> FixtureWork:
@@ -283,11 +412,13 @@ class _FirstParty:
     def function(self, code: CodeType) -> FunctionId | None:
         key = (code.co_filename, code.co_qualname, code.co_firstlineno)
         if key not in self._functions:
-            path = self._repo_path(os.path.normpath(code.co_filename))
+            path = self.repo_path(code.co_filename)
             self._functions[key] = None if path is None else FunctionId(path, code.co_qualname, code.co_firstlineno)
         return self._functions[key]
 
-    def _repo_path(self, filename: str) -> str | None:
+    def repo_path(self, filename: str) -> str | None:
+        """*filename*'s repository-relative POSIX path when the file is first-party, else None."""
+        filename = os.path.normpath(filename)
         if filename == self._own or any(_within(filename, install) for install in self._installs):
             return None
         for root in self._roots:
