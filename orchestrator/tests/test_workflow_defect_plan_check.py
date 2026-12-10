@@ -140,12 +140,16 @@ def _make(
     config.lock_depth = 2
     config.project_root = tmp_path / 'proj'
     config.defect_tests = DefectTestsConfig(mode=mode)
+    config.revalidation_skip_enabled = False
+    config.plan_text_fp_gate_enabled = False
 
     scheduler = FakeScheduler()
     scheduler.task_data[TASK_ID] = copy.deepcopy(task)
 
     git_ops = MagicMock()
     git_ops.get_main_sha = AsyncMock(return_value='currentmain')
+    git_ops.is_ancestor_checked = AsyncMock(return_value=True)
+    git_ops.get_changed_files = AsyncMock(return_value=[])
 
     escalation_queue = MagicMock()
     escalation_queue.get_by_task = MagicMock(return_value=[])
@@ -153,6 +157,7 @@ def _make(
     briefing = MagicMock()
     briefing.build_architect_prompt = AsyncMock(return_value='ARCHITECT PROMPT')
     briefing.build_defect_plan_repair_prompt = AsyncMock(return_value='DEFECT REPAIR PROMPT')
+    briefing.build_revalidation_prompt = AsyncMock(return_value='REVALIDATION PROMPT')
 
     events = EventStore(tmp_path / 'events.db', 'run-1')
     wf = TaskWorkflow(
@@ -405,6 +410,99 @@ class TestRevalidationSkipSite:
         assert [(record['site'], record['action']) for record in f.plan_checks()] == [
             ('revalidation_skip', 'proceed'),
         ]
+
+
+_DONE_COMMIT = 'd0' * 20
+
+
+def _stamped_plan_with_done_step(artifacts: TaskArtifacts) -> dict[str, Any]:
+    """A prior session's stamped plan whose test step-1 is done; it misses REF, as the revalidation branch receives it."""
+    _write_plan(artifacts)
+    plan = artifacts.read_plan()
+    plan['steps'][0] = {**plan['steps'][0], 'status': 'done', 'commit': _DONE_COMMIT}
+    artifacts.write_plan(plan)
+    artifacts.stamp_plan_provenance('prior-session', task_text_fp='tfp:prior', base_commit='oldbase')
+    return artifacts.read_plan()
+
+
+def _keep_plan(_artifacts: TaskArtifacts) -> None:
+    """A revalidation pass that leaves plan.json as it is."""
+
+
+def _rewrite_keeping_done_step(artifacts: TaskArtifacts) -> None:
+    """A revalidation pass or repair that keeps done step-1, still misses REF, and rewords step-2."""
+    plan = artifacts.read_plan()
+    plan['steps'][1] = {**plan['steps'][1], 'description': 'fix the farewell'}
+    plan['_finalized_at'] = _REPAIR_CONFIRMED_AT
+    artifacts.write_plan(plan)
+
+
+def _remedy_restoring_done_step(artifacts: TaskArtifacts) -> None:
+    """A β remedy pass: done step-1 back, then a pending test reproducing REF, then the pending impl step."""
+    plan = artifacts.read_plan()
+    reproducing, fix = plan['steps']
+    plan['steps'] = [
+        {**reproducing, 'id': 'step-1', 'reproduces': [], 'status': 'done', 'commit': _DONE_COMMIT},
+        {**reproducing, 'id': 'step-3'},
+        fix,
+    ]
+    artifacts.write_plan(plan)
+
+
+@pytest.mark.asyncio
+class TestRevalidationPlanSite:
+    """``_plan()`` down the revalidation branch in enforce: the defect repair is held to β and the prerequisite check."""
+
+    async def test_a_repair_dropping_the_done_step_is_refused_by_beta(self, tmp_path: Path):
+        f = _make(
+            tmp_path, DefectTestsMode.ENFORCE,
+            architects=[_keep_plan, _repair_reproducing, _repair_reproducing],
+        )
+        before = _stamped_plan_with_done_step(f.artifacts)
+
+        assert await f.wf._plan() is WorkflowOutcome.BLOCKED
+
+        refusals = [
+            row['data'] for row in f.events.fetch_events_by_type(EventType.done_step_integrity_refused)
+        ]
+        assert len(refusals) == 1
+        assert refusals[0]['undisposed_drops'] == [{'step_id': 'step-1', 'commit': _DONE_COMMIT}]
+        assert f.artifacts.read_plan() == before
+        assert not f.artifacts.is_plan_locked()
+        assert f.invoke.await_count == 3
+        assert f.artifacts.get_defect_plan_repairs_total() == 1
+        assert [record['action'] for record in f.plan_checks()] == ['repair']
+
+    async def test_a_beta_remedy_keeping_the_reproduction_is_checked_again_and_proceeds(self, tmp_path: Path):
+        f = _make(
+            tmp_path, DefectTestsMode.ENFORCE,
+            architects=[_keep_plan, _repair_reproducing, _remedy_restoring_done_step],
+        )
+        _stamped_plan_with_done_step(f.artifacts)
+
+        assert await f.wf._plan() is WorkflowOutcome.PLANNED
+
+        step_1 = f.artifacts.read_plan()['steps'][0]
+        assert (step_1['id'], step_1['status'], step_1['commit']) == ('step-1', 'done', _DONE_COMMIT)
+        assert f.invoke.await_count == 3
+        assert [record['action'] for record in f.plan_checks()] == ['repair', 'proceed']
+
+    async def test_a_gate_block_restores_the_pre_revision_plan(self, tmp_path: Path):
+        f = _make(
+            tmp_path, DefectTestsMode.ENFORCE,
+            architects=[_rewrite_keeping_done_step, _rewrite_keeping_done_step],
+        )
+        before = _stamped_plan_with_done_step(f.artifacts)
+
+        assert await f.wf._plan() is WorkflowOutcome.BLOCKED
+
+        f.mark_blocked.assert_awaited_once()
+        checks = f.plan_checks()
+        assert [(record['site'], record['action']) for record in checks] == [('plan', 'repair'), ('plan', 'block')]
+        assert json.loads(f.mark_blocked.await_args.kwargs['detail']) == checks[-1]
+        assert f.artifacts.read_plan() == before
+        assert not f.artifacts.is_plan_locked()
+        assert f.invoke.await_count == 2
 
 
 _SIMPLE = {'complexity': 'simple'}
