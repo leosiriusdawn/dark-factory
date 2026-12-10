@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 from _import_closure import SRC, modules_loaded_by_importing
 
-from fused_memory.services.orchestrator_detector import (
+from fused_memory.utils.orchestrator_detector import (
     is_orchestrator_live_for,
     is_orchestrator_lock_held,
 )

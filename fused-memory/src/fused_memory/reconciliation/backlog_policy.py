@@ -6,7 +6,7 @@ policy routes to one of two outcomes:
 
 * **Orchestrator holds its project flock** (some process holds
   ``<project_root>/data/orchestrator/orchestrator.lock``; see
-  ``fused_memory/services/orchestrator_detector.py``'s module docstring for
+  ``fused_memory/utils/orchestrator_detector.py``'s module docstring for
   why the flock, not the PID probe, gates filing) → file an L1 escalation under
   ``<project_root>/data/escalations/`` through
   ``escalation.dedupe.submit_or_dedupe``. A tick that finds the condition
@@ -38,7 +38,7 @@ from urllib.parse import quote
 from shared.project_layout import escalation_queue_dir
 from shared.safe_io import atomic_write_text
 
-from fused_memory.services.orchestrator_detector import is_orchestrator_lock_held
+from fused_memory.utils.orchestrator_detector import is_orchestrator_lock_held
 
 if TYPE_CHECKING:
     from fused_memory.recon_state.event_buffer import EventBuffer

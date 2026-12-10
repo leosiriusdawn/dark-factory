@@ -38,7 +38,7 @@ from fused_memory.services.live_workflow_detector import (
     read_corroboration_inputs,
     worktree_index_kwargs,
 )
-from fused_memory.services.orchestrator_detector import is_orchestrator_live_for
+from fused_memory.utils.orchestrator_detector import is_orchestrator_live_for
 
 logger = logging.getLogger(__name__)
 

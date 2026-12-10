@@ -37,7 +37,7 @@ from fused_memory.reconciliation.reconciler_escalation import (
     file_reconciler_l1,
 )
 from fused_memory.reconciliation.write_outcome import WriteOutcome, journalled_write
-from fused_memory.services.orchestrator_detector import is_orchestrator_live_for
+from fused_memory.utils.orchestrator_detector import is_orchestrator_live_for
 
 __all__ = [
     'BACKSTOP_AGENT_ID',

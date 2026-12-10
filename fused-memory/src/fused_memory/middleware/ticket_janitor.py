@@ -36,7 +36,7 @@ Routing parallels :mod:`curator_escalator`:
 
 * Each filing opens the project's :class:`EscalationQueue` inside its off-loop hop.
 * Orchestrator liveness via
-  ``fused_memory/services/orchestrator_detector.py::is_orchestrator_lock_held``.
+  ``fused_memory/utils/orchestrator_detector.py::is_orchestrator_lock_held``.
   No live orchestrator → log + retry on the next tick (failures stay flagged
   until somebody runs).
 * Per-group rolling cooldown to prevent escalation storms when the curator
@@ -88,7 +88,7 @@ from fused_memory.middleware.curation_deferral import (
 )
 from fused_memory.middleware.ticket_store import DedupOutageFiling
 from fused_memory.models.scope import build_known_projects_map
-from fused_memory.services.orchestrator_detector import is_orchestrator_lock_held
+from fused_memory.utils.orchestrator_detector import is_orchestrator_lock_held
 
 if TYPE_CHECKING:
     from escalation.models import Escalation  # type: ignore[import-untyped]

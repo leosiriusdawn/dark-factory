@@ -135,8 +135,8 @@ from fused_memory.services.live_workflow_detector import (
     worktree_index_kwargs,
 )
 from fused_memory.services.memory_service import MemoryService
-from fused_memory.services.orchestrator_detector import is_orchestrator_lock_held
 from fused_memory.utils.async_utils import ThreadStartError, run_to_completion_in_thread
+from fused_memory.utils.orchestrator_detector import is_orchestrator_lock_held
 
 if TYPE_CHECKING:
     from shared.cost_store import CostStore

@@ -25,7 +25,7 @@ from fused_memory.reconciliation.backlog_policy import (
     _POLICY_ONLY_KEYS,
     BacklogPolicy,
 )
-from fused_memory.services.orchestrator_detector import (
+from fused_memory.utils.orchestrator_detector import (
     is_orchestrator_live_for,
     orchestrator_started_at,
 )

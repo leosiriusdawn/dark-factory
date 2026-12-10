@@ -219,7 +219,7 @@ from shared.task_statuses import ACTIVE, TaskStatus
 
 from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
 from fused_memory.mcp_tools.scheduler_state import read_scheduler_state_strict
-from fused_memory.services.orchestrator_detector import (
+from fused_memory.utils.orchestrator_detector import (
     is_orchestrator_live_for,
     orchestrator_started_at,
 )
