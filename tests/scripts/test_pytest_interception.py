@@ -107,6 +107,25 @@ class TestKindsAndFields:
         assert frame.f_code is sys._getframe().f_code
         assert spawns == []
 
+    def test_an_exec_of_an_open_descriptor_is_delivered_and_fails_as_it_does_unintercepted(self, tmp_path: Path) -> None:
+        def refusal() -> tuple[type[OSError], int | None]:
+            descriptor = os.open(tmp_path, os.O_RDONLY)
+            try:
+                with pytest.raises(OSError) as raised:
+                    os.execve(descriptor, ['program'], {})
+            finally:
+                os.close(descriptor)
+            return type(raised.value), raised.value.errno
+
+        unintercepted = refusal()
+        recorded: Recorded = []
+        with interception.listening({interception.Exec}, _recorder(recorded)):
+            intercepted = refusal()
+
+        assert intercepted == unintercepted
+        [call] = [call for call, _ in recorded]
+        assert isinstance(call, interception.Exec) and isinstance(call.path, int) and call.args == ('program',)
+
     def test_arguments_the_original_refuses_are_delivered_to_no_one(self) -> None:
         recorded: Recorded = []
         exists: Callable[..., bool] = os.path.exists

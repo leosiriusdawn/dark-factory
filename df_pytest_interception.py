@@ -63,9 +63,10 @@ class Fork:
 @dataclass(frozen=True)
 class Exec:
     """An ``os.execv``/``os.execve``, which replaces the process: delivered before the call, so
-    only a failed exec leaves a process to act on it."""
+    only a failed exec leaves a process to act on it. *path* is the open descriptor of an
+    ``os.execve`` given one (fexecve)."""
 
-    path: str
+    path: str | int
     args: tuple[str, ...]
 
 
@@ -214,7 +215,7 @@ def _fork(*_: Any, **__: Any) -> Fork:
 
 
 def _exec(path: Any, args: Any, *_: Any, **__: Any) -> Exec:
-    return Exec(os.fsdecode(path), tuple(os.fsdecode(arg) for arg in args))
+    return Exec(path if isinstance(path, int) else os.fsdecode(path), tuple(os.fsdecode(arg) for arg in args))
 
 
 def _connect(sock: socket.socket, address: Any) -> Connect:

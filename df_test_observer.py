@@ -775,8 +775,10 @@ def _untraced_route(call: interception.Call) -> tuple[ChildRoute, df_child_trace
     match call:
         case interception.Fork():
             return _untraced(ChildRoute.FORK, ())
-        case interception.Exec(args=args, path=path):
-            return _untraced(ChildRoute.EXEC, args or (path,))
+        case interception.Exec(args=(), path=str() as path):
+            return _untraced(ChildRoute.EXEC, (path,))
+        case interception.Exec(args=args):
+            return _untraced(ChildRoute.EXEC, args)
         case interception.Spawn(entry=entry, args=args) if entry in _SPAWN_ROUTES:
             return _untraced(_SPAWN_ROUTES[entry], (args,) if isinstance(args, str) else args)
         case _:
