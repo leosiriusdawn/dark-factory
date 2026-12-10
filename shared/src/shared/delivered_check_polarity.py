@@ -44,7 +44,10 @@ English or guessing at author intent from the check's NAME:
     time the file does not exist yet, so nothing matches and the check
     looks healthy), so it gets its own structural rule, read against the
     committed tree AND the task's declared ``metadata.files``, whose
-    remedy is the ``kind='path'`` check that says what was meant.
+    remedy is the ``kind='path'`` check that says what was meant. A grep
+    scoped to nothing but the declared file is only WARNed
+    (``filename_self_scoped``): a component or class that defines its own
+    name makes it a sound gate.
 
 Comment-only and self-referential matches are not separate gates: at
 authoring time they are sub-species of "a check that already matches",
@@ -1223,6 +1226,13 @@ def _declared_filename_finding(
     A pattern the splitter cannot parse is judged whole, and only when it
     carries no ``|`` at all. An arm ``compile_ere`` cannot read yields no
     finding, never a guess.
+
+    THE SELF-SCOPED CARVE-OUT (task 6035): when ``paths`` is non-empty and
+    every entry IS the declared file, the grep reads only that file for its
+    own name. That is sound for a component or class that defines the name
+    and unsound for a module or test file that never mentions it, and
+    nothing at authoring time tells the two apart, so it is a WARN
+    (``filename_self_scoped``), not a reject.
     """
     arms = top_level_arms(pattern)
     if arms is None:
@@ -1238,24 +1248,47 @@ def _declared_filename_finding(
         base = posixpath.basename(declared)
         names = (base, posixpath.splitext(base)[0])
         if all(any(m.fullmatch(n) for n in names) for m in matchers):
-            return CheckFinding(
-                check_name=name,
-                severity='reject',
-                code='filename_shaped',
-                message=(
-                    f'delivered_check {name!r} (expect=present, pattern {pattern!r}) is '
-                    f'the NAME of {declared!r}, a file this task declares, not a symbol '
-                    f'inside it. A grep over file CONTENTS cannot state that a file '
-                    f'exists: this check goes green only by the coincidence of some '
-                    f'file — its own docstring or usage text, an importer — mentioning '
-                    f"the name, and stays red if none does. If the capability IS that "
-                    f"file's existence, declare it as kind='path', expect='present', "
-                    f'paths=[{declared!r}]; otherwise assert a symbol defined INSIDE '
-                    f'the file (a class, function or constant the producer adds).'
-                ),
-                detail=(declared,),
-            )
+            if paths and all(scope == declared for scope in paths):
+                return _self_scoped_finding(name, pattern, declared)
+            return _declared_filename_reject(name, pattern, declared)
     return None
+
+
+def _declared_filename_reject(name: str, pattern: str, declared: str) -> CheckFinding:
+    return CheckFinding(
+        check_name=name,
+        severity='reject',
+        code='filename_shaped',
+        message=(
+            f'delivered_check {name!r} (expect=present, pattern {pattern!r}) is '
+            f'the NAME of {declared!r}, a file this task declares, not a symbol '
+            f'inside it. A grep over file CONTENTS cannot state that a file '
+            f'exists: this check goes green only by the coincidence of some '
+            f'file — its own docstring or usage text, an importer — mentioning '
+            f"the name, and stays red if none does. If the capability IS that "
+            f"file's existence, declare it as kind='path', expect='present', "
+            f'paths=[{declared!r}]; otherwise assert a symbol defined INSIDE '
+            f'the file (a class, function or constant the producer adds).'
+        ),
+        detail=(declared,),
+    )
+
+
+def _self_scoped_finding(name: str, pattern: str, declared: str) -> CheckFinding:
+    return CheckFinding(
+        check_name=name,
+        severity='warn',
+        code='filename_self_scoped',
+        message=(
+            f'delivered_check {name!r} (expect=present, pattern {pattern!r}): this '
+            f'grep reads only {declared!r} for its own name, so it goes green only '
+            f'if that file contains the name — true for a component or class that '
+            f'defines it, often false for a module or test file. Prefer the symbol '
+            f"the producer defines, or kind='path' if the capability is the file's "
+            f'existence. Reported, NOT blocking.'
+        ),
+        detail=(declared,),
+    )
 
 
 def _absent_overbroad_finding(
