@@ -34,7 +34,7 @@ from collections.abc import Callable, Generator, Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import CodeType, FrameType, MappingProxyType
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 
@@ -50,10 +50,7 @@ _Codes = dict[int, CodeType]
 #: Where a load happened when no item's protocol was open.
 COLLECTION = 'collection'
 #: Every kind of intercepted call that reaches outside the process's memory: all but a sleep.
-LOAD_ACCESS_KINDS: frozenset[type[interception.Call]] = frozenset({
-    interception.Read, interception.SourceLines, interception.Probe, interception.Stat, interception.Listing,
-    interception.Walk, interception.Spawn, interception.Fork, interception.Connect, interception.Bind,
-})
+LOAD_ACCESS_KINDS: frozenset[type[interception.Call]] = frozenset(get_args(interception.Call)) - {interception.Sleep}
 _NOT_A_WORKER = 'master'
 
 
