@@ -30,14 +30,27 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from shared.pidfd import pidfd_open
 from shared.proc_group import pid_running
+from shared.testing_own_time import (
+    OwnTimeExceeded,
+    WallLimitExceeded,
+    exited_unreaped,
+    wait_on_own_time,
+)
 
 _ORCHESTRATOR_SRC = Path(__file__).resolve().parent.parent / 'src'
+
+# A backstop for an orphan reparented to the user manager, whose own time is
+# unreadable: far below its 300 s life, so a scope that was never stopped
+# still fails the wait.
+PID_EXIT_BOUND_SECS = 20.0
+CHILD_OWN_TIME_BUDGET_SECS = 30.0
 
 
 @dataclass(frozen=True)
@@ -137,11 +150,34 @@ def orphan_command(pidfile: Path) -> str:
 
 
 def launch_scope(unit: str, command: str) -> None:
-    """Run *command* inside a fake scope named *unit*, as verify.py's _run_cmd does."""
-    subprocess.run(
+    """Run *command* to its exit inside a fake scope named *unit*, as verify.py's _run_cmd does."""
+    child = subprocess.Popen(
         ['systemd-run', '--user', '--scope', f'--unit={unit}', '/bin/bash', '-c', command],
-        start_new_session=True, check=True, timeout=30,
+        start_new_session=True,
     )
+    try:
+        wait_on_own_time(
+            child.pid, lambda: exited_unreaped(child.pid), budget=CHILD_OWN_TIME_BUDGET_SECS,
+        )
+    except (OwnTimeExceeded, WallLimitExceeded):
+        child.kill()
+        child.wait()
+        raise
+    returncode = child.wait()
+    if returncode != 0:
+        pytest.fail(f'launching scope {unit} exited {returncode}')
+
+
+def read_pidfile(path: Path) -> int:
+    """The pid a synchronous writer already put in *path*: one read, no wait."""
+    try:
+        held = path.read_text()
+    except OSError as exc:
+        pytest.fail(f'{path} held no pid: {exc}')
+    try:
+        return int(held.strip())
+    except ValueError:
+        pytest.fail(f'{path} held no pid: {held!r}')
 
 
 def wait_for_pidfile(path: Path, timeout: float = 30.0) -> int:
@@ -153,14 +189,20 @@ def wait_for_pidfile(path: Path, timeout: float = 30.0) -> int:
     pytest.fail(f'{path} held no pid within {timeout}s')
 
 
-def wait_pid_gone(pid: int, timeout: float = 10.0) -> bool:
-    """True once *pid* is no longer running (a zombie counts as gone)."""
-    deadline = time.monotonic() + timeout
-    while pid_running(pid):
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(0.05)
-    return True
+def wait_pid_gone(pid: int, timeout: float = PID_EXIT_BOUND_SECS) -> bool:
+    """True once *pid* has exited (a zombie counts as gone); False at *timeout*.
+
+    *pid* need not be this process's child: its pidfd polls readable on exit.
+    """
+    try:
+        pidfd = pidfd_open(pid)
+    except ProcessLookupError:
+        return True
+    try:
+        readable, _, _ = select.select([pidfd], [], [], timeout)
+    finally:
+        os.close(pidfd)
+    return bool(readable)
 
 
 def kill_if_alive(pid: int | None) -> None:
@@ -180,7 +222,7 @@ unit = f'df-verify-t7805-{uuid.uuid4().hex[:12]}.scope'
 run.record(unit)
 subprocess.run(
     ['systemd-run', '--user', '--scope', f'--unit={unit}', '/bin/bash', '-c', command],
-    start_new_session=True, check=True, timeout=30,
+    start_new_session=True, check=True,
 )
 int(Path(pidfile).read_text())
 print('READY', unit, flush=True)
@@ -212,18 +254,62 @@ def start_scope_owner(
     )
 
 
-def read_ready_unit(owner: subprocess.Popen[str], timeout: float = 30.0) -> str:
+def read_ready_unit(owner: subprocess.Popen[str]) -> str:
     """The unit a :func:`start_scope_owner` process reports once its orphan is up."""
-    assert owner.stdout is not None
-    ready, _, _ = select.select([owner.stdout], [], [], timeout)
-    line = owner.stdout.readline() if ready else ''
+    stdout = owner.stdout
+    assert stdout is not None
+
+    def has_output() -> bool:
+        readable, _, _ = select.select([stdout], [], [], 0)
+        return bool(readable)
+
+    line = ''
+    with contextlib.suppress(OwnTimeExceeded, WallLimitExceeded):
+        wait_on_own_time(
+            owner.pid, lambda: has_output() or exited_unreaped(owner.pid),
+            budget=CHILD_OWN_TIME_BUDGET_SECS,
+        )
+        if has_output():
+            line = stdout.readline()
     if not line.startswith('READY '):
-        owner.kill()
-        _, stderr = owner.communicate(timeout=10)
+        stderr = sigkill_owner(owner)
         pytest.fail(f'scope owner never got ready (line={line!r}): {stderr[-2000:]}')
     return line.split()[1]
 
 
-def sigkill_owner(owner: subprocess.Popen[str]) -> None:
-    owner.kill()
-    owner.communicate(timeout=10)
+def _end_owner(owner: subprocess.Popen[str], end: Callable[[], None]) -> tuple[int, str]:
+    """End *owner* by *end*, wait out its exit on its own time, and reap it.
+
+    Safe on an owner already reaped. Nothing but the owner holds its stdout
+    and stderr (its orphan's are /dev/null), so the reap needs no timeout.
+    """
+    end()
+    if owner.returncode is None:
+        try:
+            wait_on_own_time(
+                owner.pid, lambda: exited_unreaped(owner.pid), budget=CHILD_OWN_TIME_BUDGET_SECS,
+            )
+        except (OwnTimeExceeded, WallLimitExceeded) as exceeded:
+            owner.kill()
+            _, stderr = owner.communicate()
+            pytest.fail(f'scope owner {owner.pid} did not exit: {exceeded}; {stderr[-2000:]}')
+    _, stderr = owner.communicate()
+    return owner.returncode, stderr
+
+
+def _close_stdin(owner: subprocess.Popen[str]) -> None:
+    if owner.stdin is not None:
+        with contextlib.suppress(OSError):
+            owner.stdin.close()
+
+
+def sigkill_owner(owner: subprocess.Popen[str]) -> str:
+    """SIGKILL *owner* (a dead run) and reap it; its stderr."""
+    _, stderr = _end_owner(owner, owner.kill)
+    return stderr
+
+
+def hang_up_owner(owner: subprocess.Popen[str]) -> int:
+    """Close *owner*'s stdin so it closes its run normally, and reap it; its exit code."""
+    returncode, _ = _end_owner(owner, lambda: _close_stdin(owner))
+    return returncode
