@@ -308,32 +308,21 @@ class TestCascadeMemberLivenessFork:
             for r in caplog.records
         ), "Expected a DEBUG record naming the live claimant as the reason for the skip"
 
-    async def test_is_actively_held_alone_suppresses_the_flip(
-        self, harness: Harness, caplog
+    async def test_an_in_memory_hold_alone_does_not_suppress_the_flip(
+        self, harness: Harness
     ):
-        """The in-memory signal is consulted FIRST and is sufficient on its own.
-
-        Mirrors ``TaskGroundTruth._resolve_live_claimant``'s priority order: a
-        workflow can hold the slot and the module locks before it has stamped
-        a claimant row, which a DB-only oracle reads as stranded.
-        """
+        """Liveness is the row alone (task 13140): an in-memory hold with no
+        row claimant is stranded to this gate, as it is to the dispatch gate
+        and the stranded sweep.  The claimant lease puts every real hold on
+        the row; the fresh-heartbeat test above is the live counterpart."""
         esc = _esc(task_id='3438')
         _wire(harness, _row('in-progress', claimant=None, heartbeat=None))
-        # Drive the REAL accessor (wired by wire_scheduler_liveness_mock) via
-        # the state it folds, rather than stubbing its return value: that way
-        # this pins `is_actively_held`'s own dispatched-set semantics, not a
-        # mock's.  The row itself stays claimant-free, so the DB oracle alone
-        # would say "stranded" — only the in-memory signal can withhold this.
         harness.scheduler._dispatched.add('3438')  # type: ignore[attr-defined]
+        assert harness.scheduler.is_actively_held('3438')
 
-        with caplog.at_level(logging.DEBUG):
-            await _drive(harness, esc)
+        await _drive(harness, esc)
 
-        _status_writes(harness).assert_not_awaited()
-        assert any(
-            r.levelno == logging.DEBUG and 'live claimant' in r.getMessage()
-            for r in caplog.records
-        ), 'Expected the live-claimant DEBUG skip, not some other early return'
+        _status_writes(harness).assert_awaited_once_with('3438', _resume_target(esc))
 
     async def test_blocked_with_no_claimant_still_flips(self, harness: Harness):
         """[regression] Today's behaviour for the ordinary blocked orphan is
