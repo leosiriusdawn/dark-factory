@@ -27,7 +27,7 @@ DECLARE_DEFECT_TOOL = 'declare_defect'
 RECORD_DEFECT_OUTCOME_TOOL = 'record_defect_outcome'
 
 #: The ``event`` a refused or undeliverable defect-record write is logged under.
-DEFECT_WRITE_FAILED_FACT = 'review_defect_write_failed'
+DEFECT_WRITE_FAILED_FACT = 'defect_record_write_failed'
 
 DefectRecordEvent = Declare | DeclareClosure | DeclareRetirement | Sighting | Proof | Rule
 DefectToolDispatch = Callable[[str, dict], Awaitable[dict]]
