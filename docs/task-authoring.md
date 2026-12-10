@@ -2495,18 +2495,24 @@ chokepoints (`sqlite_task_backend.py::stamp_pending_since`, reached from
 `add_task`, `set_task_status` and `set_status_and_stamp_audit`) on a
 `* -> pending` landing, and read by the orchestrator scheduler's age term
 through `orchestrator/src/orchestrator/pending_age.py::read_pending_age`.
-`pending_since_backfilled` is written only by the one-shot v4 ->
-v5 migration, marking the rows it anchored from `updated_at` so that
-population stays countable.
+`pending_since_backfilled` is written only by the one-shot task-store
+back-fills (schema v4 -> v5 and v6 -> v7), marking the rows they anchored from
+`updated_at` so that population stays countable.
 
 The strip is a write-**authority** rule, not a schema rule: the anchor is the
 scheduler's input, so a caller able to write it could price its own dispatch
 and jump the queue permanently. It is enforced at every caller -> store
 boundary from one implementation,
-`sqlite_task_backend.py::strip_machine_authored_metadata`. Note that
-`update_task(metadata_mode='replace')` still drops a stored anchor along with
-the rest of the blob — fail-safe, since the row then reads as anchorless
-(age 0) rather than pre-aged.
+`sqlite_task_backend.py::strip_machine_authored_metadata`. The rule runs both
+ways: a caller can neither write nor remove a machine-authored key, so
+`update_task(metadata_mode='replace')` carries the stored `pending_since` and
+`pending_since_backfilled` across. The pending rows a replace dropped them from
+before this fix were re-anchored from `updated_at` by the one-shot v6 -> v7
+back-fill (task 13268), and carry `pending_since_backfilled`.
+
+The two whole-blob writers that carry the keys are `rewrite_audit_trail` and
+`update_task` replace, both through
+`sqlite_task_backend.py::carry_machine_authored_metadata`.
 
 Two unrelated curators appear in this list, and the prefixes keep them
 apart: `curator_action` / `curator_justification` / `combined_at` are
