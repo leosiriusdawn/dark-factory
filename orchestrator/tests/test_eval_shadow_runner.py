@@ -49,7 +49,7 @@ from orchestrator.evals.shadow_runner import (
 from orchestrator.evals.snapshots import create_eval_worktree, eval_worktree_root
 from orchestrator.run_store import ShadowCell
 from orchestrator.shadow_eval import CellRequest, RunEnd, ShadowRunner
-from orchestrator.shadow_types import CostBasis, ShadowCellState, ShadowShape
+from orchestrator.shadow_types import CostBasis, ShadowCellState, ShadowShape, ShadowSubject
 
 pytestmark = pytest.mark.medium
 
@@ -88,6 +88,7 @@ def _cell(
         configured_model=candidate.model,
         opened_at=_OPENED_AT,
         settle_deadline=_OPENED_AT + timedelta(hours=48),
+        escalation_id='esc-4242-1' if shape.subject is ShadowSubject.L0 else None,
     )
 
 

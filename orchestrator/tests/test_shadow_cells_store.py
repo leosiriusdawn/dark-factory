@@ -9,13 +9,15 @@ from pathlib import Path
 
 import pytest
 
-from orchestrator.run_store import RunStore, ShadowCell
+from orchestrator.run_store import CellChange, RunStore, ShadowCell, ShadowCellQuery
+from orchestrator.shadow_scoring import ShadowReference
 from orchestrator.shadow_types import (
     CostBasis,
     PlanSource,
     ReferenceKind,
     ShadowCellState,
     ShadowShape,
+    ShadowSubject,
 )
 
 _OPENED_AT = datetime(2026, 10, 19, 12, 0, tzinfo=UTC)
@@ -435,3 +437,205 @@ class TestShadowCellsSchemaRedundancy:
         assert '01JRAW' in message
         assert 'shape' in message
         assert 'reviewer' in message
+
+
+_ESCALATION_ID = 'esc-5382-1'
+_SETTLED = {
+    **_RAN,
+    'state': ShadowCellState.SETTLED,
+    'settled_at': _OPENED_AT + timedelta(hours=2),
+}
+
+
+def _steward_cell(**overrides) -> ShadowCell:
+    fields = {
+        'cell_id': '01JSTEWARDAAAAAAAAAAAAAAAA',
+        'shape': ShadowShape.STEWARD,
+        'candidate': 'resume',
+        'incumbent': 'fresh_per_l0',
+        'escalation_id': _ESCALATION_ID,
+    }
+    fields.update(overrides)
+    return _cell(**fields)
+
+
+class TestShadowCellSubjectInvariant:
+    """A cell carries an escalation key iff it shadows an L0, and settles in its subject's kinds."""
+
+    def test_a_steward_cell_keyed_by_its_l0_constructs(self):
+        assert _steward_cell().escalation_id == _ESCALATION_ID
+
+    def test_a_phase_cell_defaults_to_no_escalation_key(self):
+        assert _cell().escalation_id is None
+
+    @pytest.mark.parametrize('escalation_id', [None, '', '   '], ids=['none', 'empty', 'blank'])
+    def test_a_steward_cell_without_an_escalation_key_is_refused(self, escalation_id):
+        with pytest.raises(ValueError) as excinfo:
+            _steward_cell(escalation_id=escalation_id)
+        message = str(excinfo.value)
+        assert 'escalation_id' in message
+        assert repr(escalation_id) in message
+
+    @pytest.mark.parametrize(
+        'shape', [s for s in ShadowShape if s.subject is ShadowSubject.PHASE], ids=lambda s: s.value,
+    )
+    def test_a_phase_cell_carrying_an_escalation_key_is_refused(self, shape):
+        with pytest.raises(ValueError) as excinfo:
+            _cell(shape=shape, escalation_id=_ESCALATION_ID)
+        message = str(excinfo.value)
+        assert 'escalation_id' in message
+        assert repr(_ESCALATION_ID) in message
+
+    def test_a_steward_cell_settled_against_a_landing_is_refused(self):
+        with pytest.raises(ValueError, match='reference_kind'):
+            _steward_cell(**_SETTLED, reference_kind=ReferenceKind.LANDED, reference_sha='b' * 40)
+
+    def test_an_implementer_cell_settled_against_an_l0_kind_is_refused(self):
+        with pytest.raises(ValueError, match='reference_kind'):
+            _cell(**_SETTLED, reference_kind=ReferenceKind.L0_RESOLVED)
+
+    @pytest.mark.parametrize(
+        'kind', sorted(ShadowSubject.L0.reference_kinds), ids=lambda k: k.value,
+    )
+    def test_a_steward_cell_settles_against_each_l0_kind(self, kind):
+        assert _steward_cell(**_SETTLED, reference_kind=kind).reference_kind is kind
+
+
+class TestL0ReferenceCoherence:
+    """An l0 reference never carries a sha: ``carries_sha`` decides for every kind."""
+
+    @pytest.mark.parametrize(
+        'kind', sorted(ShadowSubject.L0.reference_kinds), ids=lambda k: k.value,
+    )
+    def test_a_settled_change_accepts_an_l0_kind_without_a_sha(self, kind):
+        change = CellChange(state=ShadowCellState.SETTLED, at=_OPENED_AT, reference_kind=kind)
+        assert change.reference_kind is kind
+
+    @pytest.mark.parametrize(
+        'kind', sorted(ShadowSubject.L0.reference_kinds), ids=lambda k: k.value,
+    )
+    def test_a_settled_change_refuses_an_l0_kind_with_a_sha(self, kind):
+        with pytest.raises(ValueError, match='reference_sha'):
+            CellChange(
+                state=ShadowCellState.SETTLED, at=_OPENED_AT, reference_kind=kind,
+                reference_sha='b' * 40,
+            )
+
+    @pytest.mark.parametrize(
+        'kind', sorted(ShadowSubject.L0.reference_kinds), ids=lambda k: k.value,
+    )
+    def test_a_scoring_reference_accepts_an_l0_kind_without_a_sha(self, kind):
+        assert ShadowReference(kind).sha is None
+
+    @pytest.mark.parametrize(
+        'kind', sorted(ShadowSubject.L0.reference_kinds), ids=lambda k: k.value,
+    )
+    def test_a_scoring_reference_refuses_an_l0_kind_with_a_sha(self, kind):
+        with pytest.raises(ValueError, match='sha'):
+            ShadowReference(kind, 'b' * 40)
+
+
+class TestPerL0Key:
+    """The unique key is (project, task, shape, candidate, escalation_id)."""
+
+    def test_two_l0s_of_one_task_each_get_a_cell(self, store):
+        store.insert_shadow_cell(_steward_cell())
+        store.insert_shadow_cell(_steward_cell(cell_id='01JSTEWARDBBBBBBBBBBBBBBBB', escalation_id='esc-5382-2'))
+        query = ShadowCellQuery(project_id='dark_factory', shape=ShadowShape.STEWARD)
+        assert {c.escalation_id for c in store.find_shadow_cells(query)} == {
+            _ESCALATION_ID, 'esc-5382-2',
+        }
+
+    def test_the_same_l0_twice_collides(self, store):
+        store.insert_shadow_cell(_steward_cell())
+        with pytest.raises(sqlite3.IntegrityError):
+            store.insert_shadow_cell(_steward_cell(cell_id='01JSTEWARDBBBBBBBBBBBBBBBB'))
+
+    def test_two_implementer_cells_of_one_task_still_collide(self, store):
+        store.insert_shadow_cell(_cell())
+        with pytest.raises(sqlite3.IntegrityError):
+            store.insert_shadow_cell(_cell(cell_id='01JCELLBBBBBBBBBBBBBBBBBBB'))
+
+    def test_a_query_by_escalation_id_reads_only_that_l0s_cells(self, store):
+        store.insert_shadow_cell(_cell())
+        store.insert_shadow_cell(_steward_cell())
+        store.insert_shadow_cell(_steward_cell(cell_id='01JSTEWARDBBBBBBBBBBBBBBBB', escalation_id='esc-5382-2'))
+
+        found = store.find_shadow_cells(
+            ShadowCellQuery(project_id='dark_factory', escalation_id='esc-5382-2'),
+        )
+
+        assert [c.cell_id for c in found] == ['01JSTEWARDBBBBBBBBBBBBBBBB']
+        assert len(store.find_shadow_cells(ShadowCellQuery(project_id='dark_factory'))) == 3
+
+
+_PRE_5820_COLUMNS = tuple(
+    f.name for f in dataclasses.fields(ShadowCell) if f.name != 'escalation_id'
+)
+
+
+def _pre_5820_runs_db(db_path: Path) -> None:
+    """A runs.db whose shadow_cells predates task 5820: no escalation key, the triple index."""
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(f'CREATE TABLE shadow_cells ({", ".join(_PRE_5820_COLUMNS)})')
+        conn.execute(
+            'CREATE UNIQUE INDEX idx_shadow_cells_one_per_triple '
+            'ON shadow_cells(project_id, task_id, shape, candidate)'
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    _raw_insert(db_path)
+
+
+def _index_names(db_path: Path) -> set[str]:
+    conn = sqlite3.connect(db_path)
+    try:
+        return {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'shadow_cells'"
+            )
+        }
+    finally:
+        conn.close()
+
+
+class TestEscalationKeyMigration:
+    """A pre-5820 runs.db gains the escalation key and trades the triple index for the per-L0 key."""
+
+    def test_the_old_row_reads_no_escalation_key(self, db_path):
+        _pre_5820_runs_db(db_path)
+        RunStore(db_path)
+        assert dict(_raw_row(db_path, '01JRAW')).get('escalation_id', 'absent') is None
+
+    def test_the_triple_index_gives_way_to_the_per_l0_key(self, db_path):
+        _pre_5820_runs_db(db_path)
+        RunStore(db_path)
+        indexes = _index_names(db_path)
+        assert 'idx_shadow_cells_one_per_triple' not in indexes
+        assert 'idx_shadow_cells_one_per_key' in indexes
+
+    def test_the_migrated_db_admits_two_l0_cells_of_one_task(self, db_path):
+        _pre_5820_runs_db(db_path)
+        store = RunStore(db_path)
+        store.insert_shadow_cell(_steward_cell())
+        store.insert_shadow_cell(_steward_cell(cell_id='01JSTEWARDBBBBBBBBBBBBBBBB', escalation_id='esc-5382-2'))
+        assert len(store.find_shadow_cells(ShadowCellQuery(project_id='dark_factory', task_id='5382'))) == 3
+
+    def test_reopening_the_migrated_db_never_recreates_the_triple_index(self, db_path):
+        _pre_5820_runs_db(db_path)
+        store = RunStore(db_path)
+        store.insert_shadow_cell(_steward_cell())
+        store.insert_shadow_cell(_steward_cell(cell_id='01JSTEWARDBBBBBBBBBBBBBBBB', escalation_id='esc-5382-2'))
+
+        RunStore(db_path)
+        RunStore(db_path)
+
+        assert 'idx_shadow_cells_one_per_triple' not in _index_names(db_path)
+
+    def test_a_fresh_db_carries_only_the_per_l0_key(self, store, db_path):
+        indexes = _index_names(db_path)
+        assert 'idx_shadow_cells_one_per_key' in indexes
+        assert 'idx_shadow_cells_one_per_triple' not in indexes
