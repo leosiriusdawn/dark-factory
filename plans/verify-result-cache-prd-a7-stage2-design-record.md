@@ -398,3 +398,45 @@ sixth) and of the schedule plan's section 14 (the seventh), the pair before them
 daily recording pass, and the reviewers' findings on both pairs. **They have known defects:** section 4 lists them. They are a starting text, not a design to build
 from. The design decisions their author made without a ruling are listed in the dispositions file kept
 with them (`revision5-dispositions.md`).
+
+## 8. The audit: is it retired once the cache is stable? (added 2026-12-10)
+
+Leo asked on 2026-12-10: "Is the audit intrinsic to the design that we're settling on? Is there any plan
+for retiring it once we've stabilized the cache?" He then ruled it off, with only what stage 1's
+observation needs pre-authorised (plan section A7.21). Stage 1 turned out not to need the audit: its
+observed pass is its own command. So the audit is off, no plan brings it back, and stage 2 must decide
+whether anything like it returns. Everything below is the lead's analysis, not a ruling.
+
+**What it cost.** One pass is every module's whole suite, about 3.7 CPU-hours. Run on every lane pass it
+came to about 5.3 passes a day in the week to 2026-12-10, with 58% of the week inside a pass.
+
+**What it did.**
+
+- Its stated job: re-run everything uncached, so that a wrongly replayed result shows as a red, and feed
+  the kill switch. Nothing replays, so this caught nothing.
+- A by-product: full-suite runs on main at idle priority, from which the lane filed flaky-test and
+  red-test tasks. That stopped on 2026-12-10. Merge verifies still meet a red main.
+- A baseline: a plain full-suite time on the lane, which the rotating schedule's replay comparison and
+  stage 1's cost-of-observing figure both used.
+
+**Where something like it would be needed.**
+
+- Whole-module, lint and type replay, the levels above the per-test level: the plan that turns any of them
+  `on` must say what audits them. A test of the committed config now refuses `on` while the audit entry is
+  disabled.
+- Per-test replay beside the rotating schedule does not need it: the schedule's own turns re-run each test
+  file within a bound of landings, and that plan's decision D11 calls the audit a second detector, not a
+  requirement.
+- Recording: stage 1 observes in its own daily pass. If recording moves into the test's own run on a cache
+  miss (Leo's question of 2026-12-08, section 2), even that pass ends.
+
+**A candidate answer.** An audit that re-runs only what was replayed since its last pass, not everything.
+Its cost then follows the replay rate, is zero while nothing replays, and it still feeds the count of
+wrong replays that the stop rule of 0.5 per 100 landings reads.
+
+**What stage 2 must decide.** (1) What detects a wrong replay at each level that replays, and what that
+costs in CPU a day. (2) Whether the guard of 2026-12-10 (no `verify_cache` mode may be `on` while the
+audit entry is disabled) is kept, replaced by a narrower rule, or dropped with the audit. (3) Whether the
+lane should again find flaky and red tests from full runs, and by what means, or leave that to merge
+verifies. (4) Whether stage 1's daily observed pass continues once stage 2 has a home for recording.
+
