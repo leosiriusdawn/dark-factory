@@ -12,7 +12,7 @@ from shared.task_submit import SubmitFailed, parse_submit_task_result
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.evals.runner import _build_eval_scheduler, _StubMcpSession
-from orchestrator.scheduler import extract_rejection
+from orchestrator.tool_rejection import parse_rejection
 
 
 class TestStubMcpSessionSetTaskStatus:
@@ -102,7 +102,7 @@ class TestStubMcpSessionSetTaskClaimant:
         """set_task_claimant returns a well-formed, non-rejection envelope.
 
         The response must (a) be a correctly-shaped JSON-RPC envelope and
-        (b) parse to a clean payload so ``extract_rejection`` (the exact parse
+        (b) parse to a clean payload so ``parse_rejection`` (the exact parse
         the Scheduler applies to the response) returns None — i.e. the heartbeat
         is treated as success, not a rejection.
         """
@@ -122,9 +122,9 @@ class TestStubMcpSessionSetTaskClaimant:
         content = resp['result']['content']
         assert isinstance(content, list) and len(content) >= 1
         assert content[0]['type'] == 'text'
-        # The Scheduler parses this exact response with extract_rejection;
+        # The Scheduler parses this exact response with parse_rejection;
         # a clean payload (no 'error'/'success:False') must yield None.
-        assert extract_rejection(resp) is None
+        assert parse_rejection(resp) is None
 
     @pytest.mark.asyncio
     async def test_scheduler_set_task_claimant_logs_no_warning(self, caplog):
@@ -133,7 +133,7 @@ class TestStubMcpSessionSetTaskClaimant:
         Builds a production Scheduler wired to the stub via _build_eval_scheduler,
         then invokes the same status-untouching heartbeat path the eval loop runs
         every ~60s.  With the stub branch present, dispatch succeeds and
-        extract_rejection returns None, so no 'set_task_claimant'/'unknown tool'
+        parse_rejection returns None, so no 'set_task_claimant'/'unknown tool'
         WARNING is emitted (the B9 heartbeat-spam regression).
         """
         scheduler, _ = _build_eval_scheduler(

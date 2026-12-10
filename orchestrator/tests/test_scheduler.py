@@ -2088,7 +2088,7 @@ class TestUpdateTaskStructuredRejection:
     The old hand-rolled check read ``error_type`` off ``content`` (= ``result['result']``),
     but the field lives one level deeper under ``structuredContent``, so it was always
     ``None`` and a LockCharterViolation rejection was silently reported as success.
-    The fix delegates to ``extract_structured_rejection(result)`` which correctly
+    The fix delegates to ``parse_rejection(result)`` which correctly
     unwraps both the ``structuredContent`` and the text-block fallback.
     """
 
@@ -2108,7 +2108,7 @@ class TestUpdateTaskStructuredRejection:
         Exercises the exact wire shape returned by the production HTTP path:
         ``dispatch_tool`` returns ``{'result': {'structuredContent': {...}, 'content': [...]}}``.
         The old ``content.get('error_type')`` was always ``None`` here (nesting bug);
-        the fix passes the full ``result`` envelope to ``extract_structured_rejection``.
+        the fix passes the full ``result`` envelope to ``parse_rejection``.
         """
         import json
 
@@ -2140,7 +2140,7 @@ class TestUpdateTaskStructuredRejection:
     ):
         """Rejection in a text content block (no structuredContent) must return False.
 
-        Exercises the ``extract_structured_rejection`` text-block fallback — the helper
+        Exercises the ``parse_rejection`` text-block fallback — the helper
         parses the JSON text block when ``structuredContent`` is absent.
         """
         import json
@@ -2172,13 +2172,13 @@ class TestUpdateTaskStructuredRejection:
         ``sqlite_task_backend.update_task`` — ``{'id', 'message', 'updated', 'updated_task'}``.
         This is more than a proxy: it pins that no field in the real production envelope
         (``updated``, ``updated_task``, etc.) is accidentally treated as a rejection signal
-        by ``extract_structured_rejection``.
+        by ``parse_rejection``.
         """
         import json
 
         # Real structuredContent shape from sqlite_task_backend.update_task (line ~928):
         # {'id': task_id, 'message': 'Task <id> updated', 'updated': True, 'updated_task': ...}
-        # No 'error' / 'error_type' keys — extract_structured_rejection must return None.
+        # No 'error' / 'error_type' keys — parse_rejection must return None.
         success_payload = {
             'id': '1',
             'message': 'Task 1 updated',
@@ -4369,89 +4369,6 @@ class TestSetTaskStatusForwarding:
         await scheduler.set_task_status(
             '42', 'blocked', reopen_reason='manual',
         )
-
-
-class TestExtractRejection:
-    """Direct tests of the response-shape parser used by set_task_status."""
-
-    def test_structured_content_with_error(self):
-        from orchestrator.scheduler import extract_rejection
-        msg = extract_rejection({
-            'result': {'structuredContent': {
-                'success': False, 'error': 'done_gate_missing_files',
-                'hint': 'metadata.files lists missing paths',
-            }},
-        })
-        assert msg is not None
-        assert 'done_gate_missing_files' in msg
-        assert 'metadata.files' in msg
-
-    def test_text_block_fallback(self):
-        """When structuredContent is absent, parse the JSON text block."""
-        import json as _json
-
-        from orchestrator.scheduler import extract_rejection
-        payload = {'success': False, 'error': 'terminal_exit_rejected'}
-        msg = extract_rejection({
-            'result': {
-                'content': [{'type': 'text', 'text': _json.dumps(payload)}],
-            },
-        })
-        assert msg is not None
-        assert 'terminal_exit_rejected' in msg
-
-    def test_success_returns_none(self):
-        from orchestrator.scheduler import extract_rejection
-        assert extract_rejection({
-            'result': {'structuredContent': {
-                'message': 'Successfully updated', 'tasks': [{'success': True}],
-            }},
-        }) is None
-
-    def test_no_op_returns_none(self):
-        from orchestrator.scheduler import extract_rejection
-        assert extract_rejection({
-            'result': {'structuredContent': {
-                'success': True, 'no_op': True, 'task_id': '7',
-            }},
-        }) is None
-
-    def test_empty_response_returns_none(self):
-        from orchestrator.scheduler import extract_rejection
-        assert extract_rejection({}) is None
-        assert extract_rejection(None) is None
-
-
-class TestIsTransientRejection:
-    """Classifier for retry decisions in ``Scheduler.set_task_status``."""
-
-    def test_timeout_error_is_transient(self):
-        from orchestrator.scheduler import is_transient_rejection
-        assert is_transient_rejection("TimeoutError('ensure_connected timed out') — TimeoutError")
-        assert is_transient_rejection('asyncio.TimeoutError')
-
-    def test_connection_error_is_transient(self):
-        from orchestrator.scheduler import is_transient_rejection
-        assert is_transient_rejection('ConnectionError: read timeout')
-        assert is_transient_rejection('httpx.ConnectError: refused')
-
-    def test_done_gate_is_not_transient(self):
-        """Phantom-done-gate rejection is a workflow bug, not a backend blip."""
-        from orchestrator.scheduler import is_transient_rejection
-        assert not is_transient_rejection(
-            'done_gate_missing_files — metadata.files lists missing paths'
-        )
-
-    def test_terminal_exit_is_not_transient(self):
-        from orchestrator.scheduler import is_transient_rejection
-        assert not is_transient_rejection(
-            "terminal_exit_rejected — Cannot transition from 'done' to 'pending'"
-        )
-
-    def test_none_and_empty_return_false(self):
-        from orchestrator.scheduler import is_transient_rejection
-        assert not is_transient_rejection(None)
-        assert not is_transient_rejection('')
 
 
 # ---------------------------------------------------------------------------
