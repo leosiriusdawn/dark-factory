@@ -117,7 +117,7 @@ class TestAlone:
         assert not scene.state.alone('x')
         assert scene.state.kind('x', 'tip') is Kind.NEW
         assert not scene.state.in_scan('x')
-        assert not scene.state.cleared('x')
+        assert scene.state.cleared_at('x') is None
 
     def test_an_empty_member_list_is_refused(self, scene: Scene) -> None:
         with pytest.raises(BatchStateViolation):
@@ -217,7 +217,7 @@ class TestClearedAndTheFallback:
 
         assert scene.state.kind('c', 'tipC') is Kind.CLEARED
         assert scene.state.kind('c', 'other') is Kind.NEW
-        assert scene.state.cleared('c')
+        assert scene.state.cleared_at('c') == 'tipC'
 
     def test_the_cleared_row_records_the_kind_it_had(self, scene: Scene) -> None:
         scene.state.clear('c', 'tipC')
@@ -275,6 +275,21 @@ class TestOutcomes:
 
         assert scene.rows()[-1] == {'change': 'landed', 'request_id': 'c', 'kind': 'cleared'}
 
+    def test_the_kept_kind_outlives_checkpoints_until_the_outcome(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'events.db', 'run-a')
+        state = _state(store, RecordingEscalations(), checkpoint_every=1)
+        state.clear('c', 't')
+        state.note_verdict(_members(('c', 't')), passed=True, facts=_PASS, observation_id='obs1')
+
+        state.forget('c')
+        state.clear('x', 'tx')
+        state.clear('y', 'ty')
+        state.note_outcome('c', landed=True)
+
+        landed = [r['data'] for r in store.fetch_events_after([EventType.merge_batch_state], 0, 1000)
+                  if r['data']['change'] == 'landed']
+        assert landed == [{'change': 'landed', 'request_id': 'c', 'kind': 'cleared'}]
+
     def test_note_blocked_writes_one_blocked_row(self, scene: Scene) -> None:
         scene.state.note_blocked('solo')
 
@@ -293,7 +308,7 @@ class TestOutcomes:
         scene.state.forget('c')
 
         assert scene.changes() == ['cleared', 'forgotten']
-        assert not scene.state.cleared('c')
+        assert scene.state.cleared_at('c') is None
 
 
 class TestScans:
@@ -431,7 +446,7 @@ def _answers(state: BatchState) -> dict[str, Any]:
     return {
         'alone': {rid: state.alone_reason(rid) for rid in _IDS},
         'kind': {rid: state.kind(rid, _TIPS[rid]) for rid in _IDS},
-        'cleared': {rid: state.cleared(rid) for rid in _IDS},
+        'cleared_at': {rid: state.cleared_at(rid) for rid in _IDS},
         'in_scan': {rid: state.in_scan(rid) for rid in _IDS},
         'convictions': dict(state.pending_convictions()),
         'scans': state.open_scans(),
@@ -591,7 +606,7 @@ class TestRebuild:
         report = third.rebuild(set(_IDS))
 
         assert (report.ok, report.rows_applied) == (True, 0)
-        assert third.alone('a') and third.cleared('c')
+        assert third.alone('a') and third.cleared_at('c') is not None
 
     def test_up_to_the_skip_limit_undecodable_rows_are_skipped(self, tmp_path: Path) -> None:
         store = EventStore(tmp_path / 'events.db', 'run-a')
@@ -603,6 +618,23 @@ class TestRebuild:
         report = _state(EventStore(tmp_path / 'events.db', 'run-b'), RecordingEscalations()).rebuild({'c'})
 
         assert (report.ok, report.rows_applied, report.rows_skipped) == (True, 1, MAX_SKIPPED_ROWS)
+
+    def test_a_scan_row_whose_culprit_has_no_evidence_is_skipped(self, tmp_path: Path) -> None:
+        live = EventStore(tmp_path / 'live.db', 'run-a')
+        state = _state(live, RecordingEscalations())
+        state.begin_scan(_scan('obs1', ('a', 'ta'), ('b', 'tb')))
+        state.apply_scan('obs1', _verdict({'a': MemberVerdict.CULPRIT, 'b': MemberVerdict.CLEARED}), {'a': _EVIDENCE})
+        begun, applied = (r['data'] for r in live.fetch_events_after([EventType.merge_batch_state], 0, 1000))
+        planted = EventStore(tmp_path / 'events.db', 'run-a')
+        planted.emit(EventType.merge_batch_state, data=begun)
+        planted.emit(EventType.merge_batch_state, data={**applied, 'evidence': {}})
+
+        rebuilt = _state(EventStore(tmp_path / 'events.db', 'run-b'), RecordingEscalations())
+        report = rebuilt.rebuild({'a', 'b'})
+
+        assert (report.ok, report.rows_applied, report.rows_skipped) == (True, 1, 1)
+        assert rebuilt.pending_convictions() == {}
+        assert [scan.observation_id for scan in rebuilt.open_scans()] == ['obs1']
 
     def test_rebuilt_ok_is_none_before_a_rebuild(self, tmp_path: Path) -> None:
         state = _state(EventStore(tmp_path / 'events.db', 'run-a'), RecordingEscalations())
@@ -701,7 +733,7 @@ class TestWriteFailures:
             state.clear(rid, 't')
 
         assert len(_l1s(escalations)) == 1
-        assert state.cleared('a') and state.cleared('c')
+        assert (state.cleared_at('a'), state.cleared_at('c')) == ('t', 't')
 
     def test_a_success_resets_the_streak(self, tmp_path: Path) -> None:
         port = _Store(EventStore(tmp_path / 'events.db', 'run-a'))

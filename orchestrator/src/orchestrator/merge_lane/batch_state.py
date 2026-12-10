@@ -6,6 +6,7 @@ and 6.6 (every change is a ``merge_batch_state`` row, replayed at start).
 from __future__ import annotations
 
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -42,6 +43,7 @@ __all__ = [
     'BatchStateStore',
     'BatchStateViolation',
     'Conviction',
+    'ESCALATION_TASK_ID',
     'MAX_SKIPPED_ROWS',
     'RebuildFailure',
     'RebuildReport',
@@ -94,7 +96,10 @@ TAIL_LIMIT = 5000
 #: Undecodable tail rows a rebuild skips and counts before it fails.
 MAX_SKIPPED_ROWS = 5
 _WRITE_FAILURE_STREAK = 3
-_SENTINEL_TASK = '__merge_batch_state__'
+#: Kinds kept for outcome callbacks not yet run; the oldest goes first past this.
+_KEPT_LIMIT = 1024
+#: The task id the batch state's L1s are filed under.
+ESCALATION_TASK_ID = '__merge_batch_state__'
 
 
 class BatchStateViolation(ValueError):
@@ -207,6 +212,12 @@ def _release(tables: _Tables, request_id: str) -> None:
     tables.cleared.pop(request_id, None)
     if count >= 2:
         tables.alone[request_id] = Alone(reason=AloneReason.RELEASED_TWICE, red_set=None)
+
+
+def _culprits_without_evidence(verdict: ScanVerdict, evidence: Mapping[str, Any]) -> list[str]:
+    """The verdict's culprits that have no failure evidence; a conviction needs it."""
+    culprits = {rid for rid, v in verdict.members.items() if v is MemberVerdict.CULPRIT}
+    return sorted(culprits - set(evidence))
 
 
 def _scan_members(scan: ScanInput) -> tuple[MemberTip, ...]:
@@ -631,9 +642,13 @@ class _ScanAppliedChange:
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> _ScanAppliedChange:
         raw_evidence = _field(row, '', 'evidence', dict)
+        verdict = _verdict_from_wire(_field(row, '', 'verdict', dict), 'verdict')
+        missing = _culprits_without_evidence(verdict, raw_evidence)
+        if missing:
+            raise MergeEvidenceDecodeError('evidence', missing, 'a culprit has no failure evidence')
         return cls(
             observation_id=_field(row, '', 'observation_id', str),
-            verdict=_verdict_from_wire(_field(row, '', 'verdict', dict), 'verdict'),
+            verdict=verdict,
             evidence={rid: _evidence_from_wire(raw, f'evidence.{rid}') for rid, raw in raw_evidence.items()},
         )
 
@@ -766,8 +781,7 @@ class BatchState:
         self._now = now
         self._tables = _Tables()
         self._tested: dict[str, str | None] = {}
-        self._kept: dict[str, Kind] = {}
-        self._kept_at_checkpoint: set[str] = set()
+        self._kept: OrderedDict[str, Kind] = OrderedDict()
         self._changes_since_checkpoint = 0
         self._write_failures = 0
         self._rebuilt_ok: bool | None = None
@@ -785,8 +799,9 @@ class BatchState:
     def alone_reason(self, request_id: str) -> Alone | None:
         return self._tables.alone.get(request_id)
 
-    def cleared(self, request_id: str) -> bool:
-        return request_id in self._tables.cleared
+    def cleared_at(self, request_id: str) -> str | None:
+        """The tip the request was cleared at, or None; at any other tip it is new."""
+        return self._tables.cleared.get(request_id)
 
     def kind(self, request_id: str, tip: str | None) -> Kind:
         return self._tables.kind(request_id, tip)
@@ -852,8 +867,11 @@ class BatchState:
             self._commit(_OutcomeChange(request_id, kind))
 
     def forget(self, request_id: str) -> None:
-        """The request left the lane; its kind is kept for its outcome callback."""
+        """The request left the lane; its kind is kept for its outcome callback, which removes it."""
         self._kept[request_id] = self.kind(request_id, self._tested.pop(request_id, None))
+        self._kept.move_to_end(request_id)
+        while len(self._kept) > _KEPT_LIMIT:
+            self._kept.popitem(last=False)
         if self._tables.holds(request_id):
             self._commit(_ForgottenChange(request_id))
 
@@ -869,8 +887,7 @@ class BatchState:
         listed = {m.request_id for m in scan.members}
         strays = sorted(set(verdict.members) - listed)
         _require(not strays, 'scan_applied', 'the verdict names requests the scan does not hold', f'{strays=}')
-        culprits = {rid for rid, v in verdict.members.items() if v is MemberVerdict.CULPRIT}
-        missing = sorted(culprits - set(evidence))
+        missing = _culprits_without_evidence(verdict, evidence)
         _require(not missing, 'scan_applied', 'a culprit has no failure evidence', f'{missing=}')
         self._commit(_ScanAppliedChange(observation_id, verdict, MappingProxyType(dict(evidence))))
 
@@ -958,12 +975,8 @@ class BatchState:
             self._checkpoint()
 
     def _checkpoint(self) -> None:
-        """Write the persisted tables, and drop the kept kinds no outcome callback read since the last one."""
         self._write(EventType.merge_batch_state_checkpoint, _tables_to_wire(self._tables))
         self._changes_since_checkpoint = 0
-        for rid in self._kept_at_checkpoint & self._kept.keys():
-            del self._kept[rid]
-        self._kept_at_checkpoint = set(self._kept)
 
     def _write(self, event_type: EventType, data: dict[str, Any]) -> None:
         if self._store is None:
@@ -980,7 +993,7 @@ class BatchState:
 
     def _file_l1(self, summary: str, detail: str) -> None:
         self._escalations.file(EscalationRecord(
-            task_id=_SENTINEL_TASK,
+            task_id=ESCALATION_TASK_ID,
             agent_role='orchestrator-merge-batch-state',
             severity='blocking',
             level=1,

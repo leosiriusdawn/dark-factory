@@ -41,10 +41,9 @@ from _merge_lane_fakes import (
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeLane, MergeRequest
+from orchestrator.merge_lane.batch_state import ESCALATION_TASK_ID
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
-
-_SENTINEL = '__merge_batch_state__'
 
 
 def _scene(tmp_path: Path) -> RestartScene:
@@ -63,7 +62,7 @@ def _rebuilds(scene: RestartScene) -> list[dict[str, Any]]:
 
 
 def _batch_state_l1s(escalations: RecordingEscalations) -> list[Any]:
-    return [e for e in escalations.filed if e.level == 1 and e.task_id == _SENTINEL]
+    return [e for e in escalations.filed if e.level == 1 and e.task_id == ESCALATION_TASK_ID]
 
 
 def _rebuilt(lane: MergeLane) -> bool:
@@ -126,7 +125,7 @@ class TestSnapshot:
 
         assert entries
         for entry in entries:
-            assert (entry['cleared'], entry['alone'], entry['in_scan']) == (False, False, False)
+            assert (entry['cleared_at'], entry['alone'], entry['in_scan']) == (None, False, False)
 
 
 _MEMBERS = ('S', 'F1', 'F2', 'F3')
@@ -217,7 +216,7 @@ class TestClearedSurvivesARestart:
         assert sorted(r.task_id for r in recovered) == ['B2', 'B3']
         async with running_lane(restarted) as second:
             await second.reaches(again.entered, label='the first verify after the restart')
-            cleared = {entry['task_id']: entry['cleared'] for entry in restarted.snapshot()['entries']}
+            cleared = {entry['task_id']: entry['cleared_at'] is not None for entry in restarted.snapshot()['entries']}
             again.release.set()
             statuses = {r.task_id: (await second.outcome(r)).status for r in recovered}
 

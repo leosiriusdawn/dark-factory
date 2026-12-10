@@ -9174,6 +9174,9 @@ class SpeculativeMergeWorker:
             root_commit, members: [{request_id, task_id, merge_commit, tip,
             own}]}); None elsewhere and until published
             (plans/merge-pool-batches-prd.md §6.1).
+          cleared_at, alone, in_scan — the request's batch state (§6.4):
+            cleared_at is the branch tip it was cleared at, or None; a request
+            whose tip has moved since is new again, so compare tips.
         State values: queued, merging, awaiting_host, awaiting_verify,
           dispatching, verifying, passthrough, gate_reverify, finalizing.
           awaiting_host also marks a docs-lane request whose landing waits
@@ -9212,7 +9215,7 @@ class SpeculativeMergeWorker:
                 'verify_age_secs': None,
                 'verify_base': None,
                 'tree': None,
-                'cleared': self._batch_state.cleared(req.request_id),
+                'cleared_at': self._batch_state.cleared_at(req.request_id),
                 'alone': self._batch_state.alone(req.request_id),
                 'in_scan': self._batch_state.in_scan(req.request_id),
             }

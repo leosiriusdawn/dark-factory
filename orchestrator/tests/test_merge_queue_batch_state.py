@@ -112,7 +112,7 @@ class TestNoEvidenceSendsTheBatchAlone:
 class TestARedBatchSendsItsMembersAlone:
     """A red batch verify names no culprit, so every member verifies alone (unscannable before sigma2)."""
 
-    async def test_every_member_is_alone_before_its_reservation_ends(self, tmp_path: Path) -> None:
+    async def test_a_red_batch_sends_every_member_alone(self, tmp_path: Path) -> None:
         """B3 is red. Every later verify carries one item: no member of the
         red batch was taken into another batch while S was requeued."""
         scene = deep_scene(tmp_path)
@@ -143,7 +143,7 @@ class TestTheReleaseRule:
         async with running(scene, verifier) as run:
             verifier.observe = lambda: (
                 _alone_of(run, reqs, 'B3', 'S'),
-                [run.lane.batch_state.cleared(reqs[name].request_id) for name in ('B3', 'S')],
+                [run.lane.batch_state.cleared_at(reqs[name].request_id) is not None for name in ('B3', 'S')],
             )
             run.put(*reqs.values())
             statuses = await _statuses(run, reqs)
@@ -262,7 +262,7 @@ def _landed(scene: RestartScene) -> dict[str, str]:
 
 
 def _cleared_in_snapshot(run: Running) -> dict[str, bool]:
-    return {entry['task_id']: entry['cleared'] for entry in run.lane.snapshot()['entries']}
+    return {entry['task_id']: entry['cleared_at'] is not None for entry in run.lane.snapshot()['entries']}
 
 
 class TestClearedAndOutcomes:
