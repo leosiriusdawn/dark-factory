@@ -149,7 +149,7 @@ from orchestrator.merge_lane.intake_buffers import (
     resolved_with_shutdown,
 )
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
-from orchestrator.merge_lane.landing_evidence import patch_content_contained
+from orchestrator.merge_lane.landing_evidence import branch_is_degenerate, patch_content_contained
 from orchestrator.merge_lane.lane_assignment import LaneAssignment
 from orchestrator.merge_lane.liveness import (
     _HEARTBEAT_POLL_S,
@@ -179,8 +179,10 @@ from orchestrator.merge_lane.ports import (
     MergeFinalizedSink,
     ProductionClock,
     ProductionVerifier,
+    TaskMetadataPort,
     VerifyPort,
     escalation_port,
+    task_metadata_port,
 )
 from orchestrator.merge_lane.post_merge_verify import (
     placeholder_local_runner,
@@ -696,6 +698,18 @@ has been removed out-of-band (typically by a human marking the task ``done``
 and cleaning up).  ``TaskWorkflow._submit_to_merge_queue`` recognises this
 prefix and re-checks task status: if terminal, it short-circuits to
 ``WorkflowOutcome.DONE`` instead of cascading into ``_mark_blocked``."""
+
+
+def degenerate_branch_outcome(branch: str, tip: str) -> MergeOutcome:
+    """The terminal answer for *branch*, parked at *tip*, its recorded ``branch_base_sha`` (task 4324)."""
+    return MergeOutcome(
+        'blocked',
+        reason=(
+            f'{branch} has no commits beyond its recorded branch_base_sha {tip[:12]}, '
+            'so there is nothing to merge; whether earlier work landed was not '
+            'checked (search main for its merge marker)'
+        ),
+    )
 
 
 async def _classify_branch_presence(
@@ -1326,6 +1340,7 @@ class _TrainMergeHost(Protocol):
     # ── Git / event / verify / clock dependencies ─────────────────────────
     _git_ops: GitOps
     _event_store: EventStore | None
+    _task_metadata: TaskMetadataPort
     _verifier: VerifyPort
     _clock: ClockPort
     _host_quarantine: HostQuarantine
@@ -1570,6 +1585,44 @@ async def _already_merged_is_genuine(
     return citation is not None
 
 
+async def _degenerate_branch_decision(
+    worker: _TrainMergeHost,
+    req: MergeRequest,
+    *,
+    tip: str | None,
+    main_sha: str,
+    started_monotonic: float | None,
+) -> Decided | None:
+    """The blocked decision for a branch whose *tip* never left its recorded base; else None (task 4324).
+
+    A degenerate branch's live *tip* is its recorded ``branch_base_sha``, an
+    old main commit, so every ancestry or patch-id check finds it on main.
+    Its tip is always an ancestor of main, so a tip that is not costs no
+    task-store read. Unreadable metadata reads as non-degenerate.
+
+    Callers ask before anything that can fall through to a merge: merging a
+    zero-commit branch no-ops and reports an unrelated main commit as its
+    landing. Degeneracy is decisive, as in GUARD 1 of
+    ``orchestrator/src/orchestrator/merge_lane/landing_evidence.py::branch_work_landed``;
+    no landing evidence is sought, and the blocked reason says so.
+    """
+    git_ops = worker._git_ops
+    if tip is None or not await git_ops.is_ancestor(tip, main_sha):
+        return None
+    metadata = await worker._task_metadata.read(req.branch.bare_id)
+    if not await branch_is_degenerate(git_ops, req.branch.full_name, metadata, branch_tip_sha=tip):
+        return None
+    logger.warning(
+        'Task %s: %s never advanced past its recorded base %s -- nothing to merge',
+        req.task_id, req.branch.full_name, tip[:12],
+    )
+    _emit_merge_attempt(
+        worker._event_store, req.task_id, OutcomeKind.degenerate_branch,
+        duration_ms=_elapsed_ms(started_monotonic),
+    )
+    return Decided(degenerate_branch_outcome(req.branch.full_name, tip))
+
+
 async def _unstack_before_merge(git_ops: GitOps, req: MergeRequest) -> Decided | None:
     """Strip a never-landed stack base from *req*'s branch (task 5618).
 
@@ -1653,8 +1706,9 @@ async def classify_and_merge(
     The shared core used by both callers,
     ``SpeculativeMergeWorker._merger_loop`` and
     ``SpeculativeMergeWorker._remerge``: branch-presence guard →
-    un-stack from an unlanded base (task 5618) → already-merged detection →
-    merge → conflict / non-conflict-failure → drop-guard.  Returns :class:`MergedOk` on success or :class:`Decided`
+    un-stack from an unlanded base (task 5618) → degenerate-branch (task 4324)
+    / already-merged detection → merge → conflict / non-conflict-failure →
+    drop-guard.  Returns :class:`MergedOk` on success or :class:`Decided`
     wrapping the terminal :class:`MergeOutcome` otherwise.
 
     Divergences between the three call sites are preserved via parameters
@@ -1727,6 +1781,12 @@ async def classify_and_merge(
     actual_main = await git_ops.get_main_sha()
     effective_tip = req.snapshot_tip or branch_head
     if await git_ops.is_ancestor(effective_tip, actual_main):
+        degenerate = await _degenerate_branch_decision(
+            worker, req, tip=await git_ops.resolve_branch_sha(req.branch.full_name),
+            main_sha=actual_main, started_monotonic=started_monotonic,
+        )
+        if degenerate is not None:
+            return degenerate
         if await git_ops.has_uncommitted_work(req.worktree):
             # Guard: an agent may have started work since snapshotting —
             # don't skip the merge just because the tip already landed.
@@ -1797,6 +1857,12 @@ async def classify_and_merge(
         branch_sha = await git_ops.resolve_branch_sha(req.branch.full_name)
         candidate_tip = branch_sha or branch_head
         if await content_contained(candidate_tip, actual_main, git_ops):
+            degenerate = await _degenerate_branch_decision(
+                worker, req, tip=branch_sha,
+                main_sha=actual_main, started_monotonic=started_monotonic,
+            )
+            if degenerate is not None:
+                return degenerate
             logger.info(
                 'Task %s: branch content already on main via a rebased/'
                 'cherry-picked landing (patch-id contained) — skipping merge',
@@ -5034,6 +5100,7 @@ class SpeculativeMergeWorker:
         self._verifier: VerifyPort = verifier
         self._clock: ClockPort = clock
         self._escalation: EscalationPort = escalation_port(escalation_queue)
+        self._task_metadata: TaskMetadataPort = task_metadata_port(scheduler)
         # Shared done_evidence_stale sink (task 2677): injected BY REFERENCE
         # from the harness's single ProvenanceConflictSink instance so a
         # coalesce re-drive's rejection folds into the same memo + dedupe
