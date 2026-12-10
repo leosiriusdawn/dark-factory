@@ -259,6 +259,7 @@ class TestGuardTripIsTheReconWriteRefusal:
     trip is its JSON error, not the bare prefix its source and quotes also hold
     (task 13520)."""
 
+    @pytest.mark.defect('review:13520:38f20d021767')
     def test_the_recon_refusal_is_one_guard_trip(self):
         hits = detectors.record_hits(_unflagged_tool_result_record(_RECON_WRITE_REFUSAL_TEXT))
 
@@ -268,6 +269,7 @@ class TestGuardTripIsTheReconWriteRefusal:
         assert hit.column == 1
         assert hits.count(SignalClass.TOOL_ERROR) == 0
 
+    @pytest.mark.defect('review:13520:38f20d021767')
     def test_a_bulk_status_reply_nesting_the_refusal_is_one_guard_trip(self):
         reply = (
             '{"success":false,"results":[{"task_id":"8160","result":{"error":"recon-stage write '
