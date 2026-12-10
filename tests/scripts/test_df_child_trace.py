@@ -9,6 +9,7 @@ test_df_child_trace_host.py.
 """
 from __future__ import annotations
 
+import errno
 import fcntl
 import os
 import subprocess
@@ -23,6 +24,7 @@ from df_access_classes import Connection, PathAccess, PathAccessKind, UnixSocket
 from df_child_trace import (
     FINAL_WAIT_SECONDS,
     LOCK_ENV,
+    NO_CANDIDATE,
     STRACE_OPTIONS,
     FinishedTrace,
     NotTracing,
@@ -33,6 +35,7 @@ from df_child_trace import (
     TracePaths,
     Tracer,
     UntracedChild,
+    Unwrapped,
     build_shim,
     finish,
     install,
@@ -413,6 +416,31 @@ def _env(env_list: list[bytes]) -> dict[bytes, bytes]:
     return {name: value for name, _, value in (entry.partition(b'=') for entry in env_list)}
 
 
+def _wrapped(candidates: tuple[Path, ...], tmp_path: Path) -> tuple[list[bytes], tuple[bytes, ...], list[bytes]] | Unwrapped:
+    return wrapped_spawn(['prog'], tuple(os.fsencode(candidate) for candidate in candidates), None, [],
+                         _tracer(tmp_path), _trace_paths(tmp_path))
+
+
+def _unexecutable_interpreter_line(tmp_path: Path, shape: str) -> str:
+    """A #! line whose interpreter the kernel will not exec: missing, a directory, a file without
+    execute permission, or '/bin/sh\\r' from a CRLF line."""
+    interpreters = {
+        'missing': '/nonexistent/interpreter',
+        'directory': str(tmp_path),
+        'not-executable': str(_file(tmp_path / 'interpreter', mode=0o644)),
+        'carriage-return': '/bin/sh\r',
+    }
+    return f'#!{interpreters[shape]}\n'
+
+
+def _script_chain(directory: Path, scripts: int) -> Path:
+    """The outermost of *scripts* #! scripts, each the interpreter of the next, the innermost run by /bin/sh."""
+    interpreter = Path('/bin/sh')
+    for depth in range(1, scripts + 1):
+        interpreter = _file(directory / f'script{depth}', text=f'#!{interpreter}\n')
+    return interpreter
+
+
 class TestWrappedSpawn:
     def test_the_child_runs_under_strace_with_its_own_argv0_and_the_first_resolving_candidate(
         self, tmp_path: Path,
@@ -424,7 +452,7 @@ class TestWrappedSpawn:
         wrapped = wrapped_spawn(['prog', 'x', 'y'], candidates, None, [b'A=1', b'LD_PRELOAD=/old.so'],
                                 _tracer(tmp_path), trace)
 
-        assert wrapped is not None
+        assert not isinstance(wrapped, Unwrapped), wrapped
         args, executable_list, env_list = wrapped
         assert args == [*_expected_prefix(trace, b'LD_PRELOAD=/old.so', b'prog'), os.fsencode(program), b'x', b'y']
         assert executable_list == (bytes(STRACE),)
@@ -439,7 +467,7 @@ class TestWrappedSpawn:
         wrapped = wrapped_spawn([b'prog'], (os.fsencode(program),), None, [b'B=2', f'{LOCK_ENV}=/stale'.encode()],
                                 _tracer(tmp_path), trace)
 
-        assert wrapped is not None
+        assert not isinstance(wrapped, Unwrapped), wrapped
         args, _, env_list = wrapped
         assert args == [*_expected_prefix(trace, b'LD_PRELOAD', b'prog'), os.fsencode(program)]
         assert _env(env_list)[LOCK_ENV.encode()] == bytes(trace.lock)
@@ -455,8 +483,8 @@ class TestWrappedSpawn:
         nested = wrapped_spawn(['tool'], (b'sub/tool',), os.fsencode(tmp_path / 'work'), [], _tracer(tmp_path),
                                _trace_paths(tmp_path))
 
-        assert bare is not None and bare[0][-1] == b'./prog'
-        assert nested is not None and nested[0][-1] == b'sub/tool'
+        assert not isinstance(bare, Unwrapped) and bare[0][-1] == b'./prog'
+        assert not isinstance(nested, Unwrapped) and nested[0][-1] == b'sub/tool'
 
     def test_without_an_env_list_the_child_inherits_this_process_environment(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -466,7 +494,7 @@ class TestWrappedSpawn:
 
         wrapped = wrapped_spawn(['prog'], (os.fsencode(program),), None, None, _tracer(tmp_path), _trace_paths(tmp_path))
 
-        assert wrapped is not None
+        assert not isinstance(wrapped, Unwrapped), wrapped
         assert _env(wrapped[2])[b'DF_CHILD_TRACE_PROBE'] == b'inherited'
 
     @pytest.mark.parametrize('shape', ['missing', 'not-executable', 'directory'])
@@ -477,8 +505,59 @@ class TestWrappedSpawn:
         elif shape == 'directory':
             candidate.mkdir(mode=0o755)
 
-        assert wrapped_spawn(['prog'], (os.fsencode(candidate),), None, [], _tracer(tmp_path),
-                             _trace_paths(tmp_path)) is None
+        assert _wrapped((candidate,), tmp_path) == Unwrapped(NO_CANDIDATE)
+
+    @pytest.mark.parametrize('shape', ['missing', 'directory', 'not-executable', 'carriage-return'])
+    def test_a_script_whose_interpreter_cannot_exec_is_passed_over_for_the_next_candidate(
+        self, tmp_path: Path, shape: str,
+    ) -> None:
+        broken = _file(tmp_path / 'bin1' / 'prog', text=_unexecutable_interpreter_line(tmp_path, shape))
+        good = _file(tmp_path / 'bin2' / 'prog')
+
+        wrapped = _wrapped((broken, good), tmp_path)
+
+        assert not isinstance(wrapped, Unwrapped), wrapped
+        assert wrapped[0][-1] == os.fsencode(good)
+        assert _wrapped((broken,), tmp_path) == Unwrapped(NO_CANDIDATE)
+
+    def test_an_elf_candidate_is_wrapped(self, tmp_path: Path) -> None:
+        elf = Path(os.path.realpath(sys.executable))
+
+        wrapped = _wrapped((elf,), tmp_path)
+
+        assert not isinstance(wrapped, Unwrapped), wrapped
+        assert wrapped[0][-1] == os.fsencode(elf)
+
+    @pytest.mark.parametrize('scripts', [2, 5])
+    def test_a_script_whose_interpreters_are_scripts_within_execves_bound_is_wrapped(
+        self, tmp_path: Path, scripts: int,
+    ) -> None:
+        outermost = _script_chain(tmp_path / 'chain', scripts)
+
+        wrapped = _wrapped((outermost,), tmp_path)
+
+        assert not isinstance(wrapped, Unwrapped), wrapped
+        assert wrapped[0][-1] == os.fsencode(outermost)
+
+    def test_a_chain_of_scripts_one_past_execves_bound_leaves_the_spawn_unwrapped_naming_it(
+        self, tmp_path: Path,
+    ) -> None:
+        outermost = _script_chain(tmp_path / 'chain', 6)
+        good = _file(tmp_path / 'bin2' / 'prog')
+
+        wrapped = _wrapped((outermost, good), tmp_path)
+
+        assert isinstance(wrapped, Unwrapped), wrapped
+        assert str(outermost) in wrapped.reason
+
+    def test_an_executable_neither_elf_nor_script_leaves_the_spawn_unwrapped_naming_it(self, tmp_path: Path) -> None:
+        plain = _file(tmp_path / 'bin1' / 'prog', text='echo hi\n')
+        good = _file(tmp_path / 'bin2' / 'prog')
+
+        wrapped = _wrapped((plain, good), tmp_path)
+
+        assert isinstance(wrapped, Unwrapped), wrapped
+        assert str(plain) in wrapped.reason
 
 
 Claimed = list[tuple[FrameType | None, object]]
@@ -499,6 +578,18 @@ def _on_stack(frame: FrameType | None, code: CodeType) -> bool:
             return True
         frame = frame.f_back
     return False
+
+
+_FAKE_STRACE = (
+    '#!/bin/sh\n'
+    'unset LD_PRELOAD DF_CHILD_TRACE_LOCK\n'
+    'while [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n'
+)
+
+
+def _fake_tracer(tmp_path: Path) -> Tracer:
+    """A Tracer whose strace runs its target untraced, by shell builtins only, so a child's PATH may be bare."""
+    return Tracer(strace=_file(tmp_path / 'fake-strace', text=_FAKE_STRACE), shim=tmp_path / 'shim.so')
 
 
 class TestHook:
@@ -623,6 +714,53 @@ class TestHook:
             uninstall()
 
         assert [child for _, child in claimed] == [UntracedChild((str(tmp_path / 'missing'),), 'why')]
+
+    def test_a_traced_spawn_of_a_script_whose_interpreter_is_missing_fails_as_before_untraced(
+        self, tmp_path: Path,
+    ) -> None:
+        broken = _file(tmp_path / 'broken', text='#!/nonexistent/interpreter\n')
+        claimed: Claimed = []
+        uninstall = install(_fake_tracer(tmp_path), _claiming(claimed))
+        try:
+            with pytest.raises(FileNotFoundError):
+                subprocess.run([str(broken)], capture_output=True, check=False)
+        finally:
+            uninstall()
+
+        assert [child for _, child in claimed] == [UntracedChild((str(broken),), NO_CANDIDATE)]
+
+    def test_a_traced_spawn_of_an_executable_neither_elf_nor_script_fails_as_before_untraced(
+        self, tmp_path: Path,
+    ) -> None:
+        plain = _file(tmp_path / 'plain', text='echo hi\n')
+        claimed: Claimed = []
+        uninstall = install(_fake_tracer(tmp_path), _claiming(claimed))
+        try:
+            with pytest.raises(OSError) as raised:
+                subprocess.run([str(plain)], capture_output=True, check=False)
+        finally:
+            uninstall()
+
+        assert raised.value.errno == errno.ENOEXEC
+        [(_, child)] = claimed
+        assert isinstance(child, UntracedChild), child
+        assert child.command == (str(plain),) and str(plain) in child.reason
+
+    def test_a_traced_path_search_runs_the_first_candidate_that_execs(self, tmp_path: Path) -> None:
+        _file(tmp_path / 'bin1' / 'prog', text='#!/nonexistent/interpreter\n')
+        _file(tmp_path / 'bin2' / 'prog', text='#!/bin/sh\necho good\n')
+        claimed: Claimed = []
+        uninstall = install(_fake_tracer(tmp_path), _claiming(claimed))
+        try:
+            completed = subprocess.run(['prog'], env={'PATH': f"{tmp_path / 'bin1'}:{tmp_path / 'bin2'}"},
+                                       capture_output=True, check=False)
+        finally:
+            uninstall()
+
+        assert (completed.returncode, completed.stdout) == (0, b'good\n'), completed.stderr
+        [(_, child)] = claimed
+        assert isinstance(child, StartedChild), child
+        assert child.command == ('prog',)
 
 
 class _HeldLock:

@@ -132,6 +132,61 @@ def test_row_34_exit_status_signals_and_timeouts_reach_the_test_unchanged(tmp_pa
         assert child.trace is not ChildTrace.UNTRACED, child
 
 
+_EXEC_FAILURE_TEST = r'''
+import errno
+import subprocess
+
+import pytest
+
+
+def _executable(path, text):
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(text)
+    path.chmod(0o755)
+    return path
+
+
+def test_a_child_that_cannot_exec_fails_as_it_would_have(tmp_path):
+    broken = _executable(tmp_path / 'broken.sh', '#!/nonexistent/interpreter
+')
+    plain = _executable(tmp_path / 'plain.exe', 'echo hi
+')
+    _executable(tmp_path / 'bin1' / 'prog', '#!/nonexistent/interpreter
+')
+    _executable(tmp_path / 'bin2' / 'prog', '#!/bin/sh
+echo good
+')
+    with pytest.raises(FileNotFoundError):
+        subprocess.run([str(broken)])
+    with pytest.raises(OSError) as raised:
+        subprocess.run([str(plain)])
+    assert raised.value.errno == errno.ENOEXEC
+    found = subprocess.run(['prog'], env={'PATH': f"{tmp_path / 'bin1'}:{tmp_path / 'bin2'}"}, capture_output=True)
+    assert (found.returncode, found.stdout) == (0, b'good
+')
+'''
+
+
+def _named(children: tuple[ChildObservation, ...], name: str) -> ChildObservation:
+    found = [child for child in children if PurePosixPath(child.command[0]).name == name]
+    assert len(found) == 1, (name, children)
+    return found[0]
+
+
+def test_row_34_a_child_that_cannot_exec_runs_untraced_and_a_later_path_candidate_is_traced(
+    tmp_path: Path, shim: Path,
+) -> None:
+    result, _, tests = _observed(tmp_path, shim, {'test_inner.py': _EXEC_FAILURE_TEST})
+    _passed(result)
+    children = tests['test_inner.py::test_a_child_that_cannot_exec_fails_as_it_would_have'].children
+    broken = _named(children, 'broken.sh')
+    assert (broken.trace, broken.reason) == (ChildTrace.UNTRACED, df_child_trace.NO_CANDIDATE), broken
+    plain = _named(children, 'plain.exe')
+    assert plain.trace is ChildTrace.UNTRACED and plain.command[0] in (plain.reason or ''), plain
+    found = _with_command(children, ('prog',))
+    assert found.route is ChildRoute.SUBPROCESS and found.trace is not ChildTrace.UNTRACED, found
+
+
 def test_row_33_a_child_still_running_when_its_test_ends_is_not_final(tmp_path: Path, shim: Path) -> None:
     fifo = tmp_path / 'blocks.fifo'
     os.mkfifo(fifo)
