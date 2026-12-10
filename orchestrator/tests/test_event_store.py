@@ -1534,3 +1534,84 @@ class TestParkRefusedEventType:
         conn.close()
 
         assert [(task_id, json.loads(raw)) for task_id, raw in rows] == [('B', data)]
+
+
+class TestBatchStateReads:
+    """The batch state's write and reads (task 11051, plans/merge-pool-batches-prd.md 6.6)."""
+
+    def test_the_three_batch_state_event_types(self) -> None:
+        assert (
+            EventType.merge_batch_state.value,
+            EventType.merge_batch_state_checkpoint.value,
+            EventType.merge_batch_state_rebuild.value,
+        ) == ('merge_batch_state', 'merge_batch_state_checkpoint', 'merge_batch_state_rebuild')
+
+    def test_emit_checked_says_the_row_was_written(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'events.db', 'run-a')
+
+        written = store.emit_checked(EventType.merge_batch_state, data={'change': 'alone'})
+
+        assert written is True
+        assert store.fetch_newest(EventType.merge_batch_state)['data'] == {'change': 'alone'}
+
+    def test_emit_checked_says_the_write_failed(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'events.db', 'run-a')
+        store.db_path.unlink()
+        store.db_path.mkdir()
+
+        assert store.emit_checked(EventType.merge_batch_state, data={'change': 'alone'}) is False
+
+    def test_fetch_events_after_reads_named_types_after_an_id_across_runs(self, tmp_path: Path) -> None:
+        first = EventStore(tmp_path / 'events.db', 'run-a')
+        second = EventStore(tmp_path / 'events.db', 'run-b')
+        before = first.emit(EventType.merge_batch_state, data={'n': 0})
+        assert before is not None
+        first.emit(EventType.merge_batch_state, data={'n': 1})
+        second.emit(EventType.merge_observation, data={'n': 'other type'})
+        second.emit(EventType.merge_batch_state, data={'n': 2})
+        first.emit(EventType.merge_batch_state_checkpoint, data={'n': 3})
+
+        rows = second.fetch_events_after(
+            [EventType.merge_batch_state, EventType.merge_batch_state_checkpoint], before, 10,
+        )
+
+        assert [(r['run_id'], r['data']['n']) for r in rows] == [('run-a', 1), ('run-b', 2), ('run-a', 3)]
+        assert {'id', 'timestamp', 'run_id', 'data'} <= rows[0].keys()
+
+    def test_fetch_events_after_stops_at_the_limit(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'events.db', 'run-a')
+        for n in range(5):
+            store.emit(EventType.merge_batch_state, data={'n': n})
+
+        rows = store.fetch_events_after([EventType.merge_batch_state], 0, 3)
+
+        assert [r['data']['n'] for r in rows] == [0, 1, 2]
+
+    def test_fetch_newest_reads_the_newest_row_of_a_type_across_runs(self, tmp_path: Path) -> None:
+        first = EventStore(tmp_path / 'events.db', 'run-a')
+        second = EventStore(tmp_path / 'events.db', 'run-b')
+        first.emit(EventType.merge_batch_state_checkpoint, data={'n': 1})
+        second.emit(EventType.merge_batch_state_checkpoint, data={'n': 2})
+        first.emit(EventType.merge_batch_state, data={'n': 3})
+
+        newest = first.fetch_newest(EventType.merge_batch_state_checkpoint)
+
+        assert newest is not None
+        assert (newest['run_id'], newest['data']) == ('run-b', {'n': 2})
+
+    def test_fetch_newest_is_none_with_no_row(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'events.db', 'run-a')
+
+        assert store.fetch_newest(EventType.merge_batch_state_checkpoint) is None
+
+    def test_fetch_events_after_raises_when_the_store_cannot_be_read(self, tmp_path: Path) -> None:
+        store = _unreadable(EventStore(tmp_path / 'events.db', 'run-a'))
+
+        with pytest.raises(sqlite3.DatabaseError):
+            store.fetch_events_after([EventType.merge_batch_state], 0, 10)
+
+    def test_fetch_newest_raises_when_the_store_cannot_be_read(self, tmp_path: Path) -> None:
+        store = _unreadable(EventStore(tmp_path / 'events.db', 'run-a'))
+
+        with pytest.raises(sqlite3.DatabaseError):
+            store.fetch_newest(EventType.merge_batch_state_checkpoint)
