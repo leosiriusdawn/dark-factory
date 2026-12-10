@@ -7,27 +7,49 @@ its dispatch: it must be listed, not quarantined, and its slot not parked. A bus
 
 The verify holds no allocator slot and does not queue. Like verify-host-preflight
 (docs/verify-host-preflight.md) it runs on the host beside the merge lane, in its own ephemeral merge
-worktree, so a merge verify on that host runs beside it, slower.
+worktree, so a merge verify on that host runs beside it, slower. Its gate is this process's own
+deployed sha, and its archives land under the main checkout's data/verify-logs/env-census/.
 """
 
 from __future__ import annotations
 
+import asyncio
+import importlib
+import time
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
+from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
+from orchestrator.deployed_sha import DeployedSha, capture_deployed_sha, resolve_code_checkout
+from orchestrator.flake_ledger import FlakeVerdict
 from orchestrator.verify_cache.wire import optional_field, typed_field
+from orchestrator.verify_host_preflight import (
+    BuildRunner,
+    GateDispatch,
+    PreflightRefused,
+    RunnerVerdict,
+    full_gate_spec,
+    preflight_targets,
+    production_runner_builder,
+    refuse_persistent_merge_worktree,
+)
 from shared.mcp_envelope import parse_tool_result, tool_error_text
 from shared.mcp_session import McpCallError, McpSession
+from shared.project_layout import verify_logs_dir
 
 if TYPE_CHECKING:
-    from orchestrator.config import OrchestratorConfig
+    from orchestrator.config import OrchestratorConfig, VerifyRunnerConfig
 
 #: The escalation MCP tool whose snapshot lists the orchestrator's verify hosts.
 POOL_TOOL = 'get_merge_queue'
 #: The slot state that snapshot reports for a parked slot (verify_runner.py::_SLOT_WIRE).
 PARKED_SLOT = 'parked'
+#: The archive key a census verify runs under, so its archives land apart from the preflight's.
+CENSUS_ARCHIVE_KEY = 'env-census'
+#: The site a host's failure is named under when no module claims it: the whole verify.
+GATE_SITE = 'gate'
 _CLIENT_NAME = 'verify-cache-env-census'
 
 
@@ -143,3 +165,118 @@ def _host_entry(entry: object, where: str) -> tuple[str, HostState]:
         slot_state=optional_field(entry, 'slot_state', str, where),
     )
     return typed_field(entry, 'name', str, where), state
+
+
+@dataclass(frozen=True)
+class Verified:
+    """What a host's verify answered: its failing tests by site (a module prefix, or GATE_SITE), why it
+    settled nothing when it did not, and the tests it passed only on an isolated re-run."""
+
+    failing: Mapping[str, tuple[str, ...]]
+    unsettled: str | None
+    flakes: tuple[str, ...]
+
+
+HostVerdict = Verified | Unreached
+
+
+def verdict_of(verdict: RunnerVerdict) -> HostVerdict:
+    """*verdict* as the census reads it; a passing verify fails nothing."""
+    if verdict.no_verdict is not None:
+        return Unreached(UnreachedCause.NO_VERDICT, f'{verdict.no_verdict.kind}: {verdict.no_verdict.message}')
+    failing = {} if verdict.passed else _failing_by_site(verdict)
+    return Verified(failing=failing, unsettled=_unsettled(verdict, failing), flakes=_flakes(verdict))
+
+
+def _failing_by_site(verdict: RunnerVerdict) -> dict[str, tuple[str, ...]]:
+    failing = {
+        prefix: outcome.failing_test_ids for prefix, outcome in verdict.modules.items() if outcome.failing_test_ids
+    }
+    attributed = {test for tests in failing.values() for test in tests}
+    unattributed = tuple(test for test in verdict.failing_test_ids or () if test not in attributed)
+    return {**failing, GATE_SITE: unattributed} if unattributed else failing
+
+
+def _unsettled(verdict: RunnerVerdict, failing: Mapping[str, tuple[str, ...]]) -> str | None:
+    if verdict.trivial:
+        return 'the host ran nothing, so its pass is not a pass'
+    if not verdict.passed and not failing:
+        return f'the host verify is red naming no failing test ({verdict.category}): {verdict.summary}'
+    return None
+
+
+def _flakes(verdict: RunnerVerdict) -> tuple[str, ...]:
+    suppression = verdict.flake_suppression
+    if suppression is None or suppression.verdict is not FlakeVerdict.passes_in_isolation:
+        return ()
+    return tuple(suppression.test_ids)
+
+
+@dataclass(frozen=True)
+class RemoteHosts:
+    """Full verifies on remote verify hosts, each through verify-host-preflight's full-gate dispatch.
+
+    *gate* is None when this process cannot read the commit it runs, and then no host is dispatched.
+    """
+
+    config: OrchestratorConfig
+    pool: PoolReader
+    build_runner: BuildRunner | None
+    gate: DeployedSha | None
+    archive_root: Path
+    clock: Callable[[], float] = time.monotonic
+
+    @classmethod
+    def of(cls, config: OrchestratorConfig, main_checkout: Path) -> _FirstUseHosts:
+        """The production hosts; nothing reads git, or reaches a host or a server, before the first verify."""
+        return _FirstUseHosts(config, main_checkout)
+
+    async def verify(self, host: VerifyRunnerConfig, sha: str, env: Mapping[str, str]) -> HostVerdict:
+        """*host*'s verdict on one full verify of *sha* with *env* added over the project's verify_env."""
+        try:
+            refuse_persistent_merge_worktree(self.config)
+            target, _ = preflight_targets(self.config, host.name, None)
+        except PreflightRefused as exc:
+            return Unreached(UnreachedCause.REFUSED, str(exc))
+        if self.gate is None or self.build_runner is None:
+            return Unreached(
+                UnreachedCause.NO_GATE,
+                'this process cannot read the commit it runs, and the remote gate is built from that sha',
+            )
+        refused = admission(await self.pool.read(), target.name)
+        if refused is not None:
+            return refused
+        spec = full_gate_spec(self.config)
+        dispatch = GateDispatch(
+            sha=sha, spec=replace(spec, verify_env={**spec.verify_env, **env}), archive_root=self.archive_root,
+            gate=self.gate, clock=self.clock, archive_key=CENSUS_ARCHIVE_KEY,
+        )
+        return verdict_of(await dispatch.on(target.name, self.build_runner(target)))
+
+
+@dataclass
+class _FirstUseHosts:
+    """The production RemoteHosts, built at the first verify: its gate is this process's own deployed sha."""
+
+    config: OrchestratorConfig
+    main_checkout: Path
+    _hosts: RemoteHosts | None = None
+
+    async def verify(self, host: VerifyRunnerConfig, sha: str, env: Mapping[str, str]) -> HostVerdict:
+        if self._hosts is None:
+            gate = await asyncio.to_thread(_own_deployed_sha)
+            self._hosts = RemoteHosts(
+                config=self.config,
+                pool=EscalationPool.of(self.config),
+                build_runner=None if gate is None else production_runner_builder(self.config, gate),
+                gate=gate,
+                archive_root=verify_logs_dir(self.main_checkout),
+            )
+        return await self._hosts.verify(host, sha, env)
+
+
+def _own_deployed_sha() -> DeployedSha | None:
+    """The commit this process's verify wire path came from, as cli.py::verify_host_preflight reads it."""
+    return capture_deployed_sha(
+        resolve_code_checkout(), lambda: importlib.import_module('orchestrator.verify_host_preflight'),
+    )
