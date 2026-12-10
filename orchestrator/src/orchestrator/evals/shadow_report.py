@@ -333,6 +333,11 @@ _SHAPE_RULES: Mapping[ShadowShape, _ShapeRule] = MappingProxyType({
         outcome_name='usable', needs_reference=True, usable=_implementer_usable,
         terminal_kinds=_leg_one_terminal_kinds,
     ),
+    # The candidate's own plan executed by itself, scored as the implementer shape (C4).
+    ShadowShape.END_TO_END: _ShapeRule(
+        outcome_name='usable', needs_reference=True, usable=_implementer_usable,
+        terminal_kinds=_own_terminal_kinds,
+    ),
 })
 
 
@@ -438,9 +443,12 @@ async def _production_costs(
     """Production's spend on each pair's task after the cell opened, keyed by cell id.
 
     The window fits the implementer shape, which opens at production's
-    PLAN -> EXECUTE edge. A consequence leg 2 opens when its leg 1 finishes,
-    so on that line the figure can omit production's early implementer spend
-    or include its architect spend (ticket tkt_0RXZ8YE0BBTXKGRFYR5B6VAJ3C).
+    PLAN -> EXECUTE edge. An end-to-end cell opens at production's PLAN
+    entry, so the window covers production's whole run: on that line both
+    cost columns are whole-run dollars per done. A consequence leg 2 opens
+    when its leg 1 finishes, so on that line the figure can omit production's
+    early implementer spend or include its architect spend (ticket
+    tkt_0RXZ8YE0BBTXKGRFYR5B6VAJ3C).
     """
     if not pairs:
         return {}

@@ -997,6 +997,31 @@ for the reason vocabulary). Per-leaf capability→evidence bindings:
   takes the two role configs separately, gated on `end_to_end_candidates`. **Signal:** a cell
   for a listed candidate runs both roles live and settles with `$/done` paired; an unlisted
   candidate is `skipped(reason=shape_disabled)`. Prereqs: ζ.
+
+  > **As built (task 5391).** Where this bullet and the code differ, the code is authoritative.
+  >
+  > - **The runner** is `orchestrator/src/orchestrator/evals/shadow_runner.py::EndToEndShadowRunner`,
+  >   via `orchestrator/src/orchestrator/evals/shadow_invocation.py::run_shadow_end_to_end`. Like
+  >   every shadow runner it cuts the cell's worktree in `prepare()`, and `run_end_to_end` adopts
+  >   it through its `worktree_path`. It hands the workflow no initial plan, so the architect plans
+  >   live only because the worktree's lane root holds no plan.json: `run_end_to_end` refuses an
+  >   adopted worktree that holds one, which its workflow would otherwise resume.
+  > - **One candidate drives both roles:** the cell's architect and implementer are both the
+  >   candidate's model, backend and effort. Pairing a candidate with an incumbent for the other
+  >   role is the consequence instrument, not this one.
+  > - **The admitted roles** are implementer and architect; a judge-role candidate opens no
+  >   end-to-end cell (`orchestrator/src/orchestrator/shadow_eval.py::shape_admits`).
+  > - **An unlisted candidate is refused by the open gate**
+  >   (`orchestrator/src/orchestrator/shadow_eval.py::_shape_disabled`): every shape offers every
+  >   candidate to the gate, so the refusal is a named `shadow_cell_skipped`, never a silent no-op.
+  > - **The architect candidate's endpoint env** reaches the cell's architect through
+  >   `role_env_overrides['architect']`, layered in
+  >   `orchestrator/src/orchestrator/evals/fixture_agent_env.py::cell_role_env_overrides`; the
+  >   workflow forwards `env_overrides` only to the implementer and debugger.
+  > - **The report line's cost columns are whole-run dollars per done on both sides:** the cell
+  >   opens at production's PLAN entry, so the `since=opened_at` window covers production's whole
+  >   run (`orchestrator/src/orchestrator/evals/shadow_report.py::_production_costs`), as the
+  >   cell's `cost_usd` covers its whole workflow.
 - **θ2 — full report and the η-gate view** *(leaf, task **5392**)*. All shapes;
   `terminal_kind` split; per-stratum breakdown; observed pair variance and iterations-per-step;
   the `architect-consequence` view for `architect-fable-max` vs `architect-opus-max` that

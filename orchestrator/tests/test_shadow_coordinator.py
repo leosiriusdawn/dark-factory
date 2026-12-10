@@ -39,9 +39,9 @@ from _shadow_coordinator_doubles import (
 from shared.cost_store import CostStore
 
 from orchestrator.config import PsiAdmissionConfig
-from orchestrator.evals.configs import get_config_by_name
+from orchestrator.evals.configs import EvalConfig, get_config_by_name
 from orchestrator.evals.live_fixture import live_stratum
-from orchestrator.evals.metrics import RoleUnderTest
+from orchestrator.evals.metrics import CANDIDATE_ROLES, RoleUnderTest
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.run_store import CellChange, RunStore, ShadowCell, ShadowCellQuery
 from orchestrator.shadow_eval import (
@@ -53,6 +53,7 @@ from orchestrator.shadow_eval import (
     ShadowCoordinatorDeps,
     cost_basis_of,
     sample_point,
+    shape_admits,
 )
 from orchestrator.shadow_scoring import ShadowReference, score_architect_cell
 from orchestrator.shadow_types import (
@@ -923,3 +924,132 @@ async def test_leg_two_inherits_leg_ones_sampling_below_full_rate(tmp_path, cost
         row for row in rig.events_of(EventType.shadow_cell_skipped)
         if row['data']['shape'] == ShadowShape.ARCHITECT_CONSEQUENCE.value
     ] == []
+
+
+def _end_to_end_rig(
+    tmp_path, costs, *, candidates: list[str], listed: list[str],
+    configs: dict | None = None, isolation_probe=None,
+) -> CoordinatorRig:
+    return build_coordinator(
+        tmp_path, costs,
+        config=shadow_config(
+            shapes=[ShadowShape.END_TO_END], candidates=candidates, end_to_end_candidates=listed,
+        ),
+        candidates=configs,
+        isolation_probe=isolation_probe,
+    )
+
+
+@pytest.mark.asyncio
+async def test_plan_entry_opens_an_end_to_end_cell_only_for_a_listed_candidate(tmp_path, costs):
+    listed, unlisted = 'claude-sonnet-max', 'glm-5.3-endpoint'
+    rig = _end_to_end_rig(tmp_path, costs, candidates=[listed, unlisted], listed=[listed])
+
+    opened = await _plan_entry(rig, make_task('5391'))
+
+    cell = _only_cell(rig)
+    assert opened == [cell.cell_id]
+    assert (cell.shape, cell.candidate, cell.plan_source) == (ShadowShape.END_TO_END, listed, None)
+    assert cell.incumbent == INCUMBENTS[ShadowShape.END_TO_END]
+    [request] = rig.runner.prepared
+    assert request.plan is None
+    skipped = rig.events_of(EventType.shadow_cell_skipped)
+    assert [
+        (row['data']['reason'], row['data']['shape'], row['data']['candidate']) for row in skipped
+    ] == [('shape_disabled', 'end-to-end', unlisted)]
+
+
+@pytest.mark.asyncio
+async def test_implementer_and_architect_role_candidates_each_open_an_end_to_end_cell(
+    tmp_path, costs,
+):
+    both = ['claude-sonnet-max', _ARCHITECT_CANDIDATE]
+    rig = _end_to_end_rig(tmp_path, costs, candidates=both, listed=both)
+
+    await _plan_entry(rig, make_task('5391'))
+
+    assert sorted(_shape_candidate_pairs(_cells(rig))) == sorted(
+        (ShadowShape.END_TO_END, name) for name in both
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('listed', [True, False], ids=['listed-for-end-to-end', 'shared-list-only'])
+async def test_a_judge_role_candidate_opens_no_end_to_end_cell_and_is_warned_of_only_when_listed(
+    tmp_path, costs, caplog, listed: bool,
+):
+    judge = EvalConfig('judge-sonnet-high', 'claude', 'sonnet', 'high', role=RoleUnderTest.JUDGE)
+    rig = _end_to_end_rig(
+        tmp_path, costs, candidates=[judge.name], listed=[judge.name] if listed else [],
+        configs={judge.name: judge},
+    )
+
+    with caplog.at_level(logging.DEBUG, logger='orchestrator.shadow_eval'):
+        assert await _plan_entry(rig, make_task('5391')) == []
+
+    assert _cells(rig) == []
+    assert rig.runner.prepared == []
+    warnings = [
+        record.getMessage() for record in caplog.records
+        if record.name == 'orchestrator.shadow_eval' and record.levelno >= logging.WARNING
+    ]
+    if listed:
+        [warning] = warnings
+        assert judge.name in warning and 'end_to_end_candidates' in warning
+    else:
+        assert warnings == []
+
+
+@pytest.mark.asyncio
+async def test_an_unlisted_end_to_end_candidate_is_refused_before_the_isolation_probe_runs(
+    tmp_path, costs,
+):
+    probes: list[None] = []
+
+    def isolation_probe() -> bool:
+        probes.append(None)
+        return True
+
+    listed, unlisted = 'claude-sonnet-max', 'glm-5.3-endpoint'
+    rig = _end_to_end_rig(
+        tmp_path, costs, candidates=[listed, unlisted], listed=[listed],
+        isolation_probe=isolation_probe,
+    )
+
+    await _plan_entry(rig, make_task('5391'))
+
+    assert len(probes) == 1
+    assert [
+        (row['data']['reason'], row['data']['candidate'])
+        for row in rig.events_of(EventType.shadow_cell_skipped)
+    ] == [('shape_disabled', unlisted)]
+
+
+_ADMITTED_ROLES = {
+    ShadowShape.IMPLEMENTER: {RoleUnderTest.IMPLEMENTER},
+    ShadowShape.ARCHITECT: {RoleUnderTest.ARCHITECT},
+    ShadowShape.ARCHITECT_CONSEQUENCE: {RoleUnderTest.ARCHITECT},
+    ShadowShape.END_TO_END: {RoleUnderTest.IMPLEMENTER, RoleUnderTest.ARCHITECT},
+}
+
+
+_CANDIDATE_ROLES = sorted(CANDIDATE_ROLES, key=lambda role: role.value)
+
+
+@pytest.mark.parametrize('shape', list(ShadowShape), ids=[shape.value for shape in ShadowShape])
+@pytest.mark.parametrize('role', _CANDIDATE_ROLES, ids=[role.value for role in _CANDIDATE_ROLES])
+def test_every_shape_admits_exactly_its_candidate_roles(shape: ShadowShape, role: RoleUnderTest):
+    assert shape_admits(shape, role) is (role in _ADMITTED_ROLES[shape])
+
+
+@pytest.mark.asyncio
+async def test_the_plan_to_execute_edge_opens_no_end_to_end_cell(tmp_path, costs):
+    rig = _end_to_end_rig(
+        tmp_path, costs, candidates=['claude-sonnet-max'], listed=['claude-sonnet-max'],
+    )
+
+    assert await _plan_exit(rig, make_task('5391')) == []
+    await rig.coordinator.join()
+
+    assert _cells(rig) == []
+    assert rig.events_of(EventType.shadow_cell_skipped) == []

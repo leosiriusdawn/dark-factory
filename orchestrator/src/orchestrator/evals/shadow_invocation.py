@@ -102,11 +102,13 @@ async def run_shadow_end_to_end(
     timeout_override: int | None = None,
     usage_gate: InjectedGate = GATE_UNSET,
     store: ResultStore | None = None,
+    worktree_path: Path | None = None,
 ) -> EvalResult:
     """``run_end_to_end`` under ``SHADOW_PROFILE``."""
     return await run_end_to_end(
         task_path, arch_config, impl_config, base_config, trial, timeout_override,
         usage_gate=usage_gate, store=store, profile=SHADOW_PROFILE,
+        worktree_path=worktree_path,
     )
 
 

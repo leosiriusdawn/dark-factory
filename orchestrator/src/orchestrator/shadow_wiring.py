@@ -3,9 +3,9 @@
 ``shadow_eval.py`` owns every shadow policy. This module only binds the
 coordinator's dependencies to the run it lives in:
 - the run's stores;
-- one runner per wired shape behind ``ShadowRunnerByShape``: the implementer
-  shape, consequence leg 1 (the architect shape) and consequence leg 2, all
-  writing results to one store; the end-to-end shape is unbound until task 5391;
+- one runner per shape behind ``ShadowRunnerByShape``: the implementer
+  shape, consequence leg 1 (the architect shape), consequence leg 2 and the
+  end-to-end shape, all writing results to one store;
 - the scheduler's live task read;
 - the harness's own usage gate, borrowed so a cell waits out a cap exactly as
   production does;
@@ -14,7 +14,7 @@ coordinator's dependencies to the run it lives in:
 - the isolation probe, the host pressure sample and the escalation queue.
 
 Imports point downward only; nothing here imports the harness.
-Design: ``plans/live-shadow-eval-prd.md`` (tasks 5388 and 5390).
+Design: ``plans/live-shadow-eval-prd.md`` (tasks 5388, 5390 and 5391).
 """
 
 from __future__ import annotations
@@ -40,6 +40,7 @@ from orchestrator.evals.shadow_cell import ShapeNotWired
 from orchestrator.evals.shadow_isolation import shadow_isolation_available
 from orchestrator.evals.shadow_runner import (
     ConsequenceShadowRunner,
+    EndToEndShadowRunner,
     ImplementerShadowRunner,
 )
 from orchestrator.sentinel_l1 import SentinelL1, file_sentinel_l1
@@ -119,6 +120,7 @@ def _shape_runners(config: OrchestratorConfig, usage_gate: UsageGate | None) -> 
         ShadowShape.ARCHITECT_CONSEQUENCE: ConsequenceShadowRunner(
             config, usage_gate=usage_gate, results=results,
         ),
+        ShadowShape.END_TO_END: EndToEndShadowRunner(config, usage_gate=usage_gate, results=results),
     })
 
 

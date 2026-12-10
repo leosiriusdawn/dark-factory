@@ -461,10 +461,10 @@ async def test_run_eval_verify_pin_follows_project_root_not_worktree(
 # ---------------------------------------------------------------------------
 # task 2875 amendment — the SAME project_root-sourced verify pin must hold for
 # the OTHER both-live executor, run_end_to_end, not run_eval alone (reviewer
-# test-coverage finding). run_end_to_end has NO worktree_path param — it always
-# create_eval_worktree()s a fresh worktree at the fixture's old pre_task_commit —
-# so this capturing test fakes that boundary and asserts the pin still follows
-# project_root's CURRENT checkout. (run_architect_eval calls build_eval_orch_
+# test-coverage finding). Without a worktree_path, run_end_to_end
+# create_eval_worktree()s a fresh worktree at the fixture's old pre_task_commit;
+# this capturing test takes that fresh-worktree path, fakes the boundary and
+# asserts the pin still follows project_root's CURRENT checkout. (run_architect_eval calls build_eval_orch_
 # config identically but INSIDE a try/finally, so a _Sentinel short-circuit is
 # swallowed there; its build path stays covered by the build-level
 # TestBuildEvalOrchConfigVerifyPythonPin, which asserts the pin sources from
@@ -495,7 +495,7 @@ async def test_run_end_to_end_verify_pin_follows_project_root_not_worktree(
         raise _Sentinel
 
     async def fake_create_wt(*_a, **_k):
-        # run_end_to_end has no worktree_path param — it ALWAYS creates a fresh
+        # No worktree_path is passed, so run_end_to_end creates a fresh
         # worktree; return the pinless one without any real git work.
         return wt, 'run-e2e'
 
@@ -771,6 +771,7 @@ async def _run_end_to_end_hermetic(
     run_side_effect: BaseException | None = None,
     collect_side_effect: BaseException | None = None,
     dispatched_routes: Iterable[DispatchedRoute] = (),
+    worktree_path: Path | None = None,
 ):
     """Drive run_end_to_end with the worktree/workflow/metrics boundaries mocked.
 
@@ -816,6 +817,8 @@ async def _run_end_to_end_hermetic(
     extra: dict[str, Any] = (
         {} if injected_gate is _NO_INJECTED_GATE else {'usage_gate': injected_gate}
     )
+    if worktree_path is not None:
+        extra['worktree_path'] = worktree_path
     result = await runner.run_end_to_end(
         Path('/fake/task.json'), arch_cfg, impl_cfg, base, store=mock_store, **extra,
     )
@@ -867,6 +870,20 @@ class TestRunEndToEnd:
         # (d) persisted through the injected store — the very cell returned.
         mocks['save'].assert_called_once()
         assert mocks['save'].call_args.args[0] is result
+
+    async def test_adopts_a_prepared_worktree_named_by_its_run_id(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        wt = tmp_path / 'shadow_4242_cell'
+        wt.mkdir()
+        result, captured, mocks = await _run_end_to_end_hermetic(
+            _arch_cfg(), _impl_cfg(), _base_config(tmp_path), _e2e_task(tmp_path), monkeypatch,
+            worktree_path=wt,
+        )
+
+        mocks['create_wt'].assert_not_awaited()
+        assert (result.worktree_path, result.run_id) == (str(wt), wt.name)
+        assert captured['build_workflow']['initial_plan'] is None
 
 
 @pytest.mark.asyncio
@@ -1945,6 +1962,34 @@ class TestBuildEvalOrchConfigAutoSeedsProxiedPrices:
         )
         assert source == 'price_table'
         assert cost != 999.0
+
+    def test_proxied_architect_beside_a_native_implementer_resolves_price_table(
+        self, tmp_path: Path,
+    ):
+        from orchestrator.agents.token_pricing import TokenUsage
+        from orchestrator.evals.configs import MINIMAX_BASE_URL, MINIMAX_MODEL
+        from orchestrator.evals.metrics import resolve_cost_usd, role_cli_cost_untrusted
+        from orchestrator.evals.runner import build_eval_orch_config
+
+        proxied_architect = EvalConfig(
+            'minimax-architect', 'claude', MINIMAX_MODEL, 'high', role=RoleUnderTest.ARCHITECT,
+            env_overrides={'ANTHROPIC_BASE_URL': MINIMAX_BASE_URL, 'ANTHROPIC_AUTH_TOKEN': 'dummy'},
+        )
+
+        cfg = build_eval_orch_config(
+            _impl_cfg(), {}, _base_config(tmp_path), architect_config=proxied_architect,
+        )
+
+        untrusted = role_cli_cost_untrusted(
+            'architect', env_overrides=cfg.env_overrides, role_env_overrides=cfg.role_env_overrides,
+        )
+        _, source = resolve_cost_usd(
+            TokenUsage(input_tokens=1_000_000, output_tokens=1_000_000),
+            model=cfg.models.architect, prices=cfg.prices,
+            cli_cost_usd=999.0, cli_cost_untrusted=untrusted,
+        )
+        assert untrusted
+        assert source == 'price_table'
 
     def test_existing_config_prices_entry_wins_over_auto_seed(
         self, tmp_path: Path,

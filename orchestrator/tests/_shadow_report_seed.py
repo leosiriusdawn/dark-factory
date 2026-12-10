@@ -210,12 +210,13 @@ def seed_two_lines(project: SeededProject) -> ShadowCell:
 
 async def seed_production_cost(
     db_path: Path, project_id: str, task_id: str, cost_usd: float, completed_at: datetime,
+    *, role: str = 'implementer',
 ) -> None:
     stamp = completed_at.astimezone(UTC).isoformat()
     async with CostStore(db_path) as costs:
         await costs.save_invocation(
             run_id='run-production', task_id=task_id, project_id=project_id,
-            account_name='max-a', model='opus', role='implementer',
+            account_name='max-a', model='opus', role=role,
             cost_usd=cost_usd, input_tokens=None, output_tokens=None,
             cache_read_tokens=None, cache_create_tokens=None, duration_ms=100,
             capped=False, started_at=stamp, completed_at=stamp,

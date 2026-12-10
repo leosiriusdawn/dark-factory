@@ -66,7 +66,7 @@ from .eval_gate import (
     campaign_usage_gate,
     owned_usage_gate,
 )
-from .fixture_agent_env import fixture_role_env_overrides
+from .fixture_agent_env import cell_role_env_overrides
 from .fixture_gate import fixture_task_gate, run_fixture_gate
 from .hermeticity import (
     NO_PRODUCTION_WRITERS,
@@ -233,6 +233,8 @@ def build_eval_orch_config(
     opus/claude/high, so an architect×implementer combo can be scored end-to-end.
     Left ``None`` (every existing caller), the architect pin is byte-identical to
     today, so the P1/B1 parity tripwire and the frozen-plan paths stay intact.
+    Its ``env_overrides`` reach the architect through ``role_env_overrides``
+    (``evals/fixture_agent_env.py``), the one env channel that role has.
 
     ``judge_config`` (eval-revival ο) drives the judge OFAT axis (``run_ofat_stage``
     's judge branch via ``run_eval``): when supplied, the ζ completion judge's
@@ -282,10 +284,11 @@ def build_eval_orch_config(
     # Re-rooted BEFORE profiling, so the profile's eval-root leaves resolve
     # against the fixture's project, the project its worktree is cut from.
     project_root = Path(task.get('project_root', str(base_config.project_root)))
+    architect_env = architect_config.env_overrides if architect_config else {}
     base = base_config.model_copy(update={
         'project_root': project_root,
-        'role_env_overrides': fixture_role_env_overrides(
-            base_config, project_root, config.env_overrides,
+        'role_env_overrides': cell_role_env_overrides(
+            base_config, project_root, config.env_overrides, architect_env=architect_env,
         ),
     })
 
@@ -405,8 +408,9 @@ def build_eval_orch_config(
     # hardening, not a silent-fail fix). Merge, not replace: profiled.prices
     # (the base/manually-seeded table) wins on conflict, mirroring
     # claude_endpoint_price_table()'s own default-table-then-candidate-table
-    # override order.
-    if is_proxied_endpoint(config.env_overrides):
+    # override order. An architect candidate's env reaches its architect
+    # through role_env_overrides, so a proxied architect seeds the table too.
+    if is_proxied_endpoint(config.env_overrides) or is_proxied_endpoint(architect_env):
         seeded_prices = {
             model: PriceEntry(**rates)
             for model, rates in claude_endpoint_price_table().items()
@@ -614,6 +618,7 @@ async def run_end_to_end(
     usage_gate: InjectedGate = GATE_UNSET,
     store: ResultStore | None = None,
     profile: CellProfile | None = None,
+    worktree_path: Path | None = None,
 ) -> EvalResult:
     """Run ONE both-live end-to-end cell: the architect plans live and feeds the live implementer.
 
@@ -624,8 +629,14 @@ async def run_end_to_end(
     briefed in the replay frame. It persists into *store* (``None``:
     :meth:`ResultStore.packaged`). A caller running the cell under another
     profile — the shadow profile — passes it as *profile* (``None``: the
-    corpus profile).
+    corpus profile). *worktree_path* adopts a prepared worktree (its name is
+    the run id; ``None`` creates one). The workflow is handed no initial plan,
+    so it would resume any plan.json already in the worktree's lane root: an
+    adopted worktree holding one is refused with ValueError before anything
+    is spent.
     """
+    if worktree_path is not None:
+        _refuse_planned_worktree(worktree_path)
     cell_profile = profile or _corpus_profile()
     task = load_task(task_path)
     return await _run_workflow_cell(
@@ -639,13 +650,23 @@ async def run_end_to_end(
         endpoint_kind=impl_config.endpoint_kind,
         initial_plan=None,
         replay_framed=True,
-        worktree=None,
+        worktree=worktree_path,
         trial=trial,
         timeout_override=timeout_override,
         usage_gate=usage_gate,
         store=store or ResultStore.packaged(),
         task_gate=cell_profile.task_gate,
     )
+
+
+def _refuse_planned_worktree(worktree: Path) -> None:
+    """Raise ValueError when *worktree*'s lane root already holds a plan.json for its workflow to resume."""
+    plan_path = open_eval_artifacts(worktree).artifact_path('plan.json')
+    if plan_path.exists():
+        raise ValueError(
+            f'run_end_to_end adopts no planned worktree: {plan_path} exists, and its '
+            f'workflow would resume that plan instead of planning live'
+        )
 
 
 async def _run_workflow_cell(
