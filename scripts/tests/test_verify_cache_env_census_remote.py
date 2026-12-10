@@ -21,6 +21,7 @@ from orchestrator.verify_runner import MergeVerifySpec, RunnerUnavailable
 from shared.mcp_session import McpCallError, McpFailureKind
 
 Cause = remote.UnreachedCause
+Slot = remote.SlotState
 
 
 def _host(name: str, *, slot_state: str | None = 'free', quarantined: bool = False, quarantine_class: str | None = None) -> dict[str, object]:
@@ -67,27 +68,34 @@ def _reading(*hosts: tuple[str, remote.HostState]) -> Mapping[str, remote.HostSt
     return dict(hosts)
 
 
-FREE = remote.HostState(quarantined=False, quarantine_class=None, slot_state='free')
+FREE = remote.HostState(quarantined=False, quarantine_class=None, slot_state=Slot.FREE)
 
 
 class TestAdmission:
-    @pytest.mark.parametrize('slot_state', ['free', 'busy'])
-    def test_a_listed_host_not_quarantined_is_admitted_free_or_busy(self, slot_state: str) -> None:
+    @pytest.mark.parametrize('slot_state', [Slot.FREE, Slot.BUSY])
+    def test_a_listed_host_not_quarantined_is_admitted_free_or_busy(self, slot_state: remote.SlotState) -> None:
         state = remote.HostState(quarantined=False, quarantine_class=None, slot_state=slot_state)
         assert remote.admission(_reading(('box', state)), 'box') is None
 
     def test_a_quarantined_host_is_refused_naming_its_class(self) -> None:
-        state = remote.HostState(quarantined=True, quarantine_class='ru', slot_state='free')
+        state = remote.HostState(quarantined=True, quarantine_class='ru', slot_state=Slot.FREE)
         refused = remote.admission(_reading(('box', state)), 'box')
         assert isinstance(refused, remote.Unreached)
         assert refused.cause is Cause.QUARANTINED
         assert 'ru' in refused.reason
 
     def test_a_parked_slot_is_refused(self) -> None:
-        state = remote.HostState(quarantined=False, quarantine_class=None, slot_state='parked')
+        state = remote.HostState(quarantined=False, quarantine_class=None, slot_state=Slot.PARKED)
         refused = remote.admission(_reading(('box', state)), 'box')
         assert isinstance(refused, remote.Unreached)
         assert refused.cause is Cause.PARKED
+
+    def test_a_listed_host_the_allocator_does_not_manage_is_refused(self) -> None:
+        state = remote.HostState(quarantined=False, quarantine_class=None, slot_state=Slot.UNMANAGED)
+        refused = remote.admission(_reading(('box', state)), 'box')
+        assert isinstance(refused, remote.Unreached)
+        assert refused.cause is Cause.NOT_IN_POOL
+        assert 'box' in refused.reason
 
     def test_a_host_the_pool_does_not_list_is_refused(self) -> None:
         refused = remote.admission(_reading(('spare', FREE)), 'box')
@@ -122,8 +130,8 @@ class TestEscalationPool:
             ],
         }))
         assert _read(call_tool) == {
-            'box': remote.HostState(quarantined=False, quarantine_class=None, slot_state='busy'),
-            'spare': remote.HostState(quarantined=True, quarantine_class='skew', slot_state=None),
+            'box': remote.HostState(quarantined=False, quarantine_class=None, slot_state=Slot.BUSY),
+            'spare': remote.HostState(quarantined=True, quarantine_class='skew', slot_state=Slot.UNMANAGED),
         }
 
     def test_an_error_snapshot_is_unreadable_carrying_its_text(self) -> None:
@@ -163,6 +171,13 @@ class TestEscalationPool:
         reading = _read(_FakeCallTool(_tool_body({'hosts': [_host('spare'), entry]})))
         assert isinstance(reading, remote.PoolUnreadable)
         assert field in reading.reason
+
+    @pytest.mark.parametrize('value', ['draining', 'unmanaged'])
+    def test_an_unknown_slot_state_is_unreadable_naming_the_field_and_value(self, value: str) -> None:
+        reading = _read(_FakeCallTool(_tool_body({'hosts': [_host('spare'), _host('box', slot_state=value)]})))
+        assert isinstance(reading, remote.PoolUnreadable)
+        assert 'slot_state' in reading.reason
+        assert value in reading.reason
 
     @pytest.mark.parametrize('snapshot', [{}, {'hosts': 'box'}, {'hosts': ['box']}])
     def test_a_snapshot_with_no_hosts_list_is_unreadable(self, snapshot: dict[str, object]) -> None:
@@ -306,8 +321,9 @@ class TestRemoteHostsDispatch:
     @pytest.mark.parametrize(
         ('reading', 'cause'),
         [
-            ({'box': remote.HostState(quarantined=True, quarantine_class='ru', slot_state='free')}, Cause.QUARANTINED),
-            ({'box': remote.HostState(quarantined=False, quarantine_class=None, slot_state='parked')}, Cause.PARKED),
+            ({'box': remote.HostState(quarantined=True, quarantine_class='ru', slot_state=Slot.FREE)}, Cause.QUARANTINED),
+            ({'box': remote.HostState(quarantined=False, quarantine_class=None, slot_state=Slot.PARKED)}, Cause.PARKED),
+            ({'box': remote.HostState(quarantined=False, quarantine_class=None, slot_state=Slot.UNMANAGED)}, Cause.NOT_IN_POOL),
             ({'spare': FREE}, Cause.NOT_IN_POOL),
             (remote.PoolUnreadable('the merge worker is not available'), Cause.POOL_UNREADABLE),
         ],
@@ -320,7 +336,7 @@ class TestRemoteHostsDispatch:
         assert census.log == ['read']
 
     def test_a_busy_host_is_dispatched(self, tmp_path: Path) -> None:
-        busy = remote.HostState(quarantined=False, quarantine_class=None, slot_state='busy')
+        busy = remote.HostState(quarantined=False, quarantine_class=None, slot_state=Slot.BUSY)
         census = _Remote(tmp_path, reading={'box': busy})
         assert census.verify() == _nothing_failing()
         assert census.dispatched
