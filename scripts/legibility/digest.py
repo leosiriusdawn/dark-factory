@@ -573,7 +573,7 @@ def _yaml_dquote(value: Any) -> str:
     return f'"{escaped}"'
 
 
-DIGEST_INSTRUMENT_VERSION: int = 10
+DIGEST_INSTRUMENT_VERSION: int = 11
 """Which generation of this instrument produced a given digest.
 
 BUMP POLICY: increment whenever a signal detector or the gold-turn
@@ -614,6 +614,9 @@ keys do NOT bump it.
        task 7442), inside detectors.dialogue_turn_text since task 11556,
        consulted by the gold-turn filter and the classifier's interactive
        fallback, never by a dialogue carrier.
+  11 -- df_guard's refusal literal anchored to the harness prefix
+       (detectors.DF_GUARD_PATTERNS, task 13520): a bare 'blocked:' in
+       source, diff or log text no longer counts.
 
 This answers ``plans/confusion-census-2026-07-31.md:151`` (Sec 6): the
 next census must be able to tell a pre-fix trace from a live regression.
