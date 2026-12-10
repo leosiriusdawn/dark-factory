@@ -783,20 +783,21 @@ class TestDeriveTruthLiveClaimant:
        collapses straight to ``None`` and never falls through to plan.lock.
     """
 
-    async def test_actively_held_returns_in_memory_claimant(self) -> None:
-        # get_task IS still awaited once here (step-12: derive_truth fetches
-        # the task row unconditionally for db_status/deploy_phase,
-        # regardless of which live_claimant signal wins) — only the
-        # is_actively_held short-circuit's OWN resolution skips consulting
-        # the fetched row's claimant columns / plan.lock.
-        scheduler = _fake_scheduler(is_actively_held=True)
-        resolver = _make_ground_truth(scheduler=scheduler)
+    async def test_an_in_memory_hold_without_a_row_claimant_is_not_live(self) -> None:
+        scheduler = _fake_scheduler(
+            is_actively_held=True,
+            task={'status': 'in-progress', 'claimant_run_id': None, 'heartbeat_at': None, 'metadata': {}},
+        )
+        resolver = _make_ground_truth(
+            git_ops=_fake_git_ops(is_ancestor=False, branch_sha='b' * 40),
+            scheduler=scheduler,
+            escalation_queue=_fake_escalation_queue(),
+        )
 
-        report = await resolver.derive_truth('11')
+        report, action = await resolver.recovery_for('11')
 
-        assert report.live_claimant is not None
-        assert report.live_claimant.source == ClaimantSource.IN_MEMORY
-        scheduler.is_actively_held.assert_called_once_with('11')
+        assert report.live_claimant is None
+        assert action == RecoveryAction.REVERT_TO_PENDING
 
     async def test_fresh_db_claimant_returns_db_claimant(self) -> None:
         fixed_now = datetime(2026, 7, 12, 12, 0, 0, tzinfo=UTC)
