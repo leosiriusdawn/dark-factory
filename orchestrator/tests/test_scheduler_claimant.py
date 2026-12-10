@@ -260,6 +260,7 @@ async def test_a_lease_reconcile_between_claim_and_confirmation_leaves_the_claim
         rows=scheduler,
         ownership=lambda: Ownership(held=scheduler.held_task_ids()),
         identity=lambda: identity,
+        workflow_identity=lambda _task_id: None,
         interval_secs=60.0,
     )
     seen_while_confirming: list[frozenset[str]] = []
