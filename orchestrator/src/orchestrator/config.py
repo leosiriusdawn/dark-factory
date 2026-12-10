@@ -1730,14 +1730,15 @@ class MergeDeepConfig(BaseModel):
                 f'depth_table depths must be >= 2 (depth 1 is the implicit '
                 f'else-row); offending rows: {too_shallow!r}'
             )
-        for column in ('min_pass_estimate', 'depth'):
-            unordered = [
-                later
-                for earlier, later in pairwise(table)
-                if getattr(later, column) >= getattr(earlier, column)
-            ]
+        descending = (
+            ('thresholds', [
+                later for earlier, later in pairwise(table)
+                if later.min_pass_estimate >= earlier.min_pass_estimate
+            ]),
+            ('depths', [later for earlier, later in pairwise(table) if later.depth >= earlier.depth]),
+        )
+        for label, unordered in descending:
             if unordered:
-                label = 'thresholds' if column == 'min_pass_estimate' else 'depths'
                 raise ValueError(
                     f'depth_table {label} must be strictly descending; offending '
                     f'rows: {unordered!r}'
