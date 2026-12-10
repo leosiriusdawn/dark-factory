@@ -37,6 +37,7 @@ from orchestrator.shadow_steward import RecordedCall
 
 __all__ = [
     'RECORDER_MODULE',
+    'SERVER_NAME',
     'build_recorder',
     'is_recorder_entry',
     'read_recorded_calls',

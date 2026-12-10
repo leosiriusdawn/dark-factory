@@ -35,9 +35,9 @@ from orchestrator.evals.shadow_isolation import (
     workflow_leg,
 )
 from orchestrator.evals.snapshots import eval_worktree_root
-from orchestrator.mcp import escalation_recorder
 from orchestrator.event_store import EventType
 from orchestrator.fm_retry import FM_NULL_SENTINEL_URL
+from orchestrator.mcp import escalation_recorder
 from orchestrator.mcp_lifecycle import McpLifecycle
 from orchestrator.workflow import (
     PER_INVOCATION_MCP_SERVERS,

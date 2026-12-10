@@ -16,7 +16,7 @@ from pathlib import Path
 from shared.eval_lane import is_eval_fixture_task_id, is_eval_worktree_path
 
 from orchestrator.agents.invocation_scope import invocation_scope
-from orchestrator.agents.roles import ARCHITECT, ROLES, AgentRole
+from orchestrator.agents.roles import ARCHITECT, ROLES, STEWARD, AgentRole
 from orchestrator.agents.sandbox_dispatch import Backend, resolve_active_backend
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
@@ -26,7 +26,9 @@ from orchestrator.evals.live_fixture import build_live_fixture
 from orchestrator.evals.runner import eval_mcp_lifecycle
 from orchestrator.evals.shadow_invocation import build_shadow_orch_config
 from orchestrator.evals.snapshots import eval_worktree_root
+from orchestrator.evals.steward_shadow import steward_shadow_isolation
 from orchestrator.fm_retry import is_fm_null_sentinel
+from orchestrator.mcp.escalation_recorder import is_recorder_entry
 from orchestrator.workflow import (
     PER_INVOCATION_MCP_SERVERS,
     McpConfigSource,
@@ -46,6 +48,7 @@ __all__ = [
     'probe_isolation',
     'shadow_isolation_available',
     'shadow_leg_invocations',
+    'steward_eval_leg',
     'workflow_leg',
 ]
 
@@ -54,6 +57,7 @@ class LegDispatch(StrEnum):
 
     WORKFLOW = 'workflow'
     ARCHITECT_EVAL = 'architect_eval'
+    STEWARD_EVAL = 'steward_eval'
 
 
 class IsolationGap(StrEnum):
@@ -81,6 +85,8 @@ class LegInvocation:
     sandbox_modules: tuple[str, ...] | None
     sandbox_backend: Backend | None
     memory_url: str
+    # Servers whose entry launches a recording stand-in, so they reach no production store.
+    contained_servers: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -103,6 +109,11 @@ class IsolationVerdict:
 
 def _server_names(mcp_config: dict | None) -> frozenset[str]:
     return frozenset((mcp_config or {}).get('mcpServers', {}))
+
+
+def _contained_server_names(mcp_config: dict | None) -> frozenset[str]:
+    servers = (mcp_config or {}).get('mcpServers', {})
+    return frozenset(name for name, entry in servers.items() if is_recorder_entry(entry))
 
 
 def workflow_leg(
@@ -174,6 +185,37 @@ def architect_eval_leg(
     )
 
 
+def steward_eval_leg(
+    task: dict,
+    config: OrchestratorConfig,
+    *,
+    cwd: Path,
+    resolve_backend: Callable[[], Backend],
+) -> LegInvocation:
+    """The leg ``evals/steward_shadow.py::steward_shadow_invocation`` dispatches for a shadow steward.
+
+    Read from ``steward_shadow_isolation``, the kwargs that invocation spreads
+    unchanged. The shadow profile requires the steward confined, although
+    ``roles.py::STEWARD`` is unsandboxed, so the leg is probed as a sandboxed role.
+    """
+    isolation = steward_shadow_isolation(config, cwd, cell_id=_PROBE_CELL_ID)
+    modules = isolation['sandbox_modules']
+    sandbox_modules = None if modules is None else tuple(modules)
+    return LegInvocation(
+        dispatch=LegDispatch.STEWARD_EVAL,
+        role=STEWARD.name,
+        task_id=str(task['id']),
+        cwd=cwd,
+        strict_mcp_config=isolation['strict_mcp_config'] is True,
+        mcp_servers=_server_names(isolation['mcp_config']),
+        sandboxed_role=True,
+        sandbox_modules=sandbox_modules,
+        sandbox_backend=None if sandbox_modules is None else resolve_backend(),
+        memory_url=config.fused_memory.url,
+        contained_servers=_contained_server_names(isolation['mcp_config']),
+    )
+
+
 _PROBE_TASK = {'id': '0', 'title': 'shadow isolation probe', 'metadata': {}}
 _PROBE_PLAN = {
     'steps': [{'id': 'step-1', 'type': 'test', 'description': 'probe', 'status': 'pending'}],
@@ -183,21 +225,27 @@ _PROBE_CANDIDATE = EvalConfig('shadow-isolation-probe', 'claude', 'sonnet', 'hig
 _PROBE_CELL_ID = '0' * 32
 
 
+def _probe_fixture(project_root: Path, *, shape: str, plan: dict | None) -> dict:
+    return build_live_fixture(
+        _PROBE_TASK,
+        base_sha='0' * 40,
+        project_root=project_root,
+        plan=plan,
+        verify_commands=_PROBE_GATES,
+        shape=shape,
+        cell_id=_PROBE_CELL_ID,
+    )
+
+
 def shadow_leg_invocations(
     base_config: OrchestratorConfig,
     *,
     resolve_backend: Callable[[], Backend] = resolve_active_backend,
 ) -> tuple[LegInvocation, ...]:
     """Every leg a representative shadow cell on *base_config*'s project would dispatch."""
-    fixture = build_live_fixture(
-        _PROBE_TASK,
-        base_sha='0' * 40,
-        project_root=Path(base_config.project_root).resolve(),
-        plan=_PROBE_PLAN,
-        verify_commands=_PROBE_GATES,
-        shape='implementer',
-        cell_id=_PROBE_CELL_ID,
-    )
+    project_root = Path(base_config.project_root).resolve()
+    fixture = _probe_fixture(project_root, shape='implementer', plan=_PROBE_PLAN)
+    steward_fixture = _probe_fixture(project_root, shape='steward', plan=None)
     config = build_shadow_orch_config(_PROBE_CANDIDATE, fixture, base_config)
     cwd = eval_worktree_root(fixture['project_root']) / fixture['id']
     mcp = eval_mcp_lifecycle(config)
@@ -210,6 +258,7 @@ def shadow_leg_invocations(
     return (
         *workflow_legs,
         architect_eval_leg(fixture, config, cwd=cwd, resolve_backend=resolve_backend),
+        steward_eval_leg(steward_fixture, config, cwd=cwd, resolve_backend=resolve_backend),
     )
 
 
@@ -218,7 +267,7 @@ def _strict_mcp_off(leg: LegInvocation) -> str | None:
 
 
 def _live_mcp_server(leg: LegInvocation) -> str | None:
-    shared_servers = leg.mcp_servers - PER_INVOCATION_MCP_SERVERS
+    shared_servers = leg.mcp_servers - PER_INVOCATION_MCP_SERVERS - leg.contained_servers
     return f'mcp_servers={sorted(shared_servers)!r}' if shared_servers else None
 
 
