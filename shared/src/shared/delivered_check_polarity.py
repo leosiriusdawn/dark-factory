@@ -98,7 +98,11 @@ non-obvious and easy to diverge on:
     is load-bearing here — it means a forward-looking check whose
     ``paths`` name a file the task has not created yet reads as an
     ordinary healthy FAIL at the authoring tree, not as a reported
-    ERRORED, so the gate stays quiet on the majority case.
+    ERRORED, so the gate stays quiet on the majority case. The lint
+    resolves the ref before it judges any check, so an ``rc >= 2`` at a
+    ref that resolved blames the DESCRIPTOR (an ERE git cannot compile, a
+    pathspec outside the repository or with bad magic) and is rejected as
+    ``unevaluable_descriptor``; the runtime still reads it as ``ERRORED``.
 
 One builder plus one interpreter per kind makes divergence structurally
 impossible.
@@ -309,7 +313,10 @@ class CheckFinding:
     ``'reject'``
         A measured defect. Either the check is green at the authoring tree,
         so landing its producer cannot change its verdict and it gates
-        nothing, or its scope is stale, so it can never go green.
+        nothing, or its scope is stale, so it can never go green, or git
+        refuses the descriptor itself at a ref that resolved
+        (``unevaluable_descriptor``), so the runtime reads it as ERRORED
+        forever.
         ``commit_planning`` refuses the batch; the stamper refuses to copy
         the check.
     ``'warn'``
@@ -372,14 +379,14 @@ def evaluate_grep_at_tree(
     availability failure must not be able to halt planning, but it must
     not read as a clean bill of health either.
     """
-    argv = build_grep_argv(pattern, paths, project_root=repo_root, ref=ref)
-    try:
-        completed = subprocess.run(
-            argv, capture_output=True, text=True, timeout=timeout_secs
-        )
-    except GIT_PROBE_FAILURES:
-        return CheckOutcome.ERRORED
-    return interpret_grep_rc(completed.returncode, expect)
+    return _evaluate_grep(
+        pattern,
+        paths,
+        expect=expect,
+        repo_root=repo_root,
+        ref=ref,
+        timeout_secs=timeout_secs,
+    ).outcome
 
 
 def evaluate_path_at_tree(
@@ -399,6 +406,56 @@ def evaluate_path_at_tree(
     probe that does not decides the outcome — ``ERRORED`` included, so an
     unevaluable probe is never outvoted by the paths after it.
     """
+    return _evaluate_path(
+        paths, expect=expect, repo_root=repo_root, ref=ref, timeout_secs=timeout_secs
+    ).outcome
+
+
+@dataclass(frozen=True)
+class _Evaluation:
+    """One check's outcome, plus git's own complaint when git RAN and
+    refused it. *git_error* is ``None`` for a verdict, and for a probe that
+    never reached git (an exception from :data:`GIT_PROBE_FAILURES`)."""
+
+    outcome: CheckOutcome
+    git_error: str | None = None
+
+
+def _git_error(outcome: CheckOutcome, completed: subprocess.CompletedProcess[str]) -> str | None:
+    if outcome is not CheckOutcome.ERRORED:
+        return None
+    lines = [line.strip() for line in completed.stderr.splitlines() if line.strip()]
+    return lines[0] if lines else f'git exited {completed.returncode}'
+
+
+def _evaluate_grep(
+    pattern: str,
+    paths: Sequence[str] | None,
+    *,
+    expect: str | None,
+    repo_root: str | Path,
+    ref: str,
+    timeout_secs: float = GIT_TIMEOUT_SECS,
+) -> _Evaluation:
+    argv = build_grep_argv(pattern, paths, project_root=repo_root, ref=ref)
+    try:
+        completed = subprocess.run(
+            argv, capture_output=True, text=True, timeout=timeout_secs
+        )
+    except GIT_PROBE_FAILURES:
+        return _Evaluation(CheckOutcome.ERRORED)
+    outcome = interpret_grep_rc(completed.returncode, expect)
+    return _Evaluation(outcome, _git_error(outcome, completed))
+
+
+def _evaluate_path(
+    paths: Sequence[str],
+    *,
+    expect: str | None,
+    repo_root: str | Path,
+    ref: str,
+    timeout_secs: float = GIT_TIMEOUT_SECS,
+) -> _Evaluation:
     for path in paths:
         argv = build_path_argv(path, project_root=repo_root, ref=ref)
         try:
@@ -406,11 +463,11 @@ def evaluate_path_at_tree(
                 argv, capture_output=True, text=True, timeout=timeout_secs
             )
         except GIT_PROBE_FAILURES:
-            return CheckOutcome.ERRORED
+            return _Evaluation(CheckOutcome.ERRORED)
         outcome = interpret_path_listing(completed.returncode, completed.stdout, expect)
         if outcome is not CheckOutcome.PASS:
-            return outcome
-    return CheckOutcome.PASS
+            return _Evaluation(outcome, _git_error(outcome, completed))
+    return _Evaluation(CheckOutcome.PASS)
 
 
 #: The invariant, in the author's terms. Appended to every rejection so the
@@ -445,11 +502,21 @@ def _vacuous_absent_message(name: str, pattern: str, ref: str) -> str:
 def _unevaluable_message(name: str, ref: str, repo_root: str | Path) -> str:
     return (
         f'delivered_check {name!r} could not be EVALUATED against {ref} in '
-        f'{repo_root} (git errored, timed out, or is unavailable, or the check '
-        f'holds a value no command line can carry; a non-repo root lands here '
-        f'too). Reported as unvalidated rather than accepted or '
+        f'{repo_root} (the root is not a repository, the ref does not resolve, '
+        f'git timed out or is unavailable, or the check holds a value no command '
+        f'line can carry). Reported as unvalidated rather than accepted or '
         f'rejected: an infrastructure failure must not block planning, but it must '
         f'not pass as a clean bill of health either.'
+    )
+
+
+def _unevaluable_descriptor_message(name: str, ref: str, git_error: str) -> str:
+    return (
+        f'delivered_check {name!r} cannot be evaluated: {ref} resolved to a commit, '
+        f'yet git refused the descriptor itself ({git_error}). The runtime gate '
+        f'reads the same descriptor as ERRORED on every pass and holds its '
+        f'dependent indefinitely. Fix the pattern (POSIX ERE as `git grep -E` '
+        f'reads it) or the paths (repo-relative pathspecs inside the repository).'
     )
 
 
@@ -511,6 +578,26 @@ def _unevaluable_finding(name: str, ref: str, repo_root: str | Path) -> CheckFin
         severity='errored',
         code='unevaluable',
         message=_unevaluable_message(name, ref, repo_root),
+    )
+
+
+def _errored_finding(
+    name: str, ref: str, repo_root: str | Path, evaluation: _Evaluation
+) -> CheckFinding:
+    """An ERRORED evaluation at the resolved commit, disposed of.
+
+    Every caller has already resolved *ref* to that commit, so git erroring
+    there blames the DESCRIPTOR: a reject. A probe that never reached git
+    stays the errored ``unevaluable`` report.
+    """
+    if evaluation.git_error is None:
+        return _unevaluable_finding(name, ref, repo_root)
+    return CheckFinding(
+        check_name=name,
+        severity='reject',
+        code='unevaluable_descriptor',
+        message=_unevaluable_descriptor_message(name, ref, evaluation.git_error),
+        detail=(evaluation.git_error,),
     )
 
 
@@ -588,12 +675,11 @@ def _lint_grep_check(
     sha = tree()
     if sha is None:
         return _unevaluable_finding(name, ref, repo_root)
-    outcome = evaluate_grep_at_tree(
-        pattern, paths, expect=expect, repo_root=repo_root, ref=sha
-    )
+    evaluation = _evaluate_grep(pattern, paths, expect=expect, repo_root=repo_root, ref=sha)
+    outcome = evaluation.outcome
 
     if outcome is CheckOutcome.ERRORED:
-        return _unevaluable_finding(name, ref, repo_root)
+        return _errored_finding(name, ref, repo_root, evaluation)
 
     if outcome is CheckOutcome.PASS:
         # The whole rule: a check that is ALREADY green at the authoring
@@ -701,9 +787,10 @@ def _lint_path_check(
     sha = tree()
     if sha is None:
         return _unevaluable_finding(name, ref, repo_root)
-    outcome = evaluate_path_at_tree(paths, expect=expect, repo_root=repo_root, ref=sha)
+    evaluation = _evaluate_path(paths, expect=expect, repo_root=repo_root, ref=sha)
+    outcome = evaluation.outcome
     if outcome is CheckOutcome.ERRORED:
-        return _unevaluable_finding(name, ref, repo_root)
+        return _errored_finding(name, ref, repo_root, evaluation)
     if outcome is CheckOutcome.FAIL:
         return None
     return CheckFinding(
@@ -1287,7 +1374,9 @@ _POLARITY_HINT = (
     'it blocks its dependent forever, and at runtime that is indistinguishable '
     'from a genuinely undelivered capability. A check scoped to a sys.modules '
     'shim, or to a path the mainline removed, is that kind: repath `paths` to '
-    'where the code lives now.'
+    'where the code lives now. So is a descriptor git refuses to evaluate at a '
+    'ref that resolves (an ERE `git grep -E` cannot compile, or a pathspec '
+    'outside the repository): fix the pattern or the paths.'
 )
 
 
