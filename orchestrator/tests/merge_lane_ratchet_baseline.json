@@ -2097,6 +2097,7 @@
     "orchestrator/tests/_merge_worker_drive.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_offline_lane_drive.py": {"patch_targets": [], "private_reads": 3},
     "orchestrator/tests/_offline_lane_red_path_fixtures.py": {"patch_targets": [], "private_reads": 0},
+    "orchestrator/tests/_provisioning_marker.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_replanning_review_stub.py": {"patch_targets": [], "private_reads": 2},
     "orchestrator/tests/_resolution_merges.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_reverify_gate_fixtures.py": {"patch_targets": [], "private_reads": 0},

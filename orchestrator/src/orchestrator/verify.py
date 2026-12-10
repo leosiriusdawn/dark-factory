@@ -41,6 +41,7 @@ from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Any,
+    Generic,
     Literal,
     NamedTuple,
     Protocol,
@@ -2202,7 +2203,7 @@ def seed_main_baseline(
 async def main_baseline_failing_ids(
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     *,
     red_module_prefixes: frozenset[str] | None = None,
@@ -2224,7 +2225,7 @@ async def main_baseline_failing_ids(
     this sha) answers any request; per-module entries answer the modules
     they cover. No probe, no worktree.
 
-    Cache miss: probes bare main inside ONE
+    Cache miss: probes bare main inside ONE merge-role provisioned
     ``ephemeral_worktree(WorktreeKind.MAIN_PROBE, ..., warm_seed=True)`` —
     a leaseless, local-only probe that NEVER routes through
     :class:`~orchestrator.verify_runner.HostAllocator` or
@@ -2267,6 +2268,19 @@ def red_module_prefixes_of(result: 'VerifyResult') -> frozenset[str] | None:
 _ProbeOutcome = TypeVar('_ProbeOutcome')
 
 
+@dataclass(frozen=True)
+class _MainProbeAnswer(Generic[_ProbeOutcome]):
+    """A main probe's answer, and whether the tree it ran in was provisioned.
+
+    An answer from an unprovisioned tree still stands for its own caller
+    (fail-open, task 6917), but no cache may keep it: it may describe the
+    host's environment rather than main.
+    """
+
+    outcome: _ProbeOutcome
+    provisioned: bool
+
+
 def _host_failure_categories(result: 'VerifyResult') -> list[str]:
     """The infra-transient categories a main probe's run or failing legs hit; any makes it evidence about the host, not main.
 
@@ -2279,15 +2293,19 @@ def _host_failure_categories(result: 'VerifyResult') -> list[str]:
 
 
 async def _on_main_probe_worktree(
-    git_ops: object,
+    config: 'OrchestratorConfig',
+    git_ops: 'GitOps',
     main_sha: str,
     body: Callable[[Path], Awaitable[_ProbeOutcome]],
     *,
+    role: 'CallerVerifyRole',
     log_label: str,
-) -> _ProbeOutcome | None:
+) -> _MainProbeAnswer[_ProbeOutcome] | None:
     """*body*'s answer in a MAIN_PROBE worktree of *main_sha*; None when the worktree or *body* raised.
 
-    *log_label* names the caller in the failure log line.
+    The tree is provisioned under *role* before *body* runs, so an environment
+    gap cannot read as a red main (tasks 6917, 13540). *log_label* names the
+    caller in the failure log line.
 
     warm_seed=True: the probe shares the rolling warm-lane CoW base with the
     ordinary task verifies it adjudicates, so any warm-base artifact bias is
@@ -2298,10 +2316,10 @@ async def _on_main_probe_worktree(
     from orchestrator.git_ops import EphemeralWorktreeError, WorktreeKind
 
     try:
-        async with git_ops.ephemeral_worktree(  # type: ignore[union-attr]
-            WorktreeKind.MAIN_PROBE, main_sha, warm_seed=True,
-        ) as worktree:
-            return await body(worktree)
+        async with _provisioned_ephemeral_worktree(
+            config, git_ops, WorktreeKind.MAIN_PROBE, main_sha, warm_seed=True, role=role,
+        ) as tree:
+            return _MainProbeAnswer(await body(tree.path), tree.provisioned)
     except EphemeralWorktreeError as e:
         logger.warning('%s: %s — main probe disabled for this attempt', log_label, e)
     except Exception:
@@ -2312,7 +2330,7 @@ async def _on_main_probe_worktree(
 async def _whole_tree_main_baseline(
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
 ) -> 'frozenset[str] | None':
     _cached = _recall_main_baseline(main_sha, touch=True)
@@ -2324,15 +2342,17 @@ async def _whole_tree_main_baseline(
         )
         return _hit
 
-    probe_result = await _on_main_probe_worktree(
-        git_ops, main_sha,
+    answer = await _on_main_probe_worktree(
+        config, git_ops, main_sha,
         lambda worktree: run_scoped_verification(
             worktree, config, module_configs, task_files=None, max_retries=0, role='merge',
         ),
+        role='merge',
         log_label='main_baseline_failing_ids',
     )
-    if probe_result is None:
+    if answer is None:
         return None
+    probe_result = answer.outcome
     if probe_result.failing_test_ids is None:
         # OPAQUE / non-pytest / probe-side failure to collect a junit
         # report — degrade (B3). Deliberately not cached: a transient
@@ -2350,14 +2370,24 @@ async def _whole_tree_main_baseline(
         )
         return None
     ids = frozenset(probe_result.failing_test_ids)
-    seed_main_baseline(main_sha, ids, skipped=probe_result.skipped_test_ids)
+    if answer.provisioned:
+        seed_main_baseline(main_sha, ids, skipped=probe_result.skipped_test_ids)
+    else:
+        _log_unprovisioned_probe_not_cached('main_baseline_failing_ids', main_sha)
     return ids
+
+
+def _log_unprovisioned_probe_not_cached(log_label: str, main_sha: str) -> None:
+    logger.warning(
+        '%s: the probe tree failed to provision (main_sha=%.8s) — its answer '
+        'stands for this caller only, not cached', log_label, main_sha,
+    )
 
 
 async def _red_module_main_baseline(
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     prefixes: frozenset[str],
 ) -> 'frozenset[str] | None':
@@ -2380,40 +2410,40 @@ async def _red_module_main_baseline(
     if hit is not None:
         return hit
     missing = prefixes - known.by_module.keys()
-    probed = await _probe_modules_on_main(
+    answer = await _probe_modules_on_main(
         config, git_ops, main_sha, [registered[p] for p in sorted(missing)],
     )
-    if probed:
-        current = _recall_main_baseline(main_sha, touch=False) or _MainShaBaseline()
-        _remember_main_baseline(
-            main_sha, replace(current, by_module={**current.by_module, **probed}),
-        )
-    if probed is None:
+    if answer is None:
         return None
-    learned = _recall_main_baseline(main_sha, touch=False) or _MainShaBaseline()
+    current = _recall_main_baseline(main_sha, touch=False) or _MainShaBaseline()
+    learned = replace(current, by_module={**current.by_module, **answer.outcome})
+    if not answer.provisioned:
+        _log_unprovisioned_probe_not_cached('main_baseline_failing_ids', main_sha)
+    elif answer.outcome:
+        _remember_main_baseline(main_sha, learned)
     return learned.complete_for(prefixes)
 
 
 async def _probe_modules_on_main(
     config: 'OrchestratorConfig',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     module_configs: 'list[ModuleConfig]',
-) -> dict[str, frozenset[str]] | None:
+) -> _MainProbeAnswer[dict[str, frozenset[str]]] | None:
     """Each module's failing ids on bare *main_sha*, keyed by prefix.
 
     A module whose run collected no junit is absent from the result; the
     whole answer is ``None`` when the worktree or any run raised, or any run
     hit an ``INFRA_TRANSIENT_CATEGORIES`` leg.
     """
-    results = await _run_modules_on_main(
+    answer = await _run_modules_on_main(
         config, git_ops, main_sha, module_configs, log_label='main_baseline_failing_ids',
     )
-    if results is None:
+    if answer is None:
         return None
 
     collected: dict[str, frozenset[str]] = {}
-    for mc, result in zip(module_configs, results, strict=True):
+    for mc, result in zip(module_configs, answer.outcome, strict=True):
         host_categories = _host_failure_categories(result)
         if host_categories:
             logger.warning(
@@ -2424,17 +2454,17 @@ async def _probe_modules_on_main(
             return None
         if result.failing_test_ids is not None:
             collected[mc.prefix] = frozenset(result.failing_test_ids)
-    return collected
+    return _MainProbeAnswer(collected, answer.provisioned)
 
 
 async def _run_modules_on_main(
     config: 'OrchestratorConfig',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     module_configs: 'list[ModuleConfig]',
     *,
     log_label: str,
-) -> 'list[VerifyResult] | None':
+) -> '_MainProbeAnswer[list[VerifyResult]] | None':
     """Each of *module_configs* run once on bare *main_sha* as the merge gate runs it, in order;
     None when the worktree or any run raised."""
     sem = _module_fanout_semaphore(config, 'merge')
@@ -2449,16 +2479,18 @@ async def _run_modules_on_main(
             *(_probe(worktree, mc) for mc in module_configs), return_exceptions=True,
         )
 
-    results = await _on_main_probe_worktree(git_ops, main_sha, _probe_each, log_label=log_label)
-    if results is None:
+    answer = await _on_main_probe_worktree(
+        config, git_ops, main_sha, _probe_each, role='merge', log_label=log_label,
+    )
+    if answer is None:
         return None
     ran: list[VerifyResult] = []
-    for mc, result in zip(module_configs, results, strict=True):
+    for mc, result in zip(module_configs, answer.outcome, strict=True):
         if isinstance(result, BaseException):
             logger.warning('%s: probe of module %s raised', log_label, mc.prefix, exc_info=result)
             return None
         ran.append(result)
-    return ran
+    return _MainProbeAnswer(ran, answer.provisioned)
 
 
 def cached_main_baseline_failing_ids(
@@ -8415,6 +8447,19 @@ async def provision_merge_tree(worktree: Path, config: OrchestratorConfig) -> bo
     return await _provision_main_tip_worktree(worktree, config, role='merge')
 
 
+@dataclass(frozen=True)
+class _ProvisionedTree:
+    """An ephemeral main-tip worktree, and whether its provisioning succeeded.
+
+    ``provisioned`` is False only when the provisioning command ran and failed;
+    the tree is still usable (fail-open), but what it measures may be an
+    environment gap rather than main, so no cache may keep it.
+    """
+
+    path: Path
+    provisioned: bool
+
+
 @contextlib.asynccontextmanager
 async def _provisioned_ephemeral_worktree(
     config: OrchestratorConfig,
@@ -8424,7 +8469,7 @@ async def _provisioned_ephemeral_worktree(
     *,
     warm_seed: bool,
     role: Literal['merge', 'task', 'background'],
-) -> AsyncIterator[Path]:
+) -> AsyncIterator[_ProvisionedTree]:
     """``GitOps.ephemeral_worktree``, provisioned before the body runs.
 
     Every ``WorktreeKind`` passed here is a main-tip kind, so each takes
@@ -8437,8 +8482,8 @@ async def _provisioned_ephemeral_worktree(
     async with git_ops.ephemeral_worktree(
         kind, sha, warm_seed=warm_seed,
     ) as worktree:
-        await _provision_main_tip_worktree(worktree, config, role=role)
-        yield worktree
+        provisioned = await _provision_main_tip_worktree(worktree, config, role=role)
+        yield _ProvisionedTree(worktree, provisioned)
 
 
 def _log_event_channel(label: str, channel: VerifyEventChannel) -> None:
@@ -11642,7 +11687,7 @@ async def _wholly_preexisting_after_flake_gate(
     branch_ids: frozenset[str],
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     flake_sink: FlakeObservationSink | None,
     *,
@@ -11681,18 +11726,23 @@ async def _wholly_preexisting_after_flake_gate(
     # registered module, so a red id from a module the task never touched must still
     # map to its subproject.
     rerun_modules = verify_plan.effective_merge_module_configs(config, module_configs)
-    observation = await _on_main_probe_worktree(
-        git_ops, main_sha,
+    answer = await _on_main_probe_worktree(
+        config, git_ops, main_sha,
         lambda probe_worktree: confirm_isolated_rerun_verdict(
             probe_worktree, config, rerun_modules, failing_result,
             call_site=FlakeCallSite.main_probe, role=role,
         ),
+        role=role,
         log_label='verify_failure_is_preexisting_on_main mu-fork flake gate',
     )
-    if observation is None:
+    if answer is None:
         return True, main_sha
+    observation = answer.outcome
     if observation.verdict is FlakeVerdict.fails_in_isolation:
-        _PROBE_CACHE[cache_key] = (time.monotonic(), True)
+        if answer.provisioned:
+            _PROBE_CACHE[cache_key] = (time.monotonic(), True)
+        else:
+            _log_unprovisioned_probe_not_cached('verify_failure_is_preexisting_on_main mu-fork flake gate', main_sha)
         return True, main_sha
     if observation.verdict is not FlakeVerdict.passes_in_isolation:
         return True, main_sha
@@ -11749,7 +11799,7 @@ async def verify_failure_is_preexisting_on_main(
     module_configs: 'list[ModuleConfig]',
     task_files: 'list[str] | None',
     failing_result: VerifyResult,
-    git_ops: object,
+    git_ops: 'GitOps',
     *,
     role: CallerVerifyRole,
     flake_sink: FlakeObservationSink | None = None,
@@ -11879,7 +11929,7 @@ async def verify_failure_is_preexisting_on_main(
             return False, ''
         # Resolve the current main SHA.
         try:
-            main_sha: str = await git_ops.get_main_sha()  # type: ignore[union-attr]
+            main_sha: str = await git_ops.get_main_sha()
         except Exception:
             logger.debug('verify_failure_is_preexisting_on_main: get_main_sha failed', exc_info=True)
             return False, ''
@@ -11919,7 +11969,7 @@ async def _id_diff_verdict(
     failing_result: VerifyResult,
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     flake_sink: FlakeObservationSink | None,
     *,
@@ -11983,7 +12033,7 @@ async def _signature_probe_verdict(
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
     task_files: 'list[str] | None',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     *,
     role: CallerVerifyRole,
@@ -12005,6 +12055,12 @@ async def _signature_probe_verdict(
             )
             return _cached, (main_sha if _cached else '')
 
+    def _remember(verdict: bool, tree: _ProvisionedTree) -> None:
+        if tree.provisioned:
+            _probe_cache[_cache_key] = (time.monotonic(), verdict)
+        else:
+            _log_unprovisioned_probe_not_cached('verify_failure_is_preexisting_on_main', main_sha)
+
     # Probe worktree lifecycle (mint under worktree_base with the
     # '_mainprobe-' band, retry-on-lock-contention add, GUARANTEED scoped
     # cleanup on exit — never a broad 'git worktree prune', DD5) is owned
@@ -12022,9 +12078,10 @@ async def _signature_probe_verdict(
     # periodic cold control plus the cold '_mainsweepconfirm-' confirm
     # worktree (task 5812, superseding 2026-08-12 — cold here would
     # cost 30-45min per probe on the contagion-guard hot path).
-    async with git_ops.ephemeral_worktree(  # type: ignore[union-attr]
-        WorktreeKind.MAIN_PROBE, main_sha, warm_seed=True,
-    ) as tmp_path:
+    async with _provisioned_ephemeral_worktree(
+        config, git_ops, WorktreeKind.MAIN_PROBE, main_sha, warm_seed=True, role=role,
+    ) as probe_tree:
+        tmp_path = probe_tree.path
         # A task-role probe re-runs only the modules red in the failing
         # verify, each scoped as the full plan scopes it: module level is
         # sound per the task-4585 note above. Under breadth='full' a
@@ -12047,7 +12104,7 @@ async def _signature_probe_verdict(
 
         if main_result.passed:
             # Main is clean — the break is task-own.
-            _probe_cache[_cache_key] = (time.monotonic(), False)
+            _remember(False, probe_tree)
             return False, ''
 
         # Compare (category, normalised cause_hint).
@@ -12103,7 +12160,7 @@ async def _signature_probe_verdict(
                 # hits this cache key within the TTL.
                 return False, ''
 
-        _probe_cache[_cache_key] = (time.monotonic(), is_preexisting)
+        _remember(is_preexisting, probe_tree)
         return is_preexisting, (main_sha if is_preexisting else '')
 
 
@@ -12114,7 +12171,7 @@ async def _verdict_with_lint_type_reds(
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
     task_files: 'list[str] | None',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     flake_sink: FlakeObservationSink | None,
     *,
@@ -12153,7 +12210,7 @@ async def _probe_units_on_main(
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
     task_files: 'list[str] | None',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     units: frozenset[str],
     *,
@@ -12168,14 +12225,16 @@ async def _probe_units_on_main(
             worktree, config, module_configs, task_files=task_files, max_retries=0, role='task', only_units=units,
         )
 
-    result = await _on_main_probe_worktree(git_ops, main_sha, _run, log_label='verify_failure_is_preexisting_on_main')
-    return None if result is None else result.units
+    answer = await _on_main_probe_worktree(
+        config, git_ops, main_sha, _run, role='task', log_label='verify_failure_is_preexisting_on_main',
+    )
+    return None if answer is None else answer.outcome.units
 
 
 async def _probe_merge_units_on_main(
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     units: frozenset[str],
 ) -> tuple[verify_evidence.VerifyUnit, ...] | None:
@@ -12194,13 +12253,13 @@ async def _probe_merge_units_on_main(
         for prefix, legs in sorted(named.items())
     ]
     to_run = [mc for mc in stripped if mc is not None]
-    results = await _run_modules_on_main(
+    answer = await _run_modules_on_main(
         config, git_ops, main_sha, to_run, log_label='verify_failure_is_preexisting_on_main',
     )
-    if results is None:
+    if answer is None:
         return None
     collected: list[verify_evidence.VerifyUnit] = []
-    for mc, result in zip(to_run, results, strict=True):
+    for mc, result in zip(to_run, answer.outcome, strict=True):
         if result.units is None:
             logger.warning(
                 'verify_failure_is_preexisting_on_main: unit probe of module %s gave no units', mc.prefix,
@@ -12344,7 +12403,9 @@ async def run_main_tip_sweep(
         async with _provisioned_ephemeral_worktree(
             config, git_ops, WorktreeKind.MAIN_SWEEP, main_sha,
             warm_seed=seed_mode is SweepSeedMode.WARM, role='background',
-        ) as tmp_path:
+        ) as sweep_tree:
+            tmp_path = sweep_tree.path
+
             def _enoent_on_self(r: 'VerifyResult') -> bool:
                 """SECONDARY backstop (task 2507): True iff *r* is a
                 not-passed result whose cause_hint names an ENOENT ('No
