@@ -47,7 +47,9 @@ def harness(mock_orch_config):
          patch('orchestrator.harness.Scheduler'), \
          patch('orchestrator.harness.BriefingAssembler'):
         h = Harness(mock_orch_config)
-    wire_scheduler_liveness_mock(h.scheduler)
+    scheduler = MagicMock()
+    wire_scheduler_liveness_mock(scheduler)
+    h.scheduler = scheduler
     return h
 
 
