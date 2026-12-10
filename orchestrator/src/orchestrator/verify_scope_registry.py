@@ -150,6 +150,7 @@ class ScopeRun:
         self._lock = threading.Lock()
         self._recorded: list[_RecordedScope] = []
         self._attempted: set[str] = set()
+        self._gone: set[str] = set()
         self._closed = False
 
     @classmethod
@@ -190,17 +191,29 @@ class ScopeRun:
         with self._lock:
             pending = [s for s in self._recorded if s.unit not in self._attempted]
             self._attempted.update(s.unit for s in pending)
-        stopped, _ = _stop_recorded(pending, self._project, cause)
+        stopped, survivors = _stop_recorded(pending, self._project, cause)
+        with self._lock:
+            self._gone.update(s.unit for s in pending if s.unit not in survivors)
         return stopped
 
     def close(self) -> list[ScopeStop]:
-        """Stop what the run recorded, then drop its record and release the lock."""
+        """Stop what the run recorded and release the lock, dropping the record only
+        once every unit it names is confirmed gone, so a dead-run sweep retries the rest.
+        """
         stopped = self.stop_all(StopCause.RUN_END)
         with self._lock:
             if self._closed:
                 return stopped
             self._closed = True
-            self._path.unlink(missing_ok=True)
+            unconfirmed = [s.unit for s in self._recorded if s.unit not in self._gone]
+            if unconfirmed:
+                logger.warning(
+                    'Keeping verify scope record %s (project %s): %s not confirmed gone; '
+                    'the next dead-run sweep retries them', self._path, self._project,
+                    ', '.join(unconfirmed),
+                )
+            else:
+                self._path.unlink(missing_ok=True)
             os.close(self._fd)
         return stopped
 
