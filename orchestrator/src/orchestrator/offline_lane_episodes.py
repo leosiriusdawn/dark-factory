@@ -407,9 +407,15 @@ def _recorded_mode(record: PassRecord) -> str:
         return UNKNOWN_MODE
 
 
-def _runs_at(records: Sequence[PassRecord], head: str) -> tuple[RunRecord | None, ...]:
-    """The detect and confirm runs of the *records* at *head*."""
-    return tuple(run for record in records if record.head == head for run in (record.detect, record.confirm))
+def _recovery_evidence(counted: Sequence[PassRecord], episode: Episode, head: str) -> tuple[RunRecord | None, ...]:
+    """The detect and confirm runs of *episode*'s *counted* pass records at *head*.
+
+    None at all when a counted pass's record did not load: it may hold an unstarved or
+    non-harness reproduction, so what remains cannot show starvation explains the test.
+    """
+    if len(counted) < len(episode.counted_passes):
+        return ()
+    return tuple(run for record in counted if record.head == head for run in (record.detect, record.confirm))
 
 
 def _cpu_some_percent(run: RunRecord | None) -> str:
@@ -613,7 +619,7 @@ class LaneEngine:
         for recovery in found:
             node, episode, head = recovery.node, recovery.episode, recovery.evidence_head
             earlier = await self._counted_records(observation.command, episode)
-            evidence = _runs_at(earlier, head)
+            evidence = _recovery_evidence(earlier, episode, head)
             decision = debt_decision(node, observation.command, episode, covering, evidence=evidence)
             if decision is DebtDecision.STARVED:
                 logger.info('offline-lane: %s: %s recovered at %s after starved harness timeouts; owes no flake debt',

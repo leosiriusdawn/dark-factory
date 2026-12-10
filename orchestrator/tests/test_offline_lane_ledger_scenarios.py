@@ -589,6 +589,64 @@ async def test_a_recovery_reproduced_in_an_unstarved_confirm_still_owes_debt(tmp
     assert effect.debts_starved == ()
 
 
+def _lane_filing_no_fix_on_two_passes(tmp_path: Path) -> Lane:
+    """A lane that counts two reproductions without filing a fix, so the test still recovers with no fix filed."""
+    lane = Lane(tmp_path)
+    git = lane.config.git.model_copy(update={'offline_lane_persist_passes': 3})
+    lane.config = lane.config.model_copy(update={'git': git})
+    lane.restarted()
+    return lane
+
+
+async def _starved_reproduction(lane: Lane) -> LanePass:
+    """A's harness timeout reproduced by a starved detect and a starved confirm at HEAD1; that pass."""
+    at = lane.clock()
+    detect = _run('detect', HEAD1, at, failing=(A,), first_line=PYTEST_TIMEOUT_LINE, pressure=_window(57.1))
+    confirm = _run('confirm', HEAD1, at, failing=(A,), first_line=PYTEST_TIMEOUT_LINE, pressure=_window(57.1))
+    await lane.pass_with(HEAD1, Confirmed(ConfirmMode.NARROWED, (A,), (), ()), detect, confirm)
+    return _current(lane)
+
+
+async def _two_counted_starved_reproductions(lane: Lane) -> LanePass:
+    """Two spaced starved reproductions of A at HEAD1, both counted; the first of them."""
+    first = await _starved_reproduction(lane)
+    lane.clock.advance(minutes=30)
+    await _starved_reproduction(lane)
+    assert len(lane.episode(A).counted_passes) == 2
+    return first
+
+
+@pytest.mark.asyncio
+async def test_a_recovery_whose_counted_passes_all_read_starved_owes_no_debt(tmp_path: Path):
+    lane = _lane_filing_no_fix_on_two_passes(tmp_path)
+    await _two_counted_starved_reproductions(lane)
+    lane.clock.advance(minutes=10)
+
+    effect = await lane.green()
+
+    assert _due(lane) == []
+    assert (effect.debts_offered, effect.debts_starved) == ((), (A,))
+
+
+def _corrupt(path: Path) -> None:
+    path.write_text('{')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('spoil', [_corrupt, Path.unlink], ids=['corrupted', 'deleted'])
+async def test_a_recovery_with_an_unreadable_counted_pass_still_owes_debt(tmp_path: Path, spoil):
+    lane = _lane_filing_no_fix_on_two_passes(tmp_path)
+    first = await _two_counted_starved_reproductions(lane)
+    spoil(first.record_path)
+    lane.clock.advance(minutes=10)
+
+    effect = await lane.green()
+
+    assert [(item.test_id, item.head) for item in _due(lane)] == [(A, HEAD1)]
+    assert effect.debts_offered == (OfferedDebt(A, DebtTrigger.recovered, HEAD1),)
+    assert effect.debts_starved == ()
+
+
 @pytest.mark.asyncio
 async def test_the_pass_records_effect_block_lists_the_starved_debts(tmp_path: Path):
     lane = Lane(tmp_path)
