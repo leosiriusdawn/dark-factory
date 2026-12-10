@@ -8,10 +8,9 @@ on synthetic inputs; only the real module configs over the real tree can show
 that neither fires for a given leg.
 
 The plan is derived through the public ``derive_verify_plan`` with the same
-two seams ``verify.py`` supplies in production.  The lister mirrors
-``orchestrator/src/orchestrator/verify.py::_worktree_py_lister``: a root-relative
-path maps to every ``.py`` file at or under ``<root>/<path>``, as root-relative
-POSIX paths.
+lister ``verify.py`` supplies in production,
+``orchestrator/src/orchestrator/verify.py::worktree_py_lister``, bound to the
+repo root.
 """
 
 from __future__ import annotations
@@ -22,6 +21,7 @@ from pathlib import Path, PurePosixPath
 import pytest
 from git_listing import listed_files
 from orchestrator.config import ModuleConfig
+from orchestrator.verify import worktree_py_lister
 from orchestrator.verify_evidence import Leg
 from orchestrator.verify_plan import (
     PlannedRun,
@@ -50,15 +50,6 @@ def _read(path: str) -> str | None:
         return None
 
 
-def _list_py_under(path: str) -> list[str]:
-    target = _REPO_ROOT / path
-    if target.is_file() and target.suffix == '.py':
-        return [path]
-    if not target.is_dir():
-        return []
-    return [found.relative_to(_REPO_ROOT).as_posix() for found in target.rglob('*.py')]
-
-
 def _first_production_file(prefix: str) -> str:
     candidates = sorted(
         relative for relative in (
@@ -73,7 +64,7 @@ def _first_production_file(prefix: str) -> str:
 
 
 def _task_role_pytest_run(mc: ModuleConfig, touched: str) -> PlannedRun:
-    plan = derive_verify_plan([touched], [mc], None, _read, role='task', list_py_under=_list_py_under)
+    plan = derive_verify_plan([touched], [mc], None, _read, role='task', list_py_under=worktree_py_lister(_REPO_ROOT))
     (run,) = [
         run for run in plan.runs
         if module_of(run) == mc.prefix and planned_run_leg(run) is Leg.TEST
@@ -85,7 +76,7 @@ def _task_role_pytest_run(mc: ModuleConfig, touched: str) -> PlannedRun:
     pytest.param('orchestrator', ('orchestrator/tests/',), 10, id='orchestrator'),
     pytest.param('shared', ('shared/tests/',), 20, id='shared'),
     pytest.param('fused-memory', ('fused-memory/tests/',), 68, id='fused-memory'),
-    pytest.param('scripts', ('scripts/tests/', 'tests/scripts/'), 63, id='scripts'),
+    pytest.param('scripts', ('scripts/tests/', 'tests/scripts/'), 160, id='scripts'),
 ])
 def test_the_task_role_floor_narrows_to_the_guard_family(
     discover_module_configs: Callable[[], dict[str, ModuleConfig]],

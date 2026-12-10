@@ -10030,7 +10030,7 @@ def _worktree_reader(
     return _read
 
 
-def _worktree_py_lister(worktree: Path) -> Callable[[str], list[str]]:
+def worktree_py_lister(worktree: Path) -> Callable[[str], list[str]]:
     """Build ``derive_verify_plan``'s ``list_py_under`` seam bound to *worktree*.
 
     Maps a worktree-root-relative path to the ``.py`` files at or under it, as
@@ -10053,7 +10053,7 @@ def _worktree_py_lister(worktree: Path) -> Callable[[str], list[str]]:
 
 def _worktree_pkg_test_lister(worktree: Path) -> Callable[[str], list[str]]:
     """Build ``reverse_dependent_test_targets``' ``list_pkg_tests`` seam: a module prefix to the ``.py`` files under ``worktree/<pkg>/tests``."""
-    py_under = _worktree_py_lister(worktree)
+    py_under = worktree_py_lister(worktree)
     return lambda pkg: py_under(f'{pkg}/tests')
 
 
@@ -11178,7 +11178,7 @@ async def _run_scoped_verification_body(
                 plan = verify_plan.derive_verify_plan(
                     existing_files, module_configs, config,
                     _worktree_reader(worktree, cache=_content_cache), role=role,
-                    list_py_under=_worktree_py_lister(worktree),
+                    list_py_under=worktree_py_lister(worktree),
                     screen=screen,
                 )
                 scoped = _executed_module_configs_from_plan(module_configs, plan)

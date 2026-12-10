@@ -24,9 +24,12 @@ every test module whose module-level `pytestmark` carries the
 
 A module's family is drawn from every path its own test_command collects: the
 pytest targets, resolved against the command's working directory, or
-`<prefix>/tests` when the command names none. So the family is always a subset
-of the suite the merge gate runs, and the scripts leg's family spans both
-scripts/tests and tests/scripts. The enumeration's home is
+`<prefix>/tests` when the command names none. So the family is drawn from the
+paths the module's own test_command names, and the scripts leg's family spans
+both scripts/tests and tests/scripts. Two cases reach past what that command
+collects: a command naming no target falls back to the `<prefix>/tests`
+convention, while pytest itself collects from its testpaths or rootdir; and a
+`file.py::node` target contributes the whole file, not only the named node. The enumeration's home is
 `orchestrator/src/orchestrator/verify_plan.py::whole_tree_guard_family`. The
 narrow merge gate (docs/narrow-merge-gate.md) still enumerates each module from
 its own prefix: it runs every module, so it already runs the tests/scripts

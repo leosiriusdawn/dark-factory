@@ -215,9 +215,8 @@ class TestRoleBreadthExecutionGoldens:
         assert result.passed
         (executed,) = _executed_module_configs(mock_run_verification)
         assert executed.test_command is not None
-        assert 'tests/scripts/test_t_guard.py' in executed.test_command, executed.test_command
-        assert 'scripts/tests/test_s_guard.py' in executed.test_command, executed.test_command
-        assert 'test_t_plain.py' not in executed.test_command, executed.test_command
+        targets = parse_config_command(executed.test_command).targets
+        assert sorted(targets) == ['scripts/tests/test_s_guard.py', 'tests/scripts/test_t_guard.py'], targets
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('role', ['task', 'merge'])
