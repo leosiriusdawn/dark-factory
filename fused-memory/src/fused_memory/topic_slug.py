@@ -61,6 +61,7 @@ __all__ = [
     'TOPIC_SLUG_MAX_LEN',
     'TOPIC_SLUG_RE',
     'derive_topic_slug',
+    'fold_topic_text',
     'is_valid_topic_slug',
 ]
 
@@ -127,6 +128,11 @@ def is_valid_topic_slug(value: object) -> bool:
 _NON_SLUG_RUN_RE = re.compile(r'[^a-z0-9]+')
 
 
+def fold_topic_text(value: str) -> str:
+    """Return the raw fold of *value*, with no validity verdict."""
+    return _NON_SLUG_RUN_RE.sub('-', value.strip().lower()).strip('-')
+
+
 def derive_topic_slug(value: object) -> str | None:
     """Fold *value* into this module's topic-slug shape, or ``None``.
 
@@ -163,5 +169,5 @@ def derive_topic_slug(value: object) -> str | None:
     """
     if not isinstance(value, str):
         return None
-    folded = _NON_SLUG_RUN_RE.sub('-', value.strip().lower()).strip('-')
+    folded = fold_topic_text(value)
     return folded if is_valid_topic_slug(folded) else None

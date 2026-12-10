@@ -86,6 +86,7 @@ from fused_memory.models.enums import CATEGORY_SOURCE_METADATA_KEY
 from fused_memory.topic_slug import (
     TOPIC_SLUG_MAX_LEN,
     TOPIC_SLUG_RE,
+    fold_topic_text,
     is_valid_topic_slug,
 )
 
@@ -114,6 +115,7 @@ __all__ = [
     'SERVER_STAMPED_KEYS',
     'SUPERSEDED_BY_METADATA_KEY',
     'TARGETED_RECONCILIATION_SOURCE',
+    'TOPIC_SLUG_FOLDED_CODE',
     'TOPIC_SLUG_MAX_LEN',
     'TOPIC_SLUG_RE',
     'TRIAGE_CONTESTED_METADATA_KEY',
@@ -128,6 +130,7 @@ __all__ = [
     'normalize_supersedes',
     'parent_liveness_violation',
     'render_metadata_vocabulary_guidance',
+    'topic_slug_folded_violation',
     'validate_memory_metadata',
 ]
 
@@ -1026,6 +1029,36 @@ def parent_liveness_violation(parent_id: Any, *, code: str) -> MetadataViolation
     )
 
 
+#: Census code for a ``topic`` a write seam folded to its slug rather than
+#: refused (3626 ruling E).  Non-fatal: the write proceeds with the slug.
+#: The fold itself runs at
+#: ``services/memory_metadata_policy.py::fold_fixable_topic``.
+TOPIC_SLUG_FOLDED_CODE = 'topic_slug_folded'
+
+
+def topic_slug_folded_violation(raw: str, folded: str) -> MetadataViolation:
+    """Build the non-fatal census violation for a topic folded *raw* -> *folded*."""
+    return _violation(
+        'topic',
+        TOPIC_SLUG_FOLDED_CODE,
+        f'topic {raw!r} is not a slug; it was folded to {folded!r} and '
+        f'written under that',
+        fatal=False,
+    )
+
+
+def _unfixable_topic_reason(topic: str) -> str:
+    folded = fold_topic_text(topic)
+    if is_valid_topic_slug(folded):
+        return f'it folds to {folded!r}, which the write seams apply'
+    if not folded:
+        return 'there is nothing to fold: it has no letters or digits'
+    return (
+        f'it is too long: {len(folded)} chars even folded, over the '
+        f'{TOPIC_SLUG_MAX_LEN}-char cap'
+    )
+
+
 def validate_memory_metadata(meta: dict[str, Any]) -> list[MetadataViolation]:
     """Shape-check the reserved Mem0 metadata vocabulary (PRD V1, leaf β).
 
@@ -1135,9 +1168,10 @@ def validate_memory_metadata(meta: dict[str, Any]) -> list[MetadataViolation]:
             violations.append(_violation(
                 'topic',
                 'invalid_topic_slug',
-                f'topic {topic!r} must match TOPIC_SLUG_RE '
-                f'{TOPIC_SLUG_RE.pattern!r} and be at most '
-                f'{TOPIC_SLUG_MAX_LEN} chars',
+                f'topic {topic!r} must be lowercase letters and digits in '
+                f'hyphen-joined runs, with no underscores, dots, spaces or '
+                f'capitals, at most {TOPIC_SLUG_MAX_LEN} chars (TOPIC_SLUG_RE '
+                f'{TOPIC_SLUG_RE.pattern!r}); {_unfixable_topic_reason(topic)}',
                 fatal=True,
             ))
 
