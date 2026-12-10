@@ -1253,12 +1253,14 @@ RESPONSIBILITY_KEEP_NODE_ID_STABLE = (
 
 class DebtTrigger(StrEnum):
     """What made a test debt-eligible: an offline-lane clear or recovery (offline-lane
-    PRD D6), or reify reporting the test chronic (§5.10).  The merge gate's value is a
-    follow-up's to add."""
+    PRD D6), reify reporting the test chronic (§5.10), or a merge-gate
+    ``passes_in_isolation`` observation that suppressed a red (offline-lane PRD §9
+    follow-up 1)."""
 
     cleared = 'cleared'
     recovered = 'recovered'
     reported_chronic = 'reported_chronic'
+    suppressed = 'suppressed'
 
 
 @dataclass(frozen=True)
