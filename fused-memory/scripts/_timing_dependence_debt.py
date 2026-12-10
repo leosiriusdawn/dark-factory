@@ -196,7 +196,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_harness_offline_lane.py': 1,
     'orchestrator/tests/test_harness_parked_loop.py': 1,
     'orchestrator/tests/test_harness_resume_scheduler.py': 1,
-    'orchestrator/tests/test_held_loop_clock.py': 1,
     'orchestrator/tests/test_info_l0_router_boundary.py': 1,
     'orchestrator/tests/test_merge_gate_reverify_host.py': 1,
     'orchestrator/tests/test_merge_gates_typecheck.py': 1,

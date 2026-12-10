@@ -23,10 +23,10 @@ import df_verify_cache_plugin as plugin
 import pytest
 import yaml
 from _git_fixtures import RepoSeed, build_repo
-from _held_loop_clock import held_loop_clock, step_held_loop_clock
 from _off_loop_wait import await_off_loop
 from _orch_helpers import git_env_with_ceiling
 from click.testing import CliRunner
+from shared.testing_held_loop_clock import held_loop_clock, step_held_loop_clock
 
 from orchestrator.cli import main
 from orchestrator.config import LaneCommand, OrchestratorConfig, load_config

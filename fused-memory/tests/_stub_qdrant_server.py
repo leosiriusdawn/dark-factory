@@ -32,7 +32,7 @@ import json
 import sys
 import threading
 from collections import Counter
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -91,6 +91,7 @@ class StubQdrantServer:
         create_status: Mapping[str, int],
         point_counts: Mapping[str, int],
         initializing_during_create: Iterable[str],
+        on_create_received: Mapping[str, Callable[[], None]],
     ) -> None:
         self.url = ''
         self.release_event = threading.Event()
@@ -105,6 +106,7 @@ class StubQdrantServer:
         self._create_status = dict(create_status)
         self._point_counts = dict(point_counts)
         self._initializing_during_create = frozenset(initializing_during_create)
+        self._on_create_received = dict(on_create_received)
         self._state_lock = threading.Lock()
         self._meta_op_lock = threading.Lock()
         self._create_requests: Counter[str] = Counter()
@@ -225,6 +227,8 @@ class StubQdrantServer:
         with self._state_lock:
             self._create_requests[name] += 1
             self._create_bodies.setdefault(name, []).append(body)
+        if name in self._on_create_received:
+            self._on_create_received[name]()
         with self._meta_op_lock:
             if self._exists(name):
                 return 409, _already_exists(name)
@@ -381,6 +385,7 @@ def stub_qdrant_server(
     create_status: Mapping[str, int] | None = None,
     point_counts: Mapping[str, int] | None = None,
     initializing_during_create: Iterable[str] = (),
+    on_create_received: Mapping[str, Callable[[], None]] | None = None,
 ) -> Iterator[StubQdrantServer]:
     """Serve the stub on an ephemeral port of loopback address *host*.
 
@@ -400,7 +405,9 @@ def stub_qdrant_server(
     *initializing_during_create* makes it present at once with its shard
     ``Initializing``, as Qdrant does, and turns the shard ``Active`` only when its
     create delay ends, just before answering 200; every other collection that
-    exists reports an ``Active`` shard.
+    exists reports an ``Active`` shard.  *on_create_received* maps a collection
+    to a callable that runs in the stub's handler thread as each create of that
+    collection arrives, before the create waits on another meta-op or its delay.
     """
     state = StubQdrantServer(
         create_delay_s=create_delay_s or {},
@@ -414,6 +421,7 @@ def stub_qdrant_server(
         create_status=create_status or {},
         point_counts=point_counts or {},
         initializing_during_create=initializing_during_create,
+        on_create_received=on_create_received or {},
     )
     httpd = _QuietServer((host, 0), _make_handler(state))
     bound_host, port = httpd.server_address[:2]

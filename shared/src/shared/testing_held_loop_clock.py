@@ -7,8 +7,15 @@ while held. A deadline set inside the block must be awaited inside it. A held
 clock can be stepped forward with ``step_held_loop_clock``, which returns once
 every timer it made due has run.
 
-Contrast ``shared/src/shared/testing_virtual_clock.py``, which JUMPS the clock
-whenever the loop idles instead of holding it.
+``release`` may be called from any thread, for example a stub server's handler
+thread at the instant the precondition is reached; the deadline then counts from
+that instant.
+
+Contrast :mod:`shared.testing_virtual_clock`
+(``shared/src/shared/testing_virtual_clock.py``), which JUMPS the clock whenever
+the loop idles instead of holding it.
+
+Pure stdlib, and registered as such in ``shared/tests/test_pure_stdlib_leaves.py``.
 """
 
 from __future__ import annotations

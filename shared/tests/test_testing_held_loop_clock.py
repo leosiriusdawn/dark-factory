@@ -1,4 +1,4 @@
-"""Tests for _held_loop_clock: a loop clock that stands still until released."""
+"""Tests for shared.testing_held_loop_clock: a loop clock that stands still until released."""
 
 from __future__ import annotations
 
@@ -6,7 +6,8 @@ import asyncio
 import time
 
 import pytest
-from _held_loop_clock import HeldClock, held_loop_clock, step_held_loop_clock
+
+from shared.testing_held_loop_clock import HeldClock, held_loop_clock, step_held_loop_clock
 
 
 def _fake_base(start: float) -> tuple[list[float], HeldClock]:
@@ -94,6 +95,7 @@ async def test_stepping_with_no_hold_in_force_is_refused():
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing(reason='a deadline set while the loop clock is held is the behaviour under test')
 async def test_a_deadline_set_while_held_survives_a_real_stall_past_its_budget():
     with held_loop_clock() as release:
         never = asyncio.get_running_loop().create_future()
@@ -124,7 +126,7 @@ def _assert_reads_its_own_clock(loop: asyncio.AbstractEventLoop) -> None:
 async def test_leaving_the_block_restores_the_loops_own_clock():
     loop = asyncio.get_running_loop()
     with held_loop_clock() as release:
-        await asyncio.to_thread(time.sleep, 0.05)
+        await step_held_loop_clock(60)
         release()
     _assert_reads_its_own_clock(loop)
 
@@ -137,7 +139,7 @@ class _RaisedInsideTheHold(Exception):
 async def test_an_exception_inside_the_block_still_restores_the_loops_own_clock():
     loop = asyncio.get_running_loop()
     with pytest.raises(_RaisedInsideTheHold), held_loop_clock():
-        await asyncio.to_thread(time.sleep, 0.05)
+        await step_held_loop_clock(60)
         raise _RaisedInsideTheHold
     _assert_reads_its_own_clock(loop)
 
