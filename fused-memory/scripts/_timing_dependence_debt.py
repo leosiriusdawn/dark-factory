@@ -29,6 +29,8 @@
 # by 2 and test_info_l2_never_gates.py by 1, so 1,880 in 442.  Re-measured over
 # main 873e979e48: main added one sleep in test_main_ticket_janitor_wiring.py, so
 # 1,881 in 443.  Task 11733 removed that sleep, and with it that file's entry.
+# Task 10941 deleted the per-workflow claimant heartbeat loop and its reaper, and
+# with them test_workflow_claimant.py's entry and one _orch_helpers.py site.
 TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     # orchestrator/tests
     'orchestrator/tests/test_merge_queue_request_liveness.py': 46,
@@ -99,10 +101,9 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_steward.py': 4,
     'orchestrator/tests/test_task_verify_host_race.py': 4,
     'orchestrator/tests/test_verify_plan_latch.py': 4,
-    'orchestrator/tests/test_workflow_claimant.py': 4,
     'orchestrator/tests/test_workflow_dry_run_hook.py': 4,
     'orchestrator/tests/test_workflow_resume_attribution.py': 4,
-    'orchestrator/tests/_orch_helpers.py': 3,
+    'orchestrator/tests/_orch_helpers.py': 2,
     'orchestrator/tests/_task_verify_integration_rig.py': 3,
     'orchestrator/tests/conftest.py': 3,
     'orchestrator/tests/test_decision_cli_write.py': 3,

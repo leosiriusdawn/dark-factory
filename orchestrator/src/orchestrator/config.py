@@ -12,6 +12,7 @@ import stat
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
+from datetime import timedelta
 from itertools import pairwise
 from pathlib import Path, PurePosixPath
 from types import UnionType
@@ -43,6 +44,11 @@ from shared.project_layout import (
     scheduler_overrides_db,
 )
 from shared.secret_env import redact_secret_env_values
+from shared.task_claimant import (
+    CLAIMANT_LIVENESS,
+    DEFAULT_CLAIMANT_HEARTBEAT_TTL,
+    claimant_liveness_violation,
+)
 from shared.task_metadata import KNOWN_ROLE_NAMES, RETIRED_ROLE_NAMES
 
 from orchestrator.agents.review_briefing import ReviewBriefing
@@ -4737,13 +4743,10 @@ class OrchestratorConfig(BaseSettings):
         ),
     )
     requeue_cooldown_secs: float = Field(default=30.0)
-    # PRD plans/task-status-authority-prd.md contract C4/D4 (task 2188, omega1):
-    # cadence for TaskWorkflow's background claimant-heartbeat loop, which
-    # refreshes claimant_run_id/heartbeat_at on the dispatched task so
-    # shared.task_claimant.is_stranded() does not treat a still-live workflow
-    # as abandoned mid-phase (e.g. during one long execute-agent call).  Must
-    # stay comfortably below the (separate, W10-owned) stranded-ttl.
-    claimant_heartbeat_interval_secs: float = Field(default=60.0)
+    # Cadence of the claimant lease's heartbeat refresh
+    # (orchestrator/src/orchestrator/claimant_lease.py::ClaimantLease); the default
+    # is shared/src/shared/task_claimant.py::CLAIMANT_LIVENESS.
+    claimant_heartbeat_interval_secs: float = Field(default=CLAIMANT_LIVENESS.heartbeat_interval.total_seconds())
     # Per-task settle window applied after a dispatch when reconciliation or
     # steward signals are present (recon_reset_count > 1, steward_clear_at,
     # recon_stage2_blocked_at, or reopen_reason containing 'steward').  The
@@ -5909,12 +5912,9 @@ class OrchestratorConfig(BaseSettings):
     # phase that sweep-redispatches a genuinely-stranded `blocked` task
     # (is_stranded_blocked — no live claimant, deps resolved, not
     # deliberately parked) back to `pending`.  claimant_liveness_ttl_secs is
-    # the SHARED heartbeat-staleness threshold consumed by BOTH mechanisms —
-    # 300s = 5x the 60s claimant_heartbeat_interval_secs so a briefly-delayed
-    # heartbeat (GC pause / backend hiccup) is never misread as stranded.
-    # This is the "separate, W10-owned stranded-ttl" the
-    # claimant_heartbeat_interval_secs comment above already anticipates.
-    claimant_liveness_ttl_secs: float = Field(default=300.0)
+    # the heartbeat-staleness threshold both consume; its default is the
+    # dispatch TTL of shared/src/shared/task_claimant.py::CLAIMANT_LIVENESS.
+    claimant_liveness_ttl_secs: float = Field(default=CLAIMANT_LIVENESS.dispatch_ttl.total_seconds())
     # Kill-switch for mechanism 1 (the acquire_next live-claimant dispatch
     # refusal in _eligible_for_dispatch).
     claimant_dispatch_gate_enabled: bool = Field(default=True)
@@ -6908,6 +6908,23 @@ class OrchestratorConfig(BaseSettings):
                 self,
                 'fused_memory',
                 self.fused_memory.model_copy(update={'project_id': derived}),
+            )
+        return self
+
+    @model_validator(mode='after')
+    def _claimant_knobs_keep_the_liveness_rule(self) -> 'OrchestratorConfig':
+        """The heartbeat cadence and dispatch TTL an operator sets must still satisfy
+        ``shared/src/shared/task_claimant.py::claimant_liveness_violation`` against the
+        shared stranded TTL, as the rule's own defaults do."""
+        violation = claimant_liveness_violation(
+            timedelta(seconds=self.claimant_heartbeat_interval_secs),
+            timedelta(seconds=self.claimant_liveness_ttl_secs),
+            DEFAULT_CLAIMANT_HEARTBEAT_TTL,
+        )
+        if violation is not None:
+            raise ValueError(
+                f'claimant_heartbeat_interval_secs={self.claimant_heartbeat_interval_secs} and '
+                f'claimant_liveness_ttl_secs={self.claimant_liveness_ttl_secs}: {violation}'
             )
         return self
 

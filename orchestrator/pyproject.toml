@@ -133,10 +133,10 @@ filterwarnings = [
     #
     # GUARDS: the task-2413 autouse aiosqlite reaper
     # (tests/conftest.py::_reap_leaked_aiosqlite_connections) and its
-    # task-2780 siblings (_reap_leaked_merge_workers,
-    # _reap_leaked_claimant_heartbeats). A leaked aiosqlite Connection runs a
-    # background worker thread; once its per-test event loop closes, the
-    # thread's next `future.get_loop().call_soon_threadsafe(...)` raises
+    # task-2780 sibling (_reap_leaked_merge_workers). A leaked aiosqlite
+    # Connection runs a background worker thread; once its per-test event
+    # loop closes, the thread's next
+    # `future.get_loop().call_soon_threadsafe(...)` raises
     # RuntimeError: Event loop is closed, and pytest's threadexception plugin
     # attributes it to whatever UNRELATED test is running when the thread
     # fires (under -n auto on an oversubscribed host, reliably an innocent one).

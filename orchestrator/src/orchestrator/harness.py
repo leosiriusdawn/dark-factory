@@ -129,6 +129,7 @@ from orchestrator.background_service import (
 from orchestrator.born_at_l2 import BornAtL2Alarm, file_deduped_born_at_l2
 from orchestrator.chain_telemetry import ChainTelemetry
 from orchestrator.chronic_flake import SchedulerChronicFlakeTaskClient
+from orchestrator.claimant_lease import ClaimantLease, Ownership, lease_claimant_run_id
 from orchestrator.cold_fallback import ColdFallbackReporter
 from orchestrator.config import (
     OrchestratorConfig,
@@ -420,8 +421,8 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-# Force-release claimant clears that outlived their bound, kept referenced until they unwind.
-_UNDRAINED_CLAIMANT_CLEARS: set[asyncio.Task] = set()
+# Bounded claimant lease reconciles that outlived their bound, kept referenced until they unwind.
+_UNDRAINED_CLAIMANT_RECONCILES: set[asyncio.Task] = set()
 # Workflow tasks that outlived the shutdown drain, kept referenced until they unwind.
 _UNDRAINED_SHUTDOWN_WORKFLOWS: set[asyncio.Task] = set()
 
@@ -2470,8 +2471,10 @@ class Harness:
            session id.  A harness-filed L0 can never be mistaken for a
            workflow handoff, whatever task id a workflow carries.
         3. Unlike ``TaskWorkflow``'s property there is no DB claimant
-           counterpart this must stay byte-identical to — that constraint
-           comes from the dispatch stamp, which the harness does not write.
+           counterpart this must stay byte-identical to: the harness writes
+           no stamp under THIS identity, since the claimant lease stamps a
+           distinct one
+           (``orchestrator/src/orchestrator/claimant_lease.py::lease_claimant_run_id``).
            So an unknown ``_run_id`` (the pre-:meth:`run` startup window,
            where ``__init__`` has only declared it ``None``) degrades to a
            fail-safe ``None`` rather than emitting the well-shaped-but-wrong
@@ -2615,7 +2618,7 @@ class Harness:
         W10-η — PRD §5.3 LR-1/2/3).
 
         Registration order (also the ``stop_all()`` REVERSE order — LR-2):
-        loop-stall-monitor, escalation-server, shadow-eval, merge-worker, offline-lane,
+        loop-stall-monitor, escalation-server, shadow-eval, merge-worker, claimant-lease, offline-lane,
         orphan-l0-reaper, terminal-status-watcher, watcher-supervisor,
         stranded-reconcile, main-tip-sweep, no-landings-breaker,
         deterministic-recon-sweep, scheduled-deploy-settle, warm-lane-gc,
@@ -2630,7 +2633,9 @@ class Harness:
         merge worker CONSTRUCTED, not running; ``_launch_merge_worker_loop``
         runs its loop after ``scheduler.finish_startup()``. shadow-eval
         precedes merge-worker because the worker is built with its
-        coordinator as the finalized sink (task 5388). Each sweep
+        coordinator as the finalized sink (task 5388). claimant-lease follows
+        merge-worker so it stops first and freezes the claims of the merge
+        requests still queued at shutdown (task 10941). Each sweep
         that has a config enable gate is registered only when that gate is
         on (ptodo-liveness-sweep's defaults off, task 5796) — ``BackgroundService`` itself has no
         ``enabled`` field (PRD §5.3 shape); a disabled sweep is simply
@@ -2672,6 +2677,7 @@ class Harness:
             stop_fn=self._stop_merge_worker,
             stop_timeout_secs=_LIFECYCLE_SERVICE_STOP_TIMEOUT_SECS,
         ))
+        registry.register(self._claimant_lease())
         registry.register(ManagedService(
             name='offline-lane',
             start_fn=self._start_offline_lane,
@@ -3266,6 +3272,7 @@ class Harness:
                 StartupStep('1c0-reserve-tiers', self._file_reserve_tier_names_escalation),
                 StartupStep('1c0', self._rehydrate_merge_halt),
                 StartupStep('1c0a', recover_pending_merges),
+                StartupStep('1c0a1', self._reconcile_claimant_lease_at_startup),
                 StartupStep(
                     '1c0a2', lambda: self._reap_orphaned_merge_worktrees(recovered_merges),
                 ),
@@ -10611,6 +10618,9 @@ class Harness:
         slot_raised = False
         self._slot_lease_registry()[assignment.task_id] = lease
         try:
+            # The claimant lease stamps the dispatched task before any gate or
+            # workflow runs, so the row is never in flight without a claimant.
+            await self._reconcile_claimant_lease(f'slot start of task {assignment.task_id}')
             logger.info(
                 f'Starting workflow for task {assignment.task_id}: '
                 f'{assignment.task.get("title", "")}'
@@ -10640,6 +10650,11 @@ class Harness:
             # workflow waits when the task becomes terminal out-of-band.
             cancel_event = asyncio.Event()
             self._workflow_cancel_events[assignment.task_id] = cancel_event
+            # The lease records the task as workflow-owned before the workflow
+            # stamps its own identity, so a slot that drains while the task is
+            # still held is re-stamped with the lease identity, not left
+            # carrying a dead workflow's.
+            await self._reconcile_claimant_lease(f'workflow registration of task {assignment.task_id}')
 
             # Clear any stale soft-cancel grace stamp from a prior incarnation
             # of this task so a freshly re-dispatched run starts clean (the
@@ -11364,29 +11379,15 @@ class Harness:
                 # Self-guards on outcome; its own try/except keeps it
                 # best-effort.
                 await self._maybe_bump_routing_tier(assignment, report)
-            # PRD task-status-authority C4/D4 (task 2188, omega1): clear the
-            # claimant to NULL at slot release — unconditionally, for every
-            # outcome (this runs even when report is None, e.g. the
-            # deterministic-gate early return above, so a claimant is never
-            # left stamped for a slot this process no longer owns). Placed
-            # BEFORE scheduler.release so a concurrent re-dispatch racing in
-            # right after release cannot have its fresh restamp clobbered by
-            # this clear; the residual race is closed by
-            # requeue_cooldown_secs (design doc). Best-effort + suppressed —
-            # scheduler.set_task_claimant already swallows its own errors,
-            # but this belt-and-suspenders suppress guarantees a missing
-            # tool/param, absent column, or transient error here can never
-            # block scheduler.release/sem.release below. plan.lock forensics
-            # are left untouched.
-            if owns_slot:
-                with contextlib.suppress(Exception):
-                    await self.scheduler.set_task_claimant(
-                        assignment.task_id, claimant_run_id=None, heartbeat_at=None,
-                    )
             # arm_requeue_cooldown=True (any unhandled workflow-slot exception) arms
             # the existing requeue_cooldown_secs grace window so a freshly-unblocked
             # task is not immediately re-dispatched and re-blocked in a tight loop.
             lease.release(requeued=requeued or arm_requeue_cooldown)
+            # After release, so the lease's fresh ownership snapshot decides:
+            # cleared when nothing holds the task, re-stamped while its merge
+            # request is still in flight.
+            if owns_slot:
+                await self._reconcile_claimant_lease(f'slot release of task {assignment.task_id}')
 
     async def _run_deterministic_slot(self, assignment) -> TaskReport:
         """Run a deterministic gate task via DeterministicRunner.
@@ -15540,6 +15541,39 @@ class Harness:
             self._slot_leases = leases
         return leases
 
+    def _claimant_lease(self) -> ClaimantLease:
+        """This process's claimant lease, lazily created when absent (``_cancel_causes``'s idiom)."""
+        lease = getattr(self, '_claimant_lease_instance', None)
+        if lease is None:
+            lease = ClaimantLease(
+                rows=self.scheduler,
+                ownership=self._process_ownership,
+                identity=lambda: lease_claimant_run_id(getattr(self, '_run_id', None)),
+                interval_secs=self.config.claimant_heartbeat_interval_secs,
+            )
+            self._claimant_lease_instance = lease
+        return lease
+
+    def _process_ownership(self) -> Ownership:
+        """Every task this process holds: the scheduler's holds, every merge request in flight, and each workflow's."""
+        registry = getattr(self, '_merge_inflight_registry', None)
+        in_flight = registry.task_ids_in_flight() if registry is not None else frozenset()
+        return Ownership(
+            held=self.scheduler.held_task_ids() | in_flight,
+            by_workflow=frozenset(self._workflow_cancel_events),
+        )
+
+    async def _reconcile_claimant_lease_at_startup(self) -> None:
+        """Stamp the merge requests and holds recovery restored, before the stranded sweep and the first dispatch."""
+        await self._reconcile_claimant_bounded('startup')
+
+    async def _reconcile_claimant_lease(self, point: str) -> None:
+        """Reconcile the claimant lease at *point*; a failure is logged and never reaches the slot."""
+        try:
+            await self._claimant_lease().reconcile()
+        except Exception:
+            logger.warning('claimant lease reconcile at %s failed (non-fatal)', point, exc_info=True)
+
     def _slot_exception_streak_store(self) -> SlotExceptionStreaks:
         """The slot-exception streaks, lazily created when absent (``_cancel_causes``'s idiom)."""
         streaks = getattr(self, '_slot_exception_streaks', None)
@@ -15611,8 +15645,8 @@ class Harness:
         live work is ever unlocked.  The coroutine is left running, holding
         nothing: once its slot is unregistered its ``finally`` no longer acts
         on the task, and its lease releases at most once.  Same order as that
-        ``finally``: unregister, clear the claimant, then release, so a
-        re-dispatch can never have its fresh claimant cleared.  Loud by INV-11:
+        ``finally``: unregister, release, then reconcile the claimant lease,
+        whose lock orders that reconcile before a re-dispatch's stamp.  Loud by INV-11:
         an ERROR, a ``workflow_slot_force_released`` event and one deduped
         ``workflow_slot_wedged`` L1 naming the await that holds the slot.
         """
@@ -15624,8 +15658,8 @@ class Harness:
         stuck = suspended_slot_tasks(slot_task)
         self._force_released_slot_tasks().add(slot_task)
         self._unregister_slot(task_id)
-        await self._clear_claimant_bounded(task_id)
         lease.release(requeued=False)
+        await self._reconcile_claimant_bounded(f'force-release of task {task_id}')
         blamed = culprit(stuck)
         logger.error(
             'Terminal-status watcher: workflow for %s task %s never ended %d polls '
@@ -15641,36 +15675,37 @@ class Harness:
             )
         self._file_slot_wedged_l1(task_id, status, polls, modules, stuck)
 
-    # How long the backstop waits for its claimant clear before releasing anyway.
-    # One set_task_claimant MCP call is bounded at 15s; a stranded one (the
-    # httpcore cancel trap) must not stall the backstop that exists for wedges.
-    _FORCE_RELEASE_CLAIMANT_CLEAR_SECS: float = 20.0
+    # How long the force-release backstop and the startup step wait for a
+    # claimant lease reconcile before moving on. The lease bounds each row call
+    # itself; this outer bound keeps a backlog of them (or a reconcile queued
+    # behind one) from stalling the backstop that exists for wedges, or startup.
+    _CLAIMANT_RECONCILE_BOUND_SECS: float = 20.0
 
-    async def _clear_claimant_bounded(self, task_id: str) -> None:
-        """Clear *task_id*'s claimant, giving up after ``_FORCE_RELEASE_CLAIMANT_CLEAR_SECS``.
+    async def _reconcile_claimant_bounded(self, point: str) -> None:
+        """Reconcile the claimant lease at *point*, giving up after ``_CLAIMANT_RECONCILE_BOUND_SECS``.
 
-        A clear that has not returned by then is cancelled without being
-        awaited and left to unwind; the claimant then self-heals, as any lost
-        clear does (``scheduler.py::Scheduler.set_task_claimant``).
+        A reconcile that has not returned by then is cancelled without being
+        awaited and left to unwind; the lease's periodic tick retries what it
+        did not do, and a clear it did not make self-heals, as any lost clear
+        does (``scheduler.py::Scheduler.set_task_claimant``).
         """
-        clear = asyncio.create_task(
-            self.scheduler.set_task_claimant(task_id, claimant_run_id=None, heartbeat_at=None),
-            name=f'force-release-claimant-clear-{task_id}',
+        reconcile = asyncio.create_task(
+            self._claimant_lease().reconcile(),
+            name=f'claimant-reconcile-{point}',
         )
-        await asyncio.wait({clear}, timeout=self._FORCE_RELEASE_CLAIMANT_CLEAR_SECS)
-        if clear.done():
-            if not clear.cancelled() and clear.exception() is not None:
+        await asyncio.wait({reconcile}, timeout=self._CLAIMANT_RECONCILE_BOUND_SECS)
+        if reconcile.done():
+            if not reconcile.cancelled() and reconcile.exception() is not None:
                 logger.warning(
-                    'Task %s: claimant clear during force-release failed (non-fatal): %s',
-                    task_id, clear.exception(),
+                    'claimant lease reconcile at %s failed (non-fatal): %s',
+                    point, reconcile.exception(),
                 )
             return
         logger.warning(
-            'Task %s: claimant clear during force-release did not return within '
-            '%.0fs; releasing the slot without it',
-            task_id, self._FORCE_RELEASE_CLAIMANT_CLEAR_SECS,
+            'claimant lease reconcile at %s did not return within %.0fs; moving on without it',
+            point, self._CLAIMANT_RECONCILE_BOUND_SECS,
         )
-        abandon_task(clear, _UNDRAINED_CLAIMANT_CLEARS)
+        abandon_task(reconcile, _UNDRAINED_CLAIMANT_RECONCILES)
 
     def _force_released_slot_tasks(self) -> set[asyncio.Task]:
         """Slot tasks force-released and not yet ended, lazily created (``_cancel_causes``'s idiom).

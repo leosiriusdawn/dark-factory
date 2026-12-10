@@ -1652,9 +1652,10 @@ task leaves its slot. The resolution states the silence it measured; it never
 claims the task progressed.
 
 **Why not the claimant.** The detector never reads `claimant_run_id` or
-`heartbeat_at`. `TaskWorkflow._claimant_heartbeat_loop` runs as its own task
-and keeps the heartbeat fresh while the workflow body waits forever. So a
-workflow can be alive, heartbeating and doing nothing. Every other stranded-work
+`heartbeat_at`. The claimant lease
+(`orchestrator/src/orchestrator/claimant_lease.py::ClaimantLease`) refreshes the
+heartbeat from one per-process loop, so it stays fresh while the workflow body
+waits forever. So a workflow can be alive, heartbeating and doing nothing. Every other stranded-work
 sweep keys on liveness and calls that slot live: stranded reconcile and the
 stranded-blocked redispatch check for a live claimant, and the orphan-L0 reaper
 checks for a registered slot. This is the one signal for that quadrant.
