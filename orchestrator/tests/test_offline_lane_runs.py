@@ -76,14 +76,14 @@ def test_command_cwd_accepts_a_worktree_reached_through_a_symlink(tmp_path: Path
     assert command_cwd(worktree, LaneCommand(name='q', command='true', cwd='sub')) == worktree / 'sub'
 
 
-_PROVISION_LOGGER = 'orchestrator.offline_lane_runs'
+_RUNS_LOGGER = 'orchestrator.offline_lane_runs'
 # Far above the suite's 420 s pytest timeout: where the bound is not under test, a hang is the pytest
 # timeout's to catch, never a cut-off by provision_worktree that would decide the verdict.
 _UNREACHED_BOUND_SECS = 3600.0
 
 
-def _provision_records(caplog: pytest.LogCaptureFixture, level: int) -> list[logging.LogRecord]:
-    return [record for record in caplog.records if record.name == _PROVISION_LOGGER and record.levelno == level]
+def _runs_log_records(caplog: pytest.LogCaptureFixture, level: int) -> list[logging.LogRecord]:
+    return [record for record in caplog.records if record.name == _RUNS_LOGGER and record.levelno == level]
 
 
 @pytest.mark.asyncio
@@ -108,12 +108,12 @@ async def test_provision_worktree_with_an_empty_command_runs_nothing(tmp_path: P
 async def test_provision_worktree_reports_a_failing_command_with_its_exit_status_and_output_tail(
     tmp_path: Path, caplog: pytest.LogCaptureFixture,
 ):
-    caplog.set_level(logging.INFO, logger=_PROVISION_LOGGER)
+    caplog.set_level(logging.INFO, logger=_RUNS_LOGGER)
     command = 'echo jsdom-missing; exit 3'
 
     assert await provision_worktree(tmp_path, command, _UNREACHED_BOUND_SECS) is False
 
-    [warning] = _provision_records(caplog, logging.WARNING)
+    [warning] = _runs_log_records(caplog, logging.WARNING)
     message = warning.getMessage()
     assert command in message
     assert 'exit 3' in message
@@ -126,11 +126,11 @@ async def test_provision_worktree_reports_a_failing_command_with_its_exit_status
 async def test_provision_worktree_cuts_off_a_command_that_outlives_its_bound(
     tmp_path: Path, caplog: pytest.LogCaptureFixture,
 ):
-    caplog.set_level(logging.INFO, logger=_PROVISION_LOGGER)
+    caplog.set_level(logging.INFO, logger=_RUNS_LOGGER)
 
     assert await provision_worktree(tmp_path, 'sleep 30', 0.5) is False
 
-    [error] = _provision_records(caplog, logging.ERROR)
+    [error] = _runs_log_records(caplog, logging.ERROR)
     assert 'timed out' in error.getMessage()
 
 
@@ -138,11 +138,11 @@ async def test_provision_worktree_cuts_off_a_command_that_outlives_its_bound(
 async def test_provision_worktree_that_cannot_start_returns_false_rather_than_raising(
     tmp_path: Path, caplog: pytest.LogCaptureFixture,
 ):
-    caplog.set_level(logging.INFO, logger=_PROVISION_LOGGER)
+    caplog.set_level(logging.INFO, logger=_RUNS_LOGGER)
 
     assert await provision_worktree(tmp_path / 'missing', 'true', _UNREACHED_BOUND_SECS) is False
 
-    assert _provision_records(caplog, logging.ERROR)
+    assert _runs_log_records(caplog, logging.ERROR)
 
 
 _HEAD = 'abcdef0123456789'
@@ -226,7 +226,7 @@ async def test_a_meter_with_no_reading_still_records_the_run_without_one(tmp_pat
 async def test_a_meter_that_raises_is_logged_and_never_fails_the_sub_run(
     tmp_path: Path, caplog: pytest.LogCaptureFixture,
 ):
-    caplog.set_level(logging.WARNING, logger=_PROVISION_LOGGER)
+    caplog.set_level(logging.WARNING, logger=_RUNS_LOGGER)
     store, worktree = _store_with_pass(tmp_path)
 
     record = await _launch_exit_0(store, worktree, _broken_meter)
@@ -234,7 +234,7 @@ async def test_a_meter_that_raises_is_logged_and_never_fails_the_sub_run(
     assert record.returncode == 0
     assert record.pressure is None
     assert _stored(store, 'q', Phase.DETECT).pressure is None
-    warnings = _provision_records(caplog, logging.WARNING)
+    warnings = _runs_log_records(caplog, logging.WARNING)
     assert warnings
     assert all('psi went away' in warning.getMessage() for warning in warnings)
 
