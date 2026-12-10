@@ -37,13 +37,16 @@ _TRACKED_ASYNC_HTTPX_CLIENTS: weakref.WeakSet = weakref.WeakSet()
 ASYNC_HTTPX_ACLOSE_TIMEOUT = 10.0
 
 
-#: Stamped on the installed wrapper so a second install is a no-op. Named on
-#: the FUNCTION rather than kept in a module global because the thing being
-#: guarded is the state of ``httpx.AsyncClient.__init__`` itself: a test that
-#: restores a pristine ``__init__`` (see
+#: The marker stamped on the installed wrapper so a second install is a no-op.
+#: It lives on the FUNCTION rather than in a module global because the thing
+#: being guarded is the state of ``httpx.AsyncClient.__init__`` itself: a test
+#: that restores a pristine ``__init__`` (see
 #: test_async_httpx_leak_isolation.test_track_async_httpx_clients_is_idempotent)
 #: must be able to re-install, which a module-level "already ran" flag would
-#: wrongly refuse.
+#: wrongly refuse. track_async_httpx_clients spells the literal at its read and
+#: its write so the verify cache's source model can follow them
+#: (plans/verify-result-cache-prd-a7-per-test.md A7.8); this name is for
+#: readers outside the module.
 _TRACK_SENTINEL = '_df_tracks_async_httpx_clients'
 
 
@@ -73,18 +76,19 @@ def track_async_httpx_clients() -> bool:
         True if this call installed the hook, False if it was already present.
     """
     original = httpx.AsyncClient.__init__
-    if getattr(original, _TRACK_SENTINEL, False):
+    if getattr(original, '_df_tracks_async_httpx_clients', False):
         return False
 
-    @functools.wraps(original)
     def __init__(self, *args, **kwargs):
         original(self, *args, **kwargs)
         _TRACKED_ASYNC_HTTPX_CLIENTS.add(self)
 
-    # functools.wraps copies __dict__ from the wrapped function, so stamp the
-    # sentinel AFTER it — otherwise re-installing over an already-stamped
-    # original would carry the flag straight onto the new wrapper anyway.
-    setattr(__init__, _TRACK_SENTINEL, True)
+    functools.update_wrapper(__init__, original)
+    # functools.update_wrapper copies __dict__ from the wrapped function, so
+    # stamp the sentinel AFTER it — otherwise re-installing over an
+    # already-stamped original would carry the flag straight onto the new
+    # wrapper anyway.
+    __init__._df_tracks_async_httpx_clients = True
     httpx.AsyncClient.__init__ = __init__
     return True
 

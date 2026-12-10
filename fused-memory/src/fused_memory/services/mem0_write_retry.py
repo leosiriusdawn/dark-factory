@@ -81,14 +81,13 @@ class Mem0RetryPolicy:
     backlog_alarm_age_seconds: float = 3600.0
 
     def __post_init__(self) -> None:
-        for name in (
-            'initial_delay_seconds',
-            'max_delay_seconds',
-            'poll_interval_seconds',
-            'batch_size',
-            'backlog_alarm_age_seconds',
+        for name, value in (
+            ('initial_delay_seconds', self.initial_delay_seconds),
+            ('max_delay_seconds', self.max_delay_seconds),
+            ('poll_interval_seconds', self.poll_interval_seconds),
+            ('batch_size', self.batch_size),
+            ('backlog_alarm_age_seconds', self.backlog_alarm_age_seconds),
         ):
-            value = getattr(self, name)
             if value <= 0:
                 raise ValueError(f'Mem0RetryPolicy.{name} must be positive, got {value}')
         if self.initial_delay_seconds > self.max_delay_seconds:

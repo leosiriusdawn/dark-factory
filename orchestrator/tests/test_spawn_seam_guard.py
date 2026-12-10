@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import pkgutil
 import subprocess
 import sys
 import types
 import xml.etree.ElementTree as ElementTree
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import _spawn_seam_guard
@@ -21,9 +23,8 @@ from _spawn_seam_guard import (
     snapshot_spawn_seams,
 )
 
-import orchestrator.verify
-
 _THROWAWAY_MODULE = '_spawn_seam_guard_throwaway'
+_ATTRIBUTE = 'spawn'
 
 
 class _Sentinel:
@@ -34,26 +35,52 @@ class _Sentinel:
         return f'<sentinel {self._name}>'
 
 
+def _read_throwaway() -> object:
+    return getattr(sys.modules[_THROWAWAY_MODULE], _ATTRIBUTE)
+
+
+def _write_throwaway(value: Any) -> None:
+    setattr(sys.modules[_THROWAWAY_MODULE], _ATTRIBUTE, value)
+
+
 @pytest.fixture
 def throwaway_seam(monkeypatch: pytest.MonkeyPatch) -> tuple[SpawnSeam, _Sentinel]:
     """A seam on a module that exists only for this test, and its original value."""
-    seam = SpawnSeam(_THROWAWAY_MODULE, 'spawn')
+    seam = SpawnSeam(
+        f'{_THROWAWAY_MODULE}.{_ATTRIBUTE}', read=_read_throwaway, write=_write_throwaway,
+    )
     original = _Sentinel('original spawn')
     module = types.ModuleType(_THROWAWAY_MODULE)
-    setattr(module, seam.attribute, original)
+    setattr(module, _ATTRIBUTE, original)
     monkeypatch.setitem(sys.modules, _THROWAWAY_MODULE, module)
     return seam, original
 
 
-def _current(seam: SpawnSeam) -> object:
-    return getattr(sys.modules[seam.module], seam.attribute)
+def _current() -> object:
+    return getattr(sys.modules[_THROWAWAY_MODULE], _ATTRIBUTE)
 
 
 class TestSpawnSeam:
-    def test_qualname_joins_module_and_attribute(self):
-        assert SpawnSeam('orchestrator.verify', '_run_cmd').qualname == (
-            'orchestrator.verify._run_cmd'
-        )
+    @pytest.mark.parametrize(
+        'seam',
+        _spawn_seam_guard.VERIFY_SPAWN_SEAMS,
+        ids=[seam.qualname for seam in _spawn_seam_guard.VERIFY_SPAWN_SEAMS],
+    )
+    def test_a_default_seam_patched_behind_the_guard_fails_and_is_put_back(
+        self, seam: SpawnSeam,
+    ):
+        real = pkgutil.resolve_name(seam.qualname)
+        snapshot = snapshot_spawn_seams()
+        leaked = patch(seam.qualname, new=_Sentinel(f'leaked {seam.qualname}'))
+        leaked.start()
+        try:
+            with pytest.raises(pytest.fail.Exception) as failure:
+                enforce_spawn_seams_restored(snapshot)
+
+            assert seam.qualname in str(failure.value)
+            assert pkgutil.resolve_name(seam.qualname) is real
+        finally:
+            leaked.stop()
 
 
 class TestEnforceSpawnSeamsRestored:
@@ -66,14 +93,14 @@ class TestEnforceSpawnSeamsRestored:
         seam, original = throwaway_seam
         snapshot = snapshot_spawn_seams((seam,))
         leftover = _Sentinel('leftover stub')
-        setattr(sys.modules[seam.module], seam.attribute, leftover)
+        setattr(sys.modules[_THROWAWAY_MODULE], _ATTRIBUTE, leftover)
 
         with pytest.raises(pytest.fail.Exception) as failure:
             enforce_spawn_seams_restored(snapshot)
 
         assert seam.qualname in str(failure.value)
         assert repr(leftover) in str(failure.value)
-        assert _current(seam) is original
+        assert _current() is original
 
     @pytest.mark.asyncio
     async def test_nested_patches_unwound_out_of_order_leak_and_are_caught(
@@ -105,33 +132,19 @@ class TestEnforceSpawnSeamsRestored:
 
         assert seam.qualname in str(failure.value)
         assert repr(first_stub) in str(failure.value)
-        assert _current(seam) is original
-
-    def test_the_default_seams_cover_the_verify_run_cmd(self):
-        real_run_cmd = orchestrator.verify._run_cmd
-        snapshot = snapshot_spawn_seams()
-        leaked = patch('orchestrator.verify._run_cmd', new=_Sentinel('leaked run_cmd'))
-        leaked.start()
-        try:
-            with pytest.raises(pytest.fail.Exception) as failure:
-                enforce_spawn_seams_restored(snapshot)
-
-            assert 'orchestrator.verify._run_cmd' in str(failure.value)
-            assert orchestrator.verify._run_cmd is real_run_cmd
-        finally:
-            leaked.stop()
+        assert _current() is original
 
 
 class TestRestoreSpawnSeams:
     def test_a_seam_left_replaced_is_put_back_without_failing(self, throwaway_seam):
         seam, original = throwaway_seam
         snapshot = snapshot_spawn_seams((seam,))
-        setattr(sys.modules[seam.module], seam.attribute, _Sentinel('leftover stub'))
+        setattr(sys.modules[_THROWAWAY_MODULE], _ATTRIBUTE, _Sentinel('leftover stub'))
 
         restored = restore_spawn_seams(snapshot)
 
         assert [restored_seam for restored_seam, _, _ in restored] == [seam]
-        assert _current(seam) is original
+        assert _current() is original
 
 
 class TestSuiteWiring:

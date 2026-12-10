@@ -1396,12 +1396,12 @@ def pydantic_spec(model: type[BaseModel]) -> type:
     # between BaseModel and the target model) are also included.  This is
     # intentional: spec_set should permit access to any non-BaseModel callable
     # the real object exposes, including helpers inherited from mixins.
-    for name, _ in inspect.getmembers(model, callable):
+    for name, value in inspect.getmembers(model, callable):
         if name.startswith('_'):
             continue
         if name in _BASEMODEL_ATTRS:
             continue
-        if isinstance(getattr(model, name, None), property):
+        if isinstance(value, property):
             # Belt-and-braces: plain properties fail callable() and are already
             # excluded by the predicate above.  This guard catches exotic
             # descriptors that subclass property AND implement __call__, which
