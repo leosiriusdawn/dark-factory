@@ -982,8 +982,10 @@ class TestRunInflightVerifyChainRedirect:
         seeds ``_verify_frontier_depth()`` so the ``chain_items`` arithmetic is
         exercised with a non-zero frontier rather than only at the origin.
         """
-        *scene, _links = await self._fixture_and_links(git_repo, chain_cap=chain_cap, frontier=frontier)
-        return tuple(scene)
+        git_ops, worker, item, chain, head, facts, _links = await self._fixture_and_links(
+            git_repo, chain_cap=chain_cap, frontier=frontier,
+        )
+        return git_ops, worker, item, chain, head, facts
 
     async def _fixture_and_links(
         self, git_repo: Path, *, chain_cap: int = 6, frontier: int = 0,
