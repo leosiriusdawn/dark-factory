@@ -18433,44 +18433,25 @@ class Harness:
         normalized = ' '.join(raw.split()).lower()
         return f'{escalation.category}:{normalized[:120]}'
 
-    def _resume_repend_liveness(self, task_id: str, row: Mapping | None) -> bool:
-        """True when *task_id* currently has a LIVE claimant.
+    def _resume_repend_liveness(self, row: Mapping | None) -> bool:
+        """True when the store *row* carries a LIVE claimant.
 
         The status-agnostic half of the resume gate (task 3540 / PRD
-        ``plans/task-escalation-state-graph-prd.md`` D8, spec E9). Folds two
-        signals, in-memory FIRST:
+        ``plans/task-escalation-state-graph-prd.md`` D8, spec E9). It reads
+        only the row, through ``shared.task_claimant.has_live_claimant``: the
+        claimant lease (``claimant_lease.py::ClaimantLease``) puts every hold
+        this process has on it (task 13140).
 
-          1. ``Scheduler.is_actively_held`` — dispatched, holding a module
-             lock, or inside the cancel-grace window. Consulted first,
-             mirroring ``TaskGroundTruth._resolve_live_claimant``'s priority
-             order: it closes the dispatch race where a workflow holds the slot
-             and the locks but has not yet stamped a claimant row, which a
-             DB-only oracle would read as stranded. ``_escalation_events`` does
-             not cover this — it is popped at slot exit, while
-             ``is_actively_held`` also folds in the cancel-grace window.
-          2. ``shared.task_claimant.has_live_claimant`` on the store row —
-             status-agnostic, unlike ``is_stranded`` (gated on
-             ``status == 'in-progress'``) and ``is_stranded_blocked`` (on
-             ``status == 'blocked'``), neither of which can answer the single
-             status-agnostic question this fork asks. This is also the half
-             that sees a claimant held by ANOTHER orchestrator, which the
-             process-local ``_escalation_events`` check structurally cannot.
+        The TTL is the dispatch gate's knob, ``config.claimant_liveness_ttl_secs``,
+        whose default is ``CLAIMANT_LIVENESS.dispatch_ttl`` and which
+        ``OrchestratorConfig._claimant_knobs_keep_the_liveness_rule`` validates.
+        ``Scheduler._eligible_for_dispatch`` reads the same knob, so a re-pend
+        never targets a row the dispatcher would refuse.
 
-        TTL choice: ``config.claimant_liveness_ttl_secs`` (300s, operator-
-        tunable and green-tier hot-reloadable), NOT the 600s
-        ``shared.task_claimant.DEFAULT_CLAIMANT_HEARTBEAT_TTL``. The re-pend's immediate downstream
-        consumer is ``Scheduler._eligible_for_dispatch``, which gates on
-        exactly this knob and this same ``has_live_claimant`` call; aligning
-        them guarantees we never write ``pending`` to a row the dispatcher
-        would then refuse to dispatch — which would be a fresh silent hold.
-
-        A ``None``/absent row reads as NOT live (no claimant column at all), so
-        an unreadable row never suppresses a re-pend here. The write-time
-        corroborating read applies the opposite, fail-safe rule for a row it
-        cannot read at all — see :meth:`_cascade_unblock_member`.
+        An absent row reads as NOT live, so an unreadable row never suppresses
+        a re-pend here. The write-time corroborating read applies the
+        opposite, fail-safe rule — see :meth:`_cascade_unblock_member`.
         """
-        if self.scheduler.is_actively_held(task_id):
-            return True
         return has_live_claimant(
             row or {},
             datetime.now(UTC),
@@ -19100,7 +19081,7 @@ class Harness:
         # Claimant-liveness fork (task 3540 / PRD D8, spec E9).  Evaluated
         # against the _infra_task snapshot already fetched for the infra
         # pre-gate above, so the SKIP path costs no extra round-trip.
-        if self._resume_repend_liveness(task_id, _infra_task):
+        if self._resume_repend_liveness(_infra_task):
             logger.debug(
                 'cascade-unblock: task %s is %s with a live claimant — the '
                 'synchronous wake path owns the re-pend; skipping flip via %s',
@@ -19173,7 +19154,7 @@ class Harness:
         _late_status = _late.get('status')
         if (
             _late_status not in _RESUME_REPEND_STATUSES
-            or self._resume_repend_liveness(task_id, _late)
+            or self._resume_repend_liveness(_late)
         ):
             # A benign lost race: some other owner (a completing workflow, a
             # freshly-dispatched one, an operator) wrote this row between the

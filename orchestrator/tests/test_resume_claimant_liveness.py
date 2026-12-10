@@ -79,12 +79,11 @@ def harness(tmp_path: Path, mock_orch_config) -> Harness:
     new liveness fork introduces closed explicitly:
 
     - ``scheduler.is_actively_held`` — a bare MagicMock attribute returns a
-      TRUTHY child mock, which would make EVERY row read as having a live
-      claimant and silently skip EVERY flip (a green suite that tests
-      nothing).  ``wire_scheduler_liveness_mock`` installs the REAL accessor
-      over the mock's own ``_dispatched`` / ``lock_table`` / cancel-grace
-      state, so it answers ``False`` until a test holds the task and a test
-      can express "actively held" by mutating that state.
+      TRUTHY child mock.  ``wire_scheduler_liveness_mock`` installs the REAL
+      accessor over the mock's own ``_dispatched`` / ``lock_table`` /
+      cancel-grace state, so it answers ``False`` until a test holds the
+      task.  The liveness fork reads only the row (task 13140); a test holds
+      the task in memory to show that the hold alone does not count.
     - ``scheduler.get_task`` — returns a FULL row (id/status/claimant_run_id/
       heartbeat_at/metadata), not the ``{'id': 'x', 'metadata': {}}`` stub the
       older suite used: the liveness read and the write-time corroborating read
