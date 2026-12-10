@@ -32,8 +32,8 @@ right under both.
 - **Variable:** `DF_TEST_EMPTY_HOME=1` turns it on; `0` (the default) leaves
   it off. Any other value is a usage error.
 
-Both are armed by the repository's root `conftest.py` through
-`df_test_environment.py::arm_test_environment`.
+Each test root's `conftest.py` arms both switches from its
+`pytest_configure` through `df_test_environment.py::arm_test_environment`.
 
 ## Running your tests under both before the switches land
 
