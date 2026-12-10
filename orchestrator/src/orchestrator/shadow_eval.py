@@ -264,6 +264,7 @@ class OpenInputs:
     held_cells: int
     max_concurrent: int
     host: HostVerdict
+    parent_cell_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -294,6 +295,9 @@ def _shape_disabled(inputs: OpenInputs) -> bool:
 
 
 def _sampled_out(inputs: OpenInputs) -> bool:
+    """A child cell was sampled with its parent; sampling it again would compound the rate."""
+    if inputs.parent_cell_id is not None:
+        return False
     point = sample_point(
         inputs.task_id, inputs.candidate, inputs.shape, inputs.stratum, inputs.seed,
     )
@@ -1039,12 +1043,14 @@ class ShadowCoordinator:
         the coordinator is closing.
         """
         async with self._open_lock:
-            inputs = await asyncio.to_thread(self._open_inputs, task, shape, candidate)
+            inputs = await asyncio.to_thread(
+                self._open_inputs, task, shape, candidate, parent_cell_id,
+            )
             decision = decide_open(inputs)
             if decision.reason is not None:
                 await self._emit_skip(inputs.task_id, shape, candidate.name, decision.reason)
                 return None
-            cell = self._sampled_cell(inputs, candidate, parent_cell_id)
+            cell = self._sampled_cell(inputs, candidate)
             try:
                 await asyncio.to_thread(self._deps.store.insert_shadow_cell, cell)
             except sqlite3.IntegrityError:
@@ -1058,7 +1064,13 @@ class ShadowCoordinator:
             self._spawn(CellRequest(cell=cell, task=task, candidate=candidate, plan=plan))
         return cell.cell_id
 
-    def _open_inputs(self, task: dict, shape: ShadowShape, candidate: EvalConfig) -> OpenInputs:
+    def _open_inputs(
+        self,
+        task: dict,
+        shape: ShadowShape,
+        candidate: EvalConfig,
+        parent_cell_id: str | None = None,
+    ) -> OpenInputs:
         config, store, now = self._config, self._deps.store, self._deps.clock()
         task_id = _task_id_of(task)
         storm = store.get_shadow_storm(self.project_id)
@@ -1088,6 +1100,7 @@ class ShadowCoordinator:
             held_cells=len(store.find_shadow_cells(self._query(states=_HELD_STATES))),
             max_concurrent=config.max_concurrent,
             host=self._host(),
+            parent_cell_id=parent_cell_id,
         )
 
     def _query(self, **filters: Any) -> ShadowCellQuery:
@@ -1108,14 +1121,12 @@ class ShadowCoordinator:
             return HostVerdict.CLEAR
         return host_verdict(self._deps.read_host_sample(), cfg)
 
-    def _sampled_cell(
-        self, inputs: OpenInputs, candidate: EvalConfig, parent_cell_id: str | None,
-    ) -> ShadowCell:
+    def _sampled_cell(self, inputs: OpenInputs, candidate: EvalConfig) -> ShadowCell:
         now = self._deps.clock()
         assert inputs.base_sha is not None  # decide_open opened only with a base sha
         return ShadowCell(
             cell_id=uuid.uuid4().hex,
-            parent_cell_id=parent_cell_id,
+            parent_cell_id=inputs.parent_cell_id,
             project_id=self.project_id,
             task_id=inputs.task_id,
             shape=inputs.shape,
