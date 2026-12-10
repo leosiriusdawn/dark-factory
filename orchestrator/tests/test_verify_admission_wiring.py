@@ -21,6 +21,7 @@ import contextlib
 import hashlib
 import os
 import shlex
+import time
 from unittest.mock import patch
 
 import pytest
@@ -32,9 +33,11 @@ from _orch_helpers import (
     admission_module_config,
 )
 
+from orchestrator import verify_command_resources
 from orchestrator.config import OrchestratorConfig
 from orchestrator.defect_tests_config import DefectTestsConfig, DefectTestsMode
 from orchestrator.verify import run_verification
+from orchestrator.verify_admission_record import AdmissionLeg
 from orchestrator.verify_cmd import parse_config_command, render, with_defect_plugin
 
 pytestmark = pytest.mark.medium
@@ -144,6 +147,61 @@ class TestVerifyAdmissionAcquireWiring:
         )
         assert not any(d.exists() for d in test_capture_dirs), (
             'the test leg\'s capture directory must be removed once run_verification returns'
+        )
+
+    @pytest.mark.real_verify_admission
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("code_default_config")
+    async def test_the_recorded_hold_ends_before_the_capture_removal_begins(self, tmp_path):
+        """`AdmissionLeg.held_secs` (released - granted) must describe the slot
+        hold alone, so the release is stamped before the capture teardown's
+        `rm -rf` spawn starts. Compares two monotonic stamps for order only.
+        """
+        released_at: list[float] = []
+        removal_started_at: list[float] = []
+        real_of = AdmissionLeg.of
+        real_remove_tree = verify_command_resources.remove_tree
+
+        def spy_of(grant, **kwargs):
+            leg = real_of(grant, **kwargs)
+            released_at.append(grant.granted + leg.held_secs)
+            return leg
+
+        async def spy_remove_tree(*args, **kwargs):
+            removal_started_at.append(time.monotonic())
+            return await real_remove_tree(*args, **kwargs)
+
+        @contextlib.contextmanager
+        def fake_acquire(role, *, slots_dir, n, wait=True):
+            yield True
+
+        async def instant_success(cmd, cwd, timeout, env=None, log_path=None, **kwargs):
+            return 0, '', False
+
+        config = OrchestratorConfig(
+            verify_admission_slots_dir=str(tmp_path / 'slots'),
+            verify_admission_task_slots=1,
+        )
+        worktree = tmp_path / 'wt'
+        worktree.mkdir()
+
+        with patch('orchestrator.verify.acquire_task_slot', side_effect=fake_acquire), \
+                patch('orchestrator.verify._run_cmd', side_effect=instant_success), \
+                patch.object(AdmissionLeg, 'of', side_effect=spy_of), \
+                patch.object(verify_command_resources, 'remove_tree', side_effect=spy_remove_tree):
+            await run_verification(
+                worktree=worktree,
+                config=config,
+                module_config=admission_module_config(lint_command=None, type_check_command=None),
+                role='task',
+                attempt_id=None,
+            )
+
+        assert len(released_at) == 1, released_at
+        assert removal_started_at, 'the test leg removed no capture directory'
+        assert released_at[0] <= min(removal_started_at), (
+            'held_secs must end at the slot release, before the capture teardown\'s '
+            f'`rm -rf` spawn; release at {released_at}, removals began at {removal_started_at}'
         )
 
     @pytest.mark.real_verify_admission
