@@ -248,6 +248,7 @@ DF_GUARD_PATTERNS: tuple[str, ...] = (
     'darkfactorypathscopeviolation',
     'done_gate_missing_files',
     'known-false premise about recon internals',
+    '"error":"recon-stage write blocked:',
 )
 """Guard TRIP literals: a guard's own refusal text, never a bare mention of
 it. The first is Claude Code's tool-call refusal prefix, which its
@@ -258,10 +259,17 @@ dark-factory's enforcement code: PathGuardVerdict's
 (fused_memory/middleware/path_scope_guard.py), the phantom-done gate's
 ``done_gate_missing_files`` error code
 (fused_memory/middleware/task_interceptor.py, orchestrator/scheduler.py),
-and premise_lint_guard's fixed error-message prefix. A bare ``blocked:``,
-``scope_violation`` or ``phantom-done`` is common in source, diffs, enum
-members, logs and prose (``mark_blocked: AsyncMock``,
-``category="scope_violation"``), so none is matched."""
+premise_lint_guard's fixed error-message prefix, and recon_write_policy's
+refusal (fused_memory/middleware/recon_write_policy.py::check, error_types
+``ReconTerminalWriteRejected`` / ``ReconLiveWorkflowWriteRejected`` /
+``ReconStaleSnapshotRejected``). That last literal includes the JSON error
+key because the refusal reaches the transcript as a compact-JSON MCP reply
+with no is_error flag, while its bare prefix also appears in that module's
+source and in escaped quotes of the refusal. A bare ``blocked:``,
+``recon-stage write blocked:``, ``scope_violation`` or ``phantom-done`` is
+common in source, diffs, enum members, logs and prose
+(``mark_blocked: AsyncMock``, ``category="scope_violation"``), so none is
+matched."""
 
 INTERRUPT_PATTERN = 'request interrupted by user'
 """The literal Claude-Code-injected marker for a user-interrupted tool call
