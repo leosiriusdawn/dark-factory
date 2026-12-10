@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 import verify_cache_env_census as census
+import yaml
+from orchestrator.config import OrchestratorConfig, load_config
 from orchestrator.offline_lane_records import (
     EndedBy,
     FailureRecord,
@@ -503,3 +505,121 @@ class TestCensusGate:
         lines = capsys.readouterr().out.splitlines()
         assert lines
         assert all(line.startswith('# ') for line in lines)
+
+
+def _lane_entry(name: str, cwd: str = '.', *, enabled: bool = True, command: str | None = None) -> dict[str, object]:
+    return {'name': name, 'command': command or "uv run pytest tests/ -m 'large or host'", 'cwd': cwd, 'enabled': enabled}
+
+
+class _Project:
+    """A project tree at *root* declaring modules (prefix -> test_command) and lane entries, loaded through load_config."""
+
+    def __init__(self, root: Path, modules: dict[str, str], entries: list[dict[str, object]], **settings: object) -> None:
+        self.root = root
+        root.mkdir(parents=True, exist_ok=True)
+        for prefix, command in modules.items():
+            (root / prefix).mkdir(parents=True, exist_ok=True)
+            (root / prefix / 'orchestrator.yaml').write_text(yaml.safe_dump({'test_command': command}))
+        self.config_path = root / 'dark-factory-orchestrator.yaml'
+        self.config_path.write_text(
+            yaml.safe_dump({'project_root': str(root), 'git': {'offline_lane_commands': entries}, **settings}),
+        )
+
+    def config(self) -> OrchestratorConfig:
+        return load_config(self.config_path)
+
+
+def _project(root: Path) -> _Project:
+    return _Project(
+        root,
+        {'alpha': 'pytest alpha-tests', 'beta': 'pytest beta-tests'},
+        [
+            _lane_entry('cost-class-off-gate-shared', 'shared'),
+            _lane_entry('cost-class-off-gate-off', 'off', enabled=False),
+            _lane_entry('warm-lane-bash'),
+            _lane_entry(AUDIT_COMMAND, command='uv run orchestrator verify-cache audit-run'),
+        ],
+    )
+
+
+def _site(sites: tuple[census.Site, ...], name: str) -> census.Site:
+    return next(site for site in sites if site.name == name)
+
+
+class TestBaselines:
+    @pytest.fixture
+    def sites(self, tmp_path: Path) -> tuple[census.Site, ...]:
+        return census.census_sites(_project(tmp_path / 'tree').config())
+
+    def test_sites_are_the_audit_modules_then_the_enabled_cost_class_entries(self, sites) -> None:
+        assert [site.name for site in sites] == ['alpha', 'beta', 'cost-class-off-gate-shared']
+        assert isinstance(sites[0], census.ModuleSite)
+        assert isinstance(sites[2], census.LaneEntrySite)
+        assert census.COST_CLASS_ENTRY_PREFIX == 'cost-class-off-gate-'
+
+    def _comparison(self, records: _Records, failures: tuple[str, ...], **settings) -> census.Comparison:
+        records.audit_pass(AUDIT_AT, failures=failures, **settings)
+        comparison = census.audit_comparison(records.stores.lane, records.observations.records(), HEAD, LATER)
+        assert isinstance(comparison, census.Comparison)
+        return comparison
+
+    def _baseline(self, records: _Records, sites, name: str, comparison: census.Comparison):
+        return census.baseline_of(_site(sites, name), comparison, records.stores.lane, LATER)
+
+    def test_a_modules_failing_set_is_its_pytest_nodes_in_the_audit_detect(self, records: _Records, sites) -> None:
+        comparison = self._comparison(
+            records,
+            ('alpha::tests/test_a.py::test_x', 'alpha::__leg__.py::lint', 'beta::tests/test_b.py::test_y', 'not-a-node'),
+        )
+        assert self._baseline(records, sites, 'alpha', comparison) == census.Baseline(frozenset({'tests/test_a.py::test_x'}))
+        assert self._baseline(records, sites, 'beta', comparison) == census.Baseline(frozenset({'tests/test_b.py::test_y'}))
+
+    def test_a_module_the_pass_record_lists_incomplete_or_omits_is_not_yet(self, records: _Records, sites) -> None:
+        records.pass_record(AUDIT_AT + timedelta(minutes=1), modules={'alpha': False})
+        comparison = self._comparison(records, ())
+        assert comparison.pass_record is not None
+        alpha = self._baseline(records, sites, 'alpha', comparison)
+        beta = self._baseline(records, sites, 'beta', comparison)
+        assert isinstance(alpha, census.NotYet) and 'alpha' in alpha.reason
+        assert isinstance(beta, census.NotYet) and 'beta' in beta.reason
+
+    def test_a_module_the_pass_record_lists_complete_is_comparable(self, records: _Records, sites) -> None:
+        records.pass_record(AUDIT_AT + timedelta(minutes=1), modules={'alpha': True, 'beta': True})
+        comparison = self._comparison(records, ('alpha::t.py::x',), session_complete=False)
+        assert self._baseline(records, sites, 'alpha', comparison) == census.Baseline(frozenset({'t.py::x'}))
+
+    @pytest.mark.parametrize('complete', [True, False])
+    def test_without_a_pass_record_the_detects_session_decides(self, records: _Records, sites, complete: bool) -> None:
+        comparison = self._comparison(records, (), session_complete=complete)
+        baseline = self._baseline(records, sites, 'alpha', comparison)
+        if complete:
+            assert baseline == census.Baseline(frozenset())
+        else:
+            assert isinstance(baseline, census.NotYet)
+
+    def test_a_lane_entrys_failing_set_is_its_own_newest_pass_at_the_head(self, records: _Records, sites) -> None:
+        comparison = self._comparison(records, ())
+        entry = 'cost-class-off-gate-shared'
+        records.lane_pass(entry, AUDIT_AT - timedelta(hours=2), failures=('tests/test_old.py::test_o',))
+        records.lane_pass(entry, AUDIT_AT, failures=('tests/test_s.py::test_s[1]',))
+        records.lane_pass(entry, AUDIT_AT + timedelta(hours=1), head='b' * 40, failures=('tests/test_other.py::t',))
+        assert self._baseline(records, sites, entry, comparison) == census.Baseline(frozenset({'tests/test_s.py::test_s[1]'}))
+
+    @pytest.mark.parametrize(
+        'settings',
+        [
+            None,
+            {'detect': False},
+            {'session_complete': False},
+            {'ended_by': EndedBy.TIMEOUT},
+            {'head': 'b' * 40},
+        ],
+    )
+    def test_a_lane_entry_with_no_complete_pass_at_the_head_is_not_yet(self, records: _Records, sites, settings) -> None:
+        comparison = self._comparison(records, ())
+        entry = 'cost-class-off-gate-shared'
+        if settings is not None:
+            records.lane_pass(entry, AUDIT_AT, **settings)
+        baseline = self._baseline(records, sites, entry, comparison)
+        assert isinstance(baseline, census.NotYet)
+        assert baseline.reason
