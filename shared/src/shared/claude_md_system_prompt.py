@@ -2,10 +2,26 @@
 
 from __future__ import annotations
 
+import logging
 import re
+from collections.abc import Mapping
 from pathlib import Path
 
+from shared.git_async import run_git
+
+logger = logging.getLogger(__name__)
+
 DISABLE_CLAUDE_MDS_VAR = 'CLAUDE_CODE_DISABLE_CLAUDE_MDS'
+
+#: Instruction files the CLI loads from a session tree that a composed prompt leaves behind.
+_UNCARRIED_PATHSPECS = (
+    ':(glob)**/CLAUDE.md',
+    ':(glob)**/CLAUDE.local.md',
+    ':(glob)**/.claude/CLAUDE.md',
+    ':(glob)**/.claude/rules/**',
+)
+_CARRIED_PROJECT_FILE = 'CLAUDE.md'
+_PROBE_TIMEOUT_SECONDS = 5.0
 
 _FRAMING = (
     'Codebase and user instructions are shown below. Be sure to adhere to these '
@@ -64,6 +80,58 @@ def compose_system_prompt(role_prompt: str, *, project_file: Path, user_file: Pa
     if not parts:
         return role_prompt
     return '\n\n'.join([role_prompt, _FRAMING, *parts])
+
+
+async def claude_md_dispatch(
+    system_prompt: str,
+    env_overrides: Mapping[str, str] | None,
+    *,
+    session_dir: Path,
+    user_file: Path | None = None,
+) -> tuple[str, dict[str, str]]:
+    """Return the composed system prompt and a copy of *env_overrides* that disables the CLI's own load.
+
+    The project file is ``session_dir/CLAUDE.md``; the user file defaults to
+    ``~/.claude/CLAUDE.md``, resolved per call. The disable variable is
+    assigned over any caller value, since the CLI's load on top of the composed
+    copy would carry the text twice. Instruction files the CLI would have
+    loaded from the session tree and this prompt does not carry are named in
+    one WARNING.
+    """
+    composed = compose_system_prompt(
+        system_prompt,
+        project_file=session_dir / _CARRIED_PROJECT_FILE,
+        user_file=user_file if user_file is not None else Path.home() / '.claude' / 'CLAUDE.md',
+    )
+    if uncarried := await _uncarried_instruction_files(session_dir):
+        logger.warning(
+            'claude_md_in_system_prompt: %s holds instruction files the CLI would load, which '
+            'the composed system prompt does not carry and %s=1 leaves unloaded: %s',
+            session_dir, DISABLE_CLAUDE_MDS_VAR, ', '.join(uncarried),
+        )
+    return composed, {**(env_overrides or {}), DISABLE_CLAUDE_MDS_VAR: '1'}
+
+
+async def _uncarried_instruction_files(session_dir: Path) -> tuple[str, ...]:
+    """Sorted session-relative instruction files besides the carried one; () whenever git cannot say."""
+    try:
+        result = await run_git(
+            ['git', 'ls-files', '--cached', '--others', '--exclude-standard', '-z', '--',
+             *_UNCARRIED_PATHSPECS],
+            cwd=session_dir,
+            timeout=_PROBE_TIMEOUT_SECONDS,
+        )
+    except (OSError, UnicodeDecodeError) as exc:
+        logger.debug('uncarried instruction-file probe failed in %s: %r', session_dir, exc)
+        return ()
+    if not result.ok:
+        logger.debug(
+            'uncarried instruction-file probe failed in %s: rc=%s timed_out=%s %s',
+            session_dir, result.returncode, result.timed_out, result.stderr,
+        )
+        return ()
+    paths = {path for path in result.stdout.split('\0') if path}
+    return tuple(sorted(paths - {_CARRIED_PROJECT_FILE}))
 
 
 def _instruction_body(path: Path) -> str:
