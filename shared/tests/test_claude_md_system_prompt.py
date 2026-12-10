@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+import logging
+import subprocess
 from pathlib import Path
 
 import pytest
 
-from shared.claude_md_system_prompt import compose_system_prompt, strip_html_comments
+from shared.claude_md_system_prompt import (
+    claude_md_dispatch,
+    compose_system_prompt,
+    strip_html_comments,
+)
+
+# claude_md_dispatch spawns `git ls-files` in the session directory.
+pytestmark = pytest.mark.medium
 
 # The CLI's own framing sentence, copied from a recorded request. It is the
 # CLI's external text, so it is spelled here rather than imported.
@@ -164,3 +173,155 @@ class TestComposeSystemPrompt:
             compose_system_prompt(
                 ROLE_PROMPT, project_file=project, user_file=tmp_path / 'absent.md',
             )
+
+
+DISABLE_VAR = 'CLAUDE_CODE_DISABLE_CLAUDE_MDS'
+
+
+@pytest.fixture
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A tmp home holding a user CLAUDE.md, installed as $HOME."""
+    home = tmp_path / 'home'
+    _write(home / '.claude' / 'CLAUDE.md', 'user rule\n')
+    monkeypatch.setenv('HOME', str(home))
+    return home
+
+
+@pytest.fixture
+def plain_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A session directory holding CLAUDE.md that git cannot place in any repository."""
+    monkeypatch.setenv('GIT_CEILING_DIRECTORIES', str(tmp_path))
+    session_dir = tmp_path / 'plain'
+    _write(session_dir / 'CLAUDE.md', 'project rule\n')
+    return session_dir
+
+
+def _repo(root: Path, files: list[str]) -> Path:
+    """A real git repository holding *files*, left untracked so no git identity is needed."""
+    root.mkdir(parents=True)
+    subprocess.run(['git', 'init', '-q'], cwd=root, check=True)
+    for name in files:
+        _write(root / name, f'rules from {name}\n')
+    return root
+
+
+def _warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [
+        record for record in caplog.records
+        if record.name == 'shared.claude_md_system_prompt' and record.levelno == logging.WARNING
+    ]
+
+
+class TestClaudeMdDispatch:
+    async def test_prompt_composes_the_session_file_and_the_home_file_read_at_call_time(
+        self, home: Path, plain_dir: Path,
+    ) -> None:
+        prompt, _env = await claude_md_dispatch(ROLE_PROMPT, {}, session_dir=plain_dir)
+
+        assert prompt == compose_system_prompt(
+            ROLE_PROMPT,
+            project_file=plain_dir / 'CLAUDE.md',
+            user_file=home / '.claude' / 'CLAUDE.md',
+        )
+        assert prompt.endswith('project rule')
+        assert 'user rule' in prompt
+
+    async def test_an_explicit_user_file_replaces_the_home_file(
+        self, home: Path, plain_dir: Path, tmp_path: Path,
+    ) -> None:
+        other = _write(tmp_path / 'other.md', 'other user rule\n')
+
+        prompt, _env = await claude_md_dispatch(
+            ROLE_PROMPT, {}, session_dir=plain_dir, user_file=other,
+        )
+
+        assert 'other user rule' in prompt
+        assert '\nuser rule' not in prompt
+
+    async def test_env_disables_the_cli_load_and_keeps_every_caller_key(
+        self, home: Path, plain_dir: Path,
+    ) -> None:
+        caller = {'FOO': 'bar', DISABLE_VAR: '0'}
+
+        _prompt, env = await claude_md_dispatch(ROLE_PROMPT, caller, session_dir=plain_dir)
+
+        assert env == {'FOO': 'bar', DISABLE_VAR: '1'}
+        assert caller == {'FOO': 'bar', DISABLE_VAR: '0'}
+
+    async def test_no_caller_env_is_accepted(self, home: Path, plain_dir: Path) -> None:
+        _prompt, env = await claude_md_dispatch(ROLE_PROMPT, None, session_dir=plain_dir)
+
+        assert env == {DISABLE_VAR: '1'}
+
+    async def test_instruction_files_left_uncarried_are_named_in_one_warning(
+        self, home: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        uncarried = ['.claude/CLAUDE.md', '.claude/rules/style.md', 'CLAUDE.local.md', 'sub/CLAUDE.md']
+        repo = _repo(tmp_path / 'repo', ['CLAUDE.md', 'README.md', *uncarried])
+        caplog.set_level(logging.DEBUG, logger='shared.claude_md_system_prompt')
+
+        await claude_md_dispatch(ROLE_PROMPT, {}, session_dir=repo)
+
+        [record] = _warnings(caplog)
+        message = record.getMessage()
+        assert str(repo) in message
+        for path in uncarried:
+            assert path in message
+            message = message.replace(path, '')
+        assert 'CLAUDE.md' not in message
+        assert 'README.md' not in message
+
+    async def test_a_repo_holding_only_the_carried_file_logs_no_warning(
+        self, home: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        repo = _repo(tmp_path / 'repo', ['CLAUDE.md', 'README.md'])
+        caplog.set_level(logging.DEBUG, logger='shared.claude_md_system_prompt')
+
+        await claude_md_dispatch(ROLE_PROMPT, {}, session_dir=repo)
+
+        assert _warnings(caplog) == []
+
+    async def test_an_ignored_instruction_file_logs_no_warning(
+        self, home: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        repo = _repo(tmp_path / 'repo', ['CLAUDE.md', '.gitignore', 'copies/CLAUDE.md'])
+        (repo / '.gitignore').write_text('copies/\n', encoding='utf-8')
+        caplog.set_level(logging.DEBUG, logger='shared.claude_md_system_prompt')
+
+        await claude_md_dispatch(ROLE_PROMPT, {}, session_dir=repo)
+
+        assert _warnings(caplog) == []
+
+    async def test_a_directory_outside_any_repository_logs_no_warning(
+        self, home: Path, plain_dir: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        caplog.set_level(logging.DEBUG, logger='shared.claude_md_system_prompt')
+
+        prompt, _env = await claude_md_dispatch(ROLE_PROMPT, {}, session_dir=plain_dir)
+
+        assert prompt.endswith('project rule')
+        assert _warnings(caplog) == []
+
+    async def test_a_missing_session_directory_fails_open(
+        self, home: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        caplog.set_level(logging.DEBUG, logger='shared.claude_md_system_prompt')
+
+        prompt, env = await claude_md_dispatch(ROLE_PROMPT, {}, session_dir=tmp_path / 'gone')
+
+        assert prompt.endswith('user rule')
+        assert env == {DISABLE_VAR: '1'}
+        assert _warnings(caplog) == []
+
+    async def test_a_missing_git_binary_fails_open(
+        self, home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        repo = _repo(tmp_path / 'repo', ['CLAUDE.md', 'sub/CLAUDE.md'])
+        monkeypatch.setenv('PATH', str(tmp_path / 'no-bin'))
+        caplog.set_level(logging.DEBUG, logger='shared.claude_md_system_prompt')
+
+        prompt, _env = await claude_md_dispatch(ROLE_PROMPT, {}, session_dir=repo)
+
+        assert prompt.endswith('rules from CLAUDE.md')
+        assert _warnings(caplog) == []
