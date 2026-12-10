@@ -247,7 +247,7 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'fused-memory/tests/test_e2e_durable_queue.py': 27,
     'fused-memory/tests/test_fm_polling.py': 5,
     'fused-memory/tests/test_durable_queue_park.py': 18,
-    'fused-memory/tests/test_event_queue.py': 15,
+    'fused-memory/tests/test_event_queue.py': 14,
     'fused-memory/tests/test_harness.py': 16,
     'fused-memory/tests/arm_harness/test_usage_tap.py': 12,
     'fused-memory/tests/test_event_loop_lag.py': 11,
