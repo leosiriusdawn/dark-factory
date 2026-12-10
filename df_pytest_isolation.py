@@ -308,7 +308,8 @@ fused-memory suites.
 Import constraint: STDLIB + PYTEST ONLY.  Every subproject conftest imports this
 module, so it must import cleanly inside every member venv — escalation's lacks
 aiosqlite and stubs ``shared`` in ``sys.modules``, so nothing under ``shared/src``
-may be depended on here.  That is why the protected clock paths below are
+may be depended on here.  The one first-party import is ``df_test_environment``,
+a root sibling under the same constraint that every conftest already imports.  That is why the protected clock paths below are
 LITERALS rather than an import of
 ``orchestrator.service_restart.FLEET_DEPLOY_CLOCK_RELPATH``, exactly as the
 stdlib watchdog and the bash script duplicate it; all four mirrors are pinned
@@ -338,6 +339,8 @@ from types import ModuleType
 from typing import Any, NamedTuple, assert_never
 
 import pytest
+
+from df_test_environment import masked_git_config
 
 # ---------------------------------------------------------------------------
 # Shared test-support plumbing for the liveness pins below
@@ -3018,7 +3021,7 @@ def git_redirect_env(env: Iterable[str]) -> list[str]:
 
 
 @pytest.fixture(autouse=True)
-def _df_git_env_hermetic():
+def _df_git_env_hermetic(pytestconfig: pytest.Config):
     """FIFTH DEFENCE — a leaked ``GIT_DIR`` can never redirect a test's git.
 
     Incident 2026-08-31.  ``git -C <path>`` READS as "act on <path>", but ``-C``
@@ -3057,16 +3060,25 @@ def _df_git_env_hermetic():
     a test that deliberately sets ``GIT_DIR`` for its own subprocess still sees
     it, and a leak is contained to the test that produced it instead of being
     silently repaired (which would hide the leaker from task 4966's hunt).
+
+    Under DF_TEST_EMPTY_HOME=1 the session's masked ``GIT_CONFIG_GLOBAL`` and
+    ``GIT_CONFIG_SYSTEM`` (``df_test_environment.py::masked_git_config``) are put
+    back after each scrub, so the mask holds across every test boundary
+    (plans/verify-result-cache-prd-a7-per-test.md A7.7, row 47).  With the switch
+    off the mapping is empty and nothing changes.
     """
+    masked = masked_git_config(pytestconfig)
     saved = {key: os.environ[key] for key in git_redirect_env(os.environ)}
     for key in saved:
         del os.environ[key]
+    os.environ.update(masked)
     try:
         yield
     finally:
         for key in git_redirect_env(os.environ):
             del os.environ[key]
         os.environ.update(saved)
+        os.environ.update(masked)
 
 
 # ---------------------------------------------------------------------------

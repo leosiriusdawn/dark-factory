@@ -264,6 +264,11 @@ def test_df_pytest_isolation_stays_stdlib_and_pytest_only() -> None:
     the same names lived here until it was found to be unfailable, and only
     pinned spelling a rename would have to edit twice.
 
+    ``df_test_environment`` is the one first-party name allowed: a root sibling
+    under the same stdlib-and-pytest constraint, which every conftest already
+    imports.  Only its own name is allowed, so anything it pulled in would still
+    show as leaked.
+
     An ALLOWLIST, not a denylist of the three first-party roots this task
     happened to care about.  The constraint is "the stdlib and pytest", so a
     regression that added ``import yaml`` or ``import psutil`` is the same defect
@@ -278,7 +283,7 @@ def test_df_pytest_isolation_stays_stdlib_and_pytest_only() -> None:
         # transitive imports are covered without naming them.
         'import pytest',
         'allowed = {m.split(".")[0] for m in sys.modules}',
-        'allowed |= set(sys.stdlib_module_names) | {"df_pytest_isolation"}',
+        'allowed |= set(sys.stdlib_module_names) | {"df_pytest_isolation", "df_test_environment"}',
         'import df_pytest_isolation',
         'leaked = sorted({m.split(".")[0] for m in sys.modules} - allowed)',
         'if leaked:',
