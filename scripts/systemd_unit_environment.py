@@ -147,14 +147,14 @@ def _parse_reply(stdout: str, expect_type: _ReplyType[_T]) -> _T:
     return expect_type.parse(reply['data'])
 
 
+# Runs busctl to its exit and returns its status and text output;
+# raises OSError or SubprocessError when no reply could be had.
 BusctlRunner = Callable[[Sequence[str]], 'subprocess.CompletedProcess[str]']
 
 
 @dataclass(frozen=True)
 class WallClockDeadline:
-    """A BusctlRunner: runs busctl to its exit and returns its status and text output,
-    raises OSError or SubprocessError when no reply could be had, and kills it after
-    *timeout_secs* of wall time."""
+    """A BusctlRunner that kills busctl after *timeout_secs* of wall time."""
 
     timeout_secs: float
 
