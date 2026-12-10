@@ -10,24 +10,30 @@ from __future__ import annotations
 
 import collections
 import os
+import signal
 import sys
 from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
 
 import pytest
 from df_test_observer_fixture import Collector, prepare, track
+from nested_pytest_session import run_nested_pytest
 
 import df_test_observer
 from df_access_classes import Access, Connection, PathAccess, PathAccessKind, Row, UnixSocket
 from df_observation_file import (
+    FORMAT,
     FixtureWork,
     FunctionId,
+    Header,
     LoadObservation,
     ModuleOwner,
     ObservedAccess,
     Outcome,
     Phase,
     TestObservation,
+    observation_path,
+    read_observation_dir,
 )
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
@@ -551,3 +557,242 @@ def test_the_real_agent_cli_guards_wrapper_is_no_site(inner: pytest.Pytester, mo
     program = PathAccess(P(os.path.normpath(sys.executable)), READ, True)
     sites = {observed.site for observed in _at(_tests(collector)['test_spawns'].accesses, program)}
     assert sites == {SPAWN}
+
+
+_PLAIN_TESTS = '''\
+from pkg import helpers
+
+DATA = {data!r}
+
+
+def test_one():
+    helpers.read_it(DATA)
+
+
+def test_two():
+    pass
+'''
+
+
+def _observing(
+    inner: pytest.Pytester, observations: Path, **outcomes: int,
+) -> tuple[Collector, pytest.RunResult]:
+    collector = Collector(inner.path, observations)
+    result = inner.runpytest_inprocess(plugins=[collector])
+    result.assert_outcomes(**outcomes)
+    return collector, result
+
+
+_NOT_WRITTEN = 'df-test-observer: observations not written:'
+
+
+def _not_written(result: pytest.RunResult) -> list[str]:
+    return [line for line in result.errlines if line.startswith(_NOT_WRITTEN)]
+
+
+class TestTheObservationFile:
+    @pytest.fixture
+    def observations(self, tmp_path_factory: pytest.TempPathFactory) -> Path:
+        return tmp_path_factory.mktemp('observations')
+
+    @pytest.fixture
+    def plain(self, inner: pytest.Pytester) -> pytest.Pytester:
+        inner.makepyfile(test_inner=_PLAIN_TESTS.format(data=os.fspath(inner.path / 'data.txt')))
+        track(inner)
+        return inner
+
+    @pytest.mark.parametrize(('worker', 'named'), [(None, 'master'), ('gw3', 'gw3')])
+    def test_a_session_writes_its_workers_file_and_it_reads_back(
+        self, plain: pytest.Pytester, observations: Path, monkeypatch: pytest.MonkeyPatch,
+        worker: str | None, named: str,
+    ) -> None:
+        if worker is None:
+            monkeypatch.delenv('PYTEST_XDIST_WORKER', raising=False)
+        else:
+            monkeypatch.setenv('PYTEST_XDIST_WORKER', worker)
+        collector, _ = _observing(plain, observations, passed=2)
+        assert isinstance(collector.started, df_test_observer.Observer)
+        assert list(observations.iterdir()) == [observation_path(observations, named)]
+        [observed] = read_observation_dir(observations)
+        assert observed.header == Header(FORMAT, named, collector.started.loaded_before, None)
+        assert {test.nodeid: test.outcome for test in observed.tests} == {
+            'test_inner.py::test_one': Outcome.PASSED, 'test_inner.py::test_two': Outcome.PASSED,
+        }
+        read = PathAccess(P(plain.path / 'data.txt'), READ, True)
+        [one] = [test for test in observed.tests if test.nodeid == 'test_inner.py::test_one']
+        assert _at(one.accesses, read) == [ObservedAccess(read, READ_IT, Row.TRACKED_FILE)]
+        loaded = {load.owner.path for load in observed.loads if isinstance(load.owner, ModuleOwner)}
+        assert {'test_inner.py', 'pkg/helpers.py'} <= loaded
+
+    def test_the_observer_opens_nothing_during_a_test_while_writing(
+        self, plain: pytest.Pytester, observations: Path,
+    ) -> None:
+        collector, _ = _observing(plain, observations, passed=2)
+        assert read_observation_dir(observations)
+        assert collector.observer_calls == []
+
+    def test_an_unwritable_directory_changes_no_outcome_and_says_so_once(
+        self, plain: pytest.Pytester, observations: Path,
+    ) -> None:
+        not_a_directory = observations / 'a-file'
+        not_a_directory.write_text('', encoding='utf-8')
+        _, result = _observing(plain, not_a_directory, passed=2)
+        assert len(_not_written(result)) == 1
+
+    def test_a_second_session_leaves_the_first_file_and_says_so(
+        self, plain: pytest.Pytester, observations: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.delenv('PYTEST_XDIST_WORKER', raising=False)
+        _observing(plain, observations, passed=2)
+        first = observation_path(observations, 'master').read_bytes()
+        _, result = _observing(plain, observations, passed=2)
+        assert observation_path(observations, 'master').read_bytes() == first
+        [said] = _not_written(result)
+        assert 'already holds' in said
+
+
+_DURING_CONFTEST = '''\
+import pytest
+
+from df_observation_file import read_observation_dir
+
+DIRECTORY = {directory!r}
+
+
+@pytest.fixture
+def checks_at_teardown():
+    yield
+    [observed] = read_observation_dir(DIRECTORY)
+    assert 'test_inner.py::test_two' not in [test.nodeid for test in observed.tests]
+'''
+
+_DURING_TESTS = '''\
+import os
+
+from df_observation_file import read_observation_dir
+from pkg import helpers
+
+DIRECTORY = {directory!r}
+DATA = {data!r}
+
+
+def _observed():
+    [observed] = read_observation_dir(DIRECTORY)
+    return observed
+
+
+def _descriptors_into(directory):
+    held = []
+    for name in os.listdir('/proc/self/fd'):
+        try:
+            target = os.readlink(os.path.join('/proc/self/fd', name))
+        except OSError:
+            continue
+        if target.startswith(directory):
+            held.append(target)
+    return held
+
+
+def test_one():
+    observed = _observed()
+    assert observed.tests == ()
+    assert 'test_inner.py' in {{getattr(load.owner, 'path', None) for load in observed.loads}}
+    helpers.read_it(DATA)
+
+
+def test_two(checks_at_teardown):
+    observed = _observed()
+    assert [test.nodeid for test in observed.tests] == ['test_inner.py::test_one']
+    [one] = observed.tests
+    assert one.outcome == 'passed'
+    assert DATA in {{str(getattr(entry.access, 'path', '')) for entry in one.accesses}}
+    assert _descriptors_into(DIRECTORY) == []
+'''
+
+
+def test_the_file_is_complete_after_each_test_and_written_only_between_tests(
+    inner: pytest.Pytester, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """I14: during test_two its own record is absent and no descriptor is open into the
+    directory, while test_one's record and the collection's loads are already there."""
+    monkeypatch.delenv('PYTEST_XDIST_WORKER', raising=False)
+    observations = tmp_path_factory.mktemp('observations')
+    names = {'directory': os.fspath(observations), 'data': os.fspath(inner.path / 'data.txt')}
+    inner.makeconftest(_DURING_CONFTEST.format(**names))
+    inner.makepyfile(test_inner=_DURING_TESTS.format(**names))
+    track(inner)
+    collector, _ = _observing(inner, observations, passed=2)
+    assert collector.observer_calls == []
+    [observed] = read_observation_dir(observations)
+    assert [test.nodeid for test in observed.tests] == ['test_inner.py::test_one', 'test_inner.py::test_two']
+
+
+def _observing_conftest(observations: Path) -> str:
+    return (
+        'import sys\n'
+        'from pathlib import Path\n'
+        '\n'
+        'sys.path.insert(0, str(Path(__file__).resolve().parent))\n'
+        '\n'
+        'import df_test_observer\n'
+        '\n'
+        '\n'
+        'def pytest_configure(config):\n'
+        f'    df_test_observer.arm(config, Path(__file__).resolve().parent, observations=Path({os.fspath(observations)!r}))\n'
+    )
+
+
+_KILLED_TESTS = '''\
+import os
+import signal
+
+
+def test_one():
+    pass
+
+
+def test_two():
+    pass
+
+
+def test_three():
+    os.kill(os.getpid(), signal.SIGKILL)
+'''
+
+
+@pytest.mark.large
+def test_a_killed_session_keeps_the_records_of_the_tests_before_the_kill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv('PYTEST_XDIST_WORKER', raising=False)
+    observations = tmp_path / 'observations'
+    observations.mkdir()
+    result = run_nested_pytest(
+        tmp_path / 'killed', {'conftest.py': _observing_conftest(observations), 'test_killed.py': _KILLED_TESTS},
+    )
+    assert result.returncode == -signal.SIGKILL, result.stdout + result.stderr
+    [observed] = read_observation_dir(observations)
+    assert [test.nodeid for test in observed.tests] == ['test_killed.py::test_one', 'test_killed.py::test_two']
+
+
+_SPREAD_TESTS = ''.join(f'def test_{index}():\n    pass\n\n\n' for index in range(8))
+
+
+@pytest.mark.large
+def test_an_xdist_session_writes_one_file_per_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv('PYTEST_XDIST_WORKER', raising=False)
+    observations = tmp_path / 'observations'
+    observations.mkdir()
+    result = run_nested_pytest(
+        tmp_path / 'spread', {'conftest.py': _observing_conftest(observations), 'test_spread.py': _SPREAD_TESTS},
+        targets=('-n', '2', 'test_spread.py'),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    files = read_observation_dir(observations)
+    for observed in files:
+        assert observation_path(observations, observed.header.worker).exists()
+    ran = [observed for observed in files if observed.tests]
+    assert {observed.header.worker for observed in ran} <= {'gw0', 'gw1'}
+    assert ran
+    nodeids = [test.nodeid for observed in files for test in observed.tests]
+    assert sorted(nodeids) == sorted(f'test_spread.py::test_{index}' for index in range(8))

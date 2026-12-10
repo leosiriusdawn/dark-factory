@@ -28,8 +28,9 @@ class Collector:
     item's logstart to its logfinish: I14's scope, outside which the observer reads its layout
     and writes its file."""
 
-    def __init__(self, repo_root: Path) -> None:
+    def __init__(self, repo_root: Path, observations: Path | None = None) -> None:
         self.repo_root = repo_root
+        self.observations = observations
         self.started: Observer | NotObserving | None = None
         self.items: dict[str, TestObservation] = {}
         self.loads: tuple[LoadObservation, ...] = ()
@@ -38,7 +39,9 @@ class Collector:
         self._in_a_test = False
 
     def arm(self, config: pytest.Config) -> Observer | NotObserving:
-        return df_test_observer.arm(config, self.repo_root)
+        if self.observations is None:
+            return df_test_observer.arm(config, self.repo_root)
+        return df_test_observer.arm(config, self.repo_root, observations=self.observations)
 
     def pytest_configure(self, config: pytest.Config) -> None:
         self.started = self.arm(config)
