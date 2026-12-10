@@ -455,7 +455,7 @@ class Observer:
             self.layout_failure = f'{type(exc).__name__}: {exc}'
             print(f'{PLUGIN_NAME}: no layout, so no access is classified: {self.layout_failure}', file=sys.stderr)
         if self._observations is not None:
-            header = Header(FORMAT, self._worker, self.loaded_before, self.layout_failure)
+            header = Header(FORMAT, self._worker, self.loaded_before, self.layout_failure, None)
             self._writer = ObservationWriter(self._observations, header)
 
     def pytest_collection_finish(self, session: pytest.Session) -> None:
@@ -490,11 +490,11 @@ class Observer:
             self._functions(open_item.own.codes), self._functions(open_item.threads),
             MappingProxyType({work: self._fixture(window) for work, window in open_item.fixtures.items()}),
             accesses, unplaced, tuple(open_item.loads_started),
-            tuple(DynamicImport(name, self._repo_path(file)) for name, file in open_item.dynamic_imports),
+            tuple(DynamicImport(name, self._repo_path(file)) for name, file in open_item.dynamic_imports), (),
         )
 
     def _fixture(self, window: _Window) -> FixtureObservation:
-        return FixtureObservation(self._functions(window.codes), *self._classified(window.accesses.copy()))
+        return FixtureObservation(self._functions(window.codes), *self._classified(window.accesses.copy()), ())
 
     def _repo_path(self, file: object) -> str | None:
         return self._first_party.repo_path(file) if isinstance(file, str) else None
@@ -504,7 +504,7 @@ class Observer:
         if isinstance(owner, _FirstPartyFile):
             owner = ModuleOwner(owner.path, _blob_id(owner.filename))
         accesses, unplaced = self._classified((recorded, owner) for recorded in load.accesses)
-        return LoadObservation(owner, load.triggered_in, self._worker, load.functions, accesses, unplaced)
+        return LoadObservation(owner, load.triggered_in, self._worker, load.functions, accesses, unplaced, ())
 
     def _classified(
         self, recorded: Iterable[tuple[_Recorded, Site | None]],
