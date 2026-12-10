@@ -146,6 +146,11 @@ def wire_scheduler_liveness_mock(scheduler_mock: MagicMock) -> None:
         or scheduler_mock.lock_table.is_held(tid)
         or scheduler_mock.workflow_cancel_recent(tid)
     )
+    scheduler_mock.held_task_ids = lambda: frozenset(
+        tid
+        for tid in {*scheduler_mock._dispatched, *scheduler_mock.lock_table._held, *scheduler_mock._workflow_cancel_at}
+        if scheduler_mock.is_actively_held(tid)
+    )
 
 
 def wire_clear_claim_then_set_status(scheduler_mock: MagicMock) -> None:
