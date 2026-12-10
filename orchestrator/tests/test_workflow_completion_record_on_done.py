@@ -62,7 +62,9 @@ async def test_a_sha_less_merge_success_that_blocks_writes_no_completion_record(
     with StubMcpServer(stateful=False) as server:
         run = _run(tmp_path, monkeypatch, spawn_merge_worker=False)
         run.workflow.mcp = FakeMcp(url=server.url)
-        replier = asyncio.create_task(_answer_already_merged(run.workflow.merge_queue))
+        merge_queue = run.workflow.merge_queue
+        assert merge_queue is not None
+        replier = asyncio.create_task(_answer_already_merged(merge_queue))
         try:
             outcome = await run.run()
         finally:
