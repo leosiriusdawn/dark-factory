@@ -5,7 +5,8 @@ public API over a real EventStore.
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Collection, Sequence
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,7 @@ from shared.merge_evidence import (
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane.batch_state import (
+    MAX_SKIPPED_ROWS,
     Alone,
     AloneReason,
     BatchState,
@@ -30,6 +32,7 @@ from orchestrator.merge_lane.batch_state import (
     Conviction,
     Kind,
     MemberTip,
+    RebuildFailure,
 )
 from orchestrator.merge_lane.culprit_scan import (
     FailureEvidence,
@@ -396,3 +399,320 @@ class TestRowsPerChange:
         scene.state.forget('c')
 
         assert scene.changes() == ['alone', 'uncleared', 'cleared', 'blocked', 'landed', 'forgotten']
+
+
+# ---------------------------------------------------------------------------
+# Part B: persistence (6.6)
+# ---------------------------------------------------------------------------
+
+
+def _state(store: Any, escalations: RecordingEscalations, *, checkpoint_every: int = 50) -> BatchState:
+    return BatchState(
+        store=store,
+        escalations=escalation_port(escalations),
+        settings=MergeEvidenceConfig(checkpoint_every=checkpoint_every),
+        now=lambda: _NOW,
+    )
+
+
+def _checkpoints(store: EventStore) -> list[dict[str, Any]]:
+    return store.fetch_events_after([EventType.merge_batch_state_checkpoint], 0, 1000)
+
+
+def _rebuild_rows(store: EventStore) -> list[dict[str, Any]]:
+    return [r['data'] for r in store.fetch_events_after([EventType.merge_batch_state_rebuild], 0, 1000)]
+
+
+_IDS = ('a', 'b', 'c', 'd', 'e', 'f', 'g')
+_TIPS = {rid: f't{rid}' for rid in _IDS}
+
+
+def _answers(state: BatchState) -> dict[str, Any]:
+    return {
+        'alone': {rid: state.alone_reason(rid) for rid in _IDS},
+        'kind': {rid: state.kind(rid, _TIPS[rid]) for rid in _IDS},
+        'cleared': {rid: state.cleared(rid) for rid in _IDS},
+        'in_scan': {rid: state.in_scan(rid) for rid in _IDS},
+        'convictions': dict(state.pending_convictions()),
+        'scans': state.open_scans(),
+    }
+
+
+def _record_a_history(state: BatchState) -> None:
+    """Alone in a red set, cleared, released once, a pending conviction and an open scan."""
+    state.verify_alone(['a', 'b'], red_set='obs1', reason=AloneReason.UNSCANNABLE, scanning=False)
+    state.clear('c', 'tc')
+    state.begin_scan(_scan('obs2', ('d', 'td'), ('e', 'te')))
+    state.apply_scan('obs2', _verdict({'d': MemberVerdict.CULPRIT, 'e': MemberVerdict.RELEASED}), {'d': _EVIDENCE})
+    state.begin_scan(_scan('obs3', ('f', 'tf'), ('g', 'tg')))
+
+
+class _Store:
+    """A BatchStateStore over a real EventStore whose reads and writes a test can make fail."""
+
+    def __init__(self, inner: EventStore) -> None:
+        self.inner = inner
+        self.newest_raises = False
+        self.tail_full = False
+        self.writes: list[bool] = []
+
+    def emit_checked(self, event_type: EventType, *, data: dict | None = None) -> bool:
+        if self.writes:
+            return self.writes.pop(0)
+        return self.inner.emit_checked(event_type, data=data)
+
+    def fetch_newest(self, event_type: EventType) -> dict | None:
+        if self.newest_raises:
+            raise OSError('disk gone')
+        return self.inner.fetch_newest(event_type)
+
+    def fetch_events_after(self, event_types: Collection[EventType], after_id: int, limit: int) -> list[dict]:
+        if self.tail_full:
+            row = {'change': 'forgotten', 'request_id': 'x'}
+            return [{'id': i + 1, 'timestamp': '2026-12-10T00:00:00+00:00', 'run_id': 'r', 'data': row}
+                    for i in range(limit)]
+        return self.inner.fetch_events_after(event_types, after_id, limit)
+
+
+def _l1s(escalations: RecordingEscalations) -> list[Any]:
+    return [e for e in escalations.filed if e.level == 1]
+
+
+class TestCheckpoints:
+
+    def test_one_checkpoint_every_checkpoint_every_changes(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'events.db', 'run-a')
+        state = _state(store, RecordingEscalations(), checkpoint_every=3)
+
+        for n in range(8):
+            state.clear(f'r{n}', f't{n}')
+
+        assert len(_checkpoints(store)) == 2
+
+    def test_outcome_rows_count_as_changes(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'events.db', 'run-a')
+        state = _state(store, RecordingEscalations(), checkpoint_every=3)
+
+        state.note_outcome('a', landed=True)
+        state.note_outcome('b', landed=True)
+        state.note_outcome('c', landed=True)
+
+        assert len(_checkpoints(store)) == 1
+
+    def test_the_checkpoint_holds_the_persisted_tables(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'events.db', 'run-a')
+        state = _state(store, RecordingEscalations(), checkpoint_every=6)
+        _record_a_history(state)
+        state.forget('zz')
+        state.note_outcome('other', landed=True)
+
+        newest = store.fetch_newest(EventType.merge_batch_state_checkpoint)
+
+        assert newest is not None
+        data = newest['data']
+        assert data['alone'] == {
+            'a': {'reason': 'unscannable', 'red_set': 'obs1'}, 'b': {'reason': 'unscannable', 'red_set': 'obs1'},
+        }
+        assert data['cleared'] == {'c': 'tc'}
+        assert data['releases'] == {'e': 1}
+        assert list(data['convictions']) == ['d']
+        assert [scan['observation_id'] for scan in data['scans']] == ['obs3']
+        assert 'zz' not in str(data)
+
+
+class TestRebuild:
+
+    @pytest.mark.parametrize('checkpoint_every', [3, 1000], ids=['checkpointed', 'tail_only'])
+    def test_a_rebuild_answers_as_the_state_it_rebuilds(self, tmp_path: Path, checkpoint_every: int) -> None:
+        first = _state(EventStore(tmp_path / 'events.db', 'run-a'), RecordingEscalations(),
+                       checkpoint_every=checkpoint_every)
+        _record_a_history(first)
+
+        second = _state(EventStore(tmp_path / 'events.db', 'run-b'), RecordingEscalations())
+        report = second.rebuild(set(_IDS))
+
+        assert report.ok
+        assert _answers(second) == _answers(first)
+
+    def test_two_rebuilds_agree(self, tmp_path: Path) -> None:
+        _record_a_history(_state(EventStore(tmp_path / 'events.db', 'run-a'), RecordingEscalations(),
+                                 checkpoint_every=4))
+
+        one = _state(EventStore(tmp_path / 'events.db', 'run-b'), RecordingEscalations())
+        one.rebuild(set(_IDS))
+        two = _state(EventStore(tmp_path / 'events.db', 'run-c'), RecordingEscalations())
+        two.rebuild(set(_IDS))
+
+        assert _answers(one) == _answers(two)
+
+    def test_a_request_not_recovered_comes_back_new(self, tmp_path: Path) -> None:
+        _record_a_history(_state(EventStore(tmp_path / 'events.db', 'run-a'), RecordingEscalations()))
+
+        second = _state(EventStore(tmp_path / 'events.db', 'run-b'), RecordingEscalations())
+        second.rebuild({'b', 'e'})
+
+        assert not second.alone('a') and second.alone('b')
+        assert second.kind('c', 'tc') is Kind.NEW
+        assert second.pending_convictions() == {}
+        assert second.open_scans() == ()
+
+    def test_a_released_red_set_stays_released(self, tmp_path: Path) -> None:
+        first = _state(EventStore(tmp_path / 'events.db', 'run-a'), RecordingEscalations())
+        first.verify_alone(['a', 'b', 'c'], red_set='obs1', reason=AloneReason.UNSCANNABLE, scanning=False)
+        first.note_blocked('b')
+
+        second = _state(EventStore(tmp_path / 'events.db', 'run-b'), RecordingEscalations())
+        second.rebuild({'a', 'b', 'c'})
+
+        assert not second.alone('a') and not second.alone('c')
+
+    def test_the_rebuild_reports_and_writes_one_rebuild_row(self, tmp_path: Path) -> None:
+        _record_a_history(_state(EventStore(tmp_path / 'events.db', 'run-a'), RecordingEscalations(),
+                                 checkpoint_every=3))
+        store = EventStore(tmp_path / 'events.db', 'run-b')
+        checkpoint = store.fetch_newest(EventType.merge_batch_state_checkpoint)
+        assert checkpoint is not None
+
+        report = _state(store, RecordingEscalations()).rebuild(set(_IDS))
+
+        age = _NOW - datetime.fromisoformat(checkpoint['timestamp']).timestamp()
+        assert (report.ok, report.reason, report.rows_applied, report.rows_skipped) == (True, None, 2, 0)
+        assert report.checkpoint_age_secs == pytest.approx(age)
+        assert _rebuild_rows(store) == [{
+            'ok': True, 'reason': None, 'checkpoint_age_secs': report.checkpoint_age_secs,
+            'rows_applied': 2, 'rows_skipped': 0,
+        }]
+
+    def test_a_fresh_checkpoint_follows_every_rebuild(self, tmp_path: Path) -> None:
+        _record_a_history(_state(EventStore(tmp_path / 'events.db', 'run-a'), RecordingEscalations()))
+        _state(EventStore(tmp_path / 'events.db', 'run-b'), RecordingEscalations()).rebuild(set(_IDS))
+
+        third = _state(EventStore(tmp_path / 'events.db', 'run-c'), RecordingEscalations())
+        report = third.rebuild(set(_IDS))
+
+        assert (report.ok, report.rows_applied) == (True, 0)
+        assert third.alone('a') and third.cleared('c')
+
+    def test_up_to_the_skip_limit_undecodable_rows_are_skipped(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'events.db', 'run-a')
+        state = _state(store, RecordingEscalations())
+        state.clear('c', 'tc')
+        for _ in range(MAX_SKIPPED_ROWS):
+            store.emit(EventType.merge_batch_state, data={'change': 'nonsense'})
+
+        report = _state(EventStore(tmp_path / 'events.db', 'run-b'), RecordingEscalations()).rebuild({'c'})
+
+        assert (report.ok, report.rows_applied, report.rows_skipped) == (True, 1, MAX_SKIPPED_ROWS)
+
+    def test_rebuilt_ok_is_none_before_a_rebuild(self, tmp_path: Path) -> None:
+        state = _state(EventStore(tmp_path / 'events.db', 'run-a'), RecordingEscalations())
+
+        assert state.rebuilt_ok is None
+        state.rebuild(set())
+        assert state.rebuilt_ok is True
+
+    def test_with_no_store_the_rebuild_is_empty_and_ok(self) -> None:
+        state = _state(None, RecordingEscalations())
+
+        report = state.rebuild({'a'})
+
+        assert report.ok and not state.alone('a')
+
+
+def _plant_checkpoint_garbage(store: EventStore, store_port: _Store) -> None:
+    store.emit(EventType.merge_batch_state_checkpoint, data={'alone': 'not a mapping'})
+
+
+def _plant_skips(store: EventStore, store_port: _Store) -> None:
+    for _ in range(MAX_SKIPPED_ROWS + 1):
+        store.emit(EventType.merge_batch_state, data={'change': 'nonsense'})
+
+
+def _newest_raises(store: EventStore, store_port: _Store) -> None:
+    store_port.newest_raises = True
+
+
+def _tail_full(store: EventStore, store_port: _Store) -> None:
+    store_port.tail_full = True
+
+
+_FAILURES = pytest.mark.parametrize(('break_it', 'reason'), [
+    (_plant_checkpoint_garbage, RebuildFailure.CHECKPOINT_UNDECODABLE),
+    (_newest_raises, RebuildFailure.READ_FAILED),
+    (_plant_skips, RebuildFailure.TOO_MANY_SKIPPED),
+    (_tail_full, RebuildFailure.TAIL_FULL),
+], ids=['checkpoint_undecodable', 'read_raises', 'too_many_skipped', 'tail_full'])
+
+
+class TestRebuildFailure:
+
+    def _broken(self, tmp_path: Path, break_it: Callable[[EventStore, _Store], None]) -> tuple[_Store, Any]:
+        _record_a_history(_state(EventStore(tmp_path / 'events.db', 'run-a'), RecordingEscalations()))
+        store = EventStore(tmp_path / 'events.db', 'run-b')
+        port = _Store(store)
+        break_it(store, port)
+        return port, store
+
+    @_FAILURES
+    def test_a_failed_rebuild_starts_empty_and_files_one_l1(
+        self, tmp_path: Path, break_it: Callable[[EventStore, _Store], None], reason: RebuildFailure,
+    ) -> None:
+        port, store = self._broken(tmp_path, break_it)
+        escalations = RecordingEscalations()
+        state = _state(port, escalations)
+
+        report = state.rebuild(set(_IDS))
+
+        assert (report.ok, report.reason) == (False, reason)
+        assert _answers(state)['alone'] == dict.fromkeys(_IDS)
+        assert state.open_scans() == ()
+        assert len(_l1s(escalations)) == 1
+        assert _rebuild_rows(store)[-1]['ok'] is False
+        assert _rebuild_rows(store)[-1]['reason'] == reason.value
+        assert state.rebuilt_ok is False
+
+    @_FAILURES
+    def test_the_next_start_rebuilds_from_the_fresh_checkpoint(
+        self, tmp_path: Path, break_it: Callable[[EventStore, _Store], None], reason: RebuildFailure,
+    ) -> None:
+        port, _ = self._broken(tmp_path, break_it)
+        _state(port, RecordingEscalations()).rebuild(set(_IDS))
+
+        report = _state(EventStore(tmp_path / 'events.db', 'run-c'), RecordingEscalations()).rebuild(set(_IDS))
+
+        assert (report.ok, report.rows_applied) == (True, 0)
+
+
+class TestWriteFailures:
+
+    def test_three_failed_writes_in_a_row_file_one_l1(self, tmp_path: Path) -> None:
+        port = _Store(EventStore(tmp_path / 'events.db', 'run-a'))
+        escalations = RecordingEscalations()
+        state = _state(port, escalations)
+        port.writes = [False, False, False]
+
+        for rid in ('a', 'b', 'c'):
+            state.clear(rid, 't')
+
+        assert len(_l1s(escalations)) == 1
+        assert state.cleared('a') and state.cleared('c')
+
+    def test_a_success_resets_the_streak(self, tmp_path: Path) -> None:
+        port = _Store(EventStore(tmp_path / 'events.db', 'run-a'))
+        escalations = RecordingEscalations()
+        state = _state(port, escalations)
+        port.writes = [False, False, True, False, False]
+
+        for n in range(5):
+            state.clear(f'r{n}', 't')
+
+        assert _l1s(escalations) == []
+
+        port.writes = [False]
+        state.clear('r5', 't')
+        assert len(_l1s(escalations)) == 1
+
+        port.writes = [True, False, False, False]
+        for n in range(4):
+            state.clear(f's{n}', 't')
+        assert len(_l1s(escalations)) == 2
