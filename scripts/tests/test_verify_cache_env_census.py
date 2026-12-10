@@ -9,9 +9,9 @@ from pathlib import Path
 
 import pytest
 import verify_cache_env_census as census
-from df_test_environment import EMPTY_HOME_ENV, TEMP_WORKDIR_ENV
-
 from orchestrator.verify_cache.defect_filing import DefectTable
+
+from df_test_environment import EMPTY_HOME_ENV, TEMP_WORKDIR_ENV
 
 WD = census.Variable.WORKING_DIRECTORY
 HG = census.Variable.HOME_AND_GIT

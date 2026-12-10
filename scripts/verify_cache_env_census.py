@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""The test-environment census (plans/verify-result-cache-prd-a7-per-test.md A7.7, A7.15 row 46, A7.20)."""
+
+from __future__ import annotations
+
+import json
+import sys
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from enum import StrEnum
+from pathlib import Path
+from typing import TypeVar
+
+from orchestrator.verify_cache.defect_filing import DefectTable
+from orchestrator.verify_cache.wire import typed_field, wire_fields
+from shared.safe_io import atomic_write_text
+
+
+def _switch_env_names() -> tuple[str, str]:
+    """The names H1 and W1 arm on (df_test_environment.py, a root module that is not installed)."""
+    if str(repo_root := Path(__file__).resolve().parents[1]) not in sys.path:
+        sys.path.append(str(repo_root))
+    from df_test_environment import EMPTY_HOME_ENV, TEMP_WORKDIR_ENV
+
+    return TEMP_WORKDIR_ENV, EMPTY_HOME_ENV
+
+
+TEMP_WORKDIR_ENV, EMPTY_HOME_ENV = _switch_env_names()
+RECORD_FORMAT = 1
+WAITING_NOTE_NAME = 'waiting.json'
+_RECORD_PREFIX = 'census-'
+_RECORD_KEYS = frozenset({'format', 'census_id', 'dispatcher', 'hosts'})
+_RESULT_KEYS = frozenset({'head', 'taken_at', 'holds_working_directory_switch', 'failing', 'not_yet', 'flakes'})
+_WAITING_KEYS = frozenset({'at', 'head', 'reason', 'due_since'})
+
+_T = TypeVar('_T')
+
+
+class Variable(StrEnum):
+    """One test-environment switch the census measures."""
+
+    WORKING_DIRECTORY = 'working-directory'
+    HOME_AND_GIT = 'home-and-git'
+
+    @property
+    def env_name(self) -> str:
+        return _ENV_NAMES[self]
+
+    @property
+    def table(self) -> DefectTable:
+        return _TABLES[self]
+
+
+_ENV_NAMES = {Variable.WORKING_DIRECTORY: TEMP_WORKDIR_ENV, Variable.HOME_AND_GIT: EMPTY_HOME_ENV}
+_TABLES = {
+    Variable.WORKING_DIRECTORY: DefectTable.CENSUS_WORKING_DIRECTORY,
+    Variable.HOME_AND_GIT: DefectTable.CENSUS_HOME_AND_GIT,
+}
+
+#: Each variable's failing tests, per site (a module prefix or a lane entry name).
+Failing = Mapping[Variable, Mapping[str, tuple[str, ...]]]
+
+
+def _normal_failing(failing: Failing) -> dict[Variable, dict[str, tuple[str, ...]]]:
+    return {
+        variable: {site: tuple(tests) for site, tests in sorted(failing.get(variable, {}).items())}
+        for variable in Variable
+    }
+
+
+@dataclass(frozen=True)
+class CensusResult:
+    """One census of one machine's tree at one head: the dispatcher's, or a remote verify host's."""
+
+    head: str
+    taken_at: datetime
+    holds_working_directory_switch: bool
+    failing: Failing
+    not_yet: tuple[tuple[str, str], ...] = ()
+    flakes: tuple[tuple[str, str], ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'failing', _normal_failing(self.failing))
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            'head': self.head,
+            'taken_at': self.taken_at.astimezone(UTC).isoformat(),
+            'holds_working_directory_switch': self.holds_working_directory_switch,
+            'failing': {
+                variable.value: {site: list(tests) for site, tests in sites.items()}
+                for variable, sites in self.failing.items()
+            },
+            'not_yet': [list(pair) for pair in self.not_yet],
+            'flakes': [list(pair) for pair in self.flakes],
+        }
+
+    @classmethod
+    def from_json(cls, payload: object, where: str) -> CensusResult:
+        fields = wire_fields(payload, _RESULT_KEYS, where)
+        return cls(
+            head=typed_field(fields, 'head', str, where),
+            taken_at=_aware_time(fields, 'taken_at', where),
+            holds_working_directory_switch=typed_field(fields, 'holds_working_directory_switch', bool, where),
+            failing=_failing_from_json(typed_field(fields, 'failing', dict, where), f'{where}.failing'),
+            not_yet=_pairs(typed_field(fields, 'not_yet', list, where), f'{where}.not_yet'),
+            flakes=_pairs(typed_field(fields, 'flakes', list, where), f'{where}.flakes'),
+        )
+
+
+def _failing_from_json(payload: dict[str, object], where: str) -> Failing:
+    fields = wire_fields(payload, frozenset(variable.value for variable in Variable), where)
+    failing: dict[Variable, dict[str, tuple[str, ...]]] = {}
+    for variable in Variable:
+        sites = typed_field(fields, variable.value, dict, where)
+        failing[variable] = {
+            _string(site, f'{where}.{variable}'): _strings(tests, f'{where}.{variable}.{site}')
+            for site, tests in sites.items()
+        }
+    return failing
+
+
+def _pairs(items: list[object], where: str) -> tuple[tuple[str, str], ...]:
+    pairs = []
+    for index, item in enumerate(items):
+        texts = _strings(item, f'{where}[{index}]')
+        if len(texts) != 2:
+            raise TypeError(f'{where}[{index}] must be a [site, text] pair, got {item!r}')
+        pairs.append((texts[0], texts[1]))
+    return tuple(pairs)
+
+
+def _strings(value: object, where: str) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise TypeError(f'{where} must be a list, got {type(value).__name__}')
+    return tuple(_string(item, where) for item in value)
+
+
+def _string(value: object, where: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f'{where} must hold strings, got {type(value).__name__} {value!r}')
+    return value
+
+
+def _aware_time(fields: Mapping[str, object], name: str, where: str) -> datetime:
+    text = typed_field(fields, name, str, where)
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        raise ValueError(f'{where}.{name} is not an ISO 8601 time: {text!r}') from None
+    if moment.tzinfo is None:
+        raise ValueError(f'{where}.{name} carries no UTC offset: {text!r}')
+    return moment
+
+
+def census_id_of(result: CensusResult) -> str:
+    """A census's id: its start in UTC, so ids sort by start, then the head it measured."""
+    return f'{result.taken_at.astimezone(UTC):%Y%m%dT%H%M%S%fZ}-{result.head[:12]}'
+
+
+@dataclass(frozen=True)
+class CensusRecord:
+    """One census: the dispatcher's result, and each remote verify host's (written by C2)."""
+
+    census_id: str
+    dispatcher: CensusResult
+    hosts: Mapping[str, CensusResult] = field(default_factory=dict)
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            'format': RECORD_FORMAT,
+            'census_id': self.census_id,
+            'dispatcher': self.dispatcher.to_json(),
+            'hosts': {name: result.to_json() for name, result in sorted(self.hosts.items())},
+        }
+
+    @classmethod
+    def from_json(cls, payload: object, where: str) -> CensusRecord:
+        fields = wire_fields(payload, _RECORD_KEYS, where)
+        found_format = typed_field(fields, 'format', int, where)
+        if found_format != RECORD_FORMAT:
+            raise ValueError(f'{where}.format is {found_format}; this reader reads format {RECORD_FORMAT}')
+        hosts = typed_field(fields, 'hosts', dict, where)
+        return cls(
+            census_id=typed_field(fields, 'census_id', str, where),
+            dispatcher=CensusResult.from_json(fields['dispatcher'], f'{where}.dispatcher'),
+            hosts={
+                _string(name, f'{where}.hosts'): CensusResult.from_json(result, f'{where}.hosts.{name}')
+                for name, result in hosts.items()
+            },
+        )
+
+
+@dataclass(frozen=True)
+class WaitingNote:
+    """Why the census did not run when it was due: when it last waited, at which head, and since when it has been due."""
+
+    at: datetime
+    head: str
+    reason: str
+    due_since: datetime
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            'at': self.at.astimezone(UTC).isoformat(),
+            'head': self.head,
+            'reason': self.reason,
+            'due_since': self.due_since.astimezone(UTC).isoformat(),
+        }
+
+    @classmethod
+    def from_json(cls, payload: object, where: str) -> WaitingNote:
+        fields = wire_fields(payload, _WAITING_KEYS, where)
+        return cls(
+            at=_aware_time(fields, 'at', where),
+            head=typed_field(fields, 'head', str, where),
+            reason=typed_field(fields, 'reason', str, where),
+            due_since=_aware_time(fields, 'due_since', where),
+        )
+
+
+class CensusRecordUnreadable(Exception):
+    """A census record or waiting note that cannot be read; the message names the file and the field."""
+
+    def __init__(self, path: Path, why: str) -> None:
+        self.path = path
+        self.why = why
+        super().__init__(f'{path}: {why}')
+
+
+@dataclass(frozen=True)
+class CensusStore:
+    """The census records of one main checkout, one file per census, and the waiting note beside them."""
+
+    root: Path
+
+    @classmethod
+    def of(cls, main_checkout: Path) -> CensusStore:
+        return cls(main_checkout / 'data' / 'verify_cache' / 'env_census')
+
+    def write(self, record: CensusRecord) -> Path:
+        path = self.root / f'{_RECORD_PREFIX}{record.census_id}.json'
+        atomic_write_text(path, json.dumps(record.to_json(), indent=2) + '\n', mkdir=True)
+        return path
+
+    def newest(self) -> CensusRecord | None:
+        return self._from_newest(0)
+
+    def previous(self) -> CensusRecord | None:
+        """The census before the newest one."""
+        return self._from_newest(1)
+
+    def _from_newest(self, back: int) -> CensusRecord | None:
+        paths = self._record_paths()
+        if len(paths) <= back:
+            return None
+        return _read(paths[-1 - back], CensusRecord.from_json, 'CensusRecord')
+
+    def _record_paths(self) -> list[Path]:
+        """Every record file, oldest census first: a file's name sorts by its census's start."""
+        if not self.root.is_dir():
+            return []
+        return sorted(self.root.glob(f'{_RECORD_PREFIX}*.json'))
+
+    def write_waiting(self, note: WaitingNote) -> None:
+        atomic_write_text(self.root / WAITING_NOTE_NAME, json.dumps(note.to_json(), indent=2) + '\n', mkdir=True)
+
+    def waiting(self) -> WaitingNote | None:
+        path = self.root / WAITING_NOTE_NAME
+        if not path.is_file():
+            return None
+        return _read(path, WaitingNote.from_json, 'WaitingNote')
+
+
+def _read(path: Path, parse: Callable[[object, str], _T], what: str) -> _T:
+    try:
+        return parse(json.loads(path.read_text(encoding='utf-8')), what)
+    except (OSError, TypeError, ValueError) as exc:
+        raise CensusRecordUnreadable(path, str(exc)) from exc
