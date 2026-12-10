@@ -32,13 +32,20 @@ import sys
 import threading
 from collections.abc import Callable, Generator, Iterable, Mapping
 from dataclasses import dataclass, field
-from enum import StrEnum
 from types import CodeType, FrameType, MappingProxyType
 from typing import Any, get_args
 
 import pytest
 
 import df_pytest_interception as interception
+from df_observation_file import (
+    DynamicImport,
+    FixtureWork,
+    FunctionId,
+    ModuleOwner,
+    PackageOwner,
+    Phase,
+)
 
 TOOL_NAME = PLUGIN_NAME = 'df-test-observer'
 #: The monitoring tool ids sys.monitoring leaves unnamed: the named ones stay free for the tools that expect them.
@@ -55,39 +62,6 @@ _NOT_A_WORKER = 'master'
 
 
 @dataclass(frozen=True)
-class FunctionId:
-    """A first-party function: its repository-relative POSIX path, qualified name and def line."""
-
-    path: str
-    qualname: str
-    firstlineno: int
-
-
-class Phase(StrEnum):
-    SETUP = 'setup'
-    TEARDOWN = 'teardown'
-
-
-@dataclass(frozen=True)
-class FixtureWork:
-    """One phase of a fixture scoped wider than a test, by pytest's baseid and argname."""
-
-    baseid: str
-    argname: str
-    scope: str
-    phase: Phase
-
-
-@dataclass(frozen=True)
-class DynamicImport:
-    """A module a test imported by name, by the name the module itself carries (``os.path``
-    gives ``posixpath``), with its repository path when it is first-party."""
-
-    name: str
-    path: str | None
-
-
-@dataclass(frozen=True)
 class ItemTrace:
     """What one test item ran, by pytest's rootdir-relative node id: its own functions, those on
     other threads' stacks when it started, each wider fixture's work done during it, the modules
@@ -99,21 +73,6 @@ class ItemTrace:
     fixtures: Mapping[FixtureWork, frozenset[FunctionId]]
     loads_started: tuple[str, ...]
     dynamic_imports: tuple[DynamicImport, ...]
-
-
-@dataclass(frozen=True)
-class ModuleOwner:
-    """A first-party module, by its repository-relative POSIX path and git's blob id of its file."""
-
-    path: str
-    object_id: str | None
-
-
-@dataclass(frozen=True)
-class PackageOwner:
-    """A library package, by its top-level import name."""
-
-    name: str
 
 
 @dataclass(frozen=True)
