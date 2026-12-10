@@ -2221,6 +2221,7 @@
     "orchestrator/tests/test_laptop_warm_verify_boundary.py": {"patch_targets": [], "private_reads": 1},
     "orchestrator/tests/test_locked_dangling_worktree_entry.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_main_health_fix_owner.py": {"patch_targets": [], "private_reads": 13},
+    "orchestrator/tests/test_main_probe_provisioned_env.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_main_tip_sweep_provisioned_env.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_main_tip_sweep_seed_mode.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_mcp_post_transport.py": {"patch_targets": [], "private_reads": 13},
