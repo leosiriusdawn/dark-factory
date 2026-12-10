@@ -2202,7 +2202,7 @@ def seed_main_baseline(
 async def main_baseline_failing_ids(
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     *,
     red_module_prefixes: frozenset[str] | None = None,
@@ -2280,7 +2280,7 @@ def _host_failure_categories(result: 'VerifyResult') -> list[str]:
 
 async def _on_main_probe_worktree(
     config: 'OrchestratorConfig',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     body: Callable[[Path], Awaitable[_ProbeOutcome]],
     *,
@@ -2303,7 +2303,7 @@ async def _on_main_probe_worktree(
 
     try:
         async with _provisioned_ephemeral_worktree(
-            config, cast('GitOps', git_ops), WorktreeKind.MAIN_PROBE, main_sha, warm_seed=True, role=role,
+            config, git_ops, WorktreeKind.MAIN_PROBE, main_sha, warm_seed=True, role=role,
         ) as worktree:
             return await body(worktree)
     except EphemeralWorktreeError as e:
@@ -2316,7 +2316,7 @@ async def _on_main_probe_worktree(
 async def _whole_tree_main_baseline(
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
 ) -> 'frozenset[str] | None':
     _cached = _recall_main_baseline(main_sha, touch=True)
@@ -2362,7 +2362,7 @@ async def _whole_tree_main_baseline(
 async def _red_module_main_baseline(
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     prefixes: frozenset[str],
 ) -> 'frozenset[str] | None':
@@ -2401,7 +2401,7 @@ async def _red_module_main_baseline(
 
 async def _probe_modules_on_main(
     config: 'OrchestratorConfig',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     module_configs: 'list[ModuleConfig]',
 ) -> dict[str, frozenset[str]] | None:
@@ -2434,7 +2434,7 @@ async def _probe_modules_on_main(
 
 async def _run_modules_on_main(
     config: 'OrchestratorConfig',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     module_configs: 'list[ModuleConfig]',
     *,
@@ -11649,7 +11649,7 @@ async def _wholly_preexisting_after_flake_gate(
     branch_ids: frozenset[str],
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     flake_sink: FlakeObservationSink | None,
     *,
@@ -11757,7 +11757,7 @@ async def verify_failure_is_preexisting_on_main(
     module_configs: 'list[ModuleConfig]',
     task_files: 'list[str] | None',
     failing_result: VerifyResult,
-    git_ops: object,
+    git_ops: 'GitOps',
     *,
     role: CallerVerifyRole,
     flake_sink: FlakeObservationSink | None = None,
@@ -11887,7 +11887,7 @@ async def verify_failure_is_preexisting_on_main(
             return False, ''
         # Resolve the current main SHA.
         try:
-            main_sha: str = await git_ops.get_main_sha()  # type: ignore[union-attr]
+            main_sha: str = await git_ops.get_main_sha()
         except Exception:
             logger.debug('verify_failure_is_preexisting_on_main: get_main_sha failed', exc_info=True)
             return False, ''
@@ -11927,7 +11927,7 @@ async def _id_diff_verdict(
     failing_result: VerifyResult,
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     flake_sink: FlakeObservationSink | None,
     *,
@@ -11991,7 +11991,7 @@ async def _signature_probe_verdict(
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
     task_files: 'list[str] | None',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     *,
     role: CallerVerifyRole,
@@ -12031,7 +12031,7 @@ async def _signature_probe_verdict(
     # worktree (task 5812, superseding 2026-08-12 — cold here would
     # cost 30-45min per probe on the contagion-guard hot path).
     async with _provisioned_ephemeral_worktree(
-        config, cast('GitOps', git_ops), WorktreeKind.MAIN_PROBE, main_sha, warm_seed=True, role=role,
+        config, git_ops, WorktreeKind.MAIN_PROBE, main_sha, warm_seed=True, role=role,
     ) as tmp_path:
         # A task-role probe re-runs only the modules red in the failing
         # verify, each scoped as the full plan scopes it: module level is
@@ -12122,7 +12122,7 @@ async def _verdict_with_lint_type_reds(
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
     task_files: 'list[str] | None',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     flake_sink: FlakeObservationSink | None,
     *,
@@ -12161,7 +12161,7 @@ async def _probe_units_on_main(
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
     task_files: 'list[str] | None',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     units: frozenset[str],
     *,
@@ -12185,7 +12185,7 @@ async def _probe_units_on_main(
 async def _probe_merge_units_on_main(
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
-    git_ops: object,
+    git_ops: 'GitOps',
     main_sha: str,
     units: frozenset[str],
 ) -> tuple[verify_evidence.VerifyUnit, ...] | None:
