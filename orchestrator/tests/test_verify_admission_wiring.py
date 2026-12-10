@@ -43,6 +43,10 @@ pytestmark = pytest.mark.medium
 #: mode (shadow) adds ``-p _df_defect_plugin``.
 INJECTED_TEST_CMD = render(with_defect_plugin(parse_config_command(ADMISSION_TEST_CMD)))
 
+#: A test command `segment_chained_test` splits into two segments, each of
+#: which the test leg runs under its own capture directory.
+CHAINED_TEST_CMD = 'pytest tests/a && pytest tests/b'
+
 
 class TestVerifyAdmissionAcquireWiring:
     """Acquire wiring: test leg only, gated by config.verify_admission_enabled."""
@@ -92,7 +96,10 @@ class TestVerifyAdmissionAcquireWiring:
     @pytest.mark.real_verify_admission
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("code_default_config")
-    async def test_the_slot_is_released_before_the_test_legs_capture_directory_is_removed(self, tmp_path):
+    @pytest.mark.parametrize('segmented', [False, True], ids=['unsegmented', 'segmented'])
+    async def test_the_slot_is_released_before_the_test_legs_capture_directory_is_removed(
+        self, tmp_path, segmented,
+    ):
         test_capture_dirs: list = []
         at_release: list = []
 
@@ -105,6 +112,7 @@ class TestVerifyAdmissionAcquireWiring:
 
         async def spy_run_cmd(cmd, cwd, timeout, env=None, log_path=None, **kwargs):
             if admission_leg_for_cmd(cmd) == 'test':
+                assert kwargs['capture'].directory is not None, 'no capture directory was allocated'
                 test_capture_dirs.append(kwargs['capture'].directory)
             return 0, '', False
 
@@ -120,17 +128,21 @@ class TestVerifyAdmissionAcquireWiring:
             await run_verification(
                 worktree=worktree,
                 config=config,
-                module_config=admission_module_config(),
+                module_config=admission_module_config(
+                    test_command=CHAINED_TEST_CMD if segmented else ADMISSION_TEST_CMD,
+                ),
                 role='task',
                 attempt_id=None,
+                segment_chained_test=segmented,
             )
 
-        assert at_release == [[True]], (
+        assert len(test_capture_dirs) == (2 if segmented else 1), test_capture_dirs
+        assert at_release == [[True] * len(test_capture_dirs)], (
             'the admission slot must be released before the leg\'s capture teardown, whose '
             '`rm -rf` child (verify_command_resources.py::allocate_command_capture -> '
             f'tree_removal.py::remove_tree) is not the command\'s; got {at_release!r}'
         )
-        assert [d.exists() for d in test_capture_dirs] == [False], (
+        assert not any(d.exists() for d in test_capture_dirs), (
             'the test leg\'s capture directory must be removed once run_verification returns'
         )
 
