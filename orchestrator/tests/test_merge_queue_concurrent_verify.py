@@ -42,6 +42,7 @@ from _merge_lane_fakes import (
     FakeVerifier,
     fails,
     hangs_until,
+    healthy_verify_clock,
     lane_scene_config,
     main_health_probe_spawned,
     raises,
@@ -3435,6 +3436,10 @@ class TestRunInflightVerifyRemoteCancelOnAbort:
 
     RED (step-1 / step-3) until the fix inserts cancel_verify() before
     verify_task.cancel() in both abort branches.
+
+    The scenes run on ``healthy_verify_clock()``, so the progress watch's seed
+    and probes answer in-loop instead of by a host-speed-dependent ``/proc``
+    scan and worktree walk.
     """
 
     async def _make_merged_item(
@@ -3498,7 +3503,7 @@ class TestRunInflightVerifyRemoteCancelOnAbort:
             git_ops, config, 'rca-abandon-a', 'rca_a.py', 'x=1\n',
         )
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        worker = SpeculativeMergeWorker(git_ops, q)
+        worker = SpeculativeMergeWorker(git_ops, q, clock=healthy_verify_clock())
         worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
         worker._register_owned_merge_worktree(item.merge_wt)
 
@@ -3559,7 +3564,7 @@ class TestRunInflightVerifyRemoteCancelOnAbort:
             git_ops, config, 'rca-halt-a', 'rca_halt_a.py', 'h=1\n',
         )
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        worker = SpeculativeMergeWorker(git_ops, q)
+        worker = SpeculativeMergeWorker(git_ops, q, clock=healthy_verify_clock())
         worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
         worker._register_owned_merge_worktree(item.merge_wt)
 
@@ -3632,7 +3637,9 @@ class TestRunInflightVerifyRemoteCancelOnAbort:
             git_ops, config, 'rca-local-a', 'rca_local_a.py', 'l=1\n',
         )
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        worker = SpeculativeMergeWorker(git_ops, q, verifier=verifier)
+        worker = SpeculativeMergeWorker(
+            git_ops, q, verifier=verifier, clock=healthy_verify_clock(),
+        )
         worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
         worker._register_owned_merge_worktree(item.merge_wt)
 
