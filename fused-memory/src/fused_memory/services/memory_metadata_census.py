@@ -12,11 +12,13 @@ escalation code in the services layer, where the
 :mod:`fused_memory.middleware.candidate_key_escalation` precedent it is ported
 from already lives.
 
-Three pieces, matching PRD ``docs/prds/memory-metadata-vocabulary.md`` V1:
+Four pieces, matching PRD ``docs/prds/memory-metadata-vocabulary.md`` V1:
 
 * :func:`emit_schema_warnings` — the grep-anchored census line.  Under the
   shipped warn-mode default NOTHING raises, so this log line is the entire
   observable: if it is wrong, the whole warn tier is silent.
+* :func:`emit_rejection` — one ``memory_metadata.rejected`` line per write
+  ``enforce`` refused, so refusals are countable apart from census lines.
 * :class:`UnknownKeyStormDetector` — a per-``(project_id, agent_id)`` rolling
   window, so "a drifting writer flooding unknown keys is heard, not logged
   into oblivion" (INV-4).
