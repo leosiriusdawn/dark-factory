@@ -2318,6 +2318,16 @@ class _SpyEventStore:
             "data": data or {},
         })
 
+    def emit_checked(self, event_type: Any, *, data: dict | None = None, **_: Any) -> bool:
+        self.emit(event_type, data=data)
+        return True
+
+    def fetch_newest(self, event_type: Any) -> dict | None:
+        return None
+
+    def fetch_events_after(self, event_types: Any, after_id: int, limit: int) -> list[dict]:
+        return []
+
     def by_type(self, event_type_str: str) -> list[dict]:
         return [e for e in self.events if e["event_type"] == event_type_str]
 
