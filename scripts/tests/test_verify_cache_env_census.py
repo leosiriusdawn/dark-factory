@@ -56,6 +56,7 @@ def _result(
     not_yet: tuple[tuple[str, str], ...] = (),
     flakes: tuple[tuple[str, str], ...] = (),
     failing_plain: tuple[tuple[str, str], ...] = (),
+    unrunnable: tuple[tuple[str, str], ...] = (),
 ) -> census.CensusResult:
     return census.CensusResult(
         head=head,
@@ -65,6 +66,7 @@ def _result(
         not_yet=not_yet,
         flakes=flakes,
         failing_plain=failing_plain,
+        unrunnable=unrunnable,
     )
 
 
@@ -97,12 +99,14 @@ class TestCensusRecordStore:
             not_yet=(('beta', 'its whole run with both switches on did not complete'),),
             flakes=(('orchestrator', 'tests/test_c.py::test_z'),),
             failing_plain=(('orchestrator', 'tests/test_d.py::test_w'),),
+            unrunnable=(('orchestrator', 'tests/test_e.py::test_v'),),
         )
         record = _record(result)
         path = store.write(record)
         on_disk = json.loads(path.read_text())
         assert on_disk['format'] == 1
         assert on_disk['dispatcher']['failing_plain'] == [['orchestrator', 'tests/test_d.py::test_w']]
+        assert on_disk['dispatcher']['unrunnable'] == [['orchestrator', 'tests/test_e.py::test_v']]
         assert store.newest() == record
 
     def test_a_hosts_entry_round_trips_in_the_same_shape(self, store: census.CensusStore) -> None:
@@ -131,6 +135,7 @@ class TestCensusRecordStore:
             (lambda payload: payload['dispatcher'].__setitem__('taken_at', '2026-12-01T06:00:00'), 'taken_at'),
             (lambda payload: payload['dispatcher']['failing'].pop('home-and-git'), 'failing'),
             (lambda payload: payload['dispatcher'].pop('failing_plain'), 'failing_plain'),
+            (lambda payload: payload['dispatcher'].pop('unrunnable'), 'unrunnable'),
         ],
     )
     def test_an_unreadable_record_names_the_file_and_the_field(self, store: census.CensusStore, mutate, field: str) -> None:
@@ -240,6 +245,22 @@ class TestCheckVerdict:
         record = _record(_result(failing_plain=plain), hosts={'laptop': _result(failing_plain=plain)})
         assert _verdict(record, WD, hosts=('laptop',)).holds
         assert _verdict(record, HG, hosts=('laptop',)).holds
+
+    @pytest.mark.parametrize('on_host', [False, True])
+    @pytest.mark.parametrize('variable', [WD, HG])
+    def test_an_unrunnable_test_blocks_both_checks_naming_it(self, on_host: bool, variable: census.Variable) -> None:
+        unrun = (('alpha', 'tests/test_g.py::test_g'),)
+        if on_host:
+            record = _record(_result(), hosts={'laptop': _result(unrunnable=unrun)})
+        else:
+            record = _record(_result(unrunnable=unrun), hosts={'laptop': _result()})
+        verdict = _verdict(record, variable, hosts=('laptop',))
+        assert not verdict.holds
+        assert len(verdict.remaining) == 1
+        assert 'alpha' in verdict.remaining[0]
+        assert 'tests/test_g.py::test_g' in verdict.remaining[0]
+        if on_host:
+            assert 'laptop' in verdict.remaining[0]
 
     def test_a_host_off_the_roster_is_not_required(self) -> None:
         record = _record(_result(), hosts={'gone': _result(not_yet=(('alpha', 'timed out'),))})
@@ -599,22 +620,38 @@ class TestMeasureSite:
         assert all(call[1] != NEITHER for call in runner.calls)
         assert all(call[2] is None or 'D' not in call[2] for call in runner.calls)
 
-    def test_a_failure_the_plain_rerun_cannot_run_is_set_apart_and_the_rest_is_measured(self, alpha) -> None:
+    def test_a_failure_the_plain_rerun_cannot_run_is_recorded_unrunnable_and_the_rest_is_measured(self, alpha) -> None:
         runner = _FakeRunner(
             _answers(whole=frozenset({'G', 'B'}), plain=frozenset(), rerun=frozenset({'B'}), wd=frozenset({'B'})),
             unrunnable=frozenset({'G'}),
         )
         outcome = _measure(alpha, runner)
         assert outcome.not_yet is None
-        assert outcome.failing_plain == ('G',)
+        assert outcome.unrunnable == ('G',)
+        assert outcome.failing_plain == ()
+        assert outcome.flakes == ()
         assert outcome.failing == {WD: ('B',), HG: ()}
         assert all('G' not in (call[2] or ()) for call in runner.calls[2:])
 
-    def test_a_new_failure_its_rerun_cannot_run_is_not_yet(self, alpha) -> None:
-        runner = _FakeRunner(_answers(whole=frozenset({'B'})), unrunnable=frozenset({'B'}))
-        outcome = _measure(alpha, runner, census.LaneBaseline(ENTRY, frozenset()))
-        assert outcome.not_yet is not None and 'B' in outcome.not_yet
-        assert outcome.failing == {WD: (), HG: ()}
+    def test_a_failure_the_both_on_rerun_cannot_run_is_recorded_unrunnable_and_not_a_flake(self, entry) -> None:
+        runner = _FakeRunner(
+            _answers(ENTRY, whole=frozenset({'G', 'B'}), rerun=frozenset({'B'}), wd=frozenset({'B'})),
+            unrunnable=frozenset({'G'}),
+        )
+        outcome = _measure(entry, runner, census.LaneBaseline(ENTRY, frozenset()))
+        assert outcome.not_yet is None
+        assert outcome.unrunnable == ('G',)
+        assert outcome.flakes == ()
+        assert outcome.failing == {WD: ('B',), HG: ()}
+        assert all('G' not in (call[2] or ()) for call in runner.calls if call[1] in (WD_ALONE, HG_ALONE))
+
+    def test_when_every_failure_is_unrunnable_nothing_more_runs(self, alpha) -> None:
+        runner = _FakeRunner(_answers(whole=frozenset({'G'})), unrunnable=frozenset({'G'}))
+        outcome = _measure(alpha, runner)
+        assert outcome.unrunnable == ('G',)
+        assert outcome.failing_plain == ()
+        assert len(runner.calls) == 2
+        assert outcome.compared_with == census.PlainRerun().described
 
     def test_a_confirmed_test_an_alone_run_cannot_run_counts_against_that_variable(self, alpha) -> None:
         class _AloneCannotRun(_FakeRunner):
@@ -770,6 +807,29 @@ class TestRunCensus:
         assert setting.provisions == 1
         assert {call[0] for call in setting.runner.calls} == {'alpha', 'beta', ENTRY}
         assert ('beta', NEITHER, ('tests/test_b.py::test_b',)) in setting.runner.calls
+
+    def test_an_unrunnable_failure_is_recorded_apart_named_in_the_output_and_blocks_the_checks(
+        self, tmp_path: Path, capsys,
+    ) -> None:
+        test_gone = 'tests/test_a.py::test_gone'
+        setting = _row46_census(tmp_path)
+        whole = setting.runner.answers[('alpha', BOTH, True)]
+        assert whole is not None
+        setting.runner.answers[('alpha', BOTH, True)] = whole | {test_gone}
+        setting.runner.unrunnable = frozenset({test_gone})
+        assert setting.run() == 0
+        record = setting.records.census.newest()
+        assert record is not None
+        result = record.dispatcher
+        assert result.unrunnable == (('alpha', test_gone),)
+        assert result.failing_plain == (('alpha', TEST_OLD),)
+        assert result.failing[WD] == {'alpha': (TEST_CWD,)}
+        out = capsys.readouterr().out
+        assert all(line.startswith('# ') for line in out.splitlines())
+        assert parse_pytest_failures(out) == ()
+        assert unlinked(test_gone) in out
+        for variable in (WD, HG):
+            assert any(test_gone in item for item in census.check_verdict(record, variable, LATER, ()).remaining)
 
     def test_a_census_that_is_not_due_measures_nothing(self, tmp_path: Path, capsys) -> None:
         setting = _row46_census(tmp_path)
