@@ -31,8 +31,8 @@ from pathlib import Path
 from typing import NamedTuple
 
 import pytest
-from script_virtual_clock import VirtualClock, install_virtual_clock
 from shared.testing_own_time import ProcessTreeOwnTimeClock
+from shared.testing_script_virtual_clock import VirtualClock, install_virtual_clock
 
 # The repo-wide deploy-clock guard's OWN snapshot/compare (task 3797), reused
 # rather than re-implemented here: two copies of the same "(bytes, mtime_ns) or
@@ -2869,7 +2869,7 @@ def test_each_units_verify_wait_cap_counts_from_its_own_request(tmp_path):
     """Two units whose verifies never end: each is force-restarted by the cap,
     and the second gets the cap's full wait from ITS request rather than
     whatever is left of a sweep-wide clock the first unit already used up.
-    Runs on the script's virtual clock (script_virtual_clock), so each poll is one
+    Runs on the script's virtual clock (shared.testing_script_virtual_clock), so each poll is one
     second of the cap."""
     _assert_each_units_cap_counts_from_its_own_request(tmp_path)
 
@@ -3161,7 +3161,7 @@ def test_the_sweep_wide_ceiling_counts_from_sweep_start_and_force_restarts_the_r
     would allow; UNIT_SELF still gets its request and is restarted at its first
     acknowledged poll instead of awaited.
 
-    Runs on the script's virtual clock (script_virtual_clock): the gate's
+    Runs on the script's virtual clock (shared.testing_script_virtual_clock): the gate's
     deadlines advance only through its own poll sleeps, and UNIT_R's drained
     heartbeat lands inside the sleep that reaches its second, so each poll is
     exactly one second of the ceiling. drain_check.py still classifies on the
@@ -3288,7 +3288,7 @@ def test_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(tmp_
     does not cut). UNIT_S then announces it on entry, still gets its request,
     and is force-restarted at its first acknowledged poll.
 
-    Runs on the script's virtual clock (script_virtual_clock): the gate's
+    Runs on the script's virtual clock (shared.testing_script_virtual_clock): the gate's
     deadlines advance only through its own poll sleeps, so each poll is exactly
     one second of the busy grace and of the ceiling. drain_check.py's wall-clock
     inputs, heartbeat freshness and UNIT_S's verify deadline, are put an hour out."""

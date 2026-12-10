@@ -1,9 +1,6 @@
 """A virtual clock for restart-all-orchestrators.sh, whose deadlines read the
 file ORCH_RESTART_MONOTONIC_CLOCK names and whose waits are `sleep`, so
 virtual time advances only through the script's own sleeps.
-
-A plain module like ``fake_systemctl``: conftest appends this directory to
-``sys.path``, so consumers import it by bare name.
 """
 from __future__ import annotations
 
