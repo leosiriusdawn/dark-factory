@@ -6,16 +6,19 @@ plans/verify-result-cache-prd-a7-per-test.md.
 and so does each setup or teardown of a fixture scoped wider than a test while it
 runs during an item. The monitoring callbacks add each code object that starts to
 run to the window on top. When the item ends its windows are frozen into an
-``ItemTrace``, which ``Observer.take`` drains. A code object is named only then, lexically, so the
-observer makes no filesystem call once armed. Importing this module has no side effect.
+``ItemTrace``, which ``Observer.take`` drains. A code object is named only then, lexically.
+Importing this module has no side effect.
 
 Loading a first-party module opens a load window on the loading thread from its body's start to
 its return or unwind, and what that thread runs meanwhile is the load's, not the item's;
-``Observer.take_loads`` drains the finished loads as ``LoadRecord`` values.
+``Observer.take_loads`` drains the finished loads as ``LoadRecord`` values. Naming a loaded
+file's content there is the only file the observer reads, and it is read between tests.
 """
 from __future__ import annotations
 
 import functools
+import hashlib
+import io
 import operator
 import os
 import sys
@@ -146,6 +149,7 @@ class Observer:
             events.PY_RETURN: self._on_return,
         })
         self._load_end = events.PY_RETURN
+        self._worker = os.environ.get('PYTEST_XDIST_WORKER') or _NOT_A_WORKER
         self._current: _Codes | None = None
         self._item: _OpenItem | None = None
         self._finished: list[ItemTrace] = []
@@ -158,7 +162,8 @@ class Observer:
         return finished
 
     def take_loads(self) -> tuple[LoadRecord, ...]:
-        """Every load finished since the last take, in the order they finished."""
+        """Every load finished since the last take, in the order they finished. It reads each
+        first-party module's file to name its content, so it is called between tests (I14)."""
         return tuple(self._freeze_load(load) for load in self._loads.take())
 
     def stop(self) -> None:
@@ -287,8 +292,8 @@ class Observer:
         )
 
     def _freeze_load(self, load: _Load) -> LoadRecord:
-        owner = ModuleOwner(load.owner.path, None)
-        return LoadRecord(owner, load.triggered_in, _NOT_A_WORKER, self._functions(load.codes), ())
+        owner = ModuleOwner(load.owner.path, _blob_id(load.owner.filename))
+        return LoadRecord(owner, load.triggered_in, self._worker, self._functions(load.codes), ())
 
     def _functions(self, codes: _Codes) -> frozenset[FunctionId]:
         named = (self._first_party.function(code) for code in codes.copy().values())
@@ -373,6 +378,17 @@ class _Loads:
 
     def still_open(self) -> list[_Load]:
         return [load for stack in tuple(self._open.values()) for load in tuple(stack)]
+
+
+def _blob_id(filename: str) -> str | None:
+    """Git's blob id of the file, None when it cannot be read. ``io.open_code`` is the import
+    system's own reader and no entry point of df_pytest_interception, so no listener sees it."""
+    try:
+        with io.open_code(filename) as source:
+            data = source.read()
+    except OSError:
+        return None
+    return hashlib.sha1(b'blob %d\0' % len(data) + data, usedforsecurity=False).hexdigest()
 
 
 def _work(fixturedef: pytest.FixtureDef[Any], phase: Phase) -> FixtureWork:
