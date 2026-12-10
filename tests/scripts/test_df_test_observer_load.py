@@ -579,9 +579,11 @@ def _run_started_by_the_conftest(inner: pytest.Pytester, passed: int, **files: s
     return reader
 
 
-def _local_events(code: CodeType) -> dict[int, int]:
+def _local_events_of_free_ids(code: CodeType) -> dict[int, int]:
+    """By id of TOOL_IDS no tool holds: an observer of the outer session keeps its own."""
     monitoring: Any = getattr(sys, 'monitoring', None)
-    return {tool: monitoring.get_local_events(tool, code) for tool in df_test_observer.TOOL_IDS}
+    free = [tool for tool in df_test_observer.TOOL_IDS if monitoring.get_tool(tool) is None]
+    return {tool: monitoring.get_local_events(tool, code) for tool in free}
 
 
 class TestWhatLoadsBeforeTheObserverIsListed:
@@ -610,7 +612,7 @@ def test_stop_leaves_no_local_event_for_a_later_holder_of_the_id(inner: pytest.P
     reader = _run_started_by_the_conftest(inner, 1, **{'pkg/stopper': _STOPPER, 'test_inner': _STOPS_WHILE_LOADING})
     assert len(reader.codes) == 2
     for code in (*reader.codes, importlib.import_module.__code__):
-        assert set(_local_events(code).values()) == {0}, code
+        assert set(_local_events_of_free_ids(code).values()) == {0}, code
 
 
 class _ArmingWith(_Collector):

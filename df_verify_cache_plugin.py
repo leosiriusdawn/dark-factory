@@ -284,9 +284,10 @@ def modes_from_environ(environ: Mapping[str, str]) -> Modes:
 
 def arm_verify_cache_plugin(config: pytest.Config) -> None:
     """Register the ``repo_state`` marker, the observer when the environment asks
-    to record or enforce, the function tracer when it asks to observe tests, and
-    the replayer when it names a replay manifest, from every test root's
-    ``pytest_configure``. A tracer that cannot start still hides the variables."""
+    to record or enforce, the test observer started at the plugin's import (or one
+    started now when none was) when it asks to observe tests, and the replayer when
+    it names a replay manifest, from every test root's ``pytest_configure``. A test
+    observer that cannot start still hides the variables."""
     if config.pluginmanager.has_plugin(PLUGIN_NAME) or _MARKER_LINE in config.getini('markers'):
         return
     config.addinivalue_line('markers', _MARKER_LINE)
@@ -298,7 +299,7 @@ def arm_verify_cache_plugin(config: pytest.Config) -> None:
     if modes.observe_tests or modes.replay is not None:
         config.pluginmanager.register(_SessionEnvHidden(), _SESSION_ENV_HIDER_NAME)
     if modes.observe_tests:
-        df_test_observer.arm(config, REPO_ROOT)
+        df_test_observer.arm(config, REPO_ROOT, started=OBSERVER_STARTED_AT_IMPORT)
     if modes.replay is not None:
         config.pluginmanager.register(_ReplayPlugin(read_replay_manifest(modes.replay), config), REPLAY_PLUGIN_NAME)
 
@@ -1306,3 +1307,9 @@ def _replay_manifest_path(environ: Mapping[str, str]) -> Path | None:
     if not os.path.isabs(raw):
         raise pytest.UsageError(f'{REPLAY_ENV} names a replay manifest by absolute path, got {raw!r}')
     return Path(raw)
+
+
+#: Started at import so that what a conftest loads after importing the plugin is observed too.
+OBSERVER_STARTED_AT_IMPORT: df_test_observer.Observer | df_test_observer.NotObserving | None = (
+    df_test_observer.start(REPO_ROOT) if _switch(os.environ, OBSERVE_ENV) else None
+)
