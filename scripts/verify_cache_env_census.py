@@ -21,8 +21,16 @@ The record is the interface. Each census writes one JSON file under
 and for each remote verify host on the roster its newest result or why it could not be reached
 (a host that could not be reached keeps both checks from passing). The checks `--check working-directory` (piW)
 and `--check home-and-git` (piH) read only that record and answer 0, 75 or 1
-(scripts/_predicate_exit.py). A test failing at one site in two censuses running is filed
-through verify_cache/defect_filing.py.
+(scripts/_predicate_exit.py). A test failing at one dispatcher site in two censuses running is filed
+through verify_cache/defect_filing.py; a host's failures are not filed.
+
+Each enabled remote verify host (config.enabled_verify_runners) gets one full verify of the head with
+both switches on, one host at a time, while the dispatcher measures its own sites. One run cannot tell
+the two switches apart, so each failure there counts against both. A host is verified again when it
+has no result, could not be reached, lists a failing test or an unsettled site, is older than
+HOST_RESULT_MAX_AGE, or was taken before main held the working-directory switch; otherwise its newest
+result is carried forward. The dispatch, and how it runs beside the merge lane without queueing, is
+scripts/verify_cache_env_census_remote.py's.
 
 The lane runs it once a day; every line it prints is a comment, and it exits non-zero only
 when it could not run:
@@ -58,6 +66,7 @@ from orchestrator.config import (
     LaneCommand,
     ModuleConfig,
     OrchestratorConfig,
+    VerifyRunnerConfig,
     load_config,
 )
 from orchestrator.deployed_sha import checkout_head
@@ -105,7 +114,13 @@ from orchestrator.verify_cache.wire import typed_field, wire_fields
 from shared.finding_area import load_area_map
 from shared.project_layout import CheckoutRootError, main_checkout_of
 from shared.safe_io import atomic_write_text
-from verify_cache_env_census_remote import UnreachedCause
+from verify_cache_env_census_remote import (
+    GATE_SITE,
+    HostVerdict,
+    RemoteHosts,
+    Unreached,
+    UnreachedCause,
+)
 
 from df_test_environment import EMPTY_HOME_ENV, TEMP_WORKDIR_ENV
 
@@ -811,14 +826,20 @@ class CensusInputs:
     stores: CensusStores
 
 
+class HostVerify(Protocol):
+    async def __call__(self, host: VerifyRunnerConfig, sha: str, env: Mapping[str, str]) -> HostVerdict: ...
+
+
 @dataclass(frozen=True)
 class CensusSeams:
-    """Where a census reaches a process or a server: the suite runner, the provision, the filer and the head."""
+    """Where a census reaches a process or a server: the suite runner, the provision, the filer, the head
+    and the remote host verify."""
 
     runner: SuiteRunner
     provision: Callable[[], Awaitable[bool]]
     filer: Filer
     head: Callable[[], str]
+    hosts: HostVerify
 
 
 async def run_census(inputs: CensusInputs, seams: CensusSeams, every_hours: float, now: datetime) -> int:
@@ -846,18 +867,29 @@ async def run_census(inputs: CensusInputs, seams: CensusSeams, every_hours: floa
         return EXIT_ERROR
     if not await seams.provision():
         return EXIT_ERROR
-    outcomes = {site.name: await _measured(site, head, inputs.stores.lane, seams.runner, now) for site in sites}
-    result = _census_result(head, now, (inputs.tree / WORKING_DIRECTORY_SWITCH_TEST).is_file(), outcomes)
-    record = CensusRecord(census_id_of(result), result, {})
+    holds_switch = (inputs.tree / WORKING_DIRECTORY_SWITCH_TEST).is_file()
+    outcomes, hosts = await asyncio.gather(
+        _measured_sites(sites, head, inputs.stores.lane, seams.runner, now),
+        _host_results(newest, remote_hosts(inputs.config), head, holds_switch, now, seams.hosts),
+    )
+    result = _census_result(head, now, holds_switch, outcomes)
+    record = CensusRecord(census_id_of(result), result, hosts)
     try:
         path = inputs.stores.census.write(record)
     except OSError as exc:
         say(f'the census could not write its record: {exc}')
         return EXIT_ERROR
     _report(result, path)
+    _report_hosts(record.hosts, now)
     compared_with = {name: outcome.compared_with for name, outcome in outcomes.items() if outcome.compared_with}
     await _file(inputs, seams.filer, newest, record, sites, compared_with, now)
     return 0
+
+
+async def _measured_sites(
+    sites: Sequence[Site], head: str, lane: RunRecordStore, runner: SuiteRunner, now: datetime,
+) -> dict[str, SiteOutcome]:
+    return {site.name: await _measured(site, head, lane, runner, now) for site in sites}
 
 
 async def _measured(site: Site, head: str, lane: RunRecordStore, runner: SuiteRunner, now: datetime) -> SiteOutcome:
@@ -868,6 +900,50 @@ async def _measured(site: Site, head: str, lane: RunRecordStore, runner: SuiteRu
     except Exception as exc:
         say(f'{site.name}: its measurement raised {type(exc).__name__}: {exc}')
         return SiteOutcome(not_yet=f'its measurement raised {type(exc).__name__}: {exc}')
+
+
+def remote_hosts(config: OrchestratorConfig) -> tuple[VerifyRunnerConfig, ...]:
+    """The remote verify hosts the census verifies and the checks require: the enabled verify runners."""
+    return tuple(config.enabled_verify_runners)
+
+
+def host_result(verdict: HostVerdict, head: str, taken_at: datetime, holds_switch: bool) -> HostResult:
+    """*verdict* as a host's census result. One verify with both switches on cannot tell them apart, so
+    each failing test counts against both."""
+    if isinstance(verdict, Unreached):
+        return HostUnreached(head=head, taken_at=taken_at, cause=verdict.cause, reason=verdict.reason)
+    return CensusResult(
+        head=head,
+        taken_at=taken_at,
+        holds_working_directory_switch=holds_switch,
+        failing={variable: verdict.failing for variable in Variable},
+        not_yet=() if verdict.unsettled is None else ((GATE_SITE, verdict.unsettled),),
+        flakes=tuple((GATE_SITE, test) for test in verdict.flakes),
+    )
+
+
+async def _host_results(
+    previous: CensusRecord | None, roster: Sequence[VerifyRunnerConfig], head: str, holds_switch: bool, now: datetime,
+    verify: HostVerify,
+) -> dict[str, HostResult]:
+    """Each roster host's result: its newest carried when not due, else verified again, one host at a time."""
+    results: dict[str, HostResult] = {}
+    for host in roster:
+        before = None if previous is None else previous.hosts.get(host.name)
+        if before is not None and host_due(before, now, holds_switch) is None:
+            results[host.name] = before
+        else:
+            results[host.name] = host_result(await _verified(host, head, verify), head, now, holds_switch)
+    return results
+
+
+async def _verified(host: VerifyRunnerConfig, head: str, verify: HostVerify) -> HostVerdict:
+    """*host*'s verdict; an exception from its verify makes it unreached, naming the exception, so one host's
+    crash does not discard the dispatcher's measurement."""
+    try:
+        return await verify(host, head, Switches.BOTH.env)
+    except Exception as exc:
+        return Unreached(UnreachedCause.CRASHED, f'{type(exc).__name__}: {exc}')
 
 
 def _census_result(head: str, taken_at: datetime, holds_switch: bool, outcomes: Mapping[str, SiteOutcome]) -> CensusResult:
@@ -901,6 +977,30 @@ def _report(result: CensusResult, path: Path) -> None:
         say(f'{site}: fails without the switches too; counted against neither variable: {test}')
     for site, test in result.unrunnable:
         say(f'{site}: failed with both switches on and a re-run could not run it; both checks wait on it: {test}')
+
+
+def _report_hosts(hosts: Mapping[str, HostResult], taken_at: datetime) -> None:
+    """One line per host: verified by this census (taken at *taken_at*), carried from an earlier one, or not reached."""
+    for name, result in hosts.items():
+        if isinstance(result, HostUnreached):
+            say(f'host {name}: could not reach ({result.cause}): {result.reason}')
+        elif result.taken_at != taken_at:
+            say(
+                f'host {name}: carried from {_iso(result.taken_at)}: it is settled, no older than '
+                f'{_days(HOST_RESULT_MAX_AGE)} and taken with the switch main holds',
+            )
+        else:
+            failing = sorted({test for sites in result.failing.values() for tests in sites.values() for test in tests})
+            say(f'host {name}: verified at head {result.head}: {_host_finding(result, failing)}')
+            for test in failing:
+                say(f'  {test}')
+
+
+def _host_finding(result: CensusResult, failing: Sequence[str]) -> str:
+    parts = [f'{len(failing)} tests fail with both switches on, counted against both'] if failing else []
+    parts += [f'not settled: {reason}' for _, reason in result.not_yet]
+    parts += [f'{len(result.flakes)} flakes passed their isolated re-run'] if result.flakes else []
+    return '; '.join(parts) or 'settled, nothing fails with both switches on'
 
 
 # --- filing: a test failing at one site in two censuses running (A7.20) -------------
@@ -1130,7 +1230,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_ERROR
     now = datetime.now(UTC)
     if args.check is not None:
-        roster = [runner.name for runner in config.enabled_verify_runners]
+        roster = [runner.name for runner in remote_hosts(config)]
         return run_check(CensusStore.of(main_checkout), Variable(args.check), now, roster)
     store = store_of(tree)
     if isinstance(store, StoreMissing):
@@ -1141,6 +1241,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         provision=functools.partial(provision, tree, config),
         filer=functools.partial(file_rows, config.fused_memory.url),
         head=functools.partial(checkout_head, tree),
+        hosts=RemoteHosts.of(config, main_checkout).verify,
     )
     inputs = CensusInputs(tree, main_checkout, config, CensusStores.of(main_checkout))
     return asyncio.run(run_census(inputs, seams, args.every_hours, now))
