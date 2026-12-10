@@ -699,6 +699,9 @@ Conventions:
   timed-out WRITE may still land: check (search, get_task) before retrying, unless it carried a
   client_op_id (set_task_status, update_task, add_dependency, remove_dependency): repeat it with
   the same client_op_id. Stop at a second bare timeout and report it; do not vary the arguments.
+- "Unable to connect" means this server is unreachable, not that your arguments are wrong: every
+  fused-memory call fails alike, so do not retry with other ids, tickets or tools. Report the
+  outage once and carry on with work that does not need it.
 
 Memory categories (primary store in parentheses):
 """
