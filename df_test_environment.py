@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import types
 from collections.abc import Callable, Generator, Iterator, Mapping
 from pathlib import Path
 
@@ -27,6 +28,7 @@ _UV_ASKED_DIRS = (
     ('UV_CACHE_DIR', ('cache', 'dir')),
 )
 _UV_CONFIG_FILE = 'UV_CONFIG_FILE'
+_UV_ANSWER_TIMEOUT_SECONDS = 60
 _GIT_CONFIG_NAMES = ('GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM')
 #: pytest's tmpdir plugin keeps the session factory here; its tmp_path_factory fixture and xdist read it too.
 _TMP_PATH_FACTORY_ATTR = '_tmp_path_factory'
@@ -86,25 +88,34 @@ def _asked_uv_dirs(environ: Mapping[str, str], missing: list[tuple[str, tuple[st
 
 def _ask_uv(uv: str, args: tuple[str, ...], name: str, environ: Mapping[str, str]) -> str:
     command = [uv, *args]
-    answer = subprocess.run(command, env=dict(environ), capture_output=True, text=True, check=False)
+    refusal = f'{EMPTY_HOME_ENV}=1 could not read {name}: {" ".join(command)!r}'
+    try:
+        answer = subprocess.run(
+            command, env=dict(environ), capture_output=True, text=True, check=False,
+            timeout=_UV_ANSWER_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as failure:
+        raise pytest.UsageError(f'{refusal} could not run: {failure}') from failure
     value = answer.stdout.strip()
     if answer.returncode != 0 or not value:
-        raise pytest.UsageError(
-            f'{EMPTY_HOME_ENV}=1 could not read {name}: {" ".join(command)!r} exited '
-            f'{answer.returncode} with stderr {answer.stderr.strip()!r}'
-        )
+        raise pytest.UsageError(f'{refusal} exited {answer.returncode} with stderr {answer.stderr.strip()!r}')
     return value
 
 
 def _uv_user_config_file(environ: Mapping[str, str]) -> Path | None:
-    if 'XDG_CONFIG_HOME' in environ:
-        config_home = Path(environ['XDG_CONFIG_HOME'])
-    elif 'HOME' in environ:
-        config_home = Path(environ['HOME'], '.config')
-    else:
+    """uv's user config file, its config home found as the XDG base-directory spec says: an
+    empty or relative XDG_CONFIG_HOME counts as unset."""
+    xdg_config_home, home = _absolute_dir(environ, 'XDG_CONFIG_HOME'), _absolute_dir(environ, 'HOME')
+    config_home = xdg_config_home or (home / '.config' if home else None)
+    if config_home is None:
         return None
     config_file = config_home / 'uv' / 'uv.toml'
     return config_file if config_file.is_file() else None
+
+
+def _absolute_dir(environ: Mapping[str, str], name: str) -> Path | None:
+    path = Path(environ.get(name, ''))
+    return path if path.is_absolute() else None
 
 
 @contextlib.contextmanager
@@ -143,9 +154,13 @@ class HomeMask:
     git_config: Path
     toolchain: Mapping[str, str]
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'toolchain', types.MappingProxyType(dict(self.toolchain)))
+
     @classmethod
-    def create(cls) -> HomeMask:
-        toolchain = toolchain_dirs(os.environ)
+    def create(cls, environ: Mapping[str, str]) -> HomeMask:
+        """A fresh mask over *environ*, keeping the uv locations it resolves."""
+        toolchain = toolchain_dirs(environ)
         root = Path(tempfile.mkdtemp(prefix='df-test-home-'))
         mask = cls(root, root / 'home', root / 'config', root / 'gitconfig', toolchain)
         mask.home.mkdir()
@@ -174,7 +189,7 @@ class _EmptyHome:
 
     @classmethod
     def arm(cls, config: pytest.Config) -> _EmptyHome:
-        mask = HomeMask.create()
+        mask = HomeMask.create(os.environ)
         masked = mask.environ()
         plugin = cls(mask, {name: os.environ.get(name) for name in masked})
         os.environ.update(masked)

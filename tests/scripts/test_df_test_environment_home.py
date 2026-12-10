@@ -96,6 +96,28 @@ def test_second():
     _record_git('test_second')
 """
 
+#: A fixture wider than function scope drops the mask before ``_df_git_env_hermetic`` saves the
+#: pre-test values, so only its teardown re-apply can put the mask back between the two tests.
+_MASK_DROPPED_BY_A_WIDER_FIXTURE_PROBE = """
+import os
+
+import pytest
+
+
+@pytest.fixture(scope='module', autouse=True)
+def drop_the_git_config_mask():
+    os.environ.pop('GIT_CONFIG_GLOBAL', None)
+    os.environ.pop('GIT_CONFIG_SYSTEM', None)
+
+
+def test_first():
+    pass
+
+
+def test_second():
+    pass
+"""
+
 #: The arming every test root does, cut to the one isolation fixture under test.
 _ARMING_CONFTEST = (
     'import sys\n'
@@ -143,6 +165,22 @@ class _ArmsLikeATestRoot:
         self.home_after_arm = os.environ.get('HOME')
 
 
+class _RecordsTheGitConfigBetweenTests:
+    """Keeps the session's masked git config as armed, and the git config each test's
+    teardown left, after every fixture teardown of that test."""
+
+    def __init__(self) -> None:
+        self.masked: dict[str, str | None] = {}
+        self.after_teardown: dict[str, dict[str, str | None]] = {}
+
+    def pytest_sessionstart(self, session: pytest.Session) -> None:
+        self.masked = _git_config_environ()
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_runtest_teardown(self, item: pytest.Item, nextitem: pytest.Item | None) -> None:
+        self.after_teardown[item.name] = _git_config_environ()
+
+
 @pytest.mark.parametrize(('environ', 'requested'), [
     ({}, False),
     ({'DF_TEST_EMPTY_HOME': '0'}, False),
@@ -166,7 +204,13 @@ def test_toolchain_names_already_set_are_kept_verbatim_and_nothing_is_asked(tmp_
         'UV_PYTHON_INSTALL_DIR': str(tmp_path / 'python'),
         'UV_CONFIG_FILE': str(tmp_path / 'uv.toml'),
     }
-    environ = {**kept, 'PATH': str(_empty_dir(tmp_path / 'empty-bin')), 'HOME': str(_empty_dir(tmp_path / 'home'))}
+    failing_uv = _fake_uv(tmp_path / 'bin', 'exit 97\n')
+    environ = {
+        **kept,
+        'UV': str(failing_uv),
+        'PATH': str(failing_uv.parent),
+        'HOME': str(_empty_dir(tmp_path / 'home')),
+    }
 
     assert toolchain_dirs(environ) == kept
 
@@ -178,9 +222,17 @@ def test_uvs_user_config_under_xdg_config_home_is_exported(tmp_path: Path) -> No
     assert toolchain_dirs(environ)['UV_CONFIG_FILE'] == str(config_file)
 
 
-def test_uvs_user_config_under_home_is_exported_without_xdg_config_home(tmp_path: Path) -> None:
+@pytest.mark.parametrize('xdg_config_home', [None, '', 'relative-xdg'])
+def test_uvs_user_config_under_home_is_exported_without_an_absolute_xdg_config_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, xdg_config_home: str | None,
+) -> None:
     config_file = _touch(tmp_path / 'home' / '.config' / 'uv' / 'uv.toml')
+    monkeypatch.chdir(tmp_path)
+    _touch(tmp_path / 'relative-xdg' / 'uv' / 'uv.toml')
+    _touch(tmp_path / 'uv' / 'uv.toml')
     environ = {**_uv_dirs_preset(tmp_path), 'HOME': str(tmp_path / 'home')}
+    if xdg_config_home is not None:
+        environ['XDG_CONFIG_HOME'] = xdg_config_home
 
     assert toolchain_dirs(environ)['UV_CONFIG_FILE'] == str(config_file)
 
@@ -231,9 +283,15 @@ def test_missing_uv_dirs_are_asked_of_uv(tmp_path: Path, located_through: str) -
 
 @pytest.mark.large
 def test_a_uv_that_fails_ends_the_session_with_a_usage_error_naming_what_it_was_asked(tmp_path: Path) -> None:
-    fake_uv = _fake_uv(tmp_path / 'bin', "echo boom >&2\nexit 3\n")
+    fake_uv = _fake_uv(
+        tmp_path / 'bin',
+        'case "$1 $2" in\n'
+        "  'cache dir') echo boom >&2; exit 97 ;;\n"
+        "  *) echo 'asked for a name already set' >&2; exit 96 ;;\n"
+        'esac\n',
+    )
     environ = {
-        'UV_CACHE_DIR': str(tmp_path / 'cache'),
+        'UV_PYTHON_INSTALL_DIR': str(tmp_path / 'python'),
         'PATH': str(fake_uv.parent),
         'HOME': str(_empty_dir(tmp_path / 'home')),
     }
@@ -242,7 +300,30 @@ def test_a_uv_that_fails_ends_the_session_with_a_usage_error_naming_what_it_was_
         toolchain_dirs(environ)
 
     text = str(refused.value)
-    for expected in ('DF_TEST_EMPTY_HOME', 'UV_PYTHON_INSTALL_DIR', 'python dir', '3', 'boom'):
+    for expected in ('DF_TEST_EMPTY_HOME', 'UV_CACHE_DIR', 'cache dir', 'exited 97', 'boom'):
+        assert expected in text, text
+
+
+@pytest.mark.medium
+@pytest.mark.parametrize('unrunnable', ['missing', 'not-executable'])
+def test_a_uv_that_cannot_run_ends_the_session_with_a_usage_error_naming_what_it_was_asked(
+    tmp_path: Path, unrunnable: str,
+) -> None:
+    uv = tmp_path / 'uv'
+    if unrunnable == 'not-executable':
+        uv.write_text('#!/bin/sh\nexit 0\n')
+    environ = {
+        'UV': str(uv),
+        'UV_PYTHON_INSTALL_DIR': str(tmp_path / 'python'),
+        'PATH': str(_empty_dir(tmp_path / 'empty-bin')),
+        'HOME': str(_empty_dir(tmp_path / 'home')),
+    }
+
+    with pytest.raises(pytest.UsageError) as refused:
+        toolchain_dirs(environ)
+
+    text = str(refused.value)
+    for expected in ('DF_TEST_EMPTY_HOME', 'UV_CACHE_DIR', f'{uv} cache dir', 'could not run'):
         assert expected in text, text
 
 
@@ -356,6 +437,20 @@ def test_row_47_the_home_stays_masked_across_every_test_boundary(
             assert (answer['returncode'], answer['stdout']) == (0, ''), (test, scope, answer)
 
 
+@pytest.mark.medium
+def test_the_mask_is_back_after_each_test_even_when_a_wider_fixture_dropped_it_before_setup(
+    inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(EMPTY_HOME_ENV, '1')
+    inner.makepyfile(test_mask_dropped=_MASK_DROPPED_BY_A_WIDER_FIXTURE_PROBE)
+    recorder = _RecordsTheGitConfigBetweenTests()
+
+    inner.runpytest_inprocess(plugins=[_ArmsLikeATestRoot(), recorder]).assert_outcomes(passed=2)
+
+    assert recorder.masked['GIT_CONFIG_GLOBAL'] is not None, recorder.masked
+    assert recorder.after_teardown == {'test_first': recorder.masked, 'test_second': recorder.masked}
+
+
 @pytest.mark.large
 def test_uv_run_works_inside_a_masked_test_and_leaves_the_home_empty(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -376,6 +471,10 @@ def test_uv_run_works_inside_a_masked_test_and_leaves_the_home_empty(
     assert seen['cache']['stdout'] == outer_cache, seen
     assert seen['python']['stdout'] == outer_python, seen
     assert seen['home_entries'] == [], seen
+
+
+def _git_config_environ() -> dict[str, str | None]:
+    return {name: os.environ.get(name) for name in _GIT_CONFIG_NAMES}
 
 
 def _launch_environ() -> dict[str, str | None]:
