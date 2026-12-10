@@ -12,16 +12,18 @@ store's would, so the coordinator reads ``branch_base_sha`` live.
 
 The SHADOW coordinator is the real one, assembled by
 ``shadow_wiring.build_shadow_coordinator`` over real stores on one tmp
-``runs.db``, with the real ``ImplementerShadowRunner``. Three of its bindings
-are fitted to the rig:
-- the runner gates its cells with ``'true'``, as production is gated here;
+``runs.db``, with the real implementer, architect and consequence runners.
+Three of its bindings are fitted to the rig:
+- each runner gates its cells with ``'true'``, as production is gated here,
+  and the architect runner asks ``LiveAgents`` for its architect and plan judge;
 - production's plan is read where an eval-mode workflow keeps it, its lane root,
   and each read the coordinator makes is recorded;
 - the isolation probe and the host sample are pinned only when a row says so.
 
 Only the agent subprocess is faked, at ``orchestrator.workflow.invoke_agent``,
 and it serves both sides: the eval worktree and production's are told apart by
-the cwd each invocation is handed. That seam is ``invoke_with_cap_retry``'s
+the cwd each invocation is handed. An architect handed an eval worktree is a
+candidate's leg 1: it writes the rig plan, or declines when ``declines`` is set. That seam is ``invoke_with_cap_retry``'s
 ``invoke_fn``, so a cell's cap waits, fail-overs and resumes run for real
 through whatever gate the rig lends the coordinator.
 
@@ -69,8 +71,12 @@ from orchestrator.config import (
     SandboxConfig,
     ShadowEvalConfig,
 )
+from orchestrator.evals.architect_eval import open_eval_artifacts
+from orchestrator.evals.judge import PlanQualityVerdict
+from orchestrator.evals.measurement import Scored
 from orchestrator.evals.runner import build_eval_orch_config, eval_mcp_lifecycle
-from orchestrator.evals.shadow_runner import ImplementerShadowRunner
+from orchestrator.evals.shadow_architect_runner import ArchitectShadowRunner
+from orchestrator.evals.shadow_runner import ConsequenceShadowRunner, ImplementerShadowRunner
 from orchestrator.evals.snapshots import cleanup_eval_worktree, eval_worktree_root
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, _run
@@ -235,6 +241,8 @@ class ImplementerCall:
 class Invocation:
     role: str
     cwd: Path
+    model: str | None = None
+    effort: str | None = None
 
 
 ShadowScript = Callable[[ImplementerCall, Mapping[str, Any]], AgentResult | None]
@@ -372,9 +380,11 @@ class LiveAgents(AgentStub):
     """Every agent of both runs: the architect writes the rig plan, the implementer obeys its brief.
 
     An implementer handed an eval worktree is a shadow one; while ``hold``
-    is set it waits there until ``release``. Reviewers and the judge are
-    ``AgentStub``'s. Every answer to an eval worktree carries its role's
-    ``tokens_by_role`` usage, when it has one.
+    is set it waits there until ``release``. An architect handed an eval
+    worktree writes where the architect eval reads, and declines instead when
+    ``declines`` is set. Reviewers and the workflow judge are ``AgentStub``'s;
+    ``judge_plan`` scores a candidate's plan. Every answer to an eval worktree
+    carries its role's ``tokens_by_role`` usage, when it has one.
     """
 
     def __init__(self, plan: dict) -> None:
@@ -383,6 +393,7 @@ class LiveAgents(AgentStub):
         self.invocations: list[Invocation] = []
         self.implementer_calls: list[ImplementerCall] = []
         self.shadow_script: ShadowScript | None = None
+        self.declines = False
         self.tokens_by_role: dict[str, TokenUsage] = {}
         self._gate: asyncio.Event | None = None
         self._held: list[Path] = []
@@ -391,12 +402,20 @@ class LiveAgents(AgentStub):
     async def invoke_agent(self, **kwargs: Any) -> AgentResult:
         role = self._detect_role(kwargs['system_prompt'])
         cwd = Path(kwargs['cwd'])
-        self.invocations.append(Invocation(role=role, cwd=cwd))
+        self.invocations.append(Invocation(
+            role=role, cwd=cwd, model=kwargs.get('model'), effort=kwargs.get('effort'),
+        ))
         result = await self._answer(role, cwd, kwargs)
         tokens = self.tokens_by_role.get(role)
         if tokens is None or not is_eval_worktree_path(cwd):
             return result
         return dataclasses.replace(result, **dataclasses.asdict(tokens))
+
+    async def judge_plan(self, _plan: dict, _reference_diff: str, _task: dict) -> Scored[PlanQualityVerdict]:
+        return Scored(PlanQualityVerdict(plan_quality=0.8, per_criterion={}, reasoning='rig'), cost_usd=0.25)
+
+    def invocations_under(self, root: Path, role: str) -> list[Invocation]:
+        return [inv for inv in self.invocations if inv.role == role and is_under(inv.cwd, root)]
 
     def shadow_invocations(self, role: str) -> int:
         """How many invocations of *role* an eval worktree was handed."""
@@ -404,7 +423,7 @@ class LiveAgents(AgentStub):
 
     async def _answer(self, role: str, cwd: Path, kwargs: dict[str, Any]) -> AgentResult:
         if role == 'architect':
-            return self._write_plan(cwd)
+            return self._candidate_plan(cwd) if is_eval_worktree_path(cwd) else self._write_plan(cwd)
         if role != 'implementer':
             return await super().invoke_agent(**kwargs)
         call = ImplementerCall(
@@ -429,6 +448,14 @@ class LiveAgents(AgentStub):
         path = agent_side_artifacts(cwd).artifact_path('plan.json')
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({**self.plan, '_schema_version': 1}, indent=2) + '\n')
+        return AgentResult(success=True, output='Plan created', cost_usd=0.5)
+
+    def _candidate_plan(self, cwd: Path) -> AgentResult:
+        artifacts = open_eval_artifacts(cwd)
+        if self.declines:
+            artifacts.write_already_done('a' * 40, 'the work already landed')
+        else:
+            artifacts.write_plan(copy.deepcopy(self.plan))
         return AgentResult(success=True, output='Plan created', cost_usd=0.5)
 
     async def _wait_at_gate(self, cwd: Path, gate: asyncio.Event) -> None:
@@ -470,6 +497,23 @@ class LiveAgents(AgentStub):
 def _gated_runner(*args: Any, **kwargs: Any) -> ImplementerShadowRunner:
     """The real runner, its cells gated by ``'true'`` as production's are in this rig."""
     return ImplementerShadowRunner(*args, verify_commands=lambda _project: dict(TRUE_GATES), **kwargs)
+
+
+def _architect_runner(agents: LiveAgents) -> Callable[..., ArchitectShadowRunner]:
+    """The real leg-1 runner, gated by ``'true'``, asking *agents* for its architect and judge."""
+
+    def build(*args: Any, **kwargs: Any) -> ArchitectShadowRunner:
+        return ArchitectShadowRunner(
+            *args, verify_commands=lambda _project: dict(TRUE_GATES),
+            invoke=agents.invoke_agent, judge=agents.judge_plan, **kwargs,
+        )
+
+    return build
+
+
+def _consequence_runner(*args: Any, **kwargs: Any) -> ConsequenceShadowRunner:
+    """The real leg-2 runner, its cells gated by ``'true'``."""
+    return ConsequenceShadowRunner(*args, verify_commands=lambda _project: dict(TRUE_GATES), **kwargs)
 
 
 def lane_plan_path(worktree: Path) -> Path:
@@ -583,6 +627,8 @@ class LiveShadow:
         self._baseline: Production | None = None
         monkeypatch.setattr('orchestrator.workflow.invoke_agent', self.agents.invoke_agent)
         monkeypatch.setattr(shadow_wiring, 'ImplementerShadowRunner', _gated_runner)
+        monkeypatch.setattr(shadow_wiring, 'ArchitectShadowRunner', _architect_runner(self.agents), raising=False)
+        monkeypatch.setattr(shadow_wiring, 'ConsequenceShadowRunner', _consequence_runner, raising=False)
         monkeypatch.setattr(
             'orchestrator.evals.shadow_runner.cleanup_eval_worktree', self._read_log_then_cleanup,
         )
