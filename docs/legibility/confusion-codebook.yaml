@@ -1606,6 +1606,23 @@ entries:
     manifested_phase: implement
     note: A task was dispatched against a path that no longer exists after a code move (e797e25a27). The implementer burned all 10 iterations before the premise was checked against main.
     evidence_quote: 'Verified by me on main: that path does not exist; git ls-files shows only shared/src/shared/sandbox/landlock_exec.py (moved by e797e25a27).'
+  - date: '2026-12-09'
+    project: dark_factory
+    session: 20968918-d688-4f29-812d-8d5c577fbb59
+    origin_phase: unknown
+    manifested_phase: architect
+    note: Task 4213 was filed against a nonexistent module path, and the architect reported it unactionable (charter_class under_specified). The filing phase is not visible in the digest, so origin is unknown.
+    evidence_quote: orchestrator/src/orchestrator/gate_holds.py does not exist
+  - date: '2026-12-09'
+    project: dark_factory
+    session: 35d64e30-2a8c-43b4-aa31-11c5b93f5249
+    origin_phase: recon
+    manifested_phase: recon
+    invariant_violated: corroborate-before-acting
+    note: Recon re-raised a human-review flag and filed a human-decision report on a condition whose evidence file does not exist, so the decision rests on an unverified premise. The digest is thin (one not_found record), and the text also contradicts itself by stating the condition is both NOT met and met.
+    evidence_quote: '...ot-video/docs/mass-task-reset-2026-04-21-findings.md this cycle returned "File does not exist". NOT met.
+
+      DECISION: condition (a) is met -> per policy, RE-RAISE metadata.human_review_required=true'
   last_seen_runs:
   - census-dark_factory-20261024
 - id: warm-lane-cache-incoherence
@@ -3918,6 +3935,13 @@ entries:
     manifested_phase: unknown
     note: A one-shot sub-agent's StructuredOutput call was rejected because /matches/4/ground_truth_id was not a string, so the schema's field typing was not honored on first emission. This is a StructuredOutput shape trap of the kind the entry names, though not the module-tagger double-wrap case. The digest does not show whether the cause is a null or an integer value, or which phase the matcher runs in.
     evidence_quote: 'StructuredOutput({"matches": [{"confidence": 0.8, "ground_truth_id": "snap_rf_7664_pool29_02", ... -> Output does not match required schema: /matches/4/ground_truth_id: must be string'
+  - date: '2026-12-09'
+    project: dark_factory
+    session: 8e28447c-76d6-4097-85fe-e3c875c5847a
+    origin_phase: recon
+    manifested_phase: recon
+    note: The recon sub-agent's StructuredOutput call was rejected because its input could not be parsed as JSON. This is a StructuredOutput shape failure of the kind the entry's title names. The digest does not show the specific module-tagger double-wrap, so this match rests on the shared StructuredOutput shape mechanism alone.
+    evidence_quote: 'StructuredOutput({"__unparsedToolInput": {"len": 1409, "raw": "{\"severity\": \"minor\", \"summary\": \"The remediation run looks proportionate. Stage 1 updated one memory, which matches the single update_memory in the MCP log. Stage 2 processed one analytical finding a...) -> <tool_use_error>InputValidationError: StructuredOutput was called with input that could not be parsed as JSON.'
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -25593,6 +25617,14 @@ entries:
     manifested_phase: implement
     note: Orchestrated worktree task repeatedly hits 'no such file or directory' on fused-memory reconciliation source paths, with all other signal_counts at zero, matching the entry's title.
     evidence_quote: '(record 478) [no such file or directory] ...ccess ''fused-memory/src/fused_memory/reconciliation/stages/integrity_check.py'': No such file or directory'
+  - date: '2026-12-09'
+    project: dark_factory
+    session: 27c5a65f-fb37-477d-a7a8-d68fd0b7595e
+    origin_phase: unknown
+    manifested_phase: unknown
+    invariant_violated: structured-facts-at-failure
+    note: Orchestrated worktree session shows repeated 'no such file or directory' not-found signals (missing .task/iterations.jsonl, missing .venv, missing /tmp probe dir) with no other diagnostic signal. Phase is not determinable from the digest.
+    evidence_quote: '(record 29) [no such file or directory] cat: .task/iterations.jsonl: No such file or directory'
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -26607,6 +26639,17 @@ entries:
       - Bash x5 (1 designed-outcome results: [exit 124] [watcher-rearm-declared]): {"command": "cd $DARK_FACTORY_ROOT && scripts/watcher-rearm.sh --queue-dir /home/leo/src/dark-factory/data/escalations --level 1 --timeout 3600", "description": "Wait for next L1 escalation", "timeout": 3660000}
 
       - Bash x6: {"command": "date +%s; echo deadline=1796639928", "description": "Check remaining rotation time"}'
+  - date: '2026-12-09'
+    project: dark_factory
+    session: 8bd0212e-c202-4aa4-9800-9bbce2e90195
+    origin_phase: ops
+    manifested_phase: ops
+    note: The Retry Loops bucket flags the watcher's designed re-arm calls (watcher-rearm.sh, exit 124 with a declared ceiling outcome) and its date-check calls as retry loops, the mechanism this entry names.
+    evidence_quote: '## Retry Loops
+
+      - Bash x6 (6 distinct results): {"command": "echo $(( 1796843696 + 14400 - $(date +%s) ))"}
+
+      - Bash x5 (3 designed-outcome results: [exit 124] [watcher-rearm-declared]) (3 distinct results): {"command": "cd $DARK_FACTORY_ROOT && scripts/watcher-rearm.sh --queue-dir /home/leo/src/dark-factory/data/escalations --level 1 --timeout 3600", "timeout": 3660000}'
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -31064,6 +31107,14 @@ entries:
     manifested_phase: unknown
     note: The digest shows two guard trips rendered as bare '[blocked:]' lines with no stated reason. The matched lines are ordinary source code, so the digest does not show the agent receiving a refusal reason.
     evidence_quote: "- (record 45) [blocked:] 160\t    if gate is StarvationGate.PARK_BLOCKED:"
+  - date: '2026-12-09'
+    project: dark_factory
+    session: 498a2619-eacf-4ead-bc23-d097c2a49f7f
+    origin_phase: implement
+    manifested_phase: implement
+    invariant_violated: structured-facts-at-failure
+    note: The guard trip is logged as a bare '[blocked:]' line with the edited source snippet but no stated reason, so the agent cannot tell why the edit was refused. The digest does not state a phase, so 'implement' is inferred from the orchestrated-task session editing source files.
+    evidence_quote: '(record 43) [blocked:] ...e.py:40:OUTCOME_PRIORITY: Mapping[str, int] = {EvalOutcome.DONE: 3, EvalOutcome.BLOCKED: 2, EvalOutcome.TIMEOUT: 1}'
   filed_tickets:
   - ticket: tkt_0RXQQS31QA3HT3JTB21HR32P94
     project_root: /home/leo/src/dark-factory
@@ -49696,6 +49747,98 @@ candidates:
     origin_phase: decompose
     manifested_phase: decompose
     evidence_quote: submit_task hard-rejected the PRD-0 batch with DarkFactoryPathScopeViolation. path_scope_guard.check_files_for_scope compares the registry owner ('streamtouch') with the filing id ('stream_touch'), so every declared file under the project's OWN top-level dirs (research/, tool
+- id: cand-20261209-1
+  title: Startup merge-journal recovery looks up the original task branch, finds only a timestamp-parked copy, and blocks
+  cause: The recovered merge request resolves its branch by its plain task name, but the branch was parked under a timestamped name (task/5483-<ts>), so recovery finds no branch and blocks the task instead of resolving the parked branch or reporting the rename.
+  area: merge
+  first_seen: '2026-12-09'
+  disposition: pending
+  sightings:
+  - date: '2026-12-09'
+    project: dark_factory
+    session: 20968918-d688-4f29-812d-8d5c577fbb59
+    origin_phase: merge
+    manifested_phase: merge
+    evidence_quote: 'Task 5483 blocked: recovered merge request found no branch task/5483 (only parked task/5483-20261209T191248Z)'
+- id: cand-20261209-2
+  title: Ruff I001 misreports a not-yet-existing first-party import as unsorted in TDD RED commits
+  cause: Ruff classifies a first-party module that does not exist yet as third-party, so `ruff check` flags the import block as un-sorted (I001) in a TDD RED commit. The lint failure is a side effect of the missing module, not of the import ordering, and the message points the next agent at the wrong fix.
+  area: lint-gate
+  first_seen: '2026-12-09'
+  disposition: pending
+  sightings:
+  - date: '2026-12-09'
+    project: dark_factory
+    session: b5baf65f-7c4b-48c3-ba9a-d5a430966f92
+    origin_phase: unknown
+    manifested_phase: recon
+    evidence_quote: in a TDD RED commit that imports a first-party module that does not exist yet (e.g. `from orchestrator.before_done_script import ...` in orchestrator/tests), `ruff check` reports I001 "Import block is un-sorted". Ruff classifies the missing module as third-party and want
+- id: cand-20261209-3
+  title: Intermittent test failure reported as a bare count with no failure detail, then masked by rerun-until-green
+  cause: A test in tests/test_startup_crash_loop_breaker.py failed once ("1 failed, 12 passed") with no failure name or traceback captured in the digest, and the agent reran the file repeatedly until it passed. The flake's cause is unobservable from the evidence, and a later pass can hide a real intermittent defect from the next change.
+  area: tests
+  first_seen: '2026-12-09'
+  disposition: pending
+  sightings:
+  - date: '2026-12-09'
+    project: dark_factory
+    session: 006bce68-3148-4cbd-8ed5-678490d3fc0a
+    origin_phase: unknown
+    manifested_phase: unknown
+    evidence_quote: 'run1 rc=1
+
+      1 failed, 12 passed in 45.15s
+
+      2
+
+      run2 rc=0
+
+      13 passed in 20.16s
+
+      0
+
+      run3 rc=0
+
+      13 passed in 56.75s'
+- id: cand-20261209-4
+  title: Verify runner emits bare tool names that resolve only inside the project .venv, so every __fallback__-profile task fails with command-not-found
+  cause: verify.py emits bare pytest/ruff/pyright invocations, which resolve only inside the project .venv and not on the daemon PATH, so the commands fail as command-not-found on every task that takes the __fallback__ profile.
+  area: verify harness / tool resolution
+  first_seen: '2026-12-09'
+  disposition: pending
+  sightings:
+  - date: '2026-12-09'
+    project: dark_factory
+    session: 8c7a205d-3630-4785-917a-8d72f047be55
+    origin_phase: unknown
+    manifested_phase: verify
+    evidence_quote: (record 52) [command not found] ...alled with config=None → verify.py:1022-1024 emits bare pytest/ruff/pyright → \"command not found\" (tools only in the project .venv, not on daemon PATH). Hits EVERY task taking the __fallback__ profile (root-file / no-module-match diffs).
+- id: cand-20261209-5
+  title: Ruff isort flags I001 on TDD RED commits that import a not-yet-existing first-party module, because the missing module is classified as third-party
+  cause: In a TDD RED commit, a test imports a first-party module that does not exist yet. Ruff cannot resolve it, classifies it as third-party, and reports I001 'Import block is un-sorted'. The gate fails on a correct RED commit, and the agent must work around a misleading import-sort diagnosis.
+  area: lint gate / import ordering in TDD RED commits
+  first_seen: '2026-12-09'
+  disposition: pending
+  sightings:
+  - date: '2026-12-09'
+    project: dark_factory
+    session: d349d112-134f-45c8-beb2-2abe06b28293
+    origin_phase: implement
+    manifested_phase: verify
+    evidence_quote: in a TDD RED commit that imports a first-party module that does not exist yet (e.g. `from orchestrator.before_done_script import ...` in orchestrator/tests), `ruff check` reports I001 "Import block is un-sorted". Ruff classifies the missing module as third-party and want
+- id: cand-20261209-6
+  title: Ruff isort flags a TDD RED commit's import of a not-yet-written first-party module as a spurious I001, forcing a hand-applied override of a gate
+  cause: The isort rule classifies an import of a module that does not exist yet as third-party, so a RED commit that imports it fails the lint gate. The reconciled workaround (keep first-party grouping by hand and ignore the I001) lives only in a prose note and contradicts the gate's output, so the next agent must rediscover it and may mishandle it.
+  area: lint-gate / TDD RED-commit tooling
+  first_seen: '2026-12-09'
+  disposition: pending
+  sightings:
+  - date: '2026-12-09'
+    project: dark_factory
+    session: 117032b4-f0fe-410c-9495-9c601fce8c82
+    origin_phase: implement
+    manifested_phase: verify
+    evidence_quote: '...arty import (e.g. `orchestrator.<module>`) as third-party while the module file does not exist yet, so a TDD RED/test commit that imports a not-yet-written module gets a spurious I001. Reconciled procedure: in the RED commit, keep the first-party grouping by hand and ignore that I001'
 historical_backfill:
   run_id: census-dark_factory-20261024
   unmatched_task_ids:
