@@ -420,8 +420,8 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-# Force-release claimant reconciles that outlived their bound, kept referenced until they unwind.
-_UNDRAINED_CLAIMANT_CLEARS: set[asyncio.Task] = set()
+# Bounded claimant lease reconciles that outlived their bound, kept referenced until they unwind.
+_UNDRAINED_CLAIMANT_RECONCILES: set[asyncio.Task] = set()
 # Workflow tasks that outlived the shutdown drain, kept referenced until they unwind.
 _UNDRAINED_SHUTDOWN_WORKFLOWS: set[asyncio.Task] = set()
 
@@ -10619,8 +10619,7 @@ class Harness:
         try:
             # The claimant lease stamps the dispatched task before any gate or
             # workflow runs, so the row is never in flight without a claimant.
-            with contextlib.suppress(Exception):
-                await self._claimant_lease().reconcile()
+            await self._reconcile_claimant_lease(f'slot start of task {assignment.task_id}')
             logger.info(
                 f'Starting workflow for task {assignment.task_id}: '
                 f'{assignment.task.get("title", "")}'
@@ -10654,8 +10653,7 @@ class Harness:
             # stamps its own identity, so a slot that drains while the task is
             # still held is re-stamped with the lease identity, not left
             # carrying a dead workflow's.
-            with contextlib.suppress(Exception):
-                await self._claimant_lease().reconcile()
+            await self._reconcile_claimant_lease(f'workflow registration of task {assignment.task_id}')
 
             # Clear any stale soft-cancel grace stamp from a prior incarnation
             # of this task so a freshly re-dispatched run starts clean (the
@@ -11388,8 +11386,7 @@ class Harness:
             # cleared when nothing holds the task, re-stamped while its merge
             # request is still in flight.
             if owns_slot:
-                with contextlib.suppress(Exception):
-                    await self._claimant_lease().reconcile()
+                await self._reconcile_claimant_lease(f'slot release of task {assignment.task_id}')
 
     async def _run_deterministic_slot(self, assignment) -> TaskReport:
         """Run a deterministic gate task via DeterministicRunner.
@@ -15567,7 +15564,14 @@ class Harness:
 
     async def _reconcile_claimant_lease_at_startup(self) -> None:
         """Stamp the merge requests and holds recovery restored, before the stranded sweep and the first dispatch."""
-        await self._claimant_lease().reconcile()
+        await self._reconcile_claimant_bounded('startup')
+
+    async def _reconcile_claimant_lease(self, point: str) -> None:
+        """Reconcile the claimant lease at *point*; a failure is logged and never reaches the slot."""
+        try:
+            await self._claimant_lease().reconcile()
+        except Exception:
+            logger.warning('claimant lease reconcile at %s failed (non-fatal)', point, exc_info=True)
 
     def _slot_exception_streak_store(self) -> SlotExceptionStreaks:
         """The slot-exception streaks, lazily created when absent (``_cancel_causes``'s idiom)."""
@@ -15654,7 +15658,7 @@ class Harness:
         self._force_released_slot_tasks().add(slot_task)
         self._unregister_slot(task_id)
         lease.release(requeued=False)
-        await self._reconcile_claimant_bounded(task_id)
+        await self._reconcile_claimant_bounded(f'force-release of task {task_id}')
         blamed = culprit(stuck)
         logger.error(
             'Terminal-status watcher: workflow for %s task %s never ended %d polls '
@@ -15670,37 +15674,37 @@ class Harness:
             )
         self._file_slot_wedged_l1(task_id, status, polls, modules, stuck)
 
-    # How long the backstop waits for its claimant reconcile before moving on.
-    # The lease bounds each row call itself; this outer bound keeps a backlog of
-    # them (or a reconcile queued behind one) from stalling the backstop that
-    # exists for wedges.
-    _FORCE_RELEASE_CLAIMANT_CLEAR_SECS: float = 20.0
+    # How long the force-release backstop and the startup step wait for a
+    # claimant lease reconcile before moving on. The lease bounds each row call
+    # itself; this outer bound keeps a backlog of them (or a reconcile queued
+    # behind one) from stalling the backstop that exists for wedges, or startup.
+    _CLAIMANT_RECONCILE_BOUND_SECS: float = 20.0
 
-    async def _reconcile_claimant_bounded(self, task_id: str) -> None:
-        """Reconcile the claimant lease after *task_id*'s force-release, giving up after ``_FORCE_RELEASE_CLAIMANT_CLEAR_SECS``.
+    async def _reconcile_claimant_bounded(self, point: str) -> None:
+        """Reconcile the claimant lease at *point*, giving up after ``_CLAIMANT_RECONCILE_BOUND_SECS``.
 
         A reconcile that has not returned by then is cancelled without being
-        awaited and left to unwind; a clear it did not make then self-heals, as
-        any lost clear does (``scheduler.py::Scheduler.set_task_claimant``).
+        awaited and left to unwind; the lease's periodic tick retries what it
+        did not do, and a clear it did not make self-heals, as any lost clear
+        does (``scheduler.py::Scheduler.set_task_claimant``).
         """
         reconcile = asyncio.create_task(
             self._claimant_lease().reconcile(),
-            name=f'force-release-claimant-reconcile-{task_id}',
+            name=f'claimant-reconcile-{point}',
         )
-        await asyncio.wait({reconcile}, timeout=self._FORCE_RELEASE_CLAIMANT_CLEAR_SECS)
+        await asyncio.wait({reconcile}, timeout=self._CLAIMANT_RECONCILE_BOUND_SECS)
         if reconcile.done():
             if not reconcile.cancelled() and reconcile.exception() is not None:
                 logger.warning(
-                    'Task %s: claimant reconcile during force-release failed (non-fatal): %s',
-                    task_id, reconcile.exception(),
+                    'claimant lease reconcile at %s failed (non-fatal): %s',
+                    point, reconcile.exception(),
                 )
             return
         logger.warning(
-            'Task %s: claimant reconcile during force-release did not return within '
-            '%.0fs; the slot is released without it',
-            task_id, self._FORCE_RELEASE_CLAIMANT_CLEAR_SECS,
+            'claimant lease reconcile at %s did not return within %.0fs; moving on without it',
+            point, self._CLAIMANT_RECONCILE_BOUND_SECS,
         )
-        abandon_task(reconcile, _UNDRAINED_CLAIMANT_CLEARS)
+        abandon_task(reconcile, _UNDRAINED_CLAIMANT_RECONCILES)
 
     def _force_released_slot_tasks(self) -> set[asyncio.Task]:
         """Slot tasks force-released and not yet ended, lazily created (``_cancel_causes``'s idiom).

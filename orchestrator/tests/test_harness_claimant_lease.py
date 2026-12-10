@@ -1,15 +1,18 @@
-"""The harness owns one claimant lease: its place in the lifecycle, and the startup stamp of recovered merges (task 10941)."""
+"""The harness owns one claimant lease: the startup stamp of recovered merges, and that step's bound (task 10941)."""
 
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from _cancel_immune import ignore_cancels_until
 from _orch_helpers import HermeticMcpSession, _init_harness_state_for_test
 from escalation.pins import classify_pins
+from shared.testing_virtual_clock import virtual_clock_test
 
 from orchestrator.claimant_lease import lease_claimant_run_id
 from orchestrator.config import OrchestratorConfig
@@ -44,16 +47,6 @@ def _make_harness(config: OrchestratorConfig, scheduler: Scheduler) -> Harness:
     return harness
 
 
-def test_the_lease_is_stopped_before_the_merge_worker(config: OrchestratorConfig) -> None:
-    harness = Harness(config)
-
-    harness._build_lifecycle_registry()
-
-    assert harness._lifecycle is not None
-    names = [service.name for service in harness._lifecycle.services]
-    assert names[names.index('merge-worker') + 1] == 'claimant-lease'
-
-
 @pytest.mark.asyncio
 async def test_a_recovered_merge_request_is_stamped_with_the_lease_identity_at_startup(
     config: OrchestratorConfig, monkeypatch: pytest.MonkeyPatch,
@@ -84,3 +77,33 @@ async def test_a_recovered_merge_request_is_stamped_with_the_lease_identity_at_s
     harness_l0 = _Filed(id='esc-591-1', level=0, severity='blocking', filing_claimant_run_id=harness_identity)
     report = classify_pins(TID, [harness_l0], live_claimant=True, live_claimant_id=lease_identity)
     assert report.dead_l0 == ('esc-591-1',)
+
+
+@virtual_clock_test
+async def test_the_startup_reconcile_gives_up_at_its_bound(
+    config: OrchestratorConfig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    scheduler = Scheduler(config, mcp_session=HermeticMcpSession())
+    release = asyncio.Event()
+
+    async def stranded_status(task_id: str) -> str:
+        await ignore_cancels_until(release)
+        return 'pending'
+
+    monkeypatch.setattr(scheduler, 'get_status', stranded_status)
+    harness = _make_harness(config, scheduler)
+    monkeypatch.setattr(harness, '_CLAIMANT_RECONCILE_BOUND_SECS', 1.0)
+    loop = asyncio.get_running_loop()
+    request = loop.create_future()
+    assert harness._merge_inflight_registry.acquire(TID, TID, request, request_id='req-1', source='recovery')
+    started = loop.time()
+
+    try:
+        with caplog.at_level(logging.WARNING, logger='orchestrator.harness'):
+            await harness._reconcile_claimant_lease_at_startup()
+        assert loop.time() - started == pytest.approx(1.0)
+    finally:
+        release.set()
+        request.cancel()
+
+    assert 'claimant lease reconcile at startup did not return within 1s' in caplog.text

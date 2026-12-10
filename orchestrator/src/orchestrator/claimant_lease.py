@@ -10,11 +10,11 @@ import asyncio
 import contextlib
 import logging
 import os
-from collections.abc import Awaitable, Callable, Coroutine, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any, Protocol, TypeVar
+from typing import Protocol, TypeVar
 
 from shared.asyncio_tasks import abandon_task
 from shared.task_claimant import compose_claimant_run_id
@@ -64,9 +64,17 @@ def lease_claimant_run_id(run_id: str | None) -> str | None:
     return compose_claimant_run_id(run_id, CLAIMANT_LEASE_SESSION_ID, os.getpid())
 
 
-class _Stamp(StrEnum):
+class _Claim(StrEnum):
+    """What the lease knows of a held task's claim columns."""
+
     WORKFLOW = 'workflow'
     PROCESS = 'process'
+    TERMINAL = 'terminal'
+    UNSETTLED = 'unsettled'
+
+
+_STAMPED = frozenset({_Claim.PROCESS, _Claim.TERMINAL})
+_BEATEN = frozenset({_Claim.WORKFLOW, _Claim.PROCESS})
 
 
 class _RowCallFailed(Exception):
@@ -80,12 +88,21 @@ def _utc_now() -> datetime:
 class ClaimantLease:
     """Reconciles the claim columns against an ownership snapshot, and keeps their heartbeats fresh.
 
-    A task a workflow owns keeps the identity its workflow stamped; every other
-    held task is stamped with :func:`lease_claimant_run_id`, once that stamp
-    lands, and each reconcile retries one that did not. A task no longer held
-    is cleared. Every row call is bounded and abandoned, never
-    awaited, past ``call_timeout_secs``, so the lock is never held across an
-    unbounded await. :meth:`stop` freezes the claims rather than clearing them.
+    A task a workflow owns keeps the identity its workflow stamped (WORKFLOW).
+    Every other held task is stamped with :func:`lease_claimant_run_id`
+    (PROCESS) once that stamp is known to have landed. A terminal row is never
+    stamped (TERMINAL). A stamp that did not report landing leaves the task
+    UNSETTLED: each reconcile retries it while the task is held and no earlier
+    stamp of it is still in flight. Only WORKFLOW and PROCESS rows are beaten.
+
+    A task no longer held is cleared, and cleared again once a stamp of it that
+    was still in flight has finished, so a late stamp cannot outlive the hold.
+    A late stamp can still land on top of the identity a workflow stamped after
+    it: the lease does not know that identity, so it cannot re-assert it.
+
+    Every row call is bounded and abandoned, never awaited, past
+    ``call_timeout_secs``, so the lock is never held across an unbounded await.
+    :meth:`stop` freezes the claims rather than clearing them.
     """
 
     name: str = 'claimant-lease'
@@ -107,7 +124,8 @@ class ClaimantLease:
         self._interval_secs = interval_secs
         self._call_timeout_secs = call_timeout_secs
         self._now = now
-        self._stamped: dict[str, _Stamp] = {}
+        self._claims: dict[str, _Claim] = {}
+        self._stamps_in_flight: dict[str, asyncio.Task[bool]] = {}
         self._lock = asyncio.Lock()
         self._stopped = False
         self._abandoned: set[asyncio.Task] = set()
@@ -137,15 +155,16 @@ class ClaimantLease:
             return
         async with self._lock:
             ownership = self._ownership()
-            released = sorted(self._stamped.keys() - ownership.held)
+            released = self._claims.keys() - ownership.held
             for task_id in released:
-                del self._stamped[task_id]
-            await self._for_each(released, self._clear)
+                del self._claims[task_id]
+            finished_late = self._forget_finished_stamps() - ownership.held
+            await self._for_each(sorted(released | finished_late), self._clear)
             for task_id in ownership.by_workflow:
-                self._stamped[task_id] = _Stamp.WORKFLOW
+                self._claims[task_id] = _Claim.WORKFLOW
             unstamped = sorted(
                 task_id for task_id in ownership.held - ownership.by_workflow
-                if self._stamped.get(task_id) is not _Stamp.PROCESS
+                if self._claims.get(task_id) not in _STAMPED and task_id not in self._stamps_in_flight
             )
             await self._for_each(unstamped, self._stamp)
 
@@ -154,7 +173,7 @@ class ClaimantLease:
             return
         loop = asyncio.get_running_loop()
         started = loop.time()
-        task_ids = sorted(self._stamped)
+        task_ids = sorted(task_id for task_id, claim in self._claims.items() if claim in _BEATEN)
         await self._for_each(task_ids, self._beat)
         elapsed = loop.time() - started
         level = logging.WARNING if elapsed > self._interval_secs / 2 else logging.DEBUG
@@ -164,7 +183,9 @@ class ClaimantLease:
         if self._stopped:
             return
         with contextlib.suppress(_RowCallFailed):
-            await self._bounded(task_id, self._rows.set_task_claimant(task_id, claimant_run_id=None, heartbeat_at=None))
+            await self._bounded(
+                task_id, asyncio.create_task(self._rows.set_task_claimant(task_id, claimant_run_id=None, heartbeat_at=None)),
+            )
 
     async def _stamp(self, task_id: str) -> None:
         identity = self._identity()
@@ -176,28 +197,45 @@ class ClaimantLease:
         if self._stopped:
             return
         try:
-            status = await self._bounded(task_id, self._rows.get_status(task_id))
-            if status is None or self._stopped:
-                return
-            if status not in TERMINAL:
-                stamp = self._rows.set_task_claimant(task_id, claimant_run_id=identity, heartbeat_at=self._beat_at())
-                if not await self._bounded(task_id, stamp):
-                    return
+            status = await self._bounded(task_id, asyncio.create_task(self._rows.get_status(task_id)))
         except _RowCallFailed:
             return
-        self._stamped[task_id] = _Stamp.PROCESS
+        if status is None or self._stopped:
+            return
+        if status in TERMINAL:
+            self._claims[task_id] = _Claim.TERMINAL
+            return
+        self._claims[task_id] = _Claim.UNSETTLED
+        stamp = asyncio.create_task(
+            self._rows.set_task_claimant(task_id, claimant_run_id=identity, heartbeat_at=self._beat_at()),
+        )
+        self._stamps_in_flight[task_id] = stamp
+        landed = False
+        with contextlib.suppress(_RowCallFailed):
+            landed = await self._bounded(task_id, stamp)
+        if stamp.done():
+            del self._stamps_in_flight[task_id]
+        if landed:
+            self._claims[task_id] = _Claim.PROCESS
+
+    def _forget_finished_stamps(self) -> set[str]:
+        finished = {task_id for task_id, stamp in self._stamps_in_flight.items() if stamp.done()}
+        for task_id in finished:
+            del self._stamps_in_flight[task_id]
+        return finished
 
     async def _beat(self, task_id: str) -> None:
-        if self._stopped or task_id not in self._stamped:
+        if self._stopped or self._claims.get(task_id) not in _BEATEN:
             return
         with contextlib.suppress(_RowCallFailed):
-            await self._bounded(task_id, self._rows.set_task_claimant(task_id, heartbeat_at=self._beat_at()))
+            await self._bounded(
+                task_id, asyncio.create_task(self._rows.set_task_claimant(task_id, heartbeat_at=self._beat_at())),
+            )
 
     def _beat_at(self) -> str:
         return self._now().isoformat()
 
-    async def _bounded(self, task_id: str, call: Coroutine[Any, Any, _T]) -> _T:
-        task = asyncio.create_task(call)
+    async def _bounded(self, task_id: str, task: asyncio.Task[_T]) -> _T:
         try:
             await asyncio.wait({task}, timeout=self._call_timeout_secs)
         except asyncio.CancelledError:

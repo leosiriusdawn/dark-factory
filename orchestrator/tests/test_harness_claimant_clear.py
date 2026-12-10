@@ -12,6 +12,7 @@ best-effort: a raising ``set_task_claimant`` must not block slot release.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -307,3 +308,31 @@ class TestClaimantClearIsBestEffort:
         failing_writes.assert_awaited()
         release.assert_called_once()
         sem.release.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_a_failing_ownership_snapshot_is_logged_at_every_reconcile_and_never_blocks_the_slot(
+        self, config: OrchestratorConfig, monkeypatch, caplog,
+    ):
+        scheduler = _make_scheduler(config)
+        monkeypatch.setattr(scheduler, 'held_task_ids', MagicMock(side_effect=RuntimeError('snapshot broke')))
+        harness = _make_harness(config, scheduler)
+        monkeypatch.setattr(harness_module, 'build_workflow', _make_stub_workflow_class(WorkflowOutcome.DONE))
+        task_id = 'snapshot-raises'
+        assignment = _dispatched(scheduler, task_id)
+        sem = MagicMock()
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.harness'):
+            report = await harness._run_slot(assignment, SlotLease(task_id, harness.scheduler, sem))
+
+        assert report is not None
+        assert report.outcome == WorkflowOutcome.DONE
+        sem.release.assert_called_once()
+        failed_points = [
+            record.getMessage() for record in caplog.records
+            if record.getMessage().startswith('claimant lease reconcile at') and record.exc_info
+        ]
+        assert failed_points == [
+            f'claimant lease reconcile at slot start of task {task_id} failed (non-fatal)',
+            f'claimant lease reconcile at workflow registration of task {task_id} failed (non-fatal)',
+            f'claimant lease reconcile at slot release of task {task_id} failed (non-fatal)',
+        ]

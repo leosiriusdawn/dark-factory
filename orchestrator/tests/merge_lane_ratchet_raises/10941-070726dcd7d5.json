@@ -1,0 +1,12 @@
+{
+  "task_id": "10941",
+  "reason": "Review amendment (suggestion 4): a new test pins that a failing claimant-lease ownership snapshot is logged at each of _run_slot's three reconcile points and never blocks slot teardown; like every sibling in test_harness_claimant_clear.py it drives Harness._run_slot directly.",
+  "measures": [
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_harness_claimant_clear.py",
+      "baseline": 20,
+      "current": 21
+    }
+  ]
+}

@@ -378,7 +378,7 @@ async def _force_release_past_a_stranded_claimant_clear(
     grace, which still holds the task, so the grace lapses before the final
     scan: only then does the force-release reconcile have a claim to clear.
     """
-    monkeypatch.setattr(rig.harness, '_FORCE_RELEASE_CLAIMANT_CLEAR_SECS', bound)
+    monkeypatch.setattr(rig.harness, '_CLAIMANT_RECONCILE_BOUND_SECS', bound)
     monkeypatch.setattr(rig.scheduler, 'get_status', AsyncMock(return_value='in-progress'))
     stranded = rig.wedge()
 
