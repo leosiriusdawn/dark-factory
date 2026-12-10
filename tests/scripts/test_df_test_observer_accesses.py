@@ -872,6 +872,17 @@ class TestThePluginArmsTheFile:
         assert result.ret == pytest.ExitCode.USAGE_ERROR
         assert df_verify_cache_plugin.OBSERVE_DIR_ENV in result.stderr.str()
 
+    def test_observing_without_a_directory_writes_nothing_and_says_so_once(
+        self, armed: pytest.Pytester, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(df_verify_cache_plugin.OBSERVE_ENV, '1')
+        monkeypatch.delenv(df_verify_cache_plugin.OBSERVE_DIR_ENV, raising=False)
+        _, result = self._run(armed)
+        result.assert_outcomes(passed=1)
+        [said] = [line for line in result.errlines if df_verify_cache_plugin.OBSERVE_DIR_ENV in line]
+        assert 'no observation file is written' in said
+        assert not list(armed.path.rglob('observations-*.jsonl'))
+
     def test_a_directory_without_observation_writes_nothing_and_takes_no_tool_id(
         self, armed: pytest.Pytester, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
