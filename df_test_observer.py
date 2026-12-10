@@ -10,8 +10,8 @@ run to the window on top. When the item ends its windows are frozen into an
 Importing this module has no side effect.
 
 Loading a first-party module opens a load window on the loading thread from its body's start to
-its return or unwind, and what that thread runs meanwhile is the load's, not the item's;
-``Observer.take_loads`` drains the finished loads as ``LoadRecord`` values. Naming a loaded
+its return or unwind, and what that thread runs or accesses meanwhile is the load's, not the
+item's; ``Observer.take_loads`` drains the finished loads as ``LoadRecord`` values. Naming a loaded
 file's content there is the only file the observer reads, and it is read between tests.
 """
 from __future__ import annotations
@@ -31,6 +31,8 @@ from typing import Any
 
 import pytest
 
+import df_pytest_interception as interception
+
 TOOL_NAME = PLUGIN_NAME = 'df-test-observer'
 #: The monitoring tool ids sys.monitoring leaves unnamed: the named ones stay free for the tools that expect them.
 TOOL_IDS = (3, 4)
@@ -40,6 +42,11 @@ _Codes = dict[int, CodeType]
 
 #: Where a load happened when no item's protocol was open.
 COLLECTION = 'collection'
+#: Every kind of intercepted call that reaches outside the process's memory: all but a sleep.
+LOAD_ACCESS_KINDS: frozenset[type[interception.Call]] = frozenset({
+    interception.Read, interception.SourceLines, interception.Probe, interception.Stat, interception.Listing,
+    interception.Walk, interception.Spawn, interception.Fork, interception.Connect, interception.Bind,
+})
 _NOT_A_WORKER = 'master'
 
 
@@ -87,6 +94,15 @@ class ModuleOwner:
 
 
 @dataclass(frozen=True)
+class LoadAccess:
+    """An intercepted call made during a load, with the working directory it was made in
+    (None when that directory no longer existed), which a relative path is resolved against."""
+
+    call: interception.Call
+    cwd: str | None
+
+
+@dataclass(frozen=True)
 class LoadRecord:
     """What one load of a module ran and accessed, the item it happened in (or COLLECTION),
     and the xdist worker it happened on."""
@@ -95,7 +111,7 @@ class LoadRecord:
     triggered_in: str
     worker: str
     functions: frozenset[FunctionId]
-    accesses: tuple[object, ...]
+    accesses: tuple[LoadAccess, ...]
 
 
 @dataclass(frozen=True)
@@ -154,6 +170,7 @@ class Observer:
         self._item: _OpenItem | None = None
         self._finished: list[ItemTrace] = []
         self._loads = _Loads()
+        self._stop_listening: Callable[[], None] | None = None
         self._armed = False
 
     def take(self) -> tuple[ItemTrace, ...]:
@@ -173,6 +190,8 @@ class Observer:
         self._armed = False
         self._current = None
         try:
+            if self._stop_listening is not None:
+                self._stop_listening()
             self._monitoring.set_events(self._tool_id, 0)
             for load in self._loads.still_open():
                 self._monitoring.set_local_events(self._tool_id, load.code, 0)
@@ -189,6 +208,7 @@ class Observer:
             for event, callback in (*self._global_callbacks.items(), *self._local_callbacks.items()):
                 self._monitoring.register_callback(self._tool_id, event, callback)
             self._monitoring.set_events(self._tool_id, functools.reduce(operator.or_, self._global_callbacks))
+            self._stop_listening = interception.listen(LOAD_ACCESS_KINDS, self._on_access)
         except BaseException:
             self.stop()
             raise
@@ -216,6 +236,11 @@ class Observer:
     def _on_unwind(self, code: CodeType, offset: int, exception: BaseException) -> None:
         """Never returns DISABLE, as PY_UNWIND cannot be disabled either (see ``_on_throw``)."""
         self._end_load(code)
+
+    def _on_access(self, call: interception.Call, frame: FrameType | None) -> None:
+        load = self._loads.innermost()
+        if load is not None:
+            load.accesses.append(LoadAccess(call, _cwd()))
 
     def _open_load(self, code: CodeType, namespace: Mapping[str, Any]) -> None:
         """A module body run with a spec, other than the script's, is an import."""
@@ -293,7 +318,7 @@ class Observer:
 
     def _freeze_load(self, load: _Load) -> LoadRecord:
         owner = ModuleOwner(load.owner.path, _blob_id(load.owner.filename))
-        return LoadRecord(owner, load.triggered_in, self._worker, self._functions(load.codes), ())
+        return LoadRecord(owner, load.triggered_in, self._worker, self._functions(load.codes), tuple(load.accesses))
 
     def _functions(self, codes: _Codes) -> frozenset[FunctionId]:
         named = (self._first_party.function(code) for code in codes.copy().values())
@@ -344,6 +369,7 @@ class _Load:
     owner: _FirstPartyFile
     triggered_in: str
     codes: _Codes = field(default_factory=dict)
+    accesses: list[LoadAccess] = field(default_factory=list)
 
 
 class _Loads:
@@ -378,6 +404,13 @@ class _Loads:
 
     def still_open(self) -> list[_Load]:
         return [load for stack in tuple(self._open.values()) for load in tuple(stack)]
+
+
+def _cwd() -> str | None:
+    try:
+        return os.getcwd()
+    except OSError:
+        return None
 
 
 def _blob_id(filename: str) -> str | None:
