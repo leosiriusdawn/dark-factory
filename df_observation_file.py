@@ -153,6 +153,19 @@ class ChildObservation:
     accesses: tuple[ChildAccess, ...]
     unparsed: tuple[str, ...]
 
+    def __post_init__(self) -> None:
+        """A reason says why a child was not traced, so only an untraced child has one; and only
+        a child whose trace was read has accesses or unparsed lines."""
+        untraced = self.trace is ChildTrace.UNTRACED
+        if (self.reason is not None) != untraced:
+            must = 'must' if untraced else 'must not'
+            raise ValueError(f'a {self.trace.value} child {must} have a reason, got {self.reason!r}')
+        if self.trace in (ChildTrace.UNTRACED, ChildTrace.MISSING) and (self.accesses or self.unparsed):
+            raise ValueError(
+                f'a {self.trace.value} child has no trace to read, got {len(self.accesses)} accesses '
+                f'and {len(self.unparsed)} unparsed lines',
+            )
+
 
 @dataclass(frozen=True)
 class FixtureObservation:

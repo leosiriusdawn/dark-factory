@@ -196,6 +196,40 @@ def test_an_unknown_child_route_or_trace_is_refused_naming_its_line(tmp_path: Pa
     assert value in str(refused.value)
 
 
+_READ_ACCESS = ChildAccess(PathAccess(P('/repo/data.txt'), PathAccessKind.READ, True), '/usr/bin/cat', None)
+
+
+@pytest.mark.parametrize(('trace', 'reason', 'accesses', 'unparsed', 'refusal'), [
+    (ChildTrace.UNTRACED, None, (), (), 'must have a reason'),
+    (ChildTrace.FINAL, 'why', (), (), 'must not have a reason'),
+    (ChildTrace.MISSING, 'why', (), (), 'must not have a reason'),
+    (ChildTrace.UNTRACED, 'why', (_READ_ACCESS,), (), 'no trace to read'),
+    (ChildTrace.MISSING, None, (), ('1 openat(',), 'no trace to read'),
+], ids=['untraced-without-reason', 'final-with-reason', 'missing-with-reason', 'untraced-with-accesses',
+        'missing-with-unparsed'])
+def test_a_child_whose_trace_reason_and_accesses_disagree_is_refused_naming_them(
+    trace: ChildTrace, reason: str | None, accesses: tuple[ChildAccess, ...], unparsed: tuple[str, ...], refusal: str,
+) -> None:
+    with pytest.raises(ValueError, match=refusal) as refused:
+        ChildObservation(ChildRoute.SUBPROCESS, None, ('true',), trace, reason, accesses, unparsed)
+
+    assert trace.value in str(refused.value)
+
+
+def test_a_child_whose_reason_disagrees_with_its_trace_is_refused_on_reading_naming_its_line(tmp_path: Path) -> None:
+    path = observation_path(tmp_path, HEADER.worker)
+    ObservationWriter(tmp_path, HEADER).append(LOADS[2:])
+    header, load = (json.loads(line) for line in path.read_text(encoding='utf-8').splitlines())
+    assert load['children'][0]['trace'] == ChildTrace.FINAL.value
+    load['children'][0]['reason'] = 'why'
+    path.write_text(_lines(header, load), encoding='utf-8')
+
+    with pytest.raises(ObservationFileError, match='line 2') as refused:
+        read_observation_file(path)
+
+    assert 'must not have a reason' in str(refused.value)
+
+
 def test_the_file_is_named_for_its_worker(tmp_path: Path) -> None:
     assert observation_path(tmp_path, 'gw3') == tmp_path / 'observations-gw3.jsonl'
 
