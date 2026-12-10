@@ -734,14 +734,15 @@ class WiredBackend(NamedTuple):
 
 @pytest.fixture
 def make_wired_backend(make_graph_driver):
-    """Factory fixture: returns a callable(config, driver=None) -> WiredBackend.
+    """Factory fixture: returns a callable(config, driver=None, *, graph_access=None) -> WiredBackend.
 
     The backend is GraphitiBackend.with_driver over *driver* and fresh spec'd
     sub-client doubles, returned beside it so a test can assert identity.  The
     default driver is ``make_graph_driver({})``, which wires no graph.  Unlike
     make_backend, it assigns no base ``client``.  The registry is empty.
+    An injected ``graph_access`` serves every raw Cypher call, as in make_backend.
     """
-    def _factory(config, driver=None) -> WiredBackend:
+    def _factory(config, driver=None, *, graph_access=None) -> WiredBackend:
         sub_clients = SubClients(
             llm_client=MagicMock(spec=LLMClient),
             embedder=MagicMock(spec=EmbedderClient),
@@ -751,6 +752,7 @@ def make_wired_backend(make_graph_driver):
             config,
             make_graph_driver({}) if driver is None else driver,
             registered_graph_ids=(),
+            graph_access=graph_access,
             **sub_clients._asdict(),
         )
         return WiredBackend(backend, sub_clients)
