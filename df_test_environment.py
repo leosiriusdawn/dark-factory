@@ -5,12 +5,13 @@ DF_TEST_EMPTY_HOME, its home directory and git configuration
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
 import os
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Generator, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,7 @@ import pytest
 TEMP_WORKDIR_ENV = 'DF_TEST_TEMP_WORKDIR'
 EMPTY_HOME_ENV = 'DF_TEST_EMPTY_HOME'
 PLUGIN_NAME = 'df-test-environment'
+EMPTY_HOME_PLUGIN_NAME = 'df-test-empty-home'
 _SWITCH_VALUES = ('0', '1')
 #: Each uv location a masked test must keep, and the uv subcommand that prints it.
 _UV_ASKED_DIRS = (
@@ -25,16 +27,31 @@ _UV_ASKED_DIRS = (
     ('UV_CACHE_DIR', ('cache', 'dir')),
 )
 _UV_CONFIG_FILE = 'UV_CONFIG_FILE'
+_GIT_CONFIG_NAMES = ('GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM')
 #: pytest's tmpdir plugin keeps the session factory here; its tmp_path_factory fixture and xdist read it too.
 _TMP_PATH_FACTORY_ATTR = '_tmp_path_factory'
 
 
 def arm_test_environment(config: pytest.Config) -> None:
     """From every test root's ``pytest_configure``: run each test in its own fresh working
-    directory when DF_TEST_TEMP_WORKDIR=1, and register nothing at all otherwise."""
-    if not temp_workdir_requested(os.environ) or config.pluginmanager.has_plugin(PLUGIN_NAME):
-        return
-    config.pluginmanager.register(_TempWorkdirs(config), PLUGIN_NAME)
+    directory when DF_TEST_TEMP_WORKDIR=1, and give the whole session an empty home and a
+    masked git configuration when DF_TEST_EMPTY_HOME=1. Each switch left at 0 registers nothing."""
+    if temp_workdir_requested(os.environ):
+        _register_once(config, PLUGIN_NAME, lambda: _TempWorkdirs(config))
+    if empty_home_requested(os.environ):
+        _register_once(config, EMPTY_HOME_PLUGIN_NAME, lambda: _EmptyHome.arm(config))
+
+
+def masked_git_config(config: pytest.Config) -> Mapping[str, str]:
+    """The session's masked GIT_CONFIG_GLOBAL and GIT_CONFIG_SYSTEM, or nothing when
+    DF_TEST_EMPTY_HOME is off."""
+    plugin = config.pluginmanager.get_plugin(EMPTY_HOME_PLUGIN_NAME)
+    return plugin.mask.git_environ() if isinstance(plugin, _EmptyHome) else {}
+
+
+def _register_once(config: pytest.Config, name: str, make: Callable[[], object]) -> None:
+    if not config.pluginmanager.has_plugin(name):
+        config.pluginmanager.register(make(), name)
 
 
 def temp_workdir_requested(environ: Mapping[str, str]) -> bool:
@@ -113,6 +130,64 @@ class _TempWorkdirs:
     def pytest_runtest_protocol(self, item: pytest.Item, nextitem: pytest.Item | None) -> Generator[None, object, object]:
         with temp_workdir(self._parent):
             return (yield)
+
+
+@dataclasses.dataclass(frozen=True)
+class HomeMask:
+    """An empty home, an empty XDG config home and an empty git config file under one root,
+    plus the uv locations the unmasked environment had."""
+
+    root: Path
+    home: Path
+    config_home: Path
+    git_config: Path
+    toolchain: Mapping[str, str]
+
+    @classmethod
+    def create(cls) -> HomeMask:
+        toolchain = toolchain_dirs(os.environ)
+        root = Path(tempfile.mkdtemp(prefix='df-test-home-'))
+        mask = cls(root, root / 'home', root / 'config', root / 'gitconfig', toolchain)
+        mask.home.mkdir()
+        mask.config_home.mkdir()
+        mask.git_config.touch()
+        return mask
+
+    def environ(self) -> dict[str, str]:
+        return {
+            'HOME': str(self.home),
+            'XDG_CONFIG_HOME': str(self.config_home),
+            **self.git_environ(),
+            **self.toolchain,
+        }
+
+    def git_environ(self) -> dict[str, str]:
+        return dict.fromkeys(_GIT_CONFIG_NAMES, str(self.git_config))
+
+
+class _EmptyHome:
+    """Holds the session's mask over os.environ, and puts every prior value back at session cleanup."""
+
+    def __init__(self, mask: HomeMask, prior: Mapping[str, str | None]) -> None:
+        self.mask = mask
+        self._prior = prior
+
+    @classmethod
+    def arm(cls, config: pytest.Config) -> _EmptyHome:
+        mask = HomeMask.create()
+        masked = mask.environ()
+        plugin = cls(mask, {name: os.environ.get(name) for name in masked})
+        os.environ.update(masked)
+        config.add_cleanup(plugin.restore)
+        return plugin
+
+    def restore(self) -> None:
+        for name, value in self._prior.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        shutil.rmtree(self.mask.root, ignore_errors=True)
 
 
 def _session_tmp_path_factory(config: pytest.Config) -> pytest.TempPathFactory:
