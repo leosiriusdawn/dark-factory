@@ -334,9 +334,13 @@ and `effect`: `tests_counted`, `episodes_started`,
 `episodes_extended`, `episodes_ended`, `threshold_reached`, `stale_heads`,
 `no_decision`, `tasks_filed`, `escalations_raised`, `debts_offered` (the tests
 this pass put on the flake ledger's due list, each with its trigger, `cleared`
-or `recovered`, and the head of its evidence) and `debts_undecided` (the cleared
+or `recovered`, and the head of its evidence), `debts_undecided` (the cleared
 tests it did not offer because their covering fix task's status could not be
-read; the orchestrator log names each at ERROR). `effect` is `null` while
+read; the orchestrator log names each at ERROR) and `debts_starved` (the cleared
+or recovered tests it did not offer because every run they failed in was a
+test-harness timeout in a window the lane was starved of CPU; each run block's
+`pressure` holds that window's reading, and the log names each test at INFO;
+`plans/offline-lane-red-path-prd.md` D6, amended by task 12679). `effect` is `null` while
 a pass is still running, and stays `null` if the pass was cut short (it is
 written after the engine observes).
 

@@ -1,19 +1,36 @@
 """``offline_lane_runs.py``: where a lane command runs, and how the lane provisions its worktree.
 
 ``command_cwd`` keeps a lane command inside the offline-deep worktree;
-``provision_worktree`` provisions that worktree, fail-open.
+``provision_worktree`` provisions that worktree, fail-open; every sub-run
+records its window pressure from the meter it is given.
 """
 
 from __future__ import annotations
 
 import logging
+import os
+from collections.abc import Callable, Iterator
+from functools import partial
 from pathlib import Path
 
 import pytest
 from shared.lane_probe import LANE_ROLE_VARIABLE, OFFLINE_LANE_ROLE
 
 from orchestrator.config import LaneCommand
-from orchestrator.offline_lane_runs import command_cwd, provision_worktree
+from orchestrator.offline_lane_records import Leg, Phase, RunRecord, RunRecordStore, WindowPressure
+from orchestrator.offline_lane_runs import (
+    OutputFormat,
+    command_cwd,
+    command_runner,
+    confirm_runner,
+    launch,
+    provision_worktree,
+)
+from orchestrator.offline_lane_starvation import (
+    HostStallSnapshot,
+    PressureMeter,
+    host_pressure_totals,
+)
 
 pytestmark = pytest.mark.medium
 
@@ -64,14 +81,14 @@ def test_command_cwd_accepts_a_worktree_reached_through_a_symlink(tmp_path: Path
     assert command_cwd(worktree, LaneCommand(name='q', command='true', cwd='sub')) == worktree / 'sub'
 
 
-_PROVISION_LOGGER = 'orchestrator.offline_lane_runs'
+_RUNS_LOGGER = 'orchestrator.offline_lane_runs'
 # Far above the suite's 420 s pytest timeout: where the bound is not under test, a hang is the pytest
 # timeout's to catch, never a cut-off by provision_worktree that would decide the verdict.
 _UNREACHED_BOUND_SECS = 3600.0
 
 
-def _provision_records(caplog: pytest.LogCaptureFixture, level: int) -> list[logging.LogRecord]:
-    return [record for record in caplog.records if record.name == _PROVISION_LOGGER and record.levelno == level]
+def _runs_log_records(caplog: pytest.LogCaptureFixture, level: int) -> list[logging.LogRecord]:
+    return [record for record in caplog.records if record.name == _RUNS_LOGGER and record.levelno == level]
 
 
 @pytest.mark.asyncio
@@ -96,12 +113,12 @@ async def test_provision_worktree_with_an_empty_command_runs_nothing(tmp_path: P
 async def test_provision_worktree_reports_a_failing_command_with_its_exit_status_and_output_tail(
     tmp_path: Path, caplog: pytest.LogCaptureFixture,
 ):
-    caplog.set_level(logging.INFO, logger=_PROVISION_LOGGER)
+    caplog.set_level(logging.INFO, logger=_RUNS_LOGGER)
     command = 'echo jsdom-missing; exit 3'
 
     assert await provision_worktree(tmp_path, command, _UNREACHED_BOUND_SECS) is False
 
-    [warning] = _provision_records(caplog, logging.WARNING)
+    [warning] = _runs_log_records(caplog, logging.WARNING)
     message = warning.getMessage()
     assert command in message
     assert 'exit 3' in message
@@ -114,11 +131,11 @@ async def test_provision_worktree_reports_a_failing_command_with_its_exit_status
 async def test_provision_worktree_cuts_off_a_command_that_outlives_its_bound(
     tmp_path: Path, caplog: pytest.LogCaptureFixture,
 ):
-    caplog.set_level(logging.INFO, logger=_PROVISION_LOGGER)
+    caplog.set_level(logging.INFO, logger=_RUNS_LOGGER)
 
     assert await provision_worktree(tmp_path, 'sleep 30', 0.5) is False
 
-    [error] = _provision_records(caplog, logging.ERROR)
+    [error] = _runs_log_records(caplog, logging.ERROR)
     assert 'timed out' in error.getMessage()
 
 
@@ -126,8 +143,131 @@ async def test_provision_worktree_cuts_off_a_command_that_outlives_its_bound(
 async def test_provision_worktree_that_cannot_start_returns_false_rather_than_raising(
     tmp_path: Path, caplog: pytest.LogCaptureFixture,
 ):
-    caplog.set_level(logging.INFO, logger=_PROVISION_LOGGER)
+    caplog.set_level(logging.INFO, logger=_RUNS_LOGGER)
 
     assert await provision_worktree(tmp_path / 'missing', 'true', _UNREACHED_BOUND_SECS) is False
 
-    assert _provision_records(caplog, logging.ERROR)
+    assert _runs_log_records(caplog, logging.ERROR)
+
+
+_HEAD = 'abcdef0123456789'
+_STARVED_WINDOW = WindowPressure(60.0, 25.0)
+
+
+class _ScriptedMeter:
+    """Answers a window of 60% CPU and 25% IO some stall over 100 s, one reading per call."""
+
+    def __init__(self) -> None:
+        self._readings: Iterator[HostStallSnapshot] = iter(
+            [HostStallSnapshot(0, 0, 0), HostStallSnapshot(100, 60_000_000, 25_000_000)]
+        )
+
+    def __call__(self) -> HostStallSnapshot:
+        return next(self._readings)
+
+
+def _store_with_pass(tmp_path: Path, command: str = 'q') -> tuple[RunRecordStore, Path]:
+    store = RunRecordStore(tmp_path / 'project')
+    store.allocate_pass(command, Leg.GENERIC, _HEAD)
+    worktree = tmp_path / 'wt'
+    worktree.mkdir()
+    return store, worktree
+
+
+def _stored(store: RunRecordStore, command: str, phase: Phase) -> RunRecord:
+    lane_pass = store.current_pass(command)
+    assert lane_pass is not None
+    loaded = store.load_pass(command, lane_pass.pass_id)
+    assert loaded is not None
+    stored = loaded.detect if phase is Phase.DETECT else loaded.confirm
+    assert stored is not None
+    assert store.last_record(command, phase) == stored
+    return stored
+
+
+async def _launch_exit_0(store: RunRecordStore, worktree: Path, meter: PressureMeter) -> RunRecord:
+    lane_pass = store.current_pass('q')
+    assert lane_pass is not None
+    launched = await launch(
+        ['sh', '-c', 'exit 0'],
+        cwd=worktree,
+        env={'PATH': os.environ['PATH']},
+        store=store,
+        lane_pass=lane_pass,
+        phase=Phase.DETECT,
+        output_format=OutputFormat.OPAQUE,
+        timeout_secs=_UNREACHED_BOUND_SECS,
+        meter=meter,
+    )
+    return launched.record
+
+
+@pytest.mark.asyncio
+async def test_a_launched_sub_run_records_the_window_pressure_its_meter_read(tmp_path: Path):
+    store, worktree = _store_with_pass(tmp_path)
+
+    record = await _launch_exit_0(store, worktree, _ScriptedMeter())
+
+    assert record.pressure == _STARVED_WINDOW
+    assert _stored(store, 'q', Phase.DETECT).pressure == _STARVED_WINDOW
+
+
+def _unreadable_pressure(name: str) -> str:
+    raise OSError(f'no /proc/pressure/{name}')
+
+
+def _pressure_without_totals(name: str) -> str:
+    return 'some avg10=0.00 avg60=0.00 avg300=0.00\n'
+
+
+def _broken_pressure_reader(name: str) -> str:
+    raise RuntimeError('psi went away')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('read', 'cause'),
+    [
+        (_unreadable_pressure, 'no /proc/pressure/cpu'),
+        (_pressure_without_totals, 'cpu pressure carries no stall total'),
+        (_broken_pressure_reader, 'psi went away'),
+    ],
+    ids=['unreadable', 'no-total', 'reader-bug'],
+)
+async def test_a_host_pressure_read_that_fails_is_logged_and_never_fails_the_sub_run(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, read: Callable[[str], str], cause: str,
+):
+    caplog.set_level(logging.WARNING, logger=_RUNS_LOGGER)
+    store, worktree = _store_with_pass(tmp_path)
+
+    record = await _launch_exit_0(store, worktree, partial(host_pressure_totals, read=read))
+
+    assert record.returncode == 0
+    assert record.pressure is None
+    assert _stored(store, 'q', Phase.DETECT).pressure is None
+    warnings = _runs_log_records(caplog, logging.WARNING)
+    assert [cause in warning.getMessage() for warning in warnings] == [True, True]
+
+
+@pytest.mark.asyncio
+async def test_a_confirm_sub_run_records_its_own_window(tmp_path: Path):
+    store, worktree = _store_with_pass(tmp_path)
+    lane_pass = store.current_pass('q')
+    assert lane_pass is not None
+    confirm = confirm_runner(store, lane_pass, lambda: _UNREACHED_BOUND_SECS, meter=_ScriptedMeter())
+
+    launched = await confirm(['sh', '-c', 'exit 0'], cwd=worktree, output_format=OutputFormat.OPAQUE, junit_path=None)
+
+    assert launched.record.phase == Phase.CONFIRM.value
+    assert _stored(store, 'q', Phase.CONFIRM).pressure == _STARVED_WINDOW
+
+
+@pytest.mark.asyncio
+async def test_a_generic_commands_detect_records_its_window(tmp_path: Path):
+    store, worktree = _store_with_pass(tmp_path)
+    run_command = command_runner(store, lambda: _UNREACHED_BOUND_SECS, meter=_ScriptedMeter())
+
+    returncode, _tail = await run_command(LaneCommand(name='q', command='true'), worktree, _HEAD)
+
+    assert returncode == 0
+    assert _stored(store, 'q', Phase.DETECT).pressure == _STARVED_WINDOW
