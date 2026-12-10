@@ -393,7 +393,7 @@ class TestRenderText:
 _LINE_KEYS = {
     'shape', 'candidate', 'incumbent', 'cost_basis', 'pairs', 'unpaired', 'cap_excluded',
     'expired', 'failed', 'primary_outcome', 'candidate_cost', 'incumbent_cost',
-    'terminal_kind', 'tags', 'result_missing',
+    'terminal_kind', 'leg_one_ended', 'tags', 'result_missing',
 }
 _COST_KEYS = {'usd_per_usable', 'usd_imputed', 'credits_per_usable', 'cost_basis'}
 
@@ -525,6 +525,25 @@ class TestArchitectConsequence:
         assert (line.pairs, line.unpaired) == (0, 0)
         assert line.terminal_kinds == (('already_done', 1),)
         assert LineTag.UNDERPOWERED in line.tags
+
+    @pytest.mark.asyncio
+    async def test_leg_one_cells_that_never_settled_are_counted_on_the_line(self, project):
+        failed, capped, expired = (
+            ShadowCellState.FAILED, ShadowCellState.CAP_EXCLUDED, ShadowCellState.EXPIRED,
+        )
+        for state in (failed, failed, capped, expired, ShadowCellState.RUNNING):
+            seed_cell(project.store, shape=ShadowShape.ARCHITECT, state=state)
+
+        report = await _consequence_report(project)
+
+        line = _line(report, CANDIDATE)
+        assert line.leg_one_ended == ((capped, 1), (expired, 1), (failed, 2))
+        assert (line.cap_excluded, line.expired, line.failed) == (0, 0, 0)
+        assert table_row(render_text(report), CANDIDATE)['terminal_kind'] == (
+            'leg1_cap_excluded:1,leg1_expired:1,leg1_failed:2'
+        )
+        [payload] = json.loads(json.dumps(report.to_dict()))['lines']
+        assert payload['leg_one_ended'] == {'cap_excluded': 1, 'expired': 1, 'failed': 2}
 
     @pytest.mark.asyncio
     async def test_an_unreadable_leg_one_result_is_missing_on_its_line(self, project):

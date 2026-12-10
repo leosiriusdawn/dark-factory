@@ -1221,6 +1221,13 @@ class ShadowCoordinator:
             return
         if outcome.metrics is None or not consequence_leg_warranted(outcome.metrics):
             return
+        if leg_one.cell.cost_basis.imputes_dollars:
+            logger.warning(
+                'shadow cell %s: no consequence leg 2 for a %s-basis architect (%s): leg 2 spends '
+                "the incumbent's metered dollars, which that line's cost basis would tag imputed",
+                leg_one.cell.cell_id, leg_one.cell.cost_basis.value, leg_one.candidate.name,
+            )
+            return
         try:
             await self._open_cell(
                 leg_one.task,

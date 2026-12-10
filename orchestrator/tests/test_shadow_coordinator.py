@@ -31,6 +31,7 @@ from _shadow_coordinator_doubles import (
     build_coordinator,
     calm_sample,
     completed,
+    glm_subscription_config,
     make_task,
     metered_native_config,
     shadow_config,
@@ -40,6 +41,7 @@ from shared.cost_store import CostStore
 from orchestrator.config import PsiAdmissionConfig
 from orchestrator.evals.configs import get_config_by_name
 from orchestrator.evals.live_fixture import live_stratum
+from orchestrator.evals.metrics import RoleUnderTest
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.run_store import CellChange, RunStore, ShadowCell, ShadowCellQuery
 from orchestrator.shadow_eval import (
@@ -757,6 +759,31 @@ async def test_a_planned_leg_one_opens_leg_two_on_the_candidate_plan(tmp_path, c
         if request.cell.shape is ShadowShape.ARCHITECT_CONSEQUENCE
     ]
     assert leg_two_request.plan == _CANDIDATE_PLAN
+
+
+@pytest.mark.asyncio
+async def test_a_subscription_architect_opens_no_leg_two(tmp_path, costs, caplog):
+    subscription_architect = dataclasses.replace(
+        glm_subscription_config(), name='glm-architect-endpoint', role=RoleUnderTest.ARCHITECT,
+    )
+    assert cost_basis_of(subscription_architect) is CostBasis.SUBSCRIPTION
+    rig = build_coordinator(
+        tmp_path, costs,
+        config=shadow_config(
+            shapes=[ShadowShape.ARCHITECT_CONSEQUENCE], candidates=[subscription_architect.name],
+        ),
+        candidates={subscription_architect.name: subscription_architect},
+    )
+    rig.runner.script(
+        ShadowShape.ARCHITECT, subscription_architect.name,
+        outcome=completed(plan=_CANDIDATE_PLAN, terminal_kind='planned', plan_steps=3),
+    )
+
+    with caplog.at_level(logging.WARNING, logger='orchestrator.shadow_eval'):
+        await _plan_entry(rig, make_task('5387'))
+
+    assert [cell.shape for cell in _cells(rig)] == [ShadowShape.ARCHITECT]
+    assert 'subscription' in caplog.text
 
 
 @pytest.mark.asyncio

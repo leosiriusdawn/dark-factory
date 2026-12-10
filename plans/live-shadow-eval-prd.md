@@ -318,7 +318,7 @@ question. `end-to-end` is the live confirm stage, opened only for a survivor can
      Claude pool. A cell's Claude-backed roles, such as its judge, still wait for the pool,
      as production's do.
    - **Waiting is not a timeout.** A cell's whole-run ceiling is no shorter than the cap-wait
-     sanity bound (`evals/shadow_runner.py::SHADOW_CELL_CEILING_MINUTES`), so a parked cell
+     sanity bound (`evals/shadow_cell.py::SHADOW_CELL_CEILING_MINUTES`), so a parked cell
      is never scored `timeout`. The real whole-run limit, an active-time stuck-catcher, is
      task 11768's.
 
@@ -980,6 +980,19 @@ for the reason vocabulary). Per-leaf capability→evidence bindings:
   > - **The consequence report line's `terminal_kind` split** is taken over the candidate's leg-1
   >   population, joined to leg 2 by `parent_cell_id`
   >   (`orchestrator/src/orchestrator/evals/shadow_report.py::_leg_one_terminal_kinds`).
+  >   Leg-1 cells that ended `cap_excluded`, `expired` or `failed` have no terminal kind and are
+  >   counted on the line as `leg_one_ended` (text: `leg1_<state>` in the `terminal_kind` column).
+  > - **The consequence line's incumbent cost columns are biased:** production's spend is taken
+  >   since leg 2 opened (`orchestrator/src/orchestrator/evals/shadow_report.py::_production_costs`),
+  >   a window fitted to the implementer shape, so it can omit production's early implementer spend
+  >   or include its architect spend. A follow-up (ticket `tkt_0RXZ8YE0BBTXKGRFYR5B6VAJ3C`) bounds
+  >   it by role or phase.
+  > - **A subscription-basis architect opens no leg 2:** leg 2 spends the incumbent's metered
+  >   dollars, which that line's cost basis would tag imputed
+  >   (`orchestrator/src/orchestrator/shadow_eval.py::ShadowCoordinator._maybe_open_leg_two`).
+  > - **With leg 2 enabled, leg 1 refuses a cell whose incumbent does not resolve** before any spend
+  >   (`orchestrator/src/orchestrator/evals/shadow_architect_runner.py::ArchitectShadowRunner.prepare`);
+  >   leg 2 still checks it at use.
 - **η — end-to-end shape** *(leaf, task **5391**)*. Through `run_end_to_end`, which already
   takes the two role configs separately, gated on `end_to_end_candidates`. **Signal:** a cell
   for a listed candidate runs both roles live and settles with `$/done` paired; an unlisted

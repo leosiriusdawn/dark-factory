@@ -46,6 +46,8 @@ _COLUMNS = (
 )
 # On a pair production landed, so production's side of the difference is usable.
 _PRODUCTION_USABLE_ON_A_PAIR = 1.0
+_UNSETTLED_ENDS = (ShadowCellState.CAP_EXCLUDED, ShadowCellState.EXPIRED, ShadowCellState.FAILED)
+_LEG_ONE_PREFIX = 'leg1_'
 
 
 class LineTag(StrEnum):
@@ -137,12 +139,20 @@ _Reading = _ScoredCell | MissingResult
 _FindCells = Callable[[ShadowShape], Sequence[ShadowCell]]
 
 
+_EndCounts = tuple[tuple[ShadowCellState, int], ...]
+
+
 @dataclass(frozen=True)
 class _KindSplit:
-    """A line's terminal_kind counts, and the population cells whose kind could not be read."""
+    """A line's terminal_kind counts, the population cells whose kind could not be read, and those that never settled.
+
+    ``leg_one_ended`` is a consequence line's leg-1 cells that ended without a
+    terminal kind; a line over its own cells counts those in its own columns.
+    """
 
     counts: tuple[tuple[str, int], ...] = ()
     missing: tuple[MissingResult, ...] = ()
+    leg_one_ended: _EndCounts = ()
 
 
 _KindSource = Callable[
@@ -161,6 +171,7 @@ class ReportLine:
     candidate_cost: CostPerUsable
     incumbent_cost: CostPerUsable
     terminal_kinds: tuple[tuple[str, int], ...]
+    leg_one_ended: _EndCounts
     result_missing: tuple[MissingResult, ...]
     n_min: int
 
@@ -197,6 +208,7 @@ class ReportLine:
             'candidate_cost': self.candidate_cost.to_dict(),
             'incumbent_cost': self.incumbent_cost.to_dict(),
             'terminal_kind': dict(self.terminal_kinds),
+            'leg_one_ended': {state.value: count for state, count in self.leg_one_ended},
             'tags': [tag.value for tag in self.tags],
             'result_missing': [gap.to_dict() for gap in self.result_missing],
         }
@@ -265,15 +277,20 @@ def _leg_one_terminal_kinds(
     """Each consequence line's split over its candidate's leg-1 architect cells.
 
     Leg 2 runs only on a plan, so its own results would hide every decline;
-    the leg-1 population keeps a declining candidate in view (INV-11).
+    the leg-1 population keeps a declining candidate in view (INV-11). A leg-1
+    cell that ended without settling has no terminal kind, so it is counted by
+    how it ended, keeping a candidate whose architect never finishes in view too.
     """
     leg_one = find(ShadowShape.ARCHITECT)
     _require_parents(cells, {cell.cell_id for cell in leg_one})
     kinds: defaultdict[LineKey, list[str]] = defaultdict(list)
     missing: defaultdict[LineKey, list[MissingResult]] = defaultdict(list)
+    ended: defaultdict[LineKey, Counter[ShadowCellState]] = defaultdict(Counter)
     for parent in leg_one:
         key = replace(LineKey.of(parent), shape=ShadowShape.ARCHITECT_CONSEQUENCE)
         found = kinds[key]
+        if parent.state in _UNSETTLED_ENDS:
+            ended[key][parent.state] += 1
         if parent.state is not ShadowCellState.SETTLED:
             continue
         read = _read_terminal_kind(parent)
@@ -282,9 +299,15 @@ def _leg_one_terminal_kinds(
         else:
             found.append(read)
     return {
-        key: _KindSplit(counts=_counted(found), missing=tuple(missing[key]))
+        key: _KindSplit(
+            counts=_counted(found), missing=tuple(missing[key]), leg_one_ended=_ends(ended[key]),
+        )
         for key, found in kinds.items()
     }
+
+
+def _ends(states: Counter[ShadowCellState]) -> _EndCounts:
+    return tuple((state, states[state]) for state in _UNSETTLED_ENDS if states[state])
 
 
 def _require_parents(leg_two: Iterable[ShadowCell], leg_one_ids: set[str]) -> None:
@@ -412,7 +435,13 @@ def _load_metrics(path: Path) -> tuple[EvalMetrics, dict[str, Any]]:
 async def _production_costs(
     db_path: Path, project_id: str, pairs: Sequence[ShadowCell],
 ) -> dict[str, float]:
-    """Production's spend on each pair's task after the cell opened, keyed by cell id."""
+    """Production's spend on each pair's task after the cell opened, keyed by cell id.
+
+    The window fits the implementer shape, which opens at production's
+    PLAN -> EXECUTE edge. A consequence leg 2 opens when its leg 1 finishes,
+    so on that line the figure can omit production's early implementer spend
+    or include its architect spend (ticket tkt_0RXZ8YE0BBTXKGRFYR5B6VAJ3C).
+    """
     if not pairs:
         return {}
     async with CostStore(db_path) as costs:
@@ -456,6 +485,7 @@ def _summarise_line(
         candidate_cost=_candidate_cost(key.cost_basis, pairs),
         incumbent_cost=_incumbent_cost([production_costs[p.cell.cell_id] for p in pairs]),
         terminal_kinds=split.counts,
+        leg_one_ended=split.leg_one_ended,
         result_missing=(*(r for r in read if isinstance(r, MissingResult)), *split.missing),
         n_min=n_min,
     )
@@ -519,7 +549,10 @@ def _row_cells(line: ReportLine) -> tuple[str, ...]:
         _dollars(line.incumbent_cost),
         _credits(line.candidate_cost),
         _credits(line.incumbent_cost),
-        _joined(f'{kind}:{count}' for kind, count in line.terminal_kinds),
+        _joined((
+            *(f'{kind}:{count}' for kind, count in line.terminal_kinds),
+            *(f'{_LEG_ONE_PREFIX}{state.value}:{count}' for state, count in line.leg_one_ended),
+        )),
         _joined(tag.value for tag in line.tags),
     )
 
