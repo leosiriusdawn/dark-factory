@@ -313,6 +313,7 @@ from fused_memory.services.consolidation_ops import (
     read_topic_closure,
 )
 from fused_memory.services.id_resolver import IdResolver, is_uuid_prefix
+from fused_memory.services.memory_metadata_policy import fold_fixable_topic
 from fused_memory.services.memory_service import (
     MemoryService,
     memory_not_found,
@@ -6732,6 +6733,9 @@ def create_mcp_server(
             return err
         if err := _known_project_gate(project_id):
             return err
+        # The write seam's own fold rule:
+        # services/memory_metadata_policy.py::fold_fixable_topic.
+        topic = fold_fixable_topic(topic, project_id=project_id, agent_id=agent_id)
         # RETURNED, never raised: `mcp_tool_errors` flattens an exception to
         # {'error', 'error_type'} and would drop the `hint` that tells the
         # caller how to fix the arguments.
