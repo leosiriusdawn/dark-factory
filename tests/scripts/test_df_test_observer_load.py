@@ -714,6 +714,38 @@ def test_a_stop_while_another_thread_loads_leaves_its_load_whole_and_no_local_ev
     assert set(_local_events_of_free_ids(code).values()) == {0}
 
 
+_REFERS_TO_ITS_OWN_BODY = '''\
+import sys
+import weakref
+
+from pkg import gate
+
+
+def kept_work():
+    return 14
+
+
+kept_work()
+gate.codes.append(weakref.ref(sys._getframe().f_code))
+'''
+
+
+def test_a_finished_load_keeps_its_functions_and_not_its_code(inner: pytest.Pytester) -> None:
+    """The import system drops a module's body once it has run; a load waiting for its take must not keep it."""
+    inner.makepyfile(**{'pkg/gate': _GATE, 'pkg/kept': _REFERS_TO_ITS_OWN_BODY})
+    gate = importlib.import_module('pkg.gate')
+    observer = df_test_observer.start(inner.path)
+    assert isinstance(observer, Observer)
+    try:
+        importlib.import_module('pkg.kept')
+        [body] = gate.codes
+        assert body() is None
+        kept = _the_load_of(observer.take_loads(), 'pkg/kept.py')
+    finally:
+        observer.stop()
+    assert ('pkg/kept.py', 'kept_work') in names(kept.functions)
+
+
 class _ArmingWith(Collector):
     def __init__(self, repo_root: Path, given: Observer | NotObserving) -> None:
         super().__init__(repo_root)

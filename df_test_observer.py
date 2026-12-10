@@ -226,7 +226,7 @@ class Observer:
     def take_loads(self) -> tuple[LoadRecord, ...]:
         """Every load finished since the last take, in the order they finished. It reads each
         first-party module's file to name its content, so it is called between tests (I14)."""
-        return tuple(self._freeze_load(load) for load in self._loads.take())
+        return tuple(self._load_record(load) for load in self._loads.take())
 
     def stop(self) -> None:
         """Release the tool id, its callbacks and the local events it set; a second stop does nothing.
@@ -376,8 +376,9 @@ class Observer:
         load = self._loads.innermost()
         if load is None or load.code is not code:
             return
+        finished = _FinishedLoad(load.owner, load.triggered_in, self._functions(load.codes), tuple(load.accesses))
         with self._arming:
-            self._loads.end()
+            self._loads.end(finished)
             if self._armed:
                 self._change_local_events(code, remove=self._load_end)
         self._monitoring.restart_events()
@@ -448,11 +449,11 @@ class Observer:
     def _repo_path(self, file: object) -> str | None:
         return self._first_party.repo_path(file) if isinstance(file, str) else None
 
-    def _freeze_load(self, load: _Load) -> LoadRecord:
+    def _load_record(self, load: _FinishedLoad) -> LoadRecord:
         owner = load.owner
         if isinstance(owner, _FirstPartyFile):
             owner = ModuleOwner(owner.path, _blob_id(owner.filename))
-        return LoadRecord(owner, load.triggered_in, self._worker, self._functions(load.codes), tuple(load.accesses))
+        return LoadRecord(owner, load.triggered_in, self._worker, load.functions, load.accesses)
 
     def _functions(self, codes: _Codes) -> frozenset[FunctionId]:
         named = (self._first_party.function(code) for code in codes.copy().values())
@@ -508,13 +509,24 @@ class _Load:
     accesses: list[LoadAccess] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class _FinishedLoad:
+    """A load whose body returned or unwound, its functions named and its codes let go; only
+    its first-party file's content is left to name."""
+
+    owner: _FirstPartyFile | PackageOwner
+    triggered_in: str
+    functions: frozenset[FunctionId]
+    accesses: tuple[LoadAccess, ...]
+
+
 class _Loads:
     """Which load, if any, the calling thread's work belongs to: the loads open on each thread,
     innermost last, and those finished since the last take, in the order they finished."""
 
     def __init__(self) -> None:
         self._open: dict[int, list[_Load]] = {}
-        self._finished: list[_Load] = []
+        self._finished: list[_FinishedLoad] = []
 
     def innermost(self) -> _Load | None:
         stack = self._open.get(threading.get_ident())
@@ -523,15 +535,16 @@ class _Loads:
     def push(self, load: _Load) -> None:
         self._open.setdefault(threading.get_ident(), []).append(load)
 
-    def end(self) -> None:
-        """Ends this thread's innermost load."""
+    def end(self, finished: _FinishedLoad) -> None:
+        """Ends this thread's innermost load, which *finished* stands for from now on."""
         thread = threading.get_ident()
         stack = self._open[thread]
-        self._finished.append(stack.pop())
+        stack.pop()
         if not stack:
             del self._open[thread]
+        self._finished.append(finished)
 
-    def take(self) -> list[_Load]:
+    def take(self) -> list[_FinishedLoad]:
         finished, self._finished = self._finished, []
         return finished
 
