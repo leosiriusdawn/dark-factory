@@ -543,7 +543,8 @@ async def run_architect_eval(
 
     The cell's config is built once, by *profile*'s builder (``None``: the
     corpus profile), before a worktree is cut, so a builder's refusal stops
-    the cell before anything is spent. A plan-only cell runs no task gate, so
+    the cell before anything is spent; an unaddressable label is refused
+    before the builder runs. A plan-only cell runs no task gate, so
     the profile's ``task_gate`` is unused.
     """
     if store is not None and deps is not None:
@@ -553,6 +554,7 @@ async def run_architect_eval(
         )
     cell_profile = profile or _corpus_profile()
     task = load_task(task_path)
+    _require_addressable(task['id'], config.name)
     orch_config = cell_profile.orch_config_builder(
         config, task, base_config, memory_endpoint=memory_endpoint,
     )
@@ -589,6 +591,15 @@ async def run_architect_eval(
     deps.store.save(result)
     log_architect_cell(label, scoring, metrics, wall_clock_ms)
     return result
+
+
+_UNASSIGNED_RUN_ID = 'unassigned'
+"""A well-formed run id standing in for the one a worktree has not yet been cut for."""
+
+
+def _require_addressable(task_id: str, label: str) -> None:
+    """Raise ValueError unless a cell of *task_id* labelled *label* would be addressable."""
+    CellName(task_id, label, _UNASSIGNED_RUN_ID)
 
 
 async def run_end_to_end(
