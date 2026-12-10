@@ -860,24 +860,27 @@ def _render_self_corrections(items: list[dict[str, Any]]) -> list[str]:
 
 def _render_retry_loops(items: list[dict[str, Any]]) -> list[str]:
     """Render each retry group, annotating it with how many of its calls
-    ended in a DESIGNED outcome (census 2026-08-26 R1, task 4751).
+    ended in a DESIGNED outcome (census 2026-08-26 R1, task 4751) and, when
+    the repeated calls got different answers, how many distinct results
+    they returned (task 5968) -- the fact that tells a re-read that
+    observed change from an unchanged retry.
 
     Two contracts this locks:
 
-    * A group with ZERO designed results takes an explicit early branch
-      (``if not designed: ... continue``) that emits the pre-4751 f-string
-      verbatim -- byte-identity is a contract, not an accident of an
+    * A group with ZERO designed results and fewer than two distinct
+      results takes an explicit early branch that emits the pre-4751
+      f-string verbatim -- byte-identity is a contract, not an accident of an
       annotation that happens to render empty, and spelling it as its own
       branch is what makes "genuine retry storms are untouched" a testable
       literal-f-string assertion rather than a claim about interpolation.
-    * The annotation sits to the LEFT of the stable ``": {signature}"``
+    * Both annotations sit to the LEFT of the stable ``": {signature}"``
       terminator, so :func:`_cap_item` byte-truncates the signature first
       and leaves the annotation legible -- exactly the reason
       :func:`_exit_marker` promotes an exit code out of raw prose. The
       groups that most need explaining are the ones with the longest
       commands, i.e. precisely those the cap would otherwise eat.
 
-    The count is always rendered ALONGSIDE the group's full ``count``,
+    Each count is always rendered ALONGSIDE the group's full ``count``,
     never in place of it: the annotation explains churn, it never hides
     how much churn there was. Each distinct ``(exit_code, label)`` pair is
     then named with the SAME ``[exit N] [label]`` spelling
@@ -888,18 +891,20 @@ def _render_retry_loops(items: list[dict[str, Any]]) -> list[str]:
     lines = []
     for item in items:
         designed = item['designed_outcome_count']
-        if not designed:
+        distinct = item['distinct_result_count']
+        if not designed and distinct < 2:
             lines.append(f"- {item['tool']} x{item['count']}: {item['signature']}")
             continue
-        rules = ', '.join(
-            f'{_exit_marker(code)}[{label}]'
-            for code, label in item['designed_outcomes']
-        )
-        lines.append(
-            f"- {item['tool']} x{item['count']}"
-            f' ({designed} designed-outcome results: {rules})'
-            f": {item['signature']}"
-        )
+        line = f"- {item['tool']} x{item['count']}"
+        if designed:
+            rules = ', '.join(
+                f'{_exit_marker(code)}[{label}]'
+                for code, label in item['designed_outcomes']
+            )
+            line += f' ({designed} designed-outcome results: {rules})'
+        if distinct >= 2:
+            line += f' ({distinct} distinct results)'
+        lines.append(f"{line}: {item['signature']}")
     return lines
 
 
