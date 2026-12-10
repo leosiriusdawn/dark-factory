@@ -41,7 +41,6 @@ from _fake_systemd_scopes import fake_scope_systemd as fake_scope_systemd
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
 from _task_verify_fixtures import seed_verify_repo, task_verify_spec
 from _verify_task_cli import (
-    FAKE_PGID,
     fake_dispatch_seams,
     invoke_cancel_verify,
     invoke_verify_task,
@@ -194,11 +193,13 @@ class TestARunThatCannotStartLeavesNothingBehind:
     ) -> None:
         repo, head_sha = verify_repo
         config = use_host_config(monkeypatch, repo)
+        fake_dispatch_seams(monkeypatch)
+        records_open_when_the_watchdog_failed: list[int] = []
 
         def unstartable_watchdog(*args: object, **kwargs: object) -> None:
+            records_open_when_the_watchdog_failed.append(len(_records(config)))
             raise RuntimeError("can't start new thread")
 
-        monkeypatch.setattr(cli_module, 'start_own_process_group', lambda: FAKE_PGID)
         monkeypatch.setattr(cli_module, 'start_stdin_watchdog', unstartable_watchdog)
 
         r = _invoke_verify_task(tmp_path, head_sha, 'true', '--request-id', 'req-no-watchdog')
@@ -208,6 +209,7 @@ class TestARunThatCannotStartLeavesNothingBehind:
         assert "Error: can't start new thread" in r.stderr, r.stderr
         worktree_base = GitOps(config.git, repo).worktree_base
         assert not pgid_file(worktree_base, 'req-no-watchdog').exists()
+        assert records_open_when_the_watchdog_failed == [1]
         assert _records(config) == []
 
 
