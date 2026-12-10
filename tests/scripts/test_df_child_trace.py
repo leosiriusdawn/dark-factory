@@ -9,12 +9,30 @@ test_df_child_trace_host.py.
 """
 from __future__ import annotations
 
-from pathlib import PurePosixPath
+import os
+import subprocess
+import sys
+from collections.abc import Callable
+from pathlib import Path, PurePosixPath
+from types import CodeType, FrameType
 
 import pytest
 
 from df_access_classes import Connection, PathAccess, PathAccessKind, UnixSocket
-from df_child_trace import ParsedTrace, parse_trace
+from df_child_trace import (
+    LOCK_ENV,
+    STRACE_OPTIONS,
+    NotTracing,
+    ParsedTrace,
+    Sink,
+    StartedChild,
+    TracePaths,
+    Tracer,
+    UntracedChild,
+    install,
+    parse_trace,
+    wrapped_spawn,
+)
 
 pytestmark = pytest.mark.medium
 
@@ -356,3 +374,232 @@ def test_each_access_of_a_program_appears_once_in_first_seen_order() -> None:
     assert cat.index(PathAccess(REPO / 'data.txt', READ, True)) < cat.index(
         PathAccess(REPO / 'sub/missing.txt', READ, False))
     assert parsed.accesses[0] == (PathAccess(P('/bin/sh'), READ, True), None)
+
+
+STRACE = Path('/usr/bin/strace')
+
+
+def _tracer(tmp_path: Path) -> Tracer:
+    return Tracer(strace=STRACE, shim=tmp_path / 'shim.so')
+
+
+def _trace_paths(tmp_path: Path) -> TracePaths:
+    return TracePaths(trace=tmp_path / 'c.st', lock=tmp_path / 'c.st.lock')
+
+
+def _file(path: Path, *, mode: int = 0o755, text: str = '#!/bin/sh\necho ran\n') -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding='utf-8')
+    path.chmod(mode)
+    return path
+
+
+def _expected_prefix(trace: TracePaths, preload: bytes, argv0: bytes) -> list[bytes]:
+    return [
+        bytes(STRACE), *(os.fsencode(option) for option in STRACE_OPTIONS), b'-o', bytes(trace.trace),
+        b'-E', preload, b'-E', LOCK_ENV.encode(), b'--argv0', argv0, b'--',
+    ]
+
+
+def _env(env_list: list[bytes]) -> dict[bytes, bytes]:
+    return dict(entry.partition(b'=')[::2] for entry in env_list)
+
+
+class TestWrappedSpawn:
+    def test_the_child_runs_under_strace_with_its_own_argv0_and_the_first_resolving_candidate(
+        self, tmp_path: Path,
+    ) -> None:
+        program = _file(tmp_path / 'bin2' / 'prog')
+        trace = _trace_paths(tmp_path)
+        candidates = (os.fsencode(tmp_path / 'bin1' / 'prog'), os.fsencode(program))
+
+        wrapped = wrapped_spawn(['prog', 'x', 'y'], candidates, None, [b'A=1', b'LD_PRELOAD=/old.so'],
+                                _tracer(tmp_path), trace)
+
+        assert wrapped is not None
+        args, executable_list, env_list = wrapped
+        assert args == [*_expected_prefix(trace, b'LD_PRELOAD=/old.so', b'prog'), os.fsencode(program), b'x', b'y']
+        assert executable_list == (bytes(STRACE),)
+        assert _env(env_list) == {
+            b'A': b'1', b'LD_PRELOAD': bytes(tmp_path / 'shim.so'), LOCK_ENV.encode(): bytes(trace.lock),
+        }
+
+    def test_a_child_without_its_own_preload_has_it_unset_for_the_target(self, tmp_path: Path) -> None:
+        program = _file(tmp_path / 'prog')
+        trace = _trace_paths(tmp_path)
+
+        wrapped = wrapped_spawn([b'prog'], (os.fsencode(program),), None, [b'B=2', f'{LOCK_ENV}=/stale'.encode()],
+                                _tracer(tmp_path), trace)
+
+        assert wrapped is not None
+        args, _, env_list = wrapped
+        assert args == [*_expected_prefix(trace, b'LD_PRELOAD', b'prog'), os.fsencode(program)]
+        assert _env(env_list)[LOCK_ENV.encode()] == bytes(trace.lock)
+        assert [entry for entry in env_list if entry.startswith(LOCK_ENV.encode())] == [
+            LOCK_ENV.encode() + b'=' + bytes(trace.lock),
+        ]
+
+    def test_a_relative_candidate_resolves_at_the_childs_directory_and_runs_from_there(self, tmp_path: Path) -> None:
+        _file(tmp_path / 'work' / 'prog')
+        _file(tmp_path / 'work' / 'sub' / 'tool')
+
+        bare = wrapped_spawn(['prog'], (b'prog',), str(tmp_path / 'work'), [], _tracer(tmp_path), _trace_paths(tmp_path))
+        nested = wrapped_spawn(['tool'], (b'sub/tool',), os.fsencode(tmp_path / 'work'), [], _tracer(tmp_path),
+                               _trace_paths(tmp_path))
+
+        assert bare is not None and bare[0][-1] == b'./prog'
+        assert nested is not None and nested[0][-1] == b'sub/tool'
+
+    def test_without_an_env_list_the_child_inherits_this_process_environment(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv('DF_CHILD_TRACE_PROBE', 'inherited')
+        program = _file(tmp_path / 'prog')
+
+        wrapped = wrapped_spawn(['prog'], (os.fsencode(program),), None, None, _tracer(tmp_path), _trace_paths(tmp_path))
+
+        assert wrapped is not None
+        assert _env(wrapped[2])[b'DF_CHILD_TRACE_PROBE'] == b'inherited'
+
+    @pytest.mark.parametrize('shape', ['missing', 'not-executable', 'directory'])
+    def test_no_resolving_candidate_leaves_the_spawn_unwrapped(self, tmp_path: Path, shape: str) -> None:
+        candidate = tmp_path / 'prog'
+        if shape == 'not-executable':
+            _file(candidate, mode=0o644)
+        elif shape == 'directory':
+            candidate.mkdir(mode=0o755)
+
+        assert wrapped_spawn(['prog'], (os.fsencode(candidate),), None, [], _tracer(tmp_path),
+                             _trace_paths(tmp_path)) is None
+
+
+Claimed = list[tuple[FrameType | None, object]]
+
+
+def _claiming(claimed: Claimed, *, takes: bool = True) -> Callable[[FrameType | None], Sink | None]:
+    def claim(frame: FrameType | None) -> Sink | None:
+        if not takes:
+            claimed.append((frame, None))
+            return None
+        return lambda child: claimed.append((frame, child))
+    return claim
+
+
+def _on_stack(frame: FrameType | None, code: CodeType) -> bool:
+    while frame is not None:
+        if frame.f_code is code:
+            return True
+        frame = frame.f_back
+    return False
+
+
+class TestHook:
+    def test_an_untraced_install_hands_each_child_with_its_reason_and_changes_nothing_of_it(
+        self, tmp_path: Path,
+    ) -> None:
+        script = _file(tmp_path / 'run.sh', text='#!/bin/sh\necho "ran $1"\nexit 3\n')
+        claimed: Claimed = []
+        uninstall = install(NotTracing('why'), _claiming(claimed))
+        try:
+            completed = subprocess.run([str(script), 'it'], capture_output=True, check=False)
+        finally:
+            uninstall()
+
+        assert (completed.returncode, completed.stdout) == (3, b'ran it\n')
+        [(frame, child)] = claimed
+        assert child == UntracedChild(command=(str(script), 'it'), reason='why')
+        assert _on_stack(frame, sys._getframe().f_code)
+
+    def test_a_claim_that_returns_no_sink_records_nothing(self, tmp_path: Path) -> None:
+        script = _file(tmp_path / 'run.sh')
+        claimed: Claimed = []
+        uninstall = install(NotTracing('why'), _claiming(claimed, takes=False))
+        try:
+            completed = subprocess.run([str(script)], capture_output=True, check=True)
+        finally:
+            uninstall()
+
+        assert completed.stdout == b'ran\n'
+        assert [child for _, child in claimed] == [None]
+
+    def test_a_popen_that_keeps_its_descriptors_still_reaches_the_hook(self, tmp_path: Path) -> None:
+        script = _file(tmp_path / 'run.sh')
+        claimed: Claimed = []
+        uninstall = install(NotTracing('why'), _claiming(claimed))
+        try:
+            with subprocess.Popen([str(script)], close_fds=False, stdout=subprocess.DEVNULL) as process:
+                process.wait()
+        finally:
+            uninstall()
+
+        assert [child for _, child in claimed] == [UntracedChild((str(script),), 'why')]
+
+    def test_the_newest_claiming_install_takes_the_child_and_an_older_one_hears_nothing(self, tmp_path: Path) -> None:
+        script = _file(tmp_path / 'run.sh')
+        older: Claimed = []
+        newer: Claimed = []
+        uninstall_older = install(NotTracing('older'), _claiming(older))
+        uninstall_newer = install(NotTracing('newer'), _claiming(newer))
+        try:
+            subprocess.run([str(script)], capture_output=True, check=True)
+        finally:
+            uninstall_newer()
+            uninstall_older()
+
+        assert [child for _, child in newer] == [UntracedChild((str(script),), 'newer')]
+        assert older == []
+
+    def test_after_every_uninstall_a_spawn_reaches_no_claim_and_runs_as_before(self, tmp_path: Path) -> None:
+        script = _file(tmp_path / 'run.sh')
+        claimed: Claimed = []
+        install(NotTracing('one'), _claiming(claimed))()
+        uninstall_a = install(NotTracing('a'), _claiming(claimed))
+        uninstall_b = install(NotTracing('b'), _claiming(claimed))
+        uninstall_a()
+        uninstall_b()
+
+        with subprocess.Popen([str(script)], close_fds=False, stdout=subprocess.PIPE) as process:
+            output, _ = process.communicate()
+
+        assert (process.returncode, output) == (0, b'ran\n')
+        assert claimed == []
+
+    def test_a_traced_install_hands_a_started_child_after_the_spawn_with_its_trace_paths(
+        self, tmp_path: Path,
+    ) -> None:
+        fake_strace = _file(tmp_path / 'fake-strace', text=(
+            '#!/bin/sh\n'
+            'echo "$LD_PRELOAD|$DF_CHILD_TRACE_LOCK" > "$(dirname "$0")/fake-strace.env"\n'
+            'unset LD_PRELOAD DF_CHILD_TRACE_LOCK\n'
+            'while [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n'
+        ))
+        _file(tmp_path / 'work' / 'run.sh', text='#!/bin/sh\necho "ran in $(pwd)"\n')
+        claimed: Claimed = []
+        uninstall = install(Tracer(strace=fake_strace, shim=tmp_path / 'shim.so'), _claiming(claimed))
+        try:
+            completed = subprocess.run(['./run.sh'], cwd=tmp_path / 'work', capture_output=True, check=True,
+                                       env={**os.environ, 'OLDPWD': '/somewhere/before'})
+        finally:
+            uninstall()
+
+        assert completed.stdout == f'ran in {tmp_path / "work"}\n'.encode()
+        [(_, child)] = claimed
+        assert isinstance(child, StartedChild)
+        assert (child.command, child.root_cwd, child.oldpwd) == (
+            ('./run.sh',), PurePosixPath(tmp_path / 'work'), PurePosixPath('/somewhere/before'),
+        )
+        assert child.trace.lock == child.trace.trace.with_name(child.trace.trace.name + '.lock')
+        assert child.trace.trace.suffix == '.st'
+        assert (tmp_path / 'fake-strace.env').read_text(encoding='utf-8') == f'{tmp_path / "shim.so"}|{child.trace.lock}\n'
+        assert not child.trace.trace.parent.exists()
+
+    def test_a_spawn_that_raises_hands_nothing(self, tmp_path: Path) -> None:
+        claimed: Claimed = []
+        uninstall = install(NotTracing('why'), _claiming(claimed))
+        try:
+            with pytest.raises(FileNotFoundError):
+                subprocess.run([str(tmp_path / 'missing')], check=False)
+        finally:
+            uninstall()
+
+        assert claimed == []
