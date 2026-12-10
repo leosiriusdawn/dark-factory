@@ -13,13 +13,14 @@ import json
 import os
 import subprocess
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
 import fake_busctl
 import pytest
 import systemd_unit_environment as sue
 import verify_command_invariants as vci
+from shared.testing_own_time import run_on_own_time
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -32,6 +33,7 @@ UNIT = 'example.service'
 UNIT_PATH = '/fake/unit/0'
 MANAGER_PATH_VALUE = '/home/u/.local/bin:/usr/bin'
 START_MICROSECONDS = 1_700_000_000_000_000
+FAKE_BUSCTL_OWN_TIME_BUDGET_SECS = 10.0
 
 WriteWorld = Callable[[dict[str, object]], Path]
 SpawnLive = Callable[[dict[str, str]], int]
@@ -86,6 +88,10 @@ def _world(unit: dict[str, object], manager_path: str = MANAGER_PATH_VALUE) -> d
     }
 
 
+def _on_own_time(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    return run_on_own_time(argv, budget=FAKE_BUSCTL_OWN_TIME_BUDGET_SECS)
+
+
 def _variable_block(stdout: str, name: str) -> str:
     lines = stdout.splitlines()
     start = lines.index(name)
@@ -101,7 +107,7 @@ def test_boot_time_unit_whose_process_predates_the_manager_path_is_drifted(
     pid = live_process({'PATH': '/usr/bin'})
     busctl_world(_world({'MainPID': pid, 'ExecMainStartTimestamp': START_MICROSECONDS}))
 
-    report = sue.inspect_unit(UNIT).variable('PATH')
+    report = sue.inspect_unit(UNIT, run_busctl=_on_own_time).variable('PATH')
 
     assert report.manager_value == MANAGER_PATH_VALUE
     assert report.unit_value is None
@@ -109,7 +115,7 @@ def test_boot_time_unit_whose_process_predates_the_manager_path_is_drifted(
     assert report.live_value == '/usr/bin'
     assert report.verdict is sue.Verdict.DRIFTED
 
-    assert sue.main([UNIT]) == 0
+    assert sue.main([UNIT], run_busctl=_on_own_time) == 0
     stdout = capsys.readouterr().out
     assert UNIT in stdout
     assert str(pid) in stdout
@@ -128,7 +134,7 @@ def test_unit_environment_overrides_the_manager_block(
         _world({'Environment': ['PATH=/pinned/bin', 'LANG=C'], 'MainPID': pid})
     )
 
-    report = sue.inspect_unit(UNIT).variable('PATH')
+    report = sue.inspect_unit(UNIT, run_busctl=_on_own_time).variable('PATH')
 
     assert report.manager_value == MANAGER_PATH_VALUE
     assert report.unit_value == '/pinned/bin'
@@ -145,11 +151,11 @@ def test_values_containing_equals_signs_survive_every_layer(
     pid = live_process({'PATH': MANAGER_PATH_VALUE, 'FOO': 'a=b'})
     busctl_world(_world({'Environment': ['FOO=a=b'], 'MainPID': pid}))
 
-    report = sue.inspect_unit(UNIT).variable('FOO')
+    report = sue.inspect_unit(UNIT, run_busctl=_on_own_time).variable('FOO')
     assert (report.restart, report.live_value) == (sue.RestartValue('a=b'), 'a=b')
     assert report.verdict is sue.Verdict.MATCHES
 
-    assert sue.main([UNIT, '--var', 'PATH', '--var', 'FOO']) == 0
+    assert sue.main([UNIT, '--var', 'PATH', '--var', 'FOO'], run_busctl=_on_own_time) == 0
     stdout = capsys.readouterr().out
     assert 'MATCHES' in _variable_block(stdout, 'PATH')
     foo_block = _variable_block(stdout, 'FOO')
@@ -181,13 +187,13 @@ def test_a_unit_with_no_main_pid_is_not_running_and_proc_is_never_read(
     empty_proc = tmp_path / 'empty-proc'
     empty_proc.mkdir()
 
-    report = sue.inspect_unit(UNIT, proc_root=empty_proc).variable('PATH')
+    report = sue.inspect_unit(UNIT, proc_root=empty_proc, run_busctl=_on_own_time).variable('PATH')
 
     assert report.verdict is sue.Verdict.NOT_RUNNING
     assert report.live_value is None
     assert report.restart == sue.RestartValue('/pinned/bin')
 
-    assert sue.main([UNIT]) == 0
+    assert sue.main([UNIT], run_busctl=_on_own_time) == 0
     stdout = capsys.readouterr().out
     block = _variable_block(stdout, 'PATH')
     assert MANAGER_PATH_VALUE in block
@@ -222,7 +228,7 @@ def test_unmodelled_environment_inputs_make_every_variable_indeterminate(
         _world({'Environment': ['PATH=/pinned/bin'], 'MainPID': pid, **unmodelled})
     )
 
-    env = sue.inspect_unit(UNIT)
+    env = sue.inspect_unit(UNIT, run_busctl=_on_own_time)
 
     for name, live_value in (('PATH', '/pinned/bin'), ('LANG', 'C.UTF-8')):
         report = env.variable(name)
@@ -230,7 +236,7 @@ def test_unmodelled_environment_inputs_make_every_variable_indeterminate(
         assert report.verdict is sue.Verdict.INDETERMINATE, name
         assert report.live_value == live_value, name
 
-    assert sue.main([UNIT, '--var', 'PATH', '--var', 'LANG']) == 0
+    assert sue.main([UNIT, '--var', 'PATH', '--var', 'LANG'], run_busctl=_on_own_time) == 0
     stdout = capsys.readouterr().out
     assert named in stdout
     assert 'INDETERMINATE' in _variable_block(stdout, 'PATH')
@@ -242,7 +248,7 @@ def test_not_running_is_decided_before_unmodelled_inputs(busctl_world: WriteWorl
         _world({'MainPID': 0, 'EnvironmentFiles': [['/etc/example.env', False]]})
     )
 
-    env = sue.inspect_unit(UNIT)
+    env = sue.inspect_unit(UNIT, run_busctl=_on_own_time)
     report = env.variable('PATH')
 
     assert report.verdict is sue.Verdict.NOT_RUNNING
@@ -265,7 +271,7 @@ def test_variables_systemd_sets_at_spawn_are_not_compared_against_any_layer(
     )
     busctl_world(_world({'MainPID': pid}))
 
-    env = sue.inspect_unit(UNIT)
+    env = sue.inspect_unit(UNIT, run_busctl=_on_own_time)
 
     for name, live_value in (('INVOCATION_ID', 'abc123'), ('JOURNAL_STREAM', '8:4242')):
         report = env.variable(name)
@@ -273,7 +279,8 @@ def test_variables_systemd_sets_at_spawn_are_not_compared_against_any_layer(
         assert report.verdict is sue.Verdict.SET_AT_SPAWN, name
         assert report.live_value == live_value, name
 
-    assert sue.main([UNIT, '--var', 'INVOCATION_ID', '--var', 'JOURNAL_STREAM']) == 0
+    argv = [UNIT, '--var', 'INVOCATION_ID', '--var', 'JOURNAL_STREAM']
+    assert sue.main(argv, run_busctl=_on_own_time) == 0
     stdout = capsys.readouterr().out
     for name in ('INVOCATION_ID', 'JOURNAL_STREAM'):
         block = _variable_block(stdout, name)
@@ -287,7 +294,7 @@ def test_a_unit_environment_assignment_overrides_a_variable_systemd_sets_at_spaw
     pid = live_process({'PATH': MANAGER_PATH_VALUE, 'NOTIFY_SOCKET': '/run/pinned'})
     busctl_world(_world({'Environment': ['NOTIFY_SOCKET=/run/pinned'], 'MainPID': pid}))
 
-    report = sue.inspect_unit(UNIT).variable('NOTIFY_SOCKET')
+    report = sue.inspect_unit(UNIT, run_busctl=_on_own_time).variable('NOTIFY_SOCKET')
 
     assert report.restart == sue.RestartValue('/run/pinned')
     assert report.verdict is sue.Verdict.MATCHES
@@ -299,7 +306,7 @@ def test_a_live_process_without_a_start_timestamp_says_its_start_time_is_unknown
     pid = live_process({'PATH': MANAGER_PATH_VALUE})
     busctl_world(_world({'MainPID': pid}))
 
-    env = sue.inspect_unit(UNIT)
+    env = sue.inspect_unit(UNIT, run_busctl=_on_own_time)
 
     assert isinstance(env.live, sue.LiveEnviron)
     assert env.live.started_at is None
@@ -314,7 +321,7 @@ def test_a_byte_that_is_not_utf8_is_shown_escaped_rather_than_crashing_the_repor
     pid = live_process({'PATH': MANAGER_PATH_VALUE, 'ODD': 'a\udcffb'})
     busctl_world(_world({'MainPID': pid}))
 
-    assert sue.main([UNIT, '--var', 'ODD']) == 0
+    assert sue.main([UNIT, '--var', 'ODD'], run_busctl=_on_own_time) == 0
     block = _variable_block(capsys.readouterr().out, 'ODD')
     assert any(line.rstrip().endswith(r' a\xffb') for line in block.splitlines())
     assert 'DRIFTED' in block
@@ -329,7 +336,7 @@ def test_a_live_environ_that_reads_empty_is_unreadable_not_an_empty_environment(
     environ.parent.mkdir(parents=True)
     environ.write_bytes(b'')
 
-    env = sue.inspect_unit(UNIT, proc_root=proc_root)
+    env = sue.inspect_unit(UNIT, proc_root=proc_root, run_busctl=_on_own_time)
 
     assert isinstance(env.live, sue.LiveEnvironEmpty)
     assert (env.live.pid, env.live.path) == (4242, environ)
@@ -355,7 +362,7 @@ def test_an_unreadable_live_environ_is_reported_not_raised(
     environ.chmod(0o000)
     request.addfinalizer(lambda: environ.chmod(0o600))
 
-    env = sue.inspect_unit(UNIT, proc_root=proc_root)
+    env = sue.inspect_unit(UNIT, proc_root=proc_root, run_busctl=_on_own_time)
 
     for name in ('PATH', 'LANG'):
         report = env.variable(name)
@@ -378,7 +385,7 @@ def test_a_main_pid_that_has_exited_is_unreadable_through_the_real_proc(
     exited.wait()
     busctl_world(_world({'Environment': ['PATH=/pinned/bin'], 'MainPID': exited.pid}))
 
-    assert sue.main([UNIT]) == sue.EXIT_LIVE_UNREADABLE
+    assert sue.main([UNIT], run_busctl=_on_own_time) == sue.EXIT_LIVE_UNREADABLE
     stdout = capsys.readouterr().out
     block = _variable_block(stdout, 'PATH')
     assert MANAGER_PATH_VALUE in block
@@ -393,7 +400,7 @@ def test_a_complete_report_exits_ok(
     pid = live_process({'PATH': '/pinned/bin'})
     busctl_world(_world({'Environment': ['PATH=/pinned/bin'], 'MainPID': pid}))
 
-    env = sue.inspect_unit(UNIT)
+    env = sue.inspect_unit(UNIT, run_busctl=_on_own_time)
 
     assert env.variable('PATH').verdict is sue.Verdict.MATCHES
     assert sue.exit_status(env) == sue.EXIT_OK
@@ -405,7 +412,7 @@ def test_a_bus_error_prints_no_half_report(
     bus_error = 'Failed to connect to bus: No medium found'
     busctl_world({**_world({}), 'bus_error': bus_error})
 
-    assert sue.main([UNIT]) == sue.EXIT_SYSTEMD_UNANSWERED
+    assert sue.main([UNIT], run_busctl=_on_own_time) == sue.EXIT_SYSTEMD_UNANSWERED
     captured = capsys.readouterr()
     assert captured.out == ''
     assert 'busctl --user --json=short' in captured.err
@@ -432,25 +439,64 @@ def test_a_unit_that_is_not_loaded_is_refused(
     missing = 'missing.service'
 
     with pytest.raises(sue.UnitNotLoaded) as excinfo:
-        sue.inspect_unit(missing)
+        sue.inspect_unit(missing, run_busctl=_on_own_time)
     assert (excinfo.value.unit, excinfo.value.load_state) == (missing, 'not-found')
 
-    assert sue.main([missing]) == sue.EXIT_SYSTEMD_UNANSWERED
+    assert sue.main([missing], run_busctl=_on_own_time) == sue.EXIT_SYSTEMD_UNANSWERED
     captured = capsys.readouterr()
     assert captured.out == ''
     assert missing in captured.err
     assert 'not-found' in captured.err
 
 
+@pytest.mark.timing(reason='the wall-clock busctl deadline expiring is the behaviour under test')
 def test_a_busctl_wedged_past_the_timeout_is_systemd_unanswered(
     busctl_world: WriteWorld,
 ) -> None:
     busctl_world({**_world({}), 'hang_secs': 5})
 
     with pytest.raises(sue.SystemdUnanswered) as excinfo:
-        sue.inspect_unit(UNIT, timeout_secs=0.5)
+        sue.inspect_unit(UNIT, run_busctl=sue.WallClockDeadline(0.5))
     assert 'timed out' in excinfo.value.detail
     assert '0.5' in excinfo.value.detail
+
+
+def test_an_injected_runner_answers_every_busctl_call(
+    busctl_world: WriteWorld,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    busctl_world(_world({'Environment': ['PATH=/pinned/bin'], 'MainPID': 0}))
+    fake_path = fake_busctl.install(tmp_path / 'runner-bin')
+    empty_bin = tmp_path / 'empty-bin'
+    empty_bin.mkdir()
+    monkeypatch.setenv('PATH', str(empty_bin))
+    seen: list[tuple[str, ...]] = []
+
+    def runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        seen.append(tuple(argv))
+        return _on_own_time([str(fake_path), *argv[1:]])
+
+    report = sue.inspect_unit(UNIT, run_busctl=runner).variable('PATH')
+    assert report.verdict is sue.Verdict.NOT_RUNNING
+
+    assert sue.main([UNIT], run_busctl=runner) == 0
+    assert 'NOT_RUNNING' in _variable_block(capsys.readouterr().out, 'PATH')
+    assert seen
+    assert all(argv[:3] == ('busctl', '--user', '--json=short') for argv in seen)
+
+
+def test_a_runner_that_gives_up_is_systemd_unanswered() -> None:
+    gave_up = TimeoutError('gave up')
+
+    def runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        raise gave_up
+
+    with pytest.raises(sue.SystemdUnanswered) as excinfo:
+        sue.inspect_unit(UNIT, run_busctl=runner)
+    assert excinfo.value.__cause__ is gave_up
+    assert excinfo.value.detail == str(gave_up)
 
 
 @pytest.mark.parametrize(
@@ -464,7 +510,7 @@ def test_a_malformed_reply_is_systemd_unanswered(
     busctl_world({**_world({}), 'garbage_stdout': garbage_stdout})
 
     with pytest.raises(sue.SystemdUnanswered) as excinfo:
-        sue.inspect_unit(UNIT)
+        sue.inspect_unit(UNIT, run_busctl=_on_own_time)
     assert garbage_stdout in excinfo.value.detail
 
 
