@@ -180,8 +180,8 @@ async def _run_unscoped_typechecks(
             # Collect bounded detail from the FIRST failing subproject only
             # (matches PostMergePyrightResult.detail docstring).
             if not detail_parts:
-                raw = verify.failure_report() or verify.type_output or ''
-                if isinstance(raw, str) and raw:
+                raw = verify.failure_report()
+                if raw:
                     detail_parts.append(raw[:_POST_MERGE_PYRIGHT_MAX_DETAIL])
 
     detail = '\n'.join(detail_parts)
