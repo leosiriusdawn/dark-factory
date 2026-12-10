@@ -152,6 +152,7 @@ from orchestrator.verify_categories import (
     CATEGORY_PRIORITY as _CATEGORY_PRIORITY,  # already list[str] — see verify_categories
 )
 from orchestrator.verify_classify import (
+    NPM_ERROR_LINE_RE,
     classify_failure,
     is_external_kill_rc,
     is_interpreter_missing_workspace_packages,
@@ -1772,7 +1773,8 @@ def _extract_cause_hint(output: str) -> str:
     5. ``… FAILED``         — Rust test runner failure lines
     6. ``Command timed out after Ns: …`` — our own timeout wrapper
     7. ``ERROR: …``         — flock/script wrapper errors
-    8. ``… npm (ERR!|error) …`` — npm errors
+    8. ``npm ERR! …`` / ``npm error …`` at column 0
+       (``verify_classify.py::NPM_ERROR_LINE_RE``) — npm errors
     9. last ``E   …`` line  — pytest traceback (last match wins; most specific)
     10. fallback: last non-blank line of output, with pytest progress lines
         filtered. If only progress lines remain, returns an opaque-exit message.
@@ -1825,7 +1827,7 @@ def _extract_cause_hint(output: str) -> str:
             re.MULTILINE,
         ),
         re.compile(r'^ERROR: .+$', re.MULTILINE),
-        re.compile(r'^.*npm (ERR!|error).*$', re.MULTILINE),
+        NPM_ERROR_LINE_RE,
     ]
 
     for pattern in _HINT_PATTERNS:
