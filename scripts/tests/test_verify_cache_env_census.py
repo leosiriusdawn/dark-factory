@@ -7,13 +7,14 @@ import asyncio
 import json
 import os
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 import verify_cache_env_census as census
+import verify_cache_env_census_remote as remote
 from _predicate_exit import EXIT_ERROR, EXIT_NOT_YET
 from env_census_tree import Project, lane_entry, main_checkout
 from orchestrator.offline_lane_records import (
@@ -70,8 +71,12 @@ def _result(
     )
 
 
-def _record(result: census.CensusResult, hosts: dict[str, census.CensusResult] | None = None) -> census.CensusRecord:
+def _record(result: census.CensusResult, hosts: Mapping[str, census.HostResult] | None = None) -> census.CensusRecord:
     return census.CensusRecord(census_id=census.census_id_of(result), dispatcher=result, hosts=hosts or {})
+
+
+def _unreached() -> census.HostUnreached:
+    return census.HostUnreached(head=HEAD, taken_at=T0, cause=remote.UnreachedCause.QUARANTINED, reason='benched as ru')
 
 
 @pytest.fixture
@@ -92,7 +97,7 @@ class TestCensusRecordStore:
     def test_store_lives_under_the_main_checkouts_data_dir(self, tmp_path: Path) -> None:
         assert census.CensusStore.of(tmp_path).root == tmp_path / 'data' / 'verify_cache' / 'env_census'
 
-    def test_dispatcher_result_round_trips_with_format_1_on_disk(self, store: census.CensusStore) -> None:
+    def test_dispatcher_result_round_trips_with_format_2_on_disk(self, store: census.CensusStore) -> None:
         result = _result(
             taken_at=datetime(2026, 12, 1, 7, 0, tzinfo=timezone(timedelta(hours=2))),
             failing={WD: {'orchestrator': ('tests/test_a.py::test_x',)}, HG: {'cost-class-off-gate-shared': ('tests/test_b.py::test_y[1]',)}},
@@ -104,7 +109,7 @@ class TestCensusRecordStore:
         record = _record(result)
         path = store.write(record)
         on_disk = json.loads(path.read_text())
-        assert on_disk['format'] == 1
+        assert on_disk['format'] == 2
         assert on_disk['dispatcher']['failing_plain'] == [['orchestrator', 'tests/test_d.py::test_w']]
         assert on_disk['dispatcher']['unrunnable'] == [['orchestrator', 'tests/test_e.py::test_v']]
         assert store.newest() == record
@@ -131,7 +136,7 @@ class TestCensusRecordStore:
         [
             (lambda payload: payload.pop('census_id'), 'census_id'),
             (lambda payload: payload['dispatcher'].pop('head'), 'head'),
-            (lambda payload: payload.__setitem__('format', 2), 'format'),
+            (lambda payload: payload.__setitem__('format', 3), 'format'),
             (lambda payload: payload['dispatcher'].__setitem__('taken_at', '2026-12-01T06:00:00'), 'taken_at'),
             (lambda payload: payload['dispatcher']['failing'].pop('home-and-git'), 'failing'),
             (lambda payload: payload['dispatcher'].pop('failing_plain'), 'failing_plain'),
@@ -155,9 +160,55 @@ class TestCensusRecordStore:
         with pytest.raises(census.CensusRecordUnreadable, match=str(path)):
             store.newest()
 
+    def test_a_reached_and_an_unreached_host_round_trip_as_tagged_entries(self, store: census.CensusStore) -> None:
+        record = _record(_result(), hosts={'box': _result(taken_at=T0 - timedelta(days=1)), 'spare': _unreached()})
+        path = store.write(record)
+        on_disk = json.loads(path.read_text())
+        assert on_disk['format'] == 2
+        assert list(on_disk['hosts']['box']) == ['reached']
+        assert list(on_disk['hosts']['spare']) == ['could_not_reach']
+        assert store.newest() == record
+
+    def test_a_format_1_record_as_c1_wrote_it_is_still_read(self, store: census.CensusStore) -> None:
+        record = _record(_result())
+        path = store.write(record)
+        payload = json.loads(path.read_text())
+        payload['format'] = 1
+        path.write_text(json.dumps(payload))
+        assert store.newest() == record
+
+    def test_a_format_1_record_holding_a_host_is_unreadable(self, store: census.CensusStore) -> None:
+        path = store.write(_record(_result(), hosts={'box': _result()}))
+        payload = json.loads(path.read_text())
+        payload['format'] = 1
+        path.write_text(json.dumps(payload))
+        with pytest.raises(census.CensusRecordUnreadable, match='hosts'):
+            store.newest()
+
+    @pytest.mark.parametrize(
+        ('entry', 'field'),
+        [
+            ({'arrived': {}}, 'hosts.box'),
+            ({'reached': {}, 'could_not_reach': {}}, 'hosts.box'),
+            ([], 'hosts.box'),
+            ({'could_not_reach': {'head': HEAD, 'taken_at': T0.isoformat(), 'cause': 'benched', 'reason': 'r'}}, 'cause'),
+            ({'could_not_reach': {'head': HEAD, 'taken_at': T0.isoformat(), 'cause': 'quarantined'}}, 'reason'),
+            ({'reached': {'head': HEAD}}, 'taken_at'),
+        ],
+    )
+    def test_a_malformed_host_entry_is_unreadable_naming_the_field(self, store: census.CensusStore, entry, field: str) -> None:
+        path = store.write(_record(_result()))
+        payload = json.loads(path.read_text())
+        payload['hosts'] = {'box': entry}
+        path.write_text(json.dumps(payload))
+        with pytest.raises(census.CensusRecordUnreadable) as caught:
+            store.newest()
+        assert field in str(caught.value)
+
 
 NOW = T0 + timedelta(hours=6)
 ENTRY = 'cost-class-off-gate-shared'
+QUARANTINED = remote.UnreachedCause.QUARANTINED
 
 
 def _verdict(
@@ -279,6 +330,61 @@ class TestCheckVerdict:
         assert 'laptop' in verdict.remaining[0]
         both = _record(_result(), hosts={'laptop': _result()})
         assert _verdict(both, HG, hosts=('laptop',)).holds
+
+    @pytest.mark.parametrize('variable', [WD, HG])
+    def test_a_host_that_could_not_be_reached_is_not_yet_however_recent(self, variable: census.Variable) -> None:
+        unreached = census.HostUnreached(head=HEAD, taken_at=NOW, cause=QUARANTINED, reason='benched as ru')
+        verdict = _verdict(_record(_result(), hosts={'box': unreached, 'spare': _result()}), variable, hosts=('box', 'spare'))
+        assert not verdict.holds
+        [item] = verdict.remaining
+        assert 'box' in item
+        assert str(QUARANTINED) in item
+        assert 'benched as ru' in item
+
+    def test_a_reached_host_result_is_checked_as_before(self) -> None:
+        record = _record(_result(), hosts={'box': _result(failing={WD: {'alpha': ('tests/test_h.py::test_h',)}})})
+        verdict = _verdict(record, WD, hosts=('box',))
+        assert not verdict.holds
+        [item] = verdict.remaining
+        assert 'host box' in item
+        assert 'tests/test_h.py::test_h' in item
+        assert _verdict(record, HG, hosts=('box',)).holds
+
+
+class TestHostDue:
+    def test_a_host_with_no_result_is_missing(self) -> None:
+        assert census.host_due(None, NOW, True) is census.HostDue.MISSING
+
+    def test_a_host_that_could_not_be_reached_is_due(self) -> None:
+        assert census.host_due(_unreached(), NOW, True) is census.HostDue.UNREACHED
+
+    @pytest.mark.parametrize(
+        'previous',
+        [
+            _result(failing={WD: {'alpha': ('tests/test_a.py::test_x',)}}),
+            _result(failing={HG: {'gate': ('tests/test_a.py::test_x',)}}),
+            _result(not_yet=(('gate', 'the host verify is red naming no failing test'),)),
+            _result(unrunnable=(('alpha', 'tests/test_a.py::test_x'),)),
+        ],
+    )
+    def test_a_result_with_a_failing_test_or_an_unsettled_item_is_failing(self, previous: census.CensusResult) -> None:
+        assert census.host_due(previous, NOW, True) is census.HostDue.FAILING
+
+    def test_a_settled_result_older_than_seven_days_is_stale_and_exactly_seven_is_not(self) -> None:
+        stale = _result(taken_at=NOW - census.HOST_RESULT_MAX_AGE - timedelta(seconds=1))
+        assert census.host_due(stale, NOW, True) is census.HostDue.STALE
+        assert census.host_due(_result(taken_at=NOW - census.HOST_RESULT_MAX_AGE), NOW, True) is None
+
+    def test_a_result_taken_without_the_switch_is_due_once_main_holds_it(self) -> None:
+        assert census.host_due(_result(switch=False), NOW, True) is census.HostDue.BEFORE_SWITCH
+        assert census.host_due(_result(switch=False), NOW, False) is None
+
+    def test_a_fresh_settled_result_holding_the_switch_is_not_due(self) -> None:
+        assert census.host_due(_result(), NOW, True) is None
+
+    def test_flakes_and_failing_plain_do_not_make_a_result_due(self) -> None:
+        previous = _result(flakes=(('gate', 'tests/test_f.py::test_f'),), failing_plain=(('alpha', 'tests/test_p.py::test_p'),))
+        assert census.host_due(previous, NOW, True) is None
 
 
 def _last_json(out: str) -> dict:
