@@ -8,7 +8,9 @@ after it is reparented to the user manager, so killing the group reaches what a
 
 ``systemctl --user is-active UNIT`` reports ``active`` while the group has a
 member, ``kill`` and ``stop`` SIGKILL the group, and ``stop`` also forgets the
-unit. A ``<state_dir>/<unit>.stuck`` marker makes a scope unkillable.
+unit. A ``<state_dir>/<unit>.stuck`` marker makes a scope unkillable, and a
+``<state_dir>/unreachable`` marker fails every call the way a dead user bus
+does: no stdout, the bus error on stderr, rc 1.
 
 Imported by bare module name, like ``_fake_systemd_run``. A module using the
 fixture re-exports it by redundant alias
@@ -73,6 +75,11 @@ class FakeScopeSystemd:
         marker.touch()
         return marker
 
+    def mark_unreachable(self) -> Path:
+        marker = self.state_dir / 'unreachable'
+        marker.touch()
+        return marker
+
 
 def _write_executable(path: Path, body: str) -> None:
     path.write_text('#!/bin/bash\n' + body)
@@ -96,6 +103,9 @@ def _systemctl_script(state_dir: Path, calls_file: Path) -> str:
     state = shlex.quote(str(state_dir))
     return (
         f'printf \'%s\\n\' "$*" >> {shlex.quote(str(calls_file))}\n'
+        f'if [ -e {state}/unreachable ]; then\n'
+        '  echo "Failed to connect to bus: Connection refused" >&2; exit 1\n'
+        'fi\n'
         '[ "$1" = --user ] && shift\n'
         'verb=$1\n'
         'for unit; do :; done\n'
