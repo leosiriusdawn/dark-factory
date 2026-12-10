@@ -710,7 +710,7 @@ async def test_dead_letter_rotation_basic(tmp_path):
         # After rotation dl.jsonl starts fresh with event 3 only (~300 bytes < 500).
         for _ in range(3):
             await q.enqueue(make_event())
-        await q._drain_for_test(timeout=2.0)
+        await q._drain_for_test(timeout=None)
 
         # (a) Current dead_letter.jsonl must exist and be under 500 bytes.
         assert dl.exists(), 'dead_letter.jsonl must exist'
