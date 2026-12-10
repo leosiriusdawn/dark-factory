@@ -4094,7 +4094,7 @@ class TestMergeRequestDegenerateBranchFastPath:
         # enqueued and audited instead of short-circuiting, and the parked
         # foreign SHA never reaches the caller.  The final status is the
         # worker's: it answers blocked for a degenerate branch whose metadata
-        # it can read (task 4324); see
+        # records its base (task 4324); see
         # test_degenerate_branch_worker_path_answers_blocked.
         assert not mq.empty(), 'Expected the request to be enqueued instead'
         assert EventType.merge_queued in events, (
@@ -4126,7 +4126,7 @@ class TestMergeRequestDegenerateBranchFastPath:
         # Submit-time facts only — the backstop was not consulted, so the
         # request was enqueued and audited.  As above, the final status is the
         # worker's, which answers blocked for a degenerate branch whose
-        # metadata it can read (task 4324).
+        # metadata records its base (task 4324).
         assert not mq.empty(), 'Expected the request to be enqueued instead'
         assert EventType.merge_queued in events, (
             f'Expected a merge_queued event on the fall-through path, got: {events}'
@@ -4138,16 +4138,15 @@ class TestMergeRequestDegenerateBranchFastPath:
     async def test_degenerate_branch_worker_path_answers_blocked(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """End to end, a redirected degenerate branch is answered blocked, never landed.
+        """The server maps the worker's degenerate-branch answer to a blocked response.
 
-        Declining the submit-time fast path hands the branch to the merge
-        worker, whose degenerate-branch guard
-        (``orchestrator/src/orchestrator/merge_lane/worker.py::classify_and_merge``,
-        task 4324) answers ``degenerate_branch_outcome`` when it can read the
-        task's ``branch_base_sha``.  The response carries that blocked status
-        and its reason, no ``commit`` (so nothing can be stamped into
-        ``done_provenance``), and the submission leaves an auditable queue
-        record: a ``request_id`` plus a ``merge_queued`` event.
+        A scripted worker returns ``degenerate_branch_outcome``, the worker's
+        real answer for this shape (task 4324).  What is pinned is the
+        server's mapping of it: blocked with that reason, no ``commit`` (so
+        nothing can be stamped into ``done_provenance``), and an auditable
+        queue record, a ``request_id`` plus a ``merge_queued`` event.  The
+        worker's own decision is pinned by
+        ``orchestrator/tests/test_merge_guard_pipeline.py::TestClassifyAndMergeDegenerateBranch``.
         """
         from orchestrator.event_store import EventType  # type: ignore[reportMissingImports]
         from orchestrator.merge_lane.worker import degenerate_branch_outcome

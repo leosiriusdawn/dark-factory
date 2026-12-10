@@ -4577,9 +4577,10 @@ def create_server(
           outcome.merge_sha).  The degeneracy guard REDIRECTS a degenerate
           branch from the fast path to the worker, which answers
           ``status='blocked'`` (its reason names the zero-commit branch) when
-          it can read the task's metadata (task 4324), and ``already_merged``
-          with ``commit=None`` only when it cannot (fail-open).  All keys are
-          present in both paths; callers can safely read
+          the task's metadata records its ``branch_base_sha`` (task 4324), and
+          ``already_merged`` with ``commit=None`` only when it could not read
+          the metadata or found no recorded base in it (fail-open).  All keys
+          are present in both paths; callers can safely read
           reason/conflict_details/push_status without KeyError.
         """
         if merge_queue is None:
@@ -4773,9 +4774,10 @@ def create_server(
             # task 4324) re-reads the task's branch_base_sha at decision time
             # and answers a terminal 'blocked' whose reason names the
             # zero-commit branch.  The terminal-outcome block below maps it to
-            # {'status': 'blocked', 'commit': None, 'request_id': ...}.  Only a
-            # worker that cannot read the metadata falls open to
-            # already_merged, still with commit=None.  Declining here buys:
+            # {'status': 'blocked', 'commit': None, 'request_id': ...}.  A
+            # worker that cannot read the metadata, or finds no recorded base
+            # in it, falls open to already_merged, still with commit=None.
+            # Declining here buys:
             #   (i)   the submit-time response can no longer carry the parked
             #         foreign SHA as 'commit', which skills/unblock/SKILL.md
             #         stamps verbatim as done_provenance={"commit": ...} — a
@@ -4787,15 +4789,10 @@ def create_server(
             #   (iii) the final status is the worker's, judged against the
             #         branch's live tip rather than this probe's.
             #
-            # Why the worker guard does NOT gate _already_merged_is_genuine on
-            # branch_is_degenerate: that makes the worker fall THROUGH and
-            # merge.  `git merge --no-ff <ancestor>` is a no-op ("Already up to
-            # date.", rc 0, HEAD unchanged), so
-            # orchestrator/src/orchestrator/git_ops.py::GitOps.merge_to_main
-            # reads back the unchanged main HEAD and reports
-            # MergeResult(success=True, merge_commit=<unrelated main commit>):
-            # a 'done' carrying a real-looking foreign SHA.  The guard answers
-            # its own terminal decision before any merge instead.
+            # Where the worker asks, and why, is the worker's own record:
+            # orchestrator/src/orchestrator/merge_lane/worker.py::_degenerate_branch_decision,
+            # pinned by
+            # orchestrator/tests/test_merge_guard_pipeline.py::TestClassifyAndMergeDegenerateBranch.
             _degenerate_verdict: bool | None = None
 
             async def _declined() -> bool:
