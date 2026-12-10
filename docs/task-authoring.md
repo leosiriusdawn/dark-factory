@@ -2504,15 +2504,14 @@ scheduler's input, so a caller able to write it could price its own dispatch
 and jump the queue permanently. It is enforced at every caller -> store
 boundary from one implementation,
 `sqlite_task_backend.py::strip_machine_authored_metadata`. The rule runs both
-ways: a caller can neither write nor remove a machine-authored key, so
-`update_task(metadata_mode='replace')` carries the stored `pending_since` and
-`pending_since_backfilled` across. The pending rows a replace dropped them from
-before this fix were re-anchored from `updated_at` by the one-shot v6 -> v7
-back-fill (task 13268), and carry `pending_since_backfilled`.
-
-The two whole-blob writers that carry the keys are `rewrite_audit_trail` and
-`update_task` replace, both through
-`sqlite_task_backend.py::carry_machine_authored_metadata`.
+ways: a caller can neither write nor remove a machine-authored key. So the two
+whole-blob writers, `update_task(metadata_mode='replace')` and
+`rewrite_audit_trail`, carry the stored `pending_since` and
+`pending_since_backfilled` across, both through
+`sqlite_task_backend.py::carry_machine_authored_metadata`. Pending rows a
+replace left anchorless before task 13268 are re-anchored from `updated_at`
+once, by the v6 -> v7 back-fill at each store's next connection-open, and
+carry `pending_since_backfilled`.
 
 Two unrelated curators appear in this list, and the prefixes keep them
 apart: `curator_action` / `curator_justification` / `combined_at` are
@@ -3422,8 +3421,9 @@ were prose.
   the default shallow merge can add and overwrite but never delete. Send
   the complete new blob — a `replace` drops every key you omit, including
   the gate markers (`task_kind`, `operational_mode`, `always_escalates`,
-  `execution_class`). It also drops the stored `pending_since` anchor, even
-  one you copy into the blob (§8).
+  `execution_class`). It keeps the stored `pending_since` and
+  `pending_since_backfilled` whatever the blob carries, since no caller may
+  write or remove them (§8).
 - Four keys are the exception: a `replace` must carry `done_provenance`,
   `defects` and `defect_test_retirements` (§8) and `deferral` (§9
   "Deferring a task") exactly as stored, present if stored and absent if
