@@ -113,15 +113,18 @@ class TestHostPressureTotals:
 
         assert totals == HostStallSnapshot(at_secs=42.5, cpu_some_us=123_456, io_some_us=789)
 
-    def test_an_unreadable_file_gives_no_totals(self) -> None:
+    def test_an_unreadable_file_raises_for_the_launch_to_log(self) -> None:
         def read(name: str) -> str:
             raise OSError(f'no /proc/pressure/{name}')
 
-        assert host_pressure_totals(read=read, clock=lambda: 1.0) is None
+        with pytest.raises(OSError, match='no /proc/pressure/cpu'):
+            host_pressure_totals(read=read, clock=lambda: 1.0)
 
-    def test_a_file_carrying_no_total_gives_no_totals(self) -> None:
+    def test_a_file_carrying_no_total_raises_for_the_launch_to_log(self) -> None:
         files = {'cpu': _psi(1), 'io': 'some avg10=0.00 avg60=0.00 avg300=0.00\n'}
-        assert host_pressure_totals(read=files.__getitem__, clock=lambda: 1.0) is None
+
+        with pytest.raises(ValueError, match='io pressure carries no stall total'):
+            host_pressure_totals(read=files.__getitem__, clock=lambda: 1.0)
 
 
 class TestStarved:

@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -25,7 +26,11 @@ from orchestrator.offline_lane_runs import (
     launch,
     provision_worktree,
 )
-from orchestrator.offline_lane_starvation import HostStallSnapshot, PressureMeter
+from orchestrator.offline_lane_starvation import (
+    HostStallSnapshot,
+    PressureMeter,
+    host_pressure_totals,
+)
 
 pytestmark = pytest.mark.medium
 
@@ -157,12 +162,8 @@ class _ScriptedMeter:
             [HostStallSnapshot(0, 0, 0), HostStallSnapshot(100, 60_000_000, 25_000_000)]
         )
 
-    def __call__(self) -> HostStallSnapshot | None:
+    def __call__(self) -> HostStallSnapshot:
         return next(self._readings)
-
-
-def _broken_meter() -> HostStallSnapshot | None:
-    raise RuntimeError('psi went away')
 
 
 def _store_with_pass(tmp_path: Path, command: str = 'q') -> tuple[RunRecordStore, Path]:
@@ -211,32 +212,41 @@ async def test_a_launched_sub_run_records_the_window_pressure_its_meter_read(tmp
     assert _stored(store, 'q', Phase.DETECT).pressure == _STARVED_WINDOW
 
 
+def _unreadable_pressure(name: str) -> str:
+    raise OSError(f'no /proc/pressure/{name}')
+
+
+def _pressure_without_totals(name: str) -> str:
+    return 'some avg10=0.00 avg60=0.00 avg300=0.00\n'
+
+
+def _broken_pressure_reader(name: str) -> str:
+    raise RuntimeError('psi went away')
+
+
 @pytest.mark.asyncio
-async def test_a_meter_with_no_reading_still_records_the_run_without_one(tmp_path: Path):
-    store, worktree = _store_with_pass(tmp_path)
-
-    record = await _launch_exit_0(store, worktree, lambda: None)
-
-    assert record.returncode == 0
-    assert record.pressure is None
-    assert _stored(store, 'q', Phase.DETECT).pressure is None
-
-
-@pytest.mark.asyncio
-async def test_a_meter_that_raises_is_logged_and_never_fails_the_sub_run(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+@pytest.mark.parametrize(
+    ('read', 'cause'),
+    [
+        (_unreadable_pressure, 'no /proc/pressure/cpu'),
+        (_pressure_without_totals, 'cpu pressure carries no stall total'),
+        (_broken_pressure_reader, 'psi went away'),
+    ],
+    ids=['unreadable', 'no-total', 'reader-bug'],
+)
+async def test_a_host_pressure_read_that_fails_is_logged_and_never_fails_the_sub_run(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, read: Callable[[str], str], cause: str,
 ):
     caplog.set_level(logging.WARNING, logger=_RUNS_LOGGER)
     store, worktree = _store_with_pass(tmp_path)
 
-    record = await _launch_exit_0(store, worktree, _broken_meter)
+    record = await _launch_exit_0(store, worktree, partial(host_pressure_totals, read=read))
 
     assert record.returncode == 0
     assert record.pressure is None
     assert _stored(store, 'q', Phase.DETECT).pressure is None
     warnings = _runs_log_records(caplog, logging.WARNING)
-    assert warnings
-    assert all('psi went away' in warning.getMessage() for warning in warnings)
+    assert [cause in warning.getMessage() for warning in warnings] == [True, True]
 
 
 @pytest.mark.asyncio
