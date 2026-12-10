@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -18,7 +19,7 @@ from df_test_observer_fixture import PLUGIN_ARMING_CONFTEST, Collector, prepare
 
 import df_test_observer
 import df_verify_cache_plugin
-from df_child_trace import NotTracing
+from df_child_trace import NotTracing, Tracer
 from df_observation_file import (
     ChildObservation,
     ChildRoute,
@@ -219,6 +220,20 @@ def test_the_observation_file_header_says_why_children_were_not_traced(
     assert observed.header.tracer_failure == NO_SHIM.reason
     [test] = observed.tests
     assert [child.route for child in test.children] == [ChildRoute.SUBPROCESS]
+
+
+def test_an_observer_without_a_trace_directory_starts_untraced_saying_why(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path / 'no-such-temp'))
+
+    observer = df_test_observer.start(tmp_path, tracer=Tracer(strace=Path('/usr/bin/strace'), shim=tmp_path / 'shim.so'))
+    try:
+        assert isinstance(observer, Observer), observer
+        assert observer.tracer_failure is not None and 'no directory for the traces' in observer.tracer_failure
+    finally:
+        if isinstance(observer, Observer):
+            observer.stop()
 
 
 def test_the_observer_makes_no_file_or_process_call_during_a_test_that_spawns(inner: pytest.Pytester) -> None:

@@ -747,14 +747,23 @@ class _Hook:
 _HOOK = _Hook()
 
 
-def install(tracer: Tracer | NotTracing, claim: Claim) -> Callable[[], None]:
+@dataclass(frozen=True)
+class Installed:
+    """An install: the tracer it traces with, or why it does not, and its uninstall."""
+
+    tracer: Tracer | NotTracing
+    uninstall: Callable[[], None]
+
+
+def install(tracer: Tracer | NotTracing, claim: Claim) -> Installed:
     """Hand each child that *claim* takes, given the spawning frame, to the sink it returns: as a
     StartedChild under *tracer*, or an UntracedChild. The newest install whose claim returns a sink
-    takes a child, so no child is traced twice. Returns the uninstall, which removes this install's
-    trace directory; the hook leaves when the last install does."""
+    takes a child, so no child is traced twice. Without a trace directory, or a _fork_exec to hook,
+    it installs untraced, saying why, rather than raise. The uninstall removes this install's trace
+    directory; the hook leaves when the last install does."""
     if _FORK_EXEC not in vars(subprocess):
-        return lambda: None
-    tracing = _Tracing(tracer, Path(tempfile.mkdtemp(prefix='df-child-trace-'))) if isinstance(tracer, Tracer) else tracer
+        return Installed(NotTracing("this interpreter's subprocess module has no _fork_exec to hook"), lambda: None)
+    tracing = _tracing(tracer)
     registered = _Install(tracing, claim)
     _HOOK.add(registered)
 
@@ -762,7 +771,16 @@ def install(tracer: Tracer | NotTracing, claim: Claim) -> Callable[[], None]:
         _HOOK.remove(registered)
         if isinstance(tracing, _Tracing):
             shutil.rmtree(tracing.directory, ignore_errors=True)
-    return uninstall
+    return Installed(tracing.tracer if isinstance(tracing, _Tracing) else tracing, uninstall)
+
+
+def _tracing(tracer: Tracer | NotTracing) -> _Tracing | NotTracing:
+    if isinstance(tracer, NotTracing):
+        return tracer
+    try:
+        return _Tracing(tracer, Path(tempfile.mkdtemp(prefix='df-child-trace-')))
+    except OSError as exc:
+        return NotTracing(f'no directory for the traces: {type(exc).__name__}: {exc}')
 
 
 def _hooked_fork_exec(

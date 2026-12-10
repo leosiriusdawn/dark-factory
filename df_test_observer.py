@@ -260,9 +260,11 @@ class Observer:
                 self._monitoring.register_callback(self._tool_id, event, None)
         finally:
             self._monitoring.free_tool_id(self._tool_id)
-            self._drain()
-            if self._uninstall_tracer is not None:
-                self._uninstall_tracer()
+            try:
+                self._drain()
+            finally:
+                if self._uninstall_tracer is not None:
+                    self._uninstall_tracer()
 
     def _start(self) -> None:
         """Take the tool id, set the callbacks, open the loads in progress on this thread and listen
@@ -276,7 +278,10 @@ class Observer:
             self._monitoring.set_local_events(self._tool_id, self._import_module, self._load_end)
             self._monitoring.set_events(self._tool_id, functools.reduce(operator.or_, self._global_callbacks))
             self._stop_listening = interception.listen(ACCESS_KINDS, self._on_access)
-            self._uninstall_tracer = df_child_trace.install(self._tracer, self._claim_child)
+            installed = df_child_trace.install(self._tracer, self._claim_child)
+            self._uninstall_tracer = installed.uninstall
+            if isinstance(installed.tracer, df_child_trace.NotTracing):
+                self.tracer_failure = installed.tracer.reason
         except BaseException:
             self.stop()
             raise

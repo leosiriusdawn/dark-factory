@@ -14,6 +14,7 @@ import fcntl
 import os
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from types import CodeType, FrameType
@@ -624,7 +625,7 @@ class TestHook:
     ) -> None:
         script = _file(tmp_path / 'run.sh', text='#!/bin/sh\necho "ran $1"\nexit 3\n')
         claimed: Claimed = []
-        uninstall = install(NotTracing('why'), _claiming(claimed))
+        uninstall = install(NotTracing('why'), _claiming(claimed)).uninstall
         try:
             completed = subprocess.run([str(script), 'it'], capture_output=True, check=False)
         finally:
@@ -638,7 +639,7 @@ class TestHook:
     def test_a_claim_that_returns_no_sink_records_nothing(self, tmp_path: Path) -> None:
         script = _file(tmp_path / 'run.sh')
         claimed: Claimed = []
-        uninstall = install(NotTracing('why'), _claiming(claimed, takes=False))
+        uninstall = install(NotTracing('why'), _claiming(claimed, takes=False)).uninstall
         try:
             completed = subprocess.run([str(script)], capture_output=True, check=True)
         finally:
@@ -650,7 +651,7 @@ class TestHook:
     def test_a_popen_that_keeps_its_descriptors_still_reaches_the_hook(self, tmp_path: Path) -> None:
         script = _file(tmp_path / 'run.sh')
         claimed: Claimed = []
-        uninstall = install(NotTracing('why'), _claiming(claimed))
+        uninstall = install(NotTracing('why'), _claiming(claimed)).uninstall
         try:
             with subprocess.Popen([str(script)], close_fds=False, stdout=subprocess.DEVNULL) as process:
                 process.wait()
@@ -663,8 +664,8 @@ class TestHook:
         script = _file(tmp_path / 'run.sh')
         older: Claimed = []
         newer: Claimed = []
-        uninstall_older = install(NotTracing('older'), _claiming(older))
-        uninstall_newer = install(NotTracing('newer'), _claiming(newer))
+        uninstall_older = install(NotTracing('older'), _claiming(older)).uninstall
+        uninstall_newer = install(NotTracing('newer'), _claiming(newer)).uninstall
         try:
             subprocess.run([str(script)], capture_output=True, check=True)
         finally:
@@ -677,9 +678,9 @@ class TestHook:
     def test_after_every_uninstall_a_spawn_reaches_no_claim_and_runs_as_before(self, tmp_path: Path) -> None:
         script = _file(tmp_path / 'run.sh')
         claimed: Claimed = []
-        install(NotTracing('one'), _claiming(claimed))()
-        uninstall_a = install(NotTracing('a'), _claiming(claimed))
-        uninstall_b = install(NotTracing('b'), _claiming(claimed))
+        install(NotTracing('one'), _claiming(claimed)).uninstall()
+        uninstall_a = install(NotTracing('a'), _claiming(claimed)).uninstall
+        uninstall_b = install(NotTracing('b'), _claiming(claimed)).uninstall
         uninstall_a()
         uninstall_b()
 
@@ -700,7 +701,7 @@ class TestHook:
         ))
         _file(tmp_path / 'work' / 'run.sh', text='#!/bin/sh\necho "ran in $(pwd)"\n')
         claimed: Claimed = []
-        uninstall = install(Tracer(strace=fake_strace, shim=tmp_path / 'shim.so'), _claiming(claimed))
+        uninstall = install(Tracer(strace=fake_strace, shim=tmp_path / 'shim.so'), _claiming(claimed)).uninstall
         try:
             completed = subprocess.run(['./run.sh'], cwd=tmp_path / 'work', capture_output=True, check=True,
                                        env={**os.environ, 'OLDPWD': '/somewhere/before'})
@@ -721,7 +722,7 @@ class TestHook:
     def test_a_spawn_that_raises_hands_nothing(self, tmp_path: Path) -> None:
         script = _file(tmp_path / 'run.sh')
         claimed: Claimed = []
-        uninstall = install(NotTracing('why'), _claiming(claimed))
+        uninstall = install(NotTracing('why'), _claiming(claimed)).uninstall
         try:
             with pytest.raises(ValueError, match='null byte'):
                 subprocess.run([str(script)], env={'BROKEN': 'a\x00b'}, check=False)
@@ -732,7 +733,7 @@ class TestHook:
 
     def test_a_child_whose_exec_fails_was_still_started(self, tmp_path: Path) -> None:
         claimed: Claimed = []
-        uninstall = install(NotTracing('why'), _claiming(claimed))
+        uninstall = install(NotTracing('why'), _claiming(claimed)).uninstall
         try:
             with pytest.raises(FileNotFoundError):
                 subprocess.run([str(tmp_path / 'missing')], check=False)
@@ -747,7 +748,7 @@ class TestHook:
     ) -> None:
         broken = _file(tmp_path / 'broken', text='#!/nonexistent/interpreter\n')
         claimed: Claimed = []
-        uninstall = install(_fake_tracer(tmp_path), _claiming(claimed))
+        uninstall = install(_fake_tracer(tmp_path), _claiming(claimed)).uninstall
         try:
             with pytest.raises(FileNotFoundError):
                 subprocess.run([str(broken)], capture_output=True, check=False)
@@ -762,7 +763,7 @@ class TestHook:
     ) -> None:
         plain = _file(tmp_path / 'plain', text='echo hi\n')
         claimed: Claimed = []
-        uninstall = install(_fake_tracer(tmp_path), _claiming(claimed))
+        uninstall = install(_fake_tracer(tmp_path), _claiming(claimed)).uninstall
         try:
             with pytest.raises(OSError) as raised:
                 subprocess.run([str(plain)], capture_output=True, check=False)
@@ -774,6 +775,32 @@ class TestHook:
         assert isinstance(child, UntracedChild), child
         assert child.command == (str(plain),) and str(plain) in child.reason
 
+    def test_without_a_trace_directory_the_install_is_untraced_saying_why(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        tracer = _fake_tracer(tmp_path)
+        script = _file(tmp_path / 'run.sh')
+        monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path / 'no-such-temp'))
+        claimed: Claimed = []
+        installed = install(tracer, _claiming(claimed))
+        try:
+            completed = subprocess.run([str(script)], capture_output=True, check=False)
+        finally:
+            installed.uninstall()
+
+        assert isinstance(installed.tracer, NotTracing), installed
+        assert 'FileNotFoundError' in installed.tracer.reason
+        assert (completed.returncode, completed.stdout) == (0, b'ran\n')
+        assert [child for _, child in claimed] == [UntracedChild((str(script),), installed.tracer.reason)]
+
+    def test_an_install_with_its_trace_directory_traces_with_the_tracer_given(self, tmp_path: Path) -> None:
+        tracer = _fake_tracer(tmp_path)
+
+        installed = install(tracer, _claiming([]))
+        installed.uninstall()
+
+        assert installed.tracer == tracer
+
     def test_a_removed_working_directory_changes_nothing_of_a_spawn_with_an_absolute_cwd(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -783,7 +810,7 @@ class TestHook:
         monkeypatch.chdir(gone)
         gone.rmdir()
         claimed: Claimed = []
-        uninstall = install(tracer, _claiming(claimed))
+        uninstall = install(tracer, _claiming(claimed)).uninstall
         try:
             absolute = subprocess.run(['/bin/true'], cwd=str(tmp_path), check=False)
             inherited = subprocess.run(['/bin/true'], check=False)
@@ -800,7 +827,7 @@ class TestHook:
         _file(tmp_path / 'bin1' / 'prog', text='#!/nonexistent/interpreter\n')
         _file(tmp_path / 'bin2' / 'prog', text='#!/bin/sh\necho good\n')
         claimed: Claimed = []
-        uninstall = install(_fake_tracer(tmp_path), _claiming(claimed))
+        uninstall = install(_fake_tracer(tmp_path), _claiming(claimed)).uninstall
         try:
             completed = subprocess.run(['prog'], env={'PATH': f"{tmp_path / 'bin1'}:{tmp_path / 'bin2'}"},
                                        capture_output=True, check=False)
