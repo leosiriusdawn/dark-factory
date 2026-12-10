@@ -43,6 +43,7 @@ from orchestrator.flake_ledger import (
     FlakeCallSite,
     FlakeSuppression,
     FlakeVerdict,
+    RecentOccurrence,
     debt_context_from_json,
     delete_due_item,
     ledger_db_path,
@@ -128,6 +129,7 @@ def _suppression(
     reason: str | None = None,
     runner: str = 'remote-lab-1',
     observed_at: str = '2026-08-22T12:00:00+00:00',
+    evidence: dict[str, FailureEvidence] | None = None,
 ) -> FlakeSuppression:
     return FlakeSuppression(
         verdict=verdict,
@@ -137,6 +139,7 @@ def _suppression(
         runner=runner,
         psi_cpu_some10=41.5,
         unconfirmable_reason=reason,
+        evidence=evidence,
     )
 
 
@@ -809,6 +812,177 @@ class TestScenario32MergeGateUnchanged:
             assert block['description'] == merge_gate_deflake_description(row)
             assert block['metadata'] == _metadata(row)
             assert (block['priority'], block['planning_mode']) == ('medium', True)
+
+
+_EVIDENCE: dict[str, FailureEvidence] = {
+    _IDS[0]: FailureEvidence(EvidenceKind.failed, 'AssertionError: expected 3 rows'),
+    _IDS[1]: FailureEvidence(EvidenceKind.error, 'TimeoutError: fixture setup took 30s'),
+}
+
+
+def _merge_gate_context(evidence: FailureEvidence) -> DebtContext:
+    return DebtContext(
+        call_site=FlakeCallSite.merge_gate,
+        trigger=DebtTrigger.suppressed,
+        heads=(_MERGE_SHA,),
+        evidence=(
+            RecentOccurrence(None, _MERGE_SHA, EvidenceKind(evidence.kind), evidence.first_line),
+        ),
+    )
+
+
+@pytest.mark.asyncio
+class TestMergeGateEvidenceReachesTheDeflakeTask:
+    """A merge-gate suppression's per-test evidence reaches the de-flake task the drain
+    files for that test: the merge gate's title and text, with the evidence block
+    between the field block and the verdict paragraph.  A test without evidence keeps
+    today's text.  ASYNC-ONLY CLASS."""
+
+    async def _drain(self, project_root: Path) -> FakeLedgerTaskClient:
+        client = FakeLedgerTaskClient()
+        await run_drain_pass(
+            ledger_db_path(project_root), _PROJECT_ID,
+            task_client=client, git=None,
+            escalation_queue=EscalationQueue(project_root / 'queue'),
+        )
+        return client
+
+    def _blocks(self, client: FakeLedgerTaskClient, project_root: Path) -> dict[str, tuple]:
+        blocks = {}
+        for block in client.submit_calls:
+            row = read_debt(ledger_db_path(project_root), block['metadata']['flake_debt_test'])
+            assert row is not None
+            blocks[row.test_id] = (block, row)
+        return blocks
+
+    def _assert_carries(self, block: dict, row, evidence: FailureEvidence) -> None:
+        golden = merge_gate_deflake_description(row)
+        fields_end = golden.index('\n\nWhat that verdict means')
+        tail = golden[fields_end:]
+        description = block['description']
+
+        assert block['title'] == _merge_gate_title(row.test_id, 1)
+        assert description.startswith(golden[:fields_end])
+        assert description.endswith(tail)
+        added = description[fields_end:-len(tail)]
+        assert f'{EvidenceKind(evidence.kind).value}: {evidence.first_line}' in added, added
+        assert _MERGE_SHA[:12] in added, added
+        for other_id, other in _EVIDENCE.items():
+            if other_id != row.test_id:
+                assert other.first_line not in added, added
+        assert block['metadata'] == {
+            **_metadata(row),
+            'flake_debt_call_site': 'merge_gate',
+            'flake_debt_trigger': 'suppressed',
+        }
+
+    def _assert_golden(self, block: dict, row) -> None:
+        assert block['title'] == _merge_gate_title(row.test_id, 1)
+        assert block['description'] == merge_gate_deflake_description(row)
+        assert block['metadata'] == _metadata(row)
+
+    async def test_each_filed_task_carries_its_own_tests_evidence(self, tmp_path: Path) -> None:
+        await _record(_result(_suppression(evidence=_EVIDENCE)), tmp_path)
+
+        blocks = self._blocks(await self._drain(tmp_path), tmp_path)
+
+        assert sorted(blocks) == sorted(_IDS)
+        for test_id, (block, row) in blocks.items():
+            self._assert_carries(block, row, _EVIDENCE[test_id])
+
+    async def test_each_due_item_and_row_carries_the_merge_gates_context(
+        self, tmp_path: Path,
+    ) -> None:
+        await _record(_result(_suppression(evidence=_EVIDENCE)), tmp_path)
+
+        items = _due(tmp_path)
+        assert sorted(i.test_id for i in items) == sorted(_IDS)
+        for item in items:
+            assert debt_context_from_json(item.context) == _merge_gate_context(
+                _EVIDENCE[item.test_id],
+            )
+        rows = [r for r in _occurrences(tmp_path) if r.call_site == 'merge_gate']
+        assert sorted(r.test_id for r in rows) == sorted(_IDS)
+        for r in rows:
+            entry = _EVIDENCE[r.test_id]
+            assert json.loads(r.detail)['evidence'] == {
+                'kind': EvidenceKind(entry.kind).value,
+                'first_line': entry.first_line,
+                'record_dir': None,
+            }
+
+    async def test_a_test_without_evidence_keeps_todays_text(self, tmp_path: Path) -> None:
+        described, undescribed = _IDS
+        await _record(
+            _result(_suppression(evidence={described: _EVIDENCE[described]})), tmp_path,
+        )
+
+        contexts = {i.test_id: i.context for i in _due(tmp_path)}
+        assert contexts[undescribed] == '{}'
+        blocks = self._blocks(await self._drain(tmp_path), tmp_path)
+
+        self._assert_carries(*blocks[described], _EVIDENCE[described])
+        self._assert_golden(*blocks[undescribed])
+
+    async def test_a_suppression_without_evidence_files_todays_text(
+        self, tmp_path: Path,
+    ) -> None:
+        await _record(_result(_suppression()), tmp_path)
+
+        assert [i.context for i in _due(tmp_path)] == ['{}', '{}']
+        blocks = self._blocks(await self._drain(tmp_path), tmp_path)
+
+        assert sorted(blocks) == sorted(_IDS)
+        for block, row in blocks.values():
+            self._assert_golden(block, row)
+
+    async def test_the_evidence_survives_the_wire(self, tmp_path: Path) -> None:
+        from orchestrator.verify_runner import result_from_json, result_to_json
+
+        wired = result_from_json(result_to_json(_result(_suppression(evidence=_EVIDENCE))))
+        assert wired.flake_suppression is not None
+        assert wired.flake_suppression.evidence is not None
+        assert dict(wired.flake_suppression.evidence) == _EVIDENCE
+
+        await _record(wired, tmp_path)
+        blocks = self._blocks(await self._drain(tmp_path), tmp_path)
+
+        assert sorted(blocks) == sorted(_IDS)
+        for test_id, (block, row) in blocks.items():
+            self._assert_carries(block, row, _EVIDENCE[test_id])
+
+    async def test_a_confirmed_red_writes_its_evidence_and_owes_no_debt(
+        self, tmp_path: Path,
+    ) -> None:
+        await _record(
+            _result(_suppression(FlakeVerdict.fails_in_isolation, evidence=_EVIDENCE)), tmp_path,
+        )
+
+        rows = _occurrences(tmp_path)
+        assert sorted(r.test_id for r in rows) == sorted(_IDS)
+        for r in rows:
+            assert json.loads(r.detail)['evidence']['first_line'] == (
+                _EVIDENCE[r.test_id].first_line
+            )
+        assert _due(tmp_path) == []
+
+    async def test_an_entry_that_cannot_become_a_context_costs_only_that_context(
+        self, tmp_path: Path,
+    ) -> None:
+        bogus_id, good_id = _IDS
+        evidence = {
+            bogus_id: FailureEvidence(cast(Any, 'bogus'), 'whatever went wrong'),
+            good_id: _EVIDENCE[good_id],
+        }
+
+        await _record(_result(_suppression(evidence=evidence)), tmp_path)
+
+        contexts = {i.test_id: i.context for i in _due(tmp_path)}
+        assert sorted(contexts) == sorted(_IDS)
+        assert contexts[bogus_id] == '{}'
+        assert debt_context_from_json(contexts[good_id]) == _merge_gate_context(
+            _EVIDENCE[good_id],
+        )
 
 
 _PROBED_MAIN_SHA = 'c' * 40
