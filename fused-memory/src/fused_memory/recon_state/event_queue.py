@@ -267,9 +267,13 @@ class EventQueue:
     async def close(self) -> None:
         """Flush the queue within ``shutdown_flush_seconds`` then stop the drainer.
 
-        Any events that cannot be flushed in time are handed to the
-        dead-letter writer with ``reason="shutdown_timeout"``. Returns once
-        every handed-off record is written and its journal row released.
+        Events that cannot be flushed in time, the queued residue and the
+        event the drainer holds mid-push or mid-backoff, are handed to the
+        dead-letter writer with ``reason="shutdown_timeout"``. A cancelled push
+        may still land in the buffer; ``EventBuffer.push`` is idempotent on the
+        event id, so replaying it is harmless and delivery stays at-least-once.
+        Returns once every handed-off record is written and its journal row
+        released.
         """
         if self._closed:
             return
@@ -472,10 +476,9 @@ class EventQueue:
         """Attempt to persist ``event``, retrying transient SQLite failures.
 
         On retriable errors (``aiosqlite.OperationalError``): exponential
-        backoff with jitter, unlimited retries. The drainer can be
-        cancelled at any await point and the event is then routed to the
-        dead-letter file by the close() residue path (it's already been
-        ``queue.get``-ed so it's no longer in the queue).
+        backoff with jitter, unlimited retries. The event is held across its
+        pushes and retry backoffs; a cancel there hands it to the dead-letter
+        writer as ``shutdown_timeout``.
 
         On non-retriable errors: log and dead-letter immediately.
         """
@@ -485,21 +488,8 @@ class EventQueue:
         while True:
             attempts += 1
             try:
-                await self._buffer.push(event)
-                # Committed durably to the buffer — drop the journal row. The
-                # push-then-mark order is deliberate: a crash in between leaves
-                # the row for recover() to redeliver, and EventBuffer.push is
-                # idempotent (INSERT OR IGNORE) so the redelivery is a no-op.
-                if self._journal is not None:
-                    await self._journal.mark_processed(event.id)
-                self._last_commit_ts = time.time()
-                self._events_committed += 1
-                if self._retry_in_flight > 0 and attempts > 1:
-                    self._retry_in_flight = max(0, self._retry_in_flight - 1)
-                self._recent_ops.append(
-                    (time.monotonic(), event.id, event_type, 'committed', attempts),
-                )
-                return
+                with self._dead_lettered_if_cancelled(event, attempts):
+                    await self._buffer.push(event)
             except aiosqlite.OperationalError as exc:
                 # Retriable — the buffer's SQLite connection is locked or
                 # transiently unavailable. Keep trying.
@@ -513,10 +503,9 @@ class EventQueue:
                     'attempt=%d, sleep=%.2fs): %s',
                     event.id, attempts, delay, exc,
                 )
-                await asyncio.sleep(delay + random.uniform(0, delay * 0.2))
+                with self._dead_lettered_if_cancelled(event, attempts):
+                    await asyncio.sleep(delay + random.uniform(0, delay * 0.2))
                 delay = min(delay * 2.0, self._retry_max)
-            except asyncio.CancelledError:
-                raise
             except Exception as exc:
                 # Non-retriable — schema / serialization / programmer error.
                 # Dead-letter and move on; don't let one bad event wedge the
@@ -534,6 +523,36 @@ class EventQueue:
                     (time.monotonic(), event.id, event_type, 'dead_letter', attempts),
                 )
                 return
+            else:
+                # Committed durably to the buffer — drop the journal row. The
+                # push-then-mark order is deliberate: a crash in between leaves
+                # the row for recover() to redeliver, and EventBuffer.push is
+                # idempotent (INSERT OR IGNORE) so the redelivery is a no-op.
+                if self._journal is not None:
+                    await self._journal.mark_processed(event.id)
+                self._last_commit_ts = time.time()
+                self._events_committed += 1
+                if self._retry_in_flight > 0 and attempts > 1:
+                    self._retry_in_flight = max(0, self._retry_in_flight - 1)
+                self._recent_ops.append(
+                    (time.monotonic(), event.id, event_type, 'committed', attempts),
+                )
+                return
+
+    @contextlib.contextmanager
+    def _dead_lettered_if_cancelled(
+        self, event: ReconciliationEvent, attempts: int,
+    ) -> Iterator[None]:
+        """Hand the held ``event`` to the dead-letter writer if the drainer is cancelled here.
+
+        The hand-off is not awaited: the drainer is going away, and close()'s
+        flush_dead_letters() waits for the write and the journal-row release.
+        """
+        try:
+            yield
+        except asyncio.CancelledError:
+            self._hand_off_to_dead_letter(event, reason='shutdown_timeout', attempts=attempts)
+            raise
 
     # ── dead-letter ────────────────────────────────────────────────────
 
