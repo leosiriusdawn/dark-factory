@@ -162,6 +162,39 @@ class TestScopeRunLifecycle:
         try:
             monkeypatch.setenv('PATH', str(empty))
             assert run.close() == []
+            assert len(_records(registry_dir(tmp_path))) == 1
+        finally:
+            kill_if_alive(orphan)
+
+    @pytest.mark.parametrize('watchdog_first', [False, True], ids=['close-only', 'after-watchdog'])
+    def test_a_scope_close_cannot_stop_keeps_the_record_for_the_dead_run_sweep(
+        self, watchdog_first: bool, tmp_path: Path, fake_scope_systemd: FakeScopeSystemd,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        caplog.set_level(logging.WARNING, logger=_REGISTRY_LOGGER)
+        directory = registry_dir(tmp_path / 'worktrees')
+        run = ScopeRun.open(directory, project='proj-a')
+        unit, orphan = _start_orphaned_scope(run, tmp_path / 'orphan.pid')
+        marker = fake_scope_systemd.mark_stuck(unit)
+        try:
+            if watchdog_first:
+                assert run.stop_all(StopCause.WATCHDOG) == []
+
+            assert run.close() == []
+
+            assert len(_records(directory)) == 1
+            assert pid_running(orphan)
+            assert any(
+                unit in r.getMessage() and 'STILL ACTIVE' in r.getMessage()
+                for r in caplog.records if r.levelno == logging.WARNING
+            )
+
+            marker.unlink()
+            stops = reap_dead_runs(directory)
+
+            assert [(s.unit, s.project) for s in stops] == [(unit, 'proj-a')]
+            assert wait_pid_gone(orphan)
+            assert _records(directory) == []
         finally:
             kill_if_alive(orphan)
 
