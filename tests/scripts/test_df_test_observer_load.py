@@ -4,11 +4,13 @@ imported is recorded under the module or package that did it, and every record i
 
 Like test_df_test_observer.py, every case drives an in-process inner pytest session
 (``pytester.runpytest_inprocess``) with the inner tree as the repository, so the module
-stays on the gate.
+stays on the gate. The plugin's own start at import is seen in a fresh ``python -c`` child,
+the only process where importing it is not already done.
 """
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import subprocess
 import sys
@@ -19,8 +21,10 @@ from typing import Any
 
 import pytest
 
+import df_access_classes
 import df_pytest_interception as interception
 import df_test_observer
+import df_verify_cache_plugin
 from df_test_observer import (
     DynamicImport,
     FunctionId,
@@ -718,3 +722,80 @@ class TestWhatATestLoadedAndImportedDynamically:
         for item in items.values():
             assert 'pkg.at_collection' not in item.loads_started
             assert 'pkg.at_collection' not in {imported.name for imported in item.dynamic_imports}
+
+
+_HELPER = '''\
+def helper():
+    return 12
+
+
+helper()
+'''
+
+_CONFTEST_LIKE = '''\
+import helper_above
+import df_verify_cache_plugin
+import helper_below
+'''
+
+_REPORTS_WHAT_THE_PLUGIN_STARTED = '''\
+import json
+import sys
+
+sys.path.insert(0, sys.argv[1])
+
+import conftest_like
+import df_test_observer
+import df_verify_cache_plugin
+
+started = df_verify_cache_plugin.OBSERVER_STARTED_AT_IMPORT
+observed = isinstance(started, df_test_observer.Observer)
+print(json.dumps({
+    'holders': [sys.monitoring.get_tool(tool) for tool in df_test_observer.TOOL_IDS],
+    'started': None if started is None else type(started).__name__,
+    'loaded_before': sorted(started.loaded_before) if observed else [],
+    'owners': [getattr(record.owner, 'path', None) for record in started.take_loads()] if observed else [],
+}))
+'''
+
+#: Variables of the outer session the child must not inherit, as for a plugin fixture session.
+_OUTER_SESSION_PREFIXES = ('DF_VERIFY_', 'PYTEST_', 'COV_CORE_', 'COVERAGE_')
+
+
+class TestThePluginStartsTheObserverAtImport:
+    """Row 31 through the real plugin, and I21 at import: copies of the root modules make the
+    child's REPO_ROOT a tree where a conftest-like module imports a helper above the plugin."""
+
+    @pytest.fixture
+    def tree(self, tmp_path: Path) -> Path:
+        for module in (df_verify_cache_plugin, df_test_observer, interception, df_access_classes):
+            source = Path(str(module.__file__))
+            (tmp_path / source.name).write_text(source.read_text(encoding='utf-8'), encoding='utf-8')
+        for name, source in {'helper_above': _HELPER, 'helper_below': _HELPER, 'conftest_like': _CONFTEST_LIKE}.items():
+            (tmp_path / f'{name}.py').write_text(source, encoding='utf-8')
+        return tmp_path
+
+    @staticmethod
+    def _child(tree: Path, observe: str | None) -> dict[str, Any]:
+        environ = {name: value for name, value in os.environ.items() if not name.startswith(_OUTER_SESSION_PREFIXES)}
+        if observe is not None:
+            environ[df_verify_cache_plugin.OBSERVE_ENV] = observe
+        result = subprocess.run(
+            [sys.executable, '-c', _REPORTS_WHAT_THE_PLUGIN_STARTED, os.fspath(tree)],
+            cwd=tree, env=environ, capture_output=True, text=True, timeout=120,
+        )
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout.splitlines()[-1])
+
+    def test_set_starts_the_observer_and_lists_what_loaded_above_the_plugin(self, tree: Path) -> None:
+        seen = self._child(tree, '1')
+        assert seen['started'] == 'Observer'
+        assert df_test_observer.TOOL_NAME in seen['holders']
+        assert {'helper_above.py', 'conftest_like.py'} <= set(seen['loaded_before'])
+        assert 'helper_below.py' not in seen['loaded_before']
+        assert 'helper_below.py' in seen['owners']
+
+    def test_unset_starts_nothing(self, tree: Path) -> None:
+        seen = self._child(tree, None)
+        assert seen['started'] is None
+        assert df_test_observer.TOOL_NAME not in seen['holders']
