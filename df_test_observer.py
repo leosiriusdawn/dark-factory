@@ -9,7 +9,8 @@ run to the window on top. When the item ends its windows are frozen into an
 ``ItemTrace``, which ``Observer.take`` drains. A code object is named only then, lexically.
 Importing this module has no side effect.
 
-Loading a first-party module opens a load window on the loading thread from its body's start to
+Loading a module opens a load window on the loading thread, owned by the module when it is
+first-party and by its top-level package when it is a library, from its body's start to
 its return or unwind, and what that thread runs or accesses meanwhile is the load's, not the
 item's; ``Observer.take_loads`` drains the finished loads as ``LoadRecord`` values. Naming a loaded
 file's content there is the only file the observer reads, and it is read between tests.
@@ -94,6 +95,13 @@ class ModuleOwner:
 
 
 @dataclass(frozen=True)
+class PackageOwner:
+    """A library package, by its top-level import name."""
+
+    name: str
+
+
+@dataclass(frozen=True)
 class LoadAccess:
     """An intercepted call made during a load, with the working directory it was made in
     (None when that directory no longer existed), which a relative path is resolved against."""
@@ -107,7 +115,7 @@ class LoadRecord:
     """What one load of a module ran and accessed, the item it happened in (or COLLECTION),
     and the xdist worker it happened on."""
 
-    owner: ModuleOwner
+    owner: ModuleOwner | PackageOwner
     triggered_in: str
     worker: str
     functions: frozenset[FunctionId]
@@ -246,13 +254,24 @@ class Observer:
         """A module body run with a spec, other than the script's, is an import."""
         if namespace.get('__spec__') is None or namespace.get('__name__') == '__main__':
             return
-        path = self._first_party.repo_path(code.co_filename)
-        if path is None:
+        owner = self._load_owner(code, str(namespace['__name__']))
+        if owner is None:
             return
-        self._loads.push(_Load(code, _FirstPartyFile(path, code.co_filename), self._triggered_in()))
+        self._loads.push(_Load(code, owner, self._triggered_in()))
         events = self._monitoring.get_local_events(self._tool_id, code)
         self._monitoring.set_local_events(self._tool_id, code, events | self._load_end)
         self._monitoring.restart_events()
+
+    def _load_owner(self, code: CodeType, module: str) -> _FirstPartyFile | PackageOwner | None:
+        """A first-party module's load is always its own. A library's is its top-level package's,
+        unless it runs inside a package's load on this thread, whose work it then is."""
+        path = self._first_party.repo_path(code.co_filename)
+        if path is not None:
+            return _FirstPartyFile(path, code.co_filename)
+        innermost = self._loads.innermost()
+        if innermost is not None and isinstance(innermost.owner, PackageOwner):
+            return None
+        return PackageOwner(module.partition('.')[0])
 
     def _end_load(self, code: CodeType) -> None:
         if self._loads.end(code):
@@ -317,7 +336,9 @@ class Observer:
         )
 
     def _freeze_load(self, load: _Load) -> LoadRecord:
-        owner = ModuleOwner(load.owner.path, _blob_id(load.owner.filename))
+        owner = load.owner
+        if isinstance(owner, _FirstPartyFile):
+            owner = ModuleOwner(owner.path, _blob_id(owner.filename))
         return LoadRecord(owner, load.triggered_in, self._worker, self._functions(load.codes), tuple(load.accesses))
 
     def _functions(self, codes: _Codes) -> frozenset[FunctionId]:
@@ -366,7 +387,7 @@ class _Load:
     """A module load while its body runs: the body, its owner, and what the loading thread ran."""
 
     code: CodeType
-    owner: _FirstPartyFile
+    owner: _FirstPartyFile | PackageOwner
     triggered_in: str
     codes: _Codes = field(default_factory=dict)
     accesses: list[LoadAccess] = field(default_factory=list)
