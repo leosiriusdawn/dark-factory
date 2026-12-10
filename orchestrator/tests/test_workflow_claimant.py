@@ -207,18 +207,8 @@ class TestFilingClaimantIdentity:
         await _setup(wf)
 
         db_identity = wf.scheduler.set_task_status.call_args.kwargs['claimant_run_id']  # type: ignore[attr-defined]
+        assert wf.claimant_run_id == db_identity
         assert wf._filing_claimant_run_id == db_identity
-
-    @pytest.mark.asyncio
-    async def test_the_public_claimant_identity_is_the_db_dispatch_stamp(
-        self, tmp_path: Path,
-    ):
-        """The identity the claimant lease re-asserts is the one the dispatch stamp writes."""
-        wf = _make_workflow(project_root=tmp_path, task_id='101', run_id='run-abc123')
-
-        await _setup(wf)
-
-        assert wf.claimant_run_id == wf.scheduler.set_task_status.call_args.kwargs['claimant_run_id']  # type: ignore[attr-defined]
 
     @pytest.mark.asyncio
     async def test_property_passes_the_pins_shape_guard(self, tmp_path: Path):
