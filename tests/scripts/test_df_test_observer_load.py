@@ -22,6 +22,7 @@ import pytest
 import df_pytest_interception as interception
 import df_test_observer
 from df_test_observer import (
+    DynamicImport,
     FunctionId,
     ItemTrace,
     LoadRecord,
@@ -655,3 +656,65 @@ class TestArmAttachesAStartedObserver:
         assert collector.started is given
         assert collector.registered is None
         assert not [line for line in result.errlines if line.startswith('df-test-observer: not observing:')]
+
+
+_MODULE = '''\
+def work():
+    return 11
+
+
+work()
+'''
+
+_IMPORTING_TESTS = '''\
+import importlib
+
+importlib.import_module('pkg.at_collection')
+
+
+def test_dynamic():
+    importlib.import_module('pkg.dyn')
+    __import__('pkg.other')
+    importlib.import_module('json')
+
+
+def test_lazy():
+    import pkg.lazy2
+    import extlazy2
+
+
+def test_plain():
+    import pkg.dyn
+'''
+
+
+class TestWhatATestLoadedAndImportedDynamically:
+    @pytest.fixture
+    def items(self, inner: pytest.Pytester, tmp_path_factory: pytest.TempPathFactory) -> dict[str, ItemTrace]:
+        _site(tmp_path_factory, inner, **{'extlazy2/__init__.py': _MODULE})
+        collector = _observe(inner, 3, **{
+            **{f'pkg/{name}': _MODULE for name in ('dyn', 'other', 'lazy2', 'at_collection')},
+            'test_inner': _IMPORTING_TESTS,
+        })
+        return {nodeid.removeprefix('test_inner.py::'): item for nodeid, item in collector.items.items()}
+
+    def test_what_import_module_and_dunder_import_returned_is_the_tests(self, items: dict[str, ItemTrace]) -> None:
+        assert {
+            DynamicImport('pkg.dyn', 'pkg/dyn.py'), DynamicImport('pkg.other', 'pkg/other.py'), DynamicImport('json', None),
+        } <= set(items['test_dynamic'].dynamic_imports)
+
+    def test_an_import_statement_is_not_dynamic(self, items: dict[str, ItemTrace]) -> None:
+        assert items['test_plain'].dynamic_imports == ()
+        assert items['test_lazy'].dynamic_imports == ()
+
+    def test_the_loads_a_test_started_are_its_in_start_order(self, items: dict[str, ItemTrace]) -> None:
+        assert {'pkg.dyn', 'pkg.other'} <= set(items['test_dynamic'].loads_started)
+        assert [name for name in items['test_lazy'].loads_started if name in ('pkg.lazy2', 'extlazy2')] == ['pkg.lazy2', 'extlazy2']
+
+    def test_importing_a_loaded_module_starts_no_load(self, items: dict[str, ItemTrace]) -> None:
+        assert items['test_plain'].loads_started == ()
+
+    def test_an_import_at_collection_is_in_no_item(self, items: dict[str, ItemTrace]) -> None:
+        for item in items.values():
+            assert 'pkg.at_collection' not in item.loads_started
+            assert 'pkg.at_collection' not in {imported.name for imported in item.dynamic_imports}
