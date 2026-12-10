@@ -9,6 +9,7 @@ test_df_child_trace_host.py.
 """
 from __future__ import annotations
 
+import fcntl
 import os
 import subprocess
 import sys
@@ -20,8 +21,10 @@ import pytest
 
 from df_access_classes import Connection, PathAccess, PathAccessKind, UnixSocket
 from df_child_trace import (
+    FINAL_WAIT_SECONDS,
     LOCK_ENV,
     STRACE_OPTIONS,
+    FinishedTrace,
     NotTracing,
     ParsedTrace,
     Sink,
@@ -29,10 +32,12 @@ from df_child_trace import (
     TracePaths,
     Tracer,
     UntracedChild,
+    finish,
     install,
     parse_trace,
     wrapped_spawn,
 )
+from df_observation_file import ChildTrace
 
 pytestmark = pytest.mark.medium
 
@@ -615,3 +620,109 @@ class TestHook:
             uninstall()
 
         assert [child for _, child in claimed] == [UntracedChild((str(tmp_path / 'missing'),), 'why')]
+
+
+class _HeldLock:
+    """An exclusive flock the test holds on its own descriptor of a lock file, as a running tracer does."""
+
+    def __init__(self, path: Path) -> None:
+        self.descriptor: int | None = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+        fcntl.flock(self.descriptor, fcntl.LOCK_EX)
+
+    def release(self) -> None:
+        if self.descriptor is not None:
+            os.close(self.descriptor)
+            self.descriptor = None
+
+
+class _Polling:
+    """A pause that counts its calls and a clock that passes the deadline after *pauses_allowed* of them."""
+
+    DEADLINE = 10.0
+
+    def __init__(self, pauses_allowed: int, on_pause: Callable[[int], None] = lambda count: None) -> None:
+        self.pauses = 0
+        self.pauses_allowed = pauses_allowed
+        self.on_pause = on_pause
+
+    def clock(self) -> float:
+        return self.DEADLINE + 1 if self.pauses >= self.pauses_allowed else 0.0
+
+    def pause(self) -> None:
+        self.pauses += 1
+        self.on_pause(self.pauses)
+
+
+def _started(tmp_path: Path, trace: bytes | None) -> StartedChild:
+    paths = _trace_paths(tmp_path)
+    if trace is not None:
+        paths.trace.write_bytes(trace)
+    return StartedChild(command=('sh',), trace=paths, root_cwd=REPO, oldpwd=None)
+
+
+def _finished(child: StartedChild, polling: _Polling) -> FinishedTrace:
+    return finish(child, deadline=polling.DEADLINE, clock=polling.clock, pause=polling.pause)
+
+
+class TestFinish:
+    def test_a_free_lock_and_every_pid_ended_is_final(self, tmp_path: Path) -> None:
+        child = _started(tmp_path, SHELL_PROBES)
+        child.trace.lock.write_bytes(b'')
+        polling = _Polling(pauses_allowed=5)
+
+        finished = _finished(child, polling)
+
+        assert finished.trace is ChildTrace.FINAL
+        assert finished.parsed == parse_trace(SHELL_PROBES, REPO)
+        assert polling.pauses == 0
+
+    def test_a_held_lock_is_not_final_at_the_deadline_with_the_partial_trace(self, tmp_path: Path) -> None:
+        child = _started(tmp_path, SHELL_PROBES)
+        lock = _HeldLock(child.trace.lock)
+        polling = _Polling(pauses_allowed=3)
+        try:
+            finished = _finished(child, polling)
+        finally:
+            lock.release()
+
+        assert finished.trace is ChildTrace.NOT_FINAL
+        assert finished.parsed == parse_trace(SHELL_PROBES, REPO)
+        assert polling.pauses == 3
+
+    def test_a_lock_released_while_waiting_is_final(self, tmp_path: Path) -> None:
+        child = _started(tmp_path, SHELL_PROBES)
+        lock = _HeldLock(child.trace.lock)
+        polling = _Polling(pauses_allowed=5, on_pause=lambda count: lock.release() if count == 2 else None)
+        try:
+            finished = _finished(child, polling)
+        finally:
+            lock.release()
+
+        assert finished.trace is ChildTrace.FINAL
+        assert polling.pauses == 2
+
+    def test_a_free_lock_with_a_pid_that_never_ended_is_not_final(self, tmp_path: Path) -> None:
+        cut = PYTHON_FORK.split(b'543877 exit_group(3)')[0]
+        child = _started(tmp_path, cut)
+        child.trace.lock.write_bytes(b'')
+        polling = _Polling(pauses_allowed=2)
+
+        finished = _finished(child, polling)
+
+        assert finished.trace is ChildTrace.NOT_FINAL
+        assert finished.parsed is not None and finished.parsed.pids - finished.parsed.ended == {543630, 543877}
+        assert polling.pauses == 2
+
+    @pytest.mark.parametrize('lock_exists', [False, True], ids=['no-lock-file', 'lock-file'])
+    def test_no_trace_file_is_missing(self, tmp_path: Path, lock_exists: bool) -> None:
+        child = _started(tmp_path, None)
+        if lock_exists:
+            child.trace.lock.write_bytes(b'')
+        polling = _Polling(pauses_allowed=1)
+
+        finished = _finished(child, polling)
+
+        assert finished == FinishedTrace(ChildTrace.MISSING, None)
+
+    def test_the_bound_is_three_times_the_longest_wait_the_pilot_saw(self) -> None:
+        assert FINAL_WAIT_SECONDS == 1.0
