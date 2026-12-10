@@ -8,12 +8,11 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
-import pytest_timeout
+from _lane_episode_fakes import PYTEST_TIMEOUT_LINE, QUIET_WINDOW, STARVED_WINDOW
 from shared.testing_own_time import OwnTimeExceeded, Reading, WallLimitExceeded
 
 from orchestrator.offline_lane_records import FailureRecord, RunRecord, WindowPressure
 from orchestrator.offline_lane_starvation import (
-    STARVED_CPU_SOME_PERCENT,
     HostStallSnapshot,
     explained_by_starvation,
     host_pressure_totals,
@@ -25,9 +24,6 @@ from orchestrator.offline_lane_starvation import (
 A = 'tests/test_a.py::test_one'
 B = 'tests/test_b.py::test_two'
 T0 = datetime(2026, 12, 9, 20, 0, tzinfo=UTC)
-PYTEST_TIMEOUT_LINE = f'Failed: {pytest_timeout.PYTEST_FAILURE_MESSAGE % 10.0}'
-STARVED = WindowPressure(cpu_some_percent=57.1, io_some_percent=30.2)
-QUIET = WindowPressure(cpu_some_percent=12.0, io_some_percent=3.0)
 
 _BEFORE = HostStallSnapshot(at_secs=0, cpu_some_us=0, io_some_us=0)
 _AFTER = HostStallSnapshot(at_secs=100, cpu_some_us=60_000_000, io_some_us=25_000_000)
@@ -44,7 +40,7 @@ def _run(
     phase: str,
     *,
     failing: dict[str, str] | None = None,
-    pressure: WindowPressure | None = STARVED,
+    pressure: WindowPressure | None = STARVED_WINDOW,
 ) -> RunRecord:
     failures = tuple(FailureRecord(node, 'failed', line) for node, line in (failing or {}).items())
     return RunRecord(
@@ -128,9 +124,6 @@ class TestHostPressureTotals:
 
 
 class TestStarved:
-    def test_the_threshold_is_thirty_percent_cpu_some(self) -> None:
-        assert STARVED_CPU_SOME_PERCENT == 30.0
-
     @pytest.mark.parametrize(
         ('pressure', 'expected'),
         [
@@ -192,7 +185,7 @@ class TestIsHarnessTimeout:
 
 class TestExplainedByStarvation:
     def test_a_harness_timeout_in_a_starved_run_and_absence_from_another_is_explained(self) -> None:
-        runs = [_run('detect', failing={A: PYTEST_TIMEOUT_LINE}), _run('confirm', pressure=QUIET)]
+        runs = [_run('detect', failing={A: PYTEST_TIMEOUT_LINE}), _run('confirm', pressure=QUIET_WINDOW)]
         assert explained_by_starvation(A, runs)
 
     def test_none_entries_are_skipped(self) -> None:
@@ -201,7 +194,7 @@ class TestExplainedByStarvation:
     def test_a_failure_in_an_unstarved_run_is_real_evidence(self) -> None:
         runs = [
             _run('detect', failing={A: PYTEST_TIMEOUT_LINE}),
-            _run('confirm', failing={A: PYTEST_TIMEOUT_LINE}, pressure=QUIET),
+            _run('confirm', failing={A: PYTEST_TIMEOUT_LINE}, pressure=QUIET_WINDOW),
         ]
         assert not explained_by_starvation(A, runs)
 

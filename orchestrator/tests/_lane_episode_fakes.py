@@ -2,10 +2,10 @@
 
 The injected clock, the fake task client and ancestry read the engine runs over, the
 observer of the episode file's writes, the builders of run records, observations,
-episodes and command records, and :class:`Lane`, the engine harness that writes real
-run records and observes them through a real ``LaneEngine``.  Imported by bare module
-name (``from _lane_episode_fakes import ...``) by ``test_offline_lane_episode_state.py``
-and ``test_offline_lane_episodes.py``.
+episodes and command records, the failure line and run windows of a harness timeout
+under starvation, and :class:`Lane`, the engine harness that writes real run records
+and observes them through a real ``LaneEngine``.  The offline lane's tests import it
+by bare module name (``from _lane_episode_fakes import ...``).
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import pytest_timeout
 from escalation.queue import EscalationQueue
 from shared.psi import PsiSample
 from shared.task_submit import SubmitFailed, SubmitOutcome, SubmittedTask
@@ -71,6 +72,9 @@ LANE_COMMAND = LaneCommand(name=COMMAND, command='pytest -m integration tests', 
 SPACED = timedelta(minutes=30)
 POLICY = LanePolicy()
 HEALTHY_PSI = PsiSample(cpu_some10=7.5, mem_some10=0, mem_full10=0, io_some10=0, read_ok=True)
+PYTEST_TIMEOUT_LINE = f'Failed: {pytest_timeout.PYTEST_FAILURE_MESSAGE % 10.0}'
+STARVED_WINDOW = WindowPressure(cpu_some_percent=57.1, io_some_percent=0.0)
+QUIET_WINDOW = WindowPressure(cpu_some_percent=12.0, io_some_percent=0.0)
 
 
 class Clock:

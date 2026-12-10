@@ -10,13 +10,15 @@ from dataclasses import replace
 from datetime import timedelta
 
 import pytest
-import pytest_timeout
 from _lane_episode_fakes import (
     COMMAND,
     HEAD0,
     HEAD1,
     HEAD2,
+    PYTEST_TIMEOUT_LINE,
+    QUIET_WINDOW,
     SPACED,
+    STARVED_WINDOW,
     T0,
     A,
     B,
@@ -331,14 +333,11 @@ class TestRecoveries:
         assert recovery.evidence_head == HEAD2
 
 
-PYTEST_TIMEOUT_LINE = f'Failed: {pytest_timeout.PYTEST_FAILURE_MESSAGE % 10.0}'
-
-
-def _failing(phase: str, cpu_some_percent: float | None, *, first_line: str = PYTEST_TIMEOUT_LINE, node: str = A) -> RunRecord:
-    """A *phase* run at HEAD1 failing *node* with *first_line*, in a window of *cpu_some_percent* host CPU some."""
-    pressure = None if cpu_some_percent is None else WindowPressure(cpu_some_percent, 0.0)
-    failures = (FailureRecord(node, 'failed', first_line),)
-    return replace(_run(phase, HEAD1, T0, failing=(node,)), failures=failures, pressure=pressure)
+def _failing(
+    phase: str, pressure: WindowPressure | None, *, first_line: str = PYTEST_TIMEOUT_LINE, node: str = A,
+) -> RunRecord:
+    """A *phase* run at HEAD1 failing *node* with *first_line*, in a window of *pressure*."""
+    return _run(phase, HEAD1, T0, failing=(node,), first_line=first_line, pressure=pressure)
 
 
 class TestDebtDecision:
@@ -379,9 +378,9 @@ class TestDebtDecision:
     @pytest.mark.parametrize(
         'evidence',
         [
-            (_failing('detect', 57.1),),
-            (_failing('detect', 57.1), _run('confirm', HEAD1, T0)),
-            (_failing('detect', 57.1), None),
+            (_failing('detect', STARVED_WINDOW),),
+            (_failing('detect', STARVED_WINDOW), _run('confirm', HEAD1, T0)),
+            (_failing('detect', STARVED_WINDOW), None),
         ],
         ids=['detect-only', 'confirm-cleared', 'no-confirm'],
     )
@@ -389,17 +388,17 @@ class TestDebtDecision:
         assert debt_decision(A, COMMAND, _held(), self.UNREADABLE, evidence=evidence) is DebtDecision.STARVED
 
     def test_a_harness_timeout_in_an_unstarved_detect_is_eligible(self) -> None:
-        evidence = (_failing('detect', 12.0),)
+        evidence = (_failing('detect', QUIET_WINDOW),)
 
         assert debt_decision(A, COMMAND, _held(), self.UNREADABLE, evidence=evidence) is DebtDecision.ELIGIBLE
 
     def test_a_non_harness_failure_in_a_starved_detect_is_eligible(self) -> None:
-        evidence = (_failing('detect', 57.1, first_line='AssertionError: a'),)
+        evidence = (_failing('detect', STARVED_WINDOW, first_line='AssertionError: a'),)
 
         assert debt_decision(A, COMMAND, _held(), self.UNREADABLE, evidence=evidence) is DebtDecision.ELIGIBLE
 
     def test_a_reproduction_in_an_unstarved_confirm_is_real_evidence(self) -> None:
-        evidence = (_failing('detect', 57.1), _failing('confirm', 12.0))
+        evidence = (_failing('detect', STARVED_WINDOW), _failing('confirm', QUIET_WINDOW))
 
         assert debt_decision(A, COMMAND, _held(), self.UNREADABLE, evidence=evidence) is DebtDecision.ELIGIBLE
 
@@ -410,17 +409,17 @@ class TestDebtDecision:
 
     @pytest.mark.parametrize('node', [unconfirmable_node(COMMAND), UNKNOWN_TEST_ID])
     def test_the_pseudo_test_and_the_sentinel_stay_never_when_starved(self, node: str) -> None:
-        evidence = (_failing('detect', 57.1, node=node),)
+        evidence = (_failing('detect', STARVED_WINDOW, node=node),)
 
         assert debt_decision(node, COMMAND, None, self.UNREADABLE, evidence=evidence) is DebtDecision.NEVER
 
     def test_a_starved_test_owes_nothing_whatever_an_unreadable_covering_task_reads(self) -> None:
-        evidence = (_failing('detect', 57.1),)
+        evidence = (_failing('detect', STARVED_WINDOW),)
 
         assert debt_decision(A, COMMAND, _covered(A, '9001'), self.UNREADABLE, evidence=evidence) is DebtDecision.STARVED
 
     def test_a_starved_test_under_an_open_fix_task_is_starved(self) -> None:
-        evidence = (_failing('detect', 57.1),)
+        evidence = (_failing('detect', STARVED_WINDOW),)
         covering = CoveringStatuses({'9001': 'pending'})
 
         assert debt_decision(A, COMMAND, _covered(A, '9001'), covering, evidence=evidence) is DebtDecision.STARVED

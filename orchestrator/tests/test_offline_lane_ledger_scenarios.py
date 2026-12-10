@@ -15,7 +15,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-import pytest_timeout
 from _lane_episode_fakes import (
     COMMAND,
     FIX_COMMIT,
@@ -24,6 +23,9 @@ from _lane_episode_fakes import (
     HEAD2,
     HEAD3,
     LANE_COMMAND,
+    PYTEST_TIMEOUT_LINE,
+    QUIET_WINDOW,
+    STARVED_WINDOW,
     T0,
     A,
     B,
@@ -517,27 +519,19 @@ async def test_scenario_40_a_clear_enqueued_before_the_fix_is_dropped_once_its_o
 
 # --- a test whose failures starvation of the lane explains owes nothing -------------------
 
-PYTEST_TIMEOUT_LINE = f'Failed: {pytest_timeout.PYTEST_FAILURE_MESSAGE % 10.0}'
-QUIET = WindowPressure(cpu_some_percent=12.0, io_some_percent=0.0)
-
-
-def _window(cpu_some_percent: float) -> WindowPressure:
-    return WindowPressure(cpu_some_percent=cpu_some_percent, io_some_percent=0.0)
-
-
-async def _timed_out_then_cleared(lane: Lane, detect_cpu: float) -> PassEffect:
-    """A's harness timeout in a detect of *detect_cpu* host CPU some, cleared by a quiet narrowed confirm."""
+async def _timed_out_then_cleared(lane: Lane, detect_pressure: WindowPressure) -> PassEffect:
+    """A's harness timeout in a detect of *detect_pressure*, cleared by a quiet narrowed confirm."""
     at = lane.clock()
-    detect = _run('detect', HEAD1, at, failing=(A,), first_line=PYTEST_TIMEOUT_LINE, pressure=_window(detect_cpu))
-    confirm = _run('confirm', HEAD1, at, pressure=QUIET)
+    detect = _run('detect', HEAD1, at, failing=(A,), first_line=PYTEST_TIMEOUT_LINE, pressure=detect_pressure)
+    confirm = _run('confirm', HEAD1, at, pressure=QUIET_WINDOW)
     return await lane.pass_with(HEAD1, Confirmed(ConfirmMode.NARROWED, (), (A,), ()), detect, confirm)
 
 
-async def _timed_out_twice_then_green(lane: Lane, confirm_cpu: float) -> PassEffect:
-    """A's harness timeout in a starved detect and in a confirm of *confirm_cpu*, then a green pass at that head."""
+async def _timed_out_twice_then_green(lane: Lane, confirm_pressure: WindowPressure) -> PassEffect:
+    """A's harness timeout in a starved detect and in a confirm of *confirm_pressure*, then a green pass at that head."""
     at = lane.clock()
-    detect = _run('detect', HEAD1, at, failing=(A,), first_line=PYTEST_TIMEOUT_LINE, pressure=_window(57.1))
-    confirm = _run('confirm', HEAD1, at, failing=(A,), first_line=PYTEST_TIMEOUT_LINE, pressure=_window(confirm_cpu))
+    detect = _run('detect', HEAD1, at, failing=(A,), first_line=PYTEST_TIMEOUT_LINE, pressure=STARVED_WINDOW)
+    confirm = _run('confirm', HEAD1, at, failing=(A,), first_line=PYTEST_TIMEOUT_LINE, pressure=confirm_pressure)
     await lane.pass_with(HEAD1, Confirmed(ConfirmMode.NARROWED, (A,), (), ()), detect, confirm)
     lane.clock.advance(minutes=10)
     return await lane.green()
@@ -547,7 +541,7 @@ async def _timed_out_twice_then_green(lane: Lane, confirm_cpu: float) -> PassEff
 async def test_a_starved_clear_is_observed_but_owes_no_debt(tmp_path: Path):
     lane = Lane(tmp_path)
 
-    effect = await _timed_out_then_cleared(lane, 57.1)
+    effect = await _timed_out_then_cleared(lane, STARVED_WINDOW)
 
     assert [(r.test_id, r.verdict, r.call_site) for r in _rows(lane)] == [(A, 'passes_in_isolation', 'offline_lane')]
     assert _due(lane) == []
@@ -561,7 +555,7 @@ async def test_a_starved_clear_is_observed_but_owes_no_debt(tmp_path: Path):
 async def test_an_unstarved_clear_still_owes_debt(tmp_path: Path):
     lane = Lane(tmp_path)
 
-    effect = await _timed_out_then_cleared(lane, 12.0)
+    effect = await _timed_out_then_cleared(lane, QUIET_WINDOW)
 
     assert [item.test_id for item in _due(lane)] == [A]
     assert effect.debts_offered == (OfferedDebt(A, DebtTrigger.cleared, HEAD1),)
@@ -572,7 +566,7 @@ async def test_an_unstarved_clear_still_owes_debt(tmp_path: Path):
 async def test_a_recovery_whose_every_reproduction_was_starved_owes_no_debt(tmp_path: Path):
     lane = Lane(tmp_path)
 
-    effect = await _timed_out_twice_then_green(lane, 57.1)
+    effect = await _timed_out_twice_then_green(lane, STARVED_WINDOW)
 
     assert _due(lane) == []
     assert (effect.debts_offered, effect.debts_starved) == ((), (A,))
@@ -582,7 +576,7 @@ async def test_a_recovery_whose_every_reproduction_was_starved_owes_no_debt(tmp_
 async def test_a_recovery_reproduced_in_an_unstarved_confirm_still_owes_debt(tmp_path: Path):
     lane = Lane(tmp_path)
 
-    effect = await _timed_out_twice_then_green(lane, 12.0)
+    effect = await _timed_out_twice_then_green(lane, QUIET_WINDOW)
 
     assert [(item.test_id, item.head) for item in _due(lane)] == [(A, HEAD1)]
     assert effect.debts_offered == (OfferedDebt(A, DebtTrigger.recovered, HEAD1),)
@@ -601,8 +595,8 @@ def _lane_filing_no_fix_on_two_passes(tmp_path: Path) -> Lane:
 async def _starved_reproduction(lane: Lane) -> LanePass:
     """A's harness timeout reproduced by a starved detect and a starved confirm at HEAD1; that pass."""
     at = lane.clock()
-    detect = _run('detect', HEAD1, at, failing=(A,), first_line=PYTEST_TIMEOUT_LINE, pressure=_window(57.1))
-    confirm = _run('confirm', HEAD1, at, failing=(A,), first_line=PYTEST_TIMEOUT_LINE, pressure=_window(57.1))
+    detect = _run('detect', HEAD1, at, failing=(A,), first_line=PYTEST_TIMEOUT_LINE, pressure=STARVED_WINDOW)
+    confirm = _run('confirm', HEAD1, at, failing=(A,), first_line=PYTEST_TIMEOUT_LINE, pressure=STARVED_WINDOW)
     await lane.pass_with(HEAD1, Confirmed(ConfirmMode.NARROWED, (A,), (), ()), detect, confirm)
     return _current(lane)
 
@@ -650,7 +644,7 @@ async def test_a_recovery_with_an_unreadable_counted_pass_still_owes_debt(tmp_pa
 @pytest.mark.asyncio
 async def test_the_pass_records_effect_block_lists_the_starved_debts(tmp_path: Path):
     lane = Lane(tmp_path)
-    effect = await _timed_out_then_cleared(lane, 57.1)
+    effect = await _timed_out_then_cleared(lane, STARVED_WINDOW)
     lane_pass = _current(lane)
 
     lane.records.set_pass_blocks(lane_pass, effect=effect.to_json())
