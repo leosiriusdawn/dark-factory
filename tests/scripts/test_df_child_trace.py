@@ -264,6 +264,15 @@ class TestPaths:
 
         assert (PathAccess(REPO / 'sub/later.txt', PROBE, False), '/usr/bin/python3') in parsed.accesses
 
+    def test_a_hex_escaped_directory_decoration_anchors_a_relative_path(self) -> None:
+        # `/usr/bin/cat f` run in the directory /tmp/13320-cap/odd>dir é.
+        parsed = _parsed(
+            rb'''442190 execve("/usr/bin/cat", ["/usr/bin/cat", "f"], 0x7ffc79edcfb0 /* 94 vars */) = 0
+442190 openat(AT_FDCWD<\x2f\x74\x6d\x70\x2f\x31\x33\x33\x32\x30\x2d\x63\x61\x70\x2f\x6f\x64\x64\x3e\x64\x69\x72\x20\xc3\xa9>, "f", O_RDONLY) = 3<\x2f\x74\x6d\x70\x2f\x31\x33\x33\x32\x30\x2d\x63\x61\x70\x2f\x6f\x64\x64\x3e\x64\x69\x72\x20\xc3\xa9\x2f\x66>
+''')
+
+        assert (PathAccess(P('/tmp/13320-cap/odd>dir é/f'), READ, True), '/usr/bin/cat') in parsed.accesses
+
     def test_an_unfinished_call_and_its_resumption_are_one_access(self) -> None:
         parsed = _parsed(
             b'9 execve("/usr/bin/cat", ["cat", "a.txt"], 0x7ffd /* 3 vars */) = 0\n'
