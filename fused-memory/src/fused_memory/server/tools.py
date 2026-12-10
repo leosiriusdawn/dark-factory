@@ -206,15 +206,14 @@ from fused_memory.server.grouped_read import (
     # produce children that exist but never group, which reads as content
     # loss without being one.
     AMENDMENT_KIND,
-    CHILD_KINDS,
     CONTESTED_METADATA_KEY,
     PARENT_ID_KEY,
     SIGHTING_KIND,
-    child_parent_id,
     group_memory_document,
     group_search_results,
 )
 from fused_memory.server.guard_excerpt import excerpt_fields
+from fused_memory.server.link_ack import LINK_ACK_KEY, link_ack
 from fused_memory.server.manifest_root import resolve_manifest_root
 from fused_memory.server.manifest_stamping import (
     stamp_capability_manifests,
@@ -1129,50 +1128,6 @@ def _validate_update_memory_arms(
         )
 
     return None
-
-
-LINK_ACK_KEY = 'link'
-LINK_STATUS_CHILD = 'child'
-LINK_STATUS_INERT = 'inert'
-
-
-def link_ack(metadata: dict | None) -> dict[str, str] | None:
-    """The ``link`` ack field for a write, or None when it carries no ``parent_id``.
-
-    ``status`` is ``child`` iff ``grouped_read.child_parent_id``, the read
-    path's own predicate, finds a parent: a child ``kind`` AND a ``parent_id``
-    that is a non-empty string. Anything else leaves the link inert, and
-    ``reason`` says which half failed. Describes the write; never rejects it.
-
-    The ``str`` guard on ``kind`` exists because ``child_parent_id`` raises
-    ``TypeError`` on an unhashable one (task 6720 moves it there).
-    """
-    if not isinstance(metadata, dict) or metadata.get(PARENT_ID_KEY) is None:
-        return None
-    kind = metadata.get('kind')
-    if isinstance(kind, str) and child_parent_id(metadata) is not None:
-        return {
-            'status': LINK_STATUS_CHILD,
-            'reason': f'kind {kind!r} attaches this write under its parent_id',
-        }
-    return {
-        'status': LINK_STATUS_INERT,
-        'reason': _inert_link_reason(kind, metadata[PARENT_ID_KEY]),
-    }
-
-
-def _inert_link_reason(kind: object, parent_id: object) -> str:
-    if isinstance(kind, str) and kind in CHILD_KINDS:
-        return (
-            f'parent_id {parent_id!r} is not a non-empty string, so the read '
-            'path ignores the link; the write is stored unchanged'
-        )
-    stated = 'no kind' if kind is None else f'kind {kind!r}'
-    child_kinds = ' or '.join(sorted(CHILD_KINDS))
-    return (
-        f'{stated} is not a child kind ({child_kinds}), so the read path '
-        'ignores parent_id; the write is stored unchanged'
-    )
 
 
 def _extract_causation(metadata: dict | None, agent_id: str | None) -> tuple[str, str, dict | None]:
@@ -3719,13 +3674,18 @@ def create_mcp_server(
           stored as written, but the read path ignores the link and treats the
           record as an ordinary peer. A ``parent_id`` that is not a non-empty
           string leaves the link inert the same way.
+        * The read path finds children only among Mem0 records, so a write
+          that leaves none (a Graphiti-primary category without
+          ``dual_write``, or a failed Mem0 leg) also leaves the link inert.
 
         A write carrying ``parent_id`` returns ``link`` in its ack:
         ``{'status': 'child' | 'inert', 'reason': <why>}``. ``status`` is
-        ``child`` exactly when the stored ``kind`` is a child kind AND
-        ``parent_id`` is a non-empty string, otherwise ``inert``; ``reason``
-        says which of the two failed. Nothing is rejected or rewritten either
-        way, and a write without ``parent_id`` carries no ``link`` field.
+        ``child`` exactly when the stored ``kind`` is a child kind,
+        ``parent_id`` is a non-empty string AND the write has a Mem0 record
+        (or one queued for retry), otherwise ``inert``; ``reason`` says which
+        failed. ``child`` does not check that the parent exists. Nothing is
+        rejected or rewritten either way, and a write without ``parent_id``
+        carries no ``link`` field.
 
         To correct a memory, write the correction as a new memory with
         ``metadata={'supersedes': [<id>]}``: it is always stored standalone
@@ -4410,9 +4370,9 @@ def create_mcp_server(
             )
         if topic_ordinal is not None:
             ack[TOPIC_ORDINAL_ACK_KEY] = topic_ordinal.to_ack()
-        link = link_ack(metadata)
+        link = link_ack(metadata, mem0_write_state=result.mem0_write_state)
         if link is not None:
-            ack[LINK_ACK_KEY] = link
+            ack[LINK_ACK_KEY] = link.to_ack()
         if triage_decision is not None:
             # Purely ADDITIVE over the AddMemoryResponse: every existing caller
             # reads those fields and must keep working untouched.
