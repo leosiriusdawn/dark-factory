@@ -206,6 +206,7 @@ from fused_memory.server.grouped_read import (
     # produce children that exist but never group, which reads as content
     # loss without being one.
     AMENDMENT_KIND,
+    CHILD_KINDS,
     CONTESTED_METADATA_KEY,
     PARENT_ID_KEY,
     SIGHTING_KIND,
@@ -1127,6 +1128,37 @@ def _validate_update_memory_arms(
         )
 
     return None
+
+
+LINK_ACK_KEY = 'link'
+LINK_STATUS_CHILD = 'child'
+LINK_STATUS_INERT = 'inert'
+
+
+def link_ack(metadata: dict | None) -> dict[str, str] | None:
+    """The ``link`` ack field for a write, or None when it carries no ``parent_id``.
+
+    ``status`` is ``child`` iff the write's ``kind`` is in
+    ``grouped_read.CHILD_KINDS`` (the read path's own rule); any other kind,
+    or none, leaves the link inert. Describes the write; never rejects it.
+    """
+    if not isinstance(metadata, dict) or metadata.get(PARENT_ID_KEY) is None:
+        return None
+    kind = metadata.get('kind')
+    child_kinds = ' or '.join(sorted(CHILD_KINDS))
+    if isinstance(kind, str) and kind in CHILD_KINDS:
+        return {
+            'status': LINK_STATUS_CHILD,
+            'reason': f'kind {kind!r} attaches this write under its parent_id',
+        }
+    stated = 'no kind' if kind is None else f'kind {kind!r}'
+    return {
+        'status': LINK_STATUS_INERT,
+        'reason': (
+            f'{stated} is not a child kind ({child_kinds}), so the read path '
+            'ignores parent_id; the write is stored unchanged'
+        ),
+    }
 
 
 def _extract_causation(metadata: dict | None, agent_id: str | None) -> tuple[str, str, dict | None]:
@@ -3661,6 +3693,24 @@ def create_mcp_server(
         overwrite. No agent class is force-stored (task 3134).
         Your own classification of a record is not triage's to replace.
 
+        LINKING A NOTE TO A PARENT. ``metadata={'parent_id': <id>}`` links the
+        write under an existing memory only together with a child ``kind``:
+
+        * ``kind: 'amendment'`` when the note adds to its parent; also set
+          ``x_contested: true`` when it says the parent is wrong, outdated or
+          different.
+        * ``kind: 'sighting'`` only for a pure restatement of the parent.
+        * ANY other kind, or no kind, leaves ``parent_id`` inert: the record is
+          stored as written, but the read path ignores the link and treats the
+          record as an ordinary peer.
+
+        A write carrying ``parent_id`` returns ``link`` in its ack:
+        ``{'status': 'child' | 'inert', 'reason': <why>}``. ``status`` is
+        ``child`` exactly when the stored ``kind`` is a child kind, otherwise
+        ``inert``; ``reason`` names the kind it judged. Nothing is rejected or
+        rewritten either way, and a write without ``parent_id`` carries no
+        ``link`` field.
+
         To correct a memory, write the correction as a new memory with
         ``metadata={'supersedes': [<id>]}``: it is always stored standalone
         (never attached under the record it replaces), and each superseded
@@ -4344,6 +4394,9 @@ def create_mcp_server(
             )
         if topic_ordinal is not None:
             ack[TOPIC_ORDINAL_ACK_KEY] = topic_ordinal.to_ack()
+        link = link_ack(metadata)
+        if link is not None:
+            ack[LINK_ACK_KEY] = link
         if triage_decision is not None:
             # Purely ADDITIVE over the AddMemoryResponse: every existing caller
             # reads those fields and must keep working untouched.
