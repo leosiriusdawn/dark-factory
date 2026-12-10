@@ -837,8 +837,9 @@ canonical specimen, measured: task 3536 asserted `kind: "grep"`,
 mention its own filename, so the check could never go green — and it blocked
 four dependents (3537, 3544, 3545, 3837). `kind: "path"` with
 `paths: ["orchestrator/tests/test_workflow_merge_gating_strand.py"]` says
-what was meant. The grep form is now refused at `commit_planning` as
-`filename_shaped`, whose message names this `kind: "path"` fix.
+what was meant. The grep form is now refused at every task write as
+`filename_shaped`, whose message names this `kind: "path"` fix, and the
+capability-manifest stamper copies that fix in its place.
 
 When the capability IS behavioural, prefer `kind: "script"` pointing at a
 COMMITTED predicate. If the same invariant is already gated elsewhere (a
