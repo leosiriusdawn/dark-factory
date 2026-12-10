@@ -255,6 +255,8 @@ Reversing this decision means updating this section, `CLAUDE.md` and
   repo-root `pytest` instead collects everything into one process against
   only the root `pyproject.toml`, which is slower and less isolated. Mirror
   the fan-out when running the full suite yourself.
+  What a test's working directory, home directory and git configuration are,
+  and will be, is in `docs/test-environment.md`.
 <!-- pytest-timeout-mirror:begin
      Mirrors [tool.pytest.ini_options].timeout, which every pyproject.toml in
      the repo declares at the same value. Pinned by
