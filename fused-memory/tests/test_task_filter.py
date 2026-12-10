@@ -7,9 +7,9 @@ from datetime import UTC, datetime
 
 import pytest
 from _fm_helpers import assert_id_title_pairing, make_8df8_scenario
+from shared.task_statuses import TaskStatus
 
 from fused_memory.reconciliation.task_filter import (
-    _STATUS_PRIORITY,
     ACTIVE_TASK_TREE_HEADER,
     MAX_ACTIVE_TASKS_RENDERED,
     MAX_CANCELLED_TASKS_RETAINED,
@@ -29,6 +29,7 @@ from fused_memory.reconciliation.task_filter import (
     render_retained_done_tasks,
     select_done_since_boundary,
     select_visible_active,
+    status_rank,
     summarize_statuses,
     tree_unavailable_notice,
 )
@@ -233,7 +234,7 @@ class TestFilterTaskTree:
         # Must not raise — just verify it ran without error
 
     def test_sorts_active_by_priority_and_id_desc(self):
-        """filter_task_tree sorts active tasks by _STATUS_PRIORITY then ID descending."""
+        """filter_task_tree sorts active tasks by status_rank then ID descending."""
         tasks_data = {
             'tasks': [
                 _make_task(10, 'deferred'),
@@ -1528,49 +1529,49 @@ class TestFilterTaskTreeDoneAndCancelledLists:
         )
 
 
-class TestStatusPriorityIncludesDone:
-    """Tests that _STATUS_PRIORITY includes 'done' and all expected keys."""
+class TestStatusRank:
+    """status_rank orders every TaskStatus member and is total over any value."""
 
-    def test_status_priority_includes_done(self):
-        """_STATUS_PRIORITY must contain 'done': 4."""
-        assert 'done' in _STATUS_PRIORITY, (
-            "_STATUS_PRIORITY is missing 'done' key; task_filter is the source of truth"
-        )
-        assert _STATUS_PRIORITY['done'] == 4, (
-            f"Expected _STATUS_PRIORITY['done'] == 4, got {_STATUS_PRIORITY['done']}"
-        )
-
-    def test_status_priority_has_all_expected_keys(self):
-        """_STATUS_PRIORITY must contain all six status keys with correct priority values."""
+    def test_every_task_status_member_has_its_rank(self):
         expected = {
-            'in-progress': 0,
-            'blocked': 1,
-            'review': 2,
-            'pending': 3,
-            'done': 4,
-            'deferred': 5,
+            TaskStatus.IN_PROGRESS: 0,
+            TaskStatus.BLOCKED: 1,
+            TaskStatus.REVIEW: 2,
+            TaskStatus.PENDING: 3,
+            TaskStatus.INFRA_HOLD: 3,
+            TaskStatus.DONE: 4,
+            TaskStatus.DEFERRED: 5,
+            TaskStatus.MERGE_DEFERRED: 6,
+            TaskStatus.CANCELLED: 7,
         }
-        for status, priority in expected.items():
-            assert status in _STATUS_PRIORITY, (
-                f"_STATUS_PRIORITY missing key '{status}'"
-            )
-            assert _STATUS_PRIORITY[status] == priority, (
-                f"_STATUS_PRIORITY['{status}'] = {_STATUS_PRIORITY[status]}, expected {priority}"
-            )
 
-    def test_status_priority_includes_merge_deferred(self):
-        """_STATUS_PRIORITY must contain 'merge-deferred': 6.
+        assert {s: status_rank(s) for s in TaskStatus} == expected
 
-        merge-deferred is a non-terminal holding state for atomic-train members
-        (PRD orchestrator-atomic-train-merge §9.2, task 1519). Priority 6 places
-        it at the bottom of the active task list (below deferred=5).
-        """
-        assert 'merge-deferred' in _STATUS_PRIORITY, (
-            "_STATUS_PRIORITY is missing 'merge-deferred' key; task_filter is the source of truth"
-        )
-        assert _STATUS_PRIORITY['merge-deferred'] == 6, (
-            f"Expected _STATUS_PRIORITY['merge-deferred'] == 6, got {_STATUS_PRIORITY['merge-deferred']}"
-        )
+    def test_plain_string_spellings_rank_like_their_members(self):
+        assert status_rank('pending') == 3
+        for status in TaskStatus:
+            assert status_rank(str(status.value)) == status_rank(status)
+
+    @pytest.mark.parametrize('value', ['stalled', None, 42, ['x']], ids=repr)
+    def test_unknown_values_rank_after_every_member(self, value):
+        unknown_rank = status_rank('stalled')
+
+        assert status_rank(value) == unknown_rank
+        assert all(unknown_rank > status_rank(s) for s in TaskStatus)
+
+    def test_filter_task_tree_sorts_infra_hold_beside_pending(self):
+        tasks_data = {
+            'tasks': [
+                _make_task(5, 'pending'),
+                _make_task(9, 'infra-hold'),
+                _make_task(20, 'deferred'),
+                _make_task(2, 'in-progress'),
+            ]
+        }
+
+        result = filter_task_tree(tasks_data)
+
+        assert [t['id'] for t in result.active_tasks] == [2, 9, 5, 20]
 
 
 class TestFilterTaskTreeClassifiesMergeDeferred:
