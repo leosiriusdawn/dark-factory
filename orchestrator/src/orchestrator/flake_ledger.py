@@ -1300,6 +1300,29 @@ class DebtContext:
             )
 
 
+def single_occurrence_context(
+    call_site: FlakeCallSite,
+    trigger: DebtTrigger,
+    *,
+    head: str,
+    kind: EvidenceKind,
+    first_line: str,
+) -> DebtContext:
+    """The context of ONE observed red at *head*: that head, and that red as the only
+    evidence.  An empty *head* is stated as none in both places; an unknown *kind*
+    raises ``ValueError``."""
+    return DebtContext(
+        call_site=call_site,
+        trigger=trigger,
+        heads=(head,) if head else (),
+        evidence=(
+            RecentOccurrence(
+                pass_id=None, head=head or None, kind=EvidenceKind(kind), first_line=first_line,
+            ),
+        ),
+    )
+
+
 def debt_context_to_json(ctx: DebtContext) -> str:
     """*ctx* as the due list's ``context`` text."""
     return json.dumps(asdict(ctx))

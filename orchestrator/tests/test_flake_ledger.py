@@ -1757,6 +1757,58 @@ class TestDebtContext:
         )
         assert (ctx.command, ctx.heads, ctx.evidence) == (None, (), (_occurrence(1),))
 
+    def test_a_single_occurrence_context_names_its_head_in_both_places(self) -> None:
+        from orchestrator.flake_ledger import (
+            DebtContext,
+            DebtTrigger,
+            EvidenceKind,
+            FlakeCallSite,
+            RecentOccurrence,
+            single_occurrence_context,
+        )
+
+        ctx = single_occurrence_context(
+            FlakeCallSite.merge_gate, DebtTrigger.suppressed,
+            head=_LANE_HEAD, kind=EvidenceKind.error, first_line='RuntimeError: x',
+        )
+
+        assert ctx == DebtContext(
+            call_site=FlakeCallSite.merge_gate,
+            trigger=DebtTrigger.suppressed,
+            heads=(_LANE_HEAD,),
+            evidence=(RecentOccurrence(None, _LANE_HEAD, EvidenceKind.error, 'RuntimeError: x'),),
+        )
+
+    def test_a_single_occurrence_context_without_a_head_states_none(self) -> None:
+        from orchestrator.flake_ledger import (
+            DebtTrigger,
+            EvidenceKind,
+            FlakeCallSite,
+            RecentOccurrence,
+            single_occurrence_context,
+        )
+
+        ctx = single_occurrence_context(
+            FlakeCallSite.chronic_marker, DebtTrigger.reported_chronic,
+            head='', kind=EvidenceKind.failed, first_line='line',
+        )
+
+        assert ctx.heads == ()
+        assert ctx.evidence == (RecentOccurrence(None, None, EvidenceKind.failed, 'line'),)
+
+    def test_a_single_occurrence_context_refuses_an_unknown_kind(self) -> None:
+        from orchestrator.flake_ledger import (
+            DebtTrigger,
+            FlakeCallSite,
+            single_occurrence_context,
+        )
+
+        with pytest.raises(ValueError, match='bogus'):
+            single_occurrence_context(
+                FlakeCallSite.merge_gate, DebtTrigger.suppressed,
+                head=_LANE_HEAD, kind=cast(Any, 'bogus'), first_line='x',
+            )
+
     def test_more_evidence_than_the_limit_is_refused_by_name(self) -> None:
         from orchestrator.flake_ledger import DEBT_CONTEXT_EVIDENCE_LIMIT
 

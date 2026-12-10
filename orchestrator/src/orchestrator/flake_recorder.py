@@ -58,16 +58,15 @@ from orchestrator.flake_ledger import (
     DebtContext,
     DebtTrigger,
     DueItem,
-    EvidenceKind,
     FlakeCallSite,
     FlakeSuppression,
     FlakeVerdict,
-    RecentOccurrence,
     context_at_call_site,
     debt_context_to_json,
     enqueue_debt,
     ledger_db_path,
     named_tests,
+    single_occurrence_context,
 )
 
 if TYPE_CHECKING:
@@ -643,18 +642,12 @@ def _merge_gate_debt_contexts(s: FlakeSuppression, merge_sha: str) -> dict[str, 
     contexts: dict[str, DebtContext] = {}
     for test_id, entry in described:
         try:
-            contexts[test_id] = DebtContext(
-                call_site=FlakeCallSite.merge_gate,
-                trigger=DebtTrigger.suppressed,
-                heads=(merge_sha,) if merge_sha else (),
-                evidence=(
-                    RecentOccurrence(
-                        pass_id=None,
-                        head=merge_sha or None,
-                        kind=EvidenceKind(entry.kind),
-                        first_line=entry.first_line,
-                    ),
-                ),
+            contexts[test_id] = single_occurrence_context(
+                FlakeCallSite.merge_gate,
+                DebtTrigger.suppressed,
+                head=merge_sha,
+                kind=entry.kind,
+                first_line=entry.first_line,
             )
         except Exception:
             logger.warning(
