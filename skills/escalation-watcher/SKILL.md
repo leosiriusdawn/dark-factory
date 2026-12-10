@@ -768,12 +768,16 @@ carries the brief. Check "Always ask — keyed on record content" below first: i
       edit (read every step that mentions it);
     - the evidence that no edit was needed is checkable now, for example the lint or suite it
       measures passes at the branch tip.
+
     Back up `plan.json`, then drop the file with
     `orchestrator/src/orchestrator/mcp/plan_tools.py::_drop_plan_file` (it takes the plan mutex),
-    recording that evidence as the reason. Narrow the task's `metadata.files` to match, then
-    `resume`. A file the plan asks to edit, or any doubt, still goes to Leo (Leo, 2026-12-10,
-    esc-7316-9 and esc-6269-4; precedent 12803). Gate task 13557 reviews how often this happens on
-    2027-01-10.
+    recording that evidence as the reason. Set the task's `metadata.files` to exactly the branch's
+    diff set (`git diff --name-only $(git merge-base main task/<id>) task/<id>`). Never take the old
+    metadata list and remove the dropped path: a file the branch touches but the old list lacks then
+    trips the plan/metadata divergence check at MERGE entry, and the task re-blocks (7316,
+    2026-12-10). Then `resume`. A file the plan asks to edit, or any doubt, still goes to Leo (Leo,
+    2026-12-10, esc-7316-9 and esc-6269-4; precedent 12803). Gate task 13557 reviews how often this
+    happens on 2027-01-10.
 
 Lines 11, 12, 14, 15 and 16 are exceptions to the always-ask list below: 11, 12, 14 and 16 to the
 scope-change class, 15 to pin-queue placement. Cancelling a task WITH
