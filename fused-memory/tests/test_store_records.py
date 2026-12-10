@@ -273,7 +273,7 @@ class TestMem0RecordReads:
         result = await get_memory_by_id(mem0, 'proj', 'mem-1')
 
         assert result == {'id': 'mem-1', 'content': mem0_payload_text(payload), 'metadata': payload}
-        assert result['content'] == 'the text'
+        assert mem0_payload_text(payload) == 'the text'
         mem0.get_point_by_id.assert_awaited_once_with('mem-1', Scope(project_id='proj'))
 
     @pytest.mark.asyncio
