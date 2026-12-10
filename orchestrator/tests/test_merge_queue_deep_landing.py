@@ -822,8 +822,8 @@ class TestTipPassAdoptionSignal:
 
         A green tip is a verified SUPERSET of every prefix member, which is
         what licenses δ's adoption.  An exception proves nothing about anyone,
-        so the exception arm keeps γ's recipe verbatim: mark the task to verify
-        un-chained, requeue, land nothing.
+        so the exception arm keeps γ's recipe: send the owner alone (it next
+        verifies un-chained), requeue, land nothing.
         """
         from orchestrator.merge_lane.types import InflightStatus
 
@@ -835,8 +835,8 @@ class TestTipPassAdoptionSignal:
         assert res.status == InflightStatus.REQUEUED
         assert res.outcome is None
         assert not item.request.result.done()
-        assert '101' in worker._next_dispatch_unchained, (
-            'the mark is what makes an infra blip cost an un-chained round, not '
+        assert worker.batch_state.alone(item.request.request_id), (
+            'alone is what makes an infra blip cost an un-chained round, not '
             'another chain'
         )
         assert queued_request_ids(worker, ALL_LANES) == [

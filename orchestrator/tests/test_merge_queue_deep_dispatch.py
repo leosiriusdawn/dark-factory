@@ -91,7 +91,7 @@ from orchestrator.merge_lane.types import (
     MergeOutcome,
     RealMergeItem,
 )
-from orchestrator.merge_lane.worker import PRODUCTION_CLOCK, SpeculativeMergeWorker
+from orchestrator.merge_lane.worker import PRODUCTION_CLOCK, MergeRequest, SpeculativeMergeWorker
 from orchestrator.merge_verify_facts import ChainDepthBasis, ChainDepthReason
 
 pytestmark = pytest.mark.medium
@@ -1316,8 +1316,9 @@ class TestRunInflightVerifyChainRedirect:
           * and a request whose outcome is decided is never chained, though
             ``merge_cancel`` leaves it buffered until the merger pops it.
 
-        The members' own dispatches use fresh requests for the same tasks: the
-        rule is per task, and the buffered requests stay where they are.
+        The members' own dispatches use the links' own requests, which stay
+        buffered where they are: what holds a member off chains is its request
+        being alone (merge_lane/batch_state.py), and a requeue keeps the request.
         """
         git_ops, worker, item, chain, head, _facts = await self._fixture(git_repo)
         config = item.request.config
@@ -1326,11 +1327,9 @@ class TestRunInflightVerifyChainRedirect:
 
         built = _spy_build_chain(monkeypatch, passthrough=True)
         cancelled_tid, verified_tid = (tid for tid, _mc in chain.links)
+        buffered = {req.task_id: req for req in worker._intake.buffered('normal')}
         members = {
-            tid: _make_item(
-                _make_req(tid, tid, config, git_repo), head,
-                _ephemeral_merge_wt(git_ops, f'alone-{tid}'),
-            )
+            tid: _make_item(buffered[tid], head, _ephemeral_merge_wt(git_ops, f'alone-{tid}'))
             for tid in (cancelled_tid, verified_tid)
         }
         for member in (item, *members.values()):
@@ -1434,15 +1433,6 @@ class TestRunInflightVerifyChainRedirect:
         assert worker.worktree_ledger_violations(grace_secs=0.0) == []
         assert worker.speculation_accounting_violations() == []
 
-    async def test_the_unchained_set_starts_empty_on_a_fresh_worker(
-        self, git_repo: Path,
-    ):
-        """The state exists and is empty at construction (no stale mark)."""
-        git_ops = _make_git_ops(git_repo, size=2)
-        worker = _make_worker(git_ops)
-
-        assert worker._next_dispatch_unchained == set()
-
     async def test_chain_none_with_a_raising_verify_is_byte_identical_to_today(
         self, git_repo: Path, monkeypatch,
     ):
@@ -1470,9 +1460,8 @@ class TestRunInflightVerifyChainRedirect:
         assert res.outcome is outcome
         assert res.status is not InflightStatus.REQUEUED
         assert worker._queue.qsize() == 0, 'no requeue on the ordinary arm'
-        assert worker._next_dispatch_unchained == set(), (
-            'the ordinary arm must not leave an un-chained mark behind — and '
-            'this terminal exit clears one even if some earlier round set it'
+        assert not worker.batch_state.alone(item.request.request_id), (
+            'the ordinary arm must not send the request alone'
         )
 
     async def _ephemeral_scene(self, git_repo: Path, monkeypatch, **verify_kw):
@@ -1860,6 +1849,8 @@ class _DeepScene:
         self.released: list[tuple] = []
         self.lanes: list[str] = []
         self._round_no = 0
+        self._requests: dict[str, MergeRequest] = {}
+
     @property
     def depths(self) -> list[int | None]:
         """The depth ACTUALLY dispatched each round, ``None`` for "no chain".
@@ -1879,7 +1870,8 @@ class _DeepScene:
         """Drive ONE full dispatch round through ``VerifyDispatcher.dispatch``.
 
         *cohort* picks the dispatching owner, task ``{cohort+1}01`` (see
-        :func:`_cohort_task_ids`).  *speculative* picks its slot, as for
+        :func:`_cohort_task_ids`); a later round of the same owner dispatches
+        the same request again, as a requeue does.  *speculative* picks its slot, as for
         :func:`_make_item`: the default is the slot-2 item, and
         ``speculative=False`` the head, based on REAL main, since a stale
         base would fire ``VerifyDispatcher.dispatch``'s staleness re-merge and leave no
@@ -1888,7 +1880,9 @@ class _DeepScene:
         """
         self._round_no += 1
         owner = _cohort_task_ids(cohort)[0]
-        req = _make_req(owner, owner, self.config, self.repo)
+        if owner not in self._requests:
+            self._requests[owner] = _make_req(owner, owner, self.config, self.repo)
+        req = self._requests[owner]
         merge_wt = _ephemeral_merge_wt(self.git_ops, f'{tag}-r{self._round_no}')
         item = (
             _make_item(req, self.head, merge_wt) if speculative
@@ -2567,9 +2561,12 @@ def _verify_rows(scene) -> list[dict]:
 @pytest.mark.asyncio
 @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
 class TestPolicyRow7ARedChainMarksItsMembers:
-    """A red 4-chain marks all four: each next verifies alone, the passers
+    """A red 4-chain sends all four alone: each next verifies alone, the passers
     land, the red one is blocked alone with its findings, and the lane chains
-    again at table depth afterwards."""
+    again at table depth afterwards. The links verify alone before the requeued
+    owner, so the owner is made the red one: a member blocked on its own red
+    makes the rest of its red set new requests again (merge_lane/batch_state.py),
+    and with A last there is nobody left to release."""
 
     async def test_each_member_verifies_alone_and_the_lane_chains_again(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -2577,7 +2574,7 @@ class TestPolicyRow7ARedChainMarksItsMembers:
         scene = _reservation_scene(tmp_path, monkeypatch, merge_deep=_row7_deep())
         reqs = {name: await _reservation_request(scene, name) for name in 'ABCDEFGHI'}
         verifier = FakeVerifier(
-            scripts={'C': fails(category='test', summary='C breaks test_c')},
+            scripts={'A': fails(category='test', summary='A breaks test_a')},
             sequence=[fails(category='test', summary='the 4-chain is red')],
         )
 
@@ -2612,12 +2609,12 @@ class TestPolicyRow7ARedChainMarksItsMembers:
             ('A',), ('B',), ('C',), ('D',),
         }, 'each member of the red chain verifies alone'
         assert all(row['chain_depth_reason'] is None for row in member_rows), (
-            "the policy does not size a marked member's verify"
+            "the policy does not size an alone member's verify"
         )
         assert {name: o.status for name, o in outcomes.items()} == {
-            'A': 'done', 'B': 'done', 'C': 'blocked', 'D': 'done',
+            'A': 'blocked', 'B': 'done', 'C': 'done', 'D': 'done',
         }
-        assert 'C breaks test_c' in outcomes['C'].reason + outcomes['C'].failure_cause_hint
+        assert 'A breaks test_a' in outcomes['A'].reason + outcomes['A'].failure_cause_hint
 
         assert rows[again]['chain_task_ids'] == ['E', 'F', 'G', 'H'], 'the table depth, 4'
         reason = rows[again]['chain_depth_reason']
@@ -2633,5 +2630,5 @@ class TestPolicyRow7ARedChainMarksItsMembers:
         )
         assert {o.status for o in later.values()} == {'done'}
         landed = await _reservation_landed(scene)
-        assert sorted(landed[:3]) == ['A', 'B', 'D']
+        assert sorted(landed[:3]) == ['B', 'C', 'D']
         assert landed[3:] == ['E', 'F', 'G', 'H', 'I']

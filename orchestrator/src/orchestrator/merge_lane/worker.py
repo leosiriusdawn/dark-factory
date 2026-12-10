@@ -44,6 +44,7 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 
 from escalation.models import Escalation
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
+from shared.merge_evidence import Evidence
 
 from orchestrator.branch_stack import UnstackOutcome
 from orchestrator.delivered_checks import gate_mark_done_on_delivered_checks
@@ -72,7 +73,7 @@ from orchestrator.main_health_fix_owner import (
 )
 from orchestrator.main_probe_turns import MainProbeTurns
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
-from orchestrator.merge_lane.batch_state import BatchState
+from orchestrator.merge_lane.batch_state import AloneReason, BatchState
 from orchestrator.merge_lane.chain_policy import (
     ChainPolicyState,
     choose_depth,
@@ -1321,8 +1322,8 @@ COALESCE_EXCLUDED_NO_AWAITING_WORKFLOW = 'no_awaiting_workflow'
 # full gate it was routed away from.
 COALESCE_EXCLUDED_NARROW_MERGE_GATE = 'narrow_merge_gate'
 
-# How long a per-task marker (task 5352's one-strike derail, task 11047's
-# un-chained mark) is remembered: a generous outer bound on a task's merge-queue
+# How long a per-task marker (task 5352's one-strike derail) is remembered:
+# a generous outer bound on a task's merge-queue
 # residency, not a tuning dial, since no marker may outlive its task.
 _MERGE_QUEUE_RESIDENCY_BOUND = timedelta(days=7)
 
@@ -5210,26 +5211,6 @@ class SpeculativeMergeWorker:
         # consecutive tip-advance equivalence failure; popped on a clean
         # 'done' landing or bound-exceeded escalation.
         self._generation_chain_counts: dict[str, int] = {}
-        # Tasks whose NEXT dispatch verifies un-chained (tasks 3185, 10617,
-        # 10721).  A chain-arm error marks its owner, and a red tip marks its
-        # owner and every link, because neither verdict is attributable to any
-        # one member.  A gate-rebased head marks its own task at dispatch, so
-        # its re-verify covers its own rebased tree alone
-        # (plans/merge-lane-policy-prd.md D3).  A marked task is neither a chain
-        # owner (`_deep_chain_placement` guard 2b) nor a link (`chain_snapshot`),
-        # so its own subset tree gets a verdict that IS attributable to it.  The
-        # mark lasts until a verdict for the task is applied, which is when its
-        # request is retired (`_retire_item`): a verify the cascade cancels or
-        # voids keeps it, and so does a retire with the shutdown outcome,
-        # which is no verdict.
-        # The set is restart-durable (task 11047, interim until BatchState
-        # replaces the mark): a worker built over the same project data
-        # directory starts with the marks the previous process held, whether
-        # that process was killed or gracefully stopped.
-        self._next_dispatch_unchained: PersistentSet = PersistentSet(
-            guard_path(_root, 'next_dispatch_unchained_task_ids.json'),
-            ttl=_MERGE_QUEUE_RESIDENCY_BOUND,
-        )
         # task 2828 amend (reviewer_comprehensive, robustness): per-task
         # consecutive contended-lease requeue counter.  Incremented each time
         # merge_verify_lease raises MergeVerifyLeaseContended and the item is
@@ -5783,15 +5764,15 @@ class SpeculativeMergeWorker:
         if retired is None:
             return
         # A request's gate attempts leave the lane with it, whichever exit it
-        # took, so a resubmission starts its own count (task 8525). Its
-        # un-chained mark leaves too, so it may chain again (task 10723), and a
-        # drop (a cancelled Future) ends it although the journal keeps the entry
+        # took, so a resubmission starts its own count (task 8525). Its batch
+        # state leaves too (task 11051), and a drop (a cancelled Future) ends it
+        # although the journal keeps the entry
         # (orchestrator/src/orchestrator/merge_lane/intake_buffers.py::survives_restart).
-        # Only the shutdown outcome keeps it: no verdict, and the request comes back.
+        # Only the shutdown outcome keeps it: the request comes back after the restart.
         request = _request_of(retired)
         self._gate_retries.pop(request.task_id, None)
         if not resolved_with_shutdown(request.result):
-            self._next_dispatch_unchained.discard(request.task_id)
+            self._batch_state.forget(request.request_id)
 
     def _note_requeue(
         self,
@@ -6531,7 +6512,12 @@ class SpeculativeMergeWorker:
                 note_tip_result=lambda reason, depth, out: self._note_tip_result(
                     reason, depth, out,
                 ),
-                mark_next_dispatch_unchained=lambda ids: self._next_dispatch_unchained.update(ids),
+                note_verdict=lambda members, passed, facts, observation_id: self._batch_state.note_verdict(
+                    members, passed=passed, facts=facts, observation_id=observation_id,
+                ),
+                send_alone=lambda rid: self._batch_state.verify_alone(
+                    [rid], red_set=None, reason=AloneReason.VERIFY_RAISED, scanning=False,
+                ),
                 end_chain_reservation=lambda rid: self._end_chain_reservation(
                     rid, all_landed=False,
                 ),
@@ -7041,7 +7027,7 @@ class SpeculativeMergeWorker:
                 if not self._chain_reservations.holds(req.request_id)
                 and req.request_id not in self._coalescing_ids
                 and not req.result.done()
-                and req.task_id not in self._next_dispatch_unchained
+                and not self._batch_state.alone(req.request_id)
             )
         return tuple(items)
 
@@ -7744,16 +7730,16 @@ class SpeculativeMergeWorker:
              green-tier ``reload_config`` — which mutates the held
              :class:`~orchestrator.config.MergeDeepConfig` in place — takes
              effect on the very next dispatch, in both directions.
-          2b. ``task_id in self._next_dispatch_unchained`` -> the same.
+          2b. the request is alone in the batch state -> the same.
              Declining sends the dispatch down the ordinary path, where it
              verifies the item's OWN subset tree and gets a verdict that IS
-             attributable to it.  What marks a task, and until when, is
-             ``_next_dispatch_unchained`` in ``__init__``.  It is also the
+             attributable to it.  What makes a request alone, and until when,
+             lives in :mod:`~orchestrator.merge_lane.batch_state`.  It is also the
              LOOP GUARD (tasks 3185, 10617): an unattributable chain verdict
              DEFERS its request rather than blocking it, and a defer that
              re-chained into the same tree would ping-pong forever.  Sits
              AFTER the kill switch so the stock path still pays nothing, and
-             BEFORE the queue scan so a marked task pays no O(n) walk either.
+             BEFORE the queue scan so an alone request pays no O(n) walk either.
           3. ``(d, reason) = choose_depth(...)``
              (:mod:`~orchestrator.merge_lane.chain_policy`): the depth table
              over the rolling pass estimate, bounded by the queue.
@@ -7789,7 +7775,7 @@ class SpeculativeMergeWorker:
         deep = item.request.config.merge_deep
         if deep.chain_cap <= 0:
             return NO_DEEP_PLACEMENT
-        if item.request.task_id in self._next_dispatch_unchained:
+        if self._batch_state.alone(item.request.request_id):
             # Guard 2b: see the docstring. Termination needs no cap: the
             # un-chained re-dispatch verifies the item's OWN tree and, if THAT
             # raises, resolves terminally through the ordinary
@@ -11275,6 +11261,7 @@ class SpeculativeMergeWorker:
             and not req.result.done()
             and not req.result.cancelled()
             and not self._chain_reservations.holds(req.request_id)
+            and not self._batch_state.alone(req.request_id)
         ]
 
         # Guard: need at least 2 candidates to form a train.
@@ -13514,6 +13501,19 @@ class SpeculativeMergeWorker:
             req, result, actual_main, speculative=False, started_monotonic=started_monotonic,
         )
 
+    def _release_red_set_on_block(
+        self, req: MergeRequest, entry: InflightEntry, outcome: MergeOutcome,
+    ) -> None:
+        """The release rule (plans/merge-pool-batches-prd.md 6.4): a request about
+        to be blocked on its own red verify makes the rest of its red set new
+        requests again. A block with no red, or one nobody will receive, releases nobody."""
+        facts = entry.verdict_facts
+        if facts is None or facts.evidence is not Evidence.RED or outcome.status != 'blocked':
+            return
+        if self._request_abandoned(req) or req.result.done():
+            return
+        self._batch_state.note_blocked(req.request_id)
+
     def _resolve_or_drop_abandoned(
         self, req: MergeRequest, outcome: MergeOutcome,
     ) -> None:
@@ -15278,6 +15278,7 @@ class SpeculativeMergeWorker:
                         skew_evidence=vr.outcome.skew_evidence,
                         duration_ms=_elapsed_ms(item.started_monotonic),
                     )
+                self._release_red_set_on_block(req, entry, vr.outcome)
                 self._resolve_or_drop_abandoned(req, vr.outcome)
                 _n_failed_val = True
                 return False
@@ -15855,7 +15856,9 @@ class SpeculativeMergeWorker:
             candidate, rebased_sha=gate.rebased_sha, rebased_onto=gate.rebased_onto,
             merge_wt=merge_wt, cap_permit=self._merge_ahead_ledger.try_acquire(),
         )
-        self._next_dispatch_unchained.add(req.task_id)
+        self._batch_state.verify_alone(
+            [req.request_id], red_set=None, reason=AloneReason.REBASED_HEAD, scanning=False,
+        )
         self._note_transition(
             req.request_id, ItemLifecycleState.GATE_REVERIFY,
             ItemLifecycleState.REDISPATCH_PARKED, live_obj=head,

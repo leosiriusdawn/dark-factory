@@ -187,6 +187,9 @@ class TestARaisedBatchVerify:
         reqs = await _requests(scene, 'S', 'B1')
         verifier = TreeKeyedVerifier(red_with(), raising=first_call(lambda files: len(files) == 2))
         async with running(scene, verifier) as run:
+            verifier.observe = lambda: [
+                (row['owner_task_id'], row['link_task_ids']) for row in run.lane.snapshot()['chain_reservations']
+            ]
             run.put(*reqs.values())
             statuses = await _statuses(run, reqs)
 
@@ -194,7 +197,7 @@ class TestARaisedBatchVerify:
         (row,) = _alone_rows(scene)
         assert row['request_ids'] == [reqs['S'].request_id]
         assert (row['reason'], row['red_set']) == ('verify_raised', None)
-        assert chain_items(scene, 'S') == [2, 1]
+        assert _calls_of(verifier, 'S') == [[('S', ['B1'])], []]
 
 
 class _TrainHooks:
@@ -217,32 +220,32 @@ class _TrainHooks:
 
 class TestCoalescing:
 
-    async def test_an_alone_request_is_not_coalesced(self, tmp_path: Path) -> None:
-        """B2 is red, so S, B1 and B2 are alone. While B1 verifies alone, Y1
-        and Y2 arrive and the coalescer may run: the train it forms holds Y1
-        and Y2 only, never the alone B2 waiting beside them."""
-        scene = deep_scene(tmp_path, chain_cap=3, merge_train_coalesce_enabled=True)
-        reqs = await _requests(scene, 'S', 'B1', 'B2', awaited_by_workflow=True)
-        ys = await _requests(scene, 'Y1', 'Y2', awaited_by_workflow=True)
+    async def test_alone_requests_waiting_together_form_no_train(self, tmp_path: Path) -> None:
+        """B4 is red, so S and B1-B4 are alone. The coalescer is shut until the
+        red batch verify is under way, and every member is awaited by a
+        workflow, so after the red batch alone members wait in the lane
+        together while the merger ticks: no train forms from them, and each
+        verifies alone."""
+        names = ('S', 'B1', 'B2', 'B3', 'B4')
+        scene = deep_scene(tmp_path, chain_cap=5, merge_train_coalesce_enabled=True)
+        reqs = await _requests(scene, *names, awaited_by_workflow=True)
         coalescing = asyncio.Event()
-        hooks = _TrainHooks()
-        verifier = HoldingTreeVerifier(red_with('B2'), hold=lambda files: files == {'B1.txt'})
+        verifier = HoldingTreeVerifier(red_with('B4'), hold=lambda files: len(files) == len(names))
         async with running(
-            scene, verifier, train_callback_factory=hooks.factory,
+            scene, verifier, train_callback_factory=_TrainHooks().factory,
             merge_ready_predicate=lambda request: None if coalescing.is_set() else 'not yet',
         ) as run:
             run.put(*reqs.values())
-            await run.run.reaches(verifier.entered, label="B1's alone verify under way")
-            assert _alone_of(run, reqs, 'S', 'B2') == {'S': True, 'B2': True}
+            await run.run.reaches(verifier.entered, label='the batch verify under way')
             coalescing.set()
-            run.put(*ys.values())
-            await run.run.until(lambda: bool(_trains(scene)), label='a train coalesced')
-            assert _trains(scene) == [['Y1', 'Y2']]
             verifier.release.set()
             statuses = await _statuses(run, reqs)
-            await run.run.until(lambda: sorted(hooks.marked_done) == ['Y1', 'Y2'], label='the train landed')
 
-        assert statuses == {'S': 'done', 'B1': 'done', 'B2': 'blocked'}
+        assert statuses == {'S': 'done', 'B1': 'done', 'B2': 'done', 'B3': 'done', 'B4': 'blocked'}
+        assert _trains(scene) == []
+        assert chain_items(scene, 'S') == [5, 1]
+        for name in names[1:]:
+            assert chain_items(scene, name) == [1], name
 
 
 def _trains(scene: RestartScene) -> list[list[str]]:
@@ -250,3 +253,4 @@ def _trains(scene: RestartScene) -> list[list[str]]:
         row['data']['member_task_ids']
         for row in scene.events('reader').fetch_events_by_type_all_runs(EventType.train_coalesced)
     ]
+
