@@ -21,6 +21,7 @@ FIXED_FUNCTIONS = (
         'Mem0RetryPolicy.__post_init__',
         id='B3',
     ),
+    pytest.param('orchestrator/tests/_orch_helpers.py', 'pydantic_spec', id='B4'),
 )
 
 
