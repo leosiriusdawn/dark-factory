@@ -1240,3 +1240,49 @@ def test_verify_merge_hands_exit_to_a_fired_watchdog_on_every_path(
     assert _VERIFY_MERGE_RESULT_JSON not in r.stdout, (
         f'never print a VerifyResult for a build the watchdog killed; stdout={r.stdout!r}'
     )
+
+
+@pytest.mark.parametrize('setup_raises', [True, False], ids=['setup_raises', 'returns'])
+def test_verify_merge_hands_exit_to_a_fired_watchdog_when_its_cleanup_raises(
+    tmp_path, monkeypatch, setup_raises,
+):
+    """A cleanup that raises still hands the exit to a fired watchdog (task 13535).
+
+    Once written, the pgid file is replaced by a directory, so removing it raises
+    IsADirectoryError while the run unwinds.
+    """
+    from orchestrator.verify_cancel import WatchdogTrigger, pgid_file
+
+    acquire = (
+        AsyncMock(side_effect=RuntimeError('git worktree add failed rc=-15'))
+        if setup_raises else None
+    )
+    invoke = _patched_verify_merge(tmp_path, monkeypatch, acquire=acquire).invoke
+    pgf = pgid_file(tmp_path / '.worktrees', 'req-unremovable')
+
+    log = []
+    monkeypatch.setattr(
+        cli_module, 'fire_watchdog_kill', lambda pgid, **kwargs: log.append('escalation_started'),
+    )
+
+    class _FakeWatchdogThread:
+        def join(self, timeout=None):
+            log.append('watchdog_joined')
+
+    def fake_start_stdin_watchdog(pgid, *, fire, **kwargs):
+        pgf.unlink()
+        pgf.mkdir()
+        fire(WatchdogTrigger.EOF)
+        return _FakeWatchdogThread()
+
+    monkeypatch.setattr(cli_module, 'start_stdin_watchdog', fake_start_stdin_watchdog)
+
+    r = invoke('--request-id', 'req-unremovable')
+
+    assert log == ['escalation_started', 'watchdog_joined'], (
+        f'a fired watchdog must own the exit even when cleanup raises; got log={log!r}, '
+        f'exit_code={r.exit_code}, exception={r.exception!r}, output={r.output!r}'
+    )
+    assert r.exit_code == 1, f'expected exit_code 1, got {r.exit_code}; output={r.output!r}'
+    assert isinstance(r.exception, SystemExit), repr(r.exception)
+    assert _VERIFY_MERGE_RESULT_JSON not in r.stdout, r.stdout

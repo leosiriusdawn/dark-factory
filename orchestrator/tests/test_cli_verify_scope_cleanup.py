@@ -19,6 +19,7 @@ import contextlib
 import logging
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -210,6 +211,33 @@ class TestARunThatCannotStartLeavesNothingBehind:
         worktree_base = GitOps(config.git, repo).worktree_base
         assert not pgid_file(worktree_base, 'req-no-watchdog').exists()
         assert records_open_when_the_watchdog_failed == [1]
+        assert _records(config) == []
+
+
+class TestARunWhoseCleanupFailsStillExitsThroughTheErrorContract:
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    def test_an_unremovable_pgid_file_exits_one_with_an_error_after_closing_the_scope_run(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verify_repo: tuple[Path, str],
+    ) -> None:
+        repo, head_sha = verify_repo
+        config = use_host_config(monkeypatch, repo)
+        fake_dispatch_seams(monkeypatch)
+        pgf = pgid_file(GitOps(config.git, repo).worktree_base, 'req-unremovable')
+        replace_the_pgid_file_with_a_directory = (
+            f'rm {shlex.quote(str(pgf))} && mkdir {shlex.quote(str(pgf))}'
+        )
+
+        r = _invoke_verify_task(
+            tmp_path, head_sha, replace_the_pgid_file_with_a_directory,
+            '--request-id', 'req-unremovable',
+        )
+
+        assert r.exit_code == 1, r.output
+        assert isinstance(r.exception, SystemExit), repr(r.exception)
+        assert any(
+            line.startswith('Error:') and str(pgf) in line for line in r.stderr.splitlines()
+        ), r.stderr
+        assert r.stdout == '', r.stdout
         assert _records(config) == []
 
 
