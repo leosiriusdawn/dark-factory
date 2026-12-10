@@ -56,10 +56,13 @@ from escalation.categories import EscalationCategory
 
 from orchestrator.flake_ledger import (
     DebtContext,
+    DebtTrigger,
     DueItem,
+    EvidenceKind,
     FlakeCallSite,
     FlakeSuppression,
     FlakeVerdict,
+    RecentOccurrence,
     context_at_call_site,
     debt_context_to_json,
     enqueue_debt,
@@ -592,8 +595,12 @@ async def record_merge_flake_suppression(
     :func:`record_call_site_observations`.
 
     It unwraps the ``VerifyResult`` carrier and records the observation at the merge
-    gate (see :func:`_record_suppressing_observation`).  A result with no
-    ``flake_suppression`` records nothing (B13).  NEVER RAISES.
+    gate (see :func:`_record_suppressing_observation`).  On a suppression, a test the
+    observation carries evidence for is owed with the merge gate's context
+    (:func:`_merge_gate_debt_contexts`), so its de-flake task lists that failure; a test
+    without evidence is owed with none, and its task keeps the merge gate's text
+    unchanged.  A result with no ``flake_suppression`` records nothing (B13).
+    NEVER RAISES.
     """
     s = getattr(result, 'flake_suppression', None)
     if s is None:
@@ -605,6 +612,7 @@ async def record_merge_flake_suppression(
     await _record_suppressing_observation(
         s,
         call_site=FlakeCallSite.merge_gate,
+        contexts=_merge_gate_debt_contexts(s, merge_sha),
         project_root=project_root,
         project_id=project_id,
         merge_sha=merge_sha,
@@ -612,6 +620,51 @@ async def record_merge_flake_suppression(
         event_store=event_store,
         escalation_queue=escalation_queue,
     )
+
+
+def _merge_gate_debt_contexts(s: FlakeSuppression, merge_sha: str) -> dict[str, DebtContext]:
+    """The merge gate's :class:`DebtContext` for each test *s* names that it carries
+    evidence for: the merge sha as the head, and that one failure as the evidence.
+
+    NEVER RAISES: a malformed entry is logged and costs that test its context, never
+    its debt; unreadable evidence costs every context.
+    """
+    try:
+        evidence = s.evidence or {}
+        described = [(test_id, evidence[test_id]) for test_id in named_tests(s) if test_id in evidence]
+    except Exception:
+        logger.warning(
+            'flake_recorder: could not read the evidence of the merge-gate observation at '
+            'merge_sha=%s; its debts carry no context',
+            merge_sha,
+            exc_info=True,
+        )
+        return {}
+    contexts: dict[str, DebtContext] = {}
+    for test_id, entry in described:
+        try:
+            contexts[test_id] = DebtContext(
+                call_site=FlakeCallSite.merge_gate,
+                trigger=DebtTrigger.suppressed,
+                heads=(merge_sha,) if merge_sha else (),
+                evidence=(
+                    RecentOccurrence(
+                        pass_id=None,
+                        head=merge_sha or None,
+                        kind=EvidenceKind(entry.kind),
+                        first_line=entry.first_line,
+                    ),
+                ),
+            )
+        except Exception:
+            logger.warning(
+                'flake_recorder: malformed evidence for %s at merge_sha=%s; its debt '
+                'carries no context',
+                test_id,
+                merge_sha,
+                exc_info=True,
+            )
+    return contexts
 
 
 async def record_flake_observation(
@@ -633,6 +686,7 @@ async def record_flake_observation(
     await _record_suppressing_observation(
         s,
         call_site=getattr(s, 'call_site', FlakeCallSite.merge_gate),
+        contexts={},
         project_root=project_root,
         project_id=project_id,
         merge_sha=merge_sha,
@@ -646,6 +700,7 @@ async def _record_suppressing_observation(
     s: FlakeSuppression,
     *,
     call_site: FlakeCallSite,
+    contexts: Mapping[str, DebtContext],
     project_root: Path,
     project_id: str,
     merge_sha: str,
@@ -655,13 +710,14 @@ async def _record_suppressing_observation(
 ) -> None:
     """A gate's half of the contract: the merge sha as the head, the task being merged as
     the observing task, and, on a ``passes_in_isolation`` observation only, every test it
-    names as debt-eligible with no context.  A suppression is the only gate observation
-    that puts a test in the ledger: a confirmed red is a bug, not a flake, and an
+    names as debt-eligible with the context its call site supplied in *contexts*, or
+    ``None`` when it supplied none.  A suppression is the only gate observation that
+    puts a test in the ledger: a confirmed red is a bug, not a flake, and an
     unconfirmable observation names no test to own.
     """
     suppressed = _is_suppression(s, _Guard(call_site, merge_sha, task_id))
     debt_eligible: dict[str, DebtContext | None] = (
-        {test_id: None for test_id in named_tests(s)} if suppressed else {}
+        {test_id: contexts.get(test_id) for test_id in named_tests(s)} if suppressed else {}
     )
     await record_call_site_observations(
         (s,),
