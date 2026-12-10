@@ -251,9 +251,9 @@ DF_GUARD_PATTERNS: tuple[str, ...] = (
     '"error":"recon-stage write blocked:',
 )
 """Guard TRIP literals: a guard's own refusal text, never a bare mention of
-it. The first is Claude Code's tool-call refusal prefix, which its
-anti-polling sleep guard writes into an is_error tool_result as
-'<tool_use_error>Blocked: sleep N followed by: ...'. The rest come from
+it. ``<tool_use_error>blocked:`` is Claude Code's tool-call refusal prefix,
+which its anti-polling sleep guard writes into an is_error tool_result as
+'<tool_use_error>Blocked: sleep N followed by: ...'. The others come from
 dark-factory's enforcement code: PathGuardVerdict's
 ``DarkFactoryPathScopeViolation`` error_type
 (fused_memory/middleware/path_scope_guard.py), the phantom-done gate's
@@ -262,10 +262,10 @@ dark-factory's enforcement code: PathGuardVerdict's
 premise_lint_guard's fixed error-message prefix, and recon_write_policy's
 refusal (fused_memory/middleware/recon_write_policy.py::check, error_types
 ``ReconTerminalWriteRejected`` / ``ReconLiveWorkflowWriteRejected`` /
-``ReconStaleSnapshotRejected``). That last literal includes the JSON error
-key because the refusal reaches the transcript as a compact-JSON MCP reply
-with no is_error flag, while its bare prefix also appears in that module's
-source and in escaped quotes of the refusal. A bare ``blocked:``,
+``ReconStaleSnapshotRejected``). ``"error":"recon-stage write blocked:``
+includes the JSON error key because that refusal reaches the transcript as a
+compact-JSON MCP reply with no is_error flag, while its bare prefix also
+appears in that module's source and in escaped quotes of the refusal. A bare ``blocked:``,
 ``recon-stage write blocked:``, ``scope_violation`` or ``phantom-done`` is
 common in source, diffs, enum members, logs and prose
 (``mark_blocked: AsyncMock``, ``category="scope_violation"``), so none is
