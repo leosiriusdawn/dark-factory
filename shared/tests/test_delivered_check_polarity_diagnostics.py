@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 from polarity_fixture_repo import init_git_repo
 
-from shared.delivered_check_polarity import lint_delivered_checks
+from shared.delivered_check_polarity import lint_delivered_checks, polarity_error
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -906,6 +906,84 @@ class TestDeclaredFilenameShaped:
         )
 
         assert findings == []
+
+    # Task 6035 item 5: a grep that reads ONLY the declared file for that
+    # file's own name is a WARN, not a reject. Any other scope (empty, a
+    # directory, or mixed) stays the filename_shaped reject; 3536's
+    # directory-scoped descriptor is pinned above by
+    # test_the_3536_descriptor_is_rejected_at_its_authoring_tree.
+
+    @pytest.fixture
+    def pre_alerts_panel_repo(self, tmp_path: Path) -> Path:
+        """The authoring tree before the producer creates AlertsPanel.tsx."""
+        return init_git_repo(
+            tmp_path / 'repo',
+            {'frontend/src/components/StatusBar.tsx': 'export const StatusBar = 1;\n'},
+        )
+
+    def _alerts_panel_findings(self, repo: Path, **overrides: object):
+        check = {**_ALERTS_PANEL_CHECK, **overrides}
+        return lint_delivered_checks([check], files=_ALERTS_PANEL_FILES, repo_root=repo)
+
+    def test_a_grep_reading_only_the_declared_file_for_its_name_warns(
+        self, pre_alerts_panel_repo
+    ):
+        findings = self._alerts_panel_findings(pre_alerts_panel_repo)
+
+        assert [(f.check_name, f.severity, f.code) for f in findings] == [
+            ('alerts-panel', 'warn', 'filename_self_scoped')
+        ]
+        message = findings[0].message
+        assert _ALERTS_PANEL_FILE in message
+        assert 'reads only' in message
+        assert 'its own name' in message
+        assert 'symbol the producer defines' in message
+        assert "kind='path'" in message
+        assert 'not a symbol inside it' not in message
+        assert 'importer' not in message
+
+    def test_the_basename_pattern_reading_only_the_declared_file_warns(
+        self, pre_alerts_panel_repo
+    ):
+        findings = self._alerts_panel_findings(
+            pre_alerts_panel_repo, pattern=r'AlertsPanel\.tsx'
+        )
+
+        assert [(f.severity, f.code) for f in findings] == [('warn', 'filename_self_scoped')]
+
+    def test_the_declared_file_listed_twice_still_warns(self, pre_alerts_panel_repo):
+        findings = self._alerts_panel_findings(
+            pre_alerts_panel_repo, paths=[_ALERTS_PANEL_FILE, _ALERTS_PANEL_FILE]
+        )
+
+        assert [(f.severity, f.code) for f in findings] == [('warn', 'filename_self_scoped')]
+
+    def test_a_scope_mixing_the_file_and_a_directory_is_still_rejected(
+        self, pre_alerts_panel_repo
+    ):
+        findings = self._alerts_panel_findings(
+            pre_alerts_panel_repo, paths=[_ALERTS_PANEL_FILE, 'frontend/src/']
+        )
+
+        assert [(f.severity, f.code) for f in findings] == [('reject', 'filename_shaped')]
+
+    def test_the_self_scoped_warn_never_enters_the_violation_payload(
+        self, pre_alerts_panel_repo
+    ):
+        findings = self._alerts_panel_findings(pre_alerts_panel_repo)
+
+        assert polarity_error(findings)['checks'] == []
+
+
+_ALERTS_PANEL_FILE = 'frontend/src/components/AlertsPanel.tsx'
+_ALERTS_PANEL_FILES = [_ALERTS_PANEL_FILE]
+_ALERTS_PANEL_CHECK = {
+    'name': 'alerts-panel',
+    'kind': 'grep',
+    'pattern': 'AlertsPanel',
+    'expect': 'present',
+    'paths': [_ALERTS_PANEL_FILE],
+}
 
 
 # ---------------------------------------------------------------------------
