@@ -1417,6 +1417,18 @@ def strip_machine_authored_metadata(
     return cleaned if isinstance(metadata, dict) else json.dumps(cleaned)
 
 
+def carry_machine_authored_metadata(stored: Mapping[str, Any], incoming: dict) -> dict:
+    """*incoming* with every machine-authored key the *stored* blob holds, carried across.
+
+    A whole-blob rewrite keeps the machine's wait anchor: it invents no key the
+    row lacks and drops none the row has, so no caller can remove one either.
+    """
+    return {
+        **incoming,
+        **{key: stored[key] for key in _MACHINE_AUTHORED_METADATA_KEYS if key in stored},
+    }
+
+
 def _emit_schema_warning(task_id: int, warning: SchemaWarning) -> None:
     """Emit the write-boundary census line for one :class:`SchemaWarning`.
 
@@ -3496,8 +3508,9 @@ class SqliteTaskBackend:
             # merge moves a live anchor BACKWARD (measured
             # 2026-09-19T06:29:11.384Z -> 2000-01-01T00:00:00.000Z), breaking
             # the monotone-non-decreasing invariant in the over-age
-            # direction. metadata_mode='replace' still drops the stored
-            # anchor, unchanged (design decision 8).
+            # direction. No caller may write OR remove a machine-authored
+            # key: metadata_mode='replace' carries the stored ones across
+            # (carry_machine_authored_metadata, below).
             #
             # No dedup triple: this floor deliberately precedes tag
             # normalization and _parse_task_id, so the warning is per-CALL
@@ -3676,6 +3689,13 @@ class SqliteTaskBackend:
                     mode=resolved_mode,
                     project_root=project_root, tag=tag, task_id=tid,
                 )
+                # A corrupt stored blob has nothing to carry, so the replace
+                # stays the repair path.
+                stored_blob = coerce_task_metadata(row['metadata'])
+                if resolved_mode == 'replace' and stored_blob is not None:
+                    new_metadata = json.dumps(carry_machine_authored_metadata(
+                        stored_blob, json.loads(new_metadata),
+                    ))
                 # Validate the POST-MERGE blob so the deterministic
                 # cross-field invariant (I3) is caught on update, not only
                 # on submit. Warn-mode logs the census line and proceeds;
@@ -3687,7 +3707,6 @@ class SqliteTaskBackend:
                 # findings this write is responsible for. An untouched or
                 # echoed-verbatim legacy field (e.g. a JSON-bool milestone,
                 # esc-4528-2) is tolerated rather than locking the row.
-                stored_blob = coerce_task_metadata(row['metadata'])
                 written_blob = coerce_task_metadata(new_metadata)
                 _assert_deferral_unchanged(
                     stored_blob, parsed_metadata, written_blob, task_id,
@@ -3958,9 +3977,9 @@ class SqliteTaskBackend:
 
         Reachable only from :class:`TaskInterceptor`'s rotation hook
         (``reconciliation/audit_trail_rotation.py``).  Removing keys needs a
-        replace, and a public ``update_task`` replace drops the machine-authored
-        wait anchor; this writer carries the stored anchor across instead.  It
-        admits ``done_provenance`` only as a verbatim passthrough (the same
+        whole-blob rewrite; like a public ``update_task`` replace, it carries
+        the stored machine-authored keys across
+        (:func:`carry_machine_authored_metadata`).  It admits ``done_provenance`` only as a verbatim passthrough (the same
         :func:`_assert_passthrough_only_keys` rule update_task applies, which
         carries the defect keys the same way),
         refuses any change to ``files`` (``candidate_key`` derives from them),
@@ -4009,10 +4028,7 @@ class SqliteTaskBackend:
                 project_root=project_root, tag=tag, task_id=tid,
             ))
             _assert_passthrough_only_keys(row['metadata'], incoming, task_id)
-            new_blob = {
-                **incoming,
-                **{key: stored[key] for key in _MACHINE_AUTHORED_METADATA_KEYS if key in stored},
-            }
+            new_blob = carry_machine_authored_metadata(stored, incoming)
             new_metadata = json.dumps(new_blob)
             _assert_deferral_unchanged(stored, incoming, new_blob, task_id)
             stored_files, new_files = _files_for_key(row['metadata']), _files_for_key(new_metadata)

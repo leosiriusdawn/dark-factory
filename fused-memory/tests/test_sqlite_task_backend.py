@@ -1335,13 +1335,16 @@ async def test_update_task_replace_allows_omitting_absent_done_provenance(
         project_root=project_root, title='x',
         metadata=json.dumps({'stale_key': 1, 'files': ['src']}),
     )
+    anchor = (await backend.get_task('1', project_root=project_root))['metadata'][
+        'pending_since'
+    ]
     await backend.update_task(
         '1', project_root=project_root,
         metadata=json.dumps({'files': ['lib']}),
         metadata_mode='replace',
     )
     task = await backend.get_task('1', project_root=project_root)
-    assert task['metadata'] == {'files': ['lib']}
+    assert task['metadata'] == {'files': ['lib'], 'pending_since': anchor}
 
 
 @pytest.mark.asyncio
@@ -1656,6 +1659,9 @@ async def test_update_task_overwrites_metadata_without_append(backend, project_r
         project_root=project_root, title='x',
         metadata=json.dumps({'prd': 'old.md'}),
     )
+    anchor = (await backend.get_task('1', project_root=project_root))['metadata'][
+        'pending_since'
+    ]
     # Default is now shallow-merge; use explicit replace to overwrite wholesale.
     await backend.update_task(
         '1', project_root=project_root,
@@ -1663,7 +1669,7 @@ async def test_update_task_overwrites_metadata_without_append(backend, project_r
         metadata_mode='replace',
     )
     one = await backend.get_task('1', project_root=project_root)
-    assert one['metadata'] == {'prd': 'new.md'}
+    assert one['metadata'] == {'prd': 'new.md', 'pending_since': anchor}
 
 
 # ── update_task: candidate_key stays in sync (task 2186 amendment) ──
@@ -7101,7 +7107,8 @@ async def test_update_task_metadata_mode_additive_unions_list(backend, project_r
 
 @pytest.mark.asyncio
 async def test_update_task_metadata_mode_replace_overwrites(backend, project_root):
-    """metadata_mode='replace' overwrites the whole blob (siblings dropped)."""
+    """metadata_mode='replace' overwrites the whole blob: caller siblings are
+    dropped, the machine's wait anchor is carried."""
     await backend.add_task(
         project_root=project_root, title='t',
         metadata=json.dumps({'_causation_id': 'keep', 'extra': 'sibling'}),
@@ -7113,7 +7120,9 @@ async def test_update_task_metadata_mode_replace_overwrites(backend, project_roo
     )
     task = await backend.get_task('1', project_root=project_root)
     meta = task['metadata']
-    assert list(meta.keys()) == ['files'], f'replace should drop siblings: {meta}'
+    assert sorted(meta) == ['files', 'pending_since'], (
+        f'replace should drop siblings: {meta}'
+    )
     assert meta['files'] == ['f.py']
 
 
@@ -8468,10 +8477,10 @@ async def test_update_task_replace_passthrough_tolerates_legacy_invalid_done_pro
             metadata=json.dumps({'done_provenance': legacy, 'files': ['src']}),
             metadata_mode='replace',
         )
-        task = await backend.get_task(dto['id'], project_root=project_root)
-        assert task['metadata']['done_provenance'] == legacy
-        assert 'stale_key' not in task['metadata']
-        assert task['metadata']['files'] == ['src']
+        replaced = (await backend.get_task(dto['id'], project_root=project_root))['metadata']
+        assert replaced['done_provenance'] == legacy
+        assert 'stale_key' not in replaced
+        assert replaced['files'] == ['src']
 
         with pytest.raises(DoneProvenanceWriteAuthorityError):
             await backend.update_task(
@@ -8489,7 +8498,7 @@ async def test_update_task_replace_passthrough_tolerates_legacy_invalid_done_pro
                 metadata_mode='replace',
             )
         task = await backend.get_task(dto['id'], project_root=project_root)
-        assert task['metadata'] == {'done_provenance': legacy, 'files': ['src']}
+        assert task['metadata'] == replaced
     finally:
         await backend.close()
 
