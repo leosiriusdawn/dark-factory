@@ -4,6 +4,10 @@ The parity tests drive delete_memory and update_memory through the service
 delegate and through a directly built MemoryMutations with the same
 arguments, over identically seeded stores and two real write journals, and
 require the same result, the same journal rows and the same storm reports.
+The read-only hierarchy pre-flights (list_child_ids, list_descendant_ids,
+memory_exists, refuse_if_children) are driven the same way over a
+three-generation family, whose answers differ per method, so a delegate
+forwarding to the wrong collaborator method fails.
 """
 
 from __future__ import annotations
@@ -27,6 +31,7 @@ from _memory_mutations_fixtures import (
 from fused_memory.backends.mem0_client import split_managed_metadata
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.memory_metadata import ParentHasChildrenError
+from fused_memory.models.enums import SourceStore
 from fused_memory.models.scope import Scope
 from fused_memory.services import memory_mutations
 from fused_memory.services.journaled_ops import EventSink
@@ -48,6 +53,8 @@ def _dm_uuid(suffix: str) -> str:
 _DM_PARENT = _dm_uuid('d001')
 _DM_CHILD_A = _dm_uuid('d00a')
 _DM_CHILD_B = _dm_uuid('d00b')
+_DM_GRANDCHILD = _dm_uuid('d0aa')
+_DM_ABSENT = _dm_uuid('dead')
 _AMENDED = _dm_uuid('a001')
 
 
@@ -87,6 +94,15 @@ def _family() -> dict[str, dict]:
         _DM_PARENT: dict(DEFAULT_POINT_PAYLOAD),
         _DM_CHILD_A: {**DEFAULT_POINT_PAYLOAD, 'data': 'child a', 'parent_id': _DM_PARENT},
         _DM_CHILD_B: {**DEFAULT_POINT_PAYLOAD, 'data': 'child b', 'parent_id': _DM_PARENT},
+    }
+
+
+def _three_generations() -> dict[str, dict]:
+    """Parent -> child -> grandchild, as Mem0 payloads."""
+    return {
+        _DM_PARENT: dict(DEFAULT_POINT_PAYLOAD),
+        _DM_CHILD_A: {**DEFAULT_POINT_PAYLOAD, 'data': 'child a', 'parent_id': _DM_PARENT},
+        _DM_GRANDCHILD: {**DEFAULT_POINT_PAYLOAD, 'data': 'grandchild', 'parent_id': _DM_CHILD_A},
     }
 
 
@@ -156,6 +172,38 @@ class TestServiceDelegateParity:
         service_escalator, direct_escalator = escalators
         assert service_escalator.reports == direct_escalator.reports
         assert len(direct_escalator.reports) == 1
+
+    @pytest.mark.asyncio
+    async def test_hierarchy_reads_agree_and_journal_nothing(
+        self, mock_config, build_memory_service, open_journal, escalators,
+    ):
+        (service, service_journal), (direct, direct_journal) = await _both_paths(
+            mock_config, build_memory_service, open_journal, _three_generations(),
+        )
+
+        answers = []
+        for path in (service, direct):
+            children = await path.list_child_ids(_DM_PARENT, project_id='proj')
+            descendants = await path.list_descendant_ids(_DM_PARENT, project_id='proj')
+            exists = [
+                await path.memory_exists(memory_id, store=SourceStore.mem0, project_id='proj')
+                for memory_id in (_DM_GRANDCHILD, _DM_ABSENT)
+            ]
+            with pytest.raises(ParentHasChildrenError) as refused:
+                await path.refuse_if_children(_DM_CHILD_A, project_id='proj')
+            await path.refuse_if_children(_DM_GRANDCHILD, project_id='proj')
+            refusal = (refused.value.parent_id, refused.value.child_ids, refused.value.truncated)
+            answers.append((children, descendants, exists, refusal))
+
+        assert answers[0] == answers[1]
+        children, descendants, exists, refusal = answers[1]
+        assert (children.ids, children.truncated) == ([_DM_CHILD_A], False)
+        assert (descendants.ids, descendants.truncated) == ([_DM_GRANDCHILD, _DM_CHILD_A], False)
+        assert exists == [True, False]
+        assert refusal == (_DM_CHILD_A, [_DM_GRANDCHILD], False)
+        for journal in (service_journal, direct_journal):
+            for operation in ('delete_memory', 'update_memory'):
+                assert await comparable_journal_rows(journal, operation) == ([], [])
 
 
 class TestConstruction:
