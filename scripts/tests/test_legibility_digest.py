@@ -3688,7 +3688,10 @@ class TestDesignedOutcomesSection:
 # storm's rendering is provably untouched.
 # ---------------------------------------------------------------------------
 
-def _retry_item(count, designed_outcome_count=0, designed_outcomes=(), tool='Bash'):
+def _retry_item(
+    count, designed_outcome_count=0, designed_outcomes=(), tool='Bash',
+    distinct_result_count=1,
+):
     """One find_retry_loops group, shaped for _render_retry_loops."""
     return {
         'tool': tool,
@@ -3697,6 +3700,7 @@ def _retry_item(count, designed_outcome_count=0, designed_outcomes=(), tool='Bas
         'indices': list(range(count)),
         'designed_outcome_count': designed_outcome_count,
         'designed_outcomes': list(designed_outcomes),
+        'distinct_result_count': distinct_result_count,
     }
 
 
@@ -3790,6 +3794,71 @@ class TestRetryLoopAnnotationRendering:
         assert 'x3' in line
         assert 'designed-outcome' in line
         assert '[exit 124]' in line
+
+
+class TestRetryLoopResultChangeRendering:
+    _CLAUSE = '(3 distinct results)'
+
+    def test_sighting_line_carries_the_clause_left_of_the_signature(self):
+        loops = mod.find_retry_loops(_verify_after_write_records())
+
+        line = mod._render_retry_loops(loops)[0]
+
+        assert 'x3' in line
+        assert self._CLAUSE in line
+        assert line.index(self._CLAUSE) < line.index(f': {loops[0]["signature"]}')
+
+    def test_unchanged_storm_renders_the_preexisting_format_exactly(self):
+        # REGRESSION GUARD against the literal pre-4751 f-string: a genuine
+        # unchanged retry storm's line is untouched byte for byte.
+        item = mod.find_retry_loops(_unchanged_retry_records())[0]
+
+        line = mod._render_retry_loops([item])[0]
+
+        assert line == f"- {item['tool']} x{item['count']}: {item['signature']}"
+
+    def test_designed_and_distinct_annotations_render_together(self):
+        loops = mod.find_retry_loops(_two_rule_rotation_records())
+
+        line = mod._render_retry_loops(loops)[0]
+
+        assert (
+            '(3 designed-outcome results: '
+            '[exit 124] [watcher-rearm-declared], '
+            '[exit 124] [bounded-wait-ceiling])'
+        ) in line
+        assert '(2 distinct results)' in line
+
+    def test_clause_survives_the_per_item_byte_cap(self):
+        # Mirrors test_annotation_survives_the_per_item_byte_cap: the cap
+        # truncates from the RIGHT, so the signature is eaten first.
+        records = _verify_after_write_records()
+        item = mod.find_retry_loops(records)[0]
+        full = mod._render_retry_loops([item])[0]
+        prefix = f"- {item['tool']} x3 {self._CLAUSE}"
+        cap = len(prefix.encode()) + 60
+        assert cap < len(full.encode())
+
+        sections, _ = mod._build_sections(records, item_max_bytes=cap)
+        line = next(ln for ln in sections['retry_loops'] if _TOPIC_READ_TOOL in ln)
+
+        assert mod.ITEM_TRUNCATION_MARKER in line
+        assert 'x3' in line
+        assert self._CLAUSE in line
+
+    def test_rendered_digest_carries_the_clause(self):
+        records = _verify_after_write_records()
+        digest = mod.render_digest(records, agent_class='interactive')
+        frontmatter_yaml, body = _split_frontmatter(digest)
+        meta = yaml.safe_load(frontmatter_yaml)
+
+        assert '## Retry Loops' in body
+        block = body.split('## Retry Loops', 1)[1].split('\n##', 1)[0]
+        line = next(ln for ln in block.splitlines() if 'get_memories_by_metadata' in ln)
+
+        assert self._CLAUSE in line
+        assert meta['signal_counts'] == mod.signal_counts(records)
+        assert meta['instrument_version'] == mod.DIGEST_INSTRUMENT_VERSION
 
 
 class TestRetryLoopAnnotationEndToEnd:
