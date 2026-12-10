@@ -2592,6 +2592,197 @@ class TestEveryVerdictNamingTestsCarriesFailureEvidence:
         assert '(+2 more)' in line, line
 
 
+#: EVIDENCE_TEST_OUTPUT's two failures, each with its own pytest section: an ERRORS
+#: section for the setup error and a FAILURES section, with a captured log, for the
+#: assertion.
+SECTIONED_EVIDENCE_TEST_OUTPUT = (
+    '==================================== ERRORS ====================================\n'
+    '___________________________ ERROR at setup of test_z ___________________________\n'
+    '\n'
+    '    @pytest.fixture\n'
+    '    def seeded_db():\n'
+    '>       wait_for_seed(timeout=30)\n'
+    'E       TimeoutError: fixture setup took 30s\n'
+    '\n'
+    'orchestrator/tests/test_x.py:9: TimeoutError\n'
+    '=================================== FAILURES ===================================\n'
+    '____________________________________ test_y ____________________________________\n'
+    '\n'
+    '    def test_y(seeded_db):\n'
+    '        rows = fetch_rows()\n'
+    '>       assert len(rows) == 3, "expected 3 rows"\n'
+    'E       AssertionError: expected 3 rows\n'
+    'E       assert 2 == 3\n'
+    '\n'
+    'orchestrator/tests/test_x.py:21: AssertionError\n'
+    '------------------------------ Captured log call -------------------------------\n'
+    'WARNING  orchestrator.db:db.py:40 slow query took 2.1s\n'
+    '=========================== short test summary info ============================\n'
+    + EVIDENCE_TEST_OUTPUT
+)
+
+
+def _sections_by_node_id(test_output: str) -> dict[str, str]:
+    """Each test's own pytest section in *test_output*, keyed by node id, through the
+    same parse the discriminator uses."""
+    from orchestrator.verify import failure_sections, parse_pytest_failures
+
+    return {
+        failure.node_id: body
+        for failure, body in failure_sections(
+            test_output, parse_pytest_failures(test_output),
+        ).items()
+    }
+
+
+class TestEvidenceCarriesTheFailingRunsPytestReport:
+    """Each evidence entry carries its test's own FAILURES/ERRORS section from the
+    FAILING output, taken from the same parsed failure its kind and first line come
+    from, bounded by ``FAILURE_REPORT_MAX_CHARS``."""
+
+    _confirm = TestEveryVerdictNamingTestsCarriesFailureEvidence._confirm
+
+    @staticmethod
+    def _without_reports(evidence) -> dict:
+        import dataclasses
+
+        return {
+            test_id: dataclasses.replace(entry, report=None)
+            for test_id, entry in evidence.items()
+        }
+
+    def _assert_carries_the_sections(self, s) -> None:
+        sections = _sections_by_node_id(SECTIONED_EVIDENCE_TEST_OUTPUT)
+        assert s.evidence is not None, s
+        assert {test_id: e.report for test_id, e in s.evidence.items()} == sections
+        assert self._without_reports(s.evidence) == _expected_evidence()
+
+    def test_passes_in_isolation_carries_each_tests_own_section(self, tmp_path: Path) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        s = self._confirm(
+            verify_module, tmp_path, _failing_result(SECTIONED_EVIDENCE_TEST_OUTPUT),
+        )
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        self._assert_carries_the_sections(s)
+        assert s.evidence is not None
+        failed_report = s.evidence[FAILED_ID].report or ''
+        assert '>       assert len(rows) == 3, "expected 3 rows"' in failed_report
+        assert 'slow query took 2.1s' in failed_report
+        assert '>       wait_for_seed(timeout=30)' in (s.evidence[SECOND_FAILED_ID].report or '')
+
+    @pytest.mark.parametrize(
+        'rerun',
+        [
+            pytest.param(
+                AsyncMock(return_value=_rerun_result(
+                    '=================================== FAILURES ===================================\n'
+                    '____________________________________ test_y ____________________________________\n'
+                    '>       assert len(rows) == 3, "the re-run\'s own section"\n'
+                    'E       AssertionError: expected 4 rows\n'
+                    '=========================== short test summary info ============================\n'
+                    f'FAILED {FAILED_ID} - AssertionError: expected 4 rows\n'
+                    '1 failed in 1.00s\n',
+                )),
+                id='fails-in-isolation',
+            ),
+            pytest.param(AsyncMock(side_effect=RuntimeError('boom')), id='catch-all-red'),
+        ],
+    )
+    def test_a_red_verdict_carries_the_failing_outputs_sections_not_the_reruns(
+        self, tmp_path: Path, rerun: AsyncMock,
+    ) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        s = self._confirm(
+            verify_module, tmp_path, _failing_result(SECTIONED_EVIDENCE_TEST_OUTPUT),
+            rerun=rerun,
+        )
+
+        assert s.verdict is FlakeVerdict.fails_in_isolation, s
+        self._assert_carries_the_sections(s)
+
+    def test_a_test_failing_twice_takes_the_report_of_its_described_failure(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import EvidenceKind, FlakeVerdict
+
+        undescribed_section = (
+            '\n'
+            '------------------------------ Captured stdout call ------------------------------\n'
+            'connecting to the fixture database\n'
+        )
+        error_section = (
+            '\n'
+            '    def close(self):\n'
+            '>       self.conn.close()\n'
+            'E       RuntimeError: teardown broke\n'
+            '\n'
+            'orchestrator/tests/test_x.py:30: RuntimeError\n'
+        )
+        output = (
+            '==================================== ERRORS ====================================\n'
+            '_________________________ ERROR at teardown of test_y __________________________\n'
+            + error_section
+            + '=================================== FAILURES ===================================\n'
+            '____________________________________ test_y ____________________________________\n'
+            + undescribed_section
+            + '=========================== short test summary info ============================\n'
+            f'FAILED {FAILED_ID}\n'
+            f'ERROR {FAILED_ID} - RuntimeError: teardown broke\n'
+            '1 failed, 1 error, 21080 passed in 1500.00s\n'
+        )
+        s = self._confirm(verify_module, tmp_path, _failing_result(output))
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        assert s.evidence is not None, s
+        entry = s.evidence[FAILED_ID]
+        assert (entry.kind, entry.first_line) == (EvidenceKind.error, 'RuntimeError: teardown broke')
+        assert entry.report == error_section
+
+    def test_an_oversized_section_is_bounded_and_keeps_its_first_and_last_lines(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FAILURE_REPORT_MAX_CHARS
+
+        first_line = '    def test_y(seeded_db):'
+        last_line = 'WARNING  orchestrator.db:db.py:40 the last captured line'
+        output = (
+            '=================================== FAILURES ===================================\n'
+            '____________________________________ test_y ____________________________________\n'
+            f'\n{first_line}\n'
+            + 'orchestrator/tests/test_x.py:12: in helper\n' * (FAILURE_REPORT_MAX_CHARS // 20)
+            + 'E       AssertionError: expected 3 rows\n'
+            '------------------------------ Captured log call -------------------------------\n'
+            f'{last_line}\n'
+            '=========================== short test summary info ============================\n'
+            f'FAILED {FAILED_ID} - AssertionError: expected 3 rows\n'
+            '1 failed, 21081 passed in 1500.00s\n'
+        )
+        assert len(_sections_by_node_id(output)[FAILED_ID]) > FAILURE_REPORT_MAX_CHARS
+
+        s = self._confirm(verify_module, tmp_path, _failing_result(output))
+
+        assert s.evidence is not None, s
+        report = s.evidence[FAILED_ID].report or ''
+        assert len(report) <= FAILURE_REPORT_MAX_CHARS
+        assert report.lstrip('\n').startswith(first_line)
+        assert report.rstrip('\n').endswith(last_line)
+
+    def test_summary_lines_without_sections_carry_no_report(self, tmp_path: Path) -> None:
+        from orchestrator import verify as verify_module
+
+        s = self._confirm(verify_module, tmp_path, _failing_result(EVIDENCE_TEST_OUTPUT))
+
+        assert s.evidence is not None, s
+        assert [e.report for e in s.evidence.values()] == [None, None]
+
+
 # ---------------------------------------------------------------------------
 # S13: both gates are THIN WRAPPERS over the one discriminator.
 #
