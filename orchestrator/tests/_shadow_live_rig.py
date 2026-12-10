@@ -12,8 +12,8 @@ store's would, so the coordinator reads ``branch_base_sha`` live.
 
 The SHADOW coordinator is the real one, assembled by
 ``shadow_wiring.build_shadow_coordinator`` over real stores on one tmp
-``runs.db``, with the real implementer, architect and consequence runners.
-Three of its bindings are fitted to the rig:
+``runs.db``, with the real implementer, architect, consequence and end-to-end
+runners. Three of its bindings are fitted to the rig:
 - each runner gates its cells with ``'true'``, as production is gated here,
   and the architect runner asks ``LiveAgents`` for its architect and plan judge;
 - production's plan is read where an eval-mode workflow keeps it, its lane root,
@@ -26,7 +26,7 @@ the cwd each invocation is handed. That seam is ``invoke_with_cap_retry``'s
 ``invoke_fn``, so a cell's cap waits, fail-overs and resumes run for real
 through whatever gate the rig lends the coordinator. An architect handed an
 eval worktree is a candidate's leg 1: it writes the rig plan, or declines when
-``declines`` is set.
+``declines`` is set; the same answer serves an end-to-end cell's own architect.
 
 Each released eval worktree's iteration log is read just before its removal,
 so a row can read what a cell's sessions recorded after the cell is gone.
@@ -77,7 +77,11 @@ from orchestrator.evals.judge import PlanQualityVerdict
 from orchestrator.evals.measurement import Scored
 from orchestrator.evals.runner import build_eval_orch_config, eval_mcp_lifecycle
 from orchestrator.evals.shadow_architect_runner import ArchitectShadowRunner
-from orchestrator.evals.shadow_runner import ConsequenceShadowRunner, ImplementerShadowRunner
+from orchestrator.evals.shadow_runner import (
+    ConsequenceShadowRunner,
+    EndToEndShadowRunner,
+    ImplementerShadowRunner,
+)
 from orchestrator.evals.snapshots import cleanup_eval_worktree, eval_worktree_root
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, _run
@@ -517,6 +521,11 @@ def _consequence_runner(*args: Any, **kwargs: Any) -> ConsequenceShadowRunner:
     return ConsequenceShadowRunner(*args, verify_commands=lambda _project: dict(TRUE_GATES), **kwargs)
 
 
+def _end_to_end_runner(*args: Any, **kwargs: Any) -> EndToEndShadowRunner:
+    """The real end-to-end runner, its cells gated by ``'true'``."""
+    return EndToEndShadowRunner(*args, verify_commands=lambda _project: dict(TRUE_GATES), **kwargs)
+
+
 def lane_plan_path(worktree: Path) -> Path:
     """Where an eval-mode workflow in *worktree* keeps its plan: the lane root (``workflow.py::_artifact_roots``)."""
     return TaskArtifacts.meta_root_for(worktree.parent, worktree.name) / 'plan.json'
@@ -630,6 +639,7 @@ class LiveShadow:
         monkeypatch.setattr(shadow_wiring, 'ImplementerShadowRunner', _gated_runner)
         monkeypatch.setattr(shadow_wiring, 'ArchitectShadowRunner', _architect_runner(self.agents))
         monkeypatch.setattr(shadow_wiring, 'ConsequenceShadowRunner', _consequence_runner)
+        monkeypatch.setattr(shadow_wiring, 'EndToEndShadowRunner', _end_to_end_runner)
         monkeypatch.setattr(
             'orchestrator.evals.shadow_cell.cleanup_eval_worktree', self._read_log_then_cleanup,
         )

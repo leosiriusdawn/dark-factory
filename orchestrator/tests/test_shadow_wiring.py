@@ -19,6 +19,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import pytest_asyncio
+from _shadow_coordinator_doubles import FakeRunner
 from escalation.queue import EscalationQueue
 from shared.cost_store import CostStore
 from shared.task_read import TaskAbsent, TaskFound, TaskRead
@@ -32,6 +33,7 @@ from orchestrator.evals.shadow_architect_runner import ArchitectShadowRunner
 from orchestrator.evals.shadow_cell import ShapeNotWired
 from orchestrator.evals.shadow_runner import (
     ConsequenceShadowRunner,
+    EndToEndShadowRunner,
     ImplementerShadowRunner,
 )
 from orchestrator.event_store import EventStore, ShadowSkipReason
@@ -48,6 +50,7 @@ from orchestrator.shadow_eval import (
 )
 from orchestrator.shadow_types import CostBasis, ShadowCellState, ShadowShape, ShadowStormCause
 from orchestrator.shadow_wiring import (
+    ShadowRunnerByShape,
     build_shadow_coordinator,
     incumbent_names,
     production_plan_reader,
@@ -229,6 +232,7 @@ _ROUTED = {
     ShadowShape.IMPLEMENTER: ImplementerShadowRunner,
     ShadowShape.ARCHITECT: ArchitectShadowRunner,
     ShadowShape.ARCHITECT_CONSEQUENCE: ConsequenceShadowRunner,
+    ShadowShape.END_TO_END: EndToEndShadowRunner,
 }
 
 
@@ -270,7 +274,7 @@ class TestRunnerDispatch:
 
     @pytest.fixture
     def bound(self, tmp_path, run_store, event_store, costs, monkeypatch, calls) -> list[ShadowRunner]:
-        """The runner each coordinator build binds, its three shape runners recording."""
+        """The runner each coordinator build binds, every shape runner recording."""
         for runner in _ROUTED.values():
             monkeypatch.setattr(shadow_wiring, runner.__name__, _recording(runner, calls))
         runners: list[ShadowRunner] = []
@@ -298,13 +302,14 @@ class TestRunnerDispatch:
         name = _ROUTED[shape].__name__
         assert calls == [(name, 'prepare', shape), (name, 'run', shape), (name, 'release', shape)]
 
-    async def test_the_end_to_end_shape_is_not_wired(self, bound, calls):
-        [runner] = bound
+    async def test_a_shape_with_no_runner_bound_is_refused_naming_it(self, tmp_path):
+        implementer = FakeRunner(tmp_path)
+        runner = ShadowRunnerByShape({ShadowShape.IMPLEMENTER: implementer})
 
         with pytest.raises(ShapeNotWired, match=ShadowShape.END_TO_END.value):
             await runner.prepare(_request(ShadowShape.END_TO_END))
 
-        assert calls == []
+        assert implementer.prepared == []
 
 
 class TestIncumbentNames:
