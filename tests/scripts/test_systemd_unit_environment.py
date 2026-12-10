@@ -468,7 +468,6 @@ def test_an_injected_runner_answers_every_busctl_call(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     busctl_world(_world({'Environment': ['PATH=/pinned/bin'], 'MainPID': 0}))
-    fake_path = fake_busctl.install(tmp_path / 'runner-bin')
     empty_bin = tmp_path / 'empty-bin'
     empty_bin.mkdir()
     monkeypatch.setenv('PATH', str(empty_bin))
@@ -476,7 +475,7 @@ def test_an_injected_runner_answers_every_busctl_call(
 
     def runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
         seen.append(tuple(argv))
-        return _on_own_time([str(fake_path), *argv[1:]])
+        return fake_busctl.run_in_process(argv)
 
     report = sue.inspect_unit(UNIT, run_busctl=runner).variable('PATH')
     assert report.verdict is sue.Verdict.NOT_RUNNING
