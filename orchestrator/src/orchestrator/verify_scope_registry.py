@@ -31,43 +31,15 @@ from pathlib import Path
 
 from shared.verify_scope_tag import parse_verify_scope_unit
 
+from orchestrator.verify_scope_systemd import SCOPE_KILL_ACTIONS, ScopeLiveness, classify_is_active
+
 logger = logging.getLogger(__name__)
 
-SCOPE_KILL_ACTIONS: tuple[tuple[str, ...], ...] = (('kill', '--signal=SIGKILL'), ('stop',))
 REGISTRY_DIR_NAME = '.verify_scope_runs'
 
 _SYSTEMCTL_TIMEOUT_SECS = 10.0
 _LOCK_RETRY_SECS = 0.1
 _OPEN_ATTEMPTS = 3
-
-
-class ScopeLiveness(StrEnum):
-    GONE = 'gone'
-    ACTIVE = 'active'
-    UNKNOWN = 'unknown'
-
-
-_SCOPE_GONE_STATES = frozenset({'inactive', 'failed'})
-_SCOPE_ACTIVE_STATES = frozenset({
-    'active', 'activating', 'deactivating', 'reloading', 'refreshing', 'maintenance',
-})
-
-
-def classify_is_active(stdout: str) -> ScopeLiveness:
-    """Classify ``systemctl --user is-active`` output by the state it printed.
-
-    The token decides, not the rc: is-active exits 3 for an inactive unit and
-    4 for a GC'd or unknown one, printing ``inactive`` either way. Output with
-    no known state (a failed call, or a state systemd added later) cannot
-    confirm anything and is UNKNOWN.
-    """
-    lines = stdout.splitlines()
-    state = lines[0].strip() if lines else ''
-    if state in _SCOPE_GONE_STATES:
-        return ScopeLiveness.GONE
-    if state in _SCOPE_ACTIVE_STATES:
-        return ScopeLiveness.ACTIVE
-    return ScopeLiveness.UNKNOWN
 
 
 def registry_dir(worktree_base: Path) -> Path:

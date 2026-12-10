@@ -185,12 +185,8 @@ from orchestrator.verify_command_resources import (
 )
 from orchestrator.verify_event_channel import VerifyEventChannel, allocate_verify_event_log_off_loop
 from orchestrator.verify_preprovision_coalescer import PreprovisionCoalescer
-from orchestrator.verify_scope_registry import (
-    SCOPE_KILL_ACTIONS,
-    ScopeLiveness,
-    classify_is_active,
-    record_scope,
-)
+from orchestrator.verify_scope_registry import record_scope
+from orchestrator.verify_scope_systemd import SCOPE_KILL_ACTIONS, ScopeLiveness, classify_is_active
 from orchestrator.verify_selection import FLOOR_SELECTOR, TaskSelectionRecord
 
 logger = logging.getLogger(__name__)
