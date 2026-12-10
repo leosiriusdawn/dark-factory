@@ -71,6 +71,8 @@ from orchestrator.main_health_fix_owner import (
     ensure_main_fix_owner,
 )
 from orchestrator.main_probe_turns import MainProbeTurns
+from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_lane.batch_state import BatchState
 from orchestrator.merge_lane.chain_policy import (
     ChainPolicyState,
     choose_depth,
@@ -5048,6 +5050,7 @@ class SpeculativeMergeWorker:
         task_priority: TaskPriorityLookup | None = None,
         screen: ScreenPort | None = None,
         shadow_coordinator: MergeFinalizedSink = NULL_FINALIZED_SINK,
+        merge_evidence: MergeEvidenceConfig | None = None,
     ):
         self._git_ops = git_ops
         self._queue = queue
@@ -5100,6 +5103,13 @@ class SpeculativeMergeWorker:
         self._verifier: VerifyPort = verifier
         self._clock: ClockPort = clock
         self._escalation: EscalationPort = escalation_port(escalation_queue)
+        # Alone, cleared, released and in scan, per request (task 11051,
+        # plans/merge-pool-batches-prd.md 6.4); rebuilt from the events db in run().
+        self._batch_state = BatchState(
+            store=event_store, escalations=self._escalation,
+            settings=MergeEvidenceConfig() if merge_evidence is None else merge_evidence,
+            now=clock.now,
+        )
         self._task_metadata: TaskMetadataPort = task_metadata_port(scheduler)
         # Shared done_evidence_stale sink (task 2677): injected BY REFERENCE
         # from the harness's single ProvenanceConflictSink instance so a
@@ -7508,6 +7518,17 @@ class SpeculativeMergeWorker:
             return
         self._chain_policy = on_tip_result(self._chain_policy, built_depth, out is None)
 
+    @property
+    def batch_state(self) -> BatchState:
+        """The lane's batch state, read by the batch rule, the scans and tests (task 11051)."""
+        return self._batch_state
+
+    def _recovered_request_ids(self) -> set[str]:
+        """The requests the journal holds at start, which is what the harness recovered before run()."""
+        if self._merge_store is None:
+            return set()
+        return {record.request_id for record in self._merge_store.load()}
+
     def seed_chain_policy(self) -> None:
         """Fill the chain policy's pass-estimate window from the newest
         ``merge_verify`` rows of every run; a no-op without an event store."""
@@ -9197,6 +9218,9 @@ class SpeculativeMergeWorker:
                 'verify_age_secs': None,
                 'verify_base': None,
                 'tree': None,
+                'cleared': self._batch_state.cleared(req.request_id),
+                'alone': self._batch_state.alone(req.request_id),
+                'in_scan': self._batch_state.in_scan(req.request_id),
             }
 
         def _infl_entry(infl: InflightEntry, position: int) -> dict:
@@ -9394,6 +9418,7 @@ class SpeculativeMergeWorker:
             'is_wip_halted': self.is_wip_halted,
             'halt_owner_esc_id': self.halt_owner_esc_id,
             'occupancy': occupancy,
+            'evidence': {'rebuilt_ok': self._batch_state.rebuilt_ok},
             # task 5371 additive key: the restart drain's view — admission
             # halt state and every merge verify a restart would kill.
             'restart_drain': {
@@ -10256,6 +10281,7 @@ class SpeculativeMergeWorker:
         self._live_loops = {'merger', 'verifier'}
         self._loops_finished.clear()
         self.seed_chain_policy()
+        self._batch_state.rebuild(self._recovered_request_ids())
         # Spawn merger and verifier via _spawn_loop so the supervisor callbacks
         # are registered from the very first iteration.
         self._spawn_loop('merger')

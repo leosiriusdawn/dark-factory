@@ -12864,6 +12864,7 @@ class Harness:
             shadow_coordinator=(
                 NULL_FINALIZED_SINK if self._shadow_coordinator is None else self._shadow_coordinator
             ),
+            merge_evidence=self.config.merge_evidence,
         )
         # Manage every remote host from the start, so a task-path bench before
         # the first merge lands on a tracked host (task 6670).  Without a
