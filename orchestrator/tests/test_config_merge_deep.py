@@ -221,6 +221,13 @@ class TestDepthTable:
         assert 'depths' in message and 'strictly descending' in message
         assert repr(DepthRow(*table[1])) in message
 
+    def test_both_columns_unordered_reports_the_thresholds(self):
+        with pytest.raises(ValidationError) as excinfo:
+            _from_yaml_rows([[0.8, 4], [0.9, 8]])
+        message = str(excinfo.value)
+        assert 'thresholds' in message and 'strictly descending' in message
+        assert 'depths' not in message
+
     @pytest.mark.parametrize('bad_row', [[0.9], [0.9, 8, 1], 0.9, 'eight'])
     def test_row_that_is_not_a_pair_rejected(self, bad_row):
         with pytest.raises(ValidationError) as excinfo:

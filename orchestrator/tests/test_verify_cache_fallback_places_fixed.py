@@ -13,6 +13,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 FIXED_FUNCTIONS = (
     pytest.param('fused-memory/tests/_fm_httpx_leaks.py', 'track_async_httpx_clients', id='B1'),
+    pytest.param(
+        'orchestrator/src/orchestrator/config.py', 'MergeDeepConfig._validate_depth_table', id='B2',
+    ),
 )
 
 
