@@ -7,15 +7,18 @@ import asyncio
 import json
 import os
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 import verify_cache_env_census as census
+import verify_cache_env_census_remote as remote
 from _predicate_exit import EXIT_ERROR, EXIT_NOT_YET
+from env_census_roster import verify_runner
 from env_census_tree import Project, lane_entry, main_checkout
+from orchestrator.config import VerifyRunnerConfig
 from orchestrator.offline_lane_records import (
     EndedBy,
     FailureRecord,
@@ -70,8 +73,12 @@ def _result(
     )
 
 
-def _record(result: census.CensusResult, hosts: dict[str, census.CensusResult] | None = None) -> census.CensusRecord:
+def _record(result: census.CensusResult, hosts: Mapping[str, census.HostResult] | None = None) -> census.CensusRecord:
     return census.CensusRecord(census_id=census.census_id_of(result), dispatcher=result, hosts=hosts or {})
+
+
+def _unreached() -> census.HostUnreached:
+    return census.HostUnreached(head=HEAD, taken_at=T0, cause=remote.UnreachedCause.QUARANTINED, reason='benched as ru')
 
 
 @pytest.fixture
@@ -92,7 +99,7 @@ class TestCensusRecordStore:
     def test_store_lives_under_the_main_checkouts_data_dir(self, tmp_path: Path) -> None:
         assert census.CensusStore.of(tmp_path).root == tmp_path / 'data' / 'verify_cache' / 'env_census'
 
-    def test_dispatcher_result_round_trips_with_format_1_on_disk(self, store: census.CensusStore) -> None:
+    def test_dispatcher_result_round_trips_with_format_2_on_disk(self, store: census.CensusStore) -> None:
         result = _result(
             taken_at=datetime(2026, 12, 1, 7, 0, tzinfo=timezone(timedelta(hours=2))),
             failing={WD: {'orchestrator': ('tests/test_a.py::test_x',)}, HG: {'cost-class-off-gate-shared': ('tests/test_b.py::test_y[1]',)}},
@@ -104,7 +111,7 @@ class TestCensusRecordStore:
         record = _record(result)
         path = store.write(record)
         on_disk = json.loads(path.read_text())
-        assert on_disk['format'] == 1
+        assert on_disk['format'] == 2
         assert on_disk['dispatcher']['failing_plain'] == [['orchestrator', 'tests/test_d.py::test_w']]
         assert on_disk['dispatcher']['unrunnable'] == [['orchestrator', 'tests/test_e.py::test_v']]
         assert store.newest() == record
@@ -131,7 +138,7 @@ class TestCensusRecordStore:
         [
             (lambda payload: payload.pop('census_id'), 'census_id'),
             (lambda payload: payload['dispatcher'].pop('head'), 'head'),
-            (lambda payload: payload.__setitem__('format', 2), 'format'),
+            (lambda payload: payload.__setitem__('format', 3), 'format'),
             (lambda payload: payload['dispatcher'].__setitem__('taken_at', '2026-12-01T06:00:00'), 'taken_at'),
             (lambda payload: payload['dispatcher']['failing'].pop('home-and-git'), 'failing'),
             (lambda payload: payload['dispatcher'].pop('failing_plain'), 'failing_plain'),
@@ -155,9 +162,55 @@ class TestCensusRecordStore:
         with pytest.raises(census.CensusRecordUnreadable, match=str(path)):
             store.newest()
 
+    def test_a_reached_and_an_unreached_host_round_trip_as_tagged_entries(self, store: census.CensusStore) -> None:
+        record = _record(_result(), hosts={'box': _result(taken_at=T0 - timedelta(days=1)), 'spare': _unreached()})
+        path = store.write(record)
+        on_disk = json.loads(path.read_text())
+        assert on_disk['format'] == 2
+        assert list(on_disk['hosts']['box']) == ['reached']
+        assert list(on_disk['hosts']['spare']) == ['could_not_reach']
+        assert store.newest() == record
+
+    def test_a_format_1_record_as_c1_wrote_it_is_still_read(self, store: census.CensusStore) -> None:
+        record = _record(_result())
+        path = store.write(record)
+        payload = json.loads(path.read_text())
+        payload['format'] = 1
+        path.write_text(json.dumps(payload))
+        assert store.newest() == record
+
+    def test_a_format_1_record_holding_a_host_is_unreadable(self, store: census.CensusStore) -> None:
+        path = store.write(_record(_result(), hosts={'box': _result()}))
+        payload = json.loads(path.read_text())
+        payload['format'] = 1
+        path.write_text(json.dumps(payload))
+        with pytest.raises(census.CensusRecordUnreadable, match='hosts'):
+            store.newest()
+
+    @pytest.mark.parametrize(
+        ('entry', 'field'),
+        [
+            ({'arrived': {}}, 'hosts.box'),
+            ({'reached': {}, 'could_not_reach': {}}, 'hosts.box'),
+            ([], 'hosts.box'),
+            ({'could_not_reach': {'head': HEAD, 'taken_at': T0.isoformat(), 'cause': 'benched', 'reason': 'r'}}, 'cause'),
+            ({'could_not_reach': {'head': HEAD, 'taken_at': T0.isoformat(), 'cause': 'quarantined'}}, 'reason'),
+            ({'reached': {'head': HEAD}}, 'taken_at'),
+        ],
+    )
+    def test_a_malformed_host_entry_is_unreadable_naming_the_field(self, store: census.CensusStore, entry, field: str) -> None:
+        path = store.write(_record(_result()))
+        payload = json.loads(path.read_text())
+        payload['hosts'] = {'box': entry}
+        path.write_text(json.dumps(payload))
+        with pytest.raises(census.CensusRecordUnreadable) as caught:
+            store.newest()
+        assert field in str(caught.value)
+
 
 NOW = T0 + timedelta(hours=6)
 ENTRY = 'cost-class-off-gate-shared'
+QUARANTINED = remote.UnreachedCause.QUARANTINED
 
 
 def _verdict(
@@ -279,6 +332,61 @@ class TestCheckVerdict:
         assert 'laptop' in verdict.remaining[0]
         both = _record(_result(), hosts={'laptop': _result()})
         assert _verdict(both, HG, hosts=('laptop',)).holds
+
+    @pytest.mark.parametrize('variable', [WD, HG])
+    def test_a_host_that_could_not_be_reached_is_not_yet_however_recent(self, variable: census.Variable) -> None:
+        unreached = census.HostUnreached(head=HEAD, taken_at=NOW, cause=QUARANTINED, reason='benched as ru')
+        verdict = _verdict(_record(_result(), hosts={'box': unreached, 'spare': _result()}), variable, hosts=('box', 'spare'))
+        assert not verdict.holds
+        [item] = verdict.remaining
+        assert 'box' in item
+        assert str(QUARANTINED) in item
+        assert 'benched as ru' in item
+
+    def test_a_reached_host_result_is_checked_as_before(self) -> None:
+        record = _record(_result(), hosts={'box': _result(failing={WD: {'alpha': ('tests/test_h.py::test_h',)}})})
+        verdict = _verdict(record, WD, hosts=('box',))
+        assert not verdict.holds
+        [item] = verdict.remaining
+        assert 'host box' in item
+        assert 'tests/test_h.py::test_h' in item
+        assert _verdict(record, HG, hosts=('box',)).holds
+
+
+class TestHostDue:
+    def test_a_host_with_no_result_is_missing(self) -> None:
+        assert census.host_due(None, NOW, True) is census.HostDue.MISSING
+
+    def test_a_host_that_could_not_be_reached_is_due(self) -> None:
+        assert census.host_due(_unreached(), NOW, True) is census.HostDue.UNREACHED
+
+    @pytest.mark.parametrize(
+        'previous',
+        [
+            _result(failing={WD: {'alpha': ('tests/test_a.py::test_x',)}}),
+            _result(failing={HG: {'gate': ('tests/test_a.py::test_x',)}}),
+            _result(not_yet=(('gate', 'the host verify is red naming no failing test'),)),
+            _result(unrunnable=(('alpha', 'tests/test_a.py::test_x'),)),
+        ],
+    )
+    def test_a_result_with_a_failing_test_or_an_unsettled_item_is_failing(self, previous: census.CensusResult) -> None:
+        assert census.host_due(previous, NOW, True) is census.HostDue.FAILING
+
+    def test_a_settled_result_older_than_seven_days_is_stale_and_exactly_seven_is_not(self) -> None:
+        stale = _result(taken_at=NOW - census.HOST_RESULT_MAX_AGE - timedelta(seconds=1))
+        assert census.host_due(stale, NOW, True) is census.HostDue.STALE
+        assert census.host_due(_result(taken_at=NOW - census.HOST_RESULT_MAX_AGE), NOW, True) is None
+
+    def test_a_result_taken_without_the_switch_is_due_once_main_holds_it(self) -> None:
+        assert census.host_due(_result(switch=False), NOW, True) is census.HostDue.BEFORE_SWITCH
+        assert census.host_due(_result(switch=False), NOW, False) is None
+
+    def test_a_fresh_settled_result_holding_the_switch_is_not_due(self) -> None:
+        assert census.host_due(_result(), NOW, True) is None
+
+    def test_flakes_and_failing_plain_do_not_make_a_result_due(self) -> None:
+        previous = _result(flakes=(('gate', 'tests/test_f.py::test_f'),), failing_plain=(('alpha', 'tests/test_p.py::test_p'),))
+        assert census.host_due(previous, NOW, True) is None
 
 
 def _last_json(out: str) -> dict:
@@ -729,6 +837,55 @@ SWITCH_TEST = 'tests/repo_guards/test_test_working_directory_is_temp.py'
 ENTRY_CWD = 'shared'
 
 
+class _FakeClock:
+    """A monotonic clock that moves only when a fake moves it."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class _FakeHosts:
+    """The census's remote host seam: records each verify and how many run at once, and answers from
+    *verdicts* by host name (default: nothing failing), or raises *raises* by host name. Each verify moves
+    *clock* on by *takes* seconds."""
+
+    def __init__(
+        self,
+        verdicts: Mapping[str, remote.HostVerdict] | None = None,
+        raises: Mapping[str, Exception] | None = None,
+        *,
+        clock: _FakeClock | None = None,
+        takes: float = 0.0,
+    ) -> None:
+        self.verdicts = dict(verdicts or {})
+        self.raises = dict(raises or {})
+        self.clock = clock or _FakeClock()
+        self.takes = takes
+        self.calls: list[tuple[str, str, dict[str, str]]] = []
+        self.in_flight = 0
+        self.max_in_flight = 0
+
+    async def __call__(self, host: VerifyRunnerConfig, sha: str, env: Mapping[str, str]) -> remote.HostVerdict:
+        self.calls.append((host.name, sha, dict(env)))
+        self.clock.now += self.takes
+        self.in_flight += 1
+        self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        try:
+            await asyncio.sleep(0)
+            if host.name in self.raises:
+                raise self.raises[host.name]
+            return self.verdicts.get(host.name, remote.Verified(failing={}, unsettled=None, flakes=()))
+        finally:
+            self.in_flight -= 1
+
+    @property
+    def verified(self) -> list[str]:
+        return [name for name, _, _ in self.calls]
+
+
 class _Census:
     """One census setting: a project tree, its main checkout's records, and recording fakes at every process seam."""
 
@@ -740,15 +897,19 @@ class _Census:
         provisioned: bool = True,
         modules: dict[str, str] | None = None,
         entries: list[dict[str, object]] | None = None,
+        runners: list[dict[str, object]] | None = None,
+        hosts: _FakeHosts | None = None,
     ) -> None:
         self.project = Project(
             tmp_path / 'tree',
             {'alpha': 'pytest a', 'beta': 'pytest b'} if modules is None else modules,
             [lane_entry(ENTRY, ENTRY_CWD), lane_entry('warm-lane-bash')] if entries is None else entries,
+            **({} if runners is None else {'verify_runners': runners}),
         )
         self.records = _Records(tmp_path / 'main')
         self.runner = _FakeRunner(answers)
         self.filer = _RecordingFiler()
+        self.hosts = hosts or _FakeHosts()
         self.provisioned = provisioned
         self.provisions = 0
 
@@ -762,7 +923,10 @@ class _Census:
         )
 
     def seams(self) -> census.CensusSeams:
-        return census.CensusSeams(runner=self.runner, provision=self.provision, filer=self.filer, head=lambda: HEAD)
+        return census.CensusSeams(
+            runner=self.runner, provision=self.provision, filer=self.filer, head=lambda: HEAD, hosts=self.hosts,
+            clock=self.hosts.clock,
+        )
 
     def run(self, now: datetime = LATER, every_hours: float = 24.0) -> int:
         return asyncio.run(census.run_census(self.inputs(), self.seams(), every_hours, now))
@@ -929,6 +1093,213 @@ class TestRunCensus:
         root.write_text('not a directory')
         assert setting.run() == EXIT_ERROR
         assert setting.filer.calls == []
+
+
+ROSTER = [verify_runner('box'), verify_runner('spare'), verify_runner('off', enabled=False)]
+HOST_TEST = 'tests.test_h::test_h'
+HOST_FLAKE = 'tests.test_f::test_f'
+UNSETTLED = 'the host verify is red naming no failing test (lint): ruff found 3 errors'
+FRESH = LATER - timedelta(days=1)
+STALE = LATER - census.HOST_RESULT_MAX_AGE - timedelta(hours=1)
+
+
+def _hosts_census(
+    tmp_path: Path, hosts: _FakeHosts | None = None, *, previous_hosts: Mapping[str, census.HostResult] | None = None,
+    runners: list[dict[str, object]] | None = None, holds_switch: bool = False,
+) -> _Census:
+    """A census of a tree whose roster is *runners* (default ROSTER), after one taken 25 hours earlier holding *previous_hosts*."""
+    setting = _Census(tmp_path, runners=ROSTER if runners is None else runners, hosts=hosts)
+    if holds_switch:
+        guard = setting.project.root / SWITCH_TEST
+        guard.parent.mkdir(parents=True)
+        guard.write_text('')
+    if previous_hosts is not None:
+        setting.records.census.write(_record(_result(taken_at=LATER - timedelta(hours=25)), hosts=previous_hosts))
+    return setting
+
+
+def _newest(setting: _Census) -> census.CensusRecord:
+    record = setting.records.census.newest()
+    assert record is not None
+    return record
+
+
+def _host_lines(out: str, host: str) -> list[str]:
+    return [line for line in out.splitlines() if line.startswith(f'# host {host}:')]
+
+
+class TestRunCensusHosts:
+    @pytest.mark.parametrize('holds', [True, False])
+    def test_every_enabled_roster_host_is_verified_once_at_the_head_with_both_switches_on(self, tmp_path: Path, holds: bool) -> None:
+        setting = _hosts_census(tmp_path, holds_switch=holds)
+        assert setting.run() == 0
+        assert setting.hosts.calls == [('box', HEAD, BOTH.env), ('spare', HEAD, BOTH.env)]
+        record = _newest(setting)
+        assert set(record.hosts) == {'box', 'spare'}
+        for result in record.hosts.values():
+            assert isinstance(result, census.CensusResult)
+            assert result.head == HEAD
+            assert result.taken_at == LATER
+            assert result.holds_working_directory_switch is holds is record.dispatcher.holds_working_directory_switch
+
+    def test_a_hosts_failing_tests_count_against_both_variables(self, tmp_path: Path) -> None:
+        hosts = _FakeHosts({
+            'box': remote.Verified(failing={'alpha': (HOST_TEST,)}, unsettled=None, flakes=(HOST_FLAKE,)),
+            'spare': remote.Verified(failing={}, unsettled=UNSETTLED, flakes=()),
+        })
+        setting = _hosts_census(tmp_path, hosts)
+        assert setting.run() == 0
+        box, spare = _newest(setting).hosts['box'], _newest(setting).hosts['spare']
+        assert isinstance(box, census.CensusResult) and isinstance(spare, census.CensusResult)
+        assert box.failing == {WD: {'alpha': (HOST_TEST,)}, HG: {'alpha': (HOST_TEST,)}}
+        assert box.flakes == ((remote.GATE_SITE, HOST_FLAKE),)
+        assert box.not_yet == ()
+        assert spare.failing == {WD: {}, HG: {}}
+        assert spare.not_yet == ((remote.GATE_SITE, UNSETTLED),)
+
+    def test_a_host_that_could_not_be_reached_is_recorded_with_its_cause(self, tmp_path: Path) -> None:
+        hosts = _FakeHosts({'box': remote.Unreached(remote.UnreachedCause.PARKED, "box's merge slot is parked")})
+        setting = _hosts_census(tmp_path, hosts)
+        assert setting.run() == 0
+        assert _newest(setting).hosts['box'] == census.HostUnreached(
+            head=HEAD, taken_at=LATER, cause=remote.UnreachedCause.PARKED, reason="box's merge slot is parked",
+        )
+
+    def test_a_host_whose_verify_raises_is_recorded_crashed_and_the_rest_still_recorded(self, tmp_path: Path, capsys) -> None:
+        setting = _hosts_census(tmp_path, _FakeHosts(raises={'box': OSError('the ssh agent went away')}))
+        assert setting.run() == 0
+        record = _newest(setting)
+        box = record.hosts['box']
+        assert isinstance(box, census.HostUnreached)
+        assert box.cause is remote.UnreachedCause.CRASHED
+        assert 'OSError' in box.reason
+        assert 'the ssh agent went away' in box.reason
+        assert isinstance(record.hosts['spare'], census.CensusResult)
+        assert record.dispatcher.head == HEAD
+        assert all(line.startswith('# ') for line in capsys.readouterr().out.splitlines())
+
+    def test_only_a_due_host_is_verified_and_the_rest_carried_verbatim(self, tmp_path: Path) -> None:
+        fresh, stale = _result(taken_at=FRESH, switch=False), _result(taken_at=STALE, switch=False)
+        setting = _hosts_census(tmp_path, previous_hosts={'box': fresh, 'spare': stale, 'gone': _result(taken_at=FRESH)})
+        assert setting.run() == 0
+        assert setting.hosts.verified == ['spare']
+        record = _newest(setting)
+        assert set(record.hosts) == {'box', 'spare'}
+        assert record.hosts['box'] == fresh
+        spare = record.hosts['spare']
+        assert isinstance(spare, census.CensusResult) and spare.taken_at == LATER
+
+    @pytest.mark.parametrize(
+        ('previous', 'holds_switch'),
+        [
+            (_result(taken_at=FRESH, failing={HG: {'alpha': (HOST_TEST,)}}), False),
+            (census.HostUnreached(head=HEAD, taken_at=FRESH, cause=remote.UnreachedCause.QUARANTINED, reason='benched as ru'), False),
+            (_result(taken_at=FRESH, switch=False), True),
+        ],
+    )
+    def test_a_failing_unreached_or_pre_switch_result_is_verified_again(
+        self, tmp_path: Path, previous: census.HostResult, holds_switch: bool,
+    ) -> None:
+        settled = _result(taken_at=FRESH, switch=True)
+        setting = _hosts_census(tmp_path, previous_hosts={'box': previous, 'spare': settled}, holds_switch=holds_switch)
+        assert setting.run() == 0
+        assert setting.hosts.verified == ['box']
+        assert _newest(setting).hosts['spare'] == settled
+
+    def test_hosts_are_verified_one_at_a_time(self, tmp_path: Path) -> None:
+        setting = _hosts_census(tmp_path)
+        assert setting.run() == 0
+        assert len(setting.hosts.calls) == 2
+        assert setting.hosts.max_in_flight == 1
+
+    def test_a_census_that_is_not_due_verifies_no_host(self, tmp_path: Path) -> None:
+        setting = _hosts_census(tmp_path)
+        setting.records.census.write(_record(_result(taken_at=LATER - timedelta(hours=1))))
+        assert setting.run() == 0
+        assert setting.hosts.calls == []
+
+    def test_a_census_whose_provision_fails_verifies_no_host(self, tmp_path: Path) -> None:
+        setting = _hosts_census(tmp_path)
+        setting.provisioned = False
+        assert setting.run() == EXIT_ERROR
+        assert setting.hosts.calls == []
+
+    def test_the_output_has_one_comment_line_per_host(self, tmp_path: Path, capsys) -> None:
+        hosts = _FakeHosts({
+            'box': remote.Verified(failing={'alpha': (HOST_TEST,)}, unsettled=None, flakes=()),
+            'rack': remote.Unreached(remote.UnreachedCause.NOT_IN_POOL, 'the orchestrator pool does not list rack'),
+        })
+        setting = _hosts_census(
+            tmp_path, hosts, runners=[*ROSTER, verify_runner('rack')], previous_hosts={'spare': _result(taken_at=FRESH, switch=False)},
+        )
+        assert setting.run() == 0
+        out = capsys.readouterr().out
+        assert all(line.startswith('# ') for line in out.splitlines())
+        assert parse_pytest_failures(out) == ()
+        [box] = _host_lines(out, 'box')
+        [spare] = _host_lines(out, 'spare')
+        [rack] = _host_lines(out, 'rack')
+        assert 'verified' in box and HEAD in box and '1 test' in box
+        assert str(census.HostDue.MISSING) in box
+        assert 'carried' in spare and FRESH.isoformat() in spare
+        assert 'could not reach' in rack and str(remote.UnreachedCause.NOT_IN_POOL) in rack
+        assert str(census.HostDue.MISSING) in rack
+        assert _host_lines(out, 'off') == []
+
+    @pytest.mark.parametrize(
+        ('previous', 'due'),
+        [
+            (_result(taken_at=STALE), census.HostDue.STALE),
+            (_result(taken_at=FRESH, not_yet=((remote.GATE_SITE, UNSETTLED),)), census.HostDue.FAILING),
+            (census.HostUnreached(head=HEAD, taken_at=FRESH, cause=remote.UnreachedCause.PARKED, reason='parked'), census.HostDue.UNREACHED),
+        ],
+    )
+    def test_a_verified_hosts_line_says_why_it_was_due(
+        self, tmp_path: Path, capsys, previous: census.HostResult, due: census.HostDue,
+    ) -> None:
+        setting = _hosts_census(tmp_path, previous_hosts={'box': previous, 'spare': _result(taken_at=FRESH)})
+        assert setting.run() == 0
+        [box] = _host_lines(capsys.readouterr().out, 'box')
+        assert 'verified' in box
+        assert str(due) in box
+
+    @pytest.mark.parametrize(('box_takes_less_than_the_budget_by', 'spare_starts'), [(0.0, False), (1.0, True)])
+    def test_a_due_host_not_started_within_the_budget_is_out_of_time_and_the_record_is_written(
+        self, tmp_path: Path, capsys, box_takes_less_than_the_budget_by: float, spare_starts: bool,
+    ) -> None:
+        setting = _hosts_census(tmp_path)
+        budget = census.host_start_budget(setting.project.config())
+        setting.hosts.takes = budget - box_takes_less_than_the_budget_by
+        assert setting.run() == 0
+        record = _newest(setting)
+        assert record.dispatcher.head == HEAD
+        spare = record.hosts['spare']
+        if spare_starts:
+            assert setting.hosts.verified == ['box', 'spare']
+            assert isinstance(spare, census.CensusResult)
+        else:
+            assert setting.hosts.verified == ['box']
+            assert isinstance(record.hosts['box'], census.CensusResult)
+            assert isinstance(spare, census.HostUnreached)
+            assert spare.cause is remote.UnreachedCause.OUT_OF_TIME
+            assert f'{budget:.0f}s' in spare.reason
+            [line] = _host_lines(capsys.readouterr().out, 'spare')
+            assert str(remote.UnreachedCause.OUT_OF_TIME) in line
+
+    def test_the_host_start_budget_is_a_share_of_the_lane_run_timeout(self, tmp_path: Path) -> None:
+        config = Project(tmp_path, {'alpha': 'pytest a'}, [], git={'offline_lane_commands': [], 'offline_lane_run_timeout_secs': 3600}).config()
+        assert census.host_start_budget(config) == 3600 * census.HOST_START_SHARE
+
+    def test_host_failures_are_not_filed(self, tmp_path: Path) -> None:
+        failing = {WD: {'alpha': (HOST_TEST,)}, HG: {'alpha': (HOST_TEST,)}}
+        previous = _result(taken_at=FRESH, failing=failing)
+        hosts = _FakeHosts({'box': remote.Verified(failing={'alpha': (HOST_TEST,)}, unsettled=None, flakes=())})
+        setting = _hosts_census(tmp_path, hosts, previous_hosts={'box': previous})
+        assert setting.run() == 0
+        box = _newest(setting).hosts['box']
+        assert isinstance(box, census.CensusResult) and box.failing == failing
+        [(rows, _, _, _)] = setting.filer.calls
+        assert rows == ()
 
 
 ROOT_ENTRY = 'cost-class-off-gate-scripts'
@@ -1261,10 +1632,7 @@ class TestMain:
         assert json.loads(capsys.readouterr().out.splitlines()[-1])['verdict'] == 'pass'
 
     def test_check_requires_each_enabled_verify_runner(self, tmp_path: Path, capsys) -> None:
-        runners = [
-            {'name': 'laptop', 'ssh_host': 'laptop', 'git_remote': 'laptop', 'enabled': True, 'df_checkout_path': '/srv/df'},
-            {'name': 'spare', 'ssh_host': 'spare', 'git_remote': 'spare', 'enabled': False},
-        ]
+        runners = [verify_runner('laptop'), verify_runner('spare', enabled=False)]
         project = main_checkout(tmp_path, verify_runners=runners)
         census.CensusStore.of(project.root).write(_record(_result(taken_at=datetime.now(UTC) - timedelta(hours=1))))
         assert census.main(['--check', 'home-and-git', '--config', str(project.config_path)]) == 75
@@ -1277,6 +1645,14 @@ class TestMain:
         assert census.main(['--every-hours', '24', '--config', str(project.config_path)]) == EXIT_ERROR
         out = capsys.readouterr().out
         assert 'main checkout' in out
+        assert all(line.startswith('# ') for line in out.splitlines())
+
+    def test_a_census_that_is_not_due_with_remote_hosts_exits_0(self, tmp_path: Path, capsys) -> None:
+        project = main_checkout(tmp_path, verify_runners=[verify_runner('box'), verify_runner('spare')])
+        census.CensusStore.of(project.root).write(_record(_result(taken_at=datetime.now(UTC) - timedelta(hours=1))))
+        assert census.main(['--every-hours', '24', '--config', str(project.config_path)]) == 0
+        out = capsys.readouterr().out
+        assert 'not due' in out
         assert all(line.startswith('# ') for line in out.splitlines())
 
     def test_a_census_that_is_not_due_reads_no_head_and_opens_no_run_directory(self, tmp_path: Path, capsys) -> None:
