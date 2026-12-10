@@ -6,6 +6,8 @@ import logging
 import re
 from typing import Any
 
+from fused_memory.reconciliation.recon_prose_grammar import STATUS_WORD_ALTERNATION
+
 logger = logging.getLogger(__name__)
 
 
@@ -57,28 +59,14 @@ _CORRECTION_LANGUAGE_SUBSTRINGS: tuple[str, ...] = (
 _INCORRECT_WORD_RE: re.Pattern[str] = re.compile(r'\bincorrect\b', re.IGNORECASE)
 
 #: Count-group regex: matches ≥2 integers joined by separators that appear in
-#: task-count snapshot strings.  The separators allow optional status words
-#: (done|cancelled|pending|in-progress|blocked|deferred|review|total|merge-deferred)
-#: between the integers.
+#: task-count snapshot strings, optionally interleaved with one word from
+#: STATUS_WORD_ALTERNATION (recon_prose_grammar.py::STATUS_WORD_ALTERNATION).
 #:
 #: The pattern requires at least 2 integers (arity≥2) so that stray single-digit
 #: numerals (e.g. the '1' in 'off by 1') are structurally excluded from being
 #: treated as a count-pair operand.
 _COUNT_GROUP_RE: re.Pattern[str] = re.compile(
-    r'\d+'                                           # first integer
-    r'(?:'                                           # separator group (non-capturing)
-    r'[\s,/]+'                                       # plain separator: space, comma, slash
-    r'(?:'                                           # optional status-word interleave
-    # Status-word alternation:
-    #   cancell?ed  — matches both 'canceled' (US) and 'cancelled' (UK)
-    #   in[-_ ]?progress — matches 'in-progress', 'in_progress', 'in progress'
-    #   merge[-_ ]?deferred — matches 'merge-deferred', 'merge_deferred', 'merge deferred'
-    r'(?:done|cancell?ed|pending|in[-_ ]?progress|blocked|deferred|review|total|merge[-_ ]?deferred)'
-    r'[\s,/]+'
-    r')?'
-    r'\d+'                                           # subsequent integer
-    r')+'                                            # one or more additional integer slots
-,
+    r'\d+(?:[\s,/]+(?:' + STATUS_WORD_ALTERNATION + r'[\s,/]+)?\d+)+',
     re.IGNORECASE,
 )
 
