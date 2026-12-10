@@ -123,10 +123,6 @@ def test_every_leaf_is_green_tier(leaf):
     assert f'shadow_eval.{leaf}' in RELOADABLE_FIELDS
 
 
-def test_the_consequence_implementer_is_green_tier():
-    assert 'shadow_eval.consequence_implementer' in RELOADABLE_FIELDS
-
-
 def _write_yaml(tmp_path: Path, block: dict) -> Path:
     path = tmp_path / 'orchestrator.yaml'
     path.write_text(yaml.safe_dump({'shadow_eval': block}))

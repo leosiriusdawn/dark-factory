@@ -34,12 +34,12 @@ from orchestrator.evals.configs import EvalConfig, get_config_by_name
 from orchestrator.evals.metrics import RoleUnderTest
 from orchestrator.evals.outcome import EXCLUDED_OUTCOMES, EvalOutcome
 from orchestrator.evals.results import EvalResult, ResultStore
+from orchestrator.evals.shadow_cell import ShapeNotWired
 from orchestrator.evals.shadow_runner import (
     ConsequenceShadowRunner,
     ImplementerShadowRunner,
     IncumbentImplementerUnresolved,
     ProductionPlanMissing,
-    ShapeNotWired,
     fresh_plan,
 )
 from orchestrator.evals.snapshots import create_eval_worktree, eval_worktree_root
@@ -299,7 +299,7 @@ async def _cut_then_refuse(project_root: Path, fixture_id: str, base_sha: str) -
 async def test_a_prepare_refused_after_its_worktree_was_cut_leaves_no_cell_directory(
     rig: _Rig, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr('orchestrator.evals.shadow_runner.create_eval_worktree', _cut_then_refuse)
+    monkeypatch.setattr('orchestrator.evals.shadow_cell.create_eval_worktree', _cut_then_refuse)
     request = rig.request()
     cell_directory = eval_worktree_root(rig.repo) / f'shadow_4242_{request.cell.cell_id}'
 
@@ -447,6 +447,7 @@ async def test_a_real_cell_runs_the_frozen_production_plan_to_completion(
 
 
 _SHADOW_RUNNER_LOGGER = 'orchestrator.evals.shadow_runner'
+_SHADOW_CELL_LOGGER = 'orchestrator.evals.shadow_cell'
 _IMPLEMENTER_TOKENS = {'input_tokens': 1_000, 'cache_create_tokens': 200, 'cache_read_tokens': 5_000, 'output_tokens': 300}
 _IMPLEMENTER_CREDITS = 552_500
 _DEBUGGER_TOKENS = {'input_tokens': 100, 'cache_create_tokens': 0, 'cache_read_tokens': 1_000, 'output_tokens': 50}
@@ -582,8 +583,8 @@ async def test_a_refused_subscription_run_ends_by_its_plans_classifier(
     assert run.end is end
 
 
-def _shadow_runner_records(caplog: pytest.LogCaptureFixture, level: int) -> list[str]:
-    return [r.getMessage() for r in caplog.records if r.name == _SHADOW_RUNNER_LOGGER and r.levelno == level]
+def _records(caplog: pytest.LogCaptureFixture, logger: str, level: int) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == logger and r.levelno == level]
 
 
 @pytest.mark.asyncio
@@ -598,7 +599,7 @@ async def test_a_credits_exhausted_end_logs_the_captured_refusal(
 
     run = await _run(rig.runner(), request)
 
-    [warning] = _shadow_runner_records(caplog, logging.WARNING)
+    [warning] = _records(caplog, _SHADOW_RUNNER_LOGGER, logging.WARNING)
     assert request.cell.cell_id in warning
     assert '403' in warning
     assert refusal['message'] in warning
@@ -609,14 +610,14 @@ async def test_a_credits_exhausted_end_logs_the_captured_refusal(
 async def test_a_subscription_cell_without_candidate_usage_is_unmeasured(
     rig: _Rig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    caplog.set_level(logging.INFO, logger=_SHADOW_RUNNER_LOGGER)
+    caplog.set_level(logging.INFO, logger=_SHADOW_CELL_LOGGER)
     monkeypatch.setattr('orchestrator.evals.shadow_runner.run_shadow_eval', _RecordingEval('done', {}))
     request = _subscription(rig, _MIMO)
 
     run = await _run(rig.runner(), request)
 
     assert run.cost_credits == 0.0
-    [warning] = _shadow_runner_records(caplog, logging.WARNING)
+    [warning] = _records(caplog, _SHADOW_CELL_LOGGER, logging.WARNING)
     assert request.cell.cell_id in warning
     assert 'unmeasured' in warning
 
@@ -633,14 +634,14 @@ async def test_the_runner_charges_at_its_own_clock(
     rig: _Rig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
     started_at: datetime, ended_at: datetime, credits: float, coefficient: str,
 ) -> None:
-    caplog.set_level(logging.INFO, logger=_SHADOW_RUNNER_LOGGER)
+    caplog.set_level(logging.INFO, logger=_SHADOW_CELL_LOGGER)
     metrics = {'candidate_usage': _candidate_usage(_GLM_USAGE)}
     monkeypatch.setattr('orchestrator.evals.shadow_runner.run_shadow_eval', _RecordingEval('done', metrics))
 
     run = await _run(rig.runner(clock=_clock(started_at, ended_at)), _subscription(rig, _GLM))
 
     assert run.cost_credits == pytest.approx(credits)
-    [info] = _shadow_runner_records(caplog, logging.INFO)
+    [info] = _records(caplog, _SHADOW_CELL_LOGGER, logging.INFO)
     assert f'coefficient {coefficient}' in info
 
 

@@ -5,11 +5,10 @@ implementer; consequence leg 2 runs the candidate architect's plan with the
 incumbent implementer. Each runs in its own worktree.
 
 Both implement ``shadow_eval.ShadowRunner`` (``plans/live-shadow-eval-prd.md``,
-tasks 5388 and 5390). A cell is prepared as a detached eval worktree at the
-cell's base with its fixture beside it in a directory of the cell's own, run
-through ``run_shadow_eval``, and released by removing that whole directory.
-Neither runner holds state between calls or shares any across cells, so any
-number of cells run at once.
+tasks 5388 and 5390). A cell is prepared and released through
+``evals/shadow_cell.py`` and run through ``run_shadow_eval``. Neither runner
+holds state between calls or shares any across cells, so any number of cells
+run at once.
 
 Waiting on a usage cap belongs to the borrowed gate and
 ``invoke_with_cap_retry``. A runner only reports how the run ended: a cell
@@ -22,16 +21,13 @@ classifier reads the refusal of its last candidate invocation as exhaustion (``e
 from __future__ import annotations
 
 import copy
-import json
 import logging
-import math
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS
 from shared.usage_gate import UsageGate
 
 from orchestrator.agents.roles import IMPLEMENTER
@@ -39,7 +35,6 @@ from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.config import OrchestratorConfig
 from orchestrator.evals.configs import EvalConfig, get_config_by_name
 from orchestrator.evals.credit_exhaustion import exhausting_refusal
-from orchestrator.evals.credits import credits_for_usage
 from orchestrator.evals.live_fixture import build_live_fixture, live_verify_commands
 from orchestrator.evals.metrics import (
     EvalMetrics,
@@ -49,38 +44,30 @@ from orchestrator.evals.metrics import (
 )
 from orchestrator.evals.outcome import EvalOutcome
 from orchestrator.evals.results import EvalResult, ResultStore
-from orchestrator.evals.shadow_invocation import run_shadow_eval
-from orchestrator.evals.snapshots import (
-    cleanup_eval_worktree,
-    create_eval_worktree,
-    eval_worktree_root,
+from orchestrator.evals.shadow_cell import (
+    SHADOW_CELL_CEILING_MINUTES,
+    cell_fixture_path,
+    charged_credits,
+    open_cell_worktree,
+    refuse_other_shapes,
+    release_cell,
 )
+from orchestrator.evals.shadow_invocation import run_shadow_eval
 from orchestrator.shadow_eval import CellRequest, CellRunOutcome, RunEnd
-from orchestrator.shadow_types import CostBasis, ShadowShape
+from orchestrator.shadow_types import ShadowShape
 from orchestrator.time_sources import resolve_wall_time_source
-from orchestrator.tree_removal import remove_tree
 
 __all__ = [
-    'SHADOW_CELL_CEILING_MINUTES',
     'ConsequenceShadowRunner',
     'ImplementerShadowRunner',
     'IncumbentImplementerUnresolved',
     'ProductionPlanMissing',
-    'ShapeNotWired',
-    'cell_fixture_path',
-    'charged_credits',
     'fresh_plan',
-    'open_cell_worktree',
-    'release_cell',
+    'incumbent_implementer',
 ]
 
 logger = logging.getLogger(__name__)
 
-SHADOW_CELL_CEILING_MINUTES = math.ceil(DEFAULT_CAP_WAIT_SANITY_SECS / 60)
-"""A cell's wall-clock ceiling: never shorter than a cap wait the gate may legitimately sit out (task 11768 replaces it)."""
-
-_FIXTURE_NAME = 'fixture.json'
-_WORKTREE_GLOB = 'run-*'
 _PLAN_ITEM_KINDS = ('prerequisites', 'steps')
 _EXECUTION_RECORDS = ('deviations',)
 """Per-item records production appends while executing (``artifacts.py::TaskArtifacts.append_step_deviation``)."""
@@ -90,15 +77,6 @@ _RUN_ENDS: Mapping[str, RunEnd] = MappingProxyType({
     EvalOutcome.PROVIDER_LIMIT: RunEnd.PROVIDER_LIMIT,
 })
 """The eval outcomes that say nothing of the candidate; every other outcome is a completed run."""
-
-
-class ShapeNotWired(ValueError):
-    """The cell's shape is not among the shapes *runner* runs."""
-
-    def __init__(self, runner: str, wired: Collection[ShadowShape], shape: ShadowShape) -> None:
-        names = ', '.join(sorted(each.value for each in wired)) or 'no'
-        super().__init__(f'{runner} runs the {names} shape(s) only (got {shape.value!r})')
-        self.shape = shape
 
 
 class ProductionPlanMissing(LookupError):
@@ -119,45 +97,6 @@ def fresh_plan(plan: Mapping[str, Any]) -> dict:
             for record in _EXECUTION_RECORDS:
                 item.pop(record, None)
     return fresh
-
-
-def cell_fixture_path(worktree: Path) -> Path:
-    """Where a prepared cell's fixture sits: beside its worktree, in the cell's own directory."""
-    return worktree.parent / _FIXTURE_NAME
-
-
-def _worktrees_in(cell_directory: Path) -> list[Path]:
-    return [path for path in cell_directory.glob(_WORKTREE_GLOB) if path.is_dir()]
-
-
-async def _remove_cell(project_root: Path, cell_directory: Path) -> None:
-    """Remove the cell's worktree, if one was cut, then its directory, fixture included.
-
-    When git refuses to let the worktree go, the directory is left whole, so
-    the worktree, its registration and its fixture stay coherent for a later
-    ``git worktree remove``.
-    """
-    for worktree in _worktrees_in(cell_directory):
-        await cleanup_eval_worktree(project_root, worktree)
-    if _worktrees_in(cell_directory):
-        return
-    await remove_tree(cell_directory, ignore_errors=True)
-
-
-async def open_cell_worktree(project_root: Path, fixture: dict, base_sha: str) -> Path:
-    """A detached eval worktree at *base_sha* with *fixture* beside it; nothing is left behind on a raise."""
-    try:
-        worktree, _run_id = await create_eval_worktree(project_root, fixture['id'], base_sha)
-        cell_fixture_path(worktree).write_text(json.dumps(fixture, indent=2))
-    except Exception:
-        await _remove_cell(project_root, eval_worktree_root(project_root) / fixture['id'])
-        raise
-    return worktree
-
-
-async def release_cell(project_root: Path, worktree: Path) -> None:
-    """Remove a prepared cell: its worktree, the meta root beside it and its fixture."""
-    await _remove_cell(project_root, worktree.parent)
 
 
 def _served_model(metrics: EvalMetrics) -> str | None:
@@ -188,24 +127,6 @@ def _candidate_tokens(metrics: EvalMetrics) -> TokenUsage | None:
         input_tokens=usage['input_tokens'], output_tokens=usage['output_tokens'],
         cache_read_tokens=usage['cache_read_tokens'], cache_create_tokens=usage['cache_create_tokens'],
     )
-
-
-def charged_credits(
-    request: CellRequest, tokens: TokenUsage | None, started_at: datetime, ended_at: datetime,
-) -> float:
-    """The credits the candidate's own *tokens* cost on its plan; 0.0 for a metered cell."""
-    cell_id = request.cell.cell_id
-    if request.cell.cost_basis is not CostBasis.SUBSCRIPTION:
-        return 0.0
-    if tokens is None:
-        logger.warning(f'Shadow cell {cell_id}: no candidate usage recorded, its credits are unmeasured (0.0)')
-        return 0.0
-    model = request.candidate.model
-    charge = credits_for_usage(model, tokens, started_at=started_at, ended_at=ended_at)
-    logger.info(
-        f'Shadow cell {cell_id}: {model} charged {charge.credits} credits at coefficient {charge.coefficient}'
-    )
-    return charge.credits
 
 
 def _log_exhaustion(
@@ -240,11 +161,6 @@ def _run_outcome(
         cost_credits=cost_credits,
         served_model=served_model,
     )
-
-
-def _refuse_other_shapes(runner: object, wired: ShadowShape, request: CellRequest) -> None:
-    if request.cell.shape is not wired:
-        raise ShapeNotWired(type(runner).__name__, (wired,), request.cell.shape)
 
 
 def _planned_fixture(
@@ -307,7 +223,7 @@ class ImplementerShadowRunner:
         self._verify_commands = verify_commands
 
     async def prepare(self, request: CellRequest) -> Path:
-        _refuse_other_shapes(self, ShadowShape.IMPLEMENTER, request)
+        refuse_other_shapes(self, ShadowShape.IMPLEMENTER, request)
         if request.plan is None:
             raise ProductionPlanMissing(request.cell.task_id)
         fixture = _planned_fixture(request, request.plan, self._base_config, self._verify_commands)
@@ -340,7 +256,8 @@ class IncumbentImplementerUnresolved(ValueError):
         self.name = name
 
 
-def _incumbent_implementer(base_config: OrchestratorConfig) -> EvalConfig:
+def incumbent_implementer(base_config: OrchestratorConfig) -> EvalConfig:
+    """The implementer-role ``EvalConfig`` that ``shadow_eval.consequence_implementer`` names; raises otherwise."""
     name = base_config.shadow_eval.consequence_implementer
     found = get_config_by_name(name)
     if found is None or found.role is not RoleUnderTest.IMPLEMENTER:
@@ -371,13 +288,13 @@ class ConsequenceShadowRunner:
         self._verify_commands = verify_commands
 
     async def prepare(self, request: CellRequest) -> Path:
-        _refuse_other_shapes(self, ShadowShape.ARCHITECT_CONSEQUENCE, request)
-        _incumbent_implementer(self._base_config)
+        refuse_other_shapes(self, ShadowShape.ARCHITECT_CONSEQUENCE, request)
+        incumbent_implementer(self._base_config)
         fixture = _planned_fixture(request, request.plan, self._base_config, self._verify_commands)
         return await open_cell_worktree(self._base_config.project_root, fixture, request.cell.base_sha)
 
     async def run(self, request: CellRequest, worktree: Path) -> CellRunOutcome:
-        implementer = _incumbent_implementer(self._base_config)
+        implementer = incumbent_implementer(self._base_config)
         result, metrics = await _execute_plan(
             worktree, implementer, self._base_config, self._usage_gate, self._results,
         )

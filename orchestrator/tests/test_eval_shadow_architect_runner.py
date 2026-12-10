@@ -37,7 +37,8 @@ from orchestrator.evals.shadow_architect_runner import (
     ArchitectNotMeasured,
     ArchitectShadowRunner,
 )
-from orchestrator.evals.shadow_runner import ShapeNotWired
+from orchestrator.evals.shadow_cell import ShapeNotWired
+from orchestrator.evals.shadow_runner import IncumbentImplementerUnresolved
 from orchestrator.evals.snapshots import eval_worktree_root
 from orchestrator.run_store import ShadowCell
 from orchestrator.shadow_eval import CellRequest, RunEnd
@@ -286,6 +287,24 @@ async def test_a_never_asked_architect_is_not_scored_as_the_candidate(rig: _Rig)
 
 
 @pytest.mark.asyncio
+async def test_a_never_asked_architect_names_the_result_that_holds_its_evidence(rig: _Rig) -> None:
+    not_found = AgentResult(
+        success=False, subtype='error', api_error_status=404,
+        output='model_not_found: The model `opus` does not exist', cost_usd=0.0,
+        duration_ms=100, turns=0,
+    )
+    shadow = rig.runner(_Architect(answer=not_found))
+    request = rig.request()
+    worktree = await shadow.prepare(request)
+
+    with pytest.raises(ArchitectNotMeasured) as raised:
+        await shadow.run(request, worktree)
+
+    assert str(raised.value.result_path) in str(raised.value)
+    assert raised.value.result_path.is_file()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     'shape', [s for s in ShadowShape if s is not ShadowShape.ARCHITECT], ids=lambda s: s.value,
 )
@@ -295,6 +314,33 @@ async def test_a_cell_of_another_shape_is_refused_before_any_worktree(rig: _Rig,
 
     assert not eval_worktree_root(rig.repo).exists() or not any(eval_worktree_root(rig.repo).iterdir())
     assert rig.worktrees().count('worktree ') == 1
+
+
+def _with_shadow_eval(base: OrchestratorConfig, **update: Any) -> OrchestratorConfig:
+    return base.model_copy(update={'shadow_eval': base.shadow_eval.model_copy(update=update)})
+
+
+@pytest.mark.asyncio
+async def test_an_unresolvable_incumbent_refuses_leg_one_before_any_worktree(rig: _Rig) -> None:
+    rig.base = _with_shadow_eval(
+        rig.base, shapes=[ShadowShape.ARCHITECT_CONSEQUENCE], consequence_implementer='no-such-config',
+    )
+
+    with pytest.raises(IncumbentImplementerUnresolved, match='no-such-config'):
+        await rig.runner(_Architect(plan=_planned())).prepare(rig.request())
+
+    assert rig.worktrees().count('worktree ') == 1
+
+
+@pytest.mark.asyncio
+async def test_without_leg_two_an_architect_cell_does_not_need_the_incumbent(rig: _Rig) -> None:
+    rig.base = _with_shadow_eval(
+        rig.base, shapes=[ShadowShape.ARCHITECT], consequence_implementer='no-such-config',
+    )
+
+    worktree = await rig.runner(_Architect(plan=_planned())).prepare(rig.request())
+
+    assert worktree.exists()
 
 
 @pytest.mark.asyncio

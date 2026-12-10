@@ -29,10 +29,10 @@ from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import ModelsConfig, OrchestratorConfig, ShadowEvalConfig
 from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.shadow_architect_runner import ArchitectShadowRunner
+from orchestrator.evals.shadow_cell import ShapeNotWired
 from orchestrator.evals.shadow_runner import (
     ConsequenceShadowRunner,
     ImplementerShadowRunner,
-    ShapeNotWired,
 )
 from orchestrator.event_store import EventStore, ShadowSkipReason
 from orchestrator.git_ops import GitOps

@@ -36,11 +36,11 @@ from shared.task_read import TaskRead
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.evals.results import ResultStore
 from orchestrator.evals.shadow_architect_runner import ArchitectShadowRunner
+from orchestrator.evals.shadow_cell import ShapeNotWired
 from orchestrator.evals.shadow_isolation import shadow_isolation_available
 from orchestrator.evals.shadow_runner import (
     ConsequenceShadowRunner,
     ImplementerShadowRunner,
-    ShapeNotWired,
 )
 from orchestrator.sentinel_l1 import SentinelL1, file_sentinel_l1
 from orchestrator.shadow_eval import (

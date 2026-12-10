@@ -22,10 +22,11 @@ Three of its bindings are fitted to the rig:
 
 Only the agent subprocess is faked, at ``orchestrator.workflow.invoke_agent``,
 and it serves both sides: the eval worktree and production's are told apart by
-the cwd each invocation is handed. An architect handed an eval worktree is a
-candidate's leg 1: it writes the rig plan, or declines when ``declines`` is set. That seam is ``invoke_with_cap_retry``'s
+the cwd each invocation is handed. That seam is ``invoke_with_cap_retry``'s
 ``invoke_fn``, so a cell's cap waits, fail-overs and resumes run for real
-through whatever gate the rig lends the coordinator.
+through whatever gate the rig lends the coordinator. An architect handed an
+eval worktree is a candidate's leg 1: it writes the rig plan, or declines when
+``declines`` is set.
 
 Each released eval worktree's iteration log is read just before its removal,
 so a row can read what a cell's sessions recorded after the cell is gone.
@@ -630,7 +631,7 @@ class LiveShadow:
         monkeypatch.setattr(shadow_wiring, 'ArchitectShadowRunner', _architect_runner(self.agents))
         monkeypatch.setattr(shadow_wiring, 'ConsequenceShadowRunner', _consequence_runner)
         monkeypatch.setattr(
-            'orchestrator.evals.shadow_runner.cleanup_eval_worktree', self._read_log_then_cleanup,
+            'orchestrator.evals.shadow_cell.cleanup_eval_worktree', self._read_log_then_cleanup,
         )
 
     async def _read_log_then_cleanup(self, project_root: Path, worktree: Path) -> None:

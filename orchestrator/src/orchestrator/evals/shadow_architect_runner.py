@@ -2,7 +2,7 @@
 
 Implements ``shadow_eval.ShadowRunner`` for the architect shape
 (``plans/live-shadow-eval-prd.md``, task 5390). The cell is prepared as the
-implementer shape's is (``evals/shadow_runner.py::open_cell_worktree``), run
+implementer shape's is (``evals/shadow_cell.py::open_cell_worktree``), run
 through ``run_shadow_architect_eval`` in that prepared worktree, and released
 whole. The plan the candidate wrote is read before release and carried in the
 outcome, so the coordinator can hand it to consequence leg 2.
@@ -11,6 +11,10 @@ A run whose architect was never asked is not a measurement of the candidate:
 an exhausted pool ends the run on the usage cap, and any other never-asked
 refusal raises ``ArchitectNotMeasured`` rather than being scored as a
 plan-less candidate (INV-11).
+
+When consequence leg 2 is enabled, its incumbent implementer must resolve
+before leg 1 spends anything, so a misnamed incumbent refuses the cell at
+prepare rather than after the candidate architect has run.
 """
 
 from __future__ import annotations
@@ -37,15 +41,16 @@ from orchestrator.evals.live_fixture import build_live_fixture, live_verify_comm
 from orchestrator.evals.measurement import MeasurementStage, UnmeasuredCause
 from orchestrator.evals.metrics import EvalMetrics
 from orchestrator.evals.results import EvalResult, ResultStore
-from orchestrator.evals.shadow_invocation import run_shadow_architect_eval
-from orchestrator.evals.shadow_runner import (
+from orchestrator.evals.shadow_cell import (
     SHADOW_CELL_CEILING_MINUTES,
-    ShapeNotWired,
     cell_fixture_path,
     charged_credits,
     open_cell_worktree,
+    refuse_other_shapes,
     release_cell,
 )
+from orchestrator.evals.shadow_invocation import run_shadow_architect_eval
+from orchestrator.evals.shadow_runner import incumbent_implementer
 from orchestrator.shadow_eval import CellRequest, CellRunOutcome, RunEnd
 from orchestrator.shadow_types import ShadowShape
 from orchestrator.time_sources import resolve_wall_time_source
@@ -56,12 +61,13 @@ __all__ = ['ArchitectNotMeasured', 'ArchitectShadowRunner']
 class ArchitectNotMeasured(RuntimeError):
     """The candidate architect was never asked, so the cell measured nothing of it."""
 
-    def __init__(self, cell_id: str, cause: UnmeasuredCause, reason: str) -> None:
+    def __init__(self, cell_id: str, cause: UnmeasuredCause, reason: str, result_path: Path) -> None:
         super().__init__(
             f'Shadow cell {cell_id}: the candidate architect was never asked '
-            f'({cause.value}: {reason}); not scored as a candidate outcome'
+            f'({cause.value}: {reason}); not scored as a candidate outcome (result {result_path})'
         )
         self.cause = cause
+        self.result_path = result_path
 
 
 def _architect_refusals(metrics: EvalMetrics) -> list[tuple[UnmeasuredCause, str]]:
@@ -72,14 +78,14 @@ def _architect_refusals(metrics: EvalMetrics) -> list[tuple[UnmeasuredCause, str
     ]
 
 
-def _run_end(cell_id: str, metrics: EvalMetrics) -> RunEnd:
-    """How the run ended; raises when the architect was never asked for any other reason than the cap."""
+def _run_end(cell_id: str, metrics: EvalMetrics, result_path: Path) -> RunEnd:
+    """How the run ended; raises, naming the persisted result, when the architect was never asked but not for the cap."""
     refusals = _architect_refusals(metrics)
     if any(cause is UnmeasuredCause.CAP_EXHAUSTED for cause, _reason in refusals):
         return RunEnd.USAGE_CAP
     if metrics.cap_tainted:
         cause, reason = refusals[0] if refusals else (UnmeasuredCause.LEGACY_UNCLASSIFIED, 'no record')
-        raise ArchitectNotMeasured(cell_id, cause, reason)
+        raise ArchitectNotMeasured(cell_id, cause, reason, result_path)
     return RunEnd.COMPLETED
 
 
@@ -117,9 +123,10 @@ class ArchitectShadowRunner:
         self._clock = resolve_wall_time_source(clock)
 
     async def prepare(self, request: CellRequest) -> Path:
+        refuse_other_shapes(self, ShadowShape.ARCHITECT, request)
+        if ShadowShape.ARCHITECT_CONSEQUENCE in self._base_config.shadow_eval.shapes:
+            incumbent_implementer(self._base_config)
         cell = request.cell
-        if cell.shape is not ShadowShape.ARCHITECT:
-            raise ShapeNotWired(type(self).__name__, (ShadowShape.ARCHITECT,), cell.shape)
         fixture = build_live_fixture(
             request.task,
             base_sha=cell.base_sha,
@@ -167,10 +174,11 @@ class ArchitectShadowRunner:
         served_models: list[str], started_at: datetime,
     ) -> CellRunOutcome:
         metrics = EvalMetrics.from_dict(result.metrics)
+        result_path = self._results.path_for(result)
         return CellRunOutcome(
-            end=_run_end(request.cell.cell_id, metrics),
+            end=_run_end(request.cell.cell_id, metrics, result_path),
             metrics=metrics,
-            result_path=self._results.path_for(result),
+            result_path=result_path,
             cost_usd=metrics.cost_usd,
             cost_credits=charged_credits(request, _architect_tokens(metrics), started_at, self._clock()),
             plan=plan or None,
