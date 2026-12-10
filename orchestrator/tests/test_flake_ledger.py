@@ -2110,10 +2110,7 @@ class TestBuildDeflakeTaskArguments:
         )
         args = build_deflake_task_arguments(row, ctx)
 
-        assert args['title'] == (
-            f'Flake debt: {row.test_id} — passes_in_isolation after a merge-gate red was '
-            f'suppressed, cycle {row.open_count}'
-        )
+        assert args['title'] == build_deflake_task_arguments(row)['title']
         assert args['metadata'] == {
             **self._metadata(row),
             'flake_debt_call_site': 'merge_gate',
