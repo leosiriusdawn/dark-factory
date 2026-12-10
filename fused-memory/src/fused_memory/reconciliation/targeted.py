@@ -1179,7 +1179,7 @@ class TargetedReconciler:
         subtasks = task.get('subtasks', []) or []
         active_subtasks = [
             s for s in subtasks
-            if isinstance(s, dict) and s.get('status') not in TERMINAL
+            if isinstance(s, dict) and not (isinstance(s.get('status'), str) and s['status'] in TERMINAL)
         ]
         if active_subtasks:
             result['actions'].append({
