@@ -26,6 +26,7 @@ from enum import StrEnum
 from typing import Any
 
 from shared.task_statuses import ACTIVE as ACTIVE_TASK_STATUSES
+from shared.task_statuses import TaskStatus
 
 from fused_memory.utils.clip_disclosure import window_note
 
@@ -75,23 +76,33 @@ MAX_ACTIVE_TASKS_RENDERED: int = 50
 ACTIVE_TASK_TREE_TITLE: str = 'Active Task Tree'
 ACTIVE_TASK_TREE_HEADER: str = f'### {ACTIVE_TASK_TREE_TITLE}'
 
-# Status priority for sorting: lower value = higher priority.
-# Matches _select_proactive_sample in task_knowledge_sync.py.
-# 'done': 4 is included so that _select_proactive_sample (which sorts ALL tasks
-# including done) can import this map directly instead of redefining it.
-# 'deferred': 5 (below 'pending') since it was missing from the original stage dict.
-_STATUS_PRIORITY: dict[str, int] = {
-    'in-progress': 0,
-    'blocked': 1,
-    'review': 2,
-    'pending': 3,
-    'done': 4,
-    'deferred': 5,
-    # Priority 6: below deferred since merge-deferred members have completed their
-    # own work and need no active operator attention until the group merge.
-    # (PRD orchestrator-atomic-train-merge §9.2, task 1519)
-    'merge-deferred': 6,
+# Read through status_rank; lower value = higher priority.
+_STATUS_PRIORITY: dict[TaskStatus, int] = {
+    TaskStatus.IN_PROGRESS: 0,
+    TaskStatus.BLOCKED: 1,
+    TaskStatus.REVIEW: 2,
+    TaskStatus.PENDING: 3,
+    TaskStatus.INFRA_HOLD: 3,
+    TaskStatus.DONE: 4,
+    TaskStatus.DEFERRED: 5,
+    TaskStatus.MERGE_DEFERRED: 6,
+    TaskStatus.CANCELLED: 7,
 }
+_UNRANKED_STATUSES = set(TaskStatus) - set(_STATUS_PRIORITY)
+if _UNRANKED_STATUSES:
+    raise ValueError(
+        f'_STATUS_PRIORITY ranks no {sorted(s.value for s in _UNRANKED_STATUSES)}'
+    )
+
+_UNKNOWN_STATUS_RANK: int = max(_STATUS_PRIORITY.values()) + 1
+
+
+def status_rank(status: object) -> int:
+    """Sort rank of *status*; any value outside TaskStatus ranks after every member."""
+    try:
+        return _STATUS_PRIORITY[TaskStatus(status)]
+    except ValueError:
+        return _UNKNOWN_STATUS_RANK
 
 
 def id_key(t: dict) -> int:
@@ -197,7 +208,7 @@ def filter_task_tree(tasks_data: object) -> FilteredTaskTree:
             returns an empty FilteredTaskTree.
 
     Returns:
-        FilteredTaskTree with active_tasks sorted by (_STATUS_PRIORITY, -id),
+        FilteredTaskTree with active_tasks sorted by (status_rank, -id),
         done_tasks sorted by id descending and capped at MAX_DONE_TASKS_RETAINED,
         cancelled_tasks sorted by id descending and capped at MAX_CANCELLED_TASKS_RETAINED,
         and aggregate counts for done,
@@ -236,9 +247,7 @@ def filter_task_tree(tasks_data: object) -> FilteredTaskTree:
 
     # Sort active tasks: by priority ascending, then by ID descending (higher = more recent)
     def sort_key(t: dict) -> tuple[int, int]:
-        status = t.get('status', 'pending')
-        priority = _STATUS_PRIORITY.get(status, len(_STATUS_PRIORITY))
-        return (priority, -id_key(t))
+        return (status_rank(t.get('status', 'pending')), -id_key(t))
 
     active.sort(key=sort_key)
 
