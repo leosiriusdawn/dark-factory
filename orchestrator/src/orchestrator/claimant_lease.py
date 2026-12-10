@@ -68,7 +68,7 @@ class _Claim(StrEnum):
     """What the lease knows of a held task's claim columns."""
 
     WORKFLOW = 'workflow'
-    """The row carries the identity of the workflow that owns the task."""
+    """A workflow owns the task; its row is expected to carry that workflow's identity."""
     PROCESS = 'process'
     """The row carries the lease identity, and that stamp is known to have landed."""
     TERMINAL = 'terminal'
@@ -113,7 +113,10 @@ class ClaimantLease:
     landed on top of the identity that workflow stamped, so the next reconcile
     re-asserts the workflow's identity (OVERRIDDEN, then WORKFLOW once it
     lands). ``workflow_identity`` names the identity of a task's built
-    workflow, or None while no workflow of it has been built.
+    workflow, or None while no workflow of it has been built. Only a stamp
+    still in flight past ``call_timeout_secs`` is followed this way: a write
+    the server applies after its caller gave up on it (a timeout inside the
+    bound, or a cleanly cancelled call) is not re-asserted over.
 
     Every row call is bounded and abandoned, never awaited, past
     ``call_timeout_secs``, so the lock is never held across an unbounded await.
