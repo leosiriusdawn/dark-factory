@@ -22,6 +22,12 @@ reads, and it is read between tests. The first-party modules already loaded at t
 ``Observer.loaded_before``. An item's observation also names the loads that started during it
 and the modules it imported by name through ``importlib.import_module`` or an explicit
 ``__import__`` call.
+
+Each child process a window or a load starts is recorded there with its site (leaf O5): a
+subprocess child through the child tracer's hook (df_child_trace.py), traced when the observer
+was given a Tracer, and a child of a route the tracer cannot wrap (``os.fork``, ``os.exec*``,
+``os.system``, ``os.posix_spawn[p]``) from the interception layer, untraced. A child's trace is
+finished, read and classified when its window is frozen, between tests.
 """
 from __future__ import annotations
 
@@ -38,6 +44,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Generator, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -46,6 +53,7 @@ from typing import Any, get_args
 
 import pytest
 
+import df_child_trace
 import df_pytest_interception as interception
 from df_access_classes import (
     Access,
@@ -60,6 +68,10 @@ from df_access_classes import (
 )
 from df_observation_file import (
     FORMAT,
+    ChildAccess,
+    ChildObservation,
+    ChildRoute,
+    ChildTrace,
     DynamicImport,
     FixtureObservation,
     FixtureWork,
@@ -92,6 +104,13 @@ _NOT_A_WORKER = 'master'
 #: The variables that would point git away from the repository root it is asked about.
 _GIT_REDIRECTS = frozenset({'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR'})
 _GITLINK_MODE = '160000'
+#: The tracer an observer has when none was given: children are recorded, untraced, saying so.
+NOT_ASKED = df_child_trace.NotTracing('no tracer was given to the observer')
+_SPAWN_ROUTES: Mapping[interception.SpawnEntry, ChildRoute] = MappingProxyType({
+    interception.SpawnEntry.SYSTEM: ChildRoute.SYSTEM,
+    interception.SpawnEntry.POSIX_SPAWN: ChildRoute.POSIX_SPAWN,
+    interception.SpawnEntry.POSIX_SPAWNP: ChildRoute.POSIX_SPAWNP,
+})
 
 
 @dataclass(frozen=True)
@@ -104,6 +123,8 @@ class _Unplaced:
 
 #: What an intercepted call is recorded as, before its site is known.
 _Recorded = Access | _Unplaced
+#: A child process as recorded during a test: its route, what the tracer handed over, its site.
+_Child = tuple[ChildRoute, df_child_trace.Child, 'FunctionId | None']
 
 
 @dataclass(frozen=True)
@@ -115,12 +136,13 @@ class NotObserving:
 
 def arm(
     config: pytest.Config, repo_root: str | os.PathLike[str], *, started: Observer | NotObserving | None = None,
-    observations: Path | None = None,
+    observations: Path | None = None, tracer: df_child_trace.Tracer | df_child_trace.NotTracing = NOT_ASKED,
 ) -> Observer | NotObserving:
     """Attach *started* to *config*'s session until its cleanup, or, when it is None or another
-    session already holds it, start an observer of first-party code under *repo_root* and attach
-    that. A NotObserving is returned unchanged; one this session cannot use is stopped. With
-    *observations*, the attached observer writes its worker's observation file there between tests."""
+    session already holds it, start an observer of first-party code under *repo_root*, tracing
+    children with *tracer*, and attach that. A NotObserving is returned unchanged; one this
+    session cannot use is stopped. With *observations*, the attached observer writes its worker's
+    observation file there between tests."""
     attachable = started if isinstance(started, Observer) and started._attachable() else None
     if config.pluginmanager.has_plugin(PLUGIN_NAME):
         if attachable is not None:
@@ -128,15 +150,18 @@ def arm(
         return _not_observing(f'this session already has a {PLUGIN_NAME} plugin, which keeps observing')
     if isinstance(started, NotObserving):
         return started
-    observer = start(repo_root) if attachable is None else attachable
+    observer = start(repo_root, tracer=tracer) if attachable is None else attachable
     if isinstance(observer, Observer):
         observer._attach(config, observations)
     return observer
 
 
-def start(repo_root: str | os.PathLike[str]) -> Observer | NotObserving:
+def start(
+    repo_root: str | os.PathLike[str], *, tracer: df_child_trace.Tracer | df_child_trace.NotTracing = NOT_ASKED,
+) -> Observer | NotObserving:
     """Start observing first-party code under *repo_root*, with the loads in progress on this
-    thread open. When it cannot start, nothing stays taken or registered, and one stderr line says why."""
+    thread open and child processes traced with *tracer*. When it cannot start, nothing stays
+    taken or registered, and one stderr line says why."""
     monitoring: Any = getattr(sys, 'monitoring', None)
     if monitoring is None:
         return _not_observing('this interpreter has no sys.monitoring')
@@ -144,7 +169,7 @@ def start(repo_root: str | os.PathLike[str]) -> Observer | NotObserving:
     if not free:
         held = ', '.join(f'{tool} is held by {monitoring.get_tool(tool)!r}' for tool in TOOL_IDS)
         return _not_observing(f'no monitoring tool id of {TOOL_IDS} is free: {held}')
-    observer = Observer(monitoring, free[0], _FirstParty(repo_root))
+    observer = Observer(monitoring, free[0], _FirstParty(repo_root), tracer)
     try:
         observer._start()
     except (ValueError, RuntimeError) as exc:
@@ -160,8 +185,14 @@ def _not_observing(reason: str) -> NotObserving:
 class Observer:
     """The started observer, registered with pytest under PLUGIN_NAME once attached to a session."""
 
-    def __init__(self, monitoring: Any, tool_id: int, first_party: _FirstParty) -> None:
+    def __init__(
+        self, monitoring: Any, tool_id: int, first_party: _FirstParty,
+        tracer: df_child_trace.Tracer | df_child_trace.NotTracing = NOT_ASKED,
+    ) -> None:
         self._monitoring = monitoring
+        self._tracer = tracer
+        self.tracer_failure = tracer.reason if isinstance(tracer, df_child_trace.NotTracing) else None
+        self._uninstall_tracer: Callable[[], None] | None = None
         self._tool_id = tool_id
         self._first_party = first_party
         self.loaded_before = first_party.loaded(tuple(sys.modules.values()))
@@ -203,7 +234,8 @@ class Observer:
     def take_loads(self) -> tuple[LoadObservation, ...]:
         """Every load finished since the last take, in the order they finished. It reads each
         first-party module's file to name its content, so it is called between tests (I14)."""
-        return tuple(self._load_observation(load) for load in self._loads.take())
+        deadline = time.monotonic() + df_child_trace.FINAL_WAIT_SECONDS
+        return tuple(self._load_observation(load, deadline) for load in self._loads.take())
 
     def stop(self) -> None:
         """Release the tool id, its callbacks and the local events it set; a second stop does nothing.
@@ -228,6 +260,8 @@ class Observer:
         finally:
             self._monitoring.free_tool_id(self._tool_id)
             self._drain()
+            if self._uninstall_tracer is not None:
+                self._uninstall_tracer()
 
     def _start(self) -> None:
         """Take the tool id, set the callbacks, open the loads in progress on this thread and listen
@@ -241,6 +275,7 @@ class Observer:
             self._monitoring.set_local_events(self._tool_id, self._import_module, self._load_end)
             self._monitoring.set_events(self._tool_id, functools.reduce(operator.or_, self._global_callbacks))
             self._stop_listening = interception.listen(ACCESS_KINDS, self._on_access)
+            self._uninstall_tracer = df_child_trace.install(self._tracer, self._claim_child)
         except BaseException:
             self.stop()
             raise
@@ -331,13 +366,29 @@ class Observer:
         window = self._current
         if load is None and window is None:
             return
+        untraced = _untraced_route(call)
         recorded = _recorded(call)
-        if recorded is None:
-            return
         if load is not None:
-            load.accesses[recorded] = None
+            if untraced is not None:
+                load.children.append((*untraced, self._site(frame)))
+            if recorded is not None:
+                load.accesses[recorded] = None
         elif window is not None:
-            window.accesses[recorded, self._site(frame)] = None
+            if untraced is not None:
+                window.children.append((*untraced, self._site(frame)))
+            if recorded is not None:
+                window.accesses[recorded, self._site(frame)] = None
+
+    def _claim_child(self, frame: FrameType | None) -> df_child_trace.Sink | None:
+        """The child tracer's claim: a subprocess child started inside a load or a window is
+        recorded there with its site; one started outside both (the observer's own git) is not."""
+        load = self._loads.innermost()
+        window = self._current
+        children = load.children if load is not None else None if window is None else window.children
+        if children is None:
+            return None
+        site = self._site(frame)
+        return lambda child: children.append((ChildRoute.SUBPROCESS, child, site))
 
     def _site(self, frame: FrameType | None) -> FunctionId | None:
         """The innermost frame whose code is first-party and not a declared entry-point wrapper."""
@@ -385,7 +436,9 @@ class Observer:
         load = self._loads.innermost()
         if load is None or load.code is not code:
             return
-        finished = _FinishedLoad(load.owner, load.triggered_in, self._functions(load.codes), tuple(load.accesses))
+        finished = _FinishedLoad(
+            load.owner, load.triggered_in, self._functions(load.codes), tuple(load.accesses), tuple(load.children),
+        )
         with self._arming:
             self._loads.end(finished)
             if self._armed:
@@ -455,7 +508,7 @@ class Observer:
             self.layout_failure = f'{type(exc).__name__}: {exc}'
             print(f'{PLUGIN_NAME}: no layout, so no access is classified: {self.layout_failure}', file=sys.stderr)
         if self._observations is not None:
-            header = Header(FORMAT, self._worker, self.loaded_before, self.layout_failure, None)
+            header = Header(FORMAT, self._worker, self.loaded_before, self.layout_failure, self.tracer_failure)
             self._writer = ObservationWriter(self._observations, header)
 
     def pytest_collection_finish(self, session: pytest.Session) -> None:
@@ -484,27 +537,68 @@ class Observer:
         self._monitoring.restart_events()
 
     def _freeze(self, open_item: _OpenItem) -> TestObservation:
+        deadline = time.monotonic() + df_child_trace.FINAL_WAIT_SECONDS
         accesses, unplaced = self._classified(open_item.own.accesses.copy())
         return TestObservation(
             open_item.nodeid, _outcome(open_item.reports), sum(seconds for _, seconds in open_item.reports),
             self._functions(open_item.own.codes), self._functions(open_item.threads),
-            MappingProxyType({work: self._fixture(window) for work, window in open_item.fixtures.items()}),
+            MappingProxyType({work: self._fixture(window, deadline) for work, window in open_item.fixtures.items()}),
             accesses, unplaced, tuple(open_item.loads_started),
-            tuple(DynamicImport(name, self._repo_path(file)) for name, file in open_item.dynamic_imports), (),
+            tuple(DynamicImport(name, self._repo_path(file)) for name, file in open_item.dynamic_imports),
+            self._children(open_item.own.children.copy(), deadline),
         )
 
-    def _fixture(self, window: _Window) -> FixtureObservation:
-        return FixtureObservation(self._functions(window.codes), *self._classified(window.accesses.copy()), ())
+    def _fixture(self, window: _Window, deadline: float) -> FixtureObservation:
+        return FixtureObservation(
+            self._functions(window.codes), *self._classified(window.accesses.copy()),
+            self._children(window.children.copy(), deadline),
+        )
 
     def _repo_path(self, file: object) -> str | None:
         return self._first_party.repo_path(file) if isinstance(file, str) else None
 
-    def _load_observation(self, load: _FinishedLoad) -> LoadObservation:
+    def _load_observation(self, load: _FinishedLoad, deadline: float) -> LoadObservation:
         owner = load.owner
         if isinstance(owner, _FirstPartyFile):
             owner = ModuleOwner(owner.path, _blob_id(owner.filename))
         accesses, unplaced = self._classified((recorded, owner) for recorded in load.accesses)
-        return LoadObservation(owner, load.triggered_in, self._worker, load.functions, accesses, unplaced, ())
+        return LoadObservation(
+            owner, load.triggered_in, self._worker, load.functions, accesses, unplaced,
+            self._children(list(load.children), deadline),
+        )
+
+    def _children(self, children: list[_Child], deadline: float) -> tuple[ChildObservation, ...]:
+        """Called between tests only: a traced child's trace is waited for, read and classified."""
+        return tuple(self._child(route, child, site, deadline) for route, child, site in children)
+
+    def _child(
+        self, route: ChildRoute, child: df_child_trace.Child, site: FunctionId | None, deadline: float,
+    ) -> ChildObservation:
+        if isinstance(child, df_child_trace.UntracedChild):
+            return ChildObservation(route, site, child.command, ChildTrace.UNTRACED, child.reason, (), ())
+        finished = df_child_trace.finish(child, deadline=deadline)
+        parsed = finished.parsed
+        if parsed is None:
+            return ChildObservation(route, site, child.command, finished.trace, None, (), ())
+        accesses, notes = self._classified_child(parsed, child.oldpwd)
+        return ChildObservation(route, site, child.command, finished.trace, None, accesses, (*parsed.unparsed, *notes))
+
+    def _classified_child(
+        self, parsed: df_child_trace.ParsedTrace, oldpwd: PurePosixPath | None,
+    ) -> tuple[tuple[ChildAccess, ...], tuple[str, ...]]:
+        """A child tree's accesses by the one table, its own bound ports counting as the test's."""
+        layout = self._layout
+        process_tree = ProcessTree(frozenset(self._bound_ports.copy()) | parsed.bound_ports, oldpwd)
+        accesses: list[ChildAccess] = []
+        notes: list[str] = []
+        for access, program in parsed.accesses:
+            try:
+                row = None if layout is None else classify(access, layout, process_tree)
+            except Exception as exc:
+                row = None
+                notes.append(f'not classified: {access!r}: {type(exc).__name__}: {exc}')
+            accesses.append(ChildAccess(access, program, row))
+        return tuple(accesses), tuple(notes)
 
     def _classified(
         self, recorded: Iterable[tuple[_Recorded, Site | None]],
@@ -537,6 +631,7 @@ class _Window:
 
     codes: _Codes = field(default_factory=dict)
     accesses: dict[tuple[_Recorded, FunctionId | None], None] = field(default_factory=dict)
+    children: list[_Child] = field(default_factory=list)
 
 
 @dataclass(frozen=True, eq=False)
@@ -589,6 +684,7 @@ class _Load:
     triggered_in: str
     codes: _Codes = field(default_factory=dict)
     accesses: dict[_Recorded, None] = field(default_factory=dict)
+    children: list[_Child] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -600,6 +696,7 @@ class _FinishedLoad:
     triggered_in: str
     functions: frozenset[FunctionId]
     accesses: tuple[_Recorded, ...]
+    children: tuple[_Child, ...]
 
 
 class _Loads:
@@ -647,8 +744,8 @@ def _is_module_load(code: CodeType, namespace: Mapping[str, Any]) -> bool:
 
 def _recorded(call: interception.Call) -> _Recorded | None:
     """The access *call* makes, an unplaced value naming why it is none, or None for a call that
-    is not recorded: a walk lists through calls of its own, a fork is traced elsewhere, and a
-    bind or sleep accesses nothing."""
+    is not recorded: a walk lists through calls of its own, a fork or an exec is recorded as a
+    child, and a bind or sleep accesses nothing."""
     try:
         return _access(call)
     except Exception as exc:
@@ -671,6 +768,23 @@ def _access(call: interception.Call) -> _Recorded | None:
             return _connection(call)
         case _:
             return None
+
+
+def _untraced_route(call: interception.Call) -> tuple[ChildRoute, df_child_trace.UntracedChild] | None:
+    """The route and record of a child the tracer cannot wrap, or None for any other call."""
+    match call:
+        case interception.Fork():
+            return _untraced(ChildRoute.FORK, ())
+        case interception.Exec(args=args, path=path):
+            return _untraced(ChildRoute.EXEC, args or (path,))
+        case interception.Spawn(entry=entry, args=args) if entry in _SPAWN_ROUTES:
+            return _untraced(_SPAWN_ROUTES[entry], (args,) if isinstance(args, str) else args)
+        case _:
+            return None
+
+
+def _untraced(route: ChildRoute, command: tuple[str, ...]) -> tuple[ChildRoute, df_child_trace.UntracedChild]:
+    return route, df_child_trace.UntracedChild(command, f'route {route.value} cannot be wrapped by the tracer')
 
 
 def _path_access(path: interception.RawPath, base: str | None, kind: PathAccessKind) -> PathAccess:
