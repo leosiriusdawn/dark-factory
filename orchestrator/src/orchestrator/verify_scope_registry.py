@@ -25,7 +25,7 @@ import subprocess
 import threading
 import time
 import uuid
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -241,11 +241,17 @@ def _verify_scopes_only(record: _RunRecord, path: Path) -> list[_RecordedScope]:
     return kept
 
 
-def _lock_if_owner_dead(path: Path, deadline: float) -> int | None:
+@dataclass(frozen=True)
+class _SettleClock:
+    monotonic: Callable[[], float]
+    sleep: Callable[[float], None]
+
+
+def _lock_if_owner_dead(path: Path, deadline: float, clock: _SettleClock) -> int | None:
     """An fd holding *path*'s exclusive lock, or None while a live run holds it.
 
-    Retries a busy lock until *deadline* (time.monotonic), which the whole
-    sweep shares. None also when the record is already gone.
+    Retries a busy lock until *deadline* (on *clock*), which the whole sweep
+    shares. None also when the record is already gone.
     """
     try:
         fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
@@ -256,12 +262,12 @@ def _lock_if_owner_dead(path: Path, deadline: float) -> int | None:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return fd
         except BlockingIOError:
-            remaining = deadline - time.monotonic()
+            remaining = deadline - clock.monotonic()
             if remaining <= 0:
                 os.close(fd)
                 logger.debug('Verify scope record %s is held by a live run', path)
                 return None
-            time.sleep(min(_LOCK_RETRY_SECS, remaining))
+            clock.sleep(min(_LOCK_RETRY_SECS, remaining))
 
 
 def _read_fd(fd: int) -> str:
@@ -271,9 +277,9 @@ def _read_fd(fd: int) -> str:
     return b''.join(chunks).decode('utf-8', 'replace')
 
 
-def _reap_record(path: Path, deadline: float) -> list[ScopeStop]:
+def _reap_record(path: Path, deadline: float, clock: _SettleClock) -> list[ScopeStop]:
     """Stop a dead run's scopes; drop its record only once none survives."""
-    fd = _lock_if_owner_dead(path, deadline)
+    fd = _lock_if_owner_dead(path, deadline, clock)
     if fd is None:
         return []
     try:
@@ -288,9 +294,9 @@ def _reap_record(path: Path, deadline: float) -> list[ScopeStop]:
         os.close(fd)
 
 
-def _remove_abandoned_tmp(path: Path) -> None:
+def _remove_abandoned_tmp(path: Path, clock: _SettleClock) -> None:
     """Drop a ``.tmp`` whose creator died before renaming it; it never holds a unit."""
-    fd = _lock_if_owner_dead(path, time.monotonic())
+    fd = _lock_if_owner_dead(path, clock.monotonic(), clock)
     if fd is None:
         return
     try:
@@ -299,23 +305,31 @@ def _remove_abandoned_tmp(path: Path) -> None:
         os.close(fd)
 
 
-def reap_dead_runs(directory: Path, *, settle_secs: float = 0.0) -> list[ScopeStop]:
+def reap_dead_runs(
+    directory: Path,
+    *,
+    settle_secs: float = 0.0,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> list[ScopeStop]:
     """Stop the recorded scopes of every run in *directory* whose owner is dead.
 
     A record whose lock can be taken has no live owner. A busy lock is retried
-    until one deadline, *settle_secs* from now, shared by the whole sweep, so a
-    just-killed owner can finish releasing it; still busy then means a live
-    run, which is left alone. Scopes no record names are never touched.
+    until one deadline, *settle_secs* from now on *monotonic*, shared by the
+    whole sweep, so a just-killed owner can finish releasing it; still busy
+    then means a live run, which is left alone. Scopes no record names are
+    never touched.
     """
     if not directory.is_dir() or shutil.which('systemctl') is None:
         return []
-    deadline = time.monotonic() + settle_secs
+    clock = _SettleClock(monotonic, sleep)
+    deadline = monotonic() + settle_secs
     stopped: list[ScopeStop] = []
     for path in sorted(directory.iterdir()):
         if path.suffix == '.jsonl':
-            stopped.extend(_reap_record(path, deadline))
+            stopped.extend(_reap_record(path, deadline, clock))
         elif path.name.startswith('.') and path.suffix == '.tmp':
-            _remove_abandoned_tmp(path)
+            _remove_abandoned_tmp(path, clock)
     return stopped
 
 
