@@ -1217,6 +1217,43 @@ class TestDeriveVerifyPlanTaskRoleGuardFamily:
         assert run is not None
         assert run.scoped_targets == _GUARD_FAMILY
 
+    @pytest.mark.parametrize(
+        ('test_command', 'asked'),
+        [
+            pytest.param('pytest /abs/tests/', [], id='absolute-target'),
+            pytest.param('pytest ../x/tests/', [], id='escaping-target'),
+            pytest.param(
+                'uv run --directory orchestrator pytest ../../x/', [],
+                id='escaping-under-directory',
+            ),
+            pytest.param('pytest .', [], id='whole-worktree'),
+            pytest.param('pytest ./', [], id='whole-worktree-slash'),
+            pytest.param(
+                'uv run --directory orchestrator pytest ../../x/ tests/', ['orchestrator/tests'],
+                id='escaping-target-dropped-beside-a-kept-one',
+            ),
+        ],
+    )
+    def test_the_lister_is_never_asked_about_a_path_outside_or_spanning_the_worktree(
+        self, test_command: str, asked: list[str],
+    ):
+        reader, _ = _guard_family_seams()
+        seen: list[str] = []
+
+        def recording_lister(path: str) -> list[str]:
+            seen.append(path)
+            return list(_GUARD_FAMILY)
+
+        mc = ModuleConfig(prefix='orchestrator', test_command=test_command)
+        plan = derive_verify_plan(
+            SOURCE_ONLY_DIFF, [mc], None, reader, role='task', list_py_under=recording_lister,
+        )
+        assert seen == asked
+        if not asked:
+            run = _run_for(plan, 'orchestrator', 'pytest:')
+            assert run is not None
+            assert run.scope_kind is ScopeKind.FULL_SUITE
+
 
 # ---------------------------------------------------------------------------
 # derive_verify_plan: merge role + merge_verify_breadth fork (λ, task 2589 step-5: RED)
