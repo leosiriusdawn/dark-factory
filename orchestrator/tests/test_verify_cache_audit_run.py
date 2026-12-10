@@ -44,6 +44,7 @@ from orchestrator.offline_lane_runs import OutputFormat, launch
 from orchestrator.verify import FailureKind, PytestFailure, parse_pytest_failures
 from orchestrator.verify_cache import audit_run
 from orchestrator.verify_cache.audit_nodes import PytestNode, parse_node
+from orchestrator.verify_cache.modes import CacheMode
 from orchestrator.verify_cache.observation_store import (
     RETENTION,
     CpuTimes,
@@ -1195,12 +1196,33 @@ def _detect_naming_ids() -> RunRecord:
     )
 
 
+def _committed_audit_entries(config: OrchestratorConfig) -> list:
+    return [entry for entry in config.git.offline_lane_commands if entry.name == audit_run.AUDIT_COMMAND]
+
+
 class TestCommittedLaneEntry:
+    def test_the_audit_entry_is_switched_off_by_leos_ruling(self, monkeypatch):
+        entries = _committed_audit_entries(_committed_config(monkeypatch))
+
+        assert len(entries) == 1, entries
+        assert entries[0].enabled is False, (
+            "the verify-cache-audit entry is switched off by Leo's ruling of 2026-12-10 (task 13559): "
+            'the cache replays nothing yet, so the audit protects no replay'
+        )
+
+    def test_no_cache_mode_is_on_while_the_audit_entry_is_disabled_or_absent(self, monkeypatch):
+        config = _committed_config(monkeypatch)
+        audit_runs = any(entry.enabled for entry in _committed_audit_entries(config))
+        modes = config.verify_cache.model_dump(include={'task_mode', 'merge_mode', 'remote_task_mode', 'remote_merge_mode'})
+
+        if not audit_runs:
+            assert CacheMode.ON not in modes.values(), (
+                "Leo's ruling of 2026-12-10 (task 13559) switched the verify-cache-audit entry off: "
+                f'nothing may replay while nothing audits it, yet the committed verify_cache modes are {modes}'
+            )
+
     def test_the_lane_runs_the_audit_uncached_against_the_heads_own_config(self, monkeypatch):
-        entries = [
-            entry for entry in _committed_config(monkeypatch).git.offline_lane_commands
-            if entry.enabled and entry.name == audit_run.AUDIT_COMMAND
-        ]
+        entries = _committed_audit_entries(_committed_config(monkeypatch))
 
         assert len(entries) == 1, entries
         entry = entries[0]
@@ -1216,10 +1238,7 @@ class TestCommittedLaneEntry:
         assert (entry.cwd, entry.fix_task_priority, entry.outage_probe) == ('.', 'high', None)
 
     def test_the_lane_narrows_the_audits_confirm_to_the_failing_ids(self, monkeypatch):
-        entry = next(
-            entry for entry in _committed_config(monkeypatch).git.offline_lane_commands
-            if entry.name == audit_run.AUDIT_COMMAND
-        )
+        (entry,) = _committed_audit_entries(_committed_config(monkeypatch))
 
         assert entry.confirm_appends_ids is True
         assert confirm_mode(entry, _detect_naming_ids()) is ConfirmMode.NARROWED
