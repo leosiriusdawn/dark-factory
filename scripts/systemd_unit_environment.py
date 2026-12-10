@@ -147,12 +147,30 @@ def _parse_reply(stdout: str, expect_type: _ReplyType[_T]) -> _T:
     return expect_type.parse(reply['data'])
 
 
-def _busctl(args: Sequence[str], *, expect_type: _ReplyType[_T], timeout_secs: float) -> _T:
+BusctlRunner = Callable[[Sequence[str]], 'subprocess.CompletedProcess[str]']
+
+
+@dataclass(frozen=True)
+class WallClockDeadline:
+    """A BusctlRunner: runs busctl to its exit and returns its status and text output,
+    raises OSError or SubprocessError when no reply could be had, and kills it after
+    *timeout_secs* of wall time."""
+
+    timeout_secs: float
+
+    def __call__(self, argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            argv, capture_output=True, text=True, timeout=self.timeout_secs, check=False
+        )
+
+
+_DEFAULT_BUSCTL_RUNNER = WallClockDeadline(_DEFAULT_TIMEOUT_SECS)
+
+
+def _busctl(args: Sequence[str], *, expect_type: _ReplyType[_T], run: BusctlRunner) -> _T:
     argv = ('busctl', '--user', '--json=short', *args)
     try:
-        completed = subprocess.run(
-            argv, capture_output=True, text=True, timeout=timeout_secs, check=False
-        )
+        completed = run(argv)
     except (OSError, subprocess.SubprocessError) as exc:
         raise SystemdUnanswered(argv, str(exc)) from exc
     if completed.returncode != 0:
@@ -173,7 +191,7 @@ class _UserManager:
     would tie each value to its name only by position.
     """
 
-    timeout_secs: float
+    run: BusctlRunner
 
     def environment(self) -> tuple[str, ...]:
         return self._ask(
@@ -193,7 +211,7 @@ class _UserManager:
         return self._ask(['get-property', _DESTINATION, path, interface, name], expect_type)
 
     def _ask(self, args: Sequence[str], expect_type: _ReplyType[_T]) -> _T:
-        return _busctl(args, expect_type=expect_type, timeout_secs=self.timeout_secs)
+        return _busctl(args, expect_type=expect_type, run=self.run)
 
 
 def parse_assignments(entries: Iterable[str]) -> dict[str, str]:
@@ -392,10 +410,13 @@ def inspect_unit(
     unit: str,
     *,
     proc_root: Path = _DEFAULT_PROC_ROOT,
-    timeout_secs: float = _DEFAULT_TIMEOUT_SECS,
+    run_busctl: BusctlRunner = _DEFAULT_BUSCTL_RUNNER,
 ) -> UnitEnvironment:
-    """Read every environment layer of the --user service *unit*."""
-    manager = _UserManager(timeout_secs)
+    """Read every environment layer of the --user service *unit*.
+
+    Each busctl call is run with *run_busctl*.
+    """
+    manager = _UserManager(run_busctl)
     path = manager.load_unit_path(unit)
     load_state = manager.unit_property(path, _UNIT_INTERFACE, 'LoadState', _STRING)
     if load_state != 'loaded':
@@ -521,10 +542,12 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(
+    argv: Sequence[str] | None = None, *, run_busctl: BusctlRunner = _DEFAULT_BUSCTL_RUNNER
+) -> int:
     args = _build_parser().parse_args(argv)
     try:
-        env = inspect_unit(args.unit)
+        env = inspect_unit(args.unit, run_busctl=run_busctl)
     except (SystemdUnanswered, UnitNotLoaded) as refusal:
         print(refusal, file=sys.stderr)
         return EXIT_SYSTEMD_UNANSWERED

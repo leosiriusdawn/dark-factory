@@ -454,7 +454,7 @@ def test_a_busctl_wedged_past_the_timeout_is_systemd_unanswered(
     busctl_world({**_world({}), 'hang_secs': 5})
 
     with pytest.raises(sue.SystemdUnanswered) as excinfo:
-        sue.inspect_unit(UNIT, timeout_secs=0.5)
+        sue.inspect_unit(UNIT, run_busctl=sue.WallClockDeadline(0.5))
     assert 'timed out' in excinfo.value.detail
     assert '0.5' in excinfo.value.detail
 
