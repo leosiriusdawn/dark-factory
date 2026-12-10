@@ -975,6 +975,83 @@ class TestDeclaredFilenameShaped:
         assert polarity_error(findings)['checks'] == []
 
 
+class TestPathRemedy:
+    """``CheckFinding.path_remedy`` is the structured ``kind='path'``
+    remedy a finding prescribes (task 6035 item 3), so a consumer never
+    recovers it from message prose. Only the declared-filename REJECT
+    prescribes one: the producer has not created that file yet, so a path
+    check on it is a sound 0->N gate."""
+
+    def test_the_declared_filename_reject_prescribes_the_declared_file(self, tmp_path):
+        repo = init_git_repo(
+            tmp_path / 'repo',
+            {'orchestrator/tests/test_workflow_e2e.py': 'def test_e2e():\n    pass\n'},
+        )
+
+        [finding] = lint_delivered_checks([_T3536_CHECK], files=_T3536_FILES, repo_root=repo)
+
+        assert finding.code == 'filename_shaped'
+        assert finding.path_remedy == (
+            'orchestrator/tests/test_workflow_merge_gating_strand.py',
+        )
+
+    def test_the_tree_based_filename_reject_prescribes_none(self, tmp_path):
+        """Its matched files already exist, so a path check on them would
+        itself be vacuous_present."""
+        repo = init_git_repo(
+            tmp_path / 'repo',
+            {
+                'orchestrator/tests/test_workflow_merge_gating_strand.py': (
+                    'def test_strand():\n    assert True\n'
+                ),
+            },
+        )
+
+        [finding] = lint_delivered_checks(
+            [{**_T3536_CHECK, 'paths': ['orchestrator/tests']}],
+            files=['orchestrator/tests'],
+            repo_root=repo,
+        )
+
+        assert finding.code == 'filename_shaped'
+        assert finding.path_remedy == ()
+
+    def test_a_vacuous_present_reject_prescribes_none(self, tmp_path):
+        repo = init_git_repo(
+            tmp_path / 'repo', {'src/producer.py': 'def existing_symbol():\n    return 1\n'}
+        )
+
+        [finding] = lint_delivered_checks(
+            [
+                {
+                    'name': 'cap',
+                    'kind': 'grep',
+                    'pattern': 'existing_symbol',
+                    'expect': 'present',
+                    'paths': ['src/producer.py'],
+                }
+            ],
+            files=['src/producer.py'],
+            repo_root=repo,
+        )
+
+        assert finding.code == 'vacuous_present'
+        assert finding.path_remedy == ()
+
+    def test_the_self_scoped_warn_prescribes_none(self, tmp_path):
+        repo = init_git_repo(
+            tmp_path / 'repo',
+            {'frontend/src/components/StatusBar.tsx': 'export const StatusBar = 1;\n'},
+        )
+
+        [finding] = lint_delivered_checks(
+            [_ALERTS_PANEL_CHECK], files=_ALERTS_PANEL_FILES, repo_root=repo
+        )
+
+        assert finding.code == 'filename_self_scoped'
+        assert finding.path_remedy == ()
+
+
 _ALERTS_PANEL_FILE = 'frontend/src/components/AlertsPanel.tsx'
 _ALERTS_PANEL_FILES = [_ALERTS_PANEL_FILE]
 _ALERTS_PANEL_CHECK = {
