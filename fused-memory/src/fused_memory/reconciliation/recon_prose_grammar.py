@@ -2,12 +2,15 @@
 and proposed-resolution framing, the task-reference grammar, status and completion
 markers, clause boundaries, and live-task-status framing.
 
-It imports only the standard library.
+Its one non-stdlib import is shared.task_statuses, the source of the
+task-status lexicon.
 """
 
 from __future__ import annotations
 
 import re
+
+from shared.task_statuses import TaskStatus
 
 # --------------------------------------------------------------------------- #
 # Mixed temporal-framing detection (task 1950)
@@ -244,6 +247,28 @@ WIDE_CLAUSE_BOUNDARY_RE: re.Pattern[str] = re.compile(r'\.(?!\w)|[;\n!?]')
 
 # Rationale: docs/recon-prose-grammar.md §"STRICT_CLAUSE_BOUNDARY_RE".
 STRICT_CLAUSE_BOUNDARY_RE: re.Pattern[str] = re.compile(r'[.;\n!?]')
+
+
+# --------------------------------------------------------------------------- #
+# Task-status words (C3)
+# --------------------------------------------------------------------------- #
+
+COUNT_SNAPSHOT_EXTRA_WORDS: tuple[str, ...] = ('total', 'canceled')
+
+
+def _word_alternation(words: list[str]) -> str:
+    """One non-capturing group over *words*, longest first, where each '-'
+    in a word also matches '_', ' ' or nothing."""
+    spelled = (
+        r'[-_ ]?'.join(re.escape(piece) for piece in word.split('-'))
+        for word in sorted(words, key=len, reverse=True)
+    )
+    return '(?:' + '|'.join(spelled) + ')'
+
+
+STATUS_WORD_ALTERNATION: str = _word_alternation(
+    [status.value for status in TaskStatus] + list(COUNT_SNAPSHOT_EXTRA_WORDS)
+)
 
 
 # --------------------------------------------------------------------------- #
