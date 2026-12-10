@@ -5,13 +5,15 @@ from __future__ import annotations
 
 import json
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import TypeVar
 
+from _predicate_exit import EXIT_ERROR, EXIT_NOT_YET
+from orchestrator.predicate_output import PREDICATE_NOTE_MAX_PAYLOAD_CHARS
 from orchestrator.verify_cache.defect_filing import DefectTable
 from orchestrator.verify_cache.wire import typed_field, wire_fields
 from shared.safe_io import atomic_write_text
@@ -28,6 +30,12 @@ def _switch_env_names() -> tuple[str, str]:
 
 TEMP_WORKDIR_ENV, EMPTY_HOME_ENV = _switch_env_names()
 RECORD_FORMAT = 1
+#: How old the newest census may be for a check to pass.
+CENSUS_MAX_AGE = timedelta(days=2)
+#: How old a remote verify host's result may be for a check to pass.
+HOST_RESULT_MAX_AGE = timedelta(days=7)
+#: How much of one remaining item the checks' JSON verdict quotes.
+_SHOWN_ITEM_MAX_CHARS = 120
 WAITING_NOTE_NAME = 'waiting.json'
 _RECORD_PREFIX = 'census-'
 _RECORD_KEYS = frozenset({'format', 'census_id', 'dispatcher', 'hosts'})
@@ -278,3 +286,113 @@ def _read(path: Path, parse: Callable[[object, str], _T], what: str) -> _T:
         return parse(json.loads(path.read_text(encoding='utf-8')), what)
     except (OSError, TypeError, ValueError) as exc:
         raise CensusRecordUnreadable(path, str(exc)) from exc
+
+
+# --- the checks: πW and πH read only the record (A7.20, INV-2) ---------------
+
+
+def remaining(
+    result: CensusResult, variable: Variable, now: datetime, max_age: timedelta, require_switch: bool,
+) -> tuple[str, ...]:
+    """What still keeps *variable*'s check from passing on *result*: one line per item."""
+    items: list[str] = []
+    if now - result.taken_at > max_age:
+        items.append(f'its result, taken {_iso(result.taken_at)}, is older than {_days(max_age)}')
+    if require_switch and not result.holds_working_directory_switch:
+        items.append(
+            f'its tree at {result.head} does not hold the working-directory switch '
+            '(tests/repo_guards/test_test_working_directory_is_temp.py)',
+        )
+    items += [f'{site}: not yet ({reason})' for site, reason in result.not_yet]
+    items += [
+        f'{site}: {len(tests)} tests fail with {variable} on: {", ".join(tests)}'
+        for site, tests in result.failing[variable].items()
+        if tests
+    ]
+    return tuple(items)
+
+
+@dataclass(frozen=True)
+class CheckVerdict:
+    variable: Variable
+    record: CensusRecord | None
+    remaining: tuple[str, ...]
+
+    @property
+    def holds(self) -> bool:
+        return not self.remaining
+
+    def json_line(self) -> str:
+        """The compact JSON verdict, quoting as many remaining items as fit the predicate runner's note."""
+        dispatcher = None if self.record is None else self.record.dispatcher
+        shown = [_clipped(item) for item in self.remaining]
+        while True:
+            line = json.dumps(
+                {
+                    'check': self.variable.value,
+                    'verdict': 'pass' if self.holds else 'not yet',
+                    'taken_at': None if dispatcher is None else _iso(dispatcher.taken_at),
+                    'head': None if dispatcher is None else dispatcher.head,
+                    'remaining': len(self.remaining),
+                    'shown': shown,
+                },
+                separators=(',', ':'),
+            )
+            if len(line) <= PREDICATE_NOTE_MAX_PAYLOAD_CHARS or not shown:
+                return line
+            shown.pop()
+
+
+def check_verdict(
+    record: CensusRecord | None, waiting: WaitingNote | None, variable: Variable, now: datetime, hosts: Sequence[str],
+) -> CheckVerdict:
+    """*variable*'s check on the newest census *record*: each enabled verify runner in *hosts* needs a result too."""
+    if record is None:
+        return CheckVerdict(variable, None, (f'no census has been taken{_waiting_clause(waiting)}',))
+    require_switch = variable is Variable.HOME_AND_GIT
+    dispatcher = record.dispatcher
+    items = list(remaining(dispatcher, variable, now, CENSUS_MAX_AGE, require_switch))
+    if items and now - dispatcher.taken_at > CENSUS_MAX_AGE and _newer(waiting, dispatcher):
+        items[0] += _waiting_clause(waiting)
+    for host in hosts:
+        result = record.hosts.get(host)
+        if result is None:
+            items.append(f'host {host}: no census result')
+            continue
+        items += [f'host {host}: {item}' for item in remaining(result, variable, now, HOST_RESULT_MAX_AGE, require_switch)]
+    return CheckVerdict(variable, record, tuple(items))
+
+
+def _newer(waiting: WaitingNote | None, result: CensusResult) -> bool:
+    return waiting is not None and waiting.at > result.taken_at
+
+
+def _waiting_clause(waiting: WaitingNote | None) -> str:
+    if waiting is None:
+        return ''
+    return f'; due since {_iso(waiting.due_since)}, last waited {_iso(waiting.at)}: {waiting.reason}'
+
+
+def run_check(store: CensusStore, variable: Variable, now: datetime, hosts: Sequence[str]) -> int:
+    """Print each remaining item, then the compact JSON verdict; 0 when the check passes, 75 while not yet, 1 when unreadable."""
+    try:
+        verdict = check_verdict(store.newest(), store.waiting(), variable, now, hosts)
+    except CensusRecordUnreadable as exc:
+        print(f'cannot read the census record: {exc}', flush=True)
+        return EXIT_ERROR
+    for item in verdict.remaining:
+        print(item)
+    print(verdict.json_line(), flush=True)
+    return 0 if verdict.holds else EXIT_NOT_YET
+
+
+def _iso(moment: datetime) -> str:
+    return moment.astimezone(UTC).isoformat()
+
+
+def _days(span: timedelta) -> str:
+    return f'{span / timedelta(days=1):g} days'
+
+
+def _clipped(text: str) -> str:
+    return text if len(text) <= _SHOWN_ITEM_MAX_CHARS else f'{text[: _SHOWN_ITEM_MAX_CHARS - 3]}...'
