@@ -1253,12 +1253,14 @@ RESPONSIBILITY_KEEP_NODE_ID_STABLE = (
 
 class DebtTrigger(StrEnum):
     """What made a test debt-eligible: an offline-lane clear or recovery (offline-lane
-    PRD D6), or reify reporting the test chronic (§5.10).  The merge gate's value is a
-    follow-up's to add."""
+    PRD D6), reify reporting the test chronic (§5.10), or a merge-gate
+    ``passes_in_isolation`` observation that suppressed a red (offline-lane PRD §9
+    follow-up 1)."""
 
     cleared = 'cleared'
     recovered = 'recovered'
     reported_chronic = 'reported_chronic'
+    suppressed = 'suppressed'
 
 
 @dataclass(frozen=True)
@@ -1296,6 +1298,29 @@ class DebtContext:
                 f'a DebtContext carries at most {DEBT_CONTEXT_EVIDENCE_LIMIT} evidence '
                 f'entries; got {len(self.evidence)}'
             )
+
+
+def single_occurrence_context(
+    call_site: FlakeCallSite,
+    trigger: DebtTrigger,
+    *,
+    head: str,
+    kind: EvidenceKind,
+    first_line: str,
+) -> DebtContext:
+    """The context of ONE observed red at *head*: that head, and that red as the only
+    evidence.  An empty *head* is stated as none in both places; an unknown *kind*
+    raises ``ValueError``."""
+    return DebtContext(
+        call_site=call_site,
+        trigger=trigger,
+        heads=(head,) if head else (),
+        evidence=(
+            RecentOccurrence(
+                pass_id=None, head=head or None, kind=EvidenceKind(kind), first_line=first_line,
+            ),
+        ),
+    )
 
 
 def debt_context_to_json(ctx: DebtContext) -> str:

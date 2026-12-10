@@ -89,7 +89,13 @@ from orchestrator.config import ModuleConfig, OrchestratorConfig
 # PURE (INV-5), and keeping every side-effecting name out of this import
 # surface is what makes that structural rather than a reviewing burden.
 # flake_ledger depends only on shared.sqlite_sync_base, so there is no cycle.
-from orchestrator.flake_ledger import FlakeCallSite, FlakeSuppression, FlakeVerdict
+from orchestrator.flake_ledger import (
+    EvidenceKind,
+    FailureEvidence,
+    FlakeCallSite,
+    FlakeSuppression,
+    FlakeVerdict,
+)
 from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
 from orchestrator.main_tip_sweep_cadence import SweepSeedMode
 from orchestrator.narrow_gate_class import (
@@ -14160,10 +14166,43 @@ def _unconfirmable_rerun_reason(observation: _RerunObservation) -> str:
     return f'{observation.non_verdict_cause}:{observation.category or "unknown"}'
 
 
+def _failure_evidence(
+    test_ids: Sequence[str], failures: Sequence[PytestFailure],
+) -> dict[str, FailureEvidence] | None:
+    """Each named test's kind and first line, from the first of *failures* (parse
+    order) that names it with a non-empty first line; ``None`` when no test is
+    described.
+
+    NEVER RAISES (INV-1): a fault here is logged and costs the evidence, never
+    the verdict it rides on.
+    """
+    try:
+        first_described: dict[str, PytestFailure] = {}
+        for failure in failures:
+            if failure.first_line:
+                first_described.setdefault(failure.node_id, failure)
+        evidence = {
+            test_id: FailureEvidence(EvidenceKind(described.kind), described.first_line)
+            for test_id in test_ids
+            if (described := first_described.get(test_id)) is not None
+        }
+        return evidence or None
+    except Exception:
+        shown = list(test_ids[:10])
+        extra = len(test_ids) - len(shown)
+        logger.warning(
+            'confirm_isolated_rerun_verdict: could not build failure evidence for %s%s '
+            '— recording the verdict without it',
+            shown, f' (+{extra} more)' if extra else '', exc_info=True,
+        )
+        return None
+
+
 def _observe(
     verdict: FlakeVerdict,
     test_ids: Iterable[str],
     *,
+    failures: Sequence[PytestFailure],
     call_site: FlakeCallSite | str,
     runner: str,
     reason: str | None = None,
@@ -14174,20 +14213,23 @@ def _observe(
     Routing every return through one builder is what makes INV-2 (the
     discriminator is TOTAL) structural rather than a reviewing burden: no
     branch can construct a verdict that forgets ``observed_at`` or the psi
-    reading, and no branch can return ``None``.
+    reading, and no branch can return ``None``. The per-test evidence is built
+    here from *failures*, a required argument, so no branch can forget it.
 
     ``observed_at`` is stamped HERE, at OBSERVATION time — not at record time
     — because it is one third of §8.3's ``(test_id, observed_at, call_site)``
     idempotency key: a replayed merge-path write must land one row, not two.
     """
+    ids = tuple(test_ids)
     return FlakeSuppression(
         verdict=verdict,
-        test_ids=tuple(test_ids),
+        test_ids=ids,
         observed_at=(now or datetime.now(UTC)).isoformat(),
         call_site=call_site,  # type: ignore[arg-type]  # see coercion in the caller
         runner=runner,
         psi_cpu_some10=_psi_cpu_some10_or_none(),
         unconfirmable_reason=reason,
+        evidence=_failure_evidence(ids, failures),
     )
 
 
@@ -14232,11 +14274,13 @@ async def confirm_isolated_rerun_verdict(
     and no worktree churn. Those side-effects belong to the RECORDER (task ε),
     and keeping them out is what lets this run wherever the worktree is —
     local or remote — with the dispatcher doing the recording afterwards from
-    the returned ``FlakeSuppression``. This is why the module imports only the
-    three vocabulary types from ``flake_ledger`` and never its writers: the
+    the returned ``FlakeSuppression``. This is why the module imports only
+    vocabulary types from ``flake_ledger`` and never its writers: the
     import surface makes the purity structural rather than a reviewing burden.
     ``read_psi_sample`` is the one read added, and it is wrapped so it can
     never raise — a telemetry read must never change a gate's verdict.
+    The per-test evidence is parsed from ``failing_result.test_output``, with
+    no I/O.
 
     SAME-TREE (INV-3): every re-run targets the GIVEN *worktree*. No
     ``git worktree add``/``remove``, no cleanup ``finally``.
@@ -14304,6 +14348,7 @@ async def confirm_isolated_rerun_verdict(
     # local and re-raise a NameError out of a public entry point (α's
     # record_flake_occurrence sets this precedent for the same reason).
     node_ids: list[str] = []
+    original_failures: tuple[PytestFailure, ...] = ()
     try:
         coerced_site: FlakeCallSite | str = FlakeCallSite(call_site)
     except ValueError:
@@ -14325,7 +14370,7 @@ async def confirm_isolated_rerun_verdict(
                 'call_site %r — unconfirmable', str(coerced_site),
             )
             return _observe(
-                FlakeVerdict.unconfirmable, (),
+                FlakeVerdict.unconfirmable, (), failures=(),
                 call_site=coerced_site, runner=runner,
                 reason=f'unsupported_call_site:{coerced_site}', now=now,
             )
@@ -14334,7 +14379,7 @@ async def confirm_isolated_rerun_verdict(
             'failing closed to red', call_site,
         )
         return _observe(
-            FlakeVerdict.fails_in_isolation, (),
+            FlakeVerdict.fails_in_isolation, (), failures=(),
             call_site=coerced_site, runner=runner, now=now,
         )
     if policy.fixed_role is not None and role != policy.fixed_role:
@@ -14349,7 +14394,7 @@ async def confirm_isolated_rerun_verdict(
         # type_output and the next check would misreport a failed type leg.
         if failing_result.category == _MERGE_NO_EVIDENCE_CATEGORY:
             return _observe(
-                FlakeVerdict.unconfirmable, (),
+                FlakeVerdict.unconfirmable, (), failures=(),
                 call_site=coerced_site, runner=runner,
                 reason=_MERGE_NO_EVIDENCE_CATEGORY, now=now,
             )
@@ -14370,7 +14415,7 @@ async def confirm_isolated_rerun_verdict(
         # ``_VERDICT_BEARING_LEG_CATEGORIES``).
         if failing_result.lint_output or failing_result.type_output:
             return _observe(
-                FlakeVerdict.unconfirmable, (),
+                FlakeVerdict.unconfirmable, (), failures=(),
                 call_site=coerced_site, runner=runner,
                 reason='other_leg_failed', now=now,
             )
@@ -14398,7 +14443,7 @@ async def confirm_isolated_rerun_verdict(
                 policy.log_label, unmeasured_reason, node_ids[:10],
             )
             return _observe(
-                FlakeVerdict.unconfirmable, node_ids,
+                FlakeVerdict.unconfirmable, node_ids, failures=original_failures,
                 call_site=coerced_site, runner=runner,
                 reason=unmeasured_reason, now=now,
             )
@@ -14406,7 +14451,7 @@ async def confirm_isolated_rerun_verdict(
             # We examined NOTHING — an opaque/lint/type-only failure names no
             # test. test_ids is empty, which §8 permits only on `unconfirmable`.
             return _observe(
-                FlakeVerdict.unconfirmable, (),
+                FlakeVerdict.unconfirmable, (), failures=original_failures,
                 call_site=coerced_site, runner=runner,
                 reason='no_recoverable_node_ids', now=now,
             )
@@ -14441,7 +14486,7 @@ async def confirm_isolated_rerun_verdict(
             # We DID examine these specific tests, so they are named (PRD B6)
             # — unlike the "nothing to examine" branch above.
             return _observe(
-                FlakeVerdict.unconfirmable, node_ids,
+                FlakeVerdict.unconfirmable, node_ids, failures=original_failures,
                 call_site=coerced_site, runner=runner,
                 reason='node_ids_unmapped_to_subproject', now=now,
             )
@@ -14485,7 +14530,7 @@ async def confirm_isolated_rerun_verdict(
                 # A genuine red anywhere is decisive — return at once,
                 # preserving today's early `return None`.
                 return _observe(
-                    FlakeVerdict.fails_in_isolation, node_ids,
+                    FlakeVerdict.fails_in_isolation, node_ids, failures=original_failures,
                     call_site=coerced_site, runner=runner, now=now,
                 )
             # We could not RE-RUN this group, which is not evidence the test is
@@ -14500,7 +14545,7 @@ async def confirm_isolated_rerun_verdict(
 
         if unconfirmable_observation is not None:
             return _observe(
-                FlakeVerdict.unconfirmable, node_ids,
+                FlakeVerdict.unconfirmable, node_ids, failures=original_failures,
                 call_site=coerced_site, runner=runner,
                 reason=_unconfirmable_rerun_reason(unconfirmable_observation),
                 now=now,
@@ -14508,7 +14553,7 @@ async def confirm_isolated_rerun_verdict(
 
         policy.log_success(node_ids, worktree)
         return _observe(
-            FlakeVerdict.passes_in_isolation, node_ids,
+            FlakeVerdict.passes_in_isolation, node_ids, failures=original_failures,
             call_site=coerced_site, runner=runner, now=now,
         )
 
@@ -14518,7 +14563,7 @@ async def confirm_isolated_rerun_verdict(
             policy.log_label, policy.error_log_tail, exc_info=True,
         )
         return _observe(
-            FlakeVerdict.fails_in_isolation, tuple(node_ids),
+            FlakeVerdict.fails_in_isolation, tuple(node_ids), failures=original_failures,
             call_site=coerced_site, runner=runner, now=now,
         )
 

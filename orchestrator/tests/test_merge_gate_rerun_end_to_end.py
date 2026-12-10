@@ -27,6 +27,7 @@ suppression was off, and every unit test in the area was green.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import shlex
@@ -39,13 +40,18 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from _flake_ledger_fakes import FakeLedgerTaskClient
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
 from _serial_recovery_helpers import effective_worker_count
+from escalation.queue import EscalationQueue
 
+from orchestrator import flake_recorder
 from orchestrator import verify as verify_module
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
-from orchestrator.flake_ledger import FlakeVerdict
-from orchestrator.verify import VerifyResult, confirm_isolated_rerun_verdict
+from orchestrator.flake_debt_drain import run_drain_pass
+from orchestrator.flake_ledger import FlakeVerdict, ledger_db_path, read_occurrences
+from orchestrator.verify import VerifyResult, confirm_isolated_rerun_verdict, parse_pytest_failures
+from orchestrator.verify_runner import result_from_json, result_to_json
 
 pytestmark = pytest.mark.large
 
@@ -297,8 +303,8 @@ def test_ok(p):
 '''
 
 
-def _loadgroup_detect_output(worktree: Path) -> str:
-    """Real ``-n 2 --dist loadgroup`` output of the grouped probe, failing because PROBE_FAIL is set.
+def _detect_output(worktree: Path, *pytest_args: str) -> str:
+    """Real ``-q`` pytest output of *pytest_args* in *worktree*, failing because PROBE_FAIL is set.
 
     The explicit ``--basetemp`` keeps the probe hermetic: it skips the xdist
     controller's exit-time sweep of the host-shared ``/tmp/pytest-of-<user>``.
@@ -307,9 +313,9 @@ def _loadgroup_detect_output(worktree: Path) -> str:
     env['PROBE_FAIL'] = '1'
     completed = subprocess.run(
         [
-            sys.executable, '-m', 'pytest', '-n', '2', '--dist', 'loadgroup', '-o', 'addopts=',
+            sys.executable, '-m', 'pytest', '-o', 'addopts=',
             '-p', 'no:cacheprovider', '--rootdir', str(worktree),
-            '--basetemp', str(worktree / '.probe-basetemp'), '-q', GROUPED_PROBE_REL,
+            '--basetemp', str(worktree / '.probe-basetemp'), '-q', *pytest_args,
         ],
         cwd=worktree, env=env, capture_output=True, text=True, check=False,
     )
@@ -326,7 +332,7 @@ def test_merge_gate_reruns_xdist_loadgroup_failures_by_their_plain_node_ids(tmp_
     """
     worktree = _make_worktree(tmp_path)
     (worktree / GROUPED_PROBE_REL).write_text(_GROUPED_PROBE, encoding='utf-8')
-    detect_output = _loadgroup_detect_output(worktree)
+    detect_output = _detect_output(worktree, '-n', '2', '--dist', 'loadgroup', GROUPED_PROBE_REL)
     assert '@probe_group' in detect_output, (
         f'xdist no longer suffixes loadgroup node ids as this test assumes:\n{detect_output}'
     )
@@ -343,6 +349,74 @@ def test_merge_gate_reruns_xdist_loadgroup_failures_by_their_plain_node_ids(tmp_
     assert suppression.test_ids == (
         f'{GROUPED_PROBE_REL}::test_ok[1]', f'{GROUPED_PROBE_REL}::test_ok[a@b]',
     ), suppression.test_ids
+
+
+FLAKY_PROBE_REL = 'pkg/tests/test_flaky_probe.py'
+_FLAKY_PROBE = """\
+import os
+
+
+def test_flaky():
+    assert os.environ.get('PROBE_FAIL') != '1', 'PROBE_FAIL is set'
+"""
+
+
+@pytest.mark.xdist_group('merge_gate_rerun_real_pytest')
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+def test_a_suppressed_reds_failure_text_reaches_its_deflake_task(tmp_path):
+    """The real failure text of a red the merge gate suppressed reaches the de-flake task.
+
+    One join from real pytest output through ``apply_merge_flake_suppression``, the
+    runner wire, the dispatcher's recorder and one drain pass.  The detect run is
+    pytest's own ``-q`` output, whose short summary trims the reason to the terminal
+    width, so the expected first line is whatever the parse gives, compared verbatim.
+    """
+    worktree = tmp_path / 'worktree'
+    worktree.mkdir()
+    (worktree / FLAKY_PROBE_REL).parent.mkdir(parents=True)
+    (worktree / FLAKY_PROBE_REL).write_text(_FLAKY_PROBE, encoding='utf-8')
+    detect_output = _detect_output(worktree, FLAKY_PROBE_REL)
+    (expected,) = parse_pytest_failures(detect_output)
+    assert expected.first_line.startswith('AssertionError: PROBE_FAIL'), detect_output
+    failing = replace(_failing_result(), test_output=detect_output)
+
+    suppressed = asyncio.run(verify_module.apply_merge_flake_suppression(
+        failing, worktree=worktree, config=_make_config(worktree),
+        module_configs=[_module_config()],
+    ))
+    wired = result_from_json(result_to_json(suppressed))
+    suppression = wired.flake_suppression
+    assert suppression is not None
+    assert suppression.verdict == FlakeVerdict.passes_in_isolation, (
+        f'verdict={suppression.verdict} reason={suppression.unconfirmable_reason!r}'
+    )
+
+    project_root = tmp_path / 'dispatcher'
+    project_root.mkdir()
+    merge_sha = 'a' * 40
+    client = FakeLedgerTaskClient()
+
+    async def record_and_drain() -> None:
+        await flake_recorder.record_merge_flake_suppression(
+            wired, project_root=project_root, project_id='dark_factory',
+            merge_sha=merge_sha, task_id='6869',
+        )
+        await run_drain_pass(
+            ledger_db_path(project_root), 'dark_factory', task_client=client, git=None,
+            escalation_queue=EscalationQueue(project_root / 'queue'),
+        )
+
+    asyncio.run(record_and_drain())
+
+    (block,) = client.submit_calls
+    assert f'failed: {expected.first_line}' in block['description'], block['description']
+    (row,) = [
+        r for r in read_occurrences(ledger_db_path(project_root))
+        if r.call_site == 'merge_gate'
+    ]
+    assert row.test_id == expected.node_id
+    evidence = json.loads(row.detail)['evidence']
+    assert (evidence['kind'], evidence['first_line']) == ('failed', expected.first_line)
 
 
 ROOT_PROBE_REL = 'tests/test_root_probe.py'

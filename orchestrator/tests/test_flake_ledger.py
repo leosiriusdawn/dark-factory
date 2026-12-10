@@ -1740,20 +1740,74 @@ class TestDebtContext:
         with pytest.raises(dataclasses.FrozenInstanceError):
             cast(Any, _lane_context()).command = 'other'
 
-    def test_debt_trigger_has_exactly_three_members(self) -> None:
+    def test_debt_trigger_has_exactly_four_members(self) -> None:
         from orchestrator.flake_ledger import DebtTrigger
 
-        assert {t.value for t in DebtTrigger} == {'cleared', 'recovered', 'reported_chronic'}
+        assert {t.value for t in DebtTrigger} == {
+            'cleared', 'recovered', 'reported_chronic', 'suppressed',
+        }
 
     def test_only_the_call_site_and_the_trigger_are_required(self) -> None:
         from orchestrator.flake_ledger import DebtContext, DebtTrigger, FlakeCallSite
 
         ctx = DebtContext(
             call_site=FlakeCallSite.merge_gate,
-            trigger=DebtTrigger.cleared,
+            trigger=DebtTrigger.suppressed,
             evidence=(_occurrence(1),),
         )
         assert (ctx.command, ctx.heads, ctx.evidence) == (None, (), (_occurrence(1),))
+
+    def test_a_single_occurrence_context_names_its_head_in_both_places(self) -> None:
+        from orchestrator.flake_ledger import (
+            DebtContext,
+            DebtTrigger,
+            EvidenceKind,
+            FlakeCallSite,
+            RecentOccurrence,
+            single_occurrence_context,
+        )
+
+        ctx = single_occurrence_context(
+            FlakeCallSite.merge_gate, DebtTrigger.suppressed,
+            head=_LANE_HEAD, kind=EvidenceKind.error, first_line='RuntimeError: x',
+        )
+
+        assert ctx == DebtContext(
+            call_site=FlakeCallSite.merge_gate,
+            trigger=DebtTrigger.suppressed,
+            heads=(_LANE_HEAD,),
+            evidence=(RecentOccurrence(None, _LANE_HEAD, EvidenceKind.error, 'RuntimeError: x'),),
+        )
+
+    def test_a_single_occurrence_context_without_a_head_states_none(self) -> None:
+        from orchestrator.flake_ledger import (
+            DebtTrigger,
+            EvidenceKind,
+            FlakeCallSite,
+            RecentOccurrence,
+            single_occurrence_context,
+        )
+
+        ctx = single_occurrence_context(
+            FlakeCallSite.chronic_marker, DebtTrigger.reported_chronic,
+            head='', kind=EvidenceKind.failed, first_line='line',
+        )
+
+        assert ctx.heads == ()
+        assert ctx.evidence == (RecentOccurrence(None, None, EvidenceKind.failed, 'line'),)
+
+    def test_a_single_occurrence_context_refuses_an_unknown_kind(self) -> None:
+        from orchestrator.flake_ledger import (
+            DebtTrigger,
+            FlakeCallSite,
+            single_occurrence_context,
+        )
+
+        with pytest.raises(ValueError, match='bogus'):
+            single_occurrence_context(
+                FlakeCallSite.merge_gate, DebtTrigger.suppressed,
+                head=_LANE_HEAD, kind=cast(Any, 'bogus'), first_line='x',
+            )
 
     def test_more_evidence_than_the_limit_is_refused_by_name(self) -> None:
         from orchestrator.flake_ledger import DEBT_CONTEXT_EVIDENCE_LIMIT
@@ -2061,7 +2115,7 @@ class TestBuildDeflakeTaskArguments:
         row = _debt_row()
         evidence = (_occurrence(1), _occurrence(2))
         ctx = DebtContext(
-            call_site=FlakeCallSite.merge_gate, trigger=DebtTrigger.cleared, evidence=evidence,
+            call_site=FlakeCallSite.merge_gate, trigger=DebtTrigger.suppressed, evidence=evidence,
         )
         description = build_deflake_task_arguments(row, ctx)['description']
 
@@ -2082,11 +2136,40 @@ class TestBuildDeflakeTaskArguments:
         )
 
         row = _debt_row()
-        ctx = DebtContext(call_site=FlakeCallSite.merge_gate, trigger=DebtTrigger.cleared)
+        ctx = DebtContext(call_site=FlakeCallSite.merge_gate, trigger=DebtTrigger.suppressed)
 
         assert build_deflake_task_arguments(row, ctx)['description'] == (
             merge_gate_deflake_description(row)
         )
+
+    def test_a_merge_gate_context_stamps_the_suppressed_trigger(self) -> None:
+        from orchestrator.flake_ledger import (
+            DebtContext,
+            DebtTrigger,
+            EvidenceKind,
+            FlakeCallSite,
+            RecentOccurrence,
+            build_deflake_task_arguments,
+        )
+
+        row = _debt_row()
+        sha = _LANE_HEAD
+        ctx = DebtContext(
+            call_site=FlakeCallSite.merge_gate,
+            trigger=DebtTrigger.suppressed,
+            heads=(sha,),
+            evidence=(RecentOccurrence(None, sha, EvidenceKind.failed, 'AssertionError: x'),),
+        )
+        args = build_deflake_task_arguments(row, ctx)
+
+        assert args['title'] == build_deflake_task_arguments(row)['title']
+        assert args['metadata'] == {
+            **self._metadata(row),
+            'flake_debt_call_site': 'merge_gate',
+            'flake_debt_trigger': 'suppressed',
+        }
+        assert 'failed: AssertionError: x' in args['description']
+        assert sha[:12] in args['description']
 
     def test_building_with_a_context_opens_no_connection(self, monkeypatch) -> None:
         from orchestrator.flake_ledger import build_deflake_task_arguments
