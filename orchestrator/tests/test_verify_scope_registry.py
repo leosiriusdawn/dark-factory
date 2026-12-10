@@ -13,7 +13,6 @@ import contextlib
 import logging
 import os
 import subprocess
-import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,6 +32,9 @@ from _fake_systemd_scopes import (
     wait_pid_gone,
 )
 from _fake_systemd_scopes import fake_scope_systemd as fake_scope_systemd
+from shared.proc_group import pid_running
+from shared.testing_fake_clock import FakeClock
+from shared.testing_own_time import exited_unreaped, wait_on_own_time
 
 from orchestrator.verify_scope_registry import (
     ScopeRun,
@@ -46,6 +48,7 @@ from orchestrator.verify_scope_registry import (
 pytestmark = pytest.mark.medium
 
 _REGISTRY_LOGGER = 'orchestrator.verify_scope_registry'
+_OWNER_EXIT_OWN_TIME_BUDGET_SECS = 30.0
 
 
 def _kill_and_stop(unit: str) -> list[str]:
@@ -287,27 +290,41 @@ class TestReapDeadRuns:
 
     def test_a_settle_wait_on_a_live_owner_is_bounded_and_touches_nothing(
         self, tmp_path: Path, fake_scope_systemd: FakeScopeSystemd, scope_owners: StartOwner,
+        fake_clock: FakeClock,
     ):
         directory = registry_dir(tmp_path / 'worktrees')
         owner = scope_owners(directory, 'proj-live')
-        started = time.monotonic()
 
-        assert reap_dead_runs(directory, settle_secs=1.0) == []
+        stops = reap_dead_runs(
+            directory, settle_secs=1.0, monotonic=fake_clock.monotonic, sleep=fake_clock.sleep,
+        )
 
-        assert time.monotonic() - started < 1.0 + 2.0
+        assert stops == []
+        assert fake_clock.now == pytest.approx(1.0)
         assert _touched(fake_scope_systemd, owner.unit) == []
-        assert wait_pid_gone(owner.orphan, timeout=0.5) is False
+        assert pid_running(owner.orphan)
 
     def test_a_settle_wait_reaps_an_owner_killed_just_before_the_sweep(
         self, tmp_path: Path, fake_scope_systemd: FakeScopeSystemd, scope_owners: StartOwner,
+        fake_clock: FakeClock,
     ):
         directory = registry_dir(tmp_path / 'worktrees')
         owner = scope_owners(directory, 'proj-dying')
         owner.process.kill()
 
-        stops = reap_dead_runs(directory, settle_secs=5.0)
+        def sleep(seconds: float) -> None:
+            pid = owner.process.pid
+            wait_on_own_time(
+                pid, lambda: exited_unreaped(pid), budget=_OWNER_EXIT_OWN_TIME_BUDGET_SECS,
+            )
+            fake_clock.sleep(seconds)
+
+        stops = reap_dead_runs(
+            directory, settle_secs=5.0, monotonic=fake_clock.monotonic, sleep=sleep,
+        )
 
         assert [s.unit for s in stops] == [owner.unit]
+        assert fake_clock.now <= 5.0
         assert wait_pid_gone(owner.orphan)
 
     def test_a_missing_record_dir_yields_nothing_and_is_not_created(
