@@ -950,14 +950,34 @@ def _hand_exit_to_fired_watchdog(
 
     The watchdog's SIGTERM routinely makes the body RAISE rather than return
     (e.g. it kills ``git worktree add``, rc=-15), so the shared prologue
-    (:func:`_run_remote_verify`) calls this from its ``finally``: every exit
-    path must hand off, not just a return.
+    (:func:`_run_remote_verify`) calls this from its ``finally``, through
+    :func:`_release_then_hand_exit_to_fired_watchdog`: every exit path must
+    hand off, not just a return.
     """
     if fired is None or not fired.is_set():
         return
     if thread is not None:
         thread.join()
     sys.exit(1)
+
+
+def _release_then_hand_exit_to_fired_watchdog(
+    hold: contextlib.ExitStack,
+    fired: threading.Event | None,
+    thread: threading.Thread | None,
+) -> None:
+    """Release everything a remote verify run entered, then hand its exit to a fired watchdog.
+
+    The hand-off runs even when a release raises. A release that raises is an
+    infrastructure error: it exits 1 with an ``Error:`` line, not a traceback.
+    """
+    try:
+        hold.close()
+    except Exception as e:
+        click.echo(f'Error: verify cleanup failed: {e}', err=True)
+        sys.exit(1)
+    finally:
+        _hand_exit_to_fired_watchdog(fired, thread)
 
 
 async def _cancel_on_termination_signals(
@@ -1050,7 +1070,8 @@ def _run_remote_verify(
     an infrastructure error like one in *body*.  *preflight* yields a
     VerifyResult to emit instead of running *body*, or None to proceed.
     Everything entered after the pgid file is released on every path out,
-    and the pgid file is removed last.
+    and the pgid file is removed last; a release that raises is an
+    infrastructure error too, and a fired watchdog still owns the exit.
     """
     from orchestrator.git_ops import GitOps
     from orchestrator.verify_runner import result_to_json
@@ -1102,8 +1123,7 @@ def _run_remote_verify(
         click.echo(f'Error: {e}', err=True)
         sys.exit(1)
     finally:
-        hold.close()
-        _hand_exit_to_fired_watchdog(watchdog_fired, watchdog_thread)
+        _release_then_hand_exit_to_fired_watchdog(hold, watchdog_fired, watchdog_thread)
 
     # Any result exits 0, a preflight verdict included: stdout is the only
     # channel to RemoteRunner, which reads a non-zero exit as RunnerUnavailable
