@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 import verify_cache_env_census_remote as remote
+from env_census_roster import verify_runner
 from env_census_tree import Project
 from orchestrator.config import OrchestratorConfig, VerifyRunnerConfig
 from orchestrator.deployed_sha import DeployedSha
@@ -223,19 +224,15 @@ GATE = DeployedSha(sha='d' * 40, indeterminate=False, dirty_wire_path=False)
 SWITCHES = {'DF_SWITCH_A': '1', 'DF_SWITCH_B': '1'}
 
 
-def _runner(name: str, **fields: object) -> dict[str, object]:
-    return {'name': name, 'ssh_host': name, 'git_remote': name, 'enabled': True, 'df_checkout_path': '/srv/df', **fields}
-
-
 def _config(root: Path, *, persistent_merge_worktree: bool = False) -> OrchestratorConfig:
-    spare = {k: v for k, v in _runner('spare', enabled=False).items() if k != 'df_checkout_path'}
+    spare = {k: v for k, v in verify_runner('spare', enabled=False).items() if k != 'df_checkout_path'}
     return Project(
         root,
         {'alpha': 'pytest alpha-tests', 'beta': 'pytest beta-tests'},
         [],
         merge_verify_breadth='scoped',
         verify_env={'KEEP': '1'},
-        verify_runners=[_runner('box'), spare],
+        verify_runners=[verify_runner('box'), spare],
         **({'git': {'offline_lane_commands': [], 'persistent_merge_worktree': True}} if persistent_merge_worktree else {}),
     ).config()
 

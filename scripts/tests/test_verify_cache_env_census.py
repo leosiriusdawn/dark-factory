@@ -16,6 +16,7 @@ import pytest
 import verify_cache_env_census as census
 import verify_cache_env_census_remote as remote
 from _predicate_exit import EXIT_ERROR, EXIT_NOT_YET
+from env_census_roster import verify_runner
 from env_census_tree import Project, lane_entry, main_checkout
 from orchestrator.config import VerifyRunnerConfig
 from orchestrator.offline_lane_records import (
@@ -1094,11 +1095,7 @@ class TestRunCensus:
         assert setting.filer.calls == []
 
 
-def _runner(name: str, *, enabled: bool = True) -> dict[str, object]:
-    return {'name': name, 'ssh_host': name, 'git_remote': name, 'enabled': enabled, 'df_checkout_path': '/srv/df'}
-
-
-ROSTER = [_runner('box'), _runner('spare'), _runner('off', enabled=False)]
+ROSTER = [verify_runner('box'), verify_runner('spare'), verify_runner('off', enabled=False)]
 HOST_TEST = 'tests.test_h::test_h'
 HOST_FLAKE = 'tests.test_f::test_f'
 UNSETTLED = 'the host verify is red naming no failing test (lint): ruff found 3 errors'
@@ -1233,7 +1230,7 @@ class TestRunCensusHosts:
             'rack': remote.Unreached(remote.UnreachedCause.NOT_IN_POOL, 'the orchestrator pool does not list rack'),
         })
         setting = _hosts_census(
-            tmp_path, hosts, runners=[*ROSTER, _runner('rack')], previous_hosts={'spare': _result(taken_at=FRESH, switch=False)},
+            tmp_path, hosts, runners=[*ROSTER, verify_runner('rack')], previous_hosts={'spare': _result(taken_at=FRESH, switch=False)},
         )
         assert setting.run() == 0
         out = capsys.readouterr().out
@@ -1635,10 +1632,7 @@ class TestMain:
         assert json.loads(capsys.readouterr().out.splitlines()[-1])['verdict'] == 'pass'
 
     def test_check_requires_each_enabled_verify_runner(self, tmp_path: Path, capsys) -> None:
-        runners = [
-            {'name': 'laptop', 'ssh_host': 'laptop', 'git_remote': 'laptop', 'enabled': True, 'df_checkout_path': '/srv/df'},
-            {'name': 'spare', 'ssh_host': 'spare', 'git_remote': 'spare', 'enabled': False},
-        ]
+        runners = [verify_runner('laptop'), verify_runner('spare', enabled=False)]
         project = main_checkout(tmp_path, verify_runners=runners)
         census.CensusStore.of(project.root).write(_record(_result(taken_at=datetime.now(UTC) - timedelta(hours=1))))
         assert census.main(['--check', 'home-and-git', '--config', str(project.config_path)]) == 75
@@ -1654,7 +1648,7 @@ class TestMain:
         assert all(line.startswith('# ') for line in out.splitlines())
 
     def test_a_census_that_is_not_due_with_remote_hosts_exits_0(self, tmp_path: Path, capsys) -> None:
-        project = main_checkout(tmp_path, verify_runners=[_runner('box'), _runner('spare')])
+        project = main_checkout(tmp_path, verify_runners=[verify_runner('box'), verify_runner('spare')])
         census.CensusStore.of(project.root).write(_record(_result(taken_at=datetime.now(UTC) - timedelta(hours=1))))
         assert census.main(['--every-hours', '24', '--config', str(project.config_path)]) == 0
         out = capsys.readouterr().out
