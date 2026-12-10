@@ -62,6 +62,7 @@ from fused_memory.config.schema import (
     DEFAULT_CONFIG_PATH,
     FusedMemoryConfig,
     ProceduralTopicCluster,
+    ServerConfig,
 )
 from fused_memory.embedder.endpoint_probe import EmbedderEndpointProbe
 from fused_memory.embedder.status import embedder_identity_status
@@ -240,6 +241,7 @@ from fused_memory.server.near_duplicate_guard import (
     resolve_topic_cluster_autoseed_enabled,
     resolve_topic_guard_clusters,
 )
+from fused_memory.server.read_deadline import ReadDeadline
 from fused_memory.server.rejected_write_recording import record_rejected_write
 from fused_memory.server.resolve_prefix_route import (
     register_resolve_prefix_route,
@@ -256,6 +258,12 @@ from fused_memory.server.task_facts_reply import (
 )
 from fused_memory.server.tool_errors import mcp_tool_errors
 from fused_memory.server.topic_cluster_store import TopicClusterStore, seed_topic_cluster
+from fused_memory.server.topic_ordinal import (
+    TOPIC_ORDINAL_ACK_KEY,
+    TOPIC_ORDINAL_METADATA_KEY,
+    TopicOrdinalAllocator,
+    ordinal_topic,
+)
 from fused_memory.server.write_triage import (
     CANONICAL_ID_KEY,
     FAIL_OPEN_ESCALATION_ID_KEY,
@@ -318,6 +326,7 @@ from fused_memory.services.store_records import metadata_row_text
 from fused_memory.services.supersession_mark import mark_superseded
 from fused_memory.utils.clip_disclosure import truncation_fields
 from fused_memory.utils.mem0_content_keys import payload_without_text
+from fused_memory.utils.stage_trace import mark_stage
 from fused_memory.utils.validation import (
     PathShapedProjectIdError,
     canonicalize_project_id,
@@ -665,7 +674,9 @@ Conventions:
   allow_near_duplicate override, which is only for genuinely distinct content.
 - When a search result carries metadata.topic (a topic_anchored canonical is pinned first) and
   covers what you would write, write a peer stamped metadata={'topic': '<slug>'}, not a new
-  unstamped entry: unstamped re-emissions regrow the cluster.
+  unstamped entry: unstamped re-emissions regrow the cluster. add_memory numbers a topic peer
+  itself, stamping metadata.x_topic_ordinal and echoing it in the ack's topic_ordinal, so do
+  not self-number a peer in its text ("the fifth ..."); cite other peers by memory id.
 - Never write raw MCP envelope markup into a payload. EVERY tool rejects it in any string
   parameter. error_type=mcp_markup_detected carries a repaired_call: resubmit that verbatim
   rather than rewording. mcp_markup_unrepairable carries none: strip the fragment yourself
@@ -678,6 +689,13 @@ Conventions:
 - Task status transitions (done/blocked/cancelled/deferred) trigger targeted reconciliation.
   Tasks may carry memory_hints (search queries plus entity names): prefetch them with search
   and get_entity.
+- A bare "The operation timed out." is your MCP client's own deadline (60 s in Claude Code); you
+  got no reply. A deadline-bound read such as get_task answers first with
+  error_type=ReadDeadlineExceeded: the server is up, so retry after retry_after_s. After a bare
+  timeout, call get_wal_status (no I/O); if it answers, the server is up: retry a READ once. A
+  timed-out WRITE may still land: check (search, get_task) before retrying, unless it carried a
+  client_op_id (set_task_status, update_task, add_dependency, remove_dependency): repeat it with
+  the same client_op_id. Stop at a second bare timeout and report it; do not vary the arguments.
 
 Memory categories (primary store in parentheses):
 """
@@ -1499,10 +1517,14 @@ def create_mcp_server(
     id_resolver: IdResolver | None = None,
     markup_residue_spool: MarkupResidueSpool | None = None,
     embedder_probe: EmbedderEndpointProbe | None = None,
+    read_deadline: ReadDeadline | None = None,
 ) -> FastMCP:
     """Create and configure the FastMCP server with all tools."""
 
     mcp = FastMCP('Fused Memory', instructions=FUSED_MEMORY_INSTRUCTIONS)
+    _read_deadline = (
+        read_deadline if read_deadline is not None else ReadDeadline.from_config(ServerConfig())
+    )
 
     _resolver = per_use_id_resolver(memory_service, id_resolver)
     _taskmaster_configured = task_interceptor is not None
@@ -1583,6 +1605,8 @@ def create_mcp_server(
     # or between tests — the same reasoning
     # Mem0UpdateStormEscalator's per-instance state is built on.
     _triage_fail_open_counter = TriageFailOpenCounter()
+    # One per server for the same reason: its high-water must not bleed.
+    _topic_ordinals = TopicOrdinalAllocator()
 
     async def _file_triage_fail_open_storm(storm: dict, project_id: str) -> str | None:
         """File the fail-open storm escalation for every project in the window.
@@ -3637,6 +3661,17 @@ def create_mcp_server(
         ``search`` and ``get_memory_by_id`` return, briefings render as
         ``superseded by <id>``, and the ack's ``supersession`` key reports.
 
+        A write whose ``metadata.topic`` is a valid slug, with an explicit
+        category that reaches Mem0, is numbered by the server: it is stamped
+        ``metadata.x_topic_ordinal``, greater than every live member's stamped
+        ordinal and than the topic's live member count, so it is unique among
+        live members and increasing, with gaps allowed. The ack's
+        ``topic_ordinal`` is ``{'topic', 'ordinal', 'members_before'}``, or
+        ``{'topic', 'unavailable'}`` when the membership could not be read in
+        full, ``unavailable`` naming why (``read_failed``, ``not_a_list`` or
+        ``window_full``); the write lands either way. A caller-supplied
+        ``x_topic_ordinal`` is discarded, so do not number a peer yourself.
+
         Optionally DECLARE what the memory is about with `entities`. A
         declaration outranks the referents scanned out of the content, so it is
         how you correct a body whose prose names a task ambiguously or not at
@@ -4075,6 +4110,18 @@ def create_mcp_server(
             cleaned_meta.pop(TRIAGE_CONTESTED_METADATA_KEY, None)
             # Only services/supersession_mark.py::mark_superseded may write this.
             cleaned_meta.pop(SUPERSEDED_BY_METADATA_KEY, None)
+            # Only the topic_ordinal.py allocation below may write this.
+            cleaned_meta.pop(TOPIC_ORDINAL_METADATA_KEY, None)
+        ordinal_topic_slug = ordinal_topic(cleaned_meta, category=category, dual_write=dual_write)
+        topic_ordinal = (
+            None
+            if ordinal_topic_slug is None
+            else await _topic_ordinals.allocate(
+                memory_service, project_id=project_id, topic=ordinal_topic_slug,
+            )
+        )
+        if topic_ordinal is not None:
+            cleaned_meta = topic_ordinal.stamped(cleaned_meta)
         # An ATTACH outcome reroutes this same write into a child of the memory
         # it restates: same content, same category, same agent, plus the parent
         # link. It does NOT touch the canonical — triage issues no
@@ -4288,6 +4335,8 @@ def create_mcp_server(
             ack[UNVERIFIED_CLAIM_TAG] = _report_unverified_claims(
                 unverified_flag, agent_id, project_id,
             )
+        if topic_ordinal is not None:
+            ack[TOPIC_ORDINAL_ACK_KEY] = topic_ordinal.to_ack()
         if triage_decision is not None:
             # Purely ADDITIVE over the AddMemoryResponse: every existing caller
             # reads those fields and must keep working untouched.
@@ -9577,31 +9626,43 @@ def create_mcp_server(
         The response carries ``task_text_fp``, the fingerprint of its
         description+details: pass it to ``update_task`` as ``expected_text_fp``.
 
+        A read that does not finish within the server's read deadline is answered
+        with ``error_type`` ``ReadDeadlineExceeded``, carrying ``stage``,
+        ``elapsed_s``, ``loop_overshoot_s``, ``retry_safe`` and ``retry_after_s``.
+        The server is up, since it sent that reply, and the read is safe to retry
+        after ``retry_after_s``.
+
         Args:
             id: Task ID (e.g., "15", "15.2")
             project_root: Absolute path to project root
             tag: Tag context (optional)
         """
-        _normalized = _normalize_project_root(project_root)
-        if isinstance(_normalized, dict):
-            return _normalized
-        project_root = _normalized
-        result = await task_interceptor.get_task(task_id=id, project_root=project_root, tag=tag)
-        if isinstance(result, dict) and 'error' not in result:
-            pid = resolve_project_id(project_root)
-            # Shallow copy to avoid mutating a potentially shared/cached interceptor dict.
-            result = {
-                **result,
-                'project_id': pid,
-                'project_root': project_root,
-                TASK_TEXT_FP_KEY: text_fp_of(result),
-            }
-            await _log_read(
-                'get_task',
-                project_id=pid,
-                result_summary={'project_id': pid, 'task_id': id},
-            )
-        return result
+        async with _read_deadline.scope('get_task'):
+            with mark_stage('resolve_project_root'):
+                _normalized = await asyncio.to_thread(_normalize_project_root, project_root)
+            if isinstance(_normalized, dict):
+                return _normalized
+            project_root = _normalized
+            with mark_stage('task_store'):
+                result = await task_interceptor.get_task(
+                    task_id=id, project_root=project_root, tag=tag,
+                )
+            if isinstance(result, dict) and 'error' not in result:
+                pid = resolve_project_id(project_root)
+                # Shallow copy to avoid mutating a potentially shared/cached interceptor dict.
+                result = {
+                    **result,
+                    'project_id': pid,
+                    'project_root': project_root,
+                    TASK_TEXT_FP_KEY: text_fp_of(result),
+                }
+                with mark_stage('journal_log'):
+                    await _log_read(
+                        'get_task',
+                        project_id=pid,
+                        result_summary={'project_id': pid, 'task_id': id},
+                    )
+            return result
 
     @mcp.tool()
     @mcp_tool_errors()

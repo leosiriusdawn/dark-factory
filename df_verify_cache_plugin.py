@@ -37,11 +37,13 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 import df_pytest_interception as interception
+import df_test_observer
 
 if TYPE_CHECKING:
     import coverage
 
 RECORD_ENV = 'DF_VERIFY_CACHE_RECORD'
+OBSERVE_ENV = 'DF_VERIFY_CACHE_OBSERVE'
 RECORD_DIR_ENV = 'DF_VERIFY_CACHE_RECORD_DIR'
 ENFORCE_ENV = 'DF_VERIFY_CACHE_ENFORCE_REPO_STATE'
 ROLE_ENV = 'DF_VERIFY_ROLE'
@@ -54,11 +56,12 @@ SHARD_FORMAT = 2
 REPO_ROOT = Path(__file__).resolve().parent
 
 #: The plugin's own environment contract, hidden from every test so its child
-#: processes neither record, enforce nor replay; DF_VERIFY_ROLE is verify's, not ours.
-_SESSION_ONLY_ENV = (RECORD_ENV, RECORD_DIR_ENV, ENFORCE_ENV, COVERAGE_ENV, REPLAY_ENV)
+#: processes neither record, enforce, replay nor observe; DF_VERIFY_ROLE is verify's, not ours.
+_SESSION_ONLY_ENV = (RECORD_ENV, RECORD_DIR_ENV, ENFORCE_ENV, COVERAGE_ENV, REPLAY_ENV, OBSERVE_ENV)
 
 PLUGIN_NAME = 'df-verify-cache'
 REPLAY_PLUGIN_NAME = 'df-verify-cache-replay'
+_SESSION_ENV_HIDER_NAME = 'df-verify-cache-session-env-hidden'
 #: The config.workeroutput key an xdist worker hands its replayed nodeids to the controller under.
 _WORKER_REPLAYED = 'df_verify_cache_replayed'
 _MARKER_LINE = (
@@ -159,14 +162,16 @@ class Access:
 @dataclass(frozen=True)
 class Modes:
     """What the environment asks of this session: record into *record_dir*,
-    enforce, replay the manifest at *replay*, or none of these."""
+    enforce, replay the manifest at *replay*, trace the functions each test runs
+    (*observe_tests*), or none of these."""
 
     record_dir: Path | None
     enforce: bool
     replay: Path | None
+    observe_tests: bool = False
 
     @property
-    def observes(self) -> bool:
+    def records_or_enforces(self) -> bool:
         return self.record_dir is not None or self.enforce
 
 
@@ -271,23 +276,44 @@ def modes_from_environ(environ: Mapping[str, str]) -> Modes:
     """The session's modes; a malformed variable is a usage error naming it."""
     record = _switch(environ, RECORD_ENV)
     enforce = _switch(environ, ENFORCE_ENV) and environ.get(ROLE_ENV) == 'task'
-    return Modes(_record_dir(environ) if record else None, enforce, _replay_manifest_path(environ))
+    return Modes(
+        _record_dir(environ) if record else None, enforce, _replay_manifest_path(environ),
+        observe_tests=_switch(environ, OBSERVE_ENV),
+    )
 
 
 def arm_verify_cache_plugin(config: pytest.Config) -> None:
     """Register the ``repo_state`` marker, the observer when the environment asks
-    to record or enforce, and the replayer when it names a replay manifest, from
-    every test root's ``pytest_configure``."""
+    to record or enforce, the function tracer when it asks to observe tests, and
+    the replayer when it names a replay manifest, from every test root's
+    ``pytest_configure``. A tracer that cannot start still hides the variables."""
     if config.pluginmanager.has_plugin(PLUGIN_NAME) or _MARKER_LINE in config.getini('markers'):
         return
     config.addinivalue_line('markers', _MARKER_LINE)
     modes = modes_from_environ(os.environ)
-    if modes.observes:
+    if modes.records_or_enforces:
         plugin = _VerifyCachePlugin(modes)
         config.pluginmanager.register(plugin, PLUGIN_NAME)
         config.add_cleanup(interception.listen(_OBSERVED_KINDS, plugin._on_call))
+    if modes.observe_tests or modes.replay is not None:
+        config.pluginmanager.register(_SessionEnvHidden(), _SESSION_ENV_HIDER_NAME)
+    if modes.observe_tests:
+        df_test_observer.arm(config, REPO_ROOT)
     if modes.replay is not None:
         config.pluginmanager.register(_ReplayPlugin(read_replay_manifest(modes.replay), config), REPLAY_PLUGIN_NAME)
+
+
+class _SessionEnvHidden:
+    """Hides _SESSION_ONLY_ENV from each item of a session that traces its tests or replays, so no child process
+    observes or replays; a recording or enforcing session's own plugin hides them itself."""
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_runtest_protocol(self, item: pytest.Item, nextitem: pytest.Item | None) -> Generator[None, object, object]:
+        hidden = _hide_session_env()
+        try:
+            return (yield)
+        finally:
+            os.environ.update(hidden)
 
 
 Classify = Callable[[ObservationScope], Access]
@@ -745,14 +771,6 @@ class _ReplayPlugin:
         if replayed:
             config.hook.pytest_deselected(items=replayed)
             items[:] = kept
-
-    @pytest.hookimpl(wrapper=True)
-    def pytest_runtest_protocol(self, item: pytest.Item, nextitem: pytest.Item | None) -> Generator[None, object, object]:
-        hidden = _hide_session_env()
-        try:
-            return (yield)
-        finally:
-            os.environ.update(hidden)
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
         if self._workeroutput is not None:

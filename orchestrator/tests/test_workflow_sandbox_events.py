@@ -28,6 +28,7 @@ from _write_set_helpers import make_write_set
 
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.invoke import AgentResult
+from orchestrator.agents.roles import JUDGE, MERGER, REVIEWER_COMPREHENSIVE
 from orchestrator.agents.write_set import WriteSet, sandbox_tool_env
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
@@ -313,6 +314,27 @@ async def _invoke_unconfined(workflow: TaskWorkflow, role, cwd: Path) -> AsyncMo
     return mock_cap_retry
 
 
+@pytest.mark.asyncio
+class TestInvokeEmitsSandboxAppliedForReadMostlyRoles:
+    """Task 3262: the architect, the comprehensive reviewer and the judge run
+    sandboxed, so one real ``_invoke`` of each emits exactly one
+    ``sandbox_applied`` event naming that role."""
+
+    @pytest.mark.parametrize(
+        'role', [ARCHITECT, REVIEWER_COMPREHENSIVE, JUDGE], ids=lambda r: r.name,
+    )
+    async def test_one_invoke_emits_one_sandbox_applied_event(self, tmp_path, role):
+        workflow, cwd = await _task42_workflow(tmp_path, metadata_files=['README'])
+        workflow.config.sandbox.enabled = True
+        store = EventStore(tmp_path / 'events.db', 'run')
+        workflow.event_store = store
+
+        await _invoke_unconfined(workflow, role, cwd)
+
+        events = store.fetch_events_by_type(EventType.sandbox_applied)
+        assert [(e['role'], e['task_id']) for e in events] == [(role.name, '42')]
+
+
 async def _declared_files_seen(
     tmp_path: Path, monkeypatch, *, role, plan: dict, metadata_files: list[str],
     write_set: WriteSet,
@@ -365,6 +387,21 @@ class TestInvokeForwardsDeclaredFiles:
         assert '42' in grant_logs[0]
         assert SIMPLE_TASK.name in grant_logs[0]
 
+    @pytest.mark.parametrize(
+        'role', [ARCHITECT, REVIEWER_COMPREHENSIVE, JUDGE], ids=lambda r: r.name,
+    )
+    async def test_a_read_only_role_gets_no_docs_only_main_grant(
+        self, tmp_path, monkeypatch, role,
+    ):
+        # The read-only sandboxed roles never commit to main, so a docs-only
+        # task's main-checkout rows are not theirs (task 3262).
+        seen = await _declared_files_seen(
+            tmp_path, monkeypatch, role=role,
+            plan={'files': ['docs/a.md']}, metadata_files=['docs/a.md'],
+            write_set=make_write_set(tmp_path),
+        )
+        assert seen == [None]
+
 
 async def _env_overrides_seen(
     tmp_path: Path, monkeypatch, role, *,
@@ -389,7 +426,11 @@ class TestInvokeRedirectsToolCaches:
     redirects as the base layer of its env, so a project override still wins
     and an unsandboxed role is left alone."""
 
-    @pytest.mark.parametrize('role', [IMPLEMENTER, SIMPLE_TASK], ids=lambda r: r.name)
+    @pytest.mark.parametrize(
+        'role',
+        [IMPLEMENTER, SIMPLE_TASK, ARCHITECT, REVIEWER_COMPREHENSIVE, JUDGE],
+        ids=lambda r: r.name,
+    )
     async def test_sandboxed_role_gets_the_tool_cache_redirect(
         self, tmp_path, monkeypatch, role,
     ):
@@ -399,9 +440,9 @@ class TestInvokeRedirectsToolCaches:
         assert sandbox_tool_env(write_set).items() <= env.items()
 
     async def test_unsandboxed_role_gets_no_redirect(self, tmp_path, monkeypatch):
-        assert not ARCHITECT.sandboxed
+        assert not MERGER.sandboxed
 
-        env, write_set = await _env_overrides_seen(tmp_path, monkeypatch, ARCHITECT)
+        env, write_set = await _env_overrides_seen(tmp_path, monkeypatch, MERGER)
 
         assert set(sandbox_tool_env(write_set)).isdisjoint(env or {})
 

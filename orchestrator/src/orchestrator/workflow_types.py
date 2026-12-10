@@ -1378,9 +1378,8 @@ class CancellationScope:
         this method and mask the in-flight ``WorkflowCancelled`` that
         ``supervise``'s ``finally`` is already unwinding (which would
         otherwise surface to ``run()`` as an arbitrary exception and have
-        the harness report BLOCKED instead of CANCELLED). This generalizes
-        ``_stop_claimant_heartbeat``'s own bespoke catch-and-log into one
-        uniform per-entry policy, keyed on the entry name — a genuine
+        the harness report BLOCKED instead of CANCELLED). It is one uniform
+        per-entry catch-and-log policy, keyed on the entry name — a genuine
         ``CancelledError`` raised by an entry itself is deliberately NOT
         caught: it stops the remaining entries and propagates.
         """

@@ -23,7 +23,9 @@ test_merge_queue_train_attribution.py) with a real ``LandedOutbox`` on
 
 from __future__ import annotations
 
+import json
 import logging
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -243,6 +245,7 @@ class TestReconcileLandedOutboxRobustness:
             'already_done_pruned': 0,
             'skipped': 0,
             'stale_conflict': 0,
+            'pruned_stale_evidence': 0,
             # task 3057 — every disposition key is present at zero so a report
             # reader never has to distinguish "absent" from "none of these".
             'delivered_checks_withheld': 0,
@@ -356,7 +359,10 @@ class TestReconcileLandedOutboxRobustness:
 
 
 def _stale_evidence_mark_done(
-    *, evidence_commit: str = 'ADV', reopen_at: str = '2026-07-15T00:00:00+00:00',
+    *,
+    evidence_commit: str = 'ADV',
+    reopen_at: str = '2026-07-15T00:00:00+00:00',
+    evidence_committed_at: str = 'None',
 ):
     """AsyncMock side_effect: scheduler.mark_done always rejects as stale.
 
@@ -364,12 +370,17 @@ def _stale_evidence_mark_done(
     — same ``StaleEvidenceRejection`` shape, factored as a bare side_effect
     callable so each test assigns it directly onto its own fake scheduler's
     ``mark_done``.
+
+    *evidence_committed_at* defaults to ``'None'``, the gate's fail-closed
+    undated verdict, which proves nothing: the row is retained and the task
+    gated as ``'stale_conflict'``. A proven-stale verdict disposes of the row
+    instead; ``FreshnessGatedScheduler`` drives those cases.
     """
     async def _reject(task_id, *, kind, sha, note=None):
         raise StaleEvidenceRejection(
             task_id=task_id,
             evidence_commit=evidence_commit,
-            evidence_committed_at='2026-07-10T00:00:00+00:00',
+            evidence_committed_at=evidence_committed_at,
             reopen_at=reopen_at,
             agent_id='claude-recon-x',
             raw="success=False payload={'error': 'done_evidence_stale'}",
@@ -528,6 +539,191 @@ class TestReconcileLandedRowStaleEvidenceBareBackCompat:
         assert report['errors'] == 1
         assert report['marked_done'] == 0
         assert outbox.lookup('Z') is not None, 'row must be left unconsumed for retry'
+
+
+# ---------------------------------------------------------------------------
+# task 13178 — a row the gate PROVES stale is disposed of, never retried.
+#
+# Resolving the provenance_conflict L2 used to release the rc2 hold, so the
+# next pass re-sent the same refused write and filed a fresh L2
+# (esc-11739-3 -> esc-11739-6). The surviving row also kept the reopened
+# task gated, so a reopened deterministic gate never re-fired.
+# ---------------------------------------------------------------------------
+
+_REOPEN_AT = datetime(2026, 12, 6, 21, 30, 29, tzinfo=UTC)
+_STALE_EVIDENCE_AT = datetime(2026, 12, 6, 20, 13, 5, tzinfo=UTC)
+_FRESH_EVIDENCE_AT = datetime(2026, 12, 7, 9, 0, 0, tzinfo=UTC)
+
+
+class FreshnessGatedScheduler:
+    """Models fused-memory's reopen-freshness gate on the RC-2 done-write.
+
+    ``mark_done`` is refused iff ``reopen_at`` is set and the evidence
+    commit's date is unknown (the gate's fail-closed verdict) or earlier
+    than ``reopen_at``; otherwise it completes the task.
+    """
+
+    def __init__(
+        self,
+        *,
+        status: str = 'pending',
+        reopen_at: datetime | None = _REOPEN_AT,
+        commit_dates: dict[str, datetime | None] | None = None,
+    ) -> None:
+        self.status = status
+        self.reopen_at = reopen_at
+        self.commit_dates = commit_dates if commit_dates is not None else {
+            'ADV': _STALE_EVIDENCE_AT, 'NEW': _FRESH_EVIDENCE_AT,
+        }
+        self.mark_done_calls: list[tuple[str, str]] = []
+        self.done_writes: list[tuple[str, str]] = []
+
+    async def get_status(self, task_id: str) -> str:
+        return self.status
+
+    async def mark_done(self, task_id, *, kind, sha, note=None) -> None:
+        self.mark_done_calls.append((task_id, sha))
+        date = self.commit_dates.get(sha)
+        if self.reopen_at is not None and (date is None or date < self.reopen_at):
+            raise StaleEvidenceRejection(
+                task_id=task_id,
+                evidence_commit=sha,
+                evidence_committed_at=str(date.isoformat() if date else None),
+                reopen_at=self.reopen_at.isoformat(),
+                agent_id='orchestrator',
+                raw="success=False payload={'error': 'done_evidence_stale'}",
+            )
+        self.done_writes.append((task_id, sha))
+        self.status = 'done'
+
+
+def _landed(advanced_sha: str) -> LandedRow:
+    return LandedRow(
+        task_id='Z', branch_tip_sha='tip', advanced_sha=advanced_sha, landed_at=1.0,
+    )
+
+
+def _conflicts(queue: EscalationQueue, **filters) -> list:
+    return [
+        e for e in queue.get_by_task('Z', **filters)
+        if e.category == 'provenance_conflict'
+    ]
+
+
+@pytest.mark.asyncio
+class TestProvenStaleRowIsDisposedNotRetried:
+    def _scene(self, tmp_path: Path, *, advanced_sha: str = 'ADV'):
+        outbox = LandedOutbox(tmp_path / 'landed_outbox.json')
+        outbox.record(_landed(advanced_sha))
+        queue = EscalationQueue(tmp_path / 'esc')
+        sink = ProvenanceConflictSink(escalation_queue=queue)
+        return outbox, queue, sink, FreshnessGatedScheduler()
+
+    async def test_resolving_the_l2_does_not_retry_the_write(
+        self, tmp_path: Path,
+    ) -> None:
+        outbox, queue, sink, scheduler = self._scene(tmp_path)
+        git_ops = _reconciler_git_ops(is_ancestor_result=True)
+
+        report = await reconcile_landed_outbox(
+            outbox, git_ops, scheduler, provenance_conflict_sink=sink,
+        )
+
+        assert report['pruned_stale_evidence'] == 1, report
+        assert outbox.lookup('Z') is None
+        pending = _conflicts(queue, status='pending')
+        assert len(pending) == 1, pending
+        assert json.loads(pending[0].detail)['gate_source'] == 'landed-reconcile-rc2'
+
+        queue.resolve(pending[0].id, 'operator arbitrated', resolution_class='actionable')
+        await reconcile_landed_outbox(
+            outbox, git_ops, scheduler, provenance_conflict_sink=sink,
+        )
+        await reconcile_landed_task(
+            'Z', git_ops=git_ops, scheduler=scheduler, outbox=outbox,
+            provenance_conflict_sink=sink,
+        )
+
+        assert len(scheduler.mark_done_calls) == 1, scheduler.mark_done_calls
+        assert _conflicts(queue, status='pending') == []
+        assert len(_conflicts(queue)) == 1, 'no provenance_conflict newly filed'
+
+    async def test_reopened_task_is_dispatchable_after_disposal(
+        self, tmp_path: Path,
+    ) -> None:
+        outbox, _queue, sink, scheduler = self._scene(tmp_path)
+        git_ops = _reconciler_git_ops(is_ancestor_result=True)
+
+        for _ in range(2):
+            gated = await reconcile_landed_task(
+                'Z', git_ops=git_ops, scheduler=scheduler, outbox=outbox,
+                provenance_conflict_sink=sink,
+            )
+            assert gated is False, 'a reopened task with disposed evidence must dispatch'
+
+        assert scheduler.mark_done_calls == [('Z', 'ADV')]
+
+    async def test_evidence_newer_than_reopen_still_completes(
+        self, tmp_path: Path,
+    ) -> None:
+        outbox, queue, sink, scheduler = self._scene(tmp_path, advanced_sha='NEW')
+        row = outbox.lookup('Z')
+        assert row is not None
+
+        disposition = await reconcile_landed_row(
+            row, git_ops=_reconciler_git_ops(is_ancestor_result=True),
+            scheduler=scheduler, outbox=outbox, main_sha='MAIN',
+            provenance_conflict_sink=sink,
+        )
+
+        assert disposition == 'marked_done'
+        assert scheduler.done_writes == [('Z', 'NEW')]
+        assert outbox.lookup('Z') is None
+        assert queue.get_by_task('Z') == []
+
+    async def test_fresh_relanding_completes_while_the_stale_l2_is_pending(
+        self, tmp_path: Path,
+    ) -> None:
+        outbox, queue, sink, scheduler = self._scene(tmp_path)
+        git_ops = _reconciler_git_ops(is_ancestor_result=True)
+        await reconcile_landed_outbox(
+            outbox, git_ops, scheduler, provenance_conflict_sink=sink,
+        )
+        assert len(_conflicts(queue, status='pending')) == 1
+
+        outbox.record(_landed('NEW'))
+        await reconcile_landed_task(
+            'Z', git_ops=git_ops, scheduler=scheduler, outbox=outbox,
+            provenance_conflict_sink=sink,
+        )
+
+        assert scheduler.mark_done_calls == [('Z', 'ADV'), ('Z', 'NEW')]
+        assert scheduler.status == 'done'
+        assert outbox.lookup('Z') is None
+        assert len(_conflicts(queue)) == 1
+
+    async def test_unbound_queue_retains_the_row_until_the_l2_is_durable(
+        self, tmp_path: Path,
+    ) -> None:
+        outbox, queue, _bound, scheduler = self._scene(tmp_path)
+        sink = ProvenanceConflictSink(escalation_queue=None)
+        git_ops = _reconciler_git_ops(is_ancestor_result=True)
+
+        async def _reconcile() -> str:
+            row = outbox.lookup('Z')
+            assert row is not None
+            return await reconcile_landed_row(
+                row, git_ops=git_ops, scheduler=scheduler, outbox=outbox,
+                main_sha='MAIN', provenance_conflict_sink=sink,
+            )
+
+        assert await _reconcile() == 'stale_conflict'
+        assert outbox.lookup('Z') is not None
+
+        sink.escalation_queue = queue
+        assert await _reconcile() == 'pruned_stale_evidence'
+        assert outbox.lookup('Z') is None
+        assert len(_conflicts(queue, status='pending')) == 1
 
 
 # ---------------------------------------------------------------------------

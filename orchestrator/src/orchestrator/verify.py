@@ -13,6 +13,7 @@ import json
 import logging
 import math
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -99,6 +100,7 @@ from orchestrator.narrow_gate_class import (
     classify_docs_change,
 )
 from orchestrator.narrow_gate_plan import NarrowGateDecision
+from orchestrator.open_file_limit import current_open_file_limit
 from orchestrator.pytest_temp_root import private_pytest_temp_root
 from orchestrator.pytest_timeout_plugin import pytest_timeout_ruled_out
 from orchestrator.relocated_scopes import relocated_scopes
@@ -184,6 +186,7 @@ from orchestrator.verify_command_resources import (
 )
 from orchestrator.verify_event_channel import VerifyEventChannel, allocate_verify_event_log_off_loop
 from orchestrator.verify_preprovision_coalescer import PreprovisionCoalescer
+from orchestrator.verify_selection import FLOOR_SELECTOR, TaskSelectionRecord
 
 logger = logging.getLogger(__name__)
 
@@ -3128,7 +3131,7 @@ def _require_launch_refusal_is_red(
 ) -> None:
     if cmd is None or rc == 0 or timed_out:
         raise ValueError(
-            f'leg {str(label)!r}: scope_launch_refused requires a red leg whose '
+            f'leg {str(label)!r}: launch_refused requires a red leg whose '
             'launch was attempted (cmd set, rc != 0, not timed out); '
             f'got cmd={cmd!r}, rc={rc}, timed_out={timed_out}'
         )
@@ -3137,18 +3140,18 @@ def _require_launch_refusal_is_red(
 def classify_leg(
     slot: LegSlot, rc: int, output: str, timed_out: bool, cmd: str | None, *,
     event_channel: VerifyEventChannel | None = None,
-    scope_launch_refused: bool = False,
+    launch_refused: bool = False,
 ) -> FailureCategory:
     """The ONE per-leg classifier. ``classify_failure`` answers what the tool's
     OUTPUT says (and the leg's *event_channel*, when present); this adds what
     only verify knows: the leg's slot, that verify interposed the shell, and
-    that verify's scope launcher refused to start the command
-    (*scope_launch_refused*, from ``ScopeLaunchRefused``). A refused leg is
-    ENV_TRANSIENT before any output is read: the output is the launcher's, not
-    the command's. Otherwise this rewrites only the UNKNOWN_TEST_FAILURE
-    fall-through, so every more specific diagnosis survives.
+    that the command never started (*launch_refused*, from ``LaunchRefused``).
+    A refused leg is ENV_TRANSIENT before any output is read: the output is the
+    launcher's or the spawn error's, not the command's. Otherwise this rewrites
+    only the UNKNOWN_TEST_FAILURE fall-through, so every more specific
+    diagnosis survives.
     """
-    if scope_launch_refused:
+    if launch_refused:
         _require_launch_refusal_is_red(slot, rc, timed_out, cmd)
         return FailureCategory.ENV_TRANSIENT
     tool = _tool_for_cmd(cmd)
@@ -3172,12 +3175,12 @@ def _classify_failing_legs(
     by_slot = {leg[0]: leg for leg in legs}
     _, test_rc, _, _, test_cmd, _, _ = by_slot[LegSlot.TEST]
     categories: dict[LegSlot, FailureCategory] = {}
-    for slot, rc, output, timed_out, cmd, event_channel, scope_launch_refused in by_slot.values():
+    for slot, rc, output, timed_out, cmd, event_channel, launch_refused in by_slot.values():
         if rc == 0:
             continue
         if (
             slot is LegSlot.TYPE
-            and not scope_launch_refused
+            and not launch_refused
             and _type_leg_read_partially_provisioned_venv(
                 rc, output, timed_out, cmd, test_rc=test_rc, test_cmd=test_cmd,
                 event_channel=event_channel,
@@ -3187,7 +3190,7 @@ def _classify_failing_legs(
         else:
             categories[slot] = classify_leg(
                 slot, rc, output, timed_out, cmd, event_channel=event_channel,
-                scope_launch_refused=scope_launch_refused,
+                launch_refused=launch_refused,
             )
     return categories
 
@@ -5372,9 +5375,9 @@ class CheckRun:
     # result, started_at and duration_secs are that attempt's first pass's
     # (the env-recovery retry, task 5624). LAST field, as above.
     carried_over: bool = False
-    # True when verify's scope launcher refused to start this leg's command
-    # (task 7339). LAST field, as above, and kept out of ``to_dict``.
-    scope_launch_refused: bool = False
+    # True when this leg's command never started: ``LaunchRefused`` (tasks
+    # 7339, 6329). LAST field, as above, and kept out of ``to_dict``.
+    launch_refused: bool = False
     # C4 (task 6355): shape and states at verify_command_resources.py::CommandResources.
     # None when no single command ran (skipped, or segmented: see segments[].resources).
     resources: 'CommandResources | None' = None
@@ -5385,7 +5388,7 @@ class CheckRun:
                 f'CheckRun {str(self.label)!r}: a check that never ran (cmd=None) '
                 'cannot be carried over'
             )
-        if self.scope_launch_refused:
+        if self.launch_refused:
             _require_launch_refusal_is_red(self.label, self.rc, self.timed_out, self.cmd)
 
     @classmethod
@@ -5552,7 +5555,7 @@ class VerifyAttempt:
         return _classify_failing_legs(
             (
                 slot, check.rc, check.output, check.timed_out, check.cmd,
-                check.event_channel, check.scope_launch_refused,
+                check.event_channel, check.launch_refused,
             )
             for slot, check in checks
         )
@@ -5820,6 +5823,11 @@ class VerifyResult:
     def plan_hash(self) -> str | None:
         """Identity of the plan this verdict ran (verify_evidence.py::plan_hash)."""
         return verify_evidence.plan_hash(self.plan)
+
+    @property
+    def task_selection(self) -> TaskSelectionRecord | None:
+        """What this verdict's plan selected per test file (verify_plan.py::task_selection_record)."""
+        return verify_plan.task_selection_record(self.plan, self.units, FLOOR_SELECTOR)
 
     @property
     def slot_wait_secs(self) -> float | None:
@@ -7169,10 +7177,12 @@ async def _discover_relocated_scopes(
     return relocated
 
 
-class ScopeLaunchRefused(NamedTuple):
-    """The triple ``_run_cmd`` returns when its systemd-run scope launcher exited
-    without exec'ing the command; *output* is the launcher's own. The leg never
-    started, so ``classify_leg`` makes it ENV_TRANSIENT."""
+class LaunchRefused(NamedTuple):
+    """The triple ``_run_cmd`` returns when the command never started: its
+    systemd-run scope launcher exited without exec'ing it, or opening its stream
+    log or its spawn raised an infra-class OSError (``_INFRA_ERRNOS``, e.g.
+    EMFILE) before any process existed. *output* is the launcher's own or the
+    launch error's, so ``classify_leg`` makes the leg ENV_TRANSIENT."""
 
     rc: int
     output: str
@@ -7183,8 +7193,19 @@ def _exited_outcome(
     rc: int, output: str, handshake: ScopeLaunchHandshake | None,
 ) -> tuple[int, str, bool]:
     if rc != 0 and handshake is not None and handshake.launcher_exited_before_exec():
-        return ScopeLaunchRefused(rc, output)
+        return LaunchRefused(rc, output)
     return rc, output, False
+
+
+def _failed_outcome(cmd: str, exc: Exception, *, spawned: bool) -> tuple[int, str, bool]:
+    output = f'Command failed: {exc}'
+    if spawned or not _is_infra_oserror(exc):
+        return 1, output, False
+    logger.warning(
+        'verify command %r never started: its launch raised %s (open-file limit %s)',
+        cmd, exc, current_open_file_limit(),
+    )
+    return LaunchRefused(1, output)
 
 
 def _launch_scope_unit(use_cgroup_scope: bool, scope_tag: str | None) -> str | None:
@@ -7222,8 +7243,10 @@ async def _run_cmd(
 ) -> tuple[int, str, bool]:
     """Run a shell command, return (returncode, combined output, timed_out).
 
-    The triple is a ``ScopeLaunchRefused`` when the scope launcher exited
-    without ever starting the command (``scope_launch_handshake.py``).
+    The triple is a ``LaunchRefused`` when the command never started: its
+    scope launcher exited without exec'ing it (``scope_launch_handshake.py``),
+    or opening its stream log or its spawn raised an infra-class OSError
+    (``_INFRA_ERRNOS``) before any process existed.
 
     A scoped command with a *capture* records its C4 resources
     (``orchestrator/src/orchestrator/verify_command_resources.py``).
@@ -7252,12 +7275,13 @@ async def _run_cmd(
     project slice, and None omits it. Each *memory_properties* entry is added as
     ``-p <entry>``; the default ``()`` adds none.
 
-    When *log_path* is provided, subprocess output is streamed (read in 4 KiB
-    chunks and flushed) to that file as it arrives, so a timeout-killed child
-    leaves the partial buffer on disk instead of producing a 0-byte file.  The
-    accumulated buffer is also returned via the second tuple slot, identical
-    to the legacy ``proc.communicate()`` contract.  When *log_path* is None
-    no file is created.
+    When *log_path* is provided, it is opened before the spawn and subprocess
+    output is streamed (read in 4 KiB chunks and flushed) to that file as it
+    arrives, so a timeout-killed child leaves the partial buffer on disk
+    instead of producing a 0-byte file.  The accumulated buffer is also
+    returned via the second tuple slot, identical to the legacy
+    ``proc.communicate()`` contract.  When *log_path* is None no file is
+    created.
 
     When *clock_stop* is provided AND *log_path* is not None, the streamed
     path uses a marker-aware state machine instead of the single
@@ -7341,60 +7365,62 @@ async def _run_cmd(
     launched_at = clock()
     wall_deadline = launched_at + timeout
     try:
-        if scope_unit is not None:
-            # Launch inside a transient --user scope (its own cgroup) so a
-            # timeout/cancel can reap the WHOLE subtree by cgroup.  --scope runs
-            # bash as a direct child of systemd-run, inheriting our cwd/env and
-            # forwarding stdio to our pipe; --collect auto-removes the scope when
-            # it exits (no unit leak on the normal-completion path).
-            handshake = ScopeLaunchHandshake()
-            if capture is not None:
-                capture.launched(scope_unit)
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    *_scope_launch_argv(scope_unit, slice_name, cpu_weight, memory_properties),
-                    '/bin/bash', '-c',
-                    handshake.payload(cmd if capture is None else capture.wrap(cmd)),
+        # The log opens before the spawn, so a refused open finds no process: a
+        # launch refusal.  Leaving the ``with`` closes it even when
+        # wait_for/CancelledError unwinds the try, and before the except arms
+        # run, so a failing close (a write that hit ENOSPC) is the leg's failure.
+        with contextlib.ExitStack() as log_closer:
+            log_fh = None if log_path is None else log_closer.enter_context(open(log_path, 'wb'))
+            if scope_unit is not None:
+                # Launch inside a transient --user scope (its own cgroup) so a
+                # timeout/cancel can reap the WHOLE subtree by cgroup.  --scope runs
+                # bash as a direct child of systemd-run, inheriting our cwd/env and
+                # forwarding stdio to our pipe; --collect auto-removes the scope when
+                # it exits (no unit leak on the normal-completion path).
+                handshake = ScopeLaunchHandshake()
+                if capture is not None:
+                    capture.launched(scope_unit)
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        *_scope_launch_argv(scope_unit, slice_name, cpu_weight, memory_properties),
+                        '/bin/bash', '-c',
+                        handshake.payload(cmd if capture is None else capture.wrap(cmd)),
+                        cwd=str(cwd),
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.STDOUT,
+                        env=subprocess_env,
+                        start_new_session=True,
+                        pass_fds=handshake.pass_fds,
+                    )
+                finally:
+                    handshake.release_writer()
+                if capture is not None:
+                    watcher = asyncio.create_task(
+                        watch_relocations(proc, launched_in=scope_unit, capture=capture)
+                    )
+            else:
+                proc = await asyncio.create_subprocess_shell(
+                    cmd,
                     cwd=str(cwd),
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
+                    executable='/bin/bash',
                     env=subprocess_env,
                     start_new_session=True,
-                    pass_fds=handshake.pass_fds,
                 )
-            finally:
-                handshake.release_writer()
-            if capture is not None:
-                watcher = asyncio.create_task(
-                    watch_relocations(proc, launched_in=scope_unit, capture=capture)
+            # Capture pgid at spawn; start_new_session guarantees pgid == pid.
+            pgid = proc.pid
+
+            if log_fh is None:
+                stdout, _ = await asyncio.wait_for(
+                    proc.communicate(), timeout=wall_deadline - clock(),
                 )
-        else:
-            proc = await asyncio.create_subprocess_shell(
-                cmd,
-                cwd=str(cwd),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                executable='/bin/bash',
-                env=subprocess_env,
-                start_new_session=True,
-            )
-        # Capture pgid at spawn; start_new_session guarantees pgid == pid.
-        pgid = proc.pid
+                rc = proc.returncode if proc.returncode is not None else 1
+                return _exited_outcome(rc, stdout.decode(errors='replace'), handshake)
 
-        if log_path is None:
-            stdout, _ = await asyncio.wait_for(
-                proc.communicate(), timeout=wall_deadline - clock(),
-            )
-            rc = proc.returncode if proc.returncode is not None else 1
-            return _exited_outcome(rc, stdout.decode(errors='replace'), handshake)
-
-        # Streamed path: chunked read + per-chunk flush so the kill on timeout
-        # cannot strand the partial output in kernel buffers.  The ``with``
-        # block guarantees the FD closes even when wait_for/CancelledError
-        # unwinds through the outer try; the close happens before the except
-        # handler runs, which is exactly what we want.
-        buf = bytearray()
-        with open(log_path, 'wb') as log_fh:
+            # Streamed path: chunked read + per-chunk flush so the kill on timeout
+            # cannot strand the partial output in kernel buffers.
+            buf = bytearray()
             assert proc.stdout is not None
             if clock_stop is None:
                 # ── Legacy streamed path (unchanged) ────────────────────────
@@ -7555,7 +7581,7 @@ async def _run_cmd(
         raise
     except Exception as e:
         await _reap_command_subtree(proc, pgid, scope_unit, capture)
-        return 1, f'Command failed: {e}', False
+        return _failed_outcome(cmd, e, spawned=proc is not None)
     finally:
         if handshake is not None:
             handshake.close()
@@ -7567,11 +7593,11 @@ async def _run_cmd(
 _CHAIN_BUDGET_EXHAUSTED = 'chain wall-clock budget exhausted before this segment started'
 
 
-def _segments_red_only_from_scope_launch_refusal(segments: list[dict]) -> bool:
-    """Whether a segmented leg's every red is a refused scope launch: at least
-    one segment refused, and every other segment passed."""
-    return any(seg['scope_launch_refused'] for seg in segments) and all(
-        seg['scope_launch_refused'] or seg['status'] == 'passed' for seg in segments
+def _segments_red_only_from_launch_refusal(segments: list[dict]) -> bool:
+    """Whether a segmented leg's every red is a refused launch: at least one
+    segment refused, and every other segment passed."""
+    return any(seg['launch_refused'] for seg in segments) and all(
+        seg['launch_refused'] or seg['status'] == 'passed' for seg in segments
     )
 
 
@@ -7614,8 +7640,8 @@ async def _run_segmented(
       the return statement.
     * ``segments`` is one flat JSON-native dict per segment
       (index/label/cwd/cmd/status/rc/timed_out/duration_secs/skip_reason/
-      scope_launch_refused, the last True when *run_one* returned a
-      ``ScopeLaunchRefused``; ``run_verification`` adds each segment's ``xdist`` at its call site),
+      launch_refused, the last True when *run_one* returned a
+      ``LaunchRefused``; ``run_verification`` adds each segment's ``xdist`` at its call site),
       which rides on ``CheckRun.segments`` into the persisted
       ``.task/verify/attempt-N[.<prefix>].summary.json`` (via ``to_dict`` ->
       ``_build_summary_payload``'s per-command entries) and into the aggregated
@@ -7662,7 +7688,7 @@ async def _run_segmented(
                 'timed_out': False,
                 'duration_secs': 0.0,
                 'skip_reason': _CHAIN_BUDGET_EXHAUSTED,
-                'scope_launch_refused': False,
+                'launch_refused': False,
             })
             blocks.append(_segment_output_block(results[-1], len(segments), ''))
             continue
@@ -7711,7 +7737,7 @@ async def _run_segmented(
             'timed_out': seg_timed_out,
             'duration_secs': duration,
             'skip_reason': None,
-            'scope_launch_refused': isinstance(result, ScopeLaunchRefused),
+            'launch_refused': isinstance(result, LaunchRefused),
         })
         blocks.append(_segment_output_block(results[-1], len(segments), out))
 
@@ -9061,7 +9087,7 @@ async def run_verification(
                     }
                     for seg in segment_dicts
                 ]
-                scope_launch_refused = _segments_red_only_from_scope_launch_refusal(
+                launch_refused = _segments_red_only_from_launch_refusal(
                     segment_dicts,
                 )
                 resources = None
@@ -9083,7 +9109,7 @@ async def run_verification(
                     capture, label=label, segment=None, started_at=started_at,
                 )
                 rc, out, timed_out_flag = outcome
-                scope_launch_refused = isinstance(outcome, ScopeLaunchRefused)
+                launch_refused = isinstance(outcome, LaunchRefused)
             # Both branches converge here, still INSIDE the slot and one
             # statement after the command returned. The clock and the load
             # window close at the SAME instant, so `duration_secs` and
@@ -9205,7 +9231,7 @@ async def run_verification(
                 grant, slot_taken=slot_taken, released=slot_released,
                 rc=rc, timed_out=timed_out_flag,
             ),
-            scope_launch_refused=scope_launch_refused,
+            launch_refused=launch_refused,
             resources=resources,
         )
 
@@ -10004,21 +10030,31 @@ def _worktree_reader(
     return _read
 
 
-def _worktree_pkg_test_lister(worktree: Path) -> Callable[[str], list[str]]:
-    """Build a ``verify_plan`` ``list_pkg_tests`` seam bound to *worktree*.
+def worktree_py_lister(worktree: Path) -> Callable[[str], list[str]]:
+    """Build ``derive_verify_plan``'s ``list_py_under`` seam bound to *worktree*.
 
-    Maps a module prefix to every ``.py`` file under ``worktree/<pkg>/tests``
-    as worktree-relative POSIX paths. Which of them pytest can collect is the
-    consumer's decision, made in ``verify_plan``: the reverse-dependency
-    widening and ``derive_verify_plan``'s task-role whole-tree guard-family
-    enumeration.
+    Maps a worktree-root-relative path to the ``.py`` files at or under it, as
+    worktree-relative POSIX paths; a path that escapes the worktree
+    (``orchestrator/src/orchestrator/verify_plan.py::escapes_reader_root``)
+    maps to ``[]``. Which of them pytest can collect is the consumer's
+    decision, made in ``verify_plan``.
     """
-    def _list(pkg: str) -> list[str]:
-        tests_dir = worktree / pkg / 'tests'
-        if not tests_dir.is_dir():
+    def _list(path: str) -> list[str]:
+        if verify_plan.escapes_reader_root(posixpath.normpath(path)):
             return []
-        return [p.relative_to(worktree).as_posix() for p in tests_dir.rglob('*.py')]
+        target = worktree / path
+        if target.is_file():
+            return [posixpath.normpath(path)] if path.endswith('.py') else []
+        if not target.is_dir():
+            return []
+        return [p.relative_to(worktree).as_posix() for p in target.rglob('*.py')]
     return _list
+
+
+def _worktree_pkg_test_lister(worktree: Path) -> Callable[[str], list[str]]:
+    """Build ``reverse_dependent_test_targets``' ``list_pkg_tests`` seam: a module prefix to the ``.py`` files under ``worktree/<pkg>/tests``."""
+    py_under = worktree_py_lister(worktree)
+    return lambda pkg: py_under(f'{pkg}/tests')
 
 
 # A PlannedRun renders into its leg's ModuleConfig attribute,
@@ -10266,9 +10302,9 @@ def _executed_fallback_plan(
     ``verify_plan.widen_fallback_for_marker_deselection`` proves the decision's
     file-scoped pytest run would collect zero items, the call site drops the
     file targets from the ModuleConfig that is about to EXECUTE; passing that
-    function's reason here rebuilds the pytest slot as
-    ``FULL_SUITE``/``scoped_targets=()`` (``PlannedRun``'s invariant) so the
-    record matches. Without it the plan would still read FILE_SCOPED to files
+    function's reason here rebuilds the pytest slot through
+    ``PlannedRun.widened_to_full_suite``, so both of ``PlannedRun``'s
+    invariants hold and the record matches. Without it the plan would still read FILE_SCOPED to files
     the executed command no longer names — the very intent-vs-execution gap
     this reconciliation exists to close.
 
@@ -10306,12 +10342,7 @@ def _executed_fallback_plan(
         )
         if pytest_reason is not None and attr == 'test_command':
             executed_runs.append(replace(
-                run,
-                module_prefix=fallback.prefix,
-                cmd=cmd,
-                scope_kind=verify_plan.ScopeKind.FULL_SUITE,
-                reason=pytest_reason,
-                scoped_targets=(),
+                run.widened_to_full_suite(pytest_reason), module_prefix=fallback.prefix, cmd=cmd,
             ))
             continue
         executed_runs.append(replace(run, module_prefix=fallback.prefix, cmd=cmd))
@@ -11147,7 +11178,7 @@ async def _run_scoped_verification_body(
                 plan = verify_plan.derive_verify_plan(
                     existing_files, module_configs, config,
                     _worktree_reader(worktree, cache=_content_cache), role=role,
-                    list_pkg_tests=_worktree_pkg_test_lister(worktree),
+                    list_py_under=worktree_py_lister(worktree),
                     screen=screen,
                 )
                 scoped = _executed_module_configs_from_plan(module_configs, plan)
@@ -13274,7 +13305,7 @@ async def _collect_only_rc(
     except Exception:
         logger.warning('node_id_collections: collecting %s in %s raised', target, tree, exc_info=True)
         return None
-    if isinstance(outcome, ScopeLaunchRefused) or outcome[2]:
+    if isinstance(outcome, LaunchRefused) or outcome[2]:
         return None
     return outcome[0]
 

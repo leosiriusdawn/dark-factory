@@ -27,6 +27,7 @@ from .measurement import (
     measured_call,
     require_answer_iff_measured,
 )
+from .outcome import EvalOutcome, is_excluded_outcome
 from .results import EvalResult
 from .scoring import quality_from_reviews
 from .snapshots import get_diff
@@ -36,7 +37,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-OUTCOME_PRIORITY = {'done': 3, 'blocked': 2, 'timeout': 1}
+OUTCOME_PRIORITY: Mapping[str, int] = {EvalOutcome.DONE: 3, EvalOutcome.BLOCKED: 2, EvalOutcome.TIMEOUT: 1}
 
 
 # ---------------------------------------------------------------------------
@@ -86,6 +87,8 @@ class ComparisonReport:
     ``wins_a``/``wins_b``/``ties`` count measured assessments only;
     ``unmeasured`` counts the assessments that did not measure. ``synthesis``
     is None when no assessment measured, so no synthesis was attempted.
+    ``avg_score_a``/``avg_score_b`` average over the same tasks, those sent to
+    the assessor; a no-contest task counts in neither.
     """
 
     group_a_name: str
@@ -142,8 +145,12 @@ def pick_best_result(results: list[EvalResult]) -> EvalResult | None:
     Priority: results with actual code changes first (gives the assessor
     something to compare), then composite_score, then outcome priority,
     then lines_changed (more work = more informative diff).
+
+    An excluded cell says nothing of its candidate, so it is never picked,
+    and a group holding only excluded cells is no contest.
     """
-    if not results:
+    measured = [r for r in results if not is_excluded_outcome(r.outcome)]
+    if not measured:
         return None
 
     def key(r: EvalResult) -> tuple[int, float, int, int]:
@@ -155,7 +162,7 @@ def pick_best_result(results: list[EvalResult]) -> EvalResult | None:
             r.metrics.get('lines_changed', 0),
         )
 
-    return max(results, key=key)
+    return max(measured, key=key)
 
 
 # ---------------------------------------------------------------------------
@@ -708,19 +715,16 @@ async def compare_models(
         best_a = pick_best_result(by_task[task_id]['a'])
         best_b = pick_best_result(by_task[task_id]['b'])
 
-        if best_a:
-            scores_a.append(best_a.metrics.get('composite_score', 0.0))
-        if best_b:
-            scores_b.append(best_b.metrics.get('composite_score', 0.0))
-
         if best_a is None or best_b is None:
             no_contest += 1
             missing = group_b_name if best_b is None else group_a_name
             logger.info(
-                'Skipping %s: %s has no results (no contest)', task_id, missing,
+                'Skipping %s: %s has no candidate-measuring results (no contest)', task_id, missing,
             )
             continue
 
+        scores_a.append(best_a.metrics.get('composite_score', 0.0))
+        scores_b.append(best_b.metrics.get('composite_score', 0.0))
         task = tasks.get(task_id, {'id': task_id, 'name': task_id})
         assessment = await _assess_task(
             task, best_a, best_b, group_a_name, group_b_name,

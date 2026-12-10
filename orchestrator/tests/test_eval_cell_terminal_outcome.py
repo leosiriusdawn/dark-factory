@@ -12,7 +12,6 @@ import asyncio
 import json
 import subprocess
 from pathlib import Path
-from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -26,9 +25,10 @@ from orchestrator.evals import runner
 from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.live_fixture import build_live_fixture
 from orchestrator.evals.metrics import EndpointKind
+from orchestrator.evals.outcome import EvalOutcome
 from orchestrator.evals.results import ResultStore
 from orchestrator.workflow import TaskWorkflow
-from orchestrator.workflow_types import TerminalReport
+from orchestrator.workflow_types import TerminalReport, WorkflowState
 
 pytestmark = pytest.mark.medium
 
@@ -44,16 +44,23 @@ _ENDPOINT = EvalConfig(
 
 
 class _ImplementerFails(AgentStub):
-    """Every role answers as AgentStub does, except the implementer, which *fail* answers."""
+    """Every role answers as AgentStub does, except the implementer.
 
-    def __init__(self, fail: Any) -> None:
+    Each implementer call gets the next of *answers*, the last one repeating:
+    an ``AgentResult`` is returned, a ``BaseException`` is raised.
+    """
+
+    def __init__(self, *answers: AgentResult | BaseException) -> None:
+        if not answers:
+            raise ValueError('_ImplementerFails needs at least one answer')
         super().__init__()
-        self._fail = fail
+        self._answers = list(answers)
 
     async def _implementer(self, cwd: Path) -> AgentResult:
-        if isinstance(self._fail, BaseException):
-            raise self._fail
-        return self._fail
+        answer = self._answers.pop(0) if len(self._answers) > 1 else self._answers[0]
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
 
 
 class _HangingImplementer(AgentStub):
@@ -138,7 +145,7 @@ async def test_spent_cap_patience_is_its_own_outcome(cell: _Cell) -> None:
 
     outcome = await cell.run(_NATIVE)
 
-    assert outcome == runner.CAP_PATIENCE_SPENT_OUTCOME
+    assert outcome is EvalOutcome.CAP_PATIENCE_SPENT
     assert cell.report.cap_patience_spent is True
 
 
@@ -153,8 +160,25 @@ async def test_an_endpoint_refusing_on_its_limit_is_a_provider_limit(
 
     outcome = await cell.run(_ENDPOINT)
 
-    assert outcome == runner.PROVIDER_LIMIT_OUTCOME
+    assert outcome is EvalOutcome.PROVIDER_LIMIT
     assert cell.report.cap_patience_spent is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('followup:5388:esc-5388-2-stale-api-error-status')
+async def test_a_429_superseded_by_a_retry_aborted_iteration_is_not_a_provider_limit(
+    cell: _Cell,
+) -> None:
+    cell.agents(_ImplementerFails(
+        AgentResult(success=False, output='', api_error_status=429),
+        AgentResult(success=False, output='', retry_aborted=True),
+    ))
+
+    outcome = await cell.run(_ENDPOINT)
+
+    assert outcome is EvalOutcome.BLOCKED
+    assert cell.report.blocked_from_phase is WorkflowState.EXECUTE
+    assert cell.report.api_error_status is None
 
 
 @pytest.mark.asyncio
@@ -163,7 +187,7 @@ async def test_a_plain_implementer_failure_stays_blocked(cell: _Cell) -> None:
 
     outcome = await cell.run(_NATIVE)
 
-    assert outcome == 'blocked'
+    assert outcome is EvalOutcome.BLOCKED
     assert cell.report.cap_patience_spent is False
 
 
@@ -173,7 +197,7 @@ async def test_a_clean_run_is_done(cell: _Cell) -> None:
 
     outcome = await cell.run(_NATIVE)
 
-    assert outcome == 'done'
+    assert outcome is EvalOutcome.DONE
     assert cell.report.cap_patience_spent is False
 
 
@@ -184,5 +208,5 @@ async def test_a_fired_ceiling_is_a_timeout(cell: _Cell) -> None:
 
     outcome = await cell.run(_NATIVE)
 
-    assert outcome == 'timeout'
+    assert outcome is EvalOutcome.TIMEOUT
     assert all(report.cap_patience_spent is False for report in cell.reports)

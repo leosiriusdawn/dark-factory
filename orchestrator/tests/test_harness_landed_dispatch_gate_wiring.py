@@ -242,6 +242,25 @@ class TestReconcileLandedOutboxSummaryVisibility:
 
         assert 'delivered_checks_withheld=3' in caplog.text
 
+    async def test_summary_includes_the_pruned_stale_evidence_count(
+        self, mock_orch_config, caplog,
+    ) -> None:
+        """Task 13178: a disposed-of proven-stale row is counted, not silent."""
+        h, _worker = _armed_harness(mock_orch_config)
+        report = {
+            'pruned_not_landed': 0, 'marked_done': 0, 'already_done_pruned': 0,
+            'skipped': 0, 'stale_conflict': 0, 'pruned_stale_evidence': 2,
+            'delivered_checks_withheld': 0, 'errors': 0,
+        }
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.harness'), patch(
+            'orchestrator.harness.reconcile_landed_outbox',
+            new=AsyncMock(return_value=report),
+        ):
+            await h._reconcile_landed_outbox()
+
+        assert 'pruned_stale_evidence=2' in caplog.text
+
     async def test_report_missing_the_new_key_still_logs(
         self, mock_orch_config, caplog,
     ) -> None:
@@ -260,3 +279,4 @@ class TestReconcileLandedOutboxSummaryVisibility:
             await h._reconcile_landed_outbox()
 
         assert 'delivered_checks_withheld=0' in caplog.text
+        assert 'pruned_stale_evidence=0' in caplog.text

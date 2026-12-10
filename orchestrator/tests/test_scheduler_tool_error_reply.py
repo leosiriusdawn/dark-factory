@@ -291,8 +291,9 @@ async def test_is_error_claimant_write_logs_one_rejection_warning(
     )
     scheduler = _scheduler(tmp_path, session)
 
-    await scheduler.set_task_claimant('42', heartbeat_at='2026-11-07T00:00:00+00:00')
+    landed = await scheduler.set_task_claimant('42', heartbeat_at='2026-11-07T00:00:00+00:00')
 
+    assert landed is False
     warnings = _scheduler_warnings(caplog)
     assert len(warnings) == 1
     message = warnings[0].getMessage()
@@ -308,8 +309,9 @@ async def test_json_rpc_error_claimant_clear_logs_one_rejection_warning(
     session = _ScriptedReplySession({'set_task_claimant': [JSONRPC_ERROR_BODY]})
     scheduler = _scheduler(tmp_path, session)
 
-    await scheduler.set_task_claimant('42', claimant_run_id=None, heartbeat_at=None)
+    landed = await scheduler.set_task_claimant('42', claimant_run_id=None, heartbeat_at=None)
 
+    assert landed is False
     warnings = _scheduler_warnings(caplog)
     assert len(warnings) == 1
     message = warnings[0].getMessage()
@@ -325,8 +327,9 @@ async def test_landed_claimant_write_logs_no_warning(
     session = _ScriptedReplySession({'set_task_claimant': [_clean({'id': '42'})]})
     scheduler = _scheduler(tmp_path, session)
 
-    await scheduler.set_task_claimant('42', heartbeat_at='2026-11-07T00:00:00+00:00')
+    landed = await scheduler.set_task_claimant('42', heartbeat_at='2026-11-07T00:00:00+00:00')
 
+    assert landed is True
     assert _scheduler_warnings(caplog) == []
 
 

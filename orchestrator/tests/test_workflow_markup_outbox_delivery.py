@@ -1,8 +1,8 @@
-"""TaskWorkflow._invoke's finally delivers the plan-tools markup outbox (task 7927).
+"""TaskWorkflow._invoke's finally delivers the markup outboxes (tasks 7927, 3262).
 
-A sandboxed invocation's plan-tools cannot write the main checkout's
-escalation queue, so it spools its markup escalation records under the task
-root. The unsandboxed orchestrator files them when the invocation ends, beside
+A sandboxed invocation's plan-tools and verdict-tools cannot write the main
+checkout's escalation queue, so each spools its markup escalation records under
+the task root. The unsandboxed orchestrator files them when the invocation ends, beside
 the transcript-archive producer hook and in the same shape: synchronous, run
 on cancellation, never masking the in-flight outcome.
 
@@ -33,9 +33,10 @@ from escalation.queue import EscalationQueue
 from shared.project_layout import escalation_queue_dir
 
 from orchestrator.agents.invoke import AgentResult
-from orchestrator.agents.roles import SIMPLE_TASK
+from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE, SIMPLE_TASK
 from orchestrator.artifacts import MARKUP_OUTBOX, TaskArtifacts
-from orchestrator.mcp import markup_outbox, plan_tools
+from orchestrator.mcp import markup_outbox, markup_sink, plan_tools, verdict_tools
+from orchestrator.workflow import compose_invocation_mcp_config
 
 pytestmark = pytest.mark.medium
 
@@ -52,17 +53,20 @@ async def invoke_simple_task(workflow, cwd: Path) -> AgentResult:
     return await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
 
 
-def outbox_of(workflow) -> markup_outbox.MarkupOutbox:
-    return markup_outbox.MarkupOutbox(
-        workflow.artifacts.artifact_path(MARKUP_OUTBOX), plan_tools.MARKUP_SINK_SPEC,
-    )
+def outbox_of(
+    workflow, spec: markup_sink.MarkupSinkSpec = plan_tools.MARKUP_SINK_SPEC,
+) -> markup_outbox.MarkupOutbox:
+    return markup_outbox.MarkupOutbox(workflow.artifacts.artifact_path(MARKUP_OUTBOX), spec)
 
 
-def spools_then(workflow, cwd: Path, then: Callable[[], AgentResult]):
-    """An invoke that spools one residue, as a sandboxed plan-tools would, then does *then*()."""
+def spools_then(
+    workflow, cwd: Path, then: Callable[[], AgentResult],
+    spec: markup_sink.MarkupSinkSpec = plan_tools.MARKUP_SINK_SPEC,
+):
+    """An invoke that spools one residue, as a sandboxed *spec* server would, then does *then*()."""
     async def _side_effect(**kwargs):
         sink = markup_outbox.outbox_escalation_sink(
-            outbox_of(workflow), worktree=cwd, subject_task_id=lambda: TASK_ID,
+            outbox_of(workflow, spec), worktree=cwd, subject_task_id=lambda: TASK_ID,
             loss_sink=LossRecorder(),
         )
         spooled = await sink(residue_record(LEAKED))
@@ -71,13 +75,17 @@ def spools_then(workflow, cwd: Path, then: Callable[[], AgentResult]):
     return _side_effect
 
 
-def queued_residue(git_repo: Path) -> list[Any]:
+def queued_residue(
+    git_repo: Path, spec: markup_sink.MarkupSinkSpec = plan_tools.MARKUP_SINK_SPEC,
+) -> list[Any]:
     queue = EscalationQueue(escalation_queue_dir(git_repo.resolve()))
-    return queue.get_by_task(plan_tools.MARKUP_SINK_SPEC.residue_anchor_task_id, status='pending')
+    return queue.get_by_task(spec.residue_anchor_task_id, status='pending')
 
 
-def outbox_entries(workflow) -> list[Path]:
-    records = outbox_of(workflow).records_dir
+def outbox_entries(
+    workflow, spec: markup_sink.MarkupSinkSpec = plan_tools.MARKUP_SINK_SPEC,
+) -> list[Path]:
+    records = outbox_of(workflow, spec).records_dir
     return sorted(records.glob('*.json')) if records.is_dir() else []
 
 
@@ -120,7 +128,7 @@ class TestTheInvocationDeliversItsOutbox:
         workflow, cwd = await workflow_with_artifacts(git_repo, git_ops, task_assignment)
 
         with patch(
-            'orchestrator.workflow.deliver_markup_outbox',
+            'orchestrator.workflow.deliver_plan_tools_markup_outbox',
             side_effect=RuntimeError('outbox boom'),
         ), patch(
             'orchestrator.workflow.invoke_with_cap_retry',
@@ -137,6 +145,7 @@ class TestTheInvocationDeliversItsOutbox:
         ]
         assert warning.levelno == logging.WARNING
         assert TASK_ID in warning.getMessage()
+        assert 'plan-tools' in warning.getMessage()
         assert isinstance(warning.exc_info[1], RuntimeError)
 
     async def test_an_invocation_that_spooled_nothing_touches_no_queue(
@@ -153,3 +162,85 @@ class TestTheInvocationDeliversItsOutbox:
 
         assert result.success is True
         assert not escalation_queue_dir(git_repo.resolve()).exists()
+
+    async def test_a_spooled_verdict_tools_residue_reaches_the_queue(
+        self, git_repo, git_ops, task_assignment,
+    ):
+        workflow, cwd = await workflow_with_artifacts(git_repo, git_ops, task_assignment)
+        spec = verdict_tools.MARKUP_SINK_SPEC
+
+        with patch(
+            'orchestrator.workflow.invoke_with_cap_retry',
+            new_callable=AsyncMock,
+            side_effect=spools_then(
+                workflow, cwd, lambda: AgentResult(success=True, output=''), spec,
+            ),
+        ):
+            await invoke_simple_task(workflow, cwd)
+
+        (filed,) = queued_residue(git_repo, spec)
+        assert filed.detail.endswith(LEAKED)
+        assert outbox_entries(workflow, spec) == []
+
+    async def test_a_failed_plan_tools_delivery_does_not_skip_verdict_tools(
+        self, git_repo, git_ops, task_assignment,
+    ):
+        workflow, cwd = await workflow_with_artifacts(git_repo, git_ops, task_assignment)
+        spec = verdict_tools.MARKUP_SINK_SPEC
+
+        with patch(
+            'orchestrator.workflow.deliver_plan_tools_markup_outbox',
+            side_effect=RuntimeError('plan-tools outbox boom'),
+        ), patch(
+            'orchestrator.workflow.invoke_with_cap_retry',
+            new_callable=AsyncMock,
+            side_effect=spools_then(
+                workflow, cwd, lambda: AgentResult(success=True, output=''), spec,
+            ),
+        ):
+            await invoke_simple_task(workflow, cwd)
+
+        assert len(queued_residue(git_repo, spec)) == 1
+
+    async def test_a_failed_verdict_tools_delivery_is_logged_as_verdict_tools(
+        self, git_repo, git_ops, task_assignment, caplog,
+    ):
+        workflow, cwd = await workflow_with_artifacts(git_repo, git_ops, task_assignment)
+
+        with patch(
+            'orchestrator.workflow.deliver_verdict_tools_markup_outbox',
+            side_effect=RuntimeError('verdict-tools outbox boom'),
+        ), patch(
+            'orchestrator.workflow.invoke_with_cap_retry',
+            new_callable=AsyncMock,
+            return_value=AgentResult(success=True, output=''),
+        ), caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
+            await invoke_simple_task(workflow, cwd)
+
+        (warning,) = [
+            r for r in caplog.records
+            if r.name == 'orchestrator.workflow' and 'markup outbox' in r.getMessage()
+        ]
+        assert 'verdict-tools' in warning.getMessage()
+        assert isinstance(warning.exc_info[1], RuntimeError)
+
+
+class TestASandboxedReviewerSpoolsItsMarkupRecords:
+    """A sandboxed reviewer's verdict-tools cannot write the main checkout's
+    escalation queue either, so it is launched with ``--markup-outbox`` too
+    (task 3262)."""
+
+    def verdict_tools_args(self, *, sandboxed: bool) -> list[str]:
+        config = compose_invocation_mcp_config(
+            REVIEWER_COMPREHENSIVE, mcp=None, escalation_url=None, cwd=Path('/base/wt'),
+            task_root=Path('/base/.task-meta/task-1'), strict_mcp_config=False,
+            sandboxed=sandboxed,
+        )
+        assert config is not None
+        return config['mcpServers']['verdict-tools']['args']
+
+    def test_a_sandboxed_invocation_launches_with_the_outbox(self):
+        assert self.verdict_tools_args(sandboxed=True).count('--markup-outbox') == 1
+
+    def test_an_unsandboxed_invocation_files_directly(self):
+        assert '--markup-outbox' not in self.verdict_tools_args(sandboxed=False)

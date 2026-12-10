@@ -85,11 +85,14 @@ pytestmark = pytest.mark.medium
 # shadow-eval precedes merge-worker, which is built with its coordinator as
 # the finalized sink, and shadow-settle comes last (task 5388). rejoin-wait,
 # always on, follows stranded-reconcile on its interval (task 10216).
+# claimant-lease follows merge-worker, so it stops before it and freezes the
+# claims of the merge requests still queued at shutdown (task 10941).
 _CANONICAL_ORDER = [
     'loop-stall-monitor',
     'escalation-server',
     'shadow-eval',
     'merge-worker',
+    'claimant-lease',
     'offline-lane',
     'orphan-l0-reaper',
     'terminal-status-watcher',

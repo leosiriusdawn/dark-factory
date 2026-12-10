@@ -51,6 +51,7 @@ from fused_memory.backends.task_backend_errors import (
 from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.candidate_key import compute_candidate_key
+from fused_memory.utils.stage_trace import StageTrace, stage_trace
 
 
 @pytest_asyncio.fixture
@@ -581,6 +582,66 @@ async def test_get_task_backend_unavailable_is_not_task_not_found_error(
     with pytest.raises(TaskmasterError) as exc:
         await backend.get_task('1', project_root=project_root)
     assert not isinstance(exc.value, TaskNotFoundError)
+
+
+@pytest.mark.asyncio
+async def test_get_task_marks_each_store_stage_into_the_active_trace(backend, project_root):
+    """Each await of a get_task is a named stage, so a read deadline can name where it stalled."""
+    dto = await backend.add_task(project_root=project_root, title='traced')
+    trace = StageTrace()
+    with stage_trace(trace):
+        await backend.get_task(dto['id'], project_root=project_root)
+    assert [name for name, _ in trace.completed()] == [
+        'task_store.connect',
+        'task_store.read_connection',
+        'task_store.read_row',
+        'task_store.read_dependencies',
+    ]
+    assert all(seconds >= 0 for _, seconds in trace.completed())
+
+
+@pytest.mark.asyncio
+async def test_a_get_task_cancelled_mid_bring_up_leaves_the_store_writable(
+    backend, project_root, monkeypatch,
+):
+    """A read deadline cancelling a cold get_task must not strand the store's write lock.
+
+    The stalled migration has an uncommitted write open, as the v2->v3 and v4->v5
+    backfills do. The cancellation is held, as a chained ReadDeadlineExceeded holds
+    it, so nothing finalizes a stranded connection early. The bring-up finishes
+    despite the cancel, so the retry finds it warm and migrates nothing again.
+    """
+    from fused_memory.backends import sqlite_task_backend as stb
+
+    real_migrate = stb._migrate
+    migrations = 0
+    stalled = asyncio.Event()
+    release = asyncio.Event()
+
+    async def migrate_stalled_mid_write(conn: aiosqlite.Connection, **kwargs: Any) -> None:
+        nonlocal migrations
+        migrations += 1
+        if migrations == 1:
+            await conn.execute('UPDATE tasks SET status = status')
+            stalled.set()
+            await release.wait()
+            await conn.commit()
+        await real_migrate(conn, **kwargs)
+
+    monkeypatch.setattr(stb, '_migrate', migrate_stalled_mid_write)
+    read = asyncio.create_task(backend.get_task('1', project_root=project_root))
+    await stalled.wait()
+    read.cancel()
+    with pytest.raises(asyncio.CancelledError) as held_cancellation:
+        await read
+    release.set()
+
+    dto = await backend.add_task(project_root=project_root, title='written after the cancelled read')
+    assert (await backend.get_task(dto['id'], project_root=project_root))['title'] == (
+        'written after the cancelled read'
+    )
+    assert migrations == 1
+    assert held_cancellation.value is not None
 
 
 @pytest.mark.asyncio

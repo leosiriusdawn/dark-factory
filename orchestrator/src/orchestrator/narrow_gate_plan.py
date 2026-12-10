@@ -164,7 +164,7 @@ def _pytest_run(
             mc.prefix, parse_config_command(mc.test_command), ScopeKind.FULL_SUITE,
             f'{label} behavioural artifact(s) {artifacts} touched — {mc.prefix} full suite consumes them',
         )
-    family = whole_tree_guard_family(mc.prefix, list_pkg_tests, worktree_reader)
+    family = whole_tree_guard_family((mc.prefix,), list_pkg_tests, worktree_reader)
     consumers = demand.test_files if demand else ()
     targets = tuple(sorted({*family, *consumers}))
     if not targets:

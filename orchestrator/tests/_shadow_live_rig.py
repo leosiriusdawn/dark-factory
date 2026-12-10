@@ -59,6 +59,7 @@ from shared.usage_gate import AccountState, UsageGate
 from orchestrator import shadow_wiring
 from orchestrator.agents.briefing import IMPLEMENTER_ACTIONS, BriefingAssembler
 from orchestrator.agents.invoke import AgentResult
+from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import (
     FusedMemoryConfig,
@@ -372,7 +373,8 @@ class LiveAgents(AgentStub):
 
     An implementer handed an eval worktree is a shadow one; while ``hold``
     is set it waits there until ``release``. Reviewers and the judge are
-    ``AgentStub``'s.
+    ``AgentStub``'s. Every answer to an eval worktree carries its role's
+    ``tokens_by_role`` usage, when it has one.
     """
 
     def __init__(self, plan: dict) -> None:
@@ -381,6 +383,7 @@ class LiveAgents(AgentStub):
         self.invocations: list[Invocation] = []
         self.implementer_calls: list[ImplementerCall] = []
         self.shadow_script: ShadowScript | None = None
+        self.tokens_by_role: dict[str, TokenUsage] = {}
         self._gate: asyncio.Event | None = None
         self._held: list[Path] = []
         self._held_changed = asyncio.Condition()
@@ -389,6 +392,17 @@ class LiveAgents(AgentStub):
         role = self._detect_role(kwargs['system_prompt'])
         cwd = Path(kwargs['cwd'])
         self.invocations.append(Invocation(role=role, cwd=cwd))
+        result = await self._answer(role, cwd, kwargs)
+        tokens = self.tokens_by_role.get(role)
+        if tokens is None or not is_eval_worktree_path(cwd):
+            return result
+        return dataclasses.replace(result, **dataclasses.asdict(tokens))
+
+    def shadow_invocations(self, role: str) -> int:
+        """How many invocations of *role* an eval worktree was handed."""
+        return sum(1 for inv in self.invocations if inv.role == role and is_eval_worktree_path(inv.cwd))
+
+    async def _answer(self, role: str, cwd: Path, kwargs: dict[str, Any]) -> AgentResult:
         if role == 'architect':
             return self._write_plan(cwd)
         if role != 'implementer':

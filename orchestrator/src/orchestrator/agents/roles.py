@@ -45,6 +45,7 @@ from orchestrator.agents.merge_conflict_guidance import STEWARD_MERGE_CONFLICT_R
 from orchestrator.agents.path_not_found_guidance import PATH_NOT_FOUND_GUIDANCE
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.agents.sandbox_git_guidance import SANDBOX_PICK_MARKER_GUIDANCE
+from orchestrator.grant_edits import CLOSE_UNCHANGED_TOOL
 from orchestrator.review_issue_contract import IssueSeverity, LocationKind
 
 # Maps each MCP-family name to the allowed_tools prefixes that "belong" to
@@ -128,6 +129,15 @@ class AgentRole:
         if not self.mcp_families or 'orchestrator' in self.mcp_families:
             return False
         return not self.mcp_grants_outside_families
+
+    @property
+    def edits_files(self) -> bool:
+        """Whether this role may edit files: it is not denied Edit.
+
+        The read-only roles (architect, the reviewers, judge) are, and their
+        prompts tell them so.
+        """
+        return 'Edit' not in self.disallowed_tools
 
     @property
     def plan_tools_grants(self) -> frozenset[str]:
@@ -474,6 +484,11 @@ _PLAN_STATUS_TOOLS = [
 _RECORD_STEP_DEVIATION = 'record_step_deviation'
 _PLAN_DEVIATION_TOOLS = [
     'mcp__plan-tools__' + _RECORD_STEP_DEVIATION,
+]
+
+# Implementer-only: an architect drops through drop_plan_file, and the debugger never receives grant steps.
+_GRANT_CLOSURE_TOOLS = [
+    'mcp__plan-tools__' + CLOSE_UNCHANGED_TOOL,
 ]
 
 # Only the writers whose sessions end at a scope-request boundary
@@ -1099,6 +1114,7 @@ ARCHITECT = AgentRole(
     default_budget=5.0,
     default_max_turns=50,
     mcp_families=frozenset({'orchestrator', 'plan_tools'}),
+    sandboxed=True,
 )
 
 
@@ -1150,7 +1166,7 @@ The workflow for each step is:
 IMPLEMENTER = AgentRole(
     name='implementer',
     system_prompt=_implementer_system_prompt(DEFECT_TEST_RULE),
-    allowed_tools=['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', *_ESCALATION_TOOLS, *_MEMORY_TOOLS, 'mcp__fused-memory__submit_task', *_PLAN_STATUS_TOOLS, *_PLAN_DEVIATION_TOOLS, *_SCOPE_REQUEST_TOOLS],
+    allowed_tools=['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', *_ESCALATION_TOOLS, *_MEMORY_TOOLS, 'mcp__fused-memory__submit_task', *_PLAN_STATUS_TOOLS, *_PLAN_DEVIATION_TOOLS, *_GRANT_CLOSURE_TOOLS, *_SCOPE_REQUEST_TOOLS],
     disallowed_tools=[*_NO_TASK_STATUS_WRITE],
     default_model='opus',
     default_budget=10.0,
@@ -1450,6 +1466,7 @@ def build_reviewer_role(
         default_budget=2.0,
         default_max_turns=30,
         mcp_families=frozenset({'verdict_tools'}),
+        sandboxed=True,
         prompt_spec=spec,
         prompt_harness_version=_REVIEWER_PROMPT_HARNESS_VERSIONS[briefing],
     )
@@ -1567,6 +1584,7 @@ verdict as prose or JSON — the tool call is how your verdict is recorded.
     # 'verdict_tools' is declared because of the submit_completion_verdict
     # grant above (PRD task β, task 2482).
     mcp_families=frozenset({'verdict_tools'}),
+    sandboxed=True,
 )
 
 

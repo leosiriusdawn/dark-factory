@@ -16,12 +16,15 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import logging
 import time
 from collections.abc import Awaitable, Callable, Collection, Coroutine, Mapping
 from pathlib import Path
 from typing import Any, Literal, Protocol, TypeVar
 
 from escalation.models import Escalation
+from shared.task_metadata_wire import coerce_task_metadata
+from shared.task_read import TaskFound
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
@@ -31,6 +34,8 @@ from orchestrator.merge_lane.types import DiskGuardOutcome, EscalationRecord, Me
 from orchestrator.unblock_types import BlockClass
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_cache.replay import CacheAccess
+
+logger = logging.getLogger('orchestrator.merge_lane')
 
 _T = TypeVar('_T')
 
@@ -193,6 +198,14 @@ class EscalationPort(Protocol):
         ...
 
 
+class TaskMetadataPort(Protocol):
+    """Where the worker reads a task's metadata at decision time (task 4324)."""
+
+    async def read(self, task_id: str, /) -> dict[str, Any]:
+        """A task's metadata as the task store holds it; ``{}`` whenever it cannot be read."""
+        ...
+
+
 class MergeFinalizedSink(Protocol):
     """Who hears how every request this lane merges settled (task 5388): the shadow coordinator.
 
@@ -346,3 +359,37 @@ class DiscardingEscalations:
 def escalation_port(queue: Any) -> EscalationPort:
     """The sink for a worker constructed with *queue*, which may be ``None``."""
     return DiscardingEscalations() if queue is None else ProductionEscalations(queue)
+
+
+@dataclasses.dataclass(frozen=True)
+class SchedulerTaskMetadata:
+    """``TaskMetadataPort`` on the harness scheduler's ``read_task``.
+
+    Fails open to ``{}`` exactly as
+    ``escalation/src/escalation/git_authority.py::task_metadata`` does, so a
+    task-store fault reads as "no metadata" and never as a confident answer.
+    """
+
+    scheduler: Any
+
+    async def read(self, task_id: str, /) -> dict[str, Any]:
+        try:
+            read = await self.scheduler.read_task(task_id)
+        except Exception as exc:
+            logger.warning('task metadata read for %s raised %s: %s', task_id, type(exc).__name__, exc)
+            return {}
+        if not isinstance(read, TaskFound):
+            return {}
+        return coerce_task_metadata(read.task.get('metadata')) or {}
+
+
+class NoTaskMetadata:
+    """``TaskMetadataPort`` for a worker wired without a scheduler: every task reads ``{}``."""
+
+    async def read(self, task_id: str, /) -> dict[str, Any]:
+        return {}
+
+
+def task_metadata_port(scheduler: Any) -> TaskMetadataPort:
+    """The metadata reader for a worker constructed with *scheduler*, which may be ``None``."""
+    return NoTaskMetadata() if scheduler is None else SchedulerTaskMetadata(scheduler)

@@ -180,10 +180,14 @@ def newest_content_mtime(root: Path) -> float | None:
     query without OS-level change notification (inotify) support.
     :class:`VerifyProgressWatch` invokes this at most once per
     ``INFLIGHT_VERIFY_PROGRESS_PROBE_SECS`` of an in-flight verify, only
-    while the cheaper CPU fingerprint is silent, so its cadence assumes this walk
-    stays cheap relative to the verify — i.e. the worktree's content tree
-    (build/test output, excluding ``.git``) has at most thousands, not
-    millions, of entries. A repo with a much larger generated tree should
+    while the cheaper CPU fingerprint is silent, and the verify walks once
+    more, unconditionally, to seed that watch as it starts (the off-loop
+    walk's wall-clock bound is stated at
+    orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._await_verdict).
+    That cadence assumes this walk stays cheap relative to the verify —
+    i.e. the worktree's content tree (build/test output, excluding
+    ``.git``) has at most thousands, not millions, of entries. A repo
+    with a much larger generated tree should
     widen the caller's probe interval accordingly.
 
     Args:

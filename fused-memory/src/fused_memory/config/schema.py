@@ -239,6 +239,23 @@ class ServerConfig(BaseModel):
             'thread_warn_threshold) — a tuned value takes effect at the next restart.'
         ),
     )
+    read_deadline_seconds: float = Field(
+        default=45.0,
+        gt=0,
+        description=(
+            'Server-side deadline on the deadline-bound read tools (today get_task; see '
+            'server/read_deadline.py). It sits below the Claude Code MCP client floor of '
+            '60 s (the CLI HTTP transport aborts after max(60000 ms, MCP_TOOL_TIMEOUT, '
+            'MCP_TIMEOUT)), so the server answers with a structured ReadDeadlineExceeded '
+            "before that client gives up with a bare 'The operation timed out.'. "
+            'Restart-only: server/main.py captures it when it calls create_mcp_server.'
+        ),
+    )
+    read_retry_after_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        description='The pause a ReadDeadlineExceeded reply advises before the read is retried.',
+    )
     recon_report_port: int = Field(
         default=8003,
         description='Second uvicorn port for the recon_report MCP namespace (PRD §12 OQ1)',

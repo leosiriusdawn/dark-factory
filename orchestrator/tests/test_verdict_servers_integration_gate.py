@@ -75,7 +75,7 @@ from shared.cli_invoke import (
 
 from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE
 from orchestrator.artifacts import TaskArtifacts
-from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, OrchestratorConfig, SandboxConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.mcp.verdict_tools import _envelope, _submit_review_verdict
 from orchestrator.merger_failure import CHECK_MERGE_STATUS_BEFORE_RETRY
@@ -115,6 +115,10 @@ def config(git_repo: Path) -> OrchestratorConfig:
             remote='origin',
             worktree_dir='.worktrees',
         ),
+        # The reviewer and judge drive real _invoke over a fake worktree with
+        # no linked-worktree gitdir file; these tests exercise the verdict
+        # servers, not sandboxing, so keep the sandbox off for hermeticity.
+        sandbox=SandboxConfig(enabled=False),
     )
 
 

@@ -37,6 +37,7 @@ from df_pytest_isolation import (
 from df_verify_cache_plugin import arm_verify_cache_plugin
 from shared.pytest_fake_clock import fake_clock as fake_clock
 from shared.pytest_secret_env import scrub_secret_env as scrub_secret_env
+from shared.pytest_timeout_delivery import arm_timeout_delivery
 
 
 def pytest_configure(config):
@@ -46,6 +47,7 @@ def pytest_configure(config):
     arm_cost_class_enforcement(config)
     arm_verify_cache_plugin(config)
     arm_leaked_drain_process_guard(config)
+    arm_timeout_delivery(config)
 
 
 # The stock 200ms deadline measures host load, not these pure-arithmetic properties (esc-5449-2).

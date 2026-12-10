@@ -214,14 +214,14 @@ class TestWorkflowInvocationErrors:
         assert MeasurementStage.WORKFLOW.value == 'workflow'
 
     def test_a_refused_claude_debugger_is_an_api_error_named_by_role(self):
-        failures = (FailedInvocation('debugger', 'claude', _refused_429()),)
+        failures = (FailedInvocation('debugger', 'claude', _refused_429(), invocation_index=0),)
 
         assert workflow_invocation_errors(failures) == [
             {'stage': 'workflow', 'cause': 'api_error', 'reason': 'debugger: HTTP 429'},
         ]
 
     def test_a_refused_zcode_debugger_is_an_api_error(self):
-        failures = (FailedInvocation('debugger', 'zcode', _refused_zcode_run()),)
+        failures = (FailedInvocation('debugger', 'zcode', _refused_zcode_run(), invocation_index=0),)
 
         records = workflow_invocation_errors(failures)
 
@@ -229,15 +229,15 @@ class TestWorkflowInvocationErrors:
 
     def test_an_ordinary_content_failure_is_no_record(self):
         content_failure = AgentResult(success=False, output='tests still failing')
-        failures = (FailedInvocation('debugger', 'claude', content_failure),)
+        failures = (FailedInvocation('debugger', 'claude', content_failure, invocation_index=0),)
 
         assert workflow_invocation_errors(failures) == []
 
     def test_records_keep_dispatch_order_and_drop_content_failures(self):
         failures = (
-            FailedInvocation('implementer', 'claude', _refused_429()),
-            FailedInvocation('debugger', 'claude', AgentResult(success=False, output='no')),
-            FailedInvocation('debugger', 'zcode', _refused_zcode_run()),
+            FailedInvocation('implementer', 'claude', _refused_429(), invocation_index=0),
+            FailedInvocation('debugger', 'claude', AgentResult(success=False, output='no'), invocation_index=1),
+            FailedInvocation('debugger', 'zcode', _refused_zcode_run(), invocation_index=2),
         )
 
         records = workflow_invocation_errors(failures)

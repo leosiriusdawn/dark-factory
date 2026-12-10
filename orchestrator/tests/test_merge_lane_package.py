@@ -39,6 +39,7 @@ from _merge_lane_fakes import (
 from _orch_helpers import make_placeholder_future, wait_responsive
 from _verify_cache_fixtures import TEST_CODE
 from df_pytest_child_env import workspace_child_env
+from shared.task_read import TaskAbsent, TaskFound, TaskRead, TaskReadFailed
 
 import orchestrator.merge_lane as merge_lane
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -56,7 +57,12 @@ from orchestrator.merge_lane import (
 )
 from orchestrator.merge_lane import ports as lane_ports
 from orchestrator.merge_lane.inflight_verify import resolve_dispatch_time_merge_base
-from orchestrator.merge_lane.ports import escalation_port
+from orchestrator.merge_lane.ports import (
+    NoTaskMetadata,
+    SchedulerTaskMetadata,
+    escalation_port,
+    task_metadata_port,
+)
 from orchestrator.merge_lane.worker import (
     PRODUCTION_CLOCK,
     PRODUCTION_VERIFIER,
@@ -238,6 +244,62 @@ def test_a_worker_without_a_queue_discards() -> None:
     assert DiscardingEscalations().file(_record()) is None
     assert isinstance(escalation_port(None), DiscardingEscalations)
     assert isinstance(escalation_port(_RecordingQueue()), ProductionEscalations)
+
+
+# ---------------------------------------------------------------------------
+# The task-metadata port (task 4324)
+# ---------------------------------------------------------------------------
+
+
+class _ScriptedScheduler:
+    """The one call the merge lane makes on a scheduler for task metadata."""
+
+    def __init__(self, answer: TaskRead | Exception) -> None:
+        self.answer = answer
+        self.asked: list[str] = []
+
+    async def read_task(self, task_id: str) -> TaskRead:
+        self.asked.append(task_id)
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+@pytest.mark.asyncio
+async def test_a_worker_without_a_scheduler_reads_no_metadata() -> None:
+    port = task_metadata_port(None)
+    assert isinstance(port, NoTaskMetadata)
+    assert await port.read('4324') == {}
+
+
+@pytest.mark.asyncio
+async def test_the_scheduler_port_reads_the_task_metadata_it_was_asked_for() -> None:
+    metadata = {'branch_base_sha': 'a' * 40}
+    scheduler = _ScriptedScheduler(TaskFound({'id': 4324, 'metadata': metadata}))
+    port = task_metadata_port(scheduler)
+    assert isinstance(port, SchedulerTaskMetadata)
+    assert await port.read('4324') == metadata
+    assert scheduler.asked == ['4324']
+
+
+@pytest.mark.asyncio
+async def test_the_scheduler_port_decodes_metadata_sent_as_a_json_object_string() -> None:
+    scheduler = _ScriptedScheduler(TaskFound({'metadata': '{"branch_base_sha": "bbb"}'}))
+    assert await task_metadata_port(scheduler).read('7') == {'branch_base_sha': 'bbb'}
+
+
+@pytest.mark.parametrize('answer', [
+    TaskFound({'metadata': 'not json'}),
+    TaskFound({'metadata': ['a', 'list']}),
+    TaskAbsent(),
+    TaskReadFailed('x'),
+    RuntimeError('fused-memory down'),
+], ids=['unreadable-string', 'non-object', 'absent', 'read-failed', 'raises'])
+@pytest.mark.asyncio
+async def test_the_scheduler_port_reads_empty_whenever_metadata_cannot_be_read(
+    answer: TaskRead | Exception,
+) -> None:
+    assert await task_metadata_port(_ScriptedScheduler(answer)).read('7') == {}
 
 
 # ---------------------------------------------------------------------------

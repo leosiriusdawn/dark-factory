@@ -13,7 +13,7 @@ import os
 import re
 import shutil
 import stat
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
@@ -431,6 +431,13 @@ def _thawed(value: Any) -> Any:
     return copy.deepcopy(value)
 
 
+def drops_not_redeclared(drops: object, declared: Collection[str]) -> list:
+    """The drop records of *drops* whose path *declared* does not re-declare; a non-sequence holds none."""
+    if not isinstance(drops, (list, tuple)):
+        return []
+    return [entry for entry in drops if not (isinstance(entry, Mapping) and entry.get('path') in declared)]
+
+
 def _is_step_list(value: object) -> bool:
     return isinstance(value, (list, tuple)) and all(isinstance(step, Mapping) for step in value)
 
@@ -557,8 +564,14 @@ class Plan:
         return self._with_markers(**markers)
 
     def with_files(self, files: list[str], *, owner: str, at: str) -> Plan:
-        """A files-only edit that keeps confirmation and makes *owner* own the plan."""
-        edited = self._with_body({'files': files})
+        """A files-only edit that keeps confirmation, makes *owner* own the plan, and forgets the drop record of any path it re-declares."""
+        changes: dict[str, Any] = {'files': files}
+        drops = self.body.get('dropped_files')
+        if isinstance(drops, (list, tuple)):
+            kept = drops_not_redeclared(drops, set(files))
+            if len(kept) < len(drops):
+                changes['dropped_files'] = _thawed(kept)
+        edited = self._with_body(changes)
         if self.lifecycle.owned_by(owner):
             return edited
         return edited._with_markers(session_id=owner, created_at=self.lifecycle.created_at or at)

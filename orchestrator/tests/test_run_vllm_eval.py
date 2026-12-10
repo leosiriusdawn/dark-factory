@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import types
+from enum import Enum, EnumType
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -71,6 +72,7 @@ from run_vllm_eval import (  # type: ignore[import-not-found]  # noqa: E402
     compute_exit_code,
     find_new_result_file,
     load_task_spec,
+    log_one_summary,
     parse_args,
     parse_result_file,
     preflight_baseline,
@@ -1944,6 +1946,18 @@ class TestPreflightBaseline:
 # ---------------------------------------------------------------------------
 
 
+_EXCLUDED_CELL_DEFECT = "followup:5388:esc-5388-2-eval-outcome-enum"
+_PLAIN_STATUS_ON_PYTHON_3_11_DEFECT = "review:13287:0555d0b48b4e"
+_ENUM_CONTAINS = EnumType.__contains__
+
+
+def _enum_containment_as_on_python_3_11(cls: EnumType, member: object) -> bool:
+    """``member in SomeEnum`` as Python 3.11 runs it: an operand that is not an Enum raises."""
+    if not isinstance(member, Enum):
+        raise TypeError(f"unsupported operand type(s) for 'in': '{type(member).__qualname__}' and 'EnumType'")
+    return _ENUM_CONTAINS(cls, member)
+
+
 def _make_summary(status: str, **overrides) -> EvalSummary:
     # dict[str, Any]: the literal below is heterogeneous (str/float/bool/Path),
     # so an inferred `dict[str, str | float | Path]` value type cannot be
@@ -2026,6 +2040,42 @@ class TestSummaryAndExit:
         out = capsys.readouterr().out
         assert "/var/tmp/dark-factory-evals/eval-cfg-df_task_12-x.log" in out
         assert "(stdout)" in out
+
+    @pytest.mark.defect(_EXCLUDED_CELL_DEFECT)
+    @pytest.mark.parametrize("status", ["cap_patience_spent", "provider_limit"])
+    def test_an_excluded_outcome_logs_as_excluded_not_crashed(self, capsys, status):
+        log_one_summary(_make_summary(status))
+
+        out = capsys.readouterr().out
+        assert "EVAL EXCLUDED" in out
+        assert f"outcome={status}" in out
+        assert "EVAL CRASHED" not in out
+        assert "error=None" not in out
+
+    @pytest.mark.defect(_EXCLUDED_CELL_DEFECT)
+    def test_any_other_recorded_outcome_logs_as_failed(self, capsys):
+        log_one_summary(_make_summary("cancelled"))
+
+        out = capsys.readouterr().out
+        assert "EVAL FAILED" in out
+        assert "outcome=cancelled" in out
+        assert "EVAL CRASHED" not in out
+
+    def test_a_launcher_status_without_an_outcome_logs_as_crashed(self, capsys):
+        log_one_summary(_make_summary("crashed", outcome=None, error="boom"))
+
+        out = capsys.readouterr().out
+        assert "EVAL CRASHED" in out
+        assert "error=boom" in out
+
+    @pytest.mark.defect(_PLAIN_STATUS_ON_PYTHON_3_11_DEFECT)
+    @pytest.mark.parametrize(("status", "line"), [("cancelled", "EVAL FAILED"), ("crashed", "EVAL CRASHED")])
+    def test_a_plain_status_logs_under_python_3_11_enum_containment(self, capsys, monkeypatch, status, line):
+        monkeypatch.setattr(EnumType, "__contains__", _enum_containment_as_on_python_3_11)
+
+        log_one_summary(_make_summary(status, error="boom"))
+
+        assert line in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------

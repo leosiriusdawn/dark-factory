@@ -74,7 +74,7 @@ The call returns with **either** a **terminal** status **or** a **non-terminal**
 - **Terminal at submit time** (`done`, `already_merged`, `done_wip_recovery`, `conflict`, `blocked`, `unknown_branch`, `unmerged_state`, `stash_failed`, `wip_halted`, `wip_recovery_no_advance`, `error`, `superseded`): the merge resolved within the bounded wait. Jump straight to step 4.
   <!-- merge-state-vocab:end -->
   - The six worker-internal outcomes (`wip_halted`, `done_wip_recovery`, `wip_recovery_no_advance`, `unmerged_state`, `stash_failed`, `error`) are rare; `merge_status` collapses all of them except `done_wip_recovery` to `blocked` when observed by polling (`escalation/src/escalation/merge_status_answer.py::map_terminal_state`) — handle all of them but `done_wip_recovery` (which landed — treat it as `done`) as `blocked`. (`failed`, which this list named until task 4829, is not a value the server ever returns; the real one is `error`.)
-  - `already_merged` means the branch tip was already an ancestor of main — treat it the same as `done` **only when** the response carries a `commit`, or the [canonical ancestry check](#canonical-ancestry-check)'s exact-subject marker search finds the merge on main. A branch that never advanced past its creation point is an ancestor of main too, so the ancestry fact alone does not establish that anything landed: when `commit` is falsy **and** that search comes back empty, do not stamp done — run that check and treat "nothing on main cites the task" as not landed.
+  - `already_merged` means the branch tip was already an ancestor of main — treat it the same as `done` **only when** the response carries a `commit`, or the [canonical ancestry check](#canonical-ancestry-check)'s exact-subject marker search finds the merge on main. A branch that never advanced past its creation point is an ancestor of main too. The orchestrator answers such a branch `blocked`, and it reaches `already_merged` only when the orchestrator could not read the task's metadata or found no recorded creation point in it, so the ancestry fact alone still does not establish that anything landed: when `commit` is falsy **and** that search comes back empty, do not stamp done — run that check and treat "nothing on main cites the task" as not landed.
   - `superseded` means your request was replaced by a successor before it could be individually processed. The response includes `superseded_by: "<mr-* request id | coalesce-* train id>"`. See [Follow the superseded successor](#follow-the-superseded-successor) below to determine how to resolve it.
 
   <!-- merge-state-vocab:begin partition=SUBMIT_NON_TERMINAL
@@ -360,7 +360,7 @@ The outcome arrives from either the submit call (terminal at submit time) or the
   # After a rebased solo landing `-d` refuses ("not fully merged"); `-D` is safe per rule 2b's cleanup wording.
   ```
 
-**`already_merged`** — The branch was already an ancestor of main. Usually another merge or a manual push landed it, but a branch that never advanced past its creation point emits the identical signal with nothing landed.
+**`already_merged`** — The branch was already an ancestor of main. Usually another merge or a manual push landed it. A branch that never advanced past its creation point is answered `blocked` instead, and emits this signal, with nothing landed, only when the orchestrator could not read the task's metadata or found no recorded creation point in it.
 - Same as `done` — update task status and clean up — subject to the `commit`-or-marker-search condition under "Terminal at submit time" above.
 
 **`conflict`** — Merge conflicts detected. The `conflict_details` field has the specifics.
@@ -368,11 +368,12 @@ The outcome arrives from either the submit call (terminal at submit time) or the
 - Rebase onto current main again (main may have moved).
 - Resubmit to the merge queue (go back to step 3).
 
-**`blocked`** — Post-merge verification failed, CAS retries exhausted, or the branch was bounced at conflict-graph time and needs a rebase. The `reason` field explains why.
+**`blocked`** — Post-merge verification failed, CAS retries exhausted, the branch was bounced at conflict-graph time and needs a rebase, or the branch has no commits beyond its recorded creation point (nothing to merge). The `reason` field explains why.
 - Read the reason carefully. Common causes:
   - Verification failure (tests/lint broke after merge) — fix in your worktree, resubmit.
   - CAS retry limit — main was moving too fast (rare at normal concurrency). Wait a moment and retry.
   - `.task/` contamination detected — check that `.task/` isn't committed on your branch.
+  - No commits beyond the recorded creation point — there is nothing on the branch to merge, and the orchestrator did not check whether earlier work landed: a task whose merge landed and was later re-dispatched or rebased reads the same way. Run the [canonical ancestry check](#canonical-ancestry-check)'s exact-subject marker search first. If it finds the merge, treat the outcome as `already_merged`. If it comes back empty, the task's work was never committed on this branch: do not mark the task done; commit the work, then resubmit.
   - Needs rebase — a `reason` starting with the needs-rebase prefix (`orchestrator/src/orchestrator/merge_lane/worker.py::NEEDS_REBASE_REASON_PREFIX`) means your branch was bounced at conflict-graph time against the frozen-prefix tip, before any verify slot was consumed: either the mechanical rebase hit a real conflict, or the branch was bounced more than `MERGE_BOUNCE_CAP` times. Fix the conflict against current main in your worktree and resubmit. A **clean** auto-rebase produces no outcome at all: the request stays live (`queued`) with its aging priority (`merge_first_enqueued_at`) unchanged — keep polling.
 
 **`error`** — The merge worker encountered an unexpected error (surfaces from the submit call only; `merge_status` collapses this into `blocked`). Treat it the same as `blocked`: read any `failure_diagnostic` or `reason` field, fix the underlying problem, and resubmit.
