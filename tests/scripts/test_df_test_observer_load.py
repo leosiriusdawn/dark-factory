@@ -917,14 +917,18 @@ class TestThePluginStartsTheObserverAtImport:
         return tmp_path
 
     @staticmethod
-    def _child(tree: Path, observe: str | None) -> dict[str, Any]:
+    def _run_child(tree: Path, observe: str | None) -> subprocess.CompletedProcess[str]:
         environ = {name: value for name, value in os.environ.items() if not name.startswith(_OUTER_SESSION_PREFIXES)}
         if observe is not None:
             environ[df_verify_cache_plugin.OBSERVE_ENV] = observe
-        result = subprocess.run(
+        return subprocess.run(
             [sys.executable, '-c', _REPORTS_WHAT_THE_PLUGIN_STARTED, os.fspath(tree)],
-            cwd=tree, env=environ, capture_output=True, text=True, timeout=120,
+            cwd=tree, env=environ, capture_output=True, text=True,
         )
+
+    @classmethod
+    def _child(cls, tree: Path, observe: str | None) -> dict[str, Any]:
+        result = cls._run_child(tree, observe)
         assert result.returncode == 0, result.stderr
         return json.loads(result.stdout.splitlines()[-1])
 
@@ -940,3 +944,9 @@ class TestThePluginStartsTheObserverAtImport:
         seen = self._child(tree, None)
         assert seen['started'] is None
         assert df_test_observer.TOOL_NAME not in seen['holders']
+
+    def test_a_malformed_value_fails_the_import_naming_the_variable(self, tree: Path) -> None:
+        result = self._run_child(tree, 'yes')
+        assert result.returncode != 0
+        assert result.stdout == ''
+        assert df_verify_cache_plugin.OBSERVE_ENV in result.stderr
