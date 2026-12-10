@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _landed_rows import record_landing
 from _orch_helpers import (
+    mock_lock_table,
     wire_clear_claim_then_set_status,
     wire_live_status_from_get_task,
     wire_scheduler_liveness_mock,
@@ -155,6 +156,28 @@ class TestRecoveredRequestOwnsItsTask:
         assert row['claimant_run_id'] == lease_claimant_run_id(_RUN_ID)
         stamped_age = datetime.now(UTC) - datetime.fromisoformat(row['heartbeat_at'])
         assert stamped_age < CLAIMANT_LIVENESS.dispatch_ttl
+        assert _pending_writes(scheduler_double) == []
+
+    @pytest.mark.parametrize('hold', ['registry_only', 'restored_hold'])
+    @pytest.mark.parametrize('mid_run', [False, True], ids=['startup', 'mid_run'])
+    async def test_sweep_leaves_a_held_task_when_the_lease_stamp_fails(
+        self, harness: Harness, scheduler_double: MagicMock, row: dict,
+        mid_run: bool, hold: str,
+    ) -> None:
+        async def refuse_stamps(_tid: str, **columns: str | None) -> bool:
+            if columns.get('claimant_run_id') is not None:
+                raise RuntimeError('fused-memory unavailable')
+            row.update(columns)
+            return True
+
+        scheduler_double.set_task_claimant.side_effect = refuse_stamps
+        _hold_recovery_slot(harness)
+        if hold == 'restored_hold':
+            scheduler_double.lock_table = mock_lock_table({_TID: {'lib.py'}})
+
+        await harness._reconcile_stranded_in_progress(mid_run=mid_run)
+
+        assert row['claimant_run_id'] == 'run-1/session-1/pid=1'
         assert _pending_writes(scheduler_double) == []
 
     @pytest.mark.parametrize('recovered', [True, False], ids=['recovered', 'not_recovered'])

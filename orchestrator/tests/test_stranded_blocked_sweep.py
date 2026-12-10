@@ -16,7 +16,7 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from _orch_helpers import LIVE_CLAIMANT, claimant_row, wire_scheduler_liveness_mock
+from _orch_helpers import wire_scheduler_liveness_mock
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
@@ -74,13 +74,6 @@ def harness(tmp_path: Path, mock_orch_config) -> Harness:
     h.config.stranded_blocked_escalate_enabled = True
 
     return h
-
-
-def _stamp_live_claimant(h: Harness, task_id: str) -> None:
-    """Give *task_id*'s blocked row the fresh claimant production stamps for a hold."""
-    h.scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
-        return_value=claimant_row('blocked', task_id=task_id, claimant=LIVE_CLAIMANT, heartbeat='fresh'),
-    )
 
 
 def _make_resolved_l1(queue: EscalationQueue, esc_id: str, task_id: str) -> Escalation:
@@ -314,10 +307,9 @@ class TestAgeGateSweepIntegration:
         harness._escalation_queue = queue
         harness._escalation_events.clear()
 
-        # Recent stamp: just now. The claimant lease holds a cancel-grace
-        # task's row, and recovery_for reads that row alone.
+        # Recent stamp: just now. The in-memory cancel grace alone is what
+        # leaves the task.
         harness._workflow_cancel_at[task_id] = time.monotonic()
-        _stamp_live_claimant(harness, task_id)
 
         harness.scheduler.get_statuses = AsyncMock(
             return_value=({task_id: 'blocked'}, None)
@@ -445,10 +437,8 @@ class TestActiveWorkflowGateSuppressesReFile:
         assert task_id in harness._escalation_events, (
             'Pre-condition: event must be in _escalation_events before sweep'
         )
+        # The in-memory dispatch hold alone is what leaves the task.
         harness.scheduler._dispatched.add(task_id)  # type: ignore[attr-defined]
-        # recovery_for reads liveness from the row alone: the claimant the
-        # workflow stamps at dispatch is the operative suppression signal.
-        _stamp_live_claimant(harness, task_id)
 
         # Task appears as blocked in the status map (e.g. it was soft-cancelled
         # or flipped externally while the workflow slot is still starting up)
@@ -537,15 +527,13 @@ class TestRecoveryForDrivesReFileEscalation:
     ):
         """A blocked task the scheduler has actively dispatched must not be
         re-filed, even when _escalation_events was never populated for it.
-        The row's claimant, which the workflow (or the claimant lease) stamps
-        for every hold, is the operative signal.
+        The scheduler's in-memory hold is the operative signal.
         """
         queue = EscalationQueue(tmp_path / 'esc_dispatched')
         task_id = 'task-dispatched-only'
         harness._escalation_queue = queue
         harness._escalation_events.clear()
         harness.scheduler._dispatched.add(task_id)  # type: ignore[attr-defined]
-        _stamp_live_claimant(harness, task_id)
 
         harness.scheduler.get_statuses = AsyncMock(
             return_value=({task_id: 'blocked'}, None)
