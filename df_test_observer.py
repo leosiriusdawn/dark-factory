@@ -26,7 +26,8 @@ and the modules it imported by name through ``importlib.import_module`` or an ex
 Each child process a window or a load starts is recorded there with its site (leaf O5): a
 subprocess child through the child tracer's hook (df_child_trace.py), traced when the observer
 was given a Tracer, and a child of a route the tracer cannot wrap (``os.fork``, ``os.exec*``,
-``os.system``, ``os.posix_spawn[p]``) from the interception layer, untraced. A child's trace is
+``os.system``, ``os.posix_spawn[p]``, a direct ``_posixsubprocess.fork_exec``) from the
+interception layer, untraced. A child's trace is
 finished, read and classified when its window is frozen, between tests.
 """
 from __future__ import annotations
@@ -779,6 +780,8 @@ def _untraced_route(call: interception.Call) -> tuple[ChildRoute, df_child_trace
             return _untraced(ChildRoute.EXEC, (path,))
         case interception.Exec(args=args):
             return _untraced(ChildRoute.EXEC, args)
+        case interception.ForkExec(args=args, executables=executables):
+            return _untraced(ChildRoute.FORK_EXEC, args or executables[:1])
         case interception.Spawn(entry=entry, args=args) if entry in _SPAWN_ROUTES:
             return _untraced(_SPAWN_ROUTES[entry], (args,) if isinstance(args, str) else args)
         case _:

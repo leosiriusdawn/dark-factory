@@ -8,6 +8,7 @@ name the functions that call an entry point on their caller's behalf, this layer
 """
 from __future__ import annotations
 
+import _posixsubprocess
 import asyncio
 import builtins
 import contextlib
@@ -68,6 +69,16 @@ class Exec:
 
     path: str | int
     args: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ForkExec:
+    """A direct call of ``_posixsubprocess.fork_exec``, as multiprocessing's spawn and forkserver
+    start methods make: *args* as given, *executables* the candidates it tries in turn. Popen
+    never comes through here, since subprocess binds the function at its own import."""
+
+    args: tuple[str, ...]
+    executables: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -174,7 +185,7 @@ class Listing:
     path: RawPath
 
 
-Call = Spawn | Fork | Exec | Connect | Bind | Sleep | Walk | Read | SourceLines | Probe | Stat | Listing
+Call = Spawn | Fork | Exec | ForkExec | Connect | Bind | Sleep | Walk | Read | SourceLines | Probe | Stat | Listing
 Listener = Callable[[Call, FrameType | None], None]
 Parse = Callable[..., Call | None]
 
@@ -216,6 +227,12 @@ def _fork(*_: Any, **__: Any) -> Fork:
 
 def _exec(path: Any, args: Any, *_: Any, **__: Any) -> Exec:
     return Exec(path if isinstance(path, int) else os.fsdecode(path), tuple(os.fsdecode(arg) for arg in args))
+
+
+def _direct_fork_exec(args: Any, executable_list: Any, *_: Any, **__: Any) -> ForkExec:
+    return ForkExec(
+        tuple(os.fsdecode(arg) for arg in args or ()), tuple(os.fsdecode(executable) for executable in executable_list),
+    )
 
 
 def _connect(sock: socket.socket, address: Any) -> Connect:
@@ -365,6 +382,7 @@ _ENTRY_POINTS: tuple[_EntryPoint, ...] = (
     _EntryPoint(os, 'fork', Fork, _fork),
     _EntryPoint(os, 'execv', Exec, _exec),
     _EntryPoint(os, 'execve', Exec, _exec),
+    _EntryPoint(_posixsubprocess, 'fork_exec', ForkExec, _direct_fork_exec),
     _EntryPoint(socket.socket, 'connect', Connect, _connect),
     _EntryPoint(socket.socket, 'connect_ex', Connect, _connect),
     _EntryPoint(socket.socket, 'bind', Bind, _bound, after=True),

@@ -115,6 +115,7 @@ class ChildRoute(StrEnum):
     SYSTEM = 'os.system'
     POSIX_SPAWN = 'os.posix_spawn'
     POSIX_SPAWNP = 'os.posix_spawnp'
+    FORK_EXEC = '_posixsubprocess.fork_exec'
 
 
 class ChildTrace(StrEnum):

@@ -172,6 +172,12 @@ def test_execs(tmp_path):
         os.execv(missing, [missing])
     except FileNotFoundError:
         pass
+
+
+def test_fork_execs():
+    import multiprocessing.util
+
+    os.waitpid(multiprocessing.util.spawnv_passfds(b'/bin/true', ['true'], []), 0)
 '''
 
 
@@ -179,7 +185,7 @@ def test_execs(tmp_path):
 def test_routes_the_tracer_cannot_wrap_are_recorded_untraced_by_route(inner: pytest.Pytester) -> None:
     inner.makepyfile(test_inner=_UNWRAPPABLE_TESTS)
 
-    collector = _run(inner, passed=3)
+    collector = _run(inner, passed=4)
 
     routes = {
         nodeid.partition('::')[2]: [(child.route, child.trace) for child in observed.children]
@@ -189,12 +195,16 @@ def test_routes_the_tracer_cannot_wrap_are_recorded_untraced_by_route(inner: pyt
         'test_forks': [(ChildRoute.FORK, ChildTrace.UNTRACED)],
         'test_systems': [(ChildRoute.SYSTEM, ChildTrace.UNTRACED)],
         'test_execs': [(ChildRoute.EXEC, ChildTrace.UNTRACED)],
+        'test_fork_execs': [(ChildRoute.FORK_EXEC, ChildTrace.UNTRACED)],
     }
     for observed in collector.items.values():
         [child] = observed.children
         assert child.reason is not None and child.route.value in child.reason and 'cannot be wrapped' in child.reason
     [system] = collector.items['test_inner.py::test_systems'].children
     assert system.command == ('true',)
+    [fork_exec] = collector.items['test_inner.py::test_fork_execs'].children
+    assert fork_exec.command == ('true',)
+    assert isinstance(fork_exec.site, FunctionId) and fork_exec.site.qualname == 'test_fork_execs'
 
 
 def test_the_observation_file_header_says_why_children_were_not_traced(

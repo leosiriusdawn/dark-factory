@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import glob
 import linecache
+import multiprocessing.util
 import os
 import socket
 import subprocess
@@ -106,6 +107,26 @@ class TestKindsAndFields:
         assert frame is not None
         assert frame.f_code is sys._getframe().f_code
         assert spawns == []
+
+    def test_a_direct_fork_exec_is_one_fork_exec_and_no_spawn(self, tmp_path: Path) -> None:
+        script = str(_executable_script(tmp_path))
+        recorded: Recorded = []
+        spawns: Recorded = []
+        with (
+            interception.listening({interception.ForkExec}, _recorder(recorded)),
+            interception.listening({interception.Spawn}, _recorder(spawns)),
+        ):
+            pid = multiprocessing.util.spawnv_passfds(os.fsencode(script), [script, '--flag'], [])
+            _, status = os.waitpid(pid, 0)
+        assert os.waitstatus_to_exitcode(status) == 0
+        assert [call for call, _ in recorded] == [interception.ForkExec(args=(script, '--flag'), executables=(script,))]
+        assert spawns == []
+
+    def test_a_popen_spawn_is_no_fork_exec(self, tmp_path: Path) -> None:
+        recorded: Recorded = []
+        with interception.listening({interception.ForkExec}, _recorder(recorded)):
+            subprocess.run([str(_executable_script(tmp_path))], check=True)
+        assert recorded == []
 
     def test_an_exec_of_an_open_descriptor_is_delivered_and_fails_as_it_does_unintercepted(self, tmp_path: Path) -> None:
         def refusal() -> tuple[type[OSError], int | None]:
