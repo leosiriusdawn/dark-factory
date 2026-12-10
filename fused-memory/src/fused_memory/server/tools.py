@@ -10508,9 +10508,15 @@ def create_mcp_server(
         Args:
             ticket: Ticket id returned by ``submit_task`` (must start with ``tkt_``)
             project_root: Absolute path to project root (same as supplied to submit_task)
-            timeout_seconds: Maximum seconds to wait.  Defaults to 115 s (just
-                under the MCP 120 s hard limit) so external callers that omit this
-                parameter cannot hang indefinitely on an orphaned ticket.
+            timeout_seconds: Maximum seconds to wait.  Omitted, the wait is the
+                server's read deadline (``server.read_deadline_seconds``), which
+                ends before a Claude Code client's own 60 s deadline, so an
+                undecided ticket comes back as an open answer.  A larger value
+                outlives that client, which then reports a bare "The operation
+                timed out." instead of the answer.  ``0`` reads the ticket's
+                state without waiting.  A bare timeout says nothing about the
+                ticket: resolve the SAME ticket again, never another ticket and
+                never a re-submit.
         """
         if not is_ticket_id(ticket):
             # Idempotent passthrough: if the caller passed a numeric task id,
@@ -10533,9 +10539,7 @@ def create_mcp_server(
         if isinstance(_normalized, dict):
             return _normalized
         project_root = _normalized
-        # Apply a safe default timeout at the MCP layer so external callers
-        # cannot block indefinitely.
-        effective_timeout = 115.0 if timeout_seconds is None else timeout_seconds
+        effective_timeout = _read_deadline.deadline_s if timeout_seconds is None else timeout_seconds
         return await task_interceptor.resolve_ticket(
             ticket=ticket,
             project_root=project_root,

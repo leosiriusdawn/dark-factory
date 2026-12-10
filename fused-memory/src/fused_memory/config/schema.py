@@ -248,6 +248,8 @@ class ServerConfig(BaseModel):
             '60 s (the CLI HTTP transport aborts after max(60000 ms, MCP_TOOL_TIMEOUT, '
             'MCP_TIMEOUT)), so the server answers with a structured ReadDeadlineExceeded '
             "before that client gives up with a bare 'The operation timed out.'. "
+            'It is also resolve_ticket\'s wait when the caller omits timeout_seconds, so an '
+            'undecided ticket answers as open before that same client floor. '
             'Restart-only: server/main.py captures it when it calls create_mcp_server.'
         ),
     )
