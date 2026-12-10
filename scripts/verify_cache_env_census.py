@@ -124,7 +124,9 @@ _SHOWN_ITEM_MAX_CHARS = 120
 WAITING_NOTE_NAME = 'waiting.json'
 _RECORD_PREFIX = 'census-'
 _RECORD_KEYS = frozenset({'format', 'census_id', 'dispatcher', 'hosts'})
-_RESULT_KEYS = frozenset({'head', 'taken_at', 'holds_working_directory_switch', 'failing', 'not_yet', 'flakes'})
+_RESULT_KEYS = frozenset(
+    {'head', 'taken_at', 'holds_working_directory_switch', 'failing', 'not_yet', 'flakes', 'failing_plain'},
+)
 _WAITING_KEYS = frozenset({'at', 'head', 'reason', 'due_since'})
 
 _T = TypeVar('_T')
@@ -164,7 +166,11 @@ def _normal_failing(failing: Failing) -> dict[Variable, dict[str, tuple[str, ...
 
 @dataclass(frozen=True)
 class CensusResult:
-    """One census of one machine's tree at one head: the dispatcher's, or a remote verify host's."""
+    """One census of one machine's tree at one head: the dispatcher's, or a remote verify host's.
+
+    failing_plain holds the tests that failed with both switches on and fail without them too at the
+    same head (failing on main, or flaking); they count against neither variable.
+    """
 
     head: str
     taken_at: datetime
@@ -172,6 +178,7 @@ class CensusResult:
     failing: Failing
     not_yet: tuple[tuple[str, str], ...] = ()
     flakes: tuple[tuple[str, str], ...] = ()
+    failing_plain: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'failing', _normal_failing(self.failing))
@@ -187,6 +194,7 @@ class CensusResult:
             },
             'not_yet': [list(pair) for pair in self.not_yet],
             'flakes': [list(pair) for pair in self.flakes],
+            'failing_plain': [list(pair) for pair in self.failing_plain],
         }
 
     @classmethod
@@ -199,6 +207,7 @@ class CensusResult:
             failing=_failing_from_json(typed_field(fields, 'failing', dict, where), f'{where}.failing'),
             not_yet=_pairs(typed_field(fields, 'not_yet', list, where), f'{where}.not_yet'),
             flakes=_pairs(typed_field(fields, 'flakes', list, where), f'{where}.flakes'),
+            failing_plain=_pairs(typed_field(fields, 'failing_plain', list, where), f'{where}.failing_plain'),
         )
 
 
@@ -682,6 +691,7 @@ class Switches:
     on: frozenset[Variable]
 
     BOTH: ClassVar[Switches]
+    NEITHER: ClassVar[Switches]
 
     @classmethod
     def alone(cls, variable: Variable) -> Switches:
@@ -693,6 +703,7 @@ class Switches:
 
 
 Switches.BOTH = Switches(frozenset(Variable))
+Switches.NEITHER = Switches(frozenset())
 
 
 @dataclass(frozen=True)
