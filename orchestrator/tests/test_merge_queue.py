@@ -47,7 +47,6 @@ from _orch_helpers import (
     pydantic_spec,
     wait_responsive,
 )
-from _poll_responsive import poll_responsive
 from _recording_event_store import EventBellStore
 from _resolution_merges import resolution_merge
 from _verify_result_doubles import fake_verify_result, real_verify_result
@@ -5371,11 +5370,12 @@ class TestSpeculativeMergeWorker:
             # Submit N+1 while N is mid-verify: it attaches speculatively to N's commit
             await queue.put(req_n1)
 
-            # Wait for N+1 to land in the verifier queue before releasing the gate
-            await poll_responsive(
+            # Wait, with no deadline, until N+1 is on the verifier queue: its
+            # progress is a git merge, which a starved host slows without bound.
+            await LaneRun(worker_task).until(
                 lambda: lane_state(worker, req_n1.request_id) == 'awaiting_verify',
-                timeout=MERGE_GATE_BARRIER_TIMEOUT,
                 label='ci-n1 awaiting verify behind gated ci-n',
+                unresolved=(req_n, req_n1),
             )
 
             # Release N's gate — N fails verify → n_failed=True → N+1 is chain-invalidated
@@ -5385,7 +5385,7 @@ class TestSpeculativeMergeWorker:
 
         assert outcome_n.status == 'blocked', f'N must be blocked (verify fail): {outcome_n}'
         assert outcome_n1.status == 'done', (
-            f'N+1 must be done (normal verify after N failed): {outcome_n1}'
+            f'N+1 must be done (chain-invalidated, re-merged onto main, verified): {outcome_n1}'
         )
 
         # Early cap check via the public locked() API
