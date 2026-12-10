@@ -212,3 +212,35 @@ async def test_lost_cases_and_rebases_spend_one_budget(tmp_path: Path) -> None:
     assert _attempt_numbers(store, 'gate_retry') == [4, 5]
     assert _attempt_numbers(store, 'cas_exhausted') == [MergeLane.MAX_CAS_RETRIES + 1]
     assert _BRANCH_FILE not in files_at(seeded.repo, 'main')
+
+
+# ─── One budget across a dispatch-time re-merge ───
+
+
+async def test_a_head_remerged_at_dispatch_keeps_the_budget_it_spent(tmp_path: Path) -> None:
+    """Main moves inside every verify and again before each rebased head dispatches.
+
+    Each rebased head is therefore re-merged at its dispatch, and the request's
+    one CAS budget must still end it rather than restart with every re-merge.
+    """
+    seeded = seed_moved_main_repo(tmp_path)
+    cap = MergeLane.MAX_CAS_RETRIES
+    verify = VerifyDouble(seeded.repo, mover=disjoint_drift, move_on=range(1, cap + 3))
+    store = _RecordingEventStore()
+    real_advance_main = seeded.git_ops.advance_main
+
+    async def main_moves_before_the_head_dispatches(*args: Any, **kwargs: Any) -> AdvanceOutcome:
+        advanced = await real_advance_main(*args, **kwargs)
+        if advanced.result == 'rebased_pending_reverify':
+            disjoint_drift(seeded.repo)
+        return advanced
+
+    with patch.object(seeded.git_ops, 'advance_main', new=main_moves_before_the_head_dispatches):
+        outcome = await _merge(seeded, verify, store)
+
+    assert outcome.status == 'blocked', outcome
+    assert 'CAS retry limit exhausted' in outcome.reason, outcome.reason
+    assert len(verify.calls) == cap + 1
+    assert _attempt_numbers(store, 'cas_exhausted') == [cap + 1]
+    assert [d['reason'] for d in events(store, 'speculative_discard')] == ['main_advanced'] * cap
+    assert _BRANCH_FILE not in files_at(seeded.repo, 'main')
