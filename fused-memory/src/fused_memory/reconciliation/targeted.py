@@ -15,6 +15,7 @@ from shared.cancel_dispositions import (
 )
 from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL, has_live_claimant
 from shared.task_fields import dependency_ids as task_dependency_ids
+from shared.task_statuses import TERMINAL
 
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.memory_metadata import (
@@ -1178,7 +1179,7 @@ class TargetedReconciler:
         subtasks = task.get('subtasks', []) or []
         active_subtasks = [
             s for s in subtasks
-            if isinstance(s, dict) and s.get('status') not in ('done', 'cancelled')
+            if isinstance(s, dict) and s.get('status') not in TERMINAL
         ]
         if active_subtasks:
             result['actions'].append({

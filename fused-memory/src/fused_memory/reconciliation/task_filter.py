@@ -45,17 +45,6 @@ from fused_memory.utils.clip_disclosure import window_note
 #   - filter_task_tree (~line 365): `status in ACTIVE_TASK_STATUSES` → active_tasks
 #   - summarize_statuses (~line 463): `status in ACTIVE_TASK_STATUSES` → active census
 #   - cross_verify_task_counts (~line 625): live_active_ids membership check
-# merge-deferred remains a non-terminal holding state for atomic-train members
-# that have passed own-verify-green and are awaiting the group merge;
-# deliberately excluded from TERMINAL_STATUSES/STATUS_TRIGGERS — see PRD
-# orchestrator-atomic-train-merge §9.2 and task 1519.
-
-INACTIVE_TASK_STATUSES: frozenset[str] = frozenset(
-    {
-        'done',
-        'cancelled',
-    }
-)
 
 # Maximum number of done task dicts to retain in FilteredTaskTree.done_tasks.
 # This is the sole cap on done_tasks; consumers rely on filter_task_tree to enforce it.
@@ -389,9 +378,8 @@ def select_done_since_boundary(
 def summarize_statuses(statuses: dict[str, str]) -> dict:
     """Return a census dict from an authoritative {id: status} map.
 
-    Classifies each status using the project-wide ACTIVE_TASK_STATUSES and
-    INACTIVE_TASK_STATUSES sets so census semantics stay identical to
-    filter_task_tree — single source of truth for status classification.
+    Classifies each status against shared.task_statuses (ACTIVE plus the two
+    TERMINAL members) so census semantics stay identical to filter_task_tree.
 
     Returns:
         dict with integer counts for 'total', 'done', 'cancelled', 'active',
