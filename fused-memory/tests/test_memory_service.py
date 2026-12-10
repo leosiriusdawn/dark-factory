@@ -21,6 +21,7 @@ from _fm_helpers import (
 from _graph_access_fake import FakeGraphAccess
 from _injected_backends import injected_backends
 from _mem0_record_shapes import mem0_record
+from _memory_metadata_census_lines import census_messages
 from _qdrant_responses import missing_collection_404
 from _queued_write_fixtures import (
     enqueued,
@@ -9204,15 +9205,6 @@ class TestMemoryMetadataValidationAtSeam:
             await _mm_write(service, 'add_memory', metadata={'topic': _MM_UNFOLDABLE_TOPIC})
 
 
-def _mm_census_messages(caplog, code):
-    """The full census messages carrying ``code=<code>``."""
-    return [
-        record.getMessage() for record in caplog.records
-        if 'memory_metadata.schema_warning' in record.getMessage()
-        and f'code={code}' in record.getMessage().split()
-    ]
-
-
 class TestTopicSlugFoldAtSeam:
     """A fixable topic spelling is folded to its slug, not refused (3626 ruling E).
 
@@ -9242,7 +9234,7 @@ class TestTopicSlugFoldAtSeam:
         codes = _mm_census_codes(caplog)
         assert codes.count('topic_slug_folded') == 1
         assert 'invalid_topic_slug' not in codes
-        [line] = _mm_census_messages(caplog, 'topic_slug_folded')
+        [line] = census_messages(caplog, 'topic_slug_folded')
         assert 'project_id=dark_factory' in line
         assert 'agent_id=claude-task-3195' in line
         assert raw in line
@@ -10010,21 +10002,35 @@ def _mm_rejection_lines(caplog):
     ]
 
 
+_MM_REJECTION_INCUMBENT = 'incumbent-uuid-1'
+_MM_CANONICAL_CLAIM = {'topic': 'some-topic', 'canonical': True}
+
+
+def _mm_stage_nothing(service):
+    pass
+
+
+def _mm_stage_duplicate(service):
+    _mm_set_canonical_incumbent(service, _MM_REJECTION_INCUMBENT, topic='some-topic')
+
+
+def _mm_stage_probe_outage(service):
+    _mm_stage_duplicate(service)
+    injected_backends(service).mem0.count_by_metadata.side_effect = TimeoutError(
+        'qdrant read timed out'
+    )
+
+
+def _mm_stage_dead_parent(service):
+    injected_backends(service).mem0.get_point_by_id = AsyncMock(return_value=None)
+
+
 class TestMetadataRejectionLegibility:
     """Every refused write leaves exactly one ``memory_metadata.rejected`` line.
 
     One per refusal, at each of the three enforce raise sites, and none for a
     write that lands. An enforce-mode duplicate canonical also censuses.
     """
-
-    _INCUMBENT = 'incumbent-uuid-1'
-
-    @staticmethod
-    def _stage_probe_outage(service):
-        _mm_set_canonical_incumbent(service, 'incumbent-uuid-1', topic='some-topic')
-        injected_backends(service).mem0.count_by_metadata.side_effect = TimeoutError(
-            'qdrant read timed out'
-        )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('entry_point', _MM_ENTRY_POINTS)
@@ -10046,6 +10052,23 @@ class TestMetadataRejectionLegibility:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('entry_point', _MM_ENTRY_POINTS)
+    async def test_a_dead_parent_rejection_leaves_one_rejected_line(
+        self, service, entry_point, caplog
+    ):
+        from fused_memory.memory_metadata import MemoryMetadataValidationError
+
+        caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
+        service.config.memory_metadata.enforce = True
+        _mm_stage_dead_parent(service)
+
+        with pytest.raises(MemoryMetadataValidationError):
+            await _mm_write(service, entry_point, metadata={'parent_id': _MM_UUID})
+
+        [line] = _mm_rejection_lines(caplog)
+        assert 'codes=dead_parent_id' in line.split()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('entry_point', _MM_ENTRY_POINTS)
     async def test_a_duplicate_canonical_censuses_and_leaves_one_rejected_line(
         self, service, entry_point, caplog
     ):
@@ -10053,13 +10076,10 @@ class TestMetadataRejectionLegibility:
 
         caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
         service.config.memory_metadata.enforce = True
-        _mm_set_canonical_incumbent(service, self._INCUMBENT, topic='some-topic')
+        _mm_stage_duplicate(service)
 
         with pytest.raises(CanonicalUniquenessViolation):
-            await _mm_write(
-                service, entry_point,
-                metadata={'topic': 'some-topic', 'canonical': True},
-            )
+            await _mm_write(service, entry_point, metadata=dict(_MM_CANONICAL_CLAIM))
 
         assert 'canonical_uniqueness_violation' in _mm_census_codes(caplog)
         [line] = _mm_rejection_lines(caplog)
@@ -10072,34 +10092,33 @@ class TestMetadataRejectionLegibility:
     ):
         caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
         service.config.memory_metadata.enforce = True
-        self._stage_probe_outage(service)
+        _mm_stage_probe_outage(service)
 
         with pytest.raises(TimeoutError):
-            await _mm_write(
-                service, entry_point,
-                metadata={'topic': 'some-topic', 'canonical': True},
-            )
+            await _mm_write(service, entry_point, metadata=dict(_MM_CANONICAL_CLAIM))
 
         [line] = _mm_rejection_lines(caplog)
         assert 'codes=canonical_uniqueness_check_unavailable' in line.split()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('entry_point', _MM_ENTRY_POINTS)
-    @pytest.mark.parametrize('case', ['shape', 'duplicate', 'probe_outage'])
+    @pytest.mark.parametrize(
+        ('metadata', 'stage'),
+        [
+            pytest.param({'topic': _MM_UNFOLDABLE_TOPIC}, _mm_stage_nothing, id='shape'),
+            pytest.param({'parent_id': _MM_UUID}, _mm_stage_dead_parent, id='dead_parent'),
+            pytest.param(_MM_CANONICAL_CLAIM, _mm_stage_duplicate, id='duplicate'),
+            pytest.param(_MM_CANONICAL_CLAIM, _mm_stage_probe_outage, id='probe_outage'),
+        ],
+    )
     async def test_warn_mode_lands_and_leaves_no_rejected_line(
-        self, service, entry_point, case, caplog
+        self, service, entry_point, metadata, stage, caplog
     ):
         caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
         assert service.config.memory_metadata.enforce is False
-        metadata = {'topic': 'some-topic', 'canonical': True}
-        if case == 'shape':
-            metadata = {'topic': _MM_UNFOLDABLE_TOPIC}
-        elif case == 'duplicate':
-            _mm_set_canonical_incumbent(service, self._INCUMBENT, topic='some-topic')
-        else:
-            self._stage_probe_outage(service)
+        stage(service)
 
-        await _mm_write(service, entry_point, metadata=metadata)
+        await _mm_write(service, entry_point, metadata=dict(metadata))
 
         _mm_backend_mock(service, entry_point).assert_awaited_once()
         assert _mm_rejection_lines(caplog) == []

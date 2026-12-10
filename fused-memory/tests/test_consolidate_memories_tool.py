@@ -20,6 +20,7 @@ failure mode is recorded in `tests/test_update_memory_tool.py`.
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
@@ -28,6 +29,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pydantic_core
 import pytest
 from _fm_helpers import MCP_SAFE_RESPONSE_CHARS
+from _memory_metadata_census_lines import census_messages
 
 import fused_memory.server.tools as tools_module
 from fused_memory.config.schema import Mem0UpdateConfig
@@ -517,14 +519,6 @@ class TestValidationIsRefusedBeforeAnyWrite:
 _CENSUS_LOGGER = 'fused_memory.services.memory_metadata_census'
 
 
-def _folded_census_lines(caplog):
-    return [
-        r.getMessage() for r in caplog.records
-        if 'memory_metadata.schema_warning' in r.getMessage()
-        and 'code=topic_slug_folded' in r.getMessage().split()
-    ]
-
-
 class TestTopicIsFoldedThroughTheSharedRule:
     """A fixable topic spelling is folded, exactly as the write seam folds it.
 
@@ -535,8 +529,6 @@ class TestTopicIsFoldedThroughTheSharedRule:
 
     @pytest.mark.asyncio
     async def test_a_fixable_topic_is_folded_everywhere_the_op_uses_it(self, caplog):
-        import logging
-
         caplog.set_level(logging.WARNING, logger=_CENSUS_LOGGER)
         svc = make_service()
 
@@ -546,7 +538,7 @@ class TestTopicIsFoldedThroughTheSharedRule:
         assert result['topic'] == TOPIC
         assert svc.add_memory.await_args.kwargs['metadata']['topic'] == TOPIC
         assert svc.get_memories_by_metadata.await_args.kwargs['filters'] == {'topic': TOPIC}
-        [line] = _folded_census_lines(caplog)
+        [line] = census_messages(caplog, 'topic_slug_folded')
         assert f'project_id={PROJECT_ID}' in line
         assert f'agent_id={AGENT}' in line
 
@@ -561,8 +553,6 @@ class TestTopicIsFoldedThroughTheSharedRule:
 
     @pytest.mark.asyncio
     async def test_an_unfoldable_topic_is_still_refused_before_any_write(self, caplog):
-        import logging
-
         caplog.set_level(logging.WARNING, logger=_CENSUS_LOGGER)
         svc = make_service()
 
@@ -571,7 +561,7 @@ class TestTopicIsFoldedThroughTheSharedRule:
         assert result['error_type'] == 'ValidationError'
         assert result.get('hint')
         svc.add_memory.assert_not_awaited()
-        assert _folded_census_lines(caplog) == []
+        assert census_messages(caplog, 'topic_slug_folded') == []
 
 
 class TestAuthorizationIsFailClosedAndPreWrite:
