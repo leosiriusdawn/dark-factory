@@ -337,6 +337,10 @@ class CheckFinding:
     *detail* carries the evidence a reader needs to act — sample match
     lines, offending paths — as a tuple so the finding stays hashable and
     frozen.
+
+    *path_remedy* is the ``paths`` of the ``kind='path'``,
+    ``expect='present'`` descriptor this finding prescribes instead; empty
+    when it prescribes none.
     """
 
     check_name: str
@@ -344,6 +348,7 @@ class CheckFinding:
     code: str
     message: str
     detail: tuple[str, ...] = ()
+    path_remedy: tuple[str, ...] = ()
 
 
 def evaluate_grep_at_tree(
@@ -1255,6 +1260,7 @@ def _declared_filename_finding(
 
 
 def _declared_filename_reject(name: str, pattern: str, declared: str) -> CheckFinding:
+    remedy = (declared,)
     return CheckFinding(
         check_name=name,
         severity='reject',
@@ -1267,10 +1273,11 @@ def _declared_filename_reject(name: str, pattern: str, declared: str) -> CheckFi
             f'file — its own docstring or usage text, an importer — mentioning '
             f"the name, and stays red if none does. If the capability IS that "
             f"file's existence, declare it as kind='path', expect='present', "
-            f'paths=[{declared!r}]; otherwise assert a symbol defined INSIDE '
+            f'paths={list(remedy)!r}; otherwise assert a symbol defined INSIDE '
             f'the file (a class, function or constant the producer adds).'
         ),
         detail=(declared,),
+        path_remedy=remedy,
     )
 
 
