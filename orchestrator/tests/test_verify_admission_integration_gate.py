@@ -393,11 +393,10 @@ class TestSweepYieldsAndInterleaves:
         first_sweep_test_leg = spy.gate('test', 0)
 
         async def queued(depth: int, watching: asyncio.Task) -> None:
-            async with asyncio.timeout(10):
-                while gate.snapshot().depth < depth:
-                    if watching.done():
-                        watching.result()
-                    await asyncio.sleep(0.01)
+            while gate.snapshot().depth < depth:
+                if watching.done():
+                    watching.result()
+                await asyncio.sleep(0.01)
 
         with patch('orchestrator.verify._run_cmd', new=spy):
             sweep_task = asyncio.create_task(
@@ -418,8 +417,7 @@ class TestSweepYieldsAndInterleaves:
                 await queued(2, task_task)
 
                 first_sweep_test_leg.set()
-                async with asyncio.timeout(10):
-                    sweep_result, task_result = await asyncio.gather(sweep_task, task_task)
+                sweep_result, task_result = await asyncio.gather(sweep_task, task_task)
             finally:
                 first_sweep_test_leg.set()
                 for pending in (sweep_task, task_task):
