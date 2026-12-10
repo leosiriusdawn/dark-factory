@@ -9,6 +9,7 @@ the ``merge_attempt`` rows.
 """
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -96,6 +97,26 @@ async def test_unmoved_main_verifies_once_and_lands_the_merge_commit(tmp_path: P
     assert _BRANCH_FILE in files_at(seeded.repo, 'main')
     assert not _attempts(store, 'cas_retry')
     assert not _attempts(store, 'gate_retry')
+
+
+@pytest.mark.parametrize(
+    ('mover', 'contended_advances'),
+    [pytest.param(None, 0, id='unmoved'), pytest.param(disjoint_drift, 1, id='rebased-once')],
+)
+async def test_only_an_advance_after_a_spent_retry_is_logged_at_info(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    mover: Mover | None, contended_advances: int,
+) -> None:
+    """The INFO advance line marks contention, so the first, uncontended advance is silent."""
+    seeded = seed_moved_main_repo(tmp_path)
+    verify = VerifyDouble(seeded.repo, mover=mover)
+    caplog.set_level(logging.INFO, logger='orchestrator.merge_lane')
+
+    outcome = await _merge(seeded, verify, _RecordingEventStore())
+
+    assert outcome.status == 'done', outcome
+    advances = [r for r in caplog.records if 'advancing main to' in r.getMessage()]
+    assert len(advances) == contended_advances
 
 
 # ─── (B) a direct commit lands during the verify ────────────────────────────

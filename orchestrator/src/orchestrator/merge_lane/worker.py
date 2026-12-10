@@ -2987,6 +2987,15 @@ async def _gate_rebased_tip(
     )
 
 
+def _log_contended_advance(subject: str, cursor: CasCursor, budget: int) -> None:
+    """Log an advance that follows a lost CAS or a rebase; the first, uncontended one is silent."""
+    if cursor.spent:
+        logger.info(
+            '%s: advancing main to %.8s from %.8s (retry %d/%d)',
+            subject, cursor.sha, cursor.expected_main, cursor.spent, budget,
+        )
+
+
 @dataclasses.dataclass(frozen=True)
 class _TrainCasPorts:
     """``cas_loop.py::CasLoopPorts`` for one train: its write-ahead advance and its tagged rows."""
@@ -2998,11 +3007,7 @@ class _TrainCasPorts:
     started_monotonic: float
 
     async def advance(self, cursor: CasCursor) -> AdvanceOutcome:
-        logger.info(
-            'Train %s: advancing main to %.8s from %.8s (retry %d/%d)',
-            self.req.train_id, cursor.sha, cursor.expected_main,
-            cursor.spent, self.worker.MAX_CAS_RETRIES,
-        )
+        _log_contended_advance(f'Train {self.req.train_id}', cursor, self.worker.MAX_CAS_RETRIES)
         return await _journal_landed_then_advance(
             getattr(self.worker, '_landed_outbox', None), self.worker._git_ops,
             task_id=self.req.task_id,
@@ -3052,11 +3057,7 @@ class _LandingCasPorts:
         )
 
     async def advance(self, cursor: CasCursor) -> AdvanceOutcome:
-        logger.info(
-            'Task %s: advancing main to %.8s from %.8s (retry %d/%d)',
-            self.req.task_id, cursor.sha, cursor.expected_main,
-            cursor.spent, self.worker.MAX_CAS_RETRIES,
-        )
+        _log_contended_advance(f'Task {self.req.task_id}', cursor, self.worker.MAX_CAS_RETRIES)
         # Write-ahead (PRD WA-1): the LandedRow names the sha about to land,
         # re-recorded on every pass (idempotent last-write-wins, WA-2).
         adv = await _journal_landed_then_advance(
