@@ -737,7 +737,9 @@ class TestTheObservationFile:
         assert isinstance(collector.started, df_test_observer.Observer)
         assert list(observations.iterdir()) == [observation_path(observations, named)]
         [observed] = read_observation_dir(observations)
-        assert observed.header == Header(FORMAT, named, collector.started.loaded_before, None, None)
+        assert observed.header == Header(
+            FORMAT, named, collector.started.loaded_before, None, df_test_observer.NOT_ASKED.reason,
+        )
         assert {test.nodeid: test.outcome for test in observed.tests} == {
             'test_inner.py::test_one': Outcome.PASSED, 'test_inner.py::test_two': Outcome.PASSED,
         }
