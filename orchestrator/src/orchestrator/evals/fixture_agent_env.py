@@ -1,4 +1,4 @@
-"""The agent env a corpus cell's agents run with: their fixture project's own.
+"""The agent env an eval cell's agents run with: their fixture project's own, with a live architect candidate's endpoint env layered in.
 
 A corpus cell runs under the campaign's base config, but its worktree is cut
 from the fixture's project, whose production agents run with that project's
@@ -28,16 +28,17 @@ from orchestrator.config import OrchestratorConfig, project_role_env_overrides
 _NO_ENV: Mapping[str, str] = MappingProxyType({})
 
 
-def fixture_role_env_overrides(
+def cell_role_env_overrides(
     base_config: OrchestratorConfig,
     project_root: Path,
     candidate_env: Mapping[str, str],
     *,
     architect_env: Mapping[str, str] = _NO_ENV,
 ) -> dict[str, dict[str, str]]:
-    """The role_env_overrides of the project at *project_root*; the base's own when it is that project.
+    """The cell's role_env_overrides: the fixture project's at *project_root*, with *architect_env* layered in.
 
-    *architect_env* is merged over the project's ``architect`` entry. Raises
+    The project's are the base's own when it is that project. *architect_env*
+    is merged over the project's ``architect`` entry. Raises
     ValueError when any role's entry sets a key *candidate_env* or
     *architect_env* also sets.
     """

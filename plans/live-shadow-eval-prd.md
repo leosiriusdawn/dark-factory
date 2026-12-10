@@ -1016,7 +1016,7 @@ for the reason vocabulary). Per-leaf capability→evidence bindings:
   >   candidate to the gate, so the refusal is a named `shadow_cell_skipped`, never a silent no-op.
   > - **The architect candidate's endpoint env** reaches the cell's architect through
   >   `role_env_overrides['architect']`, layered in
-  >   `orchestrator/src/orchestrator/evals/fixture_agent_env.py::fixture_role_env_overrides`; the
+  >   `orchestrator/src/orchestrator/evals/fixture_agent_env.py::cell_role_env_overrides`; the
   >   workflow forwards `env_overrides` only to the implementer and debugger.
   > - **The report line's cost columns are whole-run dollars per done on both sides:** the cell
   >   opens at production's PLAN entry, so the `since=opened_at` window covers production's whole

@@ -108,20 +108,20 @@ def _served_model(metrics: EvalMetrics) -> str | None:
 
 
 def _run_end(
-    outcome: str, metrics: EvalMetrics, candidate: EvalConfig,
+    outcome: str, metrics: EvalMetrics, executor: EvalConfig,
 ) -> tuple[RunEnd, ProviderRefusalRecord | None]:
     """How the run ended, with the refusal that ended it CREDITS_EXHAUSTED (None for any other end)."""
     if outcome == EvalOutcome.CAP_PATIENCE_SPENT:
         return RunEnd.USAGE_CAP, None
     if not reached_done(outcome):
-        refusal = exhausting_refusal(candidate.model, metrics.candidate_refusals or ())
+        refusal = exhausting_refusal(executor.model, metrics.candidate_refusals or ())
         if refusal is not None:
             return RunEnd.CREDITS_EXHAUSTED, refusal
     return _RUN_ENDS.get(outcome, RunEnd.COMPLETED), None
 
 
 def _candidate_tokens(metrics: EvalMetrics) -> TokenUsage | None:
-    """The candidate implementer's own tokens, None when the run recorded none."""
+    """The candidate's own tokens (its ``metrics.py::CANDIDATE_WORKFLOW_ROLES``), None when the run recorded none."""
     usage = metrics.candidate_usage
     if usage is None:
         return None
@@ -132,17 +132,17 @@ def _candidate_tokens(metrics: EvalMetrics) -> TokenUsage | None:
 
 
 def _log_exhaustion(
-    cell_id: str, implementer: EvalConfig, refusal: ProviderRefusalRecord, result_path: Path,
+    cell_id: str, executor: EvalConfig, refusal: ProviderRefusalRecord, result_path: Path,
 ) -> None:
     logger.warning(
-        f'Shadow cell {cell_id}: {implementer.model} plan read as credits_exhausted '
+        f'Shadow cell {cell_id}: {executor.model} plan read as credits_exhausted '
         f'from its {refusal["role"]} refusal, HTTP {refusal["status"]}: {refusal["message"]} (result {result_path})'
     )
 
 
 def _run_outcome(
     request: CellRequest,
-    implementer: EvalConfig,
+    executor: EvalConfig,
     result: EvalResult,
     metrics: EvalMetrics,
     results: ResultStore,
@@ -150,11 +150,11 @@ def _run_outcome(
     served_model: str | None,
     cost_credits: float,
 ) -> CellRunOutcome:
-    """The outcome of *implementer*'s run of the cell's plan."""
-    end, exhausting = _run_end(result.outcome, metrics, implementer)
+    """The outcome of *executor*'s run of the cell: the candidate, or consequence leg 2's incumbent implementer."""
+    end, exhausting = _run_end(result.outcome, metrics, executor)
     result_path = results.path_for(result)
     if exhausting is not None:
-        _log_exhaustion(request.cell.cell_id, implementer, exhausting, result_path)
+        _log_exhaustion(request.cell.cell_id, executor, exhausting, result_path)
     return CellRunOutcome(
         end=end,
         metrics=metrics,
@@ -162,6 +162,22 @@ def _run_outcome(
         cost_usd=metrics.cost_usd,
         cost_credits=cost_credits,
         served_model=served_model,
+    )
+
+
+def _candidate_outcome(
+    request: CellRequest,
+    result: EvalResult,
+    results: ResultStore,
+    started_at: datetime,
+    finished_at: datetime,
+) -> CellRunOutcome:
+    """The outcome of the candidate's own run of the cell, charged for its tokens over the run."""
+    metrics = EvalMetrics.from_dict(result.metrics)
+    return _run_outcome(
+        request, request.candidate, result, metrics, results,
+        served_model=_served_model(metrics),
+        cost_credits=charged_credits(request, _candidate_tokens(metrics), started_at, finished_at),
     )
 
 
@@ -192,9 +208,9 @@ async def _execute_plan(
     base_config: OrchestratorConfig,
     usage_gate: UsageGate | None,
     results: ResultStore,
-) -> tuple[EvalResult, EvalMetrics]:
+) -> EvalResult:
     """*implementer* executes the prepared cell's plan in its worktree."""
-    result = await run_shadow_eval(
+    return await run_shadow_eval(
         cell_fixture_path(worktree),
         implementer,
         base_config,
@@ -203,7 +219,6 @@ async def _execute_plan(
         store=results,
         timeout_override=SHADOW_CELL_CEILING_MINUTES,
     )
-    return result, EvalMetrics.from_dict(result.metrics)
 
 
 class ImplementerShadowRunner:
@@ -233,14 +248,10 @@ class ImplementerShadowRunner:
 
     async def run(self, request: CellRequest, worktree: Path) -> CellRunOutcome:
         started_at = self._clock()
-        result, metrics = await _execute_plan(
+        result = await _execute_plan(
             worktree, request.candidate, self._base_config, self._usage_gate, self._results,
         )
-        return _run_outcome(
-            request, request.candidate, result, metrics, self._results,
-            served_model=_served_model(metrics),
-            cost_credits=charged_credits(request, _candidate_tokens(metrics), started_at, self._clock()),
-        )
+        return _candidate_outcome(request, result, self._results, started_at, self._clock())
 
     async def release(self, request: CellRequest, worktree: Path) -> None:
         await release_cell(self._base_config.project_root, worktree)
@@ -297,9 +308,10 @@ class ConsequenceShadowRunner:
 
     async def run(self, request: CellRequest, worktree: Path) -> CellRunOutcome:
         implementer = incumbent_implementer(self._base_config)
-        result, metrics = await _execute_plan(
+        result = await _execute_plan(
             worktree, implementer, self._base_config, self._usage_gate, self._results,
         )
+        metrics = EvalMetrics.from_dict(result.metrics)
         return _run_outcome(request, implementer, result, metrics, self._results, served_model=None, cost_credits=0.0)
 
     async def release(self, request: CellRequest, worktree: Path) -> None:
@@ -350,12 +362,7 @@ class EndToEndShadowRunner:
             store=self._results,
             timeout_override=SHADOW_CELL_CEILING_MINUTES,
         )
-        metrics = EvalMetrics.from_dict(result.metrics)
-        return _run_outcome(
-            request, request.candidate, result, metrics, self._results,
-            served_model=_served_model(metrics),
-            cost_credits=charged_credits(request, _candidate_tokens(metrics), started_at, self._clock()),
-        )
+        return _candidate_outcome(request, result, self._results, started_at, self._clock())
 
     async def release(self, request: CellRequest, worktree: Path) -> None:
         await release_cell(self._base_config.project_root, worktree)

@@ -66,7 +66,7 @@ from .eval_gate import (
     campaign_usage_gate,
     owned_usage_gate,
 )
-from .fixture_agent_env import fixture_role_env_overrides
+from .fixture_agent_env import cell_role_env_overrides
 from .fixture_gate import fixture_task_gate, run_fixture_gate
 from .hermeticity import (
     NO_PRODUCTION_WRITERS,
@@ -287,7 +287,7 @@ def build_eval_orch_config(
     architect_env = architect_config.env_overrides if architect_config else {}
     base = base_config.model_copy(update={
         'project_root': project_root,
-        'role_env_overrides': fixture_role_env_overrides(
+        'role_env_overrides': cell_role_env_overrides(
             base_config, project_root, config.env_overrides, architect_env=architect_env,
         ),
     })
