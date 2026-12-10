@@ -126,7 +126,7 @@ def _assert_reads_its_own_clock(loop: asyncio.AbstractEventLoop) -> None:
 async def test_leaving_the_block_restores_the_loops_own_clock():
     loop = asyncio.get_running_loop()
     with held_loop_clock() as release:
-        await asyncio.to_thread(time.sleep, 0.05)
+        await step_held_loop_clock(60)
         release()
     _assert_reads_its_own_clock(loop)
 
@@ -139,7 +139,7 @@ class _RaisedInsideTheHold(Exception):
 async def test_an_exception_inside_the_block_still_restores_the_loops_own_clock():
     loop = asyncio.get_running_loop()
     with pytest.raises(_RaisedInsideTheHold), held_loop_clock():
-        await asyncio.to_thread(time.sleep, 0.05)
+        await step_held_loop_clock(60)
         raise _RaisedInsideTheHold
     _assert_reads_its_own_clock(loop)
 
