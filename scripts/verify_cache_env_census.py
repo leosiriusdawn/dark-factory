@@ -8,9 +8,10 @@ every verify, this census runs every suite at main's head with both on: each aud
 merge-gate test leg, and each enabled cost-class-off-gate lane entry. Each test that fails then
 is compared at the same head without the switches: a module's suite re-runs its failures with
 neither switch on, and a cost-class-off-gate entry is compared with its own lane pass at the
-head. A test that fails there too is failing on main or flaking, and one the plain re-run cannot
-run at all cannot be cleared: either is named under failing_plain and counted against neither
-switch. One that passes there is re-run with both on;
+head. A test that fails there too is failing on main or flaking: it is named under failing_plain
+and counted against neither switch. One that a narrowed re-run cannot run at all was never
+compared: it is named under unrunnable, counted against neither switch, and keeps both checks
+from passing. One that passes there is re-run with both on;
 if it fails again it is counted against the switch whose run alone reproduces it, or against
 both when neither alone does. A site whose run, or its module's plain re-run, does not complete
 is "not yet", never counted.
@@ -123,7 +124,10 @@ _SHOWN_ITEM_MAX_CHARS = 120
 _RECORD_PREFIX = 'census-'
 _RECORD_KEYS = frozenset({'format', 'census_id', 'dispatcher', 'hosts'})
 _RESULT_KEYS = frozenset(
-    {'head', 'taken_at', 'holds_working_directory_switch', 'failing', 'not_yet', 'flakes', 'failing_plain'},
+    {
+        'head', 'taken_at', 'holds_working_directory_switch', 'failing', 'not_yet', 'flakes', 'failing_plain',
+        'unrunnable',
+    },
 )
 
 _T = TypeVar('_T')
@@ -166,8 +170,10 @@ class CensusResult:
     """One census of one machine's tree at one head: the dispatcher's, or a remote verify host's.
 
     failing_plain holds the tests that failed with both switches on and fail without them too at the
-    same head (failing on main, or flaking), or that the plain re-run could not run; they count
-    against neither variable.
+    same head (failing on main, or flaking); they count against neither variable. unrunnable holds
+    the tests that failed with both switches on and that a narrowed re-run could not run, so were
+    never compared without the switches; they count against neither variable but keep both checks
+    from passing.
     """
 
     head: str
@@ -177,6 +183,7 @@ class CensusResult:
     not_yet: tuple[tuple[str, str], ...] = ()
     flakes: tuple[tuple[str, str], ...] = ()
     failing_plain: tuple[tuple[str, str], ...] = ()
+    unrunnable: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'failing', _normal_failing(self.failing))
@@ -193,6 +200,7 @@ class CensusResult:
             'not_yet': [list(pair) for pair in self.not_yet],
             'flakes': [list(pair) for pair in self.flakes],
             'failing_plain': [list(pair) for pair in self.failing_plain],
+            'unrunnable': [list(pair) for pair in self.unrunnable],
         }
 
     @classmethod
@@ -206,6 +214,7 @@ class CensusResult:
             not_yet=_pairs(typed_field(fields, 'not_yet', list, where), f'{where}.not_yet'),
             flakes=_pairs(typed_field(fields, 'flakes', list, where), f'{where}.flakes'),
             failing_plain=_pairs(typed_field(fields, 'failing_plain', list, where), f'{where}.failing_plain'),
+            unrunnable=_pairs(typed_field(fields, 'unrunnable', list, where), f'{where}.unrunnable'),
         )
 
 
@@ -350,6 +359,10 @@ def remaining(
             f'its tree at {result.head} does not hold the working-directory switch ({WORKING_DIRECTORY_SWITCH_TEST})',
         )
     items += [f'{site}: not yet ({reason})' for site, reason in result.not_yet]
+    items += [
+        f'{site}: never compared without the switches, a re-run could not run it: {test}'
+        for site, test in result.unrunnable
+    ]
     items += [
         f'{site}: {len(tests)} tests fail with {variable} on: {", ".join(tests)}'
         for site, tests in result.failing[variable].items()
@@ -501,6 +514,15 @@ class NotYet:
 
 
 @dataclass(frozen=True)
+class WithoutSwitches:
+    """What a comparison says of the tests that failed with both switches on: those that fail without them
+    too, and those it could not run at all."""
+
+    failing: frozenset[str]
+    unrunnable: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
 class LaneBaseline:
     """A site's comparison read from *entry*'s lane pass at the head: the tests that pass failed, as its site names them."""
 
@@ -511,26 +533,24 @@ class LaneBaseline:
     def described(self) -> str:
         return f'the {self.entry} lane pass'
 
-    async def failing_without(self, site: Site, failed: tuple[str, ...], runner: SuiteRunner) -> frozenset[str] | NotYet:
-        return self.failing & frozenset(failed)
+    async def failing_without(self, site: Site, failed: tuple[str, ...], runner: SuiteRunner) -> WithoutSwitches | NotYet:
+        return WithoutSwitches(self.failing & frozenset(failed))
 
 
 @dataclass(frozen=True)
 class PlainRerun:
-    """A module's comparison: the census's own re-run, at the same head, of what failed, with neither switch on.
-
-    A test the re-run cannot run cannot be cleared, so it is answered as failing without the switches:
-    one such id is set apart on its own rather than leaving its whole module "not yet"."""
+    """A module's comparison: the census's own re-run, at the same head, of what failed, with neither switch on."""
 
     @property
     def described(self) -> str:
         return "the census's own re-run with " + _env_text(Switches.NEITHER)
 
-    async def failing_without(self, site: Site, failed: tuple[str, ...], runner: SuiteRunner) -> frozenset[str] | NotYet:
+    async def failing_without(self, site: Site, failed: tuple[str, ...], runner: SuiteRunner) -> WithoutSwitches | NotYet:
         plain = await runner.run(site, Switches.NEITHER, failed)
         if not plain.completed:
             return NotYet(f'the re-run of its failures with neither switch on did not complete: {plain.why}')
-        return (plain.failing | plain.unrunnable) & frozenset(failed)
+        asked = frozenset(failed)
+        return WithoutSwitches((plain.failing - plain.unrunnable) & asked, plain.unrunnable & asked)
 
 
 Comparison = LaneBaseline | PlainRerun
@@ -609,12 +629,14 @@ def _no_failures() -> dict[Variable, tuple[str, ...]]:
 @dataclass(frozen=True)
 class SiteOutcome:
     """What one site's measurement counts against each variable, the flakes it saw, the failures its comparison
-    shows without the switches too, what that comparison was when one was made, or why it is not yet measured."""
+    shows without the switches too, the failures a narrowed re-run could not run, what that comparison was when
+    one was made, or why it is not yet measured."""
 
     failing: Mapping[Variable, tuple[str, ...]] = field(default_factory=_no_failures)
     flakes: tuple[str, ...] = ()
     not_yet: str | None = None
     failing_plain: tuple[str, ...] = ()
+    unrunnable: tuple[str, ...] = ()
     compared_with: str = ''
 
 
@@ -633,28 +655,34 @@ async def measure_site(site: Site, comparison: Comparison | NotYet, runner: Suit
     without = await comparison.failing_without(site, failed, runner)
     if isinstance(without, NotYet):
         return SiteOutcome(not_yet=without.reason)
-    failing_plain = tuple(test for test in failed if test in without)
-    candidates = tuple(test for test in failed if test not in without)
+    unrunnable = tuple(test for test in failed if test in without.unrunnable)
+    failing_plain = tuple(test for test in failed if test in without.failing and test not in without.unrunnable)
+    candidates = tuple(test for test in failed if test not in without.failing | without.unrunnable)
     if not candidates:
-        return SiteOutcome(failing_plain=failing_plain, compared_with=comparison.described)
-    return replace(await _reproduced(site, candidates, failing_plain, runner), compared_with=comparison.described)
+        return SiteOutcome(failing_plain=failing_plain, unrunnable=unrunnable, compared_with=comparison.described)
+    reproduced = await _reproduced(site, candidates, failing_plain, unrunnable, runner)
+    return replace(reproduced, compared_with=comparison.described)
 
 
 async def _reproduced(
-    site: Site, candidates: tuple[str, ...], failing_plain: tuple[str, ...], runner: SuiteRunner,
+    site: Site, candidates: tuple[str, ...], failing_plain: tuple[str, ...], unrunnable: tuple[str, ...],
+    runner: SuiteRunner,
 ) -> SiteOutcome:
-    """Re-run *candidates* with both variables on: what passes is a flake, what fails again is attributed."""
+    """Re-run *candidates* with both variables on: what it cannot run is unrunnable, what passes is a flake,
+    and what fails again is attributed."""
     rerun = await runner.run(site, Switches.BOTH, candidates)
     if not rerun.completed:
         return SiteOutcome(not_yet=f'the re-run of its new failures with both switches on did not complete: {rerun.why}')
-    if rerun.unrunnable:
-        return SiteOutcome(
-            not_yet=f'the re-run of its new failures with both switches on could not run {", ".join(sorted(rerun.unrunnable))}',
-        )
-    confirmed = tuple(test for test in candidates if test in rerun.failing)
-    flakes = tuple(test for test in candidates if test not in rerun.failing)
+    ran = tuple(test for test in candidates if test not in rerun.unrunnable)
+    confirmed = tuple(test for test in ran if test in rerun.failing)
+    flakes = tuple(test for test in ran if test not in rerun.failing)
     failing = await _attributed(site, confirmed, runner) if confirmed else _no_failures()
-    return SiteOutcome(failing=failing, flakes=flakes, failing_plain=failing_plain)
+    return SiteOutcome(
+        failing=failing,
+        flakes=flakes,
+        failing_plain=failing_plain,
+        unrunnable=tuple(sorted({*unrunnable, *(test for test in candidates if test in rerun.unrunnable)})),
+    )
 
 
 async def _attributed(site: Site, confirmed: tuple[str, ...], runner: SuiteRunner) -> dict[Variable, tuple[str, ...]]:
@@ -763,6 +791,7 @@ def _census_result(head: str, taken_at: datetime, holds_switch: bool, outcomes: 
         not_yet=tuple((site, outcome.not_yet) for site, outcome in outcomes.items() if outcome.not_yet is not None),
         flakes=tuple((site, test) for site, outcome in outcomes.items() for test in outcome.flakes),
         failing_plain=tuple((site, test) for site, outcome in outcomes.items() for test in outcome.failing_plain),
+        unrunnable=tuple((site, test) for site, outcome in outcomes.items() for test in outcome.unrunnable),
     )
 
 
@@ -778,7 +807,9 @@ def _report(result: CensusResult, path: Path) -> None:
     for site, test in result.flakes:
         say(f'{site}: flake, failed once with both switches on and passed its re-run: {test}')
     for site, test in result.failing_plain:
-        say(f'{site}: fails without the switches too, or its re-run could not run it; counted against neither variable: {test}')
+        say(f'{site}: fails without the switches too; counted against neither variable: {test}')
+    for site, test in result.unrunnable:
+        say(f'{site}: failed with both switches on and a re-run could not run it; both checks wait on it: {test}')
 
 
 # --- filing: a test failing at one site in two censuses running (A7.20) -------------
