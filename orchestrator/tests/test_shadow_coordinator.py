@@ -26,6 +26,7 @@ from _shadow_coordinator_doubles import (
     FakeRunner,
     FakeTaskReader,
     RecordingEscalator,
+    architect_role_config,
     blank_token_endpoint_config,
     build_coordinator,
     calm_sample,
@@ -653,13 +654,19 @@ _CANDIDATE_PLAN = {
 }
 
 
+_ARCHITECT_CANDIDATE = architect_role_config().name
+
+
 def _consequence_rig(tmp_path, costs, *, shapes=(ShadowShape.ARCHITECT_CONSEQUENCE,)) -> CoordinatorRig:
-    return build_coordinator(tmp_path, costs, config=shadow_config(shapes=list(shapes)))
+    return build_coordinator(
+        tmp_path, costs,
+        config=shadow_config(shapes=list(shapes), candidates=[_ARCHITECT_CANDIDATE]),
+    )
 
 
 def _script_leg_one(rig: CoordinatorRig, **metrics) -> None:
     rig.runner.script(
-        ShadowShape.ARCHITECT, 'claude-sonnet-max',
+        ShadowShape.ARCHITECT, _ARCHITECT_CANDIDATE,
         outcome=completed(plan=metrics.pop('plan', None), **metrics),
     )
 
@@ -712,7 +719,7 @@ async def test_a_declined_leg_one_opens_no_leg_two_and_records_the_decline(tmp_p
         _S.SETTLED, ReferenceKind.LANDED, landed_sha,
     )
     [request] = rig.runner.ran
-    outcome = rig.runner.scripts[(ShadowShape.ARCHITECT, 'claude-sonnet-max')].outcome
+    outcome = rig.runner.scripts[(ShadowShape.ARCHITECT, _ARCHITECT_CANDIDATE)].outcome
     assert outcome is not None and outcome.metrics is not None
     score = score_architect_cell(outcome.metrics, ShadowReference.landed(landed_sha), None)
     assert score.terminal_kind == 'already_done'
@@ -792,3 +799,63 @@ async def test_shutdown_during_the_leg_two_open_still_fails_leg_two(tmp_path, co
     assert [request.cell.shape for request in rig.runner.prepared] == [ShadowShape.ARCHITECT]
     assert (leg_two.state, leg_two.reason) == (_S.FAILED, 'cancelled_at_shutdown')
     assert not any(cell.state.held_by_run for cell in _cells(rig))
+
+
+def _mixed_role_rig(tmp_path, costs, *extra: str) -> CoordinatorRig:
+    return build_coordinator(tmp_path, costs, config=shadow_config(
+        shapes=[ShadowShape.IMPLEMENTER, ShadowShape.ARCHITECT],
+        candidates=['claude-sonnet-max', _ARCHITECT_CANDIDATE, *extra],
+    ))
+
+
+def _shape_candidate_pairs(cells: list[ShadowCell]) -> list[tuple[ShadowShape, str]]:
+    return [(cell.shape, cell.candidate) for cell in cells]
+
+
+@pytest.mark.asyncio
+async def test_plan_entry_opens_an_architect_cell_only_for_the_architect_role_candidate(
+    tmp_path, costs,
+):
+    rig = _mixed_role_rig(tmp_path, costs)
+
+    opened = await _plan_entry(rig, make_task('5390'))
+
+    [cell] = _cells(rig)
+    assert opened == [cell.cell_id]
+    assert _shape_candidate_pairs([cell]) == [(ShadowShape.ARCHITECT, _ARCHITECT_CANDIDATE)]
+    assert rig.events_of(EventType.shadow_cell_skipped) == []
+
+
+@pytest.mark.asyncio
+async def test_planning_done_opens_an_implementer_cell_only_for_the_implementer_role_candidate(
+    tmp_path, costs,
+):
+    rig = _mixed_role_rig(tmp_path, costs)
+
+    opened = await _plan_exit(rig, make_task('5390'))
+    await rig.coordinator.join()
+
+    [cell] = _cells(rig)
+    assert opened == [cell.cell_id]
+    assert _shape_candidate_pairs([cell]) == [(ShadowShape.IMPLEMENTER, 'claude-sonnet-max')]
+    assert rig.events_of(EventType.shadow_cell_skipped) == []
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_candidate_is_still_named_for_each_shape_tried(tmp_path, costs):
+    rig = _mixed_role_rig(tmp_path, costs, 'no-such-candidate')
+
+    await _plan_entry(rig, make_task('5390'))
+    await _plan_exit(rig, make_task('5390'))
+    await rig.coordinator.join()
+
+    skipped = rig.events_of(EventType.shadow_cell_skipped)
+    assert sorted((row['data']['shape'], row['data']['candidate'], row['data']['reason'])
+                  for row in skipped) == [
+        ('architect', 'no-such-candidate', 'unknown_candidate'),
+        ('implementer', 'no-such-candidate', 'unknown_candidate'),
+    ]
+    assert sorted(_shape_candidate_pairs(_cells(rig))) == sorted([
+        (ShadowShape.ARCHITECT, _ARCHITECT_CANDIDATE),
+        (ShadowShape.IMPLEMENTER, 'claude-sonnet-max'),
+    ])

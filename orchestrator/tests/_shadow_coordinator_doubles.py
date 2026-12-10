@@ -30,7 +30,7 @@ from orchestrator.evals.configs import (
     MINIMAX_MODEL,
     EvalConfig,
 )
-from orchestrator.evals.metrics import EvalMetrics
+from orchestrator.evals.metrics import EvalMetrics, RoleUnderTest
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.run_store import RunStore
 from orchestrator.shadow_eval import (
@@ -70,6 +70,10 @@ class FakeClock:
 
 def metered_native_config() -> EvalConfig:
     return EvalConfig('claude-sonnet-max', 'claude', 'sonnet', 'max')
+
+
+def architect_role_config() -> EvalConfig:
+    return EvalConfig('architect-opus-max', 'claude', 'opus', 'max', role=RoleUnderTest.ARCHITECT)
 
 
 def glm_subscription_config(token: str = 'zai-test-token') -> EvalConfig:
@@ -295,6 +299,7 @@ def default_candidates() -> dict[str, EvalConfig]:
             metered_native_config(),
             glm_subscription_config(),
             minimax_metered_config(),
+            architect_role_config(),
         )
     }
 
