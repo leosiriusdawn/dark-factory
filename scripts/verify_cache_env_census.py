@@ -625,29 +625,43 @@ def census_sites(config: OrchestratorConfig) -> tuple[Site, ...]:
 
 
 @dataclass(frozen=True)
-class Baseline:
-    """The tests a site already failed at the head without the switches, as its site names them."""
-
-    failing: frozenset[str]
-
-
-@dataclass(frozen=True)
 class NotYet:
     reason: str
 
 
-def baseline_of(site: Site, comparison: Comparison, lane: RunRecordStore, now: datetime) -> Baseline | NotYet:
+@dataclass(frozen=True)
+class LaneBaseline:
+    """A site's comparison read from a lane pass at the head: the tests that pass failed, as its site names them."""
+
+    failing: frozenset[str]
+
+    async def failing_without(self, site: Site, failed: tuple[str, ...], runner: SuiteRunner) -> frozenset[str] | NotYet:
+        return self.failing & frozenset(failed)
+
+
+@dataclass(frozen=True)
+class PlainRerun:
+    """A module's comparison: the census's own re-run, at the same head, of what failed, with neither switch on."""
+
+    async def failing_without(self, site: Site, failed: tuple[str, ...], runner: SuiteRunner) -> frozenset[str] | NotYet:
+        plain = await runner.run(site, Switches.NEITHER, failed)
+        if not plain.completed:
+            return NotYet(f'the re-run of its failures with neither switch on did not complete: {plain.why}')
+        return plain.failing & frozenset(failed)
+
+
+def baseline_of(site: Site, comparison: Comparison, lane: RunRecordStore, now: datetime) -> LaneBaseline | NotYet:
     if isinstance(site, ModuleSite):
         return _module_baseline(site.name, comparison)
     return _entry_baseline(site.name, comparison.head, lane, now)
 
 
-def _module_baseline(module: str, comparison: Comparison) -> Baseline | NotYet:
+def _module_baseline(module: str, comparison: Comparison) -> LaneBaseline | NotYet:
     why_not = _why_not_comparable(module, comparison)
     if why_not is not None:
         return NotYet(why_not)
     nodes = (parse_node(failure.node) for failure in comparison.detect.failures)
-    return Baseline(frozenset(node.test for node in nodes if isinstance(node, PytestNode) and node.module == module))
+    return LaneBaseline(frozenset(node.test for node in nodes if isinstance(node, PytestNode) and node.module == module))
 
 
 def _why_not_comparable(module: str, comparison: Comparison) -> str | None:
@@ -665,7 +679,7 @@ def _why_not_comparable(module: str, comparison: Comparison) -> str | None:
     return None
 
 
-def _entry_baseline(name: str, head: str, lane: RunRecordStore, now: datetime) -> Baseline | NotYet:
+def _entry_baseline(name: str, head: str, lane: RunRecordStore, now: datetime) -> LaneBaseline | NotYet:
     detects = [
         lane_pass.detect for lane_pass in lane.passes_since(name, now - RECORD_RETENTION)
         if lane_pass.head == head and lane_pass.detect is not None
@@ -678,7 +692,7 @@ def _entry_baseline(name: str, head: str, lane: RunRecordStore, now: datetime) -
             f'the lane pass of {name} at head {head}, started {_iso(detect.started_at)}, did not complete '
             f'(ended by {detect.ended_by})',
         )
-    return Baseline(frozenset(failure.node for failure in detect.failures))
+    return LaneBaseline(frozenset(failure.node for failure in detect.failures))
 
 
 # --- measuring one site (A7.15 row 46) -------------------------------------------
@@ -727,31 +741,48 @@ def _no_failures() -> dict[Variable, tuple[str, ...]]:
 
 @dataclass(frozen=True)
 class SiteOutcome:
-    """What one site's measurement counts against each variable, the flakes it saw, or why it is not yet measured."""
+    """What one site's measurement counts against each variable, the flakes it saw, the failures its comparison
+    shows without the switches too, or why it is not yet measured."""
 
     failing: Mapping[Variable, tuple[str, ...]] = field(default_factory=_no_failures)
     flakes: tuple[str, ...] = ()
     not_yet: str | None = None
+    failing_plain: tuple[str, ...] = ()
 
 
-async def measure_site(site: Site, baseline: Baseline | NotYet, runner: SuiteRunner) -> SiteOutcome:
-    """Row 46 on one site: run it whole with both variables on, re-run what newly failed, and attribute
-    what failed twice to the variable whose run alone reproduces it. Nothing is counted unreproduced (INV-3)."""
-    if isinstance(baseline, NotYet):
-        return SiteOutcome(not_yet=baseline.reason)
+async def measure_site(site: Site, comparison: LaneBaseline | PlainRerun | NotYet, runner: SuiteRunner) -> SiteOutcome:
+    """Row 46 on one site: run it whole with both variables on, set apart what its comparison shows failing
+    without them too, re-run the rest, and attribute what failed twice to the variable whose run alone
+    reproduces it. Nothing is counted unreproduced (INV-3)."""
+    if isinstance(comparison, NotYet):
+        return SiteOutcome(not_yet=comparison.reason)
     whole = await runner.run(site, Switches.BOTH, None)
     if not whole.completed:
         return SiteOutcome(not_yet=f'its whole run with both switches on did not complete: {whole.why}')
-    candidates = tuple(sorted(whole.failing - baseline.failing))
-    if not candidates:
+    failed = tuple(sorted(whole.failing))
+    if not failed:
         return SiteOutcome()
+    without = await comparison.failing_without(site, failed, runner)
+    if isinstance(without, NotYet):
+        return SiteOutcome(not_yet=without.reason)
+    failing_plain = tuple(test for test in failed if test in without)
+    candidates = tuple(test for test in failed if test not in without)
+    if not candidates:
+        return SiteOutcome(failing_plain=failing_plain)
+    return await _reproduced(site, candidates, failing_plain, runner)
+
+
+async def _reproduced(
+    site: Site, candidates: tuple[str, ...], failing_plain: tuple[str, ...], runner: SuiteRunner,
+) -> SiteOutcome:
+    """Re-run *candidates* with both variables on: what passes is a flake, what fails again is attributed."""
     rerun = await runner.run(site, Switches.BOTH, candidates)
     if not rerun.completed:
         return SiteOutcome(not_yet=f'the re-run of its new failures with both switches on did not complete: {rerun.why}')
     confirmed = tuple(test for test in candidates if test in rerun.failing)
     flakes = tuple(test for test in candidates if test not in rerun.failing)
     failing = await _attributed(site, confirmed, runner) if confirmed else _no_failures()
-    return SiteOutcome(failing=failing, flakes=flakes)
+    return SiteOutcome(failing=failing, flakes=flakes, failing_plain=failing_plain)
 
 
 async def _attributed(site: Site, confirmed: tuple[str, ...], runner: SuiteRunner) -> dict[Variable, tuple[str, ...]]:

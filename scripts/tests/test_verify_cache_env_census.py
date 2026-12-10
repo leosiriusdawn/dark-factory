@@ -571,8 +571,8 @@ class TestBaselines:
             records,
             ('alpha::tests/test_a.py::test_x', 'alpha::__leg__.py::lint', 'beta::tests/test_b.py::test_y', 'not-a-node'),
         )
-        assert self._baseline(records, sites, 'alpha', comparison) == census.Baseline(frozenset({'tests/test_a.py::test_x'}))
-        assert self._baseline(records, sites, 'beta', comparison) == census.Baseline(frozenset({'tests/test_b.py::test_y'}))
+        assert self._baseline(records, sites, 'alpha', comparison) == census.LaneBaseline(frozenset({'tests/test_a.py::test_x'}))
+        assert self._baseline(records, sites, 'beta', comparison) == census.LaneBaseline(frozenset({'tests/test_b.py::test_y'}))
 
     def test_a_module_the_pass_record_lists_incomplete_or_omits_is_not_yet(self, records: _Records, sites) -> None:
         records.pass_record(AUDIT_AT + timedelta(minutes=1), modules={'alpha': False})
@@ -586,14 +586,14 @@ class TestBaselines:
     def test_a_module_the_pass_record_lists_complete_is_comparable(self, records: _Records, sites) -> None:
         records.pass_record(AUDIT_AT + timedelta(minutes=1), modules={'alpha': True, 'beta': True})
         comparison = self._comparison(records, ('alpha::t.py::x',), session_complete=False)
-        assert self._baseline(records, sites, 'alpha', comparison) == census.Baseline(frozenset({'t.py::x'}))
+        assert self._baseline(records, sites, 'alpha', comparison) == census.LaneBaseline(frozenset({'t.py::x'}))
 
     @pytest.mark.parametrize('complete', [True, False])
     def test_without_a_pass_record_the_detects_session_decides(self, records: _Records, sites, complete: bool) -> None:
         comparison = self._comparison(records, (), session_complete=complete)
         baseline = self._baseline(records, sites, 'alpha', comparison)
         if complete:
-            assert baseline == census.Baseline(frozenset())
+            assert baseline == census.LaneBaseline(frozenset())
         else:
             assert isinstance(baseline, census.NotYet)
 
@@ -603,7 +603,7 @@ class TestBaselines:
         records.lane_pass(entry, AUDIT_AT - timedelta(hours=2), failures=('tests/test_old.py::test_o',))
         records.lane_pass(entry, AUDIT_AT, failures=('tests/test_s.py::test_s[1]',))
         records.lane_pass(entry, AUDIT_AT + timedelta(hours=1), head='b' * 40, failures=('tests/test_other.py::t',))
-        assert self._baseline(records, sites, entry, comparison) == census.Baseline(frozenset({'tests/test_s.py::test_s[1]'}))
+        assert self._baseline(records, sites, entry, comparison) == census.LaneBaseline(frozenset({'tests/test_s.py::test_s[1]'}))
 
     @pytest.mark.parametrize(
         'settings',
