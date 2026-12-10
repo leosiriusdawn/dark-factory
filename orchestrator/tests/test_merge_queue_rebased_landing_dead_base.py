@@ -64,6 +64,7 @@ from _merge_lane_fakes import (
     fails,
     lane_scene_config,
     passes,
+    running_lane,
 )
 from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT
 from _narrow_gate_fixtures import REGISTERED_MODULE, NarrowGateRecorder, scene_config_with_registry
@@ -80,7 +81,7 @@ from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane import MergeLane
-from orchestrator.merge_lane.types import QueuedBranch
+from orchestrator.merge_lane.types import LeaseActivity, QueuedBranch
 from orchestrator.merge_lane.worker import MergeOutcome, MergeRequest
 from orchestrator.narrow_gate_class import MergeGateResolution, MissReason
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
@@ -166,12 +167,13 @@ class _LockstepMainMoveScene(_BaseRecordingVerifier):
     first parent and its identity by the second: a merge of the successor's
     branch. ``step_rounds`` is the choreography: per round it lands a move of
     main, then (after the first) answers the successor, waits for its verdict
-    to be recorded, and only then answers the head. So every CAS of *task_id*
+    to be recorded, and only then answers the head; then it ends the
+    lockstep. So every CAS of *task_id*
     rebases, and the successor's verdict on each rebased head reads a main
     outside its tree and adopts nothing
     (``merge_lane/worker.py::SpeculativeMergeWorker._adopt_contained_entries``,
     task 10995). The successor's verify on the first head holds until it is
-    cancelled or ``end_lockstep``. Off-script calls never hang: any other
+    cancelled or the lockstep ends. Off-script calls never hang: any other
     remote verify answers at once, and a local verify of the successor inside
     the lockstep raises.
     """
@@ -203,7 +205,11 @@ class _LockstepMainMoveScene(_BaseRecordingVerifier):
         self.remote.probe_clean = AsyncMock(return_value=True)
 
     def end_lockstep(self) -> None:
-        """Answer every held verify, pending or later, at once: no round is left to step."""
+        """Answer every held verify, pending or later, at once: no round is left to step.
+
+        ``step_rounds`` ends with it, so a verify past the last round, such as
+        an extra head dispatch, passes and the outcome assertions name it.
+        """
         self._lockstep_ended = True
         for held in (*self._released.values(), *self._answered.values()):
             held.set()
@@ -232,12 +238,12 @@ class _LockstepMainMoveScene(_BaseRecordingVerifier):
                     unresolved=unresolved,
                 )
             self._released[head].set()
+        self.end_lockstep()
 
     async def _successor_verify(self, merge_sha: str, *args: Any, **kwargs: Any):
-        head, merged, tip = await _rev_parse(
-            self._repo, f'{merge_sha}^1', f'{merge_sha}^2', f'task/{self._successor}',
-        )
-        if merged != tip:
+        [head, tip] = await _rev_parse(self._repo, f'{merge_sha}^1', f'task/{self._successor}')
+        rc, merged, _ = await _run(['git', 'rev-parse', '--verify', '-q', f'{merge_sha}^2'], cwd=self._repo)
+        if rc != 0 or merged.strip() != tip:
             return real_verify_result(True)
         self._successor_entered[head].set()
         if not self._lockstep_ended:
@@ -298,25 +304,17 @@ async def _submitted(
 
 
 @contextlib.asynccontextmanager
-async def _running_lane_with_run(
-    git_ops: GitOps, **ports: Any,
-) -> AsyncIterator[tuple[MergeLane, asyncio.Queue[MergeRequest], LaneRun]]:
+async def _running_lane(git_ops: GitOps, **ports: Any):
     queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
     lane = MergeLane(git_ops, queue, **ports)
-    run = LaneRun(asyncio.ensure_future(lane.run()))
+    lane_task = asyncio.ensure_future(lane.run())
     try:
-        yield lane, queue, run
+        yield lane, queue
     finally:
         with contextlib.suppress(Exception):
             await asyncio.wait_for(lane.stop(), timeout=_STOP_TIMEOUT)
-        run.task.cancel()
-        await asyncio.gather(run.task, return_exceptions=True)
-
-
-@contextlib.asynccontextmanager
-async def _running_lane(git_ops: GitOps, **ports: Any):
-    async with _running_lane_with_run(git_ops, **ports) as (lane, queue, _run):
-        yield lane, queue
+        lane_task.cancel()
+        await asyncio.gather(lane_task, return_exceptions=True)
 
 
 async def _until(predicate, *, what: str, timeout: float = _SETTLE_TIMEOUT) -> None:
@@ -389,9 +387,8 @@ async def _rev_parse(cwd: Path, *revs: str) -> list[str]:
 
 
 async def _first_parent(repo: Path, commit: str) -> str:
-    rc, out, err = await _run(['git', 'rev-parse', f'{commit}^1'], cwd=repo)
-    assert rc == 0, err
-    return out.strip()
+    [parent] = await _rev_parse(repo, f'{commit}^1')
+    return parent
 
 
 def _awaiting_host(lane: MergeLane) -> list[str]:
@@ -403,14 +400,14 @@ def _leased_task_ids(lane: MergeLane) -> list[str]:
     """The task ids holding a host lease; an entry released at its verdict holds none."""
     return [
         row['task_id'] for row in lane.snapshot()['occupancy']['leases']
-        if row['activity'] != 'verified_pending_landing'
+        if row['activity'] != LeaseActivity.VERIFIED_PENDING_LANDING
     ]
 
 
 def _verdict_pending_landing(lane: MergeLane, task_id: str) -> bool:
     """Whether *task_id*'s verdict is recorded: its entry is released at the verdict, awaiting landing."""
     return any(
-        row['task_id'] == task_id and row['activity'] == 'verified_pending_landing'
+        row['task_id'] == task_id and row['activity'] == LeaseActivity.VERIFIED_PENDING_LANDING
         for row in lane.snapshot()['occupancy']['leases']
     )
 
@@ -826,7 +823,9 @@ class TestDispatchedRebasedHeadGateAttempts:
         remote = scene.remote
         store = _LateArrivalFakeEventStore()
 
-        async with _running_lane_with_run(git_ops, verifier=scene, event_store=store) as (lane, queue, run):
+        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+        lane = MergeLane(git_ops, queue, verifier=scene, event_store=store)
+        async with running_lane(lane) as run:
             try:
                 _inject_two_host_allocator(lane, remote)
                 cap = lane.MAX_CAS_RETRIES
@@ -837,7 +836,6 @@ class TestDispatchedRebasedHeadGateAttempts:
 
                 await scene.step_rounds(run, lane, rounds=cap + 1, unresolved=(req_a, req_b))
                 outcome_a = await run.outcome(req_a, timeout=None)
-                scene.end_lockstep()
                 outcome_b = await run.outcome(req_b, timeout=None)
             finally:
                 scene.end_lockstep()
