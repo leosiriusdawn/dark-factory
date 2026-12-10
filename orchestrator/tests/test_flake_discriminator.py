@@ -13,9 +13,8 @@ The discriminator lives in ``orchestrator/src/orchestrator/verify.py``, NOT in
 ``flake_ledger.py``: both existing suites patch verify's MODULE GLOBALS by
 attribute (``patch.object(verify_module, 'run_verification', ...)`` etc.), and
 a discriminator holding its own ``from orchestrator.verify import ...``
-binding would silently miss every one of those patches. It imports only the
-three vocabulary types (``FlakeVerdict``, ``FlakeCallSite``,
-``FlakeSuppression``) from ``flake_ledger`` and never re-declares them.
+binding would silently miss every one of those patches. It imports only
+vocabulary types from ``flake_ledger`` (no writers) and never re-declares them.
 
 Test structure mirrors test_verify_merge_flake_suppression.py and
 test_verify_preexisting_main_break.py — the house style for this area: a fake
@@ -2332,6 +2331,220 @@ class TestConfirmIsolatedRerunVerdictIsPure:
             ]
 
         assert stamps[0] < stamps[1], stamps
+
+
+#: Both named tests fail WITH a stated reason, one FAILED and one ERROR, so each
+#: has a kind and a first line for its evidence entry.
+EVIDENCE_TEST_OUTPUT = (
+    f'FAILED {FAILED_ID} - AssertionError: expected 3 rows\n'
+    f'ERROR {SECOND_FAILED_ID} - TimeoutError: fixture setup took 30s\n'
+    '1 failed, 1 error, 21080 passed in 1500.00s\n'
+)
+
+
+def _expected_evidence() -> dict:
+    from orchestrator.flake_ledger import EvidenceKind, FailureEvidence
+
+    return {
+        FAILED_ID: FailureEvidence(EvidenceKind.failed, 'AssertionError: expected 3 rows'),
+        SECOND_FAILED_ID: FailureEvidence(
+            EvidenceKind.error, 'TimeoutError: fixture setup took 30s',
+        ),
+    }
+
+
+class TestEveryVerdictNamingTestsCarriesFailureEvidence:
+    """Every verdict that names tests carries each described test's failure kind
+    and first line, parsed from the FAILING result rather than the re-run, so the
+    recorder can hand it to the de-flake task. A test the parse cannot describe
+    has no entry, and a verdict describing none carries ``None``."""
+
+    def _confirm(
+        self, verify_module, tmp_path: Path, failing: VerifyResult, *,
+        rerun: AsyncMock | None = None, call_site: str = 'merge_gate',
+        materialize: bool = True,
+    ):
+        if materialize:
+            _materialize(tmp_path, 'orchestrator/tests/test_x.py')
+        rv = rerun if rerun is not None else AsyncMock(return_value=_result(True))
+        with patch.object(verify_module, 'run_verification', rv):
+            return asyncio.run(
+                verify_module.confirm_isolated_rerun_verdict(
+                    tmp_path, _make_config(tmp_path), [_module_config('orchestrator')],
+                    failing, call_site=call_site, role=_role_asked_at(call_site),
+                )
+            )
+
+    def test_passes_in_isolation_at_the_merge_gate_carries_the_evidence(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        s = self._confirm(verify_module, tmp_path, _failing_result(EVIDENCE_TEST_OUTPUT))
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        assert s.evidence is not None, s
+        assert dict(s.evidence) == _expected_evidence()
+
+    def test_fails_in_isolation_carries_the_failing_results_evidence_not_the_reruns(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        rerun = AsyncMock(return_value=_rerun_result(
+            f'FAILED {FAILED_ID} - AssertionError: expected 4 rows\n'
+            '1 failed in 1.00s\n',
+        ))
+        s = self._confirm(
+            verify_module, tmp_path, _failing_result(EVIDENCE_TEST_OUTPUT), rerun=rerun,
+        )
+
+        assert s.verdict is FlakeVerdict.fails_in_isolation, s
+        assert s.evidence is not None, s
+        assert dict(s.evidence) == _expected_evidence()
+
+    @pytest.mark.parametrize(
+        ('arrange', 'reason'),
+        [
+            pytest.param(
+                {'materialize': False}, 'node_ids_unmapped_to_subproject', id='unmapped',
+            ),
+            pytest.param(
+                {'failing_leg_categories': None}, 'leg_categories_unrecorded',
+                id='legs-unrecorded',
+            ),
+            pytest.param(
+                {'rerun_category': _INFRA_CATEGORY},
+                f'infra_transient_rerun:{_INFRA_CATEGORY}', id='after-a-rerun',
+            ),
+        ],
+    )
+    def test_an_unconfirmable_verdict_naming_tests_carries_the_evidence(
+        self, tmp_path: Path, arrange: dict, reason: str,
+    ) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        legs = arrange.get('failing_leg_categories', ('test_failure',))
+        rerun = AsyncMock(
+            return_value=_result(True, category=arrange.get('rerun_category', '')),
+        )
+        s = self._confirm(
+            verify_module, tmp_path,
+            _failing_result(EVIDENCE_TEST_OUTPUT, failing_leg_categories=legs),
+            rerun=rerun, materialize=arrange.get('materialize', True),
+        )
+
+        assert s.verdict is FlakeVerdict.unconfirmable, s
+        assert s.unconfirmable_reason == reason, s
+        assert s.test_ids == (FAILED_ID, SECOND_FAILED_ID), s.test_ids
+        assert s.evidence is not None, s
+        assert dict(s.evidence) == _expected_evidence()
+
+    @pytest.mark.parametrize(
+        ('failing_kwargs', 'reason'),
+        [
+            pytest.param(
+                {'test_output': EVIDENCE_TEST_OUTPUT, 'lint_output': 'x'},
+                'other_leg_failed', id='other-leg-failed',
+            ),
+            pytest.param(
+                {'test_output': NO_NODEID_TEST_OUTPUT}, 'no_recoverable_node_ids',
+                id='no-node-ids',
+            ),
+        ],
+    )
+    def test_an_unconfirmable_verdict_naming_no_test_carries_no_evidence(
+        self, tmp_path: Path, failing_kwargs: dict, reason: str,
+    ) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        s = self._confirm(verify_module, tmp_path, _failing_result(**failing_kwargs))
+
+        assert s.verdict is FlakeVerdict.unconfirmable, s
+        assert s.unconfirmable_reason == reason, s
+        assert s.test_ids == (), s.test_ids
+        assert s.evidence is None, s.evidence
+
+    def test_the_catch_all_red_carries_the_evidence(self, tmp_path: Path) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        s = self._confirm(
+            verify_module, tmp_path, _failing_result(EVIDENCE_TEST_OUTPUT),
+            rerun=AsyncMock(side_effect=RuntimeError('boom')),
+        )
+
+        assert s.verdict is FlakeVerdict.fails_in_isolation, s
+        assert s.test_ids == (FAILED_ID, SECOND_FAILED_ID), s.test_ids
+        assert s.evidence is not None, s
+        assert dict(s.evidence) == _expected_evidence()
+
+    def test_the_main_probe_carries_the_evidence(self, tmp_path: Path) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeCallSite, FlakeVerdict
+
+        s = self._confirm(
+            verify_module, tmp_path, _failing_result(EVIDENCE_TEST_OUTPUT),
+            call_site='main_probe',
+        )
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        assert s.call_site == FlakeCallSite.main_probe, s
+        assert s.evidence is not None, s
+        assert dict(s.evidence) == _expected_evidence()
+
+    def test_failures_stated_without_a_reason_carry_no_evidence(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        s = self._confirm(verify_module, tmp_path, _failing_result(TEST_OUTPUT))
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        assert s.evidence is None, s.evidence
+
+    def test_only_the_described_test_has_an_entry(self, tmp_path: Path) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import EvidenceKind, FailureEvidence, FlakeVerdict
+
+        mixed = (
+            f'FAILED {FAILED_ID} - AssertionError: expected 3 rows\n'
+            f'FAILED {SECOND_FAILED_ID}\n'
+            '2 failed, 21081 passed in 1500.00s\n'
+        )
+        s = self._confirm(verify_module, tmp_path, _failing_result(mixed))
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        assert s.test_ids == (FAILED_ID, SECOND_FAILED_ID), s.test_ids
+        assert s.evidence is not None, s
+        assert dict(s.evidence) == {
+            FAILED_ID: FailureEvidence(EvidenceKind.failed, 'AssertionError: expected 3 rows'),
+        }
+
+    def test_an_evidence_fault_costs_the_evidence_never_the_verdict(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        with (
+            patch.object(
+                verify_module, 'FailureEvidence', MagicMock(side_effect=RuntimeError('boom')),
+            ),
+            patch.object(verify_module, 'logger') as mock_logger,
+        ):
+            s = self._confirm(verify_module, tmp_path, _failing_result(EVIDENCE_TEST_OUTPUT))
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        assert s.test_ids == (FAILED_ID, SECOND_FAILED_ID), s.test_ids
+        assert s.evidence is None, s.evidence
+        warnings = [_fmt_log(call) for call in mock_logger.warning.call_args_list]
+        assert any(FAILED_ID in line for line in warnings), warnings
 
 
 # ---------------------------------------------------------------------------
