@@ -13,8 +13,16 @@ from pathlib import Path
 from typing import TypeVar
 
 from _predicate_exit import EXIT_ERROR, EXIT_NOT_YET
+from orchestrator.offline_lane_records import RECORD_RETENTION, RunRecord, RunRecordStore
 from orchestrator.predicate_output import PREDICATE_NOTE_MAX_PAYLOAD_CHARS
+from orchestrator.verify_cache import observation_store
+from orchestrator.verify_cache.audit_run import AUDIT_COMMAND, unlinked
 from orchestrator.verify_cache.defect_filing import DefectTable
+from orchestrator.verify_cache.observation_store import (
+    MalformedPassRecord,
+    ObservationStore,
+    Observed,
+)
 from orchestrator.verify_cache.wire import typed_field, wire_fields
 from shared.safe_io import atomic_write_text
 
@@ -34,6 +42,8 @@ RECORD_FORMAT = 1
 CENSUS_MAX_AGE = timedelta(days=2)
 #: How old a remote verify host's result may be for a check to pass.
 HOST_RESULT_MAX_AGE = timedelta(days=7)
+#: How long the census may stay due before its waiting output says so.
+OVERDUE_AFTER = timedelta(days=2)
 #: How much of one remaining item the checks' JSON verdict quotes.
 _SHOWN_ITEM_MAX_CHARS = 120
 WAITING_NOTE_NAME = 'waiting.json'
@@ -396,3 +406,111 @@ def _days(span: timedelta) -> str:
 
 def _clipped(text: str) -> str:
     return text if len(text) <= _SHOWN_ITEM_MAX_CHARS else f'{text[: _SHOWN_ITEM_MAX_CHARS - 3]}...'
+
+
+# --- when a census runs (A7.20) ------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CensusStores:
+    """The records a census reads and writes, all in the main checkout's data directory."""
+
+    census: CensusStore
+    lane: RunRecordStore
+    observations: ObservationStore
+
+    @classmethod
+    def of(cls, main_checkout: Path, observations: ObservationStore) -> CensusStores:
+        return cls(CensusStore.of(main_checkout), RunRecordStore(main_checkout), observations)
+
+
+@dataclass(frozen=True)
+class Comparison:
+    """The audit pass a census compares against: its lane detect, and its O6a pass record when one was written."""
+
+    head: str
+    detect: RunRecord
+    pass_record: observation_store.PassRecord | None
+
+
+@dataclass(frozen=True)
+class Waiting:
+    reason: str
+
+
+def next_due(newest: CensusRecord | None, every_hours: float) -> datetime | None:
+    """When the census is next due after *newest*; None when no census has been taken."""
+    return None if newest is None else newest.dispatcher.taken_at + timedelta(hours=every_hours)
+
+
+def is_due(store: CensusStore, every_hours: float, now: datetime) -> bool:
+    due = next_due(store.newest(), every_hours)
+    return due is None or now >= due
+
+
+def due_since(newest: CensusRecord | None, waiting: WaitingNote | None, every_hours: float, now: datetime) -> datetime:
+    """Since when the census has been due: *every_hours* after the newest census, or with none the
+    earlier waiting note's due_since, or *now*."""
+    due = next_due(newest, every_hours)
+    if due is not None:
+        return due
+    return now if waiting is None else waiting.due_since
+
+
+def audit_comparison(
+    lane: RunRecordStore, pass_records: Sequence[observation_store.PassRecord], head: str, now: datetime,
+) -> Comparison | Waiting:
+    """The newest verify-cache-audit lane pass at *head* with a detect, paired with the pass record
+    at *head* that started inside the detect's window; Waiting when there is none, or it was observed."""
+    detects = [
+        lane_pass.detect
+        for lane_pass in lane.passes_since(AUDIT_COMMAND, now - RECORD_RETENTION)
+        if lane_pass.head == head and lane_pass.detect is not None
+    ]
+    if not detects:
+        return Waiting(f'no {AUDIT_COMMAND} lane pass at head {head} has a detect yet')
+    detect = max(detects, key=lambda record: record.started_at)
+    matched = [
+        record for record in pass_records
+        if record.head == head and detect.started_at <= record.started_at <= detect.ended_at
+    ]
+    pass_record = matched[-1] if matched else None
+    if pass_record is not None and pass_record.observed is Observed.YES:
+        return Waiting(
+            f'the {AUDIT_COMMAND} pass at head {head}, started {_iso(detect.started_at)}, was observed',
+        )
+    return Comparison(head, detect, pass_record)
+
+
+def census_gate(stores: CensusStores, head: str, every_hours: float, now: datetime) -> Comparison | int:
+    """The Comparison a census at *head* runs against, or the exit status when it does not run:
+    0 when it is not due or waits (writing the waiting note), 1 when a record cannot be read or written."""
+    try:
+        newest = stores.census.newest()
+        due = next_due(newest, every_hours)
+        if newest is not None and due is not None and now < due:
+            say(f'the census is not due: the newest was taken {_iso(newest.dispatcher.taken_at)}; next due {_iso(due)}')
+            return 0
+        comparison = audit_comparison(stores.lane, stores.observations.records(), head, now)
+        if isinstance(comparison, Comparison):
+            return comparison
+        _wait(stores.census, newest, comparison, head, every_hours, now)
+    except (CensusRecordUnreadable, MalformedPassRecord, OSError) as exc:
+        say(f'the census could not run: {exc}')
+        return EXIT_ERROR
+    return 0
+
+
+def _wait(
+    store: CensusStore, newest: CensusRecord | None, waiting: Waiting, head: str, every_hours: float, now: datetime,
+) -> None:
+    since = due_since(newest, store.waiting(), every_hours, now)
+    store.write_waiting(WaitingNote(at=now, head=head, reason=waiting.reason, due_since=since))
+    say(f'the census is due but waits: {waiting.reason}')
+    if now - since > OVERDUE_AFTER:
+        say(f'the census has been due for more than two days, since {_iso(since)}')
+
+
+def say(line: str) -> None:
+    """Print *line* as a comment with no node separator, so the lane's failure parse reads nothing from it (row 46)."""
+    print(f'# {unlinked(line)}', flush=True)
