@@ -31,6 +31,8 @@ from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.agents.roles import (
+    ARCHITECT,
+    IMPLEMENTER,
     MERGER,
     REVIEWER_COMPREHENSIVE,
     ROLES,
@@ -833,3 +835,29 @@ class TestInvokeArgvDeniesTheUncalledBuiltins:
         call_kwargs, _workflow, _cwd = await _invoke_probe(role, config, git_ops, task_assignment)
 
         assert_uncalled_builtins_denied(claude_argv(call_kwargs), role.name)
+
+
+@pytest.mark.asyncio
+class TestInvokeForwardsClaudeMdSwitch:
+    """TaskWorkflow._invoke forwards each role's claude_md_in_system_prompt decision (task 10454)."""
+
+    @pytest.mark.parametrize('role', _roles_invoke_dispatches())
+    async def test_the_default_config_switches_no_role_on(
+        self, role, config, git_ops, task_assignment,
+    ):
+        call_kwargs, _workflow, _cwd = await _invoke_probe(role, config, git_ops, task_assignment)
+
+        assert call_kwargs['claude_md_in_system_prompt'] is False
+
+    @pytest.mark.parametrize(
+        ('role', 'expected'), [(IMPLEMENTER, True), (ARCHITECT, False)],
+        ids=['implementer', 'architect'],
+    )
+    async def test_only_a_listed_role_is_switched_on(
+        self, role, expected, config, git_ops, task_assignment,
+    ):
+        config.claude_md_in_system_prompt = ['implementer']
+
+        call_kwargs, _workflow, _cwd = await _invoke_probe(role, config, git_ops, task_assignment)
+
+        assert call_kwargs['claude_md_in_system_prompt'] is expected

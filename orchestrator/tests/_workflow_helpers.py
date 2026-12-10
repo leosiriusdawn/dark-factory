@@ -1169,6 +1169,7 @@ class AgentStub:
         absolute_cap_secs: float | None = None,
         prices: dict[str, Any] | None = None,
         strict_mcp_config: bool = False,
+        claude_md_in_system_prompt: bool = False,
     ) -> AgentResult:
         """Determine role from system_prompt content, perform side effects."""
         role = self._detect_role(system_prompt)

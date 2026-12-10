@@ -3617,6 +3617,14 @@ write it.
   apart from them. An eval axis
   (`<candidate>@one-step`, `plans/live-shadow-eval-prd.md` decision 14); no
   production config sets it. Read at each brief, cap check and route.
+- `claude_md_in_system_prompt` (default `[]`; task 10454). Each role named
+  (by `role.name`: TaskWorkflow roles, `steward`, `deep_reviewer`) gets its
+  session directory's `CLAUDE.md` and `~/.claude/CLAUDE.md` appended to its
+  `--system-prompt-file`, with `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` so the CLI
+  does not load them a second time. Read per dispatch, and composed afresh on
+  every attempt, so a resumed session gets the current composition. A role
+  name no dispatch uses logs a WARNING. Human gate task 10455 runs a
+  behavioural check before any production yaml sets it.
 
 **Red tier (restart-only — the edit is accepted into the file but has no
 effect until a full restart):**

@@ -16084,6 +16084,7 @@ class TaskWorkflow:
                     disallowed_tools=role.disallowed_tools or None,
                     mcp_config=mcp_config,
                     strict_mcp_config=strict_mcp,
+                    claude_md_in_system_prompt=scope.claude_md_in_system_prompt,
                     output_schema=output_schema,
                     sandbox_modules=sandbox_modules,
                     sandbox_extras=sandbox_extras,

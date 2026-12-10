@@ -946,6 +946,7 @@ class TaskSteward:
             applied_budget_usd=per_invocation_budget,
             phase=WorkflowState.ESCALATED,
         )
+        scope = invocation_scope(self.config, STEWARD)
         kwargs: dict = dict(
             prompt=prompt,
             system_prompt=system_prompt,
@@ -957,7 +958,8 @@ class TaskSteward:
             allowed_tools=STEWARD.allowed_tools or None,
             disallowed_tools=STEWARD.disallowed_tools or None,
             mcp_config=mcp_config,
-            strict_mcp_config=invocation_scope(self.config, STEWARD).strict_mcp_config,
+            strict_mcp_config=scope.strict_mcp_config,
+            claude_md_in_system_prompt=scope.claude_md_in_system_prompt,
             effort=decision.effort,
         )
         if self._session_id is not None:
