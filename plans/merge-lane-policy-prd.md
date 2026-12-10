@@ -207,6 +207,13 @@ gives. A chain verify that raises marks its owner the same way, and a gate-rebas
 marks its own task. `_chain_halving_state`, `select_chain_depth` and `next_halving_state` are retired. (D6 as
 first ruled, a suspect list searched by halving, never landed.)
 
+Amended 2026-12-10, task 11051 (plans/merge-pool-batches-prd.md task rho, L5/L9/D13): the un-chained mark is
+replaced by 'alone' in `orchestrator/src/orchestrator/merge_lane/batch_state.py::BatchState`, keyed by request
+and restored at start from `merge_batch_state` rows. Members of a red batch that were new verify alone as one
+red set, members that were cleared become new; when one of a red set is blocked on its own red verify the
+others are new requests again. A raised batch verify sends its owner alone and a gate-rebased head (D3) goes
+alone, both until they leave the lane. Task 11047's file-backed set is removed.
+
 **D7. Depth from a rolling pass-rate estimate, no fixed cap.** p̂ = per-item pass estimate from the last 30
 tip verdicts of the rounds the policy sized, p̂ = pass_rate^(1/mean k). A round the policy did not size (a
 marked task's verify alone, a dispatch that may not chain, the kill switch) is not counted, by the live fold
