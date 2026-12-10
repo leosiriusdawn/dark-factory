@@ -1034,7 +1034,13 @@ class TestPendingSinceIsMachineAuthored:
     async def test_replace_echo_of_the_whole_blob_keeps_the_anchor(
         self, backend, tmp_path, caplog
     ):
-        """The read-modify-write replace that left task 12450 anchorless."""
+        """The read-modify-write replace that left task 12450 anchorless.
+
+        The unchanged echo still logs one strip WARNING. ``update_task`` strips
+        in a per-call floor that runs before the row is read, so it cannot tell
+        an echo from a forgery; ``rewrite_audit_trail`` strips after reading the
+        row, and logs nothing for an echo.
+        """
         project_root = str(tmp_path)
         dto = await backend.add_task(
             project_root=project_root, title='echoed',
