@@ -8,7 +8,6 @@ production queue.
 
 from __future__ import annotations
 
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -20,6 +19,7 @@ from escalation.server import create_server
 from fastmcp import Client
 
 from orchestrator.agents.roles import STEWARD
+from orchestrator.mcp import escalation_recorder
 from orchestrator.mcp.escalation_recorder import (
     build_recorder,
     is_recorder_entry,
@@ -74,7 +74,7 @@ def recorder_paths(tmp_path: Path, live_queue: EscalationQueue) -> tuple[Path, P
 async def _call(server, tool: str, arguments: dict[str, Any]) -> Any:
     async with Client(server) as client:
         result = await client.call_tool(tool, arguments)
-    return result.data
+    return result.structured_content
 
 
 def _queue_bytes(queue: EscalationQueue) -> dict[str, bytes]:
@@ -178,7 +178,7 @@ async def test_the_list_reads_answer_with_the_snapshot_pending_list(
     pending = await _call(recorder, 'get_pending_escalations', {})
     history = await _call(recorder, 'get_task_escalation_history', {'task_id': '42'})
 
-    assert pending == [escalation]
+    assert pending == {'result': [escalation]}
     assert history['escalations'] == [escalation]
     assert history['count'] == 1
     assert read_recorded_calls(record_to) == ()
@@ -239,11 +239,13 @@ def test_a_live_url_entry_or_the_plan_tools_entry_is_not_a_recorder(tmp_path: Pa
     assert not is_recorder_entry(plan_tools)
 
 
-def test_the_module_has_a_command_line() -> None:
-    completed = subprocess.run(
-        [sys.executable, '-m', 'orchestrator.mcp.escalation_recorder', '--help'],
-        capture_output=True, text=True, timeout=60,
-    )
+def test_the_module_has_a_command_line(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(sys, 'argv', ['escalation_recorder', '--help'])
 
-    assert completed.returncode == 0, completed.stderr
-    assert '--record-to' in completed.stdout
+    with pytest.raises(SystemExit) as exited:
+        escalation_recorder.main()
+
+    assert exited.value.code == 0
+    assert '--record-to' in capsys.readouterr().out
