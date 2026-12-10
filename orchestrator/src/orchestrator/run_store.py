@@ -9,7 +9,7 @@ from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, get_type_hints
+from typing import TYPE_CHECKING, Any, NoReturn, get_type_hints
 
 from shared.quality_series.rows import CharterClass
 from shared.sqlite_column_migration import add_column_if_missing_sync
@@ -454,15 +454,15 @@ class CellChange:
             self._refuse(f'served_model must be None or non-blank (got {self.served_model!r})')
 
     def _check_reference(self) -> None:
-        if self.reference_kind is None:
+        kind = self.reference_kind
+        if kind is None:
             self._refuse('a settled change requires a reference_kind')
-        kind = self.reference_kind.value
-        if self.reference_kind.carries_sha and _is_blank(self.reference_sha):
-            self._refuse(f'a {kind} reference requires a non-blank reference_sha (got {self.reference_sha!r})')
-        if not self.reference_kind.carries_sha and self.reference_sha is not None:
-            self._refuse(f'a {kind} reference carries no reference_sha (got {self.reference_sha!r})')
+        if kind.carries_sha and _is_blank(self.reference_sha):
+            self._refuse(f'a {kind.value} reference requires a non-blank reference_sha (got {self.reference_sha!r})')
+        if not kind.carries_sha and self.reference_sha is not None:
+            self._refuse(f'a {kind.value} reference carries no reference_sha (got {self.reference_sha!r})')
 
-    def _refuse(self, invariant: str) -> None:
+    def _refuse(self, invariant: str) -> NoReturn:
         raise ValueError(f'CellChange to {self.state.value!r}: {invariant}')
 
 
