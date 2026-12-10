@@ -453,6 +453,7 @@ class Observer:
             self._layout = _session_layout(self._first_party.root, session.config)
         except Exception as exc:
             self.layout_failure = f'{type(exc).__name__}: {exc}'
+            print(f'{PLUGIN_NAME}: no layout, so no access is classified: {self.layout_failure}', file=sys.stderr)
         if self._observations is not None:
             header = Header(FORMAT, self._worker, self.loaded_before, self.layout_failure)
             self._writer = ObservationWriter(self._observations, header)
@@ -539,7 +540,7 @@ class _Window:
 
 
 @dataclass(frozen=True, eq=False)
-class _Phase:
+class _OpenWindow:
     """A window on the stack, and the wider fixture it is the teardown of, if it is one."""
 
     window: _Window
@@ -558,12 +559,12 @@ class _OpenItem:
         self.loads_started: list[str] = []
         self.dynamic_imports: list[tuple[str, object]] = []
         self.reports: list[tuple[str, float]] = []
-        self._stack = [_Phase(self.own)]
+        self._stack = [_OpenWindow(self.own)]
 
     def push(self, work: FixtureWork, teardown_of: pytest.FixtureDef[Any] | None = None) -> _Window:
-        phase = _Phase(self.fixtures.setdefault(work, _Window()), teardown_of)
-        self._stack.append(phase)
-        return phase.window
+        opened = _OpenWindow(self.fixtures.setdefault(work, _Window()), teardown_of)
+        self._stack.append(opened)
+        return opened.window
 
     def pop(self) -> _Window:
         self._stack.pop()
@@ -758,7 +759,12 @@ def _outcome(reports: Iterable[tuple[str, float]]) -> Outcome:
 
 def _session_layout(root: str, config: pytest.Config) -> Layout:
     """The repository's layout, from git and the interpreter. A toolchain root is kept only if a
-    Layout accepts it alone, so Layout stays the one definition of what one may cover."""
+    Layout accepts it alone, so Layout stays the one definition of what one may cover.
+
+    The test temp is the base directory of ``config._tmp_path_factory``, the factory pytest's own
+    tmp_path fixtures draw from. ``getbasetemp`` makes that directory now rather than at the
+    first test asking for one, since its numbered name exists only once made; it is made
+    under pytest's own temp root, as an unobserved session's first tmp_path makes it."""
     git_common_dir = PurePosixPath(os.path.normpath(
         _git(root, 'rev-parse', '--path-format=absolute', '--git-common-dir').strip(),
     ))

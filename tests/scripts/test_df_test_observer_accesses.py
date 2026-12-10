@@ -502,14 +502,21 @@ def test_each_tests_outcome_and_seconds_fold_its_phase_reports(inner: pytest.Pyt
         assert observation.seconds == pytest.approx(durations.seconds[nodeid]), nodeid
 
 
-def test_a_tree_that_is_not_a_git_repository_leaves_every_row_unset(inner: pytest.Pytester) -> None:
+def test_a_tree_that_is_not_a_git_repository_leaves_every_row_unset_and_says_so_once(inner: pytest.Pytester) -> None:
     inner.makepyfile(test_inner=_ACCESSING_TESTS.format(root=os.fspath(inner.path)))
     (inner.path / 'untracked.txt').write_text('untracked\n', encoding='utf-8')
-    collector = _run(inner, passed=11)
+    collector = Collector(inner.path)
+    result = inner.runpytest_inprocess(plugins=[collector])
+    result.assert_outcomes(passed=11)
     accesses = [observed for observation in collector.items.values() for observed in observation.accesses]
     accesses += [observed for load in collector.loads for observed in load.accesses]
     assert accesses
     assert _rows(accesses) == {None}
+    assert isinstance(collector.started, df_test_observer.Observer)
+    failure = collector.started.layout_failure
+    assert failure is not None
+    said = [line for line in result.errlines if line.startswith('df-test-observer: no layout')]
+    assert said == [f'df-test-observer: no layout, so no access is classified: {failure}']
 
 
 _REAL_GUARD = Path(df_test_observer.__file__).parent / 'orchestrator' / 'tests' / '_agent_cli_guard.py'
