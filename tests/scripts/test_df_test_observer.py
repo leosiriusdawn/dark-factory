@@ -15,10 +15,16 @@ import subprocess
 import sys
 from collections.abc import Generator, Iterator
 from pathlib import Path
-from typing import Any
 
 import pytest
-from df_test_observer_fixture import Collector, names, observe, prepare
+from df_test_observer_fixture import (
+    Collector,
+    monitoring_tool_names,
+    names,
+    observe,
+    prepare,
+    sys_monitoring,
+)
 
 import df_test_observer
 import df_verify_cache_plugin
@@ -50,22 +56,14 @@ class _ArmedTwice(_ToolCounting):
         self.second = df_test_observer.arm(config, self.repo_root)
 
 
-def _monitoring() -> Any:
-    return getattr(sys, 'monitoring', None)
-
-
-def _tool_names() -> list[str | None]:
-    return [_monitoring().get_tool(tool) for tool in range(6)]
-
-
 def _tool_count(name: str) -> int:
-    return _tool_names().count(name)
+    return monitoring_tool_names().count(name)
 
 
 @contextlib.contextmanager
 def _every_tool_id_held() -> Iterator[dict[int, str | None]]:
     """Takes each id of TOOL_IDS still free as 'held-by-test', and yields every id's holder."""
-    monitoring = _monitoring()
+    monitoring = sys_monitoring()
     taken: list[int] = []
     try:
         for tool in df_test_observer.TOOL_IDS:
@@ -486,7 +484,7 @@ class TestAFailedStartIsNotObservingAndSaysSo:
         assert collector.registered is None
 
     def test_a_refusal_after_the_id_is_taken_releases_it(self, inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
-        register = _monitoring().register_callback
+        register = sys_monitoring().register_callback
 
         def refuse_registering(tool: int, event: int, callback: object) -> object:
             if callback is not None:
@@ -494,7 +492,7 @@ class TestAFailedStartIsNotObservingAndSaysSo:
             return register(tool, event, callback)
 
         before = _tool_count(df_test_observer.TOOL_NAME)
-        monkeypatch.setattr(_monitoring(), 'register_callback', refuse_registering)
+        monkeypatch.setattr(sys_monitoring(), 'register_callback', refuse_registering)
         collector, result = self._run(inner)
         monkeypatch.undo()
         result.assert_outcomes(passed=2)
@@ -526,7 +524,7 @@ class _Probe:
     @pytest.hookimpl(wrapper=True)
     def pytest_runtest_call(self, item: pytest.Item) -> Generator[None, object, object]:
         variable = df_verify_cache_plugin.OBSERVE_ENV
-        self.tool_names = _tool_names()
+        self.tool_names = monitoring_tool_names()
         self.registered = item.config.pluginmanager.get_plugin(df_test_observer.PLUGIN_NAME)
         self.variable_seen = variable in os.environ
         self.child_saw = subprocess.run(
@@ -550,7 +548,7 @@ class TestInertUnlessAsked:
 
     def test_unset_takes_no_tool_id_and_registers_no_tracer(self, inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(df_verify_cache_plugin.OBSERVE_ENV, raising=False)
-        before = _tool_names()
+        before = monitoring_tool_names()
         probe, result = self._run(inner)
         result.assert_outcomes(passed=1)
         assert probe.tool_names == before

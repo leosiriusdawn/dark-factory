@@ -15,10 +15,9 @@ import subprocess
 import sys
 from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
-from typing import Any
 
 import pytest
-from df_test_observer_fixture import Collector, prepare, track
+from df_test_observer_fixture import Collector, monitoring_tool_names, prepare, track
 from nested_pytest_session import run_nested_pytest
 
 import df_test_observer
@@ -827,12 +826,7 @@ class _DirectoryProbe:
             [sys.executable, '-c', 'import os, sys; print(os.environ.get(sys.argv[1]))', variable],
             capture_output=True, text=True, check=True,
         ).stdout.strip()
-        self.tool_names = _tool_names()
-
-
-def _tool_names() -> list[str | None]:
-    monitoring: Any = getattr(sys, 'monitoring', None)
-    return [monitoring.get_tool(tool) for tool in range(6)]
+        self.tool_names = monitoring_tool_names()
 
 
 class TestThePluginArmsTheFile:
@@ -891,7 +885,7 @@ class TestThePluginArmsTheFile:
         observations = tmp_path_factory.mktemp('observations')
         monkeypatch.delenv(df_verify_cache_plugin.OBSERVE_ENV, raising=False)
         monkeypatch.setenv(df_verify_cache_plugin.OBSERVE_DIR_ENV, os.fspath(observations))
-        before = _tool_names()
+        before = monitoring_tool_names()
         probe, result = self._run(armed)
         result.assert_outcomes(passed=1)
         assert probe.tool_names == before

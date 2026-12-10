@@ -21,7 +21,7 @@ from types import CodeType
 from typing import Any
 
 import pytest
-from df_test_observer_fixture import Collector, names, observe, prepare
+from df_test_observer_fixture import Collector, names, observe, prepare, sys_monitoring
 
 import df_access_classes
 import df_observation_file
@@ -643,7 +643,7 @@ def _run_started_by_the_conftest(inner: pytest.Pytester, passed: int, **files: s
 
 def _local_events_of_free_ids(code: CodeType) -> dict[int, int]:
     """By id of TOOL_IDS no tool holds: an observer of the outer session keeps its own."""
-    monitoring: Any = getattr(sys, 'monitoring', None)
+    monitoring = sys_monitoring()
     free = [tool for tool in df_test_observer.TOOL_IDS if monitoring.get_tool(tool) is None]
     return {tool: monitoring.get_local_events(tool, code) for tool in free}
 

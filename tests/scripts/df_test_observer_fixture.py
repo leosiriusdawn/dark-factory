@@ -6,9 +6,11 @@ Importable by bare name through ``tests/scripts/conftest.py``'s sys.path insert.
 from __future__ import annotations
 
 import subprocess
+import sys
 from collections.abc import Collection
 from pathlib import Path
 from types import FrameType
+from typing import Any
 
 import pytest
 
@@ -93,3 +95,13 @@ def observe(inner: pytest.Pytester, passed: int, **files: str) -> Collector:
 
 def names(functions: Collection[FunctionId]) -> set[tuple[str, str]]:
     return {(function.path, function.qualname) for function in functions}
+
+
+def sys_monitoring() -> Any:
+    """Read at each call; Any because sys.monitoring is 3.12+ and pyright checks against 3.11."""
+    return getattr(sys, 'monitoring', None)
+
+
+def monitoring_tool_names() -> list[str | None]:
+    """The holder name of each monitoring tool id, 0 to 5."""
+    return [sys_monitoring().get_tool(tool) for tool in range(6)]
