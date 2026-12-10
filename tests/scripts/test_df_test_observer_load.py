@@ -37,7 +37,7 @@ from df_test_observer import (
     PackageOwner,
 )
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 @pytest.fixture
 def inner(pytester: pytest.Pytester) -> pytest.Pytester:
