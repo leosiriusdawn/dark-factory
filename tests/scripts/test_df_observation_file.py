@@ -6,6 +6,8 @@ no subprocess and no pytest session.
 from __future__ import annotations
 
 import json
+import os
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 
@@ -159,6 +161,110 @@ def test_a_malformed_line_before_a_good_one_is_refused_naming_its_line(tmp_path:
 
     with pytest.raises(ObservationFileError, match='line 3'):
         read_observation_file(path)
+
+
+def _one_load_lines(directory: Path) -> tuple[dict[str, object], dict[str, object]]:
+    path = observation_path(directory, HEADER.worker)
+    ObservationWriter(directory, HEADER).append(LOADS[:1])
+    header, load = (json.loads(line) for line in path.read_text(encoding='utf-8').splitlines())
+    path.unlink()
+    return header, load
+
+
+def _lines(*lines: dict[str, object]) -> str:
+    return ''.join(json.dumps(line) + '\n' for line in lines)
+
+
+@pytest.mark.parametrize(('shape', 'named'), [
+    pytest.param(lambda header, load: '', 'no complete header line', id='empty'),
+    pytest.param(lambda header, load: json.dumps(header), 'no complete header line', id='torn-header'),
+    pytest.param(lambda header, load: _lines(load), 'not a header', id='first-line-not-a-header'),
+    pytest.param(lambda header, load: _lines(header, {**load, 'record': 'teardown'}), 'unknown record',
+                 id='unknown-record'),
+    pytest.param(
+        lambda header, load: _lines(header, {**load, 'owner': {
+            'type': 'function', 'path': 'pkg/mod.py', 'qualname': 'f', 'firstlineno': 1,
+        }}),
+        'owned by a module or a package', id='load-owned-by-a-function',
+    ),
+])
+def test_a_malformed_shape_is_refused_naming_the_file(
+    tmp_path: Path, shape: Callable[[dict[str, object], dict[str, object]], str], named: str,
+) -> None:
+    path = tmp_path / 'observations-gw0.jsonl'
+    path.write_text(shape(*_one_load_lines(tmp_path)), encoding='utf-8')
+
+    with pytest.raises(ObservationFileError) as refused:
+        read_observation_file(path)
+
+    assert str(path) in str(refused.value)
+    assert named in str(refused.value)
+
+
+def test_a_writer_refuses_a_header_of_another_format_and_writes_nothing(tmp_path: Path) -> None:
+    with pytest.raises(ValueError) as refused:
+        ObservationWriter(tmp_path, Header(FORMAT + 41, 'gw0', frozenset(), None))
+
+    assert str(FORMAT + 41) in str(refused.value) and str(FORMAT) in str(refused.value)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_relative_directory_stays_where_it_was_when_the_working_directory_moves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / 'observations').mkdir()
+    (tmp_path / 'elsewhere').mkdir()
+    monkeypatch.chdir(tmp_path)
+    writer = ObservationWriter(Path('observations'), HEADER)
+    writer.append(TESTS[:1])
+    monkeypatch.chdir(tmp_path / 'elsewhere')
+    writer.append(TESTS[1:2])
+
+    assert writer.path.is_absolute()
+    assert read_observation_file(observation_path(tmp_path / 'observations', HEADER.worker)).tests == TESTS[:2]
+    assert list((tmp_path / 'elsewhere').iterdir()) == []
+
+
+def _writes_into(path: Path, write: Callable[[int, bytes], int]) -> Callable[[int, bytes], int]:
+    """os.write, except that a write into *path* goes through *write*."""
+    real_write = os.write
+
+    def writing(descriptor: int, data: bytes) -> int:
+        if path.exists() and os.path.samestat(os.fstat(descriptor), os.stat(path)):
+            return write(descriptor, data)
+        return real_write(descriptor, data)
+
+    return writing
+
+
+def test_short_writes_still_append_every_line_whole(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    real_write = os.write
+    sizes: list[int] = []
+
+    def seven_bytes_at_a_time(descriptor: int, data: bytes) -> int:
+        written = real_write(descriptor, bytes(data[:7]))
+        sizes.append(written)
+        return written
+
+    path = observation_path(tmp_path, HEADER.worker)
+    monkeypatch.setattr(os, 'write', _writes_into(path, seven_bytes_at_a_time))
+    _write(tmp_path)
+    monkeypatch.undo()
+
+    assert len(sizes) > 2
+    observed = read_observation_file(path)
+    assert (observed.tests, observed.loads, observed.torn_tail) == (TESTS, LOADS, False)
+
+
+def test_a_write_that_makes_no_progress_raises_naming_the_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = observation_path(tmp_path, HEADER.worker)
+    monkeypatch.setattr(os, 'write', _writes_into(path, lambda descriptor, data: 0))
+
+    with pytest.raises(OSError) as refused:
+        ObservationWriter(tmp_path, HEADER).append(TESTS[:1])
+
+    monkeypatch.undo()
+    assert str(path) in str(refused.value)
 
 
 def test_a_second_writer_for_the_same_worker_refuses_and_leaves_the_first_file(tmp_path: Path) -> None:

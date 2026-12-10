@@ -179,13 +179,18 @@ def observation_path(directory: str | os.PathLike[str], worker: str) -> Path:
 
 
 class ObservationWriter:
-    """Appends records to one worker's file in *directory*. The first append creates the file,
-    refusing one already there, and writes the header first. Each append opens the file, writes
-    all of its lines in one write and closes it, so no descriptor stays open between appends and
-    a kill tears at most the last line. An OSError reaches the caller."""
+    """Appends records to one worker's file in *directory*, which a relative path names from the
+    working directory at construction. It writes FORMAT and refuses a header of any other.
+
+    The first append creates the file, refusing one already there, and writes the header first.
+    Each append opens the file, writes its lines until every byte is down and closes it, so no
+    descriptor stays open between appends and a kill tears at most the last line. An OSError
+    reaches the caller, and so does a write that makes no progress."""
 
     def __init__(self, directory: str | os.PathLike[str], header: Header) -> None:
-        self.path = observation_path(directory, header.worker)
+        if header.format != FORMAT:
+            raise ValueError(f'a header of format {header.format}, but this writer writes format {FORMAT}')
+        self.path = observation_path(os.path.abspath(directory), header.worker)
         self._header = header
         self._created = False
 
@@ -200,9 +205,17 @@ class ObservationWriter:
         descriptor = os.open(self.path, flags, 0o644)
         self._created = True
         try:
-            os.write(descriptor, ''.join(json.dumps(line) + '\n' for line in lines).encode())
+            self._write_all(descriptor, ''.join(json.dumps(line) + '\n' for line in lines).encode())
         finally:
             os.close(descriptor)
+
+    def _write_all(self, descriptor: int, data: bytes) -> None:
+        remaining = memoryview(data)
+        while remaining:
+            written = os.write(descriptor, remaining)
+            if written <= 0:
+                raise OSError(f'{self.path}: a write made no progress with {len(remaining)} of {len(data)} bytes left')
+            remaining = remaining[written:]
 
 
 def read_observation_dir(directory: str | os.PathLike[str]) -> tuple[ObservationFile, ...]:
