@@ -83,6 +83,7 @@ class _Scene:
                 by_workflow=by_workflow,
             ),
             identity=lambda: lease_claimant_run_id('run'),
+            workflow_identity=lambda _task_id: None,
             interval_secs=CLAIMANT_LIVENESS.heartbeat_interval.total_seconds(),
             now=now,
         )
@@ -113,6 +114,7 @@ async def _dead_process(scene: _Scene) -> None:
         rows=scene.scheduler,
         ownership=lambda: Ownership(held=frozenset({TID})),
         identity=lambda: lease_claimant_run_id('run'),
+        workflow_identity=lambda _task_id: None,
         interval_secs=CLAIMANT_LIVENESS.heartbeat_interval.total_seconds(),
         now=lambda: stamped_at,
     )

@@ -2073,6 +2073,11 @@ class TaskWorkflow:
         )
 
     @property
+    def claimant_run_id(self) -> str:
+        """This incarnation's claimant identity: the value its dispatch stamp writes, and the one ``orchestrator/src/orchestrator/claimant_lease.py::ClaimantLease`` re-asserts over a late lease stamp."""
+        return self._filing_claimant_run_id
+
+    @property
     def state(self) -> WorkflowState:
         """Current workflow phase, delegated to :attr:`machine`.
 

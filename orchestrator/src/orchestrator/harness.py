@@ -373,6 +373,7 @@ from orchestrator.verify_hosts import HostPool, remote_runner_factory, task_veri
 from orchestrator.verify_runner import RunnerUnavailable
 from orchestrator.workflow import (
     ResumeFailure,
+    TaskWorkflow,
     TerminalReport,
     WorkflowMetrics,
     WorkflowOutcome,
@@ -11086,6 +11087,7 @@ class Harness:
                 resume_outcome_sink=self,
                 shadow_coordinator=self._shadow_coordinator,
             )
+            self._slot_workflow_registry()[assignment.task_id] = workflow
 
             if self.event_store:
                 self.event_store.emit(
@@ -15503,6 +15505,19 @@ class Harness:
             self._slot_leases = leases
         return leases
 
+    def _slot_workflow_registry(self) -> dict[str, TaskWorkflow]:
+        """Each slot's built workflow, lazily created when absent (``_slot_lease_registry``'s idiom)."""
+        workflows = getattr(self, '_slot_workflows', None)
+        if workflows is None:
+            workflows = {}
+            self._slot_workflows = workflows
+        return workflows
+
+    def _slot_workflow_claimant_run_id(self, task_id: str) -> str | None:
+        """The claimant identity of *task_id*'s built workflow, or None while its slot has built none."""
+        workflow = self._slot_workflow_registry().get(task_id)
+        return workflow.claimant_run_id if workflow is not None else None
+
     def _claimant_lease(self) -> ClaimantLease:
         """This process's claimant lease, lazily created when absent (``_cancel_causes``'s idiom)."""
         lease = getattr(self, '_claimant_lease_instance', None)
@@ -15511,6 +15526,7 @@ class Harness:
                 rows=self.scheduler,
                 ownership=self._process_ownership,
                 identity=lambda: lease_claimant_run_id(getattr(self, '_run_id', None)),
+                workflow_identity=self._slot_workflow_claimant_run_id,
                 interval_secs=self.config.claimant_heartbeat_interval_secs,
             )
             self._claimant_lease_instance = lease
@@ -15564,6 +15580,7 @@ class Harness:
         self._workflow_cancel_events.pop(task_id, None)
         self._workflow_slot_tasks.pop(task_id, None)
         self._slot_lease_registry().pop(task_id, None)
+        self._slot_workflow_registry().pop(task_id, None)
         self._terminal_cancel_counts.pop(task_id, None)
         # Belt-and-braces (task 3172): _consume_cancel_reason consumes the
         # cause on either hard-cancel exit of _run_slot; this covers every

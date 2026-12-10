@@ -207,6 +207,7 @@ class TestFilingClaimantIdentity:
         await _setup(wf)
 
         db_identity = wf.scheduler.set_task_status.call_args.kwargs['claimant_run_id']  # type: ignore[attr-defined]
+        assert wf.claimant_run_id == db_identity
         assert wf._filing_claimant_run_id == db_identity
 
     @pytest.mark.asyncio
