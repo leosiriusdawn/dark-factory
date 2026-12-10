@@ -656,15 +656,23 @@ def alpha(tmp_path: Path) -> census.Site:
     return _site(census.census_sites(_project(tmp_path / 'tree').config()), 'alpha')
 
 
-def _measure(site: census.Site, runner: _FakeRunner, baseline: census.Baseline | census.NotYet | None = None) -> census.SiteOutcome:
-    return asyncio.run(census.measure_site(site, baseline or census.Baseline(frozenset()), runner))
+@pytest.fixture
+def entry(tmp_path: Path) -> census.Site:
+    return _site(census.census_sites(_project(tmp_path / 'tree').config()), ENTRY)
 
 
-def _answers(**by_run: frozenset[str] | None) -> dict[tuple[str, census.Switches, bool], frozenset[str] | None]:
+def _measure(
+    site: census.Site, runner: _FakeRunner, comparison: census.Comparison | census.NotYet | None = None,
+) -> census.SiteOutcome:
+    return asyncio.run(census.measure_site(site, comparison or census.PlainRerun(), runner))
+
+
+def _answers(site: str = 'alpha', **by_run: frozenset[str] | None) -> dict[tuple[str, census.Switches, bool], frozenset[str] | None]:
     keys = {
-        'whole': (BOTH, True), 'rerun': (BOTH, False), 'wd': (WD_ALONE, False), 'hg': (HG_ALONE, False),
+        'whole': (BOTH, True), 'plain': (NEITHER, False), 'rerun': (BOTH, False),
+        'wd': (WD_ALONE, False), 'hg': (HG_ALONE, False),
     }
-    return {('alpha', *keys[name]): answer for name, answer in by_run.items()}
+    return {(site, *keys[name]): answer for name, answer in by_run.items()}
 
 
 class TestSwitches:
@@ -677,15 +685,18 @@ class TestSwitches:
 
 class TestMeasureSite:
     def test_a_test_that_passes_its_rerun_is_a_flake_and_not_counted(self, alpha) -> None:
-        runner = _FakeRunner(_answers(whole=frozenset({'A'}), rerun=frozenset()))
+        runner = _FakeRunner(_answers(whole=frozenset({'A'}), plain=frozenset(), rerun=frozenset()))
         outcome = _measure(alpha, runner)
         assert outcome.flakes == ('A',)
+        assert outcome.failing_plain == ()
         assert outcome.failing == {WD: (), HG: ()}
         assert outcome.not_yet is None
-        assert [call[2] for call in runner.calls] == [None, ('A',)]
+        assert runner.calls == [('alpha', BOTH, None), ('alpha', NEITHER, ('A',)), ('alpha', BOTH, ('A',))]
 
-    def test_a_confirmed_test_failing_with_wd_alone_counts_against_wd_only(self, alpha) -> None:
-        runner = _FakeRunner(_answers(whole=frozenset({'B'}), rerun=frozenset({'B'}), wd=frozenset({'B'}), hg=frozenset()))
+    def test_a_test_failing_with_both_on_and_passing_plain_is_counted(self, alpha) -> None:
+        runner = _FakeRunner(
+            _answers(whole=frozenset({'B'}), plain=frozenset(), rerun=frozenset({'B'}), wd=frozenset({'B'}), hg=frozenset()),
+        )
         outcome = _measure(alpha, runner)
         assert outcome.failing == {WD: ('B',), HG: ()}
         assert outcome.flakes == ()
@@ -694,11 +705,31 @@ class TestMeasureSite:
         runner = _FakeRunner(_answers(whole=frozenset({'C'}), rerun=frozenset({'C'}), wd=frozenset(), hg=frozenset()))
         assert _measure(alpha, runner).failing == {WD: ('C',), HG: ('C',)}
 
-    def test_a_baseline_failure_is_never_rerun_or_counted(self, alpha) -> None:
-        runner = _FakeRunner(_answers(whole=frozenset({'D', 'B'}), rerun=frozenset({'D', 'B'}), wd=frozenset({'D', 'B'})))
-        outcome = _measure(alpha, runner, census.Baseline(frozenset({'D'})))
+    def test_a_test_failing_plain_too_is_named_apart_and_counted_against_neither(self, alpha) -> None:
+        runner = _FakeRunner(
+            _answers(whole=frozenset({'D', 'B'}), plain=frozenset({'D'}), rerun=frozenset({'B'}), wd=frozenset({'B'})),
+        )
+        outcome = _measure(alpha, runner)
         assert outcome.failing == {WD: ('B',), HG: ()}
-        assert all(call[2] is None or 'D' not in call[2] for call in runner.calls)
+        assert outcome.failing_plain == ('D',)
+        assert outcome.flakes == ()
+        assert all('D' not in (call[2] or ()) for call in runner.calls[2:])
+
+    def test_when_every_failure_fails_plain_too_nothing_more_runs(self, alpha) -> None:
+        runner = _FakeRunner(_answers(whole=frozenset({'D'}), plain=frozenset({'D'})))
+        outcome = _measure(alpha, runner)
+        assert outcome.failing_plain == ('D',)
+        assert outcome.failing == {WD: (), HG: ()}
+        assert len(runner.calls) == 2
+
+    def test_a_plain_rerun_that_does_not_complete_is_not_yet(self, alpha) -> None:
+        runner = _FakeRunner(_answers(whole=frozenset({'B'}), plain=None))
+        outcome = _measure(alpha, runner)
+        assert outcome.not_yet is not None and 'timed out' in outcome.not_yet
+        assert outcome.failing == {WD: (), HG: ()}
+        assert outcome.failing_plain == ()
+        assert outcome.flakes == ()
+        assert len(runner.calls) == 2
 
     def test_a_whole_run_that_does_not_complete_is_not_yet(self, alpha) -> None:
         runner = _FakeRunner(_answers(whole=None))
@@ -708,29 +739,32 @@ class TestMeasureSite:
         assert len(runner.calls) == 1
 
     def test_a_rerun_that_does_not_complete_is_not_yet(self, alpha) -> None:
-        runner = _FakeRunner(_answers(whole=frozenset({'B'}), rerun=None))
+        runner = _FakeRunner(_answers(whole=frozenset({'B'}), plain=frozenset(), rerun=None))
         outcome = _measure(alpha, runner)
         assert outcome.not_yet is not None
         assert outcome.failing == {WD: (), HG: ()}
         assert outcome.flakes == ()
-        assert len(runner.calls) == 2
+        assert len(runner.calls) == 3
 
     def test_an_alone_run_that_does_not_complete_counts_the_confirmed_tests(self, alpha) -> None:
-        runner = _FakeRunner(_answers(whole=frozenset({'B', 'E'}), rerun=frozenset({'B', 'E'}), wd=frozenset({'B'}), hg=None))
+        runner = _FakeRunner(
+            _answers(whole=frozenset({'B', 'E'}), plain=frozenset(), rerun=frozenset({'B', 'E'}), wd=frozenset({'B'}), hg=None),
+        )
         outcome = _measure(alpha, runner)
         assert outcome.failing == {WD: ('B',), HG: ('B', 'E')}
 
     def test_a_not_yet_baseline_is_never_run(self, alpha) -> None:
         runner = _FakeRunner()
-        outcome = _measure(alpha, runner, census.NotYet('its audit session did not complete'))
-        assert outcome.not_yet == 'its audit session did not complete'
+        outcome = _measure(alpha, runner, census.NotYet('its lane pass did not complete'))
+        assert outcome.not_yet == 'its lane pass did not complete'
         assert runner.calls == []
 
     def test_the_runner_sees_the_site_then_the_candidates_then_the_confirmed(self, alpha) -> None:
-        runner = _FakeRunner(_answers(whole=frozenset({'A', 'B', 'D'}), rerun=frozenset({'B'})))
-        _measure(alpha, runner, census.Baseline(frozenset({'D'})))
+        runner = _FakeRunner(_answers(whole=frozenset({'A', 'B', 'D'}), plain=frozenset({'D'}), rerun=frozenset({'B'})))
+        _measure(alpha, runner)
         assert runner.calls == [
             ('alpha', BOTH, None),
+            ('alpha', NEITHER, ('A', 'B', 'D')),
             ('alpha', BOTH, ('A', 'B')),
             ('alpha', WD_ALONE, ('B',)),
             ('alpha', HG_ALONE, ('B',)),
@@ -740,6 +774,16 @@ class TestMeasureSite:
         runner = _FakeRunner()
         assert _measure(alpha, runner) == census.SiteOutcome(failing={WD: (), HG: ()})
         assert len(runner.calls) == 1
+
+    def test_a_lane_entrys_baseline_failure_is_named_apart_and_never_rerun(self, entry) -> None:
+        runner = _FakeRunner(
+            _answers(ENTRY, whole=frozenset({'D', 'B'}), rerun=frozenset({'B'}), wd=frozenset({'B'})),
+        )
+        outcome = _measure(entry, runner, census.LaneBaseline(frozenset({'D'})))
+        assert outcome.failing == {WD: ('B',), HG: ()}
+        assert outcome.failing_plain == ('D',)
+        assert all(call[1] != NEITHER for call in runner.calls)
+        assert all(call[2] is None or 'D' not in call[2] for call in runner.calls)
 
 
 class _RecordingFiler:
