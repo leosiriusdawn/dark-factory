@@ -210,6 +210,7 @@ from fused_memory.server.grouped_read import (
     CONTESTED_METADATA_KEY,
     PARENT_ID_KEY,
     SIGHTING_KIND,
+    child_parent_id,
     group_memory_document,
     group_search_results,
 )
@@ -1138,27 +1139,40 @@ LINK_STATUS_INERT = 'inert'
 def link_ack(metadata: dict | None) -> dict[str, str] | None:
     """The ``link`` ack field for a write, or None when it carries no ``parent_id``.
 
-    ``status`` is ``child`` iff the write's ``kind`` is in
-    ``grouped_read.CHILD_KINDS`` (the read path's own rule); any other kind,
-    or none, leaves the link inert. Describes the write; never rejects it.
+    ``status`` is ``child`` iff ``grouped_read.child_parent_id``, the read
+    path's own predicate, finds a parent: a child ``kind`` AND a ``parent_id``
+    that is a non-empty string. Anything else leaves the link inert, and
+    ``reason`` says which half failed. Describes the write; never rejects it.
+
+    The ``str`` guard on ``kind`` exists because ``child_parent_id`` raises
+    ``TypeError`` on an unhashable one (task 6720 moves it there).
     """
     if not isinstance(metadata, dict) or metadata.get(PARENT_ID_KEY) is None:
         return None
     kind = metadata.get('kind')
-    child_kinds = ' or '.join(sorted(CHILD_KINDS))
-    if isinstance(kind, str) and kind in CHILD_KINDS:
+    if isinstance(kind, str) and child_parent_id(metadata) is not None:
         return {
             'status': LINK_STATUS_CHILD,
             'reason': f'kind {kind!r} attaches this write under its parent_id',
         }
-    stated = 'no kind' if kind is None else f'kind {kind!r}'
     return {
         'status': LINK_STATUS_INERT,
-        'reason': (
-            f'{stated} is not a child kind ({child_kinds}), so the read path '
-            'ignores parent_id; the write is stored unchanged'
-        ),
+        'reason': _inert_link_reason(kind, metadata[PARENT_ID_KEY]),
     }
+
+
+def _inert_link_reason(kind: object, parent_id: object) -> str:
+    if isinstance(kind, str) and kind in CHILD_KINDS:
+        return (
+            f'parent_id {parent_id!r} is not a non-empty string, so the read '
+            'path ignores the link; the write is stored unchanged'
+        )
+    stated = 'no kind' if kind is None else f'kind {kind!r}'
+    child_kinds = ' or '.join(sorted(CHILD_KINDS))
+    return (
+        f'{stated} is not a child kind ({child_kinds}), so the read path '
+        'ignores parent_id; the write is stored unchanged'
+    )
 
 
 def _extract_causation(metadata: dict | None, agent_id: str | None) -> tuple[str, str, dict | None]:
@@ -3694,7 +3708,8 @@ def create_mcp_server(
         Your own classification of a record is not triage's to replace.
 
         LINKING A NOTE TO A PARENT. ``metadata={'parent_id': <id>}`` links the
-        write under an existing memory only together with a child ``kind``:
+        write under an existing memory only together with a child ``kind``,
+        and only when ``parent_id`` is a non-empty string:
 
         * ``kind: 'amendment'`` when the note adds to its parent; also set
           ``x_contested: true`` when it says the parent is wrong, outdated or
@@ -3702,14 +3717,15 @@ def create_mcp_server(
         * ``kind: 'sighting'`` only for a pure restatement of the parent.
         * ANY other kind, or no kind, leaves ``parent_id`` inert: the record is
           stored as written, but the read path ignores the link and treats the
-          record as an ordinary peer.
+          record as an ordinary peer. A ``parent_id`` that is not a non-empty
+          string leaves the link inert the same way.
 
         A write carrying ``parent_id`` returns ``link`` in its ack:
         ``{'status': 'child' | 'inert', 'reason': <why>}``. ``status`` is
-        ``child`` exactly when the stored ``kind`` is a child kind, otherwise
-        ``inert``; ``reason`` names the kind it judged. Nothing is rejected or
-        rewritten either way, and a write without ``parent_id`` carries no
-        ``link`` field.
+        ``child`` exactly when the stored ``kind`` is a child kind AND
+        ``parent_id`` is a non-empty string, otherwise ``inert``; ``reason``
+        says which of the two failed. Nothing is rejected or rewritten either
+        way, and a write without ``parent_id`` carries no ``link`` field.
 
         To correct a memory, write the correction as a new memory with
         ``metadata={'supersedes': [<id>]}``: it is always stored standalone

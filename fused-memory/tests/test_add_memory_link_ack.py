@@ -1,4 +1,4 @@
-"""add_memory's typed ``link`` ack: ``child`` iff the write's kind is a child kind (task 6183).
+"""add_memory's typed ``link`` ack: ``child`` iff the read path sees a child (task 6183).
 
 Asserts on the returned dict, never on its prose. Harness as in
 ``tests/server/test_add_memory_topic_ordinal.py``.
