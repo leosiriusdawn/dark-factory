@@ -150,20 +150,6 @@ class TestCensusRecordStore:
         with pytest.raises(census.CensusRecordUnreadable, match=str(path)):
             store.newest()
 
-    def test_the_waiting_note_round_trips_and_an_absent_one_is_none(self, store: census.CensusStore) -> None:
-        assert store.waiting() is None
-        note = census.WaitingNote(at=T0, head=HEAD, reason='the audit pass at the head was observed', due_since=T0 - timedelta(days=3))
-        store.write_waiting(note)
-        assert store.waiting() == note
-
-    def test_an_unreadable_waiting_note_names_its_file(self, store: census.CensusStore) -> None:
-        store.write_waiting(census.WaitingNote(at=T0, head=HEAD, reason='r', due_since=T0))
-        note_path = store.root / census.WAITING_NOTE_NAME
-        note_path.write_text(json.dumps({'at': T0.isoformat(), 'head': HEAD}))
-        with pytest.raises(census.CensusRecordUnreadable, match='reason'):
-            store.waiting()
-
-
 
 NOW = T0 + timedelta(hours=6)
 ENTRY = 'cost-class-off-gate-shared'
@@ -174,10 +160,9 @@ def _verdict(
     variable: census.Variable = WD,
     *,
     hosts: tuple[str, ...] = (),
-    waiting: census.WaitingNote | None = None,
     now: datetime = NOW,
 ) -> census.CheckVerdict:
-    return census.check_verdict(record, waiting, variable, now, hosts)
+    return census.check_verdict(record, variable, now, hosts)
 
 
 class TestCheckVerdict:
@@ -205,19 +190,6 @@ class TestCheckVerdict:
         verdict = _verdict(_record(_result()), now=late)
         assert not verdict.holds
         assert 'older than' in verdict.remaining[0]
-
-    def test_a_stale_census_names_the_newer_waiting_notes_reason(self) -> None:
-        late = T0 + timedelta(days=3)
-        note = census.WaitingNote(at=late - timedelta(hours=1), head=HEAD, reason='the audit pass at the head was observed', due_since=T0 + timedelta(days=1))
-        verdict = _verdict(_record(_result()), waiting=note, now=late)
-        assert 'the audit pass at the head was observed' in verdict.remaining[0]
-        assert note.due_since.isoformat() in verdict.remaining[0]
-
-    def test_an_older_waiting_note_is_not_quoted(self) -> None:
-        late = T0 + timedelta(days=3)
-        note = census.WaitingNote(at=T0 - timedelta(hours=1), head=HEAD, reason='stale reason', due_since=T0 - timedelta(days=1))
-        verdict = _verdict(_record(_result()), waiting=note, now=late)
-        assert 'stale reason' not in verdict.remaining[0]
 
     def test_a_not_yet_site_is_named(self) -> None:
         verdict = _verdict(_record(_result(not_yet=(('beta', 'its session timed out'),))))
@@ -338,10 +310,10 @@ class TestRunCheck:
         path.write_text('[]')
         assert census.run_check(store, WD, NOW, ()) == EXIT_ERROR == 1
 
-    def test_an_unreadable_waiting_note_exits_1(self, store: census.CensusStore) -> None:
+    def test_a_stray_file_beside_the_records_is_not_read(self, store: census.CensusStore) -> None:
         store.write(_record(_result()))
-        store.root.joinpath(census.WAITING_NOTE_NAME).write_text('{}')
-        assert census.run_check(store, WD, NOW, ()) == 1
+        store.root.joinpath('waiting.json').write_text('{}')
+        assert census.run_check(store, WD, NOW, ()) == 0
 
 
 class _Records:
