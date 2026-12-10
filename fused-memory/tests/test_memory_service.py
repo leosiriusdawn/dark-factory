@@ -21,6 +21,7 @@ from _fm_helpers import (
 from _graph_access_fake import FakeGraphAccess
 from _injected_backends import injected_backends
 from _mem0_record_shapes import mem0_record
+from _memory_metadata_census_lines import census_messages
 from _qdrant_responses import missing_collection_404
 from _queued_write_fixtures import (
     enqueued,
@@ -54,6 +55,7 @@ from fused_memory.services.queued_writes import (
     QueuedMem0Fact,
 )
 from fused_memory.services.write_journal import Mem0IntentStatus
+from fused_memory.topic_slug import TOPIC_SLUG_MAX_LEN
 
 pytestmark = pytest.mark.medium
 
@@ -8670,6 +8672,7 @@ class TestGetMem0DeletionTombstone:
 # --- Mem0 metadata vocabulary validation at the write seam (task 3195, leaf β) ---
 
 _MM_UUID = '3f2504e0-4f89-11d3-9a0c-0305e82c3301'
+_MM_UNFOLDABLE_TOPIC = '!!!'
 _MM_CENSUS_LOGGER = 'fused_memory.services.memory_metadata_census'
 
 
@@ -8925,7 +8928,7 @@ class TestMemoryMetadataValidationAtSeam:
         caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
         assert service.config.memory_metadata.enforce is False
 
-        await _mm_write(service, entry_point, metadata={'topic': 'bad_slug'})
+        await _mm_write(service, entry_point, metadata={'topic': _MM_UNFOLDABLE_TOPIC})
 
         _mm_backend_mock(service, entry_point).assert_awaited_once()
         assert 'invalid_topic_slug' in _mm_census_codes(caplog)
@@ -8937,7 +8940,7 @@ class TestMemoryMetadataValidationAtSeam:
 
         service.config.memory_metadata.enforce = True
         with pytest.raises(MemoryMetadataValidationError):
-            await _mm_write(service, entry_point, metadata={'topic': 'bad_slug'})
+            await _mm_write(service, entry_point, metadata={'topic': _MM_UNFOLDABLE_TOPIC})
         _mm_backend_mock(service, entry_point).assert_not_called()
 
     @pytest.mark.asyncio
@@ -8958,7 +8961,7 @@ class TestMemoryMetadataValidationAtSeam:
         service.config.memory_metadata.enforce = True
 
         with pytest.raises(MemoryMetadataValidationError):
-            await _mm_write(service, 'add_memory', metadata={'topic': 'bad_slug'})
+            await _mm_write(service, 'add_memory', metadata={'topic': _MM_UNFOLDABLE_TOPIC})
 
         journal.log_mem0_intent.assert_not_called()
 
@@ -8981,7 +8984,7 @@ class TestMemoryMetadataValidationAtSeam:
         service.config.memory_metadata.enforce = True
 
         with pytest.raises(MemoryMetadataValidationError):
-            await _mm_write(service, 'add_system_record', metadata={'topic': 'bad_slug'})
+            await _mm_write(service, 'add_system_record', metadata={'topic': _MM_UNFOLDABLE_TOPIC})
 
         journal.log_backend_op.assert_not_called()
         journal.log_mem0_intent.assert_not_called()
@@ -9007,7 +9010,7 @@ class TestMemoryMetadataValidationAtSeam:
 
         with pytest.raises(MemoryMetadataValidationError):
             await _mm_write(service, entry_point, metadata={
-                'kind': 'invented_kind_xyz', 'topic': 'bad_slug',
+                'kind': 'invented_kind_xyz', 'topic': _MM_UNFOLDABLE_TOPIC,
             })
 
     @pytest.mark.asyncio
@@ -9062,7 +9065,7 @@ class TestMemoryMetadataValidationAtSeam:
         await _mm_write(
             service, 'add_memory',
             category='entities_and_relations',
-            metadata={'topic': 'bad_slug'},
+            metadata={'topic': _MM_UNFOLDABLE_TOPIC},
         )
         injected_backends(service).mem0.add.assert_not_called()
         assert 'invalid_topic_slug' in _mm_census_codes(caplog)
@@ -9196,10 +9199,144 @@ class TestMemoryMetadataValidationAtSeam:
         """
         from fused_memory.memory_metadata import MemoryMetadataValidationError
 
-        await _mm_write(service, 'add_memory', metadata={'topic': 'bad_slug'})
+        await _mm_write(service, 'add_memory', metadata={'topic': _MM_UNFOLDABLE_TOPIC})
         service.config.memory_metadata.enforce = True
         with pytest.raises(MemoryMetadataValidationError):
-            await _mm_write(service, 'add_memory', metadata={'topic': 'bad_slug'})
+            await _mm_write(service, 'add_memory', metadata={'topic': _MM_UNFOLDABLE_TOPIC})
+
+
+class TestTopicSlugFoldAtSeam:
+    """A fixable topic spelling is folded to its slug, not refused (3626 ruling E).
+
+    Fold, then shape, then uniqueness: every later check sees the slug. An
+    unfoldable value is still judged exactly as before.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('entry_point', _MM_ENTRY_POINTS)
+    @pytest.mark.parametrize('enforce', [False, True])
+    @pytest.mark.parametrize(('raw', 'folded'), [
+        ('foo_bar', 'foo-bar'),
+        ('foo.bar', 'foo-bar'),
+        ('foo bar', 'foo-bar'),
+        ('FooBar', 'foobar'),
+    ])
+    async def test_a_fixable_topic_is_folded_and_lands(
+        self, service, entry_point, enforce, raw, folded, caplog
+    ):
+        caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
+        service.config.memory_metadata.enforce = enforce
+
+        await _mm_write(service, entry_point, metadata={'topic': raw})
+
+        _mm_backend_mock(service, entry_point).assert_awaited_once()
+        assert _mm_backend_meta(service, entry_point)['topic'] == folded
+        codes = _mm_census_codes(caplog)
+        assert codes.count('topic_slug_folded') == 1
+        assert 'invalid_topic_slug' not in codes
+        [line] = census_messages(caplog, 'topic_slug_folded')
+        assert 'project_id=dark_factory' in line
+        assert 'agent_id=claude-task-3195' in line
+        assert raw in line
+        assert folded in line
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('entry_point', _MM_ENTRY_POINTS)
+    @pytest.mark.parametrize('topic', [_MM_UNFOLDABLE_TOPIC, 'a' * (TOPIC_SLUG_MAX_LEN + 1)])
+    async def test_an_unfoldable_topic_warns_and_lands_raw_in_warn_mode(
+        self, service, entry_point, topic, caplog
+    ):
+        caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
+
+        await _mm_write(service, entry_point, metadata={'topic': topic})
+
+        _mm_backend_mock(service, entry_point).assert_awaited_once()
+        assert _mm_backend_meta(service, entry_point)['topic'] == topic
+        codes = _mm_census_codes(caplog)
+        assert 'invalid_topic_slug' in codes
+        assert 'topic_slug_folded' not in codes
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('entry_point', _MM_ENTRY_POINTS)
+    @pytest.mark.parametrize('topic', [_MM_UNFOLDABLE_TOPIC, 'a' * (TOPIC_SLUG_MAX_LEN + 1)])
+    async def test_an_unfoldable_topic_is_rejected_under_enforce(
+        self, service, entry_point, topic
+    ):
+        from fused_memory.memory_metadata import MemoryMetadataValidationError
+
+        service.config.memory_metadata.enforce = True
+        with pytest.raises(MemoryMetadataValidationError):
+            await _mm_write(service, entry_point, metadata={'topic': topic})
+        _mm_backend_mock(service, entry_point).assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('entry_point', _MM_ENTRY_POINTS)
+    async def test_uniqueness_is_probed_on_the_folded_topic(self, service, entry_point):
+        from fused_memory.memory_metadata import CanonicalUniquenessViolation
+
+        service.config.memory_metadata.enforce = True
+        _mm_set_canonical_incumbent(service, 'incumbent-uuid-1', topic='some-topic')
+
+        with pytest.raises(CanonicalUniquenessViolation) as excinfo:
+            await _mm_write(
+                service, entry_point,
+                metadata={'topic': 'Some_Topic', 'canonical': True},
+            )
+
+        assert excinfo.value.topic == 'some-topic'
+        count = injected_backends(service).mem0.count_by_metadata
+        count.assert_awaited_once()
+        call = count.await_args
+        filters = call.kwargs.get('filters', call.args[1] if len(call.args) > 1 else None)
+        assert filters['topic'] == 'some-topic'
+
+    @pytest.mark.asyncio
+    async def test_an_update_asserting_a_spelling_of_the_held_topic_folds_without_a_probe(
+        self, service, caplog
+    ):
+        caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
+        service.config.memory_metadata.enforce = True
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(return_value={
+            **DEFAULT_POINT_PAYLOAD, 'topic': 'some-topic', 'canonical': True,
+        })
+
+        await service.update_memory(
+            memory_id='point-1', project_id='dark_factory',
+            agent_id='claude-task-3195',
+            metadata_patch={'topic': 'Some_Topic'},
+        )
+
+        assert _mm_census_codes(caplog).count('topic_slug_folded') == 1
+        set_payload = injected_backends(service).mem0.set_payload
+        set_payload.assert_awaited_once()
+        assert set_payload.await_args.args[1]['topic'] == 'some-topic'
+        injected_backends(service).mem0.count_by_metadata.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_an_update_leaving_a_legacy_topic_alone_does_not_fold_it(
+        self, service, caplog
+    ):
+        """The delta gate: an untouched legacy topic is neither rewritten nor censused.
+
+        ``x_note`` plus a delete key routes through ``overwrite_payload``,
+        which persists the effective post-image whole, so an ungated fold
+        would silently rewrite the record's topic here.
+        """
+        caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(
+            return_value=dict(_MM_LEGACY_INVALID_PRE_IMAGE)
+        )
+
+        await service.update_memory(
+            memory_id='point-1', project_id='dark_factory',
+            metadata_patch={'x_note': 'hi'},
+            metadata_delete_keys=['src_project'],
+        )
+
+        assert 'topic_slug_folded' not in _mm_census_codes(caplog)
+        overwrite = injected_backends(service).mem0.overwrite_payload
+        overwrite.assert_awaited_once()
+        assert overwrite.await_args.args[1]['topic'] == _MM_LEGACY_INVALID_PRE_IMAGE['topic']
 
 
 #: A pre-image that is FATAL-invalid under the vocabulary as it sits.
@@ -9279,7 +9416,7 @@ class TestUpdateMemoryValidatesTheDeltaNotTheCorpus:
         with pytest.raises(MemoryMetadataValidationError) as excinfo:
             await service.update_memory(
                 memory_id=self._POINT, project_id='dark_factory',
-                metadata_patch={'topic': 'Not A Slug'},
+                metadata_patch={'topic': _MM_UNFOLDABLE_TOPIC},
             )
 
         assert 'invalid_topic_slug' in {v.code for v in excinfo.value.violations}
@@ -9418,7 +9555,7 @@ class TestUpdateMemoryValidatesTheDeltaNotTheCorpus:
             await service.update_memory(
                 memory_id=self._POINT, project_id='dark_factory',
                 content='new text',
-                metadata_patch={'topic': 'Not A Slug'},
+                metadata_patch={'topic': _MM_UNFOLDABLE_TOPIC},
             )
 
         assert 'invalid_topic_slug' in {v.code for v in excinfo.value.violations}
@@ -9630,7 +9767,7 @@ class TestCanonicalUniquenessAtSeam:
             ({'kind': 'cycle_summary'}, None),
             ({'canonical': False, 'topic': 'some-topic'}, None),
             ({'canonical': True}, 'canonical_without_topic'),
-            ({'canonical': True, 'topic': 'bad_slug'}, 'invalid_topic_slug'),
+            ({'canonical': True, 'topic': _MM_UNFOLDABLE_TOPIC}, 'invalid_topic_slug'),
         ],
     )
     async def test_no_round_trip_on_the_ordinary_path(
@@ -9856,6 +9993,149 @@ class TestCanonicalUniquenessAtSeam:
 
         injected_backends(service).mem0.count_by_metadata.assert_not_awaited()
         assert 'canonical_on_non_mem0_write' not in _mm_census_codes(caplog)
+
+
+def _mm_rejection_lines(caplog):
+    return [
+        record.getMessage() for record in caplog.records
+        if 'memory_metadata.rejected' in record.getMessage()
+    ]
+
+
+_MM_REJECTION_INCUMBENT = 'incumbent-uuid-1'
+_MM_CANONICAL_CLAIM = {'topic': 'some-topic', 'canonical': True}
+
+
+def _mm_stage_nothing(service):
+    pass
+
+
+def _mm_stage_duplicate(service):
+    _mm_set_canonical_incumbent(service, _MM_REJECTION_INCUMBENT, topic='some-topic')
+
+
+def _mm_stage_probe_outage(service):
+    _mm_stage_duplicate(service)
+    injected_backends(service).mem0.count_by_metadata.side_effect = TimeoutError(
+        'qdrant read timed out'
+    )
+
+
+def _mm_stage_dead_parent(service):
+    injected_backends(service).mem0.get_point_by_id = AsyncMock(return_value=None)
+
+
+class TestMetadataRejectionLegibility:
+    """Every refused write leaves exactly one ``memory_metadata.rejected`` line.
+
+    One per refusal, at each of the three enforce raise sites, and none for a
+    write that lands. An enforce-mode duplicate canonical also censuses.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('entry_point', _MM_ENTRY_POINTS)
+    async def test_a_shape_rejection_leaves_one_rejected_line(
+        self, service, entry_point, caplog
+    ):
+        from fused_memory.memory_metadata import MemoryMetadataValidationError
+
+        caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
+        service.config.memory_metadata.enforce = True
+
+        with pytest.raises(MemoryMetadataValidationError):
+            await _mm_write(service, entry_point, metadata={'topic': _MM_UNFOLDABLE_TOPIC})
+
+        [line] = _mm_rejection_lines(caplog)
+        assert 'codes=invalid_topic_slug' in line.split()
+        assert 'project_id=dark_factory' in line
+        assert 'agent_id=claude-task-3195' in line
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('entry_point', _MM_ENTRY_POINTS)
+    async def test_a_dead_parent_rejection_leaves_one_rejected_line(
+        self, service, entry_point, caplog
+    ):
+        from fused_memory.memory_metadata import MemoryMetadataValidationError
+
+        caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
+        service.config.memory_metadata.enforce = True
+        _mm_stage_dead_parent(service)
+
+        with pytest.raises(MemoryMetadataValidationError):
+            await _mm_write(service, entry_point, metadata={'parent_id': _MM_UUID})
+
+        [line] = _mm_rejection_lines(caplog)
+        assert 'codes=dead_parent_id' in line.split()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('entry_point', _MM_ENTRY_POINTS)
+    async def test_a_duplicate_canonical_censuses_and_leaves_one_rejected_line(
+        self, service, entry_point, caplog
+    ):
+        from fused_memory.memory_metadata import CanonicalUniquenessViolation
+
+        caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
+        service.config.memory_metadata.enforce = True
+        _mm_stage_duplicate(service)
+
+        with pytest.raises(CanonicalUniquenessViolation):
+            await _mm_write(service, entry_point, metadata=dict(_MM_CANONICAL_CLAIM))
+
+        assert 'canonical_uniqueness_violation' in _mm_census_codes(caplog)
+        [line] = _mm_rejection_lines(caplog)
+        assert 'codes=canonical_uniqueness_violation' in line.split()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('entry_point', _MM_ENTRY_POINTS)
+    async def test_a_probe_outage_under_enforce_leaves_one_rejected_line(
+        self, service, entry_point, caplog
+    ):
+        caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
+        service.config.memory_metadata.enforce = True
+        _mm_stage_probe_outage(service)
+
+        with pytest.raises(TimeoutError):
+            await _mm_write(service, entry_point, metadata=dict(_MM_CANONICAL_CLAIM))
+
+        [line] = _mm_rejection_lines(caplog)
+        assert 'codes=canonical_uniqueness_check_unavailable' in line.split()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('entry_point', _MM_ENTRY_POINTS)
+    @pytest.mark.parametrize(
+        ('metadata', 'stage'),
+        [
+            pytest.param({'topic': _MM_UNFOLDABLE_TOPIC}, _mm_stage_nothing, id='shape'),
+            pytest.param({'parent_id': _MM_UUID}, _mm_stage_dead_parent, id='dead_parent'),
+            pytest.param(_MM_CANONICAL_CLAIM, _mm_stage_duplicate, id='duplicate'),
+            pytest.param(_MM_CANONICAL_CLAIM, _mm_stage_probe_outage, id='probe_outage'),
+        ],
+    )
+    async def test_warn_mode_lands_and_leaves_no_rejected_line(
+        self, service, entry_point, metadata, stage, caplog
+    ):
+        caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
+        assert service.config.memory_metadata.enforce is False
+        stage(service)
+
+        await _mm_write(service, entry_point, metadata=dict(metadata))
+
+        _mm_backend_mock(service, entry_point).assert_awaited_once()
+        assert _mm_rejection_lines(caplog) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('entry_point', _MM_ENTRY_POINTS)
+    @pytest.mark.parametrize('topic', ['a-good-slug', 'foo_bar'])
+    async def test_a_landing_write_under_enforce_leaves_no_rejected_line(
+        self, service, entry_point, topic, caplog
+    ):
+        caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
+        service.config.memory_metadata.enforce = True
+
+        await _mm_write(service, entry_point, metadata={'topic': topic})
+
+        _mm_backend_mock(service, entry_point).assert_awaited_once()
+        assert _mm_rejection_lines(caplog) == []
 
 
 class TestCanonicalRoutingAtSeam:

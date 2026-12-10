@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from typing import overload
 
 from fused_memory.config.schema import MemoryMetadataConfig, TaskmasterConfig
 from fused_memory.memory_metadata import (
@@ -17,6 +18,7 @@ from fused_memory.memory_metadata import (
     is_canonical,
     is_valid_topic_slug,
     parent_liveness_violation,
+    topic_slug_folded_violation,
     validate_memory_metadata,
 )
 from fused_memory.models.scope import configured_primary_root
@@ -27,9 +29,11 @@ from fused_memory.reconciliation.recon_pool_map import (
 from fused_memory.services.completion_claim_gate import UNVERIFIED_CLAIM_TAG
 from fused_memory.services.memory_metadata_census import (
     UnknownKeyStormDetector,
+    emit_rejection,
     emit_schema_warnings,
     file_unknown_key_storm_escalation,
 )
+from fused_memory.topic_slug import derive_topic_slug
 from fused_memory.utils.validation import _safe_repr
 
 logger = logging.getLogger(__name__)
@@ -235,6 +239,42 @@ def _file_unknown_key_storm_under_primary_root(
     )
 
 
+@overload
+def fold_fixable_topic(
+    topic: str, *, project_id: str, agent_id: str | None
+) -> str: ...
+
+
+@overload
+def fold_fixable_topic(
+    topic: object, *, project_id: str, agent_id: str | None
+) -> object: ...
+
+
+def fold_fixable_topic(
+    topic: object, *, project_id: str, agent_id: str | None
+) -> object:
+    """Return *topic* folded to its slug when it is a fixable spelling.
+
+    The ONE fold-and-census rule both topic entry points call: the write
+    seam (:func:`apply_memory_metadata_validation`) and
+    ``server/tools.py::consolidate_memories``.  A fold emits one
+    ``topic_slug_folded`` census line.  A valid slug, a non-``str`` and an
+    unfoldable ``str`` come back unchanged for validation to judge.
+    """
+    if not isinstance(topic, str) or is_valid_topic_slug(topic):
+        return topic
+    slug = derive_topic_slug(topic)
+    if slug is None:
+        return topic
+    emit_schema_warnings(
+        [topic_slug_folded_violation(topic, slug)],
+        project_id=project_id,
+        agent_id=agent_id,
+    )
+    return slug
+
+
 async def apply_memory_metadata_validation(
     meta: dict,
     *,
@@ -269,8 +309,11 @@ async def apply_memory_metadata_validation(
     read as coverage.  If a FOURTH write path appears, it belongs here too —
     the enumeration above is the checkable list.
 
-    Discharges five obligations:
+    Discharges six obligations:
 
+    0. **Fold** a fixable ``topic`` spelling to its slug via
+       :func:`fold_fixable_topic`, before every check below (PRD §9 leaf ε,
+       3626 ruling E amendment).  On update only a topic the write changed.
     1. **Normalize + shape-check** via ``validate_memory_metadata`` (the only
        in-place mutation is ``supersedes`` scalar→list, PRD D2), plus (task
        3508) ``check_canonical_routing`` — the one shape rule that needs a
@@ -281,6 +324,10 @@ async def apply_memory_metadata_validation(
     4. **Reject** — but ONLY when ``enforce`` is on AND at least one
        violation is fatal.  Unknown keys are never fatal, so flipping
        ``enforce`` cannot turn the 1,627-key long tail into an outage.
+       Every enforce raise in this seam, here and in obligation 5, is
+       immediately preceded by ``memory_metadata_census.py::emit_rejection``,
+       so each refused write leaves exactly one ``memory_metadata.rejected``
+       line; a new raise site must keep that pairing.
     5. **Re-check ``canonical`` UNIQUENESS** (task 3198, leaf ε) via
        :func:`check_canonical_uniqueness`, which raises its own
        :class:`CanonicalUniquenessViolation`.  It runs AFTER the reject arm
@@ -404,6 +451,10 @@ async def apply_memory_metadata_validation(
     dropped by task GC; it yields the loop, which is the property that
     matters.
     """
+    if 'topic' in meta and (baseline is None or baseline.get('topic') != meta['topic']):
+        meta['topic'] = fold_fixable_topic(
+            meta['topic'], project_id=project_id, agent_id=agent_id
+        )
     violations = validate_memory_metadata(meta)
 
     # parent_id LIVENESS (leaf δ). Gated on the SHAPE check having passed —
@@ -547,7 +598,11 @@ async def apply_memory_metadata_validation(
             )
 
         if config.enforce and any(v.fatal for v in violations):
-            raise MemoryMetadataValidationError([v for v in violations if v.fatal])
+            fatal = [v for v in violations if v.fatal]
+            emit_rejection(
+                [v.code for v in fatal], project_id=project_id, agent_id=agent_id
+            )
+            raise MemoryMetadataValidationError(fatal)
 
     await check_canonical_uniqueness(
         meta,
@@ -648,8 +703,8 @@ async def check_canonical_uniqueness(
       unavailable would be strictly worse than the duplicate it is trying to
       prevent, and would contradict this seam's promise that everything but
       the enforce-raise is best-effort;
-    * ``enforce = True`` → FAIL CLOSED: the original backend error is
-      re-raised.  An operator who turned enforcement on asked for the
+    * ``enforce = True`` → FAIL CLOSED: one ``memory_metadata.rejected``
+      line is emitted and the original backend error is re-raised.  An operator who turned enforcement on asked for the
       invariant to hold; admitting an unverifiable canonical would be the
       silent fail-soft the house norm forbids.  The error surfaces as
       itself (bare ``raise``, traceback intact) rather than being dressed up
@@ -848,6 +903,11 @@ async def check_canonical_uniqueness(
             f'{type(exc).__name__}: {exc}',
         )
         if config.enforce:
+            emit_rejection(
+                ['canonical_uniqueness_check_unavailable'],
+                project_id=project_id,
+                agent_id=agent_id,
+            )
             raise
         return
 
@@ -860,14 +920,20 @@ async def check_canonical_uniqueness(
         project_id=project_id, topic=topic, incumbent_id=incumbent_id
     )
 
+    # Censused in BOTH modes, so an enforce-mode duplicate leaves the same
+    # census line a warn-mode one does; warn mode then lets the write proceed.
+    _census('canonical_uniqueness_violation', str(error))
+
     # `config.enforce` is read PER CALL off the shared config object, never
     # captured, so a config edit takes effect on the next write — the same
     # note this seam already makes about the shape-check enforce flag.
     if config.enforce:
+        emit_rejection(
+            ['canonical_uniqueness_violation'],
+            project_id=project_id,
+            agent_id=agent_id,
+        )
         raise error
-
-    # Warn mode: census the violation and let the write proceed.
-    _census('canonical_uniqueness_violation', str(error))
 
 
 def strip_recon_pool_from_non_cycle_summary(

@@ -20,6 +20,7 @@ failure mode is recorded in `tests/test_update_memory_tool.py`.
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
@@ -28,6 +29,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pydantic_core
 import pytest
 from _fm_helpers import MCP_SAFE_RESPONSE_CHARS
+from _memory_metadata_census_lines import census_messages
 
 import fused_memory.server.tools as tools_module
 from fused_memory.config.schema import Mem0UpdateConfig
@@ -499,7 +501,7 @@ class TestValidationIsRefusedBeforeAnyWrite:
         """
         svc = make_service()
 
-        result = await call_consolidate(svc, topic='memory_consolidation')
+        result = await call_consolidate(svc, topic='!!!')
 
         assert result.get('hint')
 
@@ -512,6 +514,54 @@ class TestValidationIsRefusedBeforeAnyWrite:
         assert result['error_type'] == 'ValidationError'
         assert 'run_id' in result['error']
         svc.add_memory.assert_not_awaited()
+
+
+_CENSUS_LOGGER = 'fused_memory.services.memory_metadata_census'
+
+
+class TestTopicIsFoldedThroughTheSharedRule:
+    """A fixable topic spelling is folded, exactly as the write seam folds it.
+
+    3626 ruling E: ``consolidate_memories`` calls the same
+    ``memory_metadata_policy.py::fold_fixable_topic`` as the seam, so the two
+    entry points cannot disagree on the fold or on its census line.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_fixable_topic_is_folded_everywhere_the_op_uses_it(self, caplog):
+        caplog.set_level(logging.WARNING, logger=_CENSUS_LOGGER)
+        svc = make_service()
+
+        result = await call_consolidate(svc, topic='Memory_Consolidation')
+
+        assert result['status'] == 'consolidated'
+        assert result['topic'] == TOPIC
+        assert svc.add_memory.await_args.kwargs['metadata']['topic'] == TOPIC
+        assert svc.get_memories_by_metadata.await_args.kwargs['filters'] == {'topic': TOPIC}
+        [line] = census_messages(caplog, 'topic_slug_folded')
+        assert f'project_id={PROJECT_ID}' in line
+        assert f'agent_id={AGENT}' in line
+
+    @pytest.mark.asyncio
+    async def test_the_retain_patch_carries_the_folded_topic(self):
+        svc = make_service()
+
+        await call_consolidate(svc, topic='Memory_Consolidation', retain=[RETAIN_1])
+
+        [call] = svc.update_memory.await_args_list
+        assert call.kwargs['metadata_patch'] == {'topic': TOPIC}
+
+    @pytest.mark.asyncio
+    async def test_an_unfoldable_topic_is_still_refused_before_any_write(self, caplog):
+        caplog.set_level(logging.WARNING, logger=_CENSUS_LOGGER)
+        svc = make_service()
+
+        result = await call_consolidate(svc, topic='!!!')
+
+        assert result['error_type'] == 'ValidationError'
+        assert result.get('hint')
+        svc.add_memory.assert_not_awaited()
+        assert census_messages(caplog, 'topic_slug_folded') == []
 
 
 class TestAuthorizationIsFailClosedAndPreWrite:

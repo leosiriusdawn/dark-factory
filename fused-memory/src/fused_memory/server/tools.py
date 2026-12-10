@@ -313,6 +313,7 @@ from fused_memory.services.consolidation_ops import (
     read_topic_closure,
 )
 from fused_memory.services.id_resolver import IdResolver, is_uuid_prefix
+from fused_memory.services.memory_metadata_policy import fold_fixable_topic
 from fused_memory.services.memory_service import (
     MemoryService,
     memory_not_found,
@@ -3694,8 +3695,16 @@ def create_mcp_server(
         ``search`` and ``get_memory_by_id`` return, briefings render as
         ``superseded by <id>``, and the ack's ``supersession`` key reports.
 
-        A write whose ``metadata.topic`` is a valid slug, with an explicit
-        category that reaches Mem0, is numbered by the server: it is stamped
+        ``metadata.topic`` must be a slug: lowercase letters and digits in
+        hyphen-joined runs, at most 100 chars. A fixable spelling (snake_case,
+        dots, spaces, capitals) is folded to its slug at the service seam and
+        censused as ``topic_slug_folded``. An unfoldable one (too long, or
+        nothing alphanumeric) is censused, and rejected only while
+        ``memory_metadata.enforce`` is on.
+
+        A write whose ``metadata.topic`` AS SENT is a valid slug, with an
+        explicit category that reaches Mem0, is numbered by the server (a
+        topic that needed folding is not numbered): it is stamped
         ``metadata.x_topic_ordinal``, greater than every live member's stamped
         ordinal and than the topic's live member count, so it is unique among
         live members and increasing, with gaps allowed. The ack's
@@ -6602,7 +6611,11 @@ def create_mcp_server(
                 claim the surviving canonical will state.
             topic: The cluster's topic slug, validated against the ONE
                 namespace shared with ``ProceduralTopicCluster.topic_id``
-                (see ``fused_memory.topic_slug``).
+                (see ``fused_memory.topic_slug``). A fixable spelling is
+                folded through
+                ``services/memory_metadata_policy.py::fold_fixable_topic``,
+                and the envelope's ``topic`` is the folded slug; an
+                unfoldable one is refused with ``ValidationError``.
             project_id: Project scope (required).
             supersedes: Ids to FOLD AND DELETE. Each is reparented, deleted
                 and then re-read to confirm it is actually gone. LIST EACH ID
@@ -6732,6 +6745,9 @@ def create_mcp_server(
             return err
         if err := _known_project_gate(project_id):
             return err
+        # The write seam's own fold rule:
+        # services/memory_metadata_policy.py::fold_fixable_topic.
+        topic = fold_fixable_topic(topic, project_id=project_id, agent_id=agent_id)
         # RETURNED, never raised: `mcp_tool_errors` flattens an exception to
         # {'error', 'error_type'} and would drop the `hint` that tells the
         # caller how to fix the arguments.
