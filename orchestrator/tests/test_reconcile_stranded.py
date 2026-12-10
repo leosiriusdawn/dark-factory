@@ -3060,10 +3060,11 @@ async def test_mid_run_cancel_window_grace(harness: Harness, tmp_path: Path):
 # task 2243 (W10-θ2) step-11 — LEAVE parity + race-guard removal.
 #
 # _reconcile_stranded_in_progress's own `if mid_run and
-# self.scheduler.is_actively_held(tid): continue` guard duplicates what
-# recovery_for already derives (is_actively_held folds into
-# report.live_claimant, and ANY live claimant collapses every _RECOVERY row
-# to the LEAVE default). Step-12 deletes that driver-level guard together
+# self.scheduler.is_actively_held(tid): continue` guard duplicated a check
+# the applier makes itself: _reconcile_one_stranded leaves every in-memory
+# hold, in both modes, through Harness._holds_task (task 13140; recovery_for
+# reads liveness from the row alone, and ANY live row claimant collapses
+# every _RECOVERY row to the LEAVE default). Step-12 deletes that driver-level guard together
 # with _reconcile_one_stranded's own has_open_l1(tid) veto (L1-only; the
 # resolver's row (f) / LEAVE default already folds an open escalation at
 # ANY level). Both tests below are RED under the pre-step-12 code: the
@@ -3086,8 +3087,9 @@ async def test_mid_run_live_claimant_not_shortcut_by_driver_guard(harness: Harne
     invoked and the assertion fails.
 
     Review amendment (reviewer_comprehensive #1): _reconcile_one_stranded
-    itself now short-circuits on this same is_actively_held signal BEFORE
-    calling recovery_for (cheap, in-memory — avoids paying for
+    itself now short-circuits on an in-memory hold, in both modes, through
+    Harness._holds_task (task 13140), BEFORE calling recovery_for (cheap,
+    in-memory — avoids paying for
     derive_truth's git archaeology on every normally-running task), so
     recovery_for is no longer actually reached for this specific scenario.
     This test still pins the DRIVER-level contract (called unconditionally

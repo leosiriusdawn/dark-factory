@@ -30,7 +30,8 @@ eta rewired the KEY ELEMENT, never the table.
 
 The live claimant is read from the task row alone (task 13140): the claimant
 lease (``claimant_lease.py::ClaimantLease``) stamps every hold the
-orchestrator process has onto it. :class:`Claimant`'s ``run_id`` is that row's
+orchestrator process has onto it, best effort; the applier keeps a
+process-local veto (``harness.py::Harness._holds_task``). :class:`Claimant`'s ``run_id`` is that row's
 ``claimant_run_id`` kept verbatim, so :func:`report_pins_recovery` can hand
 ``escalation.pins`` the report's own resolved identity, and live-vs-dead filer
 discrimination is reachable.

@@ -310,10 +310,13 @@ class TestCascadeMemberLivenessFork:
     async def test_an_in_memory_hold_alone_does_not_suppress_the_flip(
         self, harness: Harness
     ):
-        """Liveness is the row alone (task 13140): an in-memory hold with no
-        row claimant is stranded to this gate, as it is to the dispatch gate
-        and the stranded sweep.  The claimant lease puts every real hold on
-        the row; the fresh-heartbeat test above is the live counterpart."""
+        """This gate reads liveness from the row alone (task 13140), so an
+        in-memory hold with no row claimant does not suppress the flip.  The
+        claimant lease's stamp of a hold onto the row is best effort, and
+        unlike the stranded sweep (``Harness._holds_task``) this gate has no
+        process-local veto yet: esc-13140-3 routed that gap to the
+        deferred-suggestion path.  This pins today's behaviour, not a
+        guarantee; the fresh-heartbeat test above is the live counterpart."""
         esc = _esc(task_id='3438')
         _wire(harness, _row('in-progress', claimant=None, heartbeat=None))
         harness.scheduler._dispatched.add('3438')  # type: ignore[attr-defined]

@@ -1,8 +1,12 @@
-"""The dashboard, the stranded sweep and the dispatch gate give one verdict on the row the claimant lease writes (task 10941).
+"""The dashboard, the stranded sweep's resolver and the dispatch gate give one verdict on the row the claimant lease writes (task 10941).
 
-The sweep is wired as production wires it, to the process's real Scheduler and
-merge registry, so a shape whose in-memory holds disagree with a stale row shows
-that the verdict comes from the row alone.
+The resolver (TaskGroundTruth) is built over the process's real Scheduler. The
+merge registry contributes only through the lease's ownership, so a shape whose
+in-memory holds disagree with a stale row shows that the verdict comes from the
+row alone. The sweep's applier is not built here: its process-local veto
+(Harness._holds_task) deliberately leaves the held_past_the_stranded_ttl shape,
+as test_recovered_merge_request_ownership.py::TestRecoveredRequestOwnsItsTask::
+test_sweep_leaves_a_held_task_when_the_lease_stamp_fails pins.
 """
 
 from __future__ import annotations
@@ -155,7 +159,7 @@ def scene(tmp_path: Path) -> Iterator[_Scene]:
         request.cancel()
 
 
-async def _sweep_sees_a_live_claimant(scene: _Scene, tmp_path: Path) -> bool:
+async def _resolver_sees_a_live_claimant(scene: _Scene, tmp_path: Path) -> bool:
     git_ops = MagicMock()
     for name in ('is_ancestor', 'resolve_branch_sha', 'find_merge_marker', 'find_task_citation_commit'):
         setattr(git_ops, name, AsyncMock(return_value=None))
@@ -186,7 +190,7 @@ async def test_every_reader_gives_the_same_verdict_on_the_lease_written_row(
 
     verdicts = _Verdicts(
         stranded=task_is_stranded(row, _now()),
-        live_claimant=await _sweep_sees_a_live_claimant(scene, tmp_path),
+        live_claimant=await _resolver_sees_a_live_claimant(scene, tmp_path),
         dispatched=await _gate_dispatches(row, tmp_path),
     )
 
