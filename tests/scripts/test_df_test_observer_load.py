@@ -224,6 +224,99 @@ def test_a_load_that_raises_ends_where_it_raised(inner: pytest.Pytester) -> None
     assert ('test_inner.py', 'after_broken') not in broken
 
 
+_USED = '''\
+def used():
+    return None
+'''
+
+_DATACLASS_AT_LOAD = '''\
+from dataclasses import dataclass
+
+
+def dc_work():
+    return 13
+
+
+@dataclass
+class Point:
+    x: int = 0
+
+
+dc_work()
+'''
+
+_CODE_RUN_WITH_A_MODULES_GLOBALS = '''\
+import sys
+from dataclasses import dataclass
+
+import pkg.fx
+import pkg.dc
+
+
+def test_exec_in_globals():
+    exec('pkg.fx.used()', globals())
+
+
+def test_eval_in_globals():
+    eval('pkg.fx.used()', globals())
+
+
+def test_a_doctest_example():
+    exec(compile('pkg.fx.used()', '<doctest pkg.fx[0]>', 'single'), dict(globals()))
+
+
+def test_local_dataclass():
+    @dataclass
+    class Local:
+        x: int = 0
+
+    Local()
+
+
+def test_frozen_stdlib_load():
+    sys.modules.pop('__phello__.spam', None)
+    sys.modules.pop('__phello__', None)
+    import __phello__.spam
+'''
+
+
+class TestOnlyAModulesOwnBodyIsALoad:
+    """A string exec'd or eval'd with a module's globals runs a '<module>' code with that
+    module's spec, as dataclasses and doctest do, and is not a load of the module."""
+
+    @pytest.fixture
+    def collector(self, inner: pytest.Pytester) -> _Collector:
+        return _observe(inner, 5, **{
+            'pkg/fx': _USED, 'pkg/dc': _DATACLASS_AT_LOAD, 'test_inner': _CODE_RUN_WITH_A_MODULES_GLOBALS,
+        })
+
+    def test_a_module_body_that_defines_a_dataclass_is_one_load_of_its_own(self, collector: _Collector) -> None:
+        assert ('pkg/dc.py', 'dc_work') in _names(_the_load_of(collector.loads, 'pkg/dc.py').functions)
+        assert _owned_by(collector.loads, PackageOwner('pkg')) == []
+        assert _owned_by(collector.loads, PackageOwner('test_inner')) == []
+
+    @pytest.mark.parametrize('nodeid', [
+        'test_inner.py::test_exec_in_globals', 'test_inner.py::test_eval_in_globals', 'test_inner.py::test_a_doctest_example',
+    ])
+    def test_code_run_with_a_modules_globals_is_the_tests(self, collector: _Collector, nodeid: str) -> None:
+        assert ('pkg/fx.py', 'used') in _names(collector.items[nodeid].functions)
+        assert collector.items[nodeid].loads_started == ()
+        assert [record for record in collector.loads if record.triggered_in == nodeid] == []
+
+    def test_a_local_dataclass_starts_no_load(self, collector: _Collector) -> None:
+        nodeid = 'test_inner.py::test_local_dataclass'
+        assert collector.items[nodeid].loads_started == ()
+        assert [record for record in collector.loads if record.triggered_in == nodeid] == []
+
+    def test_a_frozen_stdlib_module_is_still_a_load(self, collector: _Collector) -> None:
+        """The package's body returns before its submodule's starts, so each is a package load."""
+        nodeid = 'test_inner.py::test_frozen_stdlib_load'
+        started = collector.items[nodeid].loads_started
+        assert [name for name in started if name.startswith('__phello__')] == ['__phello__', '__phello__.spam']
+        phello = _owned_by(collector.loads, PackageOwner('__phello__'))
+        assert [record.triggered_in for record in phello] == [nodeid, nodeid]
+
+
 _TWIN_BODY = '''\
 def helper():
     return 1
