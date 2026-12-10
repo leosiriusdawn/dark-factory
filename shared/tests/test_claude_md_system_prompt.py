@@ -15,7 +15,7 @@ from shared.claude_md_system_prompt import (
 )
 
 # claude_md_dispatch spawns `git ls-files` in the session directory.
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 # The CLI's own framing sentence, copied from a recorded request. It is the
 # CLI's external text, so it is spelled here rather than imported.
