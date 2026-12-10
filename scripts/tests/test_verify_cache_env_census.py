@@ -5,15 +5,14 @@ from __future__ import annotations
 
 import asyncio
 import json
-import subprocess
 import sys
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 import verify_cache_env_census as census
-import yaml
-from orchestrator.config import OrchestratorConfig, load_config
+from _predicate_exit import EXIT_ERROR, EXIT_NOT_YET
+from env_census_tree import Project, committed_checkout, lane_entry, main_checkout
 from orchestrator.offline_lane_records import (
     EndedBy,
     FailureRecord,
@@ -22,6 +21,7 @@ from orchestrator.offline_lane_records import (
     RunRecord,
     RunRecordStore,
 )
+from orchestrator.predicate_output import PREDICATE_NOTE_MAX_PAYLOAD_CHARS
 from orchestrator.verify import parse_pytest_failures
 from orchestrator.verify_cache import observation_store
 from orchestrator.verify_cache.audit_run import AUDIT_COMMAND, unlinked
@@ -43,9 +43,7 @@ from orchestrator.verify_cache.observation_store import (
 
 from df_test_environment import EMPTY_HOME_ENV, TEMP_WORKDIR_ENV
 
-pytestmark = pytest.mark.whole_tree_guard
-
-WD =census.Variable.WORKING_DIRECTORY
+WD = census.Variable.WORKING_DIRECTORY
 HG = census.Variable.HOME_AND_GIT
 HEAD = 'a' * 40
 T0 = datetime(2026, 12, 1, 6, 0, tzinfo=UTC)
@@ -112,17 +110,14 @@ class TestCensusRecordStore:
         assert read == record
         assert read is not None and read.hosts['laptop'] == host
 
-    def test_newest_and_previous_by_taken_at(self, store: census.CensusStore) -> None:
+    def test_newest_by_taken_at(self, store: census.CensusStore) -> None:
         assert store.newest() is None
-        assert store.previous() is None
         middle, last, first = (_record(_result(taken_at=T0 + timedelta(hours=hours))) for hours in (24, 48, 0))
         store.write(middle)
         assert store.newest() == middle
-        assert store.previous() is None
         store.write(last)
         store.write(first)
         assert store.newest() == last
-        assert store.previous() == middle
 
     @pytest.mark.parametrize(
         ('mutate', 'field'),
@@ -285,7 +280,7 @@ class TestCheckVerdict:
 
 def _last_json(out: str) -> dict:
     last = out.strip().splitlines()[-1]
-    assert len(last) <= census.PREDICATE_NOTE_MAX_PAYLOAD_CHARS
+    assert len(last) <= PREDICATE_NOTE_MAX_PAYLOAD_CHARS
     return json.loads(last)
 
 
@@ -304,7 +299,7 @@ class TestRunCheck:
 
     def test_a_not_yet_check_exits_75_with_one_line_per_item(self, store: census.CensusStore, capsys) -> None:
         store.write(_record(_result(not_yet=(('alpha', 'timed out'), ('beta', 'killed')))))
-        assert census.run_check(store, WD, NOW, ('laptop',)) == census.EXIT_NOT_YET == 75
+        assert census.run_check(store, WD, NOW, ('laptop',)) == EXIT_NOT_YET == 75
         lines = capsys.readouterr().out.strip().splitlines()
         assert len(lines) == 4
         assert 'alpha' in lines[0] and 'beta' in lines[1] and 'laptop' in lines[2]
@@ -331,7 +326,7 @@ class TestRunCheck:
     def test_an_unreadable_record_exits_1(self, store: census.CensusStore) -> None:
         path = store.write(_record(_result()))
         path.write_text('[]')
-        assert census.run_check(store, WD, NOW, ()) == census.EXIT_ERROR == 1
+        assert census.run_check(store, WD, NOW, ()) == EXIT_ERROR == 1
 
     def test_an_unreadable_waiting_note_exits_1(self, store: census.CensusStore) -> None:
         store.write(_record(_result()))
@@ -407,7 +402,7 @@ class TestCensusGate:
     def test_a_census_younger_than_every_hours_is_not_due(self, records: _Records, capsys) -> None:
         records.census.write(_record(_result(taken_at=LATER - timedelta(hours=23))))
         records.audit_pass(AUDIT_AT)
-        assert census.is_due(records.census, 24.0, LATER) is False
+        assert census.is_due(records.census.newest(), 24.0, LATER) is False
         assert _gate(records) == 0
         out = capsys.readouterr().out
         assert 'next due' in out
@@ -416,9 +411,9 @@ class TestCensusGate:
         assert records.census.waiting() is None
 
     def test_an_older_census_or_none_is_due(self, records: _Records) -> None:
-        assert census.is_due(records.census, 24.0, LATER) is True
+        assert census.is_due(records.census.newest(), 24.0, LATER) is True
         records.census.write(_record(_result(taken_at=LATER - timedelta(hours=24))))
-        assert census.is_due(records.census, 24.0, LATER) is True
+        assert census.is_due(records.census.newest(), 24.0, LATER) is True
 
     def test_an_observed_audit_pass_makes_the_census_wait_and_stay_due(self, records: _Records, capsys) -> None:
         records.audit_pass(AUDIT_AT)
@@ -430,7 +425,7 @@ class TestCensusGate:
         assert note.at == LATER
         assert 'observed' in note.reason
         assert 'observed' in capsys.readouterr().out
-        assert census.is_due(records.census, 24.0, LATER)
+        assert census.is_due(records.census.newest(), 24.0, LATER)
 
         second_audit = LATER + timedelta(hours=1)
         records.audit_pass(second_audit)
@@ -482,12 +477,12 @@ class TestCensusGate:
         note = records.census.waiting()
         assert note is not None
         assert note.due_since == T0 + timedelta(hours=24)
-        assert 'more than two days' in capsys.readouterr().out
+        assert 'has been due for more than' in capsys.readouterr().out
 
     def test_due_for_less_than_two_days_is_not_said(self, records: _Records, capsys) -> None:
         records.census.write(_record(_result(taken_at=T0)))
         assert _gate(records, now=T0 + timedelta(hours=30)) == 0
-        assert 'more than two days' not in capsys.readouterr().out
+        assert 'has been due for more than' not in capsys.readouterr().out
 
     def test_with_no_census_due_since_carries_over_from_the_earlier_note(self, records: _Records, capsys) -> None:
         first = T0
@@ -500,19 +495,19 @@ class TestCensusGate:
         assert later_note is not None
         assert later_note.at == now
         assert later_note.due_since == first
-        assert 'more than two days' in capsys.readouterr().out
+        assert 'has been due for more than' in capsys.readouterr().out
 
     def test_a_malformed_pass_record_cannot_run(self, records: _Records) -> None:
         records.audit_pass(AUDIT_AT)
         run_dir = records.observations.new_run_directory(AUDIT_AT)
         (run_dir / 'pass.json').write_text('{}')
-        assert _gate(records) == census.EXIT_ERROR
+        assert _gate(records) == EXIT_ERROR
 
     def test_an_unreadable_newest_census_cannot_run(self, records: _Records) -> None:
         path = records.census.write(_record(_result()))
         path.write_text('{}')
         records.audit_pass(AUDIT_AT)
-        assert _gate(records) == census.EXIT_ERROR
+        assert _gate(records) == EXIT_ERROR
 
     def test_every_printed_line_is_a_comment(self, records: _Records, capsys) -> None:
         records.census.write(_record(_result(taken_at=T0)))
@@ -522,37 +517,15 @@ class TestCensusGate:
         assert all(line.startswith('# ') for line in lines)
 
 
-def _lane_entry(name: str, cwd: str = '.', *, enabled: bool = True, command: str | None = None) -> dict[str, object]:
-    return {'name': name, 'command': command or "uv run pytest tests/ -m 'large or host'", 'cwd': cwd, 'enabled': enabled}
-
-
-class _Project:
-    """A project tree at *root* declaring modules (prefix -> test_command) and lane entries, loaded through load_config."""
-
-    def __init__(self, root: Path, modules: dict[str, str], entries: list[dict[str, object]], **settings: object) -> None:
-        self.root = root
-        root.mkdir(parents=True, exist_ok=True)
-        for prefix, command in modules.items():
-            (root / prefix).mkdir(parents=True, exist_ok=True)
-            (root / prefix / 'orchestrator.yaml').write_text(yaml.safe_dump({'test_command': command}))
-        self.config_path = root / 'dark-factory-orchestrator.yaml'
-        self.config_path.write_text(
-            yaml.safe_dump({'project_root': str(root), 'git': {'offline_lane_commands': entries}, **settings}),
-        )
-
-    def config(self) -> OrchestratorConfig:
-        return load_config(self.config_path)
-
-
-def _project(root: Path) -> _Project:
-    return _Project(
+def _project(root: Path) -> Project:
+    return Project(
         root,
         {'alpha': 'pytest alpha-tests', 'beta': 'pytest beta-tests'},
         [
-            _lane_entry('cost-class-off-gate-shared', 'shared'),
-            _lane_entry('cost-class-off-gate-off', 'off', enabled=False),
-            _lane_entry('warm-lane-bash'),
-            _lane_entry(AUDIT_COMMAND, command='uv run orchestrator verify-cache audit-run'),
+            lane_entry('cost-class-off-gate-shared', 'shared'),
+            lane_entry('cost-class-off-gate-off', 'off', enabled=False),
+            lane_entry('warm-lane-bash'),
+            lane_entry(AUDIT_COMMAND, command='uv run orchestrator verify-cache audit-run'),
         ],
     )
 
@@ -785,10 +758,10 @@ class _Census:
         modules: dict[str, str] | None = None,
         entries: list[dict[str, object]] | None = None,
     ) -> None:
-        self.project = _Project(
+        self.project = Project(
             tmp_path / 'tree',
             {'alpha': 'pytest a', 'beta': 'pytest b'} if modules is None else modules,
-            [_lane_entry(ENTRY, ENTRY_CWD), _lane_entry('warm-lane-bash')] if entries is None else entries,
+            [lane_entry(ENTRY, ENTRY_CWD), lane_entry('warm-lane-bash')] if entries is None else entries,
         )
         self.records = _Records(tmp_path / 'main')
         self.runner = _FakeRunner(answers)
@@ -875,17 +848,36 @@ class TestRunCensus:
         assert unlinked('tests/test_a.py::test_flake') in out
         assert 'beta' in out
 
+    def test_a_site_whose_measurement_raises_is_not_yet_and_the_others_are_recorded(self, tmp_path: Path, capsys) -> None:
+        setting = _row46_census(tmp_path)
+        measured = setting.runner.run
+
+        async def raising_for_alpha(site, switches, tests):
+            if site.name == 'alpha':
+                raise OSError('no space left for the log directory')
+            return await measured(site, switches, tests)
+
+        setting.runner.run = raising_for_alpha
+        assert setting.run() == 0
+        record = setting.records.census.newest()
+        assert record is not None
+        not_yet = dict(record.dispatcher.not_yet)
+        assert 'OSError' in not_yet['alpha']
+        assert 'no space left for the log directory' in not_yet['alpha']
+        assert ENTRY not in not_yet
+        assert all(line.startswith('# ') for line in capsys.readouterr().out.splitlines())
+
     def test_a_failed_provision_cannot_run(self, tmp_path: Path) -> None:
         setting = _row46_census(tmp_path)
         setting.provisioned = False
-        assert setting.run() == census.EXIT_ERROR
+        assert setting.run() == EXIT_ERROR
         assert setting.records.census.newest() is None
         assert setting.runner.calls == []
 
     def test_a_config_with_no_module_cannot_run(self, tmp_path: Path, capsys) -> None:
         setting = _Census(tmp_path, modules={})
         setting.records.audit_pass(AUDIT_AT)
-        assert setting.run() == census.EXIT_ERROR
+        assert setting.run() == EXIT_ERROR
         assert setting.records.census.newest() is None
         assert 'no module' in capsys.readouterr().out
 
@@ -894,7 +886,7 @@ class TestRunCensus:
         root = setting.records.census.root
         root.parent.mkdir(parents=True)
         root.write_text('not a directory')
-        assert setting.run() == census.EXIT_ERROR
+        assert setting.run() == EXIT_ERROR
         assert setting.filer.calls == []
 
 
@@ -922,7 +914,7 @@ def _filing_census(tmp_path: Path, previous: dict[census.Variable, dict[str, tup
         tmp_path,
         default if answers is None else answers,
         modules={'orchestrator': 'pytest o'},
-        entries=[_lane_entry(ENTRY, ENTRY_CWD), _lane_entry(ROOT_ENTRY, '.')],
+        entries=[lane_entry(ENTRY, ENTRY_CWD), lane_entry(ROOT_ENTRY, '.')],
     )
     test_file = setting.project.root / 'orchestrator' / 'tests' / 'test_x.py'
     test_file.parent.mkdir(parents=True)
@@ -963,6 +955,21 @@ class TestFiling:
         assert run.at == LATER
         newest = setting.records.census.newest()
         assert newest is not None and run.run_id == newest.census_id
+
+    def test_a_rows_statement_says_both_variables_were_on_and_what_it_was_compared_against(self, tmp_path: Path) -> None:
+        setting = _filing_census(tmp_path, ALL_PREVIOUS)
+        previous = setting.records.census.newest()
+        assert setting.run() == 0
+        current = setting.records.census.newest()
+        assert previous is not None and current is not None
+        [(rows, _, _, _)] = setting.filer.calls
+        by_anchor = {row.site.anchor: row.statement for row in rows}
+        module_statement = by_anchor['orchestrator/tests/test_x.py::TestA.test_b']
+        for part in (f'{TEMP_WORKDIR_ENV}=1', f'{EMPTY_HOME_ENV}=1', str(WD), AUDIT_COMMAND, previous.census_id, current.census_id):
+            assert part in module_statement
+        entry_statement = by_anchor['shared/tests/test_s.py::test_s']
+        assert ENTRY in entry_statement
+        assert AUDIT_COMMAND not in entry_statement
 
     @pytest.mark.parametrize(
         'previous',
@@ -1045,79 +1052,171 @@ def _stub_dir(tmp_path: Path, name: str, output: str = _FAILED_OUTPUT, rc: int =
     return directory, f'{sys.executable} {script} {directory}'
 
 
-def _real_runner(project: _Project, tmp_path: Path) -> census.RealSuiteRunner:
+_PYTEST_STUB = """#!{python}
+import json, pathlib, sys
+here = pathlib.Path({here!r})
+(here / 'argv.json').write_text(json.dumps(sys.argv[1:]))
+sys.stdout.write((here / 'output.txt').read_text())
+sys.exit(int((here / 'rc').read_text()))
+"""
+
+
+def _pytest_on_path(tmp_path: Path, monkeypatch, output: str, rc: int = 1) -> Path:
+    """A stub `pytest` first on PATH, so a command naming bare pytest narrows; returns where it records its argv."""
+    here = tmp_path / 'stubs' / 'pytest'
+    here.mkdir(parents=True)
+    (here / 'output.txt').write_text(output)
+    (here / 'rc').write_text(str(rc))
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    stub = bin_dir / 'pytest'
+    stub.write_text(_PYTEST_STUB.format(python=sys.executable, here=str(here)))
+    stub.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{bin_dir}:{Path(sys.executable).parent.parent}:/usr/bin:/bin')
+    return here
+
+
+def _argv(here: Path) -> list[str]:
+    return json.loads((here / 'argv.json').read_text())
+
+
+def _real_runner(project: Project, tmp_path: Path) -> census.RealSuiteRunner:
     log_dir = tmp_path / 'logs'
     log_dir.mkdir()
     return census.RealSuiteRunner(project.root, project.config(), log_dir)
+
+
+TEST_X = 'tests/test_a.py::test_x'
 
 
 class TestRealSuiteRunner:
     @pytest.mark.medium
     def test_a_module_run_carries_exactly_the_switches_and_parses_the_failure(self, tmp_path: Path) -> None:
         stub, command = _stub_dir(tmp_path, 'alpha')
-        project = _Project(tmp_path / 'tree', {'alpha': command}, [])
+        project = Project(tmp_path / 'tree', {'alpha': command}, [])
         runner = _real_runner(project, tmp_path)
         site = _site(census.census_sites(project.config()), 'alpha')
         for switches in (BOTH, WD_ALONE, HG_ALONE):
             run = asyncio.run(runner.run(site, switches, None))
             assert run.completed, run.why
-            assert run.failing == frozenset({'tests/test_a.py::test_x'})
+            assert run.failing == frozenset({TEST_X})
             seen = json.loads((stub / 'env.json').read_text())
             assert {name: seen[name] for name in switches.env} == switches.env
 
     @pytest.mark.medium
     def test_a_module_run_that_reaches_no_verdict_is_incomplete(self, tmp_path: Path) -> None:
         _, command = _stub_dir(tmp_path, 'alpha', output='Traceback: collection blew up\n', rc=2)
-        project = _Project(tmp_path / 'tree', {'alpha': command}, [])
+        project = Project(tmp_path / 'tree', {'alpha': command}, [])
         run = asyncio.run(_real_runner(project, tmp_path).run(_site(census.census_sites(project.config()), 'alpha'), BOTH, None))
         assert not run.completed
         assert run.why
 
     @pytest.mark.medium
+    def test_a_narrowed_module_run_names_its_failure_as_the_whole_run_does(self, tmp_path: Path, monkeypatch) -> None:
+        stub = _pytest_on_path(tmp_path, monkeypatch, f'FAILED alpha/{TEST_X} - AssertionError: boom\n== 1 failed in 0.1s ==\n')
+        project = Project(tmp_path / 'tree', {'alpha': 'pytest tests'}, [])
+        (project.root / 'alpha' / 'tests').mkdir()
+        (project.root / 'alpha' / 'tests' / 'test_a.py').touch()
+        site = _site(census.census_sites(project.config()), 'alpha')
+        run = asyncio.run(_real_runner(project, tmp_path).run(site, BOTH, (TEST_X,)))
+        assert run.completed, run.why
+        assert run.failing == frozenset({TEST_X})
+        assert f'alpha/{TEST_X}' in _argv(stub)
+        assert 'tests' not in _argv(stub)
+
+    def test_a_narrowed_module_id_naming_no_file_is_incomplete(self, tmp_path: Path) -> None:
+        project = Project(tmp_path / 'tree', {'alpha': 'pytest tests'}, [])
+        site = _site(census.census_sites(project.config()), 'alpha')
+        run = asyncio.run(_real_runner(project, tmp_path).run(site, BOTH, ('tests/test_gone.py::test_g',)))
+        assert not run.completed
+        assert 'tests/test_gone.py::test_g' in run.why
+
+    @pytest.mark.medium
+    def test_a_narrowable_lane_entry_runs_the_lanes_serial_confirm_form(self, tmp_path: Path, monkeypatch) -> None:
+        stub = _pytest_on_path(tmp_path, monkeypatch, f'FAILED {TEST_X} - AssertionError: boom\n== 1 failed in 0.1s ==\n')
+        project = Project(tmp_path / 'tree', {'alpha': 'pytest a'}, [lane_entry(ENTRY, 'sub', command='pytest tests/')])
+        (project.root / 'sub').mkdir()
+        site = _site(census.census_sites(project.config()), ENTRY)
+        run = asyncio.run(_real_runner(project, tmp_path).run(site, BOTH, (TEST_X,)))
+        assert run.completed, run.why
+        assert run.failing == frozenset({TEST_X})
+        argv = _argv(stub)
+        assert TEST_X in argv
+        assert '--junitxml' in argv
+        assert 'tests/' not in argv
+
+    @pytest.mark.medium
+    def test_a_lane_entry_that_cannot_narrow_runs_whole_and_answers_only_for_the_asked(self, tmp_path: Path) -> None:
+        output = f'FAILED {TEST_X} - boom\nFAILED tests/test_a.py::test_unasked - boom\n== 2 failed in 0.1s ==\n'
+        _, command = _stub_dir(tmp_path, 'entry', output=output)
+        project = Project(tmp_path / 'tree', {'alpha': 'pytest a'}, [lane_entry(ENTRY, '.', command=command)])
+        site = _site(census.census_sites(project.config()), ENTRY)
+        run = asyncio.run(_real_runner(project, tmp_path).run(site, BOTH, (TEST_X, 'tests/test_a.py::test_y')))
+        assert run.completed, run.why
+        assert run.failing == frozenset({TEST_X})
+
+    def test_a_narrowed_run_of_no_test_is_refused(self, tmp_path: Path) -> None:
+        project = Project(tmp_path / 'tree', {'alpha': 'pytest tests'}, [])
+        site = _site(census.census_sites(project.config()), 'alpha')
+        with pytest.raises(census.NothingToNarrowTo, match='alpha'):
+            asyncio.run(_real_runner(project, tmp_path).run(site, BOTH, ()))
+
+    @pytest.mark.medium
     def test_a_lane_entry_runs_in_its_cwd_without_the_verify_role(self, tmp_path: Path, monkeypatch) -> None:
         monkeypatch.delenv('DF_VERIFY_ROLE', raising=False)
         stub, command = _stub_dir(tmp_path, 'entry')
-        project = _Project(tmp_path / 'tree', {'alpha': 'pytest a'}, [_lane_entry(ENTRY, 'sub', command=command)])
+        project = Project(tmp_path / 'tree', {'alpha': 'pytest a'}, [lane_entry(ENTRY, 'sub', command=command)])
         (project.root / 'sub').mkdir()
         runner = _real_runner(project, tmp_path)
         site = _site(census.census_sites(project.config()), ENTRY)
         for switches in (BOTH, HG_ALONE):
             run = asyncio.run(runner.run(site, switches, None))
             assert run.completed, run.why
-            assert run.failing == frozenset({'tests/test_a.py::test_x'})
+            assert run.failing == frozenset({TEST_X})
             seen = json.loads((stub / 'env.json').read_text())
             assert {name: seen[name] for name in switches.env} == switches.env
             assert seen['DF_VERIFY_ROLE'] is None
         assert Path((stub / 'cwd.txt').read_text()) == project.root / 'sub'
 
 
-def _checkout(tmp_path: Path, **settings: object) -> _Project:
-    project = _Project(tmp_path / 'checkout', {'alpha': 'pytest a'}, [], **settings)
-    subprocess.run(['git', 'init', '-q', str(project.root)], check=True)
-    return project
-
-
 class TestMain:
-    @pytest.mark.medium
     def test_check_reads_the_main_checkouts_census_and_the_runner_roster(self, tmp_path: Path, capsys) -> None:
-        project = _checkout(tmp_path)
+        project = main_checkout(tmp_path)
         store = census.CensusStore.of(project.root)
         store.write(_record(_result(taken_at=datetime.now(UTC) - timedelta(hours=1))))
         assert census.main(['--check', 'working-directory', '--config', str(project.config_path)]) == 0
         assert json.loads(capsys.readouterr().out.splitlines()[-1])['verdict'] == 'pass'
 
-    @pytest.mark.medium
     def test_check_requires_each_enabled_verify_runner(self, tmp_path: Path, capsys) -> None:
         runners = [
             {'name': 'laptop', 'ssh_host': 'laptop', 'git_remote': 'laptop', 'enabled': True, 'df_checkout_path': '/srv/df'},
             {'name': 'spare', 'ssh_host': 'spare', 'git_remote': 'spare', 'enabled': False},
         ]
-        project = _checkout(tmp_path, verify_runners=runners)
+        project = main_checkout(tmp_path, verify_runners=runners)
         census.CensusStore.of(project.root).write(_record(_result(taken_at=datetime.now(UTC) - timedelta(hours=1))))
         assert census.main(['--check', 'home-and-git', '--config', str(project.config_path)]) == 75
         lines = capsys.readouterr().out.splitlines()
         assert len(lines) == 2
         assert 'laptop' in lines[0]
+
+    def test_a_census_of_a_tree_in_no_checkout_cannot_run(self, tmp_path: Path, capsys) -> None:
+        project = Project(tmp_path / 'loose', {'alpha': 'pytest a'}, [])
+        assert census.main(['--every-hours', '24', '--config', str(project.config_path)]) == EXIT_ERROR
+        out = capsys.readouterr().out
+        assert 'main checkout' in out
+        assert all(line.startswith('# ') for line in out.splitlines())
+
+    @pytest.mark.medium
+    def test_a_census_with_no_audit_pass_at_the_head_waits_and_opens_no_run_directory(self, tmp_path: Path, capsys) -> None:
+        project = committed_checkout(tmp_path)
+        assert census.main(['--every-hours', '24', '--config', str(project.config_path)]) == 0
+        note = census.CensusStore.of(project.root).waiting()
+        assert note is not None
+        assert AUDIT_COMMAND in note.reason
+        store = observation_store.store_of(project.root)
+        assert isinstance(store, ObservationStore)
+        assert not store.root.exists() or not any(store.root.iterdir())
+        assert all(line.startswith('# ') for line in capsys.readouterr().out.splitlines())
 
     @pytest.mark.parametrize(
         'argv',
@@ -1130,7 +1229,7 @@ class TestMain:
     def test_usage_errors_exit_1(self, argv: list[str]) -> None:
         with pytest.raises(SystemExit) as caught:
             census.main(argv)
-        assert caught.value.code == census.EXIT_ERROR == 1
+        assert caught.value.code == EXIT_ERROR == 1
 
 
 def test_a_multi_line_message_is_a_comment_on_every_line(capsys) -> None:

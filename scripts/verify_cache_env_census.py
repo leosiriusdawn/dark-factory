@@ -21,6 +21,10 @@ The lane runs it once a day; every line it prints is a comment, and it exits non
 when it could not run:
 
     PROJECT_ROOT="$PWD" uv run --project orchestrator python scripts/verify_cache_env_census.py --every-hours 24 --config dark-factory-orchestrator.yaml
+
+Its entry must follow verify-cache-audit and every cost-class-off-gate-* entry in
+git.offline_lane_commands: the lane runs its entries in that order at one head, and a site whose
+comparison pass at the head is missing answers "not yet".
 """
 
 from __future__ import annotations
@@ -40,10 +44,22 @@ from enum import StrEnum
 from pathlib import Path
 from typing import ClassVar, Protocol, TypeVar
 
+import _repo_root as _repo_root
 from _predicate_exit import EXIT_ERROR, EXIT_NOT_YET, PredicateParser
-from orchestrator.config import LaneCommand, ModuleConfig, OrchestratorConfig, load_config
+from orchestrator.config import (
+    PROJECT_CONFIG_FILENAME,
+    LaneCommand,
+    ModuleConfig,
+    OrchestratorConfig,
+    load_config,
+)
 from orchestrator.deployed_sha import checkout_head
-from orchestrator.offline_lane_confirm import Narrowing, narrowing, serial_confirm_command
+from orchestrator.offline_lane_confirm import (
+    Narrowing,
+    narrowing,
+    round_trip_failure,
+    serial_confirm_command,
+)
 from orchestrator.offline_lane_records import RECORD_RETENTION, EndedBy, RunRecord, RunRecordStore
 from orchestrator.offline_lane_runs import command_cwd
 from orchestrator.predicate_output import PREDICATE_NOTE_MAX_PAYLOAD_CHARS
@@ -87,24 +103,15 @@ from shared.finding_area import load_area_map
 from shared.project_layout import CheckoutRootError, main_checkout_of
 from shared.safe_io import atomic_write_text
 
+from df_test_environment import EMPTY_HOME_ENV, TEMP_WORKDIR_ENV
 
-def _switch_env_names() -> tuple[str, str]:
-    """The names H1 and W1 arm on (df_test_environment.py, a root module that is not installed)."""
-    if str(repo_root := Path(__file__).resolve().parents[1]) not in sys.path:
-        sys.path.append(str(repo_root))
-    from df_test_environment import EMPTY_HOME_ENV, TEMP_WORKDIR_ENV
-
-    return TEMP_WORKDIR_ENV, EMPTY_HOME_ENV
-
-
-TEMP_WORKDIR_ENV, EMPTY_HOME_ENV = _switch_env_names()
 RECORD_FORMAT = 1
 #: The lane entries that run each module's tests the merge gate leaves out (large and host cost classes).
 COST_CLASS_ENTRY_PREFIX = 'cost-class-off-gate-'
-#: The repo guard whose presence says a tree holds the working-directory switch (W1).
 #: At most this many census rows are filed per FILING_INTERVAL_HOURS (verify_cache/defect_filing.py::file_rows).
 FILING_CAP = 10
 FILING_INTERVAL_HOURS = 24
+#: The repo guard whose presence says a tree holds the working-directory switch (W1).
 WORKING_DIRECTORY_SWITCH_TEST = 'tests/repo_guards/test_test_working_directory_is_temp.py'
 #: How old the newest census may be for a check to pass.
 CENSUS_MAX_AGE = timedelta(days=2)
@@ -331,17 +338,8 @@ class CensusStore:
         return path
 
     def newest(self) -> CensusRecord | None:
-        return self._from_newest(0)
-
-    def previous(self) -> CensusRecord | None:
-        """The census before the newest one."""
-        return self._from_newest(1)
-
-    def _from_newest(self, back: int) -> CensusRecord | None:
         paths = self._record_paths()
-        if len(paths) <= back:
-            return None
-        return _read(paths[-1 - back], CensusRecord.from_json, 'CensusRecord')
+        return _read(paths[-1], CensusRecord.from_json, 'CensusRecord') if paths else None
 
     def _record_paths(self) -> list[Path]:
         """Every record file, oldest census first: a file's name sorts by its census's start."""
@@ -378,8 +376,7 @@ def remaining(
         items.append(f'its result, taken {_iso(result.taken_at)}, is older than {_days(max_age)}')
     if require_switch and not result.holds_working_directory_switch:
         items.append(
-            f'its tree at {result.head} does not hold the working-directory switch '
-            '(tests/repo_guards/test_test_working_directory_is_temp.py)',
+            f'its tree at {result.head} does not hold the working-directory switch ({WORKING_DIRECTORY_SWITCH_TEST})',
         )
     items += [f'{site}: not yet ({reason})' for site, reason in result.not_yet]
     items += [
@@ -506,22 +503,21 @@ class Waiting:
     reason: str
 
 
-def next_due(newest: CensusRecord | None, every_hours: float) -> datetime | None:
-    """When the census is next due after *newest*; None when no census has been taken."""
-    return None if newest is None else newest.dispatcher.taken_at + timedelta(hours=every_hours)
+def next_due(newest: CensusRecord, every_hours: float) -> datetime:
+    """When the census is next due after *newest*."""
+    return newest.dispatcher.taken_at + timedelta(hours=every_hours)
 
 
-def is_due(store: CensusStore, every_hours: float, now: datetime) -> bool:
-    due = next_due(store.newest(), every_hours)
-    return due is None or now >= due
+def is_due(newest: CensusRecord | None, every_hours: float, now: datetime) -> bool:
+    """Whether a census is due at *now*, *newest* being the newest census taken, if any."""
+    return newest is None or now >= next_due(newest, every_hours)
 
 
 def due_since(newest: CensusRecord | None, waiting: WaitingNote | None, every_hours: float, now: datetime) -> datetime:
     """Since when the census has been due: *every_hours* after the newest census, or with none the
     earlier waiting note's due_since, or *now*."""
-    due = next_due(newest, every_hours)
-    if due is not None:
-        return due
+    if newest is not None:
+        return next_due(newest, every_hours)
     return now if waiting is None else waiting.due_since
 
 
@@ -555,9 +551,11 @@ def census_gate(stores: CensusStores, head: str, every_hours: float, now: dateti
     0 when it is not due or waits (writing the waiting note), 1 when a record cannot be read or written."""
     try:
         newest = stores.census.newest()
-        due = next_due(newest, every_hours)
-        if newest is not None and due is not None and now < due:
-            say(f'the census is not due: the newest was taken {_iso(newest.dispatcher.taken_at)}; next due {_iso(due)}')
+        if newest is not None and not is_due(newest, every_hours, now):
+            say(
+                f'the census is not due: the newest was taken {_iso(newest.dispatcher.taken_at)}; '
+                f'next due {_iso(next_due(newest, every_hours))}',
+            )
             return 0
         comparison = audit_comparison(stores.lane, stores.observations.records(), head, now)
         if isinstance(comparison, Comparison):
@@ -576,7 +574,7 @@ def _wait(
     store.write_waiting(WaitingNote(at=now, head=head, reason=waiting.reason, due_since=since))
     say(f'the census is due but waits: {waiting.reason}')
     if now - since > OVERDUE_AFTER:
-        say(f'the census has been due for more than two days, since {_iso(since)}')
+        say(f'the census has been due for more than {_days(OVERDUE_AFTER)}, since {_iso(since)}')
 
 
 # --- the sites and what each failed in its comparison run ------------------------
@@ -805,10 +803,7 @@ async def run_census(inputs: CensusInputs, seams: CensusSeams, every_hours: floa
         return EXIT_ERROR
     if not await seams.provision():
         return EXIT_ERROR
-    outcomes = {
-        site.name: await measure_site(site, baseline_of(site, comparison, inputs.stores.lane, now), seams.runner)
-        for site in sites
-    }
+    outcomes = {site.name: await _measured(site, comparison, inputs.stores.lane, seams.runner, now) for site in sites}
     result = _census_result(head, now, (inputs.tree / WORKING_DIRECTORY_SWITCH_TEST).is_file(), outcomes)
     record = CensusRecord(census_id_of(result), result, {})
     try:
@@ -820,6 +815,18 @@ async def run_census(inputs: CensusInputs, seams: CensusSeams, every_hours: floa
     _report(result, path)
     await _file(inputs, seams.filer, previous, record, sites, now)
     return 0
+
+
+async def _measured(
+    site: Site, comparison: Comparison, lane: RunRecordStore, runner: SuiteRunner, now: datetime,
+) -> SiteOutcome:
+    """*site*'s outcome; an exception from its measurement makes it "not yet", naming the exception,
+    so one site's crash does not discard every other site's hours of measurement."""
+    try:
+        return await measure_site(site, baseline_of(site, comparison, lane, now), runner)
+    except Exception as exc:
+        say(f'{site.name}: its measurement raised {type(exc).__name__}: {exc}')
+        return SiteOutcome(not_yet=f'its measurement raised {type(exc).__name__}: {exc}')
 
 
 def _census_result(head: str, taken_at: datetime, holds_switch: bool, outcomes: Mapping[str, SiteOutcome]) -> CensusResult:
@@ -868,6 +875,7 @@ def rows_to_file(
         return (), ()
     by_name = {site.name: site for site in sites}
     grouped: dict[tuple[Variable, str], list[str]] = {}
+    compared: dict[tuple[Variable, str], set[str]] = {}
     unfiled: list[Unfiled] = []
     for variable, failing in current.failing.items():
         for name, tests in failing.items():
@@ -876,13 +884,20 @@ def rows_to_file(
                 anchor = _anchor(tree, by_name[name], test)
                 if isinstance(anchor, Unfiled):
                     unfiled.append(anchor)
-                else:
-                    grouped.setdefault((variable, anchor), []).append(test)
+                    continue
+                grouped.setdefault((variable, anchor), []).append(test)
+                compared.setdefault((variable, anchor), set()).add(_comparison_command(by_name[name]))
+    censuses = (previous.census_id, census_id_of(current))
     rows = tuple(
-        _row(variable, anchor, tuple(sorted(tests)), previous.census_id)
+        _row(variable, anchor, tuple(sorted(tests)), tuple(sorted(compared[variable, anchor])), censuses)
         for (variable, anchor), tests in sorted(grouped.items())
     )
     return rows, tuple(unfiled)
+
+
+def _comparison_command(site: Site) -> str:
+    """The lane command whose pass at the same head a site's failures are compared against."""
+    return AUDIT_COMMAND if isinstance(site, ModuleSite) else site.name
 
 
 def _anchor(tree: Path, site: Site, test: str) -> str | Unfiled:
@@ -904,15 +919,21 @@ def _anchor(tree: Path, site: Site, test: str) -> str | Unfiled:
     return anchor
 
 
-def _row(variable: Variable, anchor: str, tests: tuple[str, ...], previous_id: str) -> DefectRow:
+def _row(
+    variable: Variable, anchor: str, tests: tuple[str, ...], compared: tuple[str, ...], censuses: tuple[str, str],
+) -> DefectRow:
+    """One filed row, stating what the census measured: a failure with both variables on, counted against
+    *variable*, that the comparison lane pass at the same head did not show."""
+    both_on = ' and '.join(f'{name}={value}' for name, value in Switches.BOTH.env.items())
     return DefectRow(
         site=CodeSite(anchor),
         table=variable.table,
         tests=tests,
         seconds=0.0,
         statement=(
-            f'{anchor} fails with {variable.env_name}=1 and passes without it, in census {previous_id} and the next '
-            f'(scripts/verify_cache_env_census.py)'
+            f'{anchor} fails with {both_on} (counted against {variable}) and not in the '
+            f'{" and ".join(compared)} lane pass at the same head, in census {censuses[0]} and census {censuses[1]}. '
+            f'Reproduce with both set (scripts/verify_cache_env_census.py).'
         ),
     )
 
@@ -950,6 +971,8 @@ class RealSuiteRunner:
     log_dir: Path
 
     async def run(self, site: Site, switches: Switches, tests: tuple[str, ...] | None) -> SiteRun:
+        if tests is not None and not tests:
+            raise NothingToNarrowTo(site.name)
         log_dir = Path(tempfile.mkdtemp(prefix=f'{site.name.replace("/", "--")}-', dir=self.log_dir))
         if isinstance(site, ModuleSite):
             return await self._run_module(site.module, switches, tests, log_dir)
@@ -973,19 +996,29 @@ class RealSuiteRunner:
         self, entry: LaneCommand, switches: Switches, tests: tuple[str, ...] | None, log_dir: Path,
     ) -> SiteRun:
         cwd = await asyncio.to_thread(command_cwd, self.tree, entry)
-        narrowed = tests is not None and narrowing(entry) is not Narrowing.NONE
-        command = (
-            serial_confirm_command(entry, tests, invocation_dir=cwd, junit_path=log_dir / 'confirm.junit.xml')
-            if narrowed and tests is not None
-            else entry.command
-        )
+        command = entry.command
+        if tests is not None and _narrows_by_pytest_ids(entry, tests):
+            command = serial_confirm_command(entry, tests, invocation_dir=cwd, junit_path=log_dir / 'confirm.junit.xml')
         path = {'PATH': gate_path(os.environ['PATH'])} if 'PATH' in os.environ else {}
         child = ModuleConfig(prefix=entry.name, test_command=command)
-        run = await run_module(cwd, child, {**path, **switches.env}, self.config.verify_command_timeout_secs, log_dir)
-        site_run = _site_run([run])
-        if tests is None or narrowed:
+        timeout = self.config.git.offline_lane_run_timeout_secs
+        site_run = _site_run([await run_module(cwd, child, {**path, **switches.env}, timeout, log_dir)])
+        if tests is None or command != entry.command:
             return site_run
         return SiteRun(site_run.completed, site_run.failing & frozenset(tests), site_run.why)
+
+
+def _narrows_by_pytest_ids(entry: LaneCommand, tests: Sequence[str]) -> bool:
+    """Whether *entry* narrows to *tests* in the lane's pytest confirm form (offline_lane_confirm.py::_confirm_plan);
+    any other entry runs whole, and its run is intersected with *tests*."""
+    return narrowing(entry) is Narrowing.PYTEST and round_trip_failure(entry, tests) is None
+
+
+class NothingToNarrowTo(ValueError):
+    """A narrowed run asked of no test: select_runs would read an empty selection as every module."""
+
+    def __init__(self, site: str) -> None:
+        super().__init__(f'a narrowed run of {site} names no test')
 
 
 def _site_run(runs: Sequence[ModuleRun]) -> SiteRun:
@@ -1021,7 +1054,7 @@ class _LoggedRunner:
         return await self._runner.run(site, switches, tests)
 
 
-_DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / 'dark-factory-orchestrator.yaml'
+_DEFAULT_CONFIG = _repo_root.REPO_ROOT / PROJECT_CONFIG_FILENAME
 
 
 def _parser() -> PredicateParser:
