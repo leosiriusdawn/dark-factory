@@ -32,7 +32,7 @@ from shared.proc_group import pid_running
 
 from orchestrator import verify_evidence
 from orchestrator.cli import main
-from orchestrator.config import OrchestratorConfig, load_config
+from orchestrator.config import LaneCommand, OrchestratorConfig, load_config
 from orchestrator.offline_lane_confirm import (
     CONFIRM_TEST_TIMEOUT_SECS,
     ConfirmMode,
@@ -1196,7 +1196,7 @@ def _detect_naming_ids() -> RunRecord:
     )
 
 
-def _committed_audit_entries(config: OrchestratorConfig) -> list:
+def _committed_audit_entries(config: OrchestratorConfig) -> list[LaneCommand]:
     return [entry for entry in config.git.offline_lane_commands if entry.name == audit_run.AUDIT_COMMAND]
 
 
@@ -1213,7 +1213,9 @@ class TestCommittedLaneEntry:
     def test_no_cache_mode_is_on_while_the_audit_entry_is_disabled_or_absent(self, monkeypatch):
         config = _committed_config(monkeypatch)
         audit_runs = any(entry.enabled for entry in _committed_audit_entries(config))
-        modes = config.verify_cache.model_dump(include={'task_mode', 'merge_mode', 'remote_task_mode', 'remote_merge_mode'})
+        modes = {name: value for name, value in config.verify_cache if isinstance(value, CacheMode)}
+
+        assert modes, config.verify_cache
 
         if not audit_runs:
             assert CacheMode.ON not in modes.values(), (
