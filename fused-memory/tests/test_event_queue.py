@@ -378,10 +378,9 @@ async def test_shutdown_after_drain_leaves_no_dead_letters(
 
     The drain is awaited on the queue's own join() through
     EventQueue._drain_for_test(timeout=None) BEFORE close() runs, so close()
-    only ever performs a no-op flush here — shutdown_flush_seconds is never
-    consulted. That wait has no deadline to race (pytest-timeout bounds a
-    drainer that never drains), so the precondition cannot fail on drainer
-    speed. Parametrized over 2.0 (the file's dominant convention) and 0.0 to
+    finds nothing left to flush, and with an empty queue the outcome does not
+    depend on shutdown_flush_seconds. Parametrized over 2.0 (the file's
+    dominant convention) and 0.0 to
     prove the outcome is independent of the window rather than merely
     tolerant of a generous one:
 
