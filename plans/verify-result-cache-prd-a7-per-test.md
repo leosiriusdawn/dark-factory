@@ -48,6 +48,8 @@ stage can give. Stage 1 builds what pays whatever stage 2 decides, and what prod
 
 ### A7.2 Observation inside the audit pass
 
+Amended 2026-12-10: observation no longer rides the audit pass. Section A7.21 governs where it differs from this section.
+
 The audit already runs every module's tests on every landed head, uncached, at idle priority, off the
 merge path (`verify_cache/audit_run.py::run_audit`). Observation rides it. No lane command is added for
 it, and nothing is observed at a task verify or a merge verify.
@@ -668,3 +670,71 @@ observed, and A7.10's predicate re-checks every two days.
 - **No integration-gate task.** Nothing here keys or skips a test. πR is the end-to-end proof: a real
   observed pass, a real report over it, a real filing. What A7.12 lists as not verified is an `OPEN` row
   of the capability manifest, owed by the leaf that meets it first.
+
+### A7.21 Amendment 2026-12-10 (Leo): the audit is off, and the observed pass is its own command
+
+Leo ruled on 2026-12-10 that the offline lane's cache audit is switched off now, and that what stage 1's
+observation needs, one pass a day, is pre-authorised: no person decides it. Where this section differs
+from A7.2, A7.6, A7.7, A7.10, A7.14 and A7.15, this section governs.
+
+**Why.** The audit exists to catch a cached result that a landing replayed wrongly. Nothing replays today:
+all four `verify_cache` modes are `log` and the registry's `consumed` table is empty. So the audit
+protected no replay, while in the seven days to 2026-12-10 it finished 37 full-suite passes, about 5.3 a
+day, and was inside a pass 58% of the time: about 20 CPU-hours a day by arithmetic (5.3 passes at about
+3.7 CPU-hours each), on a host where CPU is scarce.
+
+**What changes.**
+
+- *The audit is off.* Task 13559 sets `enabled: false` on the `verify-cache-audit` entry, and reload step
+  13561 applies it to the running orchestrator. A test of the committed config keeps every `verify_cache`
+  mode off `on` while that entry is disabled. With the audit go the flaky-test and red-test tasks the lane
+  filed from its full runs.
+- *The observed pass is its own lane command.* This replaces A7.2's "Which passes": observation no longer
+  rides an audit pass. `orchestrator verify-cache observe-run --every-hours 24` (leaf O6b, task 13323)
+  runs every module's test suite with the observer on when no usable observed pass has started in the last
+  24 hours, and otherwise exits at once. Leaf σO (task 13326) adds it to the lane as the entry
+  `verify-cache-observe`; step ρO (task 13329) applies that to the running orchestrator.
+- *A usable pass.* A pass is usable when more than half of the modules completed their observed session in
+  it and left their observations in the store. The due rule, the check of predicate πO and the capstone's
+  count all use that one definition, so a pass in which most modules timed out neither ends the day's
+  attempt nor counts toward the capstone.
+- *It has no red path.* The command exits 0 when a usable pass ran to its end, whatever its tests did, and
+  prints nothing the lane reads as a failing test. A test that fails observed is still run again
+  unobserved, to tell a defect of observing (`failed_only_observed`) from a red or flaky test
+  (`failed_unobserved_too`). Both go to the store and the report, neither to the lane. So I12 and I13 hold
+  by construction: a failure seen under observation never reaches the lane. A module whose observed
+  session does not complete is recorded and not run again.
+- *It does not fall back to an unobserved pass.* This replaces I20's fall-back. If the store cannot be
+  written, the tree cannot be provisioned, the observer does not start, or the pass ends without being
+  usable, the command exits non-zero naming no test, and the lane files it as a broken command. A pass
+  that was killed part-way is tried again, with at most two passes starting within any 24 hours.
+- *It keeps inside the lane's time limit.* The lane kills a sub-run that outlasts
+  `git.offline_lane_run_timeout_secs`, and a killed pass leaves no record. So a pass has one time budget
+  taken from that setting: a module whose time limit no longer fits is not started, is recorded as not
+  run, and goes first in the next pass.
+- *Why not an audit once a day.* A lane command that exits 0 without running is read by the lane as a
+  green pass, which would end the audit's open red episodes as "passed". And an audit kept on the lane's
+  red path earns further full passes whenever it is red, which it was on 36 of its 59 passes that reached
+  a result from 1 to 10 December 2026 (the lane's own run records). Either way "one pass a day" would not
+  hold.
+- *The census takes its own baseline.* A7.7 compared each module's suite with the audit's unobserved
+  result at the same head. No such result exists any more, so the census re-runs the tests that failed
+  with both variables on, with neither set, and counts only those that then pass (task 13560; leaves σC
+  and C2 wait for it).
+- *The cost of observing has no live baseline.* A7.6's figure compares observed with unobserved passes.
+  The only unobserved pass records are the audit's of 2026-12-09 and 2026-12-10, which the store drops
+  after thirty days. Leaf R3 prints how many pairs it had, and "no producer has written here" when it had
+  none; that state does not hold the capstone.
+- *The capstone's anchor.* Observation went live on the day main's config first held the entry
+  `verify-cache-observe`. A7.10 named an option on the audit entry, which is never added.
+
+**What does not change.** Nothing replays and no pass is stored for a test (I11). The capstone still needs
+fourteen days and ten observed passes; each of the ten must be usable.
+
+**Left open, for Leo.** Two measurements lost their plain full-suite baseline: the cost of observing,
+above, and the rotating schedule's comparison of a subset replay's time with "the lane's nearest full
+audit pass" (plans/rotating-merge-test-schedule-prd.md, leaf A4, and the fourth pass mark of its turn-on
+check). That mark cannot be met until Leo has ruled how it gets a baseline; tasks 12428, 12430 and 12450
+carry a note. Whether anything like the audit returns is a stage-2 question; section 8 of the design
+record states it.
+
