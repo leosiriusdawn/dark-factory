@@ -449,6 +449,7 @@ def test_a_unit_that_is_not_loaded_is_refused(
     assert 'not-found' in captured.err
 
 
+@pytest.mark.timing(reason='the wall-clock busctl deadline expiring is the behaviour under test')
 def test_a_busctl_wedged_past_the_timeout_is_systemd_unanswered(
     busctl_world: WriteWorld,
 ) -> None:
@@ -486,13 +487,16 @@ def test_an_injected_runner_answers_every_busctl_call(
     assert all(argv[:3] == ('busctl', '--user', '--json=short') for argv in seen)
 
 
-def test_a_runner_that_gives_up_is_systemd_unanswered(busctl_world: WriteWorld) -> None:
-    busctl_world({**_world({}), 'hang_secs': 5})
+def test_a_runner_that_gives_up_is_systemd_unanswered() -> None:
+    gave_up = TimeoutError('gave up')
+
+    def runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        raise gave_up
 
     with pytest.raises(sue.SystemdUnanswered) as excinfo:
-        sue.inspect_unit(UNIT, run_busctl=lambda argv: run_on_own_time(argv, budget=0.5))
-    assert isinstance(excinfo.value.__cause__, TimeoutError)
-    assert excinfo.value.detail == str(excinfo.value.__cause__)
+        sue.inspect_unit(UNIT, run_busctl=runner)
+    assert excinfo.value.__cause__ is gave_up
+    assert excinfo.value.detail == str(gave_up)
 
 
 @pytest.mark.parametrize(
