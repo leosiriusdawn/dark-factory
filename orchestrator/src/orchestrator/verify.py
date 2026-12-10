@@ -8875,249 +8875,252 @@ async def run_verification(
         if label is LegSlot.TEST and not admission:
             _mark_plan_granted(admission_request)
         slot_requested = time.monotonic()
-        async with (
-            _admission_slot(role, config, admission_request) if admission
-            else contextlib.nullcontext()
-        ) as grant, contextlib.AsyncExitStack() as captures:
-            # The queueing half of the leg, which `load_start` below excludes.
-            slot_taken = time.monotonic()
-            slot_wait_secs = slot_taken - slot_requested if slot_gated else None
-            started_at = datetime.now(UTC).isoformat()
-            # The clock `_run_cmd` enforces this command's timeout on.
-            clock = asyncio.get_running_loop().time
-            t0 = clock()
-            # INSIDE the admission slot, beside the clock it belongs to: the
-            # recorded load must be the load the command RAN under, not the
-            # load while it queued for a slot — which on a busy host is a
-            # different number, and the more flattering one.
-            load_start = _load_sample()
-            # Pass use_cgroup_scope only when enabled so the default-off call
-            # signature stays byte-identical (test doubles stub the legacy kwargs).
-            _scope_kw: _ScopeKw = (
-                {
-                    'use_cgroup_scope': True,
-                    'scope_tag': scope_tag_for(config.project_root),
-                    'slice_name': project_slice_name(config.fused_memory.project_id),
-                    'cpu_weight': _resolve_scope_cpu_weight(config, role),
-                    'memory_properties': config.verify_cgroup_memory.systemd_properties(),
-                }
-                if config.verify_use_cgroup_scope
-                else {}
-            )
-            # Pass clock_stop only when enabled (mirrors _scope_kw pattern) so the
-            # default-off call signature stays byte-identical for existing test doubles.
-            _clock_kw: _ClockKw = (
-                {
-                    'clock_stop': ClockStopConfig(
-                        marker_stop=config.verify_clock_stop_marker_stop,
-                        marker_heartbeat=config.verify_clock_stop_marker_heartbeat,
-                        marker_start=config.verify_clock_stop_marker_start,
-                        heartbeat_idle_max=config.verify_clock_stop_heartbeat_idle_max,
-                        max_total_secs=config.verify_clock_stop_max_total_secs,
-                    ),
-                }
-                if config.verify_clock_stop_enabled
-                else {}
-            )
-            # A segmented leg (chain_segments, resolved above) runs inside the
-            # admission slot held ONCE around this whole block, so
-            # slot-counting semantics are unchanged no matter how many
-            # segments run.
-            #
-            # Co-occurrence guard (task 3478). An ATTRIBUTING junit report
-            # and segmentation do not co-occur today: a caller-named report
-            # with segment_chained_test is refused at entry, and the
-            # role-derived report requires role=='merge' and breadth=='full'
-            # while the one segmenting call site passes
-            # `segment_chained_test=role != 'merge'`. So per-segment
-            # attribution junit is deliberately UNWIRED, and node-id
-            # attribution on this path comes from _extract_failing_test_ids
-            # over the aggregated segment stdout instead. The task-path COST
-            # record is per segment, each at its own path (task 5671), so it
-            # does not warn.
-            #
-            # If a future change ever relaxes either gate, the tempting
-            # "fix" is to hand every segment the SAME --junitxml path, which
-            # is last-writer-wins: N pytest runs, one report, silently
-            # describing only the last segment. Say so at the point it
-            # becomes observable rather than letting it look like it worked.
-            # Storm-safe without extra machinery: at most once per test leg,
-            # and only in a configuration that does not exist today.
-            if chain_segments is not None and junit.kind == 'attributing':
-                logger.warning(
-                    'Segmented verify (%d segments) co-occurs with a junit report '
-                    'path at %s, which will NOT be written: per-segment attribution '
-                    'junitxml is deliberately unwired (task 3478). These two do not '
-                    'co-occur today — run_verification refuses a caller-named report '
-                    'with segment_chained_test, and the role-derived report requires '
-                    'role==\'merge\' with merge_verify_breadth==\'full\' while the one '
-                    'segmenting call site passes segment_chained_test only for '
-                    'role!=\'merge\' — so reaching here means that call site or one of '
-                    'those gates changed. Do NOT resolve this by injecting one shared '
-                    '--junitxml: %d pytest runs writing one path is last-writer-wins, '
-                    'a report describing only the final segment. Node-id attribution '
-                    'for THIS run remains available via _extract_failing_test_ids '
-                    'over the aggregated segment stdout.',
-                    len(chain_segments),
-                    junit.leg_path,
-                    len(chain_segments),
+        async with contextlib.AsyncExitStack() as captures:
+            async with (
+                _admission_slot(role, config, admission_request) if admission
+                else contextlib.nullcontext()
+            ) as grant:
+                # The queueing half of the leg, which `load_start` below excludes.
+                slot_taken = time.monotonic()
+                slot_wait_secs = slot_taken - slot_requested if slot_gated else None
+                started_at = datetime.now(UTC).isoformat()
+                # The clock `_run_cmd` enforces this command's timeout on.
+                clock = asyncio.get_running_loop().time
+                t0 = clock()
+                # INSIDE the admission slot, beside the clock it belongs to: the
+                # recorded load must be the load the command RAN under, not the
+                # load while it queued for a slot — which on a busy host is a
+                # different number, and the more flattering one.
+                load_start = _load_sample()
+                # Pass use_cgroup_scope only when enabled so the default-off call
+                # signature stays byte-identical (test doubles stub the legacy kwargs).
+                _scope_kw: _ScopeKw = (
+                    {
+                        'use_cgroup_scope': True,
+                        'scope_tag': scope_tag_for(config.project_root),
+                        'slice_name': project_slice_name(config.fused_memory.project_id),
+                        'cpu_weight': _resolve_scope_cpu_weight(config, role),
+                        'memory_properties': config.verify_cgroup_memory.systemd_properties(),
+                    }
+                    if config.verify_use_cgroup_scope
+                    else {}
                 )
-            if chain_segments is not None:
-                # Each segment's own xdist facts (task 5671) and C4 record (task
-                # 6355), keyed by label and attached to its segment dict once
-                # _run_segmented returns.
-                segment_xdist: dict[str, dict] = {}
-                segment_resources: dict[str, dict] = {}
-
-                async def _run_one_segment(
-                    segment_cmd: str,
-                    segment_cwd: Path,
-                    segment_timeout: float,
-                    segment_label: str,
-                ) -> tuple[int, str, bool]:
-                    # The `-n` cap, cpu-governance and the nice prefix are all
-                    # per-segment: each segment is its own subprocess, so each
-                    # needs its own wrap.
-                    #
-                    # Per SEGMENT is the right granularity, not N times the
-                    # parallelism (task 3478, correcting task 3338's comment):
-                    # _run_segmented awaits `run_one` once per loop iteration,
-                    # so segments run SEQUENTIALLY. A per-segment `-n N`
-                    # therefore caps N workers at any instant — exactly what
-                    # `-n N` means for a single pytest command. Without this
-                    # the cap was silently dropped on this path, since the
-                    # rewrite above lands on `cmd` while segments are built
-                    # from `config_cmd`.
-                    #
-                    # BEFORE _govern_cpu_str — the SAME order as the
-                    # unsegmented site above (and as the junitxml injection,
-                    # which documents the constraint first): a governed
-                    # command is an opaque outer `<exec> -- /bin/bash -c
-                    # '...'` string that parse_config_command can no longer
-                    # see as pytest. Governance is inert here
-                    # (_resolve_governed_exec_path returns None for role !=
-                    # 'merge', and segmentation only happens for role !=
-                    # 'merge'), so ordering it first is defence in depth
-                    # against a future change to that gate rather than a live
-                    # dependency — but it is deliberately the same defence the
-                    # unsegmented path takes, so widening the governance gate
-                    # cannot make one path honour the operator's cap while the
-                    # other silently discards it (the asymmetry task 3478
-                    # exists to remove).
-                    # The cost-record junit (task 5671) comes first, in the
-                    # unsegmented site's order: junit, cap, xdist, governance.
-                    reported = segment_cmd
-                    segment_report = junit.segment_path(segment_label)
-                    if segment_report is not None:
-                        _clear_junit_report(segment_report)
-                        reported = _with_junitxml_str(segment_cmd, str(segment_report))
-                        assert reported is not None  # None only for a None input
-                    segment_plugin_kw: _DefectPluginKw = {}
-                    if inject_defect_plugin:
-                        reported = _with_defect_plugin_str(reported)
-                        assert reported is not None  # None only for a None input
-                        segment_plugin_kw = _defect_plugin_kw(reported)
-                    capped = reported
-                    if pytest_n_capped:
-                        capped = _with_pytest_numprocesses_str(
-                            reported, config.verify_admission_pytest_n,
-                        )
-                        assert capped is not None  # None only for a None input
-                    # Read at the unsegmented stamp's point, post-cap and
-                    # pre-governance, for the same opaque-after-governance reason.
-                    segment_xdist[segment_label] = _xdist_workers(capped, verify_env)
-                    governed = _govern_cpu_str(
-                        capped, _resolve_governed_exec_path(config, worktree, role),
-                    )
-                    assert governed is not None  # None only for a None input
-                    if admission:
-                        seg_prefix = _resolve_nice_prefix(config, role)
-                        if seg_prefix:
-                            governed = (
-                                f'{shlex.join(seg_prefix)} /bin/bash -c {shlex.quote(governed)}'
-                            )
-                    segment_started_at = datetime.now(UTC).isoformat()
-                    capture = await captures.enter_async_context(allocate_command_capture())
-                    segment_outcome = await _run_cmd(
-                        governed,
-                        segment_cwd,
-                        segment_timeout,
-                        env=leg_env or None,
-                        log_path=_stream_log_path(
-                            f'{label}.{segment_label}', current_attempt,
+                # Pass clock_stop only when enabled (mirrors _scope_kw pattern) so the
+                # default-off call signature stays byte-identical for existing test doubles.
+                _clock_kw: _ClockKw = (
+                    {
+                        'clock_stop': ClockStopConfig(
+                            marker_stop=config.verify_clock_stop_marker_stop,
+                            marker_heartbeat=config.verify_clock_stop_marker_heartbeat,
+                            marker_start=config.verify_clock_stop_marker_start,
+                            heartbeat_idle_max=config.verify_clock_stop_heartbeat_idle_max,
+                            max_total_secs=config.verify_clock_stop_max_total_secs,
                         ),
+                    }
+                    if config.verify_clock_stop_enabled
+                    else {}
+                )
+                # A segmented leg (chain_segments, resolved above) runs inside the
+                # admission slot held ONCE around this whole block, so
+                # slot-counting semantics are unchanged no matter how many
+                # segments run.
+                #
+                # Co-occurrence guard (task 3478). An ATTRIBUTING junit report
+                # and segmentation do not co-occur today: a caller-named report
+                # with segment_chained_test is refused at entry, and the
+                # role-derived report requires role=='merge' and breadth=='full'
+                # while the one segmenting call site passes
+                # `segment_chained_test=role != 'merge'`. So per-segment
+                # attribution junit is deliberately UNWIRED, and node-id
+                # attribution on this path comes from _extract_failing_test_ids
+                # over the aggregated segment stdout instead. The task-path COST
+                # record is per segment, each at its own path (task 5671), so it
+                # does not warn.
+                #
+                # If a future change ever relaxes either gate, the tempting
+                # "fix" is to hand every segment the SAME --junitxml path, which
+                # is last-writer-wins: N pytest runs, one report, silently
+                # describing only the last segment. Say so at the point it
+                # becomes observable rather than letting it look like it worked.
+                # Storm-safe without extra machinery: at most once per test leg,
+                # and only in a configuration that does not exist today.
+                if chain_segments is not None and junit.kind == 'attributing':
+                    logger.warning(
+                        'Segmented verify (%d segments) co-occurs with a junit report '
+                        'path at %s, which will NOT be written: per-segment attribution '
+                        'junitxml is deliberately unwired (task 3478). These two do not '
+                        'co-occur today — run_verification refuses a caller-named report '
+                        'with segment_chained_test, and the role-derived report requires '
+                        'role==\'merge\' with merge_verify_breadth==\'full\' while the one '
+                        'segmenting call site passes segment_chained_test only for '
+                        'role!=\'merge\' — so reaching here means that call site or one of '
+                        'those gates changed. Do NOT resolve this by injecting one shared '
+                        '--junitxml: %d pytest runs writing one path is last-writer-wins, '
+                        'a report describing only the final segment. Node-id attribution '
+                        'for THIS run remains available via _extract_failing_test_ids '
+                        'over the aggregated segment stdout.',
+                        len(chain_segments),
+                        junit.leg_path,
+                        len(chain_segments),
+                    )
+                if chain_segments is not None:
+                    # Each segment's own xdist facts (task 5671) and C4 record (task
+                    # 6355), keyed by label and attached to its segment dict once
+                    # _run_segmented returns.
+                    segment_xdist: dict[str, dict] = {}
+                    segment_resources: dict[str, dict] = {}
+
+                    async def _run_one_segment(
+                        segment_cmd: str,
+                        segment_cwd: Path,
+                        segment_timeout: float,
+                        segment_label: str,
+                    ) -> tuple[int, str, bool]:
+                        # The `-n` cap, cpu-governance and the nice prefix are all
+                        # per-segment: each segment is its own subprocess, so each
+                        # needs its own wrap.
+                        #
+                        # Per SEGMENT is the right granularity, not N times the
+                        # parallelism (task 3478, correcting task 3338's comment):
+                        # _run_segmented awaits `run_one` once per loop iteration,
+                        # so segments run SEQUENTIALLY. A per-segment `-n N`
+                        # therefore caps N workers at any instant — exactly what
+                        # `-n N` means for a single pytest command. Without this
+                        # the cap was silently dropped on this path, since the
+                        # rewrite above lands on `cmd` while segments are built
+                        # from `config_cmd`.
+                        #
+                        # BEFORE _govern_cpu_str — the SAME order as the
+                        # unsegmented site above (and as the junitxml injection,
+                        # which documents the constraint first): a governed
+                        # command is an opaque outer `<exec> -- /bin/bash -c
+                        # '...'` string that parse_config_command can no longer
+                        # see as pytest. Governance is inert here
+                        # (_resolve_governed_exec_path returns None for role !=
+                        # 'merge', and segmentation only happens for role !=
+                        # 'merge'), so ordering it first is defence in depth
+                        # against a future change to that gate rather than a live
+                        # dependency — but it is deliberately the same defence the
+                        # unsegmented path takes, so widening the governance gate
+                        # cannot make one path honour the operator's cap while the
+                        # other silently discards it (the asymmetry task 3478
+                        # exists to remove).
+                        # The cost-record junit (task 5671) comes first, in the
+                        # unsegmented site's order: junit, cap, xdist, governance.
+                        reported = segment_cmd
+                        segment_report = junit.segment_path(segment_label)
+                        if segment_report is not None:
+                            _clear_junit_report(segment_report)
+                            reported = _with_junitxml_str(segment_cmd, str(segment_report))
+                            assert reported is not None  # None only for a None input
+                        segment_plugin_kw: _DefectPluginKw = {}
+                        if inject_defect_plugin:
+                            reported = _with_defect_plugin_str(reported)
+                            assert reported is not None  # None only for a None input
+                            segment_plugin_kw = _defect_plugin_kw(reported)
+                        capped = reported
+                        if pytest_n_capped:
+                            capped = _with_pytest_numprocesses_str(
+                                reported, config.verify_admission_pytest_n,
+                            )
+                            assert capped is not None  # None only for a None input
+                        # Read at the unsegmented stamp's point, post-cap and
+                        # pre-governance, for the same opaque-after-governance reason.
+                        segment_xdist[segment_label] = _xdist_workers(capped, verify_env)
+                        governed = _govern_cpu_str(
+                            capped, _resolve_governed_exec_path(config, worktree, role),
+                        )
+                        assert governed is not None  # None only for a None input
+                        if admission:
+                            seg_prefix = _resolve_nice_prefix(config, role)
+                            if seg_prefix:
+                                governed = (
+                                    f'{shlex.join(seg_prefix)} /bin/bash -c {shlex.quote(governed)}'
+                                )
+                        segment_started_at = datetime.now(UTC).isoformat()
+                        capture = await captures.enter_async_context(allocate_command_capture())
+                        segment_outcome = await _run_cmd(
+                            governed,
+                            segment_cwd,
+                            segment_timeout,
+                            env=leg_env or None,
+                            log_path=_stream_log_path(
+                                f'{label}.{segment_label}', current_attempt,
+                            ),
+                            **_scope_kw,
+                            **_clock_kw,
+                            **segment_plugin_kw,
+                            capture=capture,
+                        )
+                        segment_resources[segment_label] = _command_resources(
+                            capture, label=label, segment=segment_label,
+                            started_at=segment_started_at,
+                        ).to_dict()
+                        return segment_outcome
+
+                    rc, out, timed_out_flag, segment_dicts = await _run_segmented(
+                        chain_segments,
+                        run_one=_run_one_segment,
+                        worktree=worktree,
+                        # The single value run_verification already resolved via
+                        # _resolve_verify_timeout governs the WHOLE segmented run,
+                        # preserving today's total wall-clock contract exactly.
+                        budget_secs=timeout,
+                    )
+                    # A not_run segment was never rendered, so it ran with nothing.
+                    segment_dicts = [
+                        {
+                            **seg,
+                            'xdist': segment_xdist.get(seg['label']),
+                            'resources': segment_resources.get(seg['label']),
+                        }
+                        for seg in segment_dicts
+                    ]
+                    launch_refused = _segments_red_only_from_launch_refusal(
+                        segment_dicts,
+                    )
+                    resources = None
+                else:
+                    segment_dicts = None
+                    capture = await captures.enter_async_context(allocate_command_capture())
+                    outcome = await _run_cmd(
+                        cmd,
+                        worktree,
+                        timeout,
+                        env=leg_env or None,
+                        log_path=_stream_log_path(label, current_attempt),
                         **_scope_kw,
                         **_clock_kw,
-                        **segment_plugin_kw,
+                        **_plugin_kw,
                         capture=capture,
                     )
-                    segment_resources[segment_label] = _command_resources(
-                        capture, label=label, segment=segment_label,
-                        started_at=segment_started_at,
-                    ).to_dict()
-                    return segment_outcome
-
-                rc, out, timed_out_flag, segment_dicts = await _run_segmented(
-                    chain_segments,
-                    run_one=_run_one_segment,
-                    worktree=worktree,
-                    # The single value run_verification already resolved via
-                    # _resolve_verify_timeout governs the WHOLE segmented run,
-                    # preserving today's total wall-clock contract exactly.
-                    budget_secs=timeout,
-                )
-                # A not_run segment was never rendered, so it ran with nothing.
-                segment_dicts = [
-                    {
-                        **seg,
-                        'xdist': segment_xdist.get(seg['label']),
-                        'resources': segment_resources.get(seg['label']),
-                    }
-                    for seg in segment_dicts
-                ]
-                launch_refused = _segments_red_only_from_launch_refusal(
-                    segment_dicts,
-                )
-                resources = None
-            else:
-                segment_dicts = None
-                capture = await captures.enter_async_context(allocate_command_capture())
-                outcome = await _run_cmd(
-                    cmd,
-                    worktree,
-                    timeout,
-                    env=leg_env or None,
-                    log_path=_stream_log_path(label, current_attempt),
-                    **_scope_kw,
-                    **_clock_kw,
-                    **_plugin_kw,
-                    capture=capture,
-                )
-                resources = _command_resources(
-                    capture, label=label, segment=None, started_at=started_at,
-                )
-                rc, out, timed_out_flag = outcome
-                launch_refused = isinstance(outcome, LaunchRefused)
-            # Both branches converge here, still INSIDE the slot and one
-            # statement after the command returned. The clock and the load
-            # window close at the SAME instant, so `duration_secs` and
-            # `load` describe the same interval — and that interval is the
-            # command's own, which is what `CheckRun.load` claims and what
-            # `load_start`'s placement above is for. Closing them at the
-            # `CheckRun` below instead put both ends past the slot release,
-            # and on a contended host the release is exactly when the next
-            # queued leg is admitted: the end reading would then include load
-            # this command did not run under, the same distortion `load_start`
-            # sits inside the slot to avoid, in the opposite direction. It
-            # also swept in the post-run DIAGNOSTICS below — a lint leg's
-            # `_report_ruff_config_escape` spawns a subprocess — which belong
-            # to no command's duration. The window also closes before
-            # `captures` removes the capture directories, a removal that spawns
-            # an `rm -rf` child (orchestrator/tree_removal.py::remove_tree):
-            # tests/test_verify_load_stamp.py::TestTheWindowClosesWhenTheCommandDoes::test_the_window_closes_before_the_capture_directories_are_removed.
-            elapsed = clock() - t0
-            load_end = _load_sample()
-        slot_released = time.monotonic()
+                    resources = _command_resources(
+                        capture, label=label, segment=None, started_at=started_at,
+                    )
+                    rc, out, timed_out_flag = outcome
+                    launch_refused = isinstance(outcome, LaunchRefused)
+                # Both branches converge here, still INSIDE the slot and one
+                # statement after the command returned. The clock and the load
+                # window close at the SAME instant, so `duration_secs` and
+                # `load` describe the same interval — and that interval is the
+                # command's own, which is what `CheckRun.load` claims and what
+                # `load_start`'s placement above is for. Closing them at the
+                # `CheckRun` below instead put both ends past the slot release,
+                # and on a contended host the release is exactly when the next
+                # queued leg is admitted: the end reading would then include load
+                # this command did not run under, the same distortion `load_start`
+                # sits inside the slot to avoid, in the opposite direction. It
+                # also swept in the post-run DIAGNOSTICS below — a lint leg's
+                # `_report_ruff_config_escape` spawns a subprocess — which belong
+                # to no command's duration. The window also closes, and the slot
+                # is released, before `captures` removes the capture directories,
+                # a removal that spawns an `rm -rf` child
+                # (orchestrator/tree_removal.py::remove_tree):
+                # tests/test_verify_load_stamp.py::TestTheWindowClosesWhenTheCommandDoes::test_the_window_closes_before_the_capture_directories_are_removed,
+                # tests/test_verify_admission_wiring.py::TestVerifyAdmissionAcquireWiring::test_the_slot_is_released_before_the_test_legs_capture_directory_is_removed.
+                elapsed = clock() - t0
+                load_end = _load_sample()
+            slot_released = time.monotonic()
         # Mis-resolved interpreter (task 3367 / esc-3359-1): make the condition
         # LEGIBLE at the point it is observed. Classification alone routes the
         # merge lane correctly (ENV_TRANSIENT -> a loud infra_issue hold) but
