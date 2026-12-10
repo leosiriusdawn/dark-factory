@@ -22,7 +22,9 @@ right under both.
 - **Today** a test sees the user's own home directory, and git reads the
   user's global configuration and the system's.
 - **Will be**, for the whole test session and from before collection, so that
-  work done when a module is imported is covered too:
+  a test module's import-time work is covered too. A conftest the test root
+  loads first, and what it imports at the top, is imported before the mask
+  and sees the real environment:
   - `HOME` and `XDG_CONFIG_HOME` point into an empty directory;
   - `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` point at an empty file, so git
     reports no configuration from outside the repository it runs in.
@@ -37,10 +39,11 @@ Each test root's `conftest.py` arms both switches from its
 
 ## Running your tests under both before the switches land
 
-Set the variables for the run, from the package you are working in:
+Prefix the per-package test command in `CONTRIBUTING.md` §3 (Tests) with the
+variables, for example:
 
 ```bash
-cd orchestrator && DF_TEST_TEMP_WORKDIR=1 DF_TEST_EMPTY_HOME=1 uv run pytest tests/ --timeout=300
+cd orchestrator && DF_TEST_TEMP_WORKDIR=1 DF_TEST_EMPTY_HOME=1 uv run pytest tests/
 ```
 
 Set one alone to see which change a failure comes from. A test that passes
@@ -80,5 +83,6 @@ longer decides: the behaviour is on for every run, and a guard test keeps it
 so.
 
 A branch in flight does not meet a switch until its merge verify, which runs
-on main's code at that point. A test that fails there fails because of what it
-relied on, not because of the branch's change; fix the test as above.
+the branch on top of main as it then is. A test that passed on the branch and
+fails there only because a switch has since landed relied on the environment;
+fix the test as above.
