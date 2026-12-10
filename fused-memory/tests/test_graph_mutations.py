@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import pytest_asyncio
 from _graph_mutations_fixtures import build_graph_mutations, graph_double
-from _journal_rows import journal_rows
+from _journal_rows import comparable_journal_rows
 
 from fused_memory.models.reconciliation import EventType
 from fused_memory.services.graph_mutations import RemoveEdgesResult
@@ -55,10 +55,6 @@ _PARITY_CALLS = [
 #: The mutators that journal a backend call beside their write_ops row.
 _BACKEND_JOURNALED = frozenset({'update_edge', 'delete_episode', 'redact_episode_content'})
 
-_UNCOMPARABLE_WRITE_COLUMNS = frozenset({'id', 'created_at'})
-_UNCOMPARABLE_BACKEND_COLUMNS = frozenset({'id', 'write_op_id', 'created_at', 'duration_ms'})
-
-
 @pytest.fixture
 def graphiti():
     return graph_double()
@@ -90,20 +86,6 @@ async def open_journal(tmp_path):
         await journal.close()
 
 
-async def _journaled(journal: WriteJournal, operation: str) -> tuple[list[dict], list[dict]]:
-    """The *operation* write_ops rows and the backend_ops rows under them, minus per-run columns."""
-    write_rows = await journal_rows(journal, operation)
-    backend_rows = [
-        row
-        for write_row in write_rows
-        for row in await journal.get_backend_ops_for_write_op(write_row['id'])
-    ]
-    return (
-        [{k: v for k, v in row.items() if k not in _UNCOMPARABLE_WRITE_COLUMNS} for row in write_rows],
-        [{k: v for k, v in row.items() if k not in _UNCOMPARABLE_BACKEND_COLUMNS} for row in backend_rows],
-    )
-
-
 class TestServiceDelegateParity:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(('mutator', 'kwargs'), _PARITY_CALLS)
@@ -121,8 +103,8 @@ class TestServiceDelegateParity:
         via_direct = await getattr(direct, mutator)(**kwargs)
 
         assert via_service == via_direct
-        service_rows = await _journaled(service_journal, mutator)
-        direct_rows = await _journaled(direct_journal, mutator)
+        service_rows = await comparable_journal_rows(service_journal, mutator)
+        direct_rows = await comparable_journal_rows(direct_journal, mutator)
         assert service_rows == direct_rows
         write_rows, backend_rows = direct_rows
         assert len(write_rows) == 1

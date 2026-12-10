@@ -37,7 +37,7 @@ from fused_memory.models.memory import AddMemoryResponse
 from fused_memory.server.consolidation import build_consolidation_result
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.server.topic_cluster_store import TopicClusterStore
-from fused_memory.services.memory_service import DescendantScan
+from fused_memory.services.memory_mutations import DescendantScan
 
 pytestmark = [pytest.mark.whole_tree_guard]
 

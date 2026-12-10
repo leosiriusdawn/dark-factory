@@ -144,6 +144,9 @@ CENSUS: dict[CensusKey, CensusRow] = {
     ('backends/graphiti_client.py', 'GraphitiBackend.add_episode', 'add_episode'): CensusRow(
         1, Disposition.STORE_LAYER, 'the Graphiti backend write every episode goes through',
     ),
+    ('services/memory_service.py', 'MemoryService.update_memory', 'update_memory'): CensusRow(
+        1, Disposition.RELAY, "the service's delegate to MemoryMutations; the caller authors the text",
+    ),
     ('services/memory_service.py', 'MemoryService._call_mem0_write', 'add_system_record'): CensusRow(
         1, Disposition.STORE_LAYER, 'the Mem0 store write behind MemoryService',
     ),

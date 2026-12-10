@@ -33,7 +33,7 @@ from _injected_backends import injected_backends
 
 from fused_memory.memory_metadata import ParentHasChildrenError
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import DescendantScan
+from fused_memory.services.memory_mutations import DescendantScan
 
 pytestmark = [pytest.mark.whole_tree_guard]
 
