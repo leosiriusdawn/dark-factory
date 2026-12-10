@@ -186,6 +186,13 @@ from orchestrator.verify_command_resources import (
 )
 from orchestrator.verify_event_channel import VerifyEventChannel, allocate_verify_event_log_off_loop
 from orchestrator.verify_preprovision_coalescer import PreprovisionCoalescer
+from orchestrator.verify_scope_registry import record_scope
+from orchestrator.verify_scope_systemd import (
+    SCOPE_KILL_ACTIONS,
+    SYSTEMCTL_STDERR_TAIL_CHARS,
+    ScopeLiveness,
+    classify_is_active,
+)
 from orchestrator.verify_selection import FLOOR_SELECTOR, TaskSelectionRecord
 
 logger = logging.getLogger(__name__)
@@ -5949,10 +5956,10 @@ async def _kill_cgroup_scope(unit: str) -> None:
     in ``suppress`` and bounded by a short timeout so a hung manager cannot
     block the verify path.
     """
-    for action in (['kill', '--signal=SIGKILL', unit], ['stop', unit]):
+    for action in SCOPE_KILL_ACTIONS:
         with contextlib.suppress(Exception):
             p = await asyncio.create_subprocess_exec(
-                'systemctl', '--user', *action,
+                'systemctl', '--user', *action, unit,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
@@ -5962,7 +5969,6 @@ async def _kill_cgroup_scope(unit: str) -> None:
 
 _SCOPE_ENUMERATION_TIMEOUT_SECS = 30.0
 _SCOPE_PROBE_TIMEOUT_SECS = 10.0
-_SYSTEMCTL_STDERR_TAIL_CHARS = 300
 
 
 @dataclass(frozen=True)
@@ -5987,7 +5993,7 @@ class SystemctlOutcome:
         call = f"systemctl --user {' '.join(self.args)}"
         if self.error is not None:
             return f'{call}: {self.error}'
-        stderr = self.stderr.strip()[-_SYSTEMCTL_STDERR_TAIL_CHARS:]
+        stderr = self.stderr.strip()[-SYSTEMCTL_STDERR_TAIL_CHARS:]
         return f'{call}: rc={self.returncode} stderr={stderr!r}'
 
 
@@ -6097,35 +6103,11 @@ def _scope_origin(
     return ScopeOrigin.CURRENT
 
 
-class ScopeLiveness(StrEnum):
-    GONE = 'gone'
-    ACTIVE = 'active'
-    UNKNOWN = 'unknown'
-
-
-_SCOPE_GONE_STATES = frozenset({'inactive', 'failed'})
-_SCOPE_ACTIVE_STATES = frozenset({
-    'active', 'activating', 'deactivating', 'reloading', 'refreshing', 'maintenance',
-})
-
-
 def _scope_liveness(probe: SystemctlOutcome) -> ScopeLiveness:
-    """Classify a ``systemctl --user is-active`` *probe* by the state it printed.
-
-    The token decides, not the rc: is-active exits 3 for an inactive unit and
-    4 for a GC'd or unknown one, printing ``inactive`` either way.  A probe
-    that printed no known state (it failed, or systemd grew a new state)
-    cannot confirm anything and is UNKNOWN.
-    """
+    """Classify a ``systemctl --user is-active`` *probe*; a failed probe is UNKNOWN."""
     if probe.error is not None:
         return ScopeLiveness.UNKNOWN
-    lines = probe.stdout.splitlines()
-    state = lines[0].strip() if lines else ''
-    if state in _SCOPE_GONE_STATES:
-        return ScopeLiveness.GONE
-    if state in _SCOPE_ACTIVE_STATES:
-        return ScopeLiveness.ACTIVE
-    return ScopeLiveness.UNKNOWN
+    return classify_is_active(probe.stdout)
 
 
 def _tagged_scope_units(listing: str, tag: str) -> tuple[str, ...]:
@@ -7267,6 +7249,10 @@ async def _run_cmd(
     defeated post-merge verify strand live ``cargo`` for up to 30 minutes.
     A scope the command moves itself into (a nested ``systemd-run --scope``)
     is reaped too, found by the command's session (``_reap_command_subtree``).
+    A clean exit tears nothing down here, so a child the command leaves
+    running keeps its scope alive; the scope is recorded before the spawn in
+    the run bound by ``verify_scope_registry.py::scope_run`` (if any; the
+    remote verify CLI binds one), which stops it when that run ends.
     Falls back to the plain ``start_new_session`` + ``killpg`` path when the
     flag is off or ``systemd-run`` is missing, so the default behaviour and the
     existing test suite are unchanged. When *cpu_weight* is not None the scope
@@ -7372,11 +7358,13 @@ async def _run_cmd(
         with contextlib.ExitStack() as log_closer:
             log_fh = None if log_path is None else log_closer.enter_context(open(log_path, 'wb'))
             if scope_unit is not None:
+                record_scope(scope_unit)
                 # Launch inside a transient --user scope (its own cgroup) so a
                 # timeout/cancel can reap the WHOLE subtree by cgroup.  --scope runs
                 # bash as a direct child of systemd-run, inheriting our cwd/env and
-                # forwarding stdio to our pipe; --collect auto-removes the scope when
-                # it exits (no unit leak on the normal-completion path).
+                # forwarding stdio to our pipe; --collect auto-removes the scope once
+                # its last process exits (a leaked child keeps it until the bound
+                # scope run, if any, stops it).
                 handshake = ScopeLaunchHandshake()
                 if capture is not None:
                     capture.launched(scope_unit)

@@ -47,6 +47,7 @@ from orchestrator.verify_cancel import (
     write_pgid_file,
     write_worktree_path,
 )
+from orchestrator.verify_scope_registry import StopCause, reap_dead_runs, registry_dir, scope_run
 
 if TYPE_CHECKING:
     from orchestrator.git_ops import GitOps
@@ -73,6 +74,11 @@ TEARDOWN_WATCHDOG_TIMEOUT_SECS = 10
 # distinguished contention VerifyResult instead of ever falling back to an
 # ephemeral worktree. Monkeypatchable so tests run the bounded wait fast.
 MERGE_VERIFY_FLOCK_WAIT_SECS = 10.0
+
+# How long cancel-verify waits, across its whole dead-run sweep, for the run it
+# just SIGKILLed to release its scope record's flock (its fds close a moment
+# after the signal). A record still locked at the deadline is a live run's.
+CANCEL_SCOPE_SETTLE_SECS = 5.0
 
 
 def _env_float(name: str, default: float) -> float:
@@ -948,6 +954,22 @@ def _hand_exit_to_fired_watchdog(
     sys.exit(1)
 
 
+async def _cancel_on_termination_signals(
+    coro: Coroutine[Any, Any, 'VerifyResult'],
+) -> 'VerifyResult':
+    """Await *coro*, letting SIGTERM/SIGHUP cancel it so every ``finally`` runs.
+
+    Installed only on the main thread: in-process callers run verify-task on
+    worker threads, where a signal handler cannot be installed.
+    """
+    if threading.current_thread() is threading.main_thread():
+        loop = asyncio.get_running_loop()
+        cancel = _make_cancel_handler(asyncio.current_task(), logging.getLogger(__name__))
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            loop.add_signal_handler(sig, cancel, sig.name)
+    return await coro
+
+
 class _RemoteVerifyContext(NamedTuple):
     """One remote verify invocation's host state, shared by its preflight and body."""
 
@@ -976,7 +998,8 @@ def _run_remote_verify(
     the pgid file (with ``--request-id``), enters *preflight*, starts the
     stdin watchdog, then runs *body*.  Prints one VerifyResult JSON to stdout
     and exits 0 whenever it has one (even ``passed=False``); exits 1 on bad
-    input or an infrastructure error.  *preflight* yields a VerifyResult to
+    input, an infrastructure error or a SIGTERM/SIGHUP (which cancels *body*
+    so every cleanup still runs).  *preflight* yields a VerifyResult to
     emit instead of running *body*, or None to proceed; whatever it holds is
     released first on the way out.
     """
@@ -1018,6 +1041,14 @@ def _run_remote_verify(
         click.echo(result_to_json(preflight_result))
         return
 
+    # Every scope a leg starts is recorded in this run and stopped when it
+    # ends; entering also stops the scopes of this project's dead runs. A
+    # remote host runs no orchestrator, so nothing else would (task 7805).
+    scope_hold = contextlib.ExitStack()
+    scopes = scope_hold.enter_context(
+        scope_run(registry_dir(git_ops.worktree_base), project=str(config.project_root))
+    )
+
     # Connection-death watchdog (task 2308 γ): ties this process's lifetime to
     # the ssh dispatch channel on fd 0. Fires on stdin EOF (channel closed) or
     # heartbeat starvation (hard partition), killing the build subtree and
@@ -1041,18 +1072,27 @@ def _run_remote_verify(
 
         def _on_watchdog_fire(trigger: WatchdogTrigger) -> None:
             watchdog_fired.set()
-            fire_watchdog_kill(pgid, trigger=trigger, grace_secs=grace_secs)
+            # The kill below reaches only /proc descendants and ends in
+            # os._exit, which skips the scope-run close: stop the scopes first.
+            try:
+                scopes.stop_all(StopCause.WATCHDOG)
+            finally:
+                fire_watchdog_kill(pgid, trigger=trigger, grace_secs=grace_secs)
 
         watchdog_thread = start_stdin_watchdog(
             pgid, heartbeat_timeout=heartbeat_timeout, fire=_on_watchdog_fire
         )
 
     try:
-        result = asyncio.run(body(ctx, spec))
+        result = asyncio.run(_cancel_on_termination_signals(body(ctx, spec)))
+    except asyncio.CancelledError:
+        click.echo('Error: verify cancelled by a termination signal', err=True)
+        sys.exit(1)
     except Exception as e:
         click.echo(f'Error: {e}', err=True)
         sys.exit(1)
     finally:
+        scope_hold.close()
         preflight_hold.close()
         # Always remove the pgid file so cancel-verify knows this run is done.
         if pgf is not None:
@@ -1553,7 +1593,9 @@ def cancel_verify(request_id: str, config: OrchestratorConfig):
     (which leave ``verify-merge``'s process group but remain its descendants in
     the ``/proc`` parent chain).  The SIGKILL skips that run's own ``finally``,
     so the ``_merge-`` worktree it recorded beside the pgid file is reaped here
-    (:func:`_recorded_merge_worktree_remover`).
+    (:func:`_recorded_merge_worktree_remover`).  It also skips the run's own
+    scope stop, so cancel-verify then stops the scopes recorded by any run of
+    this project whose owner is dead (``verify_scope_registry.py::reap_dead_runs``).
 
     **Idempotent**: exits 0 when the file is absent (already cancelled or never
     started), when the content is corrupt, or when all processes are already
@@ -1627,6 +1669,13 @@ def cancel_verify(request_id: str, config: OrchestratorConfig):
     # route and is deliberately NOT addressed here.
     if killed_pgid and read_lock_holder_pgid(git_ops.worktree_base) == killed_pgid[0]:
         remove_lock_holder_pgid(git_ops.worktree_base)
+    try:
+        reap_dead_runs(
+            registry_dir(git_ops.worktree_base),
+            settle_secs=CANCEL_SCOPE_SETTLE_SECS if killed_pgid else 0.0,
+        )
+    except Exception as e:  # the sweep never changes cancel-verify's verdict
+        click.echo(f'cancel-verify: dead-run scope sweep failed: {e!r}', err=True)
     for pid in failed_pids:
         click.echo(
             f'cancel-verify: PermissionError: could not SIGKILL pid {pid} '

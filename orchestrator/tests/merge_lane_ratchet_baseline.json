@@ -2132,6 +2132,7 @@
     "orchestrator/tests/test_citation_gate_positive_arm.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_claimant_verdict_agreement.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_cli_verify_merge.py": {"patch_targets": [], "private_reads": 5},
+    "orchestrator/tests/test_cli_verify_scope_cleanup.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_cli_verify_task.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_coalesce_integration_gate.py": {"patch_targets": ["worker.run_scoped_verification"], "private_reads": 7},
     "orchestrator/tests/test_cold_fallback.py": {"patch_targets": [], "private_reads": 0},
