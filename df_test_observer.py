@@ -15,12 +15,16 @@ first-party and by its top-level package when it is a library, from its body's s
 its return or unwind, and what that thread runs or accesses meanwhile is the load's, not the
 item's; ``Observer.take_loads`` drains the finished loads as ``LoadRecord`` values. Naming a loaded
 file's content there is the only file the observer reads, and it is read between tests. The
-first-party modules already loaded at the start are ``Observer.loaded_before``.
+first-party modules already loaded at the start are ``Observer.loaded_before``. An item's trace
+also names the loads that started during it and what ``importlib.import_module`` and an explicit
+``__import__`` call returned to it.
 """
 from __future__ import annotations
 
+import builtins
 import functools
 import hashlib
+import importlib
 import io
 import operator
 import os
@@ -78,14 +82,25 @@ class FixtureWork:
 
 
 @dataclass(frozen=True)
+class DynamicImport:
+    """A module asked for by name during an item, with its repository path when it is first-party."""
+
+    name: str
+    path: str | None
+
+
+@dataclass(frozen=True)
 class ItemTrace:
     """What one test item ran, by pytest's rootdir-relative node id: its own functions, those on
-    other threads' stacks when it started, and each wider fixture's work done during it."""
+    other threads' stacks when it started, each wider fixture's work done during it, the modules
+    whose loads started during it, on any thread, in start order, and its dynamic imports."""
 
     nodeid: str
     functions: frozenset[FunctionId]
     thread_functions: frozenset[FunctionId]
     fixtures: Mapping[FixtureWork, frozenset[FunctionId]]
+    loads_started: tuple[str, ...]
+    dynamic_imports: tuple[DynamicImport, ...]
 
 
 @dataclass(frozen=True)
@@ -188,9 +203,13 @@ class Observer:
             events.PY_UNWIND: self._on_unwind,
         })
         self._local_callbacks: Mapping[int, Callable[..., object]] = MappingProxyType({
-            events.PY_RETURN: self._on_return,
+            events.PY_RETURN: self._on_return, events.CALL: self._on_call, events.C_RETURN: self._on_c_return,
         })
         self._load_end = events.PY_RETURN
+        self._calls = events.CALL
+        self._import_module = importlib.import_module.__code__
+        self._dunder_import = builtins.__import__
+        self._import_callers: _Codes = {}
         self._worker = os.environ.get('PYTEST_XDIST_WORKER') or _NOT_A_WORKER
         self._current: _Codes | None = None
         self._item: _OpenItem | None = None
@@ -220,8 +239,9 @@ class Observer:
             if self._stop_listening is not None:
                 self._stop_listening()
             self._monitoring.set_events(self._tool_id, 0)
-            for load in self._loads.still_open():
-                self._monitoring.set_local_events(self._tool_id, load.code, 0)
+            open_loads = (load.code for load in self._loads.still_open())
+            for code in (self._import_module, *self._import_callers.values(), *open_loads):
+                self._monitoring.set_local_events(self._tool_id, code, 0)
             for event in (*self._global_callbacks, *self._local_callbacks):
                 self._monitoring.register_callback(self._tool_id, event, None)
         finally:
@@ -236,6 +256,7 @@ class Observer:
             for event, callback in (*self._global_callbacks.items(), *self._local_callbacks.items()):
                 self._monitoring.register_callback(self._tool_id, event, callback)
             self._open_loads_in_progress()
+            self._monitoring.set_local_events(self._tool_id, self._import_module, self._load_end)
             self._monitoring.set_events(self._tool_id, functools.reduce(operator.or_, self._global_callbacks))
             self._stop_listening = interception.listen(LOAD_ACCESS_KINDS, self._on_access)
         except BaseException:
@@ -264,6 +285,10 @@ class Observer:
     def _on_start(self, code: CodeType, offset: int) -> object:
         if code.co_name == '<module>':
             self._open_load(code, sys._getframe(1).f_globals)
+        if '__import__' in code.co_names and id(code) not in self._import_callers:
+            self._import_callers[id(code)] = code
+            events = self._monitoring.get_local_events(self._tool_id, code)
+            self._monitoring.set_local_events(self._tool_id, code, events | self._calls)
         return self._on_resume(code, offset)
 
     def _on_resume(self, code: CodeType, offset: int) -> object:
@@ -279,7 +304,25 @@ class Observer:
         self._on_resume(code, offset)
 
     def _on_return(self, code: CodeType, offset: int, value: object) -> None:
-        self._end_load(code)
+        if code is self._import_module:
+            self._note_dynamic_import(_namespace(value).get('__name__'), value)
+        else:
+            self._end_load(code)
+
+    def _on_call(self, code: CodeType, offset: int, callable: object, arg0: object) -> None:
+        """Set on a code naming ``__import__`` only so that its C_RETURN fires; never DISABLE,
+        which would silence that C_RETURN too."""
+
+    def _on_c_return(self, code: CodeType, offset: int, callable: object, arg0: object) -> None:
+        """A C call returns no value to the hook, so the module is looked up by the name asked for."""
+        if callable is self._dunder_import and isinstance(arg0, str):
+            self._note_dynamic_import(arg0, sys.modules.get(arg0))
+
+    def _note_dynamic_import(self, name: object, module: object) -> None:
+        """Only a test's own: an import made by a module's body while it loads is load work."""
+        item = self._item
+        if item is not None and isinstance(name, str) and self._loads.innermost() is None:
+            item.dynamic_imports.append((name, _namespace(module).get('__file__')))
 
     def _on_unwind(self, code: CodeType, offset: int, exception: BaseException) -> None:
         """Never returns DISABLE, as PY_UNWIND cannot be disabled either (see ``_on_throw``)."""
@@ -294,7 +337,11 @@ class Observer:
         """A module body run with a spec, other than the script's, is an import."""
         if namespace.get('__spec__') is None or namespace.get('__name__') == '__main__':
             return
-        owner = self._load_owner(code, str(namespace['__name__']))
+        module = str(namespace.get('__name__'))
+        item = self._item
+        if item is not None:
+            item.loads_started.append(module)
+        owner = self._load_owner(code, module)
         if owner is None:
             return
         self._loads.push(_Load(code, owner, self._triggered_in()))
@@ -373,7 +420,12 @@ class Observer:
         return ItemTrace(
             open_item.nodeid, self._functions(open_item.own), self._functions(open_item.threads),
             MappingProxyType({work: self._functions(codes) for work, codes in open_item.fixtures.items()}),
+            tuple(open_item.loads_started),
+            tuple(DynamicImport(name, self._repo_path(file)) for name, file in open_item.dynamic_imports),
         )
+
+    def _repo_path(self, file: object) -> str | None:
+        return self._first_party.repo_path(file) if isinstance(file, str) else None
 
     def _freeze_load(self, load: _Load) -> LoadRecord:
         owner = load.owner
@@ -401,6 +453,8 @@ class _OpenItem:
         self.threads = threads
         self.own: _Codes = {}
         self.fixtures: dict[FixtureWork, _Codes] = {}
+        self.loads_started: list[str] = []
+        self.dynamic_imports: list[tuple[str, object]] = []
         self._stack = [_Window(self.own)]
 
     def push(self, work: FixtureWork, teardown_of: pytest.FixtureDef[Any] | None = None) -> _Codes:
