@@ -17,6 +17,7 @@ from fused_memory.memory_metadata import (
     is_canonical,
     is_valid_topic_slug,
     parent_liveness_violation,
+    topic_slug_folded_violation,
     validate_memory_metadata,
 )
 from fused_memory.models.scope import configured_primary_root
@@ -30,6 +31,7 @@ from fused_memory.services.memory_metadata_census import (
     emit_schema_warnings,
     file_unknown_key_storm_escalation,
 )
+from fused_memory.topic_slug import derive_topic_slug
 from fused_memory.utils.validation import _safe_repr
 
 logger = logging.getLogger(__name__)
@@ -235,6 +237,30 @@ def _file_unknown_key_storm_under_primary_root(
     )
 
 
+def fold_fixable_topic(
+    topic: object, *, project_id: str, agent_id: str | None
+) -> object:
+    """Return *topic* folded to its slug when it is a fixable spelling.
+
+    The ONE fold-and-census rule both topic entry points call: the write
+    seam (:func:`apply_memory_metadata_validation`) and
+    ``server/tools.py::consolidate_memories``.  A fold emits one
+    ``topic_slug_folded`` census line.  A valid slug, a non-``str`` and an
+    unfoldable ``str`` come back unchanged for validation to judge.
+    """
+    if not isinstance(topic, str) or is_valid_topic_slug(topic):
+        return topic
+    slug = derive_topic_slug(topic)
+    if slug is None:
+        return topic
+    emit_schema_warnings(
+        [topic_slug_folded_violation(topic, slug)],
+        project_id=project_id,
+        agent_id=agent_id,
+    )
+    return slug
+
+
 async def apply_memory_metadata_validation(
     meta: dict,
     *,
@@ -269,8 +295,11 @@ async def apply_memory_metadata_validation(
     read as coverage.  If a FOURTH write path appears, it belongs here too —
     the enumeration above is the checkable list.
 
-    Discharges five obligations:
+    Discharges six obligations:
 
+    0. **Fold** a fixable ``topic`` spelling to its slug via
+       :func:`fold_fixable_topic`, before every check below (PRD §9 leaf ε,
+       3626 ruling E amendment).  On update only a topic the write changed.
     1. **Normalize + shape-check** via ``validate_memory_metadata`` (the only
        in-place mutation is ``supersedes`` scalar→list, PRD D2), plus (task
        3508) ``check_canonical_routing`` — the one shape rule that needs a
@@ -404,6 +433,10 @@ async def apply_memory_metadata_validation(
     dropped by task GC; it yields the loop, which is the property that
     matters.
     """
+    if 'topic' in meta and (baseline is None or baseline.get('topic') != meta['topic']):
+        meta['topic'] = fold_fixable_topic(
+            meta['topic'], project_id=project_id, agent_id=agent_id
+        )
     violations = validate_memory_metadata(meta)
 
     # parent_id LIVENESS (leaf δ). Gated on the SHAPE check having passed —
