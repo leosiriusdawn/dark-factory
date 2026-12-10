@@ -2520,7 +2520,6 @@ Technical debt or cleanup discovered during development.
   # Phase 2: block until the curator decides
   resolve = mcp__fused-memory__resolve_ticket(
       ticket=ticket, project_root="<project_root>",
-      timeout_seconds=<see skills/_shared/ticket-failure-handling.md>
   )
 
   if resolve["status"] in ("created", "combined"):

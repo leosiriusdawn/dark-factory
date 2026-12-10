@@ -79,8 +79,7 @@ submit_result = submit_task(
         "suggestion_hash": hashlib.sha256(f"{finding['key']}|{run_id}".encode()).hexdigest()[:16],
     },
 )
-resolve = resolve_ticket(ticket=submit_result["ticket"], project_root=project_root,
-                         timeout_seconds=<see skills/_shared/ticket-failure-handling.md>)
+resolve = resolve_ticket(ticket=submit_result["ticket"], project_root=project_root)
 ```
 
 A correctness finding (a contract §6 live correctness defect, or one whose `tags[0]` is `kind:defect`, `run-record.md`) also carries `defects` in that `metadata` (contract §8):

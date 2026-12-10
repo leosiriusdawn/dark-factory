@@ -328,7 +328,7 @@ submit_result = submit_task(
 ticket = submit_result["ticket"]
 
 # Phase 2: block until the curator decides
-resolve = resolve_ticket(ticket=ticket, project_root="<PROJECT_ROOT>", timeout_seconds=<see _shared/ticket-failure-handling.md>)
+resolve = resolve_ticket(ticket=ticket, project_root="<PROJECT_ROOT>")
 
 if resolve["status"] == "created":
     task_id = resolve["task_id"]           # new task queued successfully
