@@ -25,9 +25,14 @@ when it could not run:
 
 from __future__ import annotations
 
+import asyncio
+import functools
 import json
+import os
 import posixpath
+import subprocess
 import sys
+import tempfile
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -35,16 +40,27 @@ from enum import StrEnum
 from pathlib import Path
 from typing import ClassVar, Protocol, TypeVar
 
-from _predicate_exit import EXIT_ERROR, EXIT_NOT_YET
-from orchestrator.config import LaneCommand, ModuleConfig, OrchestratorConfig
+from _predicate_exit import EXIT_ERROR, EXIT_NOT_YET, PredicateParser
+from orchestrator.config import LaneCommand, ModuleConfig, OrchestratorConfig, load_config
+from orchestrator.deployed_sha import checkout_head
+from orchestrator.offline_lane_confirm import Narrowing, narrowing, serial_confirm_command
 from orchestrator.offline_lane_records import RECORD_RETENTION, EndedBy, RunRecord, RunRecordStore
+from orchestrator.offline_lane_runs import command_cwd
 from orchestrator.predicate_output import PREDICATE_NOTE_MAX_PAYLOAD_CHARS
 from orchestrator.verify_cache import observation_store
 from orchestrator.verify_cache.audit_nodes import PytestNode, parse_node
 from orchestrator.verify_cache.audit_run import (
     AUDIT_COMMAND,
+    AuditSelection,
+    ModuleRun,
     audit_modules,
+    drop_runner_only_env,
+    gate_path,
+    provision,
     qualified_test_id,
+    run_module,
+    run_selected_modules,
+    select_runs,
     unlinked,
 )
 from orchestrator.verify_cache.defect_filing import (
@@ -56,14 +72,19 @@ from orchestrator.verify_cache.defect_filing import (
     FilingRun,
     Instrument,
     RunRecordUnreadable,
+    file_rows,
 )
 from orchestrator.verify_cache.observation_store import (
     MalformedPassRecord,
     ObservationStore,
     Observed,
+    StoreMissing,
+    open_run_directory,
+    store_of,
 )
 from orchestrator.verify_cache.wire import typed_field, wire_fields
 from shared.finding_area import load_area_map
+from shared.project_layout import CheckoutRootError, main_checkout_of
 from shared.safe_io import atomic_write_text
 
 
@@ -772,7 +793,7 @@ async def run_census(inputs: CensusInputs, seams: CensusSeams, every_hours: floa
     and print what it found; 0 unless it could not run."""
     try:
         head = seams.head()
-    except (OSError, ValueError, RuntimeError) as exc:
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         say(f'the census could not run: no head for {inputs.tree}: {exc}')
         return EXIT_ERROR
     comparison = census_gate(inputs.stores, head, every_hours, now)
@@ -916,6 +937,140 @@ async def _file(
         say(f'the task server did not answer the key lookup: {filed.lookup_failure}')
 
 
+# --- the real seams and the command line ------------------------------------------
+
+
+@dataclass(frozen=True)
+class RealSuiteRunner:
+    """Runs a module as the audit runs it (with the switches in a config copy's verify_env), and a
+    cost-class lane entry in its own cwd with only the gate PATH and the switches added."""
+
+    tree: Path
+    config: OrchestratorConfig
+    log_dir: Path
+
+    async def run(self, site: Site, switches: Switches, tests: tuple[str, ...] | None) -> SiteRun:
+        log_dir = Path(tempfile.mkdtemp(prefix=f'{site.name.replace("/", "--")}-', dir=self.log_dir))
+        if isinstance(site, ModuleSite):
+            return await self._run_module(site.module, switches, tests, log_dir)
+        return await self._run_entry(site.entry, switches, tests, log_dir)
+
+    async def _run_module(
+        self, mc: ModuleConfig, switches: Switches, tests: tuple[str, ...] | None, log_dir: Path,
+    ) -> SiteRun:
+        config = self.config.model_copy(update={'verify_env': {**self.config.verify_env, **switches.env}})
+        if tests is None:
+            selection = AuditSelection((mc,))
+        else:
+            selection = select_runs(self.tree, config, [str(PytestNode(mc.prefix, test)) for test in tests])
+            if selection.unrunnable:
+                unrunnable = ', '.join(f'{item.node} ({item.reason})' for item in selection.unrunnable)
+                return SiteRun(completed=False, failing=frozenset(), why=f'ids the audit cannot run: {unrunnable}')
+        runs = await run_selected_modules(self.tree, config, selection, log_dir)
+        return _site_run(runs)
+
+    async def _run_entry(
+        self, entry: LaneCommand, switches: Switches, tests: tuple[str, ...] | None, log_dir: Path,
+    ) -> SiteRun:
+        cwd = await asyncio.to_thread(command_cwd, self.tree, entry)
+        narrowed = tests is not None and narrowing(entry) is not Narrowing.NONE
+        command = (
+            serial_confirm_command(entry, tests, invocation_dir=cwd, junit_path=log_dir / 'confirm.junit.xml')
+            if narrowed and tests is not None
+            else entry.command
+        )
+        path = {'PATH': gate_path(os.environ['PATH'])} if 'PATH' in os.environ else {}
+        child = ModuleConfig(prefix=entry.name, test_command=command)
+        run = await run_module(cwd, child, {**path, **switches.env}, self.config.verify_command_timeout_secs, log_dir)
+        site_run = _site_run([run])
+        if tests is None or narrowed:
+            return site_run
+        return SiteRun(site_run.completed, site_run.failing & frozenset(tests), site_run.why)
+
+
+def _site_run(runs: Sequence[ModuleRun]) -> SiteRun:
+    """One site's runs as one SiteRun: complete only when each session reached a verdict (ModuleRun.completed)."""
+    incomplete = [run for run in runs if not run.completed]
+    why = '; '.join(
+        f'{run.module} rc={run.returncode} ended={run.ended} log={run.log_path}'
+        + (f': {run.output_tail[-1]}' if run.output_tail else '')
+        for run in incomplete
+    )
+    return SiteRun(
+        completed=bool(runs) and not incomplete,
+        failing=frozenset(failure.node_id for run in runs for failure in run.failures),
+        why=why if runs else 'nothing ran',
+    )
+
+
+@dataclass
+class _LoggedRunner:
+    """The real runner, given the census's log directory in the observation store at its first run,
+    so a census that does not run leaves no directory behind."""
+
+    tree: Path
+    config: OrchestratorConfig
+    store: ObservationStore
+    started_at: datetime
+    _runner: RealSuiteRunner | None = None
+
+    async def run(self, site: Site, switches: Switches, tests: tuple[str, ...] | None) -> SiteRun:
+        if self._runner is None:
+            run_dir = await asyncio.to_thread(open_run_directory, self.store, self.started_at)
+            self._runner = RealSuiteRunner(self.tree, self.config, run_dir.path)
+        return await self._runner.run(site, switches, tests)
+
+
+_DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / 'dark-factory-orchestrator.yaml'
+
+
+def _parser() -> PredicateParser:
+    parser = PredicateParser(
+        prog='verify_cache_env_census.py',
+        description='Take the test-environment census, or check what it found.',
+    )
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--every-hours', type=float, help='take a census when the newest is this many hours old')
+    mode.add_argument(
+        '--check', choices=[variable.value for variable in Variable], help='check one switch against the newest census',
+    )
+    parser.add_argument('--config', type=Path, default=_DEFAULT_CONFIG, help='the orchestrator config of the tree')
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    try:
+        config = load_config(args.config)
+        drop_runner_only_env(os.environ)
+        tree = Path(config.project_root)
+        main_checkout = main_checkout_of(tree)
+    except (CheckoutRootError, OSError, ValueError) as exc:
+        say(f'cannot resolve the config or the main checkout: {exc}')
+        return EXIT_ERROR
+    now = datetime.now(UTC)
+    if args.check is not None:
+        roster = [runner.name for runner in config.enabled_verify_runners]
+        return run_check(CensusStore.of(main_checkout), Variable(args.check), now, roster)
+    store = store_of(tree)
+    if isinstance(store, StoreMissing):
+        say(f'the census could not run: {store.reason}')
+        return EXIT_ERROR
+    seams = CensusSeams(
+        runner=_LoggedRunner(tree, config, store, now),
+        provision=functools.partial(provision, tree, config),
+        filer=functools.partial(file_rows, config.fused_memory.url),
+        head=functools.partial(checkout_head, tree),
+    )
+    inputs = CensusInputs(tree, main_checkout, config, CensusStores.of(main_checkout, store))
+    return asyncio.run(run_census(inputs, seams, args.every_hours, now))
+
+
 def say(line: str) -> None:
     """Print *line* as a comment with no node separator, so the lane's failure parse reads nothing from it (row 46)."""
-    print(f'# {unlinked(line)}', flush=True)
+    for part in line.splitlines() or ['']:
+        print(f'# {unlinked(part)}', flush=True)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

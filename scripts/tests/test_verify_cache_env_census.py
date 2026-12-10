@@ -1106,7 +1106,7 @@ class TestMain:
     @pytest.mark.medium
     def test_check_requires_each_enabled_verify_runner(self, tmp_path: Path, capsys) -> None:
         runners = [
-            {'name': 'laptop', 'ssh_host': 'laptop', 'git_remote': 'laptop', 'enabled': True},
+            {'name': 'laptop', 'ssh_host': 'laptop', 'git_remote': 'laptop', 'enabled': True, 'df_checkout_path': '/srv/df'},
             {'name': 'spare', 'ssh_host': 'spare', 'git_remote': 'spare', 'enabled': False},
         ]
         project = _checkout(tmp_path, verify_runners=runners)
@@ -1128,3 +1128,8 @@ class TestMain:
         with pytest.raises(SystemExit) as caught:
             census.main(argv)
         assert caught.value.code == census.EXIT_ERROR == 1
+
+
+def test_a_multi_line_message_is_a_comment_on_every_line(capsys) -> None:
+    census.say('first line\nsecond::line')
+    assert capsys.readouterr().out.splitlines() == ['# first line', '# second:line']
