@@ -1963,6 +1963,34 @@ class TestBuildEvalOrchConfigAutoSeedsProxiedPrices:
         assert source == 'price_table'
         assert cost != 999.0
 
+    def test_proxied_architect_beside_a_native_implementer_resolves_price_table(
+        self, tmp_path: Path,
+    ):
+        from orchestrator.agents.token_pricing import TokenUsage
+        from orchestrator.evals.configs import MINIMAX_BASE_URL, MINIMAX_MODEL
+        from orchestrator.evals.metrics import resolve_cost_usd, role_cli_cost_untrusted
+        from orchestrator.evals.runner import build_eval_orch_config
+
+        proxied_architect = EvalConfig(
+            'minimax-architect', 'claude', MINIMAX_MODEL, 'high', role=RoleUnderTest.ARCHITECT,
+            env_overrides={'ANTHROPIC_BASE_URL': MINIMAX_BASE_URL, 'ANTHROPIC_AUTH_TOKEN': 'dummy'},
+        )
+
+        cfg = build_eval_orch_config(
+            _impl_cfg(), {}, _base_config(tmp_path), architect_config=proxied_architect,
+        )
+
+        untrusted = role_cli_cost_untrusted(
+            'architect', env_overrides=cfg.env_overrides, role_env_overrides=cfg.role_env_overrides,
+        )
+        _, source = resolve_cost_usd(
+            TokenUsage(input_tokens=1_000_000, output_tokens=1_000_000),
+            model=cfg.models.architect, prices=cfg.prices,
+            cli_cost_usd=999.0, cli_cost_untrusted=untrusted,
+        )
+        assert untrusted
+        assert source == 'price_table'
+
     def test_existing_config_prices_entry_wins_over_auto_seed(
         self, tmp_path: Path,
     ):

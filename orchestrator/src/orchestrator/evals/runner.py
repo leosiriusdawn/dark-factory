@@ -284,11 +284,11 @@ def build_eval_orch_config(
     # Re-rooted BEFORE profiling, so the profile's eval-root leaves resolve
     # against the fixture's project, the project its worktree is cut from.
     project_root = Path(task.get('project_root', str(base_config.project_root)))
+    architect_env = architect_config.env_overrides if architect_config else {}
     base = base_config.model_copy(update={
         'project_root': project_root,
         'role_env_overrides': fixture_role_env_overrides(
-            base_config, project_root, config.env_overrides,
-            architect_env=architect_config.env_overrides if architect_config else {},
+            base_config, project_root, config.env_overrides, architect_env=architect_env,
         ),
     })
 
@@ -408,8 +408,9 @@ def build_eval_orch_config(
     # hardening, not a silent-fail fix). Merge, not replace: profiled.prices
     # (the base/manually-seeded table) wins on conflict, mirroring
     # claude_endpoint_price_table()'s own default-table-then-candidate-table
-    # override order.
-    if is_proxied_endpoint(config.env_overrides):
+    # override order. An architect candidate's env reaches its architect
+    # through role_env_overrides, so a proxied architect seeds the table too.
+    if is_proxied_endpoint(config.env_overrides) or is_proxied_endpoint(architect_env):
         seeded_prices = {
             model: PriceEntry(**rates)
             for model, rates in claude_endpoint_price_table().items()
