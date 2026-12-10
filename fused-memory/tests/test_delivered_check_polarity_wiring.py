@@ -1,0 +1,288 @@
+"""The delivered_check polarity gate at every MCP write path (task 6035).
+
+update_task, submit_task, set_task_status (deferred -> pending) and
+commit_planning all judge the delivered_checks a write introduces against
+``main`` of the project root. These tests drive the tools through their
+public seam over a real store and a real git root; the gate's own rules are
+pinned in test_delivered_check_polarity_gate.py.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import subprocess
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock
+
+import pytest
+import pytest_asyncio
+from _fastmcp_tool_result import tool_result_dict
+from _real_git_task_stack import RealGitTaskStack, git_init_root
+
+from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
+from fused_memory.config.schema import TaskmasterConfig
+from fused_memory.middleware.task_interceptor import TaskInterceptor
+from fused_memory.middleware.ticket_store import TicketStore
+from fused_memory.recon_state.event_buffer import EventBuffer
+from fused_memory.server.tools import create_mcp_server
+
+pytestmark = pytest.mark.medium
+
+_SEEDED_REL = 'src/seeded.py'
+_SEEDED = 'class AlreadyLandedSymbol:\n    pass\n'
+_FILES = [_SEEDED_REL]
+
+_ALERTS_PANEL_FILE = 'frontend/src/components/AlertsPanel.tsx'
+
+
+def _git(root: str, *args: str) -> None:
+    subprocess.run(['git', '-C', root, *args], check=True, capture_output=True)
+
+
+def _seed_main(root: str, files: dict[str, str]) -> None:
+    """Commit *files* on ``main`` so the gate ref resolves."""
+    _git(root, 'checkout', '-q', '-B', 'main')
+    for rel, body in files.items():
+        target = Path(root) / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(body, encoding='utf-8')
+    _git(root, 'add', '-A')
+    _git(
+        root, '-c', 'user.name=Polarity', '-c', 'user.email=polarity@example.com',
+        '-c', 'commit.gpgsign=false', 'commit', '-q', '--no-verify', '-m', 'seed main',
+    )
+
+
+def _check(name: str = 'cap', pattern: str = 'BrandNewSymbol', **overrides: object) -> dict:
+    return {
+        'name': name,
+        'kind': 'grep',
+        'pattern': pattern,
+        'expect': 'present',
+        'paths': ['src/'],
+        **overrides,
+    }
+
+
+_VACUOUS = _check('landed', 'AlreadyLandedSymbol')
+
+
+def _metadata(*checks: dict, files: list[str] | None = None) -> str:
+    return json.dumps({'files': _FILES if files is None else files, 'delivered_checks': list(checks)})
+
+
+@contextlib.asynccontextmanager
+async def _writable_stack(tmp_path: Path) -> AsyncIterator[RealGitTaskStack]:
+    """``real_git_task_stack`` with an initialized event buffer and a ticket
+    store, so status and metadata writes go through."""
+    root = git_init_root(tmp_path / 'project')
+    backend = SqliteTaskBackend(TaskmasterConfig(project_root=root))
+    await backend.start()
+    event_buffer = EventBuffer(db_path=tmp_path / 'events.db', buffer_size_threshold=100)
+    await event_buffer.initialize()
+    ticket_store = TicketStore(tmp_path / 'tickets.db')
+    await ticket_store.initialize()
+    interceptor = TaskInterceptor(backend, None, event_buffer, ticket_store=ticket_store)
+    try:
+        yield RealGitTaskStack(
+            root, backend, interceptor,
+            create_mcp_server(AsyncMock(), task_interceptor=interceptor),
+        )
+    finally:
+        await interceptor.close()
+        await ticket_store.close()
+        await event_buffer.close()
+        await backend.close()
+
+
+@pytest_asyncio.fixture
+async def stack(tmp_path: Path) -> AsyncIterator[RealGitTaskStack]:
+    async with _writable_stack(tmp_path) as built:
+        _seed_main(built.root, {_SEEDED_REL: _SEEDED})
+        yield built
+
+
+@pytest_asyncio.fixture
+async def unseeded_stack(tmp_path: Path) -> AsyncIterator[RealGitTaskStack]:
+    """A git root where ``main`` does not resolve: every check is unevaluable."""
+    async with _writable_stack(tmp_path) as built:
+        yield built
+
+
+async def _stored_metadata(stack: RealGitTaskStack, task_id: int) -> dict[str, Any]:
+    task = await stack.interceptor.get_task(str(task_id), stack.root)
+    return task['metadata']
+
+
+class TestUpdateTask:
+    @pytest.mark.asyncio
+    async def test_adding_a_vacuous_check_is_rejected_and_nothing_is_written(self, stack):
+        task_id = await stack.seed('pending', metadata=_metadata(_check()))
+        before = await _stored_metadata(stack, task_id)
+
+        result = await stack.call(
+            'update_task', id=str(task_id), metadata={'delivered_checks': [_check(), _VACUOUS]}
+        )
+
+        assert result.get('error_type') == 'DeliveredCheckPolarityViolation', result
+        assert f'(task {task_id})' in result['error']
+        assert await _stored_metadata(stack, task_id) == before
+
+    @pytest.mark.asyncio
+    async def test_adding_a_forward_looking_check_succeeds(self, stack):
+        task_id = await stack.seed('pending', metadata=_metadata())
+
+        result = await stack.call(
+            'update_task', id=str(task_id), metadata={'delivered_checks': [_check()]}
+        )
+
+        assert 'error' not in result, result
+        assert 'delivered_check_warnings' not in result
+        assert (await _stored_metadata(stack, task_id))['delivered_checks'] == [_check()]
+
+    @pytest.mark.asyncio
+    async def test_an_unevaluable_root_succeeds_with_an_errored_warning(self, unseeded_stack):
+        task_id = await unseeded_stack.seed('pending', metadata=_metadata())
+
+        result = await unseeded_stack.call(
+            'update_task', id=str(task_id), metadata={'delivered_checks': [_check()]}
+        )
+
+        assert 'error' not in result, result
+        assert [
+            (w['task_id'], w['name'], w['severity']) for w in result['delivered_check_warnings']
+        ] == [(str(task_id), 'cap', 'errored')]
+
+    @pytest.mark.asyncio
+    async def test_a_replace_echoing_a_done_tasks_vacuous_check_succeeds(self, stack):
+        task_id = await stack.seed('done', metadata=_metadata(_VACUOUS))
+
+        result = await stack.call(
+            'update_task',
+            id=str(task_id),
+            metadata_mode='replace',
+            metadata={'files': _FILES, 'delivered_checks': [_VACUOUS]},
+        )
+
+        assert 'error' not in result, result
+
+
+class TestSetTaskStatus:
+    @pytest.mark.asyncio
+    async def test_releasing_a_deferred_task_with_a_vacuous_check_is_rejected(self, stack):
+        task_id = await stack.seed('deferred', metadata=_metadata(_VACUOUS))
+
+        result = await stack.call('set_task_status', id=str(task_id), status='pending')
+
+        assert result.get('error_type') == 'DeliveredCheckPolarityViolation', result
+        statuses = await stack.interceptor.get_statuses(stack.root)
+        assert statuses[str(task_id)] == 'deferred'
+
+    @pytest.mark.asyncio
+    async def test_releasing_a_deferred_task_with_a_sound_check_succeeds(self, stack):
+        task_id = await stack.seed('deferred', metadata=_metadata(_check()))
+
+        result = await stack.call('set_task_status', id=str(task_id), status='pending')
+
+        assert 'error' not in result, result
+        statuses = await stack.interceptor.get_statuses(stack.root)
+        assert statuses[str(task_id)] == 'pending'
+
+    @pytest.mark.asyncio
+    async def test_a_descriptor_git_refuses_is_rejected_on_release(self, stack):
+        task_id = await stack.seed('deferred', metadata=_metadata(_check('bad-ere', 'foo(')))
+
+        result = await stack.call('set_task_status', id=str(task_id), status='pending')
+
+        assert result.get('error_type') == 'DeliveredCheckPolarityViolation', result
+        assert [c['code'] for c in result['checks']] == ['unevaluable_descriptor']
+
+
+class TestSubmitTask:
+    @pytest.mark.asyncio
+    async def test_a_curator_submission_with_a_vacuous_check_is_rejected(self, stack):
+        result = await stack.call(
+            'submit_task',
+            title='vacuous producer',
+            description='declares a check already green at main',
+            metadata=_metadata(_VACUOUS),
+        )
+
+        assert result.get('error_type') == 'DeliveredCheckPolarityViolation', result
+        assert 'ticket' not in result
+
+
+@pytest.fixture
+def mocked_submit(monkeypatch):
+    """A server whose interceptor accepts every submission with a ticket."""
+    monkeypatch.setattr('fused_memory.server.tools.resolve_main_checkout', lambda p: str(p))
+    interceptor = AsyncMock()
+    interceptor.submit_task = AsyncMock(return_value={'ticket': 'tkt_1'})
+    return create_mcp_server(AsyncMock(), task_interceptor=interceptor)
+
+
+async def _submit(server: Any, root: Path, metadata: str) -> dict[str, Any]:
+    return tool_result_dict(
+        await server._tool_manager.call_tool(
+            'submit_task',
+            {
+                'project_root': str(root),
+                'title': 'producer',
+                'description': 'declares a forward-looking check',
+                'metadata': metadata,
+            },
+        )
+    )
+
+
+class TestSubmitTaskWarnings:
+    @pytest.mark.asyncio
+    async def test_an_unevaluable_root_attaches_an_errored_warning(self, mocked_submit, tmp_path):
+        not_a_repo = tmp_path / 'not-a-repo'
+        not_a_repo.mkdir()
+
+        result = await _submit(mocked_submit, not_a_repo, _metadata(_check()))
+
+        assert result['ticket'] == 'tkt_1'
+        assert [
+            (w['task_id'], w['name'], w['severity']) for w in result['delivered_check_warnings']
+        ] == [(None, 'cap', 'errored')]
+
+    @pytest.mark.asyncio
+    async def test_a_clean_check_attaches_nothing(self, mocked_submit, tmp_path):
+        root = tmp_path / 'repo'
+        root.mkdir()
+        _git(str(root), 'init', '-q')
+        _seed_main(str(root), {_SEEDED_REL: _SEEDED})
+
+        result = await _submit(mocked_submit, root, _metadata(_check()))
+
+        assert result == {'ticket': 'tkt_1'}
+
+
+class TestCommitPlanning:
+    @pytest.mark.asyncio
+    async def test_a_self_scoped_filename_check_commits_with_a_warning(self, stack):
+        """Item 5's acceptance through commit_planning."""
+        check = {
+            'name': 'alerts-panel',
+            'kind': 'grep',
+            'pattern': 'AlertsPanel',
+            'expect': 'present',
+            'paths': [_ALERTS_PANEL_FILE],
+        }
+        task_id = await stack.seed(
+            'deferred', metadata=_metadata(check, files=[_ALERTS_PANEL_FILE])
+        )
+
+        result = await stack.call('commit_planning', task_ids=str(task_id))
+
+        assert 'error' not in result, result
+        assert [(w['name'], w['code']) for w in result['delivered_check_warnings']] == [
+            ('alerts-panel', 'filename_self_scoped')
+        ]
+        statuses = await stack.interceptor.get_statuses(stack.root)
+        assert statuses[str(task_id)] == 'pending'
