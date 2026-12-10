@@ -5,14 +5,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 import verify_cache_env_census as census
 from _predicate_exit import EXIT_ERROR, EXIT_NOT_YET
-from env_census_tree import Project, committed_checkout, lane_entry, main_checkout
+from env_census_tree import Project, lane_entry, main_checkout
 from orchestrator.offline_lane_records import (
     EndedBy,
     FailureRecord,
@@ -34,12 +37,7 @@ from orchestrator.verify_cache.defect_filing import (
     Instrument,
     RunRecordUnreadable,
 )
-from orchestrator.verify_cache.observation_store import (
-    CpuTimes,
-    ModulePass,
-    ObservationStore,
-    Observed,
-)
+from orchestrator.verify_cache.observation_store import ObservationStore
 
 from df_test_environment import EMPTY_HOME_ENV, TEMP_WORKDIR_ENV
 
@@ -347,12 +345,11 @@ class TestRunCheck:
 
 
 class _Records:
-    """A main checkout under tmp_path with real lane run records and real O6a pass records."""
+    """A main checkout under tmp_path with real lane run records and real census records."""
 
     def __init__(self, main: Path) -> None:
         self.main = main
-        self.observations = ObservationStore(main / 'observations')
-        self.stores = census.CensusStores.of(main, self.observations)
+        self.stores = census.CensusStores.of(main)
 
     @property
     def census(self) -> census.CensusStore:
@@ -384,19 +381,6 @@ class _Records:
         lane.write_run(lane_pass, record)
         return record
 
-    def audit_pass(self, started_at: datetime, **settings) -> RunRecord | None:
-        return self.lane_pass(AUDIT_COMMAND, started_at, **settings)
-
-    def pass_record(
-        self, started_at: datetime, observed: Observed = Observed.NO, *, head: str = HEAD, modules: dict[str, bool] | None = None,
-    ) -> None:
-        passes = tuple(
-            ModulePass(module, CpuTimes(1.0, 0.5), EndedBy.EXIT, completed) for module, completed in (modules or {}).items()
-        )
-        run_dir = self.observations.new_run_directory(started_at)
-        self.observations.write_record(run_dir, observation_store.PassRecord(head, observed, started_at, passes))
-
-
 @pytest.fixture
 def records(tmp_path: Path) -> _Records:
     return _Records(tmp_path / 'main')
@@ -406,127 +390,13 @@ AUDIT_AT = T0 + timedelta(hours=1)
 LATER = AUDIT_AT + timedelta(hours=3)
 
 
-def _gate(records: _Records, now: datetime = LATER, every_hours: float = 24.0):
-    return census.census_gate(records.stores, HEAD, every_hours, now)
-
-
-class TestCensusGate:
-    def test_a_census_younger_than_every_hours_is_not_due(self, records: _Records, capsys) -> None:
-        records.census.write(_record(_result(taken_at=LATER - timedelta(hours=23))))
-        records.audit_pass(AUDIT_AT)
-        assert census.is_due(records.census.newest(), 24.0, LATER) is False
-        assert _gate(records) == 0
-        out = capsys.readouterr().out
-        assert 'next due' in out
-        assert (LATER + timedelta(hours=1)).isoformat() in out
-        assert len(list(records.census.root.glob('census-*.json'))) == 1
-        assert records.census.waiting() is None
-
-    def test_an_older_census_or_none_is_due(self, records: _Records) -> None:
+class TestIsDue:
+    def test_is_due_with_an_older_census_or_none(self, records: _Records) -> None:
         assert census.is_due(records.census.newest(), 24.0, LATER) is True
         records.census.write(_record(_result(taken_at=LATER - timedelta(hours=24))))
         assert census.is_due(records.census.newest(), 24.0, LATER) is True
-
-    def test_an_observed_audit_pass_makes_the_census_wait_and_stay_due(self, records: _Records, capsys) -> None:
-        records.audit_pass(AUDIT_AT)
-        records.pass_record(AUDIT_AT + timedelta(minutes=1), Observed.YES)
-        assert _gate(records) == 0
-        note = records.census.waiting()
-        assert note is not None
-        assert note.head == HEAD
-        assert note.at == LATER
-        assert 'observed' in note.reason
-        assert 'observed' in capsys.readouterr().out
-        assert census.is_due(records.census.newest(), 24.0, LATER)
-
-        second_audit = LATER + timedelta(hours=1)
-        records.audit_pass(second_audit)
-        records.pass_record(second_audit + timedelta(minutes=1), Observed.NO)
-        comparison = _gate(records, now=second_audit + timedelta(hours=1))
-        assert isinstance(comparison, census.Comparison)
-        assert comparison.detect.started_at == second_audit
-        assert comparison.pass_record is not None
-        assert comparison.pass_record.observed is Observed.NO
-
-    def test_a_pass_record_outside_the_detects_window_is_not_its_own(self, records: _Records) -> None:
-        records.audit_pass(AUDIT_AT, minutes=30)
-        records.pass_record(AUDIT_AT + timedelta(minutes=31), Observed.YES)
-        records.pass_record(AUDIT_AT - timedelta(minutes=1), Observed.YES)
-        records.pass_record(AUDIT_AT + timedelta(minutes=5), Observed.YES, head='b' * 40)
-        comparison = _gate(records)
-        assert isinstance(comparison, census.Comparison)
-        assert comparison.pass_record is None
-
-    def test_an_audit_pass_with_no_pass_record_is_unobserved_and_runs(self, records: _Records) -> None:
-        detect = records.audit_pass(AUDIT_AT)
-        comparison = _gate(records)
-        assert isinstance(comparison, census.Comparison)
-        assert comparison.head == HEAD
-        assert comparison.detect == detect
-        assert comparison.pass_record is None
-
-    def test_the_newest_audit_pass_at_the_head_with_a_detect_is_compared(self, records: _Records) -> None:
-        records.audit_pass(AUDIT_AT)
-        records.audit_pass(AUDIT_AT + timedelta(hours=1), head='b' * 40)
-        records.audit_pass(AUDIT_AT + timedelta(hours=2), detect=False)
-        comparison = _gate(records)
-        assert isinstance(comparison, census.Comparison)
-        assert comparison.detect.started_at == AUDIT_AT
-
-    def test_no_audit_pass_at_the_head_waits_with_its_own_reason(self, records: _Records, capsys) -> None:
-        records.audit_pass(AUDIT_AT, head='b' * 40)
-        assert _gate(records) == 0
-        note = records.census.waiting()
-        assert note is not None
-        assert AUDIT_COMMAND in note.reason
-        assert 'observed' not in note.reason
-        assert note.reason in capsys.readouterr().out
-
-    def test_due_for_more_than_two_days_is_said(self, records: _Records, capsys) -> None:
-        records.census.write(_record(_result(taken_at=T0)))
-        now = T0 + timedelta(hours=24) + timedelta(days=2, minutes=1)
-        assert _gate(records, now=now) == 0
-        note = records.census.waiting()
-        assert note is not None
-        assert note.due_since == T0 + timedelta(hours=24)
-        assert 'has been due for more than' in capsys.readouterr().out
-
-    def test_due_for_less_than_two_days_is_not_said(self, records: _Records, capsys) -> None:
-        records.census.write(_record(_result(taken_at=T0)))
-        assert _gate(records, now=T0 + timedelta(hours=30)) == 0
-        assert 'has been due for more than' not in capsys.readouterr().out
-
-    def test_with_no_census_due_since_carries_over_from_the_earlier_note(self, records: _Records, capsys) -> None:
-        first = T0
-        assert _gate(records, now=first) == 0
-        note = records.census.waiting()
-        assert note is not None and note.due_since == first
-        now = first + timedelta(days=2, hours=1)
-        assert _gate(records, now=now) == 0
-        later_note = records.census.waiting()
-        assert later_note is not None
-        assert later_note.at == now
-        assert later_note.due_since == first
-        assert 'has been due for more than' in capsys.readouterr().out
-
-    def test_a_malformed_pass_record_cannot_run(self, records: _Records) -> None:
-        records.audit_pass(AUDIT_AT)
-        run_dir = records.observations.new_run_directory(AUDIT_AT)
-        (run_dir / 'pass.json').write_text('{}')
-        assert _gate(records) == EXIT_ERROR
-
-    def test_an_unreadable_newest_census_cannot_run(self, records: _Records) -> None:
-        path = records.census.write(_record(_result()))
-        path.write_text('{}')
-        records.audit_pass(AUDIT_AT)
-        assert _gate(records) == EXIT_ERROR
-
-    def test_every_printed_line_is_a_comment(self, records: _Records, capsys) -> None:
-        records.census.write(_record(_result(taken_at=T0)))
-        _gate(records, now=T0 + timedelta(days=4))
-        lines = capsys.readouterr().out.splitlines()
-        assert lines
-        assert all(line.startswith('# ') for line in lines)
+        records.census.write(_record(_result(taken_at=LATER - timedelta(hours=23))))
+        assert census.is_due(records.census.newest(), 24.0, LATER) is False
 
 
 def _project(root: Path) -> Project:
@@ -546,7 +416,7 @@ def _site(sites: tuple[census.Site, ...], name: str) -> census.Site:
     return next(site for site in sites if site.name == name)
 
 
-class TestBaselines:
+class TestComparisons:
     @pytest.fixture
     def sites(self, tmp_path: Path) -> tuple[census.Site, ...]:
         return census.census_sites(_project(tmp_path / 'tree').config())
@@ -557,53 +427,18 @@ class TestBaselines:
         assert isinstance(sites[2], census.LaneEntrySite)
         assert census.COST_CLASS_ENTRY_PREFIX == 'cost-class-off-gate-'
 
-    def _comparison(self, records: _Records, failures: tuple[str, ...], **settings) -> census.Comparison:
-        records.audit_pass(AUDIT_AT, failures=failures, **settings)
-        comparison = census.audit_comparison(records.stores.lane, records.observations.records(), HEAD, LATER)
-        assert isinstance(comparison, census.Comparison)
-        return comparison
+    def _comparison(self, records: _Records, sites, name: str):
+        return census.comparison_of(_site(sites, name), HEAD, records.stores.lane, LATER)
 
-    def _baseline(self, records: _Records, sites, name: str, comparison: census.Comparison):
-        return census.baseline_of(_site(sites, name), comparison, records.stores.lane, LATER)
-
-    def test_a_modules_failing_set_is_its_pytest_nodes_in_the_audit_detect(self, records: _Records, sites) -> None:
-        comparison = self._comparison(
-            records,
-            ('alpha::tests/test_a.py::test_x', 'alpha::__leg__.py::lint', 'beta::tests/test_b.py::test_y', 'not-a-node'),
-        )
-        assert self._baseline(records, sites, 'alpha', comparison) == census.LaneBaseline(frozenset({'tests/test_a.py::test_x'}))
-        assert self._baseline(records, sites, 'beta', comparison) == census.LaneBaseline(frozenset({'tests/test_b.py::test_y'}))
-
-    def test_a_module_the_pass_record_lists_incomplete_or_omits_is_not_yet(self, records: _Records, sites) -> None:
-        records.pass_record(AUDIT_AT + timedelta(minutes=1), modules={'alpha': False})
-        comparison = self._comparison(records, ())
-        assert comparison.pass_record is not None
-        alpha = self._baseline(records, sites, 'alpha', comparison)
-        beta = self._baseline(records, sites, 'beta', comparison)
-        assert isinstance(alpha, census.NotYet) and 'alpha' in alpha.reason
-        assert isinstance(beta, census.NotYet) and 'beta' in beta.reason
-
-    def test_a_module_the_pass_record_lists_complete_is_comparable(self, records: _Records, sites) -> None:
-        records.pass_record(AUDIT_AT + timedelta(minutes=1), modules={'alpha': True, 'beta': True})
-        comparison = self._comparison(records, ('alpha::t.py::x',), session_complete=False)
-        assert self._baseline(records, sites, 'alpha', comparison) == census.LaneBaseline(frozenset({'t.py::x'}))
-
-    @pytest.mark.parametrize('complete', [True, False])
-    def test_without_a_pass_record_the_detects_session_decides(self, records: _Records, sites, complete: bool) -> None:
-        comparison = self._comparison(records, (), session_complete=complete)
-        baseline = self._baseline(records, sites, 'alpha', comparison)
-        if complete:
-            assert baseline == census.LaneBaseline(frozenset())
-        else:
-            assert isinstance(baseline, census.NotYet)
+    def test_a_modules_comparison_is_its_own_plain_rerun(self, records: _Records, sites) -> None:
+        records.lane_pass(AUDIT_COMMAND, AUDIT_AT, failures=('alpha::tests/test_a.py::test_x',))
+        assert self._comparison(records, sites, 'alpha') == census.PlainRerun()
 
     def test_a_lane_entrys_failing_set_is_its_own_newest_pass_at_the_head(self, records: _Records, sites) -> None:
-        comparison = self._comparison(records, ())
-        entry = 'cost-class-off-gate-shared'
-        records.lane_pass(entry, AUDIT_AT - timedelta(hours=2), failures=('tests/test_old.py::test_o',))
-        records.lane_pass(entry, AUDIT_AT, failures=('tests/test_s.py::test_s[1]',))
-        records.lane_pass(entry, AUDIT_AT + timedelta(hours=1), head='b' * 40, failures=('tests/test_other.py::t',))
-        assert self._baseline(records, sites, entry, comparison) == census.LaneBaseline(frozenset({'tests/test_s.py::test_s[1]'}))
+        records.lane_pass(ENTRY, AUDIT_AT - timedelta(hours=2), failures=('tests/test_old.py::test_o',))
+        records.lane_pass(ENTRY, AUDIT_AT, failures=('tests/test_s.py::test_s[1]',))
+        records.lane_pass(ENTRY, AUDIT_AT + timedelta(hours=1), head='b' * 40, failures=('tests/test_other.py::t',))
+        assert self._comparison(records, sites, ENTRY) == census.LaneBaseline(frozenset({'tests/test_s.py::test_s[1]'}))
 
     @pytest.mark.parametrize(
         'settings',
@@ -616,13 +451,11 @@ class TestBaselines:
         ],
     )
     def test_a_lane_entry_with_no_complete_pass_at_the_head_is_not_yet(self, records: _Records, sites, settings) -> None:
-        comparison = self._comparison(records, ())
-        entry = 'cost-class-off-gate-shared'
         if settings is not None:
-            records.lane_pass(entry, AUDIT_AT, **settings)
-        baseline = self._baseline(records, sites, entry, comparison)
-        assert isinstance(baseline, census.NotYet)
-        assert baseline.reason
+            records.lane_pass(ENTRY, AUDIT_AT, **settings)
+        comparison = self._comparison(records, sites, ENTRY)
+        assert isinstance(comparison, census.NotYet)
+        assert comparison.reason
 
 
 BOTH = census.Switches.BOTH
@@ -800,6 +633,35 @@ class _RecordingFiler:
         return Filed(outcomes=(), server_answered=True, lookup_failure=None, submitted=0)
 
 
+class _FileReads:
+    """A process-wide audit hook, installed once, that records the path of each file opened and each
+    directory listed while armed, and does nothing otherwise."""
+
+    _EVENTS = frozenset({'open', 'os.listdir', 'os.scandir'})
+
+    def __init__(self) -> None:
+        self.paths: list[Path] | None = None
+
+    def __call__(self, event: str, args: tuple[object, ...]) -> None:
+        if self.paths is None or event not in self._EVENTS or not args:
+            return
+        target = args[0]
+        if isinstance(target, (str, bytes, os.PathLike)):
+            self.paths.append(Path(os.path.abspath(os.fsdecode(target))))
+
+    @contextmanager
+    def armed(self) -> Iterator[list[Path]]:
+        self.paths = []
+        try:
+            yield self.paths
+        finally:
+            self.paths = None
+
+
+_FILE_READS = _FileReads()
+sys.addaudithook(_FILE_READS)
+
+
 SWITCH_TEST = 'tests/repo_guards/test_test_working_directory_is_temp.py'
 ENTRY_CWD = 'shared'
 
@@ -843,16 +705,22 @@ class _Census:
         return asyncio.run(census.run_census(self.inputs(), self.seams(), every_hours, now))
 
 
+TEST_FLAKE = 'tests/test_a.py::test_flake'
+TEST_CWD = 'tests/test_a.py::test_cwd'
+TEST_OLD = 'tests/test_a.py::test_old'
+
+
 def _row46_census(tmp_path: Path) -> _Census:
     answers = {
-        ('alpha', BOTH, True): frozenset({'tests/test_a.py::test_flake', 'tests/test_a.py::test_cwd', 'tests/test_a.py::test_old'}),
-        ('alpha', BOTH, False): frozenset({'tests/test_a.py::test_cwd'}),
-        ('alpha', WD_ALONE, False): frozenset({'tests/test_a.py::test_cwd'}),
+        ('alpha', BOTH, True): frozenset({TEST_FLAKE, TEST_CWD, TEST_OLD}),
+        ('alpha', NEITHER, False): frozenset({TEST_OLD}),
+        ('alpha', BOTH, False): frozenset({TEST_CWD}),
+        ('alpha', WD_ALONE, False): frozenset({TEST_CWD}),
+        ('beta', BOTH, True): frozenset({'tests/test_b.py::test_b'}),
+        ('beta', NEITHER, False): None,
         (ENTRY, BOTH, True): frozenset(),
     }
     setting = _Census(tmp_path, answers)
-    setting.records.audit_pass(AUDIT_AT, failures=('alpha::tests/test_a.py::test_old',))
-    setting.records.pass_record(AUDIT_AT + timedelta(minutes=1), modules={'alpha': True, 'beta': False})
     setting.records.lane_pass(ENTRY, AUDIT_AT)
     return setting
 
@@ -866,15 +734,17 @@ class TestRunCensus:
         result = record.dispatcher
         assert result.head == HEAD
         assert result.taken_at == LATER
-        assert result.failing[WD] == {'alpha': ('tests/test_a.py::test_cwd',)}
+        assert result.failing[WD] == {'alpha': (TEST_CWD,)}
         assert result.failing[HG] == {}
+        assert result.failing_plain == (('alpha', TEST_OLD),)
         assert [site for site, _ in result.not_yet] == ['beta']
-        assert result.flakes == (('alpha', 'tests/test_a.py::test_flake'),)
+        assert 'neither switch on did not complete' in dict(result.not_yet)['beta']
+        assert result.flakes == (('alpha', TEST_FLAKE),)
         assert record.hosts == {}
         assert setting.provisions == 1
         assert {call[0] for call in setting.runner.calls} == {'alpha', ENTRY}
 
-    def test_a_census_that_is_not_due_measures_nothing(self, tmp_path: Path) -> None:
+    def test_a_census_that_is_not_due_measures_nothing(self, tmp_path: Path, capsys) -> None:
         setting = _row46_census(tmp_path)
         setting.records.census.write(_record(_result(taken_at=LATER - timedelta(hours=1))))
         assert setting.run() == 0
@@ -882,6 +752,32 @@ class TestRunCensus:
         assert setting.provisions == 0
         assert setting.filer.calls == []
         assert len(list(setting.records.census.root.glob('census-*.json'))) == 1
+        out = capsys.readouterr().out
+        assert 'next due' in out
+        assert (LATER + timedelta(hours=23)).isoformat() in out
+        assert all(line.startswith('# ') for line in out.splitlines())
+
+    def test_an_unreadable_newest_census_cannot_run(self, tmp_path: Path) -> None:
+        setting = _row46_census(tmp_path)
+        path = setting.records.census.write(_record(_result()))
+        path.write_text('{}')
+        assert setting.run() == EXIT_ERROR
+        assert setting.provisions == 0
+        assert setting.runner.calls == []
+
+    def test_a_census_opens_no_file_under_verify_cache_audit(self, tmp_path: Path) -> None:
+        setting = _row46_census(tmp_path)
+        setting.records.lane_pass(AUDIT_COMMAND, AUDIT_AT, failures=(f'alpha::{TEST_CWD}',))
+        lane = RunRecordStore(setting.records.main)
+        with _FILE_READS.armed() as paths:
+            assert setting.run() == 0
+        audit_dir = lane.pass_directory(AUDIT_COMMAND, 'x').parent
+        entry_dir = lane.pass_directory(ENTRY, 'x').parent
+        assert not [path for path in paths if path.is_relative_to(audit_dir)]
+        assert [path for path in paths if path.is_relative_to(entry_dir)]
+        record = setting.records.census.newest()
+        assert record is not None
+        assert record.dispatcher.failing[WD] == {'alpha': (TEST_CWD,)}
 
     @pytest.mark.parametrize('holds', [True, False])
     def test_the_switch_flag_follows_the_tree(self, tmp_path: Path, holds: bool) -> None:
@@ -904,6 +800,7 @@ class TestRunCensus:
         assert parse_pytest_failures(out) == ()
         assert unlinked('tests/test_a.py::test_cwd') in out
         assert unlinked('tests/test_a.py::test_flake') in out
+        assert unlinked(TEST_OLD) in out
         assert 'beta' in out
 
     def test_a_site_whose_measurement_raises_is_not_yet_and_the_others_are_recorded(self, tmp_path: Path, capsys) -> None:
@@ -934,7 +831,6 @@ class TestRunCensus:
 
     def test_a_config_with_no_module_cannot_run(self, tmp_path: Path, capsys) -> None:
         setting = _Census(tmp_path, modules={})
-        setting.records.audit_pass(AUDIT_AT)
         assert setting.run() == EXIT_ERROR
         assert setting.records.census.newest() is None
         assert 'no module' in capsys.readouterr().out
@@ -977,7 +873,6 @@ def _filing_census(tmp_path: Path, previous: dict[census.Variable, dict[str, tup
     test_file = setting.project.root / 'orchestrator' / 'tests' / 'test_x.py'
     test_file.parent.mkdir(parents=True)
     test_file.write_text('')
-    setting.records.audit_pass(AUDIT_AT)
     setting.records.lane_pass(ENTRY, AUDIT_AT)
     setting.records.lane_pass(ROOT_ENTRY, AUDIT_AT)
     setting.records.census.write(_record(_result(taken_at=PREVIOUS_AT, failing=previous)))
@@ -1023,8 +918,12 @@ class TestFiling:
         [(rows, _, _, _)] = setting.filer.calls
         by_anchor = {row.site.anchor: row.statement for row in rows}
         module_statement = by_anchor['orchestrator/tests/test_x.py::TestA.test_b']
-        for part in (f'{TEMP_WORKDIR_ENV}=1', f'{EMPTY_HOME_ENV}=1', str(WD), AUDIT_COMMAND, previous.census_id, current.census_id):
+        for part in (
+            f'{TEMP_WORKDIR_ENV}=1', f'{EMPTY_HOME_ENV}=1', f'{TEMP_WORKDIR_ENV}=0', f'{EMPTY_HOME_ENV}=0',
+            str(WD), previous.census_id, current.census_id,
+        ):
             assert part in module_statement
+        assert AUDIT_COMMAND not in module_statement
         entry_statement = by_anchor['shared/tests/test_s.py::test_s']
         assert ENTRY in entry_statement
         assert AUDIT_COMMAND not in entry_statement
@@ -1264,17 +1163,16 @@ class TestMain:
         assert 'main checkout' in out
         assert all(line.startswith('# ') for line in out.splitlines())
 
-    @pytest.mark.medium
-    def test_a_census_with_no_audit_pass_at_the_head_waits_and_opens_no_run_directory(self, tmp_path: Path, capsys) -> None:
-        project = committed_checkout(tmp_path)
+    def test_a_census_that_is_not_due_reads_no_head_and_opens_no_run_directory(self, tmp_path: Path, capsys) -> None:
+        project = main_checkout(tmp_path)
+        census.CensusStore.of(project.root).write(_record(_result(taken_at=datetime.now(UTC) - timedelta(hours=1))))
         assert census.main(['--every-hours', '24', '--config', str(project.config_path)]) == 0
-        note = census.CensusStore.of(project.root).waiting()
-        assert note is not None
-        assert AUDIT_COMMAND in note.reason
         store = observation_store.store_of(project.root)
         assert isinstance(store, ObservationStore)
         assert not store.root.exists() or not any(store.root.iterdir())
-        assert all(line.startswith('# ') for line in capsys.readouterr().out.splitlines())
+        out = capsys.readouterr().out
+        assert all(line.startswith('# ') for line in out.splitlines())
+        assert 'not due' in out
 
     @pytest.mark.parametrize(
         'argv',
