@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from typing import overload
 
 from fused_memory.config.schema import MemoryMetadataConfig, TaskmasterConfig
 from fused_memory.memory_metadata import (
@@ -236,6 +237,18 @@ def _file_unknown_key_storm_under_primary_root(
     file_unknown_key_storm_escalation(
         project_root, project_id=project_id, agent_id=agent_id, keys=keys,
     )
+
+
+@overload
+def fold_fixable_topic(
+    topic: str, *, project_id: str, agent_id: str | None
+) -> str: ...
+
+
+@overload
+def fold_fixable_topic(
+    topic: object, *, project_id: str, agent_id: str | None
+) -> object: ...
 
 
 def fold_fixable_topic(
