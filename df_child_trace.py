@@ -58,7 +58,13 @@ _PRELOAD_ENV = 'LD_PRELOAD'
 #: forced off while hooked so every Popen child reaches the hook.
 _FORK_EXEC = '_fork_exec'
 _USE_POSIX_SPAWN = '_USE_POSIX_SPAWN'
-_NO_CANDIDATE = 'no executable candidate resolved for the tracer'
+NO_CANDIDATE = 'no executable candidate resolved for the tracer'
+#: What the kernel reads of a program to choose its loader (BINPRM_BUF_SIZE), the mark of an ELF
+#: program, and how many interpreters of a #! script may themselves be scripts (execve(2)).
+_EXEC_HEADER_BYTES = 256
+_ELF_MAGIC = b'\x7fELF'
+_SCRIPT_INTERPRETER_LIMIT = 4
+_INTERPRETER_END = re.compile(rb'[ \t\0]')
 #: How long one freeze waits, in all, for its children's tracers to finish: three times the longest
 #: wait the tracing pilot saw between a child's exit and its tracer releasing the lock.
 FINAL_WAIT_SECONDS = 1.0
@@ -530,6 +536,13 @@ class UntracedChild:
     reason: str
 
 
+@dataclass(frozen=True)
+class Unwrapped:
+    """A spawn the wrapper leaves as it is, and why."""
+
+    reason: str
+
+
 Child = StartedChild | UntracedChild
 Sink = Callable[[Child], None]
 Claim = Callable[[FrameType | None], Sink | None]
@@ -539,14 +552,14 @@ _Arg = str | bytes | os.PathLike[str] | os.PathLike[bytes]
 def wrapped_spawn(
     args: Sequence[_Arg], executable_list: Sequence[bytes], cwd: _Arg | None, env_list: Sequence[bytes] | None,
     tracer: Tracer, trace: TracePaths,
-) -> tuple[list[bytes], tuple[bytes, ...], list[bytes]] | None:
-    """The (args, executable_list, env_list) that run *args* under strace, or None when no
-    candidate in *executable_list* is an executable file, so the spawn fails as it would have.
-    The child's own LD_PRELOAD and environment reach it through strace's -E; the shim and the
-    lock are in strace's environment only."""
+) -> tuple[list[bytes], tuple[bytes, ...], list[bytes]] | Unwrapped:
+    """The (args, executable_list, env_list) that run *args* under strace, or Unwrapped when the
+    kernel is not known to exec the candidate of *executable_list* the child would run, so the
+    spawn runs, or fails, as it would have. The child's own LD_PRELOAD and environment reach it
+    through strace's -E; the shim and the lock are in strace's environment only."""
     executable = _resolved(executable_list, cwd)
-    if executable is None:
-        return None
+    if isinstance(executable, Unwrapped):
+        return executable
     env = list(env_list) if env_list is not None else [key + b'=' + value for key, value in os.environb.items()]
     preload = _env_value(env, _PRELOAD_ENV.encode())
     restore = _PRELOAD_ENV.encode() if preload is None else _PRELOAD_ENV.encode() + b'=' + preload
@@ -561,21 +574,93 @@ def wrapped_spawn(
     return wrapped, (strace,), kept + [key + b'=' + value for key, value in added.items()]
 
 
-def _resolved(executable_list: Sequence[bytes], cwd: _Arg | None) -> bytes | None:
-    """The first candidate the child's exec would run, as subprocess's own search finds it:
-    relative to the child's directory, written with ./ when bare so strace does no PATH search.
-    Probed through the posix module's own functions, which no interception wraps."""
+def _resolved(executable_list: Sequence[bytes], cwd: _Arg | None) -> bytes | Unwrapped:
+    """The candidate the child's exec would run, as CPython's child walks them in order: one the
+    kernel will not exec is passed over, the first it runs is returned relative to the child's
+    directory, written with ./ when bare so strace does no PATH search. One whose fate cannot be
+    told leaves the spawn unwrapped at once, so the test sees exactly what it would have."""
+    base = None if cwd is None else os.fsencode(cwd)
     for candidate in executable_list:
         path = os.fsencode(candidate)
-        probe = path if path.startswith(b'/') or cwd is None else os.path.join(os.fsencode(cwd), path)
-        if _is_executable_file(probe):
+        verdict = _exec_verdict(_anchored(path, base), base, 0)
+        if isinstance(verdict, _Runs):
             return path if b'/' in path else b'./' + path
-    return None
+        if isinstance(verdict, _Unknown):
+            return Unwrapped(f'cannot tell whether the kernel runs {os.fsdecode(path)}: {verdict.why}')
+    return Unwrapped(NO_CANDIDATE)
+
+
+@dataclass(frozen=True)
+class _Runs:
+    """The kernel execs this program."""
+
+
+@dataclass(frozen=True)
+class _Fails:
+    """The kernel refuses to exec this program, so CPython's child moves on to the next candidate."""
+
+
+@dataclass(frozen=True)
+class _Unknown:
+    """Whether the kernel execs this program cannot be told from here, and why."""
+
+    why: str
+
+
+_Verdict = _Runs | _Fails | _Unknown
+
+
+def _anchored(path: bytes, base: bytes | None) -> bytes:
+    return path if path.startswith(b'/') or base is None else os.path.join(base, path)
+
+
+def _exec_verdict(path: bytes, base: bytes | None, scripts_above: int) -> _Verdict:
+    """What the kernel does with an exec of *path*, which *scripts_above* #! scripts name as their
+    interpreter in turn. Read through the posix module's own functions, which no interception
+    wraps, so the observer does not see these probes."""
+    if not _is_executable_file(path):
+        return _Fails()
+    header = _exec_header(path)
+    if header is None:
+        return _Unknown(f'{os.fsdecode(path)} cannot be read')
+    if header.startswith(_ELF_MAGIC):
+        return _Runs()
+    if header.startswith(b'#!'):
+        return _script_verdict(path, header, base, scripts_above)
+    return _Unknown(f'{os.fsdecode(path)} is neither ELF nor a #! script, and binfmt_misc may run it')
+
+
+def _script_verdict(path: bytes, header: bytes, base: bytes | None, scripts_above: int) -> _Verdict:
+    """binfmt_script's reading of a #! line: the interpreter runs from after leading blanks to the
+    first space, tab or NUL, resolved as the script's own path is."""
+    if scripts_above > _SCRIPT_INTERPRETER_LIMIT:
+        return _Unknown(f'its #! interpreters nest deeper than the {_SCRIPT_INTERPRETER_LIMIT} execve allows')
+    line, newline, _ = header[2:].partition(b'\n')
+    if not newline:
+        return _Unknown(f'the #! line of {os.fsdecode(path)} does not end within {_EXEC_HEADER_BYTES} bytes')
+    interpreter = _INTERPRETER_END.split(line.lstrip(b' \t'), maxsplit=1)[0]
+    if not interpreter:
+        return _Unknown(f'the #! line of {os.fsdecode(path)} names no interpreter')
+    return _exec_verdict(_anchored(interpreter, base), base, scripts_above + 1)
+
+
+def _exec_header(path: bytes) -> bytes | None:
+    try:
+        descriptor = posix.open(path, posix.O_RDONLY | posix.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        return posix.read(descriptor, _EXEC_HEADER_BYTES)
+    except OSError:
+        return None
+    finally:
+        posix.close(descriptor)
 
 
 def _is_executable_file(path: bytes) -> bool:
+    """A regular file this process may execute; the kernel refuses any other with EACCES."""
     try:
-        return posix.access(path, os.X_OK) and not stat.S_ISDIR(posix.stat(path).st_mode)
+        return posix.access(path, os.X_OK) and stat.S_ISREG(posix.stat(path).st_mode)
     except OSError:
         return False
 
@@ -673,14 +758,14 @@ def _spawn(
     tracer, directory = registered.tracer, registered.directory
     if isinstance(tracer, NotTracing) or directory is None:
         pid = original(*first, *rest)
-        sink(UntracedChild(command, tracer.reason if isinstance(tracer, NotTracing) else _NO_CANDIDATE))
+        sink(UntracedChild(command, tracer.reason if isinstance(tracer, NotTracing) else NO_CANDIDATE))
         return pid
     stem = directory / f"{os.environ.get('PYTEST_XDIST_WORKER', 'master')}-{os.getpid()}-{next(_HOOK.sequence)}.st"
     trace = TracePaths(stem, stem.with_name(stem.name + '.lock'))
     wrapped = wrapped_spawn(args, executable_list, cwd, env_list, tracer, trace)
-    if wrapped is None:
+    if isinstance(wrapped, Unwrapped):
         pid = original(*first, *rest)
-        sink(UntracedChild(command, _NO_CANDIDATE))
+        sink(UntracedChild(command, wrapped.reason))
         return pid
     new_args, new_executables, new_env = wrapped
     pid = original(new_args, new_executables, close_fds, fds_to_keep, cwd, new_env, *rest)

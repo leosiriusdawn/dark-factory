@@ -147,23 +147,17 @@ def _executable(path, text):
 
 
 def test_a_child_that_cannot_exec_fails_as_it_would_have(tmp_path):
-    broken = _executable(tmp_path / 'broken.sh', '#!/nonexistent/interpreter
-')
-    plain = _executable(tmp_path / 'plain.exe', 'echo hi
-')
-    _executable(tmp_path / 'bin1' / 'prog', '#!/nonexistent/interpreter
-')
-    _executable(tmp_path / 'bin2' / 'prog', '#!/bin/sh
-echo good
-')
+    broken = _executable(tmp_path / 'broken.sh', '#!/nonexistent/interpreter\n')
+    plain = _executable(tmp_path / 'plain.exe', 'echo hi\n')
+    _executable(tmp_path / 'bin1' / 'prog', '#!/nonexistent/interpreter\n')
+    _executable(tmp_path / 'bin2' / 'prog', '#!/bin/sh\necho good\n')
     with pytest.raises(FileNotFoundError):
         subprocess.run([str(broken)])
     with pytest.raises(OSError) as raised:
         subprocess.run([str(plain)])
     assert raised.value.errno == errno.ENOEXEC
     found = subprocess.run(['prog'], env={'PATH': f"{tmp_path / 'bin1'}:{tmp_path / 'bin2'}"}, capture_output=True)
-    assert (found.returncode, found.stdout) == (0, b'good
-')
+    assert (found.returncode, found.stdout) == (0, b'good\n')
 '''
 
 
