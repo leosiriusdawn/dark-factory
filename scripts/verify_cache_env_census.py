@@ -26,6 +26,7 @@ when it could not run:
 from __future__ import annotations
 
 import json
+import posixpath
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -40,14 +41,29 @@ from orchestrator.offline_lane_records import RECORD_RETENTION, EndedBy, RunReco
 from orchestrator.predicate_output import PREDICATE_NOTE_MAX_PAYLOAD_CHARS
 from orchestrator.verify_cache import observation_store
 from orchestrator.verify_cache.audit_nodes import PytestNode, parse_node
-from orchestrator.verify_cache.audit_run import AUDIT_COMMAND, audit_modules, unlinked
-from orchestrator.verify_cache.defect_filing import DefectRow, DefectTable, Filed, FilingRun
+from orchestrator.verify_cache.audit_run import (
+    AUDIT_COMMAND,
+    audit_modules,
+    qualified_test_id,
+    unlinked,
+)
+from orchestrator.verify_cache.defect_filing import (
+    CodeSite,
+    DefectRow,
+    DefectTable,
+    Filed,
+    FilingInProgress,
+    FilingRun,
+    Instrument,
+    RunRecordUnreadable,
+)
 from orchestrator.verify_cache.observation_store import (
     MalformedPassRecord,
     ObservationStore,
     Observed,
 )
 from orchestrator.verify_cache.wire import typed_field, wire_fields
+from shared.finding_area import load_area_map
 from shared.safe_io import atomic_write_text
 
 
@@ -65,6 +81,9 @@ RECORD_FORMAT = 1
 #: The lane entries that run each module's tests the merge gate leaves out (large and host cost classes).
 COST_CLASS_ENTRY_PREFIX = 'cost-class-off-gate-'
 #: The repo guard whose presence says a tree holds the working-directory switch (W1).
+#: At most this many census rows are filed per FILING_INTERVAL_HOURS (verify_cache/defect_filing.py::file_rows).
+FILING_CAP = 10
+FILING_INTERVAL_HOURS = 24
 WORKING_DIRECTORY_SWITCH_TEST = 'tests/repo_guards/test_test_working_directory_is_temp.py'
 #: How old the newest census may be for a check to pass.
 CENSUS_MAX_AGE = timedelta(days=2)
@@ -770,12 +789,15 @@ async def run_census(inputs: CensusInputs, seams: CensusSeams, every_hours: floa
         for site in sites
     }
     result = _census_result(head, now, (inputs.tree / WORKING_DIRECTORY_SWITCH_TEST).is_file(), outcomes)
+    record = CensusRecord(census_id_of(result), result, {})
     try:
-        path = inputs.stores.census.write(CensusRecord(census_id_of(result), result, {}))
-    except OSError as exc:
+        previous = inputs.stores.census.newest()
+        path = inputs.stores.census.write(record)
+    except (CensusRecordUnreadable, OSError) as exc:
         say(f'the census could not write its record: {exc}')
         return EXIT_ERROR
     _report(result, path)
+    await _file(inputs, seams.filer, previous, record, sites, now)
     return 0
 
 
@@ -804,6 +826,94 @@ def _report(result: CensusResult, path: Path) -> None:
         say(f'{site}: not yet ({reason})')
     for site, test in result.flakes:
         say(f'{site}: flake, failed once with both switches on and passed its re-run: {test}')
+
+
+# --- filing: a test failing at one site in two censuses running (A7.20) -------------
+
+
+@dataclass(frozen=True)
+class Unfiled:
+    site: str
+    test: str
+    why: str
+
+
+def rows_to_file(
+    previous: CensusRecord | None, current: CensusResult, tree: Path, sites: Sequence[Site],
+) -> tuple[tuple[DefectRow, ...], tuple[Unfiled, ...]]:
+    """One row per variable and test function among the tests failing at the same site under the same
+    variable in *previous* and *current*; each test that cannot be written as an anchor is unfiled."""
+    if previous is None:
+        return (), ()
+    by_name = {site.name: site for site in sites}
+    grouped: dict[tuple[Variable, str], list[str]] = {}
+    unfiled: list[Unfiled] = []
+    for variable, failing in current.failing.items():
+        for name, tests in failing.items():
+            before = set(previous.dispatcher.failing[variable].get(name, ()))
+            for test in (test for test in tests if test in before and name in by_name):
+                anchor = _anchor(tree, by_name[name], test)
+                if isinstance(anchor, Unfiled):
+                    unfiled.append(anchor)
+                else:
+                    grouped.setdefault((variable, anchor), []).append(test)
+    rows = tuple(
+        _row(variable, anchor, tuple(sorted(tests)), previous.census_id)
+        for (variable, anchor), tests in sorted(grouped.items())
+    )
+    return rows, tuple(unfiled)
+
+
+def _anchor(tree: Path, site: Site, test: str) -> str | Unfiled:
+    """*test*'s function as a contract §2 anchor: repo-relative, parametrisation dropped, inner '::' written '.'."""
+    if isinstance(site, ModuleSite):
+        nodeid = qualified_test_id(tree, site.name, test)
+        if nodeid is None:
+            return Unfiled(site.name, test, f'it names no file under {tree}')
+        path, _, member = nodeid.partition('::')
+    else:
+        relative, _, member = test.partition('::')
+        path = posixpath.normpath(posixpath.join(site.entry.cwd, relative))
+    function = member.partition('[')[0].replace('::', '.')
+    anchor = f'{path}::{function}' if function else path
+    try:
+        CodeSite(anchor)
+    except ValueError as exc:
+        return Unfiled(site.name, test, str(exc))
+    return anchor
+
+
+def _row(variable: Variable, anchor: str, tests: tuple[str, ...], previous_id: str) -> DefectRow:
+    return DefectRow(
+        site=CodeSite(anchor),
+        table=variable.table,
+        tests=tests,
+        seconds=0.0,
+        statement=(
+            f'{anchor} fails with {variable.env_name}=1 and passes without it, in census {previous_id} and the next '
+            f'(scripts/verify_cache_env_census.py)'
+        ),
+    )
+
+
+async def _file(
+    inputs: CensusInputs, filer: Filer, previous: CensusRecord | None, record: CensusRecord, sites: Sequence[Site],
+    now: datetime,
+) -> None:
+    """File what failed in *previous* and *record* alike; every attempt runs, so open tickets resolve."""
+    rows, unfiled = rows_to_file(previous, record.dispatcher, inputs.tree, sites)
+    for item in unfiled:
+        say(f'{item.site}: not filed: {item.test}: {item.why}')
+    run = FilingRun(inputs.main_checkout, Instrument.CENSUS, record.census_id, now, load_area_map(inputs.main_checkout))
+    try:
+        filed = await filer(rows, FILING_CAP, FILING_INTERVAL_HOURS, run)
+    except (FilingInProgress, RunRecordUnreadable) as exc:
+        say(f'filing skipped: {exc}')
+        return
+    counts = ', '.join(f'{state}: {count}' for state, count in filed.counts().items())
+    say(f'filing of {len(rows)} rows: {counts}')
+    if filed.lookup_failure is not None:
+        say(f'the task server did not answer the key lookup: {filed.lookup_failure}')
 
 
 def say(line: str) -> None:
