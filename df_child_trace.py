@@ -96,6 +96,8 @@ _MISSING_ERRORS = frozenset({'ENOENT', 'ENOTDIR'})
 
 _LINE = re.compile(r'(\d+) (.*)')
 _RESUMED = re.compile(r'<\.\.\. ([a-z0-9_]+) resumed>(.*)')
+_PID_CHANGED = re.compile(r'(.*) <pid changed to (\d+) \.\.\.>')
+_SUPERSEDED = re.compile(r'\+\+\+ superseded by execve in pid (\d+) \+\+\+')
 _UNFINISHED = ' <unfinished ...>'
 _RESULT = re.compile(r'\s*= (-?\d+|\?|0x[0-9a-f]+)(?:<[^>]*>)?(?:\s+([A-Z][A-Z0-9_]*)(?: \(.*\))?)?\s*')
 _ESCAPE = re.compile(r'\\(x[0-9a-fA-F]{2}|[0-7]{1,3}|[\\"ntrvf])')
@@ -216,8 +218,11 @@ def parse_trace(data: bytes, root_cwd: PurePosixPath) -> ParsedTrace:
 
 def _joined(lines: list[str], pids: set[int], ended: set[int], unparsed: list[str]) -> Iterator[tuple[int, str, str]]:
     """Each complete call as (pid, call text, line), an unfinished call joined to its
-    resumption; exit and kill lines end their pid, signal lines are skipped."""
+    resumption. A thread's exec that changed its pid to its leader's is the leader's exec, and a
+    successful one, since only a successful exec changes a pid; its resumption is dropped, as
+    strace can print a bogus error there. Signal lines are skipped."""
     pending: dict[tuple[int, str], str] = {}
+    superseding: set[tuple[int, str]] = set()
     for line in lines:
         matched = _LINE.fullmatch(line)
         if matched is None:
@@ -227,16 +232,24 @@ def _joined(lines: list[str], pids: set[int], ended: set[int], unparsed: list[st
         pid, rest = int(matched.group(1)), matched.group(2)
         pids.add(pid)
         if rest.startswith('+++ '):
-            if rest.startswith(('+++ exited with ', '+++ killed by ')):
-                ended.add(pid)
+            ended.update(_ending(pid, rest))
             continue
         if rest.startswith('--- '):
+            continue
+        changed = _PID_CHANGED.fullmatch(rest)
+        if changed is not None:
+            leader, call = int(changed.group(2)), changed.group(1)
+            superseding.add((leader, _name_of(call)))
+            yield leader, call + ') = 0', line
             continue
         if rest.endswith(_UNFINISHED):
             pending[(pid, _name_of(rest))] = rest[:-len(_UNFINISHED)]
             continue
         resumed = _RESUMED.fullmatch(rest)
         if resumed is not None:
+            if (pid, resumed.group(1)) in superseding:
+                superseding.discard((pid, resumed.group(1)))
+                continue
             head = pending.pop((pid, resumed.group(1)), None)
             if head is None:
                 unparsed.append(line)
@@ -244,6 +257,15 @@ def _joined(lines: list[str], pids: set[int], ended: set[int], unparsed: list[st
             rest = head + resumed.group(2)
             line = f'{pid} {rest}'
         yield pid, rest, line
+
+
+def _ending(pid: int, event: str) -> tuple[int, ...]:
+    """The pids a +++ line ends: its own pid on an exit or a kill, and on a thread's exec the
+    thread whose pid its leader took over."""
+    if event.startswith(('+++ exited with ', '+++ killed by ')):
+        return (pid,)
+    superseded = _SUPERSEDED.fullmatch(event)
+    return () if superseded is None else (int(superseded.group(1)),)
 
 
 def _name_of(text: str) -> str:
@@ -798,16 +820,16 @@ def finish(
     child: StartedChild, *, deadline: float, clock: Callable[[], float] = time.monotonic,
     pause: Callable[[], object] | None = None,
 ) -> FinishedTrace:
-    """Waits until *child*'s trace is final or *clock* passes *deadline*. Final means the tracer's
-    lock is free, then the trace file is there and every pid in it has an exit or kill line: a
-    tracer killed early releases its lock with exits missing. Reads go through io.open_code, which
-    no interception wraps, and the default pause is an Event wait, not a sleep a cost-class raiser
-    charges."""
+    """Waits until *child*'s tracer is gone or *clock* passes *deadline*. Gone means its lock is
+    free over a trace file naming a pid, a file that will not change again: the trace is final
+    when every pid in it has ended, and not final otherwise, as when a tracer killed early
+    released its lock with exits missing. Reads go through io.open_code, which no interception
+    wraps, and the default pause is an Event wait, not a sleep a cost-class raiser charges."""
     wait = pause if pause is not None else _pause
     while True:
         parsed = _read_trace(child) if _lock_free(child.trace.lock) else None
-        if parsed is not None and parsed.pids and parsed.pids <= parsed.ended:
-            return FinishedTrace(ChildTrace.FINAL, parsed)
+        if parsed is not None and parsed.pids:
+            return FinishedTrace(ChildTrace.FINAL if parsed.pids <= parsed.ended else ChildTrace.NOT_FINAL, parsed)
         if clock() >= deadline:
             parsed = parsed if parsed is not None else _read_trace(child)
             return FinishedTrace(ChildTrace.MISSING if parsed is None else ChildTrace.NOT_FINAL, parsed)

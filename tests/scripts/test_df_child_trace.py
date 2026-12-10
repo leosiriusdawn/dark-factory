@@ -215,6 +215,21 @@ SHELL_KILLED = rb'''288830 execve("/bin/sh", ["/bin/sh", "-c", "kill -9 $$"], 0x
 '''
 
 
+#: `python3 -I -c` in /tmp/13320-amend: a thread, not the leader, calls os.execv('/bin/cat', ['cat',
+#: '/etc/hostname']), so the kernel gives the exec'ing thread the leader's pid. Under --seccomp-bpf
+#: strace 6.8 prints a bogus error on the leader's resumption; without it, ``= 0``.
+THREAD_EXEC = rb'''236975 execve("/usr/bin/python3", ["/usr/bin/python3", "-I", "-c", "..."], 0x7fff2fa627f0 /* 94 vars */) = 0
+236975 clone3({flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID, child_tid=0x772a9b9ff990, parent_tid=0x772a9b9ff990, exit_signal=0, stack=0x772a9b1ff000, stack_size=0x7fff80, tls=0x772a9b9ff6c0} => {parent_tid=[236993]}, 88) = 236993
+236993 execve("/bin/cat", ["cat", "/etc/hostname"], 0x7ffffc1b0fe0 /* 94 vars */ <pid changed to 236975 ...>
+236975 +++ superseded by execve in pid 236993 +++
+236975 <... execve resumed>)            = -1 (errno 18446744073709551595)
+236975 openat(AT_FDCWD</tmp/13320-amend>, "/etc/hostname", O_RDONLY) = 3</etc/hostname>
+236975 exit_group(0)                    = ?
+236975 +++ exited with 0 +++
+'''
+THREAD_EXEC_UNFILTERED = THREAD_EXEC.replace(b'= -1 (errno 18446744073709551595)', b'= 0')
+
+
 def _parsed(data: bytes) -> ParsedTrace:
     return parse_trace(data, REPO)
 
@@ -346,6 +361,15 @@ class TestProcesses:
 
         assert parsed.pids == frozenset({543630, 543877})
         assert parsed.ended == frozenset()
+
+    @pytest.mark.parametrize('trace', [THREAD_EXEC, THREAD_EXEC_UNFILTERED], ids=['seccomp-bpf', 'unfiltered'])
+    def test_a_threads_exec_ends_the_thread_and_runs_the_new_program_as_the_leader(self, trace: bytes) -> None:
+        parsed = _parsed(trace)
+
+        assert parsed.pids == parsed.ended == frozenset({236975, 236993})
+        assert (PathAccess(P('/bin/cat'), READ, True), '/usr/bin/python3') in parsed.accesses
+        assert (PathAccess(P('/etc/hostname'), READ, True), '/bin/cat') in parsed.accesses
+        assert parsed.unparsed == ()
 
 
 class TestUnreadable:
@@ -842,7 +866,7 @@ class TestFinish:
         assert finished.trace is ChildTrace.FINAL
         assert polling.pauses == 2
 
-    def test_a_free_lock_with_a_pid_that_never_ended_is_not_final(self, tmp_path: Path) -> None:
+    def test_a_free_lock_with_a_pid_that_never_ended_is_not_final_at_once(self, tmp_path: Path) -> None:
         cut = PYTHON_FORK.split(b'543877 exit_group(3)')[0]
         child = _started(tmp_path, cut)
         child.trace.lock.write_bytes(b'')
@@ -852,7 +876,17 @@ class TestFinish:
 
         assert finished.trace is ChildTrace.NOT_FINAL
         assert finished.parsed is not None and finished.parsed.pids - finished.parsed.ended == {543630, 543877}
-        assert polling.pauses == 2
+        assert polling.pauses == 0
+
+    def test_a_free_lock_over_a_threads_exec_is_final(self, tmp_path: Path) -> None:
+        child = _started(tmp_path, THREAD_EXEC)
+        child.trace.lock.write_bytes(b'')
+        polling = _Polling(pauses_allowed=5)
+
+        finished = _finished(child, polling)
+
+        assert finished.trace is ChildTrace.FINAL
+        assert polling.pauses == 0
 
     @pytest.mark.parametrize('lock_exists', [False, True], ids=['no-lock-file', 'lock-file'])
     def test_no_trace_file_is_missing(self, tmp_path: Path, lock_exists: bool) -> None:
