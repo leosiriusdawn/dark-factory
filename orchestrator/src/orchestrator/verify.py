@@ -186,7 +186,12 @@ from orchestrator.verify_command_resources import (
 from orchestrator.verify_event_channel import VerifyEventChannel, allocate_verify_event_log_off_loop
 from orchestrator.verify_preprovision_coalescer import PreprovisionCoalescer
 from orchestrator.verify_scope_registry import record_scope
-from orchestrator.verify_scope_systemd import SCOPE_KILL_ACTIONS, ScopeLiveness, classify_is_active
+from orchestrator.verify_scope_systemd import (
+    SCOPE_KILL_ACTIONS,
+    SYSTEMCTL_STDERR_TAIL_CHARS,
+    ScopeLiveness,
+    classify_is_active,
+)
 from orchestrator.verify_selection import FLOOR_SELECTOR, TaskSelectionRecord
 
 logger = logging.getLogger(__name__)
@@ -5963,7 +5968,6 @@ async def _kill_cgroup_scope(unit: str) -> None:
 
 _SCOPE_ENUMERATION_TIMEOUT_SECS = 30.0
 _SCOPE_PROBE_TIMEOUT_SECS = 10.0
-_SYSTEMCTL_STDERR_TAIL_CHARS = 300
 
 
 @dataclass(frozen=True)
@@ -5988,7 +5992,7 @@ class SystemctlOutcome:
         call = f"systemctl --user {' '.join(self.args)}"
         if self.error is not None:
             return f'{call}: {self.error}'
-        stderr = self.stderr.strip()[-_SYSTEMCTL_STDERR_TAIL_CHARS:]
+        stderr = self.stderr.strip()[-SYSTEMCTL_STDERR_TAIL_CHARS:]
         return f'{call}: rc={self.returncode} stderr={stderr!r}'
 
 

@@ -20,24 +20,23 @@ import json
 import logging
 import os
 import shutil
-import subprocess
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from types import MappingProxyType
 
 from shared.verify_scope_tag import parse_verify_scope_unit
 
-from orchestrator.verify_scope_systemd import SCOPE_KILL_ACTIONS, ScopeLiveness, classify_is_active
+from orchestrator.verify_scope_systemd import ScopeStopPass, StopOutcome
 
 logger = logging.getLogger(__name__)
 
 REGISTRY_DIR_NAME = '.verify_scope_runs'
 
-_SYSTEMCTL_TIMEOUT_SECS = 10.0
 _LOCK_RETRY_SECS = 0.1
 _OPEN_ATTEMPTS = 3
 
@@ -56,6 +55,21 @@ class StopCause(StrEnum):
     WATCHDOG = 'watchdog'
     DEAD_RUN = 'dead_run'
 
+    @property
+    def may_race_a_spawn(self) -> bool:
+        """Whether a leg may still be spawning a recorded unit while this pass runs.
+
+        A unit is recorded before its spawn registers it, so to such a pass an
+        inactive unit is not yet proof that it is gone.
+        """
+        return self is StopCause.WATCHDOG
+
+
+def _confirms_gone(outcome: StopOutcome, cause: StopCause) -> bool:
+    return outcome is StopOutcome.STOPPED or (
+        outcome is StopOutcome.ALREADY_GONE and not cause.may_race_a_spawn
+    )
+
 
 @dataclass(frozen=True)
 class ScopeStop:
@@ -70,52 +84,42 @@ class _RecordedScope:
     recorded_at: float
 
 
-def _systemctl(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ['systemctl', '--user', *args],
-        capture_output=True, text=True, errors='replace',
-        timeout=_SYSTEMCTL_TIMEOUT_SECS, check=False,
-    )
-
-
-def _scope_liveness(unit: str) -> ScopeLiveness:
-    try:
-        return classify_is_active(_systemctl('is-active', unit).stdout)
-    except (OSError, subprocess.SubprocessError):
-        return ScopeLiveness.UNKNOWN
-
-
-def _stop_scope(unit: str) -> bool:
-    """Kill and stop *unit*; True only once it is confirmed gone."""
-    for action in SCOPE_KILL_ACTIONS:
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            _systemctl(*action, unit)
-    return _scope_liveness(unit) is ScopeLiveness.GONE
+@dataclass(frozen=True)
+class _PassReport:
+    stopped: tuple[ScopeStop, ...]
+    outcomes: Mapping[str, StopOutcome]
 
 
 def _stop_recorded(
-    scopes: Iterable[_RecordedScope], project: str, cause: StopCause,
-) -> tuple[list[ScopeStop], list[str]]:
-    """Stop each recorded scope still running; return (stopped, survivors)."""
+    scopes: Iterable[_RecordedScope], project: str, cause: StopCause, stop_pass: ScopeStopPass,
+) -> _PassReport:
+    """Stop each recorded scope still running; one WARNING per scope it acted on."""
     stopped: list[ScopeStop] = []
-    survivors: list[str] = []
+    outcomes: dict[str, StopOutcome] = {}
     for scope in scopes:
-        if _scope_liveness(scope.unit) is ScopeLiveness.GONE:
-            continue
-        if not _stop_scope(scope.unit):
-            survivors.append(scope.unit)
-            logger.warning(
-                'Verify scope %s (project %s, cause %s) is STILL ACTIVE after kill and stop',
-                scope.unit, project, cause,
-            )
-            continue
-        stop = ScopeStop(scope.unit, max(0.0, time.time() - scope.recorded_at), project)
-        stopped.append(stop)
-        logger.warning(
-            'Stopped verify scope %s (age %.1fs, project %s, cause %s)',
-            stop.unit, stop.age_secs, project, cause,
-        )
-    return stopped, survivors
+        result = stop_pass.stop(scope.unit)
+        outcomes[scope.unit] = result.outcome
+        match result.outcome:
+            case StopOutcome.STOPPED:
+                stop = ScopeStop(scope.unit, max(0.0, time.time() - scope.recorded_at), project)
+                stopped.append(stop)
+                logger.warning(
+                    'Stopped verify scope %s (age %.1fs, project %s, cause %s)',
+                    stop.unit, stop.age_secs, project, cause,
+                )
+            case StopOutcome.SURVIVED:
+                logger.warning(
+                    'Verify scope %s (project %s, cause %s) is STILL ACTIVE after kill and stop',
+                    scope.unit, project, cause,
+                )
+            case StopOutcome.UNCONFIRMED:
+                logger.warning(
+                    'Verify scope %s (project %s, cause %s) could not be confirmed gone: %s',
+                    scope.unit, project, cause, result.detail,
+                )
+            case StopOutcome.ALREADY_GONE:
+                pass
+    return _PassReport(tuple(stopped), MappingProxyType(outcomes))
 
 
 def _append_line(fd: int, entry: dict[str, object]) -> None:
@@ -186,16 +190,24 @@ class ScopeRun:
                 )
 
     def stop_all(self, cause: StopCause) -> list[ScopeStop]:
-        """Stop every recorded scope not already attempted; safe from any thread."""
+        """Stop every recorded scope not already attempted; safe from any thread.
+
+        A unit that a pass racing a spawn found inactive is not attempted yet,
+        so the run-end pass probes it again.
+        """
         if shutil.which('systemctl') is None:
             return []
         with self._lock:
             pending = [s for s in self._recorded if s.unit not in self._attempted]
             self._attempted.update(s.unit for s in pending)
-        stopped, survivors = _stop_recorded(pending, self._project, cause)
+        report = _stop_recorded(pending, self._project, cause, ScopeStopPass())
         with self._lock:
-            self._gone.update(s.unit for s in pending if s.unit not in survivors)
-        return stopped
+            for unit, outcome in report.outcomes.items():
+                if _confirms_gone(outcome, cause):
+                    self._gone.add(unit)
+                elif outcome is StopOutcome.ALREADY_GONE:
+                    self._attempted.discard(unit)
+        return list(report.stopped)
 
     def close(self) -> list[ScopeStop]:
         """Stop what the run recorded and release the lock, dropping the record only
@@ -291,19 +303,21 @@ def _read_fd(fd: int) -> str:
     return b''.join(chunks).decode('utf-8', 'replace')
 
 
-def _reap_record(path: Path, deadline: float, clock: _SettleClock) -> list[ScopeStop]:
-    """Stop a dead run's scopes; drop its record only once none survives."""
+def _reap_record(
+    path: Path, deadline: float, clock: _SettleClock, stop_pass: ScopeStopPass,
+) -> list[ScopeStop]:
+    """Stop a dead run's scopes; drop its record only once each is confirmed gone."""
     fd = _lock_if_owner_dead(path, deadline, clock)
     if fd is None:
         return []
     try:
         record = _parse_record(path, _read_fd(fd))
-        stopped, survivors = _stop_recorded(
-            _verify_scopes_only(record, path), record.project, StopCause.DEAD_RUN,
+        report = _stop_recorded(
+            _verify_scopes_only(record, path), record.project, StopCause.DEAD_RUN, stop_pass,
         )
-        if not survivors:
+        if all(_confirms_gone(o, StopCause.DEAD_RUN) for o in report.outcomes.values()):
             path.unlink(missing_ok=True)
-        return stopped
+        return list(report.stopped)
     finally:
         os.close(fd)
 
@@ -332,16 +346,20 @@ def reap_dead_runs(
     until one deadline, *settle_secs* from now on *monotonic*, shared by the
     whole sweep, so a just-killed owner can finish releasing it; still busy
     then means a live run, which is left alone. Scopes no record names are
-    never touched.
+    never touched, nor is an entry that is not a regular file. The records
+    share one :class:`ScopeStopPass`.
     """
     if not directory.is_dir() or shutil.which('systemctl') is None:
         return []
     clock = _SettleClock(monotonic, sleep)
     deadline = monotonic() + settle_secs
+    stop_pass = ScopeStopPass()
     stopped: list[ScopeStop] = []
     for path in sorted(directory.iterdir()):
+        if not path.is_file():
+            continue
         if path.suffix == '.jsonl':
-            stopped.extend(_reap_record(path, deadline, clock))
+            stopped.extend(_reap_record(path, deadline, clock, stop_pass))
         elif path.name.startswith('.') and path.suffix == '.tmp':
             _remove_abandoned_tmp(path, clock)
     return stopped
@@ -361,8 +379,18 @@ def record_scope(unit: str) -> None:
 
 @contextlib.contextmanager
 def scope_run(directory: Path, *, project: str) -> Iterator[ScopeRun]:
-    """Sweep dead runs, then own a run whose scopes are stopped when the block exits."""
-    reap_dead_runs(directory)
+    """Sweep dead runs, then own a run whose scopes are stopped when the block exits.
+
+    The sweep is housekeeping for other runs: its failure is logged and never
+    keeps this run from starting.
+    """
+    try:
+        reap_dead_runs(directory)
+    except Exception as exc:
+        logger.warning(
+            'Dead-run sweep of verify scope records in %s failed (%r); starting this run anyway',
+            directory, exc,
+        )
     run = ScopeRun.open(directory, project=project)
     token = _bound_run.set(run)
     try:

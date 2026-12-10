@@ -9,6 +9,7 @@ so a stopped scope's reparented orphan really dies. Only the public API of
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import subprocess
@@ -56,11 +57,19 @@ def _kill_and_stop(unit: str) -> list[str]:
     return [f'--user kill --signal=SIGKILL {unit}', f'--user stop {unit}']
 
 
+def _launch_orphaned(unit: str, pidfile: Path) -> int:
+    launch_scope(unit, orphan_command(pidfile))
+    return read_pidfile(pidfile)
+
+
 def _start_orphaned_scope(run: ScopeRun, pidfile: Path) -> tuple[str, int]:
     unit = fresh_unit()
     run.record(unit)
-    launch_scope(unit, orphan_command(pidfile))
-    return unit, read_pidfile(pidfile)
+    return unit, _launch_orphaned(unit, pidfile)
+
+
+def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
 
 
 def _records(directory: Path) -> list[Path]:
@@ -167,6 +176,26 @@ class TestScopeRunLifecycle:
             kill_if_alive(first_orphan)
             kill_if_alive(second_orphan)
 
+    def test_a_scope_the_watchdog_saw_before_its_spawn_is_stopped_at_run_end(
+        self, tmp_path: Path, fake_scope_systemd: FakeScopeSystemd,
+    ):
+        directory = registry_dir(tmp_path / 'worktrees')
+        run = ScopeRun.open(directory, project='proj-a')
+        unit = fresh_unit()
+        run.record(unit)
+        orphan = None
+        try:
+            assert run.stop_all(StopCause.WATCHDOG) == []
+            orphan = _launch_orphaned(unit, tmp_path / 'orphan.pid')
+
+            stops = run.close()
+
+            assert [s.unit for s in stops] == [unit], 'run end did not re-probe the unit'
+            assert wait_pid_gone(orphan), f'orphan {orphan} outlived close()'
+            assert _records(directory) == []
+        finally:
+            kill_if_alive(orphan)
+
     def test_close_without_systemctl_returns_nothing_and_does_not_raise(
         self, tmp_path: Path, fake_scope_systemd: FakeScopeSystemd,
         monkeypatch: pytest.MonkeyPatch,
@@ -228,10 +257,10 @@ class TestScopeRunLifecycle:
 
             assert len(_records(directory)) == 1
             assert pid_running(orphan)
-            assert any(
-                unit in r.getMessage() and 'STILL ACTIVE' in r.getMessage()
-                for r in caplog.records if r.levelno == logging.WARNING
-            )
+            unconfirmed = [m for m in _warnings(caplog) if unit in m and 'could not be confirmed gone' in m]
+            assert unconfirmed, _warnings(caplog)
+            assert 'Failed to connect to bus' in unconfirmed[0], unconfirmed
+            assert not [m for m in _warnings(caplog) if 'STILL ACTIVE' in m]
 
             marker.unlink()
             stops = reap_dead_runs(directory)
@@ -241,6 +270,38 @@ class TestScopeRunLifecycle:
             assert _records(directory) == []
         finally:
             kill_if_alive(orphan)
+
+    def test_an_unreachable_user_bus_costs_one_call_per_pass_however_many_scopes(
+        self, tmp_path: Path, fake_scope_systemd: FakeScopeSystemd,
+    ):
+        directory = registry_dir(tmp_path / 'worktrees')
+        runs = [ScopeRun.open(directory, project=f'proj-{n}') for n in range(2)]
+        started: list[tuple[str, int]] = []
+        try:
+            for n, run in enumerate(runs):
+                for k in range(2):
+                    started.append(_start_orphaned_scope(run, tmp_path / f'orphan-{n}-{k}.pid'))
+            marker = fake_scope_systemd.mark_unreachable()
+
+            for run in runs:
+                assert run.close() == []
+            close_calls = len(calls(fake_scope_systemd))
+            assert reap_dead_runs(directory) == []
+            sweep_calls = len(calls(fake_scope_systemd)) - close_calls
+
+            assert (close_calls, sweep_calls) == (len(runs), 1), calls(fake_scope_systemd)
+            assert len(_records(directory)) == len(runs)
+            assert all(pid_running(orphan) for _, orphan in started)
+
+            marker.unlink()
+            stops = reap_dead_runs(directory)
+
+            assert sorted(s.unit for s in stops) == sorted(unit for unit, _ in started)
+            assert all(wait_pid_gone(orphan) for _, orphan in started)
+            assert _records(directory) == []
+        finally:
+            for _, orphan in started:
+                kill_if_alive(orphan)
 
 
 @dataclass(frozen=True)
@@ -403,10 +464,52 @@ class TestReapDeadRuns:
         assert reap_dead_runs(directory) == []
         assert not directory.exists()
 
+    def test_a_dead_record_stops_only_its_verify_scopes_and_skips_malformed_lines(
+        self, tmp_path: Path, fake_scope_systemd: FakeScopeSystemd,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        caplog.set_level(logging.WARNING, logger=_REGISTRY_LOGGER)
+        directory = registry_dir(tmp_path / 'worktrees')
+        directory.mkdir(parents=True)
+        unit = fresh_unit()
+        foreign = 'orchestrator-reify.service'
+        record = directory / 'hand-written.jsonl'
+        orphan = _launch_orphaned(unit, tmp_path / 'orphan.pid')
+        try:
+            record.write_text('\n'.join([
+                json.dumps({'project': 'proj-hand', 'pid': 1, 'opened_at': 0.0}),
+                json.dumps({'unit': unit, 'recorded_at': 0.0}),
+                json.dumps({'unit': foreign, 'recorded_at': 0.0}),
+                '{"unit": "df-verify-',
+            ]) + '\n')
 
-def _launch_orphaned(unit: str, pidfile: Path) -> int:
-    launch_scope(unit, orphan_command(pidfile))
-    return read_pidfile(pidfile)
+            stops = reap_dead_runs(directory)
+
+            assert [(s.unit, s.project) for s in stops] == [(unit, 'proj-hand')]
+            assert wait_pid_gone(orphan)
+            assert [c for c in calls(fake_scope_systemd) if foreign in c] == []
+            assert any(foreign in m and record.name in m for m in _warnings(caplog)), _warnings(caplog)
+            assert any(
+                'malformed line 4' in m and record.name in m for m in _warnings(caplog)
+            ), _warnings(caplog)
+            assert _records(directory) == []
+        finally:
+            kill_if_alive(orphan)
+
+    def test_a_directory_named_like_a_record_does_not_stop_the_sweep(
+        self, tmp_path: Path, fake_scope_systemd: FakeScopeSystemd, scope_owners: StartOwner,
+    ):
+        directory = registry_dir(tmp_path / 'worktrees')
+        owner = scope_owners(directory, 'proj-dead')
+        sigkill_owner(owner.process)
+        impostor = directory / '0.jsonl'
+        impostor.mkdir()
+
+        stops = reap_dead_runs(directory)
+
+        assert [s.unit for s in stops] == [owner.unit]
+        assert wait_pid_gone(owner.orphan)
+        assert impostor.is_dir()
 
 
 @pytest.mark.timeout(60)
@@ -507,3 +610,27 @@ class TestScopeRunBinding:
         assert live_alive_in_body, 'entering scope_run touched a live run'
         assert records_in_body == 2, "expected the live run's record and this run's own"
         assert _touched(fake_scope_systemd, live.unit) == []
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason='root lists a directory it has no read bit on')
+    def test_a_failing_dead_run_sweep_does_not_stop_the_run_from_starting(
+        self, tmp_path: Path, fake_scope_systemd: FakeScopeSystemd,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        caplog.set_level(logging.WARNING, logger=_REGISTRY_LOGGER)
+        directory = registry_dir(tmp_path / 'worktrees')
+        directory.mkdir(parents=True)
+        directory.chmod(0o300)
+        orphan = None
+        try:
+            with scope_run(directory, project='p'):
+                unit = fresh_unit()
+                record_scope(unit)
+                orphan = _launch_orphaned(unit, tmp_path / 'orphan.pid')
+
+            assert wait_pid_gone(orphan), f'orphan {orphan} outlived the run'
+            assert any(
+                str(directory) in m and 'PermissionError' in m for m in _warnings(caplog)
+            ), _warnings(caplog)
+        finally:
+            directory.chmod(0o700)
+            kill_if_alive(orphan)
