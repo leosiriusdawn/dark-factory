@@ -1,10 +1,11 @@
-"""What the test observer's two test files share to drive it in an in-process inner pytest
-session: test_df_test_observer.py (leaf O2) and test_df_test_observer_load.py (leaf O3) of
-plans/verify-result-cache-prd-a7-per-test.md. Importable by bare name through
-``tests/scripts/conftest.py``'s sys.path insert.
+"""What the test observer's test files share to drive it in an in-process inner pytest
+session: test_df_test_observer.py (leaf O2), test_df_test_observer_load.py (leaf O3) and
+test_df_test_observer_accesses.py (leaf O4) of plans/verify-result-cache-prd-a7-per-test.md.
+Importable by bare name through ``tests/scripts/conftest.py``'s sys.path insert.
 """
 from __future__ import annotations
 
+import subprocess
 from collections.abc import Collection
 from pathlib import Path
 from types import FrameType
@@ -13,24 +14,28 @@ import pytest
 
 import df_pytest_interception as interception
 import df_test_observer
-from df_test_observer import FunctionId, ItemTrace, LoadRecord, NotObserving, Observer
+from df_observation_file import FunctionId, LoadObservation, TestObservation
+from df_test_observer import NotObserving, Observer
 
 INI = '[pytest]\nasyncio_default_fixture_loop_scope = function\n'
-#: The file and process calls the observer must not make once armed (I14).
+#: The file and process calls the observer must not make during a test (I14).
 GUARDED_KINDS = (interception.Read, interception.Probe, interception.Stat, interception.Listing, interception.Spawn)
 
 
 class Collector:
     """Arms the observer in the inner session, keeps what it delivered by the session's end, and
-    records every file or process call a frame of the observer made after it was armed (I14)."""
+    records every file or process call a frame of the observer made during a test, from an
+    item's logstart to its logfinish: I14's scope, outside which the observer reads its layout
+    and writes its file."""
 
     def __init__(self, repo_root: Path) -> None:
         self.repo_root = repo_root
         self.started: Observer | NotObserving | None = None
-        self.items: dict[str, ItemTrace] = {}
-        self.loads: tuple[LoadRecord, ...] = ()
+        self.items: dict[str, TestObservation] = {}
+        self.loads: tuple[LoadObservation, ...] = ()
         self.observer_calls: list[interception.Call] = []
         self.registered: object = None
+        self._in_a_test = False
 
     def arm(self, config: pytest.Config) -> Observer | NotObserving:
         return df_test_observer.arm(config, self.repo_root)
@@ -45,7 +50,15 @@ class Collector:
             self.items = {item.nodeid: item for item in self.started.take()}
             self.loads = self.started.take_loads()
 
+    def pytest_runtest_logstart(self, nodeid: str, location: object) -> None:
+        self._in_a_test = True
+
+    def pytest_runtest_logfinish(self, nodeid: str, location: object) -> None:
+        self._in_a_test = False
+
     def _on_call(self, call: interception.Call, frame: FrameType | None) -> None:
+        if not self._in_a_test:
+            return
         while frame is not None:
             if frame.f_code.co_filename == df_test_observer.__file__:
                 self.observer_calls.append(call)
@@ -59,6 +72,13 @@ def prepare(pytester: pytest.Pytester) -> pytest.Pytester:
     pytester.syspathinsert()
     pytester.mkpydir('pkg')
     return pytester
+
+
+def track(inner: pytest.Pytester) -> None:
+    """Makes the inner tree a git repository with every file it holds added to its index, so the
+    observer's layout has a real tracked tree; called after the files are written."""
+    for command in (['git', 'init', '--quiet'], ['git', 'add', '--all']):
+        subprocess.run(command, cwd=inner.path, check=True, capture_output=True)
 
 
 def observe(inner: pytest.Pytester, passed: int, **files: str) -> Collector:
