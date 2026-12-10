@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -82,14 +83,22 @@ class _Repo:
         return lane_pass.pass_id
 
 
-@pytest.fixture
-def repo(tmp_path: Path) -> _Repo:
-    root = tmp_path / 'main'
+@pytest.fixture(scope='module')
+def _committed(tmp_path_factory: pytest.TempPathFactory) -> _Repo:
+    root = tmp_path_factory.mktemp('committed') / 'main'
     root.mkdir()
     _git(root, 'init', '--quiet')
     old = _commit(root, {'tests/scripts_other/test_y.py': 'def test_other(): pass\n'}, 'older')
     new = _commit(root, {HOST_TEST: 'def test_traced(): pass\n'}, 'newer')
     return _Repo(root, old, new)
+
+
+@pytest.fixture
+def repo(_committed: _Repo, tmp_path: Path) -> _Repo:
+    """A copy of the committed repository per test, so each writes its own run records."""
+    root = tmp_path / 'main'
+    shutil.copytree(_committed.root, root, symlinks=True)
+    return replace(_committed, root=root)
 
 
 Run = Callable[..., tuple[int | str | None, list[str]]]
