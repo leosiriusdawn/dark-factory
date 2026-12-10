@@ -2,7 +2,7 @@
 
 PRD ``plans/harness-supervision-prd.md`` §5.4 (TG-1..3; survey findings 2.4 +
 4.1, ground-truth half). ``TaskGroundTruth.derive_truth(tid)`` composes the
-task's DB row, its live in-memory/durable/plan.lock claimant signal, its git
+task's DB row, its live claimant from that row (or a legacy plan.lock), its git
 branch state, its worktree presence, its open escalations, and (for
 deterministic tasks) its deploy phase into one frozen ``TruthReport``. A
 single module-level ``_RECOVERY`` table then maps a ``TruthReport`` shape to
@@ -114,7 +114,6 @@ if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
 
     from orchestrator.git_ops import GitOps
-    from orchestrator.merge_deferred_recovery import LiveMergeRequests
     from orchestrator.scheduler import Scheduler
 
 logger = logging.getLogger(__name__)
@@ -187,8 +186,6 @@ class ClaimantSource(enum.StrEnum):
 
     DB = 'db'
     PLAN_LOCK = 'plan_lock'
-    IN_MEMORY = 'in_memory'
-    MERGE_REQUEST = 'merge_request'
 
 
 class RecoveryAction(enum.StrEnum):
@@ -237,7 +234,7 @@ class BranchState:
 
 @dataclass(frozen=True)
 class Claimant:
-    """A live claimant identity, folded from one of four liveness signals.
+    """A live claimant identity, folded from one of two liveness signals.
 
     ``run_id`` CONTRACT (task 3563) — normative, every source:
     it is either a FULL ``shared.task_claimant.compose_claimant_run_id``
@@ -262,10 +259,6 @@ class Claimant:
       one incarnation.  ``None`` when any component is missing or malformed:
       legacy locks written before 3563 carry no ``run_id``, and harness-less
       workflows have none to record.
-    * IN_MEMORY — always ``None``; the scheduler's held-set carries no
-      identity.
-    * MERGE_REQUEST — always ``None``; the in-flight registry carries no
-      claimant identity.
 
     Composing PARTIALLY would be worse than the bare session id this replaced:
     ``'/{session_id}/pid={pid}'`` carries the ``/pid=`` marker, so it PASSES
@@ -441,8 +434,10 @@ class TaskGroundTruth:
 
     Collaborators are injected so :meth:`derive_truth` stays unit-testable
     with lightweight fakes — no reach-ins into any collaborator's private
-    state (TG-3: ``scheduler.is_actively_held``/``is_dispatched`` are the
-    only Scheduler liveness surface consulted). ``MergeProvenance`` is
+    state. TG-3: no in-memory Scheduler liveness is consulted; the scheduler
+    is a collaborator for ``get_task`` only, and liveness is read from the row
+    the claimant lease (``claimant_lease.py::ClaimantLease``) keeps for every
+    hold. ``MergeProvenance`` is
     deliberately NOT injected — its own contract is a process-global façade
     (see ``landed_outbox.py``), consumed as such via ``MergeProvenance.lookup``.
     """
@@ -456,7 +451,6 @@ class TaskGroundTruth:
         *,
         now_fn: Callable[[], datetime] = _utc_now,
         heartbeat_ttl: timedelta = DEFAULT_CLAIMANT_HEARTBEAT_TTL,
-        merge_requests: LiveMergeRequests | None = None,
     ) -> None:
         self.git_ops = git_ops
         self.scheduler = scheduler
@@ -464,14 +458,13 @@ class TaskGroundTruth:
         self.worktree_resolver = worktree_resolver
         self.now_fn = now_fn
         self.heartbeat_ttl = heartbeat_ttl
-        self.merge_requests = merge_requests
 
     async def derive_truth(self, tid: str) -> TruthReport:
         """Compose a fresh :class:`TruthReport` for *tid* (PRD §5.4).
 
         TG-1: ``branch_state`` resolves journal-first — see
         :meth:`_resolve_branch_state`. TG-3: ``live_claimant`` folds the
-        in-memory/db/plan.lock liveness signals — see
+        db/plan.lock liveness signals — see
         :meth:`_resolve_live_claimant`. The task row is fetched exactly
         ONCE here and shared across ``db_status``, the db-claimant leg of
         ``live_claimant``, and ``deploy_phase`` — no second fetch. Likewise,
@@ -620,17 +613,13 @@ class TaskGroundTruth:
         return BranchState(BranchStateKind.GONE_NO_MARKER)
 
     def _resolve_live_claimant(self, tid: str, task: dict, worktree_path: Path) -> Claimant | None:
-        """Resolve *tid*'s live claimant (TG-3), folding four signals in
+        """Resolve *tid*'s live claimant (TG-3), folding two signals in
         priority order:
 
-        1. ``scheduler.is_actively_held(tid)`` — the in-memory public
-           accessor (task 2235).
-        1a. A merge request in flight for *tid* (``merge_requests``), which
-           outlives a dead submitter's stale db claimant (task 7277).
-        2. A fresh W2 db claimant: ``claimant_run_id`` present AND NOT
+        1. A fresh W2 db claimant: ``claimant_run_id`` present AND NOT
            ``shared.task_claimant.is_stranded_any_status`` against the
            injected ``now_fn``/``heartbeat_ttl``.
-        3. A live ``plan.lock`` (owner_pid alive AND ``locked_at`` within
+        2. A live ``plan.lock`` (owner_pid alive AND ``locked_at`` within
            ``heartbeat_ttl`` of ``now_fn()`` — see :func:`_lock_fresh`; the
            staleness cross-check guards against a PID-reuse false-live read,
            review finding) — consulted ONLY when the db claimant is
@@ -666,12 +655,6 @@ class TaskGroundTruth:
         own ``.task-meta/task-<tid>`` root beside *worktree_path* (see the
         comment on that leg below).
         """
-        if self.scheduler.is_actively_held(tid):
-            return Claimant(run_id=None, heartbeat_at=None, source=ClaimantSource.IN_MEMORY)
-
-        if self.merge_requests is not None and tid in self.merge_requests.task_ids_in_flight():
-            return Claimant(run_id=None, heartbeat_at=None, source=ClaimantSource.MERGE_REQUEST)
-
         claimant_run_id = task.get('claimant_run_id')
         if claimant_run_id and str(claimant_run_id).strip():
             if is_stranded_any_status(task, self.now_fn(), self.heartbeat_ttl):

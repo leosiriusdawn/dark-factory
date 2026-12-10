@@ -46,6 +46,7 @@ import pytest
 from _git_fixtures import seed_repo
 from shared.deploy_state import DeployPhase
 from shared.strand_conversion import StrandConverted
+from shared.task_claimant import compose_claimant_run_id
 from shared.task_statuses import TaskStatus
 
 from orchestrator.event_store import EventType
@@ -183,7 +184,7 @@ class TestConvertToBlockedTable:
         report = self._report(
             branch_state=_branch(kind),
             live_claimant=Claimant(
-                run_id='r', heartbeat_at=None, source=ClaimantSource.IN_MEMORY,
+                run_id=compose_claimant_run_id('r', 's', 1), heartbeat_at=None, source=ClaimantSource.DB,
             ),
             open_escalations=[PIN_REFS[1]],
         )

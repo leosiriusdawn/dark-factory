@@ -6016,7 +6016,6 @@ class Harness:
                 self._escalation_queue,
                 self._resolve_task_worktree,
                 heartbeat_ttl=DEFAULT_CLAIMANT_HEARTBEAT_TTL,
-                merge_requests=getattr(self, '_merge_inflight_registry', None),
             )
             self._ground_truth = existing
         return existing
@@ -6123,25 +6122,19 @@ class Harness:
         for tid, status in statuses.items():
             if status not in _RECONCILE_SWEEP_STATUSES:
                 continue
-            # task 2243, W10-θ2 step-12: the standalone `if mid_run and
-            # is_actively_held(tid): continue` race guard is retired —
-            # is_actively_held (dispatched / module-lock held / recent
-            # workflow-cancel stamp) is folded into recovery_for's
-            # report.live_claimant, and ANY live claimant collapses every
-            # _RECOVERY row to the LEAVE default (see
-            # _reconcile_one_stranded). is_actively_held is still consulted
-            # here (cheap, in-memory, no I/O) purely to decide whether the
-            # cancel-stamp prune below is safe right now — it no longer
-            # gates whether _reconcile_one_stranded runs at all.
+            # is_actively_held (cheap, in-memory, no I/O) decides only whether
+            # the cancel-stamp prune below is safe right now; it does not gate
+            # whether _reconcile_one_stranded runs.
             if mid_run and not self.scheduler.is_actively_held(tid):
                 # Grace window elapsed (or never set) — lazily prune so the
                 # dict stays bounded for tasks that exit terminal and are never
                 # re-dispatched (re-dispatch otherwise clears the stamp).
                 # Gated on is_actively_held being FALSE right now (not merely
                 # "reached this line") so a task still inside its cancel-grace
-                # window isn't pruned out from under recovery_for's own
-                # is_actively_held check a few lines down (which would read
-                # the cleared stamp and wrongly conclude no live claimant).
+                # window isn't pruned out from under the applier's own
+                # is_actively_held veto in _reconcile_one_stranded, nor from
+                # under the claimant lease, which holds the task's row while
+                # the grace lasts.
                 self.scheduler.clear_workflow_cancel(tid)
 
             try:
@@ -6650,9 +6643,9 @@ class Harness:
             the worktree must survive intact for the train-merge worker.
             Mirrors the open-L1 veto pattern — explicit early-return as
             belt-and-suspenders on top of the _RECONCILE_SWEEP_STATUSES filter.
-          - mid-run actively-held short-circuit (below): cheap pre-check for
-            a task recovery_for would classify LEAVE anyway (review
-            amendment, task 2243 W10-θ2 reviewer_comprehensive #1).
+          - mid-run actively-held short-circuit (below): this process's
+            veto over its own claims, taken before recovery_for is paid for
+            (review amendment, task 2243 W10-θ2 reviewer_comprehensive #1).
         """
         # PRD § 9.8 — train-parked tasks must never be reverted or have their
         # worktree cleaned up; the train-merge worker owns their lifecycle.
@@ -6665,24 +6658,18 @@ class Harness:
             )
             return None
 
-        # Cheap in-memory short-circuit (review amendment, task 2243 W10-θ2
-        # reviewer_comprehensive #1): mid-run, an actively-held task (the
-        # scheduler's own dispatched / module-lock-held / recent-cancel
-        # bookkeeping — the exact signal recovery_for folds into
-        # report.live_claimant) is GUARANTEED to classify LEAVE — no
-        # _RECOVERY row (task_ground_truth.py) has live_claimant=True, so any
-        # live claimant always falls through to the LEAVE default, and
-        # neither sweep-side upgrade above can apply once one is established
-        # (both require report.live_claimant is None). The deep
-        # `is_actively_held` re-check below (kept as defense-in-depth for
-        # mid_run=False and TOCTOU races) would reach the same conclusion —
-        # but only AFTER paying for get_task + recovery_for's derive_truth
-        # (a MergeProvenance lookup and, on a journal miss, up to two git
-        # subprocess calls). This sweep runs periodically over every
-        # in-progress/blocked task, so that cost would otherwise scale with
-        # the number of concurrently-running (i.e. normal, not stranded)
-        # tasks. Outcome-identical to letting recovery_for run — this only
-        # changes WHERE the check happens, not what it decides. The driver
+        # The process-local veto, early (review amendment, task 2243 W10-θ2
+        # reviewer_comprehensive #1): mid-run, a task the scheduler holds
+        # (dispatched / module-lock-held / recent-cancel) is left without
+        # paying for get_task + recovery_for's derive_truth (a
+        # MergeProvenance lookup and, on a journal miss, up to two git
+        # subprocess calls). recovery_for reads liveness from the row alone,
+        # and a hold reaches the row only once the claimant lease stamps it:
+        # a claim Scheduler._claim has taken is withheld from the lease until
+        # _confirm_claim, and the slot-start stamp follows, so a re-dispatched
+        # stranded row still carries its dead claimant in between. This veto,
+        # and BELT AND BRACES #2 below (which also covers mid_run=False and
+        # TOCTOU races), close that window. The driver
         # (_reconcile_stranded_in_progress) still calls this function
         # unconditionally for every candidate (task 2243 step-12 parity — no
         # driver-level continue reintroduced).
@@ -7259,7 +7246,7 @@ class Harness:
             #
             # Dispatch + dedup (task 2243, W10-θ2): action ==
             # RE_FILE_ESCALATION (recovery_for's row g) already means no live
-            # claimant (is_actively_held / db claimant / plan.lock) and no
+            # claimant on the row (or a legacy plan.lock) and no
             # escalation open at any level — both folded by the resolver in
             # place of the old in-sweep _escalation_events /
             # workflow_cancel_recent / get_by_task guards.  Once filed, the
@@ -7420,11 +7407,11 @@ class Harness:
             return None
 
         # BELT AND BRACES #2 — the scheduler's IN-MEMORY dispatch bookkeeping,
-        # which no `TruthReport` field carries.  task 2243, W10-θ2 step-12:
-        # is_actively_held folds dispatched / module-lock held / recent
-        # workflow-cancel — unambiguous, and not something the applier below
-        # independently re-derives (that was the now-deleted driver-level
-        # guard's job). Trust it directly rather than falling through.
+        # which no `TruthReport` field carries: the resolver reads liveness
+        # from the row alone.  is_actively_held folds dispatched / module-lock
+        # held / recent workflow-cancel.  It is this process's veto over its
+        # own claims, covering the window before the claimant lease stamps a
+        # just-taken claim onto the row (see the mid-run short-circuit above).
         if self.scheduler.is_actively_held(tid):
             return None
 
@@ -15205,7 +15192,7 @@ class Harness:
             # judges the FILER: promotion proceeds ONLY when the record lands in
             # `dead_l0`, i.e. when both identities are known and DIFFERENT.
             # Every unprovable case — an unstamped legacy record, an
-            # `is_actively_held`-only IN_MEMORY holder with no identity, a
+            # holder whose row carries no identity, a
             # non-`compose_claimant_run_id`-shaped value on either side — falls
             # to QUEUE_HANDOFF and therefore to today's deferral.  The chain
             # that decides this lives in `escalation/pins.py` (link 4) and is

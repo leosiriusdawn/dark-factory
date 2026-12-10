@@ -20,6 +20,8 @@ from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_v
 from _harness_store_paths import point_harness_stores_at
 from _landing_evidence_helpers import landing_reject_rows, stub_landing_commit_check
 from _orch_helpers import (
+    LIVE_CLAIMANT,
+    claimant_row,
     mock_lock_table,
     pydantic_spec,
     wire_clear_claim_then_set_status,
@@ -3621,13 +3623,12 @@ async def test_stranded_blocked_skips_when_active_workflow(
     harness.config.stranded_blocked_escalate_enabled = True
     harness.scheduler.get_statuses.return_value = ({'601': 'blocked'}, None)  # type: ignore[attr-defined]
     harness._escalation_events['601'] = asyncio.Event()
-    # Production dispatch ordering (task 2243, W10-θ2 design decision):
-    # acquire_next() adds the tid to scheduler._dispatched before
-    # _register_escalation_event runs, so is_actively_held is already True
-    # whenever _escalation_events holds an entry — mirror that here, since
-    # recovery_for's live_claimant (via is_actively_held) is now the signal
-    # that suppresses re-filing, not _escalation_events membership directly.
     harness.scheduler._dispatched.add('601')  # type: ignore[attr-defined]
+    # recovery_for reads liveness from the row alone: the claimant the
+    # workflow stamps at dispatch is what suppresses re-filing.
+    harness.scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
+        return_value=claimant_row('blocked', task_id='601', claimant=LIVE_CLAIMANT, heartbeat='fresh'),
+    )
 
     await harness._reconcile_one_stranded('601', 'blocked', mid_run=False)
 
@@ -3644,6 +3645,11 @@ async def test_stranded_blocked_skips_when_recently_cancelled(
     harness.config.stranded_blocked_escalate_enabled = True
     harness.scheduler.get_statuses.return_value = ({'601': 'blocked'}, None)  # type: ignore[attr-defined]
     harness._workflow_cancel_at['601'] = _time.monotonic()
+    # The claimant lease holds a cancel-grace task's row; recovery_for reads
+    # that row alone.
+    harness.scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
+        return_value=claimant_row('blocked', task_id='601', claimant=LIVE_CLAIMANT, heartbeat='fresh'),
+    )
 
     await harness._reconcile_one_stranded('601', 'blocked', mid_run=False)
 

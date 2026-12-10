@@ -161,7 +161,7 @@ async def _sweep_sees_a_live_claimant(scene: _Scene, tmp_path: Path) -> bool:
         setattr(git_ops, name, AsyncMock(return_value=None))
     truth = TaskGroundTruth(
         git_ops, scene.scheduler, None, lambda tid: tmp_path / 'worktrees' / tid,
-        now_fn=_now, merge_requests=scene.registry,
+        now_fn=_now,
     )
     report = await truth.derive_truth(TID)
     return report.live_claimant is not None
