@@ -12,9 +12,23 @@ import fcntl
 import os
 from pathlib import Path
 
+import pytest
+from _import_closure import SRC, modules_loaded_by_importing
+
 from fused_memory.services.orchestrator_detector import (
     is_orchestrator_live_for,
     is_orchestrator_lock_held,
+)
+
+pytestmark = pytest.mark.medium
+
+_ABOVE_UTILS = (
+    'fused_memory.services',
+    'fused_memory.middleware',
+    'fused_memory.reconciliation',
+    'fused_memory.recon_state',
+    'fused_memory.maintenance',
+    'fused_memory.server',
 )
 
 
@@ -61,3 +75,10 @@ def test_lock_naming_a_pid_no_pid_t_can_hold_reads_not_live(tmp_path):
     _lock_path(tmp_path).write_text('PID 100000000000000000000 started 2026-10-10T00:00:00+00:00\n')
 
     assert is_orchestrator_live_for(tmp_path) is False
+
+
+def test_the_detector_lives_in_utils_and_loads_nothing_above_it():
+    probe = modules_loaded_by_importing('fused_memory.utils.orchestrator_detector', _ABOVE_UTILS)
+
+    assert Path(probe.file).resolve() == SRC / 'fused_memory' / 'utils' / 'orchestrator_detector.py'
+    assert probe.loaded == ()
