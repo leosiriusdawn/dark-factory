@@ -617,6 +617,7 @@ async def run_end_to_end(
     usage_gate: InjectedGate = GATE_UNSET,
     store: ResultStore | None = None,
     profile: CellProfile | None = None,
+    worktree_path: Path | None = None,
 ) -> EvalResult:
     """Run ONE both-live end-to-end cell: the architect plans live and feeds the live implementer.
 
@@ -627,7 +628,9 @@ async def run_end_to_end(
     briefed in the replay frame. It persists into *store* (``None``:
     :meth:`ResultStore.packaged`). A caller running the cell under another
     profile — the shadow profile — passes it as *profile* (``None``: the
-    corpus profile).
+    corpus profile). *worktree_path* adopts a prepared worktree (its name is
+    the run id; ``None`` creates one), and the architect still plans live in
+    it: unlike :func:`run_eval`, a plan found there is never resumed.
     """
     cell_profile = profile or _corpus_profile()
     task = load_task(task_path)
@@ -642,7 +645,7 @@ async def run_end_to_end(
         endpoint_kind=impl_config.endpoint_kind,
         initial_plan=None,
         replay_framed=True,
-        worktree=None,
+        worktree=worktree_path,
         trial=trial,
         timeout_override=timeout_override,
         usage_gate=usage_gate,
