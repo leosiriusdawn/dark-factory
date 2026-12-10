@@ -39,8 +39,6 @@ class Collector:
         self._in_a_test = False
 
     def arm(self, config: pytest.Config) -> Observer | NotObserving:
-        if self.observations is None:
-            return df_test_observer.arm(config, self.repo_root)
         return df_test_observer.arm(config, self.repo_root, observations=self.observations)
 
     def pytest_configure(self, config: pytest.Config) -> None:
@@ -48,8 +46,9 @@ class Collector:
         config.add_cleanup(interception.listen(GUARDED_KINDS, self._on_call))
 
     def pytest_sessionfinish(self, session: pytest.Session) -> None:
+        """Takes nothing from an observer writing a file, which keeps what it delivered."""
         self.registered = session.config.pluginmanager.get_plugin(df_test_observer.PLUGIN_NAME)
-        if isinstance(self.started, Observer):
+        if isinstance(self.started, Observer) and self.observations is None:
             self.items = {item.nodeid: item for item in self.started.take()}
             self.loads = self.started.take_loads()
 

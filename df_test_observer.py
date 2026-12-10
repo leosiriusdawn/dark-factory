@@ -40,7 +40,7 @@ import tempfile
 import threading
 from collections.abc import Callable, Generator, Iterable, Mapping
 from dataclasses import dataclass, field
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from types import CodeType, FrameType, MappingProxyType
 from typing import Any, get_args
 
@@ -59,12 +59,15 @@ from df_access_classes import (
     classify,
 )
 from df_observation_file import (
+    FORMAT,
     DynamicImport,
     FixtureObservation,
     FixtureWork,
     FunctionId,
+    Header,
     LoadObservation,
     ModuleOwner,
+    ObservationWriter,
     ObservedAccess,
     Outcome,
     PackageOwner,
@@ -112,10 +115,12 @@ class NotObserving:
 
 def arm(
     config: pytest.Config, repo_root: str | os.PathLike[str], *, started: Observer | NotObserving | None = None,
+    observations: Path | None = None,
 ) -> Observer | NotObserving:
     """Attach *started* to *config*'s session until its cleanup, or, when it is None or another
     session already holds it, start an observer of first-party code under *repo_root* and attach
-    that. A NotObserving is returned unchanged; one this session cannot use is stopped."""
+    that. A NotObserving is returned unchanged; one this session cannot use is stopped. With
+    *observations*, the attached observer writes its worker's observation file there between tests."""
     attachable = started if isinstance(started, Observer) and started._attachable() else None
     if config.pluginmanager.has_plugin(PLUGIN_NAME):
         if attachable is not None:
@@ -125,7 +130,7 @@ def arm(
         return started
     observer = start(repo_root) if attachable is None else attachable
     if isinstance(observer, Observer):
-        observer._attach(config)
+        observer._attach(config, observations)
     return observer
 
 
@@ -182,6 +187,8 @@ class Observer:
         self._bound_ports: set[int] = set()
         self._layout: Layout | None = None
         self.layout_failure: str | None = None
+        self._observations: Path | None = None
+        self._writer: ObservationWriter | None = None
         self._loads = _Loads()
         self._stop_listening: Callable[[], None] | None = None
         self._arming = threading.RLock()
@@ -220,6 +227,7 @@ class Observer:
                 self._monitoring.register_callback(self._tool_id, event, None)
         finally:
             self._monitoring.free_tool_id(self._tool_id)
+            self._drain()
 
     def _start(self) -> None:
         """Take the tool id, set the callbacks, open the loads in progress on this thread and listen
@@ -240,8 +248,9 @@ class Observer:
     def _attachable(self) -> bool:
         return self._armed and not self._attached
 
-    def _attach(self, config: pytest.Config) -> None:
+    def _attach(self, config: pytest.Config, observations: Path | None) -> None:
         self._attached = True
+        self._observations = observations
         config.pluginmanager.register(self, PLUGIN_NAME)
         config.add_cleanup(self.stop)
 
@@ -401,6 +410,7 @@ class Observer:
         finally:
             self._item = self._current = None
             self._finished.append(self._freeze(open_item))
+            self._drain()
 
     @pytest.hookimpl(wrapper=True, tryfirst=True)
     def pytest_fixture_setup(
@@ -443,6 +453,28 @@ class Observer:
             self._layout = _session_layout(self._first_party.root, session.config)
         except Exception as exc:
             self.layout_failure = f'{type(exc).__name__}: {exc}'
+        if self._observations is not None:
+            header = Header(FORMAT, self._worker, self.loaded_before, self.layout_failure)
+            self._writer = ObservationWriter(self._observations, header)
+
+    def pytest_collection_finish(self, session: pytest.Session) -> None:
+        self._drain()
+
+    def _drain(self) -> None:
+        """With a directory, takes what finished since the last drain and appends it to the file;
+        called only between tests (I14). The first failure is one stderr line, after which what
+        finishes is still taken but no longer written; nothing reaches pytest (I20)."""
+        if self._observations is None:
+            return
+        records = (*self.take(), *self.take_loads())
+        writer = self._writer
+        if writer is None or not records:
+            return
+        try:
+            writer.append(records)
+        except OSError as exc:
+            self._writer = None
+            print(f'{PLUGIN_NAME}: observations not written: {_unwritten(writer, exc)}', file=sys.stderr)
 
     def _switch(self, window: _Window) -> None:
         """restart_events re-enables what every tool disabled, not only this one: a sys.monitoring
@@ -705,6 +737,12 @@ def _described(call: interception.Call) -> str:
             return f'{type(call).__name__.lower()} of {call.path!r}'
         case _:
             return repr(call)
+
+
+def _unwritten(writer: ObservationWriter, exc: OSError) -> str:
+    if isinstance(exc, FileExistsError):
+        return f"the directory already holds this worker's file {writer.path}"
+    return f'{type(exc).__name__}: {exc}'
 
 
 def _outcome(reports: Iterable[tuple[str, float]]) -> Outcome:
