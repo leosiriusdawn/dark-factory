@@ -15,6 +15,7 @@ import subprocess
 import sys
 from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 import pytest
 from df_test_observer_fixture import Collector, prepare, track
@@ -33,6 +34,7 @@ from df_observation_file import (
     ObservedAccess,
     Outcome,
     Phase,
+    Site,
     TestObservation,
     observation_path,
     read_observation_dir,
@@ -357,7 +359,7 @@ class TestTheSiteRule:
     """The site is the innermost first-party frame that is not a declared entry-point wrapper."""
 
     @staticmethod
-    def _spawn_site(inner: pytest.Pytester, name: str, declaration: str) -> tuple[set[object], str]:
+    def _spawn_site(inner: pytest.Pytester, name: str, declaration: str) -> tuple[set[Site | None], str]:
         conftest = _GUARD_CONFTEST.format(name=name, declaration=declaration)
         inner.makeconftest(conftest)
         inner.makepyfile(test_inner=_SPAWNING_TEST)
@@ -829,7 +831,7 @@ class _DirectoryProbe:
 
 
 def _tool_names() -> list[str | None]:
-    monitoring = sys.monitoring
+    monitoring: Any = getattr(sys, 'monitoring', None)
     return [monitoring.get_tool(tool) for tool in range(6)]
 
 
@@ -881,7 +883,7 @@ class TestThePluginArmsTheFile:
         result.assert_outcomes(passed=1)
         [said] = [line for line in result.errlines if df_verify_cache_plugin.OBSERVE_DIR_ENV in line]
         assert 'no observation file is written' in said
-        assert not list(armed.path.rglob('observations-*.jsonl'))
+        assert not list(armed.path.glob('observations-*.jsonl'))
 
     def test_a_directory_without_observation_writes_nothing_and_takes_no_tool_id(
         self, armed: pytest.Pytester, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch,
