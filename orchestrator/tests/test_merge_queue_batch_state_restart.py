@@ -13,21 +13,26 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _batch_state_scene import HoldingTreeVerifier, chain_items, deep_scene, red_with, task_request
 from _git_fixtures import README_SEED, seed_repo
 from _merge_intake_fixtures import INTAKE_GIT
 from _merge_lane_fakes import (
     FakeVerifier,
+    LaneRun,
+    ProcessEnd,
     RecordingEscalations,
     RestartScene,
     branch_merge_request,
     hangs_until,
+    killed,
     lane_scene_config,
     running_lane,
+    stopped,
 )
 
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane import MergeLane
+from orchestrator.merge_lane import MergeLane, MergeRequest
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
@@ -114,3 +119,64 @@ class TestSnapshot:
         assert entries
         for entry in entries:
             assert (entry['cleared'], entry['alone'], entry['in_scan']) == (False, False, False)
+
+
+_MEMBERS = ('S', 'F1', 'F2', 'F3')
+
+
+def _first_alone_verify(files: frozenset[str]) -> bool:
+    return files == {'F1.txt'}
+
+
+class TestAloneSurvivesARestart:
+    """The un-chained mark's restart row (task 11047), now over the journal: alone is restored at start."""
+
+    @pytest.mark.parametrize('end', [pytest.param(killed, id='killed'), pytest.param(stopped, id='stopped')])
+    async def test_a_red_batch_s_members_verify_alone_after_a_restart(
+        self, tmp_path: Path, end: ProcessEnd,
+    ) -> None:
+        """F3 is red, so S, F1, F2 and F3 are alone; the process ends, killed
+        or gracefully stopped, while F1 verifies alone. The restarted lane
+        recovers the four from the journal, shows them alone, and verifies
+        each alone although G1-G3 wait behind them, chainable."""
+        scene = deep_scene(tmp_path)
+        first: dict[str, MergeRequest] = {name: await task_request(scene, name) for name in _MEMBERS}
+        await _first_process_ends_while_verifying_alone(scene, first, end)
+        assert chain_items(scene, 'S') == [4]
+        verified_before = {name: len(chain_items(scene, name)) for name in _MEMBERS}
+
+        verifier = HoldingTreeVerifier(red_with('F3'), hold=lambda files: True)
+        lane, queue, recovered = await scene.restarted(
+            run_id='second', verifier=verifier, speculation_depth=1, remote_runners=[],
+        )
+        assert sorted(r.request_id for r in recovered) == sorted(r.request_id for r in first.values())
+        later = {name: await task_request(scene, name) for name in ('G1', 'G2', 'G3')}
+        async with running_lane(lane) as run:
+            for request in later.values():
+                queue.put_nowait(request)
+            await run.reaches(verifier.entered, label='the first verify after the restart')
+            alone = {entry['task_id']: entry['alone'] for entry in lane.snapshot()['entries']}
+            verifier.release.set()
+            statuses = {r.task_id: (await run.outcome(r)).status for r in [*recovered, *later.values()]}
+
+        assert {name: alone.get(name) for name in _MEMBERS} == dict.fromkeys(_MEMBERS, True)
+        assert statuses == {'S': 'done', 'F1': 'done', 'F2': 'done', 'F3': 'blocked', 'G1': 'done', 'G2': 'done', 'G3': 'done'}
+        for name in _MEMBERS:
+            assert chain_items(scene, name)[verified_before[name]:] == [1], name
+        assert [row['ok'] for row in _rebuilds(scene)] == [True, True]
+
+
+async def _first_process_ends_while_verifying_alone(
+    scene: RestartScene, requests: dict[str, MergeRequest], end: ProcessEnd,
+) -> None:
+    """Run a first lane until F1 verifies alone after the red batch, then *end* it."""
+    verifier = HoldingTreeVerifier(red_with('F3'), hold=_first_alone_verify)
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    lane = scene.lane(queue, run_id='first', verifier=verifier, speculation_depth=1, remote_runners=[])
+    run = asyncio.create_task(lane.run())
+    for request in requests.values():
+        queue.put_nowait(request)
+    try:
+        await LaneRun(run).reaches(verifier.entered, label='F1 verifying alone after the red batch')
+    finally:
+        await end(lane, run)

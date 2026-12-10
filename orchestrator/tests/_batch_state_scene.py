@@ -1,0 +1,182 @@
+"""The deep-chain lane scenes the merge lane's batch-state rows run in (task 11051).
+
+A scene is a ``RestartScene`` (one repo, one events db, one merge journal) whose
+config switches deep chains on and verifies every tree on the local host, so one
+verify runs at a time and the order of verdicts follows the order of requests.
+Verdicts are keyed on the verified tree's ``*.txt`` files (``TreeKeyedVerifier``),
+so a member is red because of its file. Everything is read through public
+seams: request futures, ``snapshot()``, ``lane.batch_state`` and the events db.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import dataclasses
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+from _git_fixtures import README_SEED, seed_repo
+from _merge_intake_fixtures import INTAKE_GIT
+from _merge_lane_fakes import (
+    LaneRun,
+    RestartScene,
+    TreeKeyedVerifier,
+    TreeTest,
+    TreeVerdict,
+    branch_merge_request,
+    fails,
+    lane_scene_config,
+    no_tree,
+    passes,
+    running_lane,
+    worktree_tree,
+)
+
+from orchestrator.config import DepthRow, MergeDeepConfig
+from orchestrator.event_store import EventType
+from orchestrator.git_ops import GitOps
+from orchestrator.merge_lane import MergeLane, MergeRequest
+from orchestrator.verify import VerifyResult
+
+__all__ = [
+    'HoldingTreeVerifier',
+    'Running',
+    'batch_rows',
+    'chain_items',
+    'deep_scene',
+    'first_call',
+    'first_verdict',
+    'observation_ids',
+    'red_with',
+    'running',
+    'task_request',
+]
+
+_EVERY_ROW = 100_000
+
+
+def deep_scene(tmp_path: Path, *, chain_cap: int = 4, **overrides: Any) -> RestartScene:
+    """A scene whose head chains up to *chain_cap* items, every verify on the local host."""
+    repo = seed_repo(tmp_path / 'repo', README_SEED)
+    deep = MergeDeepConfig(
+        chain_cap=chain_cap, chain_build_timeout_secs=300.0,
+        chain_reservation_timeout_secs=1e9, depth_table=[DepthRow(0.0, chain_cap)],
+    )
+    config = lane_scene_config(
+        repo, INTAKE_GIT, verify_host_policy='prefer_remote', verify_cross_check_remote_green=False,
+        merge_verify_min_free_disk_bytes=0, merge_deep=deep, **overrides,
+    )
+    assert config.merge_deep.model_dump() == deep.model_dump(), 'an operational yaml reached the scene config'
+    return RestartScene(
+        git_ops=GitOps(INTAKE_GIT, repo), config=config,
+        events_db=tmp_path / 'events.db', journal=tmp_path / 'merge_queue.json',
+    )
+
+
+async def task_request(scene: RestartScene, name: str, **fields: Any) -> MergeRequest:
+    """Task *name*'s request: a branch adding ``<name>.txt``, with any MergeRequest *fields* replaced."""
+    request = await branch_merge_request(scene.git_ops, scene.config, name, filename=f'{name}.txt')
+    return dataclasses.replace(request, **fields) if fields else request
+
+
+def red_with(*names: str) -> TreeVerdict:
+    """Red (a test failure) for any tree holding one of *names*' files; green otherwise."""
+    red_files = frozenset(f'{name}.txt' for name in names)
+
+    def verdict(files: frozenset[str]) -> VerifyResult:
+        if files & red_files:
+            return fails(category='test', summary=f'red: {sorted(files & red_files)}').result
+        return passes().result
+    return verdict
+
+
+class HoldingTreeVerifier(TreeKeyedVerifier):
+    """A ``TreeKeyedVerifier`` whose verify of a tree *hold* selects sets ``entered``
+    and waits for ``release`` first; a verify never released waits until it is cancelled."""
+
+    def __init__(self, verdict: TreeVerdict, *, hold: TreeTest, raising: TreeTest = no_tree) -> None:
+        super().__init__(verdict, raising=raising)
+        self.hold = hold
+        self.entered, self.release = asyncio.Event(), asyncio.Event()
+
+    async def run_scoped(
+        self, worktree: Path, config: Any, module_configs: list[Any],
+        task_files: list[str] | None = None, **options: Any,
+    ) -> VerifyResult:
+        if self.hold(worktree_tree(worktree)):
+            self.entered.set()
+            await self.release.wait()
+        return await super().run_scoped(worktree, config, module_configs, task_files, **options)
+
+
+@dataclasses.dataclass(frozen=True)
+class Running:
+    """A running lane and the queue it takes requests from."""
+
+    lane: MergeLane
+    queue: asyncio.Queue[Any]
+    run: LaneRun
+
+    def put(self, *requests: MergeRequest) -> None:
+        for request in requests:
+            self.queue.put_nowait(request)
+
+
+@contextlib.asynccontextmanager
+async def running(
+    scene: RestartScene, verifier: TreeKeyedVerifier, *, run_id: str = 'first',
+    speculation_depth: int = 1, **lane_kwargs: Any,
+) -> AsyncIterator[Running]:
+    """A first-process lane over *scene*, local host only, run for the block."""
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    lane = scene.lane(
+        queue, run_id=run_id, verifier=verifier, speculation_depth=speculation_depth,
+        remote_runners=[], **lane_kwargs,
+    )
+    async with running_lane(lane) as run:
+        yield Running(lane, queue, run)
+
+
+def _rows(scene: RestartScene, event_type: EventType) -> list[dict[str, Any]]:
+    return scene.events('reader').fetch_events_after([event_type], 0, _EVERY_ROW)
+
+
+def batch_rows(scene: RestartScene, change: str) -> list[dict[str, Any]]:
+    """The data of every ``merge_batch_state`` row of *change*, from every run, oldest first."""
+    return [row['data'] for row in _rows(scene, EventType.merge_batch_state) if row['data']['change'] == change]
+
+
+def chain_items(scene: RestartScene, task_id: str) -> list[int]:
+    """The ``chain_items`` of every verify *task_id* owned, from every run, in order."""
+    return [
+        row['data']['chain_items'] for row in _rows(scene, EventType.merge_verify)
+        if row['task_id'] == task_id
+    ]
+
+
+def observation_ids(scene: RestartScene, task_id: str) -> list[str]:
+    """The observation id of every verdict of a verify *task_id* owned, in order."""
+    return [
+        row['data']['observation_id'] for row in _rows(scene, EventType.merge_observation)
+        if row['task_id'] == task_id
+    ]
+
+
+def first_call(test: TreeTest) -> TreeTest:
+    """*test*, true at most once: for a fault that is transient, not caused by the tree."""
+    fired: list[bool] = []
+
+    def once(files: frozenset[str]) -> bool:
+        if fired or not test(files):
+            return False
+        fired.append(True)
+        return True
+    return once
+
+
+def first_verdict(first: VerifyResult, then: TreeVerdict) -> TreeVerdict:
+    """*first* for the first verify, *then* of the tree for every later one."""
+    taken = first_call(lambda files: True)
+    return lambda files: first if taken(files) else then(files)
+
