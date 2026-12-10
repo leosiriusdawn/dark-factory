@@ -13,13 +13,14 @@ import json
 import os
 import subprocess
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
 import fake_busctl
 import pytest
 import systemd_unit_environment as sue
 import verify_command_invariants as vci
+from shared.testing_own_time import run_on_own_time
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -32,6 +33,7 @@ UNIT = 'example.service'
 UNIT_PATH = '/fake/unit/0'
 MANAGER_PATH_VALUE = '/home/u/.local/bin:/usr/bin'
 START_MICROSECONDS = 1_700_000_000_000_000
+FAKE_BUSCTL_OWN_TIME_BUDGET_SECS = 10.0
 
 WriteWorld = Callable[[dict[str, object]], Path]
 SpawnLive = Callable[[dict[str, str]], int]
@@ -84,6 +86,10 @@ def _world(unit: dict[str, object], manager_path: str = MANAGER_PATH_VALUE) -> d
         'manager_environment': [f'PATH={manager_path}', 'LANG=C.UTF-8'],
         'units': {UNIT: {'path': UNIT_PATH, **unit}},
     }
+
+
+def _on_own_time(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    return run_on_own_time(argv, budget=FAKE_BUSCTL_OWN_TIME_BUDGET_SECS)
 
 
 def _variable_block(stdout: str, name: str) -> str:
@@ -451,6 +457,41 @@ def test_a_busctl_wedged_past_the_timeout_is_systemd_unanswered(
         sue.inspect_unit(UNIT, timeout_secs=0.5)
     assert 'timed out' in excinfo.value.detail
     assert '0.5' in excinfo.value.detail
+
+
+def test_an_injected_runner_answers_every_busctl_call(
+    busctl_world: WriteWorld,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    busctl_world(_world({'Environment': ['PATH=/pinned/bin'], 'MainPID': 0}))
+    fake_path = fake_busctl.install(tmp_path / 'runner-bin')
+    empty_bin = tmp_path / 'empty-bin'
+    empty_bin.mkdir()
+    monkeypatch.setenv('PATH', str(empty_bin))
+    seen: list[tuple[str, ...]] = []
+
+    def runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        seen.append(tuple(argv))
+        return _on_own_time([str(fake_path), *argv[1:]])
+
+    report = sue.inspect_unit(UNIT, run_busctl=runner).variable('PATH')
+    assert report.verdict is sue.Verdict.NOT_RUNNING
+
+    assert sue.main([UNIT], run_busctl=runner) == 0
+    assert 'NOT_RUNNING' in _variable_block(capsys.readouterr().out, 'PATH')
+    assert seen
+    assert all(argv[:3] == ('busctl', '--user', '--json=short') for argv in seen)
+
+
+def test_a_runner_that_gives_up_is_systemd_unanswered(busctl_world: WriteWorld) -> None:
+    busctl_world({**_world({}), 'hang_secs': 5})
+
+    with pytest.raises(sue.SystemdUnanswered) as excinfo:
+        sue.inspect_unit(UNIT, run_busctl=lambda argv: run_on_own_time(argv, budget=0.5))
+    assert isinstance(excinfo.value.__cause__, TimeoutError)
+    assert excinfo.value.detail == str(excinfo.value.__cause__)
 
 
 @pytest.mark.parametrize(
