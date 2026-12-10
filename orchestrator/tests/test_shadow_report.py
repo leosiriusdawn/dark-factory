@@ -11,6 +11,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
+import pytest_asyncio
 from _shadow_report_seed import (
     CANDIDATE,
     CONTRACTED_COLUMNS,
@@ -21,6 +22,7 @@ from _shadow_report_seed import (
     SeededProject,
     make_project,
     seed_cell,
+    seed_consequence_chain,
     seed_production_cost,
     seed_scored_cell,
     seed_two_lines,
@@ -391,7 +393,7 @@ class TestRenderText:
 _LINE_KEYS = {
     'shape', 'candidate', 'incumbent', 'cost_basis', 'pairs', 'unpaired', 'cap_excluded',
     'expired', 'failed', 'primary_outcome', 'candidate_cost', 'incumbent_cost',
-    'terminal_kind', 'tags', 'result_missing',
+    'terminal_kind', 'leg_one_ended', 'tags', 'result_missing',
 }
 _COST_KEYS = {'usd_per_usable', 'usd_imputed', 'credits_per_usable', 'cost_basis'}
 
@@ -453,3 +455,137 @@ class TestToDict:
             for row in table_rows(render_text(report))
         ]
         assert from_json == from_text
+
+
+async def _consequence_report(project: SeededProject, *, n_min: int = 12) -> ShadowReport:
+    return await read_shadow_report(
+        project.db_path,
+        project_id=PROJECT_ID,
+        shape=ShadowShape.ARCHITECT_CONSEQUENCE,
+        candidate=None,
+        n_min=n_min,
+    )
+
+
+class TestArchitectConsequence:
+    """Leg-2 pairs scored as implementer cells; the terminal_kind split over leg 1."""
+
+    @pytest_asyncio.fixture
+    async def seeded(self, project):
+        landed_usable = seed_consequence_chain(project, terminal_kind='planned')
+        landed_unusable = seed_consequence_chain(
+            project, terminal_kind='planned', leg_two_metrics={'tests_pass': False},
+        )
+        seed_consequence_chain(
+            project, terminal_kind='planned', leg_two_reference=ReferenceKind.NONE,
+        )
+        seed_consequence_chain(project, terminal_kind='already_done', with_leg_two=False)
+        seed_consequence_chain(
+            project, terminal_kind='already_done', with_leg_two=False,
+            candidate=OTHER_CANDIDATE,
+        )
+        for chain, spend in ((landed_usable, 4.0), (landed_unusable, 6.0)):
+            assert chain.leg_two is not None
+            await seed_production_cost(
+                project.db_path, PROJECT_ID, chain.leg_two.task_id, spend, _AFTER_OPEN,
+            )
+            await seed_production_cost(
+                project.db_path, PROJECT_ID, chain.leg_two.task_id, 100.0,
+                OPENED_AT - timedelta(hours=1),
+            )
+        return project
+
+    @pytest.mark.asyncio
+    async def test_one_line_per_candidate_keyed_with_the_consequence_shape(self, seeded):
+        report = await _consequence_report(seeded)
+
+        assert sorted(line.key.candidate for line in report.lines) == sorted(
+            [CANDIDATE, OTHER_CANDIDATE]
+        )
+        assert {line.key.shape for line in report.lines} == {ShadowShape.ARCHITECT_CONSEQUENCE}
+
+    @pytest.mark.asyncio
+    async def test_pairs_and_costs_come_from_leg_two_scored_as_an_implementer_cell(self, seeded):
+        line = _line(await _consequence_report(seeded), CANDIDATE)
+
+        assert (line.pairs, line.unpaired) == (2, 1)
+        assert (line.primary.n, line.primary.mean) == (2, -0.5)
+        assert line.incumbent_cost.usd_per_usable == 5.0
+
+    @pytest.mark.asyncio
+    async def test_the_terminal_kind_split_is_over_the_leg_one_population(self, seeded):
+        line = _line(await _consequence_report(seeded), CANDIDATE)
+
+        assert line.terminal_kinds == (('already_done', 1), ('planned', 3))
+
+    @pytest.mark.asyncio
+    async def test_a_decline_only_candidate_still_gets_an_underpowered_line(self, seeded):
+        line = _line(await _consequence_report(seeded), OTHER_CANDIDATE)
+
+        assert (line.pairs, line.unpaired) == (0, 0)
+        assert line.terminal_kinds == (('already_done', 1),)
+        assert LineTag.UNDERPOWERED in line.tags
+
+    @pytest.mark.asyncio
+    async def test_leg_one_cells_that_never_settled_are_counted_on_the_line(self, project):
+        failed, capped, expired = (
+            ShadowCellState.FAILED, ShadowCellState.CAP_EXCLUDED, ShadowCellState.EXPIRED,
+        )
+        for state in (failed, failed, capped, expired, ShadowCellState.RUNNING):
+            seed_cell(project.store, shape=ShadowShape.ARCHITECT, state=state)
+
+        report = await _consequence_report(project)
+
+        line = _line(report, CANDIDATE)
+        assert line.leg_one_ended == ((capped, 1), (expired, 1), (failed, 2))
+        assert (line.cap_excluded, line.expired, line.failed) == (0, 0, 0)
+        assert table_row(render_text(report), CANDIDATE)['terminal_kind'] == (
+            'leg1_cap_excluded:1,leg1_expired:1,leg1_failed:2'
+        )
+        [payload] = json.loads(json.dumps(report.to_dict()))['lines']
+        assert payload['leg_one_ended'] == {'cap_excluded': 1, 'expired': 1, 'failed': 2}
+
+    @pytest.mark.asyncio
+    async def test_an_unreadable_leg_one_result_is_missing_on_its_line(self, project):
+        chain = seed_consequence_chain(project, terminal_kind='planned')
+        assert chain.leg_one.result_path is not None
+        chain.leg_one.result_path.unlink()
+
+        report = await _consequence_report(project)
+
+        [gap] = _line(report, CANDIDATE).result_missing
+        assert gap.cell_id == chain.leg_one.cell_id
+        assert report.complete is False
+
+    @pytest.mark.asyncio
+    async def test_a_leg_two_whose_parent_is_no_architect_cell_is_refused_naming_both(
+        self, project,
+    ):
+        stranger = seed_scored_cell(project)
+        orphan = seed_scored_cell(
+            project,
+            shape=ShadowShape.ARCHITECT_CONSEQUENCE,
+            task_id=stranger.task_id,
+            parent_cell_id=stranger.cell_id,
+        )
+
+        with pytest.raises(ValueError) as excinfo:
+            await _consequence_report(project)
+
+        assert orphan.cell_id in str(excinfo.value)
+        assert stranger.cell_id in str(excinfo.value)
+
+    @pytest.mark.asyncio
+    async def test_the_text_and_json_forms_carry_the_consequence_line(self, seeded):
+        report = await _consequence_report(seeded)
+
+        row = table_row(render_text(report), CANDIDATE)
+        payload = json.loads(json.dumps(report.to_dict()))
+
+        assert row['shape'] == 'architect-consequence'
+        assert row['pairs'] == '2'
+        assert row['terminal_kind'] == 'already_done:1,planned:3'
+        assert payload['shape'] == 'architect-consequence'
+        [line] = [line for line in payload['lines'] if line['candidate'] == CANDIDATE]
+        assert line['terminal_kind'] == {'already_done': 1, 'planned': 3}
+        assert line['primary_outcome']['name'] == 'usable'

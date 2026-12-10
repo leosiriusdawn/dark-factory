@@ -34,7 +34,7 @@ from shared.task_statuses import TaskStatus
 from orchestrator.config import PsiAdmissionConfig, ShadowEvalConfig
 from orchestrator.evals.configs import CANDIDATE_ENDPOINT_PRICES, EvalConfig, get_config_by_name
 from orchestrator.evals.live_fixture import live_stratum
-from orchestrator.evals.metrics import EvalMetrics
+from orchestrator.evals.metrics import EvalMetrics, RoleUnderTest
 from orchestrator.evals.task_sampler import repo_of_project
 from orchestrator.event_store import EventStore, EventType, ShadowSkipReason
 from orchestrator.run_store import (
@@ -95,6 +95,7 @@ __all__ = [
     'runner_raised_reason',
     'sample_point',
     'sampled_in',
+    'shape_admits',
     'shape_enabled',
     'shapes_triggered_by',
     'storm_window_start',
@@ -219,6 +220,21 @@ def shape_enabled(shape: ShadowShape, enabled_shapes: frozenset[ShadowShape]) ->
     return shape in enabled_shapes
 
 
+# The role each shape puts under test; leg 2's implementer is the incumbent.
+# END_TO_END is absent, so it admits every role until task 5391 narrows it.
+_ROLE_UNDER_TEST: Mapping[ShadowShape, RoleUnderTest] = MappingProxyType({
+    ShadowShape.IMPLEMENTER: RoleUnderTest.IMPLEMENTER,
+    ShadowShape.ARCHITECT: RoleUnderTest.ARCHITECT,
+    ShadowShape.ARCHITECT_CONSEQUENCE: RoleUnderTest.ARCHITECT,
+})
+
+
+def shape_admits(shape: ShadowShape, role: RoleUnderTest) -> bool:
+    """Whether a candidate of *role* is measured by a *shape* cell."""
+    under_test = _ROLE_UNDER_TEST.get(shape)
+    return under_test is None or under_test is role
+
+
 def budget_exhausted(spent_usd: float, cap_usd: float) -> bool:
     """The daily USD cap rule, shared by the open gate and the storm guard."""
     return spent_usd >= cap_usd
@@ -248,6 +264,7 @@ class OpenInputs:
     held_cells: int
     max_concurrent: int
     host: HostVerdict
+    parent_cell_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -278,6 +295,9 @@ def _shape_disabled(inputs: OpenInputs) -> bool:
 
 
 def _sampled_out(inputs: OpenInputs) -> bool:
+    """A child cell was sampled with its parent; sampling it again would compound the rate."""
+    if inputs.parent_cell_id is not None:
+        return False
     point = sample_point(
         inputs.task_id, inputs.candidate, inputs.shape, inputs.stratum, inputs.seed,
     )
@@ -972,6 +992,12 @@ class ShadowCoordinator:
             candidate = await self._resolve(task_id, shape, name)
             if candidate is None:
                 return None
+            if not shape_admits(shape, candidate.role):
+                logger.debug(
+                    'shadow coordinator: %s is a %s candidate, so it opens no %s cell',
+                    name, candidate.role.value, shape.value,
+                )
+                return None
             return await self._open_cell(task, shape, candidate, plan=plan)
         except Exception:
             logger.exception(
@@ -1017,12 +1043,14 @@ class ShadowCoordinator:
         the coordinator is closing.
         """
         async with self._open_lock:
-            inputs = await asyncio.to_thread(self._open_inputs, task, shape, candidate)
+            inputs = await asyncio.to_thread(
+                self._open_inputs, task, shape, candidate, parent_cell_id,
+            )
             decision = decide_open(inputs)
             if decision.reason is not None:
                 await self._emit_skip(inputs.task_id, shape, candidate.name, decision.reason)
                 return None
-            cell = self._sampled_cell(inputs, candidate, parent_cell_id)
+            cell = self._sampled_cell(inputs, candidate)
             try:
                 await asyncio.to_thread(self._deps.store.insert_shadow_cell, cell)
             except sqlite3.IntegrityError:
@@ -1036,7 +1064,13 @@ class ShadowCoordinator:
             self._spawn(CellRequest(cell=cell, task=task, candidate=candidate, plan=plan))
         return cell.cell_id
 
-    def _open_inputs(self, task: dict, shape: ShadowShape, candidate: EvalConfig) -> OpenInputs:
+    def _open_inputs(
+        self,
+        task: dict,
+        shape: ShadowShape,
+        candidate: EvalConfig,
+        parent_cell_id: str | None = None,
+    ) -> OpenInputs:
         config, store, now = self._config, self._deps.store, self._deps.clock()
         task_id = _task_id_of(task)
         storm = store.get_shadow_storm(self.project_id)
@@ -1066,6 +1100,7 @@ class ShadowCoordinator:
             held_cells=len(store.find_shadow_cells(self._query(states=_HELD_STATES))),
             max_concurrent=config.max_concurrent,
             host=self._host(),
+            parent_cell_id=parent_cell_id,
         )
 
     def _query(self, **filters: Any) -> ShadowCellQuery:
@@ -1086,14 +1121,12 @@ class ShadowCoordinator:
             return HostVerdict.CLEAR
         return host_verdict(self._deps.read_host_sample(), cfg)
 
-    def _sampled_cell(
-        self, inputs: OpenInputs, candidate: EvalConfig, parent_cell_id: str | None,
-    ) -> ShadowCell:
+    def _sampled_cell(self, inputs: OpenInputs, candidate: EvalConfig) -> ShadowCell:
         now = self._deps.clock()
         assert inputs.base_sha is not None  # decide_open opened only with a base sha
         return ShadowCell(
             cell_id=uuid.uuid4().hex,
-            parent_cell_id=parent_cell_id,
+            parent_cell_id=inputs.parent_cell_id,
             project_id=self.project_id,
             task_id=inputs.task_id,
             shape=inputs.shape,
@@ -1187,6 +1220,13 @@ class ShadowCoordinator:
         if ShadowShape.ARCHITECT_CONSEQUENCE not in self._config.shapes:
             return
         if outcome.metrics is None or not consequence_leg_warranted(outcome.metrics):
+            return
+        if leg_one.cell.cost_basis.imputes_dollars:
+            logger.warning(
+                'shadow cell %s: no consequence leg 2 for a %s-basis architect (%s): leg 2 spends '
+                "the incumbent's metered dollars, which that line's cost basis would tag imputed",
+                leg_one.cell.cell_id, leg_one.cell.cost_basis.value, leg_one.candidate.name,
+            )
             return
         try:
             await self._open_cell(

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
@@ -46,6 +46,8 @@ _COLUMNS = (
 )
 # On a pair production landed, so production's side of the difference is usable.
 _PRODUCTION_USABLE_ON_A_PAIR = 1.0
+_UNSETTLED_ENDS = (ShadowCellState.CAP_EXCLUDED, ShadowCellState.EXPIRED, ShadowCellState.FAILED)
+_LEG_ONE_PREFIX = 'leg1_'
 
 
 class LineTag(StrEnum):
@@ -133,6 +135,31 @@ class _ScoredCell:
     terminal_kind: str
 
 
+_Reading = _ScoredCell | MissingResult
+_FindCells = Callable[[ShadowShape], Sequence[ShadowCell]]
+
+
+_EndCounts = tuple[tuple[ShadowCellState, int], ...]
+
+
+@dataclass(frozen=True)
+class _KindSplit:
+    """A line's terminal_kind counts, the population cells whose kind could not be read, and those that never settled.
+
+    ``leg_one_ended`` is a consequence line's leg-1 cells that ended without a
+    terminal kind; a line over its own cells counts those in its own columns.
+    """
+
+    counts: tuple[tuple[str, int], ...] = ()
+    missing: tuple[MissingResult, ...] = ()
+    leg_one_ended: _EndCounts = ()
+
+
+_KindSource = Callable[
+    [Sequence[ShadowCell], Mapping[str, _Reading], _FindCells], Mapping['LineKey', _KindSplit],
+]
+
+
 @dataclass(frozen=True)
 class ReportLine:
     key: LineKey
@@ -144,6 +171,7 @@ class ReportLine:
     candidate_cost: CostPerUsable
     incumbent_cost: CostPerUsable
     terminal_kinds: tuple[tuple[str, int], ...]
+    leg_one_ended: _EndCounts
     result_missing: tuple[MissingResult, ...]
     n_min: int
 
@@ -180,6 +208,7 @@ class ReportLine:
             'candidate_cost': self.candidate_cost.to_dict(),
             'incumbent_cost': self.incumbent_cost.to_dict(),
             'terminal_kind': dict(self.terminal_kinds),
+            'leg_one_ended': {state.value: count for state, count in self.leg_one_ended},
             'tags': [tag.value for tag in self.tags],
             'result_missing': [gap.to_dict() for gap in self.result_missing],
         }
@@ -215,6 +244,7 @@ class _ShapeRule:
     outcome_name: str
     needs_reference: bool
     usable: Callable[[EvalMetrics, ShadowReference], bool]
+    terminal_kinds: _KindSource
 
     def pairs(self, reference: ShadowReference) -> bool:
         return not self.needs_reference or reference.kind is ReferenceKind.LANDED
@@ -227,9 +257,81 @@ def _implementer_usable(metrics: EvalMetrics, reference: ShadowReference) -> boo
     return all(gate is True for gate in gates) and score.review_blocking_issues == 0
 
 
+def _own_terminal_kinds(
+    cells: Sequence[ShadowCell], readings: Mapping[str, _Reading], find: _FindCells,
+) -> dict[LineKey, _KindSplit]:
+    """Each line's split over its own readable settled cells."""
+    return {
+        key: _KindSplit(counts=_counted(
+            reading.terminal_kind
+            for cell in group
+            if isinstance(reading := readings.get(cell.cell_id), _ScoredCell)
+        ))
+        for key, group in _group_by_line(cells).items()
+    }
+
+
+def _leg_one_terminal_kinds(
+    cells: Sequence[ShadowCell], readings: Mapping[str, _Reading], find: _FindCells,
+) -> dict[LineKey, _KindSplit]:
+    """Each consequence line's split over its candidate's leg-1 architect cells.
+
+    Leg 2 runs only on a plan, so its own results would hide every decline;
+    the leg-1 population keeps a declining candidate in view (INV-11). A leg-1
+    cell that ended without settling has no terminal kind, so it is counted by
+    how it ended, keeping a candidate whose architect never finishes in view too.
+    """
+    leg_one = find(ShadowShape.ARCHITECT)
+    _require_parents(cells, {cell.cell_id for cell in leg_one})
+    kinds: defaultdict[LineKey, list[str]] = defaultdict(list)
+    missing: defaultdict[LineKey, list[MissingResult]] = defaultdict(list)
+    ended: defaultdict[LineKey, Counter[ShadowCellState]] = defaultdict(Counter)
+    for parent in leg_one:
+        key = replace(LineKey.of(parent), shape=ShadowShape.ARCHITECT_CONSEQUENCE)
+        found = kinds[key]
+        if parent.state in _UNSETTLED_ENDS:
+            ended[key][parent.state] += 1
+        if parent.state is not ShadowCellState.SETTLED:
+            continue
+        read = _read_terminal_kind(parent)
+        if isinstance(read, MissingResult):
+            missing[key].append(read)
+        else:
+            found.append(read)
+    return {
+        key: _KindSplit(
+            counts=_counted(found), missing=tuple(missing[key]), leg_one_ended=_ends(ended[key]),
+        )
+        for key, found in kinds.items()
+    }
+
+
+def _ends(states: Counter[ShadowCellState]) -> _EndCounts:
+    return tuple((state, states[state]) for state in _UNSETTLED_ENDS if states[state])
+
+
+def _require_parents(leg_two: Iterable[ShadowCell], leg_one_ids: set[str]) -> None:
+    for cell in leg_two:
+        if cell.parent_cell_id not in leg_one_ids:
+            raise ValueError(
+                f'consequence cell {cell.cell_id!r}: parent_cell_id {cell.parent_cell_id!r} '
+                f'names no architect cell of this project and candidate'
+            )
+
+
+def _counted(kinds: Iterable[str]) -> tuple[tuple[str, int], ...]:
+    return tuple(sorted(Counter(kinds).items()))
+
+
 _SHAPE_RULES: Mapping[ShadowShape, _ShapeRule] = MappingProxyType({
     ShadowShape.IMPLEMENTER: _ShapeRule(
         outcome_name='usable', needs_reference=True, usable=_implementer_usable,
+        terminal_kinds=_own_terminal_kinds,
+    ),
+    # Leg 2 is the incumbent implementer on the candidate's plan, scored as an implementer cell (C4).
+    ShadowShape.ARCHITECT_CONSEQUENCE: _ShapeRule(
+        outcome_name='usable', needs_reference=True, usable=_implementer_usable,
+        terminal_kinds=_leg_one_terminal_kinds,
     ),
 })
 
@@ -256,38 +358,61 @@ async def read_shadow_report(
     rule = _shape_rule(shape)
     if not db_path.is_file():
         raise RunsDbMissingError(db_path)
-    cells = RunStore(db_path).find_shadow_cells(
-        ShadowCellQuery(project_id, shape=shape, candidate=candidate)
-    )
+    store = RunStore(db_path)
+    query = ShadowCellQuery(project_id, shape=shape, candidate=candidate)
+    cells = store.find_shadow_cells(query)
     readings = {
         cell.cell_id: _read_settled_cell(cell, rule)
         for cell in cells
         if cell.state is ShadowCellState.SETTLED
     }
+    splits = rule.terminal_kinds(
+        cells, readings, lambda other: store.find_shadow_cells(replace(query, shape=other)),
+    )
     pairs = [r.cell for r in readings.values() if isinstance(r, _ScoredCell) and r.paired]
     production_costs = await _production_costs(db_path, project_id, pairs)
+    groups = _group_by_line(cells)
     lines = tuple(
-        _summarise_line(key, group, readings, production_costs, n_min)
-        for key, group in sorted(_group_by_line(cells).items())
+        _summarise_line(
+            key, groups.get(key, ()), readings, splits.get(key, _KindSplit()),
+            production_costs, n_min,
+        )
+        for key in sorted(groups.keys() | splits.keys())
     )
     return ShadowReport(project_id, db_path, shape, n_min, lines)
 
 
-def _read_settled_cell(cell: ShadowCell, rule: _ShapeRule) -> _ScoredCell | MissingResult:
+def _read_settled_cell(cell: ShadowCell, rule: _ShapeRule) -> _Reading:
     reference = _reference_of(cell)
-    if cell.result_path is None:
-        return MissingResult(cell.cell_id, cell.task_id, None, 'the row names no result_path')
-    try:
-        metrics, raw = _load_metrics(cell.result_path)
-    except ResultLoadError as e:
-        return MissingResult(cell.cell_id, cell.task_id, cell.result_path, e.detail)
-    kind = terminal_kind_of(raw)
+    loaded = _load_cell_result(cell)
+    if isinstance(loaded, MissingResult):
+        return loaded
+    metrics, raw = loaded
     return _ScoredCell(
         cell=cell,
         paired=rule.pairs(reference),
         usable=rule.usable(metrics, reference),
-        terminal_kind=UNMEASURED_KIND if kind is None else kind,
+        terminal_kind=_kind_of(raw),
     )
+
+
+def _read_terminal_kind(cell: ShadowCell) -> str | MissingResult:
+    loaded = _load_cell_result(cell)
+    return loaded if isinstance(loaded, MissingResult) else _kind_of(loaded[1])
+
+
+def _kind_of(raw: dict[str, Any]) -> str:
+    kind = terminal_kind_of(raw)
+    return UNMEASURED_KIND if kind is None else kind
+
+
+def _load_cell_result(cell: ShadowCell) -> tuple[EvalMetrics, dict[str, Any]] | MissingResult:
+    if cell.result_path is None:
+        return MissingResult(cell.cell_id, cell.task_id, None, 'the row names no result_path')
+    try:
+        return _load_metrics(cell.result_path)
+    except ResultLoadError as e:
+        return MissingResult(cell.cell_id, cell.task_id, cell.result_path, e.detail)
 
 
 def _reference_of(cell: ShadowCell) -> ShadowReference:
@@ -310,7 +435,13 @@ def _load_metrics(path: Path) -> tuple[EvalMetrics, dict[str, Any]]:
 async def _production_costs(
     db_path: Path, project_id: str, pairs: Sequence[ShadowCell],
 ) -> dict[str, float]:
-    """Production's spend on each pair's task after the cell opened, keyed by cell id."""
+    """Production's spend on each pair's task after the cell opened, keyed by cell id.
+
+    The window fits the implementer shape, which opens at production's
+    PLAN -> EXECUTE edge. A consequence leg 2 opens when its leg 1 finishes,
+    so on that line the figure can omit production's early implementer spend
+    or include its architect spend (ticket tkt_0RXZ8YE0BBTXKGRFYR5B6VAJ3C).
+    """
     if not pairs:
         return {}
     async with CostStore(db_path) as costs:
@@ -332,11 +463,12 @@ def _group_by_line(cells: Iterable[ShadowCell]) -> dict[LineKey, list[ShadowCell
 def _summarise_line(
     key: LineKey,
     cells: Sequence[ShadowCell],
-    readings: Mapping[str, _ScoredCell | MissingResult],
+    readings: Mapping[str, _Reading],
+    split: _KindSplit,
     production_costs: Mapping[str, float],
     n_min: int,
 ) -> ReportLine:
-    """One line from its cells, their settled readings and production's cost on each pair."""
+    """One line from its cells, their settled readings, its terminal_kind split and production's cost on each pair."""
     read = [readings[cell.cell_id] for cell in cells if cell.cell_id in readings]
     scored = [r for r in read if isinstance(r, _ScoredCell)]
     pairs = [r for r in scored if r.paired]
@@ -352,8 +484,9 @@ def _summarise_line(
         ),
         candidate_cost=_candidate_cost(key.cost_basis, pairs),
         incumbent_cost=_incumbent_cost([production_costs[p.cell.cell_id] for p in pairs]),
-        terminal_kinds=tuple(sorted(Counter(r.terminal_kind for r in scored).items())),
-        result_missing=tuple(r for r in read if isinstance(r, MissingResult)),
+        terminal_kinds=split.counts,
+        leg_one_ended=split.leg_one_ended,
+        result_missing=(*(r for r in read if isinstance(r, MissingResult)), *split.missing),
         n_min=n_min,
     )
 
@@ -416,7 +549,10 @@ def _row_cells(line: ReportLine) -> tuple[str, ...]:
         _dollars(line.incumbent_cost),
         _credits(line.candidate_cost),
         _credits(line.incumbent_cost),
-        _joined(f'{kind}:{count}' for kind, count in line.terminal_kinds),
+        _joined((
+            *(f'{kind}:{count}' for kind, count in line.terminal_kinds),
+            *(f'{_LEG_ONE_PREFIX}{state.value}:{count}' for state, count in line.leg_one_ended),
+        )),
         _joined(tag.value for tag in line.tags),
     )
 

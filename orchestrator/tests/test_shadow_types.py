@@ -231,5 +231,6 @@ class TestSingleCopy:
             verify_commands=default_verify_commands('df'),
             shape=ShadowShape.ARCHITECT,
             cell_id='01JCELL',
+            max_architect_turns=180,
         )
         assert fixture['id'] == 'shadow_5382_01JCELL'

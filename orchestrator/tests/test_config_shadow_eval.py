@@ -24,6 +24,8 @@ from orchestrator.config import (
     census_config_keys,
     load_config,
 )
+from orchestrator.evals.configs import get_config_by_name
+from orchestrator.evals.metrics import RoleUnderTest
 from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
 from orchestrator.shadow_types import ShadowShape
@@ -42,6 +44,7 @@ _FULL_BLOCK = {
     'cost_ratio_ceiling': 2.5,
     'n_min': 20,
     'seed': 7,
+    'consequence_implementer': 'implementer-fable52-high',
 }
 
 
@@ -61,6 +64,12 @@ class TestDefaults:
         assert cfg.cost_ratio_ceiling == 3.0
         assert cfg.n_min == 12
         assert cfg.seed == 0
+        assert cfg.consequence_implementer == 'implementer-opus-xhigh-control'
+
+    def test_the_default_consequence_implementer_names_an_implementer_config(self):
+        incumbent = get_config_by_name(ShadowEvalConfig().consequence_implementer)
+        assert incumbent is not None
+        assert incumbent.role is RoleUnderTest.IMPLEMENTER
 
     @pytest.mark.usefixtures('code_default_config')
     def test_orchestrator_config_carries_the_code_defaults(self):
@@ -84,6 +93,7 @@ class TestValidation:
             ({'candidates': ['']}, 'candidates'),
             ({'candidates': ['c'], 'end_to_end_candidates': ['ghost']}, 'ghost'),
             ({'candidates': ['c'], 'candidate_sample_rates': {'phantom': 0.5}}, 'phantom'),
+            ({'consequence_implementer': ''}, 'consequence_implementer'),
         ],
     )
     def test_out_of_contract_values_are_rejected(self, overrides, named):

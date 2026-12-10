@@ -527,6 +527,7 @@ async def run_architect_eval(
     usage_gate: InjectedGate = GATE_UNSET,
     store: ResultStore | None = None,
     deps: ArchitectEvalDeps | None = None,
+    profile: CellProfile | None = None,
 ) -> EvalResult:
     """Run ONE architect eval: invoke the architect live, score its plan, persist the cell.
 
@@ -539,13 +540,24 @@ async def run_architect_eval(
     :meth:`ResultStore.packaged` when neither is given). Rationale:
     docs/plan-scoring-and-judge.md, "The architect cell: invoke, classify,
     assemble (task 6737)".
+
+    The cell's config is built once, by *profile*'s builder (``None``: the
+    corpus profile), before a worktree is cut, so a builder's refusal stops
+    the cell before anything is spent; an unaddressable label is refused
+    before the builder runs. A plan-only cell runs no task gate, so
+    the profile's ``task_gate`` is unused.
     """
     if store is not None and deps is not None:
         raise ValueError(
             'run_architect_eval takes store= or deps=, not both: deps.store is '
             'where an injected deps persists the cell'
         )
+    cell_profile = profile or _corpus_profile()
     task = load_task(task_path)
+    _require_addressable(task['id'], config.name)
+    orch_config = cell_profile.orch_config_builder(
+        config, task, base_config, memory_endpoint=memory_endpoint,
+    )
     timeout_minutes = cell_timeout_minutes(task, timeout_override, ARCHITECT_CELL_TIMEOUT_MINUTES)
     deps = deps or ArchitectEvalDeps(store=store or ResultStore.packaged())
     label = cell_label(task, config)
@@ -553,9 +565,7 @@ async def run_architect_eval(
     start_ms = int(time.monotonic() * 1000)
     attempt = await invoke_architect(
         task, config, deps,
-        build_orch_config=lambda: build_eval_orch_config(
-            config, task, base_config, memory_endpoint=memory_endpoint,
-        ),
+        build_orch_config=lambda: orch_config,
         usage_gate=usage_gate,
         timeout_minutes=timeout_minutes,
     )
@@ -581,6 +591,15 @@ async def run_architect_eval(
     deps.store.save(result)
     log_architect_cell(label, scoring, metrics, wall_clock_ms)
     return result
+
+
+_UNASSIGNED_RUN_ID = 'unassigned'
+"""A well-formed run id standing in for the one a worktree has not yet been cut for."""
+
+
+def _require_addressable(task_id: str, label: str) -> None:
+    """Raise ValueError unless a cell of *task_id* labelled *label* would be addressable."""
+    CellName(task_id, label, _UNASSIGNED_RUN_ID)
 
 
 async def run_end_to_end(

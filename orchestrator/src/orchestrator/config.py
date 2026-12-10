@@ -4404,6 +4404,13 @@ class ShadowEvalConfig(BaseModel):
         default_factory=list,
         description='The candidates that also run end-to-end cells; each must be in candidates.',
     )
+    consequence_implementer: _CandidateName = Field(
+        default='implementer-opus-xhigh-control',
+        description=(
+            "The EvalConfig name of the incumbent implementer that executes a candidate "
+            "architect's plan in consequence leg 2, resolved by name when the leg runs."
+        ),
+    )
     max_concurrent: int = Field(default=1, ge=1, description='Cells running at once.')
     daily_budget_usd: float = Field(
         default=50.0,

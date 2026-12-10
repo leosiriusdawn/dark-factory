@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -27,12 +28,25 @@ from orchestrator import shadow_wiring
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import ModelsConfig, OrchestratorConfig, ShadowEvalConfig
 from orchestrator.evals.configs import EvalConfig
-from orchestrator.evals.shadow_runner import ImplementerShadowRunner
+from orchestrator.evals.shadow_architect_runner import ArchitectShadowRunner
+from orchestrator.evals.shadow_cell import ShapeNotWired
+from orchestrator.evals.shadow_runner import (
+    ConsequenceShadowRunner,
+    ImplementerShadowRunner,
+)
 from orchestrator.event_store import EventStore, ShadowSkipReason
 from orchestrator.git_ops import GitOps
-from orchestrator.run_store import RunStore
-from orchestrator.shadow_eval import ShadowCoordinator, StormTrip
-from orchestrator.shadow_types import ShadowShape, ShadowStormCause
+from orchestrator.run_store import RunStore, ShadowCell
+from orchestrator.shadow_eval import (
+    CellRequest,
+    CellRunOutcome,
+    RunEnd,
+    ShadowCoordinator,
+    ShadowCoordinatorDeps,
+    ShadowRunner,
+    StormTrip,
+)
+from orchestrator.shadow_types import CostBasis, ShadowCellState, ShadowShape, ShadowStormCause
 from orchestrator.shadow_wiring import (
     build_shadow_coordinator,
     incumbent_names,
@@ -208,6 +222,89 @@ class TestBuild:
         assert built is not None
         assert len(built_with) == 1
         assert built_with[0]['usage_gate'] is gate
+
+
+_OPENED_AT = datetime(2026, 12, 8, tzinfo=UTC)
+_ROUTED = {
+    ShadowShape.IMPLEMENTER: ImplementerShadowRunner,
+    ShadowShape.ARCHITECT: ArchitectShadowRunner,
+    ShadowShape.ARCHITECT_CONSEQUENCE: ConsequenceShadowRunner,
+}
+
+
+def _request(shape: ShadowShape) -> CellRequest:
+    candidate = EvalConfig('probe', 'claude', 'sonnet', 'high')
+    cell = ShadowCell(
+        cell_id=f'cell-{shape.value}', project_id=_PROJECT, task_id=_TASK, shape=shape,
+        candidate=candidate.name, incumbent='opus', stratum=('df', 'small', 'feature'),
+        base_sha='a' * 40, state=ShadowCellState.OPENED, cost_basis=CostBasis.METERED,
+        configured_model=candidate.model, opened_at=_OPENED_AT,
+        settle_deadline=_OPENED_AT + timedelta(hours=48),
+    )
+    return CellRequest(cell=cell, task={'id': _TASK}, candidate=candidate)
+
+
+def _recording(runner: type, calls: list[tuple[str, str, ShadowShape]]) -> type:
+    """*runner* with every effect replaced by a record of which runner was asked to do what."""
+
+    class Recording(runner):
+        async def prepare(self, request: CellRequest) -> Path:
+            calls.append((runner.__name__, 'prepare', request.cell.shape))
+            return Path('/eval') / request.cell.cell_id
+
+        async def run(self, request: CellRequest, worktree: Path) -> CellRunOutcome:
+            calls.append((runner.__name__, 'run', request.cell.shape))
+            return CellRunOutcome(end=RunEnd.USAGE_CAP)
+
+        async def release(self, request: CellRequest, worktree: Path) -> None:
+            calls.append((runner.__name__, 'release', request.cell.shape))
+
+    return Recording
+
+
+@pytest.mark.asyncio
+class TestRunnerDispatch:
+    @pytest.fixture
+    def calls(self) -> list[tuple[str, str, ShadowShape]]:
+        return []
+
+    @pytest.fixture
+    def bound(self, tmp_path, run_store, event_store, costs, monkeypatch, calls) -> list[ShadowRunner]:
+        """The runner each coordinator build binds, its three shape runners recording."""
+        for runner in _ROUTED.values():
+            monkeypatch.setattr(shadow_wiring, runner.__name__, _recording(runner, calls))
+        runners: list[ShadowRunner] = []
+
+        def capture(**fields: Any) -> ShadowCoordinatorDeps:
+            runners.append(fields['runner'])
+            return ShadowCoordinatorDeps(**fields)
+
+        monkeypatch.setattr(shadow_wiring, 'ShadowCoordinatorDeps', capture)
+        built = _build(_config(tmp_path), run_store=run_store, event_store=event_store, cost_store=costs)
+        assert built is not None
+        return runners
+
+    @pytest.mark.parametrize('shape', list(_ROUTED))
+    async def test_each_wired_shape_is_prepared_run_and_released_by_its_own_runner(
+        self, bound, calls, shape,
+    ):
+        [runner] = bound
+        request = _request(shape)
+
+        worktree = await runner.prepare(request)
+        await runner.run(request, worktree)
+        await runner.release(request, worktree)
+
+        name = _ROUTED[shape].__name__
+        assert calls == [(name, 'prepare', shape), (name, 'run', shape), (name, 'release', shape)]
+
+    async def test_the_end_to_end_shape_is_not_wired(self, bound, calls):
+        [runner] = bound
+
+        with pytest.raises(ShapeNotWired, match=ShadowShape.END_TO_END.value):
+            await runner.prepare(_request(ShadowShape.END_TO_END))
+
+        assert calls == []
 
 
 class TestIncumbentNames:

@@ -3,6 +3,9 @@
 ``shadow_eval.py`` owns every shadow policy. This module only binds the
 coordinator's dependencies to the run it lives in:
 - the run's stores;
+- one runner per wired shape behind ``ShadowRunnerByShape``: the implementer
+  shape, consequence leg 1 (the architect shape) and consequence leg 2, all
+  writing results to one store; the end-to-end shape is unbound until task 5391;
 - the scheduler's live task read;
 - the harness's own usage gate, borrowed so a cell waits out a cap exactly as
   production does;
@@ -11,7 +14,7 @@ coordinator's dependencies to the run it lives in:
 - the isolation probe, the host pressure sample and the escalation queue.
 
 Imports point downward only; nothing here imports the harness.
-Design: ``plans/live-shadow-eval-prd.md`` (task 5388).
+Design: ``plans/live-shadow-eval-prd.md`` (tasks 5388 and 5390).
 """
 
 from __future__ import annotations
@@ -20,7 +23,8 @@ import asyncio
 import functools
 import json
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
@@ -31,10 +35,22 @@ from shared.task_read import TaskRead
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.evals.results import ResultStore
+from orchestrator.evals.shadow_architect_runner import ArchitectShadowRunner
+from orchestrator.evals.shadow_cell import ShapeNotWired
 from orchestrator.evals.shadow_isolation import shadow_isolation_available
-from orchestrator.evals.shadow_runner import ImplementerShadowRunner
+from orchestrator.evals.shadow_runner import (
+    ConsequenceShadowRunner,
+    ImplementerShadowRunner,
+)
 from orchestrator.sentinel_l1 import SentinelL1, file_sentinel_l1
-from orchestrator.shadow_eval import ShadowCoordinator, ShadowCoordinatorDeps, StormTrip
+from orchestrator.shadow_eval import (
+    CellRequest,
+    CellRunOutcome,
+    ShadowCoordinator,
+    ShadowCoordinatorDeps,
+    ShadowRunner,
+    StormTrip,
+)
 from orchestrator.shadow_types import ShadowShape
 
 if TYPE_CHECKING:
@@ -52,6 +68,7 @@ logger = logging.getLogger(__name__)
 __all__ = [
     'SHADOW_RESULTS_DIR',
     'SHADOW_SETTLE_INTERVAL_SECS',
+    'ShadowRunnerByShape',
     'TaskRecordSource',
     'build_shadow_coordinator',
     'incumbent_names',
@@ -70,6 +87,39 @@ class TaskRecordSource(Protocol):
     """The scheduler's read of a task's live record."""
 
     async def read_task(self, task_id: str, /) -> TaskRead: ...
+
+
+@dataclass(frozen=True)
+class ShadowRunnerByShape:
+    """The coordinator's one runner: each cell is prepared, run and released by its shape's runner."""
+
+    runners: Mapping[ShadowShape, ShadowRunner]
+
+    def _for(self, request: CellRequest) -> ShadowRunner:
+        runner = self.runners.get(request.cell.shape)
+        if runner is None:
+            raise ShapeNotWired(type(self).__name__, self.runners.keys(), request.cell.shape)
+        return runner
+
+    async def prepare(self, request: CellRequest) -> Path:
+        return await self._for(request).prepare(request)
+
+    async def run(self, request: CellRequest, worktree: Path) -> CellRunOutcome:
+        return await self._for(request).run(request, worktree)
+
+    async def release(self, request: CellRequest, worktree: Path) -> None:
+        await self._for(request).release(request, worktree)
+
+
+def _shape_runners(config: OrchestratorConfig, usage_gate: UsageGate | None) -> ShadowRunnerByShape:
+    results = ResultStore(Path(config.project_root) / SHADOW_RESULTS_DIR)
+    return ShadowRunnerByShape({
+        ShadowShape.IMPLEMENTER: ImplementerShadowRunner(config, usage_gate=usage_gate, results=results),
+        ShadowShape.ARCHITECT: ArchitectShadowRunner(config, usage_gate=usage_gate, results=results),
+        ShadowShape.ARCHITECT_CONSEQUENCE: ConsequenceShadowRunner(
+            config, usage_gate=usage_gate, results=results,
+        ),
+    })
 
 
 def incumbent_names(config: OrchestratorConfig) -> dict[ShadowShape, str]:
@@ -154,11 +204,7 @@ def build_shadow_coordinator(
         store=run_store,
         events=event_store,
         costs=cost_store,
-        runner=ImplementerShadowRunner(
-            config,
-            usage_gate=usage_gate,
-            results=ResultStore(Path(config.project_root) / SHADOW_RESULTS_DIR),
-        ),
+        runner=_shape_runners(config, usage_gate),
         escalate=storm_escalator(escalation_queue, project_id),
         clock=_utc_now,
         isolation=functools.partial(shadow_isolation_available, config),
