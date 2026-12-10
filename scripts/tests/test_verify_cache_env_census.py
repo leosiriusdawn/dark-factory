@@ -43,7 +43,9 @@ from orchestrator.verify_cache.observation_store import (
 
 from df_test_environment import EMPTY_HOME_ENV, TEMP_WORKDIR_ENV
 
-WD = census.Variable.WORKING_DIRECTORY
+pytestmark = pytest.mark.whole_tree_guard
+
+WD =census.Variable.WORKING_DIRECTORY
 HG = census.Variable.HOME_AND_GIT
 HEAD = 'a' * 40
 T0 = datetime(2026, 12, 1, 6, 0, tzinfo=UTC)
