@@ -2,15 +2,89 @@
 working directory (plans/verify-result-cache-prd-a7-per-test.md A7.7, leaf W1).
 
 The switch and the working-directory context manager are pure seams tested here directly.
+The plugin that applies the directory to every test is driven through nested pytest
+sessions, which are ``large``: a nested session is a toolchain spawn.
 """
 from __future__ import annotations
 
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import pytest
+from nested_pytest_session import run_nested_pytest
+
+from df_test_environment import TEMP_WORKDIR_ENV, temp_workdir, temp_workdir_requested
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+_RECORDER = """\
+import json
 import os
 from pathlib import Path
 
-import pytest
+RECORDS = Path(__file__).resolve().parent / 'records.jsonl'
 
-from df_test_environment import TEMP_WORKDIR_ENV, temp_workdir, temp_workdir_requested
+
+def record(**event):
+    with RECORDS.open('a') as stream:
+        stream.write(json.dumps(event) + '\\n')
+"""
+
+#: The recording fixture is registered at conftest import, ahead of anything pytest_configure registers.
+_CONFTEST = (
+    'import sys\n'
+    'from pathlib import Path\n'
+    '\n'
+    'import pytest\n'
+    '\n'
+    'sys.path.insert(0, str(Path(__file__).resolve().parent))\n'
+    '\n'
+    'import df_test_environment\n'
+    f'{_RECORDER}'
+    '\n'
+    '\n'
+    '@pytest.fixture(autouse=True)\n'
+    'def _record_fixture_cwd(request):\n'
+    "    record(event='setup', test=request.node.name, cwd=os.getcwd())\n"
+    '    yield\n'
+    "    record(event='teardown', test=request.node.name, cwd=os.getcwd())\n"
+    '\n'
+    '\n'
+    'def pytest_sessionfinish(session):\n'
+    "    record(event='sessionfinish', cwd=os.getcwd())\n"
+    '\n'
+    '\n'
+    'def pytest_configure(config):\n'
+    '    df_test_environment.arm_test_environment(config)\n'
+)
+
+_PROBE = _RECORDER + """\
+
+
+def _record_body(name, tmp_path_factory):
+    basetemp = tmp_path_factory.getbasetemp()
+    record(
+        event='body', test=name, cwd=os.getcwd(), entries=sorted(os.listdir('.')),
+        basetemp=str(basetemp), basetemp_entries=sorted(os.listdir(basetemp)),
+    )
+
+
+def test_one(tmp_path_factory):
+    _record_body('test_one', tmp_path_factory)
+
+
+def test_two(tmp_path_factory):
+    _record_body('test_two', tmp_path_factory)
+"""
+
+_PROBE_TREE = {'conftest.py': _CONFTEST, 'test_probe.py': _PROBE}
+_PROBE_TESTS = ('test_one', 'test_two')
+_EVENTS = frozenset({
+    *((event, test) for test in _PROBE_TESTS for event in ('setup', 'body', 'teardown')),
+    ('sessionfinish', None),
+})
 
 
 def test_the_switch_is_the_variable_the_census_sets() -> None:
@@ -66,3 +140,72 @@ def test_a_body_that_raises_still_ends_where_it_started(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match='body failed'), temp_workdir(tmp_path):
         raise RuntimeError('body failed')
     assert Path.cwd() == before
+
+
+@pytest.mark.large
+def test_with_the_switch_on_each_test_runs_in_its_own_fresh_directory_under_the_basetemp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(TEMP_WORKDIR_ENV, '1')
+    root = tmp_path / 'switched_on'
+
+    result = run_nested_pytest(root, _PROBE_TREE)
+
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert '2 passed' in output, output
+    records = _records(root)
+    body_cwds = {test: _cwd(records[('body', test)]) for test in _PROBE_TESTS}
+    assert body_cwds['test_one'] != body_cwds['test_two']
+    for test, cwd in body_cwds.items():
+        body = records[('body', test)]
+        assert not cwd.is_relative_to(root.resolve()), body
+        assert not cwd.is_relative_to(REPO_ROOT), body
+        assert cwd.is_relative_to(Path(body['basetemp']).resolve()), body
+        assert body['entries'] == [], body
+        assert _cwd(records[('setup', test)]) == cwd
+        assert _cwd(records[('teardown', test)]) == cwd
+    assert _cwd(records[('sessionfinish', None)]) == root.resolve()
+
+
+@pytest.mark.large
+def test_with_the_switch_unset_every_test_keeps_the_session_directory_and_none_is_made(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(TEMP_WORKDIR_ENV, raising=False)
+    root = tmp_path / 'unset'
+
+    result = run_nested_pytest(root, _PROBE_TREE)
+
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    records = _records(root)
+    assert {key: _cwd(record) for key, record in records.items()} == dict.fromkeys(_EVENTS, root.resolve())
+    for test in _PROBE_TESTS:
+        assert records[('body', test)]['basetemp_entries'] == []
+
+
+@pytest.mark.large
+def test_a_switch_value_other_than_0_or_1_ends_the_session_with_a_usage_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(TEMP_WORKDIR_ENV, 'yes')
+
+    result = run_nested_pytest(tmp_path / 'misspelt', _PROBE_TREE)
+
+    output = result.stdout + result.stderr
+    assert result.returncode == pytest.ExitCode.USAGE_ERROR, output
+    assert 'DF_TEST_TEMP_WORKDIR' in output, output
+
+
+def _records(root: Path) -> dict[tuple[str, str | None], dict[str, Any]]:
+    lines = (root / 'records.jsonl').read_text().splitlines()
+    records = [json.loads(line) for line in lines]
+    keyed = {(record['event'], record.get('test')): record for record in records}
+    assert len(keyed) == len(records), records
+    assert set(keyed) == _EVENTS, records
+    return keyed
+
+
+def _cwd(record: dict[str, Any]) -> Path:
+    return Path(record['cwd']).resolve()
