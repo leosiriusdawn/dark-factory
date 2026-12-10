@@ -34,7 +34,7 @@ from shared.task_statuses import TaskStatus
 from orchestrator.config import PsiAdmissionConfig, ShadowEvalConfig
 from orchestrator.evals.configs import CANDIDATE_ENDPOINT_PRICES, EvalConfig, get_config_by_name
 from orchestrator.evals.live_fixture import live_stratum
-from orchestrator.evals.metrics import EvalMetrics
+from orchestrator.evals.metrics import EvalMetrics, RoleUnderTest
 from orchestrator.evals.task_sampler import repo_of_project
 from orchestrator.event_store import EventStore, EventType, ShadowSkipReason
 from orchestrator.run_store import (
@@ -95,6 +95,7 @@ __all__ = [
     'runner_raised_reason',
     'sample_point',
     'sampled_in',
+    'shape_admits',
     'shape_enabled',
     'shapes_triggered_by',
     'storm_window_start',
@@ -217,6 +218,21 @@ def shape_enabled(shape: ShadowShape, enabled_shapes: frozenset[ShadowShape]) ->
     if shape is ShadowShape.ARCHITECT:
         return bool(enabled_shapes & {ShadowShape.ARCHITECT, ShadowShape.ARCHITECT_CONSEQUENCE})
     return shape in enabled_shapes
+
+
+# The role each shape puts under test; leg 2's implementer is the incumbent.
+# END_TO_END is absent, so it admits every role until task 5391 narrows it.
+_ROLE_UNDER_TEST: Mapping[ShadowShape, RoleUnderTest] = MappingProxyType({
+    ShadowShape.IMPLEMENTER: RoleUnderTest.IMPLEMENTER,
+    ShadowShape.ARCHITECT: RoleUnderTest.ARCHITECT,
+    ShadowShape.ARCHITECT_CONSEQUENCE: RoleUnderTest.ARCHITECT,
+})
+
+
+def shape_admits(shape: ShadowShape, role: RoleUnderTest) -> bool:
+    """Whether a candidate of *role* is measured by a *shape* cell."""
+    under_test = _ROLE_UNDER_TEST.get(shape)
+    return under_test is None or under_test is role
 
 
 def budget_exhausted(spent_usd: float, cap_usd: float) -> bool:
@@ -971,6 +987,12 @@ class ShadowCoordinator:
         try:
             candidate = await self._resolve(task_id, shape, name)
             if candidate is None:
+                return None
+            if not shape_admits(shape, candidate.role):
+                logger.debug(
+                    'shadow coordinator: %s is a %s candidate, so it opens no %s cell',
+                    name, candidate.role.value, shape.value,
+                )
                 return None
             return await self._open_cell(task, shape, candidate, plan=plan)
         except Exception:
