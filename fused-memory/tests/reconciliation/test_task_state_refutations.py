@@ -5,6 +5,7 @@ import logging
 from unittest.mock import AsyncMock
 
 import pytest
+from shared.task_statuses import TaskStatus
 
 from fused_memory.backends.task_backend_errors import TaskmasterError
 from fused_memory.reconciliation.flag_identity import FamilyMatch
@@ -509,6 +510,22 @@ class TestFilterTerminalMetadataFlags:
             'stale_metadata flag for a cancelled task must be dropped '
             '(task 1703 is cancelled — no execution-time need for cleaned metadata)'
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('status', list(TaskStatus), ids=lambda s: s.value)
+    async def test_stale_metadata_flag_is_dropped_iff_task_status_is_terminal(self, status):
+        from fused_memory.reconciliation.flag_filters.task_state_refutations import (
+            filter_terminal_metadata_flags,
+        )
+
+        taskmaster = AsyncMock()
+        taskmaster.get_task = AsyncMock(return_value={'status': status.value})
+        flag = {'task_id': '1703', 'flag_type': 'stale_metadata'}
+
+        result = await filter_terminal_metadata_flags(taskmaster, '/proj', [flag])
+
+        is_terminal = status in (TaskStatus.DONE, TaskStatus.CANCELLED)
+        assert result == ([] if is_terminal else [flag])
 
     @pytest.mark.asyncio
     async def test_active_task_stale_metadata_flag_is_kept(self):

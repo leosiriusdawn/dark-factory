@@ -19,8 +19,8 @@ that computation to the sole closer — the port-8103 watcher session, or an
 operator running ``scripts/derive_orphaned_recon_escalations.py --apply``.
 
 Covers here (steps 1/3/5 of the plan):
-- REAPABLE_STALE_CATEGORIES / TERMINAL_TASK_STATUSES: the single-owner
-  constants naming the reapable population and the terminal statuses.
+- REAPABLE_STALE_CATEGORIES: the single-owner constant naming the reapable
+  population.
 - escalation_project_id: the single owner of the ``project_id:`` detail-line
   parse (a deliberate INV-2 exception — ``Escalation`` has no such field).
 - select_reapable_escalations: pure category/status/level filter.
@@ -37,6 +37,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.task_statuses import TaskStatus
 
 from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
 from fused_memory.config.schema import ReconciliationConfig
@@ -47,7 +48,6 @@ from fused_memory.reconciliation.orphaned_recon_escalation_sweep import (
     ORPHANED_ESCALATION_FLAG_CATEGORY,
     ORPHANED_ESCALATION_FLAG_TYPE,
     REAPABLE_STALE_CATEGORIES,
-    TERMINAL_TASK_STATUSES,
     build_orphaned_escalation_flag,
     classify_orphan,
     escalation_project_id,
@@ -130,18 +130,6 @@ class TestSingleOwnerConstants:
         assert frozenset({GATE_BACKLOG, HUMAN_OPERATOR}) == REAPABLE_STALE_CATEGORIES, (
             'reapable category set must name exactly the two recon stale '
             f'families; got {sorted(REAPABLE_STALE_CATEGORIES)!r}'
-        )
-
-    def test_terminal_statuses_are_done_and_cancelled(self):
-        """Only ``done``/``cancelled`` are terminal — ``deferred``/``blocked`` are not.
-
-        ``deferred`` is deliberately excluded: a deferred task can return to
-        ``blocked`` and re-qualify for selection, so reaping its record would
-        re-arm the filing rule and reproduce the measured re-file churn.
-        """
-        assert frozenset({'done', 'cancelled'}) == TERMINAL_TASK_STATUSES, (
-            'terminal statuses must be exactly done/cancelled; got '
-            f'{sorted(TERMINAL_TASK_STATUSES)!r}'
         )
 
 
@@ -372,6 +360,14 @@ class TestClassifyOrphan:
         esc = make_escalation(task_id='650')
 
         assert classify_orphan(esc, {'650': status}) == 'live'
+
+    @pytest.mark.parametrize('status', list(TaskStatus), ids=lambda s: s.value)
+    def test_every_task_status_member_classifies_terminal_or_live(self, status):
+        """Only done/cancelled are terminal; merge-deferred and infra-hold stay live."""
+        esc = make_escalation(task_id='650')
+        expected = 'terminal' if status in (TaskStatus.DONE, TaskStatus.CANCELLED) else 'live'
+
+        assert classify_orphan(esc, {'650': status.value}) == expected
 
     def test_absent_id_classifies_missing(self):
         """No row in the census (in any tag) is 'missing'."""
