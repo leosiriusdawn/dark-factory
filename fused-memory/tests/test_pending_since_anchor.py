@@ -27,6 +27,8 @@ from unittest.mock import create_autospec
 
 import pytest
 import pytest_asyncio
+from _task_store_shapes import full_store
+from shared.project_layout import tasks_db
 from shared.task_statuses import TaskStatus
 
 from fused_memory.backends.sqlite_task_backend import (
@@ -1003,29 +1005,131 @@ class TestPendingSinceIsMachineAuthored:
         )
 
     @pytest.mark.asyncio
-    async def test_replace_mode_still_drops_the_anchor(self, backend, tmp_path):
-        """Case B, second half: design decision 8 must hold UNCHANGED.
+    async def test_replace_mode_carries_the_stored_anchor(self, backend, tmp_path):
+        """Case B, second half: a whole-blob replace keeps the machine's anchor.
 
-        ``metadata_mode='replace'`` deliberately wipes the blob, anchor
-        included — fail-safe, since the row then reads as anchorless (age 0)
-        rather than pre-aged. Stripping the INCOMING key must not accidentally
-        start preserving the stored one through replace: that would be an
-        unreviewed scope expansion, and it is asserted here so the sanitizer
-        cannot silently acquire it later.
+        Ordinary keys still go: ``source`` is absent after the replace.
         """
         project_root = str(tmp_path)
-        dto = await backend.add_task(project_root=project_root, title='replaced')
-        assert 'pending_since' in await self._metadata(backend, project_root, dto['id'])
+        dto = await backend.add_task(
+            project_root=project_root, title='replaced',
+            metadata=json.dumps({'source': 'agent-followup'}),
+        )
+        anchor = (await self._metadata(backend, project_root, dto['id']))['pending_since']
 
         await backend.update_task(
             str(dto['id']), project_root=project_root,
             metadata=json.dumps({'files': ['c.py']}), metadata_mode='replace',
         )
         replaced = await self._metadata(backend, project_root, dto['id'])
-        assert 'pending_since' not in replaced, (
-            "metadata_mode='replace' still wipes the anchor (D8) — fail-safe, "
-            'the row reads as anchorless rather than pre-aged'
+        assert replaced['pending_since'] == anchor
+        assert replaced['files'] == ['c.py']
+        assert 'source' not in replaced
+
+    @pytest.mark.asyncio
+    async def test_replace_echo_of_the_whole_blob_keeps_the_anchor(
+        self, backend, tmp_path, caplog
+    ):
+        """The read-modify-write replace that left task 12450 anchorless."""
+        project_root = str(tmp_path)
+        dto = await backend.add_task(
+            project_root=project_root, title='echoed',
+            metadata=json.dumps({'source': 'prd-decomposition', 'files': ['a.py']}),
         )
+        stored = await self._metadata(backend, project_root, dto['id'])
+
+        with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
+            await backend.update_task(
+                str(dto['id']), project_root=project_root,
+                metadata=json.dumps({**stored, 'files': ['b.py']}),
+                metadata_mode='replace',
+            )
+
+        stripped = [
+            r.message for r in caplog.records
+            if 'task_metadata.machine_authored_key_stripped' in r.message
+        ]
+        assert len(stripped) == 1, f'expected one strip WARNING; got {stripped}'
+        replaced = await self._metadata(backend, project_root, dto['id'])
+        assert replaced['pending_since'] == stored['pending_since']
+        assert replaced['files'] == ['b.py']
+        assert replaced['source'] == 'prd-decomposition'
+
+    @pytest.mark.asyncio
+    async def test_replace_cannot_forge_the_anchor(self, backend, tmp_path):
+        project_root = str(tmp_path)
+        dto = await backend.add_task(project_root=project_root, title='forged replace')
+        anchor = (await self._metadata(backend, project_root, dto['id']))['pending_since']
+
+        await backend.update_task(
+            str(dto['id']), project_root=project_root,
+            metadata=json.dumps({'pending_since': _ANCIENT, 'files': ['c.py']}),
+            metadata_mode='replace',
+        )
+        assert (await self._metadata(backend, project_root, dto['id']))[
+            'pending_since'
+        ] == anchor
+
+    @pytest.mark.asyncio
+    async def test_replace_on_a_row_without_an_anchor_invents_none(
+        self, backend, tmp_path
+    ):
+        project_root = str(tmp_path)
+        dto = await backend.add_task(
+            project_root=project_root, title='finished', status=TaskStatus.DONE,
+        )
+        assert 'pending_since' not in await self._metadata(
+            backend, project_root, dto['id']
+        )
+
+        await backend.update_task(
+            str(dto['id']), project_root=project_root,
+            metadata=json.dumps({
+                'pending_since': _ANCIENT,
+                'pending_since_backfilled': True,
+                'files': ['c.py'],
+            }),
+            metadata_mode='replace',
+        )
+        replaced = await self._metadata(backend, project_root, dto['id'])
+        assert 'pending_since' not in replaced
+        assert 'pending_since_backfilled' not in replaced
+        assert replaced['files'] == ['c.py']
+
+    @pytest.mark.asyncio
+    async def test_replace_carries_the_backfilled_marker(self, tmp_path):
+        """The marker counts the back-filled population, so a replace keeps it too."""
+        project_root = tmp_path / 'proj'
+        full_store(
+            tasks_db(project_root),
+            user_version=6,
+            rows=[{
+                'tag': 'master',
+                'id': 1,
+                'title': 'back-filled',
+                'status': 'pending',
+                'metadata': json.dumps({
+                    'pending_since': _OLDER,
+                    'pending_since_backfilled': True,
+                    'source': 'prd-decomposition',
+                }),
+                'updated_at': _OLDER,
+            }],
+        )
+        backend = SqliteTaskBackend(TaskmasterConfig(project_root=str(tmp_path)))
+        await backend.start()
+        try:
+            await backend.update_task(
+                '1', project_root=str(project_root),
+                metadata=json.dumps({'files': ['c.py']}), metadata_mode='replace',
+            )
+            replaced = await self._metadata(backend, str(project_root), 1)
+        finally:
+            await backend.close()
+
+        assert replaced['pending_since'] == _OLDER
+        assert replaced['pending_since_backfilled'] is True
+        assert replaced['files'] == ['c.py']
 
     @pytest.mark.asyncio
     async def test_backfilled_marker_cannot_be_forged_by_a_caller(
