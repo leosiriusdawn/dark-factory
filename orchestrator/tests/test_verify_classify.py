@@ -30,6 +30,10 @@ import json
 from pathlib import Path
 
 import pytest
+from _npm_error_fixtures import (
+    NPM10_ERROR_REPORT,
+    PASSED_NPM_PARAM_ID_WITH_SETUP_ERRORS,
+)
 from _pyright_import_fixtures import (
     PARTIALLY_PROVISIONED_TYPE_OUTPUT,
     unresolved_import_lines,
@@ -666,6 +670,50 @@ class TestNpxTableIsolationC1:
         assert result == FailureCategory.UNKNOWN_TEST_FAILURE, (
             f'a rustc-shaped pattern must not leak into the NPX table, got {result!r}'
         )
+
+
+class TestNpmErrorIsLineAnchored:
+    """npm writes its own error report at column 0. npm text inside a pytest
+    node id names the condition a test checks; it is not an npm failure
+    (task 10905: a PASSED ``[npm ERR! oops]`` parametrize id classified a
+    setup-error run as npm_error).
+    """
+
+    @pytest.mark.parametrize(
+        'tool', [ToolKind.OPAQUE, ToolKind.NPX, ToolKind.PYRIGHT, ToolKind.RUFF],
+    )
+    def test_npm_text_inside_a_passed_node_id_is_not_npm_error(self, tool):
+        result = _classify(tool, PASSED_NPM_PARAM_ID_WITH_SETUP_ERRORS, 1, False)
+        assert result == FailureCategory.UNKNOWN_TEST_FAILURE
+
+    @pytest.mark.parametrize('tool', [ToolKind.NPX, ToolKind.OPAQUE])
+    def test_lowercase_npm_error_inside_a_node_id_is_not_npm_error(self, tool):
+        output = PASSED_NPM_PARAM_ID_WITH_SETUP_ERRORS.replace(
+            '[npm ERR! oops]', '[npm error oops]',
+        )
+        assert _classify(tool, output, 1, False) == FailureCategory.UNKNOWN_TEST_FAILURE
+
+    def test_npm_and_error_tokens_on_separate_lines_are_not_npm_error(self):
+        output = 'installing with npm\nerror: x\n'
+        assert _classify(ToolKind.OPAQUE, output, 1, False) == FailureCategory.UNKNOWN_TEST_FAILURE
+
+    @pytest.mark.parametrize('tool', [ToolKind.OPAQUE, ToolKind.NPX])
+    def test_npm10_report_is_npm_error(self, tool):
+        assert _classify(tool, NPM10_ERROR_REPORT, 1, False) == FailureCategory.NPM_ERROR
+
+    def test_npm10_report_is_found_among_node_id_noise(self):
+        output = PASSED_NPM_PARAM_ID_WITH_SETUP_ERRORS + NPM10_ERROR_REPORT
+        assert _classify(ToolKind.NPX, output, 1, False) == FailureCategory.NPM_ERROR
+
+    @pytest.mark.parametrize('tool', [ToolKind.OPAQUE, ToolKind.NPX])
+    def test_bare_npm10_error_line_alone_is_npm_error(self, tool):
+        assert _classify(tool, 'npm error\n', 1, False) == FailureCategory.NPM_ERROR
+
+    @pytest.mark.parametrize(
+        'output', ['npm errors found in lockfile\n', 'npm ERR!x\n'],
+    )
+    def test_npm_word_glued_to_more_text_is_not_npm_error(self, output):
+        assert _classify(ToolKind.OPAQUE, output, 1, False) == FailureCategory.UNKNOWN_TEST_FAILURE
 
 
 class TestHeadlineC1ReverseSignal:

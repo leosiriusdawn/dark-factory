@@ -10,6 +10,11 @@ from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+from _npm_error_fixtures import (
+    INCIDENT_STALL_E_LINE,
+    NPM10_ERROR_REPORT,
+    PASSED_NPM_PARAM_ID_WITH_SETUP_ERRORS,
+)
 from _serial_recovery_helpers import ORCH_SHAPED_PYPROJECT, ROOT_SHAPED_PYPROJECT, addopts_values
 from _verify_virtual_clock import virtual_clock_leg_io
 from _xdist_crash_fixtures import (
@@ -3441,6 +3446,17 @@ class TestExtractCauseHint:
         output = 'npm error peer dep missing: react@^18\n'
         hint = _extract_cause_hint(output)
         assert 'npm error' in hint, f'Unexpected hint: {hint!r}'
+
+    def test_npm_text_inside_a_passed_node_id_is_not_the_hint(self):
+        """A PASSED parametrize id naming ``npm ERR!`` text is not npm's own
+        report; the hint falls to the last ``E   `` line (task 10905)."""
+        hint = _extract_cause_hint(PASSED_NPM_PARAM_ID_WITH_SETUP_ERRORS)
+        assert hint == INCIDENT_STALL_E_LINE[:200]
+        assert 'npm' not in hint
+
+    def test_npm10_report_first_line_is_the_hint(self):
+        hint = _extract_cause_hint('building...\n' + NPM10_ERROR_REPORT)
+        assert hint == 'npm error code ENOENT'
 
     # (f) fallback — last non-blank line when no pattern matches
     def test_fallback_last_nonblank_line(self):
