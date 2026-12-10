@@ -390,14 +390,20 @@ class TestALateStampOnAWorkflowOwnedTask:
 
     @staticmethod
     async def _land_a_late_stamp(
-        rows: FakeClaimantRows, owned: _Owned, lease: ClaimantLease, *, workflow_built: bool = True,
+        rows: FakeClaimantRows,
+        owned: _Owned,
+        lease: ClaimantLease,
+        *,
+        workflow_built: bool = True,
+        also_held: Iterable[str] = (),
     ) -> None:
+        others = frozenset(also_held)
         release = asyncio.Event()
         rows.write_hook = _strand_the_first_write('t', release)
         try:
-            owned.set(held={'t'})
+            owned.set(held={'t', *others})
             await lease.reconcile()
-            owned.set(by_workflow={'t'})
+            owned.set(held=others, by_workflow={'t'})
             await lease.reconcile()
             if workflow_built:
                 owned.workflows['t'] = _WORKFLOW
@@ -405,7 +411,8 @@ class TestALateStampOnAWorkflowOwnedTask:
         finally:
             release.set()
         await _yield_until(lambda: rows.rows.get('t', {}).get('claimant_run_id') == _IDENTITY)
-        assert rows.writes == [('t', _STAMP)]
+        assert rows.rows['t']['claimant_run_id'] == _IDENTITY
+        assert sorted(rows.writes) == sorted([('t', _STAMP), *((other, _STAMP) for other in others)])
 
     @pytest.mark.defect('followup:10941:767341d8e8fdc629')
     @virtual_clock_test
@@ -470,23 +477,12 @@ class TestALateStampOnAWorkflowOwnedTask:
         assert rows.rows['t'] == _STAMP
 
     @pytest.mark.defect('followup:10941:767341d8e8fdc629')
+    @pytest.mark.defect('review:13491:b58f50b71bc3')
     @virtual_clock_test
     async def test_a_late_stamp_seen_by_a_reconcile_cancelled_mid_clear_is_still_overridden(self):
         rows, owned = FakeClaimantRows(), _Owned()
         lease = _lease(rows, owned, call_timeout_secs=20.0)
-        release_t = asyncio.Event()
-        rows.write_hook = _strand_the_first_write('t', release_t)
-        try:
-            owned.set(held={'t', 'u'})
-            await lease.reconcile()
-            owned.set(held={'u'}, by_workflow={'t'})
-            await lease.reconcile()
-            owned.workflows['t'] = _WORKFLOW
-            rows.rows['t'] = dict(_WORKFLOW_STAMP)
-        finally:
-            release_t.set()
-        await _yield_until(lambda: rows.rows.get('t', {}).get('claimant_run_id') == _IDENTITY)
-        assert rows.rows['u'] == _STAMP
+        await self._land_a_late_stamp(rows, owned, lease, also_held={'u'})
 
         clear_stranded, release_u = asyncio.Event(), asyncio.Event()
 
