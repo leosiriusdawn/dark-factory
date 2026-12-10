@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import df_access_classes
+import df_child_trace
 import df_observation_file
 import df_pytest_interception
 import df_test_observer
@@ -44,14 +45,16 @@ _OUTER_SESSION_PREFIXES = ('DF_VERIFY_', 'PYTEST_', 'COV_CORE_', 'COVERAGE_')
 def plugin_seed_files() -> dict[str, str]:
     """The files every plugin-armed fixture repository needs: copies of
     df_verify_cache_plugin, the interception layer it listens to, the access
-    classification table, the function tracer it arms and the observation file
-    format the tracer writes, a root conftest arming it, and a pytest.ini."""
+    classification table, the function tracer it arms, the observation file
+    format the tracer writes, the child tracer it installs, a root conftest
+    arming it, and a pytest.ini."""
     return {
         'df_verify_cache_plugin.py': Path(df_verify_cache_plugin.__file__).read_text(encoding='utf-8'),
         'df_pytest_interception.py': Path(df_pytest_interception.__file__).read_text(encoding='utf-8'),
         'df_access_classes.py': Path(df_access_classes.__file__).read_text(encoding='utf-8'),
         'df_test_observer.py': Path(df_test_observer.__file__).read_text(encoding='utf-8'),
         'df_observation_file.py': Path(df_observation_file.__file__).read_text(encoding='utf-8'),
+        'df_child_trace.py': Path(df_child_trace.__file__).read_text(encoding='utf-8'),
         'pytest.ini': '[pytest]\n',
         'conftest.py': _ROOT_CONFTEST,
     }
