@@ -39,19 +39,31 @@ WriteWorld = Callable[[dict[str, object]], Path]
 SpawnLive = Callable[[dict[str, str]], int]
 
 
-@pytest.fixture
-def busctl_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> WriteWorld:
-    bin_dir = tmp_path / 'bin'
-    fake_busctl.install(bin_dir)
-    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
-    world_path = tmp_path / 'busctl-world.json'
-
+def _world_writer(world_path: Path, monkeypatch: pytest.MonkeyPatch) -> WriteWorld:
     def write(world: dict[str, object]) -> Path:
         world_path.write_text(json.dumps(world))
         monkeypatch.setenv(fake_busctl.WORLD_ENV, str(world_path))
         return world_path
 
     return write
+
+
+@pytest.fixture
+def busctl_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> WriteWorld:
+    """A world for fake_busctl.run_in_process, with no busctl on PATH to spawn."""
+    no_busctl = tmp_path / 'no-busctl'
+    no_busctl.mkdir()
+    monkeypatch.setenv('PATH', str(no_busctl))
+    return _world_writer(tmp_path / 'busctl-world.json', monkeypatch)
+
+
+@pytest.fixture
+def busctl_world_on_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> WriteWorld:
+    """A world served by the fake busctl executable, ahead of the real PATH."""
+    bin_dir = tmp_path / 'bin'
+    fake_busctl.install(bin_dir)
+    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
+    return _world_writer(tmp_path / 'busctl-world.json', monkeypatch)
 
 
 @pytest.fixture
@@ -451,9 +463,9 @@ def test_a_unit_that_is_not_loaded_is_refused(
 
 @pytest.mark.timing(reason='the wall-clock busctl deadline expiring is the behaviour under test')
 def test_a_busctl_wedged_past_the_timeout_is_systemd_unanswered(
-    busctl_world: WriteWorld,
+    busctl_world_on_path: WriteWorld,
 ) -> None:
-    busctl_world({**_world({}), 'hang_secs': 5})
+    busctl_world_on_path({**_world({}), 'hang_secs': 5})
 
     with pytest.raises(sue.SystemdUnanswered) as excinfo:
         sue.inspect_unit(UNIT, run_busctl=sue.WallClockDeadline(0.5))
@@ -462,15 +474,9 @@ def test_a_busctl_wedged_past_the_timeout_is_systemd_unanswered(
 
 
 def test_an_injected_runner_answers_every_busctl_call(
-    busctl_world: WriteWorld,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+    busctl_world: WriteWorld, capsys: pytest.CaptureFixture[str]
 ) -> None:
     busctl_world(_world({'Environment': ['PATH=/pinned/bin'], 'MainPID': 0}))
-    empty_bin = tmp_path / 'empty-bin'
-    empty_bin.mkdir()
-    monkeypatch.setenv('PATH', str(empty_bin))
     seen: list[tuple[str, ...]] = []
 
     def runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -524,11 +530,11 @@ def _recipe_command() -> str:
 
 
 def test_the_operations_recipe_runs_verbatim_and_reports_the_unit(
-    busctl_world: WriteWorld, live_process: SpawnLive
+    busctl_world_on_path: WriteWorld, live_process: SpawnLive
 ) -> None:
     command = _recipe_command()
     pid = live_process({'PATH': '/pinned/bin'})
-    busctl_world(
+    busctl_world_on_path(
         {
             'manager_environment': [f'PATH={MANAGER_PATH_VALUE}'],
             'units': {
