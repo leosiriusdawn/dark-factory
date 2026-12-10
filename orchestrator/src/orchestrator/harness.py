@@ -6690,11 +6690,14 @@ class Harness:
         # checks) that used to live here.
         report, action = await self._get_ground_truth().recovery_for(tid)
 
-        # The entry veto above, re-checked at use, for a hold taken while
-        # get_task and recovery_for were awaiting (a merge request intake, a
-        # dispatch).  Every arm below acts on this report, and none reaching
-        # an action awaits anything before it, so one re-check here covers
-        # them all.
+        # The entry veto above, re-checked once get_task and recovery_for
+        # return, so no arm below DECIDES on a task whose hold (a merge
+        # request intake, a dispatch) was taken while they awaited.  It does
+        # not cover the awaits the arms make before they write: MARK_DONE's
+        # git probes and landing checks, RE_FILE's verified-green submit, and
+        # the revert's _orphan_has_commits, cleanup_worktree and get_status
+        # in _revert_in_progress_if_no_live_claimant.  A hold taken during
+        # those is not seen here.
         if self._holds_task(tid):
             return None
 
@@ -18443,8 +18446,8 @@ class Harness:
         (task 13140). The claimant lease (``claimant_lease.py::ClaimantLease``)
         stamps this process's holds onto the row, but best effort. Unlike the
         stranded sweep, whose ``_holds_task`` veto leaves every in-memory hold,
-        this gate has no process-local veto yet; that gap is the defect
-        esc-13140-3 routed to the deferred-suggestion path.
+        this gate has no process-local veto, so a hold whose stamp has not
+        reached the row does not suppress a re-pend.
 
         The TTL is the dispatch gate's knob, ``config.claimant_liveness_ttl_secs``,
         whose default is ``CLAIMANT_LIVENESS.dispatch_ttl`` and which

@@ -314,8 +314,7 @@ class TestCascadeMemberLivenessFork:
         in-memory hold with no row claimant does not suppress the flip.  The
         claimant lease's stamp of a hold onto the row is best effort, and
         unlike the stranded sweep (``Harness._holds_task``) this gate has no
-        process-local veto yet: esc-13140-3 routed that gap to the
-        deferred-suggestion path.  This pins today's behaviour, not a
+        process-local veto.  This pins today's behaviour, not a
         guarantee; the fresh-heartbeat test above is the live counterpart."""
         esc = _esc(task_id='3438')
         _wire(harness, _row('in-progress', claimant=None, heartbeat=None))
