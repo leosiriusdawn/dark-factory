@@ -11087,6 +11087,7 @@ class Harness:
                 resume_outcome_sink=self,
                 shadow_coordinator=self._shadow_coordinator,
             )
+            self._slot_workflow_registry()[assignment.task_id] = workflow
 
             if self.event_store:
                 self.event_store.emit(
