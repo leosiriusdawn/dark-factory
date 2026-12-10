@@ -3,8 +3,11 @@
 ``add_memory`` runs end to end: the real SQLite durable queue, ``start()``, the
 typed executor, the episode-identity reconciler under ``identity_lock``, the
 write journal and the response. The journal rows the tests read are written by
-the real queue worker, not seeded (INV-13), and the file reaches no private
-name, which its own AST check proves.
+the real queue worker, not seeded (INV-13). The file's own AST check finds in
+it none of the private-name shapes that check covers: attribute reads, imports,
+keywords, whole-string dotted patch targets, and attributes named by a string
+argument to setattr/getattr/delattr/hasattr or patch.object. A name built at
+run time, such as an f-string patch target, is outside it.
 """
 
 from __future__ import annotations
@@ -106,11 +109,50 @@ def private_patch_target_hits(node: ast.AST) -> Iterator[PrivateNameHit]:
         yield PrivateNameHit(node.lineno, node.col_offset, 'patch target', node.value)
 
 
+ATTRIBUTE_BY_NAME_ACCESSORS = frozenset({'setattr', 'getattr', 'delattr', 'hasattr'})
+
+
+def callee_name(func: ast.expr) -> str | None:
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return None
+
+
+def is_patch_object(func: ast.expr) -> bool:
+    return (
+        isinstance(func, ast.Attribute)
+        and func.attr == 'object'
+        and callee_name(func.value) == 'patch'
+    )
+
+
+def private_attribute_by_name_hits(node: ast.AST) -> Iterator[PrivateNameHit]:
+    """``setattr(x, '_a', v)``, ``monkeypatch.setattr(x, '_a', v)``, ``getattr(x, '_a')``, ``patch.object(X, '_a')``."""
+    if not isinstance(node, ast.Call) or len(node.args) < 2:
+        return
+    names_an_attribute = (
+        callee_name(node.func) in ATTRIBUTE_BY_NAME_ACCESSORS or is_patch_object(node.func)
+    )
+    attribute = node.args[1]
+    if (
+        names_an_attribute
+        and isinstance(attribute, ast.Constant)
+        and isinstance(attribute.value, str)
+        and is_private_name(attribute.value)
+    ):
+        yield PrivateNameHit(
+            attribute.lineno, attribute.col_offset, 'attribute by name', attribute.value,
+        )
+
+
 PRIVATE_NAME_RULES = (
     private_attribute_hits,
     private_import_hits,
     private_keyword_hits,
     private_patch_target_hits,
+    private_attribute_by_name_hits,
 )
 
 
@@ -129,6 +171,9 @@ from fused_memory.services.memory_service import _rrf_score
 from fused_memory.backends._x import y
 svc.add_memory(content='c', _source='x')
 'fused_memory.services.memory_service._edge_provenance'
+monkeypatch.setattr(backend, '_client_for', f)
+getattr(svc, '_write_journal')
+patch.object(MemoryService, '_execute_graphiti_write')
 """
 
 PUBLIC_TWINS = """\
@@ -137,6 +182,9 @@ from fused_memory.services.memory_service import MemoryService
 from _graph_access_fake import FakeGraphAccess
 add_memory(content='c')
 'fused_memory.services.memory_service.MemoryService'
+monkeypatch.setattr(backend, 'initialize', f)
+getattr(svc, 'write_journal')
+patch.object(MemoryService, 'add_memory')
 """
 
 
@@ -147,6 +195,9 @@ def test_the_check_flags_every_private_name_shape():
         'line 3: module path fused_memory.backends._x',
         'line 4: keyword _source',
         'line 5: patch target fused_memory.services.memory_service._edge_provenance',
+        'line 6: attribute by name _client_for',
+        'line 7: attribute by name _write_journal',
+        'line 8: attribute by name _execute_graphiti_write',
     ]
     assert private_name_references(ast.parse(PUBLIC_TWINS)) == []
 
@@ -351,6 +402,10 @@ async def test_the_rows_were_written_by_the_worker_start_launched(
     before_start = landed_dual_write.before_start
     assert before_start.write_op['terminal_status'] is None
     assert not any(op['backend'] == 'graphiti' for op in before_start.backend_ops)
+    assert ('mem0', 'add', 1) in before_start.backend_op_keys()
+    landed = landed_dual_write.landed
+    assert landed.write_op['terminal_status'] == 'completed'
+    assert ('graphiti', 'add_episode', 1) in landed.backend_op_keys()
 
 
 @pytest.mark.asyncio
