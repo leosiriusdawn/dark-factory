@@ -119,13 +119,14 @@ class _Rig:
         )
 
     def end_to_end_runner(
-        self, *, clock: Callable[[], datetime] | None = None,
+        self, *, clock: Callable[[], datetime] | None = None, verify_commands: dict[str, str] | None = None,
     ) -> EndToEndShadowRunner:
+        gates = verify_commands or _GATES
         return EndToEndShadowRunner(
             self.base,
             usage_gate=self.gate,
             results=self.results,
-            verify_commands=lambda _project: dict(_GATES),
+            verify_commands=lambda _project: dict(gates),
             clock=clock,
         )
 
@@ -353,6 +354,17 @@ async def test_two_cells_of_one_task_are_prepared_and_released_apart(rig: _Rig) 
     assert str(second_wt) in rig.worktrees()
 
 
+def _cell_result(
+    task_path: Path, config_name: str, outcome: str, metrics: dict[str, Any], worktree: Path,
+) -> EvalResult:
+    """The result a cell run of the fixture at *task_path* in *worktree* persists."""
+    fixture = json.loads(task_path.read_text())
+    return EvalResult(
+        task_id=fixture['id'], config_name=config_name, outcome=outcome,
+        metrics=metrics, worktree_path=str(worktree), run_id=worktree.name,
+    )
+
+
 class _RecordingEval:
     """Stands in for run_shadow_eval: records its call and answers *outcome*."""
 
@@ -364,12 +376,7 @@ class _RecordingEval:
     async def __call__(self, task_path: Path, config: EvalConfig, base_config: OrchestratorConfig,
                        **kwargs: Any) -> EvalResult:
         self.calls.append({'task_path': task_path, 'config': config, 'base_config': base_config, **kwargs})
-        fixture = json.loads(task_path.read_text())
-        worktree = kwargs['worktree_path']
-        return EvalResult(
-            task_id=fixture['id'], config_name=config.name, outcome=self.outcome,
-            metrics=self.metrics, worktree_path=str(worktree), run_id=worktree.name,
-        )
+        return _cell_result(task_path, config.name, self.outcome, self.metrics, kwargs['worktree_path'])
 
 
 @pytest.mark.asyncio
@@ -447,15 +454,20 @@ async def test_no_excluded_outcome_ends_as_a_completed_run(
     assert run.end is not RunEnd.COMPLETED
 
 
+def _refuse_memory(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A real cell's briefing recalls memory at the null sentinel; refuse it as an unreachable server would."""
+    monkeypatch.setattr(
+        MEMORY_TRANSPORT, AsyncMock(side_effect=ConnectionRefusedError(111, 'Connection refused')),
+    )
+
+
 @pytest.mark.asyncio
 async def test_a_real_cell_runs_the_frozen_production_plan_to_completion(
     rig: _Rig, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     agents = AgentStub()
     monkeypatch.setattr('orchestrator.workflow.invoke_agent', agents.invoke_agent)
-    monkeypatch.setattr(
-        MEMORY_TRANSPORT, AsyncMock(side_effect=ConnectionRefusedError(111, 'Connection refused')),
-    )
+    _refuse_memory(monkeypatch)
     request = rig.request()
     shadow = rig.runner()
     worktree = await shadow.prepare(request)
@@ -509,6 +521,12 @@ async def _run(shadow: ShadowRunner, request: CellRequest):
     return await shadow.run(request, worktree)
 
 
+def _fail_once(tmp_path: Path) -> dict[str, str]:
+    """Gates whose test fails on the first verify and passes after, so the run dispatches a debugger."""
+    marker = tmp_path / 'failed-once'
+    return {**_GATES, 'test': f'test -e {marker} || {{ touch {marker}; exit 1; }}'}
+
+
 @pytest.mark.asyncio
 async def test_a_real_mimo_cell_is_charged_for_its_implementer_and_debugger_tokens_only(
     rig: _Rig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
@@ -521,13 +539,9 @@ async def test_a_real_mimo_cell_is_charged_for_its_implementer_and_debugger_toke
         return dataclasses.replace(result, **_ROLE_TOKENS.get(agents.calls[this_call], _NON_CANDIDATE_TOKENS))
 
     monkeypatch.setattr('orchestrator.workflow.invoke_agent', with_tokens)
-    monkeypatch.setattr(
-        MEMORY_TRANSPORT, AsyncMock(side_effect=ConnectionRefusedError(111, 'Connection refused')),
-    )
-    marker = tmp_path / 'failed-once'
-    fail_once = {**_GATES, 'test': f'test -e {marker} || {{ touch {marker}; exit 1; }}'}
+    _refuse_memory(monkeypatch)
 
-    run = await _run(rig.runner(verify_commands=fail_once), _subscription(rig, _MIMO))
+    run = await _run(rig.runner(verify_commands=_fail_once(tmp_path)), _subscription(rig, _MIMO))
 
     assert {'debugger', 'judge'} <= set(agents.calls)
     assert any(role.startswith('reviewer') for role in agents.calls)
@@ -551,9 +565,7 @@ async def test_a_mimo_refusal_the_run_recovered_from_is_scored_not_braked(
         return refused if first_implementer else result
 
     monkeypatch.setattr('orchestrator.workflow.invoke_agent', first_implementer_refused)
-    monkeypatch.setattr(
-        MEMORY_TRANSPORT, AsyncMock(side_effect=ConnectionRefusedError(111, 'Connection refused')),
-    )
+    _refuse_memory(monkeypatch)
 
     run = await _run(rig.runner(verify_commands={**_GATES, 'test': 'false'}), _subscription(rig, _MIMO))
 
@@ -841,11 +853,9 @@ class _RecordingEndToEnd:
             'task_path': task_path, 'arch_config': arch_config, 'impl_config': impl_config,
             'base_config': base_config, **kwargs,
         })
-        fixture = json.loads(task_path.read_text())
-        worktree = kwargs['worktree_path']
-        return EvalResult(
-            task_id=fixture['id'], config_name=f'{arch_config.name}+{impl_config.name}',
-            outcome=self.outcome, metrics=self.metrics, worktree_path=str(worktree), run_id=worktree.name,
+        return _cell_result(
+            task_path, f'{arch_config.name}+{impl_config.name}', self.outcome, self.metrics,
+            kwargs['worktree_path'],
         )
 
 
@@ -961,12 +971,6 @@ class _DispatchRecorder:
         return [(cwd, model, effort) for r, cwd, model, effort in self.dispatches if r == role]
 
 
-def _refuse_memory(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        MEMORY_TRANSPORT, AsyncMock(side_effect=ConnectionRefusedError(111, 'Connection refused')),
-    )
-
-
 @pytest.mark.asyncio
 async def test_a_real_end_to_end_cell_plans_and_executes_with_the_candidate_in_its_worktree(
     rig: _Rig, monkeypatch: pytest.MonkeyPatch,
@@ -995,7 +999,7 @@ async def test_a_real_end_to_end_cell_plans_and_executes_with_the_candidate_in_i
 
 @pytest.mark.asyncio
 async def test_a_real_mimo_end_to_end_cell_is_charged_for_its_architect_implementer_and_debugger_tokens(
-    rig: _Rig, monkeypatch: pytest.MonkeyPatch,
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     tokens = {'architect': _IMPLEMENTER_TOKENS, **_ROLE_TOKENS}
     recorder = _DispatchRecorder(AgentStub(), tokens)
@@ -1003,11 +1007,30 @@ async def test_a_real_mimo_end_to_end_cell_is_charged_for_its_architect_implemen
     _refuse_memory(monkeypatch)
 
     run = await _run(
-        rig.end_to_end_runner(),
+        rig.end_to_end_runner(verify_commands=_fail_once(tmp_path)),
         rig.end_to_end_request(candidate=_MIMO, cost_basis=CostBasis.SUBSCRIPTION),
     )
 
     roles = recorder.agents.calls
-    assert 'architect' in roles
+    assert {'architect', 'debugger'} <= set(roles)
     n_arch, n_impl, n_dbg = (roles.count(role) for role in ('architect', 'implementer', 'debugger'))
     assert run.cost_credits == (n_arch + n_impl) * _IMPLEMENTER_CREDITS + n_dbg * _DEBUGGER_CREDITS
+
+
+_ENDPOINT_ENV = {'ANTHROPIC_BASE_URL': 'http://127.0.0.1:9/glm', 'ANTHROPIC_AUTH_TOKEN': 'glm-token'}
+_ENDPOINT_GLM = dataclasses.replace(_GLM, name='glm-endpoint-arm', env_overrides=_ENDPOINT_ENV)
+
+
+@pytest.mark.asyncio
+async def test_a_real_endpoint_end_to_end_cell_dispatches_its_architect_and_implementer_at_the_endpoint(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorder = _DispatchRecorder(AgentStub())
+    monkeypatch.setattr('orchestrator.workflow.invoke_agent', recorder)
+    _refuse_memory(monkeypatch)
+
+    await _run(rig.end_to_end_runner(), rig.end_to_end_request(candidate=_ENDPOINT_GLM))
+
+    env_by_role = recorder.agents.env_overrides_by_role
+    for role in ('architect', 'implementer'):
+        assert _ENDPOINT_ENV.items() <= (env_by_role[role] or {}).items(), role
