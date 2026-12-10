@@ -127,17 +127,21 @@ def _append_line(fd: int, entry: dict[str, object]) -> None:
 
 
 def _create_locked_record(directory: Path, project: str) -> tuple[Path, int]:
-    run_id = uuid.uuid4().hex
-    tmp = directory / f'.{run_id}.tmp'
-    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_APPEND | os.O_CLOEXEC, 0o600)
+    """Create and lock a record; FileNotFoundError if a sweep removed it first.
+
+    Between the create and the lock the record is visible and unlocked, so a
+    dead-run sweep may take its lock, find no unit and unlink it. Holding the
+    lock, the record is still ours only if its path still names this file.
+    """
+    path = directory / f'{uuid.uuid4().hex}.jsonl'
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_APPEND | os.O_CLOEXEC, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
+        if not os.path.samestat(os.fstat(fd), os.stat(path)):
+            raise FileNotFoundError(f'verify scope record {path} was replaced before it was locked')
         _append_line(fd, {'project': project, 'pid': os.getpid(), 'opened_at': time.time()})
-        path = directory / f'{run_id}.jsonl'
-        os.rename(tmp, path)
     except BaseException:
         os.close(fd)
-        tmp.unlink(missing_ok=True)
         raise
     return path, fd
 
@@ -157,12 +161,7 @@ class ScopeRun:
 
     @classmethod
     def open(cls, directory: Path, *, project: str) -> ScopeRun:
-        """Create a record that is already locked by the time it is visible.
-
-        A dead-run sweep can take the lock of a just-created ``.tmp`` before
-        this run does and remove it; the rename then fails and a fresh record
-        is tried.
-        """
+        """Create a locked record, trying a fresh one if a sweep removed it first."""
         directory.mkdir(parents=True, exist_ok=True)
         for _ in range(_OPEN_ATTEMPTS - 1):
             with contextlib.suppress(FileNotFoundError):
@@ -322,17 +321,6 @@ def _reap_record(
         os.close(fd)
 
 
-def _remove_abandoned_tmp(path: Path, clock: _SettleClock) -> None:
-    """Drop a ``.tmp`` whose creator died before renaming it; it never holds a unit."""
-    fd = _lock_if_owner_dead(path, clock.monotonic(), clock)
-    if fd is None:
-        return
-    try:
-        path.unlink(missing_ok=True)
-    finally:
-        os.close(fd)
-
-
 def reap_dead_runs(
     directory: Path,
     *,
@@ -356,12 +344,8 @@ def reap_dead_runs(
     stop_pass = ScopeStopPass()
     stopped: list[ScopeStop] = []
     for path in sorted(directory.iterdir()):
-        if not path.is_file():
-            continue
-        if path.suffix == '.jsonl':
+        if path.is_file() and path.suffix == '.jsonl':
             stopped.extend(_reap_record(path, deadline, clock, stop_pass))
-        elif path.name.startswith('.') and path.suffix == '.tmp':
-            _remove_abandoned_tmp(path, clock)
     return stopped
 
 

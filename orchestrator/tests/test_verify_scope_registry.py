@@ -464,6 +464,22 @@ class TestReapDeadRuns:
         assert reap_dead_runs(directory) == []
         assert not directory.exists()
 
+    def test_a_record_its_creator_never_locked_is_removed_and_stops_nothing(
+        self, tmp_path: Path, fake_scope_systemd: FakeScopeSystemd,
+    ):
+        directory = registry_dir(tmp_path / 'worktrees')
+        directory.mkdir(parents=True)
+        (directory / f'{"0" * 32}.jsonl').touch()
+
+        assert reap_dead_runs(directory) == []
+        assert _records(directory) == []
+        live = ScopeRun.open(directory, project='proj-a')
+        try:
+            assert reap_dead_runs(directory) == []
+            assert len(_records(directory)) == 1
+        finally:
+            live.close()
+
     def test_a_dead_record_stops_only_its_verify_scopes_and_skips_malformed_lines(
         self, tmp_path: Path, fake_scope_systemd: FakeScopeSystemd,
         caplog: pytest.LogCaptureFixture,
