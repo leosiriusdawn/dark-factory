@@ -78,6 +78,7 @@ class RoleUnderTest(StrEnum):
     ARCHITECT = 'architect'
     JUDGE = 'judge'
     END_TO_END = 'end_to_end'
+    STEWARD = 'steward'
 
 
 class EndpointKind(StrEnum):
@@ -94,9 +95,10 @@ class EndpointKind(StrEnum):
     """A third-party model vendor's hosted API, metered or subscription, whichever harness drives it."""
 
 
-# The roles an OFAT candidate can vary; END_TO_END is a methodology stage.
+# The roles a candidate can vary; END_TO_END is a methodology stage.
 CANDIDATE_ROLES: frozenset[RoleUnderTest] = frozenset({
     RoleUnderTest.IMPLEMENTER, RoleUnderTest.ARCHITECT, RoleUnderTest.JUDGE,
+    RoleUnderTest.STEWARD,
 })
 
 # Per role under test, the workflow roles whose spend is the candidate's.
@@ -105,6 +107,7 @@ CANDIDATE_WORKFLOW_ROLES: Mapping[RoleUnderTest, frozenset[str]] = MappingProxyT
     RoleUnderTest.ARCHITECT: frozenset({'architect'}),
     RoleUnderTest.JUDGE: frozenset({'judge'}),
     RoleUnderTest.END_TO_END: frozenset({'architect', 'implementer', 'debugger'}),
+    RoleUnderTest.STEWARD: frozenset({'steward'}),
 })
 
 

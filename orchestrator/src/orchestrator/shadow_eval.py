@@ -51,6 +51,7 @@ from orchestrator.shadow_types import (
     ShadowCellState,
     ShadowShape,
     ShadowStormCause,
+    ShadowSubject,
 )
 from orchestrator.workflow_types import STATE_TO_STATUS, WorkflowState
 
@@ -227,6 +228,7 @@ _ADMITTED_ROLES: Mapping[ShadowShape, frozenset[RoleUnderTest]] = MappingProxyTy
     ShadowShape.ARCHITECT: frozenset({RoleUnderTest.ARCHITECT}),
     ShadowShape.ARCHITECT_CONSEQUENCE: frozenset({RoleUnderTest.ARCHITECT}),
     ShadowShape.END_TO_END: frozenset({RoleUnderTest.IMPLEMENTER, RoleUnderTest.ARCHITECT}),
+    ShadowShape.STEWARD: frozenset({RoleUnderTest.STEWARD}),
 })
 
 
@@ -814,7 +816,11 @@ class ShadowCoordinator:
         run_id: str,
         incumbents: Mapping[ShadowShape, str],
     ) -> None:
-        missing = [shape.value for shape in ShadowShape if shape not in incumbents]
+        missing = [
+            shape.value
+            for shape in ShadowShape
+            if shape.subject is ShadowSubject.PHASE and shape not in incumbents
+        ]
         if missing:
             raise ValueError(f'ShadowCoordinator: no incumbent named for shape(s) {missing}')
         repo_of_project(project_id)
