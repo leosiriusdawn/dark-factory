@@ -705,8 +705,9 @@ def degenerate_branch_outcome(branch: str, tip: str) -> MergeOutcome:
     return MergeOutcome(
         'blocked',
         reason=(
-            f'{branch} has no commits beyond its recorded branch_base_sha {tip[:12]}: '
-            "nothing to merge, and none of the task's work is on main"
+            f'{branch} has no commits beyond its recorded branch_base_sha {tip[:12]}, '
+            'so there is nothing to merge; whether earlier work landed was not '
+            'checked (search main for its merge marker)'
         ),
     )
 
@@ -1598,6 +1599,12 @@ async def _degenerate_branch_decision(
     old main commit, so every ancestry or patch-id check finds it on main.
     Its tip is always an ancestor of main, so a tip that is not costs no
     task-store read. Unreadable metadata reads as non-degenerate.
+
+    Callers ask before anything that can fall through to a merge: merging a
+    zero-commit branch no-ops and reports an unrelated main commit as its
+    landing. Degeneracy is decisive, as in GUARD 1 of
+    ``orchestrator/src/orchestrator/merge_lane/landing_evidence.py::branch_work_landed``;
+    no landing evidence is sought, and the blocked reason says so.
     """
     git_ops = worker._git_ops
     if tip is None or not await git_ops.is_ancestor(tip, main_sha):
