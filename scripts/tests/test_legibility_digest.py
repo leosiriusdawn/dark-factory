@@ -1432,7 +1432,7 @@ _TOPIC_READ = {
 _TOPIC_READ_TOOL = 'mcp__fused-memory__get_memories_by_metadata'
 
 
-def _verify_after_write_records():
+def _verify_after_write_records(read_input=_TOPIC_READ):
     """The task-5968 sighting shape: three identical topic reads, each a
     read-back after a write to the same cluster, whose results GROW. The
     interleaved update_memory calls carry distinct inputs, so they never
@@ -1440,7 +1440,7 @@ def _verify_after_write_records():
     members = ['43166cc3', 'a1b2c3d4', 'e5f6a7b8']
     records = []
     for i in range(3):
-        records.append(_assistant(_tool_use(_TOPIC_READ_TOOL, _TOPIC_READ, id=f'tu-v{i}')))
+        records.append(_assistant(_tool_use(_TOPIC_READ_TOOL, read_input, id=f'tu-v{i}')))
         records.append(_tool_result(f'tu-v{i}', json.dumps({'members': members[:i + 1]})))
         if i < 2:
             records.append(_assistant(_tool_use(
@@ -1452,13 +1452,12 @@ def _verify_after_write_records():
     return records
 
 
-def _results_records(contents, tool='Bash', tool_input=None, prefix='tu-s'):
-    """Identical calls, the i-th answered by ``contents[i]``."""
-    tool_input = {'command': 'pytest'} if tool_input is None else tool_input
+def _results_records(contents):
+    """Identical Bash calls, the i-th answered by ``contents[i]``."""
     records = []
     for i, content in enumerate(contents):
-        records.append(_assistant(_tool_use(tool, tool_input, id=f'{prefix}{i}')))
-        records.append(_tool_result(f'{prefix}{i}', content))
+        records.append(_assistant(_tool_use('Bash', {'command': 'pytest'}, id=f'tu-s{i}')))
+        records.append(_tool_result(f'tu-s{i}', content))
     return records
 
 
@@ -1527,13 +1526,18 @@ class TestRetryLoopResultChangeJoin:
         assert len(loops) == 1
         assert loops[0]['distinct_result_count'] == 0
 
-    def test_accepts_a_precomputed_scan(self):
-        records = _verify_after_write_records()
-        neighborhoods = mod.iter_error_neighborhoods(records)
+    def test_distinct_count_reads_records_not_the_error_scan(self):
+        # A fixture whose results ARE errors, handed an EMPTY scan: the
+        # designed join loses everything, the distinct-result join must not.
+        records = _two_rule_rotation_records()
 
+        blind = mod.find_retry_loops(records, neighborhoods=[])[0]
+
+        assert blind['designed_outcome_count'] == 0
+        assert blind['distinct_result_count'] == 2
         assert (
-            mod.find_retry_loops(records, neighborhoods=neighborhoods)
-            == mod.find_retry_loops(records)
+            blind['distinct_result_count']
+            == mod.find_retry_loops(records)[0]['distinct_result_count']
         )
 
 
@@ -3684,8 +3688,9 @@ class TestDesignedOutcomesSection:
 # Retry Loops designed-outcome annotation, RENDERED -- census 2026-08-26 R1
 # (task 4751). The annotation must report the designed count against the
 # group's TOTAL (never replacing it), and a group with zero designed results
-# must render byte-identically to the pre-4751 format so a genuine retry
-# storm's rendering is provably untouched.
+# and fewer than two distinct results (task 5968) must render byte-identically
+# to the pre-4751 format so a genuine unchanged retry storm's rendering is
+# provably untouched.
 # ---------------------------------------------------------------------------
 
 def _retry_item(
@@ -3796,6 +3801,16 @@ class TestRetryLoopAnnotationRendering:
         assert '[exit 124]' in line
 
 
+def _retry_loops_block(records):
+    """Render *records* through the public seam; return (frontmatter, the
+    '## Retry Loops' section body)."""
+    digest = mod.render_digest(records, agent_class='interactive')
+    frontmatter_yaml, body = _split_frontmatter(digest)
+    assert '## Retry Loops' in body
+    block = body.split('## Retry Loops', 1)[1].split('\n##', 1)[0]
+    return yaml.safe_load(frontmatter_yaml), block
+
+
 class TestRetryLoopResultChangeRendering:
     _CLAUSE = '(3 distinct results)'
 
@@ -3830,17 +3845,13 @@ class TestRetryLoopResultChangeRendering:
         assert '(2 distinct results)' in line
 
     def test_clause_survives_the_per_item_byte_cap(self):
-        # Mirrors test_annotation_survives_the_per_item_byte_cap: the cap
-        # truncates from the RIGHT, so the signature is eaten first.
-        records = _verify_after_write_records()
-        item = mod.find_retry_loops(records)[0]
-        full = mod._render_retry_loops([item])[0]
-        prefix = f"- {item['tool']} x3 {self._CLAUSE}"
-        cap = len(prefix.encode()) + 60
-        assert cap < len(full.encode())
+        # The cap truncates from the RIGHT, so an input longer than any
+        # item may be has its signature eaten while the clause remains.
+        long_read = {**_TOPIC_READ, 'note': 'x' * (2 * mod.MAX_ITEM_BYTES)}
+        records = _verify_after_write_records(read_input=long_read)
 
-        sections, _ = mod._build_sections(records, item_max_bytes=cap)
-        line = next(ln for ln in sections['retry_loops'] if _TOPIC_READ_TOOL in ln)
+        _, block = _retry_loops_block(records)
+        line = next(ln for ln in block.splitlines() if _TOPIC_READ_TOOL in ln)
 
         assert mod.ITEM_TRUNCATION_MARKER in line
         assert 'x3' in line
@@ -3848,12 +3859,7 @@ class TestRetryLoopResultChangeRendering:
 
     def test_rendered_digest_carries_the_clause(self):
         records = _verify_after_write_records()
-        digest = mod.render_digest(records, agent_class='interactive')
-        frontmatter_yaml, body = _split_frontmatter(digest)
-        meta = yaml.safe_load(frontmatter_yaml)
-
-        assert '## Retry Loops' in body
-        block = body.split('## Retry Loops', 1)[1].split('\n##', 1)[0]
+        meta, block = _retry_loops_block(records)
         line = next(ln for ln in block.splitlines() if 'get_memories_by_metadata' in ln)
 
         assert self._CLAUSE in line
@@ -3862,18 +3868,11 @@ class TestRetryLoopResultChangeRendering:
 
 
 class TestRetryLoopAnnotationEndToEnd:
-    def _retry_block(self, records):
-        digest = mod.render_digest(records, agent_class='interactive')
-        frontmatter_yaml, body = _split_frontmatter(digest)
-        assert '## Retry Loops' in body
-        block = body.split('## Retry Loops', 1)[1].split('\n##', 1)[0]
-        return yaml.safe_load(frontmatter_yaml), block
-
     def test_rearm_line_is_annotated_and_the_date_line_is_not(self):
         # The whole point of the census finding: one healthy rotation, two
         # groups, and only the one whose results were classified designed
         # says so. The date-check group's calls never errored at all.
-        _, block = self._retry_block(_watcher_rotation_records())
+        _, block = _retry_loops_block(_watcher_rotation_records())
 
         rearm_line = next(ln for ln in block.splitlines() if 'watcher-rearm' in ln)
         date_line = next(ln for ln in block.splitlines() if 'date -u' in ln)
@@ -3900,13 +3899,13 @@ class TestRetryLoopAnnotationEndToEnd:
         # wrong decision record. What this test does pin is that a bump would
         # PROPAGATE: the rendered frontmatter reports the live constant, not
         # a literal that could go stale behind it.
-        meta, _ = self._retry_block(_watcher_rotation_records())
+        meta, _ = _retry_loops_block(_watcher_rotation_records())
 
         assert meta['instrument_version'] == mod.DIGEST_INSTRUMENT_VERSION
 
     def test_signal_counts_are_unchanged_by_the_annotation(self):
         records = _watcher_rotation_records()
-        meta, _ = self._retry_block(records)
+        meta, _ = _retry_loops_block(records)
 
         assert meta['signal_counts'] == mod.signal_counts(records)
         assert meta['signal_counts']['tool_error'] == 0

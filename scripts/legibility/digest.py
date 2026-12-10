@@ -107,10 +107,7 @@ def load_transcript(path: Any) -> list[dict[str, Any]]:
 
 def _summarize_input(tool_input: Any, *, limit: int = 200) -> str:
     """Canonical, size-capped string summary of a tool_use ``input`` dict."""
-    try:
-        summary = json.dumps(tool_input, sort_keys=True)
-    except TypeError:
-        summary = str(tool_input)
+    summary = _canonical_signature(tool_input)
     if len(summary) > limit:
         summary = summary[:limit] + '...'
     return summary
@@ -398,7 +395,9 @@ def find_retry_loops(
     annotated line rather than a hidden failure (PRD Sec 7.2.1's
     fail-toward-genuine principle). A group with no designed results
     reports ``designed_outcome_count`` 0 and an empty ``designed_outcomes``,
-    and renders byte-identically to the pre-4751 format.
+    and, when it also has fewer than two distinct results, renders
+    byte-identically to the pre-4751 format (:func:`_render_retry_loops`
+    owns the rendering contract).
 
     ``designed_outcomes`` holds the DISTINCT ``(exit_code, label)`` pairs
     in first-appearance order -- deterministic by construction over the
@@ -416,8 +415,11 @@ def find_retry_loops(
     ``tool_use_id`` (a call with no id or no result contributes nothing).
     It separates a re-read that observed change -- e.g. a verify-after-write
     read-back -- from an unchanged retry, which task 5968 traced as the
-    source of a false "repeated the same query" census sighting. Like the
-    designed-outcome count it annotates, never suppresses.
+    source of a false "repeated the same query" census sighting. Any byte
+    difference counts, including volatile output such as timings, pids or
+    timestamps, so the count means "the results differed", not "the state
+    changed". Like the designed-outcome count it annotates, never
+    suppresses.
     """
     # `str | None` in the key, not `str`: _iter_tool_use_blocks selects on
     # `type == 'tool_use'` only, so a malformed block with no 'name' yields a
