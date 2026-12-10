@@ -277,11 +277,24 @@ def read_ready_unit(owner: subprocess.Popen[str]) -> str:
     return line.split()[1]
 
 
+def _reap(owner: subprocess.Popen[str]) -> tuple[int, str]:
+    """Reap *owner*, which has exited or been SIGKILLed; its exit code and unread stderr.
+
+    Nothing but the owner holds its stdout and stderr (its orphan's are
+    /dev/null), so once it is gone they are at EOF and draining needs no timeout.
+    """
+    stderr = '' if owner.stderr is None or owner.stderr.closed else owner.stderr.read()
+    for stream in (owner.stdin, owner.stdout, owner.stderr):
+        if stream is not None:
+            with contextlib.suppress(OSError):
+                stream.close()
+    return owner.wait(), stderr
+
+
 def _end_owner(owner: subprocess.Popen[str], end: Callable[[], None]) -> tuple[int, str]:
     """End *owner* by *end*, wait out its exit on its own time, and reap it.
 
-    Safe on an owner already reaped. Nothing but the owner holds its stdout
-    and stderr (its orphan's are /dev/null), so the reap needs no timeout.
+    Safe on an owner already reaped.
     """
     end()
     if owner.returncode is None:
@@ -291,10 +304,9 @@ def _end_owner(owner: subprocess.Popen[str], end: Callable[[], None]) -> tuple[i
             )
         except (OwnTimeExceeded, WallLimitExceeded) as exceeded:
             owner.kill()
-            _, stderr = owner.communicate()
+            _, stderr = _reap(owner)
             pytest.fail(f'scope owner {owner.pid} did not exit: {exceeded}; {stderr[-2000:]}')
-    _, stderr = owner.communicate()
-    return owner.returncode, stderr
+    return _reap(owner)
 
 
 def _close_stdin(owner: subprocess.Popen[str]) -> None:

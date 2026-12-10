@@ -9,7 +9,6 @@ so a stopped scope's reparented orphan really dies. Only the public API of
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import os
 import subprocess
@@ -19,16 +18,18 @@ from pathlib import Path
 
 import pytest
 from _fake_systemd_scopes import (
+    CHILD_OWN_TIME_BUDGET_SECS,
     FakeScopeSystemd,
     calls,
     fresh_unit,
+    hang_up_owner,
     kill_if_alive,
     launch_scope,
     orphan_command,
+    read_pidfile,
     read_ready_unit,
     sigkill_owner,
     start_scope_owner,
-    wait_for_pidfile,
     wait_pid_gone,
 )
 from _fake_systemd_scopes import fake_scope_systemd as fake_scope_systemd
@@ -48,7 +49,6 @@ from orchestrator.verify_scope_registry import (
 pytestmark = pytest.mark.medium
 
 _REGISTRY_LOGGER = 'orchestrator.verify_scope_registry'
-_OWNER_EXIT_OWN_TIME_BUDGET_SECS = 30.0
 
 
 def _kill_and_stop(unit: str) -> list[str]:
@@ -59,7 +59,7 @@ def _start_orphaned_scope(run: ScopeRun, pidfile: Path) -> tuple[str, int]:
     unit = fresh_unit()
     run.record(unit)
     launch_scope(unit, orphan_command(pidfile))
-    return unit, wait_for_pidfile(pidfile)
+    return unit, read_pidfile(pidfile)
 
 
 def _records(directory: Path) -> list[Path]:
@@ -188,19 +188,13 @@ def scope_owners(
         process = start_scope_owner(
             directory, project, pidfile, {**os.environ, 'PATH': fake_scope_systemd.path_env()},
         )
-        owner = _Owner(process, read_ready_unit(process), wait_for_pidfile(pidfile))
+        owner = _Owner(process, read_ready_unit(process), read_pidfile(pidfile))
         started.append(owner)
         return owner
 
     yield start
     for owner in started:
-        if owner.process.poll() is None:
-            owner.process.kill()
-        owner.process.wait(timeout=10)
-        for stream in (owner.process.stdin, owner.process.stdout, owner.process.stderr):
-            if stream is not None:
-                with contextlib.suppress(OSError):
-                    stream.close()
+        sigkill_owner(owner.process)
         kill_if_alive(owner.orphan)
 
 
@@ -238,12 +232,11 @@ class TestReapDeadRuns:
 
         assert reap_dead_runs(directory) == []
 
-        assert wait_pid_gone(owner.orphan, timeout=0.5) is False
-        assert len(_records(directory)) == 1
         assert _touched(fake_scope_systemd, owner.unit) == []
+        assert pid_running(owner.orphan)
+        assert len(_records(directory)) == 1
 
-        owner.process.communicate(timeout=30)
-        assert owner.process.returncode == 0
+        assert hang_up_owner(owner.process) == 0
         assert wait_pid_gone(owner.orphan), 'the live owner did not stop its own scope on close'
 
     def test_an_unrecorded_scope_survives_a_sweep_of_a_dead_record(
@@ -254,13 +247,13 @@ class TestReapDeadRuns:
         sigkill_owner(dead.process)
         stranger = fresh_unit()
         launch_scope(stranger, orphan_command(tmp_path / 'stranger.pid'))
-        stranger_orphan = wait_for_pidfile(tmp_path / 'stranger.pid')
+        stranger_orphan = read_pidfile(tmp_path / 'stranger.pid')
         try:
             stops = reap_dead_runs(directory)
 
             assert [s.unit for s in stops] == [dead.unit]
-            assert wait_pid_gone(stranger_orphan, timeout=0.5) is False
             assert _touched(fake_scope_systemd, stranger) == []
+            assert pid_running(stranger_orphan)
         finally:
             kill_if_alive(stranger_orphan)
 
@@ -314,9 +307,7 @@ class TestReapDeadRuns:
 
         def sleep(seconds: float) -> None:
             pid = owner.process.pid
-            wait_on_own_time(
-                pid, lambda: exited_unreaped(pid), budget=_OWNER_EXIT_OWN_TIME_BUDGET_SECS,
-            )
+            wait_on_own_time(pid, lambda: exited_unreaped(pid), budget=CHILD_OWN_TIME_BUDGET_SECS)
             fake_clock.sleep(seconds)
 
         stops = reap_dead_runs(
@@ -338,7 +329,7 @@ class TestReapDeadRuns:
 
 def _launch_orphaned(unit: str, pidfile: Path) -> int:
     launch_scope(unit, orphan_command(pidfile))
-    return wait_for_pidfile(pidfile)
+    return read_pidfile(pidfile)
 
 
 @pytest.mark.timeout(60)
@@ -389,10 +380,12 @@ class TestScopeRunBinding:
         self, tmp_path: Path, fake_scope_systemd: FakeScopeSystemd,
     ):
         directory = registry_dir(tmp_path / 'worktrees')
+        units: list[str] = []
         orphans: list[int] = []
 
         def record_and_launch(name: str) -> None:
             unit = fresh_unit()
+            units.append(unit)
             record_scope(unit)
             orphans.append(_launch_orphaned(unit, tmp_path / f'{name}.pid'))
 
@@ -409,11 +402,13 @@ class TestScopeRunBinding:
             record_and_launch('after')
 
             task_orphan, thread_orphan, after_orphan = orphans
+            after_unit = units[-1]
             assert wait_pid_gone(task_orphan), 'a scope recorded in an asyncio task survived'
             assert wait_pid_gone(thread_orphan), 'a scope recorded in to_thread survived'
-            assert wait_pid_gone(after_orphan, timeout=0.5) is False, (
+            assert [c for c in calls(fake_scope_systemd) if after_unit in c] == [], (
                 'record_scope after the block reached the closed run'
             )
+            assert pid_running(after_orphan)
         finally:
             for orphan in orphans:
                 kill_if_alive(orphan)
@@ -428,7 +423,7 @@ class TestScopeRunBinding:
 
         with scope_run(directory, project='p'):
             dead_gone_in_body = wait_pid_gone(dead.orphan)
-            live_alive_in_body = not wait_pid_gone(live.orphan, timeout=0.5)
+            live_alive_in_body = pid_running(live.orphan)
             records_in_body = len(_records(directory))
 
         assert dead_gone_in_body, f'dead run orphan {dead.orphan} outlived entering scope_run'
