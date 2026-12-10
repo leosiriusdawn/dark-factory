@@ -101,6 +101,10 @@ line-length = 100
 select = ["E", "F", "UP", "B", "SIM", "I"]
 ignore = ["E501"]
 
+# Held by tests/scripts/test_member_ruff_first_party_isort.py.
+[tool.ruff.lint.isort]
+known-first-party = ["fused_memory"]
+
 # NOT an enforced gate — style config only: it shapes an ad-hoc or editor-on-save
 # `ruff format` into a repo-consistent single-quoted diff. Do not delete as unused,
 # do not promote to a gate. Why, and the measurements: CONTRIBUTING.md section 3;
