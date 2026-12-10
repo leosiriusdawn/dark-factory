@@ -26,8 +26,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from shared.merge_evidence import VerdictFacts
+
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps, MergeVerifyLeaseContended, MergeVerifyLeaseHeld, _run
+from orchestrator.merge_lane.batch_state import MemberTip
 from orchestrator.merge_lane.dispatch_ports import (
     ChainPlanning,
     DispatchCustody,
@@ -560,18 +563,26 @@ class InflightVerifyRun:
         """Record the verdict and decide adoption now, because the ``finally``
         runs before the chain exit and must know whether to keep the item's
         ephemeral worktree. Only a pass adopts: a low-disk skip does not, and
-        an exception never reaches here."""
+        an exception never reaches here.
+
+        Settling the verdict in the batch state is the loop guard (a red batch
+        nobody can be blamed for sends its members alone), so unlike the
+        telemetry steps a failure to settle it raises."""
         out = verify_task.result()
-        self._record_verdict(out)
+        facts, observation_id = self._record_verdict(out)
+        self._lane.chain_planning.note_verdict(self._own_members(), out is None, facts, observation_id)
         self._lane.custody.note_verify_completed(out, self._slot, self._lease)
         self._chain_adopting = self._chain is not None and out is None
         self._verify_wt_handed_on = True
         return _Verdict(out)
 
-    def _record_verdict(self, out: MergeOutcome | None) -> None:
+    def _record_verdict(self, out: MergeOutcome | None) -> tuple[VerdictFacts | None, str | None]:
         """Publish the verdict's facts on the entry and write its ``merge_observation``
-        row. No step fails the verify, and a failed publication does not stop the
+        row; return the facts and the row's observation id, either None when not
+        had. No step fails the verify, and a failed publication does not stop the
         row: the row is one per verdict, whatever the entry already holds."""
+        facts: VerdictFacts | None = None
+        observation_id: str | None = None
         with self._recording('verdict facts not read'):
             facts = self._verdicts.verdict_of(out, host=self._lease.name)
             if facts is None:
@@ -579,13 +590,13 @@ class InflightVerifyRun:
                     'Task %s: no verdict facts reached the lane for request %s (merge %s)',
                     self._req.task_id, self._req.request_id, self._merge_commit,
                 )
-                return
+                return None, None
             entry = self._slot.entry if self._slot is not None else None
             if self._slot is not None:
                 with self._recording('verdict facts not published on the entry'):
                     self._slot.publish_verdict_facts(facts)
             with self._recording('merge_observation row not written'):
-                write_merge_observation(
+                observation_id = write_merge_observation(
                     self._lane.event_store(),
                     task_id=self._req.task_id,
                     request_id=self._req.request_id,
@@ -593,6 +604,17 @@ class InflightVerifyRun:
                     tree=entry.tree if entry is not None else None,
                     facts=facts,
                 )
+        return facts, observation_id
+
+    def _own_members(self) -> tuple[MemberTip, ...]:
+        """The requests this verify's tree tested on their own account: the
+        owner at its merged branch tip, then each built link at its tip."""
+        owner = MemberTip(self._req.request_id, self._item.merged_branch_tip)
+        chain = self._chain
+        if chain is None:
+            return (owner,)
+        links = (MemberTip(rid, tip) for rid, tip in zip(chain.link_request_ids, chain.link_tips, strict=True))
+        return (owner, *links)
 
     @contextlib.contextmanager
     def _recording(self, failure: str) -> Iterator[None]:
@@ -803,10 +825,13 @@ class InflightVerifyRun:
 
     async def _on_verify_error(self, exc: Exception) -> InflightVerifyResult:
         """Any other error resolves 'blocked', except on the chain arm: an
-        error out of a cumulative tree is not attributable to this item, so it
-        re-queues and its next dispatch verifies its own subset tree
-        un-chained, which ends in 'blocked' if that raises too."""
+        error out of a cumulative tree is not attributable to this item, so the
+        owner goes alone (merge_lane/batch_state.py, before the first await)
+        and re-queues; its next dispatch verifies its own subset tree, which
+        ends in 'blocked' if that raises too."""
         lane, req = self._lane, self._req
+        if self._chain is not None:
+            lane.chain_planning.send_alone(req.request_id)
         logger.info(
             f'Task {req.task_id}: verify end '
             f'(merge={self._merge_commit[:8]}, error)'
@@ -816,7 +841,6 @@ class InflightVerifyRun:
         lane.contention.clear_streak(req.task_id)
         if self._chain is None:
             return self._resolve_blocked(MergeOutcome('blocked', reason=f'Verification error: {exc}'))
-        lane.chain_planning.mark_next_dispatch_unchained([req.task_id])
         logger.warning(
             'Task %s: deep tip verify RAISED against tip=%s '
             '(%s) -- NOT attributed to this task (the tree was '
@@ -969,9 +993,10 @@ class InflightVerifyRun:
         A green tip licenses landing the contiguous prefix in order, which
         finalize's CAS walk does; this exit only says "adopt", tearing the
         now-redundant verifies of the entries its tree contains down here
-        rather than waiting out their verdicts (tasks 3186, 10995). A red tip names no culprit, so it re-queues and
-        every chained item next verifies un-chained; REQUEUED emits no
-        merge_attempt, so deep fails cannot feed consecutive_merge_thrash.
+        rather than waiting out their verdicts (tasks 3186, 10995). A red tip names no culprit, so it re-queues;
+        what the batch state made of its members was settled with the verdict
+        (``_take_verdict``). REQUEUED emits no merge_attempt, so deep fails
+        cannot feed consecutive_merge_thrash.
         The pass estimate is fed the BUILT depth on both arms.
         """
         lane, req, chain = self._lane, self._req, self._chain
@@ -993,12 +1018,8 @@ class InflightVerifyRun:
             )
         logger.info(
             'Task %s: deep tip verify end (tip=%s, items=%d, passed=False) '
-            '— re-queuing; a red tip names no culprit, so every chained '
-            'item next verifies un-chained',
+            '— re-queuing; a red tip names no culprit',
             req.task_id, self._merge_commit[:8], chain_depth,
-        )
-        lane.chain_planning.mark_next_dispatch_unchained(
-            [req.task_id, *(task_id for task_id, _ in chain.links)],
         )
         await lane.custody.requeue_from_verify(self._item, self._slot)
         return _requeued()

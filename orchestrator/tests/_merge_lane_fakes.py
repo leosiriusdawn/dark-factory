@@ -74,12 +74,16 @@ import pytest_asyncio
 from _merge_worker_drive import make_merge_request
 
 from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.event_store import EventStore
 from orchestrator.git_ops import AdvanceOutcome, GitOps
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.gates import PostMergePyrightResult
+from orchestrator.merge_lane.intake import enqueue_merge_request
 from orchestrator.merge_lane.ports import ClockPort, VerifyPort
+from orchestrator.merge_lane.queue_store import MergeQueueStore, recover_pending_merges
 from orchestrator.merge_lane.remerge_base import RemergeClaim
 from orchestrator.merge_lane.reverify_gate_decision import GateClearance
+from orchestrator.merge_lane.tip_relation import select_recovery_winner
 from orchestrator.merge_lane.types import (
     DiskGuardOutcome,
     InflightVerifyResult,
@@ -1201,3 +1205,56 @@ async def drive_merge(
             # one propagating out of the try block.
             with contextlib.suppress(BaseException):
                 await task
+
+
+async def killed(lane: MergeLane, run: asyncio.Task[None]) -> None:
+    """The process dies: ``run()`` is cancelled and nothing is resolved."""
+    run.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await run
+
+
+async def stopped(lane: MergeLane, run: asyncio.Task[None]) -> None:
+    """The process restarts gracefully: ``stop()`` resolves every live request."""
+    await lane.stop()
+    await run
+
+
+ProcessEnd = Callable[[MergeLane, asyncio.Task[None]], Awaitable[None]]
+
+
+@dataclasses.dataclass(frozen=True)
+class RestartScene:
+    """Lanes over one repo, one events db and one merge journal, as successive orchestrator processes.
+
+    ``lane`` is a first process: it journals every request it buffers.
+    ``restarted`` is a later one, in the harness's startup order
+    (``Harness._recover_pending_merges`` before ``_launch_merge_worker_loop``):
+    the real journal recovery re-enqueues what survived into a fresh queue,
+    and the lane is built over that queue and the same journal.
+    """
+
+    git_ops: GitOps
+    config: OrchestratorConfig
+    events_db: Path
+    journal: Path
+
+    def events(self, run_id: str) -> EventStore:
+        return EventStore(self.events_db, run_id)
+
+    def lane(self, queue: asyncio.Queue[Any], *, run_id: str, **kwargs: Any) -> MergeLane:
+        return make_lane(
+            self.git_ops, queue, event_store=self.events(run_id), merge_store=MergeQueueStore(self.journal),
+            **kwargs,
+        )
+
+    async def restarted(
+        self, *, run_id: str, **kwargs: Any,
+    ) -> tuple[MergeLane, asyncio.Queue[Any], list[MergeRequest]]:
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        report = await recover_pending_merges(
+            MergeQueueStore(self.journal), queue, self.git_ops, self.config, self.events(run_id),
+            main_branch=self.config.git.main_branch, branch_prefix=self.config.git.branch_prefix,
+            enqueue_merge_request=enqueue_merge_request, select_recovery_winner=select_recovery_winner,
+        )
+        return self.lane(queue, run_id=run_id, **kwargs), queue, list(report.get('requests', []))

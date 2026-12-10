@@ -1,0 +1,30 @@
+{
+  "task_id": "11051",
+  "reason": "Measured rises: merge_lane/batch_state.py is a new module (the one owner of per-request batch state and its persistence, plans/merge-pool-batches-prd.md 6.4/6.6), +126 total cognitive across the cluster with it; worker.py +13 (alone readers, the release-rule trigger, clearing unlanded links, the outcome listener, the rebuild at start); inflight_verify.py +3 (the verdict settled before the links are released, a raised batch's owner sent alone). dispatch_ports.py and intake_buffers.py gain ports only. Net-additive feature work, not a refactor.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/inflight_verify.py",
+      "baseline": 79,
+      "current": 82
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun::_on_verify_error",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1538,
+      "current": 1551
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6074,
+      "current": 6200
+    }
+  ]
+}
