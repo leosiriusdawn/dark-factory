@@ -23,7 +23,15 @@ from orchestrator.offline_lane_records import (
 from orchestrator.verify import parse_pytest_failures
 from orchestrator.verify_cache import observation_store
 from orchestrator.verify_cache.audit_run import AUDIT_COMMAND, unlinked
-from orchestrator.verify_cache.defect_filing import DefectRow, DefectTable, Filed, FilingRun
+from orchestrator.verify_cache.defect_filing import (
+    DefectRow,
+    DefectTable,
+    Filed,
+    FilingInProgress,
+    FilingRun,
+    Instrument,
+    RunRecordUnreadable,
+)
 from orchestrator.verify_cache.observation_store import (
     CpuTimes,
     ModulePass,
@@ -763,11 +771,19 @@ ENTRY_CWD = 'shared'
 class _Census:
     """One census setting: a project tree, its main checkout's records, and recording fakes at every process seam."""
 
-    def __init__(self, tmp_path: Path, answers=None, *, provisioned: bool = True, modules: dict[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        tmp_path: Path,
+        answers=None,
+        *,
+        provisioned: bool = True,
+        modules: dict[str, str] | None = None,
+        entries: list[dict[str, object]] | None = None,
+    ) -> None:
         self.project = _Project(
             tmp_path / 'tree',
             {'alpha': 'pytest a', 'beta': 'pytest b'} if modules is None else modules,
-            [_lane_entry(ENTRY, ENTRY_CWD), _lane_entry('warm-lane-bash')],
+            [_lane_entry(ENTRY, ENTRY_CWD), _lane_entry('warm-lane-bash')] if entries is None else entries,
         )
         self.records = _Records(tmp_path / 'main')
         self.runner = _FakeRunner(answers)
@@ -875,3 +891,126 @@ class TestRunCensus:
         root.write_text('not a directory')
         assert setting.run() == census.EXIT_ERROR
         assert setting.filer.calls == []
+
+
+ROOT_ENTRY = 'cost-class-off-gate-scripts'
+PARAM_1 = 'tests/test_x.py::TestA::test_b[1]'
+PARAM_2 = 'tests/test_x.py::TestA::test_b[2]'
+ENTRY_TEST = 'tests/test_s.py::test_s'
+ROOT_TEST = 'scripts/tests/test_r.py::test_r'
+PREVIOUS_AT = LATER - timedelta(hours=25)
+
+
+def _filing_census(tmp_path: Path, previous: dict[census.Variable, dict[str, tuple[str, ...]]], answers=None) -> _Census:
+    default = {
+        ('orchestrator', BOTH, True): frozenset({PARAM_1, PARAM_2}),
+        ('orchestrator', BOTH, False): frozenset({PARAM_1, PARAM_2}),
+        ('orchestrator', WD_ALONE, False): frozenset({PARAM_1, PARAM_2}),
+        (ENTRY, BOTH, True): frozenset({ENTRY_TEST}),
+        (ENTRY, BOTH, False): frozenset({ENTRY_TEST}),
+        (ENTRY, WD_ALONE, False): frozenset({ENTRY_TEST}),
+        (ROOT_ENTRY, BOTH, True): frozenset({ROOT_TEST}),
+        (ROOT_ENTRY, BOTH, False): frozenset({ROOT_TEST}),
+        (ROOT_ENTRY, WD_ALONE, False): frozenset({ROOT_TEST}),
+    }
+    setting = _Census(
+        tmp_path,
+        default if answers is None else answers,
+        modules={'orchestrator': 'pytest o'},
+        entries=[_lane_entry(ENTRY, ENTRY_CWD), _lane_entry(ROOT_ENTRY, '.')],
+    )
+    test_file = setting.project.root / 'orchestrator' / 'tests' / 'test_x.py'
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text('')
+    setting.records.audit_pass(AUDIT_AT)
+    setting.records.lane_pass(ENTRY, AUDIT_AT)
+    setting.records.lane_pass(ROOT_ENTRY, AUDIT_AT)
+    setting.records.census.write(_record(_result(taken_at=PREVIOUS_AT, failing=previous)))
+    return setting
+
+
+ALL_PREVIOUS = {
+    WD: {'orchestrator': (PARAM_1, PARAM_2), ENTRY: (ENTRY_TEST,), ROOT_ENTRY: (ROOT_TEST,)},
+}
+
+
+class TestFiling:
+    def test_a_test_failing_in_two_censuses_running_is_one_row_per_function(self, tmp_path: Path) -> None:
+        setting = _filing_census(tmp_path, ALL_PREVIOUS)
+        assert setting.run() == 0
+        [(rows, cap, hours, run)] = setting.filer.calls
+        by_anchor = {row.site.anchor: row for row in rows}
+        assert set(by_anchor) == {
+            'orchestrator/tests/test_x.py::TestA.test_b',
+            'shared/tests/test_s.py::test_s',
+            'scripts/tests/test_r.py::test_r',
+        }
+        module_row = by_anchor['orchestrator/tests/test_x.py::TestA.test_b']
+        assert module_row.table is DefectTable.CENSUS_WORKING_DIRECTORY
+        assert module_row.table.instrument is Instrument.CENSUS
+        assert module_row.tests == (PARAM_1, PARAM_2)
+        assert module_row.seconds == 0.0
+        assert all(row.table is DefectTable.CENSUS_WORKING_DIRECTORY for row in rows)
+        assert cap == census.FILING_CAP == 10
+        assert hours == census.FILING_INTERVAL_HOURS == 24
+        assert run.project_root == setting.records.main
+        assert run.instrument is Instrument.CENSUS
+        assert run.at == LATER
+        newest = setting.records.census.newest()
+        assert newest is not None and run.run_id == newest.census_id
+
+    @pytest.mark.parametrize(
+        'previous',
+        [
+            {},
+            {HG: {'orchestrator': (PARAM_1, PARAM_2), ENTRY: (ENTRY_TEST,), ROOT_ENTRY: (ROOT_TEST,)}},
+            {WD: {'beta': (PARAM_1,), ENTRY: ('tests/test_s.py::other',)}},
+        ],
+    )
+    def test_a_test_failing_only_now_or_elsewhere_last_time_is_not_filed(self, tmp_path: Path, previous) -> None:
+        setting = _filing_census(tmp_path, previous)
+        assert setting.run() == 0
+        [(rows, _, _, _)] = setting.filer.calls
+        assert rows == ()
+
+    def test_a_site_not_yet_last_time_is_not_filed(self, tmp_path: Path) -> None:
+        setting = _filing_census(tmp_path, {})
+        setting.records.census.write(_record(_result(taken_at=PREVIOUS_AT, not_yet=(('orchestrator', 'timed out'),))))
+        assert setting.run() == 0
+        [(rows, _, _, _)] = setting.filer.calls
+        assert rows == ()
+
+    def test_the_filer_is_called_with_no_rows_when_nothing_qualifies(self, tmp_path: Path) -> None:
+        setting = _filing_census(tmp_path, ALL_PREVIOUS, answers={})
+        assert setting.run() == 0
+        assert len(setting.filer.calls) == 1
+        assert setting.filer.calls[0][0] == ()
+
+    @pytest.mark.parametrize(
+        'raised',
+        [FilingInProgress(Path('/tmp/x.lock')), RunRecordUnreadable(Path('/tmp/x.json'), 'bad json')],
+    )
+    def test_a_filer_refusal_is_printed_and_the_census_still_succeeds(self, tmp_path: Path, capsys, raised) -> None:
+        setting = _filing_census(tmp_path, ALL_PREVIOUS)
+        setting.filer.raises = raised
+        assert setting.run() == 0
+        out = capsys.readouterr().out
+        assert unlinked(str(raised)) in out
+        assert all(line.startswith('# ') for line in out.splitlines())
+        newest = setting.records.census.newest()
+        assert newest is not None and newest.dispatcher.taken_at == LATER
+
+    def test_a_test_id_that_cannot_be_an_anchor_is_printed_and_the_rest_filed(self, tmp_path: Path, capsys) -> None:
+        missing = 'tests/test_gone.py::test_g'
+        answers = {
+            ('orchestrator', BOTH, True): frozenset({PARAM_1, missing}),
+            ('orchestrator', BOTH, False): frozenset({PARAM_1, missing}),
+            ('orchestrator', WD_ALONE, False): frozenset({PARAM_1, missing}),
+        }
+        setting = _filing_census(tmp_path, {WD: {'orchestrator': (PARAM_1, missing)}}, answers=answers)
+        assert setting.run() == 0
+        [(rows, _, _, _)] = setting.filer.calls
+        assert [row.site.anchor for row in rows] == ['orchestrator/tests/test_x.py::TestA.test_b']
+        out = capsys.readouterr().out
+        assert 'not filed' in out
+        assert unlinked(missing) in out
