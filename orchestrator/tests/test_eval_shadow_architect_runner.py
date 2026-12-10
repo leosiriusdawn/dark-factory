@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import subprocess
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -15,23 +16,27 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+from _briefing_helpers import MEMORY_TRANSPORT
 from _git_fixtures import seed_repo
 from _workflow_helpers import PLAN
-from orchestrator.evals.shadow_architect_runner import (
-    ArchitectNotMeasured,
-    ArchitectShadowRunner,
-)
 from shared.cli_invoke import AgentResult, AllAccountsCappedException
 from shared.eval_lane import SHADOW_FIXTURE_ID_RE
 
+from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig, load_config
 from orchestrator.evals import runner
 from orchestrator.evals.architect_eval import open_eval_artifacts
 from orchestrator.evals.configs import EvalConfig, get_config_by_name
+from orchestrator.evals.credits import credits_for_usage
 from orchestrator.evals.judge import PlanQualityVerdict
 from orchestrator.evals.measurement import Scored
+from orchestrator.evals.metrics import RoleUnderTest
 from orchestrator.evals.results import ResultStore
+from orchestrator.evals.shadow_architect_runner import (
+    ArchitectNotMeasured,
+    ArchitectShadowRunner,
+)
 from orchestrator.evals.shadow_runner import ShapeNotWired
 from orchestrator.evals.snapshots import eval_worktree_root
 from orchestrator.run_store import ShadowCell
@@ -58,8 +63,9 @@ def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProc
     return subprocess.run(['git', *args], cwd=repo, check=check, capture_output=True, text=True)
 
 
-def _cell(base_sha: str, shape: ShadowShape) -> ShadowCell:
-    candidate = _candidate()
+def _cell(
+    base_sha: str, shape: ShadowShape, candidate: EvalConfig, cost_basis: CostBasis,
+) -> ShadowCell:
     return ShadowCell(
         cell_id=uuid4().hex,
         project_id='dark_factory',
@@ -70,7 +76,7 @@ def _cell(base_sha: str, shape: ShadowShape) -> ShadowCell:
         stratum=('df', 'small', 'feature'),
         base_sha=base_sha,
         state=ShadowCellState.OPENED,
-        cost_basis=CostBasis.METERED,
+        cost_basis=cost_basis,
         configured_model=candidate.model,
         opened_at=_OPENED_AT,
         settle_deadline=_OPENED_AT + timedelta(hours=48),
@@ -127,13 +133,18 @@ class _Rig:
         )
         monkeypatch.setenv('ORCH_CONFIG_PATH', str(config_path))
         monkeypatch.setenv('ORCH_PROJECT_ROOT', str(self.repo))
+        monkeypatch.setattr(
+            MEMORY_TRANSPORT, AsyncMock(side_effect=ConnectionRefusedError(111, 'Connection refused')),
+        )
         self.base: OrchestratorConfig = load_config(config_path)
         self.results = ResultStore(tmp_path / 'results')
         self.judge = AsyncMock(return_value=Scored(
             PlanQualityVerdict(plan_quality=0.8, per_criterion={}, reasoning='fine'), cost_usd=0.25,
         ))
 
-    def runner(self, architect: _Architect) -> ArchitectShadowRunner:
+    def runner(
+        self, architect: _Architect, *, clock: Callable[[], datetime] | None = None,
+    ) -> ArchitectShadowRunner:
         return ArchitectShadowRunner(
             self.base,
             usage_gate=None,
@@ -141,10 +152,17 @@ class _Rig:
             verify_commands=lambda _project: dict(_GATES),
             invoke=architect,
             judge=self.judge,
+            clock=clock,
         )
 
-    def request(self, shape: ShadowShape = ShadowShape.ARCHITECT) -> CellRequest:
-        return CellRequest(cell=_cell(self.base_sha, shape), task=dict(_TASK), candidate=_candidate())
+    def request(
+        self, shape: ShadowShape = ShadowShape.ARCHITECT, *,
+        candidate: EvalConfig | None = None, cost_basis: CostBasis = CostBasis.METERED,
+    ) -> CellRequest:
+        candidate = candidate or _candidate()
+        return CellRequest(
+            cell=_cell(self.base_sha, shape, candidate, cost_basis), task=dict(_TASK), candidate=candidate,
+        )
 
     def worktrees(self) -> str:
         return _git(self.repo, 'worktree', 'list', '--porcelain').stdout
@@ -169,7 +187,7 @@ async def test_prepare_cuts_a_detached_worktree_with_an_architect_fixture_at_pro
     assert _git(worktree, 'symbolic-ref', '-q', 'HEAD', check=False).returncode != 0
     fixture = runner.load_task(_fixture_of(worktree))
     assert SHADOW_FIXTURE_ID_RE.fullmatch(fixture['id'])
-    assert 'plan' not in fixture
+    assert fixture.get('plan') is None
     assert fixture['max_architect_turns'] == rig.base.max_turns.architect == _ARCHITECT_TURNS
 
 
@@ -206,6 +224,23 @@ async def test_an_architect_reporting_no_model_leaves_the_served_model_unobserve
     outcome = await shadow.run(request, worktree)
 
     assert outcome.served_model is None
+
+
+@pytest.mark.asyncio
+async def test_a_subscription_architect_is_charged_the_credits_of_its_own_tokens(rig: _Rig) -> None:
+    mimo = EvalConfig('mimo-architect', 'claude', 'mimo-v2.6-pro', 'high', role=RoleUnderTest.ARCHITECT)
+    started, ended = _OPENED_AT, _OPENED_AT + timedelta(minutes=7)
+    shadow = rig.runner(_Architect(plan=_planned()), clock=iter((started, ended)).__next__)
+    request = rig.request(candidate=mimo, cost_basis=CostBasis.SUBSCRIPTION)
+    worktree = await shadow.prepare(request)
+
+    outcome = await shadow.run(request, worktree)
+
+    expected = credits_for_usage(
+        'mimo-v2.6-pro', TokenUsage(input_tokens=1000, output_tokens=500), started_at=started, ended_at=ended,
+    )
+    assert expected.credits > 0
+    assert outcome.cost_credits == expected.credits
 
 
 @pytest.mark.asyncio

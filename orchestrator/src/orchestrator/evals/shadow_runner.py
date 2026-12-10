@@ -55,7 +55,11 @@ __all__ = [
     'ImplementerShadowRunner',
     'ProductionPlanMissing',
     'ShapeNotWired',
+    'cell_fixture_path',
+    'charged_credits',
     'fresh_plan',
+    'open_cell_worktree',
+    'release_cell',
 ]
 
 logger = logging.getLogger(__name__)
@@ -77,10 +81,10 @@ _RUN_ENDS: Mapping[str, RunEnd] = MappingProxyType({
 
 
 class ShapeNotWired(ValueError):
-    """The cell's shape has no runner here."""
+    """The cell's shape is not the one shape *runner* runs."""
 
-    def __init__(self, shape: ShadowShape) -> None:
-        super().__init__(f'ImplementerShadowRunner runs the implementer shape only (got {shape.value!r})')
+    def __init__(self, runner: str, wired: ShadowShape, shape: ShadowShape) -> None:
+        super().__init__(f'{runner} runs the {wired.value} shape only (got {shape.value!r})')
         self.shape = shape
 
 
@@ -104,7 +108,8 @@ def fresh_plan(plan: Mapping[str, Any]) -> dict:
     return fresh
 
 
-def _fixture_path(worktree: Path) -> Path:
+def cell_fixture_path(worktree: Path) -> Path:
+    """Where a prepared cell's fixture sits: beside its worktree, in the cell's own directory."""
     return worktree.parent / _FIXTURE_NAME
 
 
@@ -126,6 +131,22 @@ async def _remove_cell(project_root: Path, cell_directory: Path) -> None:
     await remove_tree(cell_directory, ignore_errors=True)
 
 
+async def open_cell_worktree(project_root: Path, fixture: dict, base_sha: str) -> Path:
+    """A detached eval worktree at *base_sha* with *fixture* beside it; nothing is left behind on a raise."""
+    try:
+        worktree, _run_id = await create_eval_worktree(project_root, fixture['id'], base_sha)
+        cell_fixture_path(worktree).write_text(json.dumps(fixture, indent=2))
+    except Exception:
+        await _remove_cell(project_root, eval_worktree_root(project_root) / fixture['id'])
+        raise
+    return worktree
+
+
+async def release_cell(project_root: Path, worktree: Path) -> None:
+    """Remove a prepared cell: its worktree, the meta root beside it and its fixture."""
+    await _remove_cell(project_root, worktree.parent)
+
+
 def _served_model(metrics: EvalMetrics) -> str | None:
     """The model the provider reported serving the implementer, None when no dispatch observed one."""
     records = (metrics.dispatched_models or {}).get(IMPLEMENTER.name, [])
@@ -145,24 +166,29 @@ def _run_end(
     return _RUN_ENDS.get(outcome, RunEnd.COMPLETED), None
 
 
-def _cost_credits(request: CellRequest, metrics: EvalMetrics, started_at: datetime, ended_at: datetime) -> float:
-    """The credits the candidate's own tokens cost on its plan; 0.0 for a metered cell."""
+def _candidate_tokens(metrics: EvalMetrics) -> TokenUsage | None:
+    """The candidate implementer's own tokens, None when the run recorded none."""
+    usage = metrics.candidate_usage
+    if usage is None:
+        return None
+    return TokenUsage(
+        input_tokens=usage['input_tokens'], output_tokens=usage['output_tokens'],
+        cache_read_tokens=usage['cache_read_tokens'], cache_create_tokens=usage['cache_create_tokens'],
+    )
+
+
+def charged_credits(
+    request: CellRequest, tokens: TokenUsage | None, started_at: datetime, ended_at: datetime,
+) -> float:
+    """The credits the candidate's own *tokens* cost on its plan; 0.0 for a metered cell."""
     cell_id = request.cell.cell_id
     if request.cell.cost_basis is not CostBasis.SUBSCRIPTION:
         return 0.0
-    usage = metrics.candidate_usage
-    if usage is None:
+    if tokens is None:
         logger.warning(f'Shadow cell {cell_id}: no candidate usage recorded, its credits are unmeasured (0.0)')
         return 0.0
     model = request.candidate.model
-    charge = credits_for_usage(
-        model,
-        TokenUsage(
-            input_tokens=usage['input_tokens'], output_tokens=usage['output_tokens'],
-            cache_read_tokens=usage['cache_read_tokens'], cache_create_tokens=usage['cache_create_tokens'],
-        ),
-        started_at=started_at, ended_at=ended_at,
-    )
+    charge = credits_for_usage(model, tokens, started_at=started_at, ended_at=ended_at)
     logger.info(
         f'Shadow cell {cell_id}: {model} charged {charge.credits} credits at coefficient {charge.coefficient}'
     )
@@ -189,7 +215,7 @@ def _run_outcome(
         metrics=metrics,
         result_path=result_path,
         cost_usd=metrics.cost_usd,
-        cost_credits=_cost_credits(request, metrics, started_at, ended_at),
+        cost_credits=charged_credits(request, _candidate_tokens(metrics), started_at, ended_at),
         served_model=_served_model(metrics),
     )
 
@@ -214,20 +240,13 @@ class ImplementerShadowRunner:
 
     async def prepare(self, request: CellRequest) -> Path:
         fixture = self._fixture(request)
-        project_root = self._base_config.project_root
-        try:
-            worktree, _run_id = await create_eval_worktree(project_root, fixture['id'], request.cell.base_sha)
-            _fixture_path(worktree).write_text(json.dumps(fixture, indent=2))
-        except Exception:
-            await _remove_cell(project_root, eval_worktree_root(project_root) / fixture['id'])
-            raise
-        return worktree
+        return await open_cell_worktree(self._base_config.project_root, fixture, request.cell.base_sha)
 
     def _fixture(self, request: CellRequest) -> dict:
         """The cell's fixture, its plan the one the request carries, reopened and owned by the fixture id."""
         cell = request.cell
         if cell.shape is not ShadowShape.IMPLEMENTER:
-            raise ShapeNotWired(cell.shape)
+            raise ShapeNotWired(type(self).__name__, ShadowShape.IMPLEMENTER, cell.shape)
         plan = request.plan
         if plan is None:
             raise ProductionPlanMissing(cell.task_id)
@@ -246,7 +265,7 @@ class ImplementerShadowRunner:
     async def run(self, request: CellRequest, worktree: Path) -> CellRunOutcome:
         started_at = self._clock()
         result = await run_shadow_eval(
-            _fixture_path(worktree),
+            cell_fixture_path(worktree),
             request.candidate,
             self._base_config,
             worktree_path=worktree,
@@ -257,4 +276,4 @@ class ImplementerShadowRunner:
         return _run_outcome(request, result, self._results, started_at, self._clock())
 
     async def release(self, request: CellRequest, worktree: Path) -> None:
-        await _remove_cell(self._base_config.project_root, worktree.parent)
+        await release_cell(self._base_config.project_root, worktree)
