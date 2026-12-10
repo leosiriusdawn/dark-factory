@@ -340,30 +340,15 @@ class TestClassifyOrphan:
     make the two disagree about which records are safe to close.
     """
 
-    @pytest.mark.parametrize('status', ['done', 'cancelled'])
-    def test_terminal_statuses_classify_terminal(self, status):
-        """A ``done``/``cancelled`` subject can never re-qualify for selection."""
-        esc = make_escalation(task_id='650')
-
-        assert classify_orphan(esc, {'650': status}) == 'terminal'
-
-    @pytest.mark.parametrize(
-        'status', ['blocked', 'pending', 'in-progress', 'review', 'deferred'],
-    )
-    def test_non_terminal_statuses_classify_live(self, status):
-        """Anything else is LIVE and must never be handed to the closer.
+    @pytest.mark.parametrize('status', list(TaskStatus), ids=lambda s: s.value)
+    def test_every_task_status_member_classifies_terminal_or_live(self, status):
+        """A ``done``/``cancelled`` subject can never re-qualify for selection;
+        anything else is LIVE and must never be handed to the closer.
 
         ``blocked`` is the load-bearing case: it is exactly the state that
         re-qualifies the subject for re-selection, so resolving its record
         re-arms the filing rule (measured churn esc-650-1 -> esc-650-2 in ~4h).
         """
-        esc = make_escalation(task_id='650')
-
-        assert classify_orphan(esc, {'650': status}) == 'live'
-
-    @pytest.mark.parametrize('status', list(TaskStatus), ids=lambda s: s.value)
-    def test_every_task_status_member_classifies_terminal_or_live(self, status):
-        """Only done/cancelled are terminal; merge-deferred and infra-hold stay live."""
         esc = make_escalation(task_id='650')
         expected = 'terminal' if status in (TaskStatus.DONE, TaskStatus.CANCELLED) else 'live'
 
