@@ -41,7 +41,7 @@ from shared.cost_store import CostStore
 from orchestrator.config import PsiAdmissionConfig
 from orchestrator.evals.configs import EvalConfig, get_config_by_name
 from orchestrator.evals.live_fixture import live_stratum
-from orchestrator.evals.metrics import RoleUnderTest
+from orchestrator.evals.metrics import CANDIDATE_ROLES, RoleUnderTest
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.run_store import CellChange, RunStore, ShadowCell, ShadowCellQuery
 from orchestrator.shadow_eval import (
@@ -53,6 +53,7 @@ from orchestrator.shadow_eval import (
     ShadowCoordinatorDeps,
     cost_basis_of,
     sample_point,
+    shape_admits,
 )
 from orchestrator.shadow_scoring import ShadowReference, score_architect_cell
 from orchestrator.shadow_types import (
@@ -927,7 +928,7 @@ async def test_leg_two_inherits_leg_ones_sampling_below_full_rate(tmp_path, cost
 
 def _end_to_end_rig(
     tmp_path, costs, *, candidates: list[str], listed: list[str],
-    configs: dict | None = None,
+    configs: dict | None = None, isolation_probe=None,
 ) -> CoordinatorRig:
     return build_coordinator(
         tmp_path, costs,
@@ -935,6 +936,7 @@ def _end_to_end_rig(
             shapes=[ShadowShape.END_TO_END], candidates=candidates, end_to_end_candidates=listed,
         ),
         candidates=configs,
+        isolation_probe=isolation_probe,
     )
 
 
@@ -972,17 +974,71 @@ async def test_implementer_and_architect_role_candidates_each_open_an_end_to_end
 
 
 @pytest.mark.asyncio
-async def test_a_judge_role_candidate_opens_no_end_to_end_cell(tmp_path, costs):
+@pytest.mark.parametrize('listed', [True, False], ids=['listed-for-end-to-end', 'shared-list-only'])
+async def test_a_judge_role_candidate_opens_no_end_to_end_cell_and_is_warned_of_only_when_listed(
+    tmp_path, costs, caplog, listed: bool,
+):
     judge = EvalConfig('judge-sonnet-high', 'claude', 'sonnet', 'high', role=RoleUnderTest.JUDGE)
     rig = _end_to_end_rig(
-        tmp_path, costs, candidates=[judge.name], listed=[judge.name],
+        tmp_path, costs, candidates=[judge.name], listed=[judge.name] if listed else [],
         configs={judge.name: judge},
     )
 
-    assert await _plan_entry(rig, make_task('5391')) == []
+    with caplog.at_level(logging.DEBUG, logger='orchestrator.shadow_eval'):
+        assert await _plan_entry(rig, make_task('5391')) == []
 
     assert _cells(rig) == []
     assert rig.runner.prepared == []
+    warnings = [
+        record.getMessage() for record in caplog.records
+        if record.name == 'orchestrator.shadow_eval' and record.levelno >= logging.WARNING
+    ]
+    if listed:
+        [warning] = warnings
+        assert judge.name in warning and 'end_to_end_candidates' in warning
+    else:
+        assert warnings == []
+
+
+@pytest.mark.asyncio
+async def test_an_unlisted_end_to_end_candidate_is_refused_before_the_isolation_probe_runs(
+    tmp_path, costs,
+):
+    probes: list[None] = []
+
+    def isolation_probe() -> bool:
+        probes.append(None)
+        return True
+
+    listed, unlisted = 'claude-sonnet-max', 'glm-5.3-endpoint'
+    rig = _end_to_end_rig(
+        tmp_path, costs, candidates=[listed, unlisted], listed=[listed],
+        isolation_probe=isolation_probe,
+    )
+
+    await _plan_entry(rig, make_task('5391'))
+
+    assert len(probes) == 1
+    assert [
+        (row['data']['reason'], row['data']['candidate'])
+        for row in rig.events_of(EventType.shadow_cell_skipped)
+    ] == [('shape_disabled', unlisted)]
+
+
+_ADMITTED_ROLES = {
+    ShadowShape.IMPLEMENTER: {RoleUnderTest.IMPLEMENTER},
+    ShadowShape.ARCHITECT: {RoleUnderTest.ARCHITECT},
+    ShadowShape.ARCHITECT_CONSEQUENCE: {RoleUnderTest.ARCHITECT},
+    ShadowShape.END_TO_END: {RoleUnderTest.IMPLEMENTER, RoleUnderTest.ARCHITECT},
+}
+
+
+@pytest.mark.parametrize('shape', list(ShadowShape), ids=lambda shape: shape.value)
+@pytest.mark.parametrize(
+    'role', sorted(CANDIDATE_ROLES, key=lambda role: role.value), ids=lambda role: role.value,
+)
+def test_every_shape_admits_exactly_its_candidate_roles(shape: ShadowShape, role: RoleUnderTest):
+    assert shape_admits(shape, role) is (role in _ADMITTED_ROLES[shape])
 
 
 @pytest.mark.asyncio

@@ -283,14 +283,28 @@ class OpenDecision:
             )
 
 
-def _shape_disabled(inputs: OpenInputs) -> bool:
+def _shape_refused(
+    shape: ShadowShape,
+    candidate: str,
+    *,
+    enabled: bool,
+    enabled_shapes: frozenset[ShadowShape],
+    end_to_end_candidates: frozenset[str],
+) -> bool:
+    """Whether shadow eval's config alone refuses a *shape* cell for *candidate*."""
     return (
-        not inputs.enabled
-        or not shape_enabled(inputs.shape, inputs.enabled_shapes)
-        or (
-            inputs.shape is ShadowShape.END_TO_END
-            and inputs.candidate not in inputs.end_to_end_candidates
-        )
+        not enabled
+        or not shape_enabled(shape, enabled_shapes)
+        or (shape is ShadowShape.END_TO_END and candidate not in end_to_end_candidates)
+    )
+
+
+def _shape_disabled(inputs: OpenInputs) -> bool:
+    return _shape_refused(
+        inputs.shape, inputs.candidate,
+        enabled=inputs.enabled,
+        enabled_shapes=inputs.enabled_shapes,
+        end_to_end_candidates=inputs.end_to_end_candidates,
     )
 
 
@@ -988,10 +1002,7 @@ class ShadowCoordinator:
             if candidate is None:
                 return None
             if not shape_admits(shape, candidate.role):
-                logger.debug(
-                    'shadow coordinator: %s is a %s candidate, so it opens no %s cell',
-                    name, candidate.role.value, shape.value,
-                )
+                self._log_unadmitted(shape, candidate)
                 return None
             return await self._open_cell(task, shape, candidate, plan=plan)
         except Exception:
@@ -999,6 +1010,20 @@ class ShadowCoordinator:
                 'shadow coordinator: opening %s/%s for task %s failed', shape.value, name, task_id,
             )
             return None
+
+    def _log_unadmitted(self, shape: ShadowShape, candidate: EvalConfig) -> None:
+        """A role mismatch is expected of the shared list, but not of a name listed for the shape itself."""
+        if shape is ShadowShape.END_TO_END and candidate.name in self._config.end_to_end_candidates:
+            logger.warning(
+                'shadow coordinator: %s is listed in end_to_end_candidates but is a %s candidate, '
+                'which no %s cell admits, so it opens none',
+                candidate.name, candidate.role.value, shape.value,
+            )
+            return
+        logger.debug(
+            'shadow coordinator: %s is a %s candidate, so it opens no %s cell',
+            candidate.name, candidate.role.value, shape.value,
+        )
 
     async def _resolve(self, task_id: str, shape: ShadowShape, name: str) -> EvalConfig | None:
         """The named candidate, or ``None`` after an ``unknown_candidate`` skip.
@@ -1035,8 +1060,14 @@ class ShadowCoordinator:
         counts dollars already spent, so the runs in flight can overshoot it
         by their own cost; the budget storm guard then pauses. Once inserted,
         the cell gets its drive even if the announcement is cancelled, unless
-        the coordinator is closing.
+        the coordinator is closing. A shape the config refuses is skipped
+        before the snapshot's store, host and isolation reads.
         """
+        if self._config_refuses(shape, candidate.name):
+            await self._emit_skip(
+                _task_id_of(task), shape, candidate.name, ShadowSkipReason.SHAPE_DISABLED,
+            )
+            return None
         async with self._open_lock:
             inputs = await asyncio.to_thread(
                 self._open_inputs, task, shape, candidate, parent_cell_id,
@@ -1058,6 +1089,15 @@ class ShadowCoordinator:
         finally:
             self._spawn(CellRequest(cell=cell, task=task, candidate=candidate, plan=plan))
         return cell.cell_id
+
+    def _config_refuses(self, shape: ShadowShape, candidate: str) -> bool:
+        config = self._config
+        return _shape_refused(
+            shape, candidate,
+            enabled=config.enabled,
+            enabled_shapes=frozenset(config.shapes),
+            end_to_end_candidates=frozenset(config.end_to_end_candidates),
+        )
 
     def _open_inputs(
         self,
