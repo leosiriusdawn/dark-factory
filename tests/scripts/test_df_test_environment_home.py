@@ -69,6 +69,33 @@ def test_records():
     record('test')
 """
 
+#: Row 47: test_second runs after test_first's teardown, and test_first leaks an unmasked git config.
+_GIT_CONFIG_PROBE = _RECORDER + """
+import subprocess
+
+
+def _git_config_list(scope):
+    done = subprocess.run(['git', 'config', scope, '--list'], capture_output=True, text=True, check=False)
+    return {'returncode': done.returncode, 'stdout': done.stdout, 'stderr': done.stderr}
+
+
+def _record_git(point):
+    record(point, git={scope: _git_config_list(scope) for scope in ('--global', '--system')})
+
+
+record('collection')
+
+
+def test_first():
+    _record_git('test_first')
+    os.environ.pop('GIT_CONFIG_GLOBAL', None)
+    os.environ.pop('GIT_CONFIG_SYSTEM', None)
+
+
+def test_second():
+    _record_git('test_second')
+"""
+
 #: The arming every test root does, cut to the one isolation fixture under test.
 _ARMING_CONFTEST = (
     'import sys\n'
@@ -307,6 +334,26 @@ def test_with_the_switch_unset_the_environment_is_unchanged(
     for name in ('HOME', 'XDG_CONFIG_HOME', *_UV_NAMES):
         assert in_test[name] == launch[name], name
     assert in_test['GIT_CONFIG_GLOBAL'] is None, in_test
+
+
+@pytest.mark.medium
+def test_row_47_the_home_stays_masked_across_every_test_boundary(
+    inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(EMPTY_HOME_ENV, '1')
+    inner.makepyfile(test_git_config_probe=_GIT_CONFIG_PROBE)
+
+    inner.runpytest_inprocess(plugins=[_ArmsLikeATestRoot()]).assert_outcomes(passed=2)
+
+    records = _records(inner.path)
+    masked = {name: records['collection']['environ'][name] for name in _GIT_CONFIG_NAMES}
+    assert masked['GIT_CONFIG_GLOBAL'] is not None, masked
+    for test in ('test_first', 'test_second'):
+        seen = records[test]
+        assert {name: seen['environ'][name] for name in _GIT_CONFIG_NAMES} == masked, seen
+        assert seen['git_config_size'] == 0, seen
+        for scope, answer in seen['git'].items():
+            assert (answer['returncode'], answer['stdout']) == (0, ''), (test, scope, answer)
 
 
 @pytest.mark.large
