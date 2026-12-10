@@ -9,6 +9,7 @@ the null memory sentinel are inherited from ``EVAL_PROFILE``, never re-set.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,7 @@ import pytest
 
 from orchestrator.config import OrchestratorConfig, SandboxConfig, diff_config
 from orchestrator.evals import runner
-from orchestrator.evals.architect_eval import ArchitectEvalDeps
+from orchestrator.evals.architect_eval import ArchitectEvalDeps, open_eval_artifacts
 from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.fixture_gate import fixture_task_gate
 from orchestrator.evals.live_fixture import build_live_fixture
@@ -255,6 +256,29 @@ async def test_run_shadow_end_to_end_runs_its_cell_under_the_architect_config(
     ))['config']
 
     assert config.models.architect == 'opus'
+
+
+@pytest.mark.asyncio
+async def test_run_shadow_end_to_end_adopts_its_worktree_and_plans_live_in_it(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    wt = tmp_path / 'shadow_4242_cell'
+    stale_plan = open_eval_artifacts(wt).artifact_path('plan.json')
+    stale_plan.parent.mkdir(parents=True)
+    stale_plan.write_text(json.dumps(_shadow_fixture(tmp_path)['plan']))
+    architect = EvalConfig('arch', 'claude', 'opus', 'high')
+
+    kwargs = await _build_workflow_kwargs_from(
+        tmp_path, monkeypatch,
+        lambda base: run_shadow_end_to_end(
+            tmp_path / 'task.json', architect, _IMPL, base, worktree_path=wt, usage_gate=None,
+        ),
+    )
+
+    create_eval_worktree = runner.create_eval_worktree
+    assert isinstance(create_eval_worktree, AsyncMock)
+    create_eval_worktree.assert_not_awaited()
+    assert kwargs['initial_plan'] is None
 
 
 @pytest.mark.asyncio
