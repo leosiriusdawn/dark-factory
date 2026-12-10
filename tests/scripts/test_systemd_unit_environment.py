@@ -13,6 +13,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import signal
 import subprocess
 import sys
 from collections.abc import Callable, Iterator, Sequence
@@ -91,7 +92,8 @@ def live_process() -> Iterator[SpawnLive]:
 
     yield spawn
     for child in children:
-        child.kill()
+        os.kill(child.pid, signal.SIGKILL)
+    for child in children:
         wait_on_own_time(
             child.pid,
             lambda pid=child.pid: exited_unreaped(pid),
@@ -476,6 +478,28 @@ def test_a_busctl_wedged_past_the_timeout_is_systemd_unanswered(
         sue.inspect_unit(UNIT, run_busctl=sue.WallClockDeadline(0.5))
     assert 'timed out' in excinfo.value.detail
     assert '0.5' in excinfo.value.detail
+
+
+def test_the_in_process_runner_refuses_a_hanging_world_out_of_the_product(
+    busctl_world: WriteWorld,
+) -> None:
+    busctl_world({**_world({}), 'hang_secs': 5})
+
+    with pytest.raises(ValueError, match='hang_secs'):
+        sue.inspect_unit(UNIT, run_busctl=fake_busctl.run_in_process)
+
+
+def test_the_in_process_runner_answers_only_a_call_to_busctl_by_name(
+    busctl_world: WriteWorld,
+) -> None:
+    busctl_world(_world({}))
+
+    def renamed(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        return fake_busctl.run_in_process(['/usr/bin/busctl', *argv[1:]])
+
+    with pytest.raises(sue.SystemdUnanswered) as excinfo:
+        sue.inspect_unit(UNIT, run_busctl=renamed)
+    assert 'unexpected argv' in excinfo.value.detail
 
 
 def test_an_injected_runner_answers_every_busctl_call(

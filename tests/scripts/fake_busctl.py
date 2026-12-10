@@ -112,6 +112,10 @@ def _answer(world: _World, args: list[str]) -> str:
     raise _UnexpectedArgv
 
 
+def _unexpected_argv(args: list[str]) -> tuple[int, str, str]:
+    return EXIT_UNEXPECTED_ARGV, '', f'unexpected argv: {args!r}\n'
+
+
 def _respond(
     args: list[str], world_path: Path, before_reply: Callable[[_World], None]
 ) -> tuple[int, str, str]:
@@ -133,7 +137,7 @@ def _respond(
             else _answer(world, args[len(_PREFIX):])
         )
     except _UnexpectedArgv:
-        return EXIT_UNEXPECTED_ARGV, '', f'unexpected argv: {args!r}\n'
+        return _unexpected_argv(args)
     return 0, f'{reply}\n', ''
 
 
@@ -158,13 +162,11 @@ def main(argv: Sequence[str]) -> int:
 
 def run_in_process(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
     """Answer one busctl call as the executable would, without starting a process."""
-    if list(argv[:1]) != ['busctl']:
-        args = list(argv)
-        return subprocess.CompletedProcess(
-            args, EXIT_UNEXPECTED_ARGV, '', f'unexpected argv: {args!r}\n'
-        )
-    status, stdout, stderr = _respond(
-        list(argv[1:]), Path(os.environ[WORLD_ENV]), _refuse_hang
+    name, args = list(argv[:1]), list(argv[1:])
+    status, stdout, stderr = (
+        _respond(args, Path(os.environ[WORLD_ENV]), _refuse_hang)
+        if name == ['busctl']
+        else _unexpected_argv(args)
     )
     return subprocess.CompletedProcess(list(argv), status, stdout, stderr)
 
