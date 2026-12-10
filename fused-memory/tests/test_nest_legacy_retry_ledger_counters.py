@@ -11,9 +11,11 @@ behaviours the live writes depend on.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import re
+import sqlite3
 import uuid
 from pathlib import Path
 from typing import Any
@@ -23,6 +25,7 @@ import pytest
 import pytest_asyncio
 from _fm_helpers import load_script_module
 from pydantic import ValidationError
+from shared.project_layout import tasks_db
 from shared.task_metadata import RetryLedger, parse_metadata
 from shared.toolcall_markup import strip_markup_override
 
@@ -426,18 +429,41 @@ async def test_malformed_ledger_is_reported_without_blocking_the_rest(
 
 
 @pytest.mark.asyncio
-async def test_blob_a_replace_write_would_strip_is_refused_before_writing(
+async def test_a_pending_anchored_blob_is_migrated_and_keeps_its_anchor(
     backend, root, client, tmp_path,
 ):
     anchored = await _seed(backend, root, BOTH_COUNTERS_META, status='pending')
-    anchored_before = await _stored(backend, root, anchored)
-    assert 'pending_since' in anchored_before
+    anchor = (await _stored(backend, root, anchored))['pending_since']
+
+    assert await run(client, [root], apply=True, backup_path=tmp_path / 'backup.json') == 0
+
+    stored = await _stored(backend, root, anchored)
+    assert stored['retry_ledger'] == {FAILURES: 3, ITERATION: 7}
+    assert FAILURES not in stored
+    assert stored['pending_since'] == anchor
+
+
+def _store_raw_metadata(root: str, task_id: str, meta: dict[str, Any]) -> None:
+    """Write a blob no backend writer would, as a leak from before the strip left it."""
+    with contextlib.closing(sqlite3.connect(tasks_db(root))) as conn:
+        conn.execute('UPDATE tasks SET metadata = ? WHERE id = ?', (json.dumps(meta), int(task_id)))
+        conn.commit()
+
+
+@pytest.mark.asyncio
+async def test_a_blob_carrying_a_leaked_control_key_is_refused_before_writing(
+    backend, root, client, tmp_path,
+):
+    leaked = await _seed(backend, root, BOTH_COUNTERS_META)
+    _store_raw_metadata(root, leaked, {**BOTH_COUNTERS_META, 'append': True})
+    leaked_before = await _stored(backend, root, leaked)
+    assert leaked_before['append'] is True
     healthy = await _seed(backend, root, BOTH_COUNTERS_META)
 
     assert await run(client, [root], apply=True, backup_path=tmp_path / 'backup.json') != 0
 
     assert [args['id'] for name, args in client.calls if name == 'update_task'] == [healthy]
-    assert await _stored(backend, root, anchored) == anchored_before
+    assert await _stored(backend, root, leaked) == leaked_before
     assert FAILURES not in await _stored(backend, root, healthy)
 
 

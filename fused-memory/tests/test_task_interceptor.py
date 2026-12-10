@@ -6250,9 +6250,10 @@ async def test_update_task_replace_retires_a_key_on_a_done_task(event_buffer, tm
     refused with the canonical rejection dict rather than raising.
 
     Drives a live backend because a bare AsyncMock cannot enforce the floor.
-    The wait-anchor keys are machine-authored and stripped from any
-    caller-supplied payload (sqlite_task_backend.py::strip_machine_authored_metadata),
-    so under replace they do not survive the round trip either.
+    The wait-anchor keys are machine-authored: a caller's copy is stripped and
+    the stored one carried
+    (sqlite_task_backend.py::carry_machine_authored_metadata), so the
+    passthrough blob round-trips whole.
     """
     from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
     from fused_memory.backends.task_backend_errors import done_provenance_via_update_task_error
@@ -6298,11 +6299,7 @@ async def test_update_task_replace_retires_a_key_on_a_done_task(event_buffer, tm
 
         task = await backend.get_task('1', project_root=project_root)
         assert task['status'] == 'done'
-        wait_anchor_keys = {'pending_since', 'pending_since_backfilled'}
-        assert task['metadata'] == {
-            key: value for key, value in passthrough.items()
-            if key not in wait_anchor_keys
-        }
+        assert task['metadata'] == passthrough
         assert 'stale_key' not in task['metadata']
         assert task['metadata']['done_provenance'] == stamped['done_provenance']
     finally:
