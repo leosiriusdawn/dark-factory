@@ -79,15 +79,16 @@ def track_async_httpx_clients() -> bool:
     if getattr(original, '_df_tracks_async_httpx_clients', False):
         return False
 
-    @functools.wraps(original)
     def __init__(self, *args, **kwargs):
         original(self, *args, **kwargs)
         _TRACKED_ASYNC_HTTPX_CLIENTS.add(self)
 
-    # functools.wraps copies __dict__ from the wrapped function, so stamp the
-    # sentinel AFTER it — otherwise re-installing over an already-stamped
-    # original would carry the flag straight onto the new wrapper anyway.
-    __init__._df_tracks_async_httpx_clients = True  # pyright: ignore[reportAttributeAccessIssue]
+    functools.update_wrapper(__init__, original)
+    # functools.update_wrapper copies __dict__ from the wrapped function, so
+    # stamp the sentinel AFTER it — otherwise re-installing over an
+    # already-stamped original would carry the flag straight onto the new
+    # wrapper anyway.
+    __init__._df_tracks_async_httpx_clients = True
     httpx.AsyncClient.__init__ = __init__
     return True
 
