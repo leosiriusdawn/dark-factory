@@ -29,6 +29,7 @@ from _batch_state_scene import (
     red_with,
     running,
     task_request,
+    tree_tips,
 )
 from _merge_lane_fakes import RestartScene, TreeKeyedVerifier, passes, times_out
 
@@ -254,3 +255,83 @@ def _trains(scene: RestartScene) -> list[list[str]]:
         for row in scene.events('reader').fetch_events_by_type_all_runs(EventType.train_coalesced)
     ]
 
+
+def _landed(scene: RestartScene) -> dict[str, str]:
+    """Each landed request's kind, by request id, from the 'landed' rows."""
+    return {row['request_id']: row['kind'] for row in batch_rows(scene, 'landed')}
+
+
+def _cleared_in_snapshot(run: Running) -> dict[str, bool]:
+    return {entry['task_id']: entry['cleared'] for entry in run.lane.snapshot()['entries']}
+
+
+class TestClearedAndOutcomes:
+    """Rows 35, 47 and 48: links a green batch did not land are cleared at their tips, and a landing records its kind."""
+
+    async def test_links_a_green_batch_did_not_land_are_cleared_and_land_as_cleared(
+        self, tmp_path: Path,
+    ) -> None:
+        """Every tree is green. S lands, B1 lands, and the advance for B2 fails
+        its CAS, so the walk stops: B2 and B3 are cleared at the tips the green
+        batch merged, B2 then batches B3, and both land as cleared."""
+        scene = deep_scene(tmp_path, advance_fails_at=3)
+        reqs = await _requests(scene, *_BATCH)
+        verifier = TreeKeyedVerifier(red_with())
+        async with running(scene, verifier) as run:
+            verifier.observe = lambda: _cleared_in_snapshot(run)
+            run.put(*reqs.values())
+            statuses = await _statuses(run, reqs)
+
+        assert statuses == dict.fromkeys(_BATCH, 'done')
+        tips = tree_tips(scene, 'S')
+        assert [(row['request_id'], row['tip'], row['kind']) for row in batch_rows(scene, 'cleared')] == [
+            (reqs[name].request_id, tips[reqs[name].request_id], 'new') for name in ('B2', 'B3')
+        ]
+        (seen,) = _calls_of(verifier, 'B2')
+        assert (seen['B2'], seen['B3']) == (True, True)
+        assert chain_items(scene, 'B2') == [2]
+        assert _landed(scene) == {
+            reqs['S'].request_id: 'new', reqs['B1'].request_id: 'new',
+            reqs['B2'].request_id: 'cleared', reqs['B3'].request_id: 'cleared',
+        }
+
+    async def test_a_red_batch_makes_cleared_members_new_and_sends_new_ones_alone(
+        self, tmp_path: Path,
+    ) -> None:
+        """B2 and B3 are cleared as above; N1, red, waited behind the first
+        batch. B2's batch over B3 and N1 is red: B2 and B3 were cleared at the
+        tips it merged, so they are new again and not alone (row 47), while N1
+        goes alone. B2 batches B3 again and both land as new; N1 is blocked
+        alone and records no landing."""
+        scene = deep_scene(tmp_path, advance_fails_at=3)
+        reqs = await _requests(scene, *_BATCH, 'N1')
+        async with running(scene, TreeKeyedVerifier(red_with('N1'))) as run:
+            run.put(*reqs.values())
+            statuses = await _statuses(run, reqs)
+
+        assert statuses == {**dict.fromkeys(_BATCH, 'done'), 'N1': 'blocked'}
+        red_set = observation_ids(scene, 'B2')[0]
+        (uncleared,) = batch_rows(scene, 'uncleared')
+        assert sorted(uncleared['request_ids']) == sorted(_ids(reqs, 'B2', 'B3'))
+        assert uncleared['red_set'] == red_set
+        (alone,) = _alone_rows(scene)
+        assert (alone['request_ids'], alone['red_set'], alone['reason']) == (
+            [reqs['N1'].request_id], red_set, 'unscannable',
+        )
+        assert chain_items(scene, 'B2') == [3, 2]
+        assert _landed(scene) == {reqs[name].request_id: 'new' for name in _BATCH}
+
+    async def test_a_dropped_request_records_no_landing(self, tmp_path: Path) -> None:
+        scene = deep_scene(tmp_path, chain_cap=2)
+        reqs = await _requests(scene, 'S', 'D')
+        verifier = HoldingTreeVerifier(red_with(), hold=lambda files: files == {'S.txt'})
+        async with running(scene, verifier) as run:
+            run.put(reqs['S'])
+            await run.run.reaches(verifier.entered, label="S's verify under way")
+            run.put(reqs['D'])
+            await run.run.until(lambda: 'D' in _cleared_in_snapshot(run), label='D buffered')
+            reqs['D'].result.cancel()
+            verifier.release.set()
+            assert (await run.run.outcome(reqs['S'])).status == 'done'
+
+        assert _landed(scene) == {reqs['S'].request_id: 'new'}

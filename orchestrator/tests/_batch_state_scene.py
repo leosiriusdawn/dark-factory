@@ -35,11 +35,12 @@ from _merge_lane_fakes import (
 
 from orchestrator.config import DepthRow, MergeDeepConfig
 from orchestrator.event_store import EventType
-from orchestrator.git_ops import GitOps
+from orchestrator.git_ops import AdvanceOutcome, GitOps
 from orchestrator.merge_lane import MergeLane, MergeRequest
 from orchestrator.verify import VerifyResult
 
 __all__ = [
+    'CasFailsAtGitOps',
     'HoldingTreeVerifier',
     'Running',
     'batch_rows',
@@ -47,17 +48,37 @@ __all__ = [
     'deep_scene',
     'first_call',
     'first_verdict',
+    'nth_call',
     'observation_ids',
     'red_with',
     'running',
     'task_request',
+    'tree_tips',
 ]
 
 _EVERY_ROW = 100_000
 
 
-def deep_scene(tmp_path: Path, *, chain_cap: int = 4, **overrides: Any) -> RestartScene:
-    """A scene whose head chains up to *chain_cap* items, every verify on the local host."""
+class CasFailsAtGitOps(GitOps):
+    """The real GitOps, except that advance call number *at* answers ``cas_failed`` and moves nothing."""
+
+    def __init__(self, config: Any, project_root: Path, *, at: int) -> None:
+        super().__init__(config, project_root)
+        self.at = at
+        self.advances = 0
+
+    async def advance_main(self, merge_sha: str, *args: Any, **kwargs: Any) -> AdvanceOutcome:
+        self.advances += 1
+        if self.advances == self.at:
+            return AdvanceOutcome('cas_failed')
+        return await super().advance_main(merge_sha, *args, **kwargs)
+
+
+def deep_scene(
+    tmp_path: Path, *, chain_cap: int = 4, advance_fails_at: int | None = None, **overrides: Any,
+) -> RestartScene:
+    """A scene whose head chains up to *chain_cap* items, every verify on the local host;
+    with *advance_fails_at*, that advance of main answers ``cas_failed``."""
     repo = seed_repo(tmp_path / 'repo', README_SEED)
     deep = MergeDeepConfig(
         chain_cap=chain_cap, chain_build_timeout_secs=300.0,
@@ -68,8 +89,12 @@ def deep_scene(tmp_path: Path, *, chain_cap: int = 4, **overrides: Any) -> Resta
         merge_verify_min_free_disk_bytes=0, merge_deep=deep, **overrides,
     )
     assert config.merge_deep.model_dump() == deep.model_dump(), 'an operational yaml reached the scene config'
+    git_ops = (
+        GitOps(INTAKE_GIT, repo) if advance_fails_at is None
+        else CasFailsAtGitOps(INTAKE_GIT, repo, at=advance_fails_at)
+    )
     return RestartScene(
-        git_ops=GitOps(INTAKE_GIT, repo), config=config,
+        git_ops=git_ops, config=config,
         events_db=tmp_path / 'events.db', journal=tmp_path / 'merge_queue.json',
     )
 
@@ -163,16 +188,29 @@ def observation_ids(scene: RestartScene, task_id: str) -> list[str]:
     ]
 
 
+def nth_call(n: int, test: TreeTest) -> TreeTest:
+    """*test*, true only the *n*-th time it holds."""
+    held: list[bool] = []
+
+    def nth(files: frozenset[str]) -> bool:
+        if not test(files):
+            return False
+        held.append(True)
+        return len(held) == n
+    return nth
+
+
+def tree_tips(scene: RestartScene, task_id: str) -> dict[str, str]:
+    """Each member's tip, by request id, in the tree of the first verify *task_id* owned."""
+    row = next(
+        row for row in _rows(scene, EventType.merge_observation) if row['task_id'] == task_id
+    )
+    return {member['request_id']: member['tip'] for member in row['data']['tree']['members']}
+
+
 def first_call(test: TreeTest) -> TreeTest:
     """*test*, true at most once: for a fault that is transient, not caused by the tree."""
-    fired: list[bool] = []
-
-    def once(files: frozenset[str]) -> bool:
-        if fired or not test(files):
-            return False
-        fired.append(True)
-        return True
-    return once
+    return nth_call(1, test)
 
 
 def first_verdict(first: VerifyResult, then: TreeVerdict) -> TreeVerdict:

@@ -13,7 +13,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from _batch_state_scene import HoldingTreeVerifier, chain_items, deep_scene, red_with, task_request
+from _batch_state_scene import (
+    HoldingTreeVerifier,
+    batch_rows,
+    chain_items,
+    deep_scene,
+    nth_call,
+    red_with,
+    task_request,
+)
 from _git_fixtures import README_SEED, seed_repo
 from _merge_intake_fixtures import INTAKE_GIT
 from _merge_lane_fakes import (
@@ -180,3 +188,41 @@ async def _first_process_ends_while_verifying_alone(
         await LaneRun(run).reaches(verifier.entered, label='F1 verifying alone after the red batch')
     finally:
         await end(lane, run)
+
+
+class TestClearedSurvivesARestart:
+    """Row 40, the cleared part: cleared links come back cleared, and land as cleared."""
+
+    async def test_cleared_links_are_cleared_after_a_kill(self, tmp_path: Path) -> None:
+        """Every tree is green; the advance for B2 fails its CAS, so B2 and B3
+        are cleared. The process is killed while B2's batch over B3 verifies.
+        The restarted lane shows both cleared, and both land as cleared."""
+        scene = deep_scene(tmp_path, advance_fails_at=3)
+        first = {name: await task_request(scene, name) for name in ('S', 'B1', 'B2', 'B3')}
+        verifier = HoldingTreeVerifier(red_with(), hold=nth_call(2, lambda files: len(files) == 4))
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        lane = scene.lane(queue, run_id='first', verifier=verifier, speculation_depth=1, remote_runners=[])
+        run = asyncio.create_task(lane.run())
+        for request in first.values():
+            queue.put_nowait(request)
+        try:
+            await LaneRun(run).reaches(verifier.entered, label="B2's batch verify under way")
+        finally:
+            await killed(lane, run)
+
+        again = HoldingTreeVerifier(red_with(), hold=lambda files: True)
+        restarted, _, recovered = await scene.restarted(
+            run_id='second', verifier=again, speculation_depth=1, remote_runners=[],
+        )
+        assert sorted(r.task_id for r in recovered) == ['B2', 'B3']
+        async with running_lane(restarted) as second:
+            await second.reaches(again.entered, label='the first verify after the restart')
+            cleared = {entry['task_id']: entry['cleared'] for entry in restarted.snapshot()['entries']}
+            again.release.set()
+            statuses = {r.task_id: (await second.outcome(r)).status for r in recovered}
+
+        assert (cleared.get('B2'), cleared.get('B3')) == (True, True)
+        assert statuses == {'B2': 'done', 'B3': 'done'}
+        landed = {row['request_id']: row['kind'] for row in batch_rows(scene, 'landed')}
+        assert {r.task_id: landed[r.request_id] for r in recovered} == {'B2': 'cleared', 'B3': 'cleared'}
+        assert [row['ok'] for row in _rebuilds(scene)] == [True, True]
