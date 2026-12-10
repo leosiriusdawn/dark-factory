@@ -31,6 +31,7 @@ import json
 import logging
 import math
 import os
+import re
 import sqlite3
 import time
 from collections import Counter
@@ -2320,6 +2321,100 @@ class TestBuildDeflakeTaskArguments:
         for entry in evidence:
             for text in (entry.pass_id, entry.kind.value, entry.first_line):
                 assert text in description[fields_end:-len(golden[fields_end:])], text
+
+    _REPORT = (
+        '____________________ test_one ____________________\n'
+        '\n'
+        '    def test_one():\n'
+        '>       assert flaky()\n'
+        'E       AssertionError: assert False\n'
+        '\n'
+        'tests/test_a.py:7: AssertionError\n'
+        '------------------------------ Captured log call ------------------------------\n'
+        'WARNING  orchestrator.x:x.py:12 slow call'
+    )
+
+    @staticmethod
+    def _assert_report_beneath(text: str, occurrence_line: str, report: str) -> int:
+        """Every non-blank line of *report* appears in *text*, in order, after
+        *occurrence_line*, each on its own line indented deeper than an occurrence
+        line's two spaces.  Returns where the report's last line ends."""
+        cursor = text.index(occurrence_line) + len(occurrence_line)
+        for report_line in filter(str.strip, report.splitlines()):
+            found = re.compile(r'\n {3,}' + re.escape(report_line) + r'\n').search(text, cursor)
+            assert found, report_line
+            cursor = found.end() - 1
+        return cursor
+
+    def test_a_merge_gate_occurrence_with_a_report_renders_it_beneath_its_line(self) -> None:
+        import dataclasses
+
+        from orchestrator.flake_ledger import (
+            DebtContext,
+            DebtTrigger,
+            FlakeCallSite,
+            build_deflake_task_arguments,
+        )
+
+        row = _debt_row()
+        occurrence = dataclasses.replace(_occurrence(1), report=self._REPORT)
+        ctx = DebtContext(
+            call_site=FlakeCallSite.merge_gate, trigger=DebtTrigger.suppressed,
+            evidence=(occurrence,),
+        )
+        description = build_deflake_task_arguments(row, ctx)['description']
+
+        golden = merge_gate_deflake_description(row)
+        fields_end = golden.index('\n\nWhat that verdict means')
+        assert description.startswith(golden[:fields_end])
+        assert description.endswith(golden[fields_end:])
+        report_end = self._assert_report_beneath(description, 'failed: line 1\n', self._REPORT)
+        assert report_end < len(description) - len(golden[fields_end:])
+
+    def test_a_report_on_the_second_occurrence_renders_after_it_alone(self) -> None:
+        import dataclasses
+
+        from orchestrator.flake_ledger import (
+            DebtContext,
+            DebtTrigger,
+            FlakeCallSite,
+            build_deflake_task_arguments,
+        )
+
+        def described(*evidence) -> str:
+            ctx = DebtContext(
+                call_site=FlakeCallSite.merge_gate, trigger=DebtTrigger.suppressed,
+                evidence=evidence,
+            )
+            return build_deflake_task_arguments(_debt_row(), ctx)['description']
+
+        plain = described(_occurrence(1), _occurrence(2)).splitlines(keepends=True)
+        first_line = next(line for line in plain if 'failed: line 1' in line)
+        second_line = next(line for line in plain if 'failed: line 2' in line)
+
+        description = described(
+            _occurrence(1), dataclasses.replace(_occurrence(2), report=self._REPORT),
+        )
+
+        assert first_line + second_line in description
+        self._assert_report_beneath(description, first_line + second_line, self._REPORT)
+
+    def test_a_lane_occurrence_with_a_report_renders_it_too(self) -> None:
+        from orchestrator.flake_ledger import (
+            EvidenceKind,
+            RecentOccurrence,
+            build_deflake_task_arguments,
+        )
+
+        ctx = _lane_context(evidence=(
+            RecentOccurrence(
+                pass_id=_LANE_PASS, head=_LANE_HEAD, kind=EvidenceKind.failed,
+                first_line='AssertionError: 3 != 4', report=self._REPORT,
+            ),
+        ))
+        description = build_deflake_task_arguments(_debt_row(), ctx)['description']
+
+        self._assert_report_beneath(description, 'failed: AssertionError: 3 != 4\n', self._REPORT)
 
     def test_a_merge_gate_context_without_evidence_is_the_golden(self) -> None:
         from orchestrator.flake_ledger import (
