@@ -5,9 +5,7 @@ the member's ``src`` roots. A TDD RED test that imports a module the GREEN step
 has yet to write therefore got that import classed third-party, and I001 asked
 for it to be merged into the ``import pytest`` block. The correct grouping was
 flagged and the wrong one passed, so every RED commit needed a hand-applied
-override of a gate, re-explained in a long cluster of memory entries. Measured
-at base ``ce8c8587a0`` with ruff 0.15.9: probe (a) below reported I001 in all
-eight members, and probe (b) was clean in all eight.
+override of a gate.
 
 The fix is ``[tool.ruff.lint.isort].known-first-party`` naming the member's own
 package. Siblings (``shared``, ``escalation`` ... imported from another member)
@@ -65,7 +63,7 @@ THIRD_PARTY_GROUPED = (
 _HATCH_PACKAGES_KEY = '[tool.hatch.build.targets.wheel].packages'
 
 
-def _shipped_packages(member: str) -> list[str]:
+def _shipped_packages(member: str) -> list[pathlib.PurePosixPath]:
     data = tomllib.loads((REPO_ROOT / member / 'pyproject.toml').read_text(encoding='utf-8'))
     wheel = data.get('tool', {}).get('hatch', {}).get('build', {}).get('targets', {}).get('wheel', {})
     entries = wheel.get('packages', [])
@@ -74,14 +72,14 @@ def _shipped_packages(member: str) -> list[str]:
         f'{member}/pyproject.toml, so this guard cannot tell which package the member '
         'ships and would check nothing for it. Declare the shipped package there.'
     )
-    return [pathlib.PurePosixPath(entry).name for entry in entries]
+    return [pathlib.PurePosixPath(entry) for entry in entries]
 
 
-def _member_packages() -> list[tuple[str, str]]:
+def _member_packages() -> list[tuple[str, pathlib.PurePosixPath]]:
     pairs = [
-        (member, package)
+        (member, shipped)
         for member in workspace_members(REPO_ROOT)
-        for package in _shipped_packages(member)
+        for shipped in _shipped_packages(member)
     ]
     assert pairs, (
         'no (workspace member, shipped package) pair was derived, so every probe '
@@ -94,10 +92,13 @@ _MEMBER_PACKAGES = _member_packages()
 
 
 @pytest.mark.parametrize(
-    ('member', 'package'), _MEMBER_PACKAGES, ids=[member for member, _ in _MEMBER_PACKAGES],
+    ('member', 'shipped'), _MEMBER_PACKAGES, ids=[member for member, _ in _MEMBER_PACKAGES],
 )
-def test_a_not_yet_written_own_module_sorts_first_party(member: str, package: str) -> None:
-    absent = REPO_ROOT / member / 'src' / package / ABSENT_MODULE
+def test_a_not_yet_written_own_module_sorts_first_party(
+    member: str, shipped: pathlib.PurePosixPath,
+) -> None:
+    package = shipped.name
+    absent = REPO_ROOT / member / shipped / ABSENT_MODULE
     assert not absent.with_suffix('.py').exists() and not absent.exists(), (
         f'{absent} exists, so the probe no longer imports a not-yet-written module and '
         f'cannot show how ruff classes one. Remove it or rename ABSENT_MODULE.'
