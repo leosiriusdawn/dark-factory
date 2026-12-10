@@ -10,6 +10,8 @@ whole is kept as unparsed, never guessed into an access.
 """
 from __future__ import annotations
 
+import fcntl
+import io
 import ipaddress
 import itertools
 import os
@@ -22,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -29,6 +32,7 @@ from types import FrameType, MappingProxyType
 from typing import Any
 
 from df_access_classes import Access, Connection, PathAccess, PathAccessKind, UnixSocket
+from df_observation_file import ChildTrace
 
 STRACE = Path('/usr/bin/strace')
 #: What strace is asked for: follow every descendant, with the tracer a detached grandchild (-DD) so
@@ -46,6 +50,10 @@ _PRELOAD_ENV = 'LD_PRELOAD'
 _FORK_EXEC = '_fork_exec'
 _USE_POSIX_SPAWN = '_USE_POSIX_SPAWN'
 _NO_CANDIDATE = 'no executable candidate resolved for the tracer'
+#: How long one freeze waits, in all, for its children's tracers to finish: three times the longest
+#: wait the tracing pilot saw between a child's exit and its tracer releasing the lock.
+FINAL_WAIT_SECONDS = 1.0
+_POLL_SECONDS = 0.005
 
 #: Calls that probe a path, by the index of their directory-descriptor argument (None: no such
 #: argument, the path comes first; otherwise the path follows it).
@@ -682,3 +690,57 @@ def _oldpwd(env_list: Sequence[bytes] | None) -> PurePosixPath | None:
     if value is None or not value.startswith(b'/'):
         return None
     return PurePosixPath(os.path.normpath(os.fsdecode(value)))
+
+
+@dataclass(frozen=True)
+class FinishedTrace:
+    """Whether a started child's trace was final, and what it held when last read (None: no file)."""
+
+    trace: ChildTrace
+    parsed: ParsedTrace | None
+
+
+def finish(
+    child: StartedChild, *, deadline: float, clock: Callable[[], float] = time.monotonic,
+    pause: Callable[[], object] | None = None,
+) -> FinishedTrace:
+    """Waits until *child*'s trace is final or *clock* passes *deadline*. Final means the tracer's
+    lock is free, then the trace file is there and every pid in it has an exit or kill line: a
+    tracer killed early releases its lock with exits missing. Reads go through io.open_code, which
+    no interception wraps, and the default pause is an Event wait, not a sleep a cost-class raiser
+    charges."""
+    wait = pause if pause is not None else _pause
+    while True:
+        parsed = _read_trace(child) if _lock_free(child.trace.lock) else None
+        if parsed is not None and parsed.pids and parsed.pids <= parsed.ended:
+            return FinishedTrace(ChildTrace.FINAL, parsed)
+        if clock() >= deadline:
+            parsed = parsed if parsed is not None else _read_trace(child)
+            return FinishedTrace(ChildTrace.MISSING if parsed is None else ChildTrace.NOT_FINAL, parsed)
+        wait()
+
+
+def _pause() -> None:
+    threading.Event().wait(_POLL_SECONDS)
+
+
+def _lock_free(lock: Path) -> bool:
+    try:
+        with io.open_code(str(lock)) as handle:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            return True
+    except FileNotFoundError:
+        return False
+
+
+def _read_trace(child: StartedChild) -> ParsedTrace | None:
+    try:
+        with io.open_code(str(child.trace.trace)) as handle:
+            data = handle.read()
+    except FileNotFoundError:
+        return None
+    return parse_trace(data, child.root_cwd)
