@@ -1059,7 +1059,7 @@ def _collection_roots(mc: ModuleConfig) -> tuple[str, ...]:
     roots: dict[str, None] = {}
     for target in _targets_from_root(parsed):
         path = posixpath.normpath(target.partition('::')[0])
-        if posixpath.isabs(path) or path in ('.', '..') or path.startswith('../'):
+        if path == '.' or escapes_reader_root(path):
             continue
         roots[path] = None
     return tuple(roots)

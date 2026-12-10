@@ -10034,12 +10034,13 @@ def _worktree_py_lister(worktree: Path) -> Callable[[str], list[str]]:
     """Build ``derive_verify_plan``'s ``list_py_under`` seam bound to *worktree*.
 
     Maps a worktree-root-relative path to the ``.py`` files at or under it, as
-    worktree-relative POSIX paths; a path that is absolute or escapes the
-    worktree maps to ``[]``. Which of them pytest can collect is the
-    consumer's decision, made in ``verify_plan``.
+    worktree-relative POSIX paths; a path that escapes the worktree
+    (``orchestrator/src/orchestrator/verify_plan.py::escapes_reader_root``)
+    maps to ``[]``. Which of them pytest can collect is the consumer's
+    decision, made in ``verify_plan``.
     """
     def _list(path: str) -> list[str]:
-        if posixpath.isabs(path) or posixpath.normpath(path).split('/')[0] == '..':
+        if verify_plan.escapes_reader_root(posixpath.normpath(path)):
             return []
         target = worktree / path
         if target.is_file():
