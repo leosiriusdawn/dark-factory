@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 from _fastmcp_tool_result import tool_result_dict
+from _polarity_check_builders import SEEDED, SEEDED_REL, VACUOUS, grep_check
 from _real_git_task_stack import RealGitTaskStack, git_init_root
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
@@ -31,9 +32,7 @@ from fused_memory.server.tools import create_mcp_server
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
-_SEEDED_REL = 'src/seeded.py'
-_SEEDED = 'class AlreadyLandedSymbol:\n    pass\n'
-_FILES = [_SEEDED_REL]
+_FILES = [SEEDED_REL]
 
 _ALERTS_PANEL_FILE = 'frontend/src/components/AlertsPanel.tsx'
 
@@ -54,20 +53,6 @@ def _seed_main(root: str, files: dict[str, str]) -> None:
         root, '-c', 'user.name=Polarity', '-c', 'user.email=polarity@example.com',
         '-c', 'commit.gpgsign=false', 'commit', '-q', '--no-verify', '-m', 'seed main',
     )
-
-
-def _check(name: str = 'cap', pattern: str = 'BrandNewSymbol', **overrides: object) -> dict:
-    return {
-        'name': name,
-        'kind': 'grep',
-        'pattern': pattern,
-        'expect': 'present',
-        'paths': ['src/'],
-        **overrides,
-    }
-
-
-_VACUOUS = _check('landed', 'AlreadyLandedSymbol')
 
 
 def _metadata(*checks: dict, files: list[str] | None = None) -> str:
@@ -101,7 +86,7 @@ async def _writable_stack(tmp_path: Path) -> AsyncIterator[RealGitTaskStack]:
 @pytest_asyncio.fixture
 async def stack(tmp_path: Path) -> AsyncIterator[RealGitTaskStack]:
     async with _writable_stack(tmp_path) as built:
-        _seed_main(built.root, {_SEEDED_REL: _SEEDED})
+        _seed_main(built.root, {SEEDED_REL: SEEDED})
         yield built
 
 
@@ -120,11 +105,11 @@ async def _stored_metadata(stack: RealGitTaskStack, task_id: int) -> dict[str, A
 class TestUpdateTask:
     @pytest.mark.asyncio
     async def test_adding_a_vacuous_check_is_rejected_and_nothing_is_written(self, stack):
-        task_id = await stack.seed('pending', metadata=_metadata(_check()))
+        task_id = await stack.seed('pending', metadata=_metadata(grep_check()))
         before = await _stored_metadata(stack, task_id)
 
         result = await stack.call(
-            'update_task', id=str(task_id), metadata={'delivered_checks': [_check(), _VACUOUS]}
+            'update_task', id=str(task_id), metadata={'delivered_checks': [grep_check(), VACUOUS]}
         )
 
         assert result.get('error_type') == 'DeliveredCheckPolarityViolation', result
@@ -136,19 +121,19 @@ class TestUpdateTask:
         task_id = await stack.seed('pending', metadata=_metadata())
 
         result = await stack.call(
-            'update_task', id=str(task_id), metadata={'delivered_checks': [_check()]}
+            'update_task', id=str(task_id), metadata={'delivered_checks': [grep_check()]}
         )
 
         assert 'error' not in result, result
         assert 'delivered_check_warnings' not in result
-        assert (await _stored_metadata(stack, task_id))['delivered_checks'] == [_check()]
+        assert (await _stored_metadata(stack, task_id))['delivered_checks'] == [grep_check()]
 
     @pytest.mark.asyncio
     async def test_an_unevaluable_root_succeeds_with_an_errored_warning(self, unseeded_stack):
         task_id = await unseeded_stack.seed('pending', metadata=_metadata())
 
         result = await unseeded_stack.call(
-            'update_task', id=str(task_id), metadata={'delivered_checks': [_check()]}
+            'update_task', id=str(task_id), metadata={'delivered_checks': [grep_check()]}
         )
 
         assert 'error' not in result, result
@@ -158,13 +143,13 @@ class TestUpdateTask:
 
     @pytest.mark.asyncio
     async def test_a_replace_echoing_a_done_tasks_vacuous_check_succeeds(self, stack):
-        task_id = await stack.seed('done', metadata=_metadata(_VACUOUS))
+        task_id = await stack.seed('done', metadata=_metadata(VACUOUS))
 
         result = await stack.call(
             'update_task',
             id=str(task_id),
             metadata_mode='replace',
-            metadata={'files': _FILES, 'delivered_checks': [_VACUOUS]},
+            metadata={'files': _FILES, 'delivered_checks': [VACUOUS]},
         )
 
         assert 'error' not in result, result
@@ -173,7 +158,7 @@ class TestUpdateTask:
 class TestSetTaskStatus:
     @pytest.mark.asyncio
     async def test_releasing_a_deferred_task_with_a_vacuous_check_is_rejected(self, stack):
-        task_id = await stack.seed('deferred', metadata=_metadata(_VACUOUS))
+        task_id = await stack.seed('deferred', metadata=_metadata(VACUOUS))
 
         result = await stack.call('set_task_status', id=str(task_id), status='pending')
 
@@ -183,7 +168,7 @@ class TestSetTaskStatus:
 
     @pytest.mark.asyncio
     async def test_releasing_a_deferred_task_with_a_sound_check_succeeds(self, stack):
-        task_id = await stack.seed('deferred', metadata=_metadata(_check()))
+        task_id = await stack.seed('deferred', metadata=_metadata(grep_check()))
 
         result = await stack.call('set_task_status', id=str(task_id), status='pending')
 
@@ -193,7 +178,7 @@ class TestSetTaskStatus:
 
     @pytest.mark.asyncio
     async def test_a_descriptor_git_refuses_is_rejected_on_release(self, stack):
-        task_id = await stack.seed('deferred', metadata=_metadata(_check('bad-ere', 'foo(')))
+        task_id = await stack.seed('deferred', metadata=_metadata(grep_check('bad-ere', 'foo(')))
 
         result = await stack.call('set_task_status', id=str(task_id), status='pending')
 
@@ -208,7 +193,7 @@ class TestSubmitTask:
             'submit_task',
             title='vacuous producer',
             description='declares a check already green at main',
-            metadata=_metadata(_VACUOUS),
+            metadata=_metadata(VACUOUS),
         )
 
         assert result.get('error_type') == 'DeliveredCheckPolarityViolation', result
@@ -244,7 +229,7 @@ class TestSubmitTaskWarnings:
         not_a_repo = tmp_path / 'not-a-repo'
         not_a_repo.mkdir()
 
-        result = await _submit(mocked_submit, not_a_repo, _metadata(_check()))
+        result = await _submit(mocked_submit, not_a_repo, _metadata(grep_check()))
 
         assert result['ticket'] == 'tkt_1'
         assert [
@@ -256,9 +241,9 @@ class TestSubmitTaskWarnings:
         root = tmp_path / 'repo'
         root.mkdir()
         _git(str(root), 'init', '-q')
-        _seed_main(str(root), {_SEEDED_REL: _SEEDED})
+        _seed_main(str(root), {SEEDED_REL: SEEDED})
 
-        result = await _submit(mocked_submit, root, _metadata(_check()))
+        result = await _submit(mocked_submit, root, _metadata(grep_check()))
 
         assert result == {'ticket': 'tkt_1'}
 
