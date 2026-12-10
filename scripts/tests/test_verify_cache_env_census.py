@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -623,3 +624,118 @@ class TestBaselines:
         baseline = self._baseline(records, sites, entry, comparison)
         assert isinstance(baseline, census.NotYet)
         assert baseline.reason
+
+
+BOTH = census.Switches.BOTH
+WD_ALONE = census.Switches.alone(WD)
+HG_ALONE = census.Switches.alone(HG)
+
+
+class _FakeRunner:
+    """Answers each (site name, switches, whole-or-narrowed) run from *answers*, recording every call.
+
+    An answer is the set of tests failing in that run, or None for a run that did not complete;
+    a narrowed run reports only the asked tests among them. An unanswered run completes clean.
+    """
+
+    def __init__(self, answers: dict[tuple[str, census.Switches, bool], frozenset[str] | None] | None = None) -> None:
+        self.answers = answers or {}
+        self.calls: list[tuple[str, census.Switches, tuple[str, ...] | None]] = []
+
+    async def run(self, site: census.Site, switches: census.Switches, tests: tuple[str, ...] | None) -> census.SiteRun:
+        self.calls.append((site.name, switches, tests))
+        failing = self.answers.get((site.name, switches, tests is None), frozenset())
+        if failing is None:
+            return census.SiteRun(completed=False, failing=frozenset(), why='timed out')
+        return census.SiteRun(completed=True, failing=failing if tests is None else failing & frozenset(tests))
+
+
+
+@pytest.fixture
+def alpha(tmp_path: Path) -> census.Site:
+    return _site(census.census_sites(_project(tmp_path / 'tree').config()), 'alpha')
+
+
+def _measure(site: census.Site, runner: _FakeRunner, baseline: census.Baseline | census.NotYet | None = None) -> census.SiteOutcome:
+    return asyncio.run(census.measure_site(site, baseline or census.Baseline(frozenset()), runner))
+
+
+def _answers(**by_run: frozenset[str] | None) -> dict[tuple[str, census.Switches, bool], frozenset[str] | None]:
+    keys = {
+        'whole': (BOTH, True), 'rerun': (BOTH, False), 'wd': (WD_ALONE, False), 'hg': (HG_ALONE, False),
+    }
+    return {('alpha', *keys[name]): answer for name, answer in by_run.items()}
+
+
+class TestSwitches:
+    def test_every_switches_value_sets_both_variables_explicitly(self) -> None:
+        assert BOTH.env == {TEMP_WORKDIR_ENV: '1', EMPTY_HOME_ENV: '1'}
+        assert WD_ALONE.env == {TEMP_WORKDIR_ENV: '1', EMPTY_HOME_ENV: '0'}
+        assert HG_ALONE.env == {TEMP_WORKDIR_ENV: '0', EMPTY_HOME_ENV: '1'}
+
+
+class TestMeasureSite:
+    def test_a_test_that_passes_its_rerun_is_a_flake_and_not_counted(self, alpha) -> None:
+        runner = _FakeRunner(_answers(whole=frozenset({'A'}), rerun=frozenset()))
+        outcome = _measure(alpha, runner)
+        assert outcome.flakes == ('A',)
+        assert outcome.failing == {WD: (), HG: ()}
+        assert outcome.not_yet is None
+        assert [call[2] for call in runner.calls] == [None, ('A',)]
+
+    def test_a_confirmed_test_failing_with_wd_alone_counts_against_wd_only(self, alpha) -> None:
+        runner = _FakeRunner(_answers(whole=frozenset({'B'}), rerun=frozenset({'B'}), wd=frozenset({'B'}), hg=frozenset()))
+        outcome = _measure(alpha, runner)
+        assert outcome.failing == {WD: ('B',), HG: ()}
+        assert outcome.flakes == ()
+
+    def test_a_confirmed_test_passing_each_alone_counts_against_both(self, alpha) -> None:
+        runner = _FakeRunner(_answers(whole=frozenset({'C'}), rerun=frozenset({'C'}), wd=frozenset(), hg=frozenset()))
+        assert _measure(alpha, runner).failing == {WD: ('C',), HG: ('C',)}
+
+    def test_a_baseline_failure_is_never_rerun_or_counted(self, alpha) -> None:
+        runner = _FakeRunner(_answers(whole=frozenset({'D', 'B'}), rerun=frozenset({'D', 'B'}), wd=frozenset({'D', 'B'})))
+        outcome = _measure(alpha, runner, census.Baseline(frozenset({'D'})))
+        assert outcome.failing == {WD: ('B',), HG: ()}
+        assert all(call[2] is None or 'D' not in call[2] for call in runner.calls)
+
+    def test_a_whole_run_that_does_not_complete_is_not_yet(self, alpha) -> None:
+        runner = _FakeRunner(_answers(whole=None))
+        outcome = _measure(alpha, runner)
+        assert outcome.not_yet is not None and 'timed out' in outcome.not_yet
+        assert outcome.failing == {WD: (), HG: ()}
+        assert len(runner.calls) == 1
+
+    def test_a_rerun_that_does_not_complete_is_not_yet(self, alpha) -> None:
+        runner = _FakeRunner(_answers(whole=frozenset({'B'}), rerun=None))
+        outcome = _measure(alpha, runner)
+        assert outcome.not_yet is not None
+        assert outcome.failing == {WD: (), HG: ()}
+        assert outcome.flakes == ()
+        assert len(runner.calls) == 2
+
+    def test_an_alone_run_that_does_not_complete_counts_the_confirmed_tests(self, alpha) -> None:
+        runner = _FakeRunner(_answers(whole=frozenset({'B', 'E'}), rerun=frozenset({'B', 'E'}), wd=frozenset({'B'}), hg=None))
+        outcome = _measure(alpha, runner)
+        assert outcome.failing == {WD: ('B',), HG: ('B', 'E')}
+
+    def test_a_not_yet_baseline_is_never_run(self, alpha) -> None:
+        runner = _FakeRunner()
+        outcome = _measure(alpha, runner, census.NotYet('its audit session did not complete'))
+        assert outcome.not_yet == 'its audit session did not complete'
+        assert runner.calls == []
+
+    def test_the_runner_sees_the_site_then_the_candidates_then_the_confirmed(self, alpha) -> None:
+        runner = _FakeRunner(_answers(whole=frozenset({'A', 'B', 'D'}), rerun=frozenset({'B'})))
+        _measure(alpha, runner, census.Baseline(frozenset({'D'})))
+        assert runner.calls == [
+            ('alpha', BOTH, None),
+            ('alpha', BOTH, ('A', 'B')),
+            ('alpha', WD_ALONE, ('B',)),
+            ('alpha', HG_ALONE, ('B',)),
+        ]
+
+    def test_no_candidate_means_one_run(self, alpha) -> None:
+        runner = _FakeRunner()
+        assert _measure(alpha, runner) == census.SiteOutcome(failing={WD: (), HG: ()})
+        assert len(runner.calls) == 1
