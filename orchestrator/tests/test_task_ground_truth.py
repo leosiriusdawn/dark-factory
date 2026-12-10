@@ -815,30 +815,29 @@ class TestDeriveTruthLiveClaimant:
         )
         scheduler.get_task.assert_awaited_once_with('12')
 
-    async def test_no_db_claimant_live_plan_lock_returns_plan_lock_claimant(
+    async def test_a_fresh_plan_lock_without_a_row_claimant_is_not_live(
         self, worktree: Path,
     ) -> None:
-        # task 3563: the lock records the process run_id, so the resolved
-        # identity is the FULL composed shape — not the bare session id it
-        # used to return.  The raw session id survives under session_id.
-        artifacts = _plan_lock_artifacts(worktree, '13')
-        artifacts.task_root.mkdir(parents=True)
-        artifacts.lock_plan('sess-13-abc123', run_id='run-13')
-        lock_data = artifacts.read_plan_lock()
-        assert lock_data is not None
-        locked_at = lock_data['locked_at']
-        task = {'status': 'pending', 'claimant_run_id': None, 'heartbeat_at': None}
-        scheduler = _fake_scheduler(is_actively_held=False, task=task)
-        resolver = _make_ground_truth(scheduler=scheduler, worktree_resolver=lambda tid: worktree)
-
-        report = await resolver.derive_truth('13')
-
-        assert report.live_claimant == Claimant(
-            run_id=compose_claimant_run_id('run-13', 'sess-13-abc123', os.getpid()),
-            heartbeat_at=locked_at,
-            source=ClaimantSource.PLAN_LOCK,
-            session_id='sess-13-abc123',
+        lock = TaskArtifacts.for_task(worktree, '13').artifact_path('plan.lock')
+        lock.parent.mkdir(parents=True)
+        lock.write_text(json.dumps({
+            'session_id': 'sess-13-abc123',
+            'run_id': 'run-13',
+            'owner_pid': os.getpid(),
+            'locked_at': datetime.now(UTC).isoformat(),
+        }))
+        task = {'status': 'in-progress', 'claimant_run_id': None, 'heartbeat_at': None, 'metadata': {}}
+        resolver = _make_ground_truth(
+            git_ops=_fake_git_ops(is_ancestor=False, branch_sha='b' * 40),
+            scheduler=_fake_scheduler(task=task),
+            escalation_queue=_fake_escalation_queue(),
+            worktree_resolver=lambda tid: worktree,
         )
+
+        report, action = await resolver.recovery_for('13')
+
+        assert report.live_claimant is None
+        assert action == RecoveryAction.REVERT_TO_PENDING
 
     async def test_stale_db_claimant_returns_none_even_with_live_plan_lock(
         self, worktree: Path,
@@ -1146,15 +1145,6 @@ class TestPlanLockIsReadFromTheTaskRoot:
         view = TaskArtifacts(worktree, root)
         root.mkdir(parents=True)
         assert view.lock_plan('sess-40-abc123', run_id='run-40-abc123')
-
-    async def test_a_fresh_live_lock_at_the_task_root_is_the_claimant(self, worktree: Path) -> None:
-        self._lock_at(worktree, TaskArtifacts.task_root_for(worktree.parent, '40'))
-
-        claimant = await self._resolve(worktree)
-
-        assert claimant is not None
-        assert claimant.source == ClaimantSource.PLAN_LOCK
-        assert claimant.session_id == 'sess-40-abc123'
 
     async def test_lock_at_the_lane_root_is_ignored(self, worktree: Path) -> None:
         self._lock_at(worktree, TaskArtifacts.meta_root_for(worktree.parent, worktree.name))
