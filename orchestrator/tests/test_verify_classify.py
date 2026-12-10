@@ -705,6 +705,16 @@ class TestNpmErrorIsLineAnchored:
         output = PASSED_NPM_PARAM_ID_WITH_SETUP_ERRORS + NPM10_ERROR_REPORT
         assert _classify(ToolKind.NPX, output, 1, False) == FailureCategory.NPM_ERROR
 
+    @pytest.mark.parametrize('tool', [ToolKind.OPAQUE, ToolKind.NPX])
+    def test_bare_npm10_error_line_alone_is_npm_error(self, tool):
+        assert _classify(tool, 'npm error\n', 1, False) == FailureCategory.NPM_ERROR
+
+    @pytest.mark.parametrize(
+        'output', ['npm errors found in lockfile\n', 'npm ERR!x\n'],
+    )
+    def test_npm_word_glued_to_more_text_is_not_npm_error(self, output):
+        assert _classify(ToolKind.OPAQUE, output, 1, False) == FailureCategory.UNKNOWN_TEST_FAILURE
+
 
 class TestHeadlineC1ReverseSignal:
     """The PRD's headline C1 example: a cargo token embedded in PYTEST

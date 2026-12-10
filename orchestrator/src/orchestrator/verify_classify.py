@@ -11,9 +11,11 @@ regex-matching human text, falling back to the text table otherwise (C2).
 Self-contained: this module defines its own compiled regex copies rather
 than importing them from verify.py, both to avoid a verify <->
 verify_classify import cycle and to decouple the machine-category
-classifier from verify.py's ``_extract_cause_hint`` human-hint ladder — a
-separate, deliberately unchanged concern (see that function's docstring in
-verify.py).
+classifier from verify.py's ``_extract_cause_hint`` human-hint ladder (see
+that function's docstring in verify.py). The decoupling is about import
+direction only: ``NPM_ERROR_LINE_RE`` is deliberately shared with that
+ladder, which imports it as its npm rung, because npm's line shape is a
+single fact (task 10905). Editing it moves cause hints too.
 """
 
 from __future__ import annotations
@@ -188,7 +190,11 @@ _TEST_FAILURE_LEADING_RE = re.compile(r'^FAILED\s', re.MULTILINE)
 # npm 10's bare `npm error` line. A mid-line occurrence NAMES the condition
 # rather than reporting it, e.g. a pytest parametrize id `[npm ERR! oops]` on
 # an xdist node-id or PASSED line (task 10905). The full line is matched
-# because verify.py's cause-hint ladder quotes group(0).
+# because verify.py's cause-hint ladder quotes group(0). Residual: a wrapper
+# that prefixes npm's lines (turbo `web:build: `, concurrently `[0] `, docker
+# buildkit `#12 3.456 `) is not matched; no factory project ran npm under one
+# when this was anchored (task 10905). Add a grounded prefix alternative for
+# such a wrapper rather than reverting to a mid-line match.
 NPM_ERROR_LINE_RE = re.compile(r'^npm (?:ERR!|error)(?!\S).*$', re.MULTILINE)
 _FLOCK_ERROR_RE = re.compile(r'^flock:', re.MULTILINE)
 _TREE_SITTER_GENERATE_RE = re.compile(r'tree-sitter generate', re.MULTILINE)
