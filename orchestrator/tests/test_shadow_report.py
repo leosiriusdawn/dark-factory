@@ -589,3 +589,43 @@ class TestArchitectConsequence:
         [line] = [line for line in payload['lines'] if line['candidate'] == CANDIDATE]
         assert line['terminal_kind'] == {'already_done': 1, 'planned': 3}
         assert line['primary_outcome']['name'] == 'usable'
+
+
+class TestEndToEnd:
+    """An end-to-end line is scored as the implementer shape, costed as whole-run dollars per done."""
+
+    @pytest.mark.asyncio
+    async def test_a_landed_usable_cell_pairs_against_productions_whole_run_spend(self, project):
+        cell = seed_scored_cell(project, shape=ShadowShape.END_TO_END, cost_usd=7.5)
+        for role, spend in (('architect', 2.0), ('implementer', 3.0)):
+            await seed_production_cost(
+                project.db_path, PROJECT_ID, cell.task_id, spend, _AFTER_OPEN, role=role,
+            )
+        await seed_production_cost(
+            project.db_path, PROJECT_ID, cell.task_id, 100.0, OPENED_AT - timedelta(hours=1),
+            role='architect',
+        )
+
+        report = await read_shadow_report(
+            project.db_path, project_id=PROJECT_ID, shape=ShadowShape.END_TO_END,
+            candidate=None, n_min=12,
+        )
+
+        [line] = report.lines
+        assert line.key.shape is ShadowShape.END_TO_END
+        assert line.pairs == 1
+        assert line.to_dict()['primary_outcome']['name'] == 'usable'
+        assert line.candidate_cost.usd_per_usable == 7.5
+        assert line.incumbent_cost.usd_per_usable == 5.0
+
+    @pytest.mark.asyncio
+    async def test_a_cell_with_no_landed_reference_is_unpaired(self, project):
+        seed_scored_cell(project, shape=ShadowShape.END_TO_END, reference_kind=ReferenceKind.NONE)
+
+        report = await read_shadow_report(
+            project.db_path, project_id=PROJECT_ID, shape=ShadowShape.END_TO_END,
+            candidate=None, n_min=12,
+        )
+
+        [line] = report.lines
+        assert (line.pairs, line.unpaired) == (0, 1)
