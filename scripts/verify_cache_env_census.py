@@ -13,10 +13,12 @@ from pathlib import Path
 from typing import TypeVar
 
 from _predicate_exit import EXIT_ERROR, EXIT_NOT_YET
-from orchestrator.offline_lane_records import RECORD_RETENTION, RunRecord, RunRecordStore
+from orchestrator.config import LaneCommand, ModuleConfig, OrchestratorConfig
+from orchestrator.offline_lane_records import RECORD_RETENTION, EndedBy, RunRecord, RunRecordStore
 from orchestrator.predicate_output import PREDICATE_NOTE_MAX_PAYLOAD_CHARS
 from orchestrator.verify_cache import observation_store
-from orchestrator.verify_cache.audit_run import AUDIT_COMMAND, unlinked
+from orchestrator.verify_cache.audit_nodes import PytestNode, parse_node
+from orchestrator.verify_cache.audit_run import AUDIT_COMMAND, audit_modules, unlinked
 from orchestrator.verify_cache.defect_filing import DefectTable
 from orchestrator.verify_cache.observation_store import (
     MalformedPassRecord,
@@ -38,6 +40,8 @@ def _switch_env_names() -> tuple[str, str]:
 
 TEMP_WORKDIR_ENV, EMPTY_HOME_ENV = _switch_env_names()
 RECORD_FORMAT = 1
+#: The lane entries that run each module's tests the merge gate leaves out (large and host cost classes).
+COST_CLASS_ENTRY_PREFIX = 'cost-class-off-gate-'
 #: How old the newest census may be for a check to pass.
 CENSUS_MAX_AGE = timedelta(days=2)
 #: How old a remote verify host's result may be for a check to pass.
@@ -509,6 +513,101 @@ def _wait(
     say(f'the census is due but waits: {waiting.reason}')
     if now - since > OVERDUE_AFTER:
         say(f'the census has been due for more than two days, since {_iso(since)}')
+
+
+# --- the sites and what each failed in its comparison run ------------------------
+
+
+@dataclass(frozen=True)
+class ModuleSite:
+    """A module's merge-gate test leg, compared against the audit pass."""
+
+    module: ModuleConfig
+
+    @property
+    def name(self) -> str:
+        return self.module.prefix
+
+
+@dataclass(frozen=True)
+class LaneEntrySite:
+    """A cost-class-off-gate lane entry, compared against its own newest lane pass."""
+
+    entry: LaneCommand
+
+    @property
+    def name(self) -> str:
+        return self.entry.name
+
+
+Site = ModuleSite | LaneEntrySite
+
+
+def census_sites(config: OrchestratorConfig) -> tuple[Site, ...]:
+    """Every audit module, in prefix order, then every enabled cost-class-off-gate lane entry."""
+    modules: list[Site] = [ModuleSite(mc) for mc in audit_modules(config)]
+    entries: list[Site] = [
+        LaneEntrySite(entry) for entry in config.git.offline_lane_commands
+        if entry.enabled and entry.name.startswith(COST_CLASS_ENTRY_PREFIX)
+    ]
+    return (*modules, *entries)
+
+
+@dataclass(frozen=True)
+class Baseline:
+    """The tests a site already failed at the head without the switches, as its site names them."""
+
+    failing: frozenset[str]
+
+
+@dataclass(frozen=True)
+class NotYet:
+    reason: str
+
+
+def baseline_of(site: Site, comparison: Comparison, lane: RunRecordStore, now: datetime) -> Baseline | NotYet:
+    if isinstance(site, ModuleSite):
+        return _module_baseline(site.name, comparison)
+    return _entry_baseline(site.name, comparison.head, lane, now)
+
+
+def _module_baseline(module: str, comparison: Comparison) -> Baseline | NotYet:
+    why_not = _why_not_comparable(module, comparison)
+    if why_not is not None:
+        return NotYet(why_not)
+    nodes = (parse_node(failure.node) for failure in comparison.detect.failures)
+    return Baseline(frozenset(node.test for node in nodes if isinstance(node, PytestNode) and node.module == module))
+
+
+def _why_not_comparable(module: str, comparison: Comparison) -> str | None:
+    """Why *module* has no comparable audit result in *comparison*; None when it has one."""
+    started = _iso(comparison.detect.started_at)
+    if comparison.pass_record is None:
+        if comparison.detect.session_complete:
+            return None
+        return f'the {AUDIT_COMMAND} session at head {comparison.head}, started {started}, did not complete'
+    passes = {module_pass.module: module_pass for module_pass in comparison.pass_record.modules}
+    if module not in passes:
+        return f'the {AUDIT_COMMAND} pass record at head {comparison.head}, started {started}, does not list {module}'
+    if not passes[module].completed:
+        return f'{module} did not complete in the {AUDIT_COMMAND} pass at head {comparison.head}, started {started}'
+    return None
+
+
+def _entry_baseline(name: str, head: str, lane: RunRecordStore, now: datetime) -> Baseline | NotYet:
+    detects = [
+        lane_pass.detect for lane_pass in lane.passes_since(name, now - RECORD_RETENTION)
+        if lane_pass.head == head and lane_pass.detect is not None
+    ]
+    if not detects:
+        return NotYet(f'no lane pass of {name} at head {head} has a detect yet')
+    detect = max(detects, key=lambda record: record.started_at)
+    if not detect.session_complete or detect.ended_by != EndedBy.EXIT:
+        return NotYet(
+            f'the lane pass of {name} at head {head}, started {_iso(detect.started_at)}, did not complete '
+            f'(ended by {detect.ended_by})',
+        )
+    return Baseline(frozenset(failure.node for failure in detect.failures))
 
 
 def say(line: str) -> None:
