@@ -19,7 +19,7 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from types import FrameType
+from types import CodeType, FrameType
 
 import pytest
 
@@ -285,3 +285,43 @@ class TestSourceLines:
         ]
         assert [call for call, _ in reads
                 if isinstance(call, interception.Read) and os.fsdecode(call.path) in (str(source), '<string>')] == []
+
+
+def _code(function: object) -> CodeType:
+    """The code of the Python function now bound where a builtin entry point was."""
+    code = getattr(function, '__code__', None)
+    assert isinstance(code, CodeType), function
+    return code
+
+
+def _guarding_wrapper(original: Callable[..., object]) -> Callable[..., object]:
+    def guarded(*args: object, **kwargs: object) -> object:
+        return original(*args, **kwargs)
+    return guarded
+
+
+class TestEntryPointWrappers:
+    def test_the_wrapper_the_layer_installed_is_an_entry_point_wrapper(self) -> None:
+        with interception.listening({interception.Listing}, _recorder([])):
+            assert interception.is_entry_point_wrapper(_code(os.listdir))
+
+    async def test_a_coroutine_entry_points_wrapper_is_one_too(self) -> None:
+        with interception.listening({interception.Sleep}, _recorder([])):
+            assert interception.is_entry_point_wrapper(_code(asyncio.sleep))
+
+    def test_a_declared_wrapper_is_returned_unchanged_and_declared(self) -> None:
+        wrapper = _guarding_wrapper(print)
+
+        assert interception.entry_point_wrapper(wrapper) is wrapper
+        assert interception.is_entry_point_wrapper(wrapper.__code__)
+
+    def test_the_declaration_covers_every_closure_of_the_same_def(self) -> None:
+        interception.entry_point_wrapper(_guarding_wrapper(print))
+
+        assert interception.is_entry_point_wrapper(_guarding_wrapper(len).__code__)
+
+    def test_an_undeclared_function_is_not_a_wrapper(self) -> None:
+        def undeclared() -> None:
+            pass
+
+        assert not interception.is_entry_point_wrapper(undeclared.__code__)

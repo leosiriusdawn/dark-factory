@@ -107,7 +107,7 @@ def test_a_preexisting_root_is_refused(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize('relpath', [
     'pytest.ini', 'df_pytest_isolation.py', 'df_pytest_cost_class.py', 'df_pytest_interception.py',
-    'df_access_classes.py', 'df_test_observer.py', 'df_test_environment.py',
+    'df_access_classes.py', 'df_test_observer.py', 'df_observation_file.py', 'df_test_environment.py',
 ])
 def test_a_source_may_not_replace_the_harness_own_files(
     tmp_path: Path, relpath: str,

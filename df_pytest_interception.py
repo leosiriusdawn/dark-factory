@@ -3,7 +3,8 @@
 ``_ENTRY_POINTS`` is the full list of what is intercepted. The rules a call is
 delivered by: ``docs/test-cost-classes.md`` § "What the raiser intercepts". STDLIB
 ONLY, and imports neither plugin that listens to it (``df_pytest_cost_class.py``,
-``df_verify_cache_plugin.py``).
+``df_verify_cache_plugin.py``). ``entry_point_wrapper`` and ``is_entry_point_wrapper``
+name the functions that call an entry point on their caller's behalf, this layer's own included.
 """
 from __future__ import annotations
 
@@ -26,8 +27,8 @@ import threading
 import time
 from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import dataclass, field
-from types import FrameType, MappingProxyType
-from typing import Any
+from types import CodeType, FrameType, MappingProxyType
+from typing import Any, TypeVar
 
 RawPath = str | bytes | os.PathLike[str] | os.PathLike[bytes]
 
@@ -407,6 +408,25 @@ class _Registry:
 _REGISTRY = _Registry()
 
 
+#: Keyed by identity: equal code objects from two files stay two, and only the declared one is a wrapper.
+_ENTRY_POINT_WRAPPERS: dict[int, CodeType] = {}
+
+_Wrapper = TypeVar('_Wrapper', bound=Callable[..., Any])
+
+
+def entry_point_wrapper(wrapper: _Wrapper) -> _Wrapper:
+    """Declare *wrapper* a function that calls an intercepted entry point on its caller's behalf,
+    as a test guard's wrapper does, so a frame running it is not where the call was made. The
+    declaration is by code object: every closure of the same def is declared with it."""
+    code = wrapper.__code__
+    _ENTRY_POINT_WRAPPERS[id(code)] = code
+    return wrapper
+
+
+def is_entry_point_wrapper(code: CodeType) -> bool:
+    return _ENTRY_POINT_WRAPPERS.get(id(code)) is code
+
+
 def listen(kinds: Collection[type[Call]], listener: Listener) -> Callable[[], None]:
     """Deliver every call of *kinds* to *listener*, on every thread, until the returned stop is called."""
     registration = _Registration(frozenset(kinds), listener)
@@ -451,6 +471,7 @@ def _install(entry: _EntryPoint) -> None:
 def _wrapped(original: Callable[..., Any], entry: _EntryPoint) -> Callable[..., Any]:
     kind = entry.kind
     if inspect.iscoroutinefunction(original):
+        @entry_point_wrapper
         @functools.wraps(original)
         async def delivering_coroutine(*args: Any, **kwargs: Any) -> Any:
             listeners = _REGISTRY.by_kind.get(kind)
@@ -459,6 +480,7 @@ def _wrapped(original: Callable[..., Any], entry: _EntryPoint) -> Callable[..., 
             return await original(*args, **kwargs)
         return delivering_coroutine
 
+    @entry_point_wrapper
     @functools.wraps(original)
     def delivering(*args: Any, **kwargs: Any) -> Any:
         listeners = _REGISTRY.by_kind.get(kind)

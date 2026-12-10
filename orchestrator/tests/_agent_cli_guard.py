@@ -3,7 +3,8 @@
 A stale monkeypatch target degrades to calling the real CLI instead of
 erroring (the task-882 incident), so the guard sits at
 ``subprocess.Popen.__init__``: the one spawn chokepoint no name binding can
-bypass.
+bypass. Its wrapper is declared an entry-point wrapper, so the test observer
+names the spawn's caller as the site, not the guard (task 12738).
 """
 
 from __future__ import annotations
@@ -62,6 +63,10 @@ class AgentCliSpawnGuard:
         self._attempts: list[tuple[str, ...]] = []
 
     def guarded(self, real_init: Callable[..., None]) -> Callable[..., None]:
+        # Imported here: conftest.py imports this module before it puts the repo root on sys.path.
+        import df_pytest_interception
+
+        @df_pytest_interception.entry_point_wrapper
         def init(popen_self: Any, args: Any, *a: Any, **kw: Any) -> None:
             if isinstance(args, Iterator):
                 args = list(args)

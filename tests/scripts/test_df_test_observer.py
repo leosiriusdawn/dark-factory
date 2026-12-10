@@ -15,14 +15,22 @@ import subprocess
 import sys
 from collections.abc import Generator, Iterator
 from pathlib import Path
-from typing import Any
 
 import pytest
-from df_test_observer_fixture import Collector, names, observe, prepare
+from df_test_observer_fixture import (
+    PLUGIN_ARMING_CONFTEST,
+    Collector,
+    monitoring_tool_names,
+    names,
+    observe,
+    prepare,
+    sys_monitoring,
+)
 
 import df_test_observer
 import df_verify_cache_plugin
-from df_test_observer import FunctionId, ItemTrace, Observer
+from df_observation_file import FixtureWork, FunctionId, Phase, TestObservation
+from df_test_observer import Observer
 
 pytestmark = pytest.mark.medium
 
@@ -49,22 +57,14 @@ class _ArmedTwice(_ToolCounting):
         self.second = df_test_observer.arm(config, self.repo_root)
 
 
-def _monitoring() -> Any:
-    return getattr(sys, 'monitoring', None)
-
-
-def _tool_names() -> list[str | None]:
-    return [_monitoring().get_tool(tool) for tool in range(6)]
-
-
 def _tool_count(name: str) -> int:
-    return _tool_names().count(name)
+    return monitoring_tool_names().count(name)
 
 
 @contextlib.contextmanager
 def _every_tool_id_held() -> Iterator[dict[int, str | None]]:
     """Takes each id of TOOL_IDS still free as 'held-by-test', and yields every id's holder."""
-    monitoring = _monitoring()
+    monitoring = sys_monitoring()
     taken: list[int] = []
     try:
         for tool in df_test_observer.TOOL_IDS:
@@ -151,7 +151,7 @@ class TestEachTestsOwnFunctions:
         assert recorded
         assert not [function for function in recorded if function.path.startswith(('/', '..'))]
 
-    def test_the_observer_opens_nothing_once_armed(self, run: tuple[_ToolCounting, pytest.RunResult]) -> None:
+    def test_the_observer_opens_nothing_during_a_test(self, run: tuple[_ToolCounting, pytest.RunResult]) -> None:
         collector, _ = run
         assert collector.observer_calls == []
 
@@ -287,16 +287,16 @@ class TestFunctionsAnEarlierTestStarted:
     """Row 38: a generator, coroutine or thread an earlier test started, which a later test drives."""
 
     @pytest.fixture
-    def records(self, inner: pytest.Pytester) -> dict[str, ItemTrace]:
+    def records(self, inner: pytest.Pytester) -> dict[str, TestObservation]:
         return observe(inner, 2, **{'pkg/gens': _GENS, 'test_inner': _EARLIER_STARTED}).items
 
-    def test_what_the_later_test_resumed_closed_or_cancelled_is_its_own(self, records: dict[str, ItemTrace]) -> None:
+    def test_what_the_later_test_resumed_closed_or_cancelled_is_its_own(self, records: dict[str, TestObservation]) -> None:
         two = names(records['test_inner.py::test_two'].functions)
         for name in ('gen_resumed', 'gen_closed', 'coro', 'cleanup', 'on_cancel'):
             assert ('pkg/gens.py', name) in two, name
 
     def test_a_thread_parked_in_a_function_is_in_the_later_tests_thread_list_only(
-        self, records: dict[str, ItemTrace],
+        self, records: dict[str, TestObservation],
     ) -> None:
         one, two = records['test_inner.py::test_one'], records['test_inner.py::test_two']
         assert ('pkg/gens.py', 'parked') in names(two.thread_functions)
@@ -389,10 +389,10 @@ def test_three(shared_session):
 '''
 
 
-def _fixture_names(record: ItemTrace, argname: str, phase: str) -> set[tuple[str, str]]:
-    found = [functions for work, functions in record.fixtures.items() if (work.argname, work.phase) == (argname, phase)]
+def _fixture_names(record: TestObservation, argname: str, phase: str) -> set[tuple[str, str]]:
+    found = [fixture for work, fixture in record.fixtures.items() if (work.argname, work.phase) == (argname, phase)]
     assert len(found) == 1, (argname, phase, list(record.fixtures))
-    return names(found[0])
+    return names(found[0].functions)
 
 
 class TestAWiderFixturesWorkIsTheFixtures:
@@ -400,34 +400,34 @@ class TestAWiderFixturesWorkIsTheFixtures:
     fixture, in the record of the test they ran during, not in that test's own set."""
 
     @pytest.fixture
-    def records(self, inner: pytest.Pytester) -> dict[str, ItemTrace]:
+    def records(self, inner: pytest.Pytester) -> dict[str, TestObservation]:
         inner.makeconftest(_FIXTURES)
         collector = observe(inner, 3, **{'pkg/fx': _FX, 'test_inner': _FIXTURE_TESTS})
         return {nodeid.removeprefix('test_inner.py::'): record for nodeid, record in collector.items.items()}
 
-    def test_a_session_fixtures_setup_is_its_own_not_the_tests(self, records: dict[str, ItemTrace]) -> None:
+    def test_a_session_fixtures_setup_is_its_own_not_the_tests(self, records: dict[str, TestObservation]) -> None:
         one = records['test_one']
-        setup = _fixture_names(one, 'shared_session', df_test_observer.Phase.SETUP)
+        setup = _fixture_names(one, 'shared_session', Phase.SETUP)
         assert {('pkg/fx.py', 'session_setup'), ('pkg/fx.py', 'both'), ('conftest.py', 'shared_session')} <= setup
         assert not {('pkg/fx.py', name) for name in ('session_setup', 'session_teardown', 'module_setup')} & names(one.functions)
-        assert df_test_observer.FixtureWork('', 'shared_session', 'session', df_test_observer.Phase.SETUP) in one.fixtures
+        assert FixtureWork('', 'shared_session', 'session', Phase.SETUP) in one.fixtures
 
-    def test_a_function_fixture_is_the_tests_own(self, records: dict[str, ItemTrace]) -> None:
+    def test_a_function_fixture_is_the_tests_own(self, records: dict[str, TestObservation]) -> None:
         one = names(records['test_one'].functions)
         assert {('pkg/fx.py', 'both'), ('pkg/fx.py', 'function_setup'), ('pkg/fx.py', 'function_teardown')} <= one
 
-    def test_a_dependent_module_fixtures_setup_is_kept_apart(self, records: dict[str, ItemTrace]) -> None:
-        assert ('pkg/fx.py', 'module_setup') in _fixture_names(records['test_one'], 'per_module', df_test_observer.Phase.SETUP)
+    def test_a_dependent_module_fixtures_setup_is_kept_apart(self, records: dict[str, TestObservation]) -> None:
+        assert ('pkg/fx.py', 'module_setup') in _fixture_names(records['test_one'], 'per_module', Phase.SETUP)
 
-    def test_a_helper_run_by_the_test_and_then_a_fixture_is_in_both(self, records: dict[str, ItemTrace]) -> None:
+    def test_a_helper_run_by_the_test_and_then_a_fixture_is_in_both(self, records: dict[str, TestObservation]) -> None:
         two = records['test_two']
-        assert ('pkg/fx.py', 'both') in _fixture_names(two, 'lazy_session', df_test_observer.Phase.SETUP)
+        assert ('pkg/fx.py', 'both') in _fixture_names(two, 'lazy_session', Phase.SETUP)
         assert ('pkg/fx.py', 'both') in names(two.functions)
 
-    def test_teardowns_are_the_fixtures_and_kept_apart(self, records: dict[str, ItemTrace]) -> None:
+    def test_teardowns_are_the_fixtures_and_kept_apart(self, records: dict[str, TestObservation]) -> None:
         three = records['test_three']
-        module = _fixture_names(three, 'per_module', df_test_observer.Phase.TEARDOWN)
-        session = _fixture_names(three, 'shared_session', df_test_observer.Phase.TEARDOWN)
+        module = _fixture_names(three, 'per_module', Phase.TEARDOWN)
+        session = _fixture_names(three, 'shared_session', Phase.TEARDOWN)
         assert ('pkg/fx.py', 'module_teardown') in module
         assert ('pkg/fx.py', 'session_teardown') not in module
         assert ('pkg/fx.py', 'session_teardown') in session
@@ -437,7 +437,7 @@ class TestAWiderFixturesWorkIsTheFixtures:
         assert not {('pkg/fx.py', 'module_teardown'), ('pkg/fx.py', 'session_teardown')} & own
 
     def test_a_test_that_neither_set_up_nor_tore_down_a_fixture_has_no_entry_for_it(
-        self, records: dict[str, ItemTrace],
+        self, records: dict[str, TestObservation],
     ) -> None:
         assert not {'shared_session', 'per_module'} & {work.argname for work in records['test_two'].fixtures}
 
@@ -485,7 +485,7 @@ class TestAFailedStartIsNotObservingAndSaysSo:
         assert collector.registered is None
 
     def test_a_refusal_after_the_id_is_taken_releases_it(self, inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
-        register = _monitoring().register_callback
+        register = sys_monitoring().register_callback
 
         def refuse_registering(tool: int, event: int, callback: object) -> object:
             if callback is not None:
@@ -493,7 +493,7 @@ class TestAFailedStartIsNotObservingAndSaysSo:
             return register(tool, event, callback)
 
         before = _tool_count(df_test_observer.TOOL_NAME)
-        monkeypatch.setattr(_monitoring(), 'register_callback', refuse_registering)
+        monkeypatch.setattr(sys_monitoring(), 'register_callback', refuse_registering)
         collector, result = self._run(inner)
         monkeypatch.undo()
         result.assert_outcomes(passed=2)
@@ -501,15 +501,6 @@ class TestAFailedStartIsNotObservingAndSaysSo:
         assert 'refused by the test' in collector.started.reason
         assert collector.registered is None
         assert _tool_count(df_test_observer.TOOL_NAME) == before
-
-
-_PLUGIN_ARMING_CONFTEST = (
-    'from df_verify_cache_plugin import arm_verify_cache_plugin\n'
-    '\n'
-    '\n'
-    'def pytest_configure(config):\n'
-    '    arm_verify_cache_plugin(config)\n'
-)
 
 
 class _Probe:
@@ -525,7 +516,7 @@ class _Probe:
     @pytest.hookimpl(wrapper=True)
     def pytest_runtest_call(self, item: pytest.Item) -> Generator[None, object, object]:
         variable = df_verify_cache_plugin.OBSERVE_ENV
-        self.tool_names = _tool_names()
+        self.tool_names = monitoring_tool_names()
         self.registered = item.config.pluginmanager.get_plugin(df_test_observer.PLUGIN_NAME)
         self.variable_seen = variable in os.environ
         self.child_saw = subprocess.run(
@@ -542,14 +533,14 @@ class TestInertUnlessAsked:
 
     @staticmethod
     def _run(inner: pytest.Pytester) -> tuple[_Probe, pytest.RunResult]:
-        inner.makeconftest(_PLUGIN_ARMING_CONFTEST)
+        inner.makeconftest(PLUGIN_ARMING_CONFTEST)
         inner.makepyfile(test_inner='def test_one():\n    pass\n')
         probe = _Probe()
         return probe, inner.runpytest_inprocess(plugins=[probe])
 
     def test_unset_takes_no_tool_id_and_registers_no_tracer(self, inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(df_verify_cache_plugin.OBSERVE_ENV, raising=False)
-        before = _tool_names()
+        before = monitoring_tool_names()
         probe, result = self._run(inner)
         result.assert_outcomes(passed=1)
         assert probe.tool_names == before

@@ -1,23 +1,27 @@
-"""The test observer: what each test item ran and what loading a module did, recorded on the
-interpreter's monitoring hook (``sys.monitoring``, PEP 669); leaves O2 and O3 of
-plans/verify-result-cache-prd-a7-per-test.md.
+"""The test observer: what each test item ran and accessed and what loading a module did,
+recorded on the interpreter's monitoring hook (``sys.monitoring``, PEP 669) and the interception
+layer (df_pytest_interception.py); leaves O2, O3 and O4 of plans/verify-result-cache-prd-a7-per-test.md.
 
 ``start`` takes a monitoring tool id, and ``arm`` attaches the started observer to one pytest
 session, or starts one when none was. Each item opens a window,
 and so does each setup or teardown of a fixture scoped wider than a test while it
 runs during an item. The monitoring callbacks add each code object that starts to
-run to the window on top. When the item ends its windows are frozen into an
-``ItemTrace``, which ``Observer.take`` drains. A code object is named only then, lexically.
+run to the window on top, and each intercepted call becomes an access (df_access_classes.py)
+there, with its site: the innermost first-party frame that is not a declared entry-point
+wrapper. When the item ends its windows are frozen into a ``TestObservation``, which
+``Observer.take`` drains: a code object is named only then, lexically, and an access is
+classified only then, against the layout read once at the session's start.
 Importing this module has no side effect.
 
 Loading a module opens a load window on the loading thread, owned by the module when it is
 first-party and by its top-level package when it is a library, from its body's start to
 its return or unwind, and what that thread runs or accesses meanwhile is the load's, not the
-item's; ``Observer.take_loads`` drains the finished loads as ``LoadRecord`` values. Naming a loaded
-file's content there is the only file the observer reads, and it is read between tests. The
-first-party modules already loaded at the start are ``Observer.loaded_before``. An item's trace
-also names the loads that started during it and the modules it imported by name through
-``importlib.import_module`` or an explicit ``__import__`` call.
+item's, with the owner as its site; ``Observer.take_loads`` drains the finished loads as
+``LoadObservation`` values. Naming a loaded file's content there is the only file the observer
+reads, and it is read between tests. The first-party modules already loaded at the start are
+``Observer.loaded_before``. An item's observation also names the loads that started during it
+and the modules it imported by name through ``importlib.import_module`` or an explicit
+``__import__`` call.
 """
 from __future__ import annotations
 
@@ -28,17 +32,50 @@ import importlib
 import io
 import operator
 import os
+import shutil
+import socket
+import subprocess
 import sys
+import tempfile
 import threading
 from collections.abc import Callable, Generator, Iterable, Mapping
 from dataclasses import dataclass, field
-from enum import StrEnum
+from pathlib import Path, PurePosixPath
 from types import CodeType, FrameType, MappingProxyType
 from typing import Any, get_args
 
 import pytest
 
 import df_pytest_interception as interception
+from df_access_classes import (
+    Access,
+    Connection,
+    Layout,
+    PathAccess,
+    PathAccessKind,
+    ProcessTree,
+    TrackedTree,
+    UnixSocket,
+    classify,
+)
+from df_observation_file import (
+    FORMAT,
+    DynamicImport,
+    FixtureObservation,
+    FixtureWork,
+    FunctionId,
+    Header,
+    LoadObservation,
+    ModuleOwner,
+    ObservationWriter,
+    ObservedAccess,
+    Outcome,
+    PackageOwner,
+    Phase,
+    Site,
+    TestObservation,
+    UnplacedAccess,
+)
 
 TOOL_NAME = PLUGIN_NAME = 'df-test-observer'
 #: The monitoring tool ids sys.monitoring leaves unnamed: the named ones stay free for the tools that expect them.
@@ -50,91 +87,23 @@ _Codes = dict[int, CodeType]
 #: Where a load happened when no item's protocol was open.
 COLLECTION = 'collection'
 #: Every kind of intercepted call that reaches outside the process's memory: all but a sleep.
-LOAD_ACCESS_KINDS: frozenset[type[interception.Call]] = frozenset(get_args(interception.Call)) - {interception.Sleep}
+ACCESS_KINDS: frozenset[type[interception.Call]] = frozenset(get_args(interception.Call)) - {interception.Sleep}
 _NOT_A_WORKER = 'master'
+#: The variables that would point git away from the repository root it is asked about.
+_GIT_REDIRECTS = frozenset({'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR'})
+_GITLINK_MODE = '160000'
 
 
 @dataclass(frozen=True)
-class FunctionId:
-    """A first-party function: its repository-relative POSIX path, qualified name and def line."""
+class _Unplaced:
+    """A call that could not be made an access, described, and why."""
 
-    path: str
-    qualname: str
-    firstlineno: int
-
-
-class Phase(StrEnum):
-    SETUP = 'setup'
-    TEARDOWN = 'teardown'
+    described: str
+    reason: str
 
 
-@dataclass(frozen=True)
-class FixtureWork:
-    """One phase of a fixture scoped wider than a test, by pytest's baseid and argname."""
-
-    baseid: str
-    argname: str
-    scope: str
-    phase: Phase
-
-
-@dataclass(frozen=True)
-class DynamicImport:
-    """A module a test imported by name, by the name the module itself carries (``os.path``
-    gives ``posixpath``), with its repository path when it is first-party."""
-
-    name: str
-    path: str | None
-
-
-@dataclass(frozen=True)
-class ItemTrace:
-    """What one test item ran, by pytest's rootdir-relative node id: its own functions, those on
-    other threads' stacks when it started, each wider fixture's work done during it, the modules
-    whose loads started during it, on any thread, in start order, and its dynamic imports."""
-
-    nodeid: str
-    functions: frozenset[FunctionId]
-    thread_functions: frozenset[FunctionId]
-    fixtures: Mapping[FixtureWork, frozenset[FunctionId]]
-    loads_started: tuple[str, ...]
-    dynamic_imports: tuple[DynamicImport, ...]
-
-
-@dataclass(frozen=True)
-class ModuleOwner:
-    """A first-party module, by its repository-relative POSIX path and git's blob id of its file."""
-
-    path: str
-    object_id: str | None
-
-
-@dataclass(frozen=True)
-class PackageOwner:
-    """A library package, by its top-level import name."""
-
-    name: str
-
-
-@dataclass(frozen=True)
-class LoadAccess:
-    """An intercepted call made during a load, with the working directory it was made in
-    (None when that directory no longer existed), which a relative path is resolved against."""
-
-    call: interception.Call
-    cwd: str | None
-
-
-@dataclass(frozen=True)
-class LoadRecord:
-    """What one load of a module ran and accessed, the item it happened in (or COLLECTION),
-    and the xdist worker it happened on."""
-
-    owner: ModuleOwner | PackageOwner
-    triggered_in: str
-    worker: str
-    functions: frozenset[FunctionId]
-    accesses: tuple[LoadAccess, ...]
+#: What an intercepted call is recorded as, before its site is known.
+_Recorded = Access | _Unplaced
 
 
 @dataclass(frozen=True)
@@ -146,10 +115,12 @@ class NotObserving:
 
 def arm(
     config: pytest.Config, repo_root: str | os.PathLike[str], *, started: Observer | NotObserving | None = None,
+    observations: Path | None = None,
 ) -> Observer | NotObserving:
     """Attach *started* to *config*'s session until its cleanup, or, when it is None or another
     session already holds it, start an observer of first-party code under *repo_root* and attach
-    that. A NotObserving is returned unchanged; one this session cannot use is stopped."""
+    that. A NotObserving is returned unchanged; one this session cannot use is stopped. With
+    *observations*, the attached observer writes its worker's observation file there between tests."""
     attachable = started if isinstance(started, Observer) and started._attachable() else None
     if config.pluginmanager.has_plugin(PLUGIN_NAME):
         if attachable is not None:
@@ -159,7 +130,7 @@ def arm(
         return started
     observer = start(repo_root) if attachable is None else attachable
     if isinstance(observer, Observer):
-        observer._attach(config)
+        observer._attach(config, observations)
     return observer
 
 
@@ -209,24 +180,30 @@ class Observer:
         self._dunder_import = builtins.__import__
         self._import_callers: _Codes = {}
         self._worker = os.environ.get('PYTEST_XDIST_WORKER') or _NOT_A_WORKER
-        self._current: _Codes | None = None
+        self._current: _Window | None = None
         self._item: _OpenItem | None = None
-        self._finished: list[ItemTrace] = []
+        self._finished: list[TestObservation] = []
+        self._sites: dict[int, tuple[CodeType, FunctionId | None]] = {}
+        self._bound_ports: set[int] = set()
+        self._layout: Layout | None = None
+        self.layout_failure: str | None = None
+        self._observations: Path | None = None
+        self._writer: ObservationWriter | None = None
         self._loads = _Loads()
         self._stop_listening: Callable[[], None] | None = None
         self._arming = threading.RLock()
         self._armed = False
         self._attached = False
 
-    def take(self) -> tuple[ItemTrace, ...]:
+    def take(self) -> tuple[TestObservation, ...]:
         """Every item finished since the last take, in the order they finished."""
         finished, self._finished = tuple(self._finished), []
         return finished
 
-    def take_loads(self) -> tuple[LoadRecord, ...]:
+    def take_loads(self) -> tuple[LoadObservation, ...]:
         """Every load finished since the last take, in the order they finished. It reads each
         first-party module's file to name its content, so it is called between tests (I14)."""
-        return tuple(self._load_record(load) for load in self._loads.take())
+        return tuple(self._load_observation(load) for load in self._loads.take())
 
     def stop(self) -> None:
         """Release the tool id, its callbacks and the local events it set; a second stop does nothing.
@@ -250,6 +227,7 @@ class Observer:
                 self._monitoring.register_callback(self._tool_id, event, None)
         finally:
             self._monitoring.free_tool_id(self._tool_id)
+            self._drain()
 
     def _start(self) -> None:
         """Take the tool id, set the callbacks, open the loads in progress on this thread and listen
@@ -262,7 +240,7 @@ class Observer:
             self._open_loads_in_progress()
             self._monitoring.set_local_events(self._tool_id, self._import_module, self._load_end)
             self._monitoring.set_events(self._tool_id, functools.reduce(operator.or_, self._global_callbacks))
-            self._stop_listening = interception.listen(LOAD_ACCESS_KINDS, self._on_access)
+            self._stop_listening = interception.listen(ACCESS_KINDS, self._on_access)
         except BaseException:
             self.stop()
             raise
@@ -270,8 +248,9 @@ class Observer:
     def _attachable(self) -> bool:
         return self._armed and not self._attached
 
-    def _attach(self, config: pytest.Config) -> None:
+    def _attach(self, config: pytest.Config, observations: Path | None) -> None:
         self._attached = True
+        self._observations = observations
         config.pluginmanager.register(self, PLUGIN_NAME)
         config.add_cleanup(self.stop)
 
@@ -298,9 +277,11 @@ class Observer:
 
     def _on_resume(self, code: CodeType, offset: int) -> object:
         load = self._loads.innermost()
-        codes = self._current if load is None else load.codes
-        if codes is not None:
-            codes[id(code)] = code
+        window = self._current
+        if load is not None:
+            load.codes[id(code)] = code
+        elif window is not None:
+            window.codes[id(code)] = code
         return self._disable
 
     def _on_throw(self, code: CodeType, offset: int, exception: BaseException) -> None:
@@ -339,9 +320,37 @@ class Observer:
         self._end_load(code)
 
     def _on_access(self, call: interception.Call, frame: FrameType | None) -> None:
+        """Runs with the layer's dispatching flag set, so the metadata calls of the conversion
+        deliver nothing, and never raises into the test: the layer re-raises a listener's exception."""
+        if isinstance(call, interception.Bind):
+            endpoint = call.endpoint
+            if endpoint is not None:
+                self._bound_ports.add(endpoint[1])
+            return
         load = self._loads.innermost()
+        window = self._current
+        if load is None and window is None:
+            return
+        recorded = _recorded(call)
+        if recorded is None:
+            return
         if load is not None:
-            load.accesses.append(LoadAccess(call, _cwd()))
+            load.accesses[recorded] = None
+        elif window is not None:
+            window.accesses[recorded, self._site(frame)] = None
+
+    def _site(self, frame: FrameType | None) -> FunctionId | None:
+        """The innermost frame whose code is first-party and not a declared entry-point wrapper."""
+        while frame is not None:
+            code = frame.f_code
+            cached = self._sites.get(id(code))
+            if cached is None or cached[0] is not code:
+                named = None if interception.is_entry_point_wrapper(code) else self._first_party.function(code)
+                cached = self._sites[id(code)] = (code, named)
+            if cached[1] is not None:
+                return cached[1]
+            frame = frame.f_back
+        return None
 
     def _open_load(self, code: CodeType, namespace: Mapping[str, Any]) -> None:
         """A module's own body, run with a spec and not as the script, is an import; a string
@@ -401,6 +410,7 @@ class Observer:
         finally:
             self._item = self._current = None
             self._finished.append(self._freeze(open_item))
+            self._drain()
 
     @pytest.hookimpl(wrapper=True, tryfirst=True)
     def pytest_fixture_setup(
@@ -432,28 +442,89 @@ class Observer:
         if open_item is not None:
             self._switch(open_item.push(_work(fixturedef, Phase.TEARDOWN), teardown_of=fixturedef))
 
-    def _switch(self, codes: _Codes) -> None:
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        open_item = self._item
+        if open_item is not None and report.nodeid == open_item.nodeid:
+            open_item.reports.append((report.outcome, report.duration))
+
+    def pytest_sessionstart(self, session: pytest.Session) -> None:
+        """Reads the session's layout once; one that cannot be read leaves every row None (I20)."""
+        try:
+            self._layout = _session_layout(self._first_party.root, session.config)
+        except Exception as exc:
+            self.layout_failure = f'{type(exc).__name__}: {exc}'
+            print(f'{PLUGIN_NAME}: no layout, so no access is classified: {self.layout_failure}', file=sys.stderr)
+        if self._observations is not None:
+            header = Header(FORMAT, self._worker, self.loaded_before, self.layout_failure)
+            self._writer = ObservationWriter(self._observations, header)
+
+    def pytest_collection_finish(self, session: pytest.Session) -> None:
+        self._drain()
+
+    def _drain(self) -> None:
+        """With a directory, takes what finished since the last drain and appends it to the file;
+        called only between tests (I14). The first failure is one stderr line, after which what
+        finishes is still taken but no longer written; nothing reaches pytest (I20)."""
+        if self._observations is None:
+            return
+        records = (*self.take(), *self.take_loads())
+        writer = self._writer
+        if writer is None or not records:
+            return
+        try:
+            writer.append(records)
+        except OSError as exc:
+            self._writer = None
+            print(f'{PLUGIN_NAME}: observations not written: {_unwritten(writer, exc)}', file=sys.stderr)
+
+    def _switch(self, window: _Window) -> None:
         """restart_events re-enables what every tool disabled, not only this one: a sys.monitoring
         coverage tool in the process pays again for each line it sees after every switch."""
-        self._current = codes
+        self._current = window
         self._monitoring.restart_events()
 
-    def _freeze(self, open_item: _OpenItem) -> ItemTrace:
-        return ItemTrace(
-            open_item.nodeid, self._functions(open_item.own), self._functions(open_item.threads),
-            MappingProxyType({work: self._functions(codes) for work, codes in open_item.fixtures.items()}),
-            tuple(open_item.loads_started),
+    def _freeze(self, open_item: _OpenItem) -> TestObservation:
+        accesses, unplaced = self._classified(open_item.own.accesses.copy())
+        return TestObservation(
+            open_item.nodeid, _outcome(open_item.reports), sum(seconds for _, seconds in open_item.reports),
+            self._functions(open_item.own.codes), self._functions(open_item.threads),
+            MappingProxyType({work: self._fixture(window) for work, window in open_item.fixtures.items()}),
+            accesses, unplaced, tuple(open_item.loads_started),
             tuple(DynamicImport(name, self._repo_path(file)) for name, file in open_item.dynamic_imports),
         )
+
+    def _fixture(self, window: _Window) -> FixtureObservation:
+        return FixtureObservation(self._functions(window.codes), *self._classified(window.accesses.copy()))
 
     def _repo_path(self, file: object) -> str | None:
         return self._first_party.repo_path(file) if isinstance(file, str) else None
 
-    def _load_record(self, load: _FinishedLoad) -> LoadRecord:
+    def _load_observation(self, load: _FinishedLoad) -> LoadObservation:
         owner = load.owner
         if isinstance(owner, _FirstPartyFile):
             owner = ModuleOwner(owner.path, _blob_id(owner.filename))
-        return LoadRecord(owner, load.triggered_in, self._worker, load.functions, load.accesses)
+        accesses, unplaced = self._classified((recorded, owner) for recorded in load.accesses)
+        return LoadObservation(owner, load.triggered_in, self._worker, load.functions, accesses, unplaced)
+
+    def _classified(
+        self, recorded: Iterable[tuple[_Recorded, Site | None]],
+    ) -> tuple[tuple[ObservedAccess, ...], tuple[UnplacedAccess, ...]]:
+        """Called between tests only: classification is pure, but it is not free."""
+        layout = self._layout
+        process_tree = ProcessTree(frozenset(self._bound_ports.copy()), None)
+        observed: list[ObservedAccess] = []
+        unplaced: list[UnplacedAccess] = []
+        for access, site in recorded:
+            if isinstance(access, _Unplaced):
+                unplaced.append(UnplacedAccess(access.described, site, access.reason))
+                continue
+            try:
+                row = None if layout is None else classify(access, layout, process_tree)
+            except Exception as exc:
+                unplaced.append(UnplacedAccess(repr(access), site, f'not classified: {type(exc).__name__}: {exc}'))
+            else:
+                observed.append(ObservedAccess(access, site, row))
+        return tuple(observed), tuple(unplaced)
 
     def _functions(self, codes: _Codes) -> frozenset[FunctionId]:
         named = (self._first_party.function(code) for code in codes.copy().values())
@@ -462,31 +533,42 @@ class Observer:
 
 @dataclass(frozen=True, eq=False)
 class _Window:
-    codes: _Codes
+    """What ran during one window, and what it accessed from which site, each once, in first-seen order."""
+
+    codes: _Codes = field(default_factory=dict)
+    accesses: dict[tuple[_Recorded, FunctionId | None], None] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, eq=False)
+class _OpenWindow:
+    """A window on the stack, and the wider fixture it is the teardown of, if it is one."""
+
+    window: _Window
     teardown_of: pytest.FixtureDef[Any] | None = None
 
 
 class _OpenItem:
-    """An item while its protocol runs: its own window at the bottom of the stack, and the
-    window of a wider fixture's setup or teardown above it while that runs."""
+    """An item while its protocol runs: its own window at the bottom of the stack, the window of
+    a wider fixture's setup or teardown above it while that runs, and its phase reports."""
 
     def __init__(self, nodeid: str, threads: _Codes) -> None:
         self.nodeid = nodeid
         self.threads = threads
-        self.own: _Codes = {}
-        self.fixtures: dict[FixtureWork, _Codes] = {}
+        self.own = _Window()
+        self.fixtures: dict[FixtureWork, _Window] = {}
         self.loads_started: list[str] = []
         self.dynamic_imports: list[tuple[str, object]] = []
-        self._stack = [_Window(self.own)]
+        self.reports: list[tuple[str, float]] = []
+        self._stack = [_OpenWindow(self.own)]
 
-    def push(self, work: FixtureWork, teardown_of: pytest.FixtureDef[Any] | None = None) -> _Codes:
-        window = _Window(self.fixtures.setdefault(work, {}), teardown_of)
-        self._stack.append(window)
-        return window.codes
+    def push(self, work: FixtureWork, teardown_of: pytest.FixtureDef[Any] | None = None) -> _Window:
+        opened = _OpenWindow(self.fixtures.setdefault(work, _Window()), teardown_of)
+        self._stack.append(opened)
+        return opened.window
 
-    def pop(self) -> _Codes:
+    def pop(self) -> _Window:
         self._stack.pop()
-        return self._stack[-1].codes
+        return self._stack[-1].window
 
     def tearing_down(self, fixturedef: pytest.FixtureDef[Any]) -> bool:
         return self._stack[-1].teardown_of is fixturedef
@@ -506,7 +588,7 @@ class _Load:
     owner: _FirstPartyFile | PackageOwner
     triggered_in: str
     codes: _Codes = field(default_factory=dict)
-    accesses: list[LoadAccess] = field(default_factory=list)
+    accesses: dict[_Recorded, None] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -517,7 +599,7 @@ class _FinishedLoad:
     owner: _FirstPartyFile | PackageOwner
     triggered_in: str
     functions: frozenset[FunctionId]
-    accesses: tuple[LoadAccess, ...]
+    accesses: tuple[_Recorded, ...]
 
 
 class _Loads:
@@ -563,11 +645,166 @@ def _is_module_load(code: CodeType, namespace: Mapping[str, Any]) -> bool:
     return isinstance(file, str) and os.path.normpath(code.co_filename) == os.path.normpath(file)
 
 
-def _cwd() -> str | None:
+def _recorded(call: interception.Call) -> _Recorded | None:
+    """The access *call* makes, an unplaced value naming why it is none, or None for a call that
+    is not recorded: a walk lists through calls of its own, a fork is traced elsewhere, and a
+    bind or sleep accesses nothing."""
     try:
-        return os.getcwd()
-    except OSError:
-        return None
+        return _access(call)
+    except Exception as exc:
+        return _Unplaced(_described(call), f'{type(exc).__name__}: {exc}')
+
+
+def _access(call: interception.Call) -> _Recorded | None:
+    match call:
+        case interception.Read(path=path, base=base):
+            return _path_access(path, base, PathAccessKind.READ)
+        case interception.Probe(path=path, base=base) | interception.Stat(path=path, base=base):
+            return _path_access(path, base, PathAccessKind.PROBE)
+        case interception.Listing(path=path):
+            return _path_access(path, None, PathAccessKind.LISTING)
+        case interception.SourceLines(filename=filename):
+            return _path_access(filename, None, PathAccessKind.READ) if os.path.isabs(filename) else None
+        case interception.Spawn():
+            return _program(call)
+        case interception.Connect():
+            return _connection(call)
+        case _:
+            return None
+
+
+def _path_access(path: interception.RawPath, base: str | None, kind: PathAccessKind) -> PathAccess:
+    """*path* anchored at *base* or the working directory; whether something is there is asked
+    now, with one metadata call that opens nothing, since the test may create or remove it."""
+    anchored = _anchored(os.fsdecode(path), base)
+    return PathAccess(PurePosixPath(anchored), kind, os.path.lexists(anchored))
+
+
+def _anchored(path: str, base: str | None = None) -> str:
+    if not os.path.isabs(path):
+        path = os.path.join(os.getcwd() if base is None else base, path)
+    return os.path.normpath(path)
+
+
+def _program(spawn: interception.Spawn) -> _Recorded:
+    """A read of the program the child executes, resolved as the child's exec resolves it: a name
+    with a slash at the child's working directory, a bare name on the spawn's own PATH."""
+    if spawn.executable is not None:
+        name = spawn.executable
+    elif spawn.shell:
+        name = '/bin/sh'
+    elif isinstance(spawn.args, str):
+        name = spawn.args
+    elif spawn.args:
+        name = spawn.args[0]
+    else:
+        return _Unplaced(_described(spawn), 'the spawn names no program')
+    if os.sep in name:
+        return _path_access(name, None if spawn.cwd is None else _anchored(spawn.cwd), PathAccessKind.READ)
+    environ = os.environ if spawn.env is None else spawn.env
+    found = shutil.which(name, path=environ.get('PATH', os.defpath))
+    if found is None:
+        return _Unplaced(_described(spawn), f"{name!r} resolves to no program on the spawn's PATH")
+    return _path_access(found, None, PathAccessKind.READ)
+
+
+def _connection(connect: interception.Connect) -> _Recorded:
+    if connect.family in (socket.AF_INET, socket.AF_INET6):
+        endpoint = connect.endpoint
+        if endpoint is None:
+            return _Unplaced(_described(connect), 'the internet address has no host and port')
+        return Connection(*endpoint)
+    if connect.family == getattr(socket, 'AF_UNIX', None):
+        address = connect.address
+        if isinstance(address, (bytes, bytearray)):
+            address = os.fsdecode(bytes(address))
+        if not isinstance(address, str):
+            return _Unplaced(_described(connect), 'the unix address is not a path')
+        if not address or address.startswith('\0'):
+            return UnixSocket(None)
+        return UnixSocket(PurePosixPath(_anchored(address)))
+    return _Unplaced(_described(connect), f'address family {connect.family} is neither internet nor unix')
+
+
+def _described(call: interception.Call) -> str:
+    match call:
+        case interception.Spawn():
+            return f'spawn of {call.args!r}'
+        case interception.Connect():
+            return f'connect in address family {call.family} to {call.address!r}'
+        case interception.SourceLines():
+            return f'source lines of {call.filename!r}'
+        case interception.Read() | interception.Probe() | interception.Stat() | interception.Listing():
+            return f'{type(call).__name__.lower()} of {call.path!r}'
+        case _:
+            return repr(call)
+
+
+def _unwritten(writer: ObservationWriter, exc: OSError) -> str:
+    if isinstance(exc, FileExistsError):
+        return f"the directory already holds this worker's file {writer.path}"
+    return f'{type(exc).__name__}: {exc}'
+
+
+def _outcome(reports: Iterable[tuple[str, float]]) -> Outcome:
+    outcomes = {outcome for outcome, _ in reports}
+    if not outcomes:
+        return Outcome.UNREPORTED
+    if 'failed' in outcomes:
+        return Outcome.FAILED
+    if 'skipped' in outcomes:
+        return Outcome.SKIPPED
+    return Outcome.PASSED
+
+
+def _session_layout(root: str, config: pytest.Config) -> Layout:
+    """The repository's layout, from git and the interpreter. A toolchain root is kept only if a
+    Layout accepts it alone, so Layout stays the one definition of what one may cover.
+
+    The test temp is the base directory of ``config._tmp_path_factory``, the factory pytest's own
+    tmp_path fixtures draw from. ``getbasetemp`` makes that directory now rather than at the
+    first test asking for one, since its numbered name exists only once made; it is made
+    under pytest's own temp root, as an unobserved session's first tmp_path makes it."""
+    git_common_dir = PurePosixPath(os.path.normpath(
+        _git(root, 'rev-parse', '--path-format=absolute', '--git-common-dir').strip(),
+    ))
+    files: set[PurePosixPath] = set()
+    gitlinks: set[PurePosixPath] = set()
+    for entry in _git(root, 'ls-files', '-s', '-z').split('\0'):
+        if entry:
+            stage, _, path = entry.partition('\t')
+            (gitlinks if stage.partition(' ')[0] == _GITLINK_MODE else files).add(PurePosixPath(path))
+    tree = TrackedTree(frozenset(files), frozenset(gitlinks))
+    factory = getattr(config, '_tmp_path_factory', None)
+    if not isinstance(factory, pytest.TempPathFactory):
+        raise RuntimeError('the session has no tmp_path_factory to name its temp directory')
+    test_temp = PurePosixPath(os.fspath(factory.getbasetemp()))
+    system_temp = PurePosixPath(tempfile.gettempdir())
+
+    def layout(toolchain_roots: tuple[PurePosixPath, ...]) -> Layout:
+        return Layout(PurePosixPath(root), git_common_dir, tree, toolchain_roots, test_temp, system_temp)
+
+    prefixes = dict.fromkeys(
+        PurePosixPath(os.path.normpath(prefix))
+        for prefix in (sys.prefix, sys.exec_prefix, sys.base_prefix, sys.base_exec_prefix)
+    )
+    return layout(tuple(prefix for prefix in prefixes if _accepted(layout, prefix)))
+
+
+def _accepted(layout: Callable[[tuple[PurePosixPath, ...]], Layout], toolchain_root: PurePosixPath) -> bool:
+    try:
+        layout((toolchain_root,))
+    except ValueError:
+        return False
+    return True
+
+
+def _git(root: str, *args: str) -> str:
+    environ = {name: value for name, value in os.environ.items() if name not in _GIT_REDIRECTS}
+    done = subprocess.run(['git', '-C', root, *args], env=environ, capture_output=True, check=False)
+    if done.returncode != 0:
+        raise RuntimeError(f'git {" ".join(args)} exited {done.returncode}: {os.fsdecode(done.stderr).strip()}')
+    return os.fsdecode(done.stdout)
 
 
 def _blob_id(filename: str) -> str | None:
@@ -606,7 +843,7 @@ class _FirstParty:
     no filesystem call, and one FunctionId per function serves every item that ran it."""
 
     def __init__(self, repo_root: str | os.PathLike[str]) -> None:
-        given = os.path.normpath(os.path.abspath(repo_root))
+        given = self.root = os.path.normpath(os.path.abspath(repo_root))
         self._roots = tuple(dict.fromkeys((given, os.path.realpath(given))))
         prefixes = {os.path.normpath(sys.prefix), os.path.normpath(sys.exec_prefix)}
         self._installs = tuple(
