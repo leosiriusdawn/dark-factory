@@ -78,7 +78,7 @@ class GraphMutations:
         # INV-4 storm escape for the ensure_entity_node MCP tool (task 4932),
         # keyed per `(agent_id, project_id)` for the same attribution reason as
         # the update_memory registry
-        # (services/memory_service.py::MemoryService._mem0_update_storm_counters):
+        # (services/memory_mutations.py::MemoryMutations._mem0_update_storm_counters):
         # one agent's mints in another project cannot inflate the count filed
         # into this project's queue.
         # No escalator OBJECT beside it: `middleware/entity_mint_storm_escalator`
@@ -101,7 +101,7 @@ class GraphMutations:
         """The ``agent_id`` labels holding an ``ensure_entity_node`` storm window in any project.
 
         The same bound as
-        ``services/memory_service.py::MemoryService.mem0_update_storm_tracked_agents``,
+        ``services/memory_mutations.py::MemoryMutations.mem0_update_storm_tracked_agents``,
         for the entity-mint burst alarm.
         """
         return self._entity_mint_storm_counters.tracked_agents
@@ -502,7 +502,7 @@ class GraphMutations:
             # nobody, which is the same silent-degradation shape this alarm
             # exists to rule out; an operator who mistypes a leaf would lose
             # the alarm and never learn it. Deliberately LOUDER than the
-            # services/memory_service.py::MemoryService._record_content_amend
+            # services/memory_mutations.py::MemoryMutations._record_content_amend
             # branch this otherwise mirrors, and in
             # the same shape as the `_known_projects` miss below: name the
             # offending leaf, carry its value, say what it costs, and say that

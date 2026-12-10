@@ -37,7 +37,7 @@ def _read_escalations(tmp_path):
 )
 class TestStormEscalationEnabled:
     def test_constructs_zero_arg(self):
-        """Constructed inside MemoryService.__init__ with the service's registry.
+        """Constructed inside MemoryMutations.__init__ with the registry MemoryService builds it with.
 
         The map is a constructor keyword; a bare construction holds an empty one.
         """
