@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum, StrEnum, unique
@@ -490,6 +490,15 @@ class EventType(StrEnum):
     # merge_lane/observation.py::merge_observation_data's shape {observation_id, request_id,
     # merge_commit, tree, facts}; facts decode with shared/merge_evidence.py::VerdictFacts.from_event_data.
     merge_observation = 'merge_observation'
+    # Task 11051 (plans/merge-pool-batches-prd.md §6.6): one row per change of the merge lane's
+    # batch state, data shaped by merge_lane/batch_state.py ({change, ...}).
+    merge_batch_state = 'merge_batch_state'
+    # Task 11051 (§6.6): every merge_evidence.checkpoint_every changes, the whole persisted batch
+    # state, data shaped by merge_lane/batch_state.py.
+    merge_batch_state_checkpoint = 'merge_batch_state_checkpoint'
+    # Task 11051 (§6.6): one row per start, the batch state's rebuild report {ok, reason,
+    # checkpoint_age_secs, rows_applied, rows_skipped} from merge_lane/batch_state.py.
+    merge_batch_state_rebuild = 'merge_batch_state_rebuild'
     # Contract-currency (INV-2, plans/merge-verdict-integrity-prd.md §1, §3.1)
     # telemetry: a RemoteRunner's verdict is adoptable only if the remote ran
     # the dispatcher's own gate code.  Since task 6565 every remote verify runs
@@ -1548,6 +1557,66 @@ class EventStore:
         except Exception:
             logger.warning('event_store.emit failed', exc_info=True)
             return None
+
+    def emit_checked(
+        self,
+        event_type: EventType,
+        *,
+        task_id: str | None = None,
+        phase: str | None = None,
+        role: str | None = None,
+        data: dict | None = None,
+        cost_usd: float | None = None,
+        duration_ms: int | None = None,
+    ) -> bool:
+        """:meth:`emit`, answering whether the row was written.  Never raises."""
+        return self.emit(
+            event_type, task_id=task_id, phase=phase, role=role, data=data,
+            cost_usd=cost_usd, duration_ms=duration_ms,
+        ) is not None
+
+    def fetch_events_after(
+        self, event_types: Collection[EventType], after_id: int, limit: int,
+    ) -> list[dict]:
+        """Return at most *limit* rows of *event_types* with an id above *after_id*, across ALL runs, oldest first.
+
+        Rows are shaped as :meth:`fetch_recent_events_by_type` returns them.  A failed read RAISES:
+        a caller rebuilding state from these rows must tell a failure from no rows.
+        """
+        types = [t.value for t in event_types]
+        placeholders = ', '.join('?' for _ in types)
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                'SELECT id, timestamp, run_id, task_id, event_type, phase, role, '
+                '       data, cost_usd, duration_ms '
+                'FROM events '
+                f'WHERE event_type IN ({placeholders}) AND id > ? '
+                'ORDER BY id LIMIT ?',
+                (*types, after_id, limit),
+            ).fetchall()
+        finally:
+            conn.close()
+        return [_event_row_dict(row) for row in rows]
+
+    def fetch_newest(self, event_type: EventType) -> dict | None:
+        """Return the newest row of *event_type* across ALL runs, or None when there is none.
+
+        Shaped as :meth:`fetch_events_after`'s rows; a failed read RAISES.
+        """
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                'SELECT id, timestamp, run_id, task_id, event_type, phase, role, '
+                '       data, cost_usd, duration_ms '
+                'FROM events '
+                'WHERE event_type = ? '
+                'ORDER BY id DESC LIMIT 1',
+                (event_type.value,),
+            ).fetchone()
+        finally:
+            conn.close()
+        return _event_row_dict(row) if row is not None else None
 
     def latest_merge_finalized(
         self,
