@@ -16,6 +16,7 @@ from legibility.detectors import AgentClass, CarrierKind, SignalClass
 from legibility_carrier_fixtures import (
     CLIENT_RENDERED_IDS,
     CLIENT_RENDERED_TURNS,
+    GUARD_TRIP_TEXT,
     LOCAL_COMMAND_STDOUT_TURN,
     PROSE_QUOTING_THE_SCHEMA,
     SDK_GUI_CLIENT_HUMAN_TURNS,
@@ -140,9 +141,9 @@ class TestRecordHitsPerClass:
     @pytest.mark.parametrize(
         ('record', 'carrier'),
         [
-            (tool_result_record('tu-1', 'BLOCKED: merge gate refused'), CarrierKind.TOOL_RESULT),
-            (assistant_record(text_block('BLOCKED: merge gate refused')), CarrierKind.ASSISTANT_TEXT),
-            (user_record('BLOCKED: merge gate refused'), CarrierKind.USER_TEXT),
+            (tool_result_record('tu-1', GUARD_TRIP_TEXT), CarrierKind.TOOL_RESULT),
+            (assistant_record(text_block(GUARD_TRIP_TEXT)), CarrierKind.ASSISTANT_TEXT),
+            (user_record(GUARD_TRIP_TEXT), CarrierKind.USER_TEXT),
         ],
         ids=['tool_result', 'assistant_text', 'user_text'],
     )
@@ -206,7 +207,7 @@ class TestCarrierScoping:
 
     def test_a_sidechain_user_turn_is_no_interrupt_or_guard_carrier(self):
         record = user_record(
-            '[Request interrupted by user]\nBLOCKED: merge gate refused', isSidechain=True,
+            f'[Request interrupted by user]\n{GUARD_TRIP_TEXT}', isSidechain=True,
         )
         hits = detectors.record_hits(record)
 
@@ -215,7 +216,7 @@ class TestCarrierScoping:
 
     def test_a_tool_use_input_never_yields_a_hit(self):
         literals = (
-            "that's wrong / No such file or directory / BLOCKED: / "
+            f"that's wrong / No such file or directory / {GUARD_TRIP_TEXT} / "
             '[Request interrupted by user] / exit code 2'
         )
         record = assistant_record(
@@ -235,7 +236,7 @@ class TestCarrierScoping:
         assert hit.line == 'cat: b: No such file or directory'
 
     def test_a_carrier_holding_only_decoy_lines_yields_nothing(self):
-        record = tool_result_record('tu-1', 'BLOCKED: fixture data  # DECOY-FAIL')
+        record = tool_result_record('tu-1', f'{GUARD_TRIP_TEXT}  # DECOY-FAIL')
 
         assert detectors.record_hits(record).count(SignalClass.DF_GUARD) == 0
 
@@ -243,14 +244,14 @@ class TestCarrierScoping:
         'record',
         [
             assistant_record(text_block(coder_judgment(
-                note="that's wrong: BLOCKED: no such file or directory, request interrupted by user",
+                note=f"that's wrong: {GUARD_TRIP_TEXT} no such file or directory, request interrupted by user",
             ))),
             user_record(briefing_text(
-                body_filler='BLOCKED: merge gate refused\n[Request interrupted by user]',
+                body_filler=f'{GUARD_TRIP_TEXT}\n[Request interrupted by user]',
             )),
-            user_record(f'{TRICKLE_CODER_PREAMBLE}\n- (turn 3) BLOCKED: refused'),
+            user_record(f'{TRICKLE_CODER_PREAMBLE}\n- (turn 3) {GUARD_TRIP_TEXT}'),
             with_origin(
-                user_record('BLOCKED: merge gate refused\n[Request interrupted by user]'),
+                user_record(f'{GUARD_TRIP_TEXT}\n[Request interrupted by user]'),
                 'task-notification',
             ),
         ],
@@ -263,7 +264,7 @@ class TestCarrierScoping:
 
     def test_a_non_human_origin_record_still_yields_its_structured_error(self):
         record = with_origin(
-            tool_result_record('tu-1', 'BLOCKED: refused, exit code 2', is_error=True),
+            tool_result_record('tu-1', f'{GUARD_TRIP_TEXT}\nexit code 2', is_error=True),
             'task-notification',
         )
         hits = detectors.record_hits(record)
@@ -295,7 +296,7 @@ class TestCarrierScoping:
     def test_count_is_the_hit_count_for_every_class(self):
         record = user_record([
             {'type': 'tool_result', 'tool_use_id': 'tu-1', 'is_error': True,
-             'content': 'BLOCKED: x\nNo such file or directory\nexit code 2'},
+             'content': f'{GUARD_TRIP_TEXT}\nNo such file or directory\nexit code 2'},
             {'type': 'tool_result', 'tool_use_id': 'tu-2', 'is_error': True,
              'content': _CEILING_DECLARATION},
             {'type': 'text', 'text': '[Request interrupted by user]'},
@@ -368,11 +369,11 @@ class TestNonDialogueCarrierPredicate:
         assert detectors.is_non_dialogue_carrier(record, text) is False
 
     def test_a_headless_sdk_prompt_counts_no_text_signal_but_its_sessions_tool_results_do(self):
-        text = 'BLOCKED: merge gate refused the branch\n[Request interrupted by user for tool use]'
+        text = f'{GUARD_TRIP_TEXT}\n[Request interrupted by user for tool use]'
         headless = detectors.record_hits(sdk_prompt(text))
         gui_client = detectors.record_hits(sdk_prompt(text, entrypoint='t3-code'))
         tool_result = detectors.record_hits({
-            **tool_result_record('tool-1', 'BLOCKED: gate refused\nls: cannot access x: No such file or directory'),
+            **tool_result_record('tool-1', f'{GUARD_TRIP_TEXT}\nls: cannot access x: No such file or directory'),
             'entrypoint': 'sdk-cli',
         })
 
