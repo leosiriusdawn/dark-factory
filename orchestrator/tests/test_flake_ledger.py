@@ -2369,7 +2369,7 @@ class TestBuildDeflakeTaskArguments:
         assert description.startswith(golden[:fields_end])
         assert description.endswith(golden[fields_end:])
         report_end = self._assert_report_beneath(description, 'failed: line 1\n', self._REPORT)
-        assert report_end < len(description) - len(golden[fields_end:])
+        assert report_end <= len(description) - len(golden[fields_end:])
 
     def test_a_report_on_the_second_occurrence_renders_after_it_alone(self) -> None:
         import dataclasses

@@ -1456,16 +1456,28 @@ def _deflake_title(row: DebtRow, observation: str) -> str:
 
 
 def _evidence_block(evidence: Sequence[RecentOccurrence]) -> str:
-    """The recent occurrences, in the order given (most recent last); ``''`` for none."""
+    """The recent occurrences, in the order given (most recent last), each followed by
+    its report when one was kept; ``''`` for none."""
     if not evidence:
         return ''
     lines = [f'Recent occurrences (at most {DEBT_CONTEXT_EVIDENCE_LIMIT}, most recent last):\n']
-    lines += [
-        f'  pass {e.pass_id or NOT_RECORDED}  head {(e.head or NOT_RECORDED)[:12]}  '
-        f'{EvidenceKind(e.kind).value}: {e.first_line}\n'
-        for e in evidence
-    ]
+    for e in evidence:
+        lines.append(
+            f'  pass {e.pass_id or NOT_RECORDED}  head {(e.head or NOT_RECORDED)[:12]}  '
+            f'{EvidenceKind(e.kind).value}: {e.first_line}\n'
+        )
+        if e.report is not None:
+            lines.append(_report_block(e.report))
     return ''.join(lines)
+
+
+def _report_block(report: str) -> str:
+    """An occurrence's *report* beneath its line: a label, then every line indented."""
+    label = (
+        f"    The failing run's pytest report for this test "
+        f'(at most {FAILURE_REPORT_MAX_CHARS} characters):\n'
+    )
+    return label + ''.join(f'      {line}\n' for line in report.splitlines())
 
 
 def _field_lines(fields_: Sequence[tuple[str, object]]) -> str:
