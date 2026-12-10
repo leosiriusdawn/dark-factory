@@ -334,8 +334,9 @@ class Observer:
             load.accesses.append(LoadAccess(call, _cwd()))
 
     def _open_load(self, code: CodeType, namespace: Mapping[str, Any]) -> None:
-        """A module body run with a spec, other than the script's, is an import."""
-        if namespace.get('__spec__') is None or namespace.get('__name__') == '__main__':
+        """A module's own body, run with a spec and not as the script, is an import; a string
+        exec'd or eval'd with a module's globals is not."""
+        if not _is_module_load(code, namespace):
             return
         module = str(namespace.get('__name__'))
         item = self._item
@@ -519,6 +520,17 @@ class _Loads:
 
     def still_open(self) -> list[_Load]:
         return [load for stack in tuple(self._open.values()) for load in tuple(stack)]
+
+
+def _is_module_load(code: CodeType, namespace: Mapping[str, Any]) -> bool:
+    """Whether *code*, run with *namespace* as its globals, is that module's own body being
+    imported: a frozen module's code is named for it rather than for its file. Lexical."""
+    if namespace.get('__spec__') is None or namespace.get('__name__') == '__main__':
+        return False
+    if code.co_filename.startswith('<frozen '):
+        return True
+    file = namespace.get('__file__')
+    return isinstance(file, str) and os.path.normpath(code.co_filename) == os.path.normpath(file)
 
 
 def _cwd() -> str | None:
