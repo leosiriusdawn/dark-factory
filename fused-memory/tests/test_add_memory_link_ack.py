@@ -60,6 +60,22 @@ async def test_parent_id_without_a_child_kind_acks_inert(extra):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'metadata',
+    [{'parent_id': '', 'kind': 'amendment'}, {'parent_id': 123, 'kind': 'sighting'}],
+    ids=['empty-parent-id', 'non-str-parent-id'],
+)
+async def test_a_child_kind_with_a_malformed_parent_id_acks_inert(metadata):
+    ack, mock_service = await _write(dict(metadata))
+    assert ack['link']['status'] == 'inert'
+    assert ack['link']['reason']
+    stored = mock_service.add_memory.await_args.kwargs['metadata']
+    assert stored['parent_id'] == metadata['parent_id']
+    assert stored['kind'] == metadata['kind']
+    assert 'link' not in stored
+
+
+@pytest.mark.asyncio
 async def test_an_inert_link_is_stored_unchanged():
     _, mock_service = await _write({'parent_id': _PARENT_ID})
     stored = mock_service.add_memory.await_args.kwargs['metadata']
