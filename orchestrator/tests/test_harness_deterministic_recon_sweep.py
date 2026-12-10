@@ -1384,6 +1384,7 @@ def _make_stranded_reaper_harness(tmp_path: Path) -> Harness:
     h._escalation_queue.get_by_task = MagicMock(return_value=[])
     h._escalation_events = {}
     h._workflow_cancel_at = {}
+    h._workflow_cancel_events = {}
     h.event_store = None
     return h
 

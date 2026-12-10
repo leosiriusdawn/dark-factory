@@ -3120,9 +3120,8 @@ async def test_mid_run_actively_held_short_circuits_before_recovery_for(
 ):
     """Review amendment (task 2243 W10-θ2, reviewer_comprehensive #1): a
     mid-run actively-held task must not pay for recovery_for's derive_truth
-    (MergeProvenance lookup + git archaeology fallback + get_task) — the
-    outcome is a guaranteed LEAVE (is_actively_held folds into
-    report.live_claimant, and no _RECOVERY row matches a live claimant), so
+    (MergeProvenance lookup + git archaeology fallback + get_task): the
+    applier's process-local hold veto (Harness._holds_task) leaves it, so
     _reconcile_one_stranded returns None before ever building the resolver
     or fetching the task row.
     """

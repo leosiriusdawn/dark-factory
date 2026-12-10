@@ -6035,9 +6035,10 @@ class Harness:
         no task is yet ``scheduler.is_dispatched()``.
 
         When ``mid_run=True`` the harness has dispatched tasks during this
-        run; those are NOT stranded — they are actively held by the scheduler
-        — and must be filtered before any liveness check.  Without the filter
-        the sweep would race the workflow that legitimately holds the task.
+        run; those are NOT stranded — they are actively held by the scheduler.
+        In either mode ``_reconcile_one_stranded``'s ``_holds_task`` veto
+        leaves every task this process holds in memory before any liveness
+        check, so the sweep never races the workflow that holds the task.
 
         Returns the number of tasks reverted or marked done so the caller can
         decide whether to keep the main loop running (Fix 4: stuck-blocked
@@ -6075,11 +6076,13 @@ class Harness:
         abort on this edge case.
 
         Before reading any row, in both modes, the sweep reconciles the
-        claimant lease (``claimant_lease.py::ClaimantLease``), bounded, so every
-        hold this process has (a merge request acquired since the last lease
-        tick, a restored hold, a cancel-grace) is on the row it reads; at
+        claimant lease (``claimant_lease.py::ClaimantLease``), bounded, so the
+        holds this process has (a merge request acquired since the last lease
+        tick, a restored hold, a cancel-grace) reach the row it reads; at
         startup that is a near no-op after step 1c0a1, retrying any stamp
-        1c0a1 gave up on.
+        1c0a1 gave up on.  The reconcile is best effort: whatever the row
+        says, ``_reconcile_one_stranded``'s ``_holds_task`` veto leaves every
+        task this process holds in memory.
         """
         await self._reconcile_claimant_bounded('stranded sweep')
         statuses, err = await self.scheduler.get_statuses()
@@ -6125,10 +6128,9 @@ class Harness:
                 # re-dispatched (re-dispatch otherwise clears the stamp).
                 # Gated on is_actively_held being FALSE right now (not merely
                 # "reached this line") so a task still inside its cancel-grace
-                # window isn't pruned out from under the applier's own
-                # is_actively_held veto in _reconcile_one_stranded, nor from
-                # under the claimant lease, which holds the task's row while
-                # the grace lasts.
+                # window isn't pruned out from under the applier's _holds_task
+                # veto in _reconcile_one_stranded, nor from under the claimant
+                # lease, which holds the task's row while the grace lasts.
                 self.scheduler.clear_workflow_cancel(tid)
 
             try:
@@ -6629,7 +6631,7 @@ class Harness:
             (``report_pins_recovery`` -> ``escalation.pins.classify_pins``),
             not a local ``bool(report.open_escalations)`` re-derivation, so
             this applier and ``_shape`` cannot disagree about what pins
-            (E7/INV-5).  The two ``deploy_phase`` / ``is_actively_held``
+            (E7/INV-5).  The two ``deploy_phase`` / ``_holds_task``
             guards beside it are NOT policy: they carry facts the
             ``_RECOVERY`` table structurally cannot express, and are labelled
             as such in-code.
@@ -6637,9 +6639,9 @@ class Harness:
             the worktree must survive intact for the train-merge worker.
             Mirrors the open-L1 veto pattern — explicit early-return as
             belt-and-suspenders on top of the _RECONCILE_SWEEP_STATUSES filter.
-          - mid-run actively-held short-circuit (below): this process's
-            veto over its own claims, taken before recovery_for is paid for
-            (review amendment, task 2243 W10-θ2 reviewer_comprehensive #1).
+          - process-local hold veto (both modes, below): ``_holds_task``,
+            this process's veto over its own holds, taken before
+            recovery_for is paid for.
         """
         # PRD § 9.8 — train-parked tasks must never be reverted or have their
         # worktree cleaned up; the train-merge worker owns their lifecycle.
@@ -6652,22 +6654,18 @@ class Harness:
             )
             return None
 
-        # The process-local veto, early (review amendment, task 2243 W10-θ2
-        # reviewer_comprehensive #1): mid-run, a task the scheduler holds
-        # (dispatched / module-lock-held / recent-cancel) is left without
-        # paying for get_task + recovery_for's derive_truth (a
-        # MergeProvenance lookup and, on a journal miss, up to two git
-        # subprocess calls). recovery_for reads liveness from the row alone,
-        # and a hold reaches the row only once the claimant lease stamps it:
-        # a claim Scheduler._claim has taken is withheld from the lease until
-        # _confirm_claim, and the slot-start stamp follows, so a re-dispatched
-        # stranded row still carries its dead claimant in between. This veto,
-        # and BELT AND BRACES #2 below (which also covers mid_run=False and
-        # TOCTOU races), close that window. The driver
-        # (_reconcile_stranded_in_progress) still calls this function
-        # unconditionally for every candidate (task 2243 step-12 parity — no
-        # driver-level continue reintroduced).
-        if mid_run and self.scheduler.is_actively_held(tid):
+        # The process-local veto, in both modes, taken before recovery_for is
+        # paid for (get_task, a MergeProvenance lookup and, on a journal miss,
+        # up to two git subprocess calls). recovery_for reads liveness from
+        # the row alone, and the claimant lease's stamp of a hold onto that
+        # row is best effort: _reconcile_claimant_bounded gives up after
+        # _CLAIMANT_RECONCILE_BOUND_SECS, and ClaimantLease swallows a failed
+        # row call. A claim Scheduler._claim has taken is not stamped until
+        # its slot starts. So every hold this process has in memory is left,
+        # whatever the row says. The driver (_reconcile_stranded_in_progress)
+        # still calls this function unconditionally for every candidate
+        # (task 2243 step-12 parity — no driver-level continue reintroduced).
+        if self._holds_task(tid):
             return None
 
         branch = f'{self.git_ops.config.branch_prefix}{tid}'
@@ -7400,13 +7398,11 @@ class Harness:
         if report.deploy_phase is not None:
             return None
 
-        # BELT AND BRACES #2 — the scheduler's IN-MEMORY dispatch bookkeeping,
-        # which no `TruthReport` field carries: the resolver reads liveness
-        # from the row alone.  is_actively_held folds dispatched / module-lock
-        # held / recent workflow-cancel.  It is this process's veto over its
-        # own claims, covering the window before the claimant lease stamps a
-        # just-taken claim onto the row (see the mid-run short-circuit above).
-        if self.scheduler.is_actively_held(tid):
+        # BELT AND BRACES #2 — the entry veto (_holds_task, above), re-checked
+        # at use for a hold taken while the awaits above ran, such as a merge
+        # request intake.  It guards only the generic revert below, not the
+        # earlier arms.
+        if self._holds_task(tid):
             return None
 
         # THE VETO — and no longer a local re-derivation of it (task 3541,
@@ -15523,6 +15519,10 @@ class Harness:
             held=self.scheduler.held_task_ids() | in_flight,
             by_workflow=frozenset(self._workflow_cancel_events),
         )
+
+    def _holds_task(self, task_id: str) -> bool:
+        """True if this process holds *task_id* in memory: a scheduler hold (a claim still being confirmed included, which held_task_ids omits until Scheduler._confirm_claim), a merge request in flight, or a workflow."""
+        return self.scheduler.is_actively_held(task_id) or task_id in self._process_ownership().held
 
     async def _reconcile_claimant_lease_at_startup(self) -> None:
         """Stamp the merge requests and holds recovery restored, before the stranded sweep and the first dispatch."""

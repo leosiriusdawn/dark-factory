@@ -19,6 +19,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from _landing_evidence_helpers import stub_landing_commit_check
+from _orch_helpers import wire_scheduler_liveness_mock
 from shared.task_claimant import CLAIMANT_LIVENESS
 
 from orchestrator.harness import Harness
@@ -46,6 +47,7 @@ def harness(mock_orch_config):
          patch('orchestrator.harness.Scheduler'), \
          patch('orchestrator.harness.BriefingAssembler'):
         h = Harness(mock_orch_config)
+    wire_scheduler_liveness_mock(h.scheduler)
     return h
 
 

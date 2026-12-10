@@ -213,6 +213,10 @@ class _StoreScheduler:
         """
         return self.workflow_cancel_recent(str(tid))
 
+    def held_task_ids(self) -> frozenset[str]:
+        """This stand-in tracks no dispatched-set or module-lock table, so it holds nothing."""
+        return frozenset()
+
 
 # ---------------------------------------------------------------------------
 # det_harness fixture and _dispatch helper
