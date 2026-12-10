@@ -1708,3 +1708,95 @@ already gives scripts a no-attach opening, and 6293's ownership question waits o
 - `fm/maintenance/cross_graph_move.py` and the two scripts.
 - `fm/services/durable_queue.py`.
 - Tasks 2073 and 2081; `plans/cross-graph-entity-leak-rca.md`.
+
+## Post-state measurement
+
+Taken by π (task 9250) on 2026-12-10 at main `93be399459`. The tree measured was `task/9250` at the commit
+"make_wired_backend takes graph_access, greening boundary row 20". It differs from `93be399459` only in
+`fused-memory/tests/conftest.py` and the new `fused-memory/tests/test_write_path_end_to_end.py`, so every module
+figure below is main's at `93be399459`. The branch commit is named by subject because a rebase renames its sha.
+Instrument: `scripts/source_measures.py::file_cognitive_measures` (complexipy 6.2.0, checked by
+`::require_complexipy`) and `::file_size_measures`. These are the measures behind `/review-all`'s quality
+snapshot, so the figures compare directly with the `e634cfe658` baselines. Run once per module from the repo
+root, with the worktree's own interpreter:
+
+`.venv/bin/python -c 'import sys; sys.path.insert(0, "scripts"); from pathlib import Path; import source_measures as m; m.require_complexipy(); p = Path(sys.argv[1]); s = m.file_size_measures(p.read_text(), path=str(p)); c = m.file_cognitive_measures(p); print(s.lines, s.prose_lines, c.total, len(c.per_function), max(c.per_function.items(), key=lambda kv: kv[1]))' <module>`
+
+"Over 15" counts the functions above the per-function cognitive ceiling of 15.
+
+| Module | Lines | Prose lines (%) | complexipy total | Functions | Max function (value) | Over 15 |
+|---|---:|---:|---:|---:|---|---:|
+| `fm/services/memory_service.py` | 4,232 | 1,539 (36.4%) | 310 | 105 | `MemoryService::get_entity` (28) | 5 |
+| `fm/services/episode_identity.py` | 1,935 | 475 (24.5%) | 342 | 48 | `EpisodeIdentityReconciler::_invalidate_stale_superseded_ttl_edges` (43) | 8 |
+| `fm/services/graph_mutations.py` | 1,292 | 472 (36.5%) | 111 | 18 | `GraphMutations::rebuild_entity_summaries` (44) | 2 |
+| `fm/services/memory_mutations.py` | 1,102 | 565 (51.3%) | 92 | 16 | `MemoryMutations::update_memory` (34) | 2 |
+| `fm/services/memory_metadata_policy.py` | 1,023 | 658 (64.3%) | 75 | 11 | `apply_memory_metadata_validation` (37) | 1 |
+| `fm/services/store_records.py` | 381 | 210 (55.1%) | 24 | 12 | `serialize_temporal` (6) | 0 |
+| `fm/services/journaled_ops.py` | 185 | 24 (13.0%) | 10 | 11 | `journaled_backend_call` (5) | 0 |
+| `fm/services/queued_writes.py` | 555 | 56 (10.1%) | 47 | 37 | `_decode_referent_list` (9) | 0 |
+| `fm/services/topic_anchor.py` | 465 | 248 (53.3%) | 55 | 11 | `select_canonical_payload` (20) | 1 |
+| `fm/backends/graphiti_client.py` | 5,847 | 2,918 (49.9%) | 352 | 134 | `_construct_llm_client` (30) | 4 |
+| `fm/utils/canonical_labels.py` | 323 | 76 (23.5%) | 42 | 12 | `scan_content` (23) | 1 |
+
+The functions over the ceiling:
+- `memory_service.py`: `MemoryService::get_entity` 28, `::_fan_out` 23, `::add_memory` 20,
+  `::recover_mem0_intents` 20 and `::get_status` 20.
+- `episode_identity.py`: `EpisodeIdentityReconciler::_invalidate_stale_superseded_ttl_edges` 43,
+  `::_repair_edge_findings` 39, `::_cleanup_emptied_nodes` 26, `::_restore_falsely_superseded_sibling_edges` 23,
+  `::_record_findings` 19, `::_normalize_task_node_names` 18, `::_walk_edge_endpoints` 18 and
+  `::_repair_episode_referents` 16.
+- `graph_mutations.py`: `GraphMutations::rebuild_entity_summaries` 44 and `::update_edge` 27.
+- `memory_mutations.py`: `MemoryMutations::update_memory` 34 and `::_cascade_delete_children` 19.
+- `memory_metadata_policy.py`: `apply_memory_metadata_validation` 37.
+- `topic_anchor.py`: `select_canonical_payload` 20.
+- `graphiti_client.py`: `_construct_llm_client` 30, `_canonicalize_group_args` 20, `GraphitiBackend::reassign_edge` 20
+  and `GraphitiBackend::initialize` 16.
+- `canonical_labels.py`: `scan_content` 23.
+
+**Signal.** η's functions in `topic_anchor.py` were read from `git show 19a19adb2f e56ada8501 --
+fused-memory/src/fused_memory/services/topic_anchor.py` (task 9174, steps 2 and 4). They are the expected five:
+`apply_topic_anchor` 3, `_lookup_canonicals` 3, `_pin_canonicals` 7, `_distinct_canonicals` 4 and
+`_anchor_from_payload` 2, which sum to 19. η also added the `CanonicalLookup` protocol, whose `__call__`
+scores 0. `resolve_topic_anchor_enabled` was rewritten by η but already existed, so it is not counted.
+
+| Limit | Post-state | Baseline at `e634cfe658` | Met |
+|---|---|---|---|
+| complexipy total over `memory_service.py`, the six split modules, `queued_writes.py` and η's functions ≤ 1,087 | 310 + (342 + 111 + 92 + 75 + 24 + 10) + 47 + 19 = **1,030** (1,066 counting all of `topic_anchor.py`) | 1,087 (`memory_service.py` alone) | yes, 57 under |
+| `memory_service.py` max function ≤ 45 | **28** (`MemoryService::get_entity`) | 84 | yes |
+| `memory_service.py` lines < 5,000 | **4,232** | 11,727 | yes |
+
+**Heuristic 14** (soft ceiling 1,500 lines, alarm 2,000):
+- `graphiti_client.py`, 5,847 lines: alarm. Owner: task 12251, which extracts the LLM-client construction
+  family (`build_llm_client`, `_construct_llm_client`, `build_embedder` and their helpers) into its own
+  backends module.
+- `memory_service.py`, 4,232 lines: alarm. Owner: φ (task 9252), the read-path split and the prose pass.
+- `episode_identity.py`, 1,935 lines: soft ceiling. Owner: none. No filed task splits it (task search,
+  2026-12-10).
+- The other eight modules are under 1,500 lines.
+
+**Whole-tree scans** on the same integrated tree (main `93be399459` plus π's test files). All three are green:
+- `uv run --project shared pytest tests/repo_guards/test_silent_fallthrough_gate.py --timeout=300`: exit 0,
+  65 passed.
+- `uv run --project shared python scripts/inline_suppressions.py --check`: exit 0, "clean: 4138 suppression
+  sites in 963 of 5936 tracked files; 4095 unowned in 2160 keys; excess 0, slack 3".
+- `uv run --project shared pytest scripts/tests/test_inline_suppression_ratchet.py --timeout=300`: exit 0,
+  47 passed.
+
+**Boundary row 20.** `fused-memory/tests/test_write_path_end_to_end.py` is the row's evidence. A dual-write
+`add_memory` runs through `build_memory_service`, `initialize()` and `start()`. Its collaborators are a real
+`GraphitiBackend` over `FakeGraphAccess`, graphiti_core's extraction faked at `Graphiti.add_episode`, a real
+`WriteJournal` and the real SQLite queue in `tmp_path`, and the shared fake Mem0.
+- `test_the_response_is_honest`: the response follows row 4.
+- `test_the_enqueue_row_and_its_terminal_outcome_share_one_write_op_id`: the `write_ops` row for the enqueue
+  carries the terminal `completed` under the same `write_op_id`, beside the `mem0`/`add` and
+  `graphiti`/`add_episode` backend ops.
+- `test_the_rows_were_written_by_the_worker_start_launched` (INV-13): before `start()` the row has no
+  terminal status and no graphiti backend op.
+- `test_the_reconciler_ran_under_the_identity_lock`: exactly one `ReconcileStats` was recorded, with no
+  errors and one node resolved. Every Cypher call reached `FakeGraphAccess` while the identity lock was held.
+- `test_this_file_references_no_private_name`: the file's own AST check finds no private name in the file,
+  and `test_the_check_flags_every_private_name_shape` shows that check flags each shape it covers.
+- Initialization premise: `GraphitiBackend.initialize` would build a new FalkorDB driver and drop an
+  injected graph access. So the test replaces only the injected backend's own `initialize` with a recording
+  stub, and the rest of `MemoryService.initialize()` runs for real. Task 10025 owns a FalkorDB
+  connection-factory seam for `initialize()`.
