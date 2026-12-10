@@ -1425,6 +1425,118 @@ class TestRetryLoopDesignedOutcomeJoin:
         assert loop['indices'] == [0, 1, 2]
 
 
+_TOPIC_READ = {
+    'project_id': 'reify',
+    'filters': {'topic': 'harness-kloc-cap-split-remedy'},
+}
+_TOPIC_READ_TOOL = 'mcp__fused-memory__get_memories_by_metadata'
+
+
+def _verify_after_write_records():
+    """The task-5968 sighting shape: three identical topic reads, each a
+    read-back after a write to the same cluster, whose results GROW. The
+    interleaved update_memory calls carry distinct inputs, so they never
+    form a group of their own."""
+    members = ['43166cc3', 'a1b2c3d4', 'e5f6a7b8']
+    records = []
+    for i in range(3):
+        records.append(_assistant(_tool_use(_TOPIC_READ_TOOL, _TOPIC_READ, id=f'tu-v{i}')))
+        records.append(_tool_result(f'tu-v{i}', json.dumps({'members': members[:i + 1]})))
+        if i < 2:
+            records.append(_assistant(_tool_use(
+                'mcp__fused-memory__update_memory',
+                {'memory_id': members[i], 'content': f'edit {i}'},
+                id=f'tu-w{i}',
+            )))
+            records.append(_tool_result(f'tu-w{i}', 'ok'))
+    return records
+
+
+def _results_records(contents, tool='Bash', tool_input=None, prefix='tu-s'):
+    """Identical calls, the i-th answered by ``contents[i]``."""
+    tool_input = {'command': 'pytest'} if tool_input is None else tool_input
+    records = []
+    for i, content in enumerate(contents):
+        records.append(_assistant(_tool_use(tool, tool_input, id=f'{prefix}{i}')))
+        records.append(_tool_result(f'{prefix}{i}', content))
+    return records
+
+
+def _unchanged_retry_records():
+    """A genuine unchanged retry storm: every call got the SAME answer."""
+    return _results_records(['1 failed, 2 passed'] * 3)
+
+
+def _partial_change_records():
+    return _results_records(['A', 'A', 'B'])
+
+
+def _idless_orphan_result_records():
+    """_idless_rotation_records with a NON-designed orphan result, so only
+    the distinct-result join could possibly pick it up."""
+    records = _idless_rotation_records()
+    records[-1] = _tool_result('unused', 'some ordinary output')
+    del records[-1]['message']['content'][0]['tool_use_id']
+    return records
+
+
+class TestRetryLoopResultChangeJoin:
+    def test_sighting_group_reports_three_distinct_results(self):
+        loops = mod.find_retry_loops(_verify_after_write_records())
+
+        assert len(loops) == 1
+        assert loops[0]['tool'] == _TOPIC_READ_TOOL
+        assert loops[0]['count'] == 3
+        assert loops[0]['distinct_result_count'] == 3
+
+    def test_unchanged_storm_reports_one_distinct_result(self):
+        loops = mod.find_retry_loops(_unchanged_retry_records())
+
+        assert loops[0]['count'] == 3
+        assert loops[0]['distinct_result_count'] == 1
+
+    def test_partial_change_counts_distinct_contents(self):
+        loops = mod.find_retry_loops(_partial_change_records())
+
+        assert loops[0]['distinct_result_count'] == 2
+
+    def test_identical_block_lists_count_as_one_result(self):
+        # Each result is a FRESH list object; the comparison is on
+        # canonical content, not identity.
+        records = _results_records(
+            [[{'type': 'text', 'text': 'same'}] for _ in range(3)]
+        )
+
+        loops = mod.find_retry_loops(records)
+
+        assert loops[0]['distinct_result_count'] == 1
+
+    def test_group_without_results_reports_zero(self):
+        records = [
+            _assistant(_tool_use('Bash', {'command': 'pytest'}, id=f'tu-{i}'))
+            for i in range(3)
+        ]
+
+        loops = mod.find_retry_loops(records)
+
+        assert loops[0]['distinct_result_count'] == 0
+
+    def test_idless_blocks_never_join_an_idless_result(self):
+        loops = mod.find_retry_loops(_idless_orphan_result_records())
+
+        assert len(loops) == 1
+        assert loops[0]['distinct_result_count'] == 0
+
+    def test_accepts_a_precomputed_scan(self):
+        records = _verify_after_write_records()
+        neighborhoods = mod.iter_error_neighborhoods(records)
+
+        assert (
+            mod.find_retry_loops(records, neighborhoods=neighborhoods)
+            == mod.find_retry_loops(records)
+        )
+
+
 # ---------------------------------------------------------------------------
 # Decoy-FAIL suppression contract (PRD Sec 13.2, owned by alpha) -- a
 # dedicated test locking the tactical decision explicitly, distinct from the
