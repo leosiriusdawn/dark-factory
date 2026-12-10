@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 from df_test_observer_fixture import (
+    PLUGIN_ARMING_CONFTEST,
     Collector,
     monitoring_tool_names,
     names,
@@ -502,15 +503,6 @@ class TestAFailedStartIsNotObservingAndSaysSo:
         assert _tool_count(df_test_observer.TOOL_NAME) == before
 
 
-_PLUGIN_ARMING_CONFTEST = (
-    'from df_verify_cache_plugin import arm_verify_cache_plugin\n'
-    '\n'
-    '\n'
-    'def pytest_configure(config):\n'
-    '    arm_verify_cache_plugin(config)\n'
-)
-
-
 class _Probe:
     """Records, from inside the inner test, what the plugin's arming took and what it hid."""
 
@@ -541,7 +533,7 @@ class TestInertUnlessAsked:
 
     @staticmethod
     def _run(inner: pytest.Pytester) -> tuple[_Probe, pytest.RunResult]:
-        inner.makeconftest(_PLUGIN_ARMING_CONFTEST)
+        inner.makeconftest(PLUGIN_ARMING_CONFTEST)
         inner.makepyfile(test_inner='def test_one():\n    pass\n')
         probe = _Probe()
         return probe, inner.runpytest_inprocess(plugins=[probe])

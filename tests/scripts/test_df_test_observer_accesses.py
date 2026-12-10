@@ -17,7 +17,14 @@ from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
 
 import pytest
-from df_test_observer_fixture import Collector, monitoring_tool_names, prepare, track
+from df_test_observer_fixture import (
+    PLUGIN_ARMING_CONFTEST,
+    Collector,
+    monitoring_tool_names,
+    prepare,
+    the_load_of,
+    track,
+)
 from nested_pytest_session import run_nested_pytest
 
 import df_test_observer
@@ -28,7 +35,6 @@ from df_observation_file import (
     FixtureWork,
     FunctionId,
     Header,
-    LoadObservation,
     ModuleOwner,
     ObservedAccess,
     Outcome,
@@ -548,18 +554,13 @@ def test_a_wider_fixtures_accesses_are_the_fixtures(inner: pytest.Pytester) -> N
         assert not _at(observation.accesses, teardown_read)
 
 
-def _the_load_of(loads: Iterable[LoadObservation], path: str) -> LoadObservation:
-    [load] = [load for load in loads if isinstance(load.owner, ModuleOwner) and load.owner.path == path]
-    return load
-
-
 def test_a_modules_listing_at_import_is_its_loads_with_the_module_as_site(inner: pytest.Pytester) -> None:
     inner.makepyfile(**{
         'pkg/lister': f'import os\n\nos.listdir({os.fspath(inner.path / "tree")!r})\n',
         'test_inner': 'import pkg.lister\n\n\ndef test_one():\n    pass\n',
     })
     track(inner)
-    lister = _the_load_of(_run(inner, passed=1).loads, 'pkg/lister.py')
+    lister = the_load_of(_run(inner, passed=1).loads, 'pkg/lister.py')
     listing = PathAccess(P(inner.path / 'tree'), LISTING, True)
     assert _at(lister.accesses, listing) == [ObservedAccess(listing, lister.owner, Row.TRACKED_DIRECTORY_LISTING)]
 
@@ -920,15 +921,6 @@ def test_an_xdist_session_writes_one_file_per_worker(tmp_path: Path, monkeypatch
     assert sorted(nodeids) == sorted(f'test_spread.py::test_{index}' for index in range(8))
 
 
-_PLUGIN_ARMING_CONFTEST = '''\
-from df_verify_cache_plugin import arm_verify_cache_plugin
-
-
-def pytest_configure(config):
-    arm_verify_cache_plugin(config)
-'''
-
-
 class _DirectoryProbe:
     """Records, from inside the inner test, whether the directory variable is visible to it and
     to a child it spawns, and which monitoring tool ids are held."""
@@ -954,7 +946,7 @@ class TestThePluginArmsTheFile:
     @pytest.fixture
     def armed(self, inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> pytest.Pytester:
         monkeypatch.setenv('PYTEST_XDIST_WORKER', 'gw5')
-        inner.makeconftest(_PLUGIN_ARMING_CONFTEST)
+        inner.makeconftest(PLUGIN_ARMING_CONFTEST)
         inner.makepyfile(test_inner='def test_one():\n    pass\n')
         return inner
 

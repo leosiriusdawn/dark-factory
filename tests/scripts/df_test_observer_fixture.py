@@ -16,12 +16,20 @@ import pytest
 
 import df_pytest_interception as interception
 import df_test_observer
-from df_observation_file import FunctionId, LoadObservation, TestObservation
+from df_observation_file import FunctionId, LoadObservation, ModuleOwner, TestObservation
 from df_test_observer import NotObserving, Observer
 
 INI = '[pytest]\nasyncio_default_fixture_loop_scope = function\n'
 #: The file and process calls the observer must not make during a test (I14).
 GUARDED_KINDS = (interception.Read, interception.Probe, interception.Stat, interception.Listing, interception.Spawn)
+#: An inner conftest that arms the verify-cache plugin, as the repository's root conftest does.
+PLUGIN_ARMING_CONFTEST = '''\
+from df_verify_cache_plugin import arm_verify_cache_plugin
+
+
+def pytest_configure(config):
+    arm_verify_cache_plugin(config)
+'''
 
 
 class Collector:
@@ -91,6 +99,18 @@ def observe(inner: pytest.Pytester, passed: int, **files: str) -> Collector:
     collector = Collector(inner.path)
     inner.runpytest_inprocess(plugins=[collector]).assert_outcomes(passed=passed)
     return collector
+
+
+def loads_of(loads: Collection[LoadObservation], path: str) -> list[LoadObservation]:
+    """The loads of the first-party module at repository path *path*."""
+    return [record for record in loads if isinstance(record.owner, ModuleOwner) and record.owner.path == path]
+
+
+def the_load_of(loads: Collection[LoadObservation], path: str) -> LoadObservation:
+    """The one load of *path*; when there is not exactly one, the failure names every load's owner."""
+    found = loads_of(loads, path)
+    assert len(found) == 1, (path, [record.owner for record in loads])
+    return found[0]
 
 
 def names(functions: Collection[FunctionId]) -> set[tuple[str, str]]:
