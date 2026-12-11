@@ -43,7 +43,7 @@ from orchestrator.evals.steward_shadow import (
     steward_shadow_invocation,
 )
 from orchestrator.fm_retry import FM_NULL_SENTINEL_URL
-from orchestrator.mcp.escalation_recorder import read_recorded_calls
+from orchestrator.mcp.escalation_recorder import RecorderNeverServed, read_recorded_calls
 from orchestrator.shadow_eval import RunEnd
 from orchestrator.shadow_steward import RecordedCall, load_steward_result, steward_arm_config
 from orchestrator.shadow_types import StewardAction
@@ -432,6 +432,51 @@ class TestRunEnd:
         rig = _Rig(tmp_path)
         outcome = await rig.run(rig.request())
         assert outcome.end is RunEnd.COMPLETED
+
+    async def test_a_cell_whose_recorder_never_served_fails_instead_of_measuring_a_give_up(
+        self, tmp_path: Path,
+    ):
+        rig = _Rig(tmp_path, agent=FakeStewardAgent(recorder_serves=False))
+        request = rig.request()
+
+        with pytest.raises(RecorderNeverServed):
+            await rig.run(request)
+
+        assert not (rig.results_dir / f'steward-{request.cell.cell_id}.json').exists()
+        assert rig.verify.calls == []
+
+    async def test_an_earlier_attempts_served_recorder_does_not_vouch_for_the_last(
+        self, tmp_path: Path,
+    ):
+        agent = FakeStewardAgent(
+            replies=[measured_resume_rejection('sess-0')], recorder_serves=[True, False],
+        )
+        rig = _Rig(tmp_path, agent=agent)
+        rig.usage_gate = make_gate_mock(before_invoke=AsyncMock(return_value='tok'))
+
+        with pytest.raises(RecorderNeverServed):
+            await rig.run(rig.request(
+                arm='resume', carried_session_id='sess-0', carried_total_usd=1.0,
+            ))
+
+        assert len(agent.invocations) == 2
+
+    async def test_a_never_served_cell_names_how_the_agent_ended(self, tmp_path: Path):
+        agent = FakeStewardAgent(
+            default=agent_result(
+                success=False, subtype='error_during_execution', stderr='boot\nOAuth token expired\n',
+            ),
+            recorder_serves=False,
+        )
+        rig = _Rig(tmp_path, agent=agent)
+
+        with pytest.raises(RecorderNeverServed) as raised:
+            await rig.run(rig.request())
+
+        message = str(raised.value)
+        assert 'success=False' in message
+        assert "subtype='error_during_execution'" in message
+        assert "stderr='OAuth token expired'" in message
 
 
 @pytest.mark.parametrize('arm', ['resume', 'fresh_per_l0'])

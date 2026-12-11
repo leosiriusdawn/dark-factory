@@ -17,19 +17,26 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 from fastmcp import Client
+from fastmcp.client.transports import StdioTransport
 
 from orchestrator.agents.roles import STEWARD
 from orchestrator.mcp import escalation_recorder
 from orchestrator.mcp.escalation_recorder import (
+    RecorderNeverServed,
     build_recorder,
+    clear_served,
     is_recorder_entry,
+    mark_served,
     read_recorded_calls,
     record_call,
     recorder_server_entry,
+    require_served,
     write_recorder_snapshot,
 )
 from orchestrator.mcp_lifecycle import plan_tools_mcp_server
 from orchestrator.shadow_steward import RecordedCall
+
+pytestmark = pytest.mark.medium
 
 _PREFIX = 'mcp__escalation__'
 _STEWARD_ESCALATION_TOOLS = frozenset(
@@ -331,3 +338,57 @@ def test_the_module_has_a_command_line(
 
     assert exited.value.code == 0
     assert '--record-to' in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+async def test_the_server_entry_serves_and_records_a_call_over_stdio(
+    tmp_path: Path, recorder_paths: tuple[Path, Path, dict],
+) -> None:
+    record_to, snapshot, _ = recorder_paths
+    entry = recorder_server_entry(record_to, snapshot)
+    transport = StdioTransport(
+        command=entry['command'], args=entry['args'], cwd=str(tmp_path), keep_alive=False,
+    )
+
+    async with Client(transport) as client:
+        tools = await client.list_tools()
+        answer = await client.call_tool('resolve_issue', _WRITES['resolve_issue'])
+
+    assert {tool.name for tool in tools} == _STEWARD_ESCALATION_TOOLS
+    assert answer.structured_content == {'success': True, 'tool': 'resolve_issue'}
+    [call] = read_recorded_calls(record_to)
+    assert call.tool == 'resolve_issue'
+    assert {key: call.arguments[key] for key in _WRITES['resolve_issue']} == _WRITES['resolve_issue']
+    require_served(record_to)
+
+
+def test_a_recorder_no_client_reached_has_never_served(tmp_path: Path) -> None:
+    with pytest.raises(RecorderNeverServed) as raised:
+        require_served(tmp_path / 'cell' / 'calls.jsonl')
+
+    assert str(tmp_path / 'cell') in str(raised.value)
+
+
+def test_a_cleared_marker_no_longer_vouches_for_the_recorder(tmp_path: Path) -> None:
+    record_to = tmp_path / 'cell' / 'calls.jsonl'
+    mark_served(record_to)
+    clear_served(record_to)
+    clear_served(record_to)
+
+    with pytest.raises(RecorderNeverServed):
+        require_served(record_to)
+
+
+@pytest.mark.asyncio
+async def test_listing_the_tool_table_marks_the_recorder_served(
+    recorder_paths: tuple[Path, Path, dict],
+) -> None:
+    record_to, snapshot, _ = recorder_paths
+    recorder = build_recorder(record_to, snapshot)
+
+    with pytest.raises(RecorderNeverServed):
+        require_served(record_to)
+    async with Client(recorder) as client:
+        await client.list_tools()
+
+    require_served(record_to)

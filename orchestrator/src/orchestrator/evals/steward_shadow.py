@@ -50,8 +50,10 @@ from orchestrator.evals.shadow_invocation import SHADOW_PROFILE, build_shadow_or
 from orchestrator.evals.snapshots import read_worktree_head
 from orchestrator.mcp.escalation_recorder import (
     SERVER_NAME,
+    clear_served,
     read_recorded_calls,
     recorder_server_entry,
+    require_served,
     write_recorder_snapshot,
 )
 from orchestrator.run_store import ShadowCell
@@ -250,6 +252,13 @@ def _handled_entry(l0: StewardL0, calls: tuple[RecordedCall, ...], action: Stewa
     )
 
 
+def _ending_of(result: AgentResult) -> str:
+    """How the agent's final attempt ended: its success, subtype and last stderr line."""
+    stderr_lines = result.stderr.strip().splitlines()
+    last_stderr = stderr_lines[-1][:200] if stderr_lines else ''
+    return f'success={result.success} subtype={result.subtype!r} stderr={last_stderr!r}'
+
+
 async def _prompt(
     briefing: StewardBriefings, choice: StewardBriefingChoice, l0: StewardL0, worktree: Path,
 ) -> str:
@@ -293,6 +302,8 @@ async def run_steward_l0(
 ) -> StewardL0Outcome:
     """Run the cell's arm on its L0 and measure it; an exhausted pool ends the run on the usage cap.
 
+    A recorder that never served its tool table fails the run with
+    ``RecorderNeverServed`` rather than reading as a give-up.
     No cost store is passed, so the shadow writes no production invocation row.
     """
     cell, l0, worktree = request.cell, request.l0, request.worktree
@@ -340,11 +351,15 @@ async def run_steward_l0(
         )
         return await _prompt(briefing, fresh, l0, worktree)
 
+    async def invoke_with_unserved_recorder(**invoke_kwargs: Any) -> AgentResult:
+        clear_served(paths.calls)
+        return await invoke_fn(**invoke_kwargs)
+
     try:
         result = await invoke_with_cap_retry(
             usage_gate,
             f'Shadow steward cell {cell.cell_id} ({arm})',
-            invoke_fn=invoke_fn,
+            invoke_fn=invoke_with_unserved_recorder,
             backend=request.candidate.backend,
             rebuild_prompt=rebuild_prompt,
             resume_delivers_prompt=True,
@@ -357,6 +372,7 @@ async def run_steward_l0(
             session_id=None, reported_total_usd=None, handled_entry=None,
         )
 
+    require_served(paths.calls, agent_ended=_ending_of(result))
     calls = read_recorded_calls(paths.calls)
     action = recorded_action(calls)
     committed, verify_passed = await _verified(
