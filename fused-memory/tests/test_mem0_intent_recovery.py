@@ -303,6 +303,7 @@ class TestAddMemoryTransientDeferral:
         assert result.mem0_write_state is Mem0WriteState.PENDING_RETRY
         assert SourceStore.mem0 not in result.stores_written
         assert result.stores_pending_retry == [SourceStore.mem0]
+        assert result.store_errors == {}
         assert 'mem0_pending_retry' in result.message
         assert 'mem0_error' not in result.message
         (intent,) = await recovery_journal.get_mem0_intents()
@@ -356,6 +357,7 @@ class TestAddMemoryTransientDeferral:
             project_id='dark_factory',
         )
 
+        assert result.store_errors == {SourceStore.mem0: str(error)}
         assert 'mem0_error' in result.message
         assert result.stores_pending_retry == []
         (intent,) = await recovery_journal.get_mem0_intents()
@@ -377,6 +379,7 @@ class TestAddMemoryTransientDeferral:
                 category='procedural_knowledge',
                 project_id='dark_factory',
             )
+            assert SourceStore.mem0 in result.store_errors
             assert 'mem0_error' in result.message
             assert result.stores_pending_retry == []
             assert await journal.get_mem0_intents(status='retrying') == []
@@ -400,6 +403,7 @@ class TestAddMemoryTransientDeferral:
         assert result.stores_written == []
         assert result.stores_queued == [SourceStore.graphiti]
         assert result.stores_pending_retry == [SourceStore.mem0]
+        assert result.store_errors == {}
 
     @pytest.mark.asyncio
     async def test_the_deferred_write_lands_when_the_retry_pass_runs(
@@ -1163,6 +1167,7 @@ class TestAddSystemRecordWriteAheadIntent:
         assert intent['status'] == 'failed'
         assert str(error) in intent['reason']
         assert result.stores_pending_retry == []
+        assert result.store_errors == {SourceStore.mem0: str(error)}
         assert '[mem0_error' in result.message
 
     @pytest.mark.asyncio
@@ -1199,6 +1204,7 @@ class TestAddSystemRecordWriteAheadIntent:
         assert result.memory_ids == []
         assert result.stores_written == []
         assert result.stores_pending_retry == [SourceStore.mem0]
+        assert result.store_errors == {}
         assert result.mem0_write_state is Mem0WriteState.PENDING_RETRY
         (intent,) = await recovery_journal.get_mem0_intents()
         assert intent['status'] == 'retrying'
