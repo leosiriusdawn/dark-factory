@@ -117,8 +117,16 @@ class ByTree:
 
 
 class Scene:
-    def __init__(self, tmp_path: Path, answer: Callable[..., TreeAnswer], **settings: Any) -> None:
-        self.store = EventStore(tmp_path / 'events.db', 'run-a')
+    def __init__(
+        self,
+        tmp_path: Path,
+        answer: Callable[..., TreeAnswer],
+        *,
+        spawn_probe: Callable[[ScanProbe], None] | None = None,
+        store: EventStore | None = None,
+        **settings: Any,
+    ) -> None:
+        self.store = EventStore(tmp_path / 'events.db', 'run-a') if store is None else store
         self.escalations = RecordingEscalations()
         self.settings = MergeEvidenceConfig(**{'scan': 'on', **settings})
         self.state = BatchState(
@@ -130,6 +138,7 @@ class Scene:
         self.woken = asyncio.Event()
         self.wakes = 0
         self.probes: list[ScanProbe] = []
+        self.spawn_probe = self.probes.append if spawn_probe is None else spawn_probe
         self.background: set[asyncio.Task[Any]] = set()
         self.queue = self.make_queue(self.state, self.runner)
 
@@ -142,7 +151,7 @@ class Scene:
             escalations=escalation_port(self.escalations),
             clock=self.clock,
             wake=self._wake,
-            spawn_probe=self.probes.append,
+            spawn_probe=self.spawn_probe,
             background_tasks=self.background,
         )
 
@@ -184,9 +193,15 @@ class Scene:
 async def make_scene(tmp_path: Path) -> AsyncIterator[Callable[..., Scene]]:
     scenes: list[Scene] = []
 
-    def build(answers: Mapping[str, Any] | Callable[..., TreeAnswer] | None = None, **settings: Any) -> Scene:
+    def build(
+        answers: Mapping[str, Any] | Callable[..., TreeAnswer] | None = None,
+        *,
+        spawn_probe: Callable[[ScanProbe], None] | None = None,
+        store: EventStore | None = None,
+        **settings: Any,
+    ) -> Scene:
         answer = answers if callable(answers) else ByTree(answers or {})
-        scene = Scene(tmp_path / f's{len(scenes)}', answer, **settings)
+        scene = Scene(tmp_path / f's{len(scenes)}', answer, spawn_probe=spawn_probe, store=store, **settings)
         scenes.append(scene)
         scene.queue.start()
         return scene
@@ -630,6 +645,18 @@ class FullDiskEscalations(RecordingEscalations):
         raise OSError(errno.ENOSPC, 'No space left on device')
 
 
+class FirstSpawnRaises:
+    """A main-health probe spawner recording every probe it is handed and raising on the first."""
+
+    def __init__(self) -> None:
+        self.calls: list[ScanProbe] = []
+
+    def __call__(self, probe: ScanProbe) -> None:
+        self.calls.append(probe)
+        if len(self.calls) == 1:
+            raise RuntimeError('spawning the main-health probe failed')
+
+
 class TestASettleThatRaises:
 
     async def test_a_failing_l1_leaves_the_drain_running_and_stop_clean(
@@ -648,6 +675,24 @@ class TestASettleThatRaises:
         assert not scene.state.in_scan('c1')
         assert scene.state.open_scans() == ()
         await scene.queue.stop()
+
+    async def test_a_probe_spawn_that_raises_keeps_the_applied_verdict(
+        self, make_scene: Callable[..., Scene],
+    ) -> None:
+        spawner = FirstSpawnRaises()
+        scene = make_scene({'root': {T: FAIL}, 'tip': {T: FAIL}}, spawn_probe=spawner)
+
+        await scene.scanned(entry_verdict(observation_id='obs1'))
+
+        assert tuple(scene.where(rid) for rid in _OWN) == ('new',) * 4
+        assert scene.state.open_scans() == ()
+        [l1] = [e for e in scene.escalations.filed if e.level == 1]
+        assert (l1.category, l1.level) == ('infra_issue', 1)
+        assert 'obs1' in l1.summary
+
+        await scene.scanned(entry_verdict(('C1', 'C2'), observation_id='obs2'))
+
+        assert len(spawner.calls) == 2
 
 
 @pytest.mark.large
