@@ -39,8 +39,9 @@ _scoped: str | None = None
 class IdentityHoldUnavailable(RuntimeError):
     """The host refused the socket a hold needs, for a reason other than another holder."""
 
-    def __init__(self, name: str, errno: int) -> None:
-        super().__init__(f'identity hold {name!r} unavailable: errno {errno} ({os.strerror(errno)})')
+    def __init__(self, name: str, errno: int | None) -> None:
+        reason = 'no errno' if errno is None else os.strerror(errno)
+        super().__init__(f'identity hold {name!r} unavailable: errno {errno} ({reason})')
         self.name = name
         self.errno = errno
 
