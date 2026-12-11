@@ -9,9 +9,11 @@ left no usable record. It never reports a red test to the lane: it only collects
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shlex
 import subprocess
+import sys
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -20,13 +22,18 @@ from pathlib import Path
 from typing import Protocol
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
+from orchestrator.deployed_sha import checkout_head
+from orchestrator.predicate_output import PREDICATE_NOTE_MAX_PAYLOAD_CHARS
 from orchestrator.verify_cache.audit_nodes import PytestNode
 from orchestrator.verify_cache.audit_run import (
     AuditSelection,
     ModuleRun,
     audit_modules,
+    gate_path,
     module_env_overlay,
     module_timeout,
+    provision,
+    run_module,
     run_selected_modules,
     select_runs,
     unlinked,
@@ -561,3 +568,135 @@ def say(line: str) -> None:
     """Print *line* as comments with no node separator, so the lane's failure parse reads nothing from it."""
     for part in line.splitlines() or ['']:
         print(f'# {unlinked(part)}', flush=True)
+
+
+#: How long the shim's compile may take before the pass goes on with children untraced.
+SHIM_BUILD_TIMEOUT_SECS = 300.0
+
+_SHIM_BUILD_SCRIPT = 'df_child_trace.py'
+
+
+def build_shim_in(tree: Path, directory: Path) -> Shim:
+    """The child-trace shim built into *directory* by *tree*'s own df_child_trace.py --build-shim, with the
+    gate's PATH; why not, when it cannot be."""
+    script = tree / _SHIM_BUILD_SCRIPT
+    if not script.is_file():
+        return ShimNotBuilt(f'{script} does not exist')
+    env = {**os.environ, 'PATH': gate_path(os.environ.get('PATH', ''))}
+    try:
+        built = subprocess.run(
+            [sys.executable, str(script), '--build-shim', str(directory)],
+            cwd=tree, env=env, capture_output=True, text=True, timeout=SHIM_BUILD_TIMEOUT_SECS, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return ShimNotBuilt(f'{script} --build-shim did not finish: {exc}')
+    if built.returncode != 0:
+        reason = next((line for line in built.stderr.splitlines() if line.strip()), f'exit {built.returncode}')
+        return ShimNotBuilt(reason)
+    return ShimBuilt(Path(built.stdout.strip()))
+
+
+def real_seams(tree: Path, config: OrchestratorConfig) -> ObservedPassSeams:
+    """The command's seams on *tree*: the wall clock, its head, the gate's provision and leg runner, the
+    tree's own shim build, and the audit's narrowed unobserved re-run."""
+
+    async def provisioned() -> bool:
+        return await provision(tree, config)
+
+    async def run_leg(mc: ModuleConfig, env: dict[str, str], timeout: float, log_dir: Path) -> ModuleRun:
+        return await run_module(tree, mc, env, timeout, log_dir)
+
+    async def rerun(refs: Sequence[TestRef], limit: float, log_dir: Path) -> RerunResult:
+        return await rerun_unobserved(tree, config, refs, limit, log_dir)
+
+    return ObservedPassSeams(
+        clock=lambda: datetime.now(UTC),
+        head=lambda: checkout_head(tree),
+        provision=provisioned,
+        build_shim=lambda directory: build_shim_in(tree, directory),
+        run_leg=run_leg,
+        rerun=rerun,
+    )
+
+
+class CheckVerdict(StrEnum):
+    PASS = 'pass'
+    NOT_YET = 'not yet'
+    FAIL = 'fail'
+    ERROR = 'error'
+
+
+_CHECK_EXITS = {
+    CheckVerdict.PASS: 0,
+    CheckVerdict.NOT_YET: os.EX_TEMPFAIL,
+    CheckVerdict.FAIL: 1,
+    CheckVerdict.ERROR: 1,
+}
+
+
+@dataclass(frozen=True)
+class CheckFinding:
+    """What the store says of the newest observed pass: the verdict, why, and which pass it read."""
+
+    verdict: CheckVerdict
+    reasons: tuple[str, ...]
+    head: str | None = None
+    started_at: datetime | None = None
+    usable: int | None = None
+    missing: tuple[str, ...] = ()
+
+    def note(self, max_chars: int) -> str:
+        """This finding as compact JSON of at most *max_chars*, dropping missing modules from the end, counted."""
+        shown = list(self.missing)
+        reason = self.reasons[0] if self.reasons else None
+        while True:
+            note = json.dumps(self._payload(shown, reason), separators=(',', ':'))
+            if len(note) <= max_chars:
+                return note
+            if shown:
+                shown.pop()
+            elif reason:
+                reason = reason[: len(reason) // 2]
+            else:
+                return json.dumps({'verdict': self.verdict.value}, separators=(',', ':'))
+
+    def _payload(self, shown: Sequence[str], reason: str | None) -> dict[str, object]:
+        return {
+            'verdict': self.verdict.value,
+            'head': self.head,
+            'started_at': None if self.started_at is None else _iso(self.started_at),
+            'usable': self.usable,
+            'missing': list(shown),
+            'more': len(self.missing) - len(shown),
+            'reason': reason,
+        }
+
+
+def check_observed_pass(store: ObservationStore | StoreMissing) -> CheckFinding:
+    """Whether the newest observed pass in *store* is usable; not yet when there is none."""
+    if isinstance(store, StoreMissing):
+        return CheckFinding(CheckVerdict.ERROR, (store.reason,))
+    try:
+        records = store.records()
+    except (MalformedPassRecord, OSError) as exc:
+        return CheckFinding(CheckVerdict.ERROR, (f'the store {store.root} cannot be read: {exc}',))
+    observed = [record for record in records if record.observed is Observed.YES]
+    if not observed:
+        return CheckFinding(CheckVerdict.NOT_YET, (f'no observed pass in the store {store.root} yet',))
+    newest = observed[-1]
+    verdict = usability(newest)
+    if isinstance(verdict, Usable):
+        reason = f'the newest observed pass is usable: {verdict.usable} of {verdict.modules} modules'
+        return CheckFinding(CheckVerdict.PASS, (reason,), newest.head, newest.started_at, verdict.usable)
+    assert isinstance(verdict, Unusable)
+    reasons = ('the newest observed pass is unusable', *verdict.missing)
+    return CheckFinding(CheckVerdict.FAIL, reasons, newest.head, newest.started_at, missing=verdict.missing)
+
+
+def run_check(store: ObservationStore | StoreMissing) -> int:
+    """Print the check's reasons, one per line, then its compact JSON note; 0 pass, 75 not yet, 1 otherwise."""
+    finding = check_observed_pass(store)
+    for reason in finding.reasons:
+        say(reason)
+    print(finding.note(PREDICATE_NOTE_MAX_PAYLOAD_CHARS), flush=True)
+    return _CHECK_EXITS[finding.verdict]

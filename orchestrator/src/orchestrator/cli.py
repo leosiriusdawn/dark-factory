@@ -576,6 +576,41 @@ def verify_cache_audit_run_cmd(config: OrchestratorConfig, nodes: tuple[str, ...
     sys.exit(asyncio.run(run_audit(tree, config, store_of(tree), nodes)))
 
 
+@verify_cache_group.command('observe-run')
+@pass_config(help=f'{CONFIG_OPTION_HELP_PREFIX} Its project_root is the tree observed.')
+@click.option('--every-hours', type=click.FloatRange(min=0, min_open=True), required=True,
+              help='How long a usable observed pass stays current before the next is due.')
+def verify_cache_observe_run_cmd(config: OrchestratorConfig, every_hours: float):
+    """Run every module's test leg under the verify cache's observer, when a pass is due.
+
+    The offline lane's verify-cache-observe command (plans/verify-result-cache-prd-a7-per-test.md O6b).
+    Each test that failed under observation is re-run unobserved and flagged; the pass record goes
+    to the observation store under the tree's main checkout's data/. Exits 0 when no pass is due or
+    the pass left a usable record, 1 when it could not run or left none; it never names a test.
+    """
+    from orchestrator.verify_cache.audit_run import drop_runner_only_env
+    from orchestrator.verify_cache.observation_store import store_of
+    from orchestrator.verify_cache.observed_pass import ObservedPassInputs, observe_run, real_seams
+
+    drop_runner_only_env(os.environ)
+    tree = Path(config.project_root)
+    inputs = ObservedPassInputs(tree, config, store_of(tree), every_hours)
+    sys.exit(asyncio.run(observe_run(inputs, real_seams(tree, config))))
+
+
+@verify_cache_group.command('observed-pass-check')
+def verify_cache_observed_pass_check_cmd():
+    """Check that the newest observed pass in the store of the current directory's main checkout is usable.
+
+    Exits 0 when it is, 75 when there is no observed pass yet, and 1 when it is unusable or the
+    store cannot be read. The last line is a compact JSON note of the verdict.
+    """
+    from orchestrator.verify_cache.observation_store import store_of
+    from orchestrator.verify_cache.observed_pass import run_check
+
+    sys.exit(run_check(store_of(Path.cwd())))
+
+
 @verify_cache_group.command('record-run')
 @pass_config(help=f'{CONFIG_OPTION_HELP_PREFIX} Its project_root is the tree recorded.')
 @click.option('--log-dir', type=click.Path(path_type=Path), default=None,
