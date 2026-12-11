@@ -15,7 +15,7 @@ import dataclasses
 import json
 import logging
 import subprocess
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -37,7 +37,7 @@ from orchestrator.evals.configs import EvalConfig, get_config_by_name
 from orchestrator.evals.metrics import RoleUnderTest
 from orchestrator.evals.outcome import EXCLUDED_OUTCOMES, EvalOutcome
 from orchestrator.evals.results import EvalResult, ResultStore
-from orchestrator.evals.shadow_cell import ShapeNotWired
+from orchestrator.evals.shadow_cell import ShapeNotWired, cell_diff_path
 from orchestrator.evals.shadow_runner import (
     ConsequenceShadowRunner,
     EndToEndShadowRunner,
@@ -1039,3 +1039,81 @@ async def test_a_real_endpoint_end_to_end_cell_dispatches_its_architect_and_impl
     env_by_role = recorder.agents.env_overrides_by_role
     for role in ('architect', 'implementer'):
         assert _ENDPOINT_ENV.items() <= (env_by_role[role] or {}).items(), role
+
+
+_CANDIDATE_CHANGE = 'shadow_change.txt'
+
+
+def _committing(double: Callable[..., Awaitable[EvalResult]]) -> Callable[..., Awaitable[EvalResult]]:
+    """*double*, after committing a change in the cell's worktree as a real run would."""
+    async def run(*args: Any, **kwargs: Any) -> EvalResult:
+        worktree: Path = kwargs['worktree_path']
+        (worktree / _CANDIDATE_CHANGE).write_text('what the candidate wrote\n')
+        _git(worktree, 'add', _CANDIDATE_CHANGE)
+        _git(worktree, 'commit', '-q', '-m', 'the candidate change')
+        return await double(*args, **kwargs)
+    return run
+
+
+_WORKFLOW_ARMS: dict[str, tuple[str, Callable[[_Rig], ShadowRunner], Callable[[_Rig], CellRequest]]] = {
+    'implementer': ('run_shadow_eval', lambda rig: rig.runner(), lambda rig: rig.request()),
+    'consequence': ('run_shadow_eval', lambda rig: rig.consequence_runner(), _consequence),
+    'end_to_end': (
+        'run_shadow_end_to_end', lambda rig: rig.end_to_end_runner(), lambda rig: rig.end_to_end_request(),
+    ),
+}
+
+
+def _arm_double(seam: str, outcome: str) -> Callable[..., Awaitable[EvalResult]]:
+    return _RecordingEndToEnd(outcome) if seam == 'run_shadow_end_to_end' else _RecordingEval(outcome)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', [EvalOutcome.DONE, EvalOutcome.STUCK])
+@pytest.mark.parametrize('arm', sorted(_WORKFLOW_ARMS))
+async def test_a_workflow_cell_keeps_its_final_tip_and_diff_past_its_release(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch, arm: str, outcome: str,
+) -> None:
+    seam, make_runner, make_request = _WORKFLOW_ARMS[arm]
+    monkeypatch.setattr(f'orchestrator.evals.shadow_runner.{seam}', _committing(_arm_double(seam, outcome)))
+    request = make_request(rig)
+    shadow = make_runner(rig)
+    worktree = await shadow.prepare(request)
+
+    run = await shadow.run(request, worktree)
+    tip = _git(worktree, 'rev-parse', 'HEAD').stdout.strip()
+    await shadow.release(request, worktree)
+
+    cell_id = request.cell.cell_id
+    assert tip != rig.base_sha
+    assert not worktree.exists()
+    assert _git(rig.repo, 'rev-parse', f'refs/dark-factory/shadow-cell-tips/{cell_id}').stdout.strip() == tip
+    assert cell_id not in _git(rig.repo, 'branch', '--list').stdout
+    assert cell_id not in _git(rig.repo, 'for-each-ref', 'refs/heads').stdout
+    assert run.tip_sha == tip
+    assert run.result_path is not None
+    diff = cell_diff_path(run.result_path)
+    assert diff.parent == run.result_path.parent
+    assert diff.read_text() == _git(rig.repo, 'diff', rig.base_sha, tip).stdout
+    assert _CANDIDATE_CHANGE in diff.read_text()
+
+
+async def _refuse_to_keep(*_args: Any, **_kwargs: Any) -> str:
+    raise OSError(28, 'No space left on device')
+
+
+@pytest.mark.asyncio
+async def test_a_tip_that_cannot_be_kept_is_logged_and_never_fails_the_cell(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger=_SHADOW_RUNNER_LOGGER)
+    monkeypatch.setattr('orchestrator.evals.shadow_runner.run_shadow_eval', _RecordingEval('done'))
+    monkeypatch.setattr('orchestrator.evals.shadow_runner.keep_cell_tip', _refuse_to_keep)
+    request = rig.request()
+
+    run = await _run(rig.runner(), request)
+
+    assert (run.end, run.tip_sha) == (RunEnd.COMPLETED, None)
+    [error] = _records(caplog, _SHADOW_RUNNER_LOGGER, logging.ERROR)
+    assert request.cell.cell_id in error
+    assert 'No space left on device' in error
