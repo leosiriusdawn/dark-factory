@@ -12,9 +12,11 @@ import asyncio
 import copy
 import operator
 import shutil
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _steward_helpers import _make_escalation, _make_result, _sole_invocation_end_data
@@ -88,6 +90,20 @@ def _build(
     )
 
 
+def _builder(steward: TaskSteward, name: str) -> AsyncMock:
+    """``make_steward``'s mock for one of its briefing builders."""
+    builder = getattr(steward.briefing, name)
+    assert isinstance(builder, AsyncMock)
+    return builder
+
+
+def _briefed(steward: TaskSteward, name: str) -> Mapping[str, Any]:
+    """The keyword arguments *name* was last awaited with."""
+    awaited = _builder(steward, name).await_args
+    assert awaited is not None
+    return awaited.kwargs
+
+
 class _Agent:
     """Stands in for the agent CLI: resolves the L0 in hand and answers *result*."""
 
@@ -157,7 +173,7 @@ class TestNotifyL0:
         await _Agent(queue, sink).handle(steward, l0)
         l0.summary = 'mutated afterwards'
         steward.task['title'] = 'mutated afterwards'
-        briefed = steward.briefing.build_steward_initial_prompt.await_args.kwargs
+        briefed = _briefed(steward, 'build_steward_initial_prompt')
         briefed['pending_escalations'][0]['summary'] = 'mutated afterwards'
 
         [reported] = sink.l0s
@@ -178,7 +194,7 @@ class TestNotifyL0:
         await _Agent(queue, sink).handle(steward, l0)
 
         [reported] = sink.l0s
-        briefed = steward.briefing.build_steward_initial_prompt.await_args.kwargs
+        briefed = _briefed(steward, 'build_steward_initial_prompt')
         reported_pending = [dict(r) for r in reported.pending_escalations]
         assert reported_pending == briefed['pending_escalations']
         assert {r['id'] for r in reported_pending} == {l0.id, sibling.id}
@@ -196,11 +212,9 @@ class TestNotifyL0:
         await agent.handle(steward, first)
         await agent.handle(steward, second)
 
-        steward.briefing.build_steward_continuation_prompt.assert_awaited_once()
-        assert (
-            steward.briefing.build_steward_continuation_prompt.await_args.kwargs['escalation']['id']
-            == second.id
-        )
+        _builder(steward, 'build_steward_continuation_prompt').assert_awaited_once()
+        continued = _briefed(steward, 'build_steward_continuation_prompt')
+        assert continued['escalation']['id'] == second.id
         reported = sink.l0s[1]
         assert reported.escalation_id == second.id
         assert {r['id'] for r in reported.pending_escalations} == {second.id, third.id}
