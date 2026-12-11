@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import subprocess
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -26,7 +26,9 @@ from orchestrator.verify_cache.audit_run import (
 )
 from orchestrator.verify_cache.observation_store import (
     MalformedPassRecord,
+    ModuleNotRun,
     ModulePass,
+    NotRunReason,
     ObservationStore,
     Observed,
     PassObservation,
@@ -146,8 +148,13 @@ def observed_env(config: OrchestratorConfig, mc: ModuleConfig, observations: Pat
 
 @dataclass(frozen=True)
 class _RunOutcome:
+    """One observed run's module sessions, the modules it did not run, those that left observations, and
+    the session that stopped it when the observer did not start."""
+
     runs: tuple[ModuleRun, ...]
+    not_run: tuple[ModuleNotRun, ...]
     left_observations: frozenset[str]
+    observer_absent: ModuleRun | None
 
     @property
     def passes(self) -> tuple[ModulePass, ...]:
@@ -185,12 +192,16 @@ async def _observe(inputs: ObservedPassInputs, seams: ObservedPassSeams, started
     shim = await asyncio.to_thread(seams.build_shim, run_dir / 'shim')
     first = await _run_observed(inputs, seams, run_dir, PassRun.FIRST, shim)
     observation = PassObservation(
-        shim=shim, not_run=(), left_observations=first.left_observations, failed_only_observed=frozenset(),
+        shim=shim, not_run=first.not_run, left_observations=first.left_observations, failed_only_observed=frozenset(),
         failed_unobserved_too=frozenset(), rerun_without_verdict=frozenset(), no_longer_observed=frozenset(),
         second=None,
     )
     record = _write_record(store, run_dir, seams, started_at, first.passes, observation)
     _summarise(record, run_dir)
+    if first.observer_absent is not None:
+        absent = first.observer_absent
+        say(f'the observer did not start in {absent.module} (see {absent.log_path}); the pass stopped there')
+        return EXIT_COULD_NOT_RUN
     return _verdict(record)
 
 
@@ -223,17 +234,33 @@ def _start_pass(store: ObservationStore, started_at: datetime) -> Path:
 async def _run_observed(
     inputs: ObservedPassInputs, seams: ObservedPassSeams, run_dir: Path, run: PassRun, shim: Shim,
 ) -> _RunOutcome:
-    """Each audit module's test leg, observed into its own directory, in prefix order."""
+    """Each audit module's test leg, observed into its own directory, in prefix order.
+
+    Until some module completes with observations, the first whose session completed and left none
+    shows that the observer did not start, so the run stops there: only a completed session proves
+    that tests ran.
+    """
+    modules = audit_modules(inputs.config)
     log_dir = _made(run_dir / 'logs' / run.value)
     runs: list[ModuleRun] = []
     left: set[str] = set()
-    for mc in audit_modules(inputs.config):
+    for index, mc in enumerate(modules):
         observations = _made(observation_dir(run_dir, run, mc.prefix))
         env = observed_env(inputs.config, mc, observations, shim)
-        runs.append(await seams.run_leg(mc, env, module_timeout(inputs.config, mc), log_dir))
-        if _holds_a_file(observations):
+        module_run = await seams.run_leg(mc, env, module_timeout(inputs.config, mc), log_dir)
+        runs.append(module_run)
+        observed = _holds_a_file(observations)
+        if observed:
             left.add(mc.prefix)
-    return _RunOutcome(tuple(runs), frozenset(left))
+        elif module_run.completed and not _observer_proven(runs, left):
+            stopped = tuple(ModuleNotRun(rest.prefix, NotRunReason.STOPPED) for rest in modules[index + 1:])
+            return _RunOutcome(tuple(runs), stopped, frozenset(left), module_run)
+    return _RunOutcome(tuple(runs), (), frozenset(left), None)
+
+
+def _observer_proven(runs: Sequence[ModuleRun], left: Collection[str]) -> bool:
+    """Whether some module of *runs* completed its session and left observations."""
+    return any(run.completed and run.module in left for run in runs)
 
 
 def _made(directory: Path) -> Path:
