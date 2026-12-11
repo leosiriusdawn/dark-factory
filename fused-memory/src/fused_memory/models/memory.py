@@ -4,7 +4,7 @@ import contextlib
 from collections.abc import Mapping, Sequence
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, TypedDict
+from typing import Annotated, Any, TypedDict
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -183,9 +183,11 @@ class AddMemoryResponse(BaseModel):
     # Stores whose leg hit a transient provider error and is durably queued for
     # server-side retry; disjoint from stores_written, ids assigned when it lands.
     stores_pending_retry: list[SourceStore] = Field(default_factory=list)
-    # A failed leg's error text keyed by store; disjoint from the three lists
-    # above, so a leg queued for retry is never an error.
-    store_errors: dict[SourceStore, str] = Field(default_factory=dict)
+    # A failed leg's error text keyed by store, each entry non-empty; disjoint
+    # from the three lists above, so a leg queued for retry is never an error.
+    store_errors: dict[SourceStore, Annotated[str, Field(min_length=1)]] = Field(
+        default_factory=dict
+    )
     category: MemoryCategory | None = None
     message: str = ''
     # Set when category was not supplied and the classifier returned a default
