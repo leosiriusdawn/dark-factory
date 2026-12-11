@@ -57,7 +57,7 @@ from orchestrator.shadow_types import (
     ShadowSubject,
     StewardAction,
 )
-from orchestrator.steward_session_mode import StewardSessionMode
+from orchestrator.steward_session_mode import STEWARD_SESSION_MODES, StewardSessionMode
 from orchestrator.workflow_types import (
     StewardL0,
     StewardReescalatedL1,
@@ -87,14 +87,22 @@ class _ArmConfig:
     """The steward deps' arm_config: production's claude steward named by its arm, unless overridden."""
 
     def __init__(self) -> None:
-        self.answer: EvalConfig | None | str = 'arm'
+        self.by_arm = True
+        self.answer: EvalConfig | None = None
         self.asked: list[str] = []
+
+    def override(self, answer: EvalConfig | None) -> None:
+        self.by_arm = False
+        self.answer = answer
 
     def __call__(self, arm: str, task: Any) -> EvalConfig | None:
         self.asked.append(arm)
-        if self.answer == 'arm':
-            return steward_arm_config(arm, model='opus', effort='high')  # type: ignore[arg-type]
-        return self.answer  # type: ignore[return-value]
+        if not self.by_arm:
+            return self.answer
+        for mode in STEWARD_SESSION_MODES:
+            if mode == arm:
+                return steward_arm_config(mode, model='opus', effort='high')
+        return None
 
 
 class _RecordingCosts:
@@ -484,7 +492,7 @@ class TestKeysAndGates:
         assert [skip['reason'] for skip in rig.skips()] == ['no_base_sha']
 
     async def test_an_unknown_arm_candidate_skips_unknown_candidate(self, rig):
-        rig.arm_config.answer = None
+        rig.arm_config.override(None)
 
         await rig.handle(rig.file_l0())
 
@@ -494,7 +502,7 @@ class TestKeysAndGates:
         ]
 
     async def test_a_candidate_of_a_role_the_shape_does_not_admit_opens_nothing(self, rig):
-        rig.arm_config.answer = metered_native_config()
+        rig.arm_config.override(metered_native_config())
 
         await rig.handle(rig.file_l0())
 

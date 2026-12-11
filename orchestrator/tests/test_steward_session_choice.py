@@ -7,6 +7,8 @@ continuation of a carried session, and what history that briefing carries.
 
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 
 from orchestrator.agents.steward_digest import (
@@ -40,9 +42,10 @@ class TestVocabulary:
     def test_the_other_mode_is_the_opposite_arm(self, mode, other):
         assert other_session_mode(mode) == other
 
-    def test_the_other_mode_of_a_non_member_is_refused_naming_it(self):
+    @pytest.mark.parametrize('mode', ['fresh'])
+    def test_the_other_mode_of_a_non_member_is_refused_naming_it(self, mode):
         with pytest.raises(ValueError, match="'fresh'"):
-            other_session_mode('fresh')  # type: ignore[arg-type]
+            other_session_mode(mode)
 
 
 class TestChooseStewardBriefing:
@@ -84,5 +87,6 @@ class TestChooseStewardBriefing:
         choice = choose_steward_briefing(
             'resume', carried_session_id=None, handled=(), earlier_attempts=EarlierAttempts(),
         )
-        with pytest.raises(AttributeError):
-            choice.initial = False  # type: ignore[misc]
+        for field in dataclasses.fields(choice):
+            with pytest.raises(AttributeError):
+                setattr(choice, field.name, getattr(choice, field.name))

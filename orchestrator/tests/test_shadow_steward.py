@@ -179,8 +179,9 @@ def _result(**overrides: Any) -> StewardCellResult:
 class TestStewardCellResult:
     def test_a_valid_result_constructs_and_is_frozen(self):
         result = _result()
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            result.turns = 1  # type: ignore[misc]
+        for field in dataclasses.fields(result):
+            with pytest.raises(dataclasses.FrozenInstanceError):
+                setattr(result, field.name, getattr(result, field.name))
 
     @pytest.mark.parametrize('field', ['cost_usd', 'turns', 'duration_ms', 'fresh_fallbacks'])
     def test_a_negative_measure_is_refused_naming_it(self, field):
@@ -298,6 +299,7 @@ class TestStewardArmConfig:
         config = steward_arm_config('resume', model='opus', effort='high')
         assert shape_admits(shape, config.role) is (shape is ShadowShape.STEWARD)
 
-    def test_an_unknown_arm_is_refused_naming_it(self):
+    @pytest.mark.parametrize('arm', ['carry'])
+    def test_an_unknown_arm_is_refused_naming_it(self, arm):
         with pytest.raises(ValueError, match="'carry'"):
-            steward_arm_config('carry', model='opus', effort='high')  # type: ignore[arg-type]
+            steward_arm_config(arm, model='opus', effort='high')

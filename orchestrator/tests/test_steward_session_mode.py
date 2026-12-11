@@ -350,4 +350,4 @@ class TestConfigVocabularyIsTheAlias:
 
     def test_a_mode_outside_the_vocabulary_is_rejected(self):
         with pytest.raises(ValidationError, match='steward_session_mode'):
-            OrchestratorConfig(steward_session_mode='carry')  # type: ignore[arg-type]
+            OrchestratorConfig.model_validate({'steward_session_mode': 'carry'})
