@@ -1054,11 +1054,15 @@ class ShadowCoordinator:
         """Open the other session-mode arm's cell for *l0*, based on production's HEAD now.
 
         The HEAD read is the trigger's first await, so the base is as close as
-        it can be to the tree production's agent is handed.
+        it can be to the tree production's agent is handed. Like the phase
+        shapes, the door is silent while shadow eval is off or the steward
+        shape is unlisted; it skips only a configured shape with no deps bundle.
         """
         shape, steward = ShadowShape.STEWARD, self._deps.steward
         arm = other_session_mode(l0.production_mode)
-        if steward is None or self._config_refuses(shape, arm):
+        if self._config_refuses(shape, arm):
+            return
+        if steward is None:
             await self._emit_skip(l0.task_id, shape, arm, ShadowSkipReason.SHAPE_DISABLED)
             return
         base_sha = await self._read_production_head(steward, l0)
