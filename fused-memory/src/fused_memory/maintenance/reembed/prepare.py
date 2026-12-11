@@ -166,7 +166,8 @@ async def prepare_command_flow(
         spec, api_key=api_key, batch_size=batch_size, concurrency=concurrency, sleep=sleep,
     ) as client:
         await client.validate()
-        with EmbeddingCache.open(cache_path, model=spec.model, dims=spec.dims) as cache:
+        cache = await asyncio.to_thread(EmbeddingCache.open, cache_path, model=spec.model, dims=spec.dims)
+        with cache:
             return await run_prepare(
                 context.config, context.registry, context.stores, client=client, cache=cache,
             )

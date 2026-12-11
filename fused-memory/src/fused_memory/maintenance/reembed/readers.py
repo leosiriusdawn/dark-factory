@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from typing import Any
 
@@ -57,7 +58,7 @@ async def read_mem0_texts(qdrant: AsyncQdrantClient, collection: str) -> list[Re
 
 async def read_curator_texts(project_root: str) -> list[RecordText]:
     """Every task under every tag of the root's store; never creates a missing store."""
-    if not tasks_db(project_root).is_file():
+    if not await asyncio.to_thread(tasks_db(project_root).is_file):
         raise TaskStoreAbsent(project_root)
     backend = SqliteTaskBackend(TaskmasterConfig(project_root=project_root))
     await backend.start()
