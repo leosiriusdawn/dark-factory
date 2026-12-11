@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _graphiti_fake import FakeGraphitiClient
 from _injected_backends import injected_backends
+from _qdrant_width import qdrant_reporting_width
 
 from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.models.enums import SourceStore
@@ -384,10 +385,15 @@ class TestSearchToolBackendReadTimeoutSurfacing:
         """Real MemoryService over a REAL Mem0Backend whose mem0 instance is mocked.
 
         Only `_get_instance` is patched — the swallow under test lives in
-        `Mem0Backend.search` itself, between that call and the service.
+        `Mem0Backend.search` itself, between that call and the service.  The
+        async Qdrant client is a double reporting the configured width, so the
+        embedder width probe in front of the search never dials a real Qdrant.
         """
         backend = Mem0Backend(mock_config)
         backend._read_timeout = 0.05
+        backend._get_async_qdrant = AsyncMock(  # type: ignore[method-assign]
+            return_value=qdrant_reporting_width(mock_config.embedder.dimensions),
+        )
         instance = MagicMock()
         instance.search = instance_search
         # Graphiti is never selected (stores=['mem0']), but stub it so a wiring
