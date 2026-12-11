@@ -8,7 +8,8 @@ the live parameter schema, so the live server stays the one home of the
 signatures. A write tool appends ``{tool, arguments}`` to the record file and
 answers with a success; a read tool answers from the snapshot of the L0 and
 production's pending list that the shadow run wrote beside it. Nothing here
-can reach a production queue.
+can reach a production queue. A client reaching the tool table leaves a
+``served`` marker beside the record, which the shadow run requires.
 
 Usage (stdio transport, spawned per shadow steward invocation)::
 
@@ -31,6 +32,7 @@ from typing import Any
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 from fastmcp import FastMCP
+from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools import Tool, ToolResult
 
 from orchestrator.agents.roles import STEWARD
@@ -39,17 +41,48 @@ from orchestrator.shadow_steward import RecordedCall
 __all__ = [
     'RECORDER_MODULE',
     'SERVER_NAME',
+    'RecorderNeverServed',
     'build_recorder',
     'is_recorder_entry',
+    'mark_served',
     'read_recorded_calls',
     'record_call',
     'recorder_server_entry',
+    'require_served',
     'write_recorder_snapshot',
 ]
 
 RECORDER_MODULE = 'orchestrator.mcp.escalation_recorder'
 SERVER_NAME = 'escalation'
 _TOOL_PREFIX = f'mcp__{SERVER_NAME}__'
+
+
+class RecorderNeverServed(RuntimeError):
+    """No client reached a cell's recorder tool table.
+
+    The shadow steward therefore ran without its escalation tools, and its
+    silence measures nothing.
+    """
+
+
+def _served_marker(record_to: Path) -> Path:
+    return record_to.parent / 'served'
+
+
+def mark_served(record_to: Path) -> None:
+    """Record that a client reached the tool table of the recorder writing *record_to*."""
+    record_to.parent.mkdir(parents=True, exist_ok=True)
+    _served_marker(record_to).touch()
+
+
+def require_served(record_to: Path) -> None:
+    """Raise ``RecorderNeverServed`` unless the recorder writing *record_to* served its tool table."""
+    marker = _served_marker(record_to)
+    if not marker.exists():
+        raise RecorderNeverServed(
+            f'the escalation recorder for {record_to.parent} never served its tool table '
+            f'(no marker at {marker}): the shadow steward ran without its escalation tools',
+        )
 
 
 def record_call(record_to: Path, tool: str, arguments: Mapping[str, Any]) -> None:
@@ -193,6 +226,20 @@ class _Recorder:
         }
 
 
+class _MarksServed(Middleware):
+    """Marks the recorder served once a client's tool listing has been produced."""
+
+    def __init__(self, record_to: Path) -> None:
+        self._record_to = record_to
+
+    async def on_list_tools(
+        self, context: MiddlewareContext[Any], call_next: CallNext[Any, Sequence[Tool]],
+    ) -> Sequence[Tool]:
+        tools = await call_next(context)
+        mark_served(self._record_to)
+        return tools
+
+
 def build_recorder(record_to: Path, snapshot: Path) -> FastMCP:
     """The ``escalation`` server for one shadow cell, mirroring the live tool table."""
     recorder = _Recorder(record_to, snapshot)
@@ -207,6 +254,7 @@ def build_recorder(record_to: Path, snapshot: Path) -> FastMCP:
             output_schema=live.output_schema,
             answer=answer,
         ))
+    server.add_middleware(_MarksServed(record_to))
     return server
 
 
