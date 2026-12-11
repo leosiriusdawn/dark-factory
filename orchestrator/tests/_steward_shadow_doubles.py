@@ -47,7 +47,6 @@ from orchestrator.shadow_types import (
     StewardAction,
 )
 from orchestrator.steward_session_mode import (
-    STEWARD_SESSION_MODES,
     StewardSessionMode,
     other_session_mode,
     parse_session_mode,
@@ -344,7 +343,7 @@ class FakeRunL0:
                 end=self.end, result=None, result_path=None, session_id=None,
                 reported_total_usd=None, handled_entry=None,
             )
-        arm = _arm(request.cell.candidate)
+        arm = parse_session_mode(request.cell.candidate)
         result = steward_result(request.l0.escalation_id, arm=arm)
         return StewardL0Outcome(
             end=RunEnd.COMPLETED,
@@ -357,10 +356,3 @@ class FakeRunL0:
                 outcome=StewardResolved(resolution_text=f'ruling {n}'),
             ),
         )
-
-
-def _arm(candidate: str) -> StewardSessionMode:
-    for mode in STEWARD_SESSION_MODES:
-        if candidate == mode:
-            return mode
-    raise ValueError(candidate)

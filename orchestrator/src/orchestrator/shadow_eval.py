@@ -61,7 +61,7 @@ from orchestrator.shadow_types import (
     ShadowStormCause,
     ShadowSubject,
 )
-from orchestrator.steward_session_mode import other_session_mode
+from orchestrator.steward_session_mode import StewardSessionMode, other_session_mode
 from orchestrator.workflow_types import (
     STATE_TO_STATUS,
     StewardL0,
@@ -838,7 +838,7 @@ class StewardShapeDeps:
     runner: StewardLineages
     read_head: Callable[[Path], Awaitable[str | None]]
     read_escalation: Callable[[str], Escalation | None]
-    arm_config: Callable[[str, Mapping], EvalConfig | None]
+    arm_config: Callable[[StewardSessionMode, Mapping], EvalConfig | None]
 
 
 @dataclass(frozen=True)
@@ -1067,7 +1067,7 @@ class ShadowCoordinator:
             return
         base_sha = await self._read_production_head(steward, l0)
         candidate = await self._resolve(
-            l0.task_id, shape, arm, resolver=lambda name: steward.arm_config(name, l0.task),
+            l0.task_id, shape, arm, resolver=lambda _name: steward.arm_config(arm, l0.task),
         )
         if candidate is None:
             return

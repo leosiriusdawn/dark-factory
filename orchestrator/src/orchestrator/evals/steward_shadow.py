@@ -65,7 +65,7 @@ from orchestrator.shadow_steward import (
     write_steward_result,
 )
 from orchestrator.shadow_types import ShadowShape, StewardAction
-from orchestrator.steward_session_mode import STEWARD_SESSION_MODES, StewardSessionMode
+from orchestrator.steward_session_mode import parse_session_mode
 from orchestrator.task_verify_dispatch import TaskVerifyPort
 from orchestrator.workflow_types import (
     StewardL0,
@@ -211,17 +211,6 @@ class StewardL0Run:
             )
 
 
-def _arm_of(cell: ShadowCell) -> StewardSessionMode:
-    """The session mode a steward cell's candidate names (``shadow_steward.py::steward_arm_config``)."""
-    for arm in STEWARD_SESSION_MODES:
-        if cell.candidate == arm:
-            return arm
-    raise ValueError(
-        f'steward cell {cell.cell_id}: candidate {cell.candidate!r} names no session mode; '
-        f'expected one of {STEWARD_SESSION_MODES}'
-    )
-
-
 @dataclass(frozen=True)
 class StewardL0Outcome:
     """How one shadow L0 run ended, and what its lineage carries to the next."""
@@ -307,7 +296,7 @@ async def run_steward_l0(
     No cost store is passed, so the shadow writes no production invocation row.
     """
     cell, l0, worktree = request.cell, request.l0, request.worktree
-    arm = _arm_of(cell)
+    arm = parse_session_mode(cell.candidate)
     paths = steward_record_paths(worktree, cell.cell_id)
     fixture = build_live_fixture(
         dict(l0.task),

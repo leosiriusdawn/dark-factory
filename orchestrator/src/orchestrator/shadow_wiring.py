@@ -63,7 +63,7 @@ from orchestrator.shadow_eval import (
 )
 from orchestrator.shadow_steward import steward_arm_config
 from orchestrator.shadow_types import ShadowShape
-from orchestrator.steward_session_mode import STEWARD_SESSION_MODES
+from orchestrator.steward_session_mode import StewardSessionMode
 
 if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
@@ -185,13 +185,12 @@ def steward_shape_deps(
     return None if wiring is None else wiring.deps
 
 
-def _steward_arm_config(config: OrchestratorConfig, arm: str, task: Mapping) -> EvalConfig | None:
+def _steward_arm_config(
+    config: OrchestratorConfig, arm: StewardSessionMode, task: Mapping,
+) -> EvalConfig:
     """The candidate *arm* runs as for *task*: production's steward route, named by the arm."""
-    for mode in STEWARD_SESSION_MODES:
-        if mode == arm:
-            decision = _steward_route(config, task)
-            return steward_arm_config(mode, model=decision.model, effort=decision.effort)
-    return None
+    decision = _steward_route(config, task)
+    return steward_arm_config(arm, model=decision.model, effort=decision.effort)
 
 
 def _steward_route(config: OrchestratorConfig, task: Mapping) -> RoutingDecision:

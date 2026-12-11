@@ -36,7 +36,7 @@ from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.metrics import RoleUnderTest
 from orchestrator.evals.results import ResultLoadError
 from orchestrator.shadow_types import ReferenceKind, StewardAction
-from orchestrator.steward_session_mode import STEWARD_SESSION_MODES, StewardSessionMode
+from orchestrator.steward_session_mode import StewardSessionMode, parse_session_mode
 from orchestrator.workflow_types import (
     StewardBudgetExhausted,
     StewardInterrupted,
@@ -148,15 +148,6 @@ def recorded_action(calls: Sequence[RecordedCall]) -> StewardAction:
     return StewardAction.NONE
 
 
-def _session_mode(value: object, field_name: str) -> StewardSessionMode:
-    for mode in STEWARD_SESSION_MODES:
-        if value == mode:
-            return mode
-    raise ValueError(
-        f'StewardCellResult: unknown {field_name} {value!r}; expected one of {STEWARD_SESSION_MODES}'
-    )
-
-
 @dataclass(frozen=True)
 class StewardCellResult:
     """One shadow steward L0 run, persisted beside its cell (``result_path``)."""
@@ -213,8 +204,8 @@ class StewardCellResult:
             raise ValueError(f"StewardCellResult: unknown action {raw['action']!r}") from None
         return cls(
             escalation_id=raw['escalation_id'],
-            arm=_session_mode(raw['arm'], 'arm'),
-            production_mode=_session_mode(raw['production_mode'], 'production_mode'),
+            arm=parse_session_mode(raw['arm']),
+            production_mode=parse_session_mode(raw['production_mode']),
             cost_usd=raw['cost_usd'],
             turns=raw['turns'],
             duration_ms=raw['duration_ms'],
@@ -278,6 +269,4 @@ class StewardConclusions:
 
 def steward_arm_config(arm: StewardSessionMode, *, model: str, effort: str | None) -> EvalConfig:
     """The eval candidate a steward arm runs as: named by its session mode, on production's claude steward."""
-    if arm not in STEWARD_SESSION_MODES:
-        raise ValueError(f'unknown steward arm {arm!r}; expected one of {STEWARD_SESSION_MODES}')
-    return EvalConfig(arm, 'claude', model, effort, role=RoleUnderTest.STEWARD)
+    return EvalConfig(parse_session_mode(arm), 'claude', model, effort, role=RoleUnderTest.STEWARD)
