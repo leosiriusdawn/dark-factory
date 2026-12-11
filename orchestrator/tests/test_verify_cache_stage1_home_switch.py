@@ -10,7 +10,7 @@ import pytest
 from orchestrator.verify_cache.stage1.home_switch import HOME_SWITCH_GUARD, holds_home_switch
 from orchestrator.verify_cache.tree_objects import TreeReadError
 
-pytestmark = [pytest.mark.medium, pytest.mark.asyncio]
+pytestmark = pytest.mark.medium
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -39,22 +39,26 @@ def repo(tmp_path: Path) -> tuple[Path, str, str]:
     return repo, first, _git(repo, 'rev-parse', 'HEAD')
 
 
+@pytest.mark.asyncio
 async def test_a_commit_without_the_guard_does_not_hold_the_switch(repo: tuple[Path, str, str]) -> None:
     path, first, _ = repo
     assert not await holds_home_switch(path, first)
 
 
+@pytest.mark.asyncio
 async def test_a_commit_with_the_guard_holds_the_switch(repo: tuple[Path, str, str]) -> None:
     path, _, second = repo
     assert await holds_home_switch(path, second)
 
 
+@pytest.mark.asyncio
 async def test_the_answer_is_read_from_the_commit_not_the_working_copy(repo: tuple[Path, str, str]) -> None:
     path, _, second = repo
     (path / HOME_SWITCH_GUARD).unlink()
     assert await holds_home_switch(path, second)
 
 
+@pytest.mark.asyncio
 async def test_an_unknown_sha_is_a_tree_read_error(repo: tuple[Path, str, str]) -> None:
     path, _, _ = repo
     with pytest.raises(TreeReadError):
