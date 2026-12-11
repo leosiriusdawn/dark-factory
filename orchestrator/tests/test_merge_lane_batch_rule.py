@@ -13,16 +13,22 @@ from typing import Any
 
 import pytest
 
+from orchestrator.config import MergeDeepConfig
 from orchestrator.merge_lane.batch_rule import (
     BatchRuleViolation,
+    Candidate,
     Caps,
     GoingCosts,
+    Kind,
     RateCounts,
     Rates,
     RuleDidNotConverge,
+    RulePlan,
     batch_cost,
     fallback_cost,
     going_costs,
+    plan_batch,
+    plan_members,
     scanning,
 )
 
@@ -208,3 +214,191 @@ class TestCaps:
     def test_refuses_a_cap_below_one(self) -> None:
         with pytest.raises(BatchRuleViolation, match='max_fresh'):
             Caps(max_fresh=0, max_total=24)
+
+
+def _kinds(*spec: tuple[Kind, int]) -> list[Kind]:
+    return [kind for kind, count in spec for _ in range(count)]
+
+
+_NEW, _CLEARED = Kind.NEW, Kind.CLEARED
+
+
+class TestPlanBatchB3:
+    @pytest.mark.parametrize(
+        ('scan', 'q', 'expected'),
+        [(True, 0.14, (12, 0)), (True, 0.08, (12, 10)), (False, 0.05, (7, 0)), (False, 0.08, (5, 0)),
+         (False, 0.14, (4, 0)), (False, 0.20, (3, 0))],
+    )
+    def test_a_new_front_over_twenty_new_and_ten_cleared(
+        self, scan: bool, q: float, expected: tuple[int, int],
+    ) -> None:
+        plan = plan_batch(_NEW, _kinds((_NEW, 20), (_CLEARED, 10)), _rates(q), caps=_CAPS, scanning=scan)
+        assert (plan.new, plan.cleared) == expected
+
+    @pytest.mark.parametrize(
+        ('scan', 'q', 'expected'),
+        [(True, 0.14, (12, 11)), (True, 0.20, (0, 11)), (False, 0.05, (2, 11)), (False, 0.08, (0, 11))],
+    )
+    def test_a_cleared_front_over_ten_cleared_and_twenty_new(
+        self, scan: bool, q: float, expected: tuple[int, int],
+    ) -> None:
+        plan = plan_batch(_CLEARED, _kinds((_CLEARED, 10), (_NEW, 20)), _rates(q), caps=_CAPS, scanning=scan)
+        assert (plan.new, plan.cleared) == expected
+
+
+_WAITING_MIXES: tuple[list[Kind], ...] = (
+    [],
+    [_NEW, _NEW, _CLEARED],
+    _kinds((_NEW, 30)),
+    _kinds((_CLEARED, 30)),
+    [_NEW, _CLEARED] * 15,
+    _kinds((_CLEARED, 5), (_NEW, 9)),
+)
+
+
+class TestPlanBatchEqualsTheReference:
+    @pytest.mark.parametrize(
+        ('q', 'r', 'u', 'scan'),
+        [
+            (q, r, u, scan)
+            for q, r, u, scan in itertools.product((0.03, 0.11, 0.3), (0.001, 0.02), (0.15, 0.8), (True, False))
+            if r <= q
+        ],
+    )
+    def test_over_fronts_and_waiting_mixes(
+        self, ref: dict[str, Any], q: float, r: float, u: float, scan: bool,
+    ) -> None:
+        rates = _rates(q, r=r, u=u)
+        for front, waiting in itertools.product((_NEW, _CLEARED), _WAITING_MIXES):
+            plan = plan_batch(front, waiting, rates, caps=_CAPS, scanning=scan)
+            expected = ref['plan_batch'](front.value, [k.value for k in waiting], q, r, u, scan)
+            assert (plan.new, plan.cleared) == expected, (front, waiting)
+
+    @pytest.mark.parametrize('scan', [True, False])
+    def test_under_small_caps(self, ref: dict[str, Any], scan: bool) -> None:
+        caps = Caps(max_fresh=3, max_total=5)
+        rates = _rates(0.08)
+        for front, waiting in itertools.product((_NEW, _CLEARED), _WAITING_MIXES):
+            plan = plan_batch(front, waiting, rates, caps=caps, scanning=scan)
+            expected = ref['plan_batch'](
+                front.value, [k.value for k in waiting], 0.08, _START_R, _START_U, scan, max_fresh=3, max_total=5,
+            )
+            assert (plan.new, plan.cleared) == expected, (front, waiting)
+
+
+def _table_depth(pass_estimate: float) -> int:
+    return next(row.depth for row in MergeDeepConfig().depth_table if pass_estimate >= row.min_pass_estimate)
+
+
+class TestPlanBatchSpecialCases:
+    def test_b1_each_member_alone_gives_the_depth_table(self) -> None:
+        def alone(n: int, p: float, costs: GoingCosts) -> float:
+            return float(n)
+
+        thresholds = {row.min_pass_estimate for row in MergeDeepConfig().depth_table}
+        checked = 0
+        for i in range(751, 996):
+            pass_estimate = i / 1000
+            if pass_estimate in thresholds:
+                continue
+            rates = _rates(1 - pass_estimate, r=0.0, u=1.0)
+            plan = plan_batch(_NEW, _kinds((_NEW, 30)), rates, caps=_CAPS, scanning=False, fallback=alone)
+            assert plan.new == _table_depth(pass_estimate), pass_estimate
+            checked += 1
+        assert checked == 236
+
+    @pytest.mark.parametrize(
+        ('waiting', 'caps', 'expected'),
+        [
+            (_kinds((_NEW, 5), (_CLEARED, 3)), Caps(max_fresh=4, max_total=4), (4, 0)),
+            (_kinds((_NEW, 6)), Caps(max_fresh=4, max_total=4), (4, 0)),
+            (_kinds((_NEW, 30)), _CAPS, (12, 0)),
+        ],
+    )
+    def test_b2_no_defects_fill_the_caps(self, waiting: list[Kind], caps: Caps, expected: tuple[int, int]) -> None:
+        for scan in (True, False):
+            plan = plan_batch(_NEW, waiting, _rates(0.0, r=0.0), caps=caps, scanning=scan)
+            assert (plan.new, plan.cleared) == expected
+
+    @pytest.mark.parametrize(('front', 'scan'), itertools.product((_NEW, _CLEARED), (True, False)))
+    def test_the_plan_carries_its_pass_chance_and_cost(self, front: Kind, scan: bool) -> None:
+        rates = _rates(0.08, r=0.02)
+        plan = plan_batch(front, [_NEW, _CLEARED] * 10, rates, caps=_CAPS, scanning=scan)
+        assert plan.converged is True
+        assert plan.pass_chance == pytest.approx((1 - 0.08) ** plan.new * (1 - 0.02) ** plan.cleared, rel=1e-12)
+        costs = going_costs(rates, caps=_CAPS, scanning=scan)
+        assert plan.cost == pytest.approx(batch_cost(plan.new, plan.cleared, rates, costs, scanning=scan), rel=1e-12)
+
+
+def _flip(n: int, p: float, costs: GoingCosts) -> float:
+    return n * (3.0 if costs.new < 1 else 0.1)
+
+
+class TestPlanBatchWhenTheRuleDoesNotSettle:
+    def test_going_costs_raise(self) -> None:
+        with pytest.raises(RuleDidNotConverge):
+            going_costs(_rates(0.5), caps=_CAPS, scanning=False, fallback=_flip)
+
+    def test_a_new_front_goes_alone(self) -> None:
+        plan = plan_batch(_NEW, _kinds((_NEW, 10), (_CLEARED, 4)), _rates(0.5), caps=_CAPS, scanning=False, fallback=_flip)
+        assert (plan.new, plan.cleared, plan.converged) == (1, 0, False)
+        assert plan.pass_chance == pytest.approx(0.5)
+        assert plan.cost == 1
+
+    def test_a_cleared_front_goes_alone(self) -> None:
+        plan = plan_batch(_CLEARED, _kinds((_NEW, 10)), _rates(0.5), caps=_CAPS, scanning=False, fallback=_flip)
+        assert (plan.new, plan.cleared, plan.converged) == (0, 1, False)
+        assert plan.pass_chance == pytest.approx(1 - _START_R)
+        assert plan.cost == 1
+
+
+def _ids(plan: RulePlan) -> list[str]:
+    return [member.request_id for member in plan.members]
+
+
+class TestPlanMembers:
+    _WAITING = (
+        Candidate('c1', _CLEARED), Candidate('n1', _NEW), Candidate('c2', _CLEARED), Candidate('n2', _NEW),
+    )
+
+    def test_the_front_kind_alone_joins_in_pool_order(self, ref: dict[str, Any]) -> None:
+        rates = _rates(0.14)
+        assert ref['plan_batch']('new', ['cleared', 'new', 'cleared', 'new'], 0.14, _START_R, _START_U, False) == (3, 0)
+        plan = plan_members(Candidate('front', _NEW), self._WAITING, rates, caps=_CAPS, scanning=False)
+        assert _ids(plan) == ['front', 'n1', 'n2']
+        assert (plan.new, plan.cleared) == (3, 0)
+
+    def test_both_kinds_keep_the_interleaved_pool_order(self, ref: dict[str, Any]) -> None:
+        rates = _rates(0.14)
+        assert ref['plan_batch']('new', ['cleared', 'new', 'cleared', 'new'], 0.14, _START_R, _START_U, True) == (3, 2)
+        plan = plan_members(Candidate('front', _NEW), self._WAITING, rates, caps=_CAPS, scanning=True)
+        assert _ids(plan) == ['front', 'c1', 'n1', 'c2', 'n2']
+
+    def test_a_cleared_front_takes_the_first_of_each_kind(self, ref: dict[str, Any]) -> None:
+        waiting = [
+            Candidate('n1', _NEW), Candidate('c1', _CLEARED), Candidate('n2', _NEW),
+            Candidate('c2', _CLEARED), Candidate('n3', _NEW), Candidate('c3', _CLEARED),
+        ]
+        expected = ref['plan_batch'](
+            'cleared', [c.kind.value for c in waiting], 0.14, _START_R, _START_U, False,
+        )
+        assert expected == (2, 3)
+        plan = plan_members(Candidate('front', _CLEARED), waiting, _rates(0.14), caps=_CAPS, scanning=False)
+        assert _ids(plan) == ['front', 'n1', 'c1', 'n2', 'c2']
+
+    def test_wire_form(self) -> None:
+        rates = _rates(0.14)
+        plan = plan_members(Candidate('front', _NEW), self._WAITING, rates, caps=_CAPS, scanning=False)
+        assert plan.to_wire() == {
+            'members': [
+                {'request_id': 'front', 'kind': 'new'},
+                {'request_id': 'n1', 'kind': 'new'},
+                {'request_id': 'n2', 'kind': 'new'},
+            ],
+            'pass_chance': plan.pass_chance,
+            'cost': plan.cost,
+            'converged': True,
+            'scanning': False,
+            'rates': rates.to_wire(),
+        }
+        assert plan.pass_chance == pytest.approx(0.86 ** 3)
