@@ -21,6 +21,7 @@ from fused_memory.arm_harness.frozen_model import FrozenModel
 from fused_memory.arm_harness.normalization import NormStats, norm_stats
 from fused_memory.arm_harness.scratch_guard import GuardCheckpoint, require_scratch_name
 from fused_memory.arm_harness.sleep_seam import Sleep
+from fused_memory.embedder.width import ContainerFamily, require_vector_width
 
 logger = logging.getLogger(__name__)
 
@@ -260,6 +261,7 @@ async def reembed_graph(
     name: str,
     embedder: DocumentEmbedder,
     *,
+    expected_width: int,
     write_batch_size: int = DEFAULT_WRITE_BATCH_SIZE,
     clock: Callable[[], float] = time.perf_counter,
 ) -> GraphReembed:
@@ -270,7 +272,9 @@ async def reembed_graph(
     embedded = {prop: await embedder.embed_documents(texts[prop]) for prop in _VECTOR_PROPERTIES}
     started = clock()
     for prop in _VECTOR_PROPERTIES:
-        await _write_vectors(graph, prop, embedded[prop], write_batch_size)
+        await _write_vectors(
+            graph, name, prop, embedded[prop], write_batch_size, expected_width=expected_width,
+        )
     write_seconds = clock() - started
     for prop in _VECTOR_PROPERTIES:
         await _require_census(graph, name, prop, len(embedded[prop].vectors))
@@ -296,13 +300,22 @@ async def _texts(graph: ScratchGraph, prop: _VectorProperty) -> list[tuple[str, 
 
 
 async def _write_vectors(
-    graph: ScratchGraph, prop: _VectorProperty, embedded: DocumentEmbeddings, batch_size: int
+    graph: ScratchGraph,
+    name: str,
+    prop: _VectorProperty,
+    embedded: DocumentEmbeddings,
+    batch_size: int,
+    *,
+    expected_width: int,
 ) -> None:
-    rows: list[dict[str, object]] = [
-        {'uuid': key, 'v': list(vector)} for key, vector in embedded.vectors.items()
-    ]
-    for start in range(0, len(rows), batch_size):
-        await graph.query(prop.write, {'rows': rows[start : start + batch_size]})
+    vectors = [(key, list(vector)) for key, vector in embedded.vectors.items()]
+    for start in range(0, len(vectors), batch_size):
+        batch = vectors[start : start + batch_size]
+        for _, vector in batch:
+            require_vector_width(
+                len(vector), expected=expected_width, family=ContainerFamily.GRAPH, container=name,
+            )
+        await graph.query(prop.write, {'rows': [{'uuid': key, 'v': vector} for key, vector in batch]})
 
 
 async def _require_census(

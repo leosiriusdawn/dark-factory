@@ -21,6 +21,11 @@ from _hermetic_task_stack import hermetic_task_stack
 
 from fused_memory.backends.graphiti_client import IdentityLockBusy
 from fused_memory.backends.task_backend_errors import TaskmasterError
+from fused_memory.embedder.width import (
+    ContainerFamily,
+    EmbedderWidthMismatch,
+    EmbedderWidthUnverified,
+)
 from fused_memory.server.read_deadline import ReadDeadline, ReadDeadlineExceeded
 from fused_memory.server.tool_errors import mcp_tool_errors
 from fused_memory.server.tools import create_mcp_server
@@ -201,6 +206,29 @@ async def test_read_deadline_exceeded_renders_as_its_structured_reply(caplog):
     assert record.exc_info is None
     assert record.getMessage().startswith('get_task ')
     assert 'task_store.read_row' in record.getMessage()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'refusal',
+    [
+        EmbedderWidthMismatch(family=ContainerFamily.GRAPH, container='g', configured=768, live=None),
+        EmbedderWidthUnverified(
+            family=ContainerFamily.QDRANT_MEM0, container='fused_x', configured=768, cause='TimeoutError: t',
+        ),
+    ],
+)
+async def test_an_embedder_width_refusal_renders_as_its_structured_reply(refusal, caplog):
+    @mcp_tool_errors('add_memory')
+    async def h():
+        raise refusal
+
+    with caplog.at_level(logging.DEBUG, logger='fused_memory.server.tool_errors'):
+        result = await h()
+
+    assert result == refusal.to_error_dict()
+    matched = [r for r in caplog.records if r.name == 'fused_memory.server.tool_errors']
+    assert [r.levelno for r in matched] == [logging.WARNING]
 
 
 @pytest.mark.asyncio

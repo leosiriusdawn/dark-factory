@@ -22,10 +22,12 @@ from fused_memory.arm_harness.graph_copy import (
 )
 from fused_memory.arm_harness.normalization import NormStats
 from fused_memory.arm_harness.scratch_guard import GuardCheckpoint, ScratchGuardError
+from fused_memory.embedder.width import ContainerFamily, EmbedderWidthMismatch
 
 REFERENCE = 'evalmem_lme_ref_incumbent_a'
 TARGET = 'evalmem_lme_emb_granite'
 INCUMBENT_VECTOR = (0.5,) * 4
+FAKE_EMBED_WIDTH = 3
 
 
 def _result(*rows: Sequence[Any]) -> SimpleNamespace:
@@ -481,7 +483,7 @@ async def test_reembed_embeds_exactly_what_graphiti_embeds():
     graph = _scratch_graph()
     embedder = FakeEmbedder()
 
-    await reembed_graph(graph, TARGET, embedder, write_batch_size=2)
+    await reembed_graph(graph, TARGET, embedder, write_batch_size=2, expected_width=FAKE_EMBED_WIDTH)
 
     assert embedder.calls == [
         [(f'n{i}', f'entity\n{i}') for i in range(5)],
@@ -495,7 +497,7 @@ async def test_reembed_embeds_exactly_what_graphiti_embeds():
 async def test_reembed_nulls_every_incumbent_vector_before_writing_any():
     graph = _scratch_graph()
 
-    await reembed_graph(graph, TARGET, FakeEmbedder(), write_batch_size=2)
+    await reembed_graph(graph, TARGET, FakeEmbedder(), write_batch_size=2, expected_width=FAKE_EMBED_WIDTH)
 
     texts = [text for _, text, _ in graph.queries]
     first_write = min(
@@ -510,7 +512,7 @@ async def test_reembed_nulls_every_incumbent_vector_before_writing_any():
 async def test_reembed_writes_unit_vectors_in_batches_through_vecf32():
     graph = _scratch_graph()
 
-    await reembed_graph(graph, TARGET, FakeEmbedder(), write_batch_size=2)
+    await reembed_graph(graph, TARGET, FakeEmbedder(), write_batch_size=2, expected_width=FAKE_EMBED_WIDTH)
 
     name_writes = _writes(graph, graph_copy.WRITE_NAME_EMBEDDINGS_CYPHER)
     fact_writes = _writes(graph, graph_copy.WRITE_FACT_EMBEDDINGS_CYPHER)
@@ -528,7 +530,7 @@ async def test_reembed_leaves_a_failed_item_null_not_incumbent():
     graph = _scratch_graph()
 
     reembed = await reembed_graph(
-        graph, TARGET, FakeEmbedder(failing=frozenset({'n3', 'r1'})), write_batch_size=2
+        graph, TARGET, FakeEmbedder(failing=frozenset({'n3', 'r1'})), write_batch_size=2, expected_width=FAKE_EMBED_WIDTH
     )
 
     assert graph.nodes['n3']['name_embedding'] is None
@@ -542,7 +544,7 @@ async def test_reembed_reports_counts_norms_and_timings():
     graph = _scratch_graph()
 
     reembed = await reembed_graph(
-        graph, TARGET, FakeEmbedder(seconds=0.5), write_batch_size=2, clock=StepClock(0.25)
+        graph, TARGET, FakeEmbedder(seconds=0.5), write_batch_size=2, expected_width=FAKE_EMBED_WIDTH, clock=StepClock(0.25)
     )
 
     assert isinstance(reembed, GraphReembed)
@@ -555,7 +557,7 @@ async def test_reembed_reports_counts_norms_and_timings():
 
 @pytest.mark.asyncio
 async def test_reembed_result_is_frozen():
-    reembed = await reembed_graph(_scratch_graph(), TARGET, FakeEmbedder(), write_batch_size=2)
+    reembed = await reembed_graph(_scratch_graph(), TARGET, FakeEmbedder(), write_batch_size=2, expected_width=FAKE_EMBED_WIDTH)
 
     with pytest.raises(ValueError):
         reembed.written = 0  # type: ignore[misc]
@@ -567,7 +569,7 @@ async def test_a_census_short_of_the_written_count_is_refused_naming_both_counts
     graph.lossy = frozenset({'n2'})
 
     with pytest.raises(ReembedCensusError) as caught:
-        await reembed_graph(graph, TARGET, FakeEmbedder(), write_batch_size=2)
+        await reembed_graph(graph, TARGET, FakeEmbedder(), write_batch_size=2, expected_width=FAKE_EMBED_WIDTH)
 
     message = str(caught.value)
     assert 'name_embedding' in message
@@ -582,8 +584,24 @@ async def test_reembed_refuses_a_live_graph_before_any_query(protected):
     embedder = FakeEmbedder()
 
     with pytest.raises(ScratchGuardError) as caught:
-        await reembed_graph(graph, protected, embedder, write_batch_size=2)
+        await reembed_graph(graph, protected, embedder, write_batch_size=2, expected_width=FAKE_EMBED_WIDTH)
 
     assert caught.value.checkpoint is GuardCheckpoint.REEMBED
     assert graph.queries == []
     assert embedder.calls == []
+
+
+@pytest.mark.asyncio
+async def test_reembed_refuses_vectors_of_another_width_before_writing_any():
+    graph = _scratch_graph()
+
+    with pytest.raises(EmbedderWidthMismatch) as caught:
+        await reembed_graph(
+            graph, TARGET, FakeEmbedder(), write_batch_size=2, expected_width=FAKE_EMBED_WIDTH + 1,
+        )
+
+    assert (caught.value.family, caught.value.container, caught.value.configured, caught.value.live) == (
+        ContainerFamily.GRAPH, TARGET, FAKE_EMBED_WIDTH + 1, FAKE_EMBED_WIDTH,
+    )
+    assert _writes(graph, graph_copy.WRITE_NAME_EMBEDDINGS_CYPHER) == []
+    assert _writes(graph, graph_copy.WRITE_FACT_EMBEDDINGS_CYPHER) == []

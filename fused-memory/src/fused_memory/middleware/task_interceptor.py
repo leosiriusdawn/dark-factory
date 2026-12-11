@@ -271,6 +271,7 @@ if TYPE_CHECKING:
     from shared.usage_gate import UsageGate
 
     from fused_memory.config.schema import FusedMemoryConfig
+    from fused_memory.embedder.width_guard import EmbedderWidthGuard
     from fused_memory.middleware.curator_escalator import CuratorEscalator
     from fused_memory.middleware.path_scope_adjudicator import PathScopeAdjudicator
     from fused_memory.middleware.ticket_store import TicketStore
@@ -783,6 +784,7 @@ class TaskInterceptor:
         scope_violation_escalator: ScopeViolationEscalator | None = None,
         path_scope_adjudicator: 'PathScopeAdjudicator | None' = None,
         curator: TaskCurator | None = None,
+        width_guard: 'EmbedderWidthGuard | None' = None,
         proc_root: Path = process_identity.PROC_ROOT,
         git_runner: GitProbeRunner = run_git,
         provenance_stamp_clock: Callable[[], str] = provenance_stamp_now,
@@ -821,6 +823,8 @@ class TaskInterceptor:
         # *curator* injects a pre-built one. Either way close() closes it.
         self._config = config
         self._curator: TaskCurator | None = curator
+        # Handed to a lazily built curator, so the server's one guard gates its corpus too.
+        self._width_guard = width_guard
         # exception_summary() of the last failed TaskCurator construction.
         self._curator_construction_error: str | None = None
         self._escalator = escalator
@@ -2894,6 +2898,7 @@ class TaskInterceptor:
                 escalator=self._escalator,
                 usage_gate=self._usage_gate,
                 cost_store=self._cost_store,
+                width_guard=self._width_guard,
             )
             self._curator_construction_error = None
             # Trigger the one-shot backfill check as a background task so the

@@ -41,6 +41,8 @@ _T = TypeVar('_T')
 _OUTER_GUARD_S = 5.0
 _READ_S = 0.05
 _WRITE_S = 0.08
+_SERVER_TIMEOUT_MS = 5000
+"""An arbitrary server TIMEOUT whose forwarding is checked; no read here waits on it."""
 
 _PAGE_TEMPLATE = 'MATCH (n:Entity) RETURN n.uuid ORDER BY n.uuid SKIP {skip} LIMIT {limit}'
 _CENSUS = 'MATCH (n:Entity) RETURN count(*)'
@@ -106,6 +108,22 @@ class TestBudgetedGraphForwardsTheRawCallShape:
 
         with pytest.raises(RuntimeError, match='^boom$'):
             await getattr(_budgeted(raw), method)('C', op='x')
+
+    @pytest.mark.asyncio
+    async def test_a_server_timeout_reaches_the_raw_read_as_its_timeout(self):
+        raw = MagicMock()
+        raw.ro_query = AsyncMock()
+
+        await _budgeted(raw).ro_query('C', {'k': 1}, op='x', server_timeout_ms=_SERVER_TIMEOUT_MS)
+
+        raw.ro_query.assert_awaited_once_with('C', {'k': 1}, timeout=_SERVER_TIMEOUT_MS)
+
+    @pytest.mark.asyncio
+    async def test_a_server_timeout_read_is_still_client_budgeted(self):
+        with pytest.raises(TimeoutError) as raised:
+            await _guarded(_budgeted(HangingRawGraph()).ro_query('C', {'k': 1}, op='x', server_timeout_ms=_SERVER_TIMEOUT_MS))
+
+        assert str(raised.value) == f'Graphiti x timed out after {_READ_S}s'
 
     @pytest.mark.asyncio
     async def test_ro_query_compact_issues_the_compact_read_command_verbatim(self):
@@ -320,9 +338,9 @@ _UNPAGED_CYPHER_METHODS = [
                  'get_edges_by_uuids', _READ_S, id='get_edges_by_uuids'),
     pytest.param(lambda b: b.get_edge_invalid_at('e', group_id='g'),
                  'get_edge_invalid_at', _READ_S, id='get_edge_invalid_at'),
-    pytest.param(lambda b: b.update_node_embedding('n', [0.5], group_id='g'),
+    pytest.param(lambda b: b.update_node_embedding('n', [0.5] * b.config.embedder.dimensions, group_id='g'),
                  'update_node_embedding', _WRITE_S, id='update_node_embedding'),
-    pytest.param(lambda b: b.update_edge_embedding('e', [0.5], group_id='g'),
+    pytest.param(lambda b: b.update_edge_embedding('e', [0.5] * b.config.embedder.dimensions, group_id='g'),
                  'update_edge_embedding', _WRITE_S, id='update_edge_embedding'),
     pytest.param(lambda b: b.list_indices(group_id='g'), 'list_indices', _READ_S,
                  id='list_indices'),

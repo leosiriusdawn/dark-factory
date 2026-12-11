@@ -611,14 +611,27 @@ async def run_server():
     recon_journal = recon_stores.journal if recon_stores is not None else None
     recon_ledger = recon_stores.ledger if recon_stores is not None else None
 
+    from qdrant_client import AsyncQdrantClient
+
     from fused_memory.backends.graphiti_client import GraphitiBackend
+    from fused_memory.backends.mem0_client import Mem0Backend
+    from fused_memory.embedder.scope import ProjectRegistry, ScopeRules
+    from fused_memory.embedder.width_guard import EmbedderWidthGuard
+    from fused_memory.embedder.width_sweep import WidthSweep
+
+    # ONE width guard gates every store, so the startup sweep's verdicts are
+    # the ones the backends and the curator consult.
+    width_registry = await asyncio.to_thread(ProjectRegistry.from_environment, config.taskmaster)
+    width_rules = await asyncio.to_thread(ScopeRules.from_config, config, width_registry)
+    width_guard = EmbedderWidthGuard(width_rules, configured_width=config.embedder.dimensions)
 
     # main keeps the graph backend it injects: the FalkorDB server alarm
     # watches the same connection the service writes through.
-    graphiti = GraphitiBackend(config)
+    graphiti = GraphitiBackend(config, width_guard=width_guard)
     memory_service = MemoryService(
         config,
         graphiti=graphiti,
+        mem0=Mem0Backend(config, width_guard=width_guard),
         write_journal=write_journal,
         known_projects=_known_projects_map,
         taskmaster=taskmaster,
@@ -626,6 +639,11 @@ async def run_server():
         recon_ledger=recon_ledger,
     )
     await memory_service.initialize()
+    width_sweep = WidthSweep.over_stores(
+        width_guard, width_registry, graphiti.graph_access,
+        AsyncQdrantClient(url=config.mem0.qdrant_url, timeout=int(config.queue.backend_read_timeout_seconds)),
+    )
+    width_sweep.start()
 
     # Reconcile any crash-mid-write dual-store mem0 intents (task 2710) before
     # any writer runs; the journal is wired at construction. Idempotent — no
@@ -873,6 +891,7 @@ async def run_server():
             prefix_registry=prefix_registry,
             scope_violation_escalator=scope_violation_escalator,
             path_scope_adjudicator=path_scope_adjudicator,
+            width_guard=width_guard,
         )
         await task_interceptor.start()
         # Wire interceptor back into targeted so reconciler-initiated metadata writes
@@ -971,6 +990,7 @@ async def run_server():
             prefix_registry=prefix_registry,
             scope_violation_escalator=scope_violation_escalator,
             path_scope_adjudicator=path_scope_adjudicator,
+            width_guard=width_guard,
         )
         await task_interceptor.start()
         task_interceptor.set_write_journal(write_journal)
@@ -1001,6 +1021,7 @@ async def run_server():
         recon_journal=recon_journal,
         markup_residue_spool=markup_residue_spool,
         embedder_probe=embedder_probe,
+        width_sweep=width_sweep,
         read_deadline=ReadDeadline.from_config(config.server),
     )
 
@@ -1327,6 +1348,8 @@ async def run_server():
         loop_lag_task.cancel()
         with contextlib.suppress(BaseException):
             await loop_lag_task
+        with contextlib.suppress(BaseException):
+            await width_sweep.aclose()
         await _shutdown_with_watchdog(
             memory_service=memory_service,
             task_interceptor=task_interceptor,

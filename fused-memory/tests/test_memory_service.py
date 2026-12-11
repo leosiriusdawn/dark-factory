@@ -3163,6 +3163,8 @@ class TestMem0BackendAddInferContract:
 
     @pytest.mark.asyncio
     async def test_add_passes_infer_false_to_async_memory(self, mock_config):
+        from _qdrant_width import qdrant_reporting_width
+
         from fused_memory.backends.mem0_client import Mem0Backend
 
         backend = Mem0Backend(mock_config)
@@ -3172,6 +3174,7 @@ class TestMem0BackendAddInferContract:
             return_value={'results': [{'id': 'mem0-new', 'event': 'ADD'}]}
         )
         backend._instances = {'autopilot_video': mock_instance}
+        backend._async_qdrant_client = qdrant_reporting_width(mock_config.embedder.dimensions)
 
         scope = Scope(project_id='autopilot_video', agent_id='t')
         result = await backend.add(

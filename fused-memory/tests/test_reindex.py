@@ -213,7 +213,7 @@ class TestUpdateNodeEmbedding:
     async def test_passes_uuid_and_embedding_to_query(self, mock_config, make_backend, make_graph_mock):
         graph = make_graph_mock([])
         backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
-        embedding = [0.5] * 128
+        embedding = [0.5] * mock_config.embedder.dimensions
         await backend.update_node_embedding('my-uuid', embedding, group_id='test')
         params = extract_params(graph.query.call_args)
         assert params.get('uuid') == 'my-uuid'
@@ -241,7 +241,7 @@ class TestUpdateEdgeEmbedding:
     async def test_passes_uuid_and_embedding_to_query(self, mock_config, make_backend, make_graph_mock):
         graph = make_graph_mock([])
         backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
-        embedding = [0.7] * 64
+        embedding = [0.7] * mock_config.embedder.dimensions
         await backend.update_edge_embedding('edge-uuid-99', embedding, group_id='test')
         params = extract_params(graph.query.call_args)
         assert params.get('uuid') == 'edge-uuid-99'

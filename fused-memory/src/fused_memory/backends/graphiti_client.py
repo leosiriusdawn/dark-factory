@@ -134,6 +134,13 @@ from fused_memory.config.schema import (
     FusedMemoryConfig,
     OpenAIProviderConfig,
 )
+from fused_memory.embedder.width import ContainerFamily, require_vector_width
+from fused_memory.embedder.width_guard import Access, EmbedderWidthGuard
+from fused_memory.embedder.width_probes import (
+    PROBE_SERVER_TIMEOUT_MS,
+    WidthProbeResult,
+    probe_graph_width,
+)
 from fused_memory.models.enums import MemoryCategory
 from fused_memory.models.scope import configured_known_projects_map
 from fused_memory.utils.async_utils import gather_or_raise
@@ -1353,8 +1360,10 @@ class GraphitiBackend:
         config: FusedMemoryConfig,
         *,
         registered_graph_ids: Iterable[str] | None = None,
+        width_guard: EmbedderWidthGuard | None = None,
     ):
         self.config = config
+        self._width_guard = EmbedderWidthGuard.for_config(config) if width_guard is None else width_guard
         self._registered_graph_ids: frozenset[str] = (
             _derive_registered_graph_ids(config)
             if registered_graph_ids is None
@@ -1396,6 +1405,7 @@ class GraphitiBackend:
         embedder: EmbedderClient | None = None,
         cross_encoder: CrossEncoderClient | None = None,
         graph_access: GraphAccess | None = None,
+        width_guard: EmbedderWidthGuard | None = None,
     ) -> 'GraphitiBackend':
         """A backend over *driver* and the given sub-clients, wired without ``initialize()``.
 
@@ -1407,7 +1417,7 @@ class GraphitiBackend:
         An injected *graph_access* serves every raw Cypher call until ``close()``;
         graphiti_core calls still run over *driver*.
         """
-        backend = cls(config, registered_graph_ids=registered_graph_ids)
+        backend = cls(config, registered_graph_ids=registered_graph_ids, width_guard=width_guard)
         backend._attach(
             driver,
             llm_client=llm_client,
@@ -1466,6 +1476,16 @@ class GraphitiBackend:
         return await await_within(
             awaitable, store=STORE, op=op, budget_s=self._read_timeout,
         )
+
+    async def _require_width(self, group_id: str, access: Access) -> None:
+        """Pass the embedder width guard (``embedder/width_guard.py``) for *group_id*, probing over this backend's graph access."""
+        async def probe() -> WidthProbeResult:
+            return await probe_graph_width(
+                self.graph_access, group_id,
+                width=self._width_guard.configured_width, server_timeout_ms=PROBE_SERVER_TIMEOUT_MS,
+            )
+
+        await self._width_guard.require(ContainerFamily.GRAPH, group_id, access, probe)
 
     async def _timed_write(self, awaitable: Awaitable[_T], op: str) -> _T:
         """``await_within`` under this backend's WRITE budget."""
@@ -1900,6 +1920,7 @@ class GraphitiBackend:
                 does not resolve. Chained from graphiti_core's own, whose
                 message names only the caller's own input.
         """
+        await self._require_width(group_id, Access.WRITE)
         await self._ensure_indices(group_id)
         client = self._client_for(group_id)
         ref_time = reference_time or datetime.now(UTC)
@@ -1952,6 +1973,8 @@ class GraphitiBackend:
         """Search for active entity edges (facts) only, so a retired edge never takes a leg or fused slot."""
         client = self._require_client()
         gids = group_ids or []
+        for gid in gids:
+            await self._require_width(gid, Access.SEARCH)
         driver = self._driver_for(gids[0]) if gids else None
         return await self._timed_read(
             client.search(
@@ -1977,6 +2000,8 @@ class GraphitiBackend:
         from graphiti_core.search.search_config_recipes import NODE_HYBRID_SEARCH_RRF
 
         gids = group_ids or []
+        for gid in gids:
+            await self._require_width(gid, Access.SEARCH)
         driver = self._driver_for(gids[0]) if gids else None
         results = await self._timed_read(
             client.search_(
@@ -2193,7 +2218,8 @@ class GraphitiBackend:
         be provided; each dimension has its own write:
 
         - ``fact`` replaces the fact text through graphiti's full-map
-          ``edge.save`` with a regenerated embedding.
+          ``edge.save`` with a regenerated embedding; the fact write is
+          width-gated like every Graphiti vector write.
         - ``invalid_at`` / ``clear_invalid_at`` is one targeted
           ``SET e.invalid_at`` write that touches no other property;
           ``clear_invalid_at`` wins when both are given.
@@ -2215,6 +2241,7 @@ class GraphitiBackend:
         driver = self._driver_for(group_id)
         edge = await EntityEdge.get_by_uuid(driver, edge_uuid)
         if fact is not None:
+            await self._require_width(group_id, Access.WRITE)
             edge.fact = fact
             await edge.generate_embedding(self._require_client().embedder)
             await self._timed_write(edge.save(driver), 'update_edge.save')
@@ -5288,6 +5315,11 @@ class GraphitiBackend:
             'MATCH (n:Entity {uuid: $uuid}) '
             'SET n.name_embedding = vecf32($embedding)'
         )
+        require_vector_width(
+            len(embedding), expected=self.config.embedder.dimensions,
+            family=ContainerFamily.GRAPH, container=group_id,
+        )
+        await self._require_width(group_id, Access.WRITE)
         await graph.query(cypher, {'uuid': uuid, 'embedding': embedding}, op='update_node_embedding')
 
     @_canonicalize_group_args
@@ -5298,6 +5330,11 @@ class GraphitiBackend:
             'MATCH ()-[e:RELATES_TO {uuid: $uuid}]->() '
             'SET e.fact_embedding = vecf32($embedding)'
         )
+        require_vector_width(
+            len(embedding), expected=self.config.embedder.dimensions,
+            family=ContainerFamily.GRAPH, container=group_id,
+        )
+        await self._require_width(group_id, Access.WRITE)
         await graph.query(cypher, {'uuid': uuid, 'embedding': embedding}, op='update_edge_embedding')
 
     @_canonicalize_group_args

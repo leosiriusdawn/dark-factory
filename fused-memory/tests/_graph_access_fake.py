@@ -121,7 +121,7 @@ class HangingRawGraph:
     async def query(self, *_args: Any) -> None:
         await wait_forever()
 
-    async def ro_query(self, *_args: Any) -> None:
+    async def ro_query(self, *_args: Any, **_kwargs: Any) -> None:
         await wait_forever()
 
     async def execute_command(self, *_args: Any) -> None:

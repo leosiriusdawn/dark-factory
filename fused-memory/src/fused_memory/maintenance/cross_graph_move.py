@@ -41,7 +41,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import types
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -51,6 +51,7 @@ from fused_memory.backends.relates_to_schema import (
     CROSS_GRAPH_REASSERTED_PROPERTIES,
     cross_graph_property_map,
 )
+from fused_memory.embedder.width import ContainerFamily, require_vector_width
 from fused_memory.utils.validation import is_path_shaped_name
 
 logger = logging.getLogger(__name__)
@@ -114,7 +115,9 @@ def format_vecf32_literal(tokens: list[str]) -> str:
     return f"vecf32([{', '.join(tokens)}])"
 
 
-def _embedding_set_clause(assignment_target: str, reply: str | None) -> str:
+def _embedding_set_clause(
+    assignment_target: str, reply: str | None, *, expected_width: int, graph: str,
+) -> str:
     """Render an optional, comma-prefixed embedding SET fragment.
 
     This is the single seam that makes the embedding property optional at
@@ -127,10 +130,26 @@ def _embedding_set_clause(assignment_target: str, reply: str | None) -> str:
     UNCHANGED byte-exact ``format_vecf32_literal(parse_compact_vector_reply(
     ...))`` passthrough, so the non-null path stays byte-identical to before
     this helper existed.
+
+    A reply whose token count is not *expected_width* raises
+    ``EmbedderWidthMismatch`` naming *graph*, so a copy cannot introduce a new
+    width into the target graph. The tokens are counted, never ``float()``-ed.
     """
-    if reply is None:
+    tokens = _width_checked_tokens(reply, expected_width=expected_width, graph=graph)
+    if tokens is None:
         return ''
-    return f', {assignment_target} = {format_vecf32_literal(parse_compact_vector_reply(reply))}'
+    return f', {assignment_target} = {format_vecf32_literal(tokens)}'
+
+
+def _width_checked_tokens(reply: str | None, *, expected_width: int, graph: str) -> list[str] | None:
+    """*reply*'s exact tokens, or None for an absent embedding; EmbedderWidthMismatch unless *expected_width* long."""
+    if reply is None:
+        return None
+    tokens = parse_compact_vector_reply(reply)
+    require_vector_width(
+        len(tokens), expected=expected_width, family=ContainerFamily.GRAPH, container=graph,
+    )
+    return tokens
 
 
 def _quote_cypher_string(value: str) -> str:
@@ -293,6 +312,9 @@ class _NodeCreateOutcome:
             so callers continuing past the node-create step don't need to
             re-resolve it; its compact transport reads the embeddings.
         target: The resolved target-graph handle, likewise.
+        edge_sources: What *read_edges_before_target_writes* returned, on
+            every path that did not short-circuit as ``already_moved``;
+            None when no reader was given or the move short-circuited.
     """
 
     already_moved: bool
@@ -301,6 +323,7 @@ class _NodeCreateOutcome:
     new_group_id: str | None
     source: GraphHandle
     target: GraphHandle
+    edge_sources: tuple[_EdgeCopySource, ...] | None = None
 
 
 async def _create_entity_in_target(
@@ -311,6 +334,7 @@ async def _create_entity_in_target(
     *,
     op: str,
     rewrite_group_id: str | None = None,
+    read_edges_before_target_writes: Callable[[], Awaitable[tuple[_EdgeCopySource, ...]]] | None = None,
 ) -> _NodeCreateOutcome:
     """Node-core read+CREATE shared by ``create_moved_node`` (Phase A) and
     ``move_entity_across_graphs`` (S5, still a single-call primitive).
@@ -327,6 +351,13 @@ async def _create_entity_in_target(
     full case analysis -- this helper implements exactly that analysis, up
     to (but not including) edges/mentions/delete, which remain the caller's
     responsibility.
+
+    *read_edges_before_target_writes*, when given, reads the edges the
+    caller will copy. It is awaited on BOTH paths that leave work for the
+    caller -- the fresh CREATE and the genuine resume -- before any target
+    write, so a refusal it raises leaves both graphs untouched. Its result is
+    returned as ``edge_sources``; the caller copies exactly those edges before
+    deleting the source, so a path that skipped the reader would lose them.
     """
     source = graphiti.graph_access.graph(source_graph)
     target = graphiti.graph_access.graph(target_graph)
@@ -390,6 +421,7 @@ async def _create_entity_in_target(
                 'cross-graph duplicate, not a partially-completed move. Route '
                 'it through merge_foreign_duplicate instead.'
             )
+        edge_sources = await _read_edges_if_asked(read_edges_before_target_writes)
         # Resuming after a crash strictly between the node CREATE and the
         # source DETACH DELETE: skip re-CREATE-ing the node (it's already
         # there) and let the caller fall straight through to (re-)attempting
@@ -407,6 +439,7 @@ async def _create_entity_in_target(
             new_group_id=new_group_id,
             source=source,
             target=target,
+            edge_sources=edge_sources,
         )
 
     embedding_cypher = (
@@ -415,6 +448,11 @@ async def _create_entity_in_target(
     embedding_reply = await _read_compact_vector(
         source, cypher=embedding_cypher, op=op,
     )
+    embedding_clause = _embedding_set_clause(
+        'n.name_embedding', embedding_reply,
+        expected_width=graphiti.config.embedder.dimensions, graph=target_graph,
+    )
+    edge_sources = await _read_edges_if_asked(read_edges_before_target_writes)
 
     await target.query(
         'CREATE (n:Entity {uuid: $uuid}) '
@@ -422,7 +460,7 @@ async def _create_entity_in_target(
         '    n.group_id = $group_id, '
         '    n.summary = $summary, '
         '    n.created_at = $created_at'
-        f'{_embedding_set_clause("n.name_embedding", embedding_reply)}',
+        f'{embedding_clause}',
         {
             'uuid': node_uuid,
             'name': name,
@@ -439,7 +477,14 @@ async def _create_entity_in_target(
         new_group_id=new_group_id,
         source=source,
         target=target,
+        edge_sources=edge_sources,
     )
+
+
+async def _read_edges_if_asked(
+    reader: Callable[[], Awaitable[tuple[_EdgeCopySource, ...]]] | None,
+) -> tuple[_EdgeCopySource, ...] | None:
+    return None if reader is None else await reader()
 
 
 @dataclass
@@ -548,7 +593,9 @@ def _sole_cross_graph_reasserted_property() -> str:
 _REASSERTED_EDGE_EMBEDDING = _sole_cross_graph_reasserted_property()
 
 
-def cross_graph_embedding_reassert(compact_reply: str | None) -> str:
+def cross_graph_embedding_reassert(
+    compact_reply: str | None, *, expected_width: int, graph: str,
+) -> str:
     """The comma-prefixed SET fragment re-asserting a copied edge's ``fact_embedding`` as ``r``.
 
     Renders the byte-exact ``--compact`` tokens of *compact_reply* (never
@@ -557,7 +604,9 @@ def cross_graph_embedding_reassert(compact_reply: str | None) -> str:
     transport, ``_embedding_set_clause``. Why the embedding is not carried in
     the property map: ``relates_to_schema.py::CROSS_GRAPH_REASSERTED_PROPERTIES``.
     """
-    return _embedding_set_clause(f'r.{_REASSERTED_EDGE_EMBEDDING}', compact_reply)
+    return _embedding_set_clause(
+        f'r.{_REASSERTED_EDGE_EMBEDDING}', compact_reply, expected_width=expected_width, graph=graph,
+    )
 
 
 @dataclass(frozen=True)
@@ -622,6 +671,30 @@ async def _read_edge_fact_embedding(graph: GraphHandle, edge_uuid: str, *, op: s
     )
 
 
+@dataclass(frozen=True)
+class _EdgeCopySource:
+    """An incident edge and its ``--compact`` fact_embedding reply, already width-checked for its target."""
+
+    edge: _SourceEdge
+    embedding_reply: str | None
+
+
+async def _read_width_checked_edges(
+    graph: GraphHandle, entity_uuid: str, *, op: str, expected_width: int, target_graph: str,
+) -> list[_EdgeCopySource]:
+    """Every RELATES_TO edge incident to *entity_uuid*, with its fact_embedding reply.
+
+    Raises EmbedderWidthMismatch naming *target_graph* if any reply is not
+    *expected_width* long, before the caller writes any of them.
+    """
+    sources = []
+    for edge in await _read_incident_edges(graph, entity_uuid, op=op):
+        reply = await _read_edge_fact_embedding(graph, edge.uuid, op=op)
+        _width_checked_tokens(reply, expected_width=expected_width, graph=target_graph)
+        sources.append(_EdgeCopySource(edge, reply))
+    return sources
+
+
 async def _create_edge_copy(
     graph: GraphHandle,
     edge: _SourceEdge,
@@ -629,6 +702,7 @@ async def _create_edge_copy(
     group_id: str | None,
     embedding_reply: str | None,
     op: str,
+    expected_width: int,
 ) -> Any:
     """CREATE a copy of *edge* in *graph*, carrying every stored property verbatim
     except ``group_id``, re-assert its embedding from *embedding_reply*, and
@@ -638,10 +712,13 @@ async def _create_edge_copy(
     *graph* the MATCH yields no rows, nothing is created, and the result's
     ``relationships_created`` stat reads 0.
     """
+    reassert = cross_graph_embedding_reassert(
+        embedding_reply, expected_width=expected_width, graph=graph.name,
+    )
     return await graph.query(
         'MATCH (a:Entity {uuid: $src_uuid}), (b:Entity {uuid: $dst_uuid}) '
         'CREATE (a)-[r:RELATES_TO]->(b) '
-        f'SET r += $props{cross_graph_embedding_reassert(embedding_reply)}',
+        f'SET r += $props{reassert}',
         {
             'props': {**edge.properties, 'group_id': group_id},
             'src_uuid': edge.src_uuid,
@@ -713,6 +790,9 @@ async def move_entity_across_graphs(
     creates nothing) when that endpoint is absent -- this is detected via
     the CREATE's own ``relationships_created`` stat, so it is counted in
     ``MoveResult.edges_skipped`` rather than being miscounted as moved.
+    Every incident edge's ``fact_embedding`` is read and width-checked
+    before the first target write, so an ``EmbedderWidthMismatch`` leaves
+    target_graph untouched rather than half-moved.
 
     Mentions (step-9/10, amended): every Episodic MENTIONS link onto the
     node is recreated in target_graph, provided the episode node already
@@ -797,10 +877,19 @@ async def move_entity_across_graphs(
             "Idempotency" section above. Callers hitting this should route
             *uuid* through ``merge_foreign_duplicate`` instead.
     """
+    expected_width = graphiti.config.embedder.dimensions
+
+    async def read_width_checked_edges() -> tuple[_EdgeCopySource, ...]:
+        return tuple(await _read_width_checked_edges(
+            graphiti.graph_access.graph(source_graph), uuid,
+            op='move_entity_across_graphs', expected_width=expected_width, target_graph=target_graph,
+        ))
+
     async with _identity_locks(graphiti, source_graph, target_graph):
         outcome = await _create_entity_in_target(
             graphiti, uuid, source_graph, target_graph,
             op='move_entity_across_graphs', rewrite_group_id=rewrite_group_id,
+            read_edges_before_target_writes=read_width_checked_edges,
         )
         if outcome.already_moved:
             return MoveResult(
@@ -808,6 +897,14 @@ async def move_entity_across_graphs(
                 source_graph=source_graph,
                 target_graph=target_graph,
                 already_moved=True,
+            )
+        edge_sources = outcome.edge_sources
+        if edge_sources is None:
+            raise RuntimeError(
+                f'move_entity_across_graphs: uuid={uuid} {source_graph!r} -> '
+                f'{target_graph!r}: the node step returned without reading the '
+                'incident edges; refusing to delete the source, which would '
+                'destroy them'
             )
 
         source = outcome.source
@@ -818,11 +915,8 @@ async def move_entity_across_graphs(
         # --- RELATES_TO edges (step-7/8) ---
         edges_moved = 0
         edges_skipped = 0
-        for edge in await _read_incident_edges(source, uuid, op='move_entity_across_graphs'):
-            edge_embedding_reply = await _read_edge_fact_embedding(
-                source, edge.uuid, op='move_entity_across_graphs',
-            )
-
+        for edge_source in edge_sources:
+            edge = edge_source.edge
             # The other endpoint must already exist in target_graph for the
             # edge to be recreated -- otherwise it is silently skipped (left for
             # the caller to move the other endpoint too, or accept the drop; see
@@ -831,8 +925,9 @@ async def move_entity_across_graphs(
             # edges_moved only counts a genuine create, never a silent no-op MATCH.
             edge_create_result = await _create_edge_copy(
                 target, edge, group_id=new_group_id,
-                embedding_reply=edge_embedding_reply,
+                embedding_reply=edge_source.embedding_reply,
                 op='move_entity_across_graphs',
+                expected_width=expected_width,
             )
             if edge_create_result.relationships_created:
                 edges_moved += 1
@@ -1330,6 +1425,7 @@ async def _recreate_subgraph_relationships_batch(
             edge_create_result = await _create_edge_copy(
                 target, edge, group_id=target_graph_name,
                 embedding_reply=edge_embedding_reply, op=op,
+                expected_width=graphiti.config.embedder.dimensions,
             )
             if edge_create_result.relationships_created:
                 result.edges_recreated += 1
@@ -1546,6 +1642,7 @@ async def _recreate_subgraph_relationships_batch(
                 edge_create_result = await _create_edge_copy(
                     home, edge, group_id=edge.group_id,
                     embedding_reply=edge_embedding_reply, op=op,
+                    expected_width=graphiti.config.embedder.dimensions,
                 )
                 if edge_create_result.relationships_created:
                     result.edges_recreated += 1
@@ -1969,6 +2066,7 @@ async def merge_foreign_duplicate(
                 home, edge, group_id=edge.group_id,
                 embedding_reply=edge_embedding_reply,
                 op='merge_foreign_duplicate',
+                expected_width=graphiti.config.embedder.dimensions,
             )
             edges_recreated += 1
 

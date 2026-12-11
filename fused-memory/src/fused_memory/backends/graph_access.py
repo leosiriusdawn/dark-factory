@@ -50,7 +50,9 @@ class RawGraph(Protocol):
 
     def query(self, q: str, params: dict[str, Any] | None = None) -> Awaitable[Any]: ...
 
-    def ro_query(self, q: str, params: dict[str, Any] | None = None) -> Awaitable[Any]: ...
+    def ro_query(
+        self, q: str, params: dict[str, Any] | None = None, *, timeout: int | None = None,
+    ) -> Awaitable[Any]: ...
 
     def execute_command(self, *args: Any) -> Awaitable[Any]: ...
 
@@ -70,8 +72,15 @@ class GraphHandle(Protocol):
     ) -> Any: ...
 
     async def ro_query(
-        self, cypher: str, params: dict[str, Any] | None = None, *, op: str,
-    ) -> Any: ...
+        self,
+        cypher: str,
+        params: dict[str, Any] | None = None,
+        *,
+        op: str,
+        server_timeout_ms: int | None = None,
+    ) -> Any:
+        """A budgeted read; *server_timeout_ms*, when set, is also FalkorDB's own query TIMEOUT."""
+        ...
 
     async def ro_query_compact(self, cypher: str, *, op: str) -> Any:
         """A compact-transport read; values are inlined, because this transport binds no params."""
@@ -123,12 +132,20 @@ class BudgetedGraph(GraphHandle):
         )
 
     async def ro_query(
-        self, cypher: str, params: dict[str, Any] | None = None, *, op: str,
+        self,
+        cypher: str,
+        params: dict[str, Any] | None = None,
+        *,
+        op: str,
+        server_timeout_ms: int | None = None,
     ) -> Any:
-        return await await_within(
-            self._raw.ro_query(*_raw_args(cypher, params)),
-            store=STORE, op=op, budget_s=self._read_budget_s,
+        raw_args = _raw_args(cypher, params)
+        read = (
+            self._raw.ro_query(*raw_args)
+            if server_timeout_ms is None
+            else self._raw.ro_query(*raw_args, timeout=server_timeout_ms)
         )
+        return await await_within(read, store=STORE, op=op, budget_s=self._read_budget_s)
 
     async def ro_query_compact(self, cypher: str, *, op: str) -> Any:
         return await await_within(

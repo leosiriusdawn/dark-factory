@@ -82,7 +82,9 @@ PLAIN_EDGE = EdgeFixture(
 
 
 @pytest.fixture
-def fixed_fact_embedding(monkeypatch):
+def fixed_fact_embedding(monkeypatch, mock_config):
+    """Every source vector reads back as one 2-wide embedding, and the configured width is 2."""
+    mock_config.embedder.dimensions = 2
     monkeypatch.setattr(
         cross_graph_move, '_read_compact_vector', AsyncMock(return_value='[0.5, 0.25]'),
     )
