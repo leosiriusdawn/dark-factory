@@ -78,17 +78,22 @@ class TestProbeGraphWidth:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        'error',
-        [TimeoutError('slow'), ConnectionError('refused'), ResponseError('Query timed out')],
+        ('error', 'named_text'),
+        [
+            # await_within re-raises a TimeoutError with the budget's own text, naming the op.
+            (TimeoutError('slow'), 'embedder_width_probe timed out'),
+            (ConnectionError('refused'), 'refused'),
+            (ResponseError('Query timed out'), 'Query timed out'),
+        ],
     )
-    async def test_any_other_failure_is_unknown_naming_the_exception(self, error):
+    async def test_any_other_failure_is_unknown_naming_the_exception(self, error, named_text):
         raw = _raw_graph(AsyncMock(side_effect=error))
 
         result = await probe_graph_width(FakeGraphAccess({'g': raw}), 'g', width=WIDTH, server_timeout_ms=T)
 
         assert result.outcome is ProbeOutcome.UNKNOWN
         assert type(error).__name__ in result.cause
-        assert str(error) in result.cause
+        assert named_text in result.cause
 
     def test_the_server_timeout_sits_below_the_default_read_budget(self):
         assert QueueConfig().backend_read_timeout_seconds > PROBE_SERVER_TIMEOUT_MS / 1000
