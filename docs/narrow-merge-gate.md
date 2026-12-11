@@ -527,9 +527,8 @@ gate's docs-class arm, and it too defaults off.
 
 ## Reify adoption
 
-Reify adopts the gate through its own yaml, filed as reify ticket
-`tkt_0RY04T7REXEKD8CSZVXY7SFZV7`, which depends on task 11763. A dark-factory
-branch cannot commit to the reify repo.
+Reify adopts the gate through its own yaml, as reify task 11729, which depends
+on task 11763. A dark-factory branch cannot commit to the reify repo.
 
 - **The sweep backstop holds.** The main-tip sweep is this class's post-merge
   backstop. Reify task 7423 observed it complete and is done (merged
