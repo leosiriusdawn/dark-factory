@@ -66,7 +66,7 @@ async def rebuild_landed_files(
     git_runner: GitProbeRunner,
 ) -> dict[str, Any]:
     """Read (and with *apply*, record) the landing of every merged done task with no rows."""
-    completions = await backend.merged_tasks_without_landed_files(project_root)
+    completions = await backend.unindexed_merged_completions(project_root)
     indexed: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
     rows_written = 0

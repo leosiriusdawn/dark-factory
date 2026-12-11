@@ -160,7 +160,8 @@ logger = logging.getLogger(__name__)
 #       rows an ``update_task`` replace left anchorless before it carried the
 #       stored anchor (task 13268). No column or index change. See
 #       ``_migrate_v6_to_v7``.
-#   v8: + task_landed_files table and its (path, landed_at) index (task 12462,
+#   v8: + task_landed_files table and its (path, landed_at) index, and the
+#       task_landings table (task 12462,
 #       PRD plans/fused-recall-relations-and-routes-prd.md C5). See
 #       ``_migrate_v7_to_v8``.
 _SCHEMA_VERSION = 8
@@ -407,8 +408,9 @@ async def _migrate(
     * v6 → v7: see :func:`_migrate_v6_to_v7` — the same one-shot
       ``metadata.pending_since`` back-fill as v4 → v5 (task 13268). Only a
       store that reached v6 runs it.
-    * v7 → v8: see :func:`_migrate_v7_to_v8` — ``task_landed_files`` (task
-      12462). ``TASK_STORE_DDL`` declares the table, so every open creates it,
+    * v7 → v8: see :func:`_migrate_v7_to_v8` — ``task_landed_files`` and
+      ``task_landings`` (task 12462). ``TASK_STORE_DDL`` declares both
+      tables, so every open creates them,
       a store the self-gating v3 → v4 step held below v4 included; this step
       only stamps the version on a store that reached v7.
 
@@ -1146,7 +1148,8 @@ async def _migrate_v7_to_v8(conn: aiosqlite.Connection) -> None:
     """v7 -> v8 (task 12462, PRD C5): the landed-files index.
 
     ``TASK_STORE_DDL``, run on every open before this ladder, creates the
-    ``task_landed_files`` table and its index, so this step only stamps.
+    ``task_landed_files`` table with its index and the ``task_landings``
+    table, so this step only stamps.
     """
     await conn.execute('PRAGMA user_version = 8')
     await conn.commit()
@@ -1785,16 +1788,19 @@ FROM tasks WHERE tag = ? AND id IN ({{placeholders}})
 
 _UNINDEXED_MERGED_SQL = f"""
 tag = ? AND status = 'done' AND {_done_provenance_text_sql('kind')} = 'merged'
-AND NOT EXISTS (SELECT 1 FROM task_landed_files l WHERE l.task_id = tasks.id)
+AND NOT EXISTS (
+    SELECT 1 FROM task_landings g
+    WHERE g.task_id = tasks.id AND g.commit_sha = {_done_provenance_text_sql('commit')}
+)
 """
 
-_MERGED_WITHOUT_LANDED_FILES_SQL = f"""
+_UNINDEXED_MERGED_COMPLETIONS_SQL = f"""
 SELECT id, {_done_provenance_text_sql('commit')} AS done_commit
 FROM tasks WHERE {_UNINDEXED_MERGED_SQL} ORDER BY id
 """
 
 _LANDED_FILES_STATE_SQL = f"""
-SELECT (SELECT MAX(landed_at) FROM task_landed_files) AS indexed_through,
+SELECT (SELECT MAX(landed_at) FROM task_landings) AS indexed_through,
        (SELECT COUNT(*) FROM tasks WHERE {_UNINDEXED_MERGED_SQL}) AS unindexed
 """
 
@@ -1806,6 +1812,10 @@ WHERE path IN (SELECT value FROM json_each(?)) AND landed_at >= ?
 _LANDED_TASK_FACTS_SQL = """
 SELECT id, title, status FROM tasks
 WHERE tag = ? AND id IN (SELECT value FROM json_each(?))
+"""
+
+_INSERT_LANDING_SQL = """
+INSERT OR IGNORE INTO task_landings (task_id, commit_sha, landed_at) VALUES (?, ?, ?)
 """
 
 _INSERT_LANDED_FILE_SQL = """
@@ -2535,23 +2545,28 @@ class SqliteTaskBackend:
         access = await self._get_read_access(project_root)
         return await _read_landed_files(access.read_all, query)
 
-    async def merged_tasks_without_landed_files(
+    async def unindexed_merged_completions(
         self, project_root: str,
     ) -> list[MergedCompletion]:
-        """The merged done tasks of the default tag with no landed-files row, by id (PRD C5)."""
+        """The merged done tasks of the default tag whose completion's landing is not recorded, by id (PRD C5)."""
         await self.ensure_connected()
         access = await self._get_read_access(project_root)
-        rows = await access.read_all(_MERGED_WITHOUT_LANDED_FILES_SQL, (DEFAULT_TAG,))
+        rows = await access.read_all(_UNINDEXED_MERGED_COMPLETIONS_SQL, (DEFAULT_TAG,))
         return [MergedCompletion(row['id'], _text_or_none(row['done_commit'])) for row in rows]
 
     async def record_landed_files(self, project_root: str, landing: Landing) -> int:
-        """Index *landing*'s paths; return how many rows were new (PRD C5)."""
+        """Record *landing* and its paths in one unit; return how many path rows were new (PRD C5)."""
         await self.ensure_connected()
         rows = [
             (landing.task_id, path, landing.commit_sha, landing.landed_at)
             for path in landing.paths
         ]
         async with self._write_unit(project_root) as conn:
+            await conn.execute(
+                _INSERT_LANDING_SQL, (landing.task_id, landing.commit_sha, landing.landed_at),
+            )
+            if not rows:
+                return 0
             cursor = await conn.executemany(_INSERT_LANDED_FILE_SQL, rows)
             return cursor.rowcount
 

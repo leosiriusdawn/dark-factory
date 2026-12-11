@@ -139,10 +139,10 @@ class TaskBackendProtocol(Protocol):
         """Tasks whose merges landed on *query*'s paths, ranked; see plans/fused-recall-relations-and-routes-prd.md C5."""
         ...
 
-    async def merged_tasks_without_landed_files(
+    async def unindexed_merged_completions(
         self, project_root: str,
     ) -> list[MergedCompletion]:
-        """Merged done tasks with no landed-files row; see plans/fused-recall-relations-and-routes-prd.md C5."""
+        """Merged done tasks whose completion's landing is not recorded; see plans/fused-recall-relations-and-routes-prd.md C5."""
         ...
 
     async def get_statuses(
@@ -189,7 +189,7 @@ class TaskBackendProtocol(Protocol):
     # ── Mutations ──────────────────────────────────────────────────────
 
     async def record_landed_files(self, project_root: str, landing: Landing) -> int:
-        """Index *landing*'s paths, returning the rows new to the index; see plans/fused-recall-relations-and-routes-prd.md C5."""
+        """Record *landing* and its paths (a landing with no path is still recorded), returning the path rows new to the index; see plans/fused-recall-relations-and-routes-prd.md C5."""
         ...
 
     async def set_task_status(

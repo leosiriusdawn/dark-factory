@@ -59,4 +59,12 @@ CREATE TABLE IF NOT EXISTS task_landed_files (
 );
 
 CREATE INDEX IF NOT EXISTS ix_task_landed_files_path ON task_landed_files (path, landed_at);
+
+-- One row per indexed landing, including a merge that changed no file (PRD C5).
+CREATE TABLE IF NOT EXISTS task_landings (
+    task_id    INTEGER NOT NULL,
+    commit_sha TEXT NOT NULL,
+    landed_at  TEXT NOT NULL,
+    PRIMARY KEY (task_id, commit_sha)
+);
 """
