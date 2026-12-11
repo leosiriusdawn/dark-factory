@@ -16,7 +16,7 @@ def _ledger(start: float = 100.0) -> tuple[TimeLedger, FakeClock]:
 
 
 def test_the_wait_kinds_are_the_verify_slot_wait_and_the_limit_wait() -> None:
-    assert WAIT_KINDS == frozenset({SpanKind.VERIFY_SLOT_WAIT, SpanKind.LIMIT_WAIT})
+    assert frozenset({SpanKind.VERIFY_SLOT_WAIT, SpanKind.LIMIT_WAIT}) == WAIT_KINDS
 
 
 def test_elapsed_counts_from_construction() -> None:
