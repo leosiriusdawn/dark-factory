@@ -1116,8 +1116,9 @@ class StewardL0:
     ``escalation`` are read-only copies taken at the handling, so a later
     mutation of either record never reaches the shadow.
     ``pending_escalations`` is every pending escalation of the task as
-    production read it at the handling, the handled L0 included, and is the
-    list both arms are briefed on.
+    production read it at the handling, the handled L0 included. Production
+    briefs its first dispatch from it, and the shadow arm every dispatch; a
+    production cap-retry rebuild re-reads the live queue instead.
     """
 
     lineage_id: str

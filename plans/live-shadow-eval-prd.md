@@ -300,8 +300,9 @@ Leo's ruling on that knob. This section is the rationale home that `shadow_stewa
   task, so a `model_overrides` pin is honoured.
 - **Trigger.** `TaskSteward._handle_escalation` calls `notify_steward_l0` after every guard,
   just before production hands the L0 to its agent. The hook carries production's pending
-  escalations for the task. Production reads them once per handling and briefs its own initial
-  prompt from that same list, and the shadow arm is briefed on it (task 13647). The cell's base
+  escalations for the task. Production reads them once per handling and briefs its first
+  dispatch from that same list; a production cap-retry rebuild re-reads the live queue. The
+  shadow arm is briefed on the captured list at every dispatch (task 13647). The cell's base
   is production's worktree HEAD, read as the trigger's first await. The candidate arm is the
   opposite of production's mode at that moment.
 - **Lineage.** A lineage is one production `TaskSteward` instance, identified by an id minted
@@ -359,8 +360,9 @@ Leo's ruling on that knob. This section is the rationale home that `shadow_stewa
   Its preamble names the pair's known confounds beyond session mode: the shadow arm runs under
   null memory, against the recording escalation stub, and in a whole-worktree sandbox. Its
   escalation reads answer from production's pending list as captured when production began
-  the L0, so it sees no archived records and no later filings, where production's live
-  history read includes the archive.
+  the L0, so it sees only this task's records, no archived records and no later filings.
+  Production's live history read includes the archive, and its unfiltered
+  `get_pending_escalations` answers every pending escalation in the project.
 - **Activation.** The shape ships disabled, like every shape. Enabling it stays behind Leo's
   campaign gate, task 5393.
 
