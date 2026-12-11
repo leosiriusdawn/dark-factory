@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
+from _culprit_scan_repo import init_scan_repo, probe_id, scan_worktrees, write_project_config
 from _merge_lane_fakes import FakeClock, RecordingEscalations, TreeAnswer, TreeScanRunner
 from _orch_helpers import make_placeholder_future
 from shared.merge_evidence import (
@@ -27,13 +28,14 @@ from shared.merge_evidence import (
     VerdictFacts,
 )
 
-from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, OrchestratorConfig, load_config
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_evidence_config import MergeEvidenceConfig, ScanMode
 from orchestrator.merge_lane.batch_state import BatchState, Kind, MemberTip
-from orchestrator.merge_lane.culprit_scan import CheckStatus, TreeProblem
+from orchestrator.merge_lane.culprit_scan import CheckStatus, ScanInput, ScanMember, TreeProblem
 from orchestrator.merge_lane.ports import escalation_port
-from orchestrator.merge_lane.scan_lane import EntryVerdict, ScanQueue
+from orchestrator.merge_lane.scan_lane import CulpritScanRunner, EntryVerdict, ScanQueue
 from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember
 from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
 from orchestrator.verify import VerifyResult
@@ -596,3 +598,52 @@ class TestTheUnsettledStreak:
         await self._scans(scene, 0, 20)
 
         assert len(self._l1s(scene)) == 1
+
+
+@pytest.mark.large
+class TestCulpritScanRunner:
+    """The production runner: ``run_scan`` over the project's modules, and the reclaim of leaked scan trees."""
+
+    async def test_it_returns_run_scan_s_runs_for_a_scan(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        repo = init_scan_repo(tmp_path / 'repo')
+        root = repo.git('rev-parse', 'HEAD')
+        tips = [
+            repo.member_branch('m1', root, {'m1.txt': '1\n'}),
+            repo.member_branch('m2', root, {'bad_t.txt': 'breaks test_t\n'}),
+        ]
+        batch = repo.build_batch(root, tips)
+        probe_t = Check(CheckKind.TEST, None, probe_id('t'))
+        scan = ScanInput(
+            observation_id='obs-1', root_commit=root, base_commit=root, tip_commit=batch.tip,
+            members=(ScanMember('r1', tips[0], batch.merge_commits[0]), ScanMember('r2', tips[1], None)),
+            checks=(probe_t,), complete=True,
+        )
+        runner = _production_runner(repo.path, monkeypatch)
+
+        runs = await runner.run(scan, tree_budget_secs=240.0, concurrency=2)
+
+        assert {run.tree: dict(run.statuses) for run in runs} == {
+            'root': {probe_t: PASS}, 'tip': {probe_t: FAIL}, 'r1': {probe_t: PASS}, 'r2': {probe_t: FAIL},
+        }
+        assert scan_worktrees(runner.git_ops) == ()
+
+    async def test_reclaim_removes_a_leaked_scan_tree(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        repo = init_scan_repo(tmp_path / 'repo')
+        runner = _production_runner(repo.path, monkeypatch)
+        runner.git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
+        leaked = runner.git_ops.worktree_base / '_culpritscan-dead'
+        repo.git('worktree', 'add', '--detach', str(leaked), 'HEAD')
+
+        await runner.reclaim_leaked()
+
+        assert not leaked.exists()
+        assert scan_worktrees(runner.git_ops) == ()
+
+
+def _production_runner(root: Path, monkeypatch: pytest.MonkeyPatch) -> CulpritScanRunner:
+    """*root*'s ``CulpritScanRunner``, its modules discovered from the project config written into it."""
+    config_path = write_project_config(root)
+    monkeypatch.setenv('ORCH_CONFIG_PATH', str(config_path))
+    monkeypatch.setenv('ORCH_PROJECT_ROOT', str(root))
+    config = load_config(config_path)
+    return CulpritScanRunner(GitOps(config.git, root), config)
