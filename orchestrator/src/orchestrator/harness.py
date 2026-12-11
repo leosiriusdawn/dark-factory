@@ -214,6 +214,7 @@ from orchestrator.merge_lane.worker import (
     reconcile_landed_row,
     reconcile_landed_task,
 )
+from orchestrator.merge_phase_strand import MergePhaseStrandSweep, StrandRecovery, StrandSources
 from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
 from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.offline_lane_pass import lane_pass_outcome_hooks
@@ -2378,6 +2379,7 @@ class Harness:
             lane_alarm=self._task_verify_lane_alarm,
         )
         self._abandoned_member_sweep = AbandonedMemberSweep()
+        self._merge_phase_strand_sweep = MergePhaseStrandSweep()
         # This unit's side of the restart drain (task 5371): steers the merge
         # worker's admission from the heartbeat pass, reports at stop.
         self._drain_participant = DrainParticipant(
@@ -3023,16 +3025,18 @@ class Harness:
         await self._scan_for_terminal_active_tasks()
 
     async def _run_stranded_reconcile_pass(self) -> None:
-        """Async ``pass_fn`` wrapper folding the three-step stranded pass.
+        """Async ``pass_fn`` wrapper folding the four-step stranded pass.
 
         Hoisted from the deleted ``_stranded_reconcile_loop`` body (task 2241,
         W10-η): the mid-run stranded-in-progress reconcile, then the periodic
         terminal-lane sweep (Diff 7 layer-A backstop), then the abandoned
-        merge-deferred recovery (task 4737).
+        merge-deferred recovery (task 4737), then the merge-phase strand
+        recovery (task 4589).
         """
         await self._reconcile_stranded_in_progress(mid_run=True)
         await self._reconcile_terminal_lanes()
         await self._recover_abandoned_merge_deferred()
+        await self._recover_stranded_merge_phases()
 
     async def _recover_abandoned_merge_deferred(self) -> None:
         """Re-drive merge-deferred members nothing owns any more (task 4737).
@@ -3051,6 +3055,37 @@ class Harness:
             )
         except Exception:
             logger.warning('Abandoned merge-deferred sweep failed', exc_info=True)
+
+    async def _recover_stranded_merge_phases(self) -> None:
+        """Restart, or on a repeat park, live workflows stranded before enqueue (task 4589); a fault is logged, never raised."""
+        try:
+            await self._merge_phase_strand_sweep.run_pass(
+                settings=self.config.merge_phase_strand,
+                fleet_paused=self.usage_gate is not None and self.usage_gate.is_paused,
+                now=datetime.now(UTC),
+                sources=StrandSources(
+                    stamps=self.scheduler,
+                    lane_held=self._merge_lane_held_task_ids,
+                    workflows=self,
+                    escalations=self._escalation_queue,
+                    recover=self._recover_merge_phase_strand,
+                ),
+            )
+        except Exception:
+            logger.warning('Merge-phase strand sweep failed', exc_info=True)
+
+    def _merge_lane_held_task_ids(self) -> frozenset[str]:
+        """Every task a merge request or a train in the merge lane holds."""
+        held = self._merge_inflight_registry.task_ids_in_flight()
+        if self._merge_worker is not None:
+            held |= self._merge_worker.train_member_ids_in_custody()
+        return held
+
+    async def _recover_merge_phase_strand(self, task_id: str, recovery: StrandRecovery, escalation_id: str) -> None:
+        """Route a strand's restart or park through the status-precedes-kill teardown."""
+        await self._action_teardown_and_set_status(
+            task_id, recovery.target_status, recovery.action, escalation_id=escalation_id,
+        )
 
     async def _run_stale_service_restart_pass(self) -> None:
         """``pass_fn`` for the stale-service-restart service.
