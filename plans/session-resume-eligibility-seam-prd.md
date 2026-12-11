@@ -122,6 +122,7 @@ Both **must** depend on 3256. α touches only `shared/` and is clear.
 | D7 | Reap a sidecar when `owner_pid` is **dead** AND the task is **not in-progress**. Import `shared.config_dir`'s `_pid_alive` (promoted to public); **do not add a fifth copy**. | Both conjuncts are load-bearing: pid-dead alone would reap a sidecar whose task the orchestrator is legitimately re-dispatching after its own restart. The no-fifth-copy rule is explicit because the existing four are a *documented deliberate* pattern that reads as licence to add another. |
 | D8 | **Instrument before acting.** α ships `archive_available` on the existing fallback event and changes no behaviour. | INV-3. It converts §2's 63.5% from a one-off measurement into a live production signal, so β/δ act on corroborated ground truth — and it is the operator-visible signal on the fail-soft path during the window where the streak has no valid feeder (D9). **It does not satisfy INV-4** — a queryable field is not a counter; see the §12 INV-4 row for the waiver that covers that window. |
 | D9 | This PRD owns the **predicate**; task 3578 owns the **restore**. | Clean seam, and it decouples latency: α lands immediately against `shared/`, while 3578 waits behind 3619 ← 3618 ← 3256. |
+| D10 | **Corroboration keys on the EXACT `(task_id, session_id)`.** A sidecar whose own session has no transcript, live or archived, falls back as `no_transcript`. It is never redeemed by the task's most-recent transcript, same-role or otherwise. Decided 2026-12-11, task 3180. *(This PRD's own D10; not the prior PRD's D10 cited in §11 and §14.)* | (i) Under task 4802's I1 (`orchestrator/src/orchestrator/invocation_sidecar.py::InvocationSidecar`: the sidecar exists iff a started session is in flight), any other transcript of the task belongs to an invocation that ENDED, or to a session the CLI retry loop deliberately abandoned for a fresh one. It is a finished conversation from a different dispatch, not the lost in-flight context; a role filter does not change that. (ii) Nothing maps a session to a role: the archive layout carries no role, `runs.db`'s `invocations` has no `session_id`, and reviewer prompts carry no Agent Identity block, so a role-filtered fallback, flagged or not, would need new instrumentation first. (iii) The population is negligible; see §15. Pinned by `orchestrator/tests/test_session_resume_integration_gate.py::test_delta_d10_sibling_session_archive_does_not_redeem_a_transcriptless_session`. |
 
 ## 6. Out of scope
 
@@ -146,7 +147,7 @@ Both **must** depend on 3256. α touches only `shared/` and is clear.
 | Task **3161** (`.task-meta` ω, boundary matrix B1–B9) | **Direct contradiction, resolved by D1.** B6 asserts no cross-lane resume; 3578 asserts cross-lane resume. Amended, not overridden — see the amendment below. | Boundary test B6 | **This PRD** (amendment); 3161 keeps the test |
 | Task **3256** (fallback classification, in-progress) | **File-level collision and premise drift.** Its `no_transcript` discriminator now selects zero reify events (P1). β supersedes its classification approach with D5's composite. | `harness.py:7649-7674` | 3256 lands first; β builds on it |
 | Task **3221** (0-successes investigation) | **Overlapping and now partly stale.** Filed pre-PRD; its "~14 stale bounds the recoverable set" premise is refuted by §2, and its root-cause scope is now covered by 3619 + 3578. | — | Flagged for reconciliation at decompose, not silently duplicated |
-| Task **3180** (07-29 storm: sidecar `session_id` a generation behind the on-disk transcript) | **Distinct sub-case, still unowned elsewhere.** Not folded in — a generation-skewed sidecar is a *write-ordering* bug, not an eligibility one. | — | 3180 |
+| Task **3180** (07-29 storm; originally hypothesised as a sidecar `session_id` a generation behind the on-disk transcript) | **Lead REFUTED 2026-08-05; surviving question resolved by D10.** The generation-skew / write-ordering lead did not hold: 5 of the boot's 8 sessions had durable archives about 11 h before they were declared `no_transcript`. What survived was the exact-match vs most-recent-transcript corroboration question, decided by D10 (exact match) on the §15 measurement. | Corroboration key (D10) | Closed |
 
 **Amendment to task 3161** *(not a new leaf)* — narrow B6 per D1: keep "lane B sees no sidecar" verbatim as the
 credential/state-isolation assertion; replace "and no resume is attempted against lane A's session" with "and any
@@ -171,7 +172,7 @@ def durable_archive_path(
 | I-B | **Cwd-agnostic** — globs `<archive_root>/<task_id>/*/<session_id>.jsonl*`, so a session archived under one lane's encoded-cwd component is found after re-dispatch into a *different* lane. | This is the reify case. MEASURED: tasks 5848 and 5766 each hold archives under two distinct lane dirs. |
 | I-C | **Format-agnostic** — matches `.jsonl` and `.jsonl.gz`. | Spans task 3618's gzip drop with no flag day, and removes any α→3618 dependency. |
 | I-D | **Read-only** — never creates, moves, deletes, or decompresses. | Keeps α free of the credential-lifetime and held-state hazards that govern 3619 (INV-7). Restoration is 3578's, under 3619's archive-before-delete guard. |
-| I-E | **Sole locator** — no other site globs the archive by session id. | INV-5. 3578's restore calls this; a second finder is the lock-step-duplication failure D6 exists to prevent. |
+| I-E | **Sole locator** — no other site globs the archive by session id. Keyed on the exact session id only; no task-level most-recent fallback (D10). | INV-5. 3578's restore calls this; a second finder is the lock-step-duplication failure D6 exists to prevent. |
 | I-F | **Deterministic on multiple matches** — newest `mtime` wins. | Observed in the live data (a task re-dispatched across lanes archives under each). An arbitrary pick would make resume non-reproducible. |
 
 ## 9. Boundary-test sketch (H) — both sides of the seam
@@ -394,3 +395,57 @@ state at PRD authoring; read it with this section.
 **U2 — what *removes* the live transcript is still unknown.** Task 3578 restores from the archive; it does not stop
 the removal. The `session_resume_fallback` population will not go to zero, and a rehydration is a *recovery*, not a
 fix for the underlying loss. See `OPERATIONS.md` §14 for the operator-facing view.
+
+## 15. Exact-match corroboration — measured 2026-12-11, task 3180
+
+Task 3180 asked whether resume corroboration should keep exact `(task_id, session_id)` matching or fall back to
+the task's most-recent transcript, optionally of the same role, when the sidecar's own session produced none. This
+section is the measurement behind D10. It was run once, read-only, against the main checkout's
+`data/orchestrator/runs.db` (sqlite `mode=ro`) and the durable archive `data/orchestrator/agent-transcripts`. No
+script is committed; the method below is the reproducible record.
+
+### Method
+
+1. Select every `session_resume_fallback` row in `runs.db` whose `data` carries `archive_available` (the field
+   α, task 3727, added to the fallback emit).
+2. For each row with `archive_available` false, scan `<archive_root>/<task_id>/*/*.jsonl*` for transcripts whose
+   mtime is earlier than the fallback's timestamp.
+3. Attribute each such transcript's role by joining its first-record timestamp to the same task's
+   `invocations.started_at` within 120 s. The join is needed because nothing stores the mapping (D10 (ii)).
+4. Classify each row by whether any older transcript exists, whether any has the fallback's role, and whether the
+   newest older transcript has that role.
+
+### Caveats
+
+- The 260 fallback rows that predate 3727 carry no `archive_available` and are unmeasurable: retention
+  (`max_age_days=90`, `scripts/gc_agent_transcripts.py`) prunes whole task dirs, so their own-session archives are
+  almost all gone.
+- 8 rows are indeterminate because the task's archive dir is absent today (never archived, or GC'd). All fall
+  2026-08-15..09-07.
+- 2 candidate transcripts stayed unattributed by the 120 s join.
+
+### Results
+
+`runs.db` holds 489 `session_resume_fallback` rows (2026-07-20..2026-11-13). 229 were written after 3727: 188 with
+`archive_available` true, 41 false.
+
+| The 41 rows whose own session had no archive | Rows |
+|---|---|
+| Task archive dir absent today (indeterminate) | 8 |
+| Task dir present, no transcript older than the fallback | 10 |
+| Older transcripts, none of the same role | 8 |
+| A same-role transcript exists, but the newest older one is a different role | 12 |
+| The newest older transcript is the same role | 3 |
+
+So a most-recent-same-role fallback could have acted on **at most 15 fallbacks in about 90 days**, across 12
+distinct tasks; 4 of the 15 are one session of task 2917, adopted four times. By role, 12 are
+`reviewer_comprehensive`, whose same-role transcripts are earlier review or amendment rounds of a DIFFERENT tree,
+and 3 are `architect`.
+
+Since 2026-11-13 there have been **zero** `session_resume_fallback` rows, against 46 `session_resume` and 18
+`sidecar_reaped` rows (window 2026-11-13T12:31..2026-12-11).
+
+### Re-open trigger
+
+Revisit D10 only when BOTH hold: a stored session-to-role mapping exists, AND a re-run of this method shows a
+non-negligible same-role population.
