@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import Any
 
 import pytest
 from _canon_stub import canon_calls, write_canon_stub
@@ -26,7 +27,7 @@ LEG_BODY = (
 )
 
 
-def _overrides(root: str) -> dict[str, object]:
+def _overrides(root: str) -> dict[str, Any]:
     return {
         'build_canon': BuildCanonConfig(root=root),
         'git': GitConfig(reap_build_artifact_dirs=['target']),

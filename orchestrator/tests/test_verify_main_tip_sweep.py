@@ -1036,7 +1036,7 @@ class TestRunMainTipSweepEnoentOwnWorktree:
 
     def _sweep_with_canon_enoent(
         self, tmp_path: Path, root: str, *, on_retry: bool,
-    ) -> tuple[object, list, int]:
+    ) -> tuple[tuple[str, VerifyResult] | None, list, int]:
         """Run the sweep with a build_canon root and an ENOENT naming CANON (task 10785, PRD C8)."""
         from orchestrator import verify as verify_module
 

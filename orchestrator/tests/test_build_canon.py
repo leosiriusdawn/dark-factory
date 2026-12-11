@@ -16,6 +16,7 @@ import pytest
 from orchestrator.build_canon import (
     BWRAP,
     UNPREFIXED,
+    LegLauncher,
     agent_path,
     leg_launcher,
     session_bind_prefix,
@@ -51,7 +52,7 @@ def _stamped_target(wt: Path) -> Path:
     return target
 
 
-async def _prefixed(wt: Path) -> object:
+async def _prefixed(wt: Path) -> LegLauncher:
     return await leg_launcher(BuildCanonConfig(root=CANON), wt, ['target'])
 
 
