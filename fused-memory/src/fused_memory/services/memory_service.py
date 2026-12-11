@@ -1387,10 +1387,11 @@ class MemoryService:
             # The add provably raised, so mem0 did NOT persist: the reconciler
             # treats a failed intent with a failed-only backend_op as safe to
             # re-issue.
+            error_text = str(e) or type(e).__name__
             await self._write_journal.resolve_mem0_intent(
-                intent_id, Mem0IntentStatus.FAILED, reason=str(e)
+                intent_id, Mem0IntentStatus.FAILED, reason=error_text
             )
-            return Mem0LegResult(RAISED_MEM0_ADD, error=str(e))
+            return Mem0LegResult(RAISED_MEM0_ADD, error=error_text)
         if outcome.empty_result_error:
             await self._write_journal.resolve_mem0_intent(
                 intent_id, Mem0IntentStatus.FAILED, reason=outcome.empty_result_error
