@@ -1,25 +1,46 @@
 """The batch rule's rates, fitted to the lane's rows (plans/merge-pool-batches-prd.md 6.5, row 46)."""
 from __future__ import annotations
 
-import pytest
-from shared.merge_evidence import Evidence
+import logging
+import sqlite3
+from collections.abc import Collection
+from pathlib import Path
 
+import pytest
+from _merge_lane_fakes import RecordingEscalations
+from shared.merge_evidence import Check, CheckKind, Evidence, FailingChecks, VerdictFacts
+
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane.batch_rule import Kind, RateCounts, Rates
+from orchestrator.merge_lane.batch_state import AloneReason, BatchState
+from orchestrator.merge_lane.culprit_scan import (
+    MemberVerdict,
+    ScanInput,
+    ScanMember,
+    ScanOutcome,
+    ScanVerdict,
+    TreeRun,
+)
+from orchestrator.merge_lane.observation import write_merge_observation
+from orchestrator.merge_lane.ports import escalation_port
 from orchestrator.merge_lane.rule_rates import (
     FALLBACK_ROWS,
     OBSERVATION_ROWS,
     OUTCOME_ROWS,
+    REFRESH_LIMIT,
     SCAN_ROWS,
     FallbackRow,
     ObservationRow,
     OutcomeRow,
     RateRows,
+    RateWindow,
     ScanRow,
     fit_rates,
     lane_rates,
     start_rates,
 )
+from orchestrator.merge_lane.scan_lane import ScanEnd, merge_scan_data
 
 _START = start_rates(MergeEvidenceConfig())
 _W = 20
@@ -164,3 +185,206 @@ class TestRateRowsWindow:
         assert second.fallbacks[0].observation_id == 'a1'
         assert second.fallbacks[-1] == FallbackRow(observation_id='b', scanning=False)
         assert len(first.fallbacks) == FALLBACK_ROWS
+
+
+# ---------------------------------------------------------------------------
+# RateWindow over a real events db, its rows written by the lane's own writers
+# ---------------------------------------------------------------------------
+
+_NOW = 1_800_000_000.0
+_CHECK = Check(kind=CheckKind.TEST, module=None, test_id='tests/test_x.py::test_y')
+_RED = VerdictFacts(
+    evidence=Evidence.RED, no_evidence=None,
+    failing=FailingChecks(checks=(_CHECK,), complete=True, blocker=None),
+    duration_secs=60.0, host='local',
+)
+_PASS = VerdictFacts(evidence=Evidence.PASS, no_evidence=None, failing=None, duration_secs=1800.0, host='local')
+_SETTINGS = MergeEvidenceConfig()
+
+
+class _Rows:
+    """An events db and the lane's writers over it."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.store = EventStore(tmp_path / 'events.db', 'run')
+        self.state = BatchState(
+            store=self.store, escalations=escalation_port(RecordingEscalations()),
+            settings=_SETTINGS, now=lambda: _NOW,
+        )
+
+    def observe(self, facts: VerdictFacts) -> str:
+        observation_id = write_merge_observation(
+            self.store, task_id='t1', request_id='r-owner', merge_commit='m1', tree=None, facts=facts,
+        )
+        assert observation_id is not None
+        return observation_id
+
+    def scan(self, observation_id: str, *, trees: int, secs: float) -> None:
+        scan = ScanInput(
+            observation_id=observation_id, root_commit='root', base_commit='root', tip_commit='tip',
+            members=(ScanMember(request_id='s1', tip='t', own_tree='tree-s1'),),
+            checks=(_CHECK,), complete=True,
+        )
+        runs = [
+            TreeRun(tree=f'tree-{i}', statuses={}, confirm={}, failure=None, secs=secs, problem=None)
+            for i in range(trees)
+        ]
+        verdict = ScanVerdict(
+            outcome=ScanOutcome.ATTRIBUTED, members={'s1': MemberVerdict.CLEARED}, culprit_checks={},
+        )
+        self.store.emit_checked(EventType.merge_scan, data=merge_scan_data(
+            scan, outcome=ScanEnd.APPLIED, reason=None, runs=runs, verdict=verdict, waited_secs=None, probe=False,
+        ))
+
+    def a_mix(self) -> RateRows:
+        """One of each row the fit reads; the typed rows they decode to."""
+        red = self.observe(_RED)
+        scanned = self.observe(_RED)
+        passed = self.observe(_PASS)
+        self.state.clear('r1', 'tip-1')
+        self.state.note_outcome('r1', landed=True)
+        self.state.note_blocked('r2')
+        self.state.verify_alone(['r3', 'r4'], red_set=red, reason=AloneReason.UNSCANNABLE, scanning=True)
+        self.scan(scanned, trees=20, secs=30.0)
+        return RateRows(
+            outcomes=(
+                OutcomeRow(Kind.NEW, defective=False), OutcomeRow(Kind.NEW, defective=False),
+                OutcomeRow(Kind.NEW, defective=True),
+            ),
+            fallbacks=(FallbackRow(red, scanning=True),),
+            scans=(ScanRow(scanned, fell_back=False, tree_secs=(30.0,) * 20),),
+            observations=(
+                ObservationRow(red, Evidence.RED, 60.0), ObservationRow(scanned, Evidence.RED, 60.0),
+                ObservationRow(passed, Evidence.PASS, 1800.0),
+            ),
+        )
+
+    def landed(self, count: int, prefix: str = 'l') -> None:
+        for i in range(count):
+            self.state.note_outcome(f'{prefix}{i}', landed=True)
+
+    def blocked(self, count: int) -> None:
+        for i in range(count):
+            self.state.note_blocked(f'b{i}')
+
+
+class _FailingStore:
+    """The events db, whose reads raise while ``failing`` is set."""
+
+    def __init__(self, store: EventStore) -> None:
+        self.store = store
+        self.failing = False
+
+    def fetch_recent_events_by_type(self, event_type: EventType, *, limit: int) -> list[dict]:
+        if self.failing:
+            raise sqlite3.OperationalError('disk I/O error')
+        return self.store.fetch_recent_events_by_type(event_type, limit=limit)
+
+    def fetch_events_after(self, event_types: Collection[EventType], after_id: int, limit: int) -> list[dict]:
+        if self.failing:
+            raise sqlite3.OperationalError('disk I/O error')
+        return self.store.fetch_events_after(event_types, after_id, limit)
+
+
+@pytest.mark.medium
+class TestRateWindow:
+    def test_rows_written_before_the_window_count_after_its_first_refresh(self, tmp_path: Path) -> None:
+        rows = _Rows(tmp_path)
+        expected = rows.a_mix()
+        window = RateWindow(store=rows.store, settings=_SETTINGS)
+        assert window.rates == start_rates(_SETTINGS)
+        window.refresh()
+        assert window.rates == lane_rates(expected, _SETTINGS)
+        assert window.rates.n == RateCounts(defect_rate=3, cleared_defect_rate=0, unscannable_share=2, scan_tree_cost=20)
+        assert window.rates.scan_tree_cost == pytest.approx(30 / 1800)
+
+    def test_rows_written_after_a_refresh_count_after_the_next(self, tmp_path: Path) -> None:
+        rows = _Rows(tmp_path)
+        rows.a_mix()
+        window = RateWindow(store=rows.store, settings=_SETTINGS)
+        window.refresh()
+        before = window.rates
+        rows.blocked(2)
+        rows.landed(3)
+        assert window.rates == before
+        window.refresh()
+        assert window.rates.n.defect_rate == 3 + 5
+        assert window.rates.defect_rate == pytest.approx((1 + 2 + _W * 0.14) / (8 + _W))
+
+    def test_an_undecodable_row_is_skipped_and_the_rest_count(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        rows = _Rows(tmp_path)
+        rows.landed(2)
+        rows.store.emit_checked(EventType.merge_batch_state, data={'change': 'landed', 'request_id': 'x'})
+        rows.store.emit_checked(EventType.merge_scan, data={'observation_id': 'o', 'outcome': 'eaten'})
+        window = RateWindow(store=rows.store, settings=_SETTINGS)
+        with caplog.at_level(logging.WARNING):
+            window.refresh()
+        assert window.rates.n.defect_rate == 2
+        assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
+        caplog.clear()
+        rows.store.emit_checked(EventType.merge_observation, data={'observation_id': 'o', 'facts': {}})
+        rows.landed(1, prefix='later')
+        with caplog.at_level(logging.WARNING):
+            window.refresh()
+        assert window.rates.n.defect_rate == 3
+        assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
+
+    def test_the_window_holds_the_newest_outcomes(self, tmp_path: Path) -> None:
+        rows = _Rows(tmp_path)
+        rows.landed(OUTCOME_ROWS + 10)
+        window = RateWindow(store=rows.store, settings=_SETTINGS)
+        window.refresh()
+        assert window.rates.n.defect_rate == 600
+
+    def test_a_raising_read_keeps_the_window(self, tmp_path: Path) -> None:
+        rows = _Rows(tmp_path)
+        rows.a_mix()
+        store = _FailingStore(rows.store)
+        window = RateWindow(store=store, settings=_SETTINGS)
+        window.refresh()
+        before = window.rates
+        rows.blocked(4)
+        store.failing = True
+        window.refresh()
+        assert window.rates == before
+        store.failing = False
+        window.refresh()
+        assert window.rates.n.defect_rate == 3 + 4
+
+    def test_a_raising_seed_leaves_the_start_and_seeds_on_the_next_refresh(self, tmp_path: Path) -> None:
+        rows = _Rows(tmp_path)
+        rows.a_mix()
+        store = _FailingStore(rows.store)
+        store.failing = True
+        window = RateWindow(store=store, settings=_SETTINGS)
+        window.refresh()
+        assert window.rates == start_rates(_SETTINGS)
+        store.failing = False
+        window.refresh()
+        assert window.rates.n.defect_rate == 3
+
+    def test_more_rows_than_one_read_reseeds_from_the_newest(self, tmp_path: Path) -> None:
+        rows = _Rows(tmp_path)
+        window = RateWindow(store=rows.store, settings=_SETTINGS)
+        window.refresh()
+        rows.blocked(REFRESH_LIMIT - OUTCOME_ROWS + 100)
+        rows.landed(OUTCOME_ROWS)
+        window.refresh()
+        assert window.rates.n.defect_rate == OUTCOME_ROWS
+        assert window.rates.defect_rate == pytest.approx((0 + _W * 0.14) / (OUTCOME_ROWS + _W))
+
+    def test_no_store_leaves_the_start(self) -> None:
+        window = RateWindow(store=None, settings=_SETTINGS)
+        window.refresh()
+        assert window.rates == start_rates(_SETTINGS)
+
+    def test_the_rates_read_the_live_settings(self, tmp_path: Path) -> None:
+        rows = _Rows(tmp_path)
+        rows.a_mix()
+        settings = MergeEvidenceConfig()
+        window = RateWindow(store=rows.store, settings=settings)
+        window.refresh()
+        settings.fit_rates = False
+        assert window.rates == start_rates(settings)
