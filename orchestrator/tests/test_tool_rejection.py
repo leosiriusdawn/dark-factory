@@ -6,8 +6,8 @@ transience is the structured ``error_type`` alone.
 """
 from __future__ import annotations
 
-import dataclasses
 import json
+from collections.abc import MutableMapping
 
 import pytest
 
@@ -247,13 +247,14 @@ def test_describe_renders_a_codeless_rejection_as_its_payload() -> None:
     assert _parsed(_body(_clean(payload))).describe() == f'success=False payload={payload!r}'
 
 
-# --- Immutability --------------------------------------------------------------
+# --- Decoupled from its reply ---------------------------------------------------
 
 
-def test_a_rejection_cannot_be_mutated() -> None:
-    rejection = _parsed(_body(_clean(DONE_GATE_PAYLOAD)))
+def test_a_rejection_does_not_change_when_its_reply_does() -> None:
+    payload = dict(DONE_GATE_PAYLOAD)
+    rejection = _parsed(_body(_structured(payload)))
 
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        rejection.error_code = 'other'  # pyright: ignore[reportAttributeAccessIssue]
-    with pytest.raises(TypeError):
-        rejection.payload['error'] = 'other'  # pyright: ignore[reportIndexIssue]
+    payload['error'] = 'other'
+
+    assert rejection.payload['error'] == 'done_gate_missing_files'
+    assert not isinstance(rejection.payload, MutableMapping)
