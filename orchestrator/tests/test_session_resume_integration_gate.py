@@ -1828,6 +1828,45 @@ async def test_delta_archive_backed_crash_shape_adopts_and_injects(harness: Harn
 
 
 @pytest.mark.asyncio
+async def test_delta_d10_sibling_session_archive_does_not_redeem_a_transcriptless_session(
+    harness: Harness,
+):
+    """δ D10 — control twin of the δ headline: byte-identical setup, except the
+    archived transcript belongs to a DIFFERENT session of the same task (its
+    previous, ended same-role invocation; the archive layout records no role).
+
+    Pins decision D10 of plans/session-resume-eligibility-seam-prd.md:
+    corroboration keys on the exact session, and a task's other archived
+    transcripts never redeem a sidecar whose own session has none.
+    """
+    task_id, session_id = '3180a', 'uuid-d10-sidecar-session'
+    _setup_warm_lane_session(
+        harness, task_id, session_id, role='implementer', with_transcript=False,
+    )
+    harness.config.session_resume = SessionResumeConfig()
+    harness.config.transcript_archive = TranscriptArchiveConfig()
+    _seed_archived_transcript(
+        harness.config.project_root, task_id, 'uuid-d10-ended-sibling-session',
+    )
+
+    rec = await _recover(harness, task_id)
+
+    assert rec.session is not None
+    assert rec.session['session_id'] == session_id
+    assert rec.plan is not None
+    assert rec.config_dir is None
+
+    cap = await _dispatch_capture(harness, task_id)
+    assert cap.resume_session_id is None
+    assert cap.initial_plan is rec.plan
+    assert len(cap.emits) == 1
+    et, kwargs = cap.emits[0]
+    assert et == EventType.session_resume_fallback
+    assert kwargs['data']['reasons'] == ['no_transcript']
+    assert kwargs['data']['archive_available'] is False
+
+
+@pytest.mark.asyncio
 async def test_delta_b8_aged_past_freshness_with_archive_still_resumes(
     harness: Harness,
 ):
