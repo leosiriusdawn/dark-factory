@@ -1,0 +1,372 @@
+"""`orchestrator verify-cache observe-run`: the observed pass, one a day, with an unobserved re-run of what
+failed under observation (plans/verify-result-cache-prd-a7-per-test.md leaf O6b, task 13323).
+
+The command is driven through its public coroutine with fakes at every process boundary and an
+injected clock. Fixtures are module-local: a test file never imports from another test file.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+import yaml
+
+from orchestrator.config import ModuleConfig, OrchestratorConfig, load_config
+from orchestrator.offline_lane_records import EndedBy
+from orchestrator.verify import FailureKind, PytestFailure, parse_pytest_failures
+from orchestrator.verify_cache import observed_pass
+from orchestrator.verify_cache.audit_run import ModuleRun
+from orchestrator.verify_cache.observation_store import (
+    OBSERVED_PASS_PREFIX,
+    CpuTimes,
+    ObservationStore,
+    Observed,
+    PassRecord,
+    ShimBuilt,
+    ShimNotBuilt,
+    StoreMissing,
+    Unusable,
+    Usable,
+    usability,
+)
+from orchestrator.verify_cache.observation_store import TestRef as Ref
+from orchestrator.verify_cache.observed_pass import (
+    EXIT_COULD_NOT_RUN,
+    ObservedPassInputs,
+    ObservedPassSeams,
+    RerunResult,
+    observe_run,
+)
+
+_START = datetime(2026, 12, 11, 4, 0, tzinfo=UTC)
+_EVERY_HOURS = 24.0
+_MODULES = ('alpha', 'beta', 'tests/scripts')
+_HEAD = 'e' * 40
+_LANE_BOUND_SECS = 28800.0
+_MODULE_LIMIT_SECS = 600.0
+
+
+def _config(root: Path, *, lane_bound: float = _LANE_BOUND_SECS, module_limits: dict[str, float] | None = None) -> OrchestratorConfig:
+    """A project at *root* with placeholder modules alpha, beta and tests/scripts, loaded from its own yaml."""
+    root.mkdir(parents=True, exist_ok=True)
+    config_path = root / 'dark-factory-orchestrator.yaml'
+    config_path.write_text(yaml.safe_dump({
+        'project_root': str(root),
+        'verify_command_timeout_secs': _MODULE_LIMIT_SECS,
+        'verify_env': {'OBSERVED_SHARED': 'top'},
+        'git': {'offline_lane_run_timeout_secs': lane_bound},
+    }))
+    for prefix in _MODULES:
+        directory = root / prefix
+        directory.mkdir(parents=True, exist_ok=True)
+        declared: dict[str, object] = {'test_command': 'false  # placeholder: the fake leg runner never runs it'}
+        if module_limits and prefix in module_limits:
+            declared['verify_command_timeout_secs'] = module_limits[prefix]
+        (directory / 'orchestrator.yaml').write_text(yaml.safe_dump(declared))
+    return load_config(config_path)
+
+
+class _Clock:
+    """The command's clock, moved only by the test and by the fakes."""
+
+    def __init__(self, now: datetime) -> None:
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += timedelta(seconds=seconds)
+
+
+@dataclass(frozen=True)
+class _Leg:
+    """How one scripted observed leg goes."""
+
+    rc: int = 0
+    ended: EndedBy = EndedBy.EXIT
+    failures: tuple[str, ...] = ()
+    observe: bool = True
+    seconds: float = 60.0
+
+
+@dataclass(frozen=True)
+class _LegCall:
+    module: str
+    env: dict[str, str]
+    timeout: float
+    log_dir: Path
+
+
+@dataclass
+class _Legs:
+    """The fake observed-leg runner: records each call, advances the clock, leaves an observation file when scripted to."""
+
+    clock: _Clock
+    script: dict[str, _Leg] = field(default_factory=dict)
+    calls: list[_LegCall] = field(default_factory=list)
+    on_call: Callable[[_LegCall], None] | None = None
+
+    async def __call__(self, mc: ModuleConfig, env: dict[str, str], timeout: float, log_dir: Path) -> ModuleRun:
+        call = _LegCall(mc.prefix, dict(env), timeout, log_dir)
+        self.calls.append(call)
+        leg = self.script.get(mc.prefix, _Leg())
+        self.clock.advance(leg.seconds)
+        observe_dir = Path(env[observed_pass.OBSERVE_DIR_ENV])
+        if leg.observe:
+            (observe_dir / 'observations-gw0.jsonl').write_text('{}\n')
+        if self.on_call is not None:
+            self.on_call(call)
+        failures = tuple(PytestFailure(FailureKind.FAILED, test, 'AssertionError') for test in leg.failures)
+        return ModuleRun(
+            mc.prefix, leg.rc, leg.ended, failures, log_dir / f'{mc.prefix.replace("/", "--")}.log',
+            cpu=CpuTimes(1.0, 0.5),
+        )
+
+    @property
+    def modules(self) -> list[str]:
+        return [call.module for call in self.calls]
+
+
+@dataclass
+class _Provision:
+    clock: _Clock
+    result: bool = True
+    seconds: float = 120.0
+    calls: int = 0
+
+    async def __call__(self) -> bool:
+        self.calls += 1
+        self.clock.advance(self.seconds)
+        return self.result
+
+
+@dataclass
+class _Shim:
+    result: Callable[[Path], ShimBuilt | ShimNotBuilt] = lambda directory: ShimBuilt(directory / 'shim.so')
+    calls: list[Path] = field(default_factory=list)
+
+    def __call__(self, directory: Path) -> ShimBuilt | ShimNotBuilt:
+        self.calls.append(directory)
+        return self.result(directory)
+
+
+@dataclass(frozen=True)
+class _RerunCall:
+    refs: tuple[Ref, ...]
+    limit: float
+    log_dir: Path
+
+
+@dataclass
+class _Rerun:
+    """The fake unobserved re-run: records each call and returns what the test scripted."""
+
+    respond: Callable[[Sequence[Ref]], RerunResult] = lambda refs: RerunResult((), ())
+    calls: list[_RerunCall] = field(default_factory=list)
+
+    async def __call__(self, refs: Sequence[Ref], limit: float, log_dir: Path) -> RerunResult:
+        self.calls.append(_RerunCall(tuple(refs), limit, log_dir))
+        return self.respond(refs)
+
+
+class _Harness:
+    """One project, its store and the fakes, kept across calls so a test can run several passes."""
+
+    def __init__(self, tmp_path: Path, config: OrchestratorConfig | None = None) -> None:
+        self.tree = tmp_path / 'tree'
+        self.config = config if config is not None else _config(self.tree)
+        self.store: ObservationStore | StoreMissing = ObservationStore(tmp_path / 'store')
+        self.clock = _Clock(_START)
+        self.legs = _Legs(self.clock)
+        self.provision = _Provision(self.clock)
+        self.shim = _Shim()
+        self.rerun = _Rerun()
+
+    @property
+    def root(self) -> Path:
+        assert isinstance(self.store, ObservationStore)
+        return self.store.root
+
+    def run(self) -> int:
+        inputs = ObservedPassInputs(self.tree, self.config, self.store, _EVERY_HOURS)
+        seams = ObservedPassSeams(
+            clock=self.clock, head=lambda: _HEAD, provision=self.provision, build_shim=self.shim,
+            run_leg=self.legs, rerun=self.rerun,
+        )
+        return asyncio.run(observe_run(inputs, seams))
+
+    def records(self) -> tuple[PassRecord, ...]:
+        assert isinstance(self.store, ObservationStore)
+        return self.store.records()
+
+    def pass_dirs(self) -> list[Path]:
+        if not self.root.is_dir():
+            return []
+        return sorted(path for path in self.root.iterdir() if path.name.startswith(OBSERVED_PASS_PREFIX))
+
+
+@pytest.fixture
+def harness(tmp_path: Path) -> _Harness:
+    return _Harness(tmp_path)
+
+
+def _out(capsys: pytest.CaptureFixture[str]) -> str:
+    """The command's stdout, checked to name no failure the lane's parser could read."""
+    out = capsys.readouterr().out
+    assert parse_pytest_failures(out) == ()
+    for line in out.splitlines():
+        assert line.startswith('# ')
+    return out
+
+
+class TestAFirstPass:
+    def test_an_empty_store_runs_every_module_once_and_writes_a_usable_observed_record(
+        self, harness: _Harness, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        assert harness.run() == 0
+        assert harness.legs.modules == list(_MODULES)
+        [record] = harness.records()
+        assert record.observed is Observed.YES
+        assert record.head == _HEAD
+        assert record.started_at == _START
+        assert [module.module for module in record.modules] == list(_MODULES)
+        assert isinstance(usability(record), Usable)
+        out = _out(capsys)
+        [pass_dir] = harness.pass_dirs()
+        assert str(pass_dir) in out
+        for module in _MODULES:
+            assert module in out
+        assert 'not run: none' in out
+        assert 'failed only under observation: 0' in out
+
+
+class TestDue:
+    def test_a_usable_pass_inside_the_interval_makes_the_next_call_say_when_it_is_due_and_do_nothing(
+        self, harness: _Harness, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        assert harness.run() == 0
+        capsys.readouterr()
+        dirs = list(harness.root.iterdir())
+        harness.clock.now = _START + timedelta(hours=23)
+
+        assert harness.run() == 0
+
+        out = _out(capsys)
+        [line] = out.splitlines()
+        assert 'not due' in line
+        assert (_START + timedelta(hours=_EVERY_HOURS)).isoformat() in line
+        assert harness.provision.calls == 1
+        assert len(harness.shim.calls) == 1
+        assert len(harness.legs.calls) == len(_MODULES)
+        assert list(harness.root.iterdir()) == dirs
+
+    def test_a_pass_whose_modules_mostly_time_out_is_unusable_and_the_next_call_runs_again(
+        self, harness: _Harness, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        timed_out = _Leg(rc=-9, ended=EndedBy.TIMEOUT, observe=False)
+        harness.legs.script = {'alpha': timed_out, 'beta': timed_out}
+
+        assert harness.run() != 0
+
+        [record] = harness.records()
+        verdict = usability(record)
+        assert isinstance(verdict, Unusable)
+        out = _out(capsys)
+        assert 'alpha' in out
+        assert 'timeout' in out
+        harness.legs.script = {}
+        harness.clock.now = _START + timedelta(hours=1)
+        assert harness.run() == 0
+        assert len(harness.records()) == 2
+
+
+class TestRetryBound:
+    def test_a_killed_pass_leaves_a_marker_and_the_next_call_runs(self, harness: _Harness) -> None:
+        assert isinstance(harness.store, ObservationStore)
+        harness.store.start_observed_pass(_START - timedelta(hours=2))
+        assert harness.run() == 0
+        assert harness.legs.modules == list(_MODULES)
+
+    def test_two_starts_inside_the_interval_without_a_usable_pass_reach_the_bound(
+        self, harness: _Harness, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        assert isinstance(harness.store, ObservationStore)
+        older = _START - timedelta(hours=5)
+        harness.store.start_observed_pass(older)
+        harness.store.start_observed_pass(_START - timedelta(hours=1))
+
+        assert harness.run() == EXIT_COULD_NOT_RUN
+
+        out = _out(capsys)
+        assert 'bound' in out
+        assert (older + timedelta(hours=_EVERY_HOURS)).isoformat() in out
+        assert harness.provision.calls == 0
+        assert harness.legs.calls == []
+
+        harness.clock.now = older + timedelta(hours=_EVERY_HOURS, seconds=1)
+        assert harness.run() == 0
+        assert harness.legs.modules == list(_MODULES)
+
+
+def _no_leg_ran(harness: _Harness) -> None:
+    assert harness.legs.calls == []
+
+
+class TestCouldNotRun:
+    def test_a_missing_store(self, harness: _Harness, capsys: pytest.CaptureFixture[str]) -> None:
+        harness.store = StoreMissing('no main checkout for /lane')
+        assert harness.run() == EXIT_COULD_NOT_RUN
+        assert 'no main checkout for /lane' in _out(capsys)
+        assert harness.provision.calls == 0
+        _no_leg_ran(harness)
+
+    def test_a_malformed_pass_record(self, harness: _Harness, capsys: pytest.CaptureFixture[str]) -> None:
+        assert isinstance(harness.store, ObservationStore)
+        run_dir = harness.store.new_run_directory(_START - timedelta(days=1))
+        bad = run_dir / 'pass.json'
+        bad.write_text('{"format": 2}')
+        assert harness.run() == EXIT_COULD_NOT_RUN
+        assert str(bad) in _out(capsys)
+        assert harness.provision.calls == 0
+        _no_leg_ran(harness)
+
+    def test_a_failed_provision_leaves_no_started_pass(self, harness: _Harness, capsys: pytest.CaptureFixture[str]) -> None:
+        harness.provision.result = False
+        assert harness.run() == EXIT_COULD_NOT_RUN
+        _out(capsys)
+        assert harness.pass_dirs() == []
+        _no_leg_ran(harness)
+
+    def test_a_store_root_that_is_a_file_is_found_before_any_leg(
+        self, tmp_path: Path, harness: _Harness, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        blocked = tmp_path / 'blocked'
+        blocked.write_text('a file where the store root should be\n')
+        harness.store = ObservationStore(blocked)
+        assert harness.run() == EXIT_COULD_NOT_RUN
+        assert str(blocked) in _out(capsys)
+        _no_leg_ran(harness)
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason='root writes into a read-only directory')
+    def test_a_record_that_cannot_be_written_names_the_store(
+        self, harness: _Harness, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        def lock_the_pass_directory(call: _LegCall) -> None:
+            if call.module == _MODULES[-1]:
+                call.log_dir.parent.parent.chmod(0o555)
+
+        harness.legs.on_call = lock_the_pass_directory
+        try:
+            assert harness.run() == EXIT_COULD_NOT_RUN
+        finally:
+            for pass_dir in harness.pass_dirs():
+                pass_dir.chmod(0o755)
+        assert str(harness.root) in _out(capsys)
+        assert harness.records() == ()
