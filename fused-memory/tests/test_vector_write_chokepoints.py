@@ -1,4 +1,11 @@
-"""Every direct vector write checks its width before the SET (task 6800, PRD C2 write chokepoints)."""
+"""Every direct vector write checks its width before the SET (task 6800, PRD C2 write chokepoints).
+
+The static vecf32 scan sees only the SET clauses in fused-memory's own source.
+graphiti_core-mediated vector writes (GraphitiBackend.add_episode, and
+update_edge's fact ``edge.save``) are gated by
+``GraphitiBackend._require_width(..., Access.WRITE)`` instead, and those gates are
+pinned behaviourally in ``tests/test_backend_width_guard.py::TestGraphitiBackendGates``.
+"""
 
 from __future__ import annotations
 

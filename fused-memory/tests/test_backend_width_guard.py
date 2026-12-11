@@ -10,6 +10,7 @@ its injected Qdrant client. A container is put in scope by a test-local
 from __future__ import annotations
 
 import logging
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -122,6 +123,10 @@ _EDGE_ROW = {
 }
 
 
+# graphiti's get_by_uuid READ projects ``fact_embedding: NULL``; only an assignment or vecf32 is a vector write.
+_FACT_EMBEDDING_WRITE = re.compile(r'fact_embedding\s*=|vecf32\(')
+
+
 class TestGraphitiBackendGates:
     @pytest.fixture
     def config(self, mock_config) -> FusedMemoryConfig:
@@ -203,7 +208,7 @@ class TestGraphitiBackendGates:
         _assert_mismatch(refused.value, family=ContainerFamily.GRAPH, container=SCOPED_GRAPH, configured=NARROW)
         graphiti.client.embedder.create.assert_not_awaited()
         issued = [extract_cypher(c) for c in edge_graph.query.call_args_list + edge_graph.ro_query.call_args_list]
-        assert not [cypher for cypher in issued if 'fact_embedding' in cypher or 'vecf32' in cypher]
+        assert not [cypher for cypher in issued if _FACT_EMBEDDING_WRITE.search(cypher)]
 
     @pytest.mark.asyncio
     async def test_an_invalid_at_only_update_on_the_same_graph_is_not_gated(self, over_mismatched_graph):

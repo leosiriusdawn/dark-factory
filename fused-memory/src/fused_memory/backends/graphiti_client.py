@@ -2218,7 +2218,8 @@ class GraphitiBackend:
         be provided; each dimension has its own write:
 
         - ``fact`` replaces the fact text through graphiti's full-map
-          ``edge.save`` with a regenerated embedding.
+          ``edge.save`` with a regenerated embedding; the fact write is
+          width-gated like every Graphiti vector write.
         - ``invalid_at`` / ``clear_invalid_at`` is one targeted
           ``SET e.invalid_at`` write that touches no other property;
           ``clear_invalid_at`` wins when both are given.
@@ -2240,6 +2241,7 @@ class GraphitiBackend:
         driver = self._driver_for(group_id)
         edge = await EntityEdge.get_by_uuid(driver, edge_uuid)
         if fact is not None:
+            await self._require_width(group_id, Access.WRITE)
             edge.fact = fact
             await edge.generate_embedding(self._require_client().embedder)
             await self._timed_write(edge.save(driver), 'update_edge.save')
