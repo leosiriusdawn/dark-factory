@@ -164,7 +164,7 @@ class TestAddedAt:
 
         assert _step(artifacts)['added_at'] == REPLACED_AT.isoformat()
 
-    def test_the_default_clock_is_aware_utc(self):
+    async def test_the_default_clock_is_aware_utc(self):
         offset = plan_tools.utc_now().utcoffset()
 
         assert offset is not None
