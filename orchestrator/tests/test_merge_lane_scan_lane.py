@@ -425,3 +425,174 @@ class TestTheQueue:
         assert scene.where('C2') == 'convicted'
         assert scene.where('B2') == 'convicted'
 
+
+
+# ---------------------------------------------------------------------------
+# Supervision, restart, the main-health probe, reclaim and the unsettled streak (step-7)
+# ---------------------------------------------------------------------------
+
+
+class TestTheMainHealthProbe:
+
+    async def test_row13_the_root_failing_probes_main_for_the_owner(self, make_scene: Callable[..., Scene]) -> None:
+        scene = make_scene({'root': {T: FAIL}, 'tip': {T: FAIL}})
+        verdict = entry_verdict()
+
+        await scene.scanned(verdict)
+
+        assert scene.probes == [(verdict.owner, _RED_RESULT)]
+        assert scene.scan_rows()[-1]['probe'] is True
+
+    async def test_row11_only_the_base_failing_probes_nothing(self, make_scene: Callable[..., Scene]) -> None:
+        scene = make_scene({'base': {T: FAIL}, 'tip': {T: FAIL}})
+
+        await scene.scanned(_stacked())
+
+        assert scene.probes == []
+        assert scene.scan_rows()[-1]['probe'] is False
+
+
+async def _entered(scene: Scene) -> asyncio.Task[Any]:
+    await asyncio.wait_for(scene.runner.entered.wait(), timeout=10)
+    assert scene.runner.running is not None
+    return scene.runner.running
+
+
+class TestSupervision:
+
+    def _abandoned_as(self, scene: Scene, reason: str) -> None:
+        assert {scene.where(rid) for rid in _OWN} == {'alone:scan_fallback'}
+        assert {scene.state.alone_reason(rid).red_set for rid in _OWN} == {'obs1'}  # type: ignore[union-attr]
+        [row] = scene.scan_rows()
+        assert (row['outcome'], row['reason'], row['verdict'], row['trees']) == ('abandoned', reason, None, [])
+        assert scene.wakes == 1
+        assert scene.state.open_scans() == ()
+
+    async def test_row28_a_runner_that_raises_abandons_the_scan(self, make_scene: Callable[..., Scene]) -> None:
+        scene = make_scene({'tip': {T: FAIL}, 'B2': {T: FAIL}})
+        scene.runner.die = RuntimeError('scan worktree exploded')
+
+        await scene.scanned(entry_verdict())
+
+        self._abandoned_as(scene, 'died')
+
+    async def test_row28_a_runner_cancelled_from_outside_abandons_the_scan(
+        self, make_scene: Callable[..., Scene],
+    ) -> None:
+        scene = make_scene({'tip': {T: FAIL}, 'B2': {T: FAIL}})
+        scene.runner.hold = asyncio.Event()
+        scene.queue.note_verdict(entry_verdict())
+
+        (await _entered(scene)).cancel()
+        await scene.wakes_reach(1)
+
+        self._abandoned_as(scene, 'cancelled')
+
+    async def test_row28_a_scan_past_its_deadline_is_cancelled_and_abandoned(
+        self, make_scene: Callable[..., Scene],
+    ) -> None:
+        scene = make_scene({'tip': {T: FAIL}, 'B2': {T: FAIL}}, scan_tree_budget_secs=100.0)
+        scene.runner.hold = asyncio.Event()
+        scene.queue.note_verdict(entry_verdict())
+        run = await _entered(scene)
+
+        scene.clock.expire_deadline()
+        await scene.wakes_reach(1)
+
+        assert run.cancelled()
+        assert scene.clock.deadlines == [100.0 * 2 * 6]
+        self._abandoned_as(scene, 'overran')
+
+
+class TestRestart:
+
+    async def test_s3_a_stop_leaves_the_scan_open_and_a_restart_runs_it_once(
+        self, make_scene: Callable[..., Scene], tmp_path: Path,
+    ) -> None:
+        answer = ByTree({'root': {T: FAIL}, 'tip': {T: FAIL}})
+        scene = make_scene(answer)
+        scene.runner.hold = asyncio.Event()
+        scene.queue.note_verdict(entry_verdict())
+        run = await _entered(scene)
+
+        await scene.queue.stop()
+
+        assert run.cancelled()
+        assert [s.observation_id for s in scene.state.open_scans()] == ['obs1']
+        assert all(scene.state.in_scan(rid) for rid in _OWN)
+        assert scene.scan_rows() == []
+
+        rebuilt = BatchState(
+            store=scene.store, escalations=escalation_port(scene.escalations), settings=scene.settings,
+            now=lambda: _NOW,
+        )
+        assert rebuilt.rebuild(set(_OWN)).ok
+        runner = TreeScanRunner(answer)
+        restarted = scene.make_queue(rebuilt, runner)
+        restarted.start()
+        try:
+            await scene.wakes_reach(1)
+        finally:
+            await restarted.stop()
+
+        assert runner.calls == ['reclaim', 'run:obs1']
+        assert [row['outcome'] for row in scene.scan_rows()] == ['applied']
+        assert rebuilt.open_scans() == ()
+        assert scene.probes == []
+
+
+class TestReclaim:
+
+    async def test_reclaim_runs_once_per_start_before_the_first_run(self, make_scene: Callable[..., Scene]) -> None:
+        scene = make_scene({'tip': {T: FAIL}, 'B2': {T: FAIL}, 'C2': {T: FAIL}})
+        await asyncio.sleep(0)
+        assert scene.runner.calls == ['reclaim']
+
+        await scene.scanned(entry_verdict(observation_id='obs1'))
+        await scene.scanned(entry_verdict(('C1', 'C2'), observation_id='obs2'))
+
+        assert scene.runner.calls == ['reclaim', 'run:obs1', 'run:obs2']
+
+
+def _streak_answer(name: str, files: frozenset[str] | None, checks: tuple[Check, ...]) -> TreeAnswer:
+    """The tip fails every check; a member whose id starts with k fails it alone, others pass."""
+    fails = name == 'tip' or name.startswith('k')
+    return TreeAnswer(statuses={c: FAIL if fails else PASS for c in checks})
+
+
+class TestTheUnsettledStreak:
+
+    async def _scans(self, scene: Scene, first: int, count: int, *, culprit: bool = False) -> None:
+        for i in range(first, first + count):
+            own = (f'k{i}' if culprit else f'a{i}', f'b{i}')
+            await scene.scanned(entry_verdict(own, observation_id=f'obs{i}'))
+
+    def _l1s(self, scene: Scene) -> list[Any]:
+        return [e for e in scene.escalations.filed if e.level == 1]
+
+    async def test_twenty_unsettled_scans_in_a_row_file_one_l1(self, make_scene: Callable[..., Scene]) -> None:
+        scene = make_scene(_streak_answer)
+
+        await self._scans(scene, 0, 19)
+        assert self._l1s(scene) == []
+        await self._scans(scene, 19, 6)
+
+        [l1] = self._l1s(scene)
+        assert (l1.category, l1.level) == ('infra_issue', 1)
+
+    async def test_a_scan_that_convicts_resets_the_streak(self, make_scene: Callable[..., Scene]) -> None:
+        scene = make_scene(_streak_answer)
+
+        await self._scans(scene, 0, 19)
+        await self._scans(scene, 19, 1, culprit=True)
+        await self._scans(scene, 20, 19)
+
+        assert self._l1s(scene) == []
+
+    async def test_abandoned_scans_count_as_unsettled(self, make_scene: Callable[..., Scene]) -> None:
+        scene = make_scene(_streak_answer)
+        scene.runner.die = RuntimeError('boom')
+
+        await self._scans(scene, 0, 20)
+
+        assert len(self._l1s(scene)) == 1
