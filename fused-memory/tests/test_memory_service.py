@@ -551,6 +551,13 @@ class TestAddMemory:
                 'empty_result: mem0 add returned zero memory_ids',
                 id='zero_ids',
             ),
+            pytest.param(
+                {'side_effect': RuntimeError()},
+                [],
+                {SourceStore.mem0: 'RuntimeError'},
+                'RuntimeError',
+                id='raised_without_message',
+            ),
         ],
     )
     async def test_stores_written_and_journal_stores_reflect_mem0_outcome(
@@ -589,6 +596,9 @@ class TestAddMemory:
         assert journal_kwargs['result_summary']['store_errors'] == {
             s.value: t for s, t in expected_store_errors.items()
         }
+        assert mock_journal.resolve_mem0_intent.await_args.kwargs.get(
+            'reason'
+        ) == expected_store_errors.get(SourceStore.mem0)
         assert result.message == render_add_memory_message(
             stores_written=expected_stores, store_errors=expected_store_errors
         )
@@ -916,6 +926,12 @@ class TestAddSystemRecord:
                 },
                 id='zero_ids',
             ),
+            pytest.param(
+                {'side_effect': RuntimeError()},
+                [],
+                {SourceStore.mem0: 'RuntimeError'},
+                id='raised_without_message',
+            ),
         ],
     )
     async def test_stores_written_and_journal_stores_reflect_mem0_outcome(
@@ -941,6 +957,8 @@ class TestAddSystemRecord:
         assert result.stores_written == expected_stores
         journal_kwargs = mock_journal.log_write_op.call_args[1]
         assert journal_kwargs['result_summary']['stores'] == expected_store_values
+        assert journal_kwargs['success'] is (SourceStore.mem0 not in expected_store_errors)
+        assert journal_kwargs['error'] == expected_store_errors.get(SourceStore.mem0)
         assert result.store_errors == expected_store_errors
         assert journal_kwargs['result_summary']['store_errors'] == {
             s.value: t for s, t in expected_store_errors.items()
