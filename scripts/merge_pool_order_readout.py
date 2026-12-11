@@ -15,6 +15,7 @@ query is a timestamp-bounded read of the pick rows.
 from __future__ import annotations
 
 import math
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -104,15 +105,25 @@ def _conflict_pairs(payload: Mapping[str, object]) -> frozenset[frozenset[str]]:
     )
 
 
+def _pickable(entry: object, halted_lanes: list[object]) -> bool:
+    """Mirrors orchestrator/src/orchestrator/merge_lane/intake_buffers.py::MergeIntake._pickable."""
+    return isinstance(entry, Mapping) and entry.get('reserved') is not True and entry.get('lane') not in halted_lanes
+
+
 def parse_pick(payload: Mapping[str, object]) -> Pick | None:
     """The pick *payload* records, or None when any listed request lacks a well-typed rank/age_secs."""
     picked = _standing(payload)
-    waiting = [_standing(entry) for entry in _listed(payload, 'waiting')]
+    listed = _listed(payload, 'waiting')
+    waiting = [_standing(entry) for entry in listed]
     if picked is None or None in waiting:
         return None
+    halted_lanes = _listed(payload, 'halted_lanes')
     return Pick(
         picked=picked,
-        candidates=tuple(standing for standing in waiting if standing is not None),
+        candidates=tuple(
+            standing for entry, standing in zip(listed, waiting, strict=True)
+            if standing is not None and _pickable(entry, halted_lanes)
+        ),
         conflicts=_conflict_pairs(payload),
         truncated=_waiting_dropped(payload) > 0,
     )
@@ -122,14 +133,32 @@ def _waiting_dropped(payload: Mapping[str, object]) -> int:
     return _rank(payload.get('waiting_dropped')) or 0
 
 
+def position(pick: Pick) -> int:
+    """The picked request's place among its candidates in the priority pool order (0 = first)."""
+    return sorted((pick.picked, *pick.candidates), key=Standing.pool_key).index(pick.picked)
+
+
+def higher_ranked_waited(pick: Pick) -> bool:
+    """A candidate in the picked request's lane or an earlier one had a smaller rank (lane precedence: D10)."""
+    picked = pick.picked
+    return any(
+        candidate.lane_index() <= picked.lane_index() and candidate.rank < picked.rank
+        for candidate in pick.candidates
+    )
+
+
 def replay(payloads: Iterable[Mapping[str, object]]) -> Readout:
-    picks = skipped = 0
-    for payload in payloads:
-        if parse_pick(payload) is None:
-            skipped += 1
-        else:
-            picks += 1
-    return Readout(picks=picks, skipped=skipped)
+    rows = list(payloads)
+    picks = [pick for pick in map(parse_pick, rows) if pick is not None]
+    return Readout(
+        picks=len(picks),
+        skipped=len(rows) - len(picks),
+        with_others_waiting=sum(1 for pick in picks if pick.candidates),
+        truncated=sum(1 for pick in picks if pick.truncated),
+        differ=sum(1 for pick in picks if position(pick) > 0),
+        higher_ranked_waited=sum(1 for pick in picks if higher_ranked_waited(pick)),
+        positions=tuple(sorted(Counter(map(position, picks)).items())),
+    )
 
 
 def render(readout: Readout, *, window: tuple[datetime, datetime], source: str) -> str:
