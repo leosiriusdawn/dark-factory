@@ -17,6 +17,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import pytest_asyncio
 from _merge_lane_fakes import FakeVerifier
 from _orch_helpers import make_placeholder_future
 from shared.merge_evidence import Check, CheckKind
@@ -82,7 +83,7 @@ class _Scene:
         return self.dry_runs.background_tasks | self.probes.background_tasks
 
 
-@pytest.fixture
+@pytest_asyncio.fixture
 async def scene(tmp_path: Path) -> AsyncIterator[_Scene]:
     built = _Scene(tmp_path)
     yield built

@@ -6,7 +6,10 @@ failure earn?  The arms run in a fixed order -- flock-worktree contention,
 the unscoped type-check gate, persistent ENOSPC, persistent infra-transient,
 a pre-existing main-HEAD break, and finally the task-fault outcome with its
 failing-id, merge-skew, timeout loop-breaker, dry-run and deferred main-health
-enrichments.  The caller,
+enrichments.  An entry that carries other requests (a red batch's owner)
+spawns no dry run and no main-health probe: the culprit scan decides who
+broke it (plans/merge-pool-batches-prd.md 6.4). :func:`conviction_outcome`
+is the outcome of a culprit that scan convicts.  The caller,
 ``orchestrator/src/orchestrator/merge_lane/post_merge_verify.py::run_post_merge_verify``,
 has already cleaned up the merge worktree.
 """
@@ -15,14 +18,17 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+from collections.abc import Sequence
 from enum import StrEnum
 from typing import Any
 
 from escalation.models import Escalation
+from shared.merge_evidence import Check, CheckKind
 
 from orchestrator.dry_run_unblock import investigation_in_flight, investigation_task_name
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps
+from orchestrator.merge_lane.culprit_scan import FailureEvidence
 from orchestrator.merge_lane.disposition import (
     MergeFailureDisposition,
     SkewEvidence,
@@ -475,7 +481,9 @@ class RedVerifyContext:
     spawn a no-op and runs the main-health probe synchronously.
     *merge_base_sha* and *main_sha* are the dispatch-time base facts; both
     must be set for merge-skew attribution to run.  *origin_is_local* records
-    (but never steers by) where the verify ran (task 2565).
+    (but never steers by) where the verify ran (task 2565).  *own_members*
+    counts the requests the verified entry carries as its own; an owner of
+    two or more is investigated by the culprit scan, not here.
     """
 
     git_ops: GitOps
@@ -490,6 +498,12 @@ class RedVerifyContext:
     merge_base_sha: str | None
     main_sha: str | None
     origin_is_local: bool
+    own_members: int = 1
+
+    @property
+    def investigates_owner(self) -> bool:
+        """Whether this red earns its owner a dry run and a main-health probe: a red single does."""
+        return self.own_members < 2
 
     def bump_timeouts(self, exhausted_message: str) -> None:
         """Count one more consecutive timeout; warn *exhausted_message* once the budget is spent."""
@@ -499,6 +513,8 @@ class RedVerifyContext:
             logger.warning(exhausted_message, self.req.task_id, new_count)
 
     def spawn_dry_run(self, reason: str, detail: str) -> None:
+        if not self.investigates_owner:
+            return
         spawn_merge_verify_dry_run(
             self.dry_run_handles, self.req, reason, detail,
             event_store=self.event_store, verifier=self.verifier,
@@ -569,7 +585,7 @@ async def red_verify_outcome(verify: VerifyResult, ctx: RedVerifyContext) -> Mer
     # host lease — for its full duration (task 2564, the reify 5067 stall).
     # The task-fault outcome spawns it as a detached background task instead.
     # SYNCHRONOUS mode (handles is None): unchanged behaviour from before 2564.
-    if ctx.main_health_probe_handles is None:
+    if ctx.main_health_probe_handles is None and ctx.investigates_owner:
         main_health_outcome = await classify_main_health_red(
             ctx.git_ops, ctx.req, verify, ctx.event_store,
             escalation_queue=ctx.escalation_queue,
@@ -643,7 +659,7 @@ async def _task_fault_outcome(verify: VerifyResult, ctx: RedVerifyContext) -> Me
     # mode).  Only a probe actually in flight annotates the reason as pending
     # reclassification (task 2564 amendment), so a steward can tell "still
     # being classified off-path" apart from a confirmed fault.
-    probe_pending = spawn_main_health_probe(
+    probe_pending = ctx.investigates_owner and spawn_main_health_probe(
         ctx.main_health_probe_handles, ctx.git_ops, ctx.req, verify,
         escalation_queue=ctx.escalation_queue, event_store=ctx.event_store,
         origin_is_local=ctx.origin_is_local,
@@ -657,6 +673,34 @@ async def _task_fault_outcome(verify: VerifyResult, ctx: RedVerifyContext) -> Me
         disposition=disposition,
         failure_diagnostic=failure_diagnostic,
         skew_evidence=skew_evidence,
+        block_category=MergeBlockCategory.POST_MERGE_VERIFY,
+    )
+
+
+def _check_label(check: Check) -> str:
+    if check.kind is CheckKind.TEST:
+        return check.test_id or ''
+    return f'{check.module} {check.kind.value}'
+
+
+def conviction_outcome(evidence: FailureEvidence, checks: Sequence[Check]) -> MergeOutcome:
+    """A culprit scan's conviction, in the shape a red single's task-fault outcome has.
+
+    The category, cause hint and report are those of the request's own tree's
+    first failing run, so the merge-thrash ladder keys it as it keys a red single.
+    """
+    labels = ', '.join(_check_label(check) for check in checks)
+    reason = (
+        f'Post-merge verification failed: a culprit scan of a red batch ran {labels} on main with this '
+        f'request alone, and it failed twice where main and the batch base passed. '
+        f'[category: {evidence.category}]'
+    )
+    if evidence.report:
+        reason = f'{reason}\n\n{evidence.report}'
+    return MergeOutcome(
+        'blocked', reason=reason,
+        failure_category=evidence.category,
+        failure_cause_hint=evidence.cause_hint or '',
         block_category=MergeBlockCategory.POST_MERGE_VERIFY,
     )
 
