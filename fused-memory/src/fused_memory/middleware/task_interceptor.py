@@ -51,6 +51,7 @@ from fused_memory.backends.defect_records import (
     DefectWriteRefused,
     require_creation_floor,
 )
+from fused_memory.backends.landed_files_index import LandedFilesQuery, LandedFilesResult
 from fused_memory.backends.metadata_lookup import DEFAULT_LOOKUP_LIMIT
 from fused_memory.backends.sqlite_task_backend import task_timestamp_now
 from fused_memory.backends.task_backend_errors import (
@@ -7183,6 +7184,13 @@ class TaskInterceptor:
         """Pure read of the backend's task facts; no events, no journal entry."""
         tm = await self._ensure_taskmaster()
         return await tm.get_task_facts(ids, project_root)
+
+    async def find_tasks_by_landed_files(
+        self, project_root: str, query: LandedFilesQuery,
+    ) -> LandedFilesResult:
+        """Pure read of the backend's landed-files index (PRD C5); no events, no journal entry."""
+        tm = await self._ensure_taskmaster()
+        return await tm.find_tasks_by_landed_files(project_root, query)
 
     async def get_statuses_fresh(
         self,

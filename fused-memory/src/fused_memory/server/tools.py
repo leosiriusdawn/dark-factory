@@ -38,6 +38,10 @@ from fused_memory.backends.defect_records import (
     parse_outcome_wire,
 )
 from fused_memory.backends.graphiti_client import NodeNotFoundError
+from fused_memory.backends.landed_files_index import (
+    DEFAULT_LANDED_FILES_LIMIT,
+    parse_landed_files_query,
+)
 from fused_memory.backends.mem0_client import (
     _FUSED_MEMORY_OWNED_METADATA_KEYS,
     MEM0_MANAGED_METADATA_KEYS,
@@ -11003,6 +11007,73 @@ def create_mcp_server(
             },
         )
         return response
+
+    @mcp.tool()
+    @mcp_tool_errors()
+    async def find_tasks_by_landed_files(
+        paths: list[str],
+        project_root: str,
+        since: str | None = None,
+        exclude_task_ids: list[str | int] | None = None,
+        limit: int = DEFAULT_LANDED_FILES_LIMIT,
+        caller_agent_id: str | None = None,
+        caller_task_id: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """The tasks whose merges landed on *paths*, ranked (plans/fused-recall-relations-and-routes-prd.md C5).
+
+        A task landed on a path when it was closed done with a ``merged``
+        completion record and the merge's diff against its first parent touched
+        the path; a rename counts as the old path removed and the new path
+        added. ``found_on_main`` closes are never indexed. Each matched path
+        weighs 1 / (the number of tasks that landed on it since ``since``), and
+        a task scores the sum over its matched paths, so a file many tasks
+        touched says little. The ranking is computed here; do not re-rank.
+
+        Args:
+            paths: Repo-relative file paths (required); duplicates collapse; at most
+                200 distinct non-empty paths.
+            project_root: Absolute path to project root.
+            since: Optional ISO-8601 instant with a UTC offset; only landings at or
+                after it count, in the scores too. Omit for no lower bound.
+            exclude_task_ids: Task ids to leave out of ``tasks`` (they still count
+                in each path's weight).
+            limit: Tasks to return, >= 1; values above 100 are clamped to 100
+                (default 20).
+            caller_agent_id: Who is ASKING — attribution only, never used to filter
+            caller_task_id: Which task is asking — attribution only, never used to filter
+
+        Returns:
+            {'indexed_through', 'unindexed_merged_tasks', 'tasks', 'omitted'}.
+            ``tasks`` entries carry task_id, title, status, commit (full SHA),
+            landed_at, matched_paths and score, best first; ``omitted`` counts the
+            ranked tasks past ``limit``. ``indexed_through`` null means nothing was
+            ever recorded, and ``unindexed_merged_tasks`` counts merged done tasks
+            with no rows yet; both differ from "nothing landed on these files", so
+            show them. Invalid input answers a ValidationError before any read.
+        """
+        agent_id, session_id = _resolve_identity(None, None, ctx)
+        try:
+            query = parse_landed_files_query(
+                paths=paths, since=since, exclude_task_ids=exclude_task_ids, limit=limit,
+            )
+        except ValueError as e:
+            return {'error': str(e), 'error_type': 'ValidationError'}
+        normalized = _normalize_project_root(project_root)
+        if isinstance(normalized, dict):
+            return normalized
+        reply = await task_interceptor.find_tasks_by_landed_files(normalized, query)
+        await _log_read(
+            operation='find_tasks_by_landed_files',
+            project_id=resolve_project_id(normalized),
+            agent_id=agent_id,
+            session_id=session_id,
+            params=caller_params(caller_agent_id=caller_agent_id, caller_task_id=caller_task_id),
+            result_summary={
+                'paths': len(query.paths), 'returned': len(reply['tasks']), 'omitted': reply['omitted'],
+            },
+        )
+        return dict(reply)
 
     async def _defect_write_reply(
         project_root: str,
