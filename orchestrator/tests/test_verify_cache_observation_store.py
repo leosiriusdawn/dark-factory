@@ -38,13 +38,15 @@ from orchestrator.verify_cache.observation_store import (
     ShimBuilt,
     ShimNotBuilt,
     StoreMissing,
-    TestRef as Ref,
     Unusable,
     Usable,
     observation_dir,
     open_run_directory,
     store_of,
     usability,
+)
+from orchestrator.verify_cache.observation_store import (
+    TestRef as Ref,
 )
 
 pytestmark = pytest.mark.medium
@@ -333,6 +335,7 @@ class TestRecordPass:
         assert not run.path.exists()
 
 
+_SHIM = ShimBuilt(Path('/store/observed-x/shim/df_child_trace_shim.so'))
 _ALPHA = ModulePass('alpha', CpuTimes(2.0, 0.5), EndedBy.EXIT, True)
 _BETA = ModulePass('beta', CpuTimes(1.0, 0.25), EndedBy.EXIT, True)
 _SCRIPTS = ModulePass('tests/scripts', CpuTimes(0.5, 0.125), EndedBy.TIMEOUT, False)
@@ -340,7 +343,7 @@ _SCRIPTS = ModulePass('tests/scripts', CpuTimes(0.5, 0.125), EndedBy.TIMEOUT, Fa
 
 def _observation(
     *,
-    shim: ShimBuilt | ShimNotBuilt = ShimBuilt(Path('/store/observed-x/shim/df_child_trace_shim.so')),
+    shim: ShimBuilt | ShimNotBuilt = _SHIM,
     not_run: tuple[ModuleNotRun, ...] = (),
     left_observations: frozenset[str] = frozenset({'alpha', 'beta'}),
     second: SecondRun | None = None,
@@ -358,9 +361,15 @@ def _observation(
 
 
 def _observed(
-    modules: tuple[ModulePass, ...] = (_ALPHA, _BETA, _SCRIPTS), started_at: datetime = _STARTED, **observation: object,
+    modules: tuple[ModulePass, ...] = (_ALPHA, _BETA, _SCRIPTS),
+    *,
+    shim: ShimBuilt | ShimNotBuilt = _SHIM,
+    not_run: tuple[ModuleNotRun, ...] = (),
+    left_observations: frozenset[str] = frozenset({'alpha', 'beta'}),
+    second: SecondRun | None = None,
 ) -> PassRecord:
-    return PassRecord('c' * 40, Observed.YES, started_at, modules, _observation(**observation))
+    observation = _observation(shim=shim, not_run=not_run, left_observations=left_observations, second=second)
+    return PassRecord('c' * 40, Observed.YES, _STARTED, modules, observation)
 
 
 _SECOND = SecondRun(
