@@ -1,10 +1,12 @@
 """The batch rule's rates, fitted to the lane's rows (plans/merge-pool-batches-prd.md 6.5, row 46)."""
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 from collections.abc import Collection
 from pathlib import Path
+from typing import Any
 
 import pytest
 from _merge_lane_fakes import RecordingEscalations
@@ -202,15 +204,55 @@ _PASS = VerdictFacts(evidence=Evidence.PASS, no_evidence=None, failing=None, dur
 _SETTINGS = MergeEvidenceConfig()
 
 
+def _batch_state(store: Any) -> BatchState:
+    return BatchState(
+        store=store, escalations=escalation_port(RecordingEscalations()), settings=_SETTINGS, now=lambda: _NOW,
+    )
+
+
+class _MemoryEvents:
+    """An events db in memory, read as EventStore reads it.
+
+    The volume tests write hundreds of rows; EventStore commits each durably,
+    at about 25 ms a row, so they write through the real BatchState into this.
+    """
+
+    def __init__(self) -> None:
+        self.events: list[dict[str, Any]] = []
+
+    def emit_checked(self, event_type: EventType, *, data: dict | None = None) -> bool:
+        self.events.append({
+            'id': len(self.events) + 1, 'event_type': event_type.value, 'data': json.loads(json.dumps(data or {})),
+        })
+        return True
+
+    def fetch_newest(self, event_type: EventType) -> dict | None:
+        return next((e for e in reversed(self.events) if e['event_type'] == event_type.value), None)
+
+    def fetch_events_after(self, event_types: Collection[EventType], after_id: int, limit: int) -> list[dict]:
+        wanted = {t.value for t in event_types}
+        return [e for e in self.events if e['event_type'] in wanted and e['id'] > after_id][:limit]
+
+    def fetch_recent_events_by_type(self, event_type: EventType, *, limit: int) -> list[dict]:
+        return [e for e in self.events if e['event_type'] == event_type.value][-limit:]
+
+
+def _landed(state: BatchState, count: int, prefix: str = 'l') -> None:
+    for i in range(count):
+        state.note_outcome(f'{prefix}{i}', landed=True)
+
+
+def _blocked(state: BatchState, count: int) -> None:
+    for i in range(count):
+        state.note_blocked(f'b{i}')
+
+
 class _Rows:
     """An events db and the lane's writers over it."""
 
     def __init__(self, tmp_path: Path) -> None:
         self.store = EventStore(tmp_path / 'events.db', 'run')
-        self.state = BatchState(
-            store=self.store, escalations=escalation_port(RecordingEscalations()),
-            settings=_SETTINGS, now=lambda: _NOW,
-        )
+        self.state = _batch_state(self.store)
 
     def observe(self, facts: VerdictFacts) -> str:
         observation_id = write_merge_observation(
@@ -260,12 +302,10 @@ class _Rows:
         )
 
     def landed(self, count: int, prefix: str = 'l') -> None:
-        for i in range(count):
-            self.state.note_outcome(f'{prefix}{i}', landed=True)
+        _landed(self.state, count, prefix)
 
     def blocked(self, count: int) -> None:
-        for i in range(count):
-            self.state.note_blocked(f'b{i}')
+        _blocked(self.state, count)
 
 
 class _FailingStore:
@@ -331,10 +371,10 @@ class TestRateWindow:
         assert window.rates.n.defect_rate == 3
         assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
 
-    def test_the_window_holds_the_newest_outcomes(self, tmp_path: Path) -> None:
-        rows = _Rows(tmp_path)
-        rows.landed(OUTCOME_ROWS + 10)
-        window = RateWindow(store=rows.store, settings=_SETTINGS)
+    def test_the_window_holds_the_newest_outcomes(self) -> None:
+        store = _MemoryEvents()
+        _landed(_batch_state(store), OUTCOME_ROWS + 10)
+        window = RateWindow(store=store, settings=_SETTINGS)
         window.refresh()
         assert window.rates.n.defect_rate == 600
 
@@ -365,12 +405,13 @@ class TestRateWindow:
         window.refresh()
         assert window.rates.n.defect_rate == 3
 
-    def test_more_rows_than_one_read_reseeds_from_the_newest(self, tmp_path: Path) -> None:
-        rows = _Rows(tmp_path)
-        window = RateWindow(store=rows.store, settings=_SETTINGS)
+    def test_more_rows_than_one_read_reseeds_from_the_newest(self) -> None:
+        store = _MemoryEvents()
+        state = _batch_state(store)
+        window = RateWindow(store=store, settings=_SETTINGS)
         window.refresh()
-        rows.blocked(REFRESH_LIMIT - OUTCOME_ROWS + 100)
-        rows.landed(OUTCOME_ROWS)
+        _blocked(state, REFRESH_LIMIT - OUTCOME_ROWS + 100)
+        _landed(state, OUTCOME_ROWS)
         window.refresh()
         assert window.rates.n.defect_rate == OUTCOME_ROWS
         assert window.rates.defect_rate == pytest.approx((0 + _W * 0.14) / (OUTCOME_ROWS + _W))

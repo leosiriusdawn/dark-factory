@@ -10,10 +10,11 @@ its start toward the rows as trials accumulate.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+import logging
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from statistics import fmean
-from typing import Any, TypeVar
+from typing import Any, Protocol, TypeVar
 
 from shared.merge_evidence import Evidence, MergeEvidenceDecodeError, VerdictFacts
 
@@ -24,18 +25,24 @@ from orchestrator.merge_lane.batch_state import RowChange
 from orchestrator.merge_lane.culprit_scan import MemberVerdict
 from orchestrator.merge_lane.scan_lane import ScanEnd
 
+logger = logging.getLogger('orchestrator.merge_lane')
+
 __all__ = [
     'FALLBACK_ROWS',
     'MIN_TREES',
     'OBSERVATION_ROWS',
     'OUTCOME_ROWS',
     'RATE_EVENT_TYPES',
+    'REFRESH_LIMIT',
     'SCAN_ROWS',
+    'SEED_BATCH_STATE_ROWS',
     'FallbackRow',
     'ObservationRow',
     'OutcomeRow',
     'RateRow',
+    'RateRowStore',
     'RateRows',
+    'RateWindow',
     'ScanRow',
     'fit_rates',
     'lane_rates',
@@ -50,6 +57,10 @@ SCAN_ROWS = 150
 OBSERVATION_ROWS = 300
 #: Scanned trees the tree cost needs before it moves from its start.
 MIN_TREES = 20
+#: Rows one refresh reads; a read this full reseeds the window from the newest rows.
+REFRESH_LIMIT = 1000
+#: ``merge_batch_state`` rows a seed reads; the outcome and fallback windows are cut from them.
+SEED_BATCH_STATE_ROWS = 5000
 
 
 @dataclass(frozen=True)
@@ -276,3 +287,89 @@ def rate_row(event: Mapping[str, Any]) -> RateRow | None:
     if decode is None:
         return None
     return decode(_mapping(event.get('data'), 'data'))
+
+
+# ---------------------------------------------------------------------------
+# The window over the events db
+# ---------------------------------------------------------------------------
+
+
+class RateRowStore(Protocol):
+    """Where the rows are read from; ``EventStore`` is one."""
+
+    def fetch_recent_events_by_type(self, event_type: EventType, *, limit: int) -> list[dict]: ...
+
+    def fetch_events_after(
+        self, event_types: Collection[EventType], after_id: int, limit: int,
+    ) -> list[dict]: ...
+
+
+_SEED_LIMITS = (
+    (EventType.merge_batch_state, SEED_BATCH_STATE_ROWS),
+    (EventType.merge_scan, SCAN_ROWS),
+    (EventType.merge_observation, OBSERVATION_ROWS),
+)
+
+
+def _decoded(events: Iterable[Mapping[str, Any]]) -> list[RateRow]:
+    """The typed rows of *events*; an undecodable one is skipped, with one warning for all of them."""
+    rows: list[RateRow] = []
+    skipped = 0
+    for event in events:
+        try:
+            row = rate_row(event)
+        except ValueError:
+            skipped += 1
+            continue
+        if row is not None:
+            rows.append(row)
+    if skipped:
+        logger.warning('merge rate window: skipped %d rows that could not be decoded', skipped)
+    return rows
+
+
+class RateWindow:
+    """The one owner of the rows the batch rule's rates are fitted over, pulled from the events db.
+
+    ``refresh`` seeds the window from the newest rows of each kind, then appends
+    the rows written after the last id it saw; it never raises. ``rates`` is a
+    pure fit over the window with the live settings.
+    """
+
+    def __init__(self, *, store: RateRowStore | None, settings: MergeEvidenceConfig) -> None:
+        self._store = store
+        self._settings = settings
+        self._rows = RateRows()
+        self._last_id: int | None = None
+
+    @property
+    def rates(self) -> Rates:
+        return lane_rates(self._rows, self._settings)
+
+    def refresh(self) -> None:
+        if self._store is None:
+            return
+        try:
+            self._read(self._store)
+        except Exception:
+            logger.warning('merge rate window: reading rows raised; the rates keep their window', exc_info=True)
+
+    def _read(self, store: RateRowStore) -> None:
+        if self._last_id is None:
+            self._seed(store)
+            return
+        events = store.fetch_events_after(RATE_EVENT_TYPES, self._last_id, REFRESH_LIMIT)
+        if len(events) >= REFRESH_LIMIT:
+            self._seed(store)
+            return
+        self._rows = self._rows.appended(_decoded(events))
+        self._last_id = max((int(event['id']) for event in events), default=self._last_id)
+
+    def _seed(self, store: RateRowStore) -> None:
+        events = sorted(
+            (event for event_type, limit in _SEED_LIMITS
+             for event in store.fetch_recent_events_by_type(event_type, limit=limit)),
+            key=lambda event: int(event['id']),
+        )
+        self._rows = RateRows().appended(_decoded(events))
+        self._last_id = int(events[-1]['id']) if events else 0
