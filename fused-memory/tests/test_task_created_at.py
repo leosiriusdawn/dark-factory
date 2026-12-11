@@ -12,34 +12,26 @@ from __future__ import annotations
 
 import contextlib
 import itertools
-import json
 import re
 import sqlite3
 from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
 
 import pytest
-from _task_store_shapes import CREATED_AT_COLUMNS, store_without_created_at
+from _task_store_shapes import (
+    CREATED_AT_COLUMNS,
+    store_held_at_v3,
+    store_without_created_at,
+    task_row,
+)
 from shared.project_layout import tasks_db
 from shared.task_created_at import CreatedAtSource
 
 from fused_memory.backends import sqlite_task_backend
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import TaskmasterConfig
-from fused_memory.middleware.candidate_key import compute_candidate_key
 
 _TASK_STORE_TIMESTAMP_FORM = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z')
-
-
-def _row(task_id: int, **columns: object) -> dict[str, object]:
-    return {
-        'tag': 'master',
-        'id': task_id,
-        'title': f'task {task_id}',
-        'status': 'pending',
-        'updated_at': '2026-01-01T00:00:00.000Z',
-        **columns,
-    }
 
 
 @contextlib.contextmanager
@@ -82,20 +74,6 @@ def _index_names(db_path: Path) -> set[str]:
         return {row[1] for row in conn.execute('PRAGMA index_list(tasks)')}
 
 
-def _store_held_at_v3(db_path: Path) -> None:
-    """A v3 store whose mixed-status duplicate group keeps the v3 -> v4 step self-gated."""
-    ambiguous = {
-        'title': 'Ambiguous task',
-        'metadata': json.dumps({'files': ['x.py']}),
-        'candidate_key': compute_candidate_key('Ambiguous task', ['x.py']),
-    }
-    store_without_created_at(
-        db_path,
-        user_version=3,
-        rows=[_row(1, status='done', **ambiguous), _row(2, status='pending', **ambiguous)],
-    )
-
-
 def _created_at_pair(task: Mapping[str, object]) -> dict[str, object]:
     """The created_at keys a wire task carries; an absent key stays absent."""
     return {key: task[key] for key in CREATED_AT_COLUMNS if key in task}
@@ -122,7 +100,7 @@ async def _backend(
 async def test_a_v5_store_gains_both_columns_and_the_open_invents_no_value(tmp_path):
     project_root = tmp_path / 'proj'
     db_path = tasks_db(project_root)
-    store_without_created_at(db_path, user_version=5, rows=[_row(1)])
+    store_without_created_at(db_path, user_version=5, rows=[task_row(1)])
 
     async with _backend(tmp_path) as backend:
         await backend.get_tasks(project_root=str(project_root))
@@ -141,7 +119,7 @@ async def test_a_store_held_at_v3_by_the_candidate_key_self_gate_still_gains_bot
 ):
     project_root = tmp_path / 'proj'
     db_path = tasks_db(project_root)
-    _store_held_at_v3(db_path)
+    store_held_at_v3(db_path)
     flagged_groups: list[object] = []
 
     async with _backend(tmp_path, flagged_groups) as backend:
@@ -206,7 +184,7 @@ async def test_a_deferred_insert_is_stamped_and_no_later_write_rewrites_its_fili
 @pytest.mark.asyncio
 async def test_a_migrated_row_not_yet_backfilled_is_served_with_both_keys_null(tmp_path):
     project_root = tmp_path / 'proj'
-    store_without_created_at(tasks_db(project_root), user_version=5, rows=[_row(1)])
+    store_without_created_at(tasks_db(project_root), user_version=5, rows=[task_row(1)])
 
     async with _backend(tmp_path) as backend:
         rows = (await backend.get_tasks(project_root=str(project_root)))['tasks']
@@ -220,7 +198,7 @@ async def test_a_migrated_row_not_yet_backfilled_is_served_with_both_keys_null(t
 async def test_a_store_held_at_v3_accepts_add_task_and_stamps_the_new_row(tmp_path):
     project_root = tmp_path / 'proj'
     db_path = tasks_db(project_root)
-    _store_held_at_v3(db_path)
+    store_held_at_v3(db_path)
 
     async with _backend(tmp_path) as backend:
         added = await backend.add_task(project_root=str(project_root), title='filed while degraded')
@@ -234,7 +212,7 @@ async def test_a_store_held_at_v3_accepts_add_task_and_stamps_the_new_row(tmp_pa
 @pytest.mark.asyncio
 async def test_a_store_whose_columns_never_landed_is_served_without_the_keys(tmp_path):
     project_root = tmp_path / 'proj'
-    store_without_created_at(tasks_db(project_root), user_version=6, rows=[_row(1)])
+    store_without_created_at(tasks_db(project_root), user_version=6, rows=[task_row(1)])
 
     async with _backend(tmp_path) as backend:
         rows = (await backend.get_tasks(project_root=str(project_root)))['tasks']

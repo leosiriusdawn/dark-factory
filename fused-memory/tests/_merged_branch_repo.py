@@ -13,6 +13,7 @@ tests/conftest.py, which puts this directory on ``sys.path`` for ``tests/`` and
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -47,12 +48,34 @@ def delete_file(repo: Path, path: str, subject: str) -> str:
     return git(repo, 'rev-parse', 'HEAD')
 
 
+def rename_file(repo: Path, old: str, new: str, subject: str) -> str:
+    """``git mv`` *old* to *new* (creating parent dirs) and commit; return the sha."""
+    (repo / new).parent.mkdir(parents=True, exist_ok=True)
+    git(repo, 'mv', '--', old, new)
+    git(repo, 'commit', '-q', '-m', subject)
+    return git(repo, 'rev-parse', 'HEAD')
+
+
 def merge_no_ff(repo: Path, branch: str) -> str:
     """Merge *branch* into ``main`` the way the merge lane does, delete it; return the merge sha."""
     git(repo, 'checkout', '-q', 'main')
     git(repo, 'merge', '-q', '--no-ff', '-m', f'Merge {branch} into main', branch)
     git(repo, 'branch', '-q', '-D', branch)
     return git(repo, 'rev-parse', 'HEAD')
+
+
+def merge_branch_writing(
+    repo: Path, branch: str, paths: Sequence[str], *, tag_text: str = ''
+) -> str:
+    """Branch *branch* off ``main``, commit each of *paths*, merge it ``--no-ff``; return the merge sha.
+
+    Each file's content names *branch* and *tag_text*, so a path written by
+    several branches really changes in every merge.
+    """
+    git(repo, 'checkout', '-q', '-b', branch, 'main')
+    for path in paths:
+        commit_file(repo, path, f'{branch} {tag_text}\n', f'write {path}')
+    return merge_no_ff(repo, branch)
 
 
 @dataclass(frozen=True)
