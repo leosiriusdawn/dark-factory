@@ -234,17 +234,17 @@ def read_steward_report(
     cells = RunStore(db_path).find_shadow_cells(
         ShadowCellQuery(project_id, shape=ShadowShape.STEWARD, candidate=candidate),
     )
-    events = EventStore(db_path, _REPORT_READER)
+    handlings = _ProductionHandlings(EventStore(db_path, _REPORT_READER))
     groups: defaultdict[tuple[str, str], list[ShadowCell]] = defaultdict(list)
     for cell in cells:
         groups[(cell.candidate, cell.incumbent)].append(cell)
     return StewardReport(project_id, db_path, n_min, tuple(
-        _summarise_line(key, groups[key], events, n_min) for key in sorted(groups)
+        _summarise_line(key, groups[key], handlings, n_min) for key in sorted(groups)
     ))
 
 
 def _summarise_line(
-    key: tuple[str, str], cells: Sequence[ShadowCell], events: EventStore, n_min: int,
+    key: tuple[str, str], cells: Sequence[ShadowCell], handlings: _ProductionHandlings, n_min: int,
 ) -> StewardLine:
     states = Counter(cell.state for cell in cells)
     pairs: list[_Pair] = []
@@ -253,7 +253,7 @@ def _summarise_line(
     for cell in cells:
         if cell.state is not ShadowCellState.SETTLED:
             continue
-        reading = _read_pair(cell, events)
+        reading = _read_pair(cell, handlings)
         if isinstance(reading, MissingResult):
             missing.append(reading)
         elif reading is None:
@@ -292,7 +292,7 @@ def _summarise_line(
     )
 
 
-def _read_pair(cell: ShadowCell, events: EventStore) -> _Pair | MissingResult | None:
+def _read_pair(cell: ShadowCell, handlings: _ProductionHandlings) -> _Pair | MissingResult | None:
     """The cell's pair, its missing result, or None when production never handled its L0."""
     if cell.result_path is None:
         return MissingResult(cell.cell_id, cell.task_id, None, 'the row names no result_path')
@@ -300,27 +300,40 @@ def _read_pair(cell: ShadowCell, events: EventStore) -> _Pair | MissingResult | 
         result = load_steward_result(cell.result_path)
     except ResultLoadError as e:
         return MissingResult(cell.cell_id, cell.task_id, cell.result_path, e.detail)
-    production = _production_handlings(events, cell)
+    production = handlings.of(cell)
     return None if production is None else _Pair(cell, result, production)
 
 
-def _production_handlings(events: EventStore, cell: ShadowCell) -> _Handlings | None:
-    rows = [
-        row
-        for row in events.fetch_events_by_type_all_runs(EventType.invocation_end, task_id=cell.task_id)
-        if row.get('role') == _STEWARD_ROLE
-        and (row.get('data') or {}).get('escalation_id') == cell.escalation_id
-    ]
-    if not rows:
-        return None
-    data = [row.get('data') or {} for row in rows]
-    return _Handlings(
-        cost_usd=sum(row.get('cost_usd') or 0.0 for row in rows),
-        turns=sum(int(entry.get('turns') or 0) for entry in data),
-        duration_ms=sum(int(row.get('duration_ms') or 0) for row in rows),
-        budget_kills=sum(entry.get('budget_killed') is True for entry in data),
-        resume_fallbacks=sum(int(entry.get('resume_fallbacks') or 0) for entry in data),
-    )
+class _ProductionHandlings:
+    """Production's steward ``invocation_end`` rows, read once per task and indexed by escalation id."""
+
+    def __init__(self, events: EventStore) -> None:
+        self._events = events
+        self._by_task: dict[str, dict[Any, list[dict[str, Any]]]] = {}
+
+    def of(self, cell: ShadowCell) -> _Handlings | None:
+        rows = self._steward_rows(cell.task_id).get(cell.escalation_id)
+        if not rows:
+            return None
+        data = [row.get('data') or {} for row in rows]
+        return _Handlings(
+            cost_usd=sum(row.get('cost_usd') or 0.0 for row in rows),
+            turns=sum(int(entry.get('turns') or 0) for entry in data),
+            duration_ms=sum(int(row.get('duration_ms') or 0) for row in rows),
+            budget_kills=sum(entry.get('budget_killed') is True for entry in data),
+            resume_fallbacks=sum(int(entry.get('resume_fallbacks') or 0) for entry in data),
+        )
+
+    def _steward_rows(self, task_id: str) -> dict[Any, list[dict[str, Any]]]:
+        if task_id not in self._by_task:
+            by_escalation: defaultdict[Any, list[dict[str, Any]]] = defaultdict(list)
+            for row in self._events.fetch_events_by_type_all_runs(
+                EventType.invocation_end, task_id=task_id,
+            ):
+                if row.get('role') == _STEWARD_ROLE:
+                    by_escalation[(row.get('data') or {}).get('escalation_id')].append(row)
+            self._by_task[task_id] = dict(by_escalation)
+        return self._by_task[task_id]
 
 
 def _disagreement(pair: _Pair) -> Disagreement:
