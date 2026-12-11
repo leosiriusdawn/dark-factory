@@ -3,6 +3,7 @@
 import contextlib
 from collections.abc import Mapping, Sequence
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Any, TypedDict
 
 from pydantic import BaseModel, Field, model_validator
@@ -219,22 +220,19 @@ class AddMemoryResponse(BaseModel):
         return Mem0WriteState.NOT_LANDED
 
 
+_NO_STORE_ERRORS: Mapping[SourceStore, str] = MappingProxyType({})
+
+
 def render_add_memory_message(
     *,
     stores_written: Sequence[SourceStore],
     stores_queued: Sequence[SourceStore] = (),
     stores_pending_retry: Sequence[SourceStore] = (),
-    graphiti_error: str | None = None,
-    mem0_error: str | None = None,
-    mem0_empty_result: str | None = None,
+    store_errors: Mapping[SourceStore, str] = _NO_STORE_ERRORS,
     mem0_pending_retry: str | None = None,
     classification_fallback: ClassificationFallback | None = None,
 ) -> str:
-    """The one renderer of add_memory's ``message``; no code should parse its output.
-
-    Each failed store's error text is carried verbatim until task 9839 moves
-    its source to ``AddMemoryResponse.store_errors``.
-    """
+    """The one renderer of add_memory's ``message`` from the reply's fields, ``store_errors`` included; no code should parse its output."""
     outcomes = [
         (label, stores)
         for label, stores in (
@@ -250,12 +248,9 @@ def render_add_memory_message(
         )
     else:
         msg = 'Memory not written to any store'
-    if graphiti_error:
-        msg += f' [graphiti_error: {graphiti_error}]'
-    if mem0_error:
-        msg += f' [mem0_error: {mem0_error}]'
-    if mem0_empty_result:
-        msg += f' [{mem0_empty_result}]'
+    for store in SourceStore:
+        if store in store_errors:
+            msg += f' [{store.value}_error: {store_errors[store]}]'
     if mem0_pending_retry:
         msg += f' [mem0_pending_retry: {mem0_pending_retry}]'
     if classification_fallback is not None:

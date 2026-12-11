@@ -1355,8 +1355,8 @@ class TestAnAttachThatDidNotLandIsNotAcked:
 
     A raise is only HALF the failure surface at this seam, and the smaller
     half. `MemoryService.add_memory` does not raise when a store fails: it
-    catches the exception into `_graphiti_error`/`_mem0_error`, folds it into
-    `message`, and returns an ordinary `AddMemoryResponse` with no memory_ids.
+    catches the exception into `store_errors`, renders it into `message`, and
+    returns an ordinary `AddMemoryResponse` with no memory_ids.
     So the `except` fallback never sees a store-level failure, and without an
     explicit check the ack announces `restated` + a canonical_id for a child
     that was never persisted — an ack claiming an attach that did not happen,
@@ -1365,7 +1365,9 @@ class TestAnAttachThatDidNotLandIsNotAcked:
 
     @staticmethod
     def _failed_response(
-        message: str = render_add_memory_message(stores_written=[], mem0_error='down'),
+        message: str = render_add_memory_message(
+            stores_written=[], store_errors={SourceStore.mem0: 'down'}
+        ),
     ):
         """The shape a store-level failure really returns: no memory_ids."""
         result = MagicMock()

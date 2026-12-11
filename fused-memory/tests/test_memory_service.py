@@ -334,7 +334,7 @@ class TestAddMemory:
         """success must be False when the only targeted store's direct call fails.
 
         For a Mem0-only write (preferences_and_norms), if mem0.add raises,
-        _graphiti_error is None and _mem0_error is set.
+        store_errors holds only the mem0 entry.
         """
         mock_journal = MagicMock()
         mock_journal.log_write_op = AsyncMock()

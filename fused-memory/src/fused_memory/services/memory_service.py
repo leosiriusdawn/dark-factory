@@ -1208,10 +1208,8 @@ class MemoryService:
             else None
         )
 
-        _graphiti_error = None
-        _mem0_error = None
+        store_errors: dict[SourceStore, str] = {}
         _mem0_pending = None
-        _mem0_empty_result: str | None = None
 
         async with self._journaled_op(
             'add_memory',
@@ -1250,7 +1248,7 @@ class MemoryService:
                     stores_queued.append(SourceStore.graphiti)
                 except Exception as e:
                     logger.error(f'Graphiti enqueue failed: {e}')
-                    _graphiti_error = f'{type(e).__name__}: {e}'
+                    store_errors[SourceStore.graphiti] = f'{type(e).__name__}: {e}'
 
             # Mem0 is written directly, not queued, so the caller gets its ids.
             if write_mem0:
@@ -1268,14 +1266,14 @@ class MemoryService:
                 )
                 memory_ids.extend(leg.outcome.memory_ids)
                 stores_written.extend(leg.outcome.stores_written)
-                _mem0_empty_result = leg.outcome.empty_result_error
                 _mem0_pending = leg.pending_retry_reason
                 if leg.pending_retry:
                     stores_pending_retry.append(SourceStore.mem0)
+                if leg.failure is not None:
+                    store_errors[SourceStore.mem0] = leg.failure
                 if leg.error is not None:
                     logger.error(f'Mem0 write failed: {leg.error}')
-                    _mem0_error = leg.error
-                if _mem0_empty_result:
+                if leg.outcome.empty_result_error:
                     logger.warning(
                         'MemoryService.add_memory: mem0 add returned zero memory_ids '
                         '(silent empty-result drop; possible dedup/infer no-op)',
@@ -1291,8 +1289,9 @@ class MemoryService:
                 'stores': [s.value for s in stores_written],
                 'stores_queued': [s.value for s in stores_queued],
                 'stores_pending': [s.value for s in stores_pending_retry],
+                'store_errors': {s.value: t for s, t in store_errors.items()},
             }
-            failure = _graphiti_error or _mem0_error or _mem0_empty_result
+            failure = next((store_errors[s] for s in SourceStore if s in store_errors), None)
             if failure:
                 op.fail(failure)
 
@@ -1315,14 +1314,13 @@ class MemoryService:
             stores_written=stores_written,
             stores_queued=stores_queued,
             stores_pending_retry=stores_pending_retry,
+            store_errors=store_errors,
             category=resolved_category,
             message=render_add_memory_message(
                 stores_written=stores_written,
                 stores_queued=stores_queued,
                 stores_pending_retry=stores_pending_retry,
-                graphiti_error=_graphiti_error,
-                mem0_error=_mem0_error,
-                mem0_empty_result=_mem0_empty_result,
+                store_errors=store_errors,
                 mem0_pending_retry=_mem0_pending,
                 classification_fallback=classification_fallback,
             ),
@@ -1728,6 +1726,7 @@ class MemoryService:
             mem0_ids = list(mem0_outcome.memory_ids)
             stores_written = mem0_outcome.stores_written
             stores_pending_retry = [SourceStore.mem0] if leg.pending_retry else []
+            store_errors = {SourceStore.mem0: leg.failure} if leg.failure is not None else {}
             if mem0_outcome.empty_result_error:
                 logger.warning(
                     'MemoryService.add_system_record: mem0 add_system_record '
@@ -1744,14 +1743,11 @@ class MemoryService:
                 'memory_ids': mem0_ids,
                 'stores': [s.value for s in stores_written],
                 'stores_pending': [s.value for s in stores_pending_retry],
+                'store_errors': {s.value: t for s, t in store_errors.items()},
             }
             # A write durably queued for retry was accepted, as on add_memory.
             if not (mem0_outcome.landed or leg.pending_retry):
-                op.fail(
-                    leg.error
-                    or mem0_outcome.empty_result_error
-                    or 'mem0 add_system_record did not land'
-                )
+                op.fail(leg.failure or 'mem0 add_system_record did not land')
 
         # Tagged on the event itself, so a consumer of memory_added alone can
         # tell a landed write from a drop or a queued retry.
@@ -1781,12 +1777,12 @@ class MemoryService:
             memory_ids=mem0_ids,
             stores_written=stores_written,
             stores_pending_retry=stores_pending_retry,
+            store_errors=store_errors,
             category=resolved_category,
             message=render_add_memory_message(
                 stores_written=stores_written,
                 stores_pending_retry=stores_pending_retry,
-                mem0_error=leg.error,
-                mem0_empty_result=mem0_outcome.empty_result_error,
+                store_errors=store_errors,
                 mem0_pending_retry=leg.pending_retry_reason,
             ),
         )
