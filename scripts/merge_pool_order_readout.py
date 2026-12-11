@@ -14,14 +14,23 @@ query is a timestamp-bounded read of the pick rows.
 """
 from __future__ import annotations
 
+import argparse
 import math
+import sqlite3
+import sys
 from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import Enum
-from datetime import datetime
+from pathlib import Path
+
+import merge_lane_throughput as mlt
+from shared.project_layout import runs_db
 
 NO_PICK_RECORDS = 'no pick records yet'
+EXIT_FAULT = 2
 
 # orchestrator/src/orchestrator/event_store.py::EventType.merge_dequeued
 PICK_EVENT_TYPE = 'merge_dequeued'
@@ -197,6 +206,64 @@ def render(readout: Readout, *, window: tuple[datetime, datetime], source: str) 
         f'merge pool order readout: window {lo.isoformat()} .. {hi.isoformat()}, {source}',
         f'rows skipped, no rank/age_secs: {readout.skipped}',
     ]
-    if readout.picks == 0:
-        lines.append(NO_PICK_RECORDS)
+    lines.extend(_figure_lines(readout) if readout.picks else [NO_PICK_RECORDS])
     return '\n'.join(lines)
+
+
+def _figure_lines(readout: Readout) -> list[str]:
+    picks = readout.picks
+    places = ', '.join(f'{place}: {count}' for place, count in readout.positions)
+    overtakes = readout.overtakes_conflict + readout.overtakes_unknown + readout.overtakes_clear
+    return [
+        f'picks replayed: {picks} ({readout.with_others_waiting} with another eligible request waiting, '
+        f'{readout.truncated} with waiting entries cut from the record)',
+        f'picks that would differ under order_key: {readout.differ} of {picks}',
+        f'picks taken while a higher-ranked request waited: {readout.higher_ranked_waited} of {picks}',
+        f"picked request's place in the priority order (0 = first): {places}",
+        f'would-be overtakes: {overtakes}; crossing a recorded confirmed conflict: {readout.overtakes_conflict}; '
+        f'unknown (a request not in_graph): {readout.overtakes_unknown}; '
+        f'no recorded conflict: {readout.overtakes_clear}',
+    ]
+
+
+# ---------------------------------------------------------------------------
+# The read-only rim
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
+    parser.add_argument('--window', required=True, help='<N>d or <iso>..<iso>, half-open')
+    parser.add_argument('--project-root', help="the project whose runs.db is read (default: this checkout's main)")
+    return parser
+
+
+def _connect_ro(path: Path) -> sqlite3.Connection:
+    """Open *path* read-only: a write fails loudly and a wrong path raises instead of creating a db."""
+    return sqlite3.connect(f'file:{path.resolve()}?mode=ro', uri=True)
+
+
+def _fault(message: object) -> int:
+    print(message, file=sys.stderr)
+    return EXIT_FAULT
+
+
+def main(argv: Sequence[str], now: datetime | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        lo, hi = mlt.parse_window(args.window, now or datetime.now(UTC))
+    except argparse.ArgumentTypeError as exc:
+        return _fault(exc)
+    root = mlt.resolve_project_roots([args.project_root] if args.project_root else None)[0]
+    db = runs_db(root)
+    try:
+        with closing(_connect_ro(db)) as conn:
+            events = mlt.load_events(conn, PICK_EVENT_TYPE, lo, hi)
+    except sqlite3.Error as exc:
+        return _fault(f'runs.db read failed: {db}: {exc}')
+    print(render(replay(event['data'] for event in events), window=(lo, hi), source=f'runs.db {db}'))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
