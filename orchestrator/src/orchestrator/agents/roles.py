@@ -378,8 +378,28 @@ INFO_ONLY_ESCALATION_INSTRUCTIONS = _ESCALATION_SECTION_OPENING + """
 You hold `escalate_info` only, so nothing you file blocks work or waits on a decision.
 """ + _ESCALATION_CATEGORIES + ESCALATE_INFO_CONTRACT + _OBSERVATIONS_VS_HYPOTHESES
 
-# Rationale: plans/defect-tests-prd.md decision 17; the skills/ and CONTRIBUTING.md excerpts are mirrored by tests/scripts/test_defect_rule_mirror.py.
-DEFECT_TEST_RULE = """
+# The plan's defect declarations (plans/defect-tests-prd.md leaf ε), held by the plan creators.
+_DEFECT_DECLARATION_PLAN_TOOL_GRANTS = [
+    'mcp__plan-tools__declare_not_reproducible',
+    'mcp__plan-tools__declare_withdrawn',
+    'mcp__plan-tools__retire_defect_test',
+]
+# Declaring a defect, closure or retirement off the planning path; granted to
+# IMPLEMENTER, DEBUGGER, STEWARD and SIMPLE_TASK only (the architect declares
+# through the plan).
+_DEFECT_DECLARATION_TOOL_GRANT = 'mcp__fused-memory__declare_defect'
+
+
+def _bare_tool_name(grant: str) -> str:
+    return grant.split('__', 2)[2]
+
+
+DEFECT_DECLARATION_PLAN_TOOLS = tuple(_bare_tool_name(grant) for grant in _DEFECT_DECLARATION_PLAN_TOOL_GRANTS)
+DEFECT_DECLARATION_TOOL = _bare_tool_name(_DEFECT_DECLARATION_TOOL_GRANT)
+_NOT_REPRODUCIBLE_TOOL, _WITHDRAWN_TOOL, _RETIRE_TEST_TOOL = DEFECT_DECLARATION_PLAN_TOOLS
+
+# Rationale: plans/defect-tests-prd.md decisions 13 and 17; the skills/ and CONTRIBUTING.md excerpts are mirrored by tests/scripts/test_defect_rule_mirror.py.
+DEFECT_TEST_RULE = f"""
 ## Fixing a defect
 
 A defect is wrong runtime behaviour. A defect fix starts from a test that fails
@@ -391,6 +411,15 @@ In a pytest project, when the defect is declared, mark that test
 Never weaken a failing test (loosen or delete an assertion, skip it, mark it
 xfail, or delete the test) without stating in the commit message why the test,
 not the code, was wrong.
+
+When you plan a declared defect's fix, the test step that reproduces it lists
+the defect's ref in `reproduces` and comes before the first impl step. Close a
+declared defect on the plan instead when it cannot be proven by a test
+(`{_NOT_REPRODUCIBLE_TOOL}`) or is not a defect to prove (`{_WITHDRAWN_TOOL}`).
+A change that removes a proven defect's test records `{_RETIRE_TEST_TOOL}`.
+Off the planning path, declare a defect you find, or such a closure or
+retirement, with `{DEFECT_DECLARATION_TOOL}`. The reviewer rules on every
+closure and retirement.
 """
 
 
@@ -442,6 +471,7 @@ _PLAN_CREATOR_TOOLS = [
     'mcp__plan-tools__remove_plan_step',
     'mcp__plan-tools__replace_plan_step',
     'mcp__plan-tools__confirm_plan',
+    *_DEFECT_DECLARATION_PLAN_TOOL_GRANTS,
     # Architect task-rejection escape hatches.
     # report_blocking_dependency — depends on un-merged sibling task.
     # report_task_already_done — work is already on main (skip planning).
@@ -1166,7 +1196,7 @@ The workflow for each step is:
 IMPLEMENTER = AgentRole(
     name='implementer',
     system_prompt=_implementer_system_prompt(DEFECT_TEST_RULE),
-    allowed_tools=['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', *_ESCALATION_TOOLS, *_MEMORY_TOOLS, 'mcp__fused-memory__submit_task', *_PLAN_STATUS_TOOLS, *_PLAN_DEVIATION_TOOLS, *_GRANT_CLOSURE_TOOLS, *_SCOPE_REQUEST_TOOLS],
+    allowed_tools=['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', *_ESCALATION_TOOLS, *_MEMORY_TOOLS, 'mcp__fused-memory__submit_task', _DEFECT_DECLARATION_TOOL_GRANT, *_PLAN_STATUS_TOOLS, *_PLAN_DEVIATION_TOOLS, *_GRANT_CLOSURE_TOOLS, *_SCOPE_REQUEST_TOOLS],
     disallowed_tools=[*_NO_TASK_STATUS_WRITE],
     default_model='opus',
     default_budget=10.0,
@@ -1213,7 +1243,7 @@ git add -- .
 DEBUGGER = AgentRole(
     name='debugger',
     system_prompt=_debugger_system_prompt(DEFECT_TEST_RULE),
-    allowed_tools=['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', *_ESCALATION_TOOLS, *_MEMORY_TOOLS, *_PLAN_STATUS_TOOLS, *_PLAN_DEVIATION_TOOLS, *_SCOPE_REQUEST_TOOLS],
+    allowed_tools=['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', *_ESCALATION_TOOLS, *_MEMORY_TOOLS, _DEFECT_DECLARATION_TOOL_GRANT, *_PLAN_STATUS_TOOLS, *_PLAN_DEVIATION_TOOLS, *_SCOPE_REQUEST_TOOLS],
     disallowed_tools=[*_NO_TASK_STATUS_WRITE],
     default_model='opus',
     default_budget=5.0,
@@ -2217,6 +2247,7 @@ STEWARD = AgentRole(
     allowed_tools=[
         'Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep',
         *_ESCALATION_TOOLS,
+        _DEFECT_DECLARATION_TOOL_GRANT,
         'mcp__escalation__resolve_issue',
         # Scoped by the prompt's "Declaring a pin" paragraph above.
         'mcp__escalation__declare_pin',
@@ -2456,6 +2487,7 @@ SIMPLE_TASK = AgentRole(
         'Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash',
         *_ESCALATION_TOOLS,
         *_MEMORY_TOOLS,
+        _DEFECT_DECLARATION_TOOL_GRANT,
         *_PLAN_CREATOR_TOOLS,
         *_PLAN_STATUS_TOOLS,
     ],

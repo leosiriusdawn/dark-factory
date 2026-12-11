@@ -453,6 +453,15 @@ In a pytest project, when the defect is declared, mark that test
 Never weaken a failing test (loosen or delete an assertion, skip it, mark it
 xfail, or delete the test) without stating in the commit message why the test,
 not the code, was wrong.
+
+When you plan a declared defect's fix, the test step that reproduces it lists
+the defect's ref in `reproduces` and comes before the first impl step. Close a
+declared defect on the plan instead when it cannot be proven by a test
+(`declare_not_reproducible`) or is not a defect to prove (`declare_withdrawn`).
+A change that removes a proven defect's test records `retire_defect_test`.
+Off the planning path, declare a defect you find, or such a closure or
+retirement, with `declare_defect`. The reviewer rules on every
+closure and retirement.
 ```
 <!-- defect-test-rule-mirror:end -->
 

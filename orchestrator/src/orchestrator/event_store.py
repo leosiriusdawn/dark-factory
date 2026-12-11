@@ -1341,6 +1341,15 @@ class EventType(StrEnum):
     #    failed_entries: [{entry, exception_type, message}]}
     startup_step_failed = 'startup_step_failed'
 
+    # The defect-test contract (plans/defect-tests-prd.md).
+    # defect_plan_check — every plan check (leaf ε); data:
+    #   orchestrator/src/orchestrator/defect_tests.py::PlanCheckRecord.event_data.
+    defect_plan_check = 'defect_plan_check'
+    # defect_proof — a declared defect's proof run (leaf ζ2).
+    defect_proof = 'defect_proof'
+    # defect_keep_check — the keep-ratchet over proven defect tests (leaf η).
+    defect_keep_check = 'defect_keep_check'
+
 
 def cli_resume_failed_data(
     *,

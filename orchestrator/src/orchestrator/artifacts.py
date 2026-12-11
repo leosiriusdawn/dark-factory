@@ -688,6 +688,8 @@ class ArtifactRoot(Enum):
 _REVIEW_ARCHIVE_PREFIX = 'reviews-'
 _REVIEW_ARCHIVE_FAMILY = f'{_REVIEW_ARCHIVE_PREFIX}<label>/'
 _RETIRED_LINEAGES_KEY = 'retired_lineages'
+#: Every task-lifetime allowance counter in review_state.json; a fresh allowance zeroes them all.
+_LIFETIME_COUNTER_KEYS = ('amendment_rounds_total', 'review_cycles_total', 'defect_plan_repairs_total')
 _RETIRED_REVIEWS_DIR = 'retired-reviews'
 
 
@@ -910,6 +912,11 @@ def recorded_reviewer_fingerprint(record: object) -> str | None:
         return None
     fingerprint = record.get('reviewer_fingerprint')
     return fingerprint if isinstance(fingerprint, str) else None
+
+
+def _zero_lifetime_counters(state: dict[str, Any]) -> None:
+    for key in _LIFETIME_COUNTER_KEYS:
+        state[key] = 0
 
 
 class TaskArtifacts:
@@ -1585,27 +1592,38 @@ class TaskArtifacts:
         except (TypeError, ValueError):
             return 0
 
+    def get_defect_plan_repairs_total(self) -> int:
+        """Return the persisted task-lifetime defect plan-repair count (0 default)."""
+        try:
+            return int(self.read_review_state().get('defect_plan_repairs_total', 0))
+        except (TypeError, ValueError):
+            return 0
+
     def set_review_counters(
         self,
         *,
         amendment_rounds_total: int | None = None,
         review_cycles_total: int | None = None,
+        defect_plan_repairs_total: int | None = None,
     ) -> None:
         """Persist the task-lifetime review counters (read-modify-write).
 
         Updates only the provided keys, preserving the verdicts map and the
-        other counter, so ``max_amendment_rounds`` / ``max_review_cycles``
-        can bound the whole task lifetime rather than each dispatch.
+        other counters, so ``max_amendment_rounds`` / ``max_review_cycles`` /
+        ``defect_tests.max_plan_repairs`` bound the whole task lifetime rather
+        than each dispatch.
         """
         state = self.read_review_state()
         if amendment_rounds_total is not None:
             state['amendment_rounds_total'] = int(amendment_rounds_total)
         if review_cycles_total is not None:
             state['review_cycles_total'] = int(review_cycles_total)
+        if defect_plan_repairs_total is not None:
+            state['defect_plan_repairs_total'] = int(defect_plan_repairs_total)
         self._write_json('review_state.json', state)
 
     def clear_review_counters(self) -> None:
-        """Reset the task-lifetime amendment/review counters to zero.
+        """Reset the task-lifetime amendment, review and defect plan-repair counters to zero.
 
         The operator/resume-path reset hook (task 2749 amendment).  The
         lifetime counters intentionally survive re-dispatches so restart
@@ -1631,22 +1649,26 @@ class TaskArtifacts:
         left intact — a genuine re-pend that changed the tree misses it
         anyway, and an unchanged tree with an unchanged config legitimately
         still skips.
+
+        The ``defect_tests.max_plan_repairs`` allowance resets with the other
+        two: an operator re-pend is the one explicit grant of a fresh task
+        lifetime, and a re-pended task whose plan the I5 gate refused would
+        otherwise block again without a repair pass. The quarantine retires
+        it too, because the fresh branch is planned afresh.
         """
         state = self.read_review_state()
-        state['amendment_rounds_total'] = 0
-        state['review_cycles_total'] = 0
+        _zero_lifetime_counters(state)
         self._write_json('review_state.json', state)
 
     def record_retired_lineage(self, record: Mapping[str, Any], *, zero_counters: bool) -> None:
-        """Append *record* to ``retired_lineages`` and, when *zero_counters*, zero both lifetime counters, in one write.
+        """Append *record* to ``retired_lineages`` and, when *zero_counters*, zero every lifetime counter, in one write.
 
         The verdict cache is preserved. A non-list ``retired_lineages`` is
         replaced.
         """
         state = self.read_review_state()
         if zero_counters:
-            state['amendment_rounds_total'] = 0
-            state['review_cycles_total'] = 0
+            _zero_lifetime_counters(state)
         existing = state.get(_RETIRED_LINEAGES_KEY)
         state[_RETIRED_LINEAGES_KEY] = [*(existing if isinstance(existing, list) else []), dict(record)]
         self._write_json('review_state.json', state)
@@ -1725,6 +1747,13 @@ class TaskArtifacts:
                     )
                     return self.write_plan_model(Plan.from_json(document), mutex_held=True)
         return Plan.from_json(document) if document is not None else None
+
+    def reopen_plan(self) -> None:
+        """Clear the plan's confirmation, so only a fresh ``confirm_plan`` completes it again; a no-op without a plan."""
+        with self.plan_mutex():
+            document, _ = self._read_normalized_plan()
+            if document is not None:
+                self.write_plan_model(Plan.from_json(document).restructured(), mutex_held=True)
 
     def peek_plan_model(self) -> Plan | None:
         """The plan exactly as :meth:`read_plan_model` would return it, but never repaired on disk.

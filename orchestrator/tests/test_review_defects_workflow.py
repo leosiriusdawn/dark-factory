@@ -13,23 +13,19 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 
 import pytest
 from _defect_ruling_fixtures import RULED_REF, SECOND_RULED_REF, contract_ruling
-from _info_l0_router_fixtures import PASSED, TASK_ID, assignment
+from _defect_workflow_run import DefectRun, dispatched_task
+from _info_l0_router_fixtures import PASSED, TASK_ID
 from _replanning_review_stub import ReplanningReviewStub
 from _workflow_helpers import (
-    PLAN,
     AgentStub,
     FakeBriefing,
     _make_review,
-    _make_status_setting_steward,
 )
-from _workflow_run import WorkflowRun
 from shared.cli_invoke import AgentResult
 from shared.defects import (
-    DEFECT_TEST_RETIREMENTS_METADATA_KEY,
     DEFECTS_METADATA_KEY,
     Declare,
     DeclareClosure,
@@ -57,8 +53,6 @@ from orchestrator.agents.review_briefing import ReviewBriefing, ReviewSubject
 from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.escalation_rulings import Ruling as EscalationRuling
-from orchestrator.review_defects import RECORD_DEFECT_OUTCOME_TOOL
-from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import WorkflowOutcome
 
 pytestmark = pytest.mark.medium
@@ -94,99 +88,10 @@ class _AlwaysBlockingStub(AgentStub):
         )
 
 
-def _dispatched() -> TaskAssignment:
-    """The router fixtures' task, declaring the files PLAN changes so the merge-entry scope check passes."""
-    task = assignment()
-    files = list(PLAN['files'])
-    return replace(
-        task, task={**task.task, 'metadata': {**task.task['metadata'], 'files': files}}, modules=files,
-    )
-
-
-def _deferring_steward(run: _DefectRun) -> type:
-    """A steward that settles the cap exit's escalation by deferring the task, a terminal decision that ends the run.
-
-    Without one the ESCALATED wait times out, dismisses the escalation and
-    resumes the loop, which reaches the spent cap again on every pass.
-    """
-
-    class _DeferringSteward:
-        def __init__(self, wt_path: Path, cfg_dir: Path | None) -> None:
-            steward = _make_status_setting_steward(run.queue, run.scheduler, TASK_ID, 'deferred')
-            self._delegate = steward(wt_path, cfg_dir)
-
-        def set_outcome_channel(self, channel) -> None:
-            self._delegate.set_outcome_channel(channel)
-
-        def set_wip_probe(self, probe) -> None:
-            self._delegate.set_wip_probe(probe)
-
-        async def start(self) -> None:
-            await self._delegate.start()
-
-        async def stop(self) -> None:
-            await self._delegate.stop()
-
-    return _DeferringSteward
-
-
-class _DefectRun(WorkflowRun[FakeBriefing]):
-    """One TaskWorkflow.run() whose task is seeded into the FakeScheduler's store."""
-
-    def __init__(
-        self, tmp_path: Path, monkeypatch, stub: AgentStub, *,
-        max_review_cycles: int, briefing: ReviewBriefing = ReviewBriefing.DIFF_ONLY,
-        recorder: FakeBriefing | None = None,
-    ) -> None:
-        dispatched = _dispatched()
-        super().__init__(
-            tmp_path, monkeypatch, stub, recorder or FakeBriefing(), dispatched,
-            briefing=briefing, router_enabled=False, steward_factory=_deferring_steward(self),
-        )
-        self.workflow.config.max_review_cycles = max_review_cycles
-        self.scheduler.task_data[TASK_ID] = copy.deepcopy(dispatched.task)
-
-    async def run_to_the_review_cap(self) -> None:
-        """Run until the cap exit's review_issues escalation, which the deferring steward settles."""
-        assert await self.run() == WorkflowOutcome.BLOCKED
-        categories = [esc.category for esc in self.queue.get_by_task(TASK_ID)]
-        assert 'review_issues' in categories
-
-    def seed(
-        self, *, defects: Sequence[DefectDeclaration] = (), retirements: Sequence[Retirement] = (),
-    ) -> None:
-        """Store *defects* and *retirements* on the task, where the workflow reads them live."""
-        metadata = self.scheduler.task_data[TASK_ID]['metadata']
-        metadata[DEFECTS_METADATA_KEY] = [entry.model_dump(mode='json') for entry in defects]
-        metadata[DEFECT_TEST_RETIREMENTS_METADATA_KEY] = [
-            record.model_dump(mode='json') for record in retirements
-        ]
-
-    async def metadata(self) -> dict[str, Any]:
-        task = await self.scheduler.get_task(TASK_ID)
-        assert task is not None
-        return task['metadata']
-
-    async def defects(self) -> list[DefectDeclaration]:
-        return [
-            DefectDeclaration.model_validate(entry)
-            for entry in (await self.metadata()).get(DEFECTS_METADATA_KEY, [])
-        ]
-
-    async def retirements(self) -> list[Retirement]:
-        return [
-            Retirement.model_validate(record)
-            for record in (await self.metadata()).get(DEFECT_TEST_RETIREMENTS_METADATA_KEY, [])
-        ]
-
-    def outcome_tools_called(self) -> list[str]:
-        return [name for name, _ in self.scheduler.defect_records.calls if name == RECORD_DEFECT_OUTCOME_TOOL]
-
-
 @pytest.mark.asyncio
 class TestReviewDefectsAreDeclared:
     async def test_a_final_cycle_defect_is_declared_before_the_cap_exit(self, tmp_path, monkeypatch):
-        run = _DefectRun(
+        run = DefectRun(
             tmp_path, monkeypatch, _AlwaysBlockingStub(_blocking_issue(IssueKind.DEFECT)),
             max_review_cycles=1,
         )
@@ -200,7 +105,7 @@ class TestReviewDefectsAreDeclared:
         assert entry.sightings == 1
 
     async def test_a_defect_reported_again_next_cycle_is_a_second_sighting(self, tmp_path, monkeypatch):
-        run = _DefectRun(
+        run = DefectRun(
             tmp_path, monkeypatch, _AlwaysBlockingStub(_blocking_issue(IssueKind.DEFECT)),
             max_review_cycles=2,
         )
@@ -214,7 +119,7 @@ class TestReviewDefectsAreDeclared:
 
     async def test_a_later_review_omitting_the_defect_leaves_it_open(self, tmp_path, monkeypatch):
         stub = ReplanningReviewStub(blocking_issue=_blocking_issue(IssueKind.DEFECT))
-        run = _DefectRun(tmp_path, monkeypatch, stub, max_review_cycles=2)
+        run = DefectRun(tmp_path, monkeypatch, stub, max_review_cycles=2)
 
         assert await run.run() == WorkflowOutcome.DONE
 
@@ -223,7 +128,7 @@ class TestReviewDefectsAreDeclared:
         assert entry.status is DefectStatus.OPEN
 
     async def test_a_blocking_issue_of_another_kind_declares_nothing(self, tmp_path, monkeypatch):
-        run = _DefectRun(
+        run = DefectRun(
             tmp_path, monkeypatch, _AlwaysBlockingStub(_blocking_issue(IssueKind.TEST_QUALITY)),
             max_review_cycles=1,
         )
@@ -282,7 +187,7 @@ class _RulingReviewerStub(AgentStub):
 @pytest.mark.asyncio
 class TestReviewerRulingsAreApplied:
     async def test_an_accepted_exemption_is_exempted_by_the_reviewer_in_cycle_one(self, tmp_path, monkeypatch):
-        run = _DefectRun(tmp_path, monkeypatch, _RulingReviewerStub([contract_ruling()]), max_review_cycles=2)
+        run = DefectRun(tmp_path, monkeypatch, _RulingReviewerStub([contract_ruling()]), max_review_cycles=2)
         run.seed(defects=[_exemption_awaiting_ruling(RULED_REF)])
 
         assert await run.run() == WorkflowOutcome.DONE
@@ -293,7 +198,7 @@ class TestReviewerRulingsAreApplied:
 
     async def test_a_rejected_exemption_reopens_the_defect(self, tmp_path, monkeypatch):
         stub = _RulingReviewerStub([contract_ruling(accepted=False)])
-        run = _DefectRun(tmp_path, monkeypatch, stub, max_review_cycles=2)
+        run = DefectRun(tmp_path, monkeypatch, stub, max_review_cycles=2)
         run.seed(defects=[_exemption_awaiting_ruling(RULED_REF)])
 
         assert await run.run() == WorkflowOutcome.DONE
@@ -306,7 +211,7 @@ class TestReviewerRulingsAreApplied:
         self, tmp_path, monkeypatch,
     ):
         ruling = contract_ruling(ref=SECOND_RULED_REF, subject=RulingSubject.RETIREMENT.value)
-        run = _DefectRun(tmp_path, monkeypatch, _RulingReviewerStub([ruling]), max_review_cycles=2)
+        run = DefectRun(tmp_path, monkeypatch, _RulingReviewerStub([ruling]), max_review_cycles=2)
         run.seed(defects=[_open_defect(RULED_REF)], retirements=[_retirement_awaiting_ruling(SECOND_RULED_REF)])
         seeded_defects = copy.deepcopy((await run.metadata())[DEFECTS_METADATA_KEY])
 
@@ -319,7 +224,7 @@ class TestReviewerRulingsAreApplied:
 
     async def test_a_ruling_on_the_blocking_round_is_applied_before_the_cap_exit(self, tmp_path, monkeypatch):
         stub = _RulingReviewerStub([contract_ruling()], issues=[_blocking_issue(IssueKind.TEST_QUALITY)])
-        run = _DefectRun(tmp_path, monkeypatch, stub, max_review_cycles=1)
+        run = DefectRun(tmp_path, monkeypatch, stub, max_review_cycles=1)
         run.seed(defects=[_exemption_awaiting_ruling(RULED_REF)])
 
         await run.run_to_the_review_cap()
@@ -338,7 +243,7 @@ class TestReviewerRulingsAreApplied:
         monkeypatch.setattr(
             'orchestrator.workflow.reviewers_for', lambda briefing: [REVIEWER_COMPREHENSIVE, silent],
         )
-        run = _DefectRun(tmp_path, monkeypatch, _RulingReviewerStub([contract_ruling()]), max_review_cycles=2)
+        run = DefectRun(tmp_path, monkeypatch, _RulingReviewerStub([contract_ruling()]), max_review_cycles=2)
         run.workflow.config.max_reviewer_retries = 0
         run.seed(defects=[_exemption_awaiting_ruling(RULED_REF)])
 
@@ -395,9 +300,9 @@ def _briefed_defects(task: Mapping[str, object] | None) -> list[DefectDeclaratio
 class TestReviewerIsBriefedFromLiveRecords:
     """The store holds a closure awaiting a ruling that the dispatch task never carried."""
 
-    def _run(self, tmp_path, monkeypatch, briefing: ReviewBriefing) -> tuple[_DefectRun, _TaskRecordingBriefing]:
+    def _run(self, tmp_path, monkeypatch, briefing: ReviewBriefing) -> tuple[DefectRun, _TaskRecordingBriefing]:
         recorder = _TaskRecordingBriefing()
-        run = _DefectRun(
+        run = DefectRun(
             tmp_path, monkeypatch, AgentStub(), max_review_cycles=2, briefing=briefing, recorder=recorder,
         )
         run.seed(defects=[_exemption_awaiting_ruling(RULED_REF)])
@@ -412,7 +317,7 @@ class TestReviewerIsBriefedFromLiveRecords:
         assert await run.run() == WorkflowOutcome.DONE
 
         assert recorder.briefed_tasks
-        dispatched = _dispatched().task
+        dispatched = dispatched_task().task
         for task in recorder.briefed_tasks:
             assert task is not None
             assert task['title'] == dispatched['title']
@@ -433,7 +338,7 @@ class TestReviewerIsBriefedFromLiveRecords:
 
         assert outage.refused_reads >= 1
         assert recorder.briefed_tasks
-        dispatched = _dispatched().task
+        dispatched = dispatched_task().task
         for task in recorder.briefed_tasks:
             assert task is not None
             assert task['title'] == dispatched['title']
@@ -447,7 +352,7 @@ class _StoreDownUntilBriefed:
     outage covers the review round's own read and nothing after it.
     """
 
-    def __init__(self, run: _DefectRun, recorder: _TaskRecordingBriefing) -> None:
+    def __init__(self, run: DefectRun, recorder: _TaskRecordingBriefing) -> None:
         self._read = run.scheduler.get_task
         self._recorder = recorder
         self._verified = False
@@ -481,7 +386,7 @@ async def _fingerprint_a_prior_dispatch_cached_under(tmp_path: Path, monkeypatch
 
     with monkeypatch.context() as patch:
         patch.setattr(TaskArtifacts, 'record_review_verdict', spy)
-        prior = _DefectRun(root, patch, AgentStub(), max_review_cycles=2)
+        prior = DefectRun(root, patch, AgentStub(), max_review_cycles=2)
         assert await prior.run() == WorkflowOutcome.DONE
     (fingerprint,) = fingerprints
     assert fingerprint is not None
@@ -491,7 +396,7 @@ async def _fingerprint_a_prior_dispatch_cached_under(tmp_path: Path, monkeypatch
 class _VerifyAfterACachedPass:
     """Passes verification, first caching a PASS for HEAD's tree under *fingerprint*, as a prior dispatch's review left it."""
 
-    def __init__(self, run: _DefectRun, fingerprint: str) -> None:
+    def __init__(self, run: DefectRun, fingerprint: str) -> None:
         self._run = run
         self._fingerprint = fingerprint
 
@@ -513,10 +418,10 @@ class TestACachedVerdictDefersToAPendingRuling:
     async def _redispatch(
         self, tmp_path, monkeypatch, stub: AgentStub, *, defects: Sequence[DefectDeclaration] = (),
         retirements: Sequence[Retirement] = (),
-    ) -> tuple[_DefectRun, _TaskRecordingBriefing]:
+    ) -> tuple[DefectRun, _TaskRecordingBriefing]:
         fingerprint = await _fingerprint_a_prior_dispatch_cached_under(tmp_path, monkeypatch)
         recorder = _TaskRecordingBriefing()
-        run = _DefectRun(tmp_path, monkeypatch, stub, max_review_cycles=2, recorder=recorder)
+        run = DefectRun(tmp_path, monkeypatch, stub, max_review_cycles=2, recorder=recorder)
         run.seed(defects=defects, retirements=retirements)
         monkeypatch.setattr(
             'orchestrator.workflow.run_scoped_verification', _VerifyAfterACachedPass(run, fingerprint),

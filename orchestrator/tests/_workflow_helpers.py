@@ -30,6 +30,7 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.cli_invoke import PromptBuilder
 from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
+from shared.defects import PlanCheck
 from shared.locking import normalize_lock
 from shared.task_submit import SubmitFailed, SubmitOutcome
 from shared.testing import make_gate_mock
@@ -663,6 +664,11 @@ class FakeBriefing:
         self, task: dict, context: str | None = None,
     ) -> str:
         return f'Repair plan schema: {task.get("title", "")}'
+
+    async def build_defect_plan_repair_prompt(
+        self, task: dict, check: PlanCheck, context: str | None = None,
+    ) -> str:
+        return f'Repair the plan for declared defects ({check.outcome}): {task.get("title", "")}'
 
     async def build_replan_prompt(
         self, task: dict, review_feedback: str, context: str | None = None,

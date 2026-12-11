@@ -1536,6 +1536,37 @@ class TestParkRefusedEventType:
         assert [(task_id, json.loads(raw)) for task_id, raw in rows] == [('B', data)]
 
 
+_DEFECT_EVENT_DATA = {
+    'defect_plan_check': {
+        'site': 'plan',
+        'mode': 'enforce',
+        'outcome': 'missing',
+        'defect_refs': ['human:7052:1'],
+        'action': 'repair',
+        'defect_plan_repairs_total': 0,
+        'live_records': True,
+    },
+    'defect_proof': {'ref': 'human:7052:1', 'result': 'proven'},
+    'defect_keep_check': {'refs': ['human:7052:1'], 'kept': True},
+}
+
+
+class TestDefectEventTypes:
+    """The defect-test contract's three event types (plans/defect-tests-prd.md leaves ε, ζ2, η)."""
+
+    @pytest.mark.parametrize('value', sorted(_DEFECT_EVENT_DATA))
+    def test_round_trips(self, tmp_path: Path, value: str) -> None:
+        event_type = EventType(value)
+        data = _DEFECT_EVENT_DATA[value]
+        store = EventStore(tmp_path / 'e.db', 'run-1')
+
+        store.emit(event_type, task_id='7052', data=data)
+
+        rows = _query_all(tmp_path / 'e.db')
+        assert [(row['event_type'], json.loads(row['data'])) for row in rows] == [(value, data)]
+        assert event_type.name == value
+
+
 class TestBatchStateReads:
     """The batch state's write and reads (task 11051, plans/merge-pool-batches-prd.md 6.6)."""
 

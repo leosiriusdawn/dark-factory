@@ -46,11 +46,22 @@ import re
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Concatenate, ParamSpec, TypeVar
 
 from fastmcp import FastMCP
+from pydantic import ValidationError
+from shared.defects import (
+    DeclareClosure,
+    DeclareRetirement,
+    ExemptionReason,
+    MalformedDefectRef,
+    RetirementCode,
+    WithdrawalCode,
+    parse_ref,
+)
 from shared.markup_override_param import accepts_markup_override
 from shared.mcp_markup_middleware import (
     HostAttribution,
@@ -62,6 +73,7 @@ from shared.mcp_missing_arguments import MissingArgumentMiddleware
 from shared.plan_deviation import DeviationRecord, UnknownDeviationKind
 
 from orchestrator import (
+    defect_tests,
     grant_edits,
     plan_decisions,
     plan_descope,
@@ -92,6 +104,7 @@ from orchestrator.mcp.stored_markup_journal import (
     STORED_MARKUP_FACT,
     StoredMarkupJournalMiddleware,
 )
+from orchestrator.plan_step_vocabulary import StepStatus, StepType
 from orchestrator.scope_drift import InvalidScopeRequest, ScopeRequest, pending_scope_paths
 
 logger = logging.getLogger(__name__)
@@ -421,7 +434,7 @@ def _step_set_edit(plan: dict[str, Any]) -> Plan:
 # ---------------------------------------------------------------------------
 
 
-STEP_TYPES: frozenset[str] = frozenset({'test', 'impl'})
+STEP_TYPES: frozenset[str] = frozenset(step_type.value for step_type in StepType)
 
 
 def _step_type_refusal(step_type: str) -> dict[str, Any] | None:
@@ -437,6 +450,36 @@ def _step_type_refusal(step_type: str) -> dict[str, Any] | None:
         ),
         'step_type': step_type,
         'allowed_step_types': allowed,
+    }
+
+
+def _reproduces_refusal(reproduces: Sequence[str]) -> dict[str, Any] | None:
+    """``None`` when every entry of *reproduces* is a defect ref, else the refusal naming the first that is not."""
+    for value in reproduces:
+        try:
+            parse_ref(value)
+        except MalformedDefectRef as exc:
+            return {
+                'status': 'error',
+                'message': f'reproduces holds {value!r}, which is not a defect ref: {exc}',
+                'malformed_ref': value,
+            }
+    return None
+
+
+Clock = Callable[[], datetime]
+
+
+def utc_now() -> datetime:
+    """The wall clock, as an aware UTC time: the default :data:`Clock`."""
+    return datetime.now(UTC)
+
+
+def _defect_step_fields(reproduces: Sequence[str] | None, added_at_clock: Clock) -> dict[str, Any]:
+    """The defect-test keys a step gets on add and on replace: its deduped refs and a fresh added_at."""
+    return {
+        defect_tests.STEP_REPRODUCES_KEY: list(dict.fromkeys(reproduces or ())),
+        defect_tests.STEP_ADDED_AT_KEY: added_at_clock().isoformat(),
     }
 
 
@@ -554,12 +597,15 @@ def _add_plan_step(
     step_id: str,
     step_type: str,
     description: str,
+    reproduces: list[str] | None = None,
+    *,
+    added_at_clock: Clock = utc_now,
 ) -> dict[str, Any]:
     plan, markup_facts = _read_plan_repaired(artifacts)
     if not plan:
         return {'status': 'error', 'message': 'No plan exists. Call create_plan first.'}
 
-    refusal = _step_type_refusal(step_type)
+    refusal = _step_type_refusal(step_type) or _reproduces_refusal(reproduces or ())
     if refusal is not None:
         return _with_markup_repairs(refusal, markup_facts)
 
@@ -580,8 +626,9 @@ def _add_plan_step(
         'id': step_id,
         'type': step_type,
         'description': description,
-        'status': 'pending',
+        'status': StepStatus.PENDING.value,
         'commit': None,
+        **_defect_step_fields(reproduces, added_at_clock),
     }
     plan.setdefault('steps', []).append(step)
     artifacts.write_plan_model(_step_set_edit(plan), mutex_held=True)
@@ -620,7 +667,7 @@ def _add_prerequisite(
     prerequisite = {
         'id': prereq_id,
         'description': description,
-        'status': 'pending',
+        'status': StepStatus.PENDING.value,
         'commit': None,
         'tests': [],
     }
@@ -938,12 +985,12 @@ def _mark_step_done(
         )
     # The repair write-back has already landed, so the re-read inside
     # update_step_status picks up the repaired document.
-    artifacts.update_step_status(step_id, 'done', commit=commit_sha)
+    artifacts.update_step_status(step_id, StepStatus.DONE.value, commit=commit_sha)
     return _with_markup_repairs(
         {
             'status': 'ok',
             'step_id': step_id,
-            'new_status': 'done',
+            'new_status': StepStatus.DONE.value,
             'commit': commit_sha,
         },
         markup_facts,
@@ -1122,7 +1169,7 @@ def _remove_plan_step(
         items = plan.get(collection, [])
         for i, item in enumerate(items):
             if isinstance(item, dict) and item.get('id') == step_id:
-                if item.get('status') == 'done':
+                if item.get('status') == StepStatus.DONE:
                     return _with_markup_repairs(
                         {
                             'status': 'error',
@@ -1145,25 +1192,118 @@ def _remove_plan_step(
     )
 
 
+def _declaration_refusal(exc: ValidationError, reason: str, reasons: type[StrEnum]) -> dict[str, Any]:
+    """The refusal of a declaration pydantic rejected; it names the allowed reasons only when *reason* is not one."""
+    allowed = [member.value for member in reasons]
+    if reason in allowed:
+        return {'status': 'error', 'message': f'The declaration is refused: {exc}'}
+    return {
+        'status': 'error',
+        'message': f'The declaration is refused: reason {reason!r} is not one of {allowed}. {exc}',
+        'allowed_reasons': allowed,
+    }
+
+
+def _declaration_added(
+    plan: dict[str, Any],
+    build: Callable[[], defect_tests.PlanDeclaration],
+    reason: str,
+    reasons: type[StrEnum],
+) -> dict[str, Any]:
+    """Record the declaration *build* makes on *plan* and answer ok, or answer its refusal and leave *plan* alone."""
+    try:
+        event = build()
+    except ValidationError as exc:
+        return _declaration_refusal(exc, reason, reasons)
+    plan[defect_tests.PLAN_DEFECT_DECLARATIONS_KEY] = defect_tests.with_plan_declaration(
+        plan.get(defect_tests.PLAN_DEFECT_DECLARATIONS_KEY) or [], event,
+    )
+    return {'status': 'ok', 'declared': event.event.value, 'ref': event.ref}
+
+
+@_plan_mutation
+def _declare_not_reproducible(
+    artifacts: TaskArtifacts, ref: str, reason: str, owner: dict[str, Any],
+) -> dict[str, Any]:
+    plan, markup_facts = _read_plan_repaired(artifacts)
+    if not plan:
+        return {'status': 'error', 'message': 'No plan exists. Call create_plan first.'}
+    response = _declaration_added(
+        plan,
+        lambda: DeclareClosure.model_validate({
+            'ref': ref, 'closure': {'kind': 'exemption', 'reason': reason, 'owner': owner},
+        }),
+        reason,
+        ExemptionReason,
+    )
+    if response['status'] == 'ok':
+        artifacts.write_plan_model(_body_edit(plan), mutex_held=True)
+    return _with_markup_repairs(response, markup_facts)
+
+
+@_plan_mutation
+def _declare_withdrawn(
+    artifacts: TaskArtifacts, ref: str, reason: str, duplicate_of: str | None = None,
+) -> dict[str, Any]:
+    plan, markup_facts = _read_plan_repaired(artifacts)
+    if not plan:
+        return {'status': 'error', 'message': 'No plan exists. Call create_plan first.'}
+    response = _declaration_added(
+        plan,
+        lambda: DeclareClosure.model_validate({
+            'ref': ref,
+            'closure': {'kind': 'withdrawal', 'reason': {'reason': reason, 'ref': duplicate_of}},
+        }),
+        reason,
+        WithdrawalCode,
+    )
+    if response['status'] == 'ok':
+        artifacts.write_plan_model(_body_edit(plan), mutex_held=True)
+    return _with_markup_repairs(response, markup_facts)
+
+
+@_plan_mutation
+def _retire_defect_test(
+    artifacts: TaskArtifacts, ref: str, reason: str, superseded_by: str | None = None,
+) -> dict[str, Any]:
+    plan, markup_facts = _read_plan_repaired(artifacts)
+    if not plan:
+        return {'status': 'error', 'message': 'No plan exists. Call create_plan first.'}
+    response = _declaration_added(
+        plan,
+        lambda: DeclareRetirement.model_validate({
+            'retirement': {'ref': ref, 'reason': {'reason': reason, 'ref': superseded_by}},
+        }),
+        reason,
+        RetirementCode,
+    )
+    if response['status'] == 'ok':
+        artifacts.write_plan_model(_body_edit(plan), mutex_held=True)
+    return _with_markup_repairs(response, markup_facts)
+
+
 @_plan_mutation
 def _replace_plan_step(
     artifacts: TaskArtifacts,
     step_id: str,
     step_type: str,
     description: str,
+    reproduces: list[str] | None = None,
+    *,
+    added_at_clock: Clock = utc_now,
 ) -> dict[str, Any]:
     plan, markup_facts = _read_plan_repaired(artifacts)
     if not plan:
         return {'status': 'error', 'message': 'No plan exists.'}
 
-    refusal = _step_type_refusal(step_type)
+    refusal = _step_type_refusal(step_type) or _reproduces_refusal(reproduces or ())
     if refusal is not None:
         return _with_markup_repairs(refusal, markup_facts)
 
     for collection in ('prerequisites', 'steps'):
         for item in plan.get(collection, []):
             if isinstance(item, dict) and item.get('id') == step_id:
-                if item.get('status') == 'done':
+                if item.get('status') == StepStatus.DONE:
                     return _with_markup_repairs(
                         {
                             'status': 'error',
@@ -1175,6 +1315,7 @@ def _replace_plan_step(
                     )
                 item['type'] = step_type
                 item['description'] = description
+                item.update(_defect_step_fields(reproduces, added_at_clock))
                 artifacts.write_plan_model(_step_set_edit(plan), mutex_held=True)
                 return _with_markup_repairs(
                     _annotate_entry_paths({'status': 'ok', 'replaced': step_id}, artifacts, [item]),
@@ -1720,9 +1861,24 @@ def _markup_fact_sink(
 # ---------------------------------------------------------------------------
 
 
+_REASONS_PLACEHOLDER = '{reasons}'
+
+
+def _describing_reasons(reasons: type[StrEnum]) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
+    """Render *reasons*' values into the tool docstring's ``{reasons}`` placeholder, so the description is the enum."""
+
+    def render(fn: Callable[_P, _R]) -> Callable[_P, _R]:
+        listed = ', '.join(member.value for member in reasons)
+        fn.__doc__ = (fn.__doc__ or '').replace(_REASONS_PLACEHOLDER, listed)
+        return fn
+
+    return render
+
+
 def create_server(
     artifacts: TaskArtifacts, granted_tools: frozenset[str] | None = None,
     caller_role: str | None = None, *, markup_outbox: bool = False,
+    added_at_clock: Clock = utc_now,
 ) -> FastMCP:
     """Create the plan-tools MCP server; the one home of its grant policy.
 
@@ -1738,8 +1894,12 @@ def create_server(
 
     *markup_outbox* spools the guard's escalation records under the task root
     instead of filing them, for a launch that cannot write the queue.
+
+    *added_at_clock* stamps each added or replaced step's ``added_at``.
     """
-    mcp, registered = _server_with_every_tool(artifacts, caller_role, markup_outbox=markup_outbox)
+    mcp, registered = _server_with_every_tool(
+        artifacts, caller_role, markup_outbox=markup_outbox, added_at_clock=added_at_clock,
+    )
     if granted_tools is not None:
         unknown = sorted(granted_tools - registered)
         if unknown:
@@ -1755,6 +1915,7 @@ def create_server(
 
 def _server_with_every_tool(
     artifacts: TaskArtifacts, caller_role: str | None = None, *, markup_outbox: bool = False,
+    added_at_clock: Clock = utc_now,
 ) -> tuple[FastMCP, frozenset[str]]:
     mcp = FastMCP('plan-tools')
     registered: list[str] = []
@@ -1838,6 +1999,7 @@ def _server_with_every_tool(
         step_id: str,
         step_type: str,
         description: str,
+        reproduces: list[str] | None = None,
     ) -> dict[str, Any]:
         """Add a TDD step to the plan. Steps execute in the order added.
 
@@ -1854,8 +2016,11 @@ def _server_with_every_tool(
             description: What the step changes and which test it greens. Not
                 suite-state forecasts such as exact counts, error types or
                 "must stay green".
+            reproduces: The refs of declared defects this test step reproduces.
         """
-        return _add_plan_step(artifacts, step_id, step_type, description)
+        return _add_plan_step(
+            artifacts, step_id, step_type, description, reproduces, added_at_clock=added_at_clock,
+        )
 
     @tool
     @accepts_markup_override
@@ -2205,6 +2370,7 @@ def _server_with_every_tool(
         step_id: str,
         step_type: str,
         description: str,
+        reproduces: list[str] | None = None,
     ) -> dict[str, Any]:
         """Replace a pending step's type and description in-place.
 
@@ -2222,8 +2388,65 @@ def _server_with_every_tool(
             step_type: New step type — either "test" or "impl". An
                 out-of-vocabulary value is refused.
             description: New description of what this step does.
+            reproduces: The refs of declared defects this test step
+                reproduces; omitted on replace means [].
         """
-        return _replace_plan_step(artifacts, step_id, step_type, description)
+        return _replace_plan_step(
+            artifacts, step_id, step_type, description, reproduces, added_at_clock=added_at_clock,
+        )
+
+    @tool
+    @accepts_markup_override
+    @_describing_reasons(ExemptionReason)
+    def declare_not_reproducible(ref: str, reason: str, owner: dict[str, Any]) -> dict[str, Any]:
+        """Declare on the plan that a declared defect cannot be proven by a test.
+
+        Records the declaration on the plan; the orchestrator declares it on
+        the task when it checks the plan, and the reviewer rules on it. A
+        second declaration for the same ref replaces the first.
+
+        Args:
+            ref: The declared defect's ref.
+            reason: One of {reasons}.
+            owner: Who owes the proof: {"type": "task" | "ticket", "id": <id>}.
+        """
+        return _declare_not_reproducible(artifacts, ref, reason, owner)
+
+    @tool
+    @accepts_markup_override
+    @_describing_reasons(WithdrawalCode)
+    def declare_withdrawn(ref: str, reason: str, duplicate_of: str | None = None) -> dict[str, Any]:
+        """Declare on the plan that a declared defect is not one to prove.
+
+        Records the declaration on the plan; the orchestrator declares it on
+        the task when it checks the plan, and the reviewer rules on it. A
+        second declaration for the same ref replaces the first.
+
+        Args:
+            ref: The declared defect's ref.
+            reason: One of {reasons}.
+            duplicate_of: The ref this defect duplicates; required with
+                reason duplicate_of and refused otherwise.
+        """
+        return _declare_withdrawn(artifacts, ref, reason, duplicate_of)
+
+    @tool
+    @accepts_markup_override
+    @_describing_reasons(RetirementCode)
+    def retire_defect_test(ref: str, reason: str, superseded_by: str | None = None) -> dict[str, Any]:
+        """Declare on the plan that this change removes a proven defect's test.
+
+        Records the declaration on the plan; the orchestrator declares it on
+        the task when it checks the plan, and the reviewer rules on it. A
+        second retirement for the same ref replaces the first.
+
+        Args:
+            ref: The proven defect's ref.
+            reason: One of {reasons}.
+            superseded_by: The ref whose test supersedes this one; required
+                with reason superseded_by and refused otherwise.
+        """
+        return _retire_defect_test(artifacts, ref, reason, superseded_by)
 
     @tool
     @accepts_markup_override
