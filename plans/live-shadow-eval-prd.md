@@ -323,8 +323,9 @@ Leo's ruling on that knob. This section is the rationale home that `shadow_stewa
   It answers reads from a snapshot of the L0 and that pending list: `get_escalation` answers
   any of those records, and the list reads honour `task_id` and `level`. Nothing the arm files
   reaches the live queue. A client reaching the recorder's tool table leaves a `served` marker
-  beside `calls.jsonl`, and `run_steward_l0` fails a cell whose recorder never served
-  (`runner_raised:RecorderNeverServed`) rather than recording its silence as action `none`,
+  beside `calls.jsonl`. The marker is cleared before each CLI attempt, because a cap retry or a
+  fresh fallback starts a new recorder. `run_steward_l0` fails a cell whose final attempt's
+  recorder never served (`runner_raised:RecorderNeverServed`, naming how the agent ended) rather than recording its silence as action `none`,
   which the report counts as a give-up (task 13650). The isolation probe has a steward leg.
   That leg is forced sandboxed whenever the shadow config enables a sandbox, although
   production's steward is unsandboxed.
