@@ -7,11 +7,17 @@ from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
 import pytest
+from _embedding_parity import graphiti_bulk_fact_inputs, graphiti_bulk_name_inputs, inputs_sent_by
+from _mock_openai_server import mock_openai_server
 from redis.exceptions import ResponseError
 
-from arm_harness._fakes import PROTECTED_GRAPHS, FakeForkServer
+from arm_harness._fakes import PROTECTED_GRAPHS, FakeForkServer, embedding_spec
 from fused_memory.arm_harness import graph_copy
-from fused_memory.arm_harness.arm_embedder import DocumentEmbeddings
+from fused_memory.arm_harness.arm_embedder import (
+    DocumentEmbeddings,
+    EmbedSettings,
+    build_arm_embedder,
+)
 from fused_memory.arm_harness.fork_slot import ForkHolder, ForkSlotUnreadable
 from fused_memory.arm_harness.graph_copy import (
     GraphReembed,
@@ -22,6 +28,7 @@ from fused_memory.arm_harness.graph_copy import (
 )
 from fused_memory.arm_harness.normalization import NormStats
 from fused_memory.arm_harness.scratch_guard import GuardCheckpoint, ScratchGuardError
+from fused_memory.config.schema import OpenAIProviderConfig
 from fused_memory.embedder.width import ContainerFamily, EmbedderWidthMismatch
 
 REFERENCE = 'evalmem_lme_ref_incumbent_a'
@@ -605,3 +612,55 @@ async def test_reembed_refuses_vectors_of_another_width_before_writing_any():
     )
     assert _writes(graph, graph_copy.WRITE_NAME_EMBEDDINGS_CYPHER) == []
     assert _writes(graph, graph_copy.WRITE_FACT_EMBEDDINGS_CYPHER) == []
+
+
+# --- parity with Graphiti's bulk embedding path (B1/B2, graph_copy half) ----------------
+
+_PARITY_WIDTH = 8
+_PARITY_NAMES = ('Leo Example', 'The dark factory')
+_PARITY_FACTS = ('Leo maintains the dark factory.', 'The factory runs agents.')
+
+
+def _parity_graph() -> FakeGraph:
+    client = FakeGraphClient()
+    nodes = {
+        f'n{i}': {'labels': ['Entity'], 'name': name, 'group_id': TARGET,
+                  'name_embedding': INCUMBENT_VECTOR}
+        for i, name in enumerate(_PARITY_NAMES)
+    }
+    edges = {
+        f'r{i}': {'type': 'RELATES_TO', 'fact': fact, 'group_id': TARGET,
+                  'fact_embedding': INCUMBENT_VECTOR, 'episodes': []}
+        for i, fact in enumerate(_PARITY_FACTS)
+    }
+    graph = FakeGraph(TARGET, client=client, nodes=nodes, edges=edges)
+    client.graphs[TARGET] = graph
+    return graph
+
+
+@pytest.mark.medium
+@pytest.mark.asyncio
+async def test_reembed_sends_the_inputs_graphitis_bulk_path_sends(mock_config):
+    with mock_openai_server() as server:
+        server.embedding_len = _PARITY_WIDTH
+        config = mock_config.model_copy(deep=True)
+        config.embedder.dimensions = _PARITY_WIDTH
+        config.embedder.providers.openai = OpenAIProviderConfig(
+            api_key='test-key', api_url=server.base_url,
+        )
+        graphiti = [
+            *await graphiti_bulk_name_inputs(config, server, _PARITY_NAMES),
+            *await graphiti_bulk_fact_inputs(config, server, _PARITY_FACTS),
+        ]
+        arm = build_arm_embedder(
+            embedding_spec(base_url=server.base_url, embedding_dim=_PARITY_WIDTH),
+            mock_config,
+            settings=EmbedSettings(batch_size=16, concurrency=1),
+        )
+
+        arm_inputs = await inputs_sent_by(
+            server,
+            reembed_graph(_parity_graph(), TARGET, arm, expected_width=_PARITY_WIDTH),
+        )
+
+    assert arm_inputs == graphiti == [*_PARITY_NAMES, *_PARITY_FACTS]
