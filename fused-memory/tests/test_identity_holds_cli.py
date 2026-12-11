@@ -43,6 +43,25 @@ def test_hold_refuses_a_held_group_naming_its_holder(
     assert f'held by pid {child.pid} (state ' in capsys.readouterr().out
 
 
+def test_hold_without_for_probes_a_held_group_and_refuses(
+    namespace: str, capsys: pytest.CaptureFixture[str],
+) -> None:
+    with holding(hold_name(namespace, 'g')) as child:
+        assert main(['hold', 'g', '--wait-seconds', '0']) == 1
+    assert f'held by pid {child.pid}' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('seconds', ['inf', '-inf', 'nan', '-1', '1e300', 'soon'])
+@pytest.mark.parametrize('option', ['--for', '--wait-seconds'])
+def test_hold_rejects_seconds_that_are_not_finite_and_non_negative(
+    option: str, seconds: str, capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as exited:
+        main(['hold', 'g', option, seconds])
+    assert exited.value.code == 2
+    assert f'argument {option}: ' in capsys.readouterr().err
+
+
 def test_status_lists_the_namespace_holds_with_their_holders(
     namespace: str, capsys: pytest.CaptureFixture[str],
 ) -> None:
