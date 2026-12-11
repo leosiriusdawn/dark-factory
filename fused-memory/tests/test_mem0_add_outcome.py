@@ -152,3 +152,18 @@ def test_a_raised_leg_is_exactly_the_raised_outcome(raised_field):
 )
 def test_only_a_deferred_leg_is_pending_retry(outcome, raised_fields, pending):
     assert Mem0LegResult(outcome, **raised_fields).pending_retry is pending
+
+
+@pytest.mark.parametrize(
+    ('outcome', 'raised_fields', 'failure'),
+    [
+        (_LANDED, {}, None),
+        (_EMPTY, {}, 'empty_result: mem0 add returned zero memory_ids'),
+        (RAISED_MEM0_ADD, {'error': 'boom'}, 'boom'),
+        (RAISED_MEM0_ADD, {'pending_retry_reason': 'rate_limited'}, None),
+        (Mem0AddOutcome(memory_ids=(), empty_result_error=None), {}, None),
+    ],
+    ids=['landed', 'empty-result', 'raised', 'deferred', 'legitimate-no-op'],
+)
+def test_a_legs_failure_is_its_error_text_or_none(outcome, raised_fields, failure):
+    assert Mem0LegResult(outcome, **raised_fields).failure == failure
