@@ -22,3 +22,9 @@ def graph_text(text: str) -> str:
 
 def curator_text(task: Mapping[str, Any]) -> str | None:
     return stored_task_embedding_text(task)
+
+
+def mem0_payload_text(payload: Mapping[str, Any] | None) -> str | None:
+    """The text a Mem0 point was embedded from, or None when its payload has no non-empty string ``data``."""
+    data = (payload or {}).get('data')
+    return mem0_text(data) if isinstance(data, str) and data else None
