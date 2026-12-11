@@ -161,13 +161,13 @@ class TestTheOperationalSwitch:
         assert asked.merge_evidence.scan == 'on'
 
     @pytest.mark.parametrize(('asked', 'scans'), [
-        pytest.param({}, False, id='scene_default'),
-        pytest.param({'merge_evidence': MergeEvidenceConfig(scan='on')}, True, id='scene_asks_for_scan_on'),
+        pytest.param(None, False, id='scene_default'),
+        pytest.param(MergeEvidenceConfig(scan='on'), True, id='scene_asks_for_scan_on'),
     ])
     async def test_a_restart_scene_lane_runs_with_its_config_s_scan_mode(
-        self, tmp_path: Path, asked: dict[str, MergeEvidenceConfig], scans: bool,
+        self, tmp_path: Path, asked: MergeEvidenceConfig | None, scans: bool,
     ) -> None:
-        scene = deep_scene(tmp_path, **asked)
+        scene = deep_scene(tmp_path) if asked is None else deep_scene(tmp_path, merge_evidence=asked)
 
         lane = scene.lane(asyncio.Queue(), run_id='first', scan_runner=_named_runner())
 
