@@ -123,7 +123,7 @@ class _Legs:
             (observe_dir / 'observations-gw0.jsonl').write_text('{}\n')
         if self.on_call is not None:
             self.on_call(call)
-        failures = tuple(PytestFailure(FailureKind.FAILED, test, 'AssertionError') for test in leg.failures)
+        failures = tuple(PytestFailure(test, FailureKind.FAILED, 'AssertionError') for test in leg.failures)
         return ModuleRun(
             mc.prefix, leg.rc, leg.ended, failures, log_dir / f'{mc.prefix.replace("/", "--")}.log',
             cpu=CpuTimes(1.0, 0.5),
@@ -177,10 +177,13 @@ class _Rerun:
 
 
 class _Harness:
-    """One project, its store and the fakes, kept across calls so a test can run several passes."""
+    """One project, its store and the fakes, kept across calls so a test can run several passes.
+
+    conftest's autouse ``_isolate_orch_config`` pins ``ORCH_PROJECT_ROOT`` to ``tmp_path``, so the tree IS ``tmp_path``.
+    """
 
     def __init__(self, tmp_path: Path, config: OrchestratorConfig | None = None) -> None:
-        self.tree = tmp_path / 'tree'
+        self.tree = tmp_path
         self.config = config if config is not None else _config(self.tree)
         self.store: ObservationStore | StoreMissing = ObservationStore(tmp_path / 'store')
         self.clock = _Clock(_START)
