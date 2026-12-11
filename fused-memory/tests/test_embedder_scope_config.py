@@ -38,7 +38,7 @@ class TestExcludedEntry:
         del entry[missing]
 
         with pytest.raises(ValidationError, match=missing):
-            EmbedderScopeConfig(excluded=[entry])
+            EmbedderScopeConfig.model_validate({'excluded': [entry]})
 
     @pytest.mark.parametrize('empty', ['pattern', 'reason'])
     def test_empty_field_is_refused_naming_it(self, empty):
@@ -46,24 +46,26 @@ class TestExcludedEntry:
         entry[empty] = ''
 
         with pytest.raises(ValidationError, match=empty):
-            EmbedderScopeConfig(excluded=[entry])
+            EmbedderScopeConfig.model_validate({'excluded': [entry]})
 
     def test_exclusion_for_returns_first_match_in_list_order(self):
         scope = EmbedderScopeConfig(
             excluded=[
-                {'pattern': 'task_curator_test_*', 'reason': 'first'},
-                {'pattern': 'task_curator_*', 'reason': 'second'},
+                ExcludedContainerPattern(pattern='task_curator_test_*', reason='first'),
+                ExcludedContainerPattern(pattern='task_curator_*', reason='second'),
             ]
         )
 
         assert scope.exclusion_for('task_curator_test_x') == ExcludedContainerPattern(
             pattern='task_curator_test_*', reason='first'
         )
-        assert scope.exclusion_for('task_curator_real').reason == 'second'
+        second = scope.exclusion_for('task_curator_real')
+        assert second is not None
+        assert second.reason == 'second'
         assert scope.exclusion_for('fused_dark_factory') is None
 
     def test_pattern_matches_the_whole_name(self):
-        scope = EmbedderScopeConfig(excluded=[{'pattern': 'test', 'reason': 'ad hoc'}])
+        scope = EmbedderScopeConfig(excluded=[ExcludedContainerPattern(pattern='test', reason='ad hoc')])
 
         assert scope.exclusion_for('test') is not None
         assert scope.exclusion_for('task_curator_test_x') is None

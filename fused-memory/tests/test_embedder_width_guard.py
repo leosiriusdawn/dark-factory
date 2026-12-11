@@ -8,7 +8,7 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from fused_memory.config.embedder_scope import EmbedderScopeConfig
+from fused_memory.config.embedder_scope import EmbedderScopeConfig, ExcludedContainerPattern
 from fused_memory.config.schema import FusedMemoryConfig, Mem0BackendConfig
 from fused_memory.embedder.scope import ProjectRegistry, ScopeRules
 from fused_memory.embedder.width import (
@@ -65,7 +65,7 @@ def _rules() -> ScopeRules:
         mem0=Mem0BackendConfig(collection_prefix='fused'),
         embedder_scope=EmbedderScopeConfig(
             extra_projects=[IN_SCOPE_GRAPH],
-            excluded=[{'pattern': '_test_*', 'reason': 'test fixtures'}],
+            excluded=[ExcludedContainerPattern(pattern='_test_*', reason='test fixtures')],
         ),
     )
     return ScopeRules.from_config(config, ProjectRegistry(primary_root=''))

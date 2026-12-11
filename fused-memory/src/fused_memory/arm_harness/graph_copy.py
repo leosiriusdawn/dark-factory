@@ -308,16 +308,14 @@ async def _write_vectors(
     *,
     expected_width: int,
 ) -> None:
-    rows: list[dict[str, object]] = [
-        {'uuid': key, 'v': list(vector)} for key, vector in embedded.vectors.items()
-    ]
-    for start in range(0, len(rows), batch_size):
-        batch = rows[start : start + batch_size]
-        for row in batch:
+    vectors = [(key, list(vector)) for key, vector in embedded.vectors.items()]
+    for start in range(0, len(vectors), batch_size):
+        batch = vectors[start : start + batch_size]
+        for _, vector in batch:
             require_vector_width(
-                len(row['v']), expected=expected_width, family=ContainerFamily.GRAPH, container=name,
+                len(vector), expected=expected_width, family=ContainerFamily.GRAPH, container=name,
             )
-        await graph.query(prop.write, {'rows': batch})
+        await graph.query(prop.write, {'rows': [{'uuid': key, 'v': vector} for key, vector in batch]})
 
 
 async def _require_census(

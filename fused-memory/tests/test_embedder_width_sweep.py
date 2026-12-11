@@ -15,7 +15,7 @@ from _graph_access_fake import FakeGraphAccess
 from qdrant_client.models import Distance, VectorParams
 from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV
 
-from fused_memory.config.embedder_scope import EmbedderScopeConfig
+from fused_memory.config.embedder_scope import EmbedderScopeConfig, ExcludedContainerPattern
 from fused_memory.config.schema import (
     EmbedderConfig,
     FusedMemoryConfig,
@@ -68,8 +68,8 @@ def config() -> FusedMemoryConfig:
         embedder=EmbedderConfig(dimensions=WIDTH),
         embedder_scope=EmbedderScopeConfig(
             excluded=[
-                {'pattern': 'task_curator_test_*', 'reason': 'test pollution'},
-                {'pattern': 'test_*', 'reason': 'test fixtures'},
+                ExcludedContainerPattern(pattern='task_curator_test_*', reason='test pollution'),
+                ExcludedContainerPattern(pattern='test_*', reason='test fixtures'),
             ],
         ),
     )
@@ -160,7 +160,8 @@ async def _finished(sweep: WidthSweep) -> WidthSweep:
 class TestSweepCoverage:
     @pytest.mark.asyncio
     async def test_start_returns_before_any_probe_finishes(self, guard, config, registry):
-        probes = FakeProbes(gate=asyncio.Event())
+        gate = asyncio.Event()
+        probes = FakeProbes(gate=gate)
         sweep = _sweep(guard, config, registry, probes=probes)
 
         sweep.start()
@@ -168,7 +169,7 @@ class TestSweepCoverage:
 
         assert probes.finished == []
         assert sweep.status_block()['status'] == SweepStatus.PENDING
-        probes.gate.set()
+        gate.set()
         await sweep.wait()
         assert set(probes.finished) == IN_SCOPE
 

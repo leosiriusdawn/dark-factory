@@ -9,7 +9,7 @@ import pytest
 import yaml
 from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV
 
-from fused_memory.config.embedder_scope import EmbedderScopeConfig
+from fused_memory.config.embedder_scope import EmbedderScopeConfig, ExcludedContainerPattern
 from fused_memory.config.schema import FusedMemoryConfig, Mem0BackendConfig, TaskmasterConfig
 from fused_memory.embedder.scope import (
     CuratorCollection,
@@ -52,9 +52,9 @@ def config() -> FusedMemoryConfig:
         embedder_scope=EmbedderScopeConfig(
             extra_projects=[EXTRA],
             excluded=[
-                {'pattern': '_probe*', 'reason': 'probe graphs'},
-                {'pattern': 'task_curator_test_*', 'reason': 'test pollution'},
-                {'pattern': 'test_*', 'reason': 'test fixtures'},
+                ExcludedContainerPattern(pattern='_probe*', reason='probe graphs'),
+                ExcludedContainerPattern(pattern='task_curator_test_*', reason='test pollution'),
+                ExcludedContainerPattern(pattern='test_*', reason='test fixtures'),
             ],
         ),
     )

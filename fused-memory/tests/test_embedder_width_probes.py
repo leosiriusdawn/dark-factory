@@ -92,6 +92,7 @@ class TestProbeGraphWidth:
         result = await probe_graph_width(FakeGraphAccess({'g': raw}), 'g', width=WIDTH, server_timeout_ms=T)
 
         assert result.outcome is ProbeOutcome.UNKNOWN
+        assert result.cause is not None
         assert type(error).__name__ in result.cause
         assert named_text in result.cause
 
