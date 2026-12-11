@@ -2306,6 +2306,16 @@ class TestQueueConfigTransientErrorFields:
         """
         assert set(QueueConfig().transient_error_names) == DEFAULT_TRANSIENT_ERROR_NAMES
 
+    def test_embedder_width_unverified_is_transient_in_every_copy(self, monkeypatch):
+        """Task 6800 (D11): a Graphiti write refused while the width probe is
+        unverified keeps the transient retry budget, in all three copies."""
+        assert 'EmbedderWidthUnverified' in DEFAULT_TRANSIENT_ERROR_NAMES
+        assert 'EmbedderWidthUnverified' in QueueConfig().transient_error_names
+        monkeypatch.delenv('QUEUE__TRANSIENT_ERROR_NAMES', raising=False)
+        yaml_path = Path(__file__).resolve().parent.parent / 'config' / 'config.yaml'
+        monkeypatch.setenv('CONFIG_PATH', str(yaml_path))
+        assert 'EmbedderWidthUnverified' in FusedMemoryConfig().queue.transient_error_names
+
     def test_deployed_config_transient_retry_policy(self, monkeypatch):
         """Task 3585: the DEPLOYED config (config.yaml layered over the schema
         defaults) must obey the transient-retry POLICY — not-found family out,
