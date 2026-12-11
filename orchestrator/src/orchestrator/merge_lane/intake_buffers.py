@@ -375,6 +375,13 @@ class MergeIntake:
         """The requests waiting in *lane*, FIFO."""
         return tuple(self._lane_buffers[lane])
 
+    def buffered_request(self, request_id: str) -> MergeRequest | None:
+        """The request waiting in a lane buffer under *request_id*, or None."""
+        return next(
+            (req for lane in self._lanes for req in self._lane_buffers[lane] if req.request_id == request_id),
+            None,
+        )
+
     def queued_arrivals(self) -> list[MergeRequest]:
         """Requests still on the external queue, not yet drained into a lane buffer.
 

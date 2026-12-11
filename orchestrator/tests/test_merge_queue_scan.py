@@ -191,7 +191,8 @@ class TestAMovedCulpritLapses:
         reqs = await _requests(scene, *_BATCH)
         runner = _held(scene, 'B2')
         assert runner.hold is not None
-        async with scanning(scene, TreeKeyedVerifier(red_on(T, 'B2')), runner) as run:
+        verifier = TreeKeyedVerifier(red_on(T, 'B2'))
+        async with scanning(scene, verifier, runner) as run:
             run.put(*reqs.values())
             await run.run.reaches(runner.entered, label='the scan under way', unresolved=reqs.values())
             await _commit_fix(scene.git_ops, reqs['B2'], 'B2')
@@ -200,7 +201,8 @@ class TestAMovedCulpritLapses:
 
         assert statuses == dict.fromkeys(_BATCH, 'done')
         assert [row['request_id'] for row in batch_rows(scene, 'lapsed')] == [reqs['B2'].request_id]
-        assert chain_items(scene, 'B2') != []
+        assert any('B2b.txt' in files for files in _verified_trees(verifier))
+        assert reqs['B2'].request_id not in {row['request_id'] for row in batch_rows(scene, 'blocked')}
 
 
 def _planted_conviction(scene: RestartScene, recovered: list[MergeRequest], culprit: MergeRequest) -> None:
@@ -310,7 +312,7 @@ class TestNoScanWithoutScanning:
         assert (row['reason'], row['scanning']) == ('unscannable', False)
         assert sorted(row['request_ids']) == sorted(_ids(reqs, *_BATCH))
         assert scan_rows(scene) == []
-        assert runner is None or runner.calls == []
+        assert runner is None or [call for call in runner.calls if call.startswith('run:')] == []
 
 
 class TestChainSnapshotHidesAScan:

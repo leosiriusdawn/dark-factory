@@ -87,6 +87,7 @@ from orchestrator.merge_lane.contained_entries import (
     entries_to_adopt,
     stack_is_current,
 )
+from orchestrator.merge_lane.conviction import ConvictionLane, apply_pending_convictions
 from orchestrator.merge_lane.dead_base_ledger import (
     DeadBaseKiller,
     DeadBaseLedger,
@@ -171,6 +172,7 @@ from orchestrator.merge_lane.main_health_probe import (
     MAIN_HEALTH_RED_REASON_PREFIX,
     MainHealthProbeHandles,
     file_main_health_escalation,
+    spawn_main_health_probe,
 )
 from orchestrator.merge_lane.member_redrive import MemberRedriveOutcome, MemberRedriver
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence
@@ -215,6 +217,7 @@ from orchestrator.merge_lane.reverify_gate_decision import (
     GateClearance,
     ReverifyDispatch,
 )
+from orchestrator.merge_lane.scan_lane import ScanQueue, ScanRunner
 from orchestrator.merge_lane.screen import Bounce, ScreenPort, ScreenSite, screen_or_proceed
 from orchestrator.merge_lane.shadow import (
     _maybe_schedule_shadow_compare,
@@ -304,6 +307,7 @@ from orchestrator.merge_lane.verify_dispatch import VerifyDispatcher
 from orchestrator.merge_lane.verify_failure_outcome import (
     DISK_PRESSURE_CAUSE,
     DryRunInvestigationHandles,
+    spawn_merge_verify_dry_run,
     transient_infra_reason,
 )
 from orchestrator.merge_lane.vouching_verdict import (
@@ -325,6 +329,7 @@ from orchestrator.task_priority import TaskPriorityLookup
 from orchestrator.task_status import WORKFLOW_PRESERVE_STATUSES
 from orchestrator.teardown import complete_despite_cancellation
 from orchestrator.verify import (
+    VerifyResult,
     run_scoped_verification,
 )
 from orchestrator.verify_cancel import elide_middle
@@ -5059,6 +5064,7 @@ class SpeculativeMergeWorker:
         screen: ScreenPort | None = None,
         shadow_coordinator: MergeFinalizedSink = NULL_FINALIZED_SINK,
         merge_evidence: MergeEvidenceConfig | None = None,
+        scan_runner: ScanRunner | None = None,
     ):
         self._git_ops = git_ops
         self._queue = queue
@@ -5113,10 +5119,17 @@ class SpeculativeMergeWorker:
         self._escalation: EscalationPort = escalation_port(escalation_queue)
         # Alone, cleared, released and in scan, per request (task 11051,
         # plans/merge-pool-batches-prd.md 6.4); rebuilt from the events db in run().
+        evidence_settings = MergeEvidenceConfig() if merge_evidence is None else merge_evidence
         self._batch_state = BatchState(
-            store=event_store, escalations=self._escalation,
-            settings=MergeEvidenceConfig() if merge_evidence is None else merge_evidence,
-            now=clock.now,
+            store=event_store, escalations=self._escalation, settings=evidence_settings, now=clock.now,
+        )
+        # The red batches' culprit scans (task 11052); None as scan_runner scans nothing.
+        self._scan_queue = ScanQueue(
+            batch_state=self._batch_state, runner=scan_runner, settings=evidence_settings,
+            event_store=event_store, escalations=self._escalation, clock=clock,
+            wake=lambda: self._resume_signal.set(),
+            spawn_probe=lambda owner, result: self._spawn_scan_probe(owner, result),
+            background_tasks=self._background_tasks,
         )
         self._task_metadata: TaskMetadataPort = task_metadata_port(scheduler)
         # Shared done_evidence_stale sink (task 2677): injected BY REFERENCE
@@ -5506,7 +5519,9 @@ class SpeculativeMergeWorker:
             assert_merger_owns=lambda structure: self._assert_single_writer(
                 self._merger_task, structure,
             ),
-            is_reserved=self._chain_reservations.holds,
+            is_reserved=lambda rid: (
+                self._chain_reservations.holds(rid) or self._batch_state.in_scan(rid)
+            ),
             task_priority=task_priority,
             finalized_sink=shadow_coordinator,
             on_outcome=lambda request: self._note_outcome(request),
@@ -6520,12 +6535,10 @@ class SpeculativeMergeWorker:
                 note_tip_result=lambda reason, depth, out: self._note_tip_result(
                     reason, depth, out,
                 ),
-                note_verdict=lambda members, passed, facts, observation_id: self._batch_state.note_verdict(
-                    members, passed=passed, facts=facts, observation_id=observation_id,
-                    scan=None, scanning=False, scan_busy=False,
-                ),
+                note_verdict=lambda verdict: self._scan_queue.note_verdict(verdict),
                 send_alone=lambda rid: self._batch_state.verify_alone(
-                    [rid], red_set=None, reason=AloneReason.VERIFY_RAISED, scanning=False,
+                    [rid], red_set=None, reason=AloneReason.VERIFY_RAISED,
+                    scanning=self._scan_queue.scanning,
                 ),
                 end_chain_reservation=lambda rid: self._end_chain_reservation(
                     rid, all_landed=False,
@@ -7037,6 +7050,7 @@ class SpeculativeMergeWorker:
                 and req.request_id not in self._coalescing_ids
                 and not req.result.done()
                 and not self._batch_state.alone(req.request_id)
+                and not self._batch_state.in_scan(req.request_id)
             )
         return tuple(items)
 
@@ -8597,6 +8611,7 @@ class SpeculativeMergeWorker:
             # by pop_next_pickable() this cycle.
             await self._intake.bounce_conflicting_suffix_items()
 
+            await apply_pending_convictions(self._conviction_lane())
             req = self._intake.pop_next_pickable()
             if req is not None:
                 return req
@@ -9416,7 +9431,11 @@ class SpeculativeMergeWorker:
             'is_wip_halted': self.is_wip_halted,
             'halt_owner_esc_id': self.halt_owner_esc_id,
             'occupancy': occupancy,
-            'evidence': {'rebuilt_ok': self._batch_state.rebuilt_ok},
+            'evidence': {
+                'rebuilt_ok': self._batch_state.rebuilt_ok,
+                'scanning': self._scan_queue.scanning,
+                'scan_queue': self._scan_queue.snapshot(),
+            },
             # task 5371 additive key: the restart drain's view — admission
             # halt state and every merge verify a restart would kill.
             'restart_drain': {
@@ -10280,6 +10299,7 @@ class SpeculativeMergeWorker:
         self._loops_finished.clear()
         self.seed_chain_policy()
         self._batch_state.rebuild(self._recovered_request_ids())
+        self._scan_queue.start()
         # Spawn merger and verifier via _spawn_loop so the supervisor callbacks
         # are registered from the very first iteration.
         self._spawn_loop('merger')
@@ -10308,6 +10328,7 @@ class SpeculativeMergeWorker:
             )
             raise
         finally:
+            await self._scan_queue.stop()
             # Cancel any still-live loop tasks (terminal-halt path has healthy sibling).
             # On the exception path the except block already cleaned them up.
             for t in (self._merger_task, self._verifier_task):
@@ -11274,6 +11295,7 @@ class SpeculativeMergeWorker:
             and not req.result.cancelled()
             and not self._chain_reservations.holds(req.request_id)
             and not self._batch_state.alone(req.request_id)
+            and not self._batch_state.in_scan(req.request_id)
         ]
 
         # Guard: need at least 2 candidates to form a train.
@@ -12197,6 +12219,7 @@ class SpeculativeMergeWorker:
         # getter so the look-ahead can see it via MergeIntake.pop_next_pickable.
         self._harvest_pending_get()
         self._drain_queue_into_lanes()
+        await apply_pending_convictions(self._conviction_lane())
         next_req = self._intake.pop_next_pickable()
         if next_req is not None:
             # Permit stays held — verifier will release on drain.
@@ -13525,6 +13548,42 @@ class SpeculativeMergeWorker:
         if self._request_abandoned(req) or req.result.done():
             return
         self._batch_state.note_blocked(req.request_id)
+
+    def _conviction_lane(self) -> ConvictionLane:
+        """What applying a culprit scan's convictions needs from the merger (task 11052)."""
+        return ConvictionLane(
+            batch_state=self._batch_state,
+            waiting_request=self._waiting_request,
+            branch_tip=lambda req: self._git_ops.resolve_branch_sha(req.branch.full_name),
+            resolve=self._resolve_convicted,
+            spawn_dry_run=lambda req, outcome, evidence: spawn_merge_verify_dry_run(
+                self._dry_run_handles, req, outcome.reason, evidence.report,
+                event_store=self._event_store, verifier=self._verifier,
+            ),
+        )
+
+    def _waiting_request(self, request_id: str) -> MergeRequest | None:
+        """The request buffered under *request_id*, unreserved and unresolved, or None."""
+        req = self._intake.buffered_request(request_id)
+        if req is None or req.result.done() or self._chain_reservations.holds(request_id):
+            return None
+        return req
+
+    def _resolve_convicted(self, req: MergeRequest, outcome: MergeOutcome) -> None:
+        self._intake.remove_buffered([req.request_id])
+        self._resolve_or_drop_abandoned(req, outcome)
+
+    def _spawn_scan_probe(self, owner: MergeRequest, result: VerifyResult) -> None:
+        """The deferred main-health probe for a scanned batch's owner whose root failed."""
+        spawn_main_health_probe(
+            MainHealthProbeHandles(
+                background_tasks=self._background_tasks,
+                auto_heal=self._auto_heal_main_health_deferred,
+                probe_turns=self._main_probe_turns,
+            ),
+            self._git_ops, owner, result,
+            escalation_queue=self._escalation_queue, event_store=self._event_store,
+        )
 
     def _resolve_or_drop_abandoned(
         self, req: MergeRequest, outcome: MergeOutcome,

@@ -290,8 +290,8 @@ class _Ports:
             build_planned_chain=self._build_planned_chain,
             decide_successor_base=self._decide_successor_base,
             note_tip_result=lambda reason, depth, out: self.record('note_tip_result', depth),
-            note_verdict=lambda members, passed, facts, observation_id: self.record(
-                'note_verdict', tuple(m.request_id for m in members), passed,
+            note_verdict=lambda verdict: self.record(
+                'note_verdict', tuple(m.request_id for m in verdict.members), verdict.passed,
             ) is not None,
             send_alone=lambda rid: self.record('send_alone', rid),
             end_chain_reservation=lambda rid: self.record('end_chain_reservation', rid),
