@@ -10,11 +10,13 @@ its injected Qdrant client. A container is put in scope by a test-local
 from __future__ import annotations
 
 import logging
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _fm_helpers import extract_cypher
 from _fm_qdrant_live import EPHEMERAL_COLLECTION_PREFIX
 from _graph_access_fake import FakeGraphAccess
 from _stub_qdrant_server import stub_qdrant_server
@@ -75,7 +77,7 @@ class _Graphiti:
 
     def __init__(
         self, config: FusedMemoryConfig, graphs: dict[str, MagicMock], *, width_guard: EmbedderWidthGuard | None,
-        monkeypatch: pytest.MonkeyPatch,
+        monkeypatch: pytest.MonkeyPatch, driver: object | None = None,
     ) -> None:
         self.graphs = graphs
         self.access = FakeGraphAccess(graphs)
@@ -83,7 +85,8 @@ class _Graphiti:
         self.client.add_episode = AsyncMock(return_value=None)
         self.client.search = AsyncMock(return_value=[])
         self.backend = GraphitiBackend.with_driver(
-            config, MagicMock(), registered_graph_ids=(), graph_access=self.access, width_guard=width_guard,
+            config, MagicMock() if driver is None else driver, registered_graph_ids=(),
+            graph_access=self.access, width_guard=width_guard,
         )
         self.backend.client = self.client
         monkeypatch.setattr(self.backend, '_client_for', lambda _group_id: self.client)
@@ -100,6 +103,23 @@ class _Graphiti:
 
 def _assert_mismatch(exc: EmbedderWidthMismatch, *, family: ContainerFamily, container: str, configured: int) -> None:
     assert (exc.family, exc.container, exc.configured) == (family, container, configured)
+
+
+# Keyed by graphiti's get_entity_edge_return_query projection, as EntityEdge.get_by_uuid reads it.
+_EDGE_ROW = {
+    'uuid': 'e-1',
+    'source_node_uuid': 'src',
+    'target_node_uuid': 'tgt',
+    'group_id': SCOPED_GRAPH,
+    'created_at': '2026-01-01T00:00:00+00:00',
+    'name': 'rel',
+    'fact': 'original fact',
+    'episodes': ['ep-1'],
+    'expired_at': None,
+    'valid_at': None,
+    'invalid_at': None,
+    'attributes': {},
+}
 
 
 class TestGraphitiBackendGates:
@@ -158,6 +178,46 @@ class TestGraphitiBackendGates:
         assert 'TimeoutError' in refused.value.cause
         graphiti.client.add_episode.assert_not_awaited()
         graphiti.client.search.assert_awaited_once()
+
+    @pytest.fixture
+    def over_mismatched_graph(self, config, monkeypatch, make_graph_driver, make_graph_mock):
+        edge_graph = make_graph_mock([list(_EDGE_ROW.values())], header=[[1, k] for k in _EDGE_ROW])
+        graphiti = _Graphiti(
+            config, {SCOPED_GRAPH: _raw_graph(ResponseError(MISMATCH_REPLY))},
+            width_guard=_guard(config), monkeypatch=monkeypatch,
+            driver=make_graph_driver({SCOPED_GRAPH: edge_graph}),
+        )
+        graphiti.backend.refresh_entity_summary = AsyncMock(return_value={})
+        graphiti.client.embedder.create = AsyncMock(return_value=[0.0] * NARROW)
+        return graphiti, edge_graph
+
+    @pytest.mark.asyncio
+    async def test_a_fact_update_on_a_mismatched_in_scope_graph_is_refused_before_any_embedding_or_save(
+        self, over_mismatched_graph,
+    ):
+        graphiti, edge_graph = over_mismatched_graph
+
+        with pytest.raises(EmbedderWidthMismatch) as refused:
+            await graphiti.backend.update_edge('e-1', 'new fact', group_id=SCOPED_GRAPH)
+
+        _assert_mismatch(refused.value, family=ContainerFamily.GRAPH, container=SCOPED_GRAPH, configured=NARROW)
+        graphiti.client.embedder.create.assert_not_awaited()
+        issued = [extract_cypher(c) for c in edge_graph.query.call_args_list + edge_graph.ro_query.call_args_list]
+        assert not [cypher for cypher in issued if 'fact_embedding' in cypher or 'vecf32' in cypher]
+
+    @pytest.mark.asyncio
+    async def test_an_invalid_at_only_update_on_the_same_graph_is_not_gated(self, over_mismatched_graph):
+        graphiti, _edge_graph = over_mismatched_graph
+        probe_graph = graphiti.graphs[SCOPED_GRAPH]
+
+        await graphiti.backend.update_edge('e-1', group_id=SCOPED_GRAPH, invalid_at=datetime(2026, 6, 1, tzinfo=UTC))
+
+        probe_graph.ro_query.assert_not_awaited()
+        invalid_at_writes = [
+            c for c in probe_graph.query.await_args_list if 'SET e.invalid_at' in extract_cypher(c)
+        ]
+        assert len(invalid_at_writes) == 1
+        graphiti.client.embedder.create.assert_not_awaited()
 
 
 def _qdrant_info(size: int) -> SimpleNamespace:
