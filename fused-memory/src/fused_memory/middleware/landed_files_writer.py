@@ -65,10 +65,7 @@ async def _landed_paths(git_runner: GitProbeRunner, project_root: str, commit: s
         git_runner, project_root, commit,
         'diff', '--no-renames', '--no-ext-diff', '--name-only', '-z', f'{commit}^1', commit,
     )
-    paths = tuple(path for path in listing.split('\0') if path)
-    if not paths:
-        raise LandingUnreadable(commit, 'the merge changed no file against its first parent')
-    return paths
+    return tuple(path for path in listing.split('\0') if path)
 
 
 async def _landed_at(git_runner: GitProbeRunner, project_root: str, commit: str) -> str:
@@ -82,7 +79,12 @@ async def _landed_at(git_runner: GitProbeRunner, project_root: str, commit: str)
 async def read_landing(
     project_root: str, task_id: int, commit: str, *, git_runner: GitProbeRunner,
 ) -> Landing:
-    """The files *commit* landed against its first parent (a rename as removed + added), and when."""
+    """The files *commit* landed against its first parent (a rename as removed + added), and when.
+
+    A merge that changed no file against its first parent is a landing with
+    no paths, which :func:`index_landing` still records, so the completion
+    counts as indexed.
+    """
     paths = await _landed_paths(git_runner, project_root, commit)
     landed_at = await _landed_at(git_runner, project_root, commit)
     return Landing(task_id=task_id, commit_sha=commit, landed_at=landed_at, paths=paths)
