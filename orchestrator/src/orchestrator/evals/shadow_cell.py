@@ -2,21 +2,21 @@
 
 A cell is prepared as a detached eval worktree at the cell's base with its
 fixture beside it in a directory of the cell's own, and released by removing
-that whole directory. A runner refuses a cell of a shape it does not run, runs
-within one wall-clock ceiling, and charges a subscription cell the credits of
-its candidate's own tokens.
+that whole directory. Before that, a workflow cell's final tip is kept under a
+bookkeeping ref and its diff beside its result. A runner refuses a cell of a
+shape it does not run, and charges a subscription cell the credits of its
+candidate's own tokens.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import math
 from collections.abc import Collection
 from datetime import datetime
 from pathlib import Path
 
-from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS
+from shared.git_async import run_git
 
 from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.evals.credits import credits_for_usage
@@ -30,10 +30,12 @@ from orchestrator.shadow_types import CostBasis, ShadowShape
 from orchestrator.tree_removal import remove_tree
 
 __all__ = [
-    'SHADOW_CELL_CEILING_MINUTES',
+    'CELL_TIP_REF_NAMESPACE',
     'ShapeNotWired',
+    'cell_diff_path',
     'cell_fixture_path',
     'charged_credits',
+    'keep_cell_tip',
     'open_cell_worktree',
     'refuse_other_shapes',
     'release_cell',
@@ -42,11 +44,12 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-SHADOW_CELL_CEILING_MINUTES = math.ceil(DEFAULT_CAP_WAIT_SANITY_SECS / 60)
-"""A cell's wall-clock ceiling: never shorter than a cap wait the gate may legitimately sit out (task 11768 replaces it)."""
-
 _FIXTURE_NAME = 'fixture.json'
 _WORKTREE_GLOB = 'run-*'
+_DIFF_SUFFIX = '.diff'
+
+CELL_TIP_REF_NAMESPACE = 'refs/dark-factory/shadow-cell-tips/'
+"""Where each workflow cell's final tip is kept, outside ``refs/heads`` so no branch listing sees it."""
 
 
 class ShapeNotWired(ValueError):
@@ -96,6 +99,36 @@ async def open_cell_worktree(project_root: Path, fixture: dict, base_sha: str) -
         await remove_cell_directory(project_root, eval_worktree_root(project_root) / fixture['id'])
         raise
     return worktree
+
+
+def cell_diff_path(result_path: Path) -> Path:
+    """Where a cell's diff sits: beside its result, named after it."""
+    return result_path.with_suffix(_DIFF_SUFFIX)
+
+
+async def keep_cell_tip(
+    project_root: Path, worktree: Path, cell_id: str, base_sha: str, result_path: Path,
+) -> str:
+    """Keep *worktree*'s final tip under the cell's ref and its diff from *base_sha* beside the result.
+
+    Returns the tip sha. The ref is written last, so a ref exists only once
+    the cell's diff does and its tip sha is returned for the row. Nothing
+    prunes the ref or the diff: they outlive the worktree so the campaign's
+    ruling can read what each cell produced.
+    """
+    tip = (await _git(worktree, 'rev-parse', '--verify', 'HEAD')).strip()
+    diff = cell_diff_path(result_path)
+    diff.parent.mkdir(parents=True, exist_ok=True)
+    await _git(project_root, 'diff', f'--output={diff}', base_sha, tip)
+    await _git(project_root, 'update-ref', f'{CELL_TIP_REF_NAMESPACE}{cell_id}', tip)
+    return tip
+
+
+async def _git(cwd: Path, *args: str) -> str:
+    result = await run_git(['git', *args], cwd=cwd)
+    if not result.ok:
+        raise RuntimeError(f'git {" ".join(args)} failed (rc={result.returncode}): {result.stderr.strip()}')
+    return result.stdout
 
 
 async def release_cell(project_root: Path, worktree: Path) -> None:

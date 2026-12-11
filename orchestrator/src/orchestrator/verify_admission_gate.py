@@ -28,6 +28,7 @@ from types import MappingProxyType
 from typing import Literal, get_args
 
 from shared.verify_admission import is_gated_role
+from shared.wait_ledger import SpanKind, waiting
 
 from orchestrator.task_priority import (
     UNKNOWN_PRIORITY,
@@ -280,7 +281,8 @@ class AdmissionGate:
         """Wait for this request's turn, then hold it for the body of the ``async with``.
 
         *policy* is read at every dispatch, so a reloaded slot count or order
-        applies to the very next grant.
+        applies to the very next grant. The wait is a verify-slot wait on any
+        bound ``shared.wait_ledger`` ledger; holding the turn is not.
         """
         role_class(request.role)
         waiter = _Waiter(
@@ -294,7 +296,8 @@ class AdmissionGate:
         self._queued[waiter.seq] = waiter
         try:
             self._dispatch(policy())
-            turn = await waiter.turn
+            with waiting(SpanKind.VERIFY_SLOT_WAIT):
+                turn = await waiter.turn
             yield AdmissionGrant(
                 request=request,
                 order=turn.order,

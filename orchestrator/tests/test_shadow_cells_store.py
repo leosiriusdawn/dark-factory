@@ -9,7 +9,9 @@ from pathlib import Path
 
 import pytest
 
+from orchestrator.evals.metrics import EvalMetrics
 from orchestrator.run_store import CellChange, RunStore, ShadowCell, ShadowCellQuery
+from orchestrator.shadow_eval import CellEndReason, CellRunOutcome, RunEnd, run_end_change
 from orchestrator.shadow_scoring import ShadowReference
 from orchestrator.shadow_types import (
     CostBasis,
@@ -570,7 +572,7 @@ class TestPerL0Key:
 
 
 _PRE_5820_COLUMNS = tuple(
-    f.name for f in dataclasses.fields(ShadowCell) if f.name != 'escalation_id'
+    f.name for f in dataclasses.fields(ShadowCell) if f.name not in ('escalation_id', 'tip_sha')
 )
 
 
@@ -639,3 +641,76 @@ class TestEscalationKeyMigration:
         indexes = _index_names(db_path)
         assert 'idx_shadow_cells_one_per_key' in indexes
         assert 'idx_shadow_cells_one_per_triple' not in indexes
+
+
+_TIP_SHA = 'c' * 40
+_RUNNING = {'state': ShadowCellState.RUNNING, 'running_at': _OPENED_AT + timedelta(minutes=5)}
+_RUN_ENDED_AT = _OPENED_AT + timedelta(hours=1)
+
+
+class TestTipSha:
+    """A workflow cell's final tip, kept so its ref stays discoverable from the row (task 11768)."""
+
+    @pytest.mark.parametrize(
+        'ended',
+        [
+            {'state': ShadowCellState.AWAITING_REFERENCE},
+            {'state': ShadowCellState.CAP_EXCLUDED, 'reason': CellEndReason.STUCK.value},
+        ],
+        ids=lambda ended: ended['state'].value,
+    )
+    def test_a_run_ending_change_persists_the_tip(self, store, ended):
+        store.insert_shadow_cell(_cell(**_RUNNING))
+        change = CellChange(at=_RUN_ENDED_AT, tip_sha=_TIP_SHA, **ended)
+
+        updated = store.advance_shadow_cell(
+            _cell().cell_id, expected=ShadowCellState.RUNNING, change=change,
+        )
+
+        assert updated is not None
+        assert updated.tip_sha == _TIP_SHA
+        assert store.get_shadow_cell(updated.cell_id) == updated
+
+    def test_a_change_that_ends_no_run_carries_no_tip(self):
+        with pytest.raises(ValueError, match='tip_sha'):
+            CellChange(state=ShadowCellState.OPENED, at=_OPENED_AT, tip_sha=_TIP_SHA)
+
+    @pytest.mark.parametrize('tip_sha', ['', '   '], ids=['empty', 'blank'])
+    def test_a_blank_tip_is_refused(self, tip_sha):
+        with pytest.raises(ValueError, match='tip_sha'):
+            CellChange(state=ShadowCellState.AWAITING_REFERENCE, at=_RUN_ENDED_AT, tip_sha=tip_sha)
+
+    def test_an_existing_runs_db_without_the_column_gains_it_and_reads_no_tip(self, db_path):
+        _pre_11768_runs_db(db_path)
+
+        store = RunStore(db_path)
+
+        assert dict(_raw_row(db_path, '01JRAW')).get('tip_sha', 'absent') is None
+        stored = store.get_shadow_cell('01JRAW')
+        assert stored is not None
+        assert stored.tip_sha is None
+
+    @pytest.mark.parametrize(
+        'run',
+        [
+            {'end': RunEnd.COMPLETED, 'metrics': EvalMetrics(), 'result_path': Path('/tmp/result.json')},
+            {'end': RunEnd.STUCK},
+        ],
+        ids=lambda run: run['end'].value,
+    )
+    def test_the_run_end_change_carries_the_outcomes_tip(self, run):
+        outcome = CellRunOutcome(tip_sha=_TIP_SHA, **run)
+
+        assert run_end_change(outcome, _RUN_ENDED_AT).tip_sha == _TIP_SHA
+
+
+def _pre_11768_runs_db(db_path: Path) -> None:
+    """A runs.db whose shadow_cells predates task 11768: every column but tip_sha."""
+    columns = [f.name for f in dataclasses.fields(ShadowCell) if f.name != 'tip_sha']
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(f'CREATE TABLE shadow_cells ({", ".join(columns)})')
+        conn.commit()
+    finally:
+        conn.close()
+    _raw_insert(db_path)

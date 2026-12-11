@@ -20,9 +20,13 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from shared.testing_fake_clock import FakeClock
 from shared.verify_admission import acquire_task_slot, is_gated_role
+from shared.wait_ledger import SpanKind, TimeLedger, bound_ledger
 
+from orchestrator.config import OrchestratorConfig
 from orchestrator.task_priority import UNKNOWN_PRIORITY, TaskPriority
+from orchestrator.verify import _admission_slot
 from orchestrator.verify_admission_gate import (
     ROLE_CLASSES,
     AdmissionGrant,
@@ -1098,3 +1102,104 @@ class TestReportPick:
         report_pick(legs.grants['A'])
 
         assert legs.grants['A'].reading is not None
+
+
+class _KindLedger(TimeLedger):
+    """A TimeLedger that also lists the kind of every span opened on it."""
+
+    def __init__(self, clock: FakeClock) -> None:
+        super().__init__(clock)
+        self.kinds: list[SpanKind] = []
+
+    def span(self, kind: SpanKind):
+        self.kinds.append(kind)
+        return super().span(kind)
+
+
+@pytest.mark.asyncio
+class TestWaitLedger:
+    """A task leg's queueing for its turn is a verify-slot wait on the ledger bound
+    where the leg was started (shared.wait_ledger); holding the turn is not."""
+
+    async def test_a_queued_leg_records_its_wait_for_the_turn(self, tmp_path):
+        clock = FakeClock()
+        ledger = _KindLedger(clock)
+        legs = _Legs(tmp_path, _policy(slots=1))
+        await legs.hold('A')
+        with bound_ledger(ledger):
+            await legs.queue('B', hold=True)
+
+        clock.advance(30)
+        assert ledger.waited() == 30
+        legs.release('A')
+        await _until(lambda: 'B' in legs.granted, watching=legs.tasks['B'])
+        clock.advance(50)
+
+        assert (ledger.waited(), ledger.active()) == (30, 50)
+        assert ledger.kinds == [SpanKind.VERIFY_SLOT_WAIT]
+        await legs.finish()
+
+    async def test_a_leg_granted_at_once_records_no_wait(self, tmp_path):
+        clock = FakeClock()
+        ledger = _KindLedger(clock)
+        legs = _Legs(tmp_path, _policy(slots=1))
+        with bound_ledger(ledger):
+            await legs.hold('A')
+
+        clock.advance(40)
+
+        assert (ledger.waited(), ledger.active()) == (0, 40)
+        await legs.finish()
+
+    async def test_a_leg_queued_outside_a_binding_is_granted_as_before_and_reaches_no_ledger(self, tmp_path):
+        clock = FakeClock()
+        elsewhere = _KindLedger(clock)
+        legs = _Legs(tmp_path, _policy(slots=1))
+        await legs.hold('A')
+        await legs.queue('B', hold=True)
+
+        with bound_ledger(elsewhere):
+            clock.advance(30)
+            legs.release('A')
+            await _until(lambda: 'B' in legs.granted, watching=legs.tasks['B'])
+
+        assert legs.granted == ['A', 'B']
+        assert (elsewhere.kinds, elsewhere.waited()) == ([], 0)
+        await legs.finish()
+
+
+@pytest.mark.real_verify_admission
+@pytest.mark.asyncio
+async def test_a_leg_held_off_by_the_flock_records_the_wait_until_it_holds_the_slot(tmp_path):
+    clock = FakeClock()
+    ledger = _KindLedger(clock)
+    slots_dir = tmp_path / 'slots'
+    slots_dir.mkdir()
+    config = OrchestratorConfig(
+        verify_admission_slots_dir=str(slots_dir), verify_admission_task_slots=1,
+    )
+    holding = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def leg() -> bool:
+        request = AdmissionPlan.begin(role='task', task_id=None).request(module=None, scope_kind=None)
+        async with _admission_slot('task', config, request) as grant:
+            assert grant is not None, 'a gated task leg is admitted through the gate'
+            holding.set()
+            await finish.wait()
+            return grant.slot_held
+
+    with acquire_task_slot('task', slots_dir=slots_dir, n=1, wait=False) as held:
+        assert held is True, 'test setup: must own the only slot before the leg asks for it'
+        with bound_ledger(ledger):
+            task = asyncio.create_task(leg())
+        await _until(lambda: len(ledger.kinds) == 2, watching=task)
+        clock.advance(30)
+        assert not holding.is_set()
+    await _until(holding.is_set, watching=task)
+    clock.advance(50)
+    finish.set()
+
+    assert await task is True
+    assert (ledger.waited(), ledger.active()) == (30, 50)
+    assert ledger.kinds == [SpanKind.VERIFY_SLOT_WAIT, SpanKind.VERIFY_SLOT_WAIT]

@@ -1,6 +1,8 @@
 """The shadow-eval report: one paired line per candidate over a project's shadow_cells rows.
 
-Contract: plans/live-shadow-eval-prd.md C5.
+Contract: plans/live-shadow-eval-prd.md C5. A settled cell's verdict is C4's,
+from ``shadow_scoring.implementer_verdict``; an unreviewed cell is counted on
+its own and never paired.
 """
 
 from __future__ import annotations
@@ -19,8 +21,8 @@ from orchestrator.evals.metrics import EvalMetrics, terminal_kind_of
 from orchestrator.evals.paired_stats import PairedDifference, bootstrap_mean_ci
 from orchestrator.evals.results import ResultLoadError, load_result
 from orchestrator.run_store import RunStore, ShadowCell, ShadowCellQuery
-from orchestrator.shadow_eval import PRODUCTION_COST_BASIS
-from orchestrator.shadow_scoring import ShadowReference, score_implementer_cell
+from orchestrator.shadow_eval import PRODUCTION_COST_BASIS, CellEndReason
+from orchestrator.shadow_scoring import CellVerdict, ShadowReference, score_implementer_cell
 from orchestrator.shadow_types import CostBasis, ReferenceKind, ShadowCellState, ShadowShape
 
 __all__ = [
@@ -31,6 +33,7 @@ __all__ = [
     'ReportLine',
     'RunsDbMissingError',
     'ShadowReport',
+    'UnsettledEnd',
     'UnsupportedShapeError',
     'read_shadow_report',
     'render_text',
@@ -41,19 +44,56 @@ UNMEASURED_KIND = 'unmeasured'
 _NO_FIGURE = '-'
 _COLUMN_GAP = '  '
 _COLUMNS = (
-    'shape', 'candidate', 'incumbent', 'pairs', 'unpaired', 'cap_excluded', 'expired',
-    'failed', 'usable \u0394 [95% CI]', '$/usable cand', '$/usable inc',
+    'shape', 'candidate', 'incumbent', 'pairs', 'unpaired', 'unreviewed', 'cap_excluded',
+    'stuck', 'expired', 'failed', 'usable \u0394 [95% CI]', '$/usable cand', '$/usable inc',
     'credits/usable cand', 'credits/usable inc', 'terminal_kind', 'tags',
 )
 # On a pair production landed, so production's side of the difference is usable.
 _PRODUCTION_USABLE_ON_A_PAIR = 1.0
-_UNSETTLED_ENDS = (ShadowCellState.CAP_EXCLUDED, ShadowCellState.EXPIRED, ShadowCellState.FAILED)
 _LEG_ONE_PREFIX = 'leg1_'
 
 
 class LineTag(StrEnum):
     UNDERPOWERED = 'UNDERPOWERED'
     RESULT_MISSING = 'result_missing'
+
+
+class UnsettledEnd(StrEnum):
+    """How a cell that never settled ended, as the report counts it, in column order.
+
+    A cap_excluded cell the stuck-catcher ended is ``STUCK``, apart from the
+    limits that ended the others.
+    """
+
+    CAP_EXCLUDED = ShadowCellState.CAP_EXCLUDED.value
+    STUCK = CellEndReason.STUCK.value
+    EXPIRED = ShadowCellState.EXPIRED.value
+    FAILED = ShadowCellState.FAILED.value
+
+
+_UNSETTLED_ENDS: Mapping[ShadowCellState, UnsettledEnd] = MappingProxyType({
+    ShadowCellState.CAP_EXCLUDED: UnsettledEnd.CAP_EXCLUDED,
+    ShadowCellState.EXPIRED: UnsettledEnd.EXPIRED,
+    ShadowCellState.FAILED: UnsettledEnd.FAILED,
+})
+
+
+def _unsettled_end(cell: ShadowCell) -> UnsettledEnd | None:
+    """How *cell* ended without settling, None while it is in flight or once it settled."""
+    end = _UNSETTLED_ENDS.get(cell.state)
+    if end is UnsettledEnd.CAP_EXCLUDED and _cap_reason(cell) is CellEndReason.STUCK:
+        return UnsettledEnd.STUCK
+    return end
+
+
+def _cap_reason(cell: ShadowCell) -> CellEndReason:
+    try:
+        return CellEndReason(cell.reason)
+    except ValueError:
+        raise ValueError(
+            f'shadow cell {cell.cell_id!r} is cap_excluded with reason {cell.reason!r}, '
+            f'which is no CellEndReason'
+        ) from None
 
 
 class RunsDbMissingError(FileNotFoundError):
@@ -128,19 +168,30 @@ class MissingResult:
 
 @dataclass(frozen=True)
 class _ScoredCell:
-    """A settled cell read back from its result: whether it pairs, and its outcome."""
+    """A settled cell read back from its result: its verdict, whether it pairs, and its outcome.
+
+    An unreviewed cell never pairs, whatever its reference.
+    """
 
     cell: ShadowCell
+    verdict: CellVerdict
     paired: bool
-    usable: bool
     terminal_kind: str
+
+    @property
+    def usable(self) -> bool:
+        return self.verdict is CellVerdict.USABLE
+
+    @property
+    def unreviewed(self) -> bool:
+        return self.verdict is CellVerdict.UNREVIEWED
 
 
 _Reading = _ScoredCell | MissingResult
 _FindCells = Callable[[ShadowShape], Sequence[ShadowCell]]
 
 
-_EndCounts = tuple[tuple[ShadowCellState, int], ...]
+_EndCounts = tuple[tuple[UnsettledEnd, int], ...]
 
 
 @dataclass(frozen=True)
@@ -165,7 +216,9 @@ _KindSource = Callable[
 class ReportLine:
     key: LineKey
     unpaired: int
+    unreviewed: int
     cap_excluded: int
+    stuck: int
     expired: int
     failed: int
     primary: PairedDifference
@@ -196,7 +249,9 @@ class ReportLine:
             'cost_basis': self.key.cost_basis.value,
             'pairs': self.pairs,
             'unpaired': self.unpaired,
+            'unreviewed': self.unreviewed,
             'cap_excluded': self.cap_excluded,
+            'stuck': self.stuck,
             'expired': self.expired,
             'failed': self.failed,
             'primary_outcome': {
@@ -209,7 +264,7 @@ class ReportLine:
             'candidate_cost': self.candidate_cost.to_dict(),
             'incumbent_cost': self.incumbent_cost.to_dict(),
             'terminal_kind': dict(self.terminal_kinds),
-            'leg_one_ended': {state.value: count for state, count in self.leg_one_ended},
+            'leg_one_ended': {end.value: count for end, count in self.leg_one_ended},
             'tags': [tag.value for tag in self.tags],
             'result_missing': [gap.to_dict() for gap in self.result_missing],
         }
@@ -244,18 +299,15 @@ class _ShapeRule:
 
     outcome_name: str
     needs_reference: bool
-    usable: Callable[[EvalMetrics, ShadowReference], bool]
+    verdict: Callable[[EvalMetrics, ShadowReference], CellVerdict]
     terminal_kinds: _KindSource
 
     def pairs(self, reference: ShadowReference) -> bool:
         return not self.needs_reference or reference.kind is ReferenceKind.LANDED
 
 
-def _implementer_usable(metrics: EvalMetrics, reference: ShadowReference) -> bool:
-    """The gates production clears to land: tests, lint, typecheck, and no blocking review."""
-    score = score_implementer_cell(metrics, reference)
-    gates = (score.tests_pass, score.lint_clean, score.typecheck_clean)
-    return all(gate is True for gate in gates) and score.review_blocking_issues == 0
+def _implementer_verdict(metrics: EvalMetrics, reference: ShadowReference) -> CellVerdict:
+    return score_implementer_cell(metrics, reference).verdict
 
 
 def _own_terminal_kinds(
@@ -286,12 +338,13 @@ def _leg_one_terminal_kinds(
     _require_parents(cells, {cell.cell_id for cell in leg_one})
     kinds: defaultdict[LineKey, list[str]] = defaultdict(list)
     missing: defaultdict[LineKey, list[MissingResult]] = defaultdict(list)
-    ended: defaultdict[LineKey, Counter[ShadowCellState]] = defaultdict(Counter)
+    ended: defaultdict[LineKey, Counter[UnsettledEnd]] = defaultdict(Counter)
     for parent in leg_one:
         key = replace(LineKey.of(parent), shape=ShadowShape.ARCHITECT_CONSEQUENCE)
         found = kinds[key]
-        if parent.state in _UNSETTLED_ENDS:
-            ended[key][parent.state] += 1
+        end = _unsettled_end(parent)
+        if end is not None:
+            ended[key][end] += 1
         if parent.state is not ShadowCellState.SETTLED:
             continue
         read = _read_terminal_kind(parent)
@@ -307,8 +360,8 @@ def _leg_one_terminal_kinds(
     }
 
 
-def _ends(states: Counter[ShadowCellState]) -> _EndCounts:
-    return tuple((state, states[state]) for state in _UNSETTLED_ENDS if states[state])
+def _ends(ends: Counter[UnsettledEnd]) -> _EndCounts:
+    return tuple((end, ends[end]) for end in UnsettledEnd if ends[end])
 
 
 def _require_parents(leg_two: Iterable[ShadowCell], leg_one_ids: set[str]) -> None:
@@ -326,17 +379,17 @@ def _counted(kinds: Iterable[str]) -> tuple[tuple[str, int], ...]:
 
 _SHAPE_RULES: Mapping[ShadowShape, _ShapeRule] = MappingProxyType({
     ShadowShape.IMPLEMENTER: _ShapeRule(
-        outcome_name='usable', needs_reference=True, usable=_implementer_usable,
+        outcome_name='usable', needs_reference=True, verdict=_implementer_verdict,
         terminal_kinds=_own_terminal_kinds,
     ),
     # Leg 2 is the incumbent implementer on the candidate's plan, scored as an implementer cell (C4).
     ShadowShape.ARCHITECT_CONSEQUENCE: _ShapeRule(
-        outcome_name='usable', needs_reference=True, usable=_implementer_usable,
+        outcome_name='usable', needs_reference=True, verdict=_implementer_verdict,
         terminal_kinds=_leg_one_terminal_kinds,
     ),
     # The candidate's own plan executed by itself, scored as the implementer shape (C4).
     ShadowShape.END_TO_END: _ShapeRule(
-        outcome_name='usable', needs_reference=True, usable=_implementer_usable,
+        outcome_name='usable', needs_reference=True, verdict=_implementer_verdict,
         terminal_kinds=_own_terminal_kinds,
     ),
 })
@@ -394,10 +447,11 @@ def _read_settled_cell(cell: ShadowCell, rule: _ShapeRule) -> _Reading:
     if isinstance(loaded, MissingResult):
         return loaded
     metrics, raw = loaded
+    verdict = rule.verdict(metrics, reference)
     return _ScoredCell(
         cell=cell,
-        paired=rule.pairs(reference),
-        usable=rule.usable(metrics, reference),
+        verdict=verdict,
+        paired=rule.pairs(reference) and verdict is not CellVerdict.UNREVIEWED,
         terminal_kind=_kind_of(raw),
     )
 
@@ -481,13 +535,16 @@ def _summarise_line(
     read = [readings[cell.cell_id] for cell in cells if cell.cell_id in readings]
     scored = [r for r in read if isinstance(r, _ScoredCell)]
     pairs = [r for r in scored if r.paired]
-    states = Counter(cell.state for cell in cells)
+    unreviewed = sum(r.unreviewed for r in scored)
+    ends = Counter(end for cell in cells if (end := _unsettled_end(cell)) is not None)
     return ReportLine(
         key=key,
-        unpaired=len(scored) - len(pairs),
-        cap_excluded=states[ShadowCellState.CAP_EXCLUDED],
-        expired=states[ShadowCellState.EXPIRED],
-        failed=states[ShadowCellState.FAILED],
+        unpaired=len(scored) - len(pairs) - unreviewed,
+        unreviewed=unreviewed,
+        cap_excluded=ends[UnsettledEnd.CAP_EXCLUDED],
+        stuck=ends[UnsettledEnd.STUCK],
+        expired=ends[UnsettledEnd.EXPIRED],
+        failed=ends[UnsettledEnd.FAILED],
         primary=bootstrap_mean_ci(
             [float(pair.usable) - _PRODUCTION_USABLE_ON_A_PAIR for pair in pairs]
         ),
@@ -558,7 +615,8 @@ def _row_cells(line: ReportLine) -> tuple[str, ...]:
         line.key.candidate,
         line.key.incumbent,
         *(str(count) for count in (
-            line.pairs, line.unpaired, line.cap_excluded, line.expired, line.failed,
+            line.pairs, line.unpaired, line.unreviewed, line.cap_excluded, line.stuck,
+            line.expired, line.failed,
         )),
         _difference(line.primary),
         _dollars(line.candidate_cost),
@@ -567,7 +625,7 @@ def _row_cells(line: ReportLine) -> tuple[str, ...]:
         _credits(line.incumbent_cost),
         _joined((
             *(f'{kind}:{count}' for kind, count in line.terminal_kinds),
-            *(f'{_LEG_ONE_PREFIX}{state.value}:{count}' for state, count in line.leg_one_ended),
+            *(f'{_LEG_ONE_PREFIX}{end.value}:{count}' for end, count in line.leg_one_ended),
         )),
         _joined(tag.value for tag in line.tags),
     )

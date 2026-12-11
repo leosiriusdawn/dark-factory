@@ -9,7 +9,7 @@ import re
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Protocol
@@ -17,6 +17,7 @@ from typing import Any, Protocol
 from shared.eval_lane import is_eval_fixture_task_id
 from shared.task_submit import looks_like_task_id
 from shared.usage_gate import UsageGate
+from shared.wait_ledger import TimeLedger, bound_ledger
 
 from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.config import (
@@ -33,12 +34,11 @@ from orchestrator.git_ops import GitOps
 from orchestrator.implementer_brief_variant import execute_iteration_cap
 from orchestrator.scheduler import Scheduler, TaskAssignment
 from orchestrator.task_verify_dispatch import TaskVerifyPort
+from orchestrator.verify import VerifyResult
 from orchestrator.workflow import (
     TaskWorkflow,
-    WorkflowOutcome,
     build_workflow,
 )
-from orchestrator.workflow_types import TerminalReport
 
 from .architect_eval import (
     ArchitectEvalDeps,
@@ -52,6 +52,7 @@ from .architect_eval import (
     open_eval_artifacts,
     read_reference_diff,
 )
+from .cell_run_limit import CellRunLimit, WallClockLimit
 from .cell_sandbox import CellSandbox, bind_cell_sandbox_backend
 from .configs import (
     EVAL_CONFIGS,
@@ -67,7 +68,7 @@ from .eval_gate import (
     owned_usage_gate,
 )
 from .fixture_agent_env import cell_role_env_overrides
-from .fixture_gate import fixture_task_gate, run_fixture_gate
+from .fixture_gate import fixture_final_gate, fixture_task_gate
 from .hermeticity import (
     NO_PRODUCTION_WRITERS,
     ProductionWriters,
@@ -100,12 +101,13 @@ from .metrics import (
     sum_role_usage,
     workflow_taint_stamps,
 )
-from .outcome import EvalOutcome
+from .outcome import is_excluded_outcome
 from .profile import apply_eval_profile
 from .replay_frame import REPLAY_FRAME_ID, ReplayFramedBriefingAssembler
 from .results import CellName, EvalResult, ResultStore
 from .scoring import recovery_score_for_run
 from .snapshots import create_eval_worktree, read_python_pin
+from .timed_task_gate import TimedTaskGate
 
 logger = logging.getLogger(__name__)
 
@@ -433,16 +435,32 @@ class OrchConfigBuilder(Protocol):
     ) -> OrchestratorConfig: ...
 
 
+class FinalGate(Protocol):
+    """The gates a finished workflow cell is scored on, run over its final tip."""
+
+    async def __call__(
+        self,
+        worktree: Path,
+        config: OrchestratorConfig,
+        *,
+        base_commit: str,
+        task_id: str,
+        attempt_id: int,
+    ) -> VerifyResult: ...
+
+
 @dataclass(frozen=True)
 class CellProfile:
-    """The profile a workflow cell runs under: how its config is built, and its task gate."""
+    """The profile a workflow cell runs under: its config, its task gate, its final gate and its run limit."""
 
     orch_config_builder: OrchConfigBuilder
     task_gate: TaskVerifyPort
+    final_gate: FinalGate
+    run_limit: CellRunLimit
 
 
 def _corpus_profile() -> CellProfile:
-    return CellProfile(build_eval_orch_config, fixture_task_gate)
+    return CellProfile(build_eval_orch_config, fixture_task_gate, fixture_final_gate, WallClockLimit())
 
 
 WORKFLOW_CELL_TIMEOUT_MINUTES = 180
@@ -450,10 +468,6 @@ WORKFLOW_CELL_TIMEOUT_MINUTES = 180
 
 ARCHITECT_CELL_TIMEOUT_MINUTES = 60
 """A plan-only architect cell runs no verify."""
-
-PROVIDER_LIMIT_STATUSES = frozenset({402, 429})
-"""The HTTP statuses a provider refuses with on a quota (429) or billing (402) limit."""
-
 
 def cell_timeout_minutes(task: dict, timeout_override: float | None, default: float) -> float:
     """The cell's wall-clock ceiling: the caller's override, else the fixture's timeout_minutes, else *default*."""
@@ -516,7 +530,7 @@ async def run_eval(
         timeout_override=timeout_override,
         usage_gate=usage_gate,
         store=store or ResultStore.packaged(),
-        task_gate=cell_profile.task_gate,
+        profile=cell_profile,
     )
 
 
@@ -655,7 +669,7 @@ async def run_end_to_end(
         timeout_override=timeout_override,
         usage_gate=usage_gate,
         store=store or ResultStore.packaged(),
-        task_gate=cell_profile.task_gate,
+        profile=cell_profile,
     )
 
 
@@ -683,9 +697,9 @@ async def _run_workflow_cell(
     timeout_override: int | None,
     usage_gate: InjectedGate,
     store: ResultStore,
-    task_gate: TaskVerifyPort,
+    profile: CellProfile,
 ) -> EvalResult:
-    """Run one workflow cell of *task* under *label* and persist it into *store*.
+    """Run one workflow cell of *task* under *label* and *profile*'s gates and run limit, and persist it into *store*.
 
     *worktree* is adopted (its name is the run id); ``None`` creates a fresh one.
     The cell's address is fixed before *build_orch_config* runs, so an
@@ -702,29 +716,36 @@ async def _run_workflow_cell(
     orch_config = build_orch_config()
     sandbox_backend = bind_cell_sandbox_backend(orch_config)
     replay_frame = REPLAY_FRAME_ID if replay_framed else None
-    async with owned_usage_gate(usage_gate, orch_config, label=cell) as gate:
-        workflow = _cell_workflow(
-            task, orch_config, worktree, initial_plan,
-            replay_framed=replay_framed, usage_gate=gate, task_gate=task_gate,
-        )
-        outcome = await _await_outcome(workflow, timeout_minutes, cell)
-        wall_clock_ms = int(time.monotonic() * 1000) - start_ms
-        metrics = await _cell_metrics(
-            workflow, worktree, task, role=role, replay_frame=replay_frame,
-            sandbox_backend=sandbox_backend, endpoint_kind=endpoint_kind, outcome=outcome,
-        )
-        result = EvalResult(
-            task_id=address.task_id,
-            config_name=address.config_name,
-            outcome=outcome,
-            metrics=metrics,
-            worktree_path=str(worktree),
-            wall_clock_ms=wall_clock_ms,
-            run_id=address.run_id,
-            trial=trial,
-            timeout_minutes=timeout_minutes,
-        )
-        store.save(result)
+    ledger = TimeLedger(asyncio.get_running_loop().time)
+    with bound_ledger(ledger):
+        async with owned_usage_gate(usage_gate, orch_config, label=cell) as gate:
+            workflow = _cell_workflow(
+                task, orch_config, worktree, initial_plan,
+                replay_framed=replay_framed, usage_gate=gate,
+                task_gate=TimedTaskGate(profile.task_gate, ledger),
+            )
+            outcome = await profile.run_limit.await_outcome(
+                workflow, ledger, cell=cell, config=orch_config, timeout_minutes=timeout_minutes,
+            )
+            time_split = TimeSplit.of(ledger)
+            wall_clock_ms = int(time.monotonic() * 1000) - start_ms
+            metrics = await _cell_metrics(
+                workflow, worktree, task, role=role, replay_frame=replay_frame,
+                sandbox_backend=sandbox_backend, endpoint_kind=endpoint_kind, outcome=outcome,
+                final_gate=profile.final_gate, time_split=time_split,
+            )
+            result = EvalResult(
+                task_id=address.task_id,
+                config_name=address.config_name,
+                outcome=outcome,
+                metrics=metrics,
+                worktree_path=str(worktree),
+                wall_clock_ms=wall_clock_ms,
+                run_id=address.run_id,
+                trial=trial,
+                timeout_minutes=profile.run_limit.ceiling_minutes(orch_config, timeout_minutes),
+            )
+            store.save(result)
     logger.info(
         f'Eval complete: {cell} → {result.outcome} '
         f'(total={wall_clock_ms / 1000:.1f}s, '
@@ -800,44 +821,6 @@ def _cell_workflow(
     return workflow
 
 
-async def _await_outcome(workflow: TaskWorkflow, timeout_minutes: float, cell: str) -> EvalOutcome:
-    """The workflow's terminal outcome, where a ceiling that fired or a raise becomes the cell's outcome.
-
-    A workflow can absorb the deadline's cancellation and return CANCELLED, or
-    raise while finalising it, so a fired ceiling is read from the scope and
-    not only from a TimeoutError.
-    """
-    deadline = asyncio.timeout(timeout_minutes * 60)
-    try:
-        async with deadline:
-            report = await workflow.run()
-    except TimeoutError:
-        return _timed_out(cell, timeout_minutes)
-    except Exception as e:
-        if deadline.expired():
-            return _timed_out(cell, timeout_minutes)
-        logger.error(f'Eval {cell} failed: {e}')
-        return EvalOutcome.BLOCKED
-    if deadline.expired():
-        return _timed_out(cell, timeout_minutes)
-    return _report_outcome(report)
-
-
-def _report_outcome(report: TerminalReport) -> EvalOutcome:
-    """The cell outcome *report* states, read from its structured fields only."""
-    if report.cap_patience_spent:
-        return EvalOutcome.CAP_PATIENCE_SPENT
-    outcome = report.outcome
-    if outcome is not WorkflowOutcome.DONE and report.api_error_status in PROVIDER_LIMIT_STATUSES:
-        return EvalOutcome.PROVIDER_LIMIT
-    return EvalOutcome.of_workflow(outcome)
-
-
-def _timed_out(cell: str, timeout_minutes: float) -> EvalOutcome:
-    logger.error(f'Eval {cell} timed out after {timeout_minutes}m')
-    return EvalOutcome.TIMEOUT
-
-
 async def _cell_metrics(
     workflow: TaskWorkflow,
     worktree: Path,
@@ -848,12 +831,15 @@ async def _cell_metrics(
     sandbox_backend: CellSandbox,
     endpoint_kind: EndpointKind,
     outcome: str,
+    final_gate: FinalGate,
+    time_split: TimeSplit,
 ) -> dict[str, Any]:
-    """The cell's metrics; a collection that raised leaves only the stamps the executor knows."""
+    """The cell's metrics stamped with its *time_split*; a collection that raised leaves only the stamps the executor knows."""
     try:
         metrics = await collect_metrics(
             workflow, worktree, task, role=role, replay_frame=replay_frame,
             sandbox_backend=sandbox_backend, endpoint_kind=endpoint_kind, outcome=outcome,
+            final_gate=final_gate,
         )
     except Exception as e:
         logger.warning(f'Metric collection failed: {e}')
@@ -865,8 +851,34 @@ async def _cell_metrics(
             **_taint_stamps_or_unrecorded(workflow),
             **_candidate_refusals_or_unrecorded(workflow, role),
             **_review_rounds_or_unrecorded(workflow),
+            **asdict(time_split),
         }
-    return metrics.to_dict()
+    return time_split.stamped_on(metrics).to_dict()
+
+
+@dataclass(frozen=True)
+class TimeSplit:
+    """How a cell's run divided its wall time, as its ledger measured it."""
+
+    active_secs: float
+    waited_secs: float
+    verify_wall_secs: float
+
+    @classmethod
+    def of(cls, ledger: TimeLedger) -> TimeSplit:
+        return cls(
+            active_secs=ledger.active(),
+            waited_secs=ledger.waited(),
+            verify_wall_secs=ledger.verifying(),
+        )
+
+    def stamped_on(self, metrics: EvalMetrics) -> EvalMetrics:
+        return replace(
+            metrics,
+            active_secs=self.active_secs,
+            waited_secs=self.waited_secs,
+            verify_wall_secs=self.verify_wall_secs,
+        )
 
 
 def _dispatched_models_or_none(workflow: TaskWorkflow) -> dict[str, list[DispatchRecord]] | None:
@@ -918,6 +930,28 @@ def _review_rounds_or_unrecorded(workflow: TaskWorkflow) -> ReviewRoundStamps | 
         return {}
 
 
+@dataclass(frozen=True)
+class _FinalGates:
+    """A cell's three final gates; None is unmeasured."""
+
+    tests_pass: bool | None
+    lint_clean: bool | None
+    typecheck_clean: bool | None
+
+    @classmethod
+    def of(cls, verification: VerifyResult | None) -> _FinalGates:
+        if not verification:
+            return cls(False, False, False)
+        return cls(
+            tests_pass=verification.passed,
+            lint_clean=not verification.lint_output,
+            typecheck_clean=not verification.type_output,
+        )
+
+
+_UNMEASURED_GATES = _FinalGates(None, None, None)
+
+
 async def collect_metrics(
     workflow: TaskWorkflow,
     worktree: Path,
@@ -928,10 +962,14 @@ async def collect_metrics(
     sandbox_backend: CellSandbox,
     endpoint_kind: EndpointKind,
     outcome: str,
+    final_gate: FinalGate,
 ) -> EvalMetrics:
     """Collect metrics from a completed workflow run, stamped with *role*, *replay_frame*, *sandbox_backend* and *endpoint_kind*.
 
-    Only a run whose *outcome* reached DONE persists a non-zero composite.
+    The gates are *final_gate*'s, run over the worktree's final tip, and are
+    left unmeasured when a limit, not the candidate, ended the cell, since such
+    a cell is never scored. Only a run whose *outcome* reached DONE persists a
+    non-zero composite.
     """
     wf_metrics = workflow.metrics
 
@@ -942,8 +980,13 @@ async def collect_metrics(
     total_steps = len(steps) if steps else 1
     plan_completion = done_count / total_steps
 
-    # Verification results (re-read from last run)
-    verification = await run_fixture_gate(worktree, workflow.config)
+    gates = _UNMEASURED_GATES if is_excluded_outcome(outcome) else _FinalGates.of(
+        await final_gate(
+            worktree, workflow.config,
+            base_commit=task['pre_task_commit'], task_id=str(task['id']),
+            attempt_id=wf_metrics.verify_attempts + 1,
+        )
+    )
 
     # Review stats from artifacts
     reviews = workflow.artifacts.aggregate_reviews() if workflow.artifacts else None
@@ -979,9 +1022,9 @@ async def collect_metrics(
     taint = workflow_taint_stamps(wf_metrics.failed_invocations)
 
     m = EvalMetrics(
-        tests_pass=verification.passed if verification else False,
-        lint_clean=(not verification.lint_output) if verification else False,
-        typecheck_clean=(not verification.type_output) if verification else False,
+        tests_pass=gates.tests_pass,
+        lint_clean=gates.lint_clean,
+        typecheck_clean=gates.typecheck_clean,
         plan_completion_pct=plan_completion,
         plan_steps=total_steps,
         cost_usd=cell_usage['cost_usd'],
@@ -1001,6 +1044,7 @@ async def collect_metrics(
         review_suggestions=suggestions,
         review_rounds=review_round_records(wf_metrics.review_rounds),
         amendment_rounds=wf_metrics.amendment_rounds,
+        final_tree=await workflow.git_ops.get_head_tree_hash(worktree),
         lines_changed=lines_changed,
         files_changed=files_changed,
         tokens_per_second=round(tps, 2),

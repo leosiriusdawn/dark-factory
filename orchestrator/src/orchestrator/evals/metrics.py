@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, fields
 from datetime import UTC, datetime
 from enum import StrEnum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
 from shared.vllm_bridge_route import BridgeSettings
 
@@ -130,6 +130,9 @@ class ReviewRoundRecord(TypedDict):
 
     blocking: int
     suggestions: int
+    # The tree the round reviewed; None when its lookup failed. A record
+    # written before task 11768 has no key, which reads as None.
+    tree: NotRequired[str | None]
 
 
 class ProviderRefusalRecord(TypedDict):
@@ -245,6 +248,10 @@ class EvalMetrics:
     # above stay final-round.
     review_rounds: list[ReviewRoundRecord] | None = None
     amendment_rounds: int | None = None
+    # The tree of the cell's final tip, which a passing review must have seen
+    # for the cell to be usable (shadow_scoring.implementer_verdict). None means
+    # not recorded: a cell before task 11768, or a git failure.
+    final_tree: str | None = None
     lines_changed: int = 0
     files_changed: int = 0
 
@@ -418,6 +425,14 @@ class EvalMetrics:
     # None means not recorded (a cell before task 7994, or an unreadable failure record).
     candidate_refusals: list[ProviderRefusalRecord] | None = None
 
+    # How the cell's run divided its wall time (shared/wait_ledger.py::TimeLedger):
+    # waited_secs in verify-slot and limit waits, active_secs the rest, and
+    # verify_wall_secs inside its task gate. None means not recorded: a cell
+    # before task 11768.
+    active_secs: float | None = None
+    waited_secs: float | None = None
+    verify_wall_secs: float | None = None
+
     # Live shadow eval (plans/live-shadow-eval-prd.md C1/C4): the shadow_cells row
     # is the record's home and this is its pointer. None on every non-shadow cell
     # and on every result persisted before these fields existed.
@@ -490,7 +505,8 @@ def dispatched_models(
 def review_round_records(rounds: Iterable[ReviewRoundCounts]) -> list[ReviewRoundRecord]:
     """The persisted form of each decided review round's counts, in order."""
     return [
-        ReviewRoundRecord(blocking=r.blocking, suggestions=r.suggestions) for r in rounds
+        ReviewRoundRecord(blocking=r.blocking, suggestions=r.suggestions, tree=r.tree)
+        for r in rounds
     ]
 
 

@@ -13,12 +13,14 @@ from pathlib import Path
 import pytest
 import pytest_asyncio
 from _shadow_report_seed import (
+    BLOCKED_REVIEW_METRICS,
     CANDIDATE,
     CONTRACTED_COLUMNS,
     INCUMBENT,
     OPENED_AT,
     OTHER_CANDIDATE,
     PROJECT_ID,
+    UNREVIEWED_METRICS,
     SeededProject,
     make_project,
     seed_cell,
@@ -42,6 +44,7 @@ from orchestrator.evals.shadow_report import (
     read_shadow_report,
     render_text,
 )
+from orchestrator.shadow_eval import CellEndReason
 from orchestrator.shadow_types import CostBasis, ReferenceKind, ShadowCellState, ShadowShape
 
 _AFTER_OPEN = OPENED_AT + timedelta(hours=1)
@@ -96,6 +99,38 @@ class TestCounts:
         assert (line.cap_excluded, line.expired, line.failed) == (1, 1, 1)
 
     @pytest.mark.asyncio
+    async def test_a_cell_excluded_as_stuck_is_counted_stuck_not_cap_excluded_nor_failed(
+        self, project,
+    ):
+        seed_cell(
+            project.store, state=ShadowCellState.CAP_EXCLUDED, reason=CellEndReason.STUCK.value,
+        )
+        seed_cell(
+            project.store, state=ShadowCellState.CAP_EXCLUDED,
+            reason=CellEndReason.PROVIDER_LIMIT.value,
+        )
+
+        report = await _report(project)
+
+        line = _line(report, CANDIDATE)
+        assert (line.stuck, line.cap_excluded, line.failed) == (1, 1, 0)
+        assert (line.to_dict()['stuck'], line.to_dict()['cap_excluded']) == (1, 1)
+        row = table_row(render_text(report), CANDIDATE)
+        assert (row['stuck'], row['cap_excluded'], row['failed']) == ('1', '1', '0')
+
+    @pytest.mark.asyncio
+    async def test_a_cap_excluded_row_whose_reason_is_no_end_reason_is_refused_naming_the_cell(
+        self, project,
+    ):
+        unreadable = seed_cell(
+            project.store, state=ShadowCellState.CAP_EXCLUDED,
+            reason=f'{CellEndReason.STUCK.value}:after 25h',
+        )
+
+        with pytest.raises(ValueError, match=unreadable.cell_id):
+            await _report(project)
+
+    @pytest.mark.asyncio
     async def test_a_candidate_with_only_in_flight_cells_still_gets_a_line(self, project):
         seed_cell(project.store, candidate=OTHER_CANDIDATE, state=ShadowCellState.OPENED)
 
@@ -122,7 +157,7 @@ class TestPrimaryOutcome:
     ):
         for _ in range(3):
             seed_scored_cell(project)
-        seed_scored_cell(project, metrics={'review_blocking_issues': 2})
+        seed_scored_cell(project, metrics=BLOCKED_REVIEW_METRICS)
 
         report = await _report(project)
         line = _line(report, CANDIDATE)
@@ -139,6 +174,52 @@ class TestPrimaryOutcome:
         line = _line(await _report(project), CANDIDATE)
 
         assert line.primary.mean == -0.5
+
+
+class TestReviewVerdict:
+    @pytest.mark.asyncio
+    async def test_green_gates_with_no_completed_review_are_unreviewed_and_never_paired(
+        self, project,
+    ):
+        seed_scored_cell(project, cost_usd=4.0)
+        unreviewed = seed_scored_cell(project, cost_usd=100.0, metrics=UNREVIEWED_METRICS)
+        await seed_production_cost(
+            project.db_path, PROJECT_ID, unreviewed.task_id, 1000.0, _AFTER_OPEN,
+        )
+
+        report = await _report(project)
+        line = _line(report, CANDIDATE)
+
+        assert (line.pairs, line.unpaired, line.unreviewed) == (1, 0, 1)
+        assert (line.primary.n, line.primary.mean) == (1, 0.0)
+        assert line.candidate_cost.usd_per_usable == 4.0
+        assert line.incumbent_cost.usd_per_usable == 0.0
+        assert line.to_dict()['unreviewed'] == 1
+        assert table_row(render_text(report), CANDIDATE)['unreviewed'] == '1'
+
+    @pytest.mark.asyncio
+    async def test_an_unreviewed_cell_without_a_landing_is_unreviewed_not_unpaired(self, project):
+        seed_scored_cell(project, reference_kind=ReferenceKind.NONE, metrics=UNREVIEWED_METRICS)
+
+        line = _line(await _report(project), CANDIDATE)
+
+        assert (line.pairs, line.unpaired, line.unreviewed) == (0, 0, 1)
+
+    @pytest.mark.asyncio
+    async def test_a_last_review_with_blocking_issues_is_a_pair_that_is_not_usable(self, project):
+        seed_scored_cell(project, metrics=BLOCKED_REVIEW_METRICS)
+
+        line = _line(await _report(project), CANDIDATE)
+
+        assert (line.pairs, line.unreviewed, line.primary.mean) == (1, 0, -1.0)
+
+    @pytest.mark.asyncio
+    async def test_a_passing_review_on_the_final_tree_is_a_usable_pair(self, project):
+        seed_scored_cell(project)
+
+        line = _line(await _report(project), CANDIDATE)
+
+        assert (line.pairs, line.unreviewed, line.primary.mean) == (1, 0, 0.0)
 
 
 class TestCostPerUsable:
@@ -391,8 +472,8 @@ class TestRenderText:
 
 
 _LINE_KEYS = {
-    'shape', 'candidate', 'incumbent', 'cost_basis', 'pairs', 'unpaired', 'cap_excluded',
-    'expired', 'failed', 'primary_outcome', 'candidate_cost', 'incumbent_cost',
+    'shape', 'candidate', 'incumbent', 'cost_basis', 'pairs', 'unpaired', 'unreviewed',
+    'cap_excluded', 'stuck', 'expired', 'failed', 'primary_outcome', 'candidate_cost', 'incumbent_cost',
     'terminal_kind', 'leg_one_ended', 'tags', 'result_missing',
 }
 _COST_KEYS = {'usd_per_usable', 'usd_imputed', 'credits_per_usable', 'cost_basis'}
@@ -544,6 +625,25 @@ class TestArchitectConsequence:
         )
         [payload] = json.loads(json.dumps(report.to_dict()))['lines']
         assert payload['leg_one_ended'] == {'cap_excluded': 1, 'expired': 1, 'failed': 2}
+
+    @pytest.mark.asyncio
+    async def test_a_leg_one_cell_excluded_as_stuck_is_counted_as_stuck(self, project):
+        seed_cell(
+            project.store, shape=ShadowShape.ARCHITECT, state=ShadowCellState.CAP_EXCLUDED,
+            reason=CellEndReason.STUCK.value,
+        )
+        seed_cell(project.store, shape=ShadowShape.ARCHITECT, state=ShadowCellState.CAP_EXCLUDED)
+
+        report = await _consequence_report(project)
+
+        line = _line(report, CANDIDATE)
+        assert line.leg_one_ended == (('cap_excluded', 1), ('stuck', 1))
+        assert (line.cap_excluded, line.stuck) == (0, 0)
+        assert table_row(render_text(report), CANDIDATE)['terminal_kind'] == (
+            'leg1_cap_excluded:1,leg1_stuck:1'
+        )
+        [payload] = json.loads(json.dumps(report.to_dict()))['lines']
+        assert payload['leg_one_ended'] == {'cap_excluded': 1, 'stuck': 1}
 
     @pytest.mark.asyncio
     async def test_an_unreadable_leg_one_result_is_missing_on_its_line(self, project):

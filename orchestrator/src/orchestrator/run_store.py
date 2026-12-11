@@ -122,11 +122,13 @@ class ShadowCell:
     settled_at: datetime | None = None
     owner: str = _SHADOW_CELL_DEFAULT_OWNER
     escalation_id: str | None = None
+    tip_sha: str | None = None
 
     def __post_init__(self) -> None:
         self._check_identity()
         self._check_subject()
         self._check_served_model()
+        self._check_tip_sha()
         self._check_timestamps()
         self._check_costs()
         self._check_stratum()
@@ -178,6 +180,14 @@ class ShadowCell:
                 f'(got served_model={self.served_model!r}, running_at={self.running_at!r}, '
                 f'run_ended_at={self.run_ended_at!r})'
             )
+
+    def _check_tip_sha(self) -> None:
+        if self.tip_sha is None:
+            return
+        if _is_blank(self.tip_sha):
+            self._refuse(f'tip_sha must be None or non-blank (got {self.tip_sha!r})')
+        if self.run_ended_at is None:
+            self._refuse(f'a tip_sha is kept only from a run that ended (got tip_sha={self.tip_sha!r})')
 
     def _check_timestamps(self) -> None:
         for name in _SHADOW_CELL_TIME_COLUMNS:
@@ -253,6 +263,7 @@ CREATE TABLE IF NOT EXISTS shadow_cells (
     settle_deadline TEXT NOT NULL,
     owner           TEXT NOT NULL DEFAULT '{_SHADOW_CELL_DEFAULT_OWNER}',
     escalation_id   TEXT,
+    tip_sha         TEXT,
     CHECK (state NOT IN ({_REASON_REQUIRED_STATES})
            OR trim(coalesce(reason, ''), {_SQL_BLANK_CHARS}) <> ''),
     CHECK (cost_basis <> '{CostBasis.METERED.value}' OR cost_credits = 0),
@@ -433,6 +444,7 @@ class CellChange:
     reference_kind: ReferenceKind | None = None
     reference_sha: str | None = None
     served_model: str | None = None
+    tip_sha: str | None = None
 
     def __post_init__(self) -> None:
         if self.state is ShadowCellState.SETTLED:
@@ -444,6 +456,14 @@ class CellChange:
             )
         if self.served_model is not None:
             self._check_served_model()
+        if self.tip_sha is not None:
+            self._check_tip_sha()
+
+    def _check_tip_sha(self) -> None:
+        if not self.state.stamps_run_ended_at:
+            self._refuse(f'a tip_sha is kept only when a run ends (got tip_sha={self.tip_sha!r})')
+        if _is_blank(self.tip_sha):
+            self._refuse(f'tip_sha must be None or non-blank (got {self.tip_sha!r})')
 
     def _check_served_model(self) -> None:
         if not self.state.stamps_run_ended_at:
@@ -768,6 +788,7 @@ class RunStore:
             self._migrate_shadow_cells_run_ended_at(conn)
             self._migrate_shadow_cells_model_columns(conn)
             self._migrate_shadow_cells_escalation_key(conn)
+            self._migrate_shadow_cells_tip_sha(conn)
         finally:
             conn.close()
 
@@ -938,6 +959,12 @@ class RunStore:
             "(project_id, task_id, shape, candidate, coalesce(escalation_id, ''))"
         )
         conn.commit()
+
+    def _migrate_shadow_cells_tip_sha(self, conn: sqlite3.Connection) -> None:
+        """Add ``tip_sha`` to a pre-11768 ``shadow_cells``; its rows kept no tip and read ``None``."""
+        if add_column_if_missing_sync(conn, 'shadow_cells', 'tip_sha', 'TEXT'):
+            conn.commit()
+            logger.info('RunStore: migrated shadow_cells — added tip_sha')
 
     def start_run(
         self,

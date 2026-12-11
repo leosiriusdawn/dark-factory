@@ -22,7 +22,9 @@ from orchestrator.config import ModelsConfig, PriceEntry
 from orchestrator.evals import metrics, runner
 from orchestrator.evals.cell_sandbox import CellSandbox
 from orchestrator.evals.configs import EvalConfig
+from orchestrator.evals.fixture_gate import fixture_final_gate
 from orchestrator.evals.metrics import EndpointKind, EvalMetrics, RoleUnderTest, compute_composite
+from orchestrator.evals.outcome import EXCLUDED_OUTCOMES
 from orchestrator.evals.results import EvalResult, ResultStore
 from orchestrator.evals.runner import collect_metrics
 from orchestrator.implementer_brief_variant import ImplementerBriefVariant
@@ -54,6 +56,7 @@ def _workflow() -> MagicMock:
     wf.config.max_execute_iterations = 20
     wf.artifacts.read_plan.return_value = {'steps': []}
     wf.artifacts.aggregate_reviews.return_value = None
+    wf.git_ops.get_head_tree_hash = AsyncMock(return_value='final-tree')
     return wf
 
 
@@ -76,7 +79,7 @@ async def _collect(
         return await collect_metrics(
             workflow or _workflow(), worktree, {'id': task_id, 'pre_task_commit': base_commit},
             role=role, replay_frame=replay_frame, sandbox_backend=sandbox_backend,
-            endpoint_kind=endpoint_kind, outcome=outcome,
+            endpoint_kind=endpoint_kind, outcome=outcome, final_gate=fixture_final_gate,
         )
 
 
@@ -551,7 +554,8 @@ class TestCollectMetricsRecordsReviewRounds:
         m = await self._blocked_then_passed(tmp_path)
 
         assert m.review_rounds == [
-            {'blocking': 1, 'suggestions': 7}, {'blocking': 0, 'suggestions': 7},
+            {'blocking': 1, 'suggestions': 7, 'tree': None},
+            {'blocking': 0, 'suggestions': 7, 'tree': None},
         ]
         assert m.amendment_rounds == 1
         assert m.review_blocking_issues == 0
@@ -588,7 +592,8 @@ class TestFailedCollectionKeepsItsReviewRounds:
 
         m = EvalMetrics.from_dict(persisted.metrics)
         assert m.review_rounds == [
-            {'blocking': 1, 'suggestions': 2}, {'blocking': 0, 'suggestions': 2},
+            {'blocking': 1, 'suggestions': 2, 'tree': None},
+            {'blocking': 0, 'suggestions': 2, 'tree': None},
         ]
         assert m.amendment_rounds == 1
 
@@ -693,7 +698,7 @@ class TestBridgeConfoundIsRecorded:
 
 
 async def _raising_collect(
-    _wf, _wt, _task, *, role, replay_frame, sandbox_backend, endpoint_kind, outcome,
+    _wf, _wt, _task, *, role, replay_frame, sandbox_backend, endpoint_kind, outcome, final_gate,
 ):
     raise RuntimeError('metric collection exploded')
 
@@ -843,6 +848,24 @@ class TestCompositeFollowsTheOutcome:
         done = await _collect(repo, base, outcome='done')
 
         assert blocked.composite_score <= done.composite_score
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', sorted(EXCLUDED_OUTCOMES))
+async def test_a_cell_a_limit_ended_runs_no_final_gate_and_leaves_its_gates_unmeasured(
+    tmp_path: Path, outcome: str,
+):
+    repo, base = _changed_repo(tmp_path)
+    final_gate = AsyncMock()
+
+    m = await collect_metrics(
+        _workflow(), repo, {'id': 't', 'pre_task_commit': base},
+        role=RoleUnderTest.IMPLEMENTER, sandbox_backend='landlock',
+        endpoint_kind=EndpointKind.NATIVE_ANTHROPIC, outcome=outcome, final_gate=final_gate,
+    )
+
+    final_gate.assert_not_awaited()
+    assert (m.tests_pass, m.lint_clean, m.typecheck_clean) == (None, None, None)
 
 
 @pytest.mark.asyncio

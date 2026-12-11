@@ -4440,6 +4440,14 @@ class ShadowEvalConfig(BaseModel):
         description='Pairs below which a report line is UNDERPOWERED (provisional, PRD open question 2).',
     )
     seed: int = Field(default=0, description='Seed of the sampling RNG.')
+    stuck_active_hours: float = Field(
+        default=24.0, gt=0,
+        description=(
+            "Active hours (wall time less the time spent queued for a verify slot or "
+            "parked on a usage limit; running verify counts) after which a workflow "
+            "cell is ended as stuck; never shorter than production_work_limit_secs."
+        ),
+    )
 
     @model_validator(mode='after')
     def _listed_candidates_only(self) -> 'ShadowEvalConfig':
@@ -4458,6 +4466,73 @@ class ShadowEvalConfig(BaseModel):
 
     def sample_rate_for(self, candidate: str) -> float:
         return self.candidate_sample_rates.get(candidate, self.sample_rate)
+
+
+_MODULE_VERIFY_TIMEOUTS = ('verify_command_timeout_secs', 'verify_cold_command_timeout_secs')
+
+
+def _production_work_limits(config: 'OrchestratorConfig') -> dict[str, float]:
+    """Each limit production applies to one task's work, in seconds, by config path.
+
+    A module's own verify timeouts are named by its prefix, and count only once
+    ``load_config`` has registered the module.
+    """
+    limits = {
+        'invocation_timeout': config.invocation_timeout,
+        'verify_command_timeout_secs': config.verify_command_timeout_secs,
+    }
+    if config.verify_cold_command_timeout_secs is not None:
+        limits['verify_cold_command_timeout_secs'] = config.verify_cold_command_timeout_secs
+    for name, secs in config.timeouts.model_dump().items():
+        limits[f'timeouts.{name}'] = secs
+    for prefix, module in config.module_configs_or_empty.items():
+        for name in _MODULE_VERIFY_TIMEOUTS:
+            if (secs := getattr(module, name)) is not None:
+                limits[f'{prefix}/orchestrator.yaml:{name}'] = secs
+    return limits
+
+
+def production_work_limit_secs(config: 'OrchestratorConfig') -> float:
+    """The longest limit production applies to the same work a shadow cell does."""
+    return max(_production_work_limits(config).values())
+
+
+def stuck_limit_shortfall(config: 'OrchestratorConfig') -> str | None:
+    """Why ``shadow_eval.stuck_active_hours`` is shorter than :func:`production_work_limit_secs`, or None when it is not."""
+    stuck_secs = config.shadow_eval.stuck_active_hours * 3600
+    if stuck_secs >= production_work_limit_secs(config):
+        return None
+    limits = _production_work_limits(config)
+    bound_by = max(limits, key=limits.__getitem__)
+    return (
+        f'shadow_eval.stuck_active_hours={config.shadow_eval.stuck_active_hours} '
+        f"({stuck_secs}s) is shorter than production's longest work limit, "
+        f'{bound_by}={limits[bound_by]}s. Raise shadow_eval.stuck_active_hours '
+        f'to at least {limits[bound_by] / 3600} hours.'
+    )
+
+
+@dataclass(frozen=True)
+class ModuleResolution:
+    """What a set of paths resolves to in the module registry."""
+
+    configs: list[ModuleConfig]
+    """One config per registered prefix the paths resolve to, in first-seen order."""
+    unconfigured: set[str]
+    """The top-level directory of each path no registered prefix covers."""
+
+
+def resolve_module_configs(config: 'OrchestratorConfig', paths: Sequence[str]) -> ModuleResolution:
+    """Resolve each of *paths* through ``config.for_module``, one config per registered prefix."""
+    by_prefix: dict[str, ModuleConfig] = {}
+    unconfigured: set[str] = set()
+    for path in paths:
+        module = config.for_module(path)
+        if module:
+            by_prefix[module.prefix] = module
+        else:
+            unconfigured.add(path.strip('/').split('/')[0])
+    return ModuleResolution(list(by_prefix.values()), unconfigured)
 
 
 def _prefix_shape_problem(prefix: str) -> str | None:
@@ -6978,6 +7053,17 @@ class OrchestratorConfig(BaseSettings):
                 f'claimant_heartbeat_interval_secs={self.claimant_heartbeat_interval_secs} and '
                 f'claimant_liveness_ttl_secs={self.claimant_liveness_ttl_secs}: {violation}'
             )
+        return self
+
+    @model_validator(mode='after')
+    def _shadow_stuck_limit_covers_production(self) -> 'OrchestratorConfig':
+        """A shadow cell is never ended as stuck sooner than production would end the same work.
+
+        Module verify timeouts are registered after construction, so
+        ``evals/cell_run_limit.py::ActiveTimeLimit`` checks again at use.
+        """
+        if (shortfall := stuck_limit_shortfall(self)) is not None:
+            raise ValueError(shortfall)
         return self
 
     @model_validator(mode='after')

@@ -560,6 +560,7 @@ class RunEnd(StrEnum):
     USAGE_CAP = 'usage_cap'
     CREDITS_EXHAUSTED = 'credits_exhausted'
     PROVIDER_LIMIT = 'provider_limit'
+    STUCK = 'stuck'
 
 
 class CellEndReason(StrEnum):
@@ -572,6 +573,7 @@ class CellEndReason(StrEnum):
     PROVIDER_LIMIT = 'provider_limit'
     RUNNER_RAISED = 'runner_raised'
     CANCELLED_AT_SHUTDOWN = 'cancelled_at_shutdown'
+    STUCK = 'stuck'
 
 
 def runner_raised_reason(exc: BaseException) -> str:
@@ -586,7 +588,8 @@ class CellRunOutcome:
     A completed run carries exactly one measurement: ``metrics`` for a phase
     cell, ``steward`` for a steward cell. ``served_model`` is the model string
     the provider (or harness) reported for the role under test, ``None`` when
-    the run could not observe it.
+    the run could not observe it. ``tip_sha`` is the workflow cell's kept final
+    tip (``evals/shadow_cell.py::keep_cell_tip``), ``None`` when none was kept.
     """
 
     end: RunEnd
@@ -597,6 +600,7 @@ class CellRunOutcome:
     plan: dict | None = None
     served_model: str | None = None
     steward: StewardCellResult | None = None
+    tip_sha: str | None = None
 
     def __post_init__(self) -> None:
         if self.end is not RunEnd.COMPLETED:
@@ -656,6 +660,7 @@ _CAP_REASONS: Mapping[RunEnd, CellEndReason] = MappingProxyType({
     RunEnd.USAGE_CAP: CellEndReason.USAGE_CAP,
     RunEnd.CREDITS_EXHAUSTED: CellEndReason.CREDITS_EXHAUSTED,
     RunEnd.PROVIDER_LIMIT: CellEndReason.PROVIDER_LIMIT,
+    RunEnd.STUCK: CellEndReason.STUCK,
 })
 
 
@@ -669,6 +674,7 @@ def run_end_change(outcome: CellRunOutcome, at: datetime) -> CellChange:
             cost_usd=outcome.cost_usd,
             cost_credits=outcome.cost_credits,
             served_model=outcome.served_model,
+            tip_sha=outcome.tip_sha,
         )
     return CellChange(
         ShadowCellState.CAP_EXCLUDED,
@@ -677,6 +683,7 @@ def run_end_change(outcome: CellRunOutcome, at: datetime) -> CellChange:
         cost_usd=outcome.cost_usd,
         cost_credits=outcome.cost_credits,
         served_model=outcome.served_model,
+        tip_sha=outcome.tip_sha,
     )
 
 

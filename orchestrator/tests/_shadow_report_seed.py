@@ -30,6 +30,7 @@ from orchestrator.evals.metrics import EvalMetrics
 from orchestrator.evals.results import EvalResult, ResultStore
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.run_store import RunStore, ShadowCell
+from orchestrator.shadow_eval import CellEndReason
 from orchestrator.shadow_steward import StewardCellResult, write_steward_result
 from orchestrator.shadow_types import (
     CostBasis,
@@ -50,17 +51,30 @@ LANDED_SHA = 'b' * 40
 
 # The contracted C5 columns, spelled out as the pin rather than imported from the report.
 CONTRACTED_COLUMNS = (
-    'shape', 'candidate', 'incumbent', 'pairs', 'unpaired', 'cap_excluded', 'expired',
-    'failed', 'usable \u0394 [95% CI]', '$/usable cand', '$/usable inc',
+    'shape', 'candidate', 'incumbent', 'pairs', 'unpaired', 'unreviewed', 'cap_excluded',
+    'stuck', 'expired', 'failed', 'usable \u0394 [95% CI]', '$/usable cand', '$/usable inc',
     'credits/usable cand', 'credits/usable inc', 'terminal_kind', 'tags',
 )
+
+FINAL_TREE = 'f' * 40
 
 USABLE_METRICS: Mapping[str, Any] = {
     'tests_pass': True,
     'lint_clean': True,
     'typecheck_clean': True,
     'review_blocking_issues': 0,
+    'review_rounds': [{'blocking': 0, 'suggestions': 0, 'tree': FINAL_TREE}],
+    'final_tree': FINAL_TREE,
 }
+
+BLOCKED_REVIEW_METRICS: Mapping[str, Any] = {
+    'review_blocking_issues': 2,
+    'review_rounds': [{'blocking': 2, 'suggestions': 0, 'tree': FINAL_TREE}],
+}
+"""Green gates, and a last review round that did not pass."""
+
+UNREVIEWED_METRICS: Mapping[str, Any] = {'review_rounds': None}
+"""Green gates, and no decided review: an errored or absent review."""
 
 _ids = itertools.count(1)
 
@@ -109,6 +123,8 @@ def build_cell(**overrides: Any) -> ShadowCell:
 
 def _coherent(fields: dict[str, Any]) -> dict[str, Any]:
     state: ShadowCellState = fields['state']
+    if state is ShadowCellState.CAP_EXCLUDED:
+        fields.setdefault('reason', CellEndReason.USAGE_CAP.value)
     if state.requires_reason:
         fields.setdefault('reason', f'seeded {state.value}')
     if state.stamps_settled_at:
