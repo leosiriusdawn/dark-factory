@@ -19,6 +19,7 @@ from _steward_shadow_doubles import (
     BriefingFactory,
     FakeStewardAgent,
     agent_result,
+    escalation_record,
     fake_linked_worktree,
     recorder_paths_of,
     steward_cell,
@@ -111,13 +112,17 @@ class _Rig:
         carried_session_id: str | None = None,
         carried_total_usd: float | None = None,
         handled: tuple[HandledL0, ...] = (),
+        pending: tuple[dict[str, Any], ...] | None = None,
     ) -> StewardL0Run:
         other: StewardSessionMode = 'fresh_per_l0' if arm == 'resume' else 'resume'
         return StewardL0Run(
             cell=steward_cell(
                 cell_id=cell_id, escalation_id=escalation_id, candidate=arm, incumbent=other,
             ),
-            l0=steward_l0(escalation_id, worktree=self.tmp_path / 'prod', production_mode=other),
+            l0=steward_l0(
+                escalation_id, worktree=self.tmp_path / 'prod', production_mode=other,
+                pending=pending,
+            ),
             candidate=steward_arm_config(arm, model='opus', effort='high'),
             worktree=self.worktree,
             carried_session_id=carried_session_id,
@@ -150,6 +155,10 @@ class _Rig:
 
     def shadow_config(self, request: StewardL0Run) -> OrchestratorConfig:
         return build_shadow_orch_config(request.candidate, self.fixture(request), self.base)
+
+
+def _productions_pending() -> tuple[dict[str, Any], ...]:
+    return (escalation_record('esc-4242-2'), escalation_record('esc-4242-1'))
 
 
 def _handled(escalation_id: str = 'esc-4242-0') -> HandledL0:
@@ -210,6 +219,18 @@ class TestInvocation:
         assert payload['escalation'] == dict(request.l0.escalation)
         assert payload['escalation']['id'] == 'esc-4242-1'
 
+    @pytest.mark.defect('followup:5820:esc5820-1-s4-pending-list')
+    async def test_the_recorder_snapshot_holds_productions_pending_list(self, tmp_path: Path):
+        rig = _Rig(tmp_path)
+        request = rig.request(pending=_productions_pending())
+        await rig.run(request)
+
+        [kwargs] = rig.agent.invocations
+        _calls, snapshot = recorder_paths_of(kwargs)
+        payload = json.loads(snapshot.read_text())
+        assert payload['pending'] == list(_productions_pending())
+        assert payload['escalation'] == escalation_record('esc-4242-1')
+
 
 class TestPromptChoice:
     async def test_the_resume_arm_continues_a_carried_session(self, tmp_path: Path):
@@ -254,6 +275,18 @@ class TestPromptChoice:
         assert args['handled'] == handled
         assert kwargs['prompt'] == 'INITIAL esc-4242-1 handled=1'
         assert 'resume_session_id' not in kwargs
+
+    @pytest.mark.defect('followup:5820:esc5820-1-s4-pending-list')
+    @pytest.mark.parametrize('arm', ['resume', 'fresh_per_l0'])
+    async def test_an_initial_briefing_lists_productions_pending_escalations(
+        self, tmp_path: Path, arm: StewardSessionMode,
+    ):
+        rig = _Rig(tmp_path)
+        await rig.run(rig.request(arm=arm, pending=_productions_pending()))
+
+        [(builder, args)] = rig.briefings.made[0].built
+        assert builder == 'initial'
+        assert args['pending_escalations'] == list(_productions_pending())
 
 
 class TestResult:

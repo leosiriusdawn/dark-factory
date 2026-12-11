@@ -349,6 +349,13 @@ class TaskSteward:
             ),
         )
 
+    def _read_pending_escalations(self) -> list[dict]:
+        """The task's pending escalations, as the steward's initial briefing receives them."""
+        return [
+            e.to_dict()
+            for e in self.escalation_queue.get_by_task(self.task_id, status='pending')
+        ]
+
     async def stop(self) -> None:
         """Cancel the steward loop and cleanup."""
         self._stopped = True
@@ -682,6 +689,7 @@ class TaskSteward:
             self._mark_capped(escalation.id)
             return
 
+        pending = self._read_pending_escalations()
         self._tell_shadow(lambda sink: sink.notify_steward_l0(StewardL0(
             lineage_id=self._lineage_id,
             task_id=self.task_id,
@@ -690,6 +698,7 @@ class TaskSteward:
             escalation_id=escalation.id,
             worktree=self.worktree,
             production_mode=self.config.steward_session_mode,
+            pending_escalations=tuple(pending),
         )))
 
         cwd = self.worktree
@@ -698,16 +707,10 @@ class TaskSteward:
         choice = self._briefing_choice(escalation.id)
         if choice.initial:
             self._drop_session()
-            pending_dicts = [
-                e.to_dict()
-                for e in self.escalation_queue.get_by_task(
-                    self.task_id, status='pending',
-                )
-            ]
             prompt = await self.briefing.build_steward_initial_prompt(
                 task=self.task,
                 escalation=escalation.to_dict(),
-                pending_escalations=pending_dicts,
+                pending_escalations=pending,
                 worktree=self.worktree,
                 handled=choice.handled,
                 earlier_attempts=choice.earlier_attempts,
@@ -927,17 +930,11 @@ class TaskSteward:
             live = self.escalation_queue.get(escalation.id)
             if live is None or live.status != 'pending':
                 return None
-            pending_dicts = [
-                e.to_dict()
-                for e in self.escalation_queue.get_by_task(
-                    self.task_id, status='pending',
-                )
-            ]
             choice = self._briefing_choice(escalation.id)
             return await self.briefing.build_steward_initial_prompt(
                 task=self.task,
                 escalation=live.to_dict(),
-                pending_escalations=pending_dicts,
+                pending_escalations=self._read_pending_escalations(),
                 worktree=self.worktree,
                 handled=choice.handled,
                 earlier_attempts=choice.earlier_attempts,

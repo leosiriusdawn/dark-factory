@@ -299,9 +299,12 @@ Leo's ruling on that knob. This section is the rationale home that `shadow_stewa
   by its arm. Its model and effort are what `resolve_route` gives production's steward for the
   task, so a `model_overrides` pin is honoured.
 - **Trigger.** `TaskSteward._handle_escalation` calls `notify_steward_l0` after every guard,
-  just before production hands the L0 to its agent. The cell's base is production's worktree
-  HEAD, read as the trigger's first await. The candidate arm is the opposite of production's
-  mode at that moment.
+  just before production hands the L0 to its agent. The hook carries production's pending
+  escalations for the task. Production reads them once per handling and briefs its first
+  dispatch from that same list; a production cap-retry rebuild re-reads the live queue. The
+  shadow arm is briefed on the captured list at every dispatch (task 13647). The cell's base
+  is production's worktree HEAD, read as the trigger's first await. The candidate arm is the
+  opposite of production's mode at that moment.
 - **Lineage.** A lineage is one production `TaskSteward` instance, identified by an id minted
   per instance. `StewardShadowRunner` gives each lineage one eval worktree, reseeded to each
   cell's base, because the resume arm needs a stable cwd. The runner also holds the arm's
@@ -317,9 +320,10 @@ Leo's ruling on that knob. This section is the rationale home that `shadow_stewa
   server named `escalation` (`mcp/escalation_recorder.py`). It mirrors the live tool schemas.
   It appends every write call to `<meta root>/steward-shadow/<cell_id>/calls.jsonl` under the
   lineage worktree's meta root, which the sandbox write set grants and cell release removes.
-  It answers reads from a snapshot of the L0. Nothing the arm files reaches the live queue. The
-  isolation probe has a steward leg. That leg is forced sandboxed whenever the shadow config
-  enables a sandbox, although production's steward is unsandboxed.
+  It answers reads from a snapshot of the L0 and that pending list: `get_escalation` answers
+  any of those records, and the list reads honour `task_id` and `level`. Nothing the arm files
+  reaches the live queue. The isolation probe has a steward leg. That leg is forced sandboxed
+  whenever the shadow config enables a sandbox, although production's steward is unsandboxed.
 - **Settle.** A steward cell settles on production's conclusion for the L0, never on a
   landing. `shadow_steward.py::production_reference` classifies the published
   `StewardOutcome` where it says more than the escalation record does:
@@ -354,7 +358,11 @@ Leo's ruling on that knob. This section is the rationale home that `shadow_stewa
     it itself (action `escalate` or `none`); one definition serves both arms.
 
   Its preamble names the pair's known confounds beyond session mode: the shadow arm runs under
-  null memory, against the recording escalation stub, and in a whole-worktree sandbox.
+  null memory, against the recording escalation stub, and in a whole-worktree sandbox. Its
+  escalation reads answer from production's pending list as captured when production began
+  the L0, so it sees only this task's records, no archived records and no later filings.
+  Production's live history read includes the archive, and its unfiltered
+  `get_pending_escalations` answers every pending escalation in the project.
 - **Activation.** The shape ships disabled, like every shape. Enabling it stays behind Leo's
   campaign gate, task 5393.
 
