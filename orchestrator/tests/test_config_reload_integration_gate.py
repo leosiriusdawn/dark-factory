@@ -172,6 +172,7 @@ class StubInvoke:
         prices: dict[str, Any] | None = None,
         strict_mcp_config: bool = False,
         claude_md_in_system_prompt: bool = False,
+        canon_root: str = '',
     ) -> AgentResult:
         self.calls.append({'model': model})
         return AgentResult(success=True, output='OK')
