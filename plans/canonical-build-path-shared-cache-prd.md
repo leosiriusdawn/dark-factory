@@ -499,8 +499,10 @@ Dark-factory `scripts/deploy/`:
 ## 6. Boundary tests
 
 Reify rows 1–8 are unit-level and need no namespace, so a sandboxed implementer can run them. Rows 9–19
-need `bwrap`, and some a private `rclone`; they live in members classified `intra-run-serial` in
-`tests/infra/run-all-classification.manifest`, use `REIFY_CANON_ROOT` pointing at a scratch directory, and
+need `bwrap`, and some a private `rclone`; they live in members whose bucket is whatever their row in
+reify's `tests/infra/run-all-classification.manifest` states (`pool` since reify task 11095: the pool
+semaphore is host-global and everything else they use is per-test scratch, so a serial phase never isolated
+them), use `REIFY_CANON_ROOT` pointing at a scratch directory, and
 skip with a counted, named reason when namespaces cannot be entered (an implementer's sandbox) or
 `rclone` is absent (the laptop until gate ι), so the workstation's verify is what exercises them. Their
 scratch repository has two Rust crates, one reading a fixture through `env!("CARGO_MANIFEST_DIR")`, and one
