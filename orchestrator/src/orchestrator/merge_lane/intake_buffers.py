@@ -45,7 +45,7 @@ from orchestrator.merge_lane.types import (
 )
 from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.merge_pool_facts import PickRecords
-from orchestrator.suffix_graph import SuffixConflictGraph, SuffixConflictTracker
+from orchestrator.suffix_graph import SuffixConflictGraph, SuffixConflictTracker, SuffixSignature
 from orchestrator.task_priority import TaskPriority, TaskPriorityLookup
 
 logger = logging.getLogger('orchestrator.merge_lane')
@@ -376,6 +376,8 @@ class MergeIntake:
             frozen_prefix_tip=frozen_prefix_tip,
             retire_item=retire_item,
             is_reserved=is_reserved,
+            waiting=lambda: (entry.request for entry in self.pool_order()),
+            settings=self._merge_pool,
         )
         self._pick_records = PickRecords(
             lanes=lanes, is_reserved=is_reserved, is_lane_halted=halt.is_lane_halted,
@@ -429,7 +431,7 @@ class MergeIntake:
         return self._suffix_tracker.graph
 
     @property
-    def suffix_conflict_signature(self) -> tuple[tuple[str, ...], str] | None:
+    def suffix_conflict_signature(self) -> SuffixSignature | None:
         return self._suffix_tracker.signature
 
     @property

@@ -234,6 +234,7 @@ def _fail_three_dot_diff_of(monkeypatch: pytest.MonkeyPatch, where: Path, head: 
     monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
 
 
+@pytest.mark.asyncio
 class TestTheTrackerReadsThePool:
 
     async def test_nodes_follow_the_waiting_port_without_frozen_requests(

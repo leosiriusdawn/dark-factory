@@ -71,8 +71,9 @@ from orchestrator.merge_lane.worker import (
     MergeOutcome,
     MergeRequest,
 )
+from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.rebase_recovery import AbortOutcome, WedgedWorktreeError
-from orchestrator.suffix_graph import SuffixConflictGraph, SuffixConflictTracker
+from orchestrator.suffix_graph import SuffixConflictGraph, SuffixConflictTracker, SuffixSignature
 from orchestrator.workflow import evaluate_merge_thrash
 
 pytestmark = pytest.mark.medium
@@ -300,6 +301,8 @@ def _make_tracker(
         frozen_prefix_tip=lambda _main_sha: frozen_tip,
         retire_item=_record,
         is_reserved=lambda rid: rid in reserved,
+        waiting=lambda: [req for lane in MERGE_LANES for req in lane_buffers[lane]],
+        settings=MergePoolConfig(),
     )
 
 
@@ -321,7 +324,7 @@ async def _escalate_at_tracker(
     """Queue *req*, mark it conflicting, bounce it, and return its escalation."""
     buffers['normal'].append(req)
     tracker.graph = _conflicting(req)
-    tracker.signature = ((req.request_id,), 'abc123')
+    tracker.signature = SuffixSignature(frozenset({req.request_id}), 'abc123', 'arrival')
     await tracker.bounce_conflicting_suffix_items()
     assert req.result.done(), f'{req.request_id} was not escalated'
     assert req not in buffers['normal'], f'{req.request_id} stayed queued'
@@ -666,7 +669,7 @@ class TestBounceBookkeeping:
             git_ops, lane_buffers=buffers, frozen_tip='deadbeefcafe0000',
         )
         tracker.graph = _conflicting(req)
-        tracker.signature = ((req.request_id,), 'abc123')
+        tracker.signature = SuffixSignature(frozenset({req.request_id}), 'abc123', 'arrival')
         git_ops.rebase_onto_main = AsyncMock(return_value=True)  # type: ignore[method-assign]
 
         with caplog.at_level(logging.INFO):
@@ -707,7 +710,9 @@ class TestBounceBookkeeping:
             footprint_edges=frozenset(),
             conflicts_with_main=frozenset({held.request_id, peer.request_id}),
         )
-        tracker.signature = ((held.request_id, peer.request_id), 'abc123')
+        tracker.signature = SuffixSignature(
+            frozenset({held.request_id, peer.request_id}), 'abc123', 'arrival',
+        )
         rebase_spy = AsyncMock(return_value=True)
         monkeypatch.setattr(git_ops, 'rebase_onto_main', rebase_spy)
 
@@ -734,7 +739,7 @@ class TestBounceBookkeeping:
             git_ops, lane_buffers=buffers, frozen_tip='deadbeefcafe1111',
         )
         tracker.graph = _conflicting(req)
-        tracker.signature = ((req.request_id,), 'abc123')
+        tracker.signature = SuffixSignature(frozenset({req.request_id}), 'abc123', 'arrival')
         git_ops.rebase_onto_main = AsyncMock(return_value=False)  # type: ignore[method-assign]
 
         await tracker.bounce_conflicting_suffix_items()
@@ -758,7 +763,7 @@ class TestBounceBookkeeping:
             git_ops, lane_buffers=buffers, frozen_tip='deadbeefcafe5697',
         )
         tracker.graph = _conflicting(req)
-        tracker.signature = ((req.request_id,), 'abc123')
+        tracker.signature = SuffixSignature(frozenset({req.request_id}), 'abc123', 'arrival')
         monkeypatch.setattr(git_ops, 'rebase_onto_main', AsyncMock(
             side_effect=WedgedWorktreeError(AbortOutcome(
                 verb='rebase', worktree=req.worktree, rc=128, stdout='',
@@ -885,7 +890,7 @@ class TestBounceBookkeeping:
             git_ops, lane_buffers=buffers, frozen_tip='deadbeefcafe5555', retired=retired,
         )
         tracker.graph = _conflicting(req)
-        tracker.signature = ((req.request_id,), 'abc123')
+        tracker.signature = SuffixSignature(frozenset({req.request_id}), 'abc123', 'arrival')
         monkeypatch.setattr(git_ops, 'rebase_onto_main', AsyncMock(return_value=True))
 
         await tracker.bounce_conflicting_suffix_items()
@@ -913,7 +918,7 @@ class TestBounceBookkeeping:
             git_ops, lane_buffers=buffers, frozen_tip='deadbeefcafe6666', retired=retired,
         )
         tracker.graph = _conflicting(req)
-        tracker.signature = ((req.request_id,), 'abc123')
+        tracker.signature = SuffixSignature(frozenset({req.request_id}), 'abc123', 'arrival')
         monkeypatch.setattr(git_ops, 'rebase_onto_main', AsyncMock(return_value=False))
 
         await tracker.bounce_conflicting_suffix_items()
