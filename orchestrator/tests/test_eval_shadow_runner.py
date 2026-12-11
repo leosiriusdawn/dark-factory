@@ -14,7 +14,6 @@ import copy
 import dataclasses
 import json
 import logging
-import math
 import subprocess
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -28,7 +27,7 @@ from _briefing_helpers import MEMORY_TRANSPORT
 from _git_fixtures import seed_repo
 from _steward_shadow_doubles import l0_of_cell
 from _workflow_helpers import PLAN, AgentStub
-from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS, AgentResult
+from shared.cli_invoke import AgentResult
 from shared.usage_gate import UsageGate
 
 from orchestrator.agents.token_pricing import TokenUsage
@@ -385,7 +384,7 @@ class _RecordingEval:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('gated', [True, False], ids=['borrowed-gate', 'ungated'])
-async def test_run_forwards_the_borrowed_gate_and_the_cap_wait_ceiling(
+async def test_run_forwards_the_borrowed_gate_and_no_wall_ceiling(
     rig: _Rig, monkeypatch: pytest.MonkeyPatch, gated: bool,
 ) -> None:
     rig.gate = MagicMock(spec=UsageGate) if gated else None
@@ -399,7 +398,7 @@ async def test_run_forwards_the_borrowed_gate_and_the_cap_wait_ceiling(
 
     [call] = fake.calls
     assert call['usage_gate'] is rig.gate
-    assert call['timeout_override'] == math.ceil(DEFAULT_CAP_WAIT_SANITY_SECS / 60)
+    assert 'timeout_override' not in call
     assert call['task_path'] == _fixture_of(worktree)
     assert call['worktree_path'] == worktree
     assert call['config'] is request.candidate
@@ -750,7 +749,7 @@ async def test_a_consequence_cell_runs_the_incumbent_implementer_never_the_candi
     assert call['config'] != request.candidate
     assert call['worktree_path'] == worktree
     assert call['task_path'] == _fixture_of(worktree)
-    assert call['timeout_override'] == math.ceil(DEFAULT_CAP_WAIT_SANITY_SECS / 60)
+    assert 'timeout_override' not in call
     assert call['store'] is rig.results
 
 
@@ -892,7 +891,7 @@ async def test_an_end_to_end_run_drives_both_roles_with_the_candidate_in_its_wor
     assert call['worktree_path'] == worktree
     assert call['usage_gate'] is rig.gate
     assert call['store'] is rig.results
-    assert call['timeout_override'] == math.ceil(DEFAULT_CAP_WAIT_SANITY_SECS / 60)
+    assert 'timeout_override' not in call
 
 
 @pytest.mark.asyncio

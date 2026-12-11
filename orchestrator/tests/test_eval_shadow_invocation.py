@@ -11,9 +11,11 @@ and the null memory sentinel are inherited from ``EVAL_PROFILE``, never re-set.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -25,9 +27,12 @@ from _campaign_gate_helpers import eval_base_config
 from _eval_diff_repo import repo_with_commit
 from _eval_workflow_cell import executor_task, stub_workflow_cell
 from _terminal_report_doubles import ended
+from shared.testing_virtual_clock import virtual_clock_test
+from shared.wait_ledger import SpanKind, waiting
 
 from orchestrator import verify as verify_module
 from orchestrator.agents.review_briefing import ReviewBriefing
+from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.config import (
     OrchestratorConfig,
     RoutingRule,
@@ -37,7 +42,7 @@ from orchestrator.config import (
     diff_config,
     load_config,
 )
-from orchestrator.evals import runner
+from orchestrator.evals import runner, shadow_invocation
 from orchestrator.evals.architect_eval import ArchitectEvalDeps, open_eval_artifacts
 from orchestrator.evals.configs import EVAL_CONFIGS, EvalConfig
 from orchestrator.evals.fixture_gate import fixture_final_gate, fixture_task_gate
@@ -60,6 +65,7 @@ from orchestrator.evals.shadow_invocation import (
 )
 from orchestrator.fm_retry import FM_NULL_SENTINEL_URL
 from orchestrator.routing import (
+    DispatchedRoute,
     PlanShape,
     RoleDefaults,
     RouteInputs,
@@ -67,7 +73,7 @@ from orchestrator.routing import (
     resolve_route,
 )
 from orchestrator.verify import VerifyResult, run_scoped_verification
-from orchestrator.workflow import WorkflowMetrics, WorkflowOutcome
+from orchestrator.workflow import InvocationUsage, WorkflowMetrics, WorkflowOutcome
 
 pytestmark = pytest.mark.medium
 
@@ -831,3 +837,124 @@ async def test_a_corpus_cell_is_finally_gated_by_its_fixtures_verify_commands(
     assert (config.test_command, config.lint_command, config.type_check_command) == (
         'fixture-test', 'fixture-lint', 'fixture-tc',
     )
+
+
+_HOUR = 3600.0
+
+
+class _SlowTaskGate:
+    """A task gate that takes *secs* of loop time, then passes."""
+
+    def __init__(self, secs: float) -> None:
+        self.secs = secs
+
+    async def __call__(self, worktree, config, module_configs, task_files=None, **kwargs) -> VerifyResult:
+        await asyncio.sleep(self.secs)
+        return _PASSED
+
+
+def _priced_usage(role: str, model: str) -> InvocationUsage:
+    """One invocation of *role* on *model*, a million input tokens, no CLI cost."""
+    decision = RoutingDecision(
+        model=model, effort='high', budget_usd=5.0, max_turns=90,
+        source_layer='config', rule_id=None,
+    )
+    return InvocationUsage(DispatchedRoute(role, decision, model), TokenUsage(input_tokens=1_000_000), 1, 0.0)
+
+
+def _held_cell_workflow(*, waited_hours: float, active_hours: float) -> MagicMock:
+    """Waits *waited_hours* for a verify slot, runs its task gate once, works *active_hours*, ends DONE."""
+    workflow = _finished_workflow()
+    workflow.metrics.invocation_usages = (
+        _priced_usage('implementer', 'gpt-5.4'),
+        _priced_usage('reviewer', 'o4-mini'),
+        _priced_usage('judge', 'gemini-3-flash'),
+    )
+
+    async def run():
+        with waiting(SpanKind.VERIFY_SLOT_WAIT):
+            await asyncio.sleep(waited_hours * _HOUR)
+        await workflow.task_verify(workflow.worktree, workflow.config, [])
+        await asyncio.sleep(active_hours * _HOUR)
+        return ended(WorkflowOutcome.DONE)
+
+    workflow.run = run
+    return workflow
+
+
+def _capture_built_workflow(monkeypatch, workflow: MagicMock) -> None:
+    def build_workflow(**kwargs: Any) -> MagicMock:
+        workflow.config = kwargs['config']
+        workflow.task_verify = kwargs['task_verify']
+        return workflow
+
+    monkeypatch.setattr(runner, 'build_workflow', build_workflow)
+
+
+async def _run_held_shadow_cell(
+    tmp_path: Path, monkeypatch, workflow: MagicMock, *, gate_hours: float = 2,
+) -> tuple[EvalResult, ResultStore]:
+    """*workflow* run through run_shadow_eval over a real repo, its task gate taking *gate_hours*."""
+    repo, base = repo_with_commit(tmp_path / 'repo', {_SHARED_FILE: 'x = 1\n'})
+    fixture = {**_shadow_fixture(repo), 'pre_task_commit': base}
+    monkeypatch.setattr(shadow_invocation, 'SHADOW_PROFILE', replace(
+        SHADOW_PROFILE, task_gate=_SlowTaskGate(gate_hours * _HOUR), final_gate=_RecordingFinalGate(),
+    ))
+    stub_workflow_cell(monkeypatch, fixture, workflow, collect=_REAL_COLLECT_METRICS)
+    _capture_built_workflow(monkeypatch, workflow)
+    monkeypatch.setattr(runner, 'create_eval_worktree', AsyncMock(return_value=(repo, 'run-held')))
+    store = ResultStore(tmp_path / 'results')
+    result = await run_shadow_eval(
+        tmp_path / 'task.json', _IMPL, eval_base_config(tmp_path), usage_gate=None, store=store,
+    )
+    return result, store
+
+
+@virtual_clock_test
+async def test_a_shadow_cell_held_in_verify_admission_is_not_ended_by_the_clock(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    workflow = _held_cell_workflow(waited_hours=30, active_hours=1)
+
+    result, store = await _run_held_shadow_cell(tmp_path, monkeypatch, workflow)
+
+    assert result.outcome == 'done'
+    assert result.timeout_minutes == 24 * 60
+    [persisted] = store.load_all()
+    metrics = persisted.metrics
+    assert metrics['waited_secs'] == pytest.approx(30 * _HOUR)
+    assert metrics['verify_wall_secs'] == pytest.approx(2 * _HOUR)
+    assert metrics['active_secs'] == pytest.approx(3 * _HOUR)
+    role_usage = metrics['role_usage']
+    assert set(role_usage) == {'implementer', 'reviewer', 'judge'}
+    assert role_usage['implementer']['cost_usd'] == pytest.approx(2.50)
+    assert role_usage['reviewer']['cost_usd'] == pytest.approx(1.10)
+    assert role_usage['judge']['cost_usd'] == pytest.approx(0.075)
+
+
+@virtual_clock_test
+async def test_a_shadow_cell_active_past_its_stuck_limit_ends_stuck(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    workflow = _held_cell_workflow(waited_hours=0, active_hours=25)
+
+    result, _ = await _run_held_shadow_cell(tmp_path, monkeypatch, workflow)
+
+    assert result.outcome == 'stuck'
+
+
+@virtual_clock_test
+async def test_a_corpus_cell_held_past_its_wall_ceiling_still_times_out(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    workflow = _held_cell_workflow(waited_hours=30, active_hours=1)
+    stub_workflow_cell(monkeypatch, executor_task(tmp_path, timeout_minutes=45), workflow)
+    _capture_built_workflow(monkeypatch, workflow)
+
+    result = await run_eval(
+        tmp_path / 'task.json', _IMPL, eval_base_config(tmp_path), usage_gate=None,
+        store=ResultStore(tmp_path / 'results'),
+    )
+
+    assert result.outcome == 'timeout'
+    assert result.timeout_minutes == 45
