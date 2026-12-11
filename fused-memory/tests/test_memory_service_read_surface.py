@@ -520,6 +520,7 @@ class TestBoundary16OverTheTree:
             'services/episode_identity.py',
             'services/graph_mutations.py',
             'services/memory_mutations.py',
+            'services/memory_reads.py',
             'reconciliation/degenerate_task_node_sweep.py',
             'maintenance/reindex.py',
         } <= rels
@@ -547,7 +548,8 @@ class TestBoundary16OverTheTree:
         assert hits == {}
 
     @pytest.mark.parametrize(
-        'collaborator', ['episode_identity.py', 'graph_mutations.py', 'memory_mutations.py'],
+        'collaborator',
+        ['episode_identity.py', 'graph_mutations.py', 'memory_mutations.py', 'memory_reads.py'],
     )
     def test_a_service_collaborator_imports_no_service(self, collaborator):
         tree = ast.parse((_PACKAGE_ROOT / 'services' / collaborator).read_text())
