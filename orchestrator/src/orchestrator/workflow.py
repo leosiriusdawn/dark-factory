@@ -16,7 +16,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from enum import Enum, StrEnum
 from functools import partial
 from pathlib import Path
@@ -349,7 +349,7 @@ from orchestrator.routing import (
     _config_key,
     resolve_route,
 )
-from orchestrator.routing_dispatch import plan_shape_fields
+from orchestrator.routing_dispatch import ceiling_spend_by_model, plan_shape_fields
 from orchestrator.scheduler import (
     BlastRadiusResult,
     SetTaskStatusRejected,
@@ -1661,18 +1661,6 @@ def _routing_inputs_digest(
     }
     basis = json.dumps(payload, sort_keys=True).encode('utf-8')
     return hashlib.sha256(basis).hexdigest()[:16]
-
-
-def _trailing_24h_window() -> tuple[str, str]:
-    """Return ``(start_iso, end_iso)`` for the trailing-24h window ending now.
-
-    Mirrors the ``cutoff_24h_iso, now_iso`` pattern used by
-    ``harness.py``'s ``_enforce_cost_ceilings``/``digest.py``'s cost-stats
-    helper — kept as its own function here (rather than inlined) so
-    ``_invoke``'s ceiling-spend lookup reads as one call.
-    """
-    now = datetime.now(UTC)
-    return (now - timedelta(hours=24)).isoformat(), now.isoformat()
 
 
 def _charter_class_detail(detail: str, charter_class: CharterClass | None) -> str:
@@ -15619,37 +15607,6 @@ class TaskWorkflow:
             'CLAUDE_SPAWN_PARENT_ID': parent_id,
         }
 
-    async def _ceiling_spend_by_model(self) -> dict[str, float]:
-        """Trailing-24h USD spend per model carrying a configured
-        ``routing.per_model_daily_ceiling_usd`` entry (PRD adaptive-model-
-        routing, task ε invariant 6).
-
-        Queried ONLY for ceiling'd models, and only when a cost_store is
-        wired — empty at stock config (no ceilings configured), so zero
-        cost_store reads fire and byte-equivalence (invariant 3) holds.
-        Best-effort per model: a query failure for one model is logged and
-        that model is simply omitted from the result — ``resolve_route``
-        then defaults its spend to 0.0 (fail-open; a dispatch is never
-        blocked by a cost-query hiccup, mirroring harness.py's
-        ``_enforce_cost_ceilings``).
-        """
-        ceilings = self.config.routing.per_model_daily_ceiling_usd
-        if not ceilings or not self.cost_store:
-            return {}
-        start_iso, end_iso = _trailing_24h_window()
-        spend: dict[str, float] = {}
-        for model_name in ceilings:
-            try:
-                spend[model_name] = await self.cost_store.model_cost_in_window(
-                    model_name, start_iso, end_iso,
-                )
-            except Exception:
-                logger.warning(
-                    'Task %s: failed to fetch trailing-24h spend for model %s',
-                    self.task_id, model_name, exc_info=True,
-                )
-        return spend
-
     def _scope_capacity_snapshot(self) -> dict[str, bool] | None:
         """Resolve-time advisory per-scoped-model headroom snapshot for the
         routing resolver (task δ, invariants S7/S8).
@@ -15659,8 +15616,7 @@ class TaskWorkflow:
         ``scope_capacity_snapshot()`` (task γ): True per scoped model iff >=1
         account has headroom, ``{}`` when the scoped-cap kill switch is off.
         Best-effort/fail-open — a read hiccup is logged and degrades to
-        ``None`` (mirrors ``_ceiling_spend_by_model``), so a snapshot failure
-        NEVER blocks dispatch (S7). The snapshot is advisory only: the gate's
+        ``None``, so a snapshot failure NEVER blocks dispatch (S7). The snapshot is advisory only: the gate's
         own invoke-time scope predicate stays authoritative, so a stale
         snapshot degrades to a scope-wait/failover, never a wrong-and-stuck
         decision (S8).
@@ -15853,7 +15809,7 @@ class TaskWorkflow:
             routing_tier=routing_state.routing_tier,
             dispatch_count=int(task_metadata.get('dispatch_count', 0)),
             role_defaults=role_defaults,
-            spend_by_model=await self._ceiling_spend_by_model(),
+            spend_by_model=await ceiling_spend_by_model(self.config, self.cost_store),
             scope_capacity=self._scope_capacity_snapshot(),
         )
         decision = resolve_route(route_inputs, self.config)

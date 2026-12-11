@@ -320,11 +320,21 @@ class RouteInputs:
     as a separate argument (not embedded here) so the same inputs can be
     replayed against different config snapshots in tests.
 
-    ``spend_by_model`` is the trailing-24h USD spend per model that carries
-    a configured ``routing.per_model_daily_ceiling_usd`` entry -- callers
-    (``TaskWorkflow._invoke``) only populate it for ceiling'd models, so it
-    is empty ``{}`` at stock config (no ceilings configured -> no cost_store
-    read fires).
+    ``spend_by_model`` carries, per model with a configured
+    ``routing.per_model_daily_ceiling_usd`` entry, one of three states:
+
+    * a float -- the measured trailing-24h USD spend;
+    * ``None`` -- the spend could not be read (a cost_store query failed, or
+      no store is wired), so that model's ceiling is unevaluated and the
+      model is refused (``'model-ceiling-unevaluated'``, task 5366);
+    * absent -- the model is not checked against its ceiling. That is the
+      pre-ceiling route ``shadow_wiring.py::_steward_route`` and the evals
+      replay resolve deliberately.
+
+    The dispatch-path producer, ``routing_dispatch.py::ceiling_spend_by_model``,
+    maps every ceiling'd model, so a real dispatch never takes the absent
+    route. It is empty ``{}`` at stock config (no ceilings configured -> no
+    cost_store read fires).
 
     ``scope_capacity`` is the resolve-time advisory per-scoped-model headroom
     snapshot (task δ / invariant S7-S8) -- the gate's
@@ -344,7 +354,7 @@ class RouteInputs:
     routing_tier: int
     dispatch_count: int
     role_defaults: RoleDefaults
-    spend_by_model: Mapping[str, float] = field(default_factory=dict)
+    spend_by_model: Mapping[str, float | None] = field(default_factory=dict)
     scope_capacity: Mapping[str, bool] | None = None
 
 
@@ -493,7 +503,7 @@ def _rule_matches(rule: RoutingRule, inputs: RouteInputs) -> bool:
 def _model_rejection_reason(
     candidate: str,
     config: OrchestratorConfig,
-    spend_by_model: Mapping[str, float],
+    spend_by_model: Mapping[str, float | None],
     scope_capacity: Mapping[str, bool] | None = None,
 ) -> str | None:
     """Return a fail-safe rejection reason for *candidate*, or None if it
@@ -502,10 +512,13 @@ def _model_rejection_reason(
     Invariant 2: *candidate* must be a member of ``config.routing.
     allowed_models`` -- ``'model-not-in-allowlist'`` otherwise. Invariant 6:
     when ``config.routing.per_model_daily_ceiling_usd`` configures a ceiling
-    for *candidate*, its trailing-24h spend (*spend_by_model*, caller-
-    supplied -- see ``RouteInputs.spend_by_model``) must be strictly under
-    it -- ``'model-ceiling-exhausted'`` otherwise. A model with no
-    configured ceiling never trips this second check.
+    for *candidate* and *spend_by_model* (caller-supplied -- see
+    ``RouteInputs.spend_by_model``) carries it, its trailing-24h spend must
+    be strictly under the ceiling -- ``'model-ceiling-exhausted'``
+    otherwise. A spend of ``None`` could not be read, so the ceiling is
+    unevaluated and the candidate is refused -- ``'model-ceiling-unevaluated'``
+    (fail closed, task 5366). A model with no configured ceiling, or one the
+    caller left out of *spend_by_model*, never trips this second check.
 
     Invariant S7 (task δ): when *scope_capacity* (the resolve-time advisory
     snapshot -- see ``RouteInputs.scope_capacity``) reports *candidate*'s
@@ -522,8 +535,12 @@ def _model_rejection_reason(
     if candidate not in config.routing.allowed_models:
         return 'model-not-in-allowlist'
     ceiling = config.routing.per_model_daily_ceiling_usd.get(candidate)
-    if ceiling is not None and spend_by_model.get(candidate, 0.0) >= ceiling:
-        return 'model-ceiling-exhausted'
+    if ceiling is not None and candidate in spend_by_model:
+        spend = spend_by_model[candidate]
+        if spend is None:
+            return 'model-ceiling-unevaluated'
+        if spend >= ceiling:
+            return 'model-ceiling-exhausted'
     if scope_capacity is not None and scope_capacity.get(candidate) is False:
         return 'model-capacity-exhausted'
     return None
@@ -583,7 +600,10 @@ def resolve_route(inputs: RouteInputs, config: OrchestratorConfig) -> RoutingDec
     snapshot -- see ``RouteInputs.scope_capacity``). On failure that layer's
     model assignment is skipped -- ``model``/``source_layer`` keep whatever
     the next-lower-precedence layer already validated -- and a namespaced
-    ``"<layer>:<reason>"`` string is appended to ``rejected``. A dispatch is
+    ``"<layer>:<reason>"`` string is appended to ``rejected``. A ceiling
+    whose spend could not be read (``None`` in ``inputs.spend_by_model``)
+    refuses the candidate (fail closed, task 5366); like every other
+    rejection it falls back one layer, so invariant 6 holds. A dispatch is
     never blocked by a routing mis-config: an absent/stale ``scope_capacity``
     snapshot (``None``, or the model absent from it) simply skips the
     capacity check (S7), and the gate's own invoke-time scope predicate

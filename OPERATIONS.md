@@ -4121,7 +4121,9 @@ routing:
   of the ladder; a model absent from `ladder` can't be bumped from.
 - **`per_model_daily_ceiling_usd`** — optional per-model trailing-24h USD
   spend ceiling. Empty by default (no ceiling check, no extra cost-store
-  read).
+  read). When a ceiling'd model's trailing-24h spend cannot be read (the
+  cost store is unreadable or not wired), that model is refused as
+  `model-ceiling-unevaluated` rather than treated as $0 spent.
 - **`rules`** — the ordered policy-rule table, first match wins. Empty in
   the base schema; any shipped default rule lives in the orchestrator's
   own defaults file so it can be retuned without a code change.
@@ -4178,9 +4180,12 @@ Whenever a higher layer would set `model`, the candidate is checked
 against `routing.allowed_models` and `per_model_daily_ceiling_usd`. On
 failure, that layer's model assignment is skipped — the next-lower layer's
 already-validated model is kept — and a reason string
-(`model-not-in-allowlist`, `model-ceiling-exhausted`, or
-`model-capacity-exhausted` — see below) is recorded on the routing
-decision. **A dispatch is never blocked by a routing misconfiguration.**
+(`model-not-in-allowlist`, `model-ceiling-exhausted`,
+`model-ceiling-unevaluated`, or `model-capacity-exhausted` — see below) is
+recorded on the routing decision. When a ceiling'd model's trailing-24h
+spend cannot be read (cost store unreadable or not wired), that candidate
+is refused as `model-ceiling-unevaluated` and the next-lower layer's model
+is kept. **A dispatch is never blocked by a routing misconfiguration.**
 This validation applies only to claude-backend roles.
 
 ### Model-scoped account caps (`usage_cap.scoped_cap_models`)
