@@ -1141,7 +1141,7 @@ class MemoryReads:
         return await self._graphiti.list_indices(group_id=project_id)
 
     def id_resolver(self) -> IdResolver:
-        """An IdResolver over this service's stores, reading config live per call."""
+        """An IdResolver over this reader's stores, reading config live per call."""
         return IdResolver(
             mem0=self._mem0,
             graphiti=self._graphiti,
