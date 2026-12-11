@@ -50,12 +50,14 @@ class ModuleObservations:
 @dataclass(frozen=True)
 class ReadPasses:
     """What the store holds: every observed pass oldest first, the newest usable one the tables read
-    (None when none is usable), the newest pass's reasons when it is unusable, and the tables' modules."""
+    (None when none is usable), the newest pass's reasons when it is unusable, the tables' modules, and
+    each test flagged as failing only under observation with its seconds in the newest pass that flagged it."""
 
     observed: tuple[StoredPass, ...]
     tables_pass: StoredPass | None
     newest_unusable: tuple[str, ...]
     modules: tuple[ModuleObservations, ...]
+    flagged_seconds: Mapping[TestRef, float]
 
 
 @dataclass(frozen=True)
@@ -82,13 +84,14 @@ def read_store(store: ObservationStore | StoreMissing) -> StoreRead:
             return NoProducer()
         tables_pass = _newest_usable(observed)
         modules = () if tables_pass is None else _module_observations(tables_pass)
+        flagged_seconds = _flagged_seconds(observed)
     except (MalformedPassRecord, ObservationFileError) as exc:
         return ReadFailure((str(exc),))
     except OSError as exc:
         return ReadFailure((f'{type(exc).__name__}: {exc}',))
     newest = usability(observed[-1].record)
     unusable = newest.missing if isinstance(newest, Unusable) else ()
-    return ReadPasses(observed, tables_pass, unusable, modules)
+    return ReadPasses(observed, tables_pass, unusable, modules, flagged_seconds)
 
 
 def _newest_usable(observed: tuple[StoredPass, ...]) -> StoredPass | None:
@@ -102,6 +105,20 @@ def _module_observations(stored: StoredPass) -> tuple[ModuleObservations, ...]:
         ModuleObservations(module, read_observation_dir(observation_dir(stored.directory, PassRun.FIRST, module)))
         for module in sorted(observation.left_observations)
     )
+
+
+def _flagged_seconds(observed: tuple[StoredPass, ...]) -> Mapping[TestRef, float]:
+    """Each flagged test's seconds in the newest pass that flagged it and observed it, reading only its module."""
+    found: dict[TestRef, float] = {}
+    for stored in observed:
+        observation = stored.record.observation
+        assert observation is not None
+        flagged = observation.failed_only_observed
+        for module in sorted({ref.module for ref in flagged} & observation.left_observations):
+            files = read_observation_dir(observation_dir(stored.directory, PassRun.FIRST, module))
+            seconds = seconds_by_test(ModuleObservations(module, files))
+            found.update({ref: seconds[ref] for ref in flagged if ref in seconds})
+    return MappingProxyType(found)
 
 
 @dataclass(frozen=True)

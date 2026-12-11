@@ -176,7 +176,7 @@ class TestUnobservedTooList:
     def test_the_list_is_the_newest_pass_s_failed_unobserved_too(self, store: ObservationStore) -> None:
         _pass(store, 0, too=[P1])
         _pass(store, 1, too=[OTHER, P2])
-        assert unobserved_too_list(_read(store)) == (TestRef(MODULE, OTHER), TestRef(MODULE, P2))
+        assert unobserved_too_list(_read(store)) == tuple(sorted(_refs(OTHER, P2)))
 
     def test_the_list_is_empty_when_the_newest_pass_has_none(self, store: ObservationStore) -> None:
         _pass(store, 0, too=[P1])
