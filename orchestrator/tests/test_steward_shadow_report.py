@@ -29,6 +29,7 @@ from orchestrator.evals.steward_shadow_report import (
     read_steward_report,
     render_steward_text,
 )
+from orchestrator.event_store import EventStore
 from orchestrator.shadow_types import ReferenceKind, ShadowCellState, StewardAction
 
 
@@ -82,6 +83,30 @@ class TestPairing:
         line = _line(_read(project))
 
         assert (line.pairs, line.unpaired) == (0, 1)
+
+    def test_a_tasks_invocation_end_rows_are_read_once_however_many_cells_it_has(
+        self, project, monkeypatch,
+    ):
+        for task_id, cost in (('7', 2.0), ('8', 5.0)):
+            cells = [seed_steward_cell(project, task_id=task_id) for _ in range(2)]
+            cells.append(seed_steward_cell(project, task_id=task_id, escalation_id='esc-shared-1'))
+            for cell in cells:
+                seed_production_steward_handling(project.db_path, cell, cost_usd=cost)
+        reads: list[str] = []
+        fetch = EventStore.fetch_events_by_type_all_runs
+
+        def counting_fetch(self, *args, **kwargs):
+            reads.append(kwargs['task_id'])
+            return fetch(self, *args, **kwargs)
+
+        monkeypatch.setattr(EventStore, 'fetch_events_by_type_all_runs', counting_fetch)
+
+        line = _line(_read(project))
+
+        assert (line.pairs, sorted(reads)) == (6, ['7', '8'])
+        assert [(task.task_id, task.spend_usd.production) for task in line.tasks] == [
+            ('7', 6.0), ('8', 15.0),
+        ]
 
     def test_a_candidate_filter_reports_only_that_arm(self, project):
         seed_steward_cell(project)
