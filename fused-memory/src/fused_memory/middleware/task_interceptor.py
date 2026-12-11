@@ -173,6 +173,7 @@ from fused_memory.middleware.host_half_successor import (
     file_host_half_successor,
     unexecuted_host_half,
 )
+from fused_memory.middleware.landed_files_writer import index_merged_completion
 from fused_memory.middleware.live_task_write_guard import (
     FileFindingFn,
     guarded_recon_task_write,
@@ -2475,6 +2476,19 @@ class TaskInterceptor:
                     host_paths=host_paths,
                 ),
                 name=f'host-half-successor-{task_id}',
+            )
+
+        # 5d. Index the files a merged completion landed (PRD
+        # plans/fused-recall-relations-and-routes-prd.md C5), after the status
+        # write and outside _write_lock; a failure is only logged and is left
+        # for scripts/rebuild_task_landed_files.py.
+        if status == 'done' and resolved_provenance is not None and interceptor_write_succeeded(result):
+            await self._run_shielded_post_write(
+                index_merged_completion(
+                    tm, project_root, int(task_id), resolved_provenance,
+                    tag=tag, git_runner=self._git_runner,
+                ),
+                name=f'landed-files-{task_id}',
             )
 
         # 6. Targeted reconciliation for trigger statuses (fire-and-forget)
