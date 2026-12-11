@@ -23,6 +23,7 @@ from shared.merge_evidence import (
 
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_lane.batch_rule import Kind
 from orchestrator.merge_lane.batch_state import (
     MAX_SKIPPED_ROWS,
     Alone,
@@ -30,7 +31,6 @@ from orchestrator.merge_lane.batch_state import (
     BatchState,
     BatchStateViolation,
     Conviction,
-    Kind,
     LapseReason,
     MemberTip,
     RebuildFailure,

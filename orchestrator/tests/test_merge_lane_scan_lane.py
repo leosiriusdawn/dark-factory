@@ -33,7 +33,8 @@ from orchestrator.config import GitConfig, OrchestratorConfig, load_config
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_evidence_config import MergeEvidenceConfig, ScanMode
-from orchestrator.merge_lane.batch_state import Alone, AloneReason, BatchState, Kind, MemberTip
+from orchestrator.merge_lane.batch_rule import Kind
+from orchestrator.merge_lane.batch_state import Alone, AloneReason, BatchState, MemberTip
 from orchestrator.merge_lane.culprit_scan import CheckStatus, ScanInput, ScanMember, TreeProblem
 from orchestrator.merge_lane.ports import escalation_port
 from orchestrator.merge_lane.scan_lane import (

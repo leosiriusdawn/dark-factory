@@ -25,6 +25,7 @@ from shared.merge_evidence import (
 
 from orchestrator.event_store import EventType
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_lane.batch_rule import Kind
 from orchestrator.merge_lane.culprit_scan import (
     FailureEvidence,
     MemberVerdict,
@@ -49,18 +50,12 @@ __all__ = [
     'RebuildFailure',
     'RebuildReport',
     'TAIL_LIMIT',
-    'Kind',
     'LapseReason',
     'MemberTip',
     'RowChange',
     'red_batch_route',
     'scan_verdict_to_wire',
 ]
-
-
-class Kind(StrEnum):
-    NEW = 'new'
-    CLEARED = 'cleared'
 
 
 class AloneReason(StrEnum):
