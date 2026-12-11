@@ -439,8 +439,8 @@ class TestRenderText:
 
 
 _LINE_KEYS = {
-    'shape', 'candidate', 'incumbent', 'cost_basis', 'pairs', 'unpaired', 'cap_excluded',
-    'expired', 'failed', 'primary_outcome', 'candidate_cost', 'incumbent_cost',
+    'shape', 'candidate', 'incumbent', 'cost_basis', 'pairs', 'unpaired', 'unreviewed',
+    'cap_excluded', 'expired', 'failed', 'primary_outcome', 'candidate_cost', 'incumbent_cost',
     'terminal_kind', 'leg_one_ended', 'tags', 'result_missing',
 }
 _COST_KEYS = {'usd_per_usable', 'usd_imputed', 'credits_per_usable', 'cost_basis'}

@@ -1,6 +1,8 @@
 """The shadow-eval report: one paired line per candidate over a project's shadow_cells rows.
 
-Contract: plans/live-shadow-eval-prd.md C5.
+Contract: plans/live-shadow-eval-prd.md C5. A settled cell's verdict is C4's,
+from ``shadow_scoring.implementer_verdict``; an unreviewed cell is counted on
+its own and never paired.
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ from orchestrator.evals.paired_stats import PairedDifference, bootstrap_mean_ci
 from orchestrator.evals.results import ResultLoadError, load_result
 from orchestrator.run_store import RunStore, ShadowCell, ShadowCellQuery
 from orchestrator.shadow_eval import PRODUCTION_COST_BASIS
-from orchestrator.shadow_scoring import ShadowReference, score_implementer_cell
+from orchestrator.shadow_scoring import CellVerdict, ShadowReference, score_implementer_cell
 from orchestrator.shadow_types import CostBasis, ReferenceKind, ShadowCellState, ShadowShape
 
 __all__ = [
@@ -41,8 +43,8 @@ UNMEASURED_KIND = 'unmeasured'
 _NO_FIGURE = '-'
 _COLUMN_GAP = '  '
 _COLUMNS = (
-    'shape', 'candidate', 'incumbent', 'pairs', 'unpaired', 'cap_excluded', 'expired',
-    'failed', 'usable \u0394 [95% CI]', '$/usable cand', '$/usable inc',
+    'shape', 'candidate', 'incumbent', 'pairs', 'unpaired', 'unreviewed', 'cap_excluded',
+    'expired', 'failed', 'usable \u0394 [95% CI]', '$/usable cand', '$/usable inc',
     'credits/usable cand', 'credits/usable inc', 'terminal_kind', 'tags',
 )
 # On a pair production landed, so production's side of the difference is usable.
@@ -128,12 +130,23 @@ class MissingResult:
 
 @dataclass(frozen=True)
 class _ScoredCell:
-    """A settled cell read back from its result: whether it pairs, and its outcome."""
+    """A settled cell read back from its result: its verdict, whether it pairs, and its outcome.
+
+    An unreviewed cell never pairs, whatever its reference.
+    """
 
     cell: ShadowCell
+    verdict: CellVerdict
     paired: bool
-    usable: bool
     terminal_kind: str
+
+    @property
+    def usable(self) -> bool:
+        return self.verdict is CellVerdict.USABLE
+
+    @property
+    def unreviewed(self) -> bool:
+        return self.verdict is CellVerdict.UNREVIEWED
 
 
 _Reading = _ScoredCell | MissingResult
@@ -165,6 +178,7 @@ _KindSource = Callable[
 class ReportLine:
     key: LineKey
     unpaired: int
+    unreviewed: int
     cap_excluded: int
     expired: int
     failed: int
@@ -196,6 +210,7 @@ class ReportLine:
             'cost_basis': self.key.cost_basis.value,
             'pairs': self.pairs,
             'unpaired': self.unpaired,
+            'unreviewed': self.unreviewed,
             'cap_excluded': self.cap_excluded,
             'expired': self.expired,
             'failed': self.failed,
@@ -244,18 +259,15 @@ class _ShapeRule:
 
     outcome_name: str
     needs_reference: bool
-    usable: Callable[[EvalMetrics, ShadowReference], bool]
+    verdict: Callable[[EvalMetrics, ShadowReference], CellVerdict]
     terminal_kinds: _KindSource
 
     def pairs(self, reference: ShadowReference) -> bool:
         return not self.needs_reference or reference.kind is ReferenceKind.LANDED
 
 
-def _implementer_usable(metrics: EvalMetrics, reference: ShadowReference) -> bool:
-    """The gates production clears to land: tests, lint, typecheck, and no blocking review."""
-    score = score_implementer_cell(metrics, reference)
-    gates = (score.tests_pass, score.lint_clean, score.typecheck_clean)
-    return all(gate is True for gate in gates) and score.review_blocking_issues == 0
+def _implementer_verdict(metrics: EvalMetrics, reference: ShadowReference) -> CellVerdict:
+    return score_implementer_cell(metrics, reference).verdict
 
 
 def _own_terminal_kinds(
@@ -326,17 +338,17 @@ def _counted(kinds: Iterable[str]) -> tuple[tuple[str, int], ...]:
 
 _SHAPE_RULES: Mapping[ShadowShape, _ShapeRule] = MappingProxyType({
     ShadowShape.IMPLEMENTER: _ShapeRule(
-        outcome_name='usable', needs_reference=True, usable=_implementer_usable,
+        outcome_name='usable', needs_reference=True, verdict=_implementer_verdict,
         terminal_kinds=_own_terminal_kinds,
     ),
     # Leg 2 is the incumbent implementer on the candidate's plan, scored as an implementer cell (C4).
     ShadowShape.ARCHITECT_CONSEQUENCE: _ShapeRule(
-        outcome_name='usable', needs_reference=True, usable=_implementer_usable,
+        outcome_name='usable', needs_reference=True, verdict=_implementer_verdict,
         terminal_kinds=_leg_one_terminal_kinds,
     ),
     # The candidate's own plan executed by itself, scored as the implementer shape (C4).
     ShadowShape.END_TO_END: _ShapeRule(
-        outcome_name='usable', needs_reference=True, usable=_implementer_usable,
+        outcome_name='usable', needs_reference=True, verdict=_implementer_verdict,
         terminal_kinds=_own_terminal_kinds,
     ),
 })
@@ -394,10 +406,11 @@ def _read_settled_cell(cell: ShadowCell, rule: _ShapeRule) -> _Reading:
     if isinstance(loaded, MissingResult):
         return loaded
     metrics, raw = loaded
+    verdict = rule.verdict(metrics, reference)
     return _ScoredCell(
         cell=cell,
-        paired=rule.pairs(reference),
-        usable=rule.usable(metrics, reference),
+        verdict=verdict,
+        paired=rule.pairs(reference) and verdict is not CellVerdict.UNREVIEWED,
         terminal_kind=_kind_of(raw),
     )
 
@@ -481,10 +494,12 @@ def _summarise_line(
     read = [readings[cell.cell_id] for cell in cells if cell.cell_id in readings]
     scored = [r for r in read if isinstance(r, _ScoredCell)]
     pairs = [r for r in scored if r.paired]
+    unreviewed = sum(r.unreviewed for r in scored)
     states = Counter(cell.state for cell in cells)
     return ReportLine(
         key=key,
-        unpaired=len(scored) - len(pairs),
+        unpaired=len(scored) - len(pairs) - unreviewed,
+        unreviewed=unreviewed,
         cap_excluded=states[ShadowCellState.CAP_EXCLUDED],
         expired=states[ShadowCellState.EXPIRED],
         failed=states[ShadowCellState.FAILED],
@@ -558,7 +573,8 @@ def _row_cells(line: ReportLine) -> tuple[str, ...]:
         line.key.candidate,
         line.key.incumbent,
         *(str(count) for count in (
-            line.pairs, line.unpaired, line.cap_excluded, line.expired, line.failed,
+            line.pairs, line.unpaired, line.unreviewed, line.cap_excluded, line.expired,
+            line.failed,
         )),
         _difference(line.primary),
         _dollars(line.candidate_cost),
