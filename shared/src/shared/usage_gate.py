@@ -85,6 +85,7 @@ from shared.invocation_outcome import (
 from shared.invocation_outcome import _parse_resets_at as _parse_resets_at_strict
 from shared.proc_group import terminate_process_group
 from shared.secret_env import agent_subprocess_env
+from shared.wait_ledger import SpanKind, waiting
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
@@ -1719,7 +1720,7 @@ class UsageGate:
             sleep_for = min(sleep_for, _SCOPE_WAIT_REPOLL_CEIL_SECS)
         if park_left is not None:
             sleep_for = min(sleep_for, park_left)
-        with contextlib.suppress(TimeoutError):
+        with waiting(SpanKind.LIMIT_WAIT), contextlib.suppress(TimeoutError):
             await asyncio.wait_for(evt.wait(), timeout=sleep_for)
         return clock
 
@@ -1848,7 +1849,7 @@ class UsageGate:
                 wait_for = _ALL_CAPPED_PARK_LOG_INTERVAL_SECS
                 if deadline is not None:
                     wait_for = min(wait_for, deadline - now)
-                with contextlib.suppress(TimeoutError):
+                with waiting(SpanKind.LIMIT_WAIT), contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self._open.wait(), timeout=wait_for)
         except BaseException:
             # Abandoned park: cancellation (the routine case — callers wrap
@@ -1956,7 +1957,7 @@ class UsageGate:
                 sleep_for = min(_RESERVE_WAIT_REPOLL_SECS, until_release)
                 if time_left is not None:
                     sleep_for = min(sleep_for, time_left)
-                with contextlib.suppress(TimeoutError):
+                with waiting(SpanKind.LIMIT_WAIT), contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(wake.wait(), timeout=sleep_for)
         finally:
             self._reserve_wait_count -= 1
