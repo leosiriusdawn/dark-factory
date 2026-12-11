@@ -10,8 +10,9 @@ import logging
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
-from shared.config_models import UsageCapConfig
+from shared.config_models import AccountConfig, UsageCapConfig
 from shared.project_layout import USAGE_ACCOUNTS_RELPATH, source_checkout, usage_accounts_file
 from shared.testing_reserve import write_reserve_accounts_file
 from shared.testing_roster import away_from_the_checkout
@@ -44,19 +45,37 @@ def test_relative_path_resolves_against_the_checkout_not_the_cwd(
     assert _not_found_messages(caplog) == []
 
 
-def test_relative_path_that_misses_names_the_anchored_path(
-    elsewhere: Path, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_a_relative_path_that_misses_is_refused_naming_the_anchored_path(elsewhere: Path) -> None:
     anchored = str(source_checkout() / 'config' / 'no-such-roster.yaml')
 
-    with caplog.at_level(logging.WARNING):
-        cfg = UsageCapConfig(accounts_file='config/no-such-roster.yaml')
+    with pytest.raises(ValidationError) as refused:
+        UsageCapConfig(accounts_file='config/no-such-roster.yaml')
 
-    assert cfg.accounts == []
-    assert cfg.accounts_file == anchored
-    messages = _not_found_messages(caplog)
-    assert messages
-    assert all(anchored in message for message in messages)
+    assert anchored in str(refused.value)
+    assert 'config/no-such-roster.yaml' in str(refused.value)
+
+
+def test_an_absolute_path_that_misses_is_refused(elsewhere: Path) -> None:
+    absent = elsewhere / 'absent.yaml'
+
+    with pytest.raises(ValidationError) as refused:
+        UsageCapConfig(accounts_file=str(absent))
+
+    assert str(absent) in str(refused.value)
+
+
+def test_a_directory_is_refused(elsewhere: Path) -> None:
+    with pytest.raises(ValidationError) as refused:
+        UsageCapConfig(accounts_file=str(elsewhere))
+
+    assert str(elsewhere) in str(refused.value)
+
+
+def test_no_accounts_file_keeps_the_inline_accounts(elsewhere: Path) -> None:
+    cfg = UsageCapConfig(accounts=[AccountConfig(name='inline', oauth_token_env='X')])
+
+    assert cfg.accounts_file is None
+    assert [account.name for account in cfg.accounts] == ['inline']
 
 
 def test_absolute_path_is_read_as_given(elsewhere: Path) -> None:

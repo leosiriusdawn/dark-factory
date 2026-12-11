@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 from shared.project_layout import (
     USAGE_ACCOUNTS_FILE_ENV,
     USAGE_ACCOUNTS_RELPATH,
@@ -65,3 +66,15 @@ def test_both_defaults_honour_usage_accounts_file(elsewhere: Path, monkeypatch: 
     for which, usage_cap in _usage_caps(config).items():
         assert usage_cap.accounts_file == str(roster), which
         assert [account.name for account in usage_cap.accounts] == ['override-account'], which
+
+
+def test_a_usage_accounts_file_naming_no_file_is_refused_at_load(
+    elsewhere: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    absent = str(elsewhere / 'absent.yaml')
+    monkeypatch.setenv(USAGE_ACCOUNTS_FILE_ENV, absent)
+
+    with pytest.raises(ValidationError) as refused:
+        FusedMemoryConfig()
+
+    assert absent in str(refused.value)
