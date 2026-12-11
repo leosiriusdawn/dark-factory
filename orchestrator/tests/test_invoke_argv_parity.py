@@ -168,6 +168,8 @@ async def _drive_sandbox(inputs: dict[str, Any], cwd: Path) -> list[str]:
         cwd: Path,
         sandbox_modules: list[str],
         writable_extras: list[str] | None = None,
+        *,
+        canon_root: str = '',
     ) -> list[str]:
         return _SANDBOX_SENTINEL_PREFIX + cmd
 

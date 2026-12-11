@@ -1223,7 +1223,7 @@ class TestSandboxPathForwardsSessionConfig:
             ),
             patch(
                 'orchestrator.agents.sandbox_dispatch.wrap_command',
-                side_effect=lambda cmd, cwd, mods, writable_extras=None: cmd,
+                side_effect=lambda cmd, cwd, mods, writable_extras=None, canon_root='': cmd,
             ),
         ):
             await _invoke_claude_with_sandbox(
@@ -1311,7 +1311,7 @@ class TestStartupGraceSecsForwarding:
             ),
             patch(
                 'orchestrator.agents.sandbox_dispatch.wrap_command',
-                side_effect=lambda cmd, cwd, mods, writable_extras=None: cmd,
+                side_effect=lambda cmd, cwd, mods, writable_extras=None, canon_root='': cmd,
             ),
         ):
             await _invoke_claude_with_sandbox(
@@ -1410,7 +1410,7 @@ class TestSpawnEnvForwarding:
             ),
             patch(
                 'orchestrator.agents.sandbox_dispatch.wrap_command',
-                side_effect=lambda cmd, cwd, mods, writable_extras=None: cmd,
+                side_effect=lambda cmd, cwd, mods, writable_extras=None, canon_root='': cmd,
             ),
         ):
             await _invoke_claude_with_sandbox(
@@ -1464,7 +1464,7 @@ class TestSpawnEnvForwarding:
             ),
             patch(
                 'orchestrator.agents.sandbox_dispatch.wrap_command',
-                side_effect=lambda cmd, cwd, mods, writable_extras=None: cmd,
+                side_effect=lambda cmd, cwd, mods, writable_extras=None, canon_root='': cmd,
             ),
         ):
             await _invoke_claude_with_sandbox(
@@ -1545,7 +1545,7 @@ class TestProgressExtensionParamsForwarding:
             ),
             patch(
                 'orchestrator.agents.sandbox_dispatch.wrap_command',
-                side_effect=lambda cmd, cwd, mods, writable_extras=None: cmd,
+                side_effect=lambda cmd, cwd, mods, writable_extras=None, canon_root='': cmd,
             ),
         ):
             await _invoke_claude_with_sandbox(
@@ -1590,7 +1590,7 @@ class TestSandboxExtrasForwarding:
         """
         captured: dict = {}
 
-        def capturing_wrap_command(cmd, cwd, mods, writable_extras=None):
+        def capturing_wrap_command(cmd, cwd, mods, writable_extras=None, canon_root=''):
             captured['writable_modules'] = mods
             captured['writable_extras'] = writable_extras
             return cmd
@@ -1859,7 +1859,7 @@ class TestSandboxPathRejectsBlankPrompt:
             ),
             patch(
                 'orchestrator.agents.sandbox_dispatch.wrap_command',
-                side_effect=lambda cmd, cwd, mods, writable_extras=None: cmd,
+                side_effect=lambda cmd, cwd, mods, writable_extras=None, canon_root='': cmd,
             ),
             argv_patch,
         )
@@ -1965,7 +1965,7 @@ class TestClaudeResumePriorForwarding:
             ),
             patch(
                 'orchestrator.agents.sandbox_dispatch.wrap_command',
-                side_effect=lambda cmd, cwd, mods, writable_extras=None: cmd,
+                side_effect=lambda cmd, cwd, mods, writable_extras=None, canon_root='': cmd,
             ),
         )
 
