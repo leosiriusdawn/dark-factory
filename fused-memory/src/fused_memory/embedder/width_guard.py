@@ -93,7 +93,6 @@ class EmbedderWidthGuard:
     ) -> None:
         self._rules_source = rules
         self._rules: ScopeRules | None = rules if isinstance(rules, ScopeRules) else None
-        self._rules_lock = asyncio.Lock()
         self._configured_width = configured_width
         self._backoff = backoff
         self._clock = clock
@@ -115,7 +114,7 @@ class EmbedderWidthGuard:
 
     async def require(self, family: ContainerFamily, name: str, access: Access, probe: Probe) -> None:
         """Return when *access* to container *name* may proceed; raise a width refusal otherwise."""
-        if not (await self._resolved_rules()).is_in_scope(family, name):
+        if not self._resolved_rules().is_in_scope(family, name):
             return
         verdict = await self._verdict(family, name, probe)
         if verdict.outcome is ProbeOutcome.MISMATCH:
@@ -134,14 +133,12 @@ class EmbedderWidthGuard:
     def cached_result(self) -> tuple[WidthVerdict, ...]:
         return tuple(self._verdicts.values())
 
-    async def _resolved_rules(self) -> ScopeRules:
-        if self._rules is not None:
-            return self._rules
-        async with self._rules_lock:
-            if self._rules is None:
-                source = self._rules_source
-                assert callable(source)
-                self._rules = await asyncio.to_thread(source)
+    def _resolved_rules(self) -> ScopeRules:
+        """The rules, built on first use: an environment read and one directory stat per registry root, kept in-loop."""
+        if self._rules is None:
+            source = self._rules_source
+            assert callable(source)
+            self._rules = source()
         return self._rules
 
     async def _verdict(self, family: ContainerFamily, name: str, probe: Probe) -> WidthVerdict:

@@ -17,6 +17,9 @@ from fused_memory.backends.timeout_budget import await_within, socket_timeout_ou
 from fused_memory.config.env_precedence import warn_if_ambient_base_url_is_overridden
 from fused_memory.config.request_attempts import RequestAttemptsConfig
 from fused_memory.config.schema import FusedMemoryConfig
+from fused_memory.embedder.width import ContainerFamily
+from fused_memory.embedder.width_guard import Access, EmbedderWidthGuard
+from fused_memory.embedder.width_probes import WidthProbeResult, probe_collection_width
 from fused_memory.models.scope import Scope
 from fused_memory.utils.mem0_content_keys import MEM0_TEXT_KEY, mem0_payload_text
 from fused_memory.utils.toolcall_xml_leak import PREFILTER_NEEDLES, find_toolcall_xml_leak
@@ -292,8 +295,9 @@ class Mem0Backend:
     that is tolerated drift, not licence to add more.
     """
 
-    def __init__(self, config: FusedMemoryConfig):
+    def __init__(self, config: FusedMemoryConfig, *, width_guard: EmbedderWidthGuard | None = None):
         self.config = config
+        self._width_guard = EmbedderWidthGuard.for_config(config) if width_guard is None else width_guard
         self._instances: dict[str, AsyncMemory] = {}
         self._instance_creations: dict[str, asyncio.Task[AsyncMemory]] = {}
         self._read_timeout: float = config.queue.backend_read_timeout_seconds
@@ -469,6 +473,19 @@ class Mem0Backend:
             awaitable, store='Mem0', op=op, budget_s=self._write_timeout,
         )
 
+    async def _require_width(self, scope: Scope, access: Access) -> None:
+        """Pass the embedder width guard (``embedder/width_guard.py``) for *scope*'s collection, probing over this backend's async client."""
+        collection_name = scope.mem0_collection_name(self.config.mem0.collection_prefix)
+
+        async def probe() -> WidthProbeResult:
+            client = await self._get_async_qdrant()
+            return await self._timed_read(
+                probe_collection_width(client, collection_name, width=self._width_guard.configured_width),
+                'embedder_width_probe',
+            )
+
+        await self._width_guard.require(ContainerFamily.QDRANT_MEM0, collection_name, access, probe)
+
     async def _timed_collection_read(
         self, awaitable: Awaitable[_T], op: str, collection_name: str, *, if_absent: _T,
     ) -> _T:
@@ -508,6 +525,7 @@ class Mem0Backend:
         (normative/procedural/behavioral text) and returns
         ``{'results': []}`` with no error.
         """
+        await self._require_width(scope, Access.WRITE)
         instance = await self._get_instance(scope)
         return await self._timed_write(
             instance.add(
@@ -549,6 +567,7 @@ class Mem0Backend:
         MUST NEVER pass ``infer=True`` — doing so would reintroduce the
         similarity-based dedup this method exists to be exempt from.
         """
+        await self._require_width(scope, Access.WRITE)
         instance = await self._get_instance(scope)
         return await self._timed_write(
             instance.add(
@@ -594,6 +613,7 @@ class Mem0Backend:
                 was a bare ``{'results': []}`` — byte-identical to a genuinely
                 empty store.
         """
+        await self._require_width(scope, Access.SEARCH)
         instance = await self._get_instance(scope)
         # Build Qdrant payload filter for category scoping.
         # Pushing the filter down here ensures top-N is computed within the
@@ -692,6 +712,7 @@ class Mem0Backend:
         callers must pass the point's full existing metadata payload back
         as ``metadata=``.
         """
+        await self._require_width(scope, Access.WRITE)
         instance = await self._get_instance(scope)
         return await self._timed_write(
             instance.update(memory_id, data, metadata=metadata),
@@ -1758,6 +1779,7 @@ class Mem0Backend:
 
         if not memory_ids:
             return {}
+        await self._require_width(scope, Access.SEARCH)
         instance = await self._get_instance(scope)
         vector = await self._timed_read(
             asyncio.to_thread(instance.embedding_model.embed, query, 'search'),
@@ -1799,6 +1821,7 @@ class Mem0Backend:
         """
         from qdrant_client.http import models as qmodels
 
+        await self._require_width(scope, Access.SEARCH)
         query_filter = None if category is None else qmodels.Filter(must=[
             qmodels.FieldCondition(key='category', match=qmodels.MatchValue(value=category)),
         ])

@@ -23,7 +23,7 @@ from redis.exceptions import ResponseError
 
 from fused_memory.backends.graphiti_client import GraphitiBackend
 from fused_memory.backends.mem0_client import Mem0Backend
-from fused_memory.config.embedder_scope import EmbedderScopeConfig
+from fused_memory.config.embedder_scope import EmbedderScopeConfig, ExcludedContainerPattern
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.embedder.scope import ProjectRegistry, ScopeRules
 from fused_memory.embedder.width import (
@@ -53,7 +53,7 @@ def _config(mock_config: FusedMemoryConfig, *, width: int, extra_projects: tuple
     config.mem0.collection_prefix = EPHEMERAL_COLLECTION_PREFIX
     config.embedder_scope = EmbedderScopeConfig(
         extra_projects=list(extra_projects),
-        excluded=[{'pattern': '_test_*', 'reason': 'test fixtures'}],
+        excluded=[ExcludedContainerPattern(pattern='_test_*', reason='test fixtures')],
     )
     return config
 
@@ -82,9 +82,8 @@ class _Graphiti:
         self.client = MagicMock()
         self.client.add_episode = AsyncMock(return_value=None)
         self.client.search = AsyncMock(return_value=[])
-        keywords = {} if width_guard is None else {'width_guard': width_guard}
         self.backend = GraphitiBackend.with_driver(
-            config, MagicMock(), registered_graph_ids=(), graph_access=self.access, **keywords,
+            config, MagicMock(), registered_graph_ids=(), graph_access=self.access, width_guard=width_guard,
         )
         self.backend.client = self.client
         monkeypatch.setattr(self.backend, '_client_for', lambda _group_id: self.client)
@@ -167,6 +166,7 @@ def _qdrant_info(size: int) -> SimpleNamespace:
     )))
 
 
+@pytest.mark.medium
 class TestMem0BackendGates:
     @pytest.fixture
     def config(self, mock_config, monkeypatch) -> FusedMemoryConfig:
@@ -319,6 +319,7 @@ class TestLazyGuardFromConfig:
         probe_params = [call.args[1] for call in scoped.ro_query.await_args_list]
         assert probe_params and all(params == {'zeros': [0.0] * WIDE} for params in probe_params)
 
+    @pytest.mark.medium
     @pytest.mark.asyncio
     async def test_a_mem0_backend_refuses_a_narrower_collection(self, mock_config, monkeypatch):
         monkeypatch.setattr('mem0.memory.main.capture_event', lambda *a, **kw: None)
