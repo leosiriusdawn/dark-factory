@@ -1,0 +1,218 @@
+"""Table 1 of the stage-1 report: the sites whose tests depend on what they should not (A7.4, row 28)."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
+import pytest
+from _stage1_report_fixtures import (
+    PassSpec,
+    child,
+    child_access,
+    child_read,
+    connection,
+    fixture_phase,
+    observed_load,
+    observed_pass,
+    observed_test,
+    path_access,
+)
+from df_access_classes import Connection, Row
+from df_observation_file import FixtureWork, FunctionId, ModuleOwner, PackageOwner, Phase, Record
+
+from orchestrator.verify_cache.defect_filing import ChildReadSite, CodeSite, DefectTable
+from orchestrator.verify_cache.observation_store import ObservationStore, TestRef
+from orchestrator.verify_cache.stage1.defects_table import (
+    DefectsTableRow,
+    LibraryPackage,
+    defects_table,
+)
+from orchestrator.verify_cache.stage1.passes import ReadPasses, read_store
+
+THING_READ = FunctionId('orchestrator/src/orchestrator/x.py', 'Thing.read', 10)
+OTHER = FunctionId('orchestrator/src/orchestrator/y.py', 'other', 3)
+T = 'tests/test_x.py::test_t'
+T2 = 'tests/test_x.py::test_t2'
+
+
+@pytest.fixture
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path / 'home'
+    home.mkdir()
+    monkeypatch.setenv('HOME', str(home))
+    return home
+
+
+@pytest.fixture
+def tree(tmp_path: Path) -> Path:
+    return tmp_path / 'tree'
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> ObservationStore:
+    return ObservationStore(tmp_path / 'store')
+
+
+def _table(
+    store: ObservationStore, tree: Path, home: Path, records: Sequence[Record], *, module: str = 'orchestrator',
+) -> tuple[DefectsTableRow, ...]:
+    observations: Mapping[str, Sequence[Record]] = {module: records}
+    observed_pass(store, PassSpec(observations=observations))
+    read = read_store(store)
+    assert isinstance(read, ReadPasses)
+    return defects_table(read, tree=tree, home=home)
+
+
+def _ref(test: str, module: str = 'orchestrator') -> TestRef:
+    return TestRef(module, test)
+
+
+class TestRow28:
+    def test_a_read_under_home_is_one_home_only_row_and_a_platform_read_is_none(
+        self, store: ObservationStore, tree: Path, home: Path,
+    ) -> None:
+        records = (
+            observed_test(T, seconds=4.0, accesses=(path_access(f'{home}/.netrc', Row.UNLISTED_OUTSIDE_PATH, THING_READ),)),
+            observed_test(T2, seconds=2.0, accesses=(path_access('/etc/nsswitch.conf', Row.PLATFORM, OTHER),)),
+        )
+        [row] = _table(store, tree, home, records)
+        assert row.site == CodeSite('orchestrator/src/orchestrator/x.py::Thing.read')
+        assert row.tests == frozenset({_ref(T)})
+        assert row.seconds == 4.0
+        assert row.home_only
+
+
+class TestSiteRule:
+    def test_a_module_owner_load_gives_its_path(self, store: ObservationStore, tree: Path, home: Path) -> None:
+        owner = ModuleOwner('orchestrator/src/orchestrator/conf.py', None)
+        records = (
+            observed_test(T, functions=(FunctionId(owner.path, 'f', 1),)),
+            observed_load(owner, accesses=(path_access('/srv/conf', Row.UNLISTED_OUTSIDE_PATH, owner),)),
+        )
+        [row] = _table(store, tree, home, records)
+        assert row.site == CodeSite('orchestrator/src/orchestrator/conf.py')
+        assert row.tests == frozenset({_ref(T)})
+
+    @pytest.mark.parametrize(
+        ('program', 'path', 'expected'),
+        [
+            ('/usr/bin/cat', '{home}/.gitconfig', ChildReadSite('cat', '~/.gitconfig')),
+            ('{tree}/scripts/run.sh', '{tree}/data/state.json', ChildReadSite('scripts/run.sh', 'data/state.json')),
+            ('/usr/bin/git', '/srv/other/x', ChildReadSite('git', '/srv/other/x')),
+        ],
+        ids=['home', 'tree', 'elsewhere'],
+    )
+    def test_a_child_read_gives_a_child_read_site(
+        self, store: ObservationStore, tree: Path, home: Path, program: str, path: str, expected: ChildReadSite,
+    ) -> None:
+        filled = {'home': home, 'tree': tree}
+        read = child_read(path.format(**filled), Row.UNLISTED_OUTSIDE_PATH, program.format(**filled))
+        records = (observed_test(T, children=(child(THING_READ, accesses=(read,)),)),)
+        [row] = _table(store, tree, home, records)
+        assert row.site == expected
+
+    def test_a_child_connection_gives_the_child_s_own_site(self, store: ObservationStore, tree: Path, home: Path) -> None:
+        reach = child_access(Connection('10.0.0.1', 443), Row.OTHER_CONNECTION, '/usr/bin/curl')
+        records = (observed_test(T, children=(child(THING_READ, accesses=(reach,)),)),)
+        [row] = _table(store, tree, home, records)
+        assert row.site == CodeSite('orchestrator/src/orchestrator/x.py::Thing.read')
+        assert not row.home_only
+
+    def test_a_package_load_is_a_library_row_that_is_not_fileable(
+        self, store: ObservationStore, tree: Path, home: Path,
+    ) -> None:
+        owner = PackageOwner('yaml')
+        records = (
+            observed_test(T),
+            observed_load(owner, T, accesses=(path_access('/srv/yaml.conf', Row.UNLISTED_OUTSIDE_PATH, owner),)),
+        )
+        [row] = _table(store, tree, home, records)
+        assert row.site == LibraryPackage('yaml')
+        assert not row.fileable
+        assert row.unfileable_reason is not None
+        assert 'library package' in row.unfileable_reason
+        assert '§13' in row.unfileable_reason
+
+
+class TestRows:
+    def test_two_tests_at_one_site_are_one_row_with_their_seconds_summed(
+        self, store: ObservationStore, tree: Path, home: Path,
+    ) -> None:
+        access = path_access('/srv/data', Row.UNLISTED_OUTSIDE_PATH, THING_READ)
+        fixture = {FixtureWork('tests', 'db', 'module', Phase.SETUP): fixture_phase(accesses=(access,))}
+        records = (
+            observed_test(T, seconds=3.0, accesses=(access,), fixtures=fixture),
+            observed_test(T2, seconds=1.5, accesses=(access,)),
+        )
+        [row] = _table(store, tree, home, records)
+        assert row.tests == frozenset({_ref(T), _ref(T2)})
+        assert row.seconds == 4.5
+
+    def test_a_row_with_a_defect_access_outside_home_is_not_home_only(
+        self, store: ObservationStore, tree: Path, home: Path,
+    ) -> None:
+        records = (
+            observed_test(T, accesses=(path_access(f'{home}/.netrc', Row.UNLISTED_OUTSIDE_PATH, THING_READ),)),
+            observed_test(T2, accesses=(path_access('/srv/data', Row.UNLISTED_OUTSIDE_PATH, THING_READ),)),
+        )
+        [row] = _table(store, tree, home, records)
+        assert not row.home_only
+
+    def test_an_other_connection_gives_a_row_at_its_site(self, store: ObservationStore, tree: Path, home: Path) -> None:
+        records = (observed_test(T, accesses=(connection('10.0.0.1', 443, Row.OTHER_CONNECTION, THING_READ),)),)
+        [row] = _table(store, tree, home, records)
+        assert row.site == CodeSite('orchestrator/src/orchestrator/x.py::Thing.read')
+        assert not row.home_only
+
+    def test_rows_are_selected_by_their_class_alone(self, store: ObservationStore, tree: Path, home: Path) -> None:
+        sites = {row: FunctionId(f'orchestrator/src/orchestrator/{row.name.lower()}.py', 'f', 1) for row in Row}
+        accesses = tuple(path_access(f'/srv/{row.name}', row, site) for row, site in sites.items())
+        rows = _table(store, tree, home, (observed_test(T, accesses=accesses),))
+        defect_sites = {CodeSite(f'{site.path}::f') for row, site in sites.items() if row.access_class.value == 'defect'}
+        assert {row.site for row in rows} == defect_sites
+        assert CodeSite(f'{sites[Row.GIT_STORE].path}::f') in defect_sites
+        assert CodeSite(f'{sites[Row.UNTRACKED_STATE].path}::f') in defect_sites
+        assert CodeSite(f'{sites[Row.SCRATCH].path}::f') not in defect_sites
+        assert CodeSite(f'{sites[Row.TOOLCHAIN].path}::f') not in defect_sites
+
+    def test_a_defect_access_with_no_site_makes_no_row(self, store: ObservationStore, tree: Path, home: Path) -> None:
+        records = (observed_test(T, accesses=(path_access('/srv/data', Row.UNLISTED_OUTSIDE_PATH, None),)),)
+        assert _table(store, tree, home, records) == ()
+
+    def test_rows_come_largest_first(self, store: ObservationStore, tree: Path, home: Path) -> None:
+        records = (
+            observed_test(T, seconds=1.0, accesses=(path_access('/srv/a', Row.UNLISTED_OUTSIDE_PATH, OTHER),)),
+            observed_test(T2, seconds=9.0, accesses=(path_access('/srv/b', Row.UNLISTED_OUTSIDE_PATH, THING_READ),)),
+        )
+        assert [row.seconds for row in _table(store, tree, home, records)] == [9.0, 1.0]
+
+
+class TestToDefectRow:
+    def test_a_row_becomes_an_f1_row_of_table_1_naming_its_tests_and_accesses(
+        self, store: ObservationStore, tree: Path, home: Path,
+    ) -> None:
+        records = (
+            observed_test(T, seconds=2.0, accesses=(path_access('/srv/data', Row.UNLISTED_OUTSIDE_PATH, THING_READ),)),
+        )
+        [row] = _table(store, tree, home, records)
+        filed = row.to_defect_row(hold='waits for the switch')
+        assert filed.table is DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT
+        assert filed.site == row.site
+        assert filed.tests == (f'orchestrator::{T}',)
+        assert filed.seconds == 2.0
+        assert '/srv/data' in filed.statement
+        assert filed.hold == 'waits for the switch'
+
+    def test_an_unheld_row_carries_no_hold(self, store: ObservationStore, tree: Path, home: Path) -> None:
+        records = (observed_test(T, accesses=(path_access('/srv/data', Row.UNLISTED_OUTSIDE_PATH, THING_READ),)),)
+        [row] = _table(store, tree, home, records)
+        assert row.to_defect_row(hold=None).hold is None
+
+    def test_the_statement_lists_a_bounded_number_of_accesses(self, store: ObservationStore, tree: Path, home: Path) -> None:
+        accesses = tuple(path_access(f'/srv/data/{index}', Row.UNLISTED_OUTSIDE_PATH, THING_READ) for index in range(50))
+        [row] = _table(store, tree, home, (observed_test(T, accesses=accesses),))
+        statement = row.to_defect_row(hold=None).statement
+        assert '/srv/data/0' in statement
+        assert '/srv/data/49' not in statement
+        assert 'more' in statement
