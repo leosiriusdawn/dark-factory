@@ -1,4 +1,4 @@
-"""The culprit scan's input and its pure verdict: ``scan_input`` and ``attribute``.
+"""The culprit scan's input, live checks and pure verdict: ``scan_input``, ``live_checks`` and ``attribute``.
 
 plans/merge-pool-batches-prd.md §6.3 "Attributing": the outcome table, the
 four member rules in order, and invariants N1, N2 (exhaustively over a small
