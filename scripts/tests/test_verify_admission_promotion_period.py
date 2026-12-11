@@ -7,14 +7,14 @@ arrival is in [start, end).
 from __future__ import annotations
 
 import sqlite3
-import statistics
 from datetime import UTC, datetime, timedelta
 
+import _promotion_period
 import pytest
 import verify_admission_promotion_period as mod
 
 END = datetime(2026, 11, 30, tzinfo=UTC)
-WINDOW = mod.window_ending(END, days=14)
+WINDOW = _promotion_period.window_ending(END, days=14)
 START = END - timedelta(days=14)
 MID = START + timedelta(days=7)
 
@@ -88,26 +88,6 @@ def test_rows_count_by_timestamp_up_to_a_day_past_the_window(make_runs_db):
     ])
 
     assert mod.load_task_waits(db, WINDOW).waits == (2.0,)
-
-
-def test_the_window_ends_at_end_and_spans_days():
-    assert (WINDOW.start, WINDOW.end) == (START, END)
-
-
-@pytest.mark.parametrize('values', [[0.0, 100.0], [float(v) for v in range(1, 101)], [5.0, 1.0, 3.0, 9.0]])
-def test_the_p95_is_linear_interpolation(values):
-    assert mod.p95(values) == pytest.approx(statistics.quantiles(values, n=100, method='inclusive')[94])
-
-
-def test_the_p95_of_two_points_interpolates_between_them():
-    assert mod.p95([0.0, 100.0]) == pytest.approx(95.0)
-
-
-@pytest.mark.parametrize(('p95_secs', 'period'), [
-    (13135.0, 14400), (14400.0, 14400), (3600.5, 7200), (1.0, 3600),
-])
-def test_the_period_is_the_p95_rounded_up_to_the_hour(p95_secs, period):
-    assert mod.promotion_period(p95_secs) == period
 
 
 def test_the_report_names_n_the_window_the_raw_p95_and_the_config_line(make_runs_db, capsys):
