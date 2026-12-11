@@ -12,6 +12,7 @@ from pathlib import Path
 import df_access_classes
 import df_child_trace
 import df_observation_file
+import df_pytest_cost_class
 import df_pytest_interception
 import df_test_observer
 import df_verify_cache_plugin
@@ -113,7 +114,7 @@ def record_env(repo: PluginRepo, record_dir: Path) -> dict[str, str]:
     return {
         df_verify_cache_plugin.RECORD_ENV: '1',
         df_verify_cache_plugin.RECORD_DIR_ENV: str(record_dir),
-        df_verify_cache_plugin.ROLE_ENV: 'merge',
+        df_pytest_cost_class.VERIFY_ROLE_ENV: 'merge',
         df_verify_cache_plugin.COVERAGE_ENV: str(rc_path),
     }
 
