@@ -29,6 +29,8 @@ from orchestrator.merge_phase_strand import (
 )
 from orchestrator.merge_phase_strand_config import MergePhaseStrandConfig
 
+pytestmark = pytest.mark.medium
+
 _THRESHOLD = 1800.0
 _SETTINGS = MergePhaseStrandConfig(threshold_secs=_THRESHOLD)
 _NOW = datetime(2026, 12, 11, 4, 0, tzinfo=UTC)
@@ -120,6 +122,7 @@ def _resolve(queue: EscalationQueue, escalation_id: str) -> datetime:
     return datetime.fromisoformat(resolved.resolved_at)
 
 
+@pytest.mark.asyncio
 class TestNothingToRecover:
     async def test_no_stamp_does_nothing(self, scene: _Scene):
         scene.stamps.ages = {}
@@ -146,6 +149,7 @@ class TestNothingToRecover:
         assert scene.records() == []
 
 
+@pytest.mark.asyncio
 class TestFirstStrand:
     async def test_it_is_restarted_after_an_info_receipt_is_filed(self, scene: _Scene):
         report = await scene.run()
@@ -161,6 +165,7 @@ class TestFirstStrand:
         assert receipt.suggested_action == 'close_only'
 
 
+@pytest.mark.asyncio
 class TestOwnedTasksAreHeld:
     async def test_the_merge_lane_holds_it(self, scene: _Scene):
         scene.lane.add('42')
@@ -198,6 +203,7 @@ class TestOwnedTasksAreHeld:
         assert [r.recovery for r in scene.recovered] == [StrandRecovery.RESTART]
 
 
+@pytest.mark.asyncio
 class TestRepeatStrand:
     async def test_it_is_parked_after_a_blocking_l1_is_filed(self, scene: _Scene):
         earlier = _file(
@@ -217,6 +223,7 @@ class TestRepeatStrand:
         assert parked.agent_role == MERGE_PHASE_STRAND_ROLE
 
 
+@pytest.mark.asyncio
 class TestResolutionFloor:
     async def test_a_recent_resolution_holds_it_until_the_threshold_passes(self, scene: _Scene):
         scene.stamps.ages = {'42': 5000.0}
@@ -270,6 +277,7 @@ class _UnwritableQueue(EscalationQueue):
         raise OSError('escalation store unwritable')
 
 
+@pytest.mark.asyncio
 class TestFailuresMeanNoAction:
     async def test_no_escalation_queue(self, scene: _Scene):
         scene.escalations = None
@@ -311,6 +319,7 @@ class TestFailuresMeanNoAction:
         assert report.recovered == {'B': StrandRecovery.RESTART}
 
 
+@pytest.mark.asyncio
 class TestPauseFloor:
     async def test_no_pass_acts_while_paused_and_ages_restart_at_the_resume(self, scene: _Scene):
         scene.stamps.ages = {'42': 5000.0}
@@ -327,6 +336,7 @@ class TestPauseFloor:
         assert later.recovered == {'42': StrandRecovery.RESTART}
 
 
+@pytest.mark.asyncio
 class TestEachCandidateIsJudgedAtItsOwnTurn:
     async def test_a_lane_claim_made_during_an_earlier_recovery_holds_the_later_task(self, scene: _Scene):
         scene.stamps.ages = {'A': _THRESHOLD + 1, 'B': _THRESHOLD + 1}
