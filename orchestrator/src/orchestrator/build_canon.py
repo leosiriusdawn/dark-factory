@@ -20,7 +20,9 @@ __all__ = [
     'STAMP_FILE',
     'UNPREFIXED',
     'LegLauncher',
+    'agent_path',
     'leg_launcher',
+    'session_bind_prefix',
 ]
 
 logger = logging.getLogger(__name__)
@@ -96,3 +98,22 @@ def _claim_stamped(worktree: Path, build_dirs: Sequence[str]) -> list[tuple[Path
             continue
         claims.append((path, claimed))
     return claims
+
+
+def session_bind_prefix(root: str, lane: Path) -> list[str]:
+    """The bwrap tokens that show *lane* at *root* to a sandboxed agent session; [] when root is unset.
+
+    The lane is resolved because landlock grants the resolved worktree, so the
+    bind and the write-set name the same inode. No other flag is passed: bwrap
+    must stay the process-group leader the session is signalled through (PRD C8).
+    """
+    if not root:
+        return []
+    return [BWRAP, '--dev-bind', '/', '/', '--bind', str(lane.resolve()), root]
+
+
+def agent_path(shim_dir: str, home: Path, rest: str) -> str | None:
+    """An agent PATH with the shim first and $HOME/.cargo/bin after it; None when shim_dir is unset."""
+    if not shim_dir:
+        return None
+    return os.pathsep.join([shim_dir, str(home / '.cargo' / 'bin'), *([rest] if rest else [])])
