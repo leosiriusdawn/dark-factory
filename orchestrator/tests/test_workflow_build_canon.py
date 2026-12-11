@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 
 import pytest
-from _workflow_helpers import AgentStub, FakeBriefing, FakeScheduler, fixed_prompt
+from _workflow_helpers import AgentStub, _build_workflow, fixed_prompt
 from shared.python_env import without_python_env_selection
 
 from orchestrator.agents.roles import ARCHITECT, MERGER, AgentRole
@@ -38,7 +38,9 @@ def home(tmp_path: Path, monkeypatch) -> Path:
     return home
 
 
-def _workflow(tmp_path: Path, **overrides) -> TaskWorkflow:
+async def _workflow(
+    tmp_path: Path, *, agent_stub: AgentStub | None = None, **overrides,
+) -> TaskWorkflow:
     config = OrchestratorConfig(
         project_root=tmp_path,
         sandbox=SandboxConfig(enabled=False),
@@ -47,14 +49,13 @@ def _workflow(tmp_path: Path, **overrides) -> TaskWorkflow:
         role_env_overrides={},
         **overrides,
     )
-    return TaskWorkflow(
-        assignment=TaskAssignment(task_id='42', task={'id': '42'}, modules=[]),
-        config=config,
-        git_ops=GitOps(config.git, tmp_path),
-        scheduler=FakeScheduler(),  # type: ignore[arg-type]
-        briefing=FakeBriefing(),  # type: ignore[arg-type]
-        mcp=None,
+    workflow, _ = _build_workflow(
+        config,
+        GitOps(config.git, tmp_path),
+        TaskAssignment(task_id='42', task={'id': '42'}, modules=[]),
+        agent_stub if agent_stub is not None else AgentStub(),
     )
+    return workflow
 
 
 def _agent_env(workflow: TaskWorkflow, role: AgentRole = ARCHITECT) -> dict[str, str] | None:
@@ -73,15 +74,17 @@ def _canon_head(home: Path) -> str:
 
 @pytest.mark.usefixtures('code_default_config')
 class TestAgentPath:
-    def test_architect_path_starts_with_the_shim_then_cargo_bin(self, tmp_path, home):
-        workflow = _workflow(tmp_path, build_canon=BuildCanonConfig(shim_dir=_SHIM))
+    @pytest.mark.asyncio
+    async def test_architect_path_starts_with_the_shim_then_cargo_bin(self, tmp_path, home):
+        workflow = await _workflow(tmp_path, build_canon=BuildCanonConfig(shim_dir=_SHIM))
 
         path = _path_of(workflow)
 
         assert path == _canon_head(home) + without_python_env_selection(os.environ)['PATH']
 
-    def test_a_role_with_no_other_env_gets_the_canon_path(self, tmp_path, home):
-        workflow = _workflow(tmp_path, build_canon=BuildCanonConfig(shim_dir=_SHIM))
+    @pytest.mark.asyncio
+    async def test_a_role_with_no_other_env_gets_the_canon_path(self, tmp_path, home):
+        workflow = await _workflow(tmp_path, build_canon=BuildCanonConfig(shim_dir=_SHIM))
 
         env = _agent_env(workflow, MERGER)
 
@@ -89,13 +92,14 @@ class TestAgentPath:
             'PATH': _canon_head(home) + without_python_env_selection(os.environ)['PATH'],
         }
 
-    def test_the_governance_path_is_the_remainder(self, tmp_path, home):
+    @pytest.mark.asyncio
+    async def test_the_governance_path_is_the_remainder(self, tmp_path, home):
         governor = tmp_path / 'scripts' / 'cpu-governed-exec.sh'
         governor.parent.mkdir()
         governor.write_text('#!/bin/sh\nexec "$@"\n')
         governor.chmod(0o755)
         (tmp_path / 'scripts' / 'agent-bin').mkdir()
-        workflow = _workflow(tmp_path, build_canon=BuildCanonConfig(shim_dir=_SHIM))
+        workflow = await _workflow(tmp_path, build_canon=BuildCanonConfig(shim_dir=_SHIM))
         workflow.worktree = tmp_path
         workflow.config.cpu_governance = CpuGovernConfig(
             enabled=True, exec_path='scripts/cpu-governed-exec.sh', shim_dir='scripts/agent-bin',
@@ -106,8 +110,9 @@ class TestAgentPath:
 
         assert path == _canon_head(home) + governed['PATH']
 
-    def test_a_role_override_path_is_the_remainder_not_the_winner(self, tmp_path, home):
-        workflow = _workflow(
+    @pytest.mark.asyncio
+    async def test_a_role_override_path_is_the_remainder_not_the_winner(self, tmp_path, home):
+        workflow = await _workflow(
             tmp_path,
             build_canon=BuildCanonConfig(shim_dir=_SHIM),
         )
@@ -117,8 +122,9 @@ class TestAgentPath:
 
         assert path == _canon_head(home) + '/role/bin'
 
-    def test_an_unset_shim_dir_leaves_the_env_as_today(self, tmp_path, home):
-        workflow = _workflow(tmp_path)
+    @pytest.mark.asyncio
+    async def test_an_unset_shim_dir_leaves_the_env_as_today(self, tmp_path, home):
+        workflow = await _workflow(tmp_path)
 
         assert _agent_env(workflow, MERGER) is None
         assert 'PATH' not in (_agent_env(workflow) or {})
@@ -130,7 +136,9 @@ class TestCanonRootWiring:
     async def test_invoke_passes_the_canon_root_to_the_agent(self, tmp_path, home, monkeypatch):
         stub = AgentStub()
         monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
-        workflow = _workflow(tmp_path, build_canon=BuildCanonConfig(root=_CANON))
+        workflow = await _workflow(
+            tmp_path, agent_stub=stub, build_canon=BuildCanonConfig(root=_CANON),
+        )
 
         await workflow._invoke(ARCHITECT, fixed_prompt('plan the task'), tmp_path)
 
