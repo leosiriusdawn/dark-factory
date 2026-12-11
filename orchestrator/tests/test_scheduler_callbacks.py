@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 import pytest
 from _workflow_helpers import FakeScheduler
 from escalation.models import ParkStopTripFacts
+from shared.task_statuses import TaskStatus
 
 from orchestrator.config import OrchestratorConfig, StarvationWatchdogConfig
 from orchestrator.scheduler import Scheduler, SchedulerCallbacks
@@ -118,7 +119,7 @@ class TestConstructorInjectedHooksFire:
         mock = AsyncMock(return_value={})
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
 
-        await scheduler.set_task_status('1', 'blocked')
+        await scheduler.set_task_status('1', TaskStatus.BLOCKED)
 
         spy.assert_called_once_with(
             {'blocked_in_window': 1, 'window_secs': 3600.0, 'threshold': 1},
@@ -138,7 +139,7 @@ class TestConstructorInjectedHooksFire:
             config, callbacks=SchedulerCallbacks(suppress_blocked_write=suppress)
         )
 
-        await scheduler.set_task_status('T1', 'blocked')
+        await scheduler.set_task_status('T1', TaskStatus.BLOCKED)
 
         suppress.assert_called_once_with('T1')
         assert len(scheduler._blocked_transitions) == 0, (

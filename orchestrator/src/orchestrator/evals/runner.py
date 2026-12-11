@@ -1577,7 +1577,7 @@ class _StubMcpSession:
         if name == 'set_task_claimant':
             # Status-untouching heartbeat/clear path (Scheduler.set_task_claimant
             # dispatches this every ~60s in eval mode). Return a clean payload
-            # with no 'error'/'success:False' key so extract_rejection → None
+            # with no 'error'/'success:False' key so parse_rejection → None
             # and the heartbeat logs zero warnings (B9). Status is intentionally
             # NOT recorded here, mirroring the real tool which never touches it.
             task_id = arguments['id']

@@ -48,10 +48,8 @@ from shared.locking import (
 )
 from shared.mcp_envelope import (
     EnvelopeParseError,
-    EnvelopeShape,
     parse_tool_result,
     tool_error_text,
-    tool_text_blocks,
 )
 from shared.mcp_idempotency import maybe_inject_client_op_id
 from shared.project_layout import scheduler_state_json
@@ -227,6 +225,7 @@ from orchestrator.task_status import ACTIVE_TASK_STATUSES, TERMINAL_STATUSES
 from orchestrator.time_sources import resolve_monotonic_time_source, resolve_wall_time_source
 from orchestrator.timed_gates import timed_gates
 from orchestrator.tip_checks import TipChecks
+from orchestrator.tool_rejection import ToolRejection, parse_rejection
 from orchestrator.triage_text import clip_cause, clip_passage, clip_summary, tail_passage
 from orchestrator.work_product import (
     BranchWork,
@@ -350,9 +349,6 @@ __all__ = [
     'CancelChildrenRejection',
     'cancel_call_timeout',
     'ExternalResolverError',
-    'extract_rejection',
-    'extract_structured_rejection',
-    'is_transient_rejection',
     'is_transient_api_requeue',
     'transient_api_error_status',
 ]
@@ -364,7 +360,7 @@ __all__ = [
 # never fire for them.  The GC backstop uses this set to auto-resolve any open
 # starvation-watchdog INFO escalation when a task moves to one of these states.
 _STARVATION_NON_ELIGIBLE = frozenset(
-    {'blocked', 'deferred', 'review', 'merge-deferred'}
+    {TaskStatus.BLOCKED, TaskStatus.DEFERRED, TaskStatus.REVIEW, TaskStatus.MERGE_DEFERRED}
 )
 
 
@@ -545,6 +541,49 @@ class CancelChildrenRejection(SetTaskStatusRejected):
         )
 
 
+def _status_write_refusal(
+    rejection: ToolRejection, *, task_id: str, status: str,
+) -> SetTaskStatusRejected:
+    """The SetTaskStatusRejected family member a non-transient set_task_status refusal raises."""
+    code = rejection.error_code
+    payload = rejection.payload
+    raw = rejection.describe()
+    from_status = str(payload['from_status']) if payload.get('from_status') else None
+    if code == 'terminal_exit_rejected':
+        return TerminalExitRejection(
+            task_id=task_id, old_status=from_status or '', target_status=status, raw=raw,
+        )
+    if code == 'done_gate_missing_files':
+        missing = payload.get('missing_files')
+        return DoneGateRejection(
+            task_id=task_id,
+            missing_files=[m for m in missing if isinstance(m, str)] if isinstance(missing, list) else [],
+            raw=raw,
+        )
+    if code in ('done_provenance_required', 'done_provenance_invalid'):
+        return ProvenanceValidationRejection(task_id=task_id, error_code=code, raw=raw)
+    if code == 'done_evidence_stale':
+        return StaleEvidenceRejection(
+            task_id=task_id,
+            evidence_commit=str(payload.get('evidence_commit', '')),
+            evidence_committed_at=str(payload.get('evidence_committed_at', '')),
+            reopen_at=str(payload.get('reopen_at', '')),
+            agent_id=str(payload.get('agent_id', '')),
+            raw=raw,
+        )
+    if code is not None and code in CancelChildrenRefusalCode:
+        return CancelChildrenRejection(
+            task_id, CancelChildrenRefusalCode(code), payload, raw, target_status=status,
+        )
+    return SetTaskStatusRejected(
+        task_id=task_id,
+        error_code=code or 'unknown',
+        raw=raw,
+        old_status=from_status,
+        target_status=status,
+    )
+
+
 _SET_TASK_STATUS_TIMEOUT_SECS = 15.0
 _CANCEL_TIMEOUT_PER_ENTRY_SECS = 0.5
 _GET_CANCEL_CHILDREN_TIMEOUT_SECS = 15.0
@@ -574,113 +613,6 @@ class ExternalResolverError(RuntimeError):
     In both cases ``_external_resolver_failed`` becomes ``True`` via the existing
     ``external_err is not None`` plumbing — no gate-logic changes needed.
     """
-
-
-# Error-type names that indicate a transient backend failure (taskmaster
-# child reconnecting, fused-memory crashed mid-call, network blip).  Matches
-# substring so wrapper-formatted strings like ``"TimeoutError(...)"`` and
-# ``"asyncio.TimeoutError"`` both classify as transient.
-TRANSIENT_ERROR_TYPES = (
-    'TimeoutError',
-    'ConnectionError',
-    'ConnectError',
-    'ReadTimeout',
-    'WriteTimeout',
-    'asyncio.TimeoutError',
-)
-
-
-def _decoded_payload(result: dict) -> Any:
-    """The tool's payload: a dict ``structuredContent``, else the JSON of the first text block."""
-    structured = result.get('structuredContent')
-    if isinstance(structured, dict):
-        return structured
-    texts = tool_text_blocks(result)
-    if not texts:
-        return None
-    try:
-        return json.loads(texts[0])
-    except (ValueError, TypeError):
-        return None
-
-
-def _json_rpc_error_payload(error: Mapping) -> dict:
-    """The rejection payload standing for a JSON-RPC body's ``error`` object."""
-    return {
-        'error': EnvelopeShape.JSON_RPC_ERROR.value,
-        'hint': f"{error.get('code')}: {error.get('message')}",
-    }
-
-
-def _rejection_payload(response: Any) -> dict | None:
-    """The rejection payload of a fused-memory tool reply, or None when the write landed.
-
-    *response* is the whole JSON-RPC body or its CallToolResult, never a bare
-    tool payload.
-    """
-    if not isinstance(response, dict):
-        return None
-    if isinstance(response.get('error'), Mapping):
-        return _json_rpc_error_payload(response['error'])
-    result = response.get('result', response)
-    if not isinstance(result, dict):
-        return None
-    payload = _decoded_payload(result)
-    if isinstance(payload, dict) and (payload.get('error') or payload.get('success') is False):
-        return payload
-    error_text = tool_error_text(result)
-    if error_text is not None:
-        return {'error': EnvelopeShape.IS_ERROR.value, 'hint': error_text}
-    return None
-
-
-def extract_rejection(response: Any) -> str | None:
-    """Return a one-line description of a fused-memory rejection, or None on success.
-
-    fused-memory's set_task_status returns structured error dicts (terminal-exit
-    gate, phantom-done gate, done_provenance validation) without raising, as the
-    reply's ``structuredContent`` or JSON text block. A rejection has either
-    ``error`` (truthy) or ``success: False`` in that payload. An ``isError`` reply
-    is a rejection even when its text is not JSON, rendered ``IS_ERROR — <prose>``,
-    and so is a JSON-RPC error body, rendered ``JSON_RPC_ERROR — <code>: <message>``.
-    A no-op (same-status) returns ``success: True, no_op: True`` and is treated
-    as success.
-    """
-    payload = _rejection_payload(response)
-    if payload is None:
-        return None
-    if payload.get('error'):
-        hint = payload.get('hint') or payload.get('error_type') or ''
-        return f'{payload["error"]}{" — " + hint if hint else ""}'
-    return f'success=False payload={payload!r}'
-
-
-def extract_structured_rejection(response: Any) -> dict | None:
-    """Return the structured rejection payload as a dict, or None on success.
-
-    Parallel to :func:`extract_rejection`, but returns the raw payload so
-    callers can inspect typed fields (``error``, ``from_status``, …) without
-    re-parsing the rendered string. Used by ``set_task_status`` to classify
-    ``terminal_exit_rejected`` responses as logical contradictions worthy of
-    raising ``TerminalExitRejection``. An ``isError`` reply whose text carries
-    no structured error yields ``{'error': 'IS_ERROR', 'hint': <its prose>}``,
-    and a JSON-RPC error body ``{'error': 'JSON_RPC_ERROR', 'hint': <code: message>}``.
-    """
-    return _rejection_payload(response)
-
-
-def is_transient_rejection(rejection: str | None) -> bool:
-    """True when ``rejection`` text names a known transient backend error.
-
-    Used by the ``set_task_status`` retry loop to distinguish recoverable
-    backend failures (taskmaster child restarting, fused-memory crashed
-    mid-call) from terminal-business rejections (phantom-done gate,
-    done_provenance validation, terminal-exit gate).  Transient rejections
-    are retried; everything else is surfaced as a warning and returned.
-    """
-    if not rejection:
-        return False
-    return any(name in rejection for name in TRANSIENT_ERROR_TYPES)
 
 
 # LEGACY FALLBACK ONLY as of task 3315 (PRD contract C2).  The PRIMARY
@@ -1154,7 +1086,7 @@ class SchedulerFacade(Protocol):
     async def set_task_status(
         self,
         task_id: str,
-        status: str,
+        status: TaskStatus,
         /,
         *,
         done_provenance: dict | None = ...,
@@ -1515,7 +1447,7 @@ def _iter_pending_deps_in(
     """
     for t in tasks:
         tid = str(t.get('id', ''))
-        if t.get('status') != 'pending' or not tid:
+        if t.get('status') != TaskStatus.PENDING or not tid:
             continue
         for d in t.get('dependencies') or []:
             dep_id = str(d.get('id', d) if isinstance(d, dict) else d)
@@ -2717,7 +2649,7 @@ class Scheduler:
     async def set_task_status(
         self,
         task_id: str,
-        status: str,
+        status: TaskStatus,
         *,
         done_provenance: dict | None = None,
         reopen_reason: str | None = None,
@@ -2743,13 +2675,15 @@ class Scheduler:
         **Transient-failure retry.** When fused-memory's taskmaster child
         is restarting or the fused-memory process itself just crashed, the
         tool wrapper returns ``{'error': 'TimeoutError(...)', 'error_type':
-        'TimeoutError'}`` (or similar).  Without this loop the workflow
-        would treat the call as successful and proceed, leaving the task
-        stranded in-progress.  Retry using the shared
-        ``orchestrator.fm_retry.fm_retry_backoffs()`` schedule; raise on
-        persistent transient failure
-        so callers (notably ``handle_blast_radius_expansion``) can decide
-        whether to release locks.
+        'TimeoutError'}`` (or similar).  Transience is that structured
+        ``error_type`` alone
+        (``orchestrator/src/orchestrator/tool_rejection.py::ToolRejection.is_transient``);
+        an ``isError`` or JSON-RPC error reply is never transient, and no
+        prose is searched.  A transient refusal, like a raised transport
+        error, is retried on the shared
+        ``orchestrator.fm_retry.fm_retry_backoffs()`` schedule; persistent
+        failure raises so callers (notably ``handle_blast_radius_expansion``)
+        can decide whether to release locks.
 
         ``claimant_run_id``/``heartbeat_at`` (task 2188, PRD
         task-status-authority C4/D4) are forwarded only when the caller
@@ -2780,6 +2714,7 @@ class Scheduler:
         writes every child before the parent. A ``cancel_children_*`` refusal
         raises ``CancelChildrenRejection``, carrying the payload and its rows.
         """
+        status = TaskStatus(status)
         arguments: dict = {
             'id': task_id,
             'status': status,
@@ -2809,7 +2744,7 @@ class Scheduler:
         # and _maybe_fire_park_stop_trip are then necessarily skipped for free.
         # (A guard placed at the post-write success branch :1190 would still let the
         # write reach fused-memory, defeating C3.2.)
-        if status == 'blocked' and self.blocked_writes_suppressed(task_id):
+        if status == TaskStatus.BLOCKED and self.blocked_writes_suppressed(task_id):
             logger.info(
                 'set_task_status(%s, blocked): suppressed by action-teardown — skipping write',
                 task_id,
@@ -2836,119 +2771,38 @@ class Scheduler:
                     await asyncio.sleep(backoffs[attempt])
                 continue
 
-            rejection = extract_rejection(response)
+            rejection = parse_rejection(response)
             if rejection is None:
                 # Success — record the blocked transition if applicable and
                 # fire the park-stop trip check.  These must run before return
                 # so that every confirmed write is counted exactly once.
-                if status == 'blocked':
+                if status == TaskStatus.BLOCKED:
                     self._record_blocked_transition(task_id)
                     self._maybe_fire_park_stop_trip()
                 return  # success
-            last_rejection = rejection
-            if not is_transient_rejection(rejection):
-                # Non-transient rejection: classify and raise so callers can
-                # react instead of finding out via a divergent on-disk state.
-                # Two terminal-target carve-outs preserve idempotency:
-                #   1. ``terminal_exit_rejected`` for a TERMINAL target with
-                #      no reopen_reason — the server treats this as a no-op,
-                #      not a contradiction. Log and return.
-                #   2. ``terminal_exit_rejected`` when the caller passed
-                #      reopen_reason — the caller already acknowledged the
-                #      terminal state; surface as a warning.
-                structured = extract_structured_rejection(response)
-                error_code = (
-                    str(structured.get('error', ''))
-                    if isinstance(structured, dict)
-                    else ''
+            if rejection.is_transient:
+                last_rejection = f'{rejection.error_type}: {rejection.describe()}'
+                logger.info(
+                    'set_task_status(%s, %s) transient rejection '
+                    '(attempt %d/%d): %s — retrying',
+                    task_id, status, attempt + 1, attempts, last_rejection,
                 )
-                from_status = (
-                    str(structured['from_status'])
-                    if isinstance(structured, dict) and structured.get('from_status')
-                    else None
+                if attempt < len(backoffs):
+                    await asyncio.sleep(backoffs[attempt])
+                continue
+            # A terminal_exit_rejected refusal is idempotent, not a
+            # contradiction, when the target is itself terminal (the server
+            # treats it as a no-op) or the caller passed reopen_reason (it
+            # already acknowledged the terminal state): warn and return.
+            if rejection.error_code == 'terminal_exit_rejected' and (
+                status in TERMINAL_STATUSES or reopen_reason is not None
+            ):
+                logger.warning(
+                    'set_task_status(%s, %s) rejected by fused-memory: %s',
+                    task_id, status, rejection.describe(),
                 )
-                if error_code == 'terminal_exit_rejected':
-                    # Terminal classification reuses the shared TERMINAL_STATUSES
-                    # set (imported above) rather than a separate local copy.
-                    if status in TERMINAL_STATUSES or reopen_reason is not None:
-                        logger.warning(
-                            'set_task_status(%s, %s) rejected by fused-memory: %s',
-                            task_id, status, rejection,
-                        )
-                        return
-                    raise TerminalExitRejection(
-                        task_id=task_id,
-                        old_status=from_status or '',
-                        target_status=status,
-                        raw=rejection,
-                    )
-                if error_code == 'done_gate_missing_files':
-                    missing = []
-                    if isinstance(structured, dict):
-                        raw_missing = structured.get('missing_files') or []
-                        if isinstance(raw_missing, list):
-                            missing = [
-                                m for m in raw_missing if isinstance(m, str)
-                            ]
-                    raise DoneGateRejection(
-                        task_id=task_id,
-                        missing_files=missing,
-                        raw=rejection,
-                    )
-                if error_code in (
-                    'done_provenance_required',
-                    'done_provenance_invalid',
-                ):
-                    raise ProvenanceValidationRejection(
-                        task_id=task_id,
-                        error_code=error_code,
-                        raw=rejection,
-                    )
-                if error_code == 'done_evidence_stale':
-                    # reviewer_comprehensive amendment (task 2677,
-                    # code_duplication): compute the dict-or-empty guard
-                    # once instead of repeating `if isinstance(structured,
-                    # dict) else ''` per field. `structured` is guaranteed
-                    # to be a dict here (error_code is only ever
-                    # 'done_evidence_stale' when structured.get('error', '')
-                    # produced that string, which requires `structured` to
-                    # already be a dict — see the error_code assignment
-                    # above), so `s` below is never actually the `{}`
-                    # fallback in practice; it exists for defensive/typing
-                    # symmetry with the sibling branches.
-                    s = structured if isinstance(structured, dict) else {}
-                    raise StaleEvidenceRejection(
-                        task_id=task_id,
-                        evidence_commit=str(s.get('evidence_commit', '')),
-                        evidence_committed_at=str(s.get('evidence_committed_at', '')),
-                        reopen_at=str(s.get('reopen_at', '')),
-                        agent_id=str(s.get('agent_id', '')),
-                        raw=rejection,
-                    )
-                if error_code in CancelChildrenRefusalCode:
-                    raise CancelChildrenRejection(
-                        task_id,
-                        CancelChildrenRefusalCode(error_code),
-                        structured if isinstance(structured, dict) else {},
-                        rejection,
-                        target_status=status,
-                    )
-                # Any other non-transient rejection: raise the family base
-                # so callers can catch SetTaskStatusRejected uniformly.
-                raise SetTaskStatusRejected(
-                    task_id=task_id,
-                    error_code=error_code or 'unknown',
-                    raw=rejection,
-                    old_status=from_status,
-                    target_status=status,
-                )
-            logger.info(
-                'set_task_status(%s, %s) transient rejection '
-                '(attempt %d/%d): %s — retrying',
-                task_id, status, attempt + 1, attempts, rejection,
-            )
-            if attempt < len(backoffs):
-                await asyncio.sleep(backoffs[attempt])
+                return
+            raise _status_write_refusal(rejection, task_id=task_id, status=status.value)
 
         raise RuntimeError(
             f'set_task_status({task_id}, {status}) failed after '
@@ -2995,7 +2849,7 @@ class Scheduler:
         ))
         try:
             response = await self.dispatch_tool('set_task_claimant', arguments, timeout=15)
-            rejection = extract_rejection(response)
+            rejection = parse_rejection(response)
         except Exception as e:
             logger.warning(
                 'set_task_claimant(%s) failed (non-fatal, best-effort): %s: %s',
@@ -3005,12 +2859,12 @@ class Scheduler:
         if rejection is not None:
             logger.warning(
                 'set_task_claimant(%s) rejected by fused-memory: %s',
-                task_id, rejection,
+                task_id, rejection.describe(),
             )
             return False
         return True
 
-    async def clear_claim_then_set_status(self, task_id: str, status: str) -> None:
+    async def clear_claim_then_set_status(self, task_id: str, status: TaskStatus) -> None:
         """Clear a DEAD claimant, then write ``status``.
 
         Precondition: the caller has established that the claimant is not
@@ -3020,6 +2874,7 @@ class Scheduler:
         first: docs/prds/claimant-invariant-enforcement.md, D2 and the G7
         walk's ``status-matches-liveness`` entry.
         """
+        status = TaskStatus(status)
         await self.set_task_claimant(task_id, claimant_run_id=None, heartbeat_at=None)
         await self.set_task_status(task_id, status)
 
@@ -3047,7 +2902,7 @@ class Scheduler:
         if note is not None:
             provenance['note'] = note
         await self.set_task_status(
-            task_id, 'done', done_provenance=provenance,
+            task_id, TaskStatus.DONE, done_provenance=provenance,
         )
 
     async def get_status(self, task_id: str) -> str | None:
@@ -3496,11 +3351,11 @@ class Scheduler:
             for dep in external_deps:
                 status = external_cache.get(dep)
 
-                if status == 'done':
+                if status == TaskStatus.DONE:
                     # Satisfied — reset any accumulated sentinel counter.
                     self._streak_external_unresolved.clear((task_id, dep))
 
-                elif status == 'cancelled':
+                elif status == TaskStatus.CANCELLED:
                     # Strict immediate escalation — no counter increment.
                     self._streak_external_unresolved.clear((task_id, dep))
                     summary = (
@@ -4144,7 +3999,7 @@ class Scheduler:
         if findings:
             statuses, err = await self.get_statuses([f.facts.task_id for f in findings])
             if err is None:
-                live = [f for f in findings if statuses.get(f.facts.task_id) == 'pending']
+                live = [f for f in findings if statuses.get(f.facts.task_id) == TaskStatus.PENDING]
                 await self._deliver_starvation_findings(ctx, live, free_slots, now)
             else:
                 logger.warning(
@@ -4477,7 +4332,7 @@ class Scheduler:
         tick (cooldown, PSI hold) keeps them, so its age is never reset by a gap.
         """
         tracked = self._eligibility.task_ids() | self._watchdog_state.task_ids()
-        gone = [tid for tid in tracked if status_map.get(tid) != 'pending']
+        gone = [tid for tid in tracked if status_map.get(tid) != TaskStatus.PENDING]
         self._eligibility.forget(gone)
         self._watchdog_state.forget(gone)
 
@@ -4832,10 +4687,10 @@ class Scheduler:
             # (or, as a fallback, in a JSON text content block).  On the production
             # HTTP/mcp_call wire path, content = result['result'] is the CallToolResult
             # dict, so content.get('error_type') is always None — the fields are one
-            # level deeper.  Delegate to extract_structured_rejection(result) which
+            # level deeper.  Delegate to parse_rejection(result) which
             # correctly unwraps both shapes (mirrors set_task_status).
-            if (rej := extract_structured_rejection(result)) is not None:
-                logger.error('Failed to update task %s: rejected %r', task_id, rej)
+            if (rej := parse_rejection(result)) is not None:
+                logger.error('Failed to update task %s: rejected %r', task_id, dict(rej.payload))
                 return False
             return True
         except Exception as e:
@@ -5147,7 +5002,7 @@ class Scheduler:
         """
         for task in tasks:
             try:
-                if task.get('status') != 'pending':
+                if task.get('status') != TaskStatus.PENDING:
                     continue
                 metadata = task.get('metadata') or {}
                 milestone = metadata.get('milestone')
@@ -5340,7 +5195,7 @@ class Scheduler:
         already-claimed worktree (reconcile/race/multi-host). Gated by
         ``config.claimant_dispatch_gate_enabled``.
         """
-        if task.get('status') != 'pending':
+        if task.get('status') != TaskStatus.PENDING:
             return False, None
         if self.config.claimant_dispatch_gate_enabled and has_live_claimant(
             task,
@@ -5707,7 +5562,7 @@ class Scheduler:
                     best_rank = boost_rank
             for parent_id in reverse_index.get(tid, ()):
                 parent_status = status_map.get(parent_id, '')
-                if parent_status in ('done', 'cancelled'):
+                if parent_status in TERMINAL_STATUSES:
                     continue
                 parent_eff = walk(parent_id)
                 parent_rank = PRIORITY_RANK[parent_eff]
@@ -5745,7 +5600,7 @@ class Scheduler:
                     if child in seen:
                         continue
                     seen.add(child)
-                    if status_map.get(child, '') in ('done', 'cancelled'):
+                    if status_map.get(child, '') in TERMINAL_STATUSES:
                         # Walk through to find further undone descendants (they
                         # may themselves unlock work).
                         queue.append(child)
@@ -6446,7 +6301,7 @@ class Scheduler:
         """Which terminal dep records the cache serves, and which the budget lets this read fetch."""
         needed: set[str] = set()
         for t in tasks:
-            if t.get('status') != 'pending':
+            if t.get('status') != TaskStatus.PENDING:
                 continue
             for d in (t.get('dependencies') or []):
                 dep_id = str(d.get('id', d) if isinstance(d, dict) else d)
@@ -7027,7 +6882,7 @@ class Scheduler:
         described: set[str] = set()
 
         for task in ctx.tasks:
-            if task.get('status') != 'blocked':
+            if task.get('status') != TaskStatus.BLOCKED:
                 continue
             tid = str(task.get('id', ''))
             try:
@@ -7146,7 +7001,7 @@ class Scheduler:
                     tid,
                     _describe_records_flipped_past(rows),
                 )
-                await self.clear_claim_then_set_status(tid, 'pending')
+                await self.clear_claim_then_set_status(tid, TaskStatus.PENDING)
             except Exception:
                 # Isolation guard (task 2849): a single task's predicate/write
                 # failure must never abort the batch — that previously
@@ -7220,7 +7075,7 @@ class Scheduler:
         pending_ext_deps: list[tuple[dict, list[str]]] = [
             (t, deps)
             for t in tasks
-            if t.get('status') == 'pending'
+            if t.get('status') == TaskStatus.PENDING
             and (deps := task_external_deps(t))
         ]
         if not pending_ext_deps:
@@ -7275,7 +7130,7 @@ class Scheduler:
         """
         if not self.config.delivered_checks.enabled:
             return None
-        pending = [t for t in tasks if t.get('status') == 'pending']
+        pending = [t for t in tasks if t.get('status') == TaskStatus.PENDING]
         try:
             return await self._compute_delivered_check_cache(pending, status_map, tasks_by_id, terminal_dep_records)
         except Exception:
@@ -7448,7 +7303,7 @@ class Scheduler:
         unstarted_pins = {
             tid for tid, row in rows.items()
             if row.pinned and row.source is OverrideSource.STARVATION_WATCHDOG
-            and status_map.get(tid) == 'pending' and tid not in self._dispatched
+            and status_map.get(tid) == TaskStatus.PENDING and tid not in self._dispatched
         }
         if unstarted_pins:
             self._watchdog_state.note_lapsed(
@@ -9505,7 +9360,7 @@ class Scheduler:
         # Cache expanded modules in memory so _get_modules uses them on retry
         self._write_module_cache(task_id, sorted(needed_set), source_files=recorded)
         try:
-            await self.set_task_status(task_id, 'pending')
+            await self.set_task_status(task_id, TaskStatus.PENDING)
         except RuntimeError as e:
             # Transient retries exhausted — keep locks held so the worktree
             # stays reserved for this task; the next reconcile cycle (mid-run
@@ -10644,7 +10499,7 @@ class Scheduler:
         # Best-effort set blocked BEFORE escalating so a resume-on-L1 flow
         # (pending→unblock) doesn't race an acquire.
         try:
-            await self.set_task_status(task_id, 'blocked')
+            await self.set_task_status(task_id, TaskStatus.BLOCKED)
         except Exception:
             logger.exception(
                 'Failed to set task %s status to blocked on retry-cap exhaust',

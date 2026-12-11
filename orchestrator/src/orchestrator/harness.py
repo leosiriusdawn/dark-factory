@@ -67,6 +67,7 @@ from shared.systemd_listeners import take_systemd_listeners
 from shared.task_claimant import compose_claimant_run_id, has_live_claimant
 from shared.task_fields import is_deterministic
 from shared.task_metadata import RoutingState
+from shared.task_statuses import TaskStatus
 from shared.task_submit import SubmittedTask
 from shared.timestamps import parse_timestamp_or_warn
 from shared.transcript_archive import (
@@ -6989,7 +6990,7 @@ class Harness:
                 ', '.join(str(ref.id) for ref in report.open_escalations) or '-',
             )
             try:
-                await self.scheduler.set_task_status(tid, 'blocked')
+                await self.scheduler.set_task_status(tid, TaskStatus.BLOCKED)
             except Exception:
                 # Fail-open, the shape used verbatim at every existing harness
                 # blocked-write: one refused conversion must never abort the
@@ -7630,7 +7631,7 @@ class Harness:
             )
             return None
         try:
-            await self.scheduler.clear_claim_then_set_status(tid, 'pending')
+            await self.scheduler.clear_claim_then_set_status(tid, TaskStatus.PENDING)
         except SetTaskStatusRejected as exc:
             if not exc.row_already_terminal:
                 raise
@@ -8969,7 +8970,7 @@ class Harness:
         # Set task to blocked regardless of queue state — the queue is only for
         # human notification; the gate stays closed via the delivered-check cache.
         try:
-            await self.scheduler.set_task_status(task_id, 'blocked')
+            await self.scheduler.set_task_status(task_id, TaskStatus.BLOCKED)
         except Exception:
             logger.warning(
                 'Delivered-check block for task %s — set_task_status raised; '
@@ -9891,7 +9892,7 @@ class Harness:
           an L1 for another cause cannot hide it.
         """
         try:
-            await self.scheduler.set_task_status(task_id, 'blocked')
+            await self.scheduler.set_task_status(task_id, TaskStatus.BLOCKED)
         except Exception:
             logger.warning(
                 'Dispatch-gate block for task %s (%s) — set_task_status raised; '
@@ -11701,7 +11702,7 @@ class Harness:
         # return a structured ``{'error': ...}`` body without raising and let
         # the rename below run with the redo still deferred.
         try:
-            await self.scheduler.set_task_status(new_task_id, 'pending')
+            await self.scheduler.set_task_status(new_task_id, TaskStatus.PENDING)
         except Exception as exc:
             # The flip may have landed despite the failure (a timeout), which
             # would leave a live pending redo with no back-link or budget
@@ -11709,7 +11710,7 @@ class Harness:
             # with the next trigger for this original on candidate key. Either
             # way, cancel the redo.
             try:
-                await self.scheduler.set_task_status(new_task_id, 'cancelled')
+                await self.scheduler.set_task_status(new_task_id, TaskStatus.CANCELLED)
                 disposition = 'redo cancelled'
             except Exception as cancel_exc:
                 disposition = (
@@ -17802,6 +17803,7 @@ class Harness:
         teardown coros for the same task_id (low probability — each L2 cascade member is
         a distinct task_id) do not prematurely clear each other's suppression windows.
         """
+        status = TaskStatus(target_status)
         current = await self.scheduler.get_status(task_id)
         if current in TERMINAL_STATUSES:
             logger.debug(
@@ -17814,7 +17816,7 @@ class Harness:
         if recut is not None and not await self._issue_restart_recut_ruling(
             task_id, recut, escalation_id=escalation_id,
         ):
-            restarting, target_status = False, 'blocked'
+            restarting, status = False, TaskStatus.BLOCKED
 
         # restart means "run this task again from scratch", so void any durable
         # merge-retry obligation first (task 3024).  A surviving
@@ -17836,7 +17838,7 @@ class Harness:
 
         logger.info(
             'action-teardown %s: writing task %s → %s',
-            action, task_id, target_status,
+            action, task_id, status,
         )
         # Stamp suppression window BEFORE the status write (C3.2 / D9, task 1620 step-12).
         # Must be set prior to set_task_status so that a racing workflow 'blocked' write
@@ -17859,19 +17861,19 @@ class Harness:
         # (task is already blocked + open escalation → no stranded_blocked filed).
         # The duplicate cost is accepted because the alternative (stamping to suppress
         # the workflow write) would also suppress park's own write → silent no-op.
-        _should_stamp = target_status != 'blocked'
+        _should_stamp = status != TaskStatus.BLOCKED
         if _should_stamp:
             self._action_teardown_tasks[task_id] += 1
         try:
             try:
                 await self.scheduler.set_task_status(
-                    task_id, target_status, **(cancel.kwargs() if cancel else {}),
+                    task_id, status, **(cancel.kwargs() if cancel else {}),
                 )
             except CancelChildrenRejection as refusal:
                 logger.warning(
                     'action-teardown %s: set_task_status(%s, %s) refused by the '
                     'cancel-with-children gate (%s): re-filing for a human',
-                    action, task_id, target_status, refusal.code.value,
+                    action, task_id, status, refusal.code.value,
                 )
                 abandon_cascade.file_abandon_refusal(
                     self._escalation_queue,
@@ -17885,10 +17887,10 @@ class Harness:
             except SetTaskStatusRejected as e:
                 logger.warning(
                     'action-teardown %s: set_task_status(%s, %s) rejected: %s',
-                    action, task_id, target_status, e,
+                    action, task_id, status, e,
                 )
                 return
-            if target_status == 'pending':
+            if status == TaskStatus.PENDING:
                 self._flag_repend_while_paused(task_id, escalation_id)
 
             # Restart path: clear deterministic gate stamps so the re-dispatched
@@ -18124,7 +18126,7 @@ class Harness:
         if await self.scheduler.get_status(task_id) != 'pending':
             return False
         try:
-            await self.scheduler.set_task_status(task_id, 'blocked')
+            await self.scheduler.set_task_status(task_id, TaskStatus.BLOCKED)
         except Exception:
             logger.warning(
                 'RECUT RE-CHECK: could not hold task %s blocked', task_id, exc_info=True,
@@ -19062,7 +19064,7 @@ class Harness:
         _infra_task = await self.scheduler.get_task(task_id)
         if is_infra_held(_infra_task):
             try:
-                await self.scheduler.set_task_status(task_id, 'pending')
+                await self.scheduler.set_task_status(task_id, TaskStatus.PENDING)
                 logger.info(
                     'cascade-unblock: task %s is infra-held — re-pending for '
                     'dispatch (infra-hold→pending; resume-at-verify is '
@@ -19202,7 +19204,7 @@ class Harness:
             return
 
         try:
-            await self.scheduler.set_task_status(task_id, _resume_target)
+            await self.scheduler.set_task_status(task_id, TaskStatus(_resume_target))
             logger.info(
                 'cascade-unblock: task %s flipped %s→%s (via %s)',
                 task_id, status, _resume_target, escalation.resolved_by,

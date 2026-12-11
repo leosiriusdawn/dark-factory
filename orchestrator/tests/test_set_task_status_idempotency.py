@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import pytest
 from shared.mcp_session import McpSession
+from shared.task_statuses import TaskStatus
 from shared.testing_mcp_stub import StubMcpServer
 
 from orchestrator.config import OrchestratorConfig
@@ -46,7 +47,7 @@ def _tool_call_op_ids(server: StubMcpServer) -> list[str | None]:
 async def test_an_outer_retry_after_transport_exhaustion_replays_the_same_key(monkeypatch):
     _shorten_outer_retries(monkeypatch, [0.0])
     with StubMcpServer(stateful=False, unavailable_tool_calls=1) as server:
-        await _scheduler(server).set_task_status('7', 'in-progress')
+        await _scheduler(server).set_task_status('7', TaskStatus.IN_PROGRESS)
         op_ids = _tool_call_op_ids(server)
 
     assert len(op_ids) == 2
@@ -59,7 +60,7 @@ async def test_outer_retries_on_a_transient_rejection_replay_the_same_key(monkey
     _shorten_outer_retries(monkeypatch, [0.0, 0.0])
     with StubMcpServer(stateful=False, payload=_TRANSIENT_REJECTION) as server:
         with pytest.raises(RuntimeError, match='3 transient retries'):
-            await _scheduler(server).set_task_status('7', 'in-progress')
+            await _scheduler(server).set_task_status('7', TaskStatus.IN_PROGRESS)
         op_ids = _tool_call_op_ids(server)
 
     assert len(op_ids) == 3

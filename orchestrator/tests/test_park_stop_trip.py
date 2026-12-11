@@ -18,6 +18,7 @@ from _harness_mock_rig import make_harness_with_mocks, query_events
 from escalation.models import Escalation, ParkStopTripFacts
 from escalation.queue import EscalationQueue
 from shared.project_layout import escalation_queue_dir
+from shared.task_statuses import TaskStatus
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.park_stop_trip import (
@@ -133,7 +134,7 @@ class _Rig:
     async def block(self, count: int) -> None:
         for _ in range(count):
             self._next_task += 1
-            await self.harness.scheduler.set_task_status(str(self._next_task), 'blocked')
+            await self.harness.scheduler.set_task_status(str(self._next_task), TaskStatus.BLOCKED)
 
     async def trip(self) -> None:
         """One crossing: drain the window, then fill it to threshold."""
