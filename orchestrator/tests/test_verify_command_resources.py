@@ -17,6 +17,7 @@ import dataclasses
 import json
 import logging
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -946,6 +947,32 @@ async def _scoped(
 
 def _relocating(unit: str, seconds: int) -> str:
     return f'systemd-run --user --scope --quiet --collect --unit={unit} sleep {seconds}; true'
+
+
+def _relocating_until_released(unit: str, release: Path) -> str:
+    wait = f'until [ -e {shlex.quote(str(release))} ]; do sleep 0.05; done'
+    return (
+        f'systemd-run --user --scope --quiet --collect --unit={unit} '
+        f'/bin/sh -c {shlex.quote(wait)}; true'
+    )
+
+
+RELOCATION_RECHECK_SECS = 0.05
+
+
+async def _until_relocation_noted(
+    capture: CommandCapture, unit: str, run: asyncio.Task[tuple[int, str, bool]]
+) -> None:
+    """Return once the relocation watch has noted *unit*; fail at once if *run* ends first.
+
+    A watch that never notes it is left to the per-test timeout.
+    """
+    while unit not in capture.record(**IDENTITY).relocated_scopes:
+        if run.done():
+            raise AssertionError(
+                f'the command ended with {run.result()!r} before the relocation watch noted {unit}'
+            )
+        await asyncio.wait({run}, timeout=RELOCATION_RECHECK_SECS)
 
 
 ALLOCATE_200_MIB = (
