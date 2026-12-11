@@ -200,6 +200,11 @@ class TestCommentsGate:
     def test_a_py_owned_by_no_module_has_no_narrow_plan(self) -> None:
         assert _plan(MergeGateResolution.COMMENTS, ['setup.py', *self._PY], [ORCH, SHARED]) is None
 
+    def test_a_comment_checked_path_in_a_language_the_module_form_cannot_check_has_no_narrow_plan(self) -> None:
+        paths = ['orchestrator/src/orchestrator/x.py', 'crates/a/src/lib.rs', 'docs/a.md']
+
+        assert _plan(MergeGateResolution.COMMENTS, paths, [ORCH, SHARED]) is None
+
 
 class TestPlanShape:
 
