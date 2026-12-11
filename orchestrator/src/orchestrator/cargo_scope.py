@@ -60,7 +60,7 @@ def read_workspace_crates(project_root: Path) -> dict[str, str]:
         with open(root_toml, 'rb') as f:
             root = tomllib.load(f)
     except Exception as e:
-        logger.debug('cargo_scope: failed to parse %s: %s', root_toml, e)
+        logger.warning('cargo_scope: failed to parse %s: %s', root_toml, e)
         return {}
 
     members = root.get('workspace', {}).get('members', [])
