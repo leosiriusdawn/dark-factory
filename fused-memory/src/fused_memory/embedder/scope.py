@@ -174,6 +174,10 @@ class ScopeRules:
             return self._phantom(name)
         return self._excluded_or(name, _LEFTOVER)
 
+    def is_unvouched_graph(self, name: str) -> bool:
+        """No rule vouches for graph *name*: a leftover or a phantom root's (rules 2 and 5)."""
+        return isinstance(self.classify_graph(name), Unvouched)
+
     def classify_collection(self, name: str) -> Classification:
         if name.startswith(f'{self.mem0_collection_prefix}_'):
             return InScopeMem0Collection()

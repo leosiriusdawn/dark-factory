@@ -1,7 +1,9 @@
 """C2, the width guard: refuses vector writes and searches on a container whose width is not the configured one.
 
 Policy:
-- Only in-scope containers (``embedder/scope.py::ScopeRules``) are probed; any other passes untouched.
+- In-scope containers (``embedder/scope.py::ScopeRules``) are probed. A guard whose registry may be
+  partial (``EmbedderWidthGuard.for_config``) also probes a WRITE to an unvouched graph. Excluded
+  containers and every other access pass untouched (plans/local-embedder-cutover-prd.md C2).
 - One probe per container at a time, its verdict cached.
 - ``ok`` is cached for the process. ``mismatch`` is terminal for the process and refuses both
   searches and writes; the guard never repairs, and a restart picks up an operator's fix.
@@ -42,6 +44,14 @@ DEFAULT_STREAK_THRESHOLD = 5
 class Access(StrEnum):
     SEARCH = 'search'
     WRITE = 'write'
+
+
+class RegistryCompleteness(StrEnum):
+    """Whether the guard's rules come from C0's own registry (the server's) or from one that may omit
+    projects the server serves (a script's or timer's environment)."""
+
+    COMPLETE = 'complete'
+    MAY_BE_PARTIAL = 'may_be_partial'
 
 
 @dataclass(frozen=True)
@@ -91,8 +101,10 @@ class EmbedderWidthGuard:
         backoff: UnknownBackoff = DEFAULT_UNKNOWN_BACKOFF,
         streak_threshold: int = DEFAULT_STREAK_THRESHOLD,
         clock: Callable[[], float] = time.monotonic,
+        registry_completeness: RegistryCompleteness = RegistryCompleteness.COMPLETE,
     ) -> None:
         self._rules_source = rules
+        self._registry_completeness = registry_completeness
         self._rules: ScopeRules | None = rules if isinstance(rules, ScopeRules) else None
         self._configured_width = configured_width
         self._backoff = backoff
@@ -104,7 +116,11 @@ class EmbedderWidthGuard:
     @classmethod
     def for_config(cls, config: FusedMemoryConfig) -> EmbedderWidthGuard:
         """A guard whose registry is resolved from the process environment on first use."""
-        return cls(lambda: _environment_rules(config), configured_width=config.embedder.dimensions)
+        return cls(
+            lambda: _environment_rules(config),
+            configured_width=config.embedder.dimensions,
+            registry_completeness=RegistryCompleteness.MAY_BE_PARTIAL,
+        )
 
     @property
     def configured_width(self) -> int:
@@ -116,7 +132,7 @@ class EmbedderWidthGuard:
 
     async def require(self, family: ContainerFamily, name: str, access: Access, probe: Probe) -> None:
         """Return when *access* to container *name* may proceed; raise a width refusal otherwise."""
-        if not self.scope_rules().is_in_scope(family, name):
+        if not self._gates(family, name, access):
             return
         verdict = await self._verdict(family, name, probe)
         if verdict.outcome is ProbeOutcome.MISMATCH:
@@ -146,6 +162,17 @@ class EmbedderWidthGuard:
             assert callable(source)
             self._rules = source()
         return self._rules
+
+    def _gates(self, family: ContainerFamily, name: str, access: Access) -> bool:
+        rules = self.scope_rules()
+        if rules.is_in_scope(family, name):
+            return True
+        return (
+            self._registry_completeness is RegistryCompleteness.MAY_BE_PARTIAL
+            and access is Access.WRITE
+            and family is ContainerFamily.GRAPH
+            and rules.is_unvouched_graph(name)
+        )
 
     async def _verdict(self, family: ContainerFamily, name: str, probe: Probe) -> WidthVerdict:
         key = (family, name)
@@ -200,7 +227,8 @@ def _environment_rules(config: FusedMemoryConfig) -> ScopeRules:
     if not registry.extra_roots:
         logger.warning(
             'embedder width guard: %s names no extra project roots, so only %r is registered; '
-            'every other project\'s graph is a leftover and its vector writes are not width-checked',
+            'another project\'s graph is unvouched here: writes to it are probed, '
+            'searches of it are not width-checked',
             KNOWN_PROJECT_ROOTS_ENV, registry.primary_root,
         )
     return ScopeRules.from_config(config, registry)

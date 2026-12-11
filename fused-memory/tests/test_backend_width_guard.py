@@ -384,6 +384,29 @@ class TestLazyGuardFromConfig:
         probe_params = [call.args[1] for call in scoped.ro_query.await_args_list]
         assert probe_params and all(params == {'zeros': [0.0] * WIDE} for params in probe_params)
 
+    @pytest.mark.asyncio
+    async def test_a_registry_less_graphiti_backend_refuses_a_write_to_an_unregistered_graph_of_another_width(
+        self, mock_config, monkeypatch,
+    ):
+        config = _config(mock_config, width=WIDE)
+        raw = _raw_graph(ResponseError('Vector dimension mismatch, expected 768 but got 1536'))
+        graphiti = _Graphiti(config, {UNSCOPED_GRAPH: raw}, width_guard=None, monkeypatch=monkeypatch)
+
+        with pytest.raises(EmbedderWidthMismatch) as refused:
+            await graphiti.add_episode(UNSCOPED_GRAPH)
+        _assert_mismatch(refused.value, family=ContainerFamily.GRAPH, container=UNSCOPED_GRAPH, configured=WIDE)
+        graphiti.client.add_episode.assert_not_awaited()
+
+        with pytest.raises(EmbedderWidthMismatch):
+            await graphiti.update_node_embedding(UNSCOPED_GRAPH, WIDE)
+        raw.query.assert_not_awaited()
+
+        probe_params = [call.args[1] for call in raw.ro_query.await_args_list]
+        assert probe_params and all(params == {'zeros': [0.0] * WIDE} for params in probe_params)
+
+        await graphiti.search(UNSCOPED_GRAPH)
+        graphiti.client.search.assert_awaited_once()
+
     @pytest.mark.medium
     @pytest.mark.asyncio
     async def test_a_mem0_backend_refuses_a_narrower_collection(self, mock_config, monkeypatch):
