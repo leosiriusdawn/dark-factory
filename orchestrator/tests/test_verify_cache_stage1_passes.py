@@ -252,9 +252,9 @@ def _fixture_running(function: FunctionId) -> FixtureObservation:
 
 @pytest.mark.medium
 def test_the_report_imports_in_production_form_without_the_test_suite_s_path(tmp_path: Path) -> None:
-    """Without conftest's sys.path entry for the checkout root, the stage-1 package still reaches df_* modules."""
+    """Without conftest's sys.path entry for the checkout root, the report command still reaches df_* modules."""
     done = subprocess.run(
-        [sys.executable, '-I', '-c', 'import orchestrator.verify_cache.stage1.passes'],
+        [sys.executable, '-I', '-c', 'import orchestrator.verify_cache.stage1_report'],
         cwd=tmp_path, capture_output=True, text=True, check=False,
     )
     assert done.returncode == 0, done.stderr
