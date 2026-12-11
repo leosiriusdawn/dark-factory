@@ -18,7 +18,6 @@ from typing import Any
 
 import pytest
 from _batch_state_scene import (
-    HoldingTreeVerifier,
     Running,
     batch_rows,
     chain_items,
@@ -324,17 +323,15 @@ class TestChainSnapshotHidesAScan:
 
     async def test_members_of_a_begun_scan_leave_the_chain_snapshot(self, tmp_path: Path) -> None:
         scene = deep_scene(tmp_path, chain_cap=2)
-        reqs = await _requests(scene, 'S', 'B1', 'B2')
-        verifier = HoldingTreeVerifier(red_on(T), hold=lambda files: files == {'S.txt'})
-        async with running(scene, verifier) as run:
-            run.put(reqs['S'])
-            await run.run.reaches(verifier.entered, label="S's verify under way")
-            run.put(reqs['B1'], reqs['B2'])
-            await run.run.until(lambda: len(_chained(run)) == 2, label='B1 and B2 buffered')
+        reqs = await _requests(scene, 'B1', 'B2')
+        async with running(scene, TreeKeyedVerifier(red_on(T))) as run:
+            run.lane.halt_admission('hold B1 and B2 in their buffer')
+            run.put(*reqs.values())
+            await run.run.until(
+                lambda: len(_chained(run)) == 2, label='B1 and B2 buffered', unresolved=reqs.values(),
+            )
             run.lane.batch_state.begin_scan(_scan_of(reqs['B1'], reqs['B2']))
             after = _chained(run)
-            verifier.release.set()
-            assert (await run.run.outcome(reqs['S'])).status == 'done'
 
         assert after == []
 
