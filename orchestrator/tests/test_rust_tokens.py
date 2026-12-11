@@ -147,6 +147,11 @@ class TestLexingDoubt:
         assert rust_comments_only(shebang, 'fn main() {}\n') is False
         assert rust_comments_only('fn main() {}\n', shebang) is False
 
+    @pytest.mark.parametrize('other', ['#!', '', 'fn main() {}\n'])
+    def test_a_bare_shebang_with_nothing_after_it_is_not_comments_only(self, other: str) -> None:
+        assert rust_comments_only('#!', other) is False
+        assert rust_comments_only(other, '#!') is False
+
     def test_an_inner_attribute_on_the_first_line_is_not_a_shebang(self) -> None:
         base = '#![allow(dead_code)]\nfn main() {} // a\n'
 

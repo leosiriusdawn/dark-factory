@@ -1,9 +1,10 @@
 """Rust source as a token stream with comments and doc attributes removed: the narrow merge gate's .rs predicate (rationale: docs/narrow-merge-gate.md)."""
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
+from itertools import zip_longest
 
 _RUST_WHITESPACE: frozenset[str] = frozenset('\t\n\v\f\r \u0085\u200e\u200f\u2028\u2029')
 _RAW_STRING_PREFIXES: frozenset[str] = frozenset({'r', 'br', 'cr'})
@@ -35,35 +36,61 @@ def _punct(char: str) -> _Token:
     return _Token(_TokenKind.PUNCT, char)
 
 
+_HASH = _punct('#')
+_BANG = _punct('!')
+_OPEN_BRACKET = _punct('[')
+_CLOSE_BRACKET = _punct(']')
+
+
+class _Lookahead:
+    """A token stream read on demand, indexable by position so an attribute can be looked ahead into."""
+
+    def __init__(self, tokens: Iterator[_Token]) -> None:
+        self._tokens = tokens
+        self._read: list[_Token] = []
+
+    def at(self, pos: int) -> _Token | None:
+        while len(self._read) <= pos:
+            token = next(self._tokens, None)
+            if token is None:
+                return None
+            self._read.append(token)
+        return self._read[pos]
+
+
 def rust_comments_only(base_text: str, head_text: str) -> bool:
-    """Whether two Rust sources differ only in comments, doc comments, `#[doc …]` attributes and the amount of whitespace."""
+    """Whether two Rust sources differ only in comments, doc comments, `#[doc …]` attributes and the amount of whitespace.
+
+    Both sides are lexed in step, so the first differing token ends the comparison.
+    """
     try:
-        return _comment_free_tokens(base_text) == _comment_free_tokens(head_text)
+        return all(
+            base == head
+            for base, head in zip_longest(_comment_free_tokens(base_text), _comment_free_tokens(head_text))
+        )
     except _LexDoubt:
         return False
 
 
-def _comment_free_tokens(text: str) -> tuple[_Token, ...]:
+def _comment_free_tokens(text: str) -> Iterator[_Token]:
     """*text*'s tokens with each run of whitespace, comments and doc attributes as one separator; raises on any lexing doubt."""
     _refuse_shebang(text)
-    return _normalised(_without_doc_attributes(_scan(text)))
+    yield from _normalised(_without_doc_attributes(_Lookahead(_scan(text))))
 
 
 def _refuse_shebang(text: str) -> None:
     if not text.startswith('#!'):
         return
-    pos = _scan_separator(text, 2)[1] if _separator_starts(text, 2) else 2
+    _, pos = _scan_separator(text, 2)
     if text[pos:pos + 1] != '[':
         raise _LexDoubt('shebang line')
 
 
-def _scan(text: str) -> list[_Token]:
-    tokens: list[_Token] = []
+def _scan(text: str) -> Iterator[_Token]:
     pos = 0
     while pos < len(text):
         token, pos = _next_token(text, pos)
-        tokens.append(token)
-    return tokens
+        yield token
 
 
 def _next_token(text: str, pos: int) -> tuple[_Token, int]:
@@ -181,64 +208,62 @@ def _scan_raw_string(text: str, start: int, prefix_end: int) -> tuple[_Token, in
     return _Token(_TokenKind.LITERAL, text[start:end]), end
 
 
-def _without_doc_attributes(tokens: Sequence[_Token]) -> list[_Token]:
-    kept: list[_Token] = []
+def _without_doc_attributes(tokens: _Lookahead) -> Iterator[_Token]:
     pos = 0
-    while pos < len(tokens):
+    while (token := tokens.at(pos)) is not None:
         end = _doc_attribute_end(tokens, pos)
         if end is None:
-            kept.append(tokens[pos])
+            yield token
             pos += 1
         else:
-            kept.append(_SEP)
+            yield _SEP
             pos = end
-    return kept
 
 
-def _doc_attribute_end(tokens: Sequence[_Token], pos: int) -> int | None:
+def _doc_attribute_end(tokens: _Lookahead, pos: int) -> int | None:
     """The index after a `#[doc …]` / `#![doc …]` attribute starting at *pos*, or None when none starts there."""
-    if tokens[pos] != _punct('#'):
+    if tokens.at(pos) != _HASH:
         return None
     cursor = _skip_separator(tokens, pos + 1)
-    if _token_at(tokens, cursor) == _punct('!'):
+    if tokens.at(cursor) == _BANG:
         cursor = _skip_separator(tokens, cursor + 1)
-    if _token_at(tokens, cursor) != _punct('['):
+    if tokens.at(cursor) != _OPEN_BRACKET:
         return None
     open_at = cursor
     cursor = _skip_separator(tokens, cursor + 1)
-    if _token_at(tokens, cursor) != _DOC_PATH:
+    if tokens.at(cursor) != _DOC_PATH:
         return None
-    if _token_at(tokens, _skip_separator(tokens, cursor + 1)) not in _DOC_PATH_ENDS:
+    if tokens.at(_skip_separator(tokens, cursor + 1)) not in _DOC_PATH_ENDS:
         return None
     return _matching_bracket_end(tokens, open_at)
 
 
-def _skip_separator(tokens: Sequence[_Token], pos: int) -> int:
-    return pos + 1 if _token_at(tokens, pos) == _SEP else pos
+def _skip_separator(tokens: _Lookahead, pos: int) -> int:
+    return pos + 1 if tokens.at(pos) == _SEP else pos
 
 
-def _token_at(tokens: Sequence[_Token], pos: int) -> _Token | None:
-    return tokens[pos] if pos < len(tokens) else None
-
-
-def _matching_bracket_end(tokens: Sequence[_Token], open_at: int) -> int | None:
+def _matching_bracket_end(tokens: _Lookahead, open_at: int) -> int | None:
     depth = 0
-    for pos in range(open_at, len(tokens)):
-        if tokens[pos] == _punct('['):
+    pos = open_at
+    while (token := tokens.at(pos)) is not None:
+        if token == _OPEN_BRACKET:
             depth += 1
-        elif tokens[pos] == _punct(']'):
+        elif token == _CLOSE_BRACKET:
             depth -= 1
             if depth == 0:
                 return pos + 1
+        pos += 1
     return None
 
 
-def _normalised(tokens: Sequence[_Token]) -> tuple[_Token, ...]:
-    collapsed: list[_Token] = []
+def _normalised(tokens: Iterable[_Token]) -> Iterator[_Token]:
+    """*tokens* with each run of separators as one, and none at either end."""
+    started = separated = False
     for token in tokens:
-        if token == _SEP and collapsed and collapsed[-1] == _SEP:
+        if token == _SEP:
+            separated = started
             continue
-        collapsed.append(token)
-    start = 1 if collapsed[:1] == [_SEP] else 0
-    end = len(collapsed) - 1 if len(collapsed) > start and collapsed[-1] == _SEP else len(collapsed)
-    return tuple(collapsed[start:end])
+        if separated:
+            yield _SEP
+        started, separated = True, False
+        yield token
