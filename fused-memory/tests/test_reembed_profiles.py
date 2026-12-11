@@ -21,6 +21,8 @@ from fused_memory.maintenance.reembed.profiles import (
 )
 from fused_memory.models.scope import ORCHESTRATOR_CONFIG_NAME
 
+pytestmark = pytest.mark.whole_tree_guard
+
 _TRACKED_CONFIG = Path(__file__).resolve().parents[1] / 'config' / 'config.yaml'
 
 
