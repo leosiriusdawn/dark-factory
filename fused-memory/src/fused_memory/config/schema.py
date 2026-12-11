@@ -710,6 +710,7 @@ class QueueConfig(BaseModel):
         'ServerDisconnectedError',
         'OperationalError',
         'APITimeoutError',
+        'EmbedderWidthUnverified',
     ])
     write_timeout_seconds: float = Field(default=120.0)
     write_timeout_max_seconds: float = Field(default=480.0)

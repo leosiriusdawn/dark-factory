@@ -103,6 +103,9 @@ WORKER_TASK_NAME_PREFIX = 'dq-worker-'
 # SDK's APITimeoutError once its bounded attempts run out, rather than as
 # await_within's TimeoutError. Its MRO matches no other name here, so this
 # entry is what keeps that stall class's extended budget.
+#
+# 'EmbedderWidthUnverified' (task 6800, PRD D11): a Graphiti write refused
+# while the width guard's probe is unverified is retried, not dead-lettered.
 DEFAULT_TRANSIENT_ERROR_NAMES = frozenset({
     'TimeoutError',
     'ConnectionError',
@@ -110,6 +113,7 @@ DEFAULT_TRANSIENT_ERROR_NAMES = frozenset({
     'ServerDisconnectedError',
     'OperationalError',
     'APITimeoutError',
+    'EmbedderWidthUnverified',
 })
 
 # -- Schema ------------------------------------------------------------------

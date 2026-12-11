@@ -222,6 +222,7 @@ queue:
     - ServerDisconnectedError
     - OperationalError
     - APITimeoutError
+    - EmbedderWidthUnverified
 
 # ── Project isolation (task 1143) ────────────────────────────────────────────
 # The reconciliation harness hard-binds project_root per project_id via a
