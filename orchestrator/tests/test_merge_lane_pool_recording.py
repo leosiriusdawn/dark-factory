@@ -63,6 +63,7 @@ _GIT = GitConfig(
 _FIRST_SUBMITTED = 1000.0
 _SHARED = ''.join(f'line{i}\n' for i in range(1, 21))
 
+_RANK = {'pinned': 0, 'critical': 1, 'high': 2, 'medium': 3, 'low': 4}
 _NEW_QUEUED_KEYS = ('request_id', 'lane', 'tier', 'pinned', 'head_sha', 'first_enqueued_at')
 _NEW_DEQUEUED_KEYS = (
     'request_id', 'lane', 'tier', 'pinned', 'waiting', 'waiting_dropped',
@@ -356,6 +357,7 @@ class TestWaitingSetAtThePick:
             'request_id': left.request_id, 'task_id': 'wb', 'lane': 'normal',
             'tier': 'medium', 'pinned': False, 'first_enqueued_at': _FIRST_SUBMITTED,
             'reserved': False, 'in_graph': True,
+            'rank': _RANK['medium'], 'age_secs': pytest.approx(time.time() - _FIRST_SUBMITTED, abs=600),
         }
         assert by_task['wx']['tier'] is None
         assert first['in_graph'] and all(w['in_graph'] for w in first['waiting'])
@@ -489,3 +491,121 @@ class TestTheLaneReadsThePoolOrder:
         assert suffix == chain == self._PRIORITY
         assert entries == self._queued(self._PRIORITY)
         assert head == 'pl-high'
+
+
+class TestThePickTakesThePoolOrderAndRecordsTheStanding:
+    """Under ``merge_pool.order: priority`` the merger takes the best-standing
+    request, and each ``merge_dequeued`` row says where the pick and every
+    waiting request stood: ``rank`` and ``age_secs``."""
+
+    _PRIORITY = MergePoolConfig(order='priority')
+
+    @staticmethod
+    async def _buffered(lane: MergeLane, count: int) -> None:
+        await poll_responsive(
+            lambda: len(lane.unfrozen_suffix()) == count,
+            timeout=REAL_GIT_MERGE_RESULT_TIMEOUT, label=f'{count} buffered',
+        )
+
+    async def _lows(self, scene: _Scene, *task_ids: str) -> list[MergeRequest]:
+        reqs = []
+        for n, tid in enumerate(task_ids):
+            req = await scene.request(tid)
+            req.merge_first_enqueued_at = _FIRST_SUBMITTED + n
+            reqs.append(req)
+        return reqs
+
+    async def test_row_1_the_high_tier_is_picked_ahead_of_older_low_tiers(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _Scene(tmp_path)
+        lows = await self._lows(scene, 'r1-a', 'r1-b', 'r1-c')
+        high = await scene.request('r1-high')
+        high.merge_first_enqueued_at = _FIRST_SUBMITTED + 100
+        table = {req.task_id: TaskPriority(tier='low') for req in lows}
+        table['r1-high'] = TaskPriority(tier='high')
+        priority = _lookup(table)
+        lane = scene.lane(FakeVerifier(), priority, merge_pool=self._PRIORITY)
+        lane.halt_admission('task 9935: hold the pool until all four wait')
+
+        async with running_lane(lane):
+            for req in (*lows, high):
+                await scene.submit(req, priority)
+            await self._buffered(lane, 4)
+            lane.resume_admission()
+            outcomes = await _outcomes([*lows, high])
+
+        assert {o.status for o in outcomes.values()} == {'done'}
+        first_task, first = scene.rows('merge_dequeued')[0]
+        assert first_task == 'r1-high'
+        assert [w['task_id'] for w in first['waiting']] == ['r1-a', 'r1-b', 'r1-c']
+        assert first['rank'] == _RANK['high']
+        assert [w['rank'] for w in first['waiting']] == [_RANK['low']] * 3
+        picked = (first['rank'], -first['age_secs'])
+        for waiting in first['waiting']:
+            assert 'base_rank' not in waiting
+            assert picked <= (waiting['rank'], -waiting['age_secs']), waiting
+
+    async def test_row_2_a_pin_arriving_mid_verify_waits_for_the_verify_it_does_not_cancel(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _Scene(tmp_path)
+        low = await scene.request('r2-low')
+        pinned = await scene.request('r2-pin')
+        priority = _lookup({
+            'r2-low': TaskPriority(tier='low'),
+            'r2-pin': TaskPriority(tier='pinned', pinned=True, base_tier='low', pin_order=1),
+        })
+        release, entered = asyncio.Event(), asyncio.Event()
+        verifier = FakeVerifier(scripts={'r2-low': VerifyScript(
+            result=passes().result, release=release, entered=entered,
+        )})
+
+        async with running_lane(scene.lane(verifier, priority, merge_pool=self._PRIORITY)):
+            try:
+                await scene.submit(low, priority)
+                await wait_responsive(entered.wait(), label='r2-low verify entry')
+                await scene.submit(pinned, priority)
+                await poll_responsive(
+                    lambda: any(t == 'r2-pin' for t, _ in scene.rows('merge_queued')),
+                    timeout=REAL_GIT_MERGE_RESULT_TIMEOUT, label='the pin queued',
+                )
+            finally:
+                release.set()
+            outcomes = await _outcomes([low, pinned])
+
+        assert {t: o.status for t, o in outcomes.items()} == {'r2-low': 'done', 'r2-pin': 'done'}
+        assert verifier.verified.count('r2-low') == 1, 'the held verify was never re-run'
+        assert [t for t, _ in scene.rows('merge_dequeued')] == ['r2-low', 'r2-pin']
+
+    async def test_row_21_a_pin_is_honoured_before_the_schedulers_first_tick(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _Scene(tmp_path)
+        lows = await self._lows(scene, 'r21-a', 'r21-b', 'r21-c')
+        pinned = await scene.request('r21-pin')
+        pinned.merge_first_enqueued_at = _FIRST_SUBMITTED + 100
+        overrides = OverrideStore(tmp_path / 'overrides.db')
+        overrides.set_override(str(scene.config.project_root), 'r21-pin', pinned=True)
+        snapshot_path = tmp_path / 'scheduler_state.json'
+        snapshot = SchedulerStateSnapshot(effective_priorities=dict.fromkeys(
+            ('r21-a', 'r21-b', 'r21-c', 'r21-pin'), 'low',
+        ))
+        snapshot_path.write_text(json.dumps(snapshot.to_json()))
+        scheduler = Scheduler(
+            scene.config, override_store=overrides, state_snapshot_path=snapshot_path,
+        )
+        lane = scene.lane(FakeVerifier(), scheduler.task_priority, merge_pool=self._PRIORITY)
+        lane.halt_admission('task 9935: hold the pool until all four wait')
+        for req in (*lows, pinned):
+            await scene.submit(req, scheduler.task_priority)
+
+        async with running_lane(lane):
+            await self._buffered(lane, 4)
+            lane.resume_admission()
+            outcomes = await _outcomes([*lows, pinned])
+
+        assert {o.status for o in outcomes.values()} == {'done'}
+        first_task, first = scene.rows('merge_dequeued')[0]
+        assert first_task == 'r21-pin'
+        assert (first['tier'], first['rank']) == ('pinned', _RANK['pinned'])
