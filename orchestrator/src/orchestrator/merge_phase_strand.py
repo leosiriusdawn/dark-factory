@@ -1,12 +1,13 @@
 """Recover a live workflow stranded in the merge phase before it enqueued (task 4589).
 
-A strand is a live workflow that has held the scheduler's pre-enqueue
-merge-phase stamp past ``merge_phase_strand.threshold_secs`` while no
-merge-lane request or train and no pinning escalation holds the task.  Its
+A strand is a live, ``in-progress`` workflow that has held the scheduler's
+pre-enqueue merge-phase stamp past ``merge_phase_strand.threshold_secs`` while
+no merge-lane request or train and no pinning escalation holds the task.  Its
 heartbeat is fresh, so no liveness sweep sees it.  The stamp's age starts no
 earlier than the last usage-pause resume or the task's latest escalation
 resolution.  A first strand is restarted; a repeat is parked behind a pinning
-L1.  The operator's view: OPERATIONS.md § "A merge phase stranded before
+L1.  No pass runs while ``pre_merge_reverify`` puts a task-role verify inside
+the window.  The operator's view: OPERATIONS.md § "A merge phase stranded before
 enqueue (`merge_phase_stranded`, task 4589)".
 """
 
@@ -19,6 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 
+from escalation.action_effects import effect_for
 from escalation.categories import EscalationCategory
 from escalation.models import Escalation, EvidenceEntry
 from shared.task_deferral import parse_utc_timestamp
@@ -37,23 +39,24 @@ _ABSENT_OWNERS = (
 )
 
 
-class StrandRecovery(enum.Enum):
-    """What the sweep does to a strand: the status it writes and the teardown action that writes it."""
+class StrandRecovery(enum.StrEnum):
+    """What the sweep does to a strand: the escalation-resolution action its teardown runs."""
 
-    RESTART = (TaskStatus.PENDING, 'restart')
-    PARK = (TaskStatus.BLOCKED, 'park')
+    RESTART = 'restart'
+    PARK = 'park'
 
     @property
     def target_status(self) -> TaskStatus:
-        return self.value[0]
-
-    @property
-    def action(self) -> str:
-        return self.value[1]
+        """The status Table B (``escalation/src/escalation/action_effects.py``) maps this action to."""
+        effect = effect_for(self.value, _FILINGS[self].level, EscalationCategory.MERGE_PHASE_STRANDED)
+        if effect is None or effect.target_status is None:
+            raise LookupError(f'Table B maps no task status to the {self.value!r} action')
+        return TaskStatus(effect.target_status)
 
 
 class StrandHolder(enum.StrEnum):
     NO_WORKFLOW = 'no_workflow'
+    NOT_IN_PROGRESS = 'not_in_progress'
     MERGE_LANE = 'merge_lane'
     ESCALATION = 'escalation'
     NONE = 'none'
@@ -82,6 +85,7 @@ class StrandEscalations(Protocol):
 
 
 RecoverStrand = Callable[[str, StrandRecovery, str], Awaitable[None]]
+TaskStatusOf = Callable[[str], Awaitable[str | None]]
 
 
 @dataclass(frozen=True)
@@ -89,6 +93,7 @@ class StrandSources:
     """The collaborators one pass reads and acts through."""
 
     stamps: PreEnqueueStamps
+    status_of: TaskStatusOf
     lane_held: Callable[[], frozenset[str]]
     workflows: LiveWorkflows
     escalations: StrandEscalations | None
@@ -106,11 +111,15 @@ _NOTHING_SWEPT = StrandPassReport(holders={}, recovered={})
 
 @dataclass(frozen=True)
 class _History:
-    """The three facts one read of a task's escalation history, archive included, yields."""
+    """The two facts one read of a task's escalation history, archive included, yields."""
 
-    pending: tuple[Escalation, ...]
     latest_resolution: datetime | None
     stranded_before: bool
+
+    def resolved_within(self, threshold_secs: float, now: datetime) -> bool:
+        """A resolution younger than the threshold: its workflow may not have re-stamped yet."""
+        resolved = self.latest_resolution
+        return resolved is not None and (now - resolved).total_seconds() < threshold_secs
 
 
 @dataclass(frozen=True)
@@ -144,7 +153,9 @@ class MergePhaseStrandSweep:
     """Each pass restarts, or on a repeat parks, every unowned live workflow stranded before enqueue.
 
     The instance keeps only its fleet-pause floor; the strand count is the
-    task's escalation history.
+    task's escalation history.  A pass does nothing while *reverify_in_window*
+    holds: ``pre_merge_reverify`` puts a full task-role verify inside the
+    window, which the threshold's measured basis excludes.
     """
 
     def __init__(self) -> None:
@@ -154,12 +165,13 @@ class MergePhaseStrandSweep:
         self,
         *,
         settings: MergePhaseStrandConfig,
+        reverify_in_window: bool,
         fleet_paused: bool,
         now: datetime,
         sources: StrandSources,
     ) -> StrandPassReport:
         running = self._pause_floor.observe(paused=fleet_paused, now=now)
-        if not settings.enabled or not running:
+        if not settings.enabled or reverify_in_window or not running:
             return _NOTHING_SWEPT
         candidates = sorted(self._stranded_ages(sources.stamps, settings, now))
         escalations = sources.escalations
@@ -170,10 +182,11 @@ class MergePhaseStrandSweep:
         holders: dict[str, StrandHolder] = {}
         recovered: dict[str, StrandRecovery] = {}
         for task_id in candidates:
+            status = await sources.status_of(task_id)
             age = self._stranded_ages(sources.stamps, settings, now).get(task_id)
             if age is None:
                 continue
-            holder, recovery = _judge(task_id, sources, escalations, settings.threshold_secs, now)
+            holder, recovery = _judge(task_id, status, sources, escalations, settings.threshold_secs, now)
             holders[task_id] = holder
             strand = None if recovery is None else _Strand(task_id, age, recovery)
             if strand is not None and await _recover(strand, escalations, sources.recover, settings, now):
@@ -181,7 +194,7 @@ class MergePhaseStrandSweep:
         logger.info(
             'Merge-phase strand sweep: holders %s; recovered %s',
             {tid: str(holder) for tid, holder in holders.items()},
-            {tid: recovery.action for tid, recovery in recovered.items()},
+            {tid: recovery.value for tid, recovery in recovered.items()},
         )
         return StrandPassReport(holders=holders, recovered=recovered)
 
@@ -199,34 +212,51 @@ class MergePhaseStrandSweep:
 
 
 def _judge(
-    task_id: str, sources: StrandSources, escalations: StrandEscalations, threshold_secs: float, now: datetime,
+    task_id: str, status: str | None, sources: StrandSources, escalations: StrandEscalations,
+    threshold_secs: float, now: datetime,
 ) -> tuple[StrandHolder, StrandRecovery | None]:
+    """Synchronous after the task's status read, so nothing changes hands between the checks and the filing."""
     if not sources.workflows.is_workflow_active(task_id):
         return StrandHolder.NO_WORKFLOW, None
+    if status != TaskStatus.IN_PROGRESS:
+        return StrandHolder.NOT_IN_PROGRESS, None
     if task_id in sources.lane_held():
         return StrandHolder.MERGE_LANE, None
+    recovery = _recovery_unless_escalation_holds(escalations, task_id, threshold_secs, now)
+    return (StrandHolder.ESCALATION, None) if recovery is None else (StrandHolder.NONE, recovery)
+
+
+def _recovery_unless_escalation_holds(
+    escalations: StrandEscalations, task_id: str, threshold_secs: float, now: datetime,
+) -> StrandRecovery | None:
+    """``None`` when a pinning open record, a recent resolution or an unreadable history holds the task.
+
+    The open records are read first, from the queue root alone, so a task an
+    in-slot wait pins never pays the archive scan the full history costs.
+    """
+    pending = _read_records(escalations, task_id, status='pending')
+    if pending is None or records_pin_recovery(task_id, pending, live_claimant=True):
+        return None
     history = _read_history(escalations, task_id)
-    if history is None or _escalation_holds(task_id, history, threshold_secs, now):
-        return StrandHolder.ESCALATION, None
-    return StrandHolder.NONE, StrandRecovery.PARK if history.stranded_before else StrandRecovery.RESTART
+    if history is None or history.resolved_within(threshold_secs, now):
+        return None
+    return StrandRecovery.PARK if history.stranded_before else StrandRecovery.RESTART
 
 
-def _escalation_holds(task_id: str, history: _History, threshold_secs: float, now: datetime) -> bool:
-    """A pinning open record, or a resolution younger than the threshold: its workflow may not have re-stamped yet."""
-    if records_pin_recovery(task_id, history.pending, live_claimant=True):
-        return True
-    resolved = history.latest_resolution
-    return resolved is not None and (now - resolved).total_seconds() < threshold_secs
-
-
-def _read_history(escalations: StrandEscalations, task_id: str) -> _History | None:
-    """``None`` (which holds the task) when the history cannot be read or a resolution time cannot be parsed."""
+def _read_records(escalations: StrandEscalations, task_id: str, *, status: str | None) -> list[Escalation] | None:
     try:
-        records = escalations.get_by_task(task_id, status=None)
+        return escalations.get_by_task(task_id, status=status)
     except Exception:
         logger.warning(
             'Merge-phase strand sweep: escalations of %s unreadable — treating it as held', task_id, exc_info=True,
         )
+        return None
+
+
+def _read_history(escalations: StrandEscalations, task_id: str) -> _History | None:
+    """``None`` (which holds the task) when the history cannot be read or a resolution time cannot be parsed."""
+    records = _read_records(escalations, task_id, status=None)
+    if records is None:
         return None
     try:
         resolutions = [parse_utc_timestamp(r.resolved_at) for r in records if r.resolved_at is not None]
@@ -237,7 +267,6 @@ def _read_history(escalations: StrandEscalations, task_id: str) -> _History | No
         )
         return None
     return _History(
-        pending=tuple(r for r in records if r.status == 'pending'),
         latest_resolution=max(resolutions, default=None),
         stranded_before=any(r.agent_role == MERGE_PHASE_STRAND_ROLE for r in records),
     )
@@ -251,7 +280,7 @@ async def _recover(
     now: datetime,
 ) -> bool:
     """File the record first, then act: an unrecorded restart would lose the one-restart bound."""
-    action, task_id = strand.recovery.action, strand.task_id
+    action, task_id = strand.recovery.value, strand.task_id
     try:
         escalation_id = escalations.submit(
             _escalation(escalations.make_id(task_id), strand, settings.threshold_secs, now),
@@ -288,7 +317,7 @@ def _escalation(escalation_id: str, strand: _Strand, threshold_secs: float, now:
         suggested_action=filing.suggested_action,
         summary=(
             f'Merge phase of {strand.task_id} stranded before enqueue for {strand.age:.0f}s: '
-            f'{strand.recovery.action}'
+            f'{strand.recovery.value}'
         ),
         detail='\n'.join((
             f'A live workflow held the pre-enqueue merge-phase stamp for {strand.age:.0f}s '

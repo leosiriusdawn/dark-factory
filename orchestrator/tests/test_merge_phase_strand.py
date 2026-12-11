@@ -1,7 +1,8 @@
 """Recovery of a live workflow stranded in the merge phase before it enqueued (task 4589).
 
 Drives ``MergePhaseStrandSweep.run_pass`` against a real escalation queue, with
-the pre-enqueue stamps, the merge lane and the live workflows as plain fakes.
+the pre-enqueue stamps, the task statuses, the merge lane and the live
+workflows as plain fakes.
 ``recover`` is a recorder that also notes whether the record naming it was
 already in the queue, so filing before acting is observable.
 """
@@ -12,8 +13,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import cast
 
 import pytest
+from escalation.action_effects import effect_for
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.task_statuses import TaskStatus
@@ -66,23 +69,30 @@ class _Scene:
     stamps: _Stamps = field(default_factory=lambda: _Stamps({'42': _THRESHOLD + 1}))
     lane: set[str] = field(default_factory=set)
     workflows: _Workflows = field(default_factory=lambda: _Workflows({'42'}))
+    statuses: dict[str, str | None] = field(default_factory=dict)
     escalations: StrandEscalations | None = None
     recovered: list[_Recovered] = field(default_factory=list)
     on_recover: Callable[[str], None] | None = None
     sweep: MergePhaseStrandSweep = field(default_factory=MergePhaseStrandSweep)
 
     async def run(
-        self, *, now: datetime = _NOW, paused: bool = False,
+        self, *, now: datetime = _NOW, paused: bool = False, reverify_in_window: bool = False,
         settings: MergePhaseStrandConfig = _SETTINGS,
     ) -> StrandPassReport:
         sources = StrandSources(
             stamps=self.stamps,
+            status_of=self._status_of,
             lane_held=lambda: frozenset(self.lane),
             workflows=self.workflows,
             escalations=self.escalations,
             recover=self._recover,
         )
-        return await self.sweep.run_pass(settings=settings, fleet_paused=paused, now=now, sources=sources)
+        return await self.sweep.run_pass(
+            settings=settings, reverify_in_window=reverify_in_window, fleet_paused=paused, now=now, sources=sources,
+        )
+
+    async def _status_of(self, task_id: str) -> str | None:
+        return self.statuses.get(task_id, 'in-progress')
 
     async def _recover(self, task_id: str, recovery: StrandRecovery, escalation_id: str) -> None:
         self.recovered.append(
@@ -148,6 +158,13 @@ class TestNothingToRecover:
         assert scene.recovered == []
         assert scene.records() == []
 
+    async def test_a_reverify_in_the_window_does_nothing(self, scene: _Scene):
+        report = await scene.run(reverify_in_window=True)
+
+        assert report == StrandPassReport(holders={}, recovered={})
+        assert scene.recovered == []
+        assert scene.records() == []
+
 
 @pytest.mark.asyncio
 class TestFirstStrand:
@@ -185,6 +202,16 @@ class TestOwnedTasksAreHeld:
         assert scene.recovered == []
         assert scene.records() == []
 
+    @pytest.mark.parametrize('status', ['deferred', 'blocked', None])
+    async def test_a_status_other_than_in_progress_holds_it(self, scene: _Scene, status: str | None):
+        scene.statuses['42'] = status
+
+        report = await scene.run()
+
+        assert report.holders == {'42': StrandHolder.NOT_IN_PROGRESS}
+        assert scene.recovered == []
+        assert scene.records() == []
+
     async def test_a_pending_blocking_l0_holds_it(self, scene: _Scene):
         _file(scene.queue, severity='blocking', level=0)
 
@@ -193,6 +220,15 @@ class TestOwnedTasksAreHeld:
         assert report.holders == {'42': StrandHolder.ESCALATION}
         assert scene.recovered == []
         assert [r.agent_role for r in scene.records()] == ['implementer']
+
+    async def test_a_pinning_open_record_is_found_without_reading_the_archive(self, tmp_path: Path):
+        scene = _scene_over(_ReadRecordingQueue(tmp_path / 'esc'))
+        _file(scene.queue, severity='blocking', level=0)
+
+        report = await scene.run()
+
+        assert report.holders == {'42': StrandHolder.ESCALATION}
+        assert cast(_ReadRecordingQueue, scene.queue).statuses_read == ['pending']
 
     async def test_a_pending_info_record_does_not_hold_it(self, scene: _Scene):
         _file(scene.queue, severity='info', level=0)
@@ -265,6 +301,18 @@ class _GarbledHistory:
 
     def submit(self, escalation: Escalation) -> str:
         return self._queue.submit(escalation)
+
+
+class _ReadRecordingQueue(EscalationQueue):
+    """The real queue, recording the status filter of every history read."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(path)
+        self.statuses_read: list[str | None] = []
+
+    def get_by_task(self, task_id: str, status: str | None = None, *args, **kwargs) -> list[Escalation]:
+        self.statuses_read.append(status)
+        return super().get_by_task(task_id, status, *args, **kwargs)
 
 
 class _UnreadableQueue(EscalationQueue):
@@ -349,12 +397,32 @@ class TestEachCandidateIsJudgedAtItsOwnTurn:
         assert report.recovered == {'A': StrandRecovery.RESTART}
         assert report.holders['B'] is StrandHolder.MERGE_LANE
 
+    @pytest.mark.parametrize('b_stamp', [None, _THRESHOLD - 1], ids=['cleared', 're-stamped'])
+    async def test_a_stamp_cleared_or_renewed_during_an_earlier_recovery_drops_the_later_task(
+        self, scene: _Scene, b_stamp: float | None,
+    ):
+        scene.stamps.ages = {'A': _THRESHOLD + 1, 'B': _THRESHOLD + 1}
+        scene.workflows.live.update({'A', 'B'})
+
+        def renew_b(task_id: str) -> None:
+            del scene.stamps.ages['B']
+            if b_stamp is not None:
+                scene.stamps.ages['B'] = b_stamp
+
+        scene.on_recover = renew_b
+
+        report = await scene.run()
+
+        assert [r.task_id for r in scene.recovered] == ['A']
+        assert report.recovered == {'A': StrandRecovery.RESTART}
+        assert 'B' not in report.holders
+
 
 class TestStrandRecovery:
-    def test_restart_re_pends(self):
-        assert StrandRecovery.RESTART.target_status is TaskStatus.PENDING
-        assert StrandRecovery.RESTART.action == 'restart'
+    @pytest.mark.parametrize(('recovery', 'level'), [(StrandRecovery.RESTART, 0), (StrandRecovery.PARK, 1)])
+    def test_its_status_is_table_bs(self, recovery: StrandRecovery, level: int):
+        effect = effect_for(recovery.value, level, 'merge_phase_stranded')
 
-    def test_park_blocks(self):
-        assert StrandRecovery.PARK.target_status is TaskStatus.BLOCKED
-        assert StrandRecovery.PARK.action == 'park'
+        assert effect is not None
+        assert recovery.target_status == effect.target_status
+        assert isinstance(recovery.target_status, TaskStatus)

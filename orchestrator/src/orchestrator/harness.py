@@ -2918,7 +2918,7 @@ class Harness:
             slots=self._held_workflow_slots,
             event_store=lambda: self.event_store,
             queue=lambda: self._escalation_queue,
-            fleet_paused=lambda: self.usage_gate is not None and self.usage_gate.is_paused,
+            fleet_paused=self._fleet_usage_paused,
             settings=lambda: self.config.progress_age,
             clock=clock,
         )
@@ -3061,10 +3061,12 @@ class Harness:
         try:
             await self._merge_phase_strand_sweep.run_pass(
                 settings=self.config.merge_phase_strand,
-                fleet_paused=self.usage_gate is not None and self.usage_gate.is_paused,
+                reverify_in_window=self.config.pre_merge_reverify,
+                fleet_paused=self._fleet_usage_paused(),
                 now=datetime.now(UTC),
                 sources=StrandSources(
                     stamps=self.scheduler,
+                    status_of=self.scheduler.get_status,
                     lane_held=self._merge_lane_held_task_ids,
                     workflows=self,
                     escalations=self._escalation_queue,
@@ -3073,6 +3075,9 @@ class Harness:
             )
         except Exception:
             logger.warning('Merge-phase strand sweep failed', exc_info=True)
+
+    def _fleet_usage_paused(self) -> bool:
+        return self.usage_gate is not None and self.usage_gate.is_paused
 
     def _merge_lane_held_task_ids(self) -> frozenset[str]:
         """Every task a merge request or a train in the merge lane holds."""
@@ -3084,7 +3089,7 @@ class Harness:
     async def _recover_merge_phase_strand(self, task_id: str, recovery: StrandRecovery, escalation_id: str) -> None:
         """Route a strand's restart or park through the status-precedes-kill teardown."""
         await self._action_teardown_and_set_status(
-            task_id, recovery.target_status, recovery.action, escalation_id=escalation_id,
+            task_id, recovery.target_status, recovery.value, escalation_id=escalation_id,
         )
 
     async def _run_stale_service_restart_pass(self) -> None:
