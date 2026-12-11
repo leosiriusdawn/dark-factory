@@ -46,6 +46,7 @@ from fused_memory.services import memory_metadata_policy, memory_service
 from fused_memory.services.memory_reads import StoreInventory
 from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.plan_route import PlanRouteSnapshot, PlanRouteStateName
+from fused_memory.services.planned_episode_registry import PlannedEpisodeRegistry
 from fused_memory.services.queued_writes import (
     QueueCallback,
     QueuedEpisodeWrite,
@@ -5494,7 +5495,7 @@ class TestSearchIncludePlannedPassthrough:
         """Both stores hold one planned-only hit: a Graphiti edge and a Mem0 memory."""
         from _fm_helpers import MockEdge
 
-        registry = MagicMock()
+        registry = MagicMock(spec=PlannedEpisodeRegistry)
         registry.get_planned_uuids = AsyncMock(return_value={'plan-ep-1'})
         service.planned_episode_registry = registry
         injected_backends(service).graphiti.search = AsyncMock(return_value=[

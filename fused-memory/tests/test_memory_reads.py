@@ -5,7 +5,11 @@ directly built MemoryReads, with the same non-default arguments, over
 identically seeded doubles, and require the same answer. Every seeded store
 read answers from its own name and the arguments it received, and the
 answers of different delegated reads are pairwise distinct. So a delegate
-that forwards to the wrong reader method, or drops an argument, fails.
+that forwards to the wrong reader method, or drops an argument a seeded
+answer depends on, fails. One presence read is past the retention window, so
+a dropped ``now`` reads ``missing`` where the reader reads ``expired``.
+store_inventory's ``timeout_seconds`` is the one argument no seeded answer
+depends on: the doubles answer at once.
 search is compared on its results and on the rows two real write journals
 record; the tombstone and presence reads over one real ledger and one real
 recon journal.
@@ -14,7 +18,7 @@ recon journal.
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -33,6 +37,7 @@ from fused_memory.models.reconciliation import (
 )
 from fused_memory.recon_state.journal import ReconciliationJournal
 from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
+from fused_memory.recon_state.recon_pool_map import CYCLE_SUMMARY_TTL_DAYS
 from fused_memory.reconciliation.mem0_tombstone import record_mem0_deletion_tombstones
 from fused_memory.services.memory_reads import SearchResults
 from fused_memory.services.planned_episode_registry import PlannedEpisodeRegistry
@@ -248,6 +253,13 @@ class TestReconReadsComeFromTheConstructorStores:
         await _seed_tombstone(service)
         await _seed_presence(ledger, journal)
         now = datetime.now(UTC)
+        after_retention = now + timedelta(days=CYCLE_SUMMARY_TTL_DAYS + 1)
+        presence_reads = (
+            ('run-present', now),
+            ('run-lost-write', now),
+            ('run-never-seen', now),
+            ('run-lost-write', after_retention),
+        )
 
         answers = []
         for path in (service, reads):
@@ -257,8 +269,8 @@ class TestReconReadsComeFromTheConstructorStores:
                 'tombstone': await path.get_mem0_deletion_tombstone(_PROJECT, _TOMBSTONED),
                 'listing': await path.find_mem0_deletion_tombstones(_PROJECT, _TOMBSTONED[:8]),
                 'presence': [
-                    await path.get_cycle_summary_presence(_PROJECT, run_id, _STAGE, now=now)
-                    for run_id in ('run-present', 'run-lost-write', 'run-never-seen')
+                    await path.get_cycle_summary_presence(_PROJECT, run_id, _STAGE, now=at)
+                    for run_id, at in presence_reads
                 ],
                 'miss_report': await resolver.miss_report(_PROJECT, _TOMBSTONED[:8], resolution),
             })
@@ -267,5 +279,5 @@ class TestReconReadsComeFromTheConstructorStores:
         reader = answers[1]
         assert reader['tombstone']['deleter'] == 'stage1_cycle_summary_trim'
         assert [t['memory_id'] for t in reader['listing']] == [_TOMBSTONED]
-        assert [p['reason'] for p in reader['presence']] == ['present', 'missing', 'run_unknown']
+        assert [p['reason'] for p in reader['presence']] == ['present', 'missing', 'run_unknown', 'expired']
         assert [t['memory_id'] for t in reader['miss_report']['mem0_tombstone']] == [_TOMBSTONED]

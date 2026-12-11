@@ -17,6 +17,7 @@ from shared.uuid_prefix_guard import Candidate, Resolution, ResolverUnavailable
 
 from fused_memory.backends.graphiti_client import IncompleteEnumerationError
 from fused_memory.backends.mem0_client import ScrollPageBudgetExhausted
+from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 
 _PROJECT = 'reify'
 _FULL = 'bff81530-70e5-4ab6-939e-507299d1bcd2'
@@ -304,8 +305,8 @@ class TestMemoryServiceIdResolver:
         self, mock_config, build_memory_service,
     ):
         mem0, graphiti = FakeMem0({_FULL: _memory('x')}), FakeGraphiti()
-        ledger = AsyncMock()
-        ledger.mem0_tombstones_with_prefix = AsyncMock(return_value=[])
+        ledger = AsyncMock(spec=ReconLedgerStore)
+        ledger.mem0_tombstones_with_prefix.return_value = []
         service = build_memory_service(mock_config, graphiti=graphiti, mem0=mem0, recon_ledger=ledger)
         resolver = service.id_resolver()
 
