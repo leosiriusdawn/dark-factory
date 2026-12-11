@@ -221,12 +221,11 @@ class _StubRebaseGitOps:
 
 
 def _make_rebase_stubbed_worker(
-    git_ops: GitOps, *, clean: bool, merge_pool: MergePoolConfig | None = None,
+    git_ops: GitOps, *, clean: bool,
 ) -> tuple[SpeculativeMergeWorker, _StubRebaseGitOps]:
     """Return (worker, stub) with the rebase probe injected at the git_ops port."""
     stub = _StubRebaseGitOps(git_ops, clean=clean)
-    worker = SpeculativeMergeWorker(stub, asyncio.Queue(), merge_pool=merge_pool)  # type: ignore[arg-type]
-    return worker, stub
+    return SpeculativeMergeWorker(stub, asyncio.Queue()), stub  # type: ignore[arg-type]
 
 
 # ── Public observation surfaces ───────────────────────────────────────────────
@@ -1204,7 +1203,6 @@ class TestScenario3RealConflictCapped:
         git_repo: Path,
         config: OrchestratorConfig,
         git_ops: GitOps,
-        merge_pool: MergePoolConfig | None = None,
     ) -> tuple[SpeculativeMergeWorker, MergeRequest, str, _StubRebaseGitOps]:
         """Return (worker, conflicting_req, frozen_tip_sha, rebase_stub).
 
@@ -1220,9 +1218,7 @@ class TestScenario3RealConflictCapped:
             'line1\nCONFLICT-LINE2\nline3\n',
         )
 
-        worker, rebase_stub = _make_rebase_stubbed_worker(
-            git_ops, clean=False, merge_pool=merge_pool,
-        )
+        worker, rebase_stub = _make_rebase_stubbed_worker(git_ops, clean=False)
         _, main_sha_raw, _ = await _run(['git', 'rev-parse', 'main'], cwd=git_repo)
         main_sha = main_sha_raw.strip()
 
@@ -1290,17 +1286,17 @@ class TestScenario3RealConflictCapped:
         attempt rebase_onto_main, remove the req, and resolve it 'blocked' with
         NEEDS_REBASE_REASON_PREFIX.
         """
-        merge_pool = MergePoolConfig(bounce_cap=3)
+        cap = MergePoolConfig().bounce_cap
         worker, req, _, rebase_stub = await self._setup_conflict_worker(
-            git_repo, config, git_ops, merge_pool,
+            git_repo, config, git_ops,
         )
         branch = req.branch.bare_id
 
         # Pre-seed registry to the cap.
-        for _ in range(merge_pool.bounce_cap):
+        for _ in range(cap):
             intake = worker._intake
             intake.bounce_registry.record_bounce(branch)
-        assert intake.bounce_registry.count(branch) == merge_pool.bounce_cap
+        assert intake.bounce_registry.count(branch) == cap
 
         await intake.bounce_conflicting_suffix_items()
 

@@ -686,6 +686,12 @@ def drain_picks(scene: Scene) -> list[str]:
     return picks
 
 
+def pick(scene: Scene) -> MergeRequest:
+    picked = scene.intake.pop_next_pickable()
+    assert picked is not None
+    return picked
+
+
 LOW = TaskPriority(tier='low')
 HIGH_TIER = TaskPriority(tier='high')
 
@@ -767,7 +773,7 @@ async def test_a_pin_added_after_buffering_is_honoured_at_the_next_pick(tmp_path
     scene = pool_scene(tmp_path, table, MergePoolConfig(order='priority'))
     buffer_all(scene, *(aged(scene, tid, first) for tid, first in (('101', 100.0), ('102', 200.0), ('103', 300.0))))
 
-    assert scene.intake.pop_next_pickable().task_id == '101'  # type: ignore[union-attr]
+    assert pick(scene).task_id == '101'
 
     table.rows['103'] = TaskPriority(tier=PINNED, pin_order=0)
 
@@ -783,11 +789,11 @@ async def test_flipping_the_order_on_the_held_config_changes_the_next_pick(tmp_p
         for tid, first in (('101', 100.0), ('102', 200.0), ('103', 300.0), ('104', 400.0))
     ))
 
-    assert scene.intake.pop_next_pickable().task_id == '101'  # type: ignore[union-attr]
+    assert pick(scene).task_id == '101'
 
     settings.order = 'priority'
 
-    assert scene.intake.pop_next_pickable().task_id == '103'  # type: ignore[union-attr]
+    assert pick(scene).task_id == '103'
 
 
 async def test_take_buffered_searches_pool_order_and_restores_exactly(tmp_path: Path) -> None:

@@ -23,7 +23,7 @@ from orchestrator.merge_lane.pool_order import (
     order_pool,
     pick_next,
 )
-from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
+from orchestrator.merge_lane.types import MergeLaneName, MergeRequest, QueuedBranch
 from orchestrator.suffix_graph import EMPTY_SUFFIX_CONFLICT_GRAPH, SuffixConflictGraph
 from orchestrator.task_priority import PINNED, TaskPriority
 
@@ -32,7 +32,7 @@ HOUR = 3600.0
 
 
 def _request(
-    task_id: str, *, lane: str = 'normal', enqueued_at: float = NOW - 10.0,
+    task_id: str, *, lane: MergeLaneName = 'normal', enqueued_at: float = NOW - 10.0,
     first_enqueued_at: float | None = None, request_id: str | None = None,
 ) -> MergeRequest:
     root = Path('/nonexistent/pool-order')
@@ -48,7 +48,7 @@ def _request(
         enqueued_at=enqueued_at,
         merge_first_enqueued_at=first_enqueued_at,
         request_id=request_id or f'mr-{task_id}',
-        lane=lane,  # type: ignore[arg-type]
+        lane=lane,
     )
 
 

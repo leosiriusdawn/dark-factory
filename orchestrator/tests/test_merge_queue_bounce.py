@@ -953,13 +953,14 @@ class TestTheBounceCapIsMergePoolBounceCap:
     @pytest.mark.parametrize('order', ['arrival', 'priority'])
     async def test_the_bounce_past_the_cap_escalates_without_rebasing(
         self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, order: Literal['arrival', 'priority'],
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         req = _make_req('591', '591', config, git_repo)
         buffers = _lane_buffers(req)
         settings = MergePoolConfig(order=order, bounce_cap=2)
         tracker = _make_tracker(git_ops, lane_buffers=buffers, frozen_tip='cafe0002', settings=settings)
         rebase = AsyncMock(return_value=True)
-        git_ops.rebase_onto_main = rebase  # type: ignore[method-assign]
+        monkeypatch.setattr(git_ops, 'rebase_onto_main', rebase)
 
         for _ in range(2):
             await self._bounce(tracker, req)
@@ -976,13 +977,14 @@ class TestTheBounceCapIsMergePoolBounceCap:
 
     async def test_raising_the_held_cap_before_a_bounce_lets_it_rebase(
         self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         req = _make_req('591', '591', config, git_repo)
         buffers = _lane_buffers(req)
         settings = MergePoolConfig(bounce_cap=2)
         tracker = _make_tracker(git_ops, lane_buffers=buffers, frozen_tip='cafe0003', settings=settings)
         rebase = AsyncMock(return_value=True)
-        git_ops.rebase_onto_main = rebase  # type: ignore[method-assign]
+        monkeypatch.setattr(git_ops, 'rebase_onto_main', rebase)
         for _ in range(2):
             await self._bounce(tracker, req)
 
@@ -995,12 +997,13 @@ class TestTheBounceCapIsMergePoolBounceCap:
 
     async def test_the_default_cap_escalates_only_past_twenty(
         self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         req = _make_req('591', '591', config, git_repo)
         buffers = _lane_buffers(req)
         tracker = _make_tracker(git_ops, lane_buffers=buffers, frozen_tip='cafe0020')
         rebase = AsyncMock(return_value=True)
-        git_ops.rebase_onto_main = rebase  # type: ignore[method-assign]
+        monkeypatch.setattr(git_ops, 'rebase_onto_main', rebase)
 
         for _ in range(20):
             await self._bounce(tracker, req)
