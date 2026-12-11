@@ -351,8 +351,12 @@ class TestSettle:
         rig.coord.coordinator.notify_steward_l0(rig.l0(l0, production_mode='fresh_per_l0'))
         await wait_responsive(rig.agent.started.wait(), label='the shadow steward agent to start')
 
-        rig.queue.resolve(l0.id, 'production ruled')
-        rig.coord.coordinator.notify_steward_concluded(LINEAGE_ID, l0.id, StewardResolved('ruled'))
+        rig.queue.resolve(
+            l0.id, 'Auto-dismissed: re-escalated to level 1 — cap', dismiss=True, resolved_by='steward',
+        )
+        rig.coord.coordinator.notify_steward_concluded(
+            LINEAGE_ID, l0.id, StewardReescalatedL1(esc_id='esc-4242-99'),
+        )
         for _ in range(5):
             await asyncio.sleep(0)
         assert rig.cell_of(l0).state is _S.RUNNING
@@ -362,7 +366,7 @@ class TestSettle:
 
         cell = rig.cell_of(l0)
         assert cell.state is _S.SETTLED
-        assert cell.reference_kind is ReferenceKind.L0_RESOLVED
+        assert cell.reference_kind is ReferenceKind.L0_ESCALATED
 
     async def test_a_missed_notify_is_settled_by_the_sweep_from_the_record(self, rig):
         l0 = rig.file_l0()
