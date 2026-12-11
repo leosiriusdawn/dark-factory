@@ -22,6 +22,7 @@ from shared.testing_sandbox import fake_sandbox_probes, forbid_sandbox_probes
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.sandbox_dispatch import Backend
+from orchestrator.build_canon import session_bind_prefix
 from orchestrator.config import SandboxConfig
 
 
@@ -449,3 +450,42 @@ class TestDispatchFollowsSharedResolution:
         sandbox_dispatch.set_backend('auto')
 
         assert sandbox_dispatch.resolve_backend_or_refuse() == 'bwrap'
+
+
+_CANON = '/opt/reify-canon/ws'
+
+
+class TestCanonSessionBind:
+    """Task 10785 (PRD C8): a wrapped session sees the lane at CANON, bound before the sandbox helper."""
+
+    def test_the_bind_precedes_the_landlock_helper(self, monkeypatch, tmp_path):
+        fake_sandbox_probes(monkeypatch, landlock_ok=True, bwrap_ok=False)
+        sandbox_dispatch.set_backend('landlock')
+        inner = ['claude', '--print']
+
+        wrapped = sandbox_dispatch.wrap_command(inner, tmp_path, ['mod'], canon_root=_CANON)
+
+        assert wrapped == [
+            *session_bind_prefix(_CANON, tmp_path),
+            *landlock.build_landlock_command(inner, tmp_path, ['mod'], writable_extras=[]),
+        ]
+        assert not any('--die-with-parent' in token for token in wrapped)
+
+    def test_an_unset_root_wraps_exactly_as_before(self, monkeypatch, tmp_path):
+        fake_sandbox_probes(monkeypatch, landlock_ok=True, bwrap_ok=False)
+        sandbox_dispatch.set_backend('landlock')
+        inner = ['claude', '--print']
+
+        assert sandbox_dispatch.wrap_command(inner, tmp_path, ['mod'], canon_root='') == (
+            landlock.build_landlock_command(inner, tmp_path, ['mod'], writable_extras=[])
+        )
+
+    @pytest.mark.parametrize(
+        ('preferred', 'landlock_ok'), [('none', True), ('auto', False)], ids=['none', 'unavailable'],
+    )
+    def test_an_unwrapped_launch_gets_no_bind(self, monkeypatch, tmp_path, preferred, landlock_ok):
+        fake_sandbox_probes(monkeypatch, landlock_ok=landlock_ok, bwrap_ok=False)
+        sandbox_dispatch.set_backend(preferred)
+        inner = ['claude', '--print']
+
+        assert sandbox_dispatch.wrap_command(inner, tmp_path, ['mod'], canon_root=_CANON) == inner
