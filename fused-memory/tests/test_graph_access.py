@@ -108,6 +108,22 @@ class TestBudgetedGraphForwardsTheRawCallShape:
             await getattr(_budgeted(raw), method)('C', op='x')
 
     @pytest.mark.asyncio
+    async def test_a_server_timeout_reaches_the_raw_read_as_its_timeout(self):
+        raw = MagicMock()
+        raw.ro_query = AsyncMock()
+
+        await _budgeted(raw).ro_query('C', {'k': 1}, op='x', server_timeout_ms=5000)
+
+        raw.ro_query.assert_awaited_once_with('C', {'k': 1}, timeout=5000)
+
+    @pytest.mark.asyncio
+    async def test_a_server_timeout_read_is_still_client_budgeted(self):
+        with pytest.raises(TimeoutError) as raised:
+            await _guarded(_budgeted(HangingRawGraph()).ro_query('C', {'k': 1}, op='x', server_timeout_ms=5000))
+
+        assert str(raised.value) == f'Graphiti x timed out after {_READ_S}s'
+
+    @pytest.mark.asyncio
     async def test_ro_query_compact_issues_the_compact_read_command_verbatim(self):
         raw = MagicMock()
         reply = [['header'], [[1, 'row']], ['stats']]
