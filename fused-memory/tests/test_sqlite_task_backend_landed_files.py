@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 from _out_of_band_task_writes import write_task_out_of_band
-from _task_store_shapes import full_store, store_held_at_v3, task_row
+from _task_store_shapes import store_before_landed_files, store_held_at_v3, task_row
 from shared.project_layout import tasks_db
 
 from fused_memory.backends.landed_files_index import (
@@ -126,7 +126,7 @@ class TestSchemaLadder:
     @pytest.mark.asyncio
     async def test_a_v7_store_opens_to_v8_with_its_rows_intact(self, tmp_path):
         db_path = tasks_db(_root(tmp_path))
-        full_store(db_path, user_version=7, rows=[task_row(1)])
+        store_before_landed_files(db_path, user_version=7, rows=[task_row(1)])
 
         async with _backend(tmp_path) as backend:
             tasks = await backend.get_tasks(project_root=_root(tmp_path))

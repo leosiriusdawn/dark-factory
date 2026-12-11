@@ -18,6 +18,7 @@ from shared.task_store_schema import TASK_STORE_DDL
 from fused_memory.middleware.candidate_key import compute_candidate_key
 
 CREATED_AT_COLUMNS = ('created_at', 'created_at_source')
+LANDED_FILES_TABLES = ('task_landed_files', 'task_landings')
 
 
 def full_store(
@@ -37,11 +38,22 @@ def full_store(
         conn.commit()
 
 
+def store_before_landed_files(
+    db_path: Path, *, user_version: int, rows: Sequence[Mapping[str, object]] = ()
+) -> None:
+    """The real store shape minus the v8 landed-files tables, holding *rows*, stamped *user_version*."""
+    full_store(db_path, user_version=user_version, rows=rows)
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        for table in LANDED_FILES_TABLES:
+            conn.execute(f'DROP TABLE {table}')
+        conn.commit()
+
+
 def store_without_created_at(
     db_path: Path, *, user_version: int, rows: Sequence[Mapping[str, object]] = ()
 ) -> None:
-    """The real store shape minus the v6 created_at pair, holding *rows*, stamped *user_version*."""
-    full_store(db_path, user_version=user_version, rows=rows)
+    """The v7 store shape minus the v6 created_at pair, holding *rows*, stamped *user_version*."""
+    store_before_landed_files(db_path, user_version=user_version, rows=rows)
     with contextlib.closing(sqlite3.connect(db_path)) as conn:
         for column in CREATED_AT_COLUMNS:
             conn.execute(f'ALTER TABLE tasks DROP COLUMN {column}')

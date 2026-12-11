@@ -11049,8 +11049,9 @@ def create_mcp_server(
             landed_at, matched_paths and score, best first; ``omitted`` counts the
             ranked tasks past ``limit``. ``indexed_through`` null means nothing was
             ever recorded, and ``unindexed_merged_tasks`` counts merged done tasks
-            with no rows yet; both differ from "nothing landed on these files", so
-            show them. Invalid input answers a ValidationError before any read.
+            whose completion's merge has no recorded landing (a merge that changed
+            no file is a recorded landing with no path rows); both differ from
+            "nothing landed on these files", so show them. Invalid input answers a ValidationError before any read.
         """
         agent_id, session_id = _resolve_identity(None, None, ctx)
         try:
