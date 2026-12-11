@@ -81,7 +81,7 @@ class Readout:
     overtakes_clear: int = 0
 
 
-def _rank(value: object) -> int | None:
+def _strict_int(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
@@ -94,7 +94,7 @@ def _age(value: object) -> float | None:
 def _standing(entry: object) -> Standing | None:
     if not isinstance(entry, Mapping):
         return None
-    rank, age = _rank(entry.get('rank')), _age(entry.get('age_secs'))
+    rank, age = _strict_int(entry.get('rank')), _age(entry.get('age_secs'))
     if rank is None or age is None:
         return None
     return Standing(
@@ -140,7 +140,7 @@ def parse_pick(payload: Mapping[str, object]) -> Pick | None:
 
 
 def _waiting_dropped(payload: Mapping[str, object]) -> int:
-    return _rank(payload.get('waiting_dropped')) or 0
+    return _strict_int(payload.get('waiting_dropped')) or 0
 
 
 def position(pick: Pick) -> int:
