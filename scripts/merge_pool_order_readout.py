@@ -18,6 +18,7 @@ import math
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from enum import Enum
 from datetime import datetime
 
 NO_PICK_RECORDS = 'no pick records yet'
@@ -147,9 +148,35 @@ def higher_ranked_waited(pick: Pick) -> bool:
     )
 
 
+class Overtake(Enum):
+    """How a candidate placed ahead of the picked request relates to it, in precedence order."""
+
+    CONFLICT = 'a recorded confirmed textual conflict'
+    UNKNOWN = 'either request not in_graph'
+    CLEAR = 'no recorded conflict'
+
+
+def overtake_classes(pick: Pick) -> Counter[Overtake]:
+    """One Overtake per candidate placed ahead of the picked request."""
+    picked = pick.picked
+    return Counter(
+        _overtake_class(pick, candidate)
+        for candidate in pick.candidates if candidate.pool_key() < picked.pool_key()
+    )
+
+
+def _overtake_class(pick: Pick, candidate: Standing) -> Overtake:
+    if frozenset((candidate.request_id, pick.picked.request_id)) in pick.conflicts:
+        return Overtake.CONFLICT
+    if not (candidate.in_graph and pick.picked.in_graph):
+        return Overtake.UNKNOWN
+    return Overtake.CLEAR
+
+
 def replay(payloads: Iterable[Mapping[str, object]]) -> Readout:
     rows = list(payloads)
     picks = [pick for pick in map(parse_pick, rows) if pick is not None]
+    overtakes = sum(map(overtake_classes, picks), Counter[Overtake]())
     return Readout(
         picks=len(picks),
         skipped=len(rows) - len(picks),
@@ -158,6 +185,9 @@ def replay(payloads: Iterable[Mapping[str, object]]) -> Readout:
         differ=sum(1 for pick in picks if position(pick) > 0),
         higher_ranked_waited=sum(1 for pick in picks if higher_ranked_waited(pick)),
         positions=tuple(sorted(Counter(map(position, picks)).items())),
+        overtakes_conflict=overtakes[Overtake.CONFLICT],
+        overtakes_unknown=overtakes[Overtake.UNKNOWN],
+        overtakes_clear=overtakes[Overtake.CLEAR],
     )
 
 
