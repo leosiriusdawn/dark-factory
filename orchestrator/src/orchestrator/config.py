@@ -4443,9 +4443,9 @@ class ShadowEvalConfig(BaseModel):
     stuck_active_hours: float = Field(
         default=24.0, gt=0,
         description=(
-            "Active hours (wall time less verify-slot, limit and verify waits) after "
-            "which a workflow cell is ended as stuck; never shorter than "
-            "production_work_limit_secs."
+            "Active hours (wall time less the time spent queued for a verify slot or "
+            "parked on a usage limit; running verify counts) after which a workflow "
+            "cell is ended as stuck; never shorter than production_work_limit_secs."
         ),
     )
 
