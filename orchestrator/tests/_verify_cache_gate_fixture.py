@@ -147,7 +147,7 @@ def _leg_conftest(prefix: str) -> str:
 def _test_prelude(prefix: str) -> str:
     """A test module's head: the repo root, and ``_ran(name)`` leaving ``<prefix>:<name>`` in the markers file."""
     return (
-        'import os\nimport subprocess\nimport sys\nfrom pathlib import Path\n\nimport pytest\n\n'
+        'import os\nimport sys\nfrom pathlib import Path\n\nimport pytest\n\n'
         'ROOT = Path(__file__).resolve().parents[2]\n\n\n'
         f"def _ran(name):\n    with open(os.environ['{MARKERS_ENV}'], 'a') as markers:\n"
         f"        markers.write(f'{prefix}:{{name}}\\n')\n\n\n"

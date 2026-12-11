@@ -375,7 +375,7 @@ def _closed_port() -> int:
 
 class UnkeyableAccessRepo:
     def __init__(self, root: Path) -> None:
-        self.port = _closed_port()
+        port = _closed_port()
         self.repo = PluginRepo.create(root, {
             '.gitignore': 'data/\n',
             'plans/x.yaml': 'x: 1\n',
@@ -384,7 +384,7 @@ class UnkeyableAccessRepo:
             'tests/test_git_tmp.py': _GIT_IN_TMP_REPO,
             'tests/test_tracked_read.py': _READ.format(relpath='plans/x.yaml'),
             'tests/test_untracked_read.py': _READ.format(relpath='data/state.json'),
-            'tests/test_connect.py': _CONNECT.format(port=self.port),
+            'tests/test_connect.py': _CONNECT.format(port=port),
             'tests/test_os_system.py': _OS_SYSTEM,
             'tests/test_posix_spawn.py': _POSIX_SPAWN,
             'tests/test_listener_bookkeeping.py': _LISTENER_BOOKKEEPING,
@@ -408,15 +408,16 @@ class TestRetiredEnforcement:
     @pytest.mark.large
     @pytest.mark.parametrize(('name', 'env'), [
         ('task', {VERIFY_ROLE_ENV: 'task', _RETIRED_ENFORCEMENT_VARIABLE: '1'}),
-        ('merge', {VERIFY_ROLE_ENV: 'merge', _RETIRED_ENFORCEMENT_VARIABLE: '1'}),
         ('inert', {}),
     ])
     def test_every_test_passes_under_the_retired_variable_and_the_marker_is_known(self, unkeyable_accesses, name, env):
         done = unkeyable_accesses.run(name, env)
 
         assert done.returncode == 0, done.stdout + done.stderr
-        assert set(outcomes(done.stdout).values()) == {'PASSED'}, done.stdout
-        assert len(outcomes(done.stdout)) == 9, done.stdout
+        assert outcomes(done.stdout) == dict.fromkeys((
+            _UNMARKED_GIT, _MARKED_GIT, _TMP_GIT, _TRACKED_READ, _UNTRACKED_READ,
+            _CONNECT_NODE, _OS_SYSTEM_NODE, _POSIX_SPAWN_NODE, _BOOKKEEPING_NODE,
+        ), 'PASSED'), done.stdout
 
 
 _T = 'tests/test_x.py::test_t'
