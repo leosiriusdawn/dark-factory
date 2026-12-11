@@ -31,7 +31,7 @@ from orchestrator.evals.table_render import optional_float_cell, render_fixed_ta
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.run_store import RunStore, ShadowCell, ShadowCellQuery
 from orchestrator.shadow_steward import StewardCellResult, load_steward_result
-from orchestrator.shadow_types import ReferenceKind, ShadowCellState, ShadowShape, StewardAction
+from orchestrator.shadow_types import ShadowCellState, ShadowShape, StewardAction
 
 __all__ = [
     'ArmFigures',
@@ -49,7 +49,7 @@ CONFOUNDS = (
     'it runs in a whole-worktree sandbox production does not',
 )
 _STEWARD_ROLE = 'steward'
-_PRODUCTION_GIVE_UPS = frozenset({ReferenceKind.L0_ESCALATED, ReferenceKind.L0_ABANDONED})
+_GIVE_UP_ACTIONS = frozenset({StewardAction.ESCALATE, StewardAction.NONE})
 _REPORT_READER = 'steward-shadow-report'
 _NO_FIGURE = '-'
 _COLUMNS = (
@@ -343,8 +343,8 @@ def _per_task(pairs: Sequence[_Pair]) -> tuple[TaskArmFigures, ...]:
                 sum(p.production.cost_usd for p in task_pairs),
             ),
             give_ups=ArmFigures(
-                sum(p.result.action is StewardAction.NONE for p in task_pairs),
-                sum(p.cell.reference_kind in _PRODUCTION_GIVE_UPS for p in task_pairs),
+                sum(p.result.action in _GIVE_UP_ACTIONS for p in task_pairs),
+                sum(p.production_action in _GIVE_UP_ACTIONS for p in task_pairs),
             ),
         )
         for task_id, task_pairs in sorted(by_task.items())
