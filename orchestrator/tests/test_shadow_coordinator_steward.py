@@ -473,13 +473,23 @@ class TestKeysAndGates:
             ('shape_disabled', 'steward'),
         ]
 
-    async def test_a_steward_shape_absent_from_config_is_refused_before_any_read(self, tmp_path, costs):
+    async def test_a_steward_shape_absent_from_config_stays_silent_before_any_read(self, tmp_path, costs):
         rig = _build(tmp_path, costs, shapes=[ShadowShape.IMPLEMENTER])
 
         await rig.handle(rig.file_l0())
 
         assert rig.cells() == []
-        assert [skip['reason'] for skip in rig.skips()] == ['shape_disabled']
+        assert rig.skips() == []
+        assert rig.production_head.read == []
+        assert rig.isolation_reads == []
+
+    async def test_shadow_eval_off_stays_silent_before_any_read(self, tmp_path, costs):
+        rig = _build(tmp_path, costs, enabled=False)
+
+        await rig.handle(rig.file_l0())
+
+        assert rig.cells() == []
+        assert rig.skips() == []
         assert rig.production_head.read == []
         assert rig.isolation_reads == []
 
