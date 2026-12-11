@@ -936,6 +936,84 @@ class TestMoveEntityAcrossGraphsForeignDuplicateGuard:
         assert isinstance(result, MoveResult)
         assert result.already_moved is False
 
+    @staticmethod
+    def _resume_target(make_graph_mock):
+        target_mock = make_graph_mock()
+        target_mock.ro_query = AsyncMock(
+            return_value=MagicMock(
+                result_set=[[NODE_UUID_FIXTURE, 'Alice', '2026-01-01T00:00:00+00:00']]
+            )
+        )
+        return target_mock
+
+    @pytest.mark.asyncio
+    async def test_a_resume_recreates_every_incident_edge_before_deleting_the_source(
+        self, mock_config, make_backend, make_graph_mock, monkeypatch,
+    ):
+        """The source DETACH DELETE destroys whatever edges the node still has,
+        so a resumed move must copy them into target first, exactly as a fresh
+        move does."""
+        writes: list[str] = []
+        source_mock = make_graph_mock()
+        source_mock.ro_query = _s5_source_reads(EDGE_FIXTURE)
+        target_mock = self._resume_target(make_graph_mock)
+        for name, mock in (('source', source_mock), ('target', target_mock)):
+            recorded = mock.query
+
+            async def logged(*args, _name=name, _recorded=recorded, **kwargs):
+                writes.append(_name)
+                return await _recorded(*args, **kwargs)
+
+            mock.query = AsyncMock(side_effect=logged)
+        backend = _backend_over(make_backend, mock_config, {
+            SOURCE_GRAPH_FIXTURE: source_mock,
+            TARGET_GRAPH_FIXTURE: target_mock,
+        })
+        monkeypatch.setattr(
+            cross_graph_move, '_read_compact_vector', AsyncMock(return_value=COMPACT_VECTOR_REPLY_FIXTURE),
+        )
+
+        result = await move_entity_across_graphs(
+            backend, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, TARGET_GRAPH_FIXTURE,
+        )
+
+        assert writes == ['target', 'source']
+        edge_cypher = extract_cypher(target_mock.query.call_args)
+        assert 'RELATES_TO' in edge_cypher
+        assert EXPECTED_VECF32_LITERAL_FIXTURE in edge_cypher
+        assert written_edge_properties(edge_cypher, extract_params(target_mock.query.call_args))['uuid'] == (
+            EDGE_UUID_FIXTURE
+        )
+        assert 'DETACH DELETE' in extract_cypher(source_mock.query.call_args)
+        assert result.edges_moved == 1
+
+    @pytest.mark.asyncio
+    async def test_a_resume_refuses_a_wrong_width_edge_with_neither_graph_written(
+        self, mock_config, make_backend, make_graph_mock, monkeypatch,
+    ):
+        mock_config.embedder.dimensions = 768
+        source_mock = make_graph_mock()
+        source_mock.ro_query = _s5_source_reads(EDGE_FIXTURE)
+        target_mock = self._resume_target(make_graph_mock)
+        backend = _backend_over(make_backend, mock_config, {
+            SOURCE_GRAPH_FIXTURE: source_mock,
+            TARGET_GRAPH_FIXTURE: target_mock,
+        })
+        monkeypatch.setattr(
+            cross_graph_move, '_read_compact_vector', AsyncMock(return_value=_compact_reply_of_width(1536)),
+        )
+
+        with pytest.raises(EmbedderWidthMismatch) as caught:
+            await move_entity_across_graphs(
+                backend, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, TARGET_GRAPH_FIXTURE,
+            )
+
+        assert (caught.value.container, caught.value.configured, caught.value.live) == (
+            TARGET_GRAPH_FIXTURE, 768, 1536,
+        )
+        target_mock.query.assert_not_awaited()
+        source_mock.query.assert_not_awaited()
+
 
 # ---------------------------------------------------------------------------
 # step-15: move_entity_across_graphs -- rewrite_group_id

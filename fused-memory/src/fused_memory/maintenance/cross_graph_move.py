@@ -312,6 +312,9 @@ class _NodeCreateOutcome:
             so callers continuing past the node-create step don't need to
             re-resolve it; its compact transport reads the embeddings.
         target: The resolved target-graph handle, likewise.
+        edge_sources: What *read_edges_before_target_writes* returned, on
+            every path that did not short-circuit as ``already_moved``;
+            None when no reader was given or the move short-circuited.
     """
 
     already_moved: bool
@@ -320,6 +323,7 @@ class _NodeCreateOutcome:
     new_group_id: str | None
     source: GraphHandle
     target: GraphHandle
+    edge_sources: tuple[_EdgeCopySource, ...] | None = None
 
 
 async def _create_entity_in_target(
@@ -330,7 +334,7 @@ async def _create_entity_in_target(
     *,
     op: str,
     rewrite_group_id: str | None = None,
-    before_target_writes: Callable[[], Awaitable[None]] | None = None,
+    read_edges_before_target_writes: Callable[[], Awaitable[tuple[_EdgeCopySource, ...]]] | None = None,
 ) -> _NodeCreateOutcome:
     """Node-core read+CREATE shared by ``create_moved_node`` (Phase A) and
     ``move_entity_across_graphs`` (S5, still a single-call primitive).
@@ -348,9 +352,12 @@ async def _create_entity_in_target(
     to (but not including) edges/mentions/delete, which remain the caller's
     responsibility.
 
-    *before_target_writes*, when given, is awaited once the node is known to
-    need moving (neither already moved nor a foreign duplicate) and before
-    any target write, so it can refuse the move with nothing written.
+    *read_edges_before_target_writes*, when given, reads the edges the
+    caller will copy. It is awaited on BOTH paths that leave work for the
+    caller -- the fresh CREATE and the genuine resume -- before any target
+    write, so a refusal it raises leaves both graphs untouched. Its result is
+    returned as ``edge_sources``; the caller copies exactly those edges before
+    deleting the source, so a path that skipped the reader would lose them.
     """
     source = graphiti.graph_access.graph(source_graph)
     target = graphiti.graph_access.graph(target_graph)
@@ -414,8 +421,7 @@ async def _create_entity_in_target(
                 'cross-graph duplicate, not a partially-completed move. Route '
                 'it through merge_foreign_duplicate instead.'
             )
-        if before_target_writes is not None:
-            await before_target_writes()
+        edge_sources = await _read_edges_if_asked(read_edges_before_target_writes)
         # Resuming after a crash strictly between the node CREATE and the
         # source DETACH DELETE: skip re-CREATE-ing the node (it's already
         # there) and let the caller fall straight through to (re-)attempting
@@ -433,6 +439,7 @@ async def _create_entity_in_target(
             new_group_id=new_group_id,
             source=source,
             target=target,
+            edge_sources=edge_sources,
         )
 
     embedding_cypher = (
@@ -445,8 +452,7 @@ async def _create_entity_in_target(
         'n.name_embedding', embedding_reply,
         expected_width=graphiti.config.embedder.dimensions, graph=target_graph,
     )
-    if before_target_writes is not None:
-        await before_target_writes()
+    edge_sources = await _read_edges_if_asked(read_edges_before_target_writes)
 
     await target.query(
         'CREATE (n:Entity {uuid: $uuid}) '
@@ -471,7 +477,14 @@ async def _create_entity_in_target(
         new_group_id=new_group_id,
         source=source,
         target=target,
+        edge_sources=edge_sources,
     )
+
+
+async def _read_edges_if_asked(
+    reader: Callable[[], Awaitable[tuple[_EdgeCopySource, ...]]] | None,
+) -> tuple[_EdgeCopySource, ...] | None:
+    return None if reader is None else await reader()
 
 
 @dataclass
@@ -865,10 +878,9 @@ async def move_entity_across_graphs(
             *uuid* through ``merge_foreign_duplicate`` instead.
     """
     expected_width = graphiti.config.embedder.dimensions
-    edge_sources: list[_EdgeCopySource] = []
 
-    async def read_edges_before_any_write() -> None:
-        edge_sources.extend(await _read_width_checked_edges(
+    async def read_width_checked_edges() -> tuple[_EdgeCopySource, ...]:
+        return tuple(await _read_width_checked_edges(
             graphiti.graph_access.graph(source_graph), uuid,
             op='move_entity_across_graphs', expected_width=expected_width, target_graph=target_graph,
         ))
@@ -877,7 +889,7 @@ async def move_entity_across_graphs(
         outcome = await _create_entity_in_target(
             graphiti, uuid, source_graph, target_graph,
             op='move_entity_across_graphs', rewrite_group_id=rewrite_group_id,
-            before_target_writes=read_edges_before_any_write,
+            read_edges_before_target_writes=read_width_checked_edges,
         )
         if outcome.already_moved:
             return MoveResult(
@@ -885,6 +897,14 @@ async def move_entity_across_graphs(
                 source_graph=source_graph,
                 target_graph=target_graph,
                 already_moved=True,
+            )
+        edge_sources = outcome.edge_sources
+        if edge_sources is None:
+            raise RuntimeError(
+                f'move_entity_across_graphs: uuid={uuid} {source_graph!r} -> '
+                f'{target_graph!r}: the node step returned without reading the '
+                'incident edges; refusing to delete the source, which would '
+                'destroy them'
             )
 
         source = outcome.source
