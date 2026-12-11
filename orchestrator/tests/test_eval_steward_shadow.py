@@ -181,6 +181,7 @@ class TestInvocation:
 
         [kwargs] = rig.agent.invocations
         config = rig.shadow_config(request)
+        assert request.candidate.max_turns is not None
         expected = steward_shadow_invocation(
             config,
             prompt=kwargs['prompt'],
@@ -486,7 +487,7 @@ class TestRunEnd:
 
 
 class TestRefusal:
-    def test_a_candidate_without_a_turn_cap_is_refused_naming_the_cell(self, tmp_path: Path):
+    async def test_a_candidate_without_a_turn_cap_is_refused_naming_the_cell(self, tmp_path: Path):
         rig = _Rig(tmp_path)
         request = rig.request()
         uncapped = EvalConfig('resume', 'claude', 'opus', 'high', role=RoleUnderTest.STEWARD)

@@ -34,7 +34,6 @@ from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import (
     ModelsConfig,
     OrchestratorConfig,
-    RoutingConfig,
     RoutingRule,
     RuleMatch,
     RuleSet,
@@ -370,9 +369,10 @@ class TestStewardShapeDeps:
 
     @pytest.mark.parametrize('arm', ['fresh_per_l0', 'resume'])
     def test_an_arm_runs_on_a_policy_rules_turn_cap(self, tmp_path, arm):
-        config = _config(tmp_path, routing=RoutingConfig(rules=[RoutingRule(
+        rule = RoutingRule(
             id='steward-turns', match=RuleMatch(role=['steward']), set=RuleSet(max_turns=7),
-        )]))
+        )
+        config = _config(tmp_path, routing=_config(tmp_path).routing.model_copy(update={'rules': [rule]}))
         task = {'id': _TASK, 'metadata': {}}
         deps = steward_shape_deps(
             config, escalation_queue=EscalationQueue(tmp_path / 'escalations'), usage_gate=None,

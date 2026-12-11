@@ -190,7 +190,9 @@ def _steward_arm_config(
 ) -> EvalConfig:
     """The candidate *arm* runs as for *task*: production's steward route, named by the arm."""
     decision = _steward_route(config, task)
-    return steward_arm_config(arm, model=decision.model, effort=decision.effort)
+    return steward_arm_config(
+        arm, model=decision.model, effort=decision.effort, max_turns=decision.max_turns,
+    )
 
 
 def _steward_route(config: OrchestratorConfig, task: Mapping) -> RoutingDecision:

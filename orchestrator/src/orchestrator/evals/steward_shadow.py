@@ -209,6 +209,17 @@ class StewardL0Run:
                 f'StewardL0Run: cell {self.cell.cell_id} shadows {self.cell.escalation_id!r}, '
                 f'not the L0 {self.l0.escalation_id!r} it was handed'
             )
+        _turn_cap_of(self.cell, self.candidate)
+
+
+def _turn_cap_of(cell: ShadowCell, candidate: EvalConfig) -> int:
+    """The turn cap a steward arm runs at: production's routed cap, carried on its candidate."""
+    if candidate.max_turns is None:
+        raise ValueError(
+            f'StewardL0Run: cell {cell.cell_id} candidate {candidate.name!r} carries no max_turns; '
+            f'a steward arm is built by shadow_steward.py::steward_arm_config'
+        )
+    return candidate.max_turns
 
 
 @dataclass(frozen=True)
@@ -325,7 +336,7 @@ async def run_steward_l0(
         prompt=await _prompt(briefing, choice, l0, worktree),
         model=request.candidate.model,
         effort=request.candidate.effort or base_config.effort.steward,
-        max_turns=base_config.max_turns.steward,
+        max_turns=_turn_cap_of(cell, request.candidate),
         max_budget_usd=base_config.budgets.steward,
         worktree=worktree,
         cell_id=cell.cell_id,

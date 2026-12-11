@@ -267,6 +267,14 @@ class StewardConclusions:
         }
 
 
-def steward_arm_config(arm: StewardSessionMode, *, model: str, effort: str | None) -> EvalConfig:
-    """The eval candidate a steward arm runs as: named by its session mode, on production's claude steward."""
-    return EvalConfig(parse_session_mode(arm), 'claude', model, effort, role=RoleUnderTest.STEWARD)
+def steward_arm_config(
+    arm: StewardSessionMode, *, model: str, effort: str | None, max_turns: int,
+) -> EvalConfig:
+    """The eval candidate a steward arm runs as: named by its session mode, on production's claude steward.
+
+    The arm runs on production's routed model, effort and turn cap.
+    """
+    return EvalConfig(
+        parse_session_mode(arm), 'claude', model, effort, role=RoleUnderTest.STEWARD,
+        max_turns=max_turns,
+    )
