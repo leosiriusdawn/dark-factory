@@ -3000,6 +3000,7 @@ async def _park_then(ledger: _SpanWatchingLedger, clock: FakeClock, gate: UsageG
     """Start before_invoke under *ledger*, and advance *clock* 30 s once its wait span opens."""
     with bound_ledger(ledger):
         parked = asyncio.create_task(gate.before_invoke(**kwargs))
+    # noqa: wall-clock-deadline — shared/tests cannot import wait_responsive; a hang guard on the span the gate opens as it parks
     await asyncio.wait_for(ledger.opened.wait(), timeout=_PARK_DEADLINE_SECS)
     clock.advance(30)
     return parked
@@ -3062,8 +3063,9 @@ class TestParksAreLimitWaits:
         acct.resets_at = datetime.now(UTC) + timedelta(hours=5)
 
         parked = asyncio.create_task(gate.before_invoke())
-        with pytest.raises(TimeoutError):
-            await asyncio.wait_for(asyncio.shield(parked), timeout=0.05)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not parked.done(), 'with every account capped, before_invoke must park'
         clock.advance(30)
         acct.capped = False
         gate._open.set()

@@ -53,6 +53,7 @@ class _ScriptedWorkflow:
         return ended(self._final)
 
 
+@pytest.mark.timing(reason='the run limit is the deadline under test; these sleeps are loop time on the virtual_clock_test that runs them')
 def _waits_then_works(kind: SpanKind, waited_hours: float, active_hours: float):
     async def script() -> None:
         with waiting(kind):
@@ -62,6 +63,7 @@ def _waits_then_works(kind: SpanKind, waited_hours: float, active_hours: float):
     return script
 
 
+@pytest.mark.timing(reason='the run limit is the deadline under test; these sleeps are loop time on the virtual_clock_test that runs them')
 def _works(active_hours: float):
     async def script() -> None:
         await asyncio.sleep(active_hours * _HOUR)

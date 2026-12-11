@@ -845,6 +845,7 @@ async def test_a_corpus_cell_is_finally_gated_by_its_fixtures_verify_commands(
 _HOUR = 3600.0
 
 
+@pytest.mark.timing(reason='a cell run limit is the deadline under test; these sleeps are loop time on the virtual_clock_test that runs them')
 class _SlowTaskGate:
     """A task gate that takes *secs* of loop time, then passes."""
 
@@ -865,6 +866,7 @@ def _priced_usage(role: str, model: str) -> InvocationUsage:
     return InvocationUsage(DispatchedRoute(role, decision, model), TokenUsage(input_tokens=1_000_000), 1, 0.0)
 
 
+@pytest.mark.timing(reason='a cell run limit is the deadline under test; these sleeps are loop time on the virtual_clock_test that runs them')
 def _held_cell_workflow(*, waited_hours: float, active_hours: float) -> MagicMock:
     """Waits *waited_hours* for a verify slot, runs its task gate once, works *active_hours*, ends DONE."""
     workflow = _finished_workflow()
