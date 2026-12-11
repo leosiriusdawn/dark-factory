@@ -172,6 +172,17 @@ class TestInventory:
             assert call.kwargs['timeout'] == T
 
     @pytest.mark.asyncio
+    async def test_the_existence_reads_match_only_what_the_typed_probes_read(self):
+        raw = _raw_graph(AsyncMock(return_value=SimpleNamespace(result_set=[])))
+        inventory = FalkorQdrantInventory(FakeGraphAccess({'g': raw}), MagicMock(), server_timeout_ms=T)
+
+        await inventory.graph_has_vectors('g')
+
+        name_read, fact_read = (call.args[0] for call in raw.ro_query.await_args_list)
+        assert name_read.startswith('MATCH (n:Entity) WHERE n.name_embedding IS NOT NULL')
+        assert fact_read.startswith('MATCH ()-[r:RELATES_TO]->() WHERE r.fact_embedding IS NOT NULL')
+
+    @pytest.mark.asyncio
     async def test_the_listings_and_the_point_count(self):
         qdrant = MagicMock()
         qdrant.get_collections = AsyncMock(

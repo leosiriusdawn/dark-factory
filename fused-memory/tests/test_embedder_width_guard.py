@@ -6,6 +6,7 @@ import asyncio
 import logging
 
 import pytest
+from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV
 
 from fused_memory.config.embedder_scope import EmbedderScopeConfig, ExcludedContainerPattern
 from fused_memory.config.schema import FusedMemoryConfig, Mem0BackendConfig
@@ -248,3 +249,27 @@ class TestForConfig:
         monkeypatch.setattr(ProjectRegistry, 'from_environment', classmethod(refuse))
 
         EmbedderWidthGuard.for_config(FusedMemoryConfig())
+
+    @pytest.mark.asyncio
+    async def test_a_registry_with_no_extra_roots_is_reported_loudly_on_first_use(self, monkeypatch, caplog):
+        monkeypatch.delenv(KNOWN_PROJECT_ROOTS_ENV, raising=False)
+        guard = EmbedderWidthGuard.for_config(FusedMemoryConfig())
+        probe = ScriptedProbe(OK)
+
+        with caplog.at_level(logging.WARNING, logger='fused_memory.embedder.width_guard'):
+            await guard.require(GRAPH, 'another_projects_graph', Access.WRITE, probe)
+            await guard.require(GRAPH, 'another_projects_graph', Access.WRITE, probe)
+
+        warnings = [r for r in caplog.records if KNOWN_PROJECT_ROOTS_ENV in r.getMessage()]
+        assert len(warnings) == 1
+        assert probe.calls == 0
+
+    @pytest.mark.asyncio
+    async def test_a_registry_with_extra_roots_is_not_reported(self, tmp_path, monkeypatch, caplog):
+        monkeypatch.setenv(KNOWN_PROJECT_ROOTS_ENV, str(tmp_path))
+        guard = EmbedderWidthGuard.for_config(FusedMemoryConfig())
+
+        with caplog.at_level(logging.WARNING, logger='fused_memory.embedder.width_guard'):
+            await guard.require(GRAPH, 'another_projects_graph', Access.WRITE, ScriptedProbe(OK))
+
+        assert not [r for r in caplog.records if KNOWN_PROJECT_ROOTS_ENV in r.getMessage()]

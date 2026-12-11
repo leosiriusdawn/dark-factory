@@ -19,6 +19,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import StrEnum
 
+from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV
 from shared.streak import KeyedStreaks
 
 from fused_memory.config.schema import FusedMemoryConfig
@@ -103,10 +104,7 @@ class EmbedderWidthGuard:
     @classmethod
     def for_config(cls, config: FusedMemoryConfig) -> EmbedderWidthGuard:
         """A guard whose registry is resolved from the process environment on first use."""
-        return cls(
-            lambda: ScopeRules.from_config(config, ProjectRegistry.from_environment(config.taskmaster)),
-            configured_width=config.embedder.dimensions,
-        )
+        return cls(lambda: _environment_rules(config), configured_width=config.embedder.dimensions)
 
     @property
     def configured_width(self) -> int:
@@ -138,7 +136,11 @@ class EmbedderWidthGuard:
         return tuple(self._verdicts.values())
 
     def _resolved_rules(self) -> ScopeRules:
-        """The rules, built on first use: an environment read and one directory stat per registry root, kept in-loop."""
+        """The rules, built once on first use, in-loop.
+
+        For a ``for_config`` guard that is an environment read and, per registry root, a path
+        resolve and a read of its ``dark-factory-orchestrator.yaml`` manifest.
+        """
         if self._rules is None:
             source = self._rules_source
             assert callable(source)
@@ -191,6 +193,17 @@ class EmbedderWidthGuard:
             probed_at=self._clock(),
             unknown_streak=streak,
         )
+
+
+def _environment_rules(config: FusedMemoryConfig) -> ScopeRules:
+    registry = ProjectRegistry.from_environment(config.taskmaster)
+    if not registry.extra_roots:
+        logger.warning(
+            'embedder width guard: %s names no extra project roots, so only %r is registered; '
+            'every other project\'s graph is a leftover and its vector writes are not width-checked',
+            KNOWN_PROJECT_ROOTS_ENV, registry.primary_root,
+        )
+    return ScopeRules.from_config(config, registry)
 
 
 async def _run(probe: Probe) -> WidthProbeResult:

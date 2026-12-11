@@ -29,7 +29,7 @@ class EmbedderScopeConfig(BaseModel):
     """Operator inputs to embedder scope: extra in-scope projects and excluded container patterns.
 
     Restart-only: absent from ``config/reload.py::RELOADABLE_FIELDS``, because the width guard
-    captures its rules at construction.
+    captures its rules once, at construction or on its first gated use.
     """
 
     extra_projects: list[str] = Field(

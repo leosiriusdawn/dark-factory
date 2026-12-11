@@ -12,7 +12,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fused_memory.backends.graph_access import GraphAccess
 from fused_memory.config.schema import FusedMemoryConfig
@@ -27,12 +27,15 @@ from fused_memory.embedder.width_probes import (
     probe_graph_width,
 )
 
+if TYPE_CHECKING:
+    from qdrant_client import AsyncQdrantClient
+
 logger = logging.getLogger(__name__)
 
 ProbeFactory = Callable[[ContainerFamily, str], Probe]
 
 
-def store_probes(width: int, graph_access: GraphAccess, qdrant_client: Any) -> ProbeFactory:
+def store_probes(width: int, graph_access: GraphAccess, qdrant_client: AsyncQdrantClient) -> ProbeFactory:
     """The width probe of each container over FalkorDB and an async Qdrant client."""
 
     def probe_for(family: ContainerFamily, name: str) -> Probe:
@@ -83,7 +86,7 @@ class WidthSweep:
         config: FusedMemoryConfig,
         registry: ProjectRegistry,
         graph_access: GraphAccess,
-        qdrant_client: Any,
+        qdrant_client: AsyncQdrantClient,
     ) -> WidthSweep:
         """A sweep over FalkorDB and an async Qdrant client; the sweep owns, and closes, the client."""
         return cls(

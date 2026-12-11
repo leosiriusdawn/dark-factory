@@ -10,12 +10,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING
 
 from qdrant_client.models import VectorParams
 from redis.exceptions import ResponseError
 
 from fused_memory.backends.graph_access import GraphAccess
+
+if TYPE_CHECKING:
+    from qdrant_client import AsyncQdrantClient
 
 PROBE_SERVER_TIMEOUT_MS = 10_000
 """FalkorDB's server-side TIMEOUT for one probe or existence read, below the default 30 s read budget.
@@ -30,15 +33,16 @@ VECTOR_DIMENSION_MISMATCH_PREFIX = 'Vector dimension mismatch'
 _PROBE_OP = 'embedder_width_probe'
 _INVENTORY_OP = 'embedder_scope_inventory'
 
+_ENTITY_NAME_VECTORS = 'MATCH (n:Entity) WHERE n.name_embedding IS NOT NULL'
+_RELATES_TO_FACT_VECTORS = 'MATCH ()-[r:RELATES_TO]->() WHERE r.fact_embedding IS NOT NULL'
+
 _TYPED_PROBES = (
-    'MATCH (n:Entity) WHERE n.name_embedding IS NOT NULL '
-    'RETURN count(vec.euclideanDistance(n.name_embedding, vecf32($zeros)))',
-    'MATCH ()-[r:RELATES_TO]->() WHERE r.fact_embedding IS NOT NULL '
-    'RETURN count(vec.euclideanDistance(r.fact_embedding, vecf32($zeros)))',
+    f'{_ENTITY_NAME_VECTORS} RETURN count(vec.euclideanDistance(n.name_embedding, vecf32($zeros)))',
+    f'{_RELATES_TO_FACT_VECTORS} RETURN count(vec.euclideanDistance(r.fact_embedding, vecf32($zeros)))',
 )
 _VECTOR_EXISTENCE_READS = (
-    'MATCH (n) WHERE n.name_embedding IS NOT NULL RETURN 1 LIMIT 1',
-    'MATCH ()-[r]->() WHERE r.fact_embedding IS NOT NULL RETURN 1 LIMIT 1',
+    f'{_ENTITY_NAME_VECTORS} RETURN 1 LIMIT 1',
+    f'{_RELATES_TO_FACT_VECTORS} RETURN 1 LIMIT 1',
 )
 
 
@@ -83,7 +87,7 @@ async def probe_graph_width(
     return WidthProbeResult(ProbeOutcome.OK)
 
 
-async def probe_collection_width(client: Any, name: str, *, width: int) -> WidthProbeResult:
+async def probe_collection_width(client: AsyncQdrantClient, name: str, *, width: int) -> WidthProbeResult:
     """Compare Qdrant collection *name*'s configured vector size with *width*."""
     try:
         if not await client.collection_exists(name):
@@ -104,7 +108,7 @@ class FalkorQdrantInventory:
     """``embedder/scope.py::StoreInventory`` over a GraphAccess and an async Qdrant client; read-only."""
 
     def __init__(
-        self, graph_access: GraphAccess, qdrant: Any, *, server_timeout_ms: int = PROBE_SERVER_TIMEOUT_MS,
+        self, graph_access: GraphAccess, qdrant: AsyncQdrantClient, *, server_timeout_ms: int = PROBE_SERVER_TIMEOUT_MS,
     ) -> None:
         self._graph_access = graph_access
         self._qdrant = qdrant

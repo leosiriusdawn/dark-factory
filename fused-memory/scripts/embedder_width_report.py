@@ -33,7 +33,7 @@ import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from shared.cli_boundary import LoudArgumentParser, run_cli
 from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV, known_project_roots
@@ -45,6 +45,9 @@ from fused_memory.embedder.width_guard import EmbedderWidthGuard
 from fused_memory.embedder.width_probes import FalkorQdrantInventory, ProbeOutcome
 from fused_memory.embedder.width_sweep import store_probes
 
+if TYPE_CHECKING:
+    from qdrant_client import AsyncQdrantClient
+
 _DESCRIPTION = 'Report the embedder scope (C0) and the width of every in-scope container (C2), reading only.'
 
 EXIT_CLEAN = 0
@@ -55,7 +58,7 @@ EXIT_STORES_UNREADABLE = 3
 @dataclass(frozen=True)
 class ReportStores:
     graph_access: GraphAccess
-    qdrant: Any
+    qdrant: AsyncQdrantClient
 
 
 StoreOpener = Callable[[str, str], AbstractAsyncContextManager[ReportStores]]
