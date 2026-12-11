@@ -80,6 +80,7 @@ from _merge_worker_drive import make_merge_request
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import AdvanceOutcome, GitOps
+from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.culprit_scan import (
     CheckStatus,
@@ -188,7 +189,10 @@ def lane_scene_config(
     """The ``OrchestratorConfig`` for a merge-lane test scene.
 
     The main-health probe is off (``escalate_preexisting_main_break=False``);
-    ``main_health_probe_spawned`` says why. *overrides* are any further
+    ``main_health_probe_spawned`` says why. Culprit scans are off
+    (``merge_evidence`` at its defaults) unless *overrides* name
+    ``merge_evidence``: the suite reads the operational
+    ``dark-factory-orchestrator.yaml``, which scans. *overrides* are any further
     ``OrchestratorConfig`` fields the scene needs. A scene that exercises the
     probe builds ``OrchestratorConfig`` itself with
     ``escalate_preexisting_main_break`` named, and
@@ -197,7 +201,8 @@ def lane_scene_config(
     """
     return OrchestratorConfig(
         project_root=project_root, git=git,
-        escalate_preexisting_main_break=False, **overrides,
+        escalate_preexisting_main_break=False,
+        **{'merge_evidence': MergeEvidenceConfig(), **overrides},
     )
 
 
@@ -1255,9 +1260,10 @@ class RestartScene:
         return EventStore(self.events_db, run_id)
 
     def lane(self, queue: asyncio.Queue[Any], *, run_id: str, **kwargs: Any) -> MergeLane:
+        """A lane over the scene, scanning as the scene's config says unless *kwargs* name ``merge_evidence``."""
         return make_lane(
             self.git_ops, queue, event_store=self.events(run_id), merge_store=MergeQueueStore(self.journal),
-            **kwargs,
+            **{'merge_evidence': self.config.merge_evidence, **kwargs},
         )
 
     async def restarted(

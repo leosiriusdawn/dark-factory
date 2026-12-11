@@ -2008,6 +2008,13 @@ merge_deep:
   # No warm spec pool here, so builds are git-only (8 builds, max 31 s).
   chain_build_timeout_secs: 300
 
+# Culprit scans of a red batch (task 11052; plans/merge-pool-batches-prd.md D6).
+# auto acts as on until task beta1 fits the scan's cost. Green tier: scan: off
+# applied with mcp__escalation__reload_config is the kill switch; red batches then
+# send their members alone. merge_deep.chain_cap: 0 still turns batching off.
+merge_evidence:
+  scan: auto
+
 # Merge pre-verify screen (task 7919). Kill switch: a hot reload of manifest: null.
 # It fails open; a streak of errored screens files merge_screen_unavailable.
 # See plans/merge-pre-verify-screen-prd.md decisions 3, 4 and 8.
