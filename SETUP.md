@@ -157,7 +157,8 @@ them in sync, or symlink one to the other.
 - **`USAGE_ACCOUNTS_FILE`** — optional. The shipped configs read the account
   roster from `config/usage-accounts.yaml` in the checkout the code runs from,
   wherever you cloned it. Set this only to use a different roster (see
-  "Optional: multi-account OAuth pool" below for the single-user routes).
+  "Optional: multi-account OAuth pool" below for the single-user routes). A
+  value that names no file stops the process at config load.
 - **Side-tooling keys** (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`,
   `PERPLEXITY_API_KEY`, `HF_DOWNLOAD_TOKEN`, `RUNPOD_API_KEY`) appear
   commented out in `.env.example` for optional eval harnesses and auxiliary
@@ -181,8 +182,11 @@ accounts:
 
 For each account, generate a long-lived OAuth token (`claude setup-token`)
 and put it in `.env` as `CLAUDE_OAUTH_TOKEN_A=...`, `CLAUDE_OAUTH_TOKEN_B=...`,
-etc. Absent this file (or an absent env var for every listed account), the
-pool is empty and every invocation raises. For a single-user setup, use one of
+etc. An `accounts_file` (or `USAGE_ACCOUNTS_FILE`) that names no file is
+refused when the config loads, so the orchestrator and fused-memory do not
+start (`shared/src/shared/config_models.py::UsageCapConfig`). A roster whose
+listed env vars are all absent gives an empty pool, and every invocation
+raises. For a single-user setup, use one of
 the two supported routes described in `OPERATIONS.md` ("Multi-account failover
 (`usage_cap.*`)"); see it too for the failover/capacity model.
 
