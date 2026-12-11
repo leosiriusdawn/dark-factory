@@ -31,6 +31,7 @@ from orchestrator.merge_lane.batch_state import (
     BatchStateViolation,
     Conviction,
     Kind,
+    LapseReason,
     MemberTip,
     RebuildFailure,
 )
@@ -845,25 +846,25 @@ class TestLapse:
         scene.state.apply_scan('obs0', _verdict({'a': MemberVerdict.RELEASED, 'x': MemberVerdict.CLEARED}), {})
         _convict_a(scene.state)
 
-        scene.state.lapse_conviction('a')
+        scene.state.lapse_conviction('a', LapseReason.MOVED, 'ta-new')
 
         assert scene.state.pending_convictions() == {}
         assert not scene.state.in_scan('a')
-        assert scene.rows()[-1] == {'change': 'lapsed', 'request_id': 'a'}
+        assert scene.rows()[-1] == {'change': 'lapsed', 'request_id': 'a', 'reason': 'moved', 'tip': 'ta-new'}
         scene.state.begin_scan(_scan('obs2', ('a', 'ta'), ('y', 'ty')))
         scene.state.apply_scan('obs2', _verdict({'a': MemberVerdict.RELEASED, 'y': MemberVerdict.CLEARED}), {})
         assert scene.state.alone_reason('a') == Alone(reason=AloneReason.RELEASED_TWICE, red_set=None)
 
     def test_lapsing_with_no_pending_conviction_is_refused(self, scene: Scene) -> None:
         with pytest.raises(BatchStateViolation, match='nobody'):
-            scene.state.lapse_conviction('nobody')
+            scene.state.lapse_conviction('nobody', LapseReason.LEFT)
 
     @pytest.mark.parametrize('checkpoint_every', [2, 1000], ids=['checkpointed', 'tail_only'])
     def test_a_rebuild_replays_the_lapse(self, tmp_path: Path, checkpoint_every: int) -> None:
         first = _state(EventStore(tmp_path / 'events.db', 'run-a'), RecordingEscalations(),
                        checkpoint_every=checkpoint_every)
         _record_a_history(first)
-        first.lapse_conviction('d')
+        first.lapse_conviction('d', LapseReason.UNREADABLE)
 
         second = _state(EventStore(tmp_path / 'events.db', 'run-b'), RecordingEscalations())
         second.rebuild(set(_IDS))

@@ -217,7 +217,7 @@ from orchestrator.merge_lane.reverify_gate_decision import (
     GateClearance,
     ReverifyDispatch,
 )
-from orchestrator.merge_lane.scan_lane import ScanQueue, ScanRunner
+from orchestrator.merge_lane.scan_lane import ScanProbe, ScanQueue, ScanRunner
 from orchestrator.merge_lane.screen import Bounce, ScreenPort, ScreenSite, screen_or_proceed
 from orchestrator.merge_lane.shadow import (
     _maybe_schedule_shadow_compare,
@@ -329,7 +329,6 @@ from orchestrator.task_priority import TaskPriorityLookup
 from orchestrator.task_status import WORKFLOW_PRESERVE_STATUSES
 from orchestrator.teardown import complete_despite_cancellation
 from orchestrator.verify import (
-    VerifyResult,
     run_scoped_verification,
 )
 from orchestrator.verify_cancel import elide_middle
@@ -5128,7 +5127,7 @@ class SpeculativeMergeWorker:
             batch_state=self._batch_state, runner=scan_runner, settings=evidence_settings,
             event_store=event_store, escalations=self._escalation, clock=clock,
             wake=lambda: self._resume_signal.set(),
-            spawn_probe=lambda owner, result: self._spawn_scan_probe(owner, result),
+            spawn_probe=self._spawn_scan_probe,
             background_tasks=self._background_tasks,
         )
         self._task_metadata: TaskMetadataPort = task_metadata_port(scheduler)
@@ -13573,7 +13572,7 @@ class SpeculativeMergeWorker:
         self._intake.remove_buffered([req.request_id])
         self._resolve_or_drop_abandoned(req, outcome)
 
-    def _spawn_scan_probe(self, owner: MergeRequest, result: VerifyResult) -> None:
+    def _spawn_scan_probe(self, probe: ScanProbe) -> None:
         """The deferred main-health probe for a scanned batch's owner whose root failed."""
         spawn_main_health_probe(
             MainHealthProbeHandles(
@@ -13581,8 +13580,9 @@ class SpeculativeMergeWorker:
                 auto_heal=self._auto_heal_main_health_deferred,
                 probe_turns=self._main_probe_turns,
             ),
-            self._git_ops, owner, result,
+            self._git_ops, probe.owner, probe.result,
             escalation_queue=self._escalation_queue, event_store=self._event_store,
+            origin_is_local=probe.origin_is_local,
         )
 
     def _resolve_or_drop_abandoned(

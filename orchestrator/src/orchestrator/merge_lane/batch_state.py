@@ -50,6 +50,7 @@ __all__ = [
     'RebuildReport',
     'TAIL_LIMIT',
     'Kind',
+    'LapseReason',
     'MemberTip',
     'RowChange',
     'red_batch_route',
@@ -70,6 +71,20 @@ class AloneReason(StrEnum):
     SCAN_FALLBACK = 'scan_fallback'
     RELEASED_TWICE = 'released_twice'
     REBASED_HEAD = 'rebased_head'
+
+
+class LapseReason(StrEnum):
+    """Why a culprit's conviction lapsed instead of blocking it.
+
+    ``moved``: its branch shows another tip than the one scanned. ``unreadable``:
+    its branch tip could not be read. ``unscanned``: no tip was scanned for it.
+    ``left``: its waiter already settled or cancelled it.
+    """
+
+    MOVED = 'moved'
+    UNREADABLE = 'unreadable'
+    UNSCANNED = 'unscanned'
+    LEFT = 'left'
 
 
 class RowChange(StrEnum):
@@ -624,17 +639,26 @@ class _ForgottenChange:
 
 @dataclass(frozen=True)
 class _LapsedChange:
-    """A culprit's conviction lapsed (its tip changed or it left); its release count is kept."""
+    """A culprit's conviction lapsed, with why and the tip read when there was one; its release count is kept."""
 
     CHANGE: ClassVar[RowChange] = RowChange.LAPSED
     request_id: str
+    reason: LapseReason
+    tip: str | None
 
     def to_row(self) -> dict[str, Any]:
-        return {'change': self.CHANGE.value, 'request_id': self.request_id}
+        return {
+            'change': self.CHANGE.value, 'request_id': self.request_id, 'reason': self.reason.value,
+            'tip': self.tip,
+        }
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> _LapsedChange:
-        return cls(request_id=_field(row, '', 'request_id', str))
+        return cls(
+            request_id=_field(row, '', 'request_id', str),
+            reason=_member(LapseReason, row, '', 'reason'),
+            tip=_field(row, '', 'tip', str, optional=True),
+        )
 
     def apply(self, tables: _Tables) -> None:
         tables.convictions.pop(self.request_id, None)
@@ -940,12 +964,12 @@ class BatchState:
             raise BatchStateViolation('convicted', 'no conviction is pending', f'{request_id=}')
         self._commit(_ConvictedChange(request_id, self.kind(request_id, conviction.tip)))
 
-    def lapse_conviction(self, request_id: str) -> None:
-        """The culprit shows another tip or left the lane: it is no longer in scan."""
+    def lapse_conviction(self, request_id: str, reason: LapseReason, tip: str | None = None) -> None:
+        """The culprit cannot be blocked for *reason* (*tip* is the one read, if any): it is no longer in scan."""
         _require(
             request_id in self._tables.convictions, 'lapsed', 'no conviction is pending', f'{request_id=}',
         )
-        self._commit(_LapsedChange(request_id))
+        self._commit(_LapsedChange(request_id, reason, tip))
 
     # -- restart -------------------------------------------------------------
 

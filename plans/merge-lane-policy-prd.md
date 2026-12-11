@@ -219,9 +219,11 @@ failing checks are readable and whose root is known is scanned for its culprit
 (`orchestrator/src/orchestrator/merge_lane/scan_lane.py::ScanQueue`); its members wait in scan, hidden from every
 pick, until the scan ends. A member whose own tree fails a check twice where the root and base pass it is blocked
 with that run's report, with no verify of its own (`orchestrator/src/orchestrator/merge_lane/conviction.py`). The
-members the scan clears ride later batches as cleared. What the scan cannot settle (no root, a blocker, a full scan
-queue, a control failing, a scan that dies) takes the task 11051 fallback above: its members verify alone.
-dark_factory runs `merge_evidence.scan: auto`.
+members the scan clears ride later batches as cleared. When the root or the base fails a check, every member is
+released as new: it rides a later batch, and goes alone only when a second scan releases it
+(plans/merge-pool-batches-prd.md section 7 rows 11-13). What the scan cannot settle (no root, a blocker, a full
+scan queue, a control that reports an error, a scan that dies, a scan still waiting when `scan: off` is applied)
+takes the task 11051 fallback above: its members verify alone. dark_factory runs `merge_evidence.scan: auto`.
 
 **D7. Depth from a rolling pass-rate estimate, no fixed cap.** p̂ = per-item pass estimate from the last 30
 tip verdicts of the rounds the policy sized, p̂ = pass_rate^(1/mean k). A round the policy did not size (a

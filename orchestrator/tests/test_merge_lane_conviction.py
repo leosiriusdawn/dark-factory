@@ -9,8 +9,10 @@ callables).
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 from _orch_helpers import make_placeholder_future
@@ -87,8 +89,17 @@ class FakeLane:
             spawn_dry_run=lambda req, outcome, evidence: self.dry_runs.append((req, outcome, evidence)),
         )
 
+    def rows(self) -> list[dict[str, Any]]:
+        return [r['data'] for r in self.store.fetch_events_after([EventType.merge_batch_state], 0, 100)]
+
     def changes(self) -> list[str]:
-        return [r['data']['change'] for r in self.store.fetch_events_after([EventType.merge_batch_state], 0, 100)]
+        return [row['change'] for row in self.rows()]
+
+    def lapsed(self) -> tuple[str, str | None]:
+        """The newest row, which must be a lapse: its reason and the tip it read."""
+        row = self.rows()[-1]
+        assert row['change'] == 'lapsed'
+        return row['reason'], row['tip']
 
 
 async def test_a_waiting_culprit_at_the_scanned_tip_is_blocked_once(tmp_path: Path) -> None:
@@ -113,8 +124,22 @@ async def test_row30_another_tip_lapses_the_conviction(tmp_path: Path) -> None:
     await apply_pending_convictions(lane.port())
 
     assert lane.resolved == [] and lane.dry_runs == []
-    assert lane.changes()[-1] == 'lapsed'
+    assert lane.lapsed() == ('moved', 'tB2-new')
     assert not lane.state.in_scan('B2')
+
+
+async def test_an_unreadable_tip_lapses_the_conviction_and_says_so(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    lane = FakeLane(tmp_path)
+    lane.tips['B2'] = None
+
+    with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+        await apply_pending_convictions(lane.port())
+
+    assert lane.resolved == []
+    assert lane.lapsed() == ('unreadable', None)
+    assert any('B2' in r.getMessage() and 'could not be read' in r.getMessage() for r in caplog.records)
 
 
 async def test_a_conviction_with_no_tip_lapses(tmp_path: Path) -> None:
@@ -124,7 +149,7 @@ async def test_a_conviction_with_no_tip_lapses(tmp_path: Path) -> None:
     await apply_pending_convictions(lane.port())
 
     assert lane.resolved == []
-    assert lane.changes()[-1] == 'lapsed'
+    assert lane.lapsed() == ('unscanned', None)
 
 
 async def test_row31_a_request_not_waiting_is_left_alone(tmp_path: Path) -> None:
@@ -172,7 +197,7 @@ async def test_a_culprit_whose_waiter_cancelled_lapses_without_a_tip_read(tmp_pa
     await apply_pending_convictions(lane.port())
 
     assert lane.resolved == [] and lane.dry_runs == []
-    assert lane.changes()[-1] == 'lapsed'
+    assert lane.lapsed() == ('left', None)
     assert not lane.state.in_scan('B2')
     assert lane.state.pending_convictions() == {}
 
@@ -188,5 +213,5 @@ async def test_a_culprit_cancelled_while_the_tip_was_read_lapses(tmp_path: Path)
     await apply_pending_convictions(lane.port())
 
     assert lane.resolved == [] and lane.dry_runs == []
-    assert lane.changes()[-1] == 'lapsed'
+    assert lane.lapsed() == ('left', 'tB2')
     assert not lane.state.in_scan('B2')

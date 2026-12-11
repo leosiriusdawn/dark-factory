@@ -203,7 +203,9 @@ class TestAMovedCulpritLapses:
             statuses = await _statuses(run, reqs)
 
         assert statuses == dict.fromkeys(_BATCH, 'done')
-        assert [row['request_id'] for row in batch_rows(scene, 'lapsed')] == [reqs['B2'].request_id]
+        assert [(row['request_id'], row['reason']) for row in batch_rows(scene, 'lapsed')] == [
+            (reqs['B2'].request_id, 'moved'),
+        ]
         assert any('B2b.txt' in files for files in _verified_trees(verifier))
         assert reqs['B2'].request_id not in {row['request_id'] for row in batch_rows(scene, 'blocked')}
 
@@ -234,7 +236,7 @@ class TestACancelledCulpritLeavesTheLane:
         assert verdict.refusal is None
         assert statuses == dict.fromkeys(('S', 'B1', 'B3'), 'done')
         assert pending == {}
-        assert [row['request_id'] for row in batch_rows(scene, 'lapsed')] == [culprit]
+        assert [(row['request_id'], row['reason']) for row in batch_rows(scene, 'lapsed')] == [(culprit, 'left')]
         assert culprit not in {row['request_id'] for row in batch_rows(scene, 'blocked')}
 
 

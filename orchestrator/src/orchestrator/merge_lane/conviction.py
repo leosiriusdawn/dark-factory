@@ -11,14 +11,17 @@ re-reading the state after it (S1, S2).
 from __future__ import annotations
 
 import dataclasses
+import logging
 from collections.abc import Awaitable, Callable
 
-from orchestrator.merge_lane.batch_state import BatchState
+from orchestrator.merge_lane.batch_state import BatchState, Conviction, LapseReason
 from orchestrator.merge_lane.culprit_scan import FailureEvidence
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.merge_lane.verify_failure_outcome import conviction_outcome
 
 __all__ = ['ConvictionLane', 'apply_pending_convictions']
+
+logger = logging.getLogger('orchestrator.merge_lane')
 
 
 @dataclasses.dataclass(frozen=True)
@@ -41,7 +44,7 @@ async def apply_pending_convictions(lane: ConvictionLane) -> None:
         if req is None:
             continue
         if req.result.done():
-            lane.batch_state.lapse_conviction(request_id)
+            lane.batch_state.lapse_conviction(request_id, LapseReason.LEFT)
             continue
         tip = await lane.branch_tip(req)
         _settle(lane, request_id, req, tip)
@@ -52,10 +55,28 @@ def _settle(lane: ConvictionLane, request_id: str, req: MergeRequest, tip: str |
     conviction = lane.batch_state.pending_convictions().get(request_id)
     if conviction is None or lane.waiting_request(request_id) is not req:
         return
-    if req.result.done() or conviction.tip is None or tip != conviction.tip:
-        lane.batch_state.lapse_conviction(request_id)
+    reason = _lapse_reason(req, conviction, tip)
+    if reason is not None:
+        _lapse(lane, request_id, reason, tip)
         return
     outcome = conviction_outcome(conviction.evidence, conviction.checks)
     lane.batch_state.conviction_applied(request_id)
     lane.resolve(req, outcome)
     lane.spawn_dry_run(req, outcome, conviction.evidence)
+
+
+def _lapse_reason(req: MergeRequest, conviction: Conviction, tip: str | None) -> LapseReason | None:
+    """Why *req* cannot be blocked at *tip* under *conviction*, or None when it can."""
+    if req.result.done():
+        return LapseReason.LEFT
+    if conviction.tip is None:
+        return LapseReason.UNSCANNED
+    if tip is None:
+        return LapseReason.UNREADABLE
+    return None if tip == conviction.tip else LapseReason.MOVED
+
+
+def _lapse(lane: ConvictionLane, request_id: str, reason: LapseReason, tip: str | None) -> None:
+    if reason is LapseReason.UNREADABLE:
+        logger.warning('merge conviction of %s lapsed: its branch tip could not be read', request_id)
+    lane.batch_state.lapse_conviction(request_id, reason, tip)

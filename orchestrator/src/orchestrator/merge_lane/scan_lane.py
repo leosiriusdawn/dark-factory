@@ -7,8 +7,9 @@ and the queue runs open scans one at a time through a ``ScanRunner``
 (``CulpritScanRunner`` over ``culprit_scan.run_scan`` in production). A
 scan's verdict is applied to the batch state with no await, a ``merge_scan``
 row records it, and the merger is woken. A supervisor abandons a scan whose
-run dies or outlives twice its trees' budget; a scan the lane's shutdown
-interrupts stays open and runs again after the restart (S3). When the root
+run dies or outlives twice its trees' budget; an open scan reached while
+``scan`` is off is abandoned unrun; a scan the lane's shutdown interrupts
+stays open and runs again after the restart (S3). When the root
 fails, the main-health probe is spawned for the owner, from the verify result
 kept in memory beside the scan.
 """
@@ -56,6 +57,7 @@ __all__ = [
     'ESCALATION_TASK_ID',
     'EntryVerdict',
     'ScanEnd',
+    'ScanProbe',
     'ScanQueue',
     'ScanRunner',
     'UNSETTLED_STREAK',
@@ -73,6 +75,7 @@ class AbandonReason(StrEnum):
     DIED = 'died'
     CANCELLED = 'cancelled'
     OVERRAN = 'overran'
+    SCAN_OFF = 'scan_off'
 
 
 #: Scans in a row that neither convict nor clear a member before one L1 is filed.
@@ -104,7 +107,10 @@ def _shutting_down() -> bool:
 
 @dataclasses.dataclass(frozen=True)
 class EntryVerdict:
-    """A dispatched entry's verdict over its own members, as ``_take_verdict`` hands it to the lane."""
+    """A dispatched entry's verdict over its own members, as ``_take_verdict`` hands it to the lane.
+
+    *origin_is_local* records (never steers by) whether the verify ran on this host.
+    """
 
     members: tuple[MemberTip, ...]
     passed: bool
@@ -113,6 +119,16 @@ class EntryVerdict:
     tree: TestedTree | None
     result: VerifyResult | None
     owner: MergeRequest
+    origin_is_local: bool
+
+
+@dataclasses.dataclass(frozen=True)
+class ScanProbe:
+    """The main-health probe a scan spawns for its batch's owner when the root fails."""
+
+    owner: MergeRequest
+    result: VerifyResult
+    origin_is_local: bool
 
 
 class ScanRunner(Protocol):
@@ -227,7 +243,7 @@ class ScanQueue:
         escalations: EscalationPort,
         clock: ClockPort,
         wake: Callable[[], None],
-        spawn_probe: Callable[[MergeRequest, VerifyResult], None],
+        spawn_probe: Callable[[ScanProbe], None],
         background_tasks: set[asyncio.Task[Any]],
     ) -> None:
         self._batch_state = batch_state
@@ -242,7 +258,7 @@ class ScanQueue:
         self._ready = asyncio.Event()
         self._running: str | None = None
         self._begun_at: dict[str, float] = {}
-        self._probe_for: dict[str, tuple[MergeRequest, VerifyResult]] = {}
+        self._probe_for: dict[str, ScanProbe] = {}
         self._unsettled = 0
         self._drain_task: asyncio.Task[None] | None = None
 
@@ -287,7 +303,7 @@ class ScanQueue:
         if began:
             self._begun_at[observation_id] = self._clock.monotonic()
             if verdict.result is not None:
-                self._probe_for[observation_id] = (verdict.owner, verdict.result)
+                self._probe_for[observation_id] = ScanProbe(verdict.owner, verdict.result, verdict.origin_is_local)
             self._ready.set()
         return began
 
@@ -322,8 +338,10 @@ class ScanQueue:
             if scan is None:
                 self._ready.clear()
                 await self._ready.wait()
-                continue
-            await self._run_one(runner, scan)
+            elif self.scanning:
+                await self._run_one(runner, scan)
+            else:
+                self._abandon(scan, AbandonReason.SCAN_OFF, self._waited(scan.observation_id))
 
     async def _run_one(self, runner: ScanRunner, scan: ScanInput) -> None:
         waited = self._waited(scan.observation_id)
@@ -404,7 +422,7 @@ class ScanQueue:
         self._batch_state.apply_scan(scan.observation_id, verdict, evidence)
         probe = self._probe_for.pop(scan.observation_id, None)
         if probe is not None and verdict.main_failed:
-            self._spawn_probe(*probe)
+            self._spawn_probe(probe)
         self._write(merge_scan_data(
             scan, outcome=ScanEnd.APPLIED, reason=None, runs=runs, verdict=verdict, waited_secs=waited,
             probe=probe is not None and bool(verdict.main_failed),
@@ -419,7 +437,8 @@ class ScanQueue:
             scan, outcome=ScanEnd.ABANDONED, reason=reason.value, runs=(), verdict=None, waited_secs=waited,
             probe=False,
         ))
-        self._note_streak(settled=False)
+        if reason is not AbandonReason.SCAN_OFF:
+            self._note_streak(settled=False)
         self._wake()
 
     def _note_streak(self, *, settled: bool) -> None:

@@ -618,6 +618,7 @@ class InflightVerifyRun:
             tree=entry.tree if entry is not None else None,
             result=delivered[1] if delivered is not None else None,
             owner=self._req,
+            origin_is_local=self._lease.is_local,
         )
 
     def _own_members(self) -> tuple[MemberTip, ...]:

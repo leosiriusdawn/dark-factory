@@ -483,7 +483,9 @@ class RedVerifyContext:
     must be set for merge-skew attribution to run.  *origin_is_local* records
     (but never steers by) where the verify ran (task 2565).  *own_members*
     counts the requests the verified entry carries as its own; an owner of
-    two or more is investigated by the culprit scan, not here.
+    two or more is investigated by the culprit scan, not here, so every
+    investigation of the owner goes through a method that owns that rule:
+    ``spawn_dry_run``, ``classify_main_health`` and ``spawn_main_health_probe``.
     """
 
     git_ops: GitOps
@@ -518,6 +520,24 @@ class RedVerifyContext:
         spawn_merge_verify_dry_run(
             self.dry_run_handles, self.req, reason, detail,
             event_store=self.event_store, verifier=self.verifier,
+        )
+
+    async def classify_main_health(self, verify: VerifyResult) -> MergeOutcome | None:
+        """The synchronous main-health probe's outcome; None when the probe is deferred or the owner not investigated."""
+        if self.main_health_probe_handles is not None or not self.investigates_owner:
+            return None
+        return await classify_main_health_red(
+            self.git_ops, self.req, verify, self.event_store, escalation_queue=self.escalation_queue,
+        )
+
+    def spawn_main_health_probe(self, verify: VerifyResult) -> bool:
+        """Spawn the deferred main-health probe; True when one is in flight."""
+        if not self.investigates_owner:
+            return False
+        return spawn_main_health_probe(
+            self.main_health_probe_handles, self.git_ops, self.req, verify,
+            escalation_queue=self.escalation_queue, event_store=self.event_store,
+            origin_is_local=self.origin_is_local,
         )
 
 
@@ -585,13 +605,9 @@ async def red_verify_outcome(verify: VerifyResult, ctx: RedVerifyContext) -> Mer
     # host lease — for its full duration (task 2564, the reify 5067 stall).
     # The task-fault outcome spawns it as a detached background task instead.
     # SYNCHRONOUS mode (handles is None): unchanged behaviour from before 2564.
-    if ctx.main_health_probe_handles is None and ctx.investigates_owner:
-        main_health_outcome = await classify_main_health_red(
-            ctx.git_ops, ctx.req, verify, ctx.event_store,
-            escalation_queue=ctx.escalation_queue,
-        )
-        if main_health_outcome is not None:
-            return main_health_outcome
+    main_health_outcome = await ctx.classify_main_health(verify)
+    if main_health_outcome is not None:
+        return main_health_outcome
     return await _task_fault_outcome(verify, ctx)
 
 
@@ -659,12 +675,7 @@ async def _task_fault_outcome(verify: VerifyResult, ctx: RedVerifyContext) -> Me
     # mode).  Only a probe actually in flight annotates the reason as pending
     # reclassification (task 2564 amendment), so a steward can tell "still
     # being classified off-path" apart from a confirmed fault.
-    probe_pending = ctx.investigates_owner and spawn_main_health_probe(
-        ctx.main_health_probe_handles, ctx.git_ops, ctx.req, verify,
-        escalation_queue=ctx.escalation_queue, event_store=ctx.event_store,
-        origin_is_local=ctx.origin_is_local,
-    )
-    if probe_pending:
+    if ctx.spawn_main_health_probe(verify):
         reason = f'{reason}\n\n[{MAIN_HEALTH_PROBE_PENDING_NOTE}]'
     return MergeOutcome(
         'blocked', reason=reason,

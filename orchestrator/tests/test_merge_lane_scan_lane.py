@@ -36,7 +36,7 @@ from orchestrator.merge_evidence_config import MergeEvidenceConfig, ScanMode
 from orchestrator.merge_lane.batch_state import Alone, AloneReason, BatchState, Kind, MemberTip
 from orchestrator.merge_lane.culprit_scan import CheckStatus, ScanInput, ScanMember, TreeProblem
 from orchestrator.merge_lane.ports import escalation_port
-from orchestrator.merge_lane.scan_lane import CulpritScanRunner, EntryVerdict, ScanQueue
+from orchestrator.merge_lane.scan_lane import CulpritScanRunner, EntryVerdict, ScanProbe, ScanQueue
 from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember
 from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
 from orchestrator.verify import VerifyResult
@@ -99,6 +99,7 @@ def entry_verdict(
         tree=_tree(own) if tree is None else tree,
         result=None if passed else _RED_RESULT,
         owner=_owner(),
+        origin_is_local=False,
     )
 
 
@@ -128,7 +129,7 @@ class Scene:
         self.clock = FakeClock()
         self.woken = asyncio.Event()
         self.wakes = 0
-        self.probes: list[tuple[MergeRequest, VerifyResult]] = []
+        self.probes: list[ScanProbe] = []
         self.background: set[asyncio.Task[Any]] = set()
         self.queue = self.make_queue(self.state, self.runner)
 
@@ -141,7 +142,7 @@ class Scene:
             escalations=escalation_port(self.escalations),
             clock=self.clock,
             wake=self._wake,
-            spawn_probe=lambda req, result: self.probes.append((req, result)),
+            spawn_probe=self.probes.append,
             background_tasks=self.background,
         )
 
@@ -428,6 +429,27 @@ class TestTheQueue:
         assert scene.where('C2') == 'convicted'
         assert scene.where('B2') == 'convicted'
 
+    async def test_turning_scan_off_abandons_a_waiting_scan_unrun(
+        self, make_scene: Callable[..., Scene],
+    ) -> None:
+        scene = make_scene({'tip': {T: FAIL}, 'B2': {T: FAIL}, 'C2': {T: FAIL}})
+        scene.runner.hold = asyncio.Event()
+        scene.queue.note_verdict(entry_verdict(observation_id='obs1'))
+        await wait_responsive(scene.runner.entered.wait(), label='the scan runner to enter its first scan')
+        scene.queue.note_verdict(entry_verdict(('C1', 'C2'), observation_id='obs2'))
+
+        scene.settings.scan = 'off'
+        scene.runner.hold.set()
+        await scene.wakes_reach(2)
+
+        assert [c for c in scene.runner.calls if c.startswith('run:')] == ['run:obs1']
+        assert scene.where('B2') == 'convicted'
+        assert {scene.where(rid) for rid in ('C1', 'C2')} == {'alone:scan_fallback'}
+        assert [(r['observation_id'], r['outcome'], r['reason']) for r in scene.scan_rows()] == [
+            ('obs1', 'applied', None), ('obs2', 'abandoned', 'scan_off'),
+        ]
+        assert scene.state.open_scans() == ()
+
 
 
 # ---------------------------------------------------------------------------
@@ -443,7 +465,7 @@ class TestTheMainHealthProbe:
 
         await scene.scanned(verdict)
 
-        assert scene.probes == [(verdict.owner, _RED_RESULT)]
+        assert scene.probes == [ScanProbe(verdict.owner, _RED_RESULT, origin_is_local=False)]
         assert scene.scan_rows()[-1]['probe'] is True
 
     async def test_row11_only_the_base_failing_probes_nothing(self, make_scene: Callable[..., Scene]) -> None:
