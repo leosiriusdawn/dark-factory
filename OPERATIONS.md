@@ -2626,6 +2626,8 @@ the same stamp for its merge-phase grace.
 **none** of these holds the task:
 
 - no live workflow slot holds it (the stamp outlived its slot);
+- its task status is anything but `in-progress`, or cannot be read, so a
+  task you deferred or blocked by hand stays as you left it;
 - a merge request or a train in the merge lane holds it;
 - an open escalation pins it, such as an in-slot steward wait's L0.
 
@@ -2633,15 +2635,25 @@ the same stamp for its merge-phase grace.
 fleet-wide usage pause. It also starts no earlier than the task's latest
 escalation resolution, so a steward wait that has just ended, whose workflow
 has not yet re-stamped, is not read as a strand. While `UsageGate.is_paused`
-holds, the sweep does nothing.
+holds, the sweep does nothing. It learns of a pause only from the passes that
+see one, so a pause that starts and ends between two passes is not floored and
+counts toward the age. Such a pause is shorter than one interval, and the
+threshold leaves room for one on top of the worst measured window
+(364s + 900s < 1800s).
 
 **When it runs.** As the last step of every stranded-reconcile pass
 (`stranded_reconcile_interval_secs`, default 900s), so a strand is recovered
-within about threshold plus one interval.
+within about threshold plus one interval. It runs only while
+`stranded_reconcile_enabled` is true: `false` turns it off with the rest of
+the pass. No pass acts while `pre_merge_reverify` is on, because that rollback
+switch puts a full task-role verify inside the stamped window, which the
+threshold's basis below excludes.
 
-**What recovery does.** Each task is judged at its own turn. One read of its
-escalation history, archive included, counts its strands. The record is filed
-before anything is done, and a failed read or filing means no action.
+**What recovery does.** Each task is judged at its own turn. Its open
+escalations are read first, from the queue root alone. Only when none pins it
+is its full history read, archive included, for its latest resolution and its
+strand count. The record is filed before anything is done, and a failed read
+or filing means no action.
 
 - **First strand** → an `info` L0 (`close_only`) receipt from
   `harness-merge-phase-strand`, then the task is re-pended and its workflow
@@ -2660,8 +2672,10 @@ before anything is done, and a failed read or filing means no action.
 | `merge_phase_strand.enabled` | `true` | kill switch |
 | `merge_phase_strand.threshold_secs` | 1800 | seconds a live workflow may hold the stamp |
 
-To hold one task by hand, keep a `blocking` escalation open on it: an open
-pinning escalation always holds it.
+To hold one task by hand, keep a non-info escalation at L1 or above open on
+it. A `blocking` L0 also pins it, but it is routed to a steward, which may
+resolve it and so release the hold. `stranded_reconcile_enabled: false` and
+`pre_merge_reverify: true` also stand the sweep down (see "When it runs").
 
 **The threshold's basis.** Measured 2026-12-10 from `phase_enter merge` to
 the first `merge_queued` or `merge_coalesced` of the same run and task: DF
@@ -3674,7 +3688,10 @@ write it.
   The workflow merge phase rebases the task branch onto main and submits it
   with no task-role verify: the merge gate verifies every landing (task 1724),
   so that verdict had no reader. `true` restores the advisory post-rebase
-  re-verify — a rollback switch only, read at each merge attempt.
+  re-verify — a rollback switch only, read at each merge attempt. While it
+  is `true` the merge-phase strand sweep stands down, because the re-verify
+  runs inside the pre-enqueue window it times (§"A merge phase stranded
+  before enqueue (`merge_phase_stranded`, task 4589)").
 - `implementer_brief_variant` (default `whole-plan`; task 5385). `one-step`
   makes each EXECUTE iteration's implementer complete exactly one plan step:
   the iteration cap becomes the plan's item count + 3, and the implementer's

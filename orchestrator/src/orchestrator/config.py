@@ -4656,7 +4656,8 @@ class OrchestratorConfig(BaseSettings):
     # Rollback switch only (task 6580, Leo ruling 2026-10-09): the merge
     # phase rebases and submits; the merge gate verifies every landing
     # (task 1724). True restores the advisory task-role re-verify of the
-    # rebased tip. OPERATIONS.md §"Config reload vs restart" (green tier).
+    # rebased tip, and stands the merge-phase strand sweep down (task 4589).
+    # OPERATIONS.md §"Config reload vs restart" (green tier).
     pre_merge_reverify: bool = Field(default=False)
     max_merge_retries: int = Field(default=3)
     inter_iteration_rebase: bool = Field(default=True)
