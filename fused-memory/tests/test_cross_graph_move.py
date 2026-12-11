@@ -32,6 +32,7 @@ from fused_memory.backends.graphiti_client import (
     NodeNotFoundError,
 )
 from fused_memory.backends.relates_to_schema import CROSS_GRAPH_REASSERTED_PROPERTIES
+from fused_memory.embedder.width import ContainerFamily, EmbedderWidthMismatch
 from fused_memory.maintenance import cross_graph_move
 from fused_memory.maintenance.cross_graph_move import (
     CreateResult,
@@ -75,6 +76,7 @@ COMPACT_VECTOR_REPLY_FIXTURE = (
 EXPECTED_VECF32_LITERAL_FIXTURE = (
     'vecf32([0.5, 0.10000000149011611938, -0.987654321098765432])'
 )
+FIXTURE_WIDTH = 3
 
 
 # ---------------------------------------------------------------------------
@@ -158,7 +160,19 @@ class TestEmbeddingSetClause:
         """A null/absent embedding renders no clause at all -- the CREATE
         must omit the embedding property entirely rather than setting it to
         an empty/placeholder vector."""
-        assert cross_graph_move._embedding_set_clause('r.fact_embedding', None) == ''
+        assert cross_graph_move._embedding_set_clause(
+            'r.fact_embedding', None, expected_width=FIXTURE_WIDTH, graph='g',
+        ) == ''
+
+    def test_a_reply_of_another_width_is_refused_naming_the_target_graph(self):
+        with pytest.raises(EmbedderWidthMismatch) as caught:
+            cross_graph_move._embedding_set_clause(
+                'n.name_embedding', COMPACT_VECTOR_REPLY_FIXTURE, expected_width=768, graph='know_live',
+            )
+
+        assert (caught.value.family, caught.value.container, caught.value.configured, caught.value.live) == (
+            ContainerFamily.GRAPH, 'know_live', 768, FIXTURE_WIDTH,
+        )
 
     def test_real_reply_returns_comma_prefixed_assignment_with_byte_exact_literal(self):
         """A real reply renders a comma-separated SET fragment naming the
@@ -168,7 +182,7 @@ class TestEmbeddingSetClause:
         passthrough rather than re-deriving it.
         """
         clause = cross_graph_move._embedding_set_clause(
-            'r.fact_embedding', COMPACT_VECTOR_REPLY_FIXTURE,
+            'r.fact_embedding', COMPACT_VECTOR_REPLY_FIXTURE, expected_width=FIXTURE_WIDTH, graph='g',
         )
         assert clause.startswith(',')
         assert 'r.fact_embedding' in clause
@@ -179,7 +193,9 @@ class TestCrossGraphEmbeddingReassert:
     """A cross-graph copy writes back exactly what the schema's cross-graph map strips."""
 
     def test_it_reasserts_every_property_the_cross_graph_map_strips(self):
-        clause = cross_graph_embedding_reassert(COMPACT_VECTOR_REPLY_FIXTURE)
+        clause = cross_graph_embedding_reassert(
+            COMPACT_VECTOR_REPLY_FIXTURE, expected_width=FIXTURE_WIDTH, graph='g',
+        )
 
         assert clause == ''.join(
             f', r.{reasserted} = {EXPECTED_VECF32_LITERAL_FIXTURE}'
@@ -187,7 +203,7 @@ class TestCrossGraphEmbeddingReassert:
         )
 
     def test_an_edge_without_an_embedding_reasserts_nothing(self):
-        assert cross_graph_embedding_reassert(None) == ''
+        assert cross_graph_embedding_reassert(None, expected_width=FIXTURE_WIDTH, graph='g') == ''
 
 
 # ---------------------------------------------------------------------------
@@ -3319,3 +3335,88 @@ class TestEveryCrossGraphMutatorHoldsItsGraphsIdentityLocks:
 
         source.query.assert_awaited_once()
         assert 'DETACH DELETE' in extract_cypher(source.query.call_args)
+
+
+# ---------------------------------------------------------------------------
+# B18 (task 6800): a cross-graph copy refuses a vector of another width
+# before its SET, so it cannot introduce a new width into the target graph.
+# ---------------------------------------------------------------------------
+
+def _compact_reply_of_width(width: int) -> str:
+    return '[' + ', '.join(['0.5'] * width) + ']'
+
+
+class TestCrossGraphWidthChokepoint:
+    @pytest.mark.asyncio
+    async def test_a_node_move_refuses_a_name_embedding_of_another_width(
+        self, mock_config, make_backend, make_graph_mock, monkeypatch,
+    ):
+        mock_config.embedder.dimensions = 768
+        source_mock = make_graph_mock()
+        source_mock.ro_query = _s5_source_reads()
+        target_mock = make_graph_mock()
+        backend = _backend_over(make_backend, mock_config, {
+            SOURCE_GRAPH_FIXTURE: source_mock,
+            TARGET_GRAPH_FIXTURE: target_mock,
+        })
+        monkeypatch.setattr(
+            cross_graph_move, '_read_compact_vector', AsyncMock(return_value=_compact_reply_of_width(1536)),
+        )
+
+        with pytest.raises(EmbedderWidthMismatch) as caught:
+            await move_entity_across_graphs(
+                backend, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, TARGET_GRAPH_FIXTURE,
+            )
+
+        assert (caught.value.family, caught.value.container, caught.value.configured, caught.value.live) == (
+            ContainerFamily.GRAPH, TARGET_GRAPH_FIXTURE, 768, 1536,
+        )
+        target_mock.query.assert_not_awaited()
+        source_mock.query.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_node_move_at_the_configured_width_renders_the_byte_identical_literal(
+        self, mock_config, make_backend, make_graph_mock, monkeypatch,
+    ):
+        mock_config.embedder.dimensions = 768
+        source_mock = make_graph_mock()
+        source_mock.ro_query = _s5_source_reads()
+        target_mock = make_graph_mock()
+        backend = _backend_over(make_backend, mock_config, {
+            SOURCE_GRAPH_FIXTURE: source_mock,
+            TARGET_GRAPH_FIXTURE: target_mock,
+        })
+        reply = _compact_reply_of_width(768)
+        monkeypatch.setattr(cross_graph_move, '_read_compact_vector', AsyncMock(return_value=reply))
+
+        await move_entity_across_graphs(
+            backend, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, TARGET_GRAPH_FIXTURE,
+        )
+
+        cypher = extract_cypher(target_mock.query.call_args)
+        assert format_vecf32_literal(parse_compact_vector_reply(reply)) in cypher
+
+    @pytest.mark.asyncio
+    async def test_an_edge_copy_refuses_a_fact_embedding_of_another_width(self, make_graph_mock):
+        target_mock = make_graph_mock()
+        target = FakeGraphAccess({TARGET_GRAPH_FIXTURE: target_mock}).graph(TARGET_GRAPH_FIXTURE)
+        edge = cross_graph_move._SourceEdge(
+            properties=dict(EDGE_FIXTURE.properties),
+            src_uuid=EDGE_FIXTURE.src_uuid,
+            dst_uuid=EDGE_FIXTURE.dst_uuid,
+        )
+
+        with pytest.raises(EmbedderWidthMismatch) as caught:
+            await cross_graph_move._create_edge_copy(
+                target, edge, group_id=TARGET_GRAPH_FIXTURE, embedding_reply=_compact_reply_of_width(1536),
+                op='test', expected_width=768,
+            )
+
+        assert (caught.value.container, caught.value.configured, caught.value.live) == (
+            TARGET_GRAPH_FIXTURE, 768, 1536,
+        )
+        target_mock.query.assert_not_awaited()
+
+    def test_the_edge_reassert_refuses_a_reply_of_another_width(self):
+        with pytest.raises(EmbedderWidthMismatch):
+            cross_graph_embedding_reassert(_compact_reply_of_width(1536), expected_width=768, graph='g')
