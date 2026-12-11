@@ -76,6 +76,7 @@ from typing import Any, ClassVar, Protocol
 
 import pytest_asyncio
 from _merge_worker_drive import make_merge_request
+from shared.merge_evidence import Check
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
@@ -1291,14 +1292,14 @@ class TreeAnswer:
     ``confirm`` None repeats ``statuses``; ``evidence`` False leaves a failing tree with no FailureEvidence.
     """
 
-    statuses: Mapping[Any, CheckStatus]
-    confirm: Mapping[Any, CheckStatus] | None = None
+    statuses: Mapping[Check, CheckStatus]
+    confirm: Mapping[Check, CheckStatus] | None = None
     problem: TreeProblem | None = None
     evidence: bool = True
 
 
 #: ``(tree name, its *.txt names or None with no repo, the checks asked) -> TreeAnswer``.
-ScanAnswer = Callable[[str, 'frozenset[str] | None', tuple[Any, ...]], TreeAnswer]
+ScanAnswer = Callable[[str, 'frozenset[str] | None', tuple[Check, ...]], TreeAnswer]
 
 
 class TreeScanRunner:
@@ -1345,7 +1346,7 @@ class TreeScanRunner:
         members = [await self._member(scan, m, live) for m in scan.members]
         return (*controls, *members)
 
-    async def _member(self, scan: ScanInput, member: ScanMember, live: tuple[Any, ...]) -> TreeRun:
+    async def _member(self, scan: ScanInput, member: ScanMember, live: tuple[Check, ...]) -> TreeRun:
         if member.own_tree is None and member.tip is None:
             return TreeRun(
                 tree=member.request_id, statuses={}, confirm={}, failure=None, secs=0.0, problem=TreeProblem.NO_TREE,
@@ -1366,7 +1367,7 @@ class TreeScanRunner:
         assert member.tip is not None, 'a member with neither tree gets its NO_TREE run before any file lookup'
         return await commit_tree(self.repo, scan.root_commit) | await commit_tree(self.repo, member.tip)
 
-    async def _tree(self, name: str, files: frozenset[str] | None, checks: tuple[Any, ...]) -> TreeRun:
+    async def _tree(self, name: str, files: frozenset[str] | None, checks: tuple[Check, ...]) -> TreeRun:
         said = self.answer(name, files, checks)
         statuses = {c: said.statuses.get(c, CheckStatus.PASS) for c in checks}
         confirm_from = statuses if said.confirm is None else said.confirm
