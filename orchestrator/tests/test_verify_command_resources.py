@@ -382,6 +382,16 @@ class TestRecordAtExit:
         assert record.capture is Capture.UNAVAILABLE
         assert 'ended before its capture completed' in record.capture_reason
 
+    def test_an_incomplete_capture_keeps_the_noted_relocations(self, tmp_path):
+        capture = _launched_capture(_exit_capture_dir(tmp_path, complete=False))
+        capture.note_relocated({'run-u1.scope'})
+
+        record = capture.record(**IDENTITY)
+
+        assert record.capture is Capture.UNAVAILABLE
+        assert 'ended before its capture completed' in record.capture_reason
+        assert record.relocated_scopes == frozenset({'run-u1.scope'})
+
     def test_a_complete_capture_reads_exit(self, tmp_path):
         record = _launched_capture(_exit_capture_dir(tmp_path)).record(**IDENTITY)
 
