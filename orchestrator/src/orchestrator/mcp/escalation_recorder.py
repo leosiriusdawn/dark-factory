@@ -6,8 +6,9 @@ A shadow steward invocation gets this stdio server under the name
 own, filtered to ``roles.py::STEWARD``'s escalation allowlist: each tool carries
 the live parameter schema, so the live server stays the one home of the
 signatures. A write tool appends ``{tool, arguments}`` to the record file and
-answers with a success; a read tool answers from the L0 snapshot the shadow run
-wrote beside it. Nothing here can reach a production queue.
+answers with a success; a read tool answers from the snapshot of the L0 and
+production's pending list that the shadow run wrote beside it. Nothing here
+can reach a production queue.
 
 Usage (stdio transport, spawned per shadow steward invocation)::
 
@@ -146,7 +147,7 @@ class _Recorder:
     def reads(self) -> dict[str, Callable[[dict[str, Any]], Any]]:
         return {
             'get_escalation': self._get_escalation,
-            'get_pending_escalations': lambda arguments: self._pending(),
+            'get_pending_escalations': self._listed,
             'get_task_escalation_history': self._history,
             'merge_status': lambda arguments: {
                 'error': 'no merge client exists in a shadow steward run',
@@ -162,18 +163,24 @@ class _Recorder:
     def _loaded(self) -> dict[str, Any]:
         return json.loads(self._snapshot.read_text(encoding='utf-8'))
 
-    def _pending(self) -> list[dict[str, Any]]:
-        return self._loaded()['pending']
+    def _listed(self, arguments: dict[str, Any]) -> list[dict[str, Any]]:
+        """The snapshot's pending records, narrowed by the live tools' ``task_id`` and ``level`` filters."""
+        filters = {key: arguments.get(key) for key in ('task_id', 'level')}
+        return [
+            record for record in self._loaded()['pending']
+            if all(wanted is None or record.get(key) == wanted for key, wanted in filters.items())
+        ]
 
     def _get_escalation(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        escalation = self._loaded()['escalation']
+        loaded = self._loaded()
         escalation_id = arguments.get('escalation_id')
-        if escalation.get('id') != escalation_id:
-            return {'error': f'Escalation {escalation_id} not found'}
-        return escalation
+        for record in (loaded['escalation'], *loaded['pending']):
+            if record.get('id') == escalation_id:
+                return record
+        return {'error': f'Escalation {escalation_id} not found'}
 
     def _history(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        escalations = self._pending()
+        escalations = self._listed(arguments)
         return {
             'task_id': arguments.get('task_id'),
             'count': len(escalations),
@@ -209,7 +216,7 @@ def _cli_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         '--snapshot', type=Path, required=True,
-        help='JSON snapshot of the L0 and pending list the read tools answer from',
+        help="JSON snapshot of the L0 and production's pending list the read tools answer from",
     )
     return parser
 
