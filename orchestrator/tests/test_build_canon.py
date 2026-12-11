@@ -7,11 +7,11 @@ import logging
 import os
 import shlex
 import signal
-import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from shared.testing_own_time import OwnTimeExceeded, WallLimitExceeded, run_on_own_time
 
 from orchestrator.build_canon import (
     BWRAP,
@@ -162,14 +162,20 @@ class TestReap:
         assert len(warnings) == 1
 
 
+_BWRAP_PROBE_BUDGET_SECS = 10
+# Inside pytest-timeout's per-test budget, so a wedged child is named by the
+# TimeoutError below rather than by an os._exit of the xdist worker.
+_CHILD_TIMEOUT_SECS = 30
+
+
 def _bwrap_can_bind() -> bool:
     if not Path(BWRAP).exists():
         return False
     try:
-        probe = subprocess.run(
-            [BWRAP, '--dev-bind', '/', '/', 'true'], capture_output=True, timeout=10,
+        probe = run_on_own_time(
+            [BWRAP, '--dev-bind', '/', '/', 'true'], budget=_BWRAP_PROBE_BUDGET_SECS,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, OwnTimeExceeded, WallLimitExceeded):
         return False
     return probe.returncode == 0
 
@@ -220,7 +226,7 @@ class TestSessionBindRealBwrap:
             stdout=asyncio.subprocess.PIPE,
             start_new_session=True,
         )
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=_CHILD_TIMEOUT_SECS)
         pgrp, sid, visible = out.decode().split()
         assert int(pgrp) == proc.pid
         assert int(sid) == proc.pid
@@ -237,10 +243,10 @@ class TestSessionBindRealBwrap:
             start_new_session=True,
         )
         assert proc.stdout is not None
-        ready = await asyncio.wait_for(proc.stdout.readline(), timeout=30)
+        ready = await asyncio.wait_for(proc.stdout.readline(), timeout=_CHILD_TIMEOUT_SECS)
         assert ready.strip() == b'ready'
         os.killpg(proc.pid, signal.SIGTERM)
-        rest, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
+        rest, _ = await asyncio.wait_for(proc.communicate(), timeout=_CHILD_TIMEOUT_SECS)
         assert b'got-term' in rest
 
 
