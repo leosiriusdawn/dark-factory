@@ -1939,6 +1939,16 @@ git:
       cwd: "."
       fix_task_priority: "medium"
       enabled: false
+    # The test-environment census (plans/verify-result-cache-prd-a7-per-test.md A7.7):
+    # which tests fail only with both test-environment switches on. It exits 0 unless it
+    # could not run, and files the failing tests itself, slowly (a test must fail in two
+    # censuses). It runs once a day (--every-hours 24) and must stay after every
+    # cost-class-off-gate-* entry. Leaf σX removes this entry once both changes are
+    # switched on.
+    - name: verify-cache-env-census
+      command: 'PROJECT_ROOT="$PWD" uv run --project orchestrator python scripts/verify_cache_env_census.py --every-hours 24 --config dark-factory-orchestrator.yaml'
+      cwd: "."
+      fix_task_priority: "medium"
 
 # Variable-depth speculative verify placement (task 2359) — ACTIVATE the deep
 # probe (operator decision, 2026-07-19). probe_fraction=0.5: half of second-slot
