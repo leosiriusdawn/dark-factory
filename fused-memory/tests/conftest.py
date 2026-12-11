@@ -92,6 +92,7 @@ from _fm_helpers import (  # noqa: E402
     resolve_xdist_worker_id,
 )
 from _graphiti_fake import FakeGraphitiClient  # noqa: E402
+from _width_guards import empty_registry_guard  # noqa: E402
 from shared.pytest_fake_clock import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
     fake_clock as fake_clock,
 )
@@ -630,6 +631,7 @@ def make_backend():
     ``graph_access=`` injects the provider every raw Cypher call resolves its
     graph through; ``_graph_access_fake.FakeGraphAccess`` is the test one.
     For a real driver and spec'd sub-clients, use make_wired_backend.
+    Its width guard (``_width_guards.empty_registry_guard``) probes no unregistered graph.
     """
     def _factory(
         config, *, registered_graph_ids=(), driver=None, graph_access=None,
@@ -639,6 +641,7 @@ def make_backend():
             MagicMock() if driver is None else driver,
             registered_graph_ids=registered_graph_ids,
             graph_access=graph_access,
+            width_guard=empty_registry_guard(config),
         )
         backend.client = MagicMock()
         return backend
@@ -741,6 +744,7 @@ def make_wired_backend(make_graph_driver):
     default driver is ``make_graph_driver({})``, which wires no graph.  Unlike
     make_backend, it assigns no base ``client``.  The registry is empty.
     An injected ``graph_access`` serves every raw Cypher call, as in make_backend.
+    Its width guard (``_width_guards.empty_registry_guard``) probes no unregistered graph.
     """
     def _factory(config, driver=None, *, graph_access=None) -> WiredBackend:
         sub_clients = SubClients(
@@ -753,6 +757,7 @@ def make_wired_backend(make_graph_driver):
             make_graph_driver({}) if driver is None else driver,
             registered_graph_ids=(),
             graph_access=graph_access,
+            width_guard=empty_registry_guard(config),
             **sub_clients._asdict(),
         )
         return WiredBackend(backend, sub_clients)
@@ -774,11 +779,14 @@ def make_backend_over_fake_graphiti():
     driver and the fake ignores ``client.search(driver=...)``.
     ``install_identity_mocks`` keeps the post-write reconcile off the
     nonexistent driver.
+    Its width guard (``_width_guards.empty_registry_guard``) probes no unregistered graph.
     """
     def _factory(
         config, fake: FakeGraphitiClient, *, registered_graph_ids=(),
     ) -> GraphitiBackend:
-        backend = GraphitiBackend(config, registered_graph_ids=registered_graph_ids)
+        backend = GraphitiBackend(
+            config, registered_graph_ids=registered_graph_ids, width_guard=empty_registry_guard(config),
+        )
         backend.client = fake  # type: ignore[assignment]
         backend._client_for = MagicMock(return_value=fake)  # type: ignore[method-assign]  # debt: task 12925
         backend._driver_for = MagicMock(return_value=None)  # type: ignore[method-assign]  # debt: task 12925
