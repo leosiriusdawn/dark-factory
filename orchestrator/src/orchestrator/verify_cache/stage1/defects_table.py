@@ -1,0 +1,178 @@
+"""Table 1 of the stage-1 report: each site at which tests made an access of class DEFECT (A7.3, A7.4).
+
+A row is selected by its access's row of A7.3 alone, so df_access_classes stays the one table of classes.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+
+from df_access_classes import Access, AccessClass, Connection, PathAccess, Row
+from df_observation_file import ChildObservation, FunctionId, ModuleOwner, PackageOwner, Site
+
+from orchestrator.verify_cache.audit_nodes import PytestNode
+from orchestrator.verify_cache.defect_filing import (
+    ChildReadSite,
+    CodeSite,
+    DefectRow,
+    DefectSite,
+    DefectTable,
+)
+from orchestrator.verify_cache.observation_store import TestRef
+from orchestrator.verify_cache.stage1.passes import ChargedWork, ReadPasses, seconds_by_test, works
+
+#: How many accesses a filed row's statement lists before it counts the rest.
+STATEMENT_ACCESSES = 10
+_UNKNOWN_PROGRAM = 'unknown-program'
+
+
+@dataclass(frozen=True)
+class LibraryPackage:
+    """A site in a library package, which has no repository anchor to file at (contract §13)."""
+
+    name: str
+
+
+@dataclass(frozen=True)
+class DefectAccess:
+    """One access of class DEFECT and the row of A7.3 it was classified under."""
+
+    access: Access
+    row: Row
+
+    def described(self) -> str:
+        match self.access:
+            case PathAccess(path=path, kind=kind):
+                return f'{kind.value} {path} ({self.row.name})'
+            case Connection(host=host, port=port):
+                return f'connection to {host}:{port} ({self.row.name})'
+            case _:
+                return f'unix socket {self.access.path} ({self.row.name})'
+
+
+@dataclass(frozen=True)
+class DefectsTableRow:
+    """One site, the tests whose work reached it, their summed seconds, its defect accesses, and whether
+    every one of them was a path under the user's home."""
+
+    site: DefectSite | LibraryPackage
+    tests: frozenset[TestRef]
+    seconds: float
+    accesses: tuple[DefectAccess, ...]
+    home_only: bool
+
+    @property
+    def unfileable_reason(self) -> str | None:
+        if isinstance(self.site, LibraryPackage):
+            return f'library package {self.site.name} has no repository anchor to file at (contract §13)'
+        return None
+
+    @property
+    def fileable(self) -> bool:
+        return self.unfileable_reason is None
+
+    def to_defect_row(self, hold: str | None) -> DefectRow:
+        if isinstance(self.site, LibraryPackage):
+            raise ValueError(f'a row at {self.site} is not fileable: {self.unfileable_reason}')
+        return DefectRow(
+            site=self.site,
+            table=DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT,
+            tests=tuple(str(PytestNode(test.module, test.test)) for test in sorted(self.tests)),
+            seconds=self.seconds,
+            statement=self._statement(),
+            hold=hold,
+        )
+
+    def _statement(self) -> str:
+        listed = [access.described() for access in self.accesses[:STATEMENT_ACCESSES]]
+        more = len(self.accesses) - len(listed)
+        tail = [f'and {more} more'] if more else []
+        return 'The tests reaching this site made accesses of class defect: ' + '; '.join([*listed, *tail])
+
+
+@dataclass(frozen=True)
+class _Paths:
+    """Where the report's tree and the user's home are, to write a child read's site."""
+
+    tree: PurePosixPath
+    home: PurePosixPath
+
+    def program(self, program: str | None, child: ChildObservation) -> str:
+        text = program or (child.command[0] if child.command else _UNKNOWN_PROGRAM)
+        path = PurePosixPath(text)
+        if path.is_relative_to(self.tree) and path != self.tree:
+            return str(path.relative_to(self.tree))
+        return path.name or _UNKNOWN_PROGRAM
+
+    def read_path(self, path: PurePosixPath) -> str:
+        if path.is_relative_to(self.home):
+            return str(PurePosixPath('~') / path.relative_to(self.home))
+        if path.is_relative_to(self.tree) and path != self.tree:
+            return str(path.relative_to(self.tree))
+        return str(path)
+
+
+def defects_table(read: ReadPasses, *, tree: Path, home: Path) -> tuple[DefectsTableRow, ...]:
+    """Table 1 of *read*'s tables pass: one row per site, largest summed seconds first."""
+    paths = _Paths(PurePosixPath(tree), PurePosixPath(home))
+    tests: defaultdict[DefectSite | LibraryPackage, set[TestRef]] = defaultdict(set)
+    accesses: defaultdict[DefectSite | LibraryPackage, dict[DefectAccess, None]] = defaultdict(dict)
+    seconds: dict[TestRef, float] = {}
+    for module in read.modules:
+        seconds.update(seconds_by_test(module))
+        for work in works(module):
+            for site, access in _sited_defects(work, paths):
+                tests[site].update(work.tests)
+                accesses[site][access] = None
+    rows = (_row(site, frozenset(tests[site]), tuple(found), seconds, paths.home) for site, found in accesses.items())
+    return tuple(sorted(rows, key=lambda row: (-row.seconds, _sort_name(row.site))))
+
+
+def _row(
+    site: DefectSite | LibraryPackage,
+    tests: frozenset[TestRef],
+    found: tuple[DefectAccess, ...],
+    seconds: Mapping[TestRef, float],
+    home: PurePosixPath,
+) -> DefectsTableRow:
+    home_only = all(isinstance(item.access, PathAccess) and item.access.path.is_relative_to(home) for item in found)
+    return DefectsTableRow(site, tests, sum(seconds.get(test, 0.0) for test in tests), found, home_only)
+
+
+def _sort_name(site: DefectSite | LibraryPackage) -> str:
+    return f'package:{site.name}' if isinstance(site, LibraryPackage) else site.anchor
+
+
+def _sited_defects(work: ChargedWork, paths: _Paths) -> Iterator[tuple[DefectSite | LibraryPackage, DefectAccess]]:
+    for observed in work.accesses:
+        if _is_defect(observed.row) and observed.site is not None:
+            assert observed.row is not None
+            yield _anchor(observed.site), DefectAccess(observed.access, observed.row)
+    for child in work.children:
+        for child_access in child.accesses:
+            if not _is_defect(child_access.row):
+                continue
+            assert child_access.row is not None
+            access = child_access.access
+            if isinstance(access, PathAccess):
+                site = ChildReadSite(paths.program(child_access.program, child), paths.read_path(access.path))
+                yield site, DefectAccess(access, child_access.row)
+            elif child.site is not None:
+                yield _anchor(child.site), DefectAccess(access, child_access.row)
+
+
+def _is_defect(row: Row | None) -> bool:
+    return row is not None and row.access_class is AccessClass.DEFECT
+
+
+def _anchor(site: Site) -> DefectSite | LibraryPackage:
+    match site:
+        case FunctionId(path=path, qualname=qualname):
+            return CodeSite(f'{path}::{qualname}')
+        case ModuleOwner(path=path):
+            return CodeSite(path)
+        case PackageOwner(name=name):
+            return LibraryPackage(name)
