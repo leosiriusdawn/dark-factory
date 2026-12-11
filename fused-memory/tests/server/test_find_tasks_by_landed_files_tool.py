@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import subprocess
-from pathlib import Path
-
 import pytest
 from _fused_memory_tool_surface import FUSED_MEMORY_TOOL_PREFIX, registered_fused_memory_tools
 from _landed_files_stack import LandedFilesStack, landed_files_stack
-from _merged_branch_repo import merge_branch_writing
+from _merged_branch_repo import first_parent_diff, merge_branch_writing
 
 pytestmark = pytest.mark.medium
 
@@ -16,12 +13,6 @@ TOOL = 'find_tasks_by_landed_files'
 EMPTY_REPLY = {'indexed_through': None, 'unindexed_merged_tasks': 0, 'tasks': [], 'omitted': 0}
 
 
-def _first_parent_diff(repo: Path, merge: str) -> list[str]:
-    listing = subprocess.run(
-        ['git', '-C', str(repo), 'diff', '--no-renames', '--name-only', f'{merge}^1', merge],
-        check=True, capture_output=True, text=True,
-    ).stdout
-    return sorted(listing.split())
 
 
 async def _merged_task(
@@ -53,7 +44,7 @@ async def test_a_merged_close_is_found_by_its_paths(tmp_path):
     async with landed_files_stack(tmp_path) as stack:
         task_id, merge = await _merged_task(stack, 'Ship T', ['src/t.py', 'docs/t.md'])
         one = await stack.call(TOOL, paths=['src/t.py'])
-        diff = _first_parent_diff(stack.repo, merge)
+        diff = first_parent_diff(stack.repo, merge)
         every = await stack.call(TOOL, paths=[*diff, 'never/touched.py'])
 
     [entry] = one['tasks']
@@ -86,7 +77,7 @@ async def test_ranking_exclusion_limit_since_and_found_on_main(tmp_path):
         excluded = await stack.call(TOOL, paths=['busy.py', 'y_only.py'], exclude_task_ids=[y_id])
         limited = await stack.call(TOOL, paths=['busy.py'], limit=1)
         late = await stack.call(TOOL, paths=['busy.py'], since='2999-01-01T00:00:00Z')
-        t_paths = await stack.call(TOOL, paths=_first_parent_diff(stack.repo, t_merge))
+        t_paths = await stack.call(TOOL, paths=first_parent_diff(stack.repo, t_merge))
 
     assert 'error' not in found_close, found_close
     assert _ids(ranked)[0] == y_id

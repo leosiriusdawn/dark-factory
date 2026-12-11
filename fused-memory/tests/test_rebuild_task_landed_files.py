@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import json
 import sqlite3
-import subprocess
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,7 +13,7 @@ from pathlib import Path
 import pytest
 from _fm_git_repos import _init_git_repo
 from _fm_helpers import load_script_module, make_zero_byte_task_store
-from _merged_branch_repo import merge_branch_writing
+from _merged_branch_repo import first_parent_diff, merge_branch_writing
 from _out_of_band_task_writes import write_task_out_of_band
 from shared.git_async import run_git
 from shared.project_layout import tasks_db
@@ -46,12 +45,6 @@ class Seeded:
     mb: str
 
 
-def _first_parent_diff(root: str, merge: str) -> list[str]:
-    listing = subprocess.run(
-        ['git', '-C', root, 'diff', '--no-renames', '--name-only', f'{merge}^1', merge],
-        check=True, capture_output=True, text=True,
-    ).stdout
-    return sorted(listing.split())
 
 
 @contextlib.asynccontextmanager
@@ -121,7 +114,7 @@ async def test_a_dry_run_previews_every_unindexed_landing_and_writes_nothing(tmp
     assert report['unindexed_before'] == 2
     [indexed] = report['indexed']
     assert (indexed['task_id'], indexed['commit']) == (seeded.a, seeded.ma)
-    assert sorted(indexed['paths']) == _first_parent_diff(seeded.root, seeded.ma)
+    assert sorted(indexed['paths']) == first_parent_diff(seeded.root, seeded.ma)
     assert report['rows_written'] == 0
     [failure] = report['failures']
     assert (failure['task_id'], failure['commit']) == (seeded.d, ABSENT_COMMIT)
@@ -137,7 +130,7 @@ def test_apply_fills_the_missing_rows_and_exits_1_on_an_unreadable_landing(tmp_p
 
     rows = _rows_by_task(seeded.root)
     assert code == 1
-    assert rows[seeded.a] == _first_parent_diff(seeded.root, seeded.ma)
+    assert rows[seeded.a] == first_parent_diff(seeded.root, seeded.ma)
     assert rows[seeded.b] == b_rows_before
     assert seeded.c not in rows and seeded.d not in rows
     assert report['rows_written'] == len(rows[seeded.a])

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import subprocess
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime
@@ -12,7 +11,14 @@ from pathlib import Path
 
 import pytest
 from _fm_git_repos import ScriptedGitRunner, _init_git_repo
-from _merged_branch_repo import commit_file, delete_file, git, merge_no_ff, rename_file
+from _merged_branch_repo import (
+    commit_file,
+    delete_file,
+    first_parent_diff,
+    git,
+    merge_no_ff,
+    rename_file,
+)
 from shared.git_async import GitResult, run_git
 from shared.task_timestamp import format_task_timestamp
 
@@ -56,12 +62,6 @@ def _merged_repo(tmp_path: Path) -> MergedRepo:
     return MergedRepo(repo, str(repo.resolve()), merge, 'unrelated.py')
 
 
-def _first_parent_diff(repo: Path, merge: str) -> set[str]:
-    listing = subprocess.run(
-        ['git', '-C', str(repo), 'diff', '--no-renames', '--name-only', f'{merge}^1', merge],
-        check=True, capture_output=True, text=True,
-    ).stdout
-    return set(listing.split())
 
 
 def _committer_date(repo: Path, merge: str) -> str:
@@ -90,7 +90,7 @@ class TestReadLanding:
 
         landing = await read_landing(merged.root, 7, merged.merge, git_runner=run_git)
 
-        expected = _first_parent_diff(merged.repo, merged.merge)
+        expected = set(first_parent_diff(merged.repo, merged.merge))
         assert set(landing.paths) == expected
         assert {'old.py', 'moved.py', 'new.py', 'seed.txt', 'gone.py'} <= expected
         assert merged.unrelated not in landing.paths
@@ -115,7 +115,7 @@ class TestReadLanding:
         [
             pytest.param(run_git, id='unknown-commit'),
             pytest.param(ScriptedGitRunner({'diff': TIMED_OUT}), id='timed-out-diff'),
-            pytest.param(ScriptedGitRunner({'diff': FileNotFoundError('git')}), id='runner-raises'),
+            pytest.param(ScriptedGitRunner({'diff': FileNotFoundError(2, 'No such file or directory')}), id='runner-raises'),
         ],
     )
     @pytest.mark.asyncio
@@ -150,10 +150,10 @@ class TestIndexMergedCompletion:
                 backend, merged.root, task_id, {'kind': 'merged', 'commit': merged.merge},
                 tag=None, git_runner=run_git,
             )
-            tasks = await _indexed_tasks(backend, merged.root, _first_parent_diff(merged.repo, merged.merge))
+            tasks = await _indexed_tasks(backend, merged.root, set(first_parent_diff(merged.repo, merged.merge)))
 
         assert [task['task_id'] for task in tasks] == [str(task_id)]
-        assert set(tasks[0]['matched_paths']) == _first_parent_diff(merged.repo, merged.merge)
+        assert set(tasks[0]['matched_paths']) == set(first_parent_diff(merged.repo, merged.merge))
         assert tasks[0]['commit'] == merged.merge
 
     @pytest.mark.parametrize(
@@ -178,7 +178,7 @@ class TestIndexMergedCompletion:
             await index_merged_completion(
                 backend, merged.root, task_id, provenance, tag=tag, git_runner=runner,
             )
-            tasks = await _indexed_tasks(backend, merged.root, _first_parent_diff(merged.repo, merged.merge))
+            tasks = await _indexed_tasks(backend, merged.root, set(first_parent_diff(merged.repo, merged.merge)))
 
         assert runner.calls == []
         assert tasks == []
@@ -194,7 +194,7 @@ class TestIndexMergedCompletion:
                     backend, merged.root, task_id, {'kind': 'merged', 'commit': merged.merge},
                     tag=None, git_runner=ScriptedGitRunner({'diff': TIMED_OUT}),
                 )
-            tasks = await _indexed_tasks(backend, merged.root, _first_parent_diff(merged.repo, merged.merge))
+            tasks = await _indexed_tasks(backend, merged.root, set(first_parent_diff(merged.repo, merged.merge)))
 
         assert tasks == []
         warnings = [

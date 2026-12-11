@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import logging
 import re
-import subprocess
-from pathlib import Path
 
 import pytest
 from _fm_git_repos import ScriptedGitRunner
 from _landed_files_stack import LandedFilesStack, landed_files_stack
-from _merged_branch_repo import commit_file, git, merge_branch_writing
+from _merged_branch_repo import commit_file, first_parent_diff, git, merge_branch_writing
 from shared.git_async import GitResult
 
 from fused_memory.backends.landed_files_index import LandedFilesResult, parse_landed_files_query
@@ -21,12 +19,6 @@ TASK_STORE_FORM = r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z'
 WRITER_LOGGER = 'fused_memory.middleware.landed_files_writer'
 
 
-def _first_parent_diff(repo: Path, merge: str) -> list[str]:
-    listing = subprocess.run(
-        ['git', '-C', str(repo), 'diff', '--no-renames', '--name-only', f'{merge}^1', merge],
-        check=True, capture_output=True, text=True,
-    ).stdout
-    return sorted(listing.split())
 
 
 async def _lookup(stack: LandedFilesStack, paths: list[str]) -> LandedFilesResult:
@@ -49,7 +41,7 @@ async def test_a_merged_done_write_indexes_the_merge(tmp_path):
         merge = merge_branch_writing(stack.repo, 'task/1', ['a/x.py', 'b/y.py'])
 
         result = await _close_merged(stack, task_id, merge)
-        diff = _first_parent_diff(stack.repo, merge)
+        diff = first_parent_diff(stack.repo, merge)
         reply = await _lookup(stack, [*diff, 'seed.txt', 'unrelated.py'])
 
     assert 'error' not in result, result
@@ -74,7 +66,7 @@ async def test_a_found_on_main_close_writes_no_rows(tmp_path):
             },
             agent_id='orchestrator',
         )
-        reply = await _lookup(stack, _first_parent_diff(stack.repo, merge))
+        reply = await _lookup(stack, first_parent_diff(stack.repo, merge))
 
     assert 'error' not in result, result
     assert reply == {'indexed_through': None, 'unindexed_merged_tasks': 0, 'tasks': [], 'omitted': 0}
@@ -90,7 +82,7 @@ async def test_a_failing_listing_never_fails_the_status_change(tmp_path, caplog)
         with caplog.at_level(logging.WARNING, logger=WRITER_LOGGER):
             result = await _close_merged(stack, task_id, merge)
         task = await stack.interceptor.get_task(str(task_id), stack.root)
-        reply = await _lookup(stack, _first_parent_diff(stack.repo, merge))
+        reply = await _lookup(stack, first_parent_diff(stack.repo, merge))
 
     assert 'error' not in result, result
     assert task['status'] == 'done'

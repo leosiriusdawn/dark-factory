@@ -41,6 +41,11 @@ def commit_file(repo: Path, path: str, text: str, subject: str) -> str:
     return git(repo, 'rev-parse', 'HEAD')
 
 
+def first_parent_diff(repo: Path | str, merge: str) -> list[str]:
+    """The paths *merge* changed against its first parent, renames as removed + added, sorted."""
+    return sorted(git(Path(repo), 'diff', '--no-renames', '--name-only', f'{merge}^1', merge).split())
+
+
 def delete_file(repo: Path, path: str, subject: str) -> str:
     """``git rm`` *path* and commit; return the sha."""
     git(repo, 'rm', '-q', '--', path)
