@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import subprocess
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -25,6 +24,7 @@ from _reembed_fixtures import (
     seeded_qdrant,
     write_task_store,
 )
+from shared.testing_own_time import run_on_own_time
 
 from fused_memory.config.embedder_scope import EmbedderScopeConfig
 from fused_memory.config.schema import FusedMemoryConfig
@@ -39,6 +39,7 @@ MODEL = 'granite-test'
 W = 4
 PREFIX = '_test_reembed_cli'
 GRAPH = '_test_reembed_cli_graph'
+_ENTRY_POINT_BUDGET_S = 120.0
 
 
 class ContextOpener:
@@ -185,9 +186,8 @@ class TestBoundary:
             assert _main([command.name, '--help'], ContextOpener()) == 0
 
     def test_the_module_entry_point_lists_both_subcommands(self):
-        result = subprocess.run(
-            [sys.executable, '-m', 'fused_memory.maintenance.reembed', '--help'],
-            capture_output=True, text=True, timeout=120, check=False,
+        result = run_on_own_time(
+            [sys.executable, '-m', 'fused_memory.maintenance.reembed', '--help'], budget=_ENTRY_POINT_BUDGET_S,
         )
 
         assert result.returncode == 0, result.stderr
