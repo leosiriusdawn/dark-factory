@@ -60,7 +60,7 @@ from fused_memory.server.write_triage import (
     FailOpenStage,
     TriageFailOpenCounter,
 )
-from fused_memory.services.memory_service import SearchResults
+from fused_memory.services.memory_reads import SearchResults
 from fused_memory.services.supersession_mark import SUPERSESSION_ACK_KEY
 from fused_memory.services.write_journal import Mem0IntentStatus, WriteJournal
 from fused_memory.utils.clip_disclosure import TRUNCATION_FACTS_KEY, TruncationFact

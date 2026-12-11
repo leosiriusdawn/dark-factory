@@ -23,7 +23,7 @@ from fused_memory.config.qualified_task_ref import QualifiedTaskRef
 from fused_memory.config.schema import ProceduralTopicCluster
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import MemoryResult
-from fused_memory.services.memory_service import RRF_K
+from fused_memory.services.memory_reads import RRF_K
 
 _CANONICAL_CONTENT = (
     'Do not use git stash in any dark-factory worktree — refs/stash is shared '

@@ -28,7 +28,7 @@ from fused_memory.reconciliation.prompts import (
     STAGE2_SUPPRESS_GUARD_KIND,
 )
 from fused_memory.server.write_triage import decide_band, declares_attach_keys
-from fused_memory.services.memory_service import SearchResults
+from fused_memory.services.memory_reads import SearchResults
 
 SCRIPTS = Path(__file__).parent.parent / 'scripts'
 

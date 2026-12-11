@@ -102,7 +102,7 @@ def mem0_category(meta: Mapping[str, Any]) -> MemoryCategory | None:
     ``None`` for an absent key AND for an unrecognised value: a payload's
     ``category`` is a plain string with no read-time schema enforcement, so an
     unknown value degrades to "no category" rather than raising mid-search.
-    Shared by ``MemoryService._search_mem0`` and the topic-anchored pin so both
+    Shared by ``services/memory_reads.py::MemoryReads._search_mem0`` and the topic-anchored pin so both
     paths agree on what an unrecognised category means (INV-5).
     """
     if 'category' not in meta:

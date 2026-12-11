@@ -35,7 +35,7 @@ from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.server.grouped_read import PARENT_ID_KEY
 from fused_memory.server.write_triage_judge import select_judge_candidates
-from fused_memory.services.memory_service import RRF_K
+from fused_memory.services.memory_reads import RRF_K
 
 pytestmark = [pytest.mark.whole_tree_guard]
 

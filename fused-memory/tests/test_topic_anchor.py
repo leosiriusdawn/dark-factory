@@ -51,7 +51,7 @@ def _result(
     ``...`` to mean "omit the key entirely" — so the selector's defensive
     type handling is exercised against real Pydantic objects, not dicts.
     *store_score* and *store_rank*, when given, are stamped into metadata as
-    ``_search_mem0`` stamps them.
+    ``MemoryReads._search_mem0`` stamps them.
     """
     metadata: dict = {}
     if topic is not ...:
@@ -561,7 +561,7 @@ _ANCHOR_LOGGER = 'fused_memory.services.topic_anchor'
 
 def _hit(n: int, *, topic: object = TOPIC, id_: str | None = None,
          content: str | None = None, store_score: float | None = None) -> MemoryResult:
-    """The rank-*n* Mem0 hit as ``_search_mem0`` returns it: cosine, rank and RRF value."""
+    """The rank-*n* Mem0 hit as ``MemoryReads._search_mem0`` returns it: cosine, rank and RRF value."""
     return _result(
         id_ or f'sibling-{n}',
         topic=topic,
