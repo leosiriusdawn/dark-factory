@@ -50,6 +50,7 @@ from orchestrator.verify_cache.observation_store import (
     PassRun,
     RunDirectory,
     SecondRun,
+    Shim,
     ShimBuilt,
     ShimNotBuilt,
     StoreMissing,
@@ -92,8 +93,6 @@ NO_LONGER_OBSERVED_AFTER = 3
 SECOND_RUN_EVERY = timedelta(days=7)
 
 _ADDOPTS_ENV = 'PYTEST_ADDOPTS'
-
-Shim = ShimBuilt | ShimNotBuilt
 
 
 @dataclass(frozen=True)
@@ -222,12 +221,17 @@ def no_longer_observed(observed: Sequence[PassRecord]) -> frozenset[TestRef]:
 
 
 def second_run_due(records: Sequence[PassRecord], now: datetime) -> bool:
-    """Whether a pass at *now* runs a second time: no record of *records* inside SECOND_RUN_EVERY holds one."""
-    return not any(
-        record.observation is not None and record.observation.second is not None
-        and now - record.started_at < SECOND_RUN_EVERY
-        for record in records
-    )
+    """Whether a pass at *now* runs a second time: no record of *records* inside SECOND_RUN_EVERY sampled one."""
+    return not any(_sampled_twice(record) and now - record.started_at < SECOND_RUN_EVERY for record in records)
+
+
+def _sampled_twice(record: PassRecord) -> bool:
+    """Whether *record* is a usable pass whose second run left observations; any other one is retried anyway
+    or sampled nothing, so it must not hold off the week's second run."""
+    observation = record.observation
+    if observation is None or observation.second is None or not observation.second.left_observations:
+        return False
+    return isinstance(usability(record), Usable)
 
 
 def observed_env(
@@ -332,6 +336,9 @@ async def _observe(inputs: ObservedPassInputs, seams: ObservedPassSeams, started
             f'the retry bound is reached: {len(decision.starts)} passes started in the last {inputs.every_hours:g} hours '
             f'without a usable one; the next may start {_iso(decision.next_start)}',
         )
+    modules = audit_modules(inputs.config)
+    if not modules:
+        raise _CouldNotRun(f'no module under {inputs.tree} declares a test command')
     if not await seams.provision():
         return EXIT_COULD_NOT_RUN
     run_dir = _start_pass(store, started_at)
@@ -339,8 +346,7 @@ async def _observe(inputs: ObservedPassInputs, seams: ObservedPassSeams, started
     observed = [record for record in records if record.observed is Observed.YES]
     deselected = no_longer_observed(observed)
     context = _PassContext(inputs, seams, run_dir, shim, Budget.of(inputs.config, started_at), deselected)
-    modules = pass_order(audit_modules(inputs.config), observed[-1] if observed else None)
-    first = await _run_observed(context, PassRun.FIRST, modules)
+    first = await _run_observed(context, PassRun.FIRST, pass_order(modules, observed[-1] if observed else None))
     reruns = await _rerun_failures(context, first.runs)
     second = await _second_run(context, first, records, started_at)
     observation = PassObservation(
@@ -410,9 +416,9 @@ class _PassContext:
 async def _run_observed(context: _PassContext, run: PassRun, modules: Sequence[ModuleConfig]) -> _RunOutcome:
     """Each of *modules*' test legs in turn, observed into its own directory, when its limit fits the budget.
 
-    Until some module completes with observations, the first whose session completed and left none
-    shows that the observer did not start, so the run stops there: only a completed session proves
-    that tests ran.
+    Until some module leaves observations, the first whose session completed and left none shows that
+    the observer did not start, so the run stops there: only a completed session proves that tests
+    ran, and any observation file proves that the observer started.
     """
     log_dir = _made(context.run_dir / 'logs' / run.value)
     runs: list[ModuleRun] = []
@@ -429,7 +435,7 @@ async def _run_observed(context: _PassContext, run: PassRun, modules: Sequence[M
         runs.append(module_run)
         if _holds_a_file(observations):
             left.add(mc.prefix)
-        elif module_run.completed and not _observer_proven(runs, left):
+        elif module_run.completed and not left:
             not_run += [ModuleNotRun(rest.prefix, NotRunReason.STOPPED) for rest in modules[index + 1:]]
             return _RunOutcome(tuple(runs), tuple(not_run), frozenset(left), module_run)
     return _RunOutcome(tuple(runs), tuple(not_run), frozenset(left), None)
@@ -472,11 +478,6 @@ async def _rerun_failures(context: _PassContext, runs: Sequence[ModuleRun]) -> _
         result = await context.seams.rerun(refs, limit, _made(log_dir)) if limit > 0 else RerunResult((), refs)
         verdicts.update((ref, _rerun_verdict(ref, result)) for ref in refs)
     return _Reruns(verdicts)
-
-
-def _observer_proven(runs: Sequence[ModuleRun], left: Collection[str]) -> bool:
-    """Whether some module of *runs* completed its session and left observations."""
-    return any(run.completed and run.module in left for run in runs)
 
 
 def _made(directory: Path) -> Path:

@@ -41,16 +41,18 @@ from orchestrator.verify_cache.observation_store import (
     PassObservation,
     PassRecord,
     PassRun,
+    SecondRun,
+    Shim,
     ShimBuilt,
     ShimNotBuilt,
     StoreMissing,
+    TestRef,
     Unusable,
     Usable,
     observation_dir,
     store_of,
     usability,
 )
-from orchestrator.verify_cache.observation_store import TestRef as Ref
 from orchestrator.verify_cache.observed_pass import (
     EXIT_COULD_NOT_RUN,
     ObservedPassInputs,
@@ -162,15 +164,6 @@ class _Legs:
     def modules(self) -> list[str]:
         return [call.module for call in self.calls]
 
-    @property
-    def first_calls(self) -> list[_LegCall]:
-        """The calls of each pass's first run, leaving out a weekly second run's."""
-        return [call for call in self.calls if call.log_dir.name == PassRun.FIRST.value]
-
-    @property
-    def first_modules(self) -> list[str]:
-        return [call.module for call in self.first_calls]
-
 
 @dataclass
 class _Provision:
@@ -187,17 +180,17 @@ class _Provision:
 
 @dataclass
 class _Shim:
-    result: Callable[[Path], ShimBuilt | ShimNotBuilt] = lambda directory: ShimBuilt(directory / 'shim.so')
+    result: Callable[[Path], Shim] = lambda directory: ShimBuilt(directory / 'shim.so')
     calls: list[Path] = field(default_factory=list)
 
-    def __call__(self, directory: Path) -> ShimBuilt | ShimNotBuilt:
+    def __call__(self, directory: Path) -> Shim:
         self.calls.append(directory)
         return self.result(directory)
 
 
 @dataclass(frozen=True)
 class _RerunCall:
-    refs: tuple[Ref, ...]
+    refs: tuple[TestRef, ...]
     limit: float
     log_dir: Path
 
@@ -206,10 +199,10 @@ class _RerunCall:
 class _Rerun:
     """The fake unobserved re-run: records each call and returns what the test scripted."""
 
-    respond: Callable[[Sequence[Ref]], RerunResult] = lambda refs: RerunResult((), ())
+    respond: Callable[[Sequence[TestRef]], RerunResult] = lambda refs: RerunResult((), ())
     calls: list[_RerunCall] = field(default_factory=list)
 
-    async def __call__(self, refs: Sequence[Ref], limit: float, log_dir: Path) -> RerunResult:
+    async def __call__(self, refs: Sequence[TestRef], limit: float, log_dir: Path) -> RerunResult:
         self.calls.append(_RerunCall(tuple(refs), limit, log_dir))
         return self.respond(refs)
 
@@ -252,6 +245,16 @@ class _Harness:
             return []
         return sorted(path for path in self.root.iterdir() if path.name.startswith(OBSERVED_PASS_PREFIX))
 
+    @property
+    def first_calls(self) -> list[_LegCall]:
+        """The leg calls of each pass's first run, told from a weekly second run's by where they observe."""
+        firsts = {observation_dir(pass_dir, PassRun.FIRST, module) for pass_dir in self.pass_dirs() for module in _MODULES}
+        return [call for call in self.legs.calls if Path(call.env[observed_pass.OBSERVE_DIR_ENV]) in firsts]
+
+    @property
+    def first_modules(self) -> list[str]:
+        return [call.module for call in self.first_calls]
+
 
 @pytest.fixture
 def harness(tmp_path: Path) -> _Harness:
@@ -272,7 +275,7 @@ class TestAFirstPass:
         self, harness: _Harness, capsys: pytest.CaptureFixture[str],
     ) -> None:
         assert harness.run() == 0
-        assert harness.legs.first_modules == list(_MODULES)
+        assert harness.first_modules == list(_MODULES)
         [record] = harness.records()
         assert record.observed is Observed.YES
         assert record.head == _HEAD
@@ -305,7 +308,7 @@ class TestDue:
         assert (_START + timedelta(hours=_EVERY_HOURS)).isoformat() in line
         assert harness.provision.calls == 1
         assert len(harness.shim.calls) == 1
-        assert len(harness.legs.first_calls) == len(_MODULES)
+        assert len(harness.first_calls) == len(_MODULES)
         assert list(harness.root.iterdir()) == dirs
 
     def test_a_pass_whose_modules_mostly_time_out_is_unusable_and_the_next_call_runs_again(
@@ -333,7 +336,7 @@ class TestRetryBound:
         assert isinstance(harness.store, ObservationStore)
         harness.store.start_observed_pass(_START - timedelta(hours=2))
         assert harness.run() == 0
-        assert harness.legs.first_modules == list(_MODULES)
+        assert harness.first_modules == list(_MODULES)
 
     def test_two_starts_inside_the_interval_without_a_usable_pass_reach_the_bound(
         self, harness: _Harness, capsys: pytest.CaptureFixture[str],
@@ -353,7 +356,7 @@ class TestRetryBound:
 
         harness.clock.now = older + timedelta(hours=_EVERY_HOURS, seconds=1)
         assert harness.run() == 0
-        assert harness.legs.first_modules == list(_MODULES)
+        assert harness.first_modules == list(_MODULES)
 
 
 def _no_leg_ran(harness: _Harness) -> None:
@@ -361,6 +364,18 @@ def _no_leg_ran(harness: _Harness) -> None:
 
 
 class TestCouldNotRun:
+    def test_a_config_declaring_no_test_command_is_refused_before_provisioning(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        config_path = tmp_path / 'dark-factory-orchestrator.yaml'
+        config_path.write_text(yaml.safe_dump({'project_root': str(tmp_path)}))
+        harness = _Harness(tmp_path, load_config(config_path))
+        assert harness.run() == EXIT_COULD_NOT_RUN
+        assert 'declares a test command' in _out(capsys)
+        assert harness.provision.calls == 0
+        assert harness.pass_dirs() == []
+        _no_leg_ran(harness)
+
     def test_a_missing_store(self, harness: _Harness, capsys: pytest.CaptureFixture[str]) -> None:
         harness.store = StoreMissing('no main checkout for /lane')
         assert harness.run() == EXIT_COULD_NOT_RUN
@@ -401,7 +416,8 @@ class TestCouldNotRun:
     ) -> None:
         def lock_the_pass_directory(call: _LegCall) -> None:
             if call.module == _MODULES[-1]:
-                call.log_dir.parent.parent.chmod(0o555)
+                [pass_dir] = harness.pass_dirs()
+                pass_dir.chmod(0o555)
 
         harness.legs.on_call = lock_the_pass_directory
         try:
@@ -449,7 +465,7 @@ class TestObservedEnvironment:
         not_built = ShimNotBuilt('no C compiler on PATH (cc, gcc, clang)')
         harness.shim.result = lambda directory: not_built
         assert harness.run() == 0
-        assert harness.legs.first_modules == list(_MODULES)
+        assert harness.first_modules == list(_MODULES)
         for call in harness.legs.calls:
             assert observed_pass.TRACER_SHIM_ENV not in call.env
             assert call.env[observed_pass.OBSERVE_ENV] == '1'
@@ -482,7 +498,7 @@ class TestObserverStart:
     def test_a_module_whose_session_did_not_complete_does_not_stop_the_pass(self, harness: _Harness) -> None:
         harness.legs.script = {'alpha': _Leg(rc=-9, ended=EndedBy.TIMEOUT, observe=False)}
         assert harness.run() == 0
-        assert harness.legs.first_modules == list(_MODULES)
+        assert harness.first_modules == list(_MODULES)
 
     def test_the_stop_applies_at_the_first_module_that_completed(self, harness: _Harness) -> None:
         harness.legs.script = {
@@ -494,6 +510,17 @@ class TestObserverStart:
         [record] = harness.records()
         assert record.observation is not None
         assert record.observation.not_run == (ModuleNotRun('tests/scripts', NotRunReason.STOPPED),)
+
+    def test_a_module_that_did_not_complete_but_left_observations_proves_the_observer_started(
+        self, harness: _Harness, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        harness.legs.script = {'alpha': _Leg(rc=-9, ended=EndedBy.TIMEOUT), 'beta': _Leg(observe=False)}
+        harness.run()
+        assert harness.first_modules == list(_MODULES)
+        [record] = harness.records()
+        assert record.observation is not None
+        assert record.observation.not_run == ()
+        assert 'the observer did not start' not in _out(capsys)
 
 
 class TestBudget:
@@ -515,7 +542,7 @@ class TestBudget:
 
         assert harness.run() == 0
 
-        assert harness.legs.first_modules == ['alpha', 'tests/scripts']
+        assert harness.first_modules == ['alpha', 'tests/scripts']
         [record] = harness.records()
         assert record.observation is not None
         assert record.observation.not_run == (ModuleNotRun('beta', NotRunReason.BUDGET),)
@@ -527,17 +554,17 @@ class TestBudget:
         harness = _Harness(tmp_path, _config(tmp_path, lane_bound=bound, module_limits=limits))
         harness.legs.script = {'tests/scripts': _Leg(rc=-9, ended=EndedBy.TIMEOUT, observe=False)}
         assert harness.run() == EXIT_COULD_NOT_RUN
-        assert harness.legs.first_modules == ['alpha', 'tests/scripts']
+        assert harness.first_modules == ['alpha', 'tests/scripts']
 
         harness.config = _config(tmp_path, module_limits=limits)
         harness.legs.script = {}
         harness.legs.calls.clear()
         harness.clock.now = _START + timedelta(hours=1)
         assert harness.run() == 0
-        assert harness.legs.first_modules == ['beta', 'tests/scripts', 'alpha']
+        assert harness.first_modules == ['beta', 'tests/scripts', 'alpha']
 
 
-_ONE = Ref('alpha', 'tests/test_a.py::test_one')
+_ONE = TestRef('alpha', 'tests/test_a.py::test_one')
 
 
 def _rerun_run(module: str, *, failing: Sequence[str] = (), ended: EndedBy = EndedBy.EXIT) -> ModuleRun:
@@ -546,15 +573,15 @@ def _rerun_run(module: str, *, failing: Sequence[str] = (), ended: EndedBy = End
     return ModuleRun(module, rc, ended, failures, Path('/rerun') / f'{module}.log', cpu=CpuTimes(0.1, 0.0))
 
 
-def _fails_again(refs: Sequence[Ref]) -> RerunResult:
+def _fails_again(refs: Sequence[TestRef]) -> RerunResult:
     return RerunResult(tuple(_rerun_run(ref.module, failing=[ref.test]) for ref in refs), ())
 
 
-def _passes(refs: Sequence[Ref]) -> RerunResult:
+def _passes(refs: Sequence[TestRef]) -> RerunResult:
     return RerunResult(tuple(_rerun_run(ref.module) for ref in refs), ())
 
 
-def _flags(record: PassRecord) -> dict[str, frozenset[Ref]]:
+def _flags(record: PassRecord) -> dict[str, frozenset[TestRef]]:
     assert record.observation is not None
     return {
         name: getattr(record.observation, name)
@@ -562,7 +589,7 @@ def _flags(record: PassRecord) -> dict[str, frozenset[Ref]]:
     }
 
 
-def _only(**flags: frozenset[Ref]) -> dict[str, frozenset[Ref]]:
+def _only(**flags: frozenset[TestRef]) -> dict[str, frozenset[TestRef]]:
     names = ('failed_only_observed', 'failed_unobserved_too', 'rerun_without_verdict', 'no_longer_observed')
     return {name: flags.get(name, frozenset()) for name in names}
 
@@ -628,7 +655,7 @@ class TestRerun:
         ids=['session-did-not-complete', 'unrunnable', 'no-session'],
     )
     def test_a_rerun_without_a_verdict_flags_the_test_so(
-        self, harness: _Harness, respond: Callable[[Sequence[Ref]], RerunResult],
+        self, harness: _Harness, respond: Callable[[Sequence[TestRef]], RerunResult],
     ) -> None:
         harness.legs.script = {'alpha': _Leg(rc=1, failures=(_ONE.test,))}
         harness.rerun.respond = respond
@@ -637,7 +664,7 @@ class TestRerun:
         assert _flags(record) == _only(rerun_without_verdict=frozenset({_ONE}))
 
     def test_a_session_that_did_not_complete_is_never_rerun_whole(self, harness: _Harness) -> None:
-        named = Ref('beta', 'tests/test_b.py::test_two')
+        named = TestRef('beta', 'tests/test_b.py::test_two')
         harness.legs.script = {'beta': _Leg(rc=-9, ended=EndedBy.TIMEOUT, failures=(named.test,))}
         harness.rerun.respond = _fails_again
         assert harness.run() == 0
@@ -649,6 +676,34 @@ class TestRerun:
     def test_a_pass_with_no_observed_failure_reruns_nothing(self, harness: _Harness) -> None:
         assert harness.run() == 0
         assert harness.rerun.calls == []
+
+    @staticmethod
+    def _legs_end_leaving(harness: _Harness, seconds_left: float) -> None:
+        """alpha fails one test, then tests/scripts runs until *seconds_left* remain before the exit allowance."""
+        before_last = harness.provision.seconds + 2 * _Leg().seconds
+        exit_deadline = _LANE_BOUND_SECS - observed_pass.EXIT_ALLOWANCE_SECS
+        harness.legs.script = {
+            'alpha': _Leg(rc=1, failures=(_ONE.test,)),
+            'tests/scripts': _Leg(seconds=exit_deadline - seconds_left - before_last),
+        }
+
+    def test_a_rerun_is_limited_to_what_is_left_before_the_exit_allowance_when_that_is_below_its_module_s_limit(
+        self, harness: _Harness,
+    ) -> None:
+        self._legs_end_leaving(harness, 200.0)
+        harness.rerun.respond = _passes
+        assert harness.run() == 0
+        [call] = harness.rerun.calls
+        assert call.limit == 200.0
+
+    def test_with_no_time_left_nothing_is_rerun_and_each_failure_is_flagged_without_a_verdict(
+        self, harness: _Harness,
+    ) -> None:
+        self._legs_end_leaving(harness, -10.0)
+        assert harness.run() == 0
+        assert harness.rerun.calls == []
+        [record] = harness.records()
+        assert _flags(record) == _only(rerun_without_verdict=frozenset({_ONE}))
 
 
 _TIMED_OUT = _Leg(rc=-9, ended=EndedBy.TIMEOUT, observe=False)
@@ -715,6 +770,37 @@ class TestSecondRun:
         assert record.observation.second is not None
         assert record.observation.second.not_run == (ModuleNotRun('tests/scripts', NotRunReason.BUDGET),)
 
+    def test_a_second_run_whose_every_leg_missed_the_budget_does_not_hold_off_the_next_day_s(
+        self, tmp_path: Path,
+    ) -> None:
+        limits: dict[str, float] = dict.fromkeys(_MODULES, 100.0)
+        provision_and_first_run = 120.0 + 3 * 60.0
+        bound = observed_pass.PASS_MARGIN_SECS + provision_and_first_run + 100.0
+        harness = _Harness(tmp_path, _config(tmp_path, lane_bound=bound, module_limits=limits))
+        assert harness.run() == 0
+        assert harness.legs.modules == list(_MODULES)
+        [record] = harness.records()
+        assert record.observation is not None
+        assert record.observation.second == SecondRun(
+            (), tuple(ModuleNotRun(module, NotRunReason.BUDGET) for module in _MODULES), frozenset(),
+        )
+
+        harness.config = _config(tmp_path, module_limits=limits)
+        harness.legs.calls.clear()
+        harness.clock.now = _START + timedelta(days=1)
+        assert harness.run() == 0
+        assert len(harness.legs.calls) == 2 * len(_MODULES)
+
+    def test_a_second_run_on_an_unusable_pass_does_not_hold_off_the_next_one(self, harness: _Harness) -> None:
+        harness.legs.script = {'alpha': _TIMED_OUT, 'beta': _TIMED_OUT}
+        assert harness.run() == EXIT_COULD_NOT_RUN
+        assert harness.legs.modules == [*_MODULES, 'tests/scripts']
+        harness.legs.script = {}
+        harness.legs.calls.clear()
+        harness.clock.now = _START + timedelta(hours=1)
+        assert harness.run() == 0
+        assert len(harness.legs.calls) == 2 * len(_MODULES)
+
 
 class TestRerunSelection:
     def test_a_ref_is_narrowed_to_its_test_and_bounded_by_the_limit_and_a_missing_file_is_unrunnable(
@@ -723,7 +809,7 @@ class TestRerunSelection:
         config = _config(tmp_path, test_command='uv run pytest -q')
         (tmp_path / 'alpha' / 'tests').mkdir(parents=True)
         (tmp_path / 'alpha' / 'tests' / 'test_a.py').write_text('def test_one():\n    pass\n')
-        missing = Ref('beta', 'tests/test_gone.py::test_x')
+        missing = TestRef('beta', 'tests/test_gone.py::test_x')
 
         chosen = observed_pass.rerun_selection(tmp_path, config, [_ONE, missing], 42.0)
 
