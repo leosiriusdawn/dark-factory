@@ -57,6 +57,12 @@ def _workflow(tmp_path: Path, **overrides) -> TaskWorkflow:
     )
 
 
+def _path_of(workflow: TaskWorkflow) -> str:
+    env = workflow._build_agent_env(ARCHITECT)
+    assert env is not None
+    return env['PATH']
+
+
 def _canon_head(home: Path) -> str:
     return f'{_SHIM}:{home}/.cargo/bin:'
 
@@ -66,7 +72,7 @@ class TestAgentPath:
     def test_architect_path_starts_with_the_shim_then_cargo_bin(self, tmp_path, home):
         workflow = _workflow(tmp_path, build_canon=BuildCanonConfig(shim_dir=_SHIM))
 
-        path = workflow._build_agent_env(ARCHITECT)['PATH']
+        path = _path_of(workflow)
 
         assert path == _canon_head(home) + without_python_env_selection(os.environ)['PATH']
 
@@ -92,7 +98,7 @@ class TestAgentPath:
         )
         governed = workflow.config.cpu_governance.agent_env(tmp_path, os.environ.get('PATH', ''))
 
-        path = workflow._build_agent_env(ARCHITECT)['PATH']
+        path = _path_of(workflow)
 
         assert path == _canon_head(home) + governed['PATH']
 
@@ -103,7 +109,7 @@ class TestAgentPath:
         )
         workflow.config.role_env_overrides = {'architect': {'PATH': '/role/bin'}}
 
-        path = workflow._build_agent_env(ARCHITECT)['PATH']
+        path = _path_of(workflow)
 
         assert path == _canon_head(home) + '/role/bin'
 
