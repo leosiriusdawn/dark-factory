@@ -266,10 +266,11 @@ class EventQueue:
         Events that cannot be flushed in time, the queued residue and the
         event the drainer holds mid-push or mid-backoff, are handed to the
         dead-letter writer with ``reason="shutdown_timeout"``. A cancelled push
-        may still land in the buffer; ``EventBuffer.push`` is idempotent on the
-        event id, so replaying it is harmless and delivery stays at-least-once.
-        Returns once every handed-off record is written and its journal row
-        released.
+        may still land in the buffer, so delivery is at-least-once;
+        ``EventBuffer.push`` ignores a repeat of a buffered event id (see
+        ``fused_memory/recon_state/event_buffer.py::EventBuffer.push`` for the
+        coalesced-event caveat). Returns once every handed-off record is
+        written and its journal row released.
         """
         if self._closed:
             return
@@ -522,8 +523,9 @@ class EventQueue:
             else:
                 # Committed durably to the buffer — drop the journal row. The
                 # push-then-mark order is deliberate: a crash in between leaves
-                # the row for recover() to redeliver, and EventBuffer.push is
-                # idempotent (INSERT OR IGNORE) so the redelivery is a no-op.
+                # the row for recover() to redeliver, and EventBuffer.push
+                # ignores a repeat of a buffered event id (ON CONFLICT(id) DO
+                # NOTHING; see EventBuffer.push for the coalesced-event caveat).
                 if self._journal is not None:
                     await self._journal.mark_processed(event.id)
                 self._last_commit_ts = time.time()

@@ -30,6 +30,7 @@ from shared.testing_virtual_clock import virtual_clock_test
 from fused_memory.models.reconciliation import ReconciliationEvent
 from fused_memory.recon_state.dead_letter_writer import DeadLetterWriter
 from fused_memory.recon_state.event_buffer import EventBuffer
+from fused_memory.recon_state.event_journal import EventJournal
 from fused_memory.recon_state.event_queue import EventQueue, _iter_lines_reversed
 
 pytestmark = pytest.mark.medium
@@ -628,6 +629,40 @@ async def test_close_does_not_dead_letter_again_an_event_already_handed_off_as_n
 
     reasons = [r['reason'] for r in held_records if r['event']['id'] == event.id]
     assert reasons == ['non_retriable']
+
+
+@pytest.mark.asyncio
+async def test_close_does_not_dead_letter_an_event_cancelled_after_its_push_returned(
+    tmp_path, monkeypatch,
+):
+    """The held span ends when push returns: a cancel while the drainer
+    releases the committed event's journal row must not also dead-letter it.
+    The row stays for recover() to redeliver, which the buffer ignores."""
+    releasing_row = asyncio.Event()
+    never = asyncio.Event()
+
+    async def held_mark_processed(self, event_id):
+        releasing_row.set()
+        await never.wait()
+
+    monkeypatch.setattr(EventJournal, 'mark_processed', held_mark_processed)
+    writes = record_dead_letter_writes(monkeypatch)
+    ej = tmp_path / 'ej.db'
+    q = EventQueue(
+        AsyncMock(),
+        dead_letter_path=tmp_path / 'dl.jsonl',
+        journal_path=ej,
+        shutdown_flush_seconds=0.0,
+    )
+    await q.start()
+    event = make_event()
+    await q.enqueue(event)
+    await releasing_row.wait()
+    await q.close()
+
+    assert writes == []
+    assert q.stats()['dead_letters'] == 0
+    assert await journaled_ids(ej) == {event.id}
 
 
 @pytest.mark.asyncio
