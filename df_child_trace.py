@@ -1,0 +1,999 @@
+"""The child tracer: every child process an observed test, wider fixture or module load starts runs
+under ``strace`` behind a small preloaded shim, A7.2 "Child processes" of
+plans/verify-result-cache-prd-a7-per-test.md (leaf O5).
+
+One process-wide hook at ``subprocess._fork_exec`` (:func:`install`) rewrites a claimed child's
+argument vector so the child runs under strace; the test's view of its child is unchanged. This
+module is the one reader of the tracer's output: :func:`parse_trace` turns strace's text into
+df_access_classes values, each with the program its process last executed. A line it cannot read
+whole is kept as unparsed, never guessed into an access. :func:`build_shim` compiles the shim
+(df_child_trace_shim.c beside this file), also as ``python df_child_trace.py --build-shim DIR``, and
+:func:`resolve` proves a built shim, strace and ptrace work together before any child is wrapped.
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import io
+import ipaddress
+import itertools
+import os
+import posix
+import posixpath
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from types import FrameType, MappingProxyType
+from typing import Any
+
+from df_access_classes import Access, Connection, PathAccess, PathAccessKind, UnixSocket
+from df_observation_file import ChildTrace
+
+STRACE = Path('/usr/bin/strace')
+#: What strace is asked for: follow every descendant, with the tracer a detached grandchild (-DD) so
+#: the child keeps its pid, parent, group and session; decorate descriptors with paths (-y); escape
+#: every non-ASCII string (-x); print a whole PATH_MAX path (-s 4096); trace what is an access.
+STRACE_OPTIONS = (
+    '-DD', '-f', '--seccomp-bpf', '-q', '-y', '-x', '-s', '4096',
+    '-e', 'trace=%file,%process,chdir,fchdir,connect,bind,getdents64',
+)
+#: The variable naming the lock the shim holds in the tracer for its whole life; strace's env only.
+LOCK_ENV = 'DF_CHILD_TRACE_LOCK'
+SHIM_SOURCE = Path(__file__).with_name('df_child_trace_shim.c')
+_COMPILERS = ('cc', 'gcc')
+_COMPILE_FLAGS = ('-shared', '-fPIC', '-O2')
+_PROBE_TARGET = '/bin/true'
+_PROBE_TIMEOUT_SECONDS = 60
+_PRELOAD_ENV = 'LD_PRELOAD'
+#: The subprocess module's spawn below Popen, which the hook replaces, and its posix_spawn switch,
+#: forced off while hooked so every Popen child reaches the hook.
+_FORK_EXEC = '_fork_exec'
+_USE_POSIX_SPAWN = '_USE_POSIX_SPAWN'
+NO_CANDIDATE = 'no executable candidate resolved for the tracer'
+#: What the kernel reads of a program to choose its loader (BINPRM_BUF_SIZE), the mark of an ELF
+#: program, and how many interpreters of a #! script may themselves be scripts (execve(2)).
+_EXEC_HEADER_BYTES = 256
+_ELF_MAGIC = b'\x7fELF'
+_SCRIPT_INTERPRETER_LIMIT = 4
+_INTERPRETER_END = re.compile(rb'[ \t\0]')
+#: How long one freeze waits, in all, for its children's tracers to finish: three times the longest
+#: wait the tracing pilot saw between a child's exit and its tracer releasing the lock.
+FINAL_WAIT_SECONDS = 1.0
+_POLL_SECONDS = 0.005
+
+#: Calls that probe a path, by the index of their directory-descriptor argument (None: no such
+#: argument, the path comes first; otherwise the path follows it).
+_PROBE_CALLS: Mapping[str, int | None] = MappingProxyType({
+    'stat': None, 'lstat': None, 'access': None, 'readlink': None, 'statfs': None, 'chdir': None,
+    'getxattr': None, 'lgetxattr': None, 'listxattr': None, 'llistxattr': None,
+    'newfstatat': 0, 'fstatat64': 0, 'statx': 0, 'faccessat': 0, 'faccessat2': 0, 'readlinkat': 0,
+})
+#: Calls that open a path; their flags follow the path (openat2's are inside its how argument).
+_OPEN_CALLS: Mapping[str, int | None] = MappingProxyType({'open': None, 'openat': 0, 'openat2': 0})
+#: Calls that execute a path: a read of the program when they succeed, a probe when they fail.
+_EXEC_CALLS: Mapping[str, int | None] = MappingProxyType({'execve': None, 'execveat': 0})
+_LISTING_CALLS = frozenset({'getdents64', 'getdents'})
+_CLONE_CALLS = frozenset({'clone', 'clone3', 'fork', 'vfork'})
+_SOCKET_CALLS = frozenset({'connect', 'bind'})
+_READ_CALLS = frozenset({
+    *_PROBE_CALLS, *_OPEN_CALLS, *_EXEC_CALLS, *_LISTING_CALLS, *_SOCKET_CALLS, *_CLONE_CALLS, 'fchdir',
+})
+
+#: An open with any of these flags writes rather than reads; with any of the next it only probes.
+_WRITING_FLAGS = frozenset({'O_WRONLY', 'O_TRUNC'})
+_PROBING_FLAGS = frozenset({'O_DIRECTORY', 'O_PATH'})
+#: The errors that say nothing is at the path; any other failure found something there.
+_MISSING_ERRORS = frozenset({'ENOENT', 'ENOTDIR'})
+
+_LINE = re.compile(r'(\d+) (.*)')
+_RESUMED = re.compile(r'<\.\.\. ([a-z0-9_]+) resumed>(.*)')
+_PID_CHANGED = re.compile(r'(.*) <pid changed to (\d+) \.\.\.>')
+_SUPERSEDED = re.compile(r'\+\+\+ superseded by execve in pid (\d+) \+\+\+')
+_UNFINISHED = ' <unfinished ...>'
+_RESULT = re.compile(r'\s*= (-?\d+|\?|0x[0-9a-f]+)(?:<[^>]*>)?(?:\s+([A-Z][A-Z0-9_]*)(?: \(.*\))?)?\s*')
+_ESCAPE = re.compile(r'\\(x[0-9a-fA-F]{2}|[0-7]{1,3}|[\\"ntrvf])')
+_SIMPLE_ESCAPES = MappingProxyType({'\\': 0x5C, '"': 0x22, 'n': 0x0A, 't': 0x09, 'r': 0x0D, 'v': 0x0B, 'f': 0x0C})
+_DESCRIPTOR = re.compile(r'(AT_FDCWD|-?\d+)(?:<(.*)>)?')
+_FAMILY = re.compile(r'sa_family=(AF_[A-Z0-9]+)')
+_INET_PORT = re.compile(r'sin6?_port=htons\((\d+)\)')
+_INET_HOST = re.compile(r'(?:inet_addr\(|inet_pton\(AF_INET6, )"([^"]*)"')
+_UNIX_PATH = re.compile(r'sun_path=(@?)("(?:[^"\\]|\\.)*"(?:\.\.\.)?)')
+_OPEN_HOW_FLAGS = re.compile(r'flags=([A-Z0-9_|]+)')
+
+
+@dataclass(frozen=True)
+class ParsedTrace:
+    """What one trace file says: each access once, with the program its process last executed,
+    in first-seen order; the inet ports the tree bound; every pid seen and those that ended; and
+    each line that could not be read whole."""
+
+    accesses: tuple[tuple[Access, str | None], ...]
+    bound_ports: frozenset[int]
+    pids: frozenset[int]
+    ended: frozenset[int]
+    unparsed: tuple[str, ...]
+
+
+class _Unreadable(ValueError):
+    """A line this parser will not guess at."""
+
+
+@dataclass(frozen=True)
+class _Call:
+    """One complete system call of one pid: its arguments split at top-level commas, its result
+    and its error name, and the line it came from (joined, for a resumed call)."""
+
+    pid: int
+    name: str
+    args: tuple[str, ...]
+    result: str
+    error: str | None
+    line: str
+
+    @property
+    def succeeded(self) -> bool:
+        return self.error is None and self.result != '-1'
+
+    @property
+    def found(self) -> bool:
+        return self.error not in _MISSING_ERRORS
+
+
+@dataclass
+class _Process:
+    """What the parser knows of one pid as it reads: its working directory and its program."""
+
+    cwd: PurePosixPath | None
+    program: str | None
+
+
+@dataclass
+class _Reading:
+    """The parser's running state over one trace."""
+
+    root: int | None
+    root_cwd: PurePosixPath
+    parents: Mapping[int, int]
+    processes: dict[int, _Process]
+    accesses: dict[tuple[Access, str | None], None]
+    bound_ports: set[int]
+    unparsed: list[str]
+
+    def process(self, pid: int) -> _Process:
+        """A pid's state, made on first sight: the trace's first pid starts in the root directory,
+        a cloned pid where its parent is now (a clone starts in its parent's directory, running
+        its parent's program), any other with neither known."""
+        known = self.processes.get(pid)
+        if known is not None:
+            return known
+        parent = self.processes.get(self.parents.get(pid, -1))
+        if pid == self.root:
+            known = _Process(self.root_cwd, None)
+        elif parent is not None:
+            known = _Process(parent.cwd, parent.program)
+        else:
+            known = _Process(None, None)
+        self.processes[pid] = known
+        return known
+
+    def add(self, access: Access, program: str | None) -> None:
+        self.accesses.setdefault((access, program), None)
+
+
+def parse_trace(data: bytes, root_cwd: PurePosixPath) -> ParsedTrace:
+    """Reads one strace output file of the tracer's option set; *root_cwd* is the directory the
+    traced child started in."""
+    pids: set[int] = set()
+    ended: set[int] = set()
+    unparsed: list[str] = []
+    joined = list(_joined(data.decode('utf-8', 'backslashreplace').splitlines(), pids, ended, unparsed))
+    calls: list[_Call] = []
+    for pid, text, line in joined:
+        if _name_of(text) not in _READ_CALLS:
+            continue
+        try:
+            calls.append(_call(pid, text, line))
+        except _Unreadable:
+            unparsed.append(line)
+    root = joined[0][0] if joined else None
+    reading = _Reading(root, root_cwd, _parents(calls), {}, {}, set(), unparsed)
+    for call in calls:
+        try:
+            _read(reading, call)
+        except (ValueError, IndexError):
+            unparsed.append(call.line)
+    return ParsedTrace(
+        tuple(reading.accesses), frozenset(reading.bound_ports), frozenset(pids), frozenset(ended), tuple(unparsed),
+    )
+
+
+def _joined(lines: list[str], pids: set[int], ended: set[int], unparsed: list[str]) -> Iterator[tuple[int, str, str]]:
+    """Each complete call as (pid, call text, line), an unfinished call joined to its
+    resumption. A thread's exec that changed its pid to its leader's is the leader's exec, and a
+    successful one, since only a successful exec changes a pid; its resumption is dropped, as
+    strace can print a bogus error there. Signal lines are skipped."""
+    pending: dict[tuple[int, str], str] = {}
+    superseding: set[tuple[int, str]] = set()
+    for line in lines:
+        matched = _LINE.fullmatch(line)
+        if matched is None:
+            if line.strip():
+                unparsed.append(line)
+            continue
+        pid, rest = int(matched.group(1)), matched.group(2)
+        pids.add(pid)
+        if rest.startswith('+++ '):
+            ended.update(_ending(pid, rest))
+            continue
+        if rest.startswith('--- '):
+            continue
+        changed = _PID_CHANGED.fullmatch(rest)
+        if changed is not None:
+            leader, call = int(changed.group(2)), changed.group(1)
+            superseding.add((leader, _name_of(call)))
+            yield leader, call + ') = 0', line
+            continue
+        if rest.endswith(_UNFINISHED):
+            pending[(pid, _name_of(rest))] = rest[:-len(_UNFINISHED)]
+            continue
+        resumed = _RESUMED.fullmatch(rest)
+        if resumed is not None:
+            if (pid, resumed.group(1)) in superseding:
+                superseding.discard((pid, resumed.group(1)))
+                continue
+            head = pending.pop((pid, resumed.group(1)), None)
+            if head is None:
+                unparsed.append(line)
+                continue
+            rest = head + resumed.group(2)
+            line = f'{pid} {rest}'
+        yield pid, rest, line
+
+
+def _ending(pid: int, event: str) -> tuple[int, ...]:
+    """The pids a +++ line ends: its own pid on an exit or a kill, and on a thread's exec the
+    thread whose pid its leader took over."""
+    if event.startswith(('+++ exited with ', '+++ killed by ')):
+        return (pid,)
+    superseded = _SUPERSEDED.fullmatch(event)
+    return () if superseded is None else (int(superseded.group(1)),)
+
+
+def _name_of(text: str) -> str:
+    return text.partition('(')[0]
+
+
+def _call(pid: int, text: str, line: str) -> _Call:
+    name, _, rest = text.partition('(')
+    args, tail = _split_arguments(rest)
+    result = _RESULT.fullmatch(tail)
+    if result is None:
+        raise _Unreadable(f'no result in {tail!r}')
+    return _Call(pid, name, args, result.group(1), result.group(2), line)
+
+
+def _split_arguments(rest: str) -> tuple[tuple[str, ...], str]:
+    """The top-level arguments of a call whose opening parenthesis has been read, and what
+    follows its closing one. Quoted strings, brackets and -y's <...> decorations nest."""
+    args: list[str] = []
+    depth, start, index = 0, 0, 0
+    while index < len(rest):
+        char = rest[index]
+        if char == '"':
+            index = _string_end(rest, index)
+        elif char == '<':
+            index = _decoration_end(rest, index)
+        elif char in '([{':
+            depth += 1
+        elif char in ')]}':
+            if depth == 0:
+                args.append(rest[start:index].strip())
+                return (() if args == [''] else tuple(args)), rest[index + 1:]
+            depth -= 1
+        elif char == ',' and depth == 0:
+            args.append(rest[start:index].strip())
+            start = index + 1
+        index += 1
+    raise _Unreadable('no closing parenthesis')
+
+
+def _string_end(text: str, start: int) -> int:
+    index = start + 1
+    while index < len(text):
+        if text[index] == '\\':
+            index += 2
+            continue
+        if text[index] == '"':
+            return index
+        index += 1
+    raise _Unreadable('an unterminated string')
+
+
+def _decoration_end(text: str, start: int) -> int:
+    end = text.find('>', start)
+    if end < 0:
+        raise _Unreadable('an unterminated decoration')
+    return end
+
+
+def _parents(calls: list[_Call]) -> Mapping[int, int]:
+    """Each cloned pid's parent, from every successful clone in the trace: a clone's child often
+    makes calls before its parent's clone returns."""
+    return {
+        int(call.result): call.pid
+        for call in calls
+        if call.name in _CLONE_CALLS and call.result.isdigit() and int(call.result) > 0
+    }
+
+
+def _read(reading: _Reading, call: _Call) -> None:
+    process = reading.process(call.pid)
+    if call.name in _OPEN_CALLS:
+        _read_open(reading, process, call)
+    elif call.name in _PROBE_CALLS:
+        _read_probe(reading, process, call)
+    elif call.name in _EXEC_CALLS:
+        _read_exec(reading, process, call)
+    elif call.name in _LISTING_CALLS:
+        reading.add(PathAccess(_descriptor_path(call.args[0]), PathAccessKind.LISTING, True), process.program)
+    elif call.name == 'fchdir':
+        if call.succeeded:
+            process.cwd = _descriptor_path(call.args[0])
+    elif call.name == 'connect':
+        reading.add(_connected(call.args[1], process), process.program)
+    elif call.name == 'bind':
+        reading.bound_ports.update(_bound_port(call.args[1]))
+
+
+def _read_open(reading: _Reading, process: _Process, call: _Call) -> None:
+    descriptor = _OPEN_CALLS[call.name]
+    path_index = 0 if descriptor is None else descriptor + 1
+    flags = _open_flags(call.name, call.args[path_index + 1])
+    if flags & _WRITING_FLAGS:
+        return
+    kind = PathAccessKind.PROBE if flags & _PROBING_FLAGS else PathAccessKind.READ
+    path = _path_argument(call, process, descriptor)
+    if path is not None:
+        reading.add(PathAccess(path, kind, call.found), process.program)
+
+
+def _open_flags(name: str, argument: str) -> frozenset[str]:
+    if name == 'openat2':
+        matched = _OPEN_HOW_FLAGS.search(argument)
+        if matched is None:
+            raise _Unreadable(f'no flags in {argument!r}')
+        argument = matched.group(1)
+    return frozenset(argument.split('|'))
+
+
+def _read_probe(reading: _Reading, process: _Process, call: _Call) -> None:
+    path = _path_argument(call, process, _PROBE_CALLS[call.name])
+    if path is None:
+        return
+    reading.add(PathAccess(path, PathAccessKind.PROBE, call.found), process.program)
+    if call.name == 'chdir' and call.succeeded:
+        process.cwd = path
+
+
+def _read_exec(reading: _Reading, process: _Process, call: _Call) -> None:
+    path = _path_argument(call, process, _EXEC_CALLS[call.name])
+    if path is None:
+        return
+    kind = PathAccessKind.READ if call.succeeded else PathAccessKind.PROBE
+    reading.add(PathAccess(path, kind, call.found), process.program)
+    if call.succeeded:
+        process.program = str(path)
+
+
+def _path_argument(call: _Call, process: _Process, descriptor: int | None) -> PurePosixPath | None:
+    """The absolute path a call names, anchored at its directory descriptor or the pid's
+    working directory; None for an empty path (a call on the descriptor itself). An AT_FDCWD
+    decoration also tells the pid's working directory."""
+    path = _decoded_string(call.args[0 if descriptor is None else descriptor + 1])
+    base = process.cwd
+    if descriptor is not None:
+        base = _descriptor_base(call.args[descriptor], process)
+    if not path:
+        return None
+    return _absolute(path, base)
+
+
+def _descriptor_base(argument: str, process: _Process) -> PurePosixPath | None:
+    matched = _DESCRIPTOR.fullmatch(argument)
+    if matched is None:
+        raise _Unreadable(f'not a directory descriptor: {argument!r}')
+    decoration = matched.group(2)
+    if decoration is None:
+        return process.cwd if matched.group(1) == 'AT_FDCWD' else None
+    base = PurePosixPath(_unescaped(decoration))
+    if matched.group(1) == 'AT_FDCWD':
+        process.cwd = base
+    return base
+
+
+def _descriptor_path(argument: str) -> PurePosixPath:
+    matched = _DESCRIPTOR.fullmatch(argument)
+    if matched is None or matched.group(2) is None:
+        raise _Unreadable(f'a descriptor without its path: {argument!r}')
+    return _absolute(_unescaped(matched.group(2)), None)
+
+
+def _absolute(path: str, base: PurePosixPath | None) -> PurePosixPath:
+    if not path.startswith('/'):
+        if base is None:
+            raise _Unreadable(f'a relative path {path!r} with no known directory')
+        path = posixpath.join(str(base), path)
+    return PurePosixPath(posixpath.normpath(path))
+
+
+def _decoded_string(token: str) -> str:
+    """A strace string argument decoded; a truncated one (``"..."...``) or one that is not
+    UTF-8 is refused."""
+    if token.endswith('"...'):
+        raise _Unreadable('a truncated string')
+    if len(token) < 2 or not (token.startswith('"') and token.endswith('"')):
+        raise _Unreadable(f'not a string: {token!r}')
+    return _unescaped(token[1:-1])
+
+
+def _unescaped(text: str) -> str:
+    raw = bytearray()
+    position = 0
+    for escape in _ESCAPE.finditer(text):
+        raw += text[position:escape.start()].encode('utf-8')
+        raw.append(_escaped_byte(escape.group(1)))
+        position = escape.end()
+    rest = text[position:]
+    if '\\' in rest:
+        raise _Unreadable(f'an unknown escape in {text!r}')
+    raw += rest.encode('utf-8')
+    try:
+        return raw.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise _Unreadable(f'not UTF-8: {exc}') from None
+
+
+def _escaped_byte(escape: str) -> int:
+    if escape[0] == 'x':
+        return int(escape[1:], 16)
+    if escape[0].isdigit():
+        return int(escape, 8) & 0xFF
+    return _SIMPLE_ESCAPES[escape]
+
+
+def _connected(address: str, process: _Process) -> Access:
+    family = _FAMILY.search(address)
+    match None if family is None else family.group(1):
+        case 'AF_INET' | 'AF_INET6':
+            return Connection(_inet_host(address), _inet_port(address))
+        case 'AF_UNIX':
+            return _unix_socket(address, process)
+        case other:
+            raise _Unreadable(f'address family {other} is neither internet nor unix')
+
+
+def _inet_host(address: str) -> str:
+    host = _INET_HOST.search(address)
+    if host is None:
+        raise _Unreadable(f'no host in {address!r}')
+    try:
+        mapped = getattr(ipaddress.ip_address(host.group(1)), 'ipv4_mapped', None)
+    except ValueError:
+        raise _Unreadable(f'not an address: {host.group(1)!r}') from None
+    return host.group(1) if mapped is None else str(mapped)
+
+
+def _inet_port(address: str) -> int:
+    port = _INET_PORT.search(address)
+    if port is None:
+        raise _Unreadable(f'no port in {address!r}')
+    return int(port.group(1))
+
+
+def _unix_socket(address: str, process: _Process) -> UnixSocket:
+    path = _UNIX_PATH.search(address)
+    if path is None or path.group(1) == '@':
+        return UnixSocket(None)
+    name = _decoded_string(path.group(2))
+    return UnixSocket(_absolute(name, process.cwd) if name else None)
+
+
+def _bound_port(address: str) -> frozenset[int]:
+    """The inet port a bind names; port 0 asks the kernel for one strace does not show."""
+    family = _FAMILY.search(address)
+    if family is None or family.group(1) not in ('AF_INET', 'AF_INET6'):
+        return frozenset()
+    port = _inet_port(address)
+    return frozenset({port}) if port else frozenset()
+
+
+@dataclass(frozen=True)
+class Tracer:
+    """How a child is traced: the strace program and the built shim preloaded into it."""
+
+    strace: Path
+    shim: Path
+
+
+@dataclass(frozen=True)
+class NotTracing:
+    """No tracer, and why: a claimed child is still handed over, untraced, with this reason."""
+
+    reason: str
+
+
+@dataclass(frozen=True)
+class TracePaths:
+    """Where one child's trace is written and the lock its tracer holds while it runs."""
+
+    trace: Path
+    lock: Path
+
+
+@dataclass(frozen=True)
+class StartedChild:
+    """A child started under the tracer: its command, its trace, the directory it started in and
+    the OLDPWD its environment carried."""
+
+    command: tuple[str, ...]
+    trace: TracePaths
+    root_cwd: PurePosixPath
+    oldpwd: PurePosixPath | None
+
+
+@dataclass(frozen=True)
+class UntracedChild:
+    """A child started without the tracer, and why."""
+
+    command: tuple[str, ...]
+    reason: str
+
+
+@dataclass(frozen=True)
+class Unwrapped:
+    """A spawn the wrapper leaves as it is, and why."""
+
+    reason: str
+
+
+Child = StartedChild | UntracedChild
+Sink = Callable[[Child], None]
+Claim = Callable[[FrameType | None], Sink | None]
+_Arg = str | bytes | os.PathLike[str] | os.PathLike[bytes]
+
+
+def wrapped_spawn(
+    args: Sequence[_Arg], executable_list: Sequence[bytes], cwd: _Arg | None, env_list: Sequence[bytes] | None,
+    tracer: Tracer, trace: TracePaths,
+) -> tuple[list[bytes], tuple[bytes, ...], list[bytes]] | Unwrapped:
+    """The (args, executable_list, env_list) that run *args* under strace, or Unwrapped when the
+    kernel is not known to exec the candidate of *executable_list* the child would run, so the
+    spawn runs, or fails, as it would have. The child's own LD_PRELOAD and environment reach it
+    through strace's -E; the shim and the lock are in strace's environment only."""
+    executable = _resolved(executable_list, cwd)
+    if isinstance(executable, Unwrapped):
+        return executable
+    env = list(env_list) if env_list is not None else [key + b'=' + value for key, value in os.environb.items()]
+    preload = _env_value(env, _PRELOAD_ENV.encode())
+    restore = _PRELOAD_ENV.encode() if preload is None else _PRELOAD_ENV.encode() + b'=' + preload
+    strace = os.fsencode(tracer.strace)
+    wrapped = [
+        strace, *(os.fsencode(option) for option in STRACE_OPTIONS), b'-o', os.fsencode(trace.trace),
+        b'-E', restore, b'-E', LOCK_ENV.encode(), b'--argv0', os.fsencode(args[0]), b'--', executable,
+        *(os.fsencode(arg) for arg in args[1:]),
+    ]
+    added = {_PRELOAD_ENV.encode(): os.fsencode(tracer.shim), LOCK_ENV.encode(): os.fsencode(trace.lock)}
+    kept = [entry for entry in env if entry.partition(b'=')[0] not in added]
+    return wrapped, (strace,), kept + [key + b'=' + value for key, value in added.items()]
+
+
+def _resolved(executable_list: Sequence[bytes], cwd: _Arg | None) -> bytes | Unwrapped:
+    """The candidate the child's exec would run, as CPython's child walks them in order: one the
+    kernel will not exec is passed over, the first it runs is returned relative to the child's
+    directory, written with ./ when bare so strace does no PATH search. One whose fate cannot be
+    told leaves the spawn unwrapped at once, so the test sees exactly what it would have."""
+    base = None if cwd is None else os.fsencode(cwd)
+    for candidate in executable_list:
+        path = os.fsencode(candidate)
+        verdict = _exec_verdict(_anchored(path, base), base, 0)
+        if isinstance(verdict, _Runs):
+            return path if b'/' in path else b'./' + path
+        if isinstance(verdict, _Unknown):
+            return Unwrapped(f'cannot tell whether the kernel runs {os.fsdecode(path)}: {verdict.why}')
+    return Unwrapped(NO_CANDIDATE)
+
+
+@dataclass(frozen=True)
+class _Runs:
+    """The kernel execs this program."""
+
+
+@dataclass(frozen=True)
+class _Fails:
+    """The kernel refuses to exec this program, so CPython's child moves on to the next candidate."""
+
+
+@dataclass(frozen=True)
+class _Unknown:
+    """Whether the kernel execs this program cannot be told from here, and why."""
+
+    why: str
+
+
+_Verdict = _Runs | _Fails | _Unknown
+
+
+def _anchored(path: bytes, base: bytes | None) -> bytes:
+    return path if path.startswith(b'/') or base is None else os.path.join(base, path)
+
+
+def _exec_verdict(path: bytes, base: bytes | None, scripts_above: int) -> _Verdict:
+    """What the kernel does with an exec of *path*, which *scripts_above* #! scripts name as their
+    interpreter in turn. This is an exception to I14, that the observer opens no file between a
+    test's setup and its teardown: I15 needs the first BINPRM_BUF_SIZE bytes of each candidate and
+    interpreter read when the test spawns. The reads go through the posix module, which no
+    interception wraps, so the I14 guard of the observer's tests cannot see them."""
+    if not _is_executable_file(path):
+        return _Fails()
+    header = _exec_header(path)
+    if header is None:
+        return _Unknown(f'{os.fsdecode(path)} cannot be read')
+    if header.startswith(_ELF_MAGIC):
+        return _Runs()
+    if header.startswith(b'#!'):
+        return _script_verdict(path, header, base, scripts_above)
+    return _Unknown(f'{os.fsdecode(path)} is neither ELF nor a #! script, and binfmt_misc may run it')
+
+
+def _script_verdict(path: bytes, header: bytes, base: bytes | None, scripts_above: int) -> _Verdict:
+    """binfmt_script's reading of a #! line: the interpreter runs from after leading blanks to the
+    first space, tab or NUL, resolved as the script's own path is."""
+    if scripts_above > _SCRIPT_INTERPRETER_LIMIT:
+        return _Unknown(f'its #! interpreters nest deeper than the {_SCRIPT_INTERPRETER_LIMIT} execve allows')
+    line, newline, _ = header[2:].partition(b'\n')
+    if not newline:
+        return _Unknown(f'the #! line of {os.fsdecode(path)} does not end within {_EXEC_HEADER_BYTES} bytes')
+    interpreter = _INTERPRETER_END.split(line.lstrip(b' \t'), maxsplit=1)[0]
+    if not interpreter:
+        return _Unknown(f'the #! line of {os.fsdecode(path)} names no interpreter')
+    return _exec_verdict(_anchored(interpreter, base), base, scripts_above + 1)
+
+
+def _exec_header(path: bytes) -> bytes | None:
+    try:
+        descriptor = posix.open(path, posix.O_RDONLY | posix.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        return posix.read(descriptor, _EXEC_HEADER_BYTES)
+    except OSError:
+        return None
+    finally:
+        posix.close(descriptor)
+
+
+def _is_executable_file(path: bytes) -> bool:
+    """A regular file this process may execute; the kernel refuses any other with EACCES."""
+    try:
+        return posix.access(path, os.X_OK) and stat.S_ISREG(posix.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _env_value(env: Sequence[bytes], name: bytes) -> bytes | None:
+    for entry in env:
+        key, _, value = entry.partition(b'=')
+        if key == name:
+            return value
+    return None
+
+
+@dataclass(frozen=True)
+class _Tracing:
+    """How one install traces: its Tracer and the directory its traces are written into."""
+
+    tracer: Tracer
+    directory: Path
+
+
+@dataclass(frozen=True, eq=False)
+class _Install:
+    """One install: how it traces, or why it does not, and its claim."""
+
+    tracing: _Tracing | NotTracing
+    claim: Claim
+
+
+class _Hook:
+    """The one replacement of subprocess._fork_exec, shared by every install and in place while
+    any install exists; the installs are republished whole, so a spawn reads them without a lock."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.installs: tuple[_Install, ...] = ()
+        self.original: Callable[..., int] | None = None
+        self.use_posix_spawn: bool = False
+        self.sequence = itertools.count()
+
+    def add(self, install: _Install) -> None:
+        with self.lock:
+            if not self.installs:
+                self.original = vars(subprocess)[_FORK_EXEC]
+                self.use_posix_spawn = vars(subprocess)[_USE_POSIX_SPAWN]
+                setattr(subprocess, _FORK_EXEC, _hooked_fork_exec)
+                setattr(subprocess, _USE_POSIX_SPAWN, False)
+            self.installs = (*self.installs, install)
+
+    def remove(self, install: _Install) -> None:
+        with self.lock:
+            if install not in self.installs:
+                return
+            self.installs = tuple(other for other in self.installs if other is not install)
+            if not self.installs:
+                setattr(subprocess, _FORK_EXEC, self.original)
+                setattr(subprocess, _USE_POSIX_SPAWN, self.use_posix_spawn)
+                self.original = None
+
+
+_HOOK = _Hook()
+
+
+@dataclass(frozen=True)
+class Installed:
+    """An install: the tracer it traces with, or why it does not, and its uninstall."""
+
+    tracer: Tracer | NotTracing
+    uninstall: Callable[[], None]
+
+
+def install(tracer: Tracer | NotTracing, claim: Claim) -> Installed:
+    """Hand each child that *claim* takes, given the spawning frame, to the sink it returns: as a
+    StartedChild under *tracer*, or an UntracedChild. The newest install whose claim returns a sink
+    takes a child, so no child is traced twice. Without a trace directory, or a _fork_exec to hook,
+    it installs untraced, saying why, rather than raise. The uninstall removes this install's trace
+    directory; the hook leaves when the last install does."""
+    if _FORK_EXEC not in vars(subprocess):
+        return Installed(NotTracing("this interpreter's subprocess module has no _fork_exec to hook"), lambda: None)
+    tracing = _tracing(tracer)
+    registered = _Install(tracing, claim)
+    _HOOK.add(registered)
+
+    def uninstall() -> None:
+        _HOOK.remove(registered)
+        if isinstance(tracing, _Tracing):
+            shutil.rmtree(tracing.directory, ignore_errors=True)
+    return Installed(tracing.tracer if isinstance(tracing, _Tracing) else tracing, uninstall)
+
+
+def _tracing(tracer: Tracer | NotTracing) -> _Tracing | NotTracing:
+    if isinstance(tracer, NotTracing):
+        return tracer
+    try:
+        return _Tracing(tracer, Path(tempfile.mkdtemp(prefix='df-child-trace-')))
+    except OSError as exc:
+        return NotTracing(f'no directory for the traces: {type(exc).__name__}: {exc}')
+
+
+def _hooked_fork_exec(
+    args: Sequence[_Arg], executable_list: Sequence[bytes], close_fds: bool, fds_to_keep: tuple[int, ...],
+    cwd: _Arg | None, env_list: Sequence[bytes] | None, *rest: Any,
+) -> int:
+    original = _HOOK.original
+    if original is None:
+        raise RuntimeError('df_child_trace: the _fork_exec hook ran after its last uninstall')
+    frame = sys._getframe(1)
+    for registered in reversed(_HOOK.installs):
+        sink = registered.claim(frame)
+        if sink is not None:
+            return _spawn(registered, sink, original, (args, executable_list, close_fds, fds_to_keep, cwd, env_list),
+                          rest)
+    return original(args, executable_list, close_fds, fds_to_keep, cwd, env_list, *rest)
+
+
+def _spawn(
+    registered: _Install, sink: Sink, original: Callable[..., int], first: tuple[Any, ...], rest: tuple[Any, ...],
+) -> int:
+    args, _, close_fds, fds_to_keep, cwd, _ = first
+    command = tuple(os.fsdecode(arg) for arg in args)
+    traced = _traced(registered.tracing, command, first)
+    if isinstance(traced, Unwrapped):
+        pid = original(*first, *rest)
+        sink(UntracedChild(command, traced.reason))
+        return pid
+    started, (new_args, new_executables, new_env) = traced
+    pid = original(new_args, new_executables, close_fds, fds_to_keep, cwd, new_env, *rest)
+    sink(started)
+    return pid
+
+
+def _traced(
+    tracing: _Tracing | NotTracing, command: tuple[str, ...], first: tuple[Any, ...],
+) -> tuple[StartedChild, tuple[list[bytes], tuple[bytes, ...], list[bytes]]] | Unwrapped:
+    """The child a traced spawn starts and the arguments that start it, all told before it is
+    spawned so nothing can raise once it runs; or Unwrapped, saying why it runs untraced."""
+    args, executable_list, _, _, cwd, env_list = first
+    if isinstance(tracing, NotTracing):
+        return Unwrapped(tracing.reason)
+    started_in = _started_in(cwd)
+    if isinstance(started_in, Unwrapped):
+        return started_in
+    stem = tracing.directory / f"{os.environ.get('PYTEST_XDIST_WORKER', 'master')}-{os.getpid()}-{next(_HOOK.sequence)}.st"
+    trace = TracePaths(stem, stem.with_name(stem.name + '.lock'))
+    wrapped = wrapped_spawn(args, executable_list, cwd, env_list, tracing.tracer, trace)
+    if isinstance(wrapped, Unwrapped):
+        return wrapped
+    return StartedChild(command, trace, started_in, _oldpwd(env_list)), wrapped
+
+
+def _started_in(cwd: _Arg | None) -> PurePosixPath | Unwrapped:
+    """The directory the child starts in, told before it is spawned so nothing can raise once it
+    runs: this process's directory is asked for only when *cwd* is not absolute, and one that
+    cannot be told (it was removed) leaves the spawn unwrapped."""
+    given = None if cwd is None else os.fsdecode(cwd)
+    if given is not None and given.startswith('/'):
+        return PurePosixPath(os.path.normpath(given))
+    try:
+        here = os.getcwd()
+    except OSError as exc:
+        return Unwrapped(f'the directory the child starts in cannot be told: {type(exc).__name__}: {exc}')
+    return PurePosixPath(os.path.normpath(here if given is None else os.path.join(here, given)))
+
+
+def _oldpwd(env_list: Sequence[bytes] | None) -> PurePosixPath | None:
+    env = list(env_list) if env_list is not None else [key + b'=' + value for key, value in os.environb.items()]
+    value = _env_value(env, b'OLDPWD')
+    if value is None or not value.startswith(b'/'):
+        return None
+    return PurePosixPath(os.path.normpath(os.fsdecode(value)))
+
+
+@dataclass(frozen=True)
+class FinishedTrace:
+    """Whether a started child's trace was final, and what it held when last read (None: no file)."""
+
+    trace: ChildTrace
+    parsed: ParsedTrace | None
+
+
+def finish(
+    child: StartedChild, *, deadline: float, clock: Callable[[], float] = time.monotonic,
+    pause: Callable[[], object] | None = None,
+) -> FinishedTrace:
+    """Waits until *child*'s tracer is gone or *clock* passes *deadline*. Gone means its lock is
+    free over a trace file naming a pid, a file that will not change again: the trace is final
+    when every pid in it has ended, and not final otherwise, as when a tracer killed early
+    released its lock with exits missing. Reads go through io.open_code, which no interception
+    wraps, and the default pause is an Event wait, not a sleep a cost-class raiser charges."""
+    wait = pause if pause is not None else _pause
+    while True:
+        parsed = _read_trace(child) if _lock_free(child.trace.lock) else None
+        if parsed is not None and parsed.pids:
+            return FinishedTrace(ChildTrace.FINAL if parsed.pids <= parsed.ended else ChildTrace.NOT_FINAL, parsed)
+        if clock() >= deadline:
+            parsed = parsed if parsed is not None else _read_trace(child)
+            return FinishedTrace(ChildTrace.MISSING if parsed is None else ChildTrace.NOT_FINAL, parsed)
+        wait()
+
+
+def _pause() -> None:
+    threading.Event().wait(_POLL_SECONDS)
+
+
+def _lock_free(lock: Path) -> bool:
+    try:
+        with io.open_code(str(lock)) as handle:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            return True
+    except FileNotFoundError:
+        return False
+
+
+def _read_trace(child: StartedChild) -> ParsedTrace | None:
+    try:
+        with io.open_code(str(child.trace.trace)) as handle:
+            data = handle.read()
+    except FileNotFoundError:
+        return None
+    return parse_trace(data, child.root_cwd)
+
+
+@dataclass(frozen=True)
+class BuiltShim:
+    """The compiled shim, by its absolute path."""
+
+    path: Path
+
+
+@dataclass(frozen=True)
+class ShimNotBuilt:
+    """Why the shim could not be compiled."""
+
+    reason: str
+
+
+def build_shim(directory: Path, *, path: str | None = None) -> BuiltShim | ShimNotBuilt:
+    """Compiles SHIM_SOURCE into *directory* under a name carrying the source's digest, with the
+    first of cc and gcc found on *path* (default: this process's PATH); an existing build of the
+    same source is reused, and a new one is renamed into place whole."""
+    search = os.environ.get('PATH', os.defpath) if path is None else path
+    compiler = next((found for name in _COMPILERS if (found := shutil.which(name, path=search)) is not None), None)
+    if compiler is None:
+        return ShimNotBuilt(f"no C compiler ({' or '.join(_COMPILERS)}) on PATH {search!r}")
+    source = SHIM_SOURCE.read_bytes()
+    target = directory.absolute() / f'df_child_trace_shim-{hashlib.sha256(source).hexdigest()[:16]}.so'
+    if target.is_file():
+        return BuiltShim(target)
+    directory.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(f'.{target.name}.{os.getpid()}.partial')
+    compiled = subprocess.run(
+        [compiler, *_COMPILE_FLAGS, '-o', str(partial), str(SHIM_SOURCE), '-ldl'],
+        capture_output=True, text=True, check=False,
+    )
+    if compiled.returncode != 0:
+        partial.unlink(missing_ok=True)
+        return ShimNotBuilt(f'{compiler} exited {compiled.returncode}: {_first_line(compiled.stderr)}')
+    os.replace(partial, target)
+    return BuiltShim(target)
+
+
+def resolve(shim: Path, *, strace: Path = STRACE) -> Tracer | NotTracing:
+    """A Tracer only when one probe run of *strace*, with the tracer's own -DD --seccomp-bpf and
+    *shim* preloaded, exits 0 and its shim created the lock: so strace, ptrace, the seccomp
+    filter and the shim all work here. Otherwise NotTracing, saying why; a refused ptrace lands
+    here rather than in a child's result."""
+    if _FORK_EXEC not in vars(subprocess):
+        return NotTracing("this interpreter's subprocess module has no _fork_exec to hook")
+    if not _is_executable_file(os.fsencode(strace)):
+        return NotTracing(f'{strace} is not an executable file')
+    if not shim.is_file():
+        return NotTracing(f'the shim {shim} is not a file')
+    with tempfile.TemporaryDirectory(prefix='df-child-trace-probe-') as scratch:
+        lock = Path(scratch) / 'probe.lock'
+        env = {**os.environ, _PRELOAD_ENV: str(shim), LOCK_ENV: str(lock)}
+        try:
+            probed = subprocess.run(
+                [str(strace), '-DD', '-f', '--seccomp-bpf', '-qq', '-o', os.devnull,
+                 '-E', _PRELOAD_ENV, '-E', LOCK_ENV, '--', _PROBE_TARGET],
+                env=env, capture_output=True, text=True, timeout=_PROBE_TIMEOUT_SECONDS, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return NotTracing(f'the strace probe did not run: {type(exc).__name__}: {exc}')
+        if probed.returncode != 0:
+            return NotTracing(f'the strace probe exited {probed.returncode}: {_first_line(probed.stderr)}')
+        if not lock.exists():
+            return NotTracing(f'the strace probe ran but the shim {shim} took no lock')
+    return Tracer(strace, shim)
+
+
+def _first_line(text: str) -> str:
+    return next((line.strip() for line in text.splitlines() if line.strip()), '(no output)')
+
+
+def main(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(description='Build the child tracer shim.')
+    parser.add_argument('--build-shim', required=True, type=Path, metavar='DIR',
+                        help='compile the shim into DIR and print its absolute path')
+    arguments = parser.parse_args(argv)
+    built = build_shim(arguments.build_shim)
+    if isinstance(built, ShimNotBuilt):
+        print(built.reason, file=sys.stderr)
+        return 1
+    print(built.path)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

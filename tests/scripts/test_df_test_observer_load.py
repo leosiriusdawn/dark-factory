@@ -32,6 +32,7 @@ from df_test_observer_fixture import (
 )
 
 import df_access_classes
+import df_child_trace
 import df_observation_file
 import df_pytest_interception as interception
 import df_test_observer
@@ -949,7 +950,9 @@ class TestThePluginStartsTheObserverAtImport:
 
     @pytest.fixture
     def tree(self, tmp_path: Path) -> Path:
-        for module in (df_verify_cache_plugin, df_test_observer, interception, df_access_classes, df_observation_file):
+        for module in (
+            df_verify_cache_plugin, df_test_observer, interception, df_access_classes, df_observation_file, df_child_trace,
+        ):
             source = Path(str(module.__file__))
             (tmp_path / source.name).write_text(source.read_text(encoding='utf-8'), encoding='utf-8')
         for name, source in {'helper_above': _HELPER, 'helper_below': _HELPER, 'conftest_like': _CONFTEST_LIKE}.items():

@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+import df_child_trace
 import df_pytest_interception as interception
 import df_test_observer
 
@@ -47,6 +48,9 @@ OBSERVE_ENV = 'DF_VERIFY_CACHE_OBSERVE'
 #: The absolute directory an observed session writes one observation file per worker into
 #: (df_observation_file.py), set by the audit runner (leaf O6b).
 OBSERVE_DIR_ENV = 'DF_VERIFY_CACHE_OBSERVE_DIR'
+#: The absolute path of the child tracer's built shim (df_child_trace.py --build-shim), set by the
+#: audit runner (leaf O6b); without it an observed session records its children untraced.
+TRACER_SHIM_ENV = 'DF_VERIFY_CACHE_TRACER_SHIM'
 RECORD_DIR_ENV = 'DF_VERIFY_CACHE_RECORD_DIR'
 ENFORCE_ENV = 'DF_VERIFY_CACHE_ENFORCE_REPO_STATE'
 ROLE_ENV = 'DF_VERIFY_ROLE'
@@ -60,7 +64,9 @@ REPO_ROOT = Path(__file__).resolve().parent
 
 #: The plugin's own environment contract, hidden from every test so its child
 #: processes neither record, enforce, replay nor observe; DF_VERIFY_ROLE is verify's, not ours.
-_SESSION_ONLY_ENV = (RECORD_ENV, RECORD_DIR_ENV, ENFORCE_ENV, COVERAGE_ENV, REPLAY_ENV, OBSERVE_ENV, OBSERVE_DIR_ENV)
+_SESSION_ONLY_ENV = (
+    RECORD_ENV, RECORD_DIR_ENV, ENFORCE_ENV, COVERAGE_ENV, REPLAY_ENV, OBSERVE_ENV, OBSERVE_DIR_ENV, TRACER_SHIM_ENV,
+)
 
 PLUGIN_NAME = 'df-verify-cache'
 REPLAY_PLUGIN_NAME = 'df-verify-cache-replay'
@@ -306,6 +312,7 @@ def arm_verify_cache_plugin(config: pytest.Config) -> None:
     if modes.observe_tests:
         observer = df_test_observer.arm(
             config, REPO_ROOT, started=OBSERVER_STARTED_AT_IMPORT, observations=modes.observation_dir,
+            tracer=TRACER_AT_IMPORT if TRACER_AT_IMPORT is not None else child_tracer(os.environ),
         )
         if isinstance(observer, df_test_observer.Observer) and modes.observation_dir is None:
             print(f'{PLUGIN_NAME}: observing without {OBSERVE_DIR_ENV}: no observation file is written', file=sys.stderr)
@@ -1318,6 +1325,20 @@ def _observation_dir(environ: Mapping[str, str]) -> Path | None:
     return Path(raw)
 
 
+def child_tracer(environ: Mapping[str, str]) -> df_child_trace.Tracer | df_child_trace.NotTracing:
+    """The tracer the shim TRACER_SHIM_ENV names, once its probe passes; otherwise NotTracing,
+    saying why. Never a usage error: a failure of the tracer must not change the run (I20)."""
+    raw = environ.get(TRACER_SHIM_ENV)
+    if raw is None:
+        return df_child_trace.NotTracing(f'{TRACER_SHIM_ENV} is unset, so no child is traced')
+    if not os.path.isabs(raw):
+        return df_child_trace.NotTracing(f'{TRACER_SHIM_ENV} names the shim by absolute path, got {raw!r}')
+    resolved = df_child_trace.resolve(Path(raw))
+    if isinstance(resolved, df_child_trace.NotTracing):
+        return df_child_trace.NotTracing(f'{TRACER_SHIM_ENV}: {resolved.reason}')
+    return resolved
+
+
 def _replay_manifest_path(environ: Mapping[str, str]) -> Path | None:
     raw = environ.get(REPLAY_ENV)
     if raw is None:
@@ -1327,7 +1348,11 @@ def _replay_manifest_path(environ: Mapping[str, str]) -> Path | None:
     return Path(raw)
 
 
+#: Resolved once at import, before the observer starts, so the tracer's probe is no load's child.
+TRACER_AT_IMPORT: df_child_trace.Tracer | df_child_trace.NotTracing | None = (
+    child_tracer(os.environ) if _switch(os.environ, OBSERVE_ENV) else None
+)
 #: Started at import so that what a conftest loads after importing the plugin is observed too.
 OBSERVER_STARTED_AT_IMPORT: df_test_observer.Observer | df_test_observer.NotObserving | None = (
-    df_test_observer.start(REPO_ROOT) if _switch(os.environ, OBSERVE_ENV) else None
+    df_test_observer.start(REPO_ROOT, tracer=TRACER_AT_IMPORT) if TRACER_AT_IMPORT is not None else None
 )

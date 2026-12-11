@@ -16,6 +16,10 @@ import pytest
 from df_access_classes import Connection, PathAccess, PathAccessKind, Row, UnixSocket
 from df_observation_file import (
     FORMAT,
+    ChildAccess,
+    ChildObservation,
+    ChildRoute,
+    ChildTrace,
     DynamicImport,
     FixtureObservation,
     FixtureWork,
@@ -64,6 +68,30 @@ UNPLACED = (
     UnplacedAccess('Connect family AF_PACKET', None, 'not a path or an internet or unix address'),
 )
 
+CHILDREN = (
+    ChildObservation(
+        route=ChildRoute.SUBPROCESS, site=HELPER, command=('sh', 'run.sh', 'data.txt'), trace=ChildTrace.FINAL,
+        reason=None,
+        accesses=(
+            ChildAccess(PathAccess(P('/repo/data.txt'), PathAccessKind.READ, True), '/usr/bin/cat', Row.TRACKED_FILE),
+            ChildAccess(Connection('127.0.0.1', 5432), None, None),
+        ),
+        unparsed=('12 openat(AT_FDCWD, "/repo/tru"..., O_RDONLY) = 3',),
+    ),
+    ChildObservation(
+        route=ChildRoute.FORK, site=MODULE, command=(), trace=ChildTrace.UNTRACED,
+        reason='route os.fork cannot be wrapped by the tracer', accesses=(), unparsed=(),
+    ),
+    ChildObservation(
+        route=ChildRoute.SUBPROCESS, site=None, command=('sleep', '30'), trace=ChildTrace.NOT_FINAL, reason=None,
+        accesses=(ChildAccess(UnixSocket(None), '/usr/bin/sleep', Row.OTHER_CONNECTION),), unparsed=(),
+    ),
+    ChildObservation(
+        route=ChildRoute.SUBPROCESS, site=HELPER, command=('true',), trace=ChildTrace.MISSING, reason=None,
+        accesses=(), unparsed=(),
+    ),
+)
+
 SETUP = FixtureWork('tests/conftest.py', 'database', 'session', Phase.SETUP)
 TEARDOWN = FixtureWork('tests/conftest.py', 'database', 'session', Phase.TEARDOWN)
 
@@ -76,24 +104,28 @@ TESTS = tuple(
         thread_functions=frozenset({FunctionId('pkg/worker.py', 'Worker.run', 7)}),
         fixtures=MappingProxyType({
             SETUP: FixtureObservation(frozenset({FunctionId('tests/conftest.py', 'database', 5)}), ACCESSES[:2],
-                                      UNPLACED[:1]),
-            TEARDOWN: FixtureObservation(frozenset(), ACCESSES[2:3], ()),
+                                      UNPLACED[:1], CHILDREN[2:]),
+            TEARDOWN: FixtureObservation(frozenset(), ACCESSES[2:3], (), ()),
         }),
         accesses=ACCESSES,
         unplaced=UNPLACED,
         loads_started=('pkg.mod', 'yaml'),
         dynamic_imports=(DynamicImport('pkg.plugin', 'pkg/plugin.py'), DynamicImport('posixpath', None)),
+        children=CHILDREN[index % 2:],
     )
     for index, outcome in enumerate(Outcome)
 )
 LOADS = (
     LoadObservation(MODULE, 'collection', 'gw0', frozenset({FunctionId('pkg/mod.py', '<module>', 1)}),
-                    (ObservedAccess(EVERY_ACCESS[2], MODULE, Row.TRACKED_DIRECTORY_LISTING),), ()),
-    LoadObservation(UNHASHED_MODULE, TESTS[0].nodeid, 'gw0', frozenset(), (), UNPLACED[1:]),
+                    (ObservedAccess(EVERY_ACCESS[2], MODULE, Row.TRACKED_DIRECTORY_LISTING),), (), CHILDREN[1:2]),
+    LoadObservation(UNHASHED_MODULE, TESTS[0].nodeid, 'gw0', frozenset(), (), UNPLACED[1:], ()),
     LoadObservation(PACKAGE, TESTS[1].nodeid, 'gw0', frozenset(), (ObservedAccess(EVERY_ACCESS[0], PACKAGE, None),),
-                    ()),
+                    (), CHILDREN[:1]),
 )
-HEADER = Header(FORMAT, 'gw0', frozenset({'conftest.py', 'pkg/__init__.py'}), 'git ls-files exited 128')
+HEADER = Header(
+    FORMAT, 'gw0', frozenset({'conftest.py', 'pkg/__init__.py'}), 'git ls-files exited 128',
+    'strace -DD --seccomp-bpf exited 1: ptrace(PTRACE_TRACEME): Operation not permitted',
+)
 
 
 def _write(directory: Path, header: Header = HEADER) -> Path:
@@ -113,12 +145,89 @@ def test_a_written_file_reads_back_equal_and_in_order(tmp_path: Path) -> None:
     assert observed.torn_tail is False
 
 
-def test_a_header_without_a_layout_failure_reads_back(tmp_path: Path) -> None:
-    header = Header(FORMAT, 'master', frozenset(), None)
+def test_a_header_without_a_layout_or_tracer_failure_reads_back(tmp_path: Path) -> None:
+    header = Header(FORMAT, 'master', frozenset(), None, None)
 
     observed = read_observation_file(_write(tmp_path, header))
 
     assert observed.header == header
+
+
+def test_every_child_reads_back_with_its_route_site_command_trace_and_unparsed_lines(tmp_path: Path) -> None:
+    observed = read_observation_file(_write(tmp_path))
+
+    children = [
+        *(child for test in observed.tests for child in test.children),
+        *(child for test in observed.tests for fixture in test.fixtures.values() for child in fixture.children),
+        *(child for load in observed.loads for child in load.children),
+    ]
+    assert set(children) == set(CHILDREN)
+    assert {child.trace for child in children} == set(ChildTrace)
+    assert [child.command for child in observed.tests[0].children] == [child.command for child in CHILDREN]
+    assert observed.tests[0].children[0].unparsed == CHILDREN[0].unparsed
+    assert observed.header.tracer_failure == HEADER.tracer_failure
+
+
+def test_a_file_of_the_format_before_children_is_refused_naming_both_formats(tmp_path: Path) -> None:
+    path = _write(tmp_path)
+    lines = path.read_text(encoding='utf-8').splitlines(keepends=True)
+    header = json.loads(lines[0])
+    header['format'] = 1
+    path.write_text(json.dumps(header) + '\n' + ''.join(lines[1:]), encoding='utf-8')
+
+    with pytest.raises(ObservationFileError) as refused:
+        read_observation_file(path)
+
+    assert FORMAT == 2
+    assert 'format 1' in str(refused.value) and 'format 2' in str(refused.value)
+
+
+@pytest.mark.parametrize(('key', 'value'), [('route', 'os.vfork'), ('trace', 'half_final')])
+def test_an_unknown_child_route_or_trace_is_refused_naming_its_line(tmp_path: Path, key: str, value: str) -> None:
+    path = observation_path(tmp_path, HEADER.worker)
+    ObservationWriter(tmp_path, HEADER).append(LOADS[2:])
+    header, load = (json.loads(line) for line in path.read_text(encoding='utf-8').splitlines())
+    load['children'][0][key] = value
+    path.write_text(_lines(header, load), encoding='utf-8')
+
+    with pytest.raises(ObservationFileError, match='line 2') as refused:
+        read_observation_file(path)
+
+    assert value in str(refused.value)
+
+
+_READ_ACCESS = ChildAccess(PathAccess(P('/repo/data.txt'), PathAccessKind.READ, True), '/usr/bin/cat', None)
+
+
+@pytest.mark.parametrize(('trace', 'reason', 'accesses', 'unparsed', 'refusal'), [
+    (ChildTrace.UNTRACED, None, (), (), 'must have a reason'),
+    (ChildTrace.FINAL, 'why', (), (), 'must not have a reason'),
+    (ChildTrace.MISSING, 'why', (), (), 'must not have a reason'),
+    (ChildTrace.UNTRACED, 'why', (_READ_ACCESS,), (), 'no trace to read'),
+    (ChildTrace.MISSING, None, (), ('1 openat(',), 'no trace to read'),
+], ids=['untraced-without-reason', 'final-with-reason', 'missing-with-reason', 'untraced-with-accesses',
+        'missing-with-unparsed'])
+def test_a_child_whose_trace_reason_and_accesses_disagree_is_refused_naming_them(
+    trace: ChildTrace, reason: str | None, accesses: tuple[ChildAccess, ...], unparsed: tuple[str, ...], refusal: str,
+) -> None:
+    with pytest.raises(ValueError, match=refusal) as refused:
+        ChildObservation(ChildRoute.SUBPROCESS, None, ('true',), trace, reason, accesses, unparsed)
+
+    assert trace.value in str(refused.value)
+
+
+def test_a_child_whose_reason_disagrees_with_its_trace_is_refused_on_reading_naming_its_line(tmp_path: Path) -> None:
+    path = observation_path(tmp_path, HEADER.worker)
+    ObservationWriter(tmp_path, HEADER).append(LOADS[2:])
+    header, load = (json.loads(line) for line in path.read_text(encoding='utf-8').splitlines())
+    assert load['children'][0]['trace'] == ChildTrace.FINAL.value
+    load['children'][0]['reason'] = 'why'
+    path.write_text(_lines(header, load), encoding='utf-8')
+
+    with pytest.raises(ObservationFileError, match='line 2') as refused:
+        read_observation_file(path)
+
+    assert 'must not have a reason' in str(refused.value)
 
 
 def test_the_file_is_named_for_its_worker(tmp_path: Path) -> None:
@@ -203,7 +312,7 @@ def test_a_malformed_shape_is_refused_naming_the_file(
 
 def test_a_writer_refuses_a_header_of_another_format_and_writes_nothing(tmp_path: Path) -> None:
     with pytest.raises(ValueError) as refused:
-        ObservationWriter(tmp_path, Header(FORMAT + 41, 'gw0', frozenset(), None))
+        ObservationWriter(tmp_path, Header(FORMAT + 41, 'gw0', frozenset(), None, None))
 
     assert str(FORMAT + 41) in str(refused.value) and str(FORMAT) in str(refused.value)
     assert list(tmp_path.iterdir()) == []
@@ -279,7 +388,7 @@ def test_a_second_writer_for_the_same_worker_refuses_and_leaves_the_first_file(t
 
 def test_a_directory_reads_as_one_file_per_worker_ignoring_other_files(tmp_path: Path) -> None:
     for worker in ('gw0', 'gw1'):
-        ObservationWriter(tmp_path, Header(FORMAT, worker, frozenset(), None)).append(TESTS[:1])
+        ObservationWriter(tmp_path, Header(FORMAT, worker, frozenset(), None, None)).append(TESTS[:1])
     (tmp_path / 'notes.txt').write_text('not an observation file\n', encoding='utf-8')
     (tmp_path / 'observations-gw2.json').write_text('{}\n', encoding='utf-8')
 

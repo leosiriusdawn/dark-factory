@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import glob
 import linecache
+import multiprocessing.util
 import os
 import socket
 import subprocess
@@ -40,13 +41,22 @@ def _calls(recorded: Recorded, kind: type) -> list[object]:
     return [call for call, _ in recorded if isinstance(call, kind)]
 
 
+def _executable_script(directory: Path) -> Path:
+    script = directory / 'succeed.sh'
+    script.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+    script.chmod(0o755)
+    return script
+
+
 class TestKindsAndFields:
     def test_os_system_is_one_shell_spawn_seen_from_the_callers_frame(self) -> None:
         recorded: Recorded = []
         with interception.listening({interception.Spawn}, _recorder(recorded)):
             os.system('true')
         assert [call for call, _ in recorded] == [
-            interception.Spawn(args='true', shell=True, executable=None, cwd=None, env=None),
+            interception.Spawn(
+                args='true', shell=True, executable=None, cwd=None, env=None, entry=interception.SpawnEntry.SYSTEM,
+            ),
         ]
         frame = recorded[0][1]
         assert frame is not None
@@ -63,6 +73,79 @@ class TestKindsAndFields:
         assert spawn.args == ('true',)
         assert spawn.shell is False
         assert spawn.cwd == str(tmp_path)
+
+    def test_each_spawn_names_the_entry_point_it_came_through(self, tmp_path: Path) -> None:
+        script = _executable_script(tmp_path)
+        recorded: Recorded = []
+        with interception.listening({interception.Spawn}, _recorder(recorded)):
+            os.system('true')
+            subprocess.run([str(script)], check=True)
+            os.waitpid(os.posix_spawn(str(script), [str(script)], dict(os.environ)), 0)
+            os.waitpid(os.posix_spawnp(str(script), [str(script)], dict(os.environ)), 0)
+        entries = [call.entry for call in _calls(recorded, interception.Spawn) if isinstance(call, interception.Spawn)]
+        assert entries == [
+            interception.SpawnEntry.SYSTEM, interception.SpawnEntry.POPEN,
+            interception.SpawnEntry.POSIX_SPAWN, interception.SpawnEntry.POSIX_SPAWNP,
+        ]
+
+    @pytest.mark.parametrize('with_env', [False, True], ids=['execv', 'execve'])
+    def test_a_failed_exec_is_one_exec_seen_from_the_callers_frame(self, tmp_path: Path, with_env: bool) -> None:
+        missing = str(tmp_path / 'missing-program')
+        recorded: Recorded = []
+        spawns: Recorded = []
+        with (
+            interception.listening({interception.Exec}, _recorder(recorded)),
+            interception.listening({interception.Spawn}, _recorder(spawns)),
+            pytest.raises(FileNotFoundError),
+        ):
+            if with_env:
+                os.execve(missing, [missing, '--flag'], {'A': '1'})
+            else:
+                os.execv(missing, [missing, '--flag'])
+        assert [call for call, _ in recorded] == [interception.Exec(path=missing, args=(missing, '--flag'))]
+        frame = recorded[0][1]
+        assert frame is not None
+        assert frame.f_code is sys._getframe().f_code
+        assert spawns == []
+
+    def test_a_direct_fork_exec_is_one_fork_exec_and_no_spawn(self, tmp_path: Path) -> None:
+        script = str(_executable_script(tmp_path))
+        recorded: Recorded = []
+        spawns: Recorded = []
+        with (
+            interception.listening({interception.ForkExec}, _recorder(recorded)),
+            interception.listening({interception.Spawn}, _recorder(spawns)),
+        ):
+            pid = multiprocessing.util.spawnv_passfds(os.fsencode(script), [script, '--flag'], [])
+            _, status = os.waitpid(pid, 0)
+        assert os.waitstatus_to_exitcode(status) == 0
+        assert [call for call, _ in recorded] == [interception.ForkExec(args=(script, '--flag'), executables=(script,))]
+        assert spawns == []
+
+    def test_a_popen_spawn_is_no_fork_exec(self, tmp_path: Path) -> None:
+        recorded: Recorded = []
+        with interception.listening({interception.ForkExec}, _recorder(recorded)):
+            subprocess.run([str(_executable_script(tmp_path))], check=True)
+        assert recorded == []
+
+    def test_an_exec_of_an_open_descriptor_is_delivered_and_fails_as_it_does_unintercepted(self, tmp_path: Path) -> None:
+        def refusal() -> tuple[type[OSError], int | None]:
+            descriptor = os.open(tmp_path, os.O_RDONLY)
+            try:
+                with pytest.raises(OSError) as raised:
+                    os.execve(descriptor, ['program'], {})
+            finally:
+                os.close(descriptor)
+            return type(raised.value), raised.value.errno
+
+        unintercepted = refusal()
+        recorded: Recorded = []
+        with interception.listening({interception.Exec}, _recorder(recorded)):
+            intercepted = refusal()
+
+        assert intercepted == unintercepted
+        [call] = [call for call, _ in recorded]
+        assert isinstance(call, interception.Exec) and isinstance(call.path, int) and call.args == ('program',)
 
     def test_arguments_the_original_refuses_are_delivered_to_no_one(self) -> None:
         recorded: Recorded = []

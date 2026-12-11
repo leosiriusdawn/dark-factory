@@ -2,7 +2,9 @@
 load, A7.14 of plans/verify-result-cache-prd-a7-per-test.md.
 
 One file per worker, ``observations-<worker>.jsonl``, in JSON Lines: a header line first, then one
-line per finished test or load, in the order they were drained. The observer
+line per finished test or load, in the order they were drained. Each test, wider-fixture phase and
+load carries the child processes it started, with the route each started by, whether its trace was
+final, and the classified accesses its traced tree made (format 2). The observer
 (df_test_observer.py) writes it between tests and the stage-1 report reads it, both through this
 module, which imports only the standard library and df_access_classes.
 """
@@ -20,7 +22,7 @@ from typing import Any, TypeAlias, TypeVar
 from df_access_classes import Access, Connection, PathAccess, PathAccessKind, Row, UnixSocket
 
 #: The number every reader checks first: a file of any other format is refused, never guessed at.
-FORMAT = 1
+FORMAT = 2
 _PREFIX = 'observations-'
 _SUFFIX = '.jsonl'
 
@@ -103,13 +105,76 @@ class UnplacedAccess:
     reason: str
 
 
+class ChildRoute(StrEnum):
+    """How a child process started: through subprocess, wrapped by the tracer at
+    ``subprocess._fork_exec``, or by a route the tracer cannot wrap."""
+
+    SUBPROCESS = 'subprocess'
+    FORK = 'os.fork'
+    EXEC = 'os.exec'
+    SYSTEM = 'os.system'
+    POSIX_SPAWN = 'os.posix_spawn'
+    POSIX_SPAWNP = 'os.posix_spawnp'
+    FORK_EXEC = '_posixsubprocess.fork_exec'
+
+
+class ChildTrace(StrEnum):
+    """Whether a child's trace was final when its test ended: FINAL; NOT_FINAL while its tracer
+    still ran or a traced process had not ended; MISSING when it was wrapped but left no trace
+    file; UNTRACED when its route cannot be wrapped or no tracer was available."""
+
+    FINAL = 'final'
+    NOT_FINAL = 'not_final'
+    MISSING = 'missing'
+    UNTRACED = 'untraced'
+
+
+@dataclass(frozen=True)
+class ChildAccess:
+    """An access a traced child tree made, the program its process last executed, and its row
+    of A7.3 (None when it could not be classified)."""
+
+    access: Access
+    program: str | None
+    row: Row | None
+
+
+@dataclass(frozen=True)
+class ChildObservation:
+    """One child process: its route, the site that started it, its command, whether its trace
+    was final, why it was not traced, the accesses of its traced tree, and the trace lines that
+    could not be read as an access."""
+
+    route: ChildRoute
+    site: Site | None
+    command: tuple[str, ...]
+    trace: ChildTrace
+    reason: str | None
+    accesses: tuple[ChildAccess, ...]
+    unparsed: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        """A reason says why a child was not traced, so only an untraced child has one; and only
+        a child whose trace was read has accesses or unparsed lines."""
+        untraced = self.trace is ChildTrace.UNTRACED
+        if (self.reason is not None) != untraced:
+            must = 'must' if untraced else 'must not'
+            raise ValueError(f'a {self.trace.value} child {must} have a reason, got {self.reason!r}')
+        if self.trace in (ChildTrace.UNTRACED, ChildTrace.MISSING) and (self.accesses or self.unparsed):
+            raise ValueError(
+                f'a {self.trace.value} child has no trace to read, got {len(self.accesses)} accesses '
+                f'and {len(self.unparsed)} unparsed lines',
+            )
+
+
 @dataclass(frozen=True)
 class FixtureObservation:
-    """What one phase of a wider fixture ran and accessed during a test."""
+    """What one phase of a wider fixture ran, accessed and started during a test."""
 
     functions: frozenset[FunctionId]
     accesses: tuple[ObservedAccess, ...]
     unplaced: tuple[UnplacedAccess, ...]
+    children: tuple[ChildObservation, ...]
 
 
 @dataclass(frozen=True)
@@ -117,7 +182,7 @@ class TestObservation:
     """What one test item ran and accessed, by pytest's rootdir-relative node id: its outcome and
     the seconds its phases reported, its own functions, those on other threads' stacks when it
     started, each wider fixture's work done during it, its own accesses, the modules whose loads
-    started during it, on any thread, in start order, and its dynamic imports."""
+    started during it, on any thread, in start order, its dynamic imports and its children."""
 
     __test__ = False  # pytest never collects a record imported into a test module
 
@@ -131,12 +196,13 @@ class TestObservation:
     unplaced: tuple[UnplacedAccess, ...]
     loads_started: tuple[str, ...]
     dynamic_imports: tuple[DynamicImport, ...]
+    children: tuple[ChildObservation, ...]
 
 
 @dataclass(frozen=True)
 class LoadObservation:
-    """What one load of a module ran and accessed, the item it happened in (or 'collection'),
-    and the xdist worker it happened on."""
+    """What one load of a module ran, accessed and started, the item it happened in (or
+    'collection'), and the xdist worker it happened on."""
 
     owner: ModuleOwner | PackageOwner
     triggered_in: str
@@ -144,17 +210,20 @@ class LoadObservation:
     functions: frozenset[FunctionId]
     accesses: tuple[ObservedAccess, ...]
     unplaced: tuple[UnplacedAccess, ...]
+    children: tuple[ChildObservation, ...]
 
 
 @dataclass(frozen=True)
 class Header:
     """The session a file is from: its format, its worker, the first-party modules already loaded
-    when observation started, and why the layout could not be read, if it could not."""
+    when observation started, why the layout could not be read, if it could not, and why child
+    processes were not traced, if they were not."""
 
     format: int
     worker: str
     loaded_before: frozenset[str]
     layout_failure: str | None
+    tracer_failure: str | None
 
 
 @dataclass(frozen=True)
@@ -259,6 +328,7 @@ def _encode_header(header: Header) -> dict[str, Any]:
     return {
         'record': 'header', 'format': header.format, 'worker': header.worker,
         'loaded_before': sorted(header.loaded_before), 'layout_failure': header.layout_failure,
+        'tracer_failure': header.tracer_failure,
     }
 
 
@@ -270,7 +340,7 @@ def _decode_header(line: Any) -> Header:
         raise ObservationFileError(f'format {format_number}, but this reader reads format {FORMAT}')
     return Header(
         format_number, _field(line, 'worker', str), frozenset(_strings(line, 'loaded_before')),
-        _optional(line, 'layout_failure', str),
+        _optional(line, 'layout_failure', str), _optional(line, 'tracer_failure', str),
     )
 
 
@@ -285,12 +355,14 @@ def _encode_record(record: Record) -> dict[str, Any]:
             'unplaced': [_encode_unplaced(unplaced) for unplaced in record.unplaced],
             'loads_started': list(record.loads_started),
             'dynamic_imports': [{'name': imported.name, 'path': imported.path} for imported in record.dynamic_imports],
+            'children': _encode_children(record.children),
         }
     return {
         'record': 'load', 'owner': _encode_site(record.owner), 'triggered_in': record.triggered_in,
         'worker': record.worker, 'functions': _encode_functions(record.functions),
         'accesses': [_encode_observed(access) for access in record.accesses],
         'unplaced': [_encode_unplaced(unplaced) for unplaced in record.unplaced],
+        'children': _encode_children(record.children),
     }
 
 
@@ -308,6 +380,7 @@ def _decode_record(line: Any) -> Record:
                     DynamicImport(_field(imported, 'name', str), _optional(imported, 'path', str))
                     for imported in _field(line, 'dynamic_imports', list)
                 ),
+                _decode_children(line),
             )
         case 'load':
             owner = _decode_site(_field(line, 'owner', dict))
@@ -316,6 +389,7 @@ def _decode_record(line: Any) -> Record:
             return LoadObservation(
                 owner, _field(line, 'triggered_in', str), _field(line, 'worker', str),
                 _decode_functions(line, 'functions'), _decode_accesses(line), _decode_unplaced(line),
+                _decode_children(line),
             )
         case other:
             raise ObservationFileError(f'unknown record {other!r}')
@@ -351,11 +425,54 @@ def _encode_fixture(fixture: FixtureObservation) -> dict[str, Any]:
         'functions': _encode_functions(fixture.functions),
         'accesses': [_encode_observed(access) for access in fixture.accesses],
         'unplaced': [_encode_unplaced(unplaced) for unplaced in fixture.unplaced],
+        'children': _encode_children(fixture.children),
     }
 
 
 def _decode_fixture(fixture: Any) -> FixtureObservation:
-    return FixtureObservation(_decode_functions(fixture, 'functions'), _decode_accesses(fixture), _decode_unplaced(fixture))
+    return FixtureObservation(
+        _decode_functions(fixture, 'functions'), _decode_accesses(fixture), _decode_unplaced(fixture),
+        _decode_children(fixture),
+    )
+
+
+def _encode_children(children: tuple[ChildObservation, ...]) -> list[dict[str, Any]]:
+    return [
+        {
+            'route': child.route.value, 'site': _encode_optional_site(child.site), 'command': list(child.command),
+            'trace': child.trace.value, 'reason': child.reason,
+            'accesses': [_encode_child_access(access) for access in child.accesses], 'unparsed': list(child.unparsed),
+        }
+        for child in children
+    ]
+
+
+def _decode_children(holder: Any) -> tuple[ChildObservation, ...]:
+    return tuple(_decode_child(child) for child in _field(holder, 'children', list))
+
+
+def _decode_child(child: Any) -> ChildObservation:
+    return ChildObservation(
+        _enum(ChildRoute, _field(child, 'route', str)), _decode_optional_site(child), tuple(_strings(child, 'command')),
+        _enum(ChildTrace, _field(child, 'trace', str)), _optional(child, 'reason', str),
+        tuple(_decode_child_access(access) for access in _field(child, 'accesses', list)),
+        tuple(_strings(child, 'unparsed')),
+    )
+
+
+def _encode_child_access(child_access: ChildAccess) -> dict[str, Any]:
+    return {
+        'access': _encode_access(child_access.access), 'program': child_access.program,
+        'row': None if child_access.row is None else child_access.row.name,
+    }
+
+
+def _decode_child_access(child_access: Any) -> ChildAccess:
+    row = _optional(child_access, 'row', str)
+    return ChildAccess(
+        _decode_access(_field(child_access, 'access', dict)), _optional(child_access, 'program', str),
+        None if row is None else Row[row],
+    )
 
 
 def _encode_observed(observed: ObservedAccess) -> dict[str, Any]:
@@ -446,6 +563,14 @@ def _decode_site(site: Any) -> Site:
 
 
 _Value = TypeVar('_Value')
+_Member = TypeVar('_Member', bound=StrEnum)
+
+
+def _enum(kind: type[_Member], value: str) -> _Member:
+    try:
+        return kind(value)
+    except ValueError:
+        raise ObservationFileError(f'unknown {kind.__name__} {value!r}') from None
 
 
 def _checked(value: Any, kind: type[_Value]) -> _Value:
