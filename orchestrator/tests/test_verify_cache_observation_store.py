@@ -35,18 +35,17 @@ from orchestrator.verify_cache.observation_store import (
     Pruned,
     RunDirectory,
     SecondRun,
+    Shim,
     ShimBuilt,
     ShimNotBuilt,
     StoreMissing,
+    TestRef,
     Unusable,
     Usable,
     observation_dir,
     open_run_directory,
     store_of,
     usability,
-)
-from orchestrator.verify_cache.observation_store import (
-    TestRef as Ref,
 )
 
 pytestmark = pytest.mark.medium
@@ -343,7 +342,7 @@ _SCRIPTS = ModulePass('tests/scripts', CpuTimes(0.5, 0.125), EndedBy.TIMEOUT, Fa
 
 def _observation(
     *,
-    shim: ShimBuilt | ShimNotBuilt = _SHIM,
+    shim: Shim = _SHIM,
     not_run: tuple[ModuleNotRun, ...] = (),
     left_observations: frozenset[str] = frozenset({'alpha', 'beta'}),
     second: SecondRun | None = None,
@@ -352,10 +351,10 @@ def _observation(
         shim=shim,
         not_run=not_run,
         left_observations=left_observations,
-        failed_only_observed=frozenset({Ref('alpha', 'tests/test_a.py::test_one')}),
-        failed_unobserved_too=frozenset({Ref('beta', 'tests/test_b.py::test_two[x-y]')}),
-        rerun_without_verdict=frozenset({Ref('tests/scripts', 'test_s.py::test_three')}),
-        no_longer_observed=frozenset({Ref('alpha', 'tests/test_a.py::test_old'), Ref('beta', 'tests/test_b.py::test_b')}),
+        failed_only_observed=frozenset({TestRef('alpha', 'tests/test_a.py::test_one')}),
+        failed_unobserved_too=frozenset({TestRef('beta', 'tests/test_b.py::test_two[x-y]')}),
+        rerun_without_verdict=frozenset({TestRef('tests/scripts', 'test_s.py::test_three')}),
+        no_longer_observed=frozenset({TestRef('alpha', 'tests/test_a.py::test_old'), TestRef('beta', 'tests/test_b.py::test_b')}),
         second=second,
     )
 
@@ -363,7 +362,7 @@ def _observation(
 def _observed(
     modules: tuple[ModulePass, ...] = (_ALPHA, _BETA, _SCRIPTS),
     *,
-    shim: ShimBuilt | ShimNotBuilt = _SHIM,
+    shim: Shim = _SHIM,
     not_run: tuple[ModuleNotRun, ...] = (),
     left_observations: frozenset[str] = frozenset({'alpha', 'beta'}),
     second: SecondRun | None = None,
@@ -513,6 +512,10 @@ class TestUsability:
 
     def test_an_unobserved_record_is_unusable(self) -> None:
         assert usability(_record()) == Unusable(missing=('not an observed pass',))
+
+    def test_a_pass_that_knew_no_audit_module_is_unusable_and_says_so(self) -> None:
+        verdict = usability(_observed((), left_observations=frozenset()))
+        assert verdict == Unusable(missing=('the pass knew no audit module',))
 
 
 class TestObservationDirectory:

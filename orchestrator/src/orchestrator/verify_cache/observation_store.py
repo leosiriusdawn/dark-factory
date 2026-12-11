@@ -1,4 +1,5 @@
-"""The observation store: one directory per audit run, outside every tree, holding its logs and a detect's pass record (plans/verify-result-cache-prd-a7-per-test.md A7.0, A7.14)."""
+"""The observation store: one directory per audit run or observed pass, outside every tree, holding its logs
+and a detect's or an observed pass's record (plans/verify-result-cache-prd-a7-per-test.md A7.0, A7.14)."""
 
 from __future__ import annotations
 
@@ -105,6 +106,8 @@ class ModulePass:
 class TestRef:
     """One test of one audit module: the module's prefix and the test's pytest node id within it."""
 
+    __test__ = False
+
     module: str
     test: str
 
@@ -152,13 +155,16 @@ class ShimNotBuilt:
     reason: str
 
 
-def _shim_json(shim: ShimBuilt | ShimNotBuilt) -> dict[str, object]:
+Shim = ShimBuilt | ShimNotBuilt
+
+
+def _shim_json(shim: Shim) -> dict[str, object]:
     if isinstance(shim, ShimBuilt):
         return {'built': str(shim.path)}
     return {'not_built': shim.reason}
 
 
-def _shim_from_json(payload: object, where: str) -> ShimBuilt | ShimNotBuilt:
+def _shim_from_json(payload: object, where: str) -> Shim:
     if isinstance(payload, dict) and set(payload) == {'built'}:
         return ShimBuilt(Path(typed_field(payload, 'built', str, where)))
     fields = wire_fields(payload, frozenset({'not_built'}), where)
@@ -203,7 +209,7 @@ class PassObservation:
     left observations, the re-run's flags on tests that failed under observation, and the weekly second run.
     """
 
-    shim: ShimBuilt | ShimNotBuilt
+    shim: Shim
     not_run: tuple[ModuleNotRun, ...]
     left_observations: frozenset[str]
     failed_only_observed: frozenset[TestRef]
@@ -238,7 +244,7 @@ class PassObservation:
 
 @dataclass(frozen=True)
 class PassRecord:
-    """What one audit pass ran: the head it audited, whether it was observed, when it started, and each module's test leg.
+    """What one audit or observed pass ran: the head it ran at, whether it was observed, when it started, and each module's test leg.
 
     An observed pass, and only an observed one, carries its ``observation``; ``modules`` is its first run.
     """
@@ -330,6 +336,8 @@ def usability(record: PassRecord) -> Usable | Unusable:
     ]
     not_run = [f'{module.module}: not run ({module.reason.value})' for module in observation.not_run]
     total = len(record.modules) + len(observation.not_run)
+    if total == 0:
+        return Unusable(('the pass knew no audit module',))
     usable = len(record.modules) - len(uncounted)
     if 2 * usable > total:
         return Usable(usable, total)
@@ -424,7 +432,7 @@ def _sub_directories(parent: Path) -> list[os.DirEntry[str]]:
 
 @dataclass(frozen=True)
 class ObservationStore:
-    """The store's root: one sub-directory per audit run, a detect's holding its pass record."""
+    """The store's root: one sub-directory per audit run or observed pass, a detect's or an observed pass's holding its pass record."""
 
     root: Path
 
