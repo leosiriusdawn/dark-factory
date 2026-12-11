@@ -347,20 +347,6 @@ async def test_row_16_observed_repo_read_keyed(gate):
 
 
 @pytest.mark.asyncio
-async def test_row_17_unkeyable_read_without_marker_fails(gate):
-    gate.add_unmarked_git_test()
-
-    result = await gate.task([_ALPHA_C], gate.enforcing())
-
-    assert not result.passed
-    failed = [line for line in result.test_output.splitlines() if line.startswith('FAILED')]
-    assert any('::test_t4' in line for line in failed), failed
-    assert not any('::test_control' in line for line in failed), failed
-    assert 'repo_state' in result.test_output
-    assert {'t4', 'control'} <= gate.ran_tests('alpha')
-
-
-@pytest.mark.asyncio
 async def test_row_18_new_test_always_runs(gate):
     await gate.record_tests()
     await gate.recorded_gate()

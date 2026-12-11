@@ -252,13 +252,12 @@ class TestModesFromEnviron:
     def test_no_variables_are_inert(self):
         modes = plugin.modes_from_environ({})
 
-        assert modes == plugin.Modes(record_dir=None, enforce=False, replay=None)
+        assert modes == plugin.Modes(record_dir=None, replay=None)
 
     def test_record_with_an_absolute_dir_records(self, tmp_path):
         modes = plugin.modes_from_environ({plugin.RECORD_ENV: '1', plugin.RECORD_DIR_ENV: str(tmp_path)})
 
         assert modes.record_dir == tmp_path
-        assert modes.records_or_enforces
 
     @pytest.mark.parametrize('role', ['task', 'merge'])
     @pytest.mark.parametrize('value', ['1', 'yes'])
@@ -267,11 +266,11 @@ class TestModesFromEnviron:
 
         assert modes == plugin.modes_from_environ({})
 
-    def test_observe_traces_tests_and_neither_records_nor_enforces(self):
+    def test_observe_traces_tests_and_does_not_record(self):
         modes = plugin.modes_from_environ({plugin.OBSERVE_ENV: '1'})
 
         assert modes.observe_tests
-        assert not modes.records_or_enforces
+        assert modes.record_dir is None
 
     @pytest.mark.parametrize('variable', [plugin.RECORD_ENV, plugin.OBSERVE_ENV])
     @pytest.mark.parametrize('value', ['yes', '2', 'true'])
@@ -430,8 +429,7 @@ _NESTED_TEST = '''\
 import os, subprocess, sys
 from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
-HIDDEN = ('DF_VERIFY_CACHE_RECORD', 'DF_VERIFY_CACHE_RECORD_DIR', 'DF_VERIFY_CACHE_ENFORCE_REPO_STATE',
-          'COVERAGE_PROCESS_START')
+HIDDEN = ('DF_VERIFY_CACHE_RECORD', 'DF_VERIFY_CACHE_RECORD_DIR', 'COVERAGE_PROCESS_START')
 def test_nested():
     if os.environ.get('NESTED') == '1':
         seen = [name for name in HIDDEN if name in os.environ]
@@ -1242,7 +1240,7 @@ class TestReplayModes:
     def test_an_absolute_manifest_path_arms_replay(self, tmp_path):
         modes = plugin.modes_from_environ({plugin.REPLAY_ENV: str(tmp_path / 'manifest.json')})
 
-        assert modes == plugin.Modes(record_dir=None, enforce=False, replay=tmp_path / 'manifest.json')
+        assert modes == plugin.Modes(record_dir=None, replay=tmp_path / 'manifest.json')
 
     def test_a_relative_manifest_path_is_a_usage_error_naming_the_variable(self):
         with pytest.raises(pytest.UsageError, match=plugin.REPLAY_ENV):

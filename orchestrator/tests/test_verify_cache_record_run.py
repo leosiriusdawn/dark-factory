@@ -19,7 +19,6 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
-import df_verify_cache_plugin as plugin
 import pytest
 import yaml
 from _git_fixtures import RepoSeed, build_repo
@@ -623,10 +622,3 @@ class TestCommittedRecordLaneEntry:
             in entry.command
         ), entry.command
         assert entry.cwd == '.'
-
-    def test_repo_state_enforcement_stays_off_until_the_markers_land(self, monkeypatch):
-        config = _committed_config(monkeypatch)
-        entry = _committed_record_entry(config)
-
-        assert plugin.ENFORCE_ENV not in entry.command
-        assert plugin.ENFORCE_ENV not in config.verify_env

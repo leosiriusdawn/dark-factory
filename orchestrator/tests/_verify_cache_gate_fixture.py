@@ -43,7 +43,6 @@ from _verify_cache_fixtures import (
 )
 from _verify_cache_plugin_fixture import plugin_seed_files
 from _verify_cache_remote_host import RemoteHost
-from df_verify_cache_plugin import ENFORCE_ENV
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
@@ -157,11 +156,6 @@ def _test_prelude(prefix: str) -> str:
 
 _ALPHA_T1 = "def test_t1():\n    _ran('t1')\n    assert alpha.a.f() == 1\n"
 _ALPHA_T1_CALLS_C = _ALPHA_T1 + '    assert alpha.c.h() == 3\n'
-#: A test reading repository state it cannot key: it spawns git in the repo, with no repo_state mark.
-_ALPHA_T4 = (
-    "def test_t4():\n    _ran('t4')\n"
-    "    subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=ROOT, check=True, capture_output=True)\n"
-)
 _ALPHA_T5 = "def test_t5():\n    _ran('t5')\n"
 
 
@@ -362,13 +356,6 @@ class GateWorkspace:
         """Which of *module*'s tests ran since the last verify started, by name (``t1``, ``flag``...)."""
         return {name for prefix, _, name in (marker.partition(':') for marker in self._marker_runs(legs=False))
                 if prefix == module}
-
-    def enforcing(self) -> OrchestratorConfig:
-        """The loaded config, its legs failing a test that reads repository state without the repo_state mark."""
-        return self.config().model_copy(update={'verify_env': {ENFORCE_ENV: '1'}})
-
-    def add_unmarked_git_test(self) -> None:
-        self._commit_alpha_tests(extra=(_ALPHA_T4,))
 
     def add_new_test(self) -> None:
         self._commit_alpha_tests(extra=(_ALPHA_T5,))

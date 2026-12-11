@@ -1,7 +1,6 @@
 """The verify-result cache's per-test observer: what each test read, as keyable
-repository inputs or as an unkeyable access, recorded for the offline lane and
-enforced on the task role (plans/verify-result-cache-prd.md § Per-test tier);
-and its replayer, which deselects the tests a dispatcher's manifest decided to
+repository inputs or as an unkeyable access, recorded for the offline lane
+(plans/verify-result-cache-prd.md § Per-test tier); and its replayer, which deselects the tests a dispatcher's manifest decided to
 replay and reports what the session replayed and ran.
 
 Why recording rides coverage started at interpreter startup, what a
@@ -52,8 +51,6 @@ OBSERVE_DIR_ENV = 'DF_VERIFY_CACHE_OBSERVE_DIR'
 #: audit runner (leaf O6b); without it an observed session records its children untraced.
 TRACER_SHIM_ENV = 'DF_VERIFY_CACHE_TRACER_SHIM'
 RECORD_DIR_ENV = 'DF_VERIFY_CACHE_RECORD_DIR'
-ENFORCE_ENV = 'DF_VERIFY_CACHE_ENFORCE_REPO_STATE'
-ROLE_ENV = 'DF_VERIFY_ROLE'
 COVERAGE_ENV = 'COVERAGE_PROCESS_START'
 REPLAY_ENV = 'DF_VERIFY_CACHE_REPLAY'
 REPLAY_MANIFEST_FORMAT = 1
@@ -63,9 +60,9 @@ SHARD_FORMAT = 2
 REPO_ROOT = Path(__file__).resolve().parent
 
 #: The plugin's own environment contract, hidden from every test so its child
-#: processes neither record, enforce, replay nor observe; DF_VERIFY_ROLE is verify's, not ours.
+#: processes neither record, replay nor observe; DF_VERIFY_ROLE is verify's, not ours.
 _SESSION_ONLY_ENV = (
-    RECORD_ENV, RECORD_DIR_ENV, ENFORCE_ENV, COVERAGE_ENV, REPLAY_ENV, OBSERVE_ENV, OBSERVE_DIR_ENV, TRACER_SHIM_ENV,
+    RECORD_ENV, RECORD_DIR_ENV, COVERAGE_ENV, REPLAY_ENV, OBSERVE_ENV, OBSERVE_DIR_ENV, TRACER_SHIM_ENV,
 )
 
 PLUGIN_NAME = 'df-verify-cache'
@@ -92,11 +89,6 @@ _OBSERVED_KINDS = frozenset({
     interception.Read, interception.SourceLines, interception.Probe, interception.Stat, interception.Listing,
     interception.Spawn, interception.Connect, interception.Bind,
 })
-_ENFORCEMENT_ADVICE = (
-    'A test that reads outside the tracked tree, runs a subprocess in the repository or opens a network '
-    f'connection must declare it with @pytest.mark.{REPO_STATE_MARKER} '
-    '(plans/verify-result-cache-prd.md § Per-test tier).'
-)
 
 
 class ReadClass(StrEnum):
@@ -171,18 +163,13 @@ class Access:
 @dataclass(frozen=True)
 class Modes:
     """What the environment asks of this session: record into *record_dir*,
-    enforce, replay the manifest at *replay*, observe each test (*observe_tests*)
-    and write the observations into *observation_dir*, or none of these."""
+    replay the manifest at *replay*, observe each test (*observe_tests*) and
+    write the observations into *observation_dir*, or none of these."""
 
     record_dir: Path | None
-    enforce: bool
     replay: Path | None
     observe_tests: bool = False
     observation_dir: Path | None = None
-
-    @property
-    def records_or_enforces(self) -> bool:
-        return self.record_dir is not None or self.enforce
 
 
 class _Place(Enum):
@@ -285,17 +272,16 @@ def classify_connect(connect: interception.Connect, scope: ObservationScope, *, 
 def modes_from_environ(environ: Mapping[str, str]) -> Modes:
     """The session's modes; a malformed variable is a usage error naming it."""
     record = _switch(environ, RECORD_ENV)
-    enforce = _switch(environ, ENFORCE_ENV) and environ.get(ROLE_ENV) == 'task'
     observe_tests = _switch(environ, OBSERVE_ENV)
     return Modes(
-        _record_dir(environ) if record else None, enforce, _replay_manifest_path(environ),
+        _record_dir(environ) if record else None, _replay_manifest_path(environ),
         observe_tests=observe_tests, observation_dir=_observation_dir(environ) if observe_tests else None,
     )
 
 
 def arm_verify_cache_plugin(config: pytest.Config) -> None:
-    """Register the ``repo_state`` marker, the observer when the environment asks
-    to record or enforce, the test observer started at the plugin's import (or one
+    """Register the ``repo_state`` marker, the recorder when the environment asks
+    to record, the test observer started at the plugin's import (or one
     started now when none was) when it asks to observe tests, and the replayer when
     it names a replay manifest, from every test root's ``pytest_configure``. A test
     observer that cannot start still hides the variables."""
@@ -303,8 +289,8 @@ def arm_verify_cache_plugin(config: pytest.Config) -> None:
         return
     config.addinivalue_line('markers', _MARKER_LINE)
     modes = modes_from_environ(os.environ)
-    if modes.records_or_enforces:
-        plugin = _VerifyCachePlugin(modes)
+    if modes.record_dir is not None:
+        plugin = _VerifyCachePlugin(modes.record_dir)
         config.pluginmanager.register(plugin, PLUGIN_NAME)
         config.add_cleanup(interception.listen(_OBSERVED_KINDS, plugin._on_call))
     if modes.observe_tests or modes.replay is not None:
@@ -322,7 +308,7 @@ def arm_verify_cache_plugin(config: pytest.Config) -> None:
 
 class _SessionEnvHidden:
     """Hides _SESSION_ONLY_ENV from each item of a session that traces its tests or replays, so no child process
-    observes or replays; a recording or enforcing session's own plugin hides them itself."""
+    observes or replays; a recording session's own plugin hides them itself."""
 
     @pytest.hookimpl(wrapper=True)
     def pytest_runtest_protocol(self, item: pytest.Item, nextitem: pytest.Item | None) -> Generator[None, object, object]:
@@ -353,11 +339,9 @@ class _ItemObservation:
 
 
 class _VerifyCachePlugin:
-    """Observes each item's reads, spawns and connections, and fails a passing
-    phase with an unkeyable one when enforcing."""
+    """Records each item's reads, spawns and connections into *record_dir*."""
 
-    def __init__(self, modes: Modes) -> None:
-        self._modes = modes
+    def __init__(self, record_dir: Path) -> None:
         self._environment_roots = _environment_roots()
         self._origins = _OriginIndex(self._environment_roots)
         self._bound: set[int] = set()
@@ -365,7 +349,7 @@ class _VerifyCachePlugin:
         self._scope: ObservationScope | None = None
         self._observation: _ItemObservation | None = None
         self._collection = _ItemObservation()
-        self._recorder = None if modes.record_dir is None else _Recorder(modes.record_dir, self._environment_roots)
+        self._recorder = _Recorder(record_dir, self._environment_roots)
 
     def pytest_sessionstart(self, session: pytest.Session) -> None:
         """Read the tracked paths before any test, so a git failure ends the
@@ -385,11 +369,9 @@ class _VerifyCachePlugin:
 
     @pytest.hookimpl(wrapper=True)
     def pytest_collection(self, session: pytest.Session) -> Generator[None, object, object]:
-        """In record mode, observe collection: what test modules and conftests
-        read or spawn at import belongs to the session, never to one test, so it
-        is recorded and never enforced."""
-        if self._recorder is None:
-            return (yield)
+        """Observe collection: what test modules and conftests read or spawn at
+        import belongs to the session, never to one test, so it is recorded as
+        the session's."""
         self._observation = self._collection
         try:
             return (yield)
@@ -397,33 +379,30 @@ class _VerifyCachePlugin:
             self._observation = None
 
     def pytest_collection_finish(self, session: pytest.Session) -> None:
-        if self._recorder is not None:
-            self._recorder.note_collected(session.items)
+        self._recorder.note_collected(session.items)
 
     @pytest.hookimpl(wrapper=True)
     def pytest_runtest_protocol(
         self, item: pytest.Item, nextitem: pytest.Item | None,
     ) -> Generator[None, object, object]:
         observation = self._observation = _ItemObservation()
-        if self._recorder is not None:
-            self._recorder.enter(item)
+        self._recorder.enter(item)
         hidden = _hide_session_env()
         try:
             return (yield)
         finally:
             os.environ.update(hidden)
             self._observation = None
-            if self._recorder is not None:
-                self._recorder.leave(item, observation)
+            self._recorder.leave(item, observation)
 
     @pytest.hookimpl(wrapper=True)
     def pytest_fixture_setup(
         self, fixturedef: pytest.FixtureDef[Any], request: pytest.FixtureRequest,
     ) -> Generator[None, object, object]:
-        """In record mode, run each setup of a fixture scoped wider than a test
-        in its shared bucket, which counts for every test that can see it."""
+        """Run each setup of a fixture scoped wider than a test in its shared
+        bucket, which counts for every test that can see it."""
         recorder = self._recorder
-        if recorder is None or fixturedef.scope == 'function':
+        if fixturedef.scope == 'function':
             return (yield)
         recorder.push_bucket(_repo_node_path(request.config, fixturedef.baseid), fixturedef.argname)
         try:
@@ -439,19 +418,13 @@ class _VerifyCachePlugin:
         observation, scope = self._observation, self._scope
         if observation is None:
             return report
-        unkeyable = [] if scope is None else [
-            access for access in observation.close_phase(call.when, scope)
-            if access.read_class is ReadClass.UNKEYABLE
-        ]
-        if self._enforced(item, report) and unkeyable:
-            report.outcome = 'failed'
-            report.longrepr = _enforcement_message(item.nodeid, unkeyable)
+        if scope is not None:
+            observation.close_phase(call.when, scope)
         observation.outcomes[call.when] = report.outcome
         return report
 
     def pytest_sessionfinish(self, session: pytest.Session) -> None:
-        if self._recorder is not None:
-            self._recorder.finish(session.config, self._scope, self._collection)
+        self._recorder.finish(session.config, self._scope, self._collection)
 
     def _on_call(self, call: interception.Call, frame: FrameType | None) -> None:
         if self._observation is None:
@@ -544,11 +517,7 @@ class _VerifyCachePlugin:
         observation = self._observation
         if observation is not None:
             observation.pending.append(classify)
-            if self._recorder is not None:
-                self._recorder.pend(classify)
-
-    def _enforced(self, item: pytest.Item, report: pytest.TestReport) -> bool:
-        return self._modes.enforce and report.passed and item.get_closest_marker(REPO_STATE_MARKER) is None
+            self._recorder.pend(classify)
 
 
 @dataclass(frozen=True)
@@ -1193,11 +1162,6 @@ def _runs_python(program: str, child_cwd: str, search_path: object) -> bool:
     except OSError:
         return False
     return first_line.startswith(b'#!') and b'python' in first_line
-
-
-def _enforcement_message(nodeid: str, unkeyable: list[Access]) -> str:
-    listed = '; '.join(access.describe() for access in unkeyable)
-    return f'{nodeid}: unkeyable input — {listed}. {_ENFORCEMENT_ADVICE}'
 
 
 def _environment_roots() -> tuple[Path, ...]:
