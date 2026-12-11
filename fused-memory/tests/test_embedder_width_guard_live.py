@@ -45,7 +45,7 @@ from fused_memory.embedder.width_probes import (
 from fused_memory.embedder.width_sweep import WidthSweep
 from fused_memory.middleware.curator_types import CandidateTask
 from fused_memory.middleware.task_curator import CorpusSearchError, TaskCurator
-from fused_memory.models.scope import Scope
+from fused_memory.models.scope import ORCHESTRATOR_CONFIG_NAME, Scope
 
 pytestmark = [
     pytest.mark.integration,
@@ -125,9 +125,10 @@ async def _graphiti(config: FusedMemoryConfig, guard: EmbedderWidthGuard | None)
     client.add_episode = AsyncMock(return_value=None)
     client.search = AsyncMock(return_value=[])
     backend.client = client
-    backend._client_for = lambda _group_id: client
     try:
-        yield backend, client
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(backend, '_client_for', lambda _group_id: client)
+            yield backend, client
     finally:
         await backend.close()
 
@@ -139,15 +140,17 @@ class TestB7GraphWidth:
     ):
         name = unique_graph_name('6800_b7')
         config = _config(mock_config, width=NARROW, extra_projects=(name,))
-        async with _live_graph(falkor, name, node_widths=(NARROW, NARROW, WIDE), edge_width=NARROW):
-            async with _graphiti(config, _guard(config)) as (backend, client):
-                probed = await probe_graph_width(
-                    backend.graph_access, name, width=NARROW, server_timeout_ms=PROBE_SERVER_TIMEOUT_MS,
-                )
-                with pytest.raises(EmbedderWidthMismatch) as refused_write:
-                    await backend.add_episode(name='e', content='c', group_id=name)
-                with pytest.raises(EmbedderWidthMismatch) as refused_search:
-                    await backend.search('q', group_ids=[name])
+        async with (
+            _live_graph(falkor, name, node_widths=(NARROW, NARROW, WIDE), edge_width=NARROW),
+            _graphiti(config, _guard(config)) as (backend, client),
+        ):
+            probed = await probe_graph_width(
+                backend.graph_access, name, width=NARROW, server_timeout_ms=PROBE_SERVER_TIMEOUT_MS,
+            )
+            with pytest.raises(EmbedderWidthMismatch) as refused_write:
+                await backend.add_episode(name='e', content='c', group_id=name)
+            with pytest.raises(EmbedderWidthMismatch) as refused_search:
+                await backend.search('q', group_ids=[name])
 
         assert probed.outcome is ProbeOutcome.MISMATCH
         for refused in (refused_write.value, refused_search.value):
@@ -159,12 +162,14 @@ class TestB7GraphWidth:
     async def test_a_single_width_graph_answers_ok_and_its_operations_pass(self, mock_config, falkor):
         name = unique_graph_name('6800_b7')
         config = _config(mock_config, width=NARROW, extra_projects=(name,))
-        async with _live_graph(falkor, name, node_widths=(NARROW, NARROW), edge_width=NARROW):
-            async with _graphiti(config, _guard(config)) as (backend, client):
-                probed = await probe_graph_width(
-                    backend.graph_access, name, width=NARROW, server_timeout_ms=PROBE_SERVER_TIMEOUT_MS,
-                )
-                await backend.search('q', group_ids=[name])
+        async with (
+            _live_graph(falkor, name, node_widths=(NARROW, NARROW), edge_width=NARROW),
+            _graphiti(config, _guard(config)) as (backend, client),
+        ):
+            probed = await probe_graph_width(
+                backend.graph_access, name, width=NARROW, server_timeout_ms=PROBE_SERVER_TIMEOUT_MS,
+            )
+            await backend.search('q', group_ids=[name])
 
         assert probed.outcome is ProbeOutcome.OK
         client.search.assert_awaited_once()
@@ -173,10 +178,12 @@ class TestB7GraphWidth:
     async def test_a_backend_configured_wide_refuses_a_narrow_graph(self, mock_config, falkor):
         name = unique_graph_name('6800_b7')
         config = _config(mock_config, width=WIDE, extra_projects=(name,))
-        async with _live_graph(falkor, name, node_widths=(NARROW, NARROW), edge_width=NARROW):
-            async with _graphiti(config, None) as (backend, client):
-                with pytest.raises(EmbedderWidthMismatch) as refused:
-                    await backend.add_episode(name='e', content='c', group_id=name)
+        async with (
+            _live_graph(falkor, name, node_widths=(NARROW, NARROW), edge_width=NARROW),
+            _graphiti(config, None) as (backend, client),
+        ):
+            with pytest.raises(EmbedderWidthMismatch) as refused:
+                await backend.add_episode(name='e', content='c', group_id=name)
 
         assert (refused.value.container, refused.value.configured) == (name, WIDE)
         client.add_episode.assert_not_awaited()
@@ -197,7 +204,7 @@ def _live_collection(name: str, *, size: int):
 def _declared_root(tmp_path: Path, project_id: str) -> ProjectRegistry:
     root = tmp_path / 'b6_registry_root'
     root.mkdir()
-    (root / 'dark-factory-orchestrator.yaml').write_text(f'project_id: {project_id}\n')
+    (root / ORCHESTRATOR_CONFIG_NAME).write_text(f'project_id: {project_id}\n')
     return ProjectRegistry(primary_root=str(root))
 
 

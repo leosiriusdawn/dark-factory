@@ -32,6 +32,19 @@ logger = logging.getLogger(__name__)
 ProbeFactory = Callable[[ContainerFamily, str], Probe]
 
 
+def store_probes(width: int, graph_access: GraphAccess, qdrant_client: Any) -> ProbeFactory:
+    """The width probe of each container over FalkorDB and an async Qdrant client."""
+
+    def probe_for(family: ContainerFamily, name: str) -> Probe:
+        if family is ContainerFamily.GRAPH:
+            return lambda: probe_graph_width(
+                graph_access, name, width=width, server_timeout_ms=PROBE_SERVER_TIMEOUT_MS,
+            )
+        return lambda: probe_collection_width(qdrant_client, name, width=width)
+
+    return probe_for
+
+
 class SweepStatus(StrEnum):
     PENDING = 'pending'
     OK = 'ok'
@@ -73,18 +86,10 @@ class WidthSweep:
         qdrant_client: Any,
     ) -> WidthSweep:
         """A sweep over FalkorDB and an async Qdrant client; the sweep owns, and closes, the client."""
-
-        def probe_for(family: ContainerFamily, name: str) -> Probe:
-            if family is ContainerFamily.GRAPH:
-                return lambda: probe_graph_width(
-                    graph_access, name, width=guard.configured_width, server_timeout_ms=PROBE_SERVER_TIMEOUT_MS,
-                )
-            return lambda: probe_collection_width(qdrant_client, name, width=guard.configured_width)
-
         return cls(
             guard, config, registry,
             inventory=FalkorQdrantInventory(graph_access, qdrant_client),
-            probe_for=probe_for,
+            probe_for=store_probes(guard.configured_width, graph_access, qdrant_client),
             close=qdrant_client.close,
         )
 

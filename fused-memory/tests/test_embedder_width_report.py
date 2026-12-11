@@ -20,6 +20,8 @@ from qdrant_client.models import Distance, VectorParams
 from redis.exceptions import ResponseError
 from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV
 
+pytestmark = pytest.mark.whole_tree_guard
+
 _SCRIPT = Path(__file__).resolve().parents[1] / 'scripts' / 'embedder_width_report.py'
 report = load_script_module(_SCRIPT, mod_name='embedder_width_report')
 
