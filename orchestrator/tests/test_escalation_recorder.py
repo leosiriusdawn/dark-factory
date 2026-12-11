@@ -254,6 +254,19 @@ async def test_the_list_reads_answer_nothing_for_another_task(
 
 
 @pytest.mark.asyncio
+async def test_get_pending_escalations_reads_an_empty_task_id_as_no_filter(
+    task_snapshot: tuple[Path, Path, list[dict[str, Any]]],
+) -> None:
+    record_to, snapshot, records = task_snapshot
+    recorder = build_recorder(record_to, snapshot)
+
+    pending = await _call(recorder, 'get_pending_escalations', {'task_id': ''})
+
+    assert pending == {'result': records}
+    assert read_recorded_calls(record_to) == ()
+
+
+@pytest.mark.asyncio
 async def test_merge_status_answers_that_no_merge_client_exists(
     recorder_paths: tuple[Path, Path, dict],
 ) -> None:

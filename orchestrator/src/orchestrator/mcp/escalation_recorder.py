@@ -147,7 +147,7 @@ class _Recorder:
     def reads(self) -> dict[str, Callable[[dict[str, Any]], Any]]:
         return {
             'get_escalation': self._get_escalation,
-            'get_pending_escalations': self._listed,
+            'get_pending_escalations': self._pending,
             'get_task_escalation_history': self._history,
             'merge_status': lambda arguments: {
                 'error': 'no merge client exists in a shadow steward run',
@@ -163,13 +163,17 @@ class _Recorder:
     def _loaded(self) -> dict[str, Any]:
         return json.loads(self._snapshot.read_text(encoding='utf-8'))
 
-    def _listed(self, arguments: dict[str, Any]) -> list[dict[str, Any]]:
-        """The snapshot's pending records, narrowed by the live tools' ``task_id`` and ``level`` filters."""
-        filters = {key: arguments.get(key) for key in ('task_id', 'level')}
+    def _listed(self, task_id: str | None, level: int | None) -> list[dict[str, Any]]:
+        """The snapshot's pending records, narrowed by whichever of *task_id* and *level* is set."""
+        filters = {'task_id': task_id, 'level': level}
         return [
             record for record in self._loaded()['pending']
             if all(wanted is None or record.get(key) == wanted for key, wanted in filters.items())
         ]
+
+    def _pending(self, arguments: dict[str, Any]) -> list[dict[str, Any]]:
+        """``get_pending_escalations``: like the live tool, a falsy ``task_id`` filters nothing."""
+        return self._listed(arguments.get('task_id') or None, arguments.get('level'))
 
     def _get_escalation(self, arguments: dict[str, Any]) -> dict[str, Any]:
         loaded = self._loaded()
@@ -180,7 +184,7 @@ class _Recorder:
         return {'error': f'Escalation {escalation_id} not found'}
 
     def _history(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        escalations = self._listed(arguments)
+        escalations = self._listed(arguments.get('task_id'), arguments.get('level'))
         return {
             'task_id': arguments.get('task_id'),
             'count': len(escalations),
