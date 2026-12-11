@@ -1,0 +1,12 @@
+{
+  "task_id": "9935",
+  "reason": "New merge_lane/pool_order.py adds the priority take order (order_pool's per-lane order_key sort, PoolRanker, PoolStanding) beside the same-files rule moved verbatim from MergeIntake._clique_minimal_visible; intake_buffers.py fell 90 -> 82 (pop_next_pickable 6 -> 4), so the total rise is the new ordering code itself.",
+  "measures": [
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6316,
+      "current": 6326
+    }
+  ]
+}

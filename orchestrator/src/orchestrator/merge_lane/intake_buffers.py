@@ -25,6 +25,7 @@ from orchestrator.merge_lane.intake import (
     normalize_lane,
     notify_merge_finalized,
 )
+from orchestrator.merge_lane.pool_order import PoolEntry, _aging_key, pick_next
 from orchestrator.merge_lane.ports import NULL_FINALIZED_SINK, MergeFinalizedSink
 from orchestrator.merge_lane.types import (
     GroupMergeRequest,
@@ -212,26 +213,6 @@ def _alarm_coalesce_live_original(
                 'category': 'merge_coalesce_live_original',
             },
         )
-
-
-def _aging_key(req: MergeRequest) -> tuple[float, str]:
-    """Aging sort key for a merge request (ζ=1891).
-
-    Returns a ``(wall_clock, request_id)`` tuple:
-
-    * **wall_clock** — ``merge_first_enqueued_at`` (persisted epoch of the
-      *first* merge submission, survives restart) with ``enqueued_at`` as
-      the legacy fallback for requests created before α=1886 was deployed
-      (field is ``None``).  Smaller = older = higher priority.
-
-    * **request_id** — lexical tie-break for equal timestamps (PRD §5.4 /
-      §11.3).  Lexically smaller wins.
-
-    Used by :meth:`MergeIntake.pop_next_pickable` to identify the
-    clique-minimal item within a footprint clique — the buffered item whose
-    footprint-clique peers all have an equal-or-larger aging key.
-    """
-    return (req.first_enqueued_at, req.request_id)
 
 
 def answers_to(req: MergeRequest, request_id: str | None, task_id: str | None) -> bool:
@@ -695,46 +676,26 @@ class MergeIntake:
         if self._admission_halted():
             return None
         self._rebucket_relaned_requests()
-        for lane in self._lanes:  # high → docs → normal
-            if self._halt.is_lane_halted(lane):
-                continue
-            picked = self._clique_minimal_visible(lane)
-            if picked is None:
-                continue
-            self._assert_merger_owns('_lane_buffers')
-            buf = self._lane_buffers[lane]
-            del buf[next(i for i, req in enumerate(buf) if req is picked)]
-            self._lifecycle.note_transition(
-                picked.request_id, ItemLifecycleState.LANE_BUFFERED, ItemLifecycleState.MERGING,
-                live_obj=picked,
-            )
-            self._pick_records.record(picked, lane, self._lane_buffers, self._suffix_tracker.graph)
-            return picked
-        return None
-
-    def _clique_minimal_visible(self, lane: str) -> MergeRequest | None:
-        """The FIFO-earliest unreserved request in *lane* that no unreserved
-        footprint-neighbour in *lane* out-ages; None when nothing is visible.
-
-        Items with no visible footprint-neighbour are vacuously minimal, so
-        disjoint items pick in pure FIFO, and the pick degrades to FIFO when the
-        graph is empty or a request is absent from it. The aging-minimal
-        visible item always qualifies, so the FIFO head is only a defensive
-        fallback.
-        """
-        visible = [
-            req for req in self._lane_buffers[lane] if not self._is_reserved(req.request_id)
-        ]
-        if not visible:
+        entry = pick_next(
+            [PoolEntry(lane, req) for lane in self._lanes for req in self._lane_buffers[lane]],
+            order='arrival', pickable=self._pickable, graph=self._suffix_tracker.graph,
+        )
+        if entry is None:
             return None
-        graph = self._suffix_tracker.graph
-        by_rid = {req.request_id: req for req in visible}
-        for x in visible:
-            neighbours = graph.footprint_neighbors(x.request_id) & by_rid.keys()
-            key_x = _aging_key(x)
-            if not any(_aging_key(by_rid[rid]) < key_x for rid in neighbours):
-                return x
-        return visible[0]
+        picked = entry.request
+        self._assert_merger_owns('_lane_buffers')
+        buf = self._lane_buffers[entry.lane]
+        del buf[next(i for i, req in enumerate(buf) if req is picked)]
+        self._lifecycle.note_transition(
+            picked.request_id, ItemLifecycleState.LANE_BUFFERED, ItemLifecycleState.MERGING,
+            live_obj=picked,
+        )
+        self._pick_records.record(picked, entry.lane, self._lane_buffers, self._suffix_tracker.graph)
+        return picked
+
+    def _pickable(self, entry: PoolEntry) -> bool:
+        """The one pick filter: the entry's lane is not halted and its request is not reserved."""
+        return not self._halt.is_lane_halted(entry.lane) and not self._is_reserved(entry.request.request_id)
 
     def _rebucket_relaned_requests(self) -> None:
         """Move each buffered request whose ``lane`` was changed by

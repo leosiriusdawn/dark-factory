@@ -8,11 +8,11 @@ conflict graphs are built by hand.
 """
 from __future__ import annotations
 
-import asyncio
 from datetime import UTC, datetime
 from pathlib import Path
 
 from _merge_intake_fixtures import INTAKE_GIT
+from _orch_helpers import make_placeholder_future
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.merge_lane.intake import MERGE_LANES
@@ -44,7 +44,7 @@ def _request(
         task_files=None,
         module_configs=[],
         config=OrchestratorConfig(project_root=root),
-        result=asyncio.get_running_loop().create_future(),
+        result=make_placeholder_future(),
         enqueued_at=enqueued_at,
         merge_first_enqueued_at=first_enqueued_at,
         request_id=request_id or f'mr-{task_id}',
@@ -98,7 +98,7 @@ def _everything(entry: PoolEntry) -> bool:
 
 
 class TestArrivalOrder:
-    async def test_buffer_order_lane_by_lane_without_a_lookup(self):
+    def test_buffer_order_lane_by_lane_without_a_lookup(self):
         normal_1 = _request('n1', lane='normal')
         high_1 = _request('h1', lane='high')
         docs_1 = _request('d1', lane='docs')
@@ -120,7 +120,7 @@ class TestArrivalOrder:
 
 
 class TestPriorityOrder:
-    async def test_lanes_stay_ahead_of_tiers(self):
+    def test_lanes_stay_ahead_of_tiers(self):
         """Boundary row 4: a pinned normal request follows a low-tier high-lane one."""
         pinned = _request('pinned', lane='normal')
         low_high_lane = _request('low', lane='high')
@@ -135,7 +135,7 @@ class TestPriorityOrder:
 
         assert _ids(entries) == ['low', 'pinned']
 
-    async def test_each_lane_sorts_by_tier(self):
+    def test_each_lane_sorts_by_tier(self):
         low = _request('low')
         critical = _request('critical')
         medium = _request('medium')
@@ -151,7 +151,7 @@ class TestPriorityOrder:
 
         assert _ids(entries) == ['critical', 'medium', 'low']
 
-    async def test_equal_keys_break_on_request_id(self):
+    def test_equal_keys_break_on_request_id(self):
         anchor = _at(NOW - HOUR)
         later = _request('t-later', request_id='mr-b')
         sooner = _request('t-sooner', request_id='mr-a')
@@ -166,7 +166,7 @@ class TestPriorityOrder:
 
         assert [e.request.request_id for e in entries] == ['mr-a', 'mr-b']
 
-    async def test_unknown_tier_sorts_as_medium_by_first_submission(self):
+    def test_unknown_tier_sorts_as_medium_by_first_submission(self):
         """Row 9: no tier and no anchor reads as medium, aged from first_enqueued_at."""
         older = _request('older')
         unknown = _request('unknown', first_enqueued_at=NOW - 2 * HOUR)
@@ -186,7 +186,7 @@ class TestPriorityOrder:
 class TestPromotion:
     """Row 3, with promote_after_secs of one hour and an injected now."""
 
-    async def test_a_long_waiting_low_request_passes_fresh_medium_ones(self):
+    def test_a_long_waiting_low_request_passes_fresh_medium_ones(self):
         waited = _request('waited', enqueued_at=NOW - HOUR - 60)
         fresh_1 = _request('fresh-1')
         fresh_2 = _request('fresh-2')
@@ -203,7 +203,7 @@ class TestPromotion:
 
         assert _ids(entries)[0] == 'waited'
 
-    async def test_a_fresh_high_request_still_leads_after_one_period(self):
+    def test_a_fresh_high_request_still_leads_after_one_period(self):
         waited = _request('waited', enqueued_at=NOW - HOUR - 60)
         high = _request('high')
         table = _Table({'waited': TaskPriority(tier='low'), 'high': TaskPriority(tier='high')})
@@ -215,7 +215,7 @@ class TestPromotion:
 
         assert _ids(entries) == ['high', 'waited']
 
-    async def test_promotion_stops_below_critical(self):
+    def test_promotion_stops_below_critical(self):
         waited = _request('waited', enqueued_at=NOW - 3 * HOUR - 60)
         critical = _request('critical')
         table = _Table({'waited': TaskPriority(tier='low'), 'critical': TaskPriority(tier='critical')})
@@ -227,7 +227,7 @@ class TestPromotion:
 
         assert _ids(entries) == ['critical', 'waited']
 
-    async def test_record_fields_name_the_promoted_rank_and_its_base(self):
+    def test_record_fields_name_the_promoted_rank_and_its_base(self):
         waited = _request('waited', enqueued_at=NOW - HOUR - 60)
         table = _Table({'waited': TaskPriority(tier='low', age_anchor=_at(NOW - 2 * HOUR))})
 
@@ -236,7 +236,7 @@ class TestPromotion:
         assert isinstance(standing, PoolStanding)
         assert standing.record_fields() == {'rank': 3, 'age_secs': 2 * HOUR, 'base_rank': 4}
 
-    async def test_record_fields_omit_base_rank_when_nothing_was_promoted(self):
+    def test_record_fields_omit_base_rank_when_nothing_was_promoted(self):
         fresh = _request('fresh', first_enqueued_at=NOW - 90.5)
         table = _Table({'fresh': TaskPriority(tier='low')})
 
@@ -244,7 +244,7 @@ class TestPromotion:
 
         assert standing.record_fields() == {'rank': 4, 'age_secs': 90.5}
 
-    async def test_priority_reads_the_lookup(self):
+    def test_priority_reads_the_lookup(self):
         table = _Table({'t': TaskPriority(tier='high')})
 
         assert _ranker(table).priority(_request('t')) == TaskPriority(tier='high')
@@ -252,7 +252,7 @@ class TestPromotion:
 
 
 class TestPickNext:
-    async def test_arrival_takes_the_older_footprint_neighbour(self):
+    def test_arrival_takes_the_older_footprint_neighbour(self):
         head = _request('young', first_enqueued_at=300.0, request_id='mr-young')
         older = _request('old', first_enqueued_at=100.0, request_id='mr-old')
         entries = (PoolEntry('normal', head), PoolEntry('normal', older))
@@ -264,7 +264,7 @@ class TestPickNext:
 
         assert picked == PoolEntry('normal', older)
 
-    async def test_arrival_takes_disjoint_requests_fifo(self):
+    def test_arrival_takes_disjoint_requests_fifo(self):
         head = _request('young', first_enqueued_at=300.0, request_id='mr-young')
         older = _request('old', first_enqueued_at=100.0, request_id='mr-old')
         entries = (PoolEntry('normal', head), PoolEntry('normal', older))
@@ -275,7 +275,7 @@ class TestPickNext:
 
         assert picked == PoolEntry('normal', head)
 
-    async def test_arrival_ignores_a_refused_neighbour(self):
+    def test_arrival_ignores_a_refused_neighbour(self):
         head = _request('young', first_enqueued_at=300.0, request_id='mr-young')
         disjoint = _request('other', first_enqueued_at=400.0, request_id='mr-other')
         older = _request('old', first_enqueued_at=100.0, request_id='mr-old')
@@ -289,7 +289,7 @@ class TestPickNext:
 
         assert picked == PoolEntry('normal', head)
 
-    async def test_priority_ignores_an_older_footprint_neighbour(self):
+    def test_priority_ignores_an_older_footprint_neighbour(self):
         head = _request('young', first_enqueued_at=300.0, request_id='mr-young')
         older = _request('old', first_enqueued_at=100.0, request_id='mr-old')
         entries = (PoolEntry('normal', head), PoolEntry('normal', older))
@@ -301,7 +301,7 @@ class TestPickNext:
 
         assert picked == PoolEntry('normal', head)
 
-    async def test_refused_entries_are_skipped(self):
+    def test_refused_entries_are_skipped(self):
         refused = _request('refused')
         taken = _request('taken')
         entries = (PoolEntry('normal', refused), PoolEntry('normal', taken))
@@ -313,7 +313,7 @@ class TestPickNext:
             )
             assert picked == PoolEntry('normal', taken)
 
-    async def test_a_lane_of_refused_entries_falls_through(self):
+    def test_a_lane_of_refused_entries_falls_through(self):
         held = _request('held', lane='high')
         waiting = _request('waiting')
         entries = (PoolEntry('high', held), PoolEntry('normal', waiting))
@@ -325,7 +325,7 @@ class TestPickNext:
             )
             assert picked == PoolEntry('normal', waiting)
 
-    async def test_nothing_pickable_is_none(self):
+    def test_nothing_pickable_is_none(self):
         entries = (PoolEntry('normal', _request('a')), PoolEntry('high', _request('b', lane='high')))
 
         for order in ('arrival', 'priority'):
