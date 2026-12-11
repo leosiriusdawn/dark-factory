@@ -321,11 +321,20 @@ Leo's ruling on that knob. This section is the rationale home that `shadow_stewa
   `StewardOutcome` where it says more than the escalation record does:
   - a re-escalation, a spent budget or a wip-less interruption is `l0_escalated`;
   - a wip-gated interruption is `l0_abandoned`;
-  - otherwise the record's status decides.
+  - otherwise the record decides, by its level first. A record raised off L0 in place is
+    `l0_escalated` whatever its status: `queue.park` is the only writer that does that, and the
+    level survives a human's later resolve;
+  - only then does the record's status decide.
 
-  A conclusion can arrive before its cell is awaiting. Such a conclusion waits in an
-  in-process `StewardConclusions` stash that the settle path consumes. The run-end catch-up and
-  the periodic sweep fall back to the record's status alone.
+  A conclusion can arrive before its cell is awaiting, so it waits in an in-process
+  `StewardConclusions` stash holding the published `StewardOutcome`. `notify_steward_concluded`
+  records it synchronously. Every settle path reads production's record first and the stash
+  second, because production dismisses the L0 and publishes in one synchronous step
+  (`steward.py::TaskSteward._auto_escalate_to_human`, `::_give_up_with_wip`). An entry is
+  dropped when its cell settles, fails or is cap-excluded. A lineage end drops only entries
+  whose escalation has no live (held or awaiting) steward cell. Residual: an L0 whose cell is
+  not yet inserted when its lineage ends settles from the record alone. The hook fires before
+  production's agent runs, so the open has normally landed by then.
 - **Storm guards.** Steward cells are excluded from the cost-ratio guard. That guard divides by
   production's whole-task invocation cost, which is the wrong denominator for one L0. Steward
   cells still count toward the daily budget and failure-streak guards.
@@ -337,7 +346,8 @@ Leo's ruling on that knob. This section is the rationale home that `shadow_stewa
   - per-arm turns, duration, budget kills and fresh fallbacks;
   - shadow verify passes;
   - action agreement, with a disagreement listing;
-  - per-task spend and give-ups.
+  - per-task spend and give-ups. An arm gave up on an L0 when it neither resolved nor dismissed
+    it itself (action `escalate` or `none`); one definition serves both arms.
 
   Its preamble names the pair's known confounds beyond session mode: the shadow arm runs under
   null memory, against the recording escalation stub, and in a whole-worktree sandbox.
