@@ -113,6 +113,8 @@ from orchestrator.merge_lane.worker import (
     _is_speculation_race,
     item_merge_wt,
 )
+from orchestrator.merge_pool_config import MergePoolConfig
+from orchestrator.task_priority import TaskPriority
 from orchestrator.verify import VerifyResult, cached_main_baseline_failing_ids
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
 
@@ -20246,8 +20248,10 @@ class TestLanePickOrderHelpers:
 
 async def _intake_over_branches(
     git_ops: GitOps, requests: Sequence[MergeRequest], paths: Mapping[str, str],
+    **worker_kwargs: Any,
 ):
-    """Buffer *requests* on a fresh worker and recompute its suffix-conflict graph.
+    """Buffer *requests* on a fresh worker (built with *worker_kwargs*) and
+    recompute its suffix-conflict graph.
 
     *paths* maps a request_id to the one path its branch commits; requests whose
     branches commit the SAME path form a footprint clique. A request absent from
@@ -20258,7 +20262,7 @@ async def _intake_over_branches(
             await _make_branch_with_file(
                 git_ops, req.branch.bare_id, paths[req.request_id], f'{req.request_id}\n',
             )
-    intake = SpeculativeMergeWorker(git_ops, asyncio.Queue())._intake
+    intake = SpeculativeMergeWorker(git_ops, asyncio.Queue(), **worker_kwargs)._intake
     for req in requests:
         intake.buffer_owned_request(req)
     await intake.recompute_suffix_conflict_graph()
@@ -20436,6 +20440,66 @@ class TestAgingPickOrder:
             "High-lane item must beat normal-lane regardless of aging key"
         )
         assert intake_c.pop_next_pickable() is req_lo
+
+    @staticmethod
+    def _resubmission_scene(
+        config: OrchestratorConfig, git_repo: Path,
+    ) -> tuple[list[MergeRequest], dict[str, str], dict[str, TaskPriority]]:
+        """An older and a younger request, then a re-submitted one: the oldest
+        first submission and the newest enqueue, all three on one path. The
+        younger is critical and the other two low."""
+        older = _make_request('t-old', 't-old', git_repo, config, request_id='mr-old')
+        younger = _make_request('t-young', 't-young', git_repo, config, request_id='mr-young')
+        resubmitted = _make_request(
+            't-resub', 't-resub', git_repo, config,
+            merge_first_enqueued_at=older.enqueued_at - 3600.0, request_id='mr-resub',
+        )
+        younger.enqueued_at = older.enqueued_at + 1.0
+        resubmitted.enqueued_at = older.enqueued_at + 2.0
+        reqs = [older, younger, resubmitted]
+        paths = {req.request_id: 'clique.py' for req in reqs}
+        tiers = {
+            't-old': TaskPriority(tier='low'), 't-young': TaskPriority(tier='critical'),
+            't-resub': TaskPriority(tier='low'),
+        }
+        return reqs, paths, tiers
+
+    @staticmethod
+    def _picks(intake: Any) -> list[str]:
+        picks: list[str] = []
+        while (picked := intake.pop_next_pickable()) is not None:
+            picks.append(picked.task_id)
+        return picks
+
+    async def test_arrival_ignores_a_wired_priority_lookup(
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+    ):
+        """O3 / boundary row 6: under 'arrival' a lookup changes no pick, and a
+        re-submitted request keeps the seniority of its first submission."""
+        reqs, paths, tiers = self._resubmission_scene(config, git_repo)
+        unwired = self._picks(await _intake_over_branches(git_ops, reqs, paths))
+        for req in reqs:
+            req.result = asyncio.get_running_loop().create_future()
+
+        wired = self._picks(await _intake_over_branches(
+            git_ops, reqs, {},  # the branches committed above still stand
+            task_priority=tiers.__getitem__, merge_pool=MergePoolConfig(order='arrival'),
+        ))
+
+        assert unwired == ['t-resub', 't-old', 't-young']
+        assert wired == unwired
+
+    async def test_priority_hands_the_worker_lookup_to_its_intake(
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+    ):
+        reqs, paths, tiers = self._resubmission_scene(config, git_repo)
+
+        intake = await _intake_over_branches(
+            git_ops, reqs, paths,
+            task_priority=tiers.__getitem__, merge_pool=MergePoolConfig(order='priority'),
+        )
+
+        assert self._picks(intake) == ['t-young', 't-resub', 't-old']
 
 
 @pytest.mark.asyncio
