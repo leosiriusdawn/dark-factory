@@ -5,7 +5,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
-_RUST_WHITESPACE: frozenset[str] = frozenset('\t\n\v\f\r \u0085‎‏  ')
+_RUST_WHITESPACE: frozenset[str] = frozenset('\t\n\v\f\r \u0085\u200e\u200f\u2028\u2029')
 _RAW_STRING_PREFIXES: frozenset[str] = frozenset({'r', 'br', 'cr'})
 
 
