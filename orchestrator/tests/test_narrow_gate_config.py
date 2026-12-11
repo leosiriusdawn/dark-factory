@@ -13,7 +13,11 @@ from orchestrator.config import (
     apply_reload,
     load_config,
 )
-from orchestrator.narrow_gate_config import NarrowCommandSet, NarrowGlobalCommands, NarrowMergeGateConfig
+from orchestrator.narrow_gate_config import (
+    NarrowCommandSet,
+    NarrowGlobalCommands,
+    NarrowMergeGateConfig,
+)
 
 
 def _project_yaml(tmp_path: Path, narrow_merge_gate: dict[str, object]) -> Path:
