@@ -4826,6 +4826,7 @@ async def _narrow_gate_decision_over_delta(
         narrow_gate_plan.narrow_gate_plan,
         classification.resolution, changed, modules,
         list_pkg_tests=lister, worktree_reader=_worktree_reader(worktree, cache={}),
+        global_commands=config.narrow_merge_gate.global_commands, workspace_crates={},
     )
     if plan is None:
         return NarrowGateDecision.full(GateMiss(MissReason.EMPTY_COMMAND_SET), changed)

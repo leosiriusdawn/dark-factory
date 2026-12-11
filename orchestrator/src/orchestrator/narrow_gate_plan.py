@@ -5,6 +5,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
+from orchestrator.cargo_scope import files_to_crates
 from orchestrator.config import ModuleConfig
 from orchestrator.narrow_gate_class import (
     GateClassification,
@@ -12,12 +13,14 @@ from orchestrator.narrow_gate_class import (
     MergeGateResolution,
     has_comment_predicate,
 )
+from orchestrator.narrow_gate_config import NarrowCommandSet, NarrowGlobalCommands
 from orchestrator.verify_artifact_consumers import (
     BEHAVIOURAL_ARTIFACTS,
     ConsumerDemand,
     consumer_demand,
 )
-from orchestrator.verify_cmd import parse_config_command, render
+from orchestrator.verify_cmd import cargo_scope, parse_config_command, render
+from orchestrator.verify_evidence import COMMAND_FIELD_BY_LEG
 from orchestrator.verify_plan import (
     FileKind,
     PlannedRun,
@@ -25,6 +28,7 @@ from orchestrator.verify_plan import (
     VerifyPlan,
     classify_file,
     deselecting_expression_for_command,
+    planned_run_leg,
     scope_prefix_to_keyword,
     whole_tree_guard_family,
 )
@@ -33,6 +37,13 @@ WorktreeReader = Callable[[str], str | None]
 PkgTestLister = Callable[[str], list[str]]
 
 _MODULE_FORM_SUFFIX = '.py'
+_GLOBAL_FORM_SUFFIX = '.rs'
+GLOBAL_FORM_PREFIX = ''
+_GLOBAL_SLOTS: tuple[tuple[str, str], ...] = (
+    ('pytest', 'test_command'),
+    ('lint', 'lint_command'),
+    ('pyright', 'type_check_command'),
+)
 
 
 @dataclass(frozen=True)
@@ -68,16 +79,38 @@ def narrow_gate_plan(
     *,
     list_pkg_tests: PkgTestLister,
     worktree_reader: WorktreeReader,
+    global_commands: NarrowGlobalCommands,
+    workspace_crates: Mapping[str, str],
 ) -> VerifyPlan | None:
     """The narrow *resolution*'s command set over *changed_paths*; None when no narrow set can vouch for them.
 
-    Every module runs its whole-tree guard family plus the consumers of any touched behavioural
-    artifact. The comments gate adds file-scoped ruff and pyright on each owning module's changed
-    ``.py`` files. A ``.py`` no module owns, a comment-checked path in another language, or a set in
-    which nothing would run, yields None.
+    The module form, used while any module is registered: every module runs its whole-tree guard
+    family plus the consumers of any touched behavioural artifact, and the comments gate adds
+    file-scoped ruff and pyright on each owning module's changed ``.py`` files.
+
+    The global form, used when none is: the project-declared *global_commands*. The docs gate runs
+    the docs set verbatim; the comments gate chains, per slot, the docs command and the comments
+    command scoped to the crates (*workspace_crates*: crate dir to package name) owning the changed
+    ``.rs`` files.
+
+    Each form vouches for one comment language (module ``.py``, global ``.rs``). A comment-checked
+    path in another language, a changed file no module or crate owns, or a set in which nothing
+    would run, yields None.
     """
     if not resolution.is_narrow:
         raise ValueError(f'narrow_gate_plan builds a narrow command set; {resolution.value} has none')
+    if not module_configs:
+        return _global_form_plan(resolution, changed_paths, global_commands, workspace_crates)
+    return _module_form_plan(resolution, changed_paths, module_configs, list_pkg_tests, worktree_reader)
+
+
+def _module_form_plan(
+    resolution: MergeGateResolution,
+    changed_paths: Sequence[str],
+    module_configs: Sequence[ModuleConfig],
+    list_pkg_tests: PkgTestLister,
+    worktree_reader: WorktreeReader,
+) -> VerifyPlan | None:
     py_by_owner = _changed_py_by_owner(changed_paths, module_configs) if resolution is MergeGateResolution.COMMENTS else {}
     if py_by_owner is None:
         return None
@@ -93,9 +126,92 @@ def narrow_gate_plan(
             _pytest_run(mc, resolution, demand.get(mc.prefix), list_pkg_tests, worktree_reader),
         )
     )
+    return _plan_if_any_command(runs)
+
+
+def _plan_if_any_command(runs: tuple[PlannedRun, ...]) -> VerifyPlan | None:
     if not any(run.cmd is not None for run in runs):
         return None
     return VerifyPlan(runs)
+
+
+def _global_form_plan(
+    resolution: MergeGateResolution,
+    changed_paths: Sequence[str],
+    global_commands: NarrowGlobalCommands,
+    workspace_crates: Mapping[str, str],
+) -> VerifyPlan | None:
+    comments = NarrowCommandSet()
+    rs_files: tuple[str, ...] = ()
+    crates: list[str] = []
+    if resolution is MergeGateResolution.COMMENTS:
+        comments = global_commands.comments
+        checked = _comment_checked_paths(changed_paths, _GLOBAL_FORM_SUFFIX)
+        owning = None if checked is None else files_to_crates(list(checked), dict(workspace_crates))
+        if checked is None or owning is None or not _has_a_command(comments):
+            return None
+        rs_files, crates = checked, owning
+    runs = tuple(
+        _global_run(tool, slot, resolution, getattr(global_commands.docs, slot), getattr(comments, slot), crates, rs_files)
+        for tool, slot in _GLOBAL_SLOTS
+    )
+    return _plan_if_any_command(runs)
+
+
+def _has_a_command(command_set: NarrowCommandSet) -> bool:
+    return any(getattr(command_set, slot) for _, slot in _GLOBAL_SLOTS)
+
+
+def _global_run(
+    tool: str,
+    slot: str,
+    resolution: MergeGateResolution,
+    docs_command: str | None,
+    comments_command: str | None,
+    crates: list[str],
+    rs_files: tuple[str, ...],
+) -> PlannedRun:
+    label = f'{tool}: {resolution.value}:'
+    scoped = _crate_scoped(comments_command, crates) if comments_command else None
+    command = ' && '.join(c for c in (docs_command, scoped) if c)
+    if not command:
+        return PlannedRun(
+            GLOBAL_FORM_PREFIX, None, ScopeKind.SKIPPED, f'{label} no {slot} in narrow_merge_gate.global_commands',
+        )
+    if scoped is None:
+        return PlannedRun(
+            GLOBAL_FORM_PREFIX, parse_config_command(command), ScopeKind.FULL_SUITE,
+            f'{label} the project-declared docs {slot}',
+        )
+    return PlannedRun(
+        GLOBAL_FORM_PREFIX,
+        parse_config_command(command),
+        ScopeKind.FILE_SCOPED,
+        f'{label} the project-declared docs and comments {slot}, for {len(rs_files)} changed .rs file(s) '
+        'whose change is comments only',
+        scoped_targets=rs_files,
+    )
+
+
+def _crate_scoped(command: str, crates: list[str]) -> str:
+    parsed = parse_config_command(command)
+    scoped = cargo_scope(parsed, crates)
+    return command if scoped is parsed else render(scoped)
+
+
+def global_form_module_config(plan: VerifyPlan) -> ModuleConfig:
+    """The one ModuleConfig that executes a global-form *plan*: each slot's planned command, None for a skipped one."""
+    commands = {
+        COMMAND_FIELD_BY_LEG[leg]: render(run.cmd)
+        for run in plan.runs
+        if run.module_prefix == GLOBAL_FORM_PREFIX and run.cmd is not None and (leg := planned_run_leg(run)) is not None
+    }
+    return ModuleConfig(
+        prefix=GLOBAL_FORM_PREFIX,
+        test_command=commands.get('test_command'),
+        lint_command=commands.get('lint_command'),
+        type_check_command=commands.get('type_check_command'),
+    )
 
 
 def planned_commands(plan: VerifyPlan) -> tuple[str, ...]:
@@ -123,8 +239,8 @@ def _owner(path: str, prefixes: Sequence[str]) -> str | None:
 def _changed_py_by_owner(
     changed_paths: Sequence[str], module_configs: Sequence[ModuleConfig],
 ) -> Mapping[str, tuple[str, ...]] | None:
-    checked = sorted(p for p in changed_paths if has_comment_predicate(p))
-    if any(PurePosixPath(path).suffix != _MODULE_FORM_SUFFIX for path in checked):
+    checked = _comment_checked_paths(changed_paths, _MODULE_FORM_SUFFIX)
+    if checked is None:
         return None
     prefixes = [mc.prefix for mc in module_configs]
     owned: dict[str, list[str]] = {}
@@ -134,6 +250,14 @@ def _changed_py_by_owner(
             return None
         owned.setdefault(owner, []).append(path)
     return {owner: tuple(paths) for owner, paths in owned.items()}
+
+
+def _comment_checked_paths(changed_paths: Sequence[str], suffix: str) -> tuple[str, ...] | None:
+    """The sorted changed paths a comment predicate checked; None when any is in a language other than *suffix*'s."""
+    checked = tuple(sorted(p for p in changed_paths if has_comment_predicate(p)))
+    if any(PurePosixPath(path).suffix != suffix for path in checked):
+        return None
+    return checked
 
 
 def _check_run(
