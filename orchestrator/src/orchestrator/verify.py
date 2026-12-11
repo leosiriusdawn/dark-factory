@@ -4826,14 +4826,16 @@ async def _narrow_gate_decision_over_delta(
     if classification.miss is not None:
         return NarrowGateDecision.full(classification.miss, changed)
     # The guard-family scan reads and parses thousands of test files, and the crate map reads every
-    # member Cargo.toml: keep both off the event loop (INV-8). The crate map is read uncached because
-    # a merge worktree is re-decided in place after a rebase, and a stale map would mis-scope clippy.
+    # member Cargo.toml: keep both off the event loop (INV-8). Only the global form's comments gate
+    # scopes to crates, so only it reads the map, uncached: a merge worktree is re-decided in place
+    # after a rebase, and a stale map would mis-scope clippy.
+    scopes_to_crates = not modules and classification.resolution is MergeGateResolution.COMMENTS
     plan = await asyncio.to_thread(
         lambda: narrow_gate_plan.narrow_gate_plan(
             classification.resolution, changed, modules,
             list_pkg_tests=lister, worktree_reader=_worktree_reader(worktree, cache={}),
             global_commands=config.narrow_merge_gate.global_commands,
-            workspace_crates={} if modules else read_workspace_crates(worktree),
+            workspace_crates=read_workspace_crates(worktree) if scopes_to_crates else {},
         ),
     )
     if plan is None:

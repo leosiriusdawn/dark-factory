@@ -280,6 +280,20 @@ class TestGlobalFormDecision:
         assert decision.plan is not None
         assert planned_commands(decision.plan) == (_CHECK_DOCS,)
 
+    @pytest.mark.parametrize(('files', 'reads_the_crate_map'), [
+        ({'docs/x.md': 'x\n'}, False),
+        ({_RS: 'pub fn f() -> u8 { 1 } // why not\n'}, True),
+    ])
+    async def test_only_a_comments_decision_reads_the_crate_map(
+        self, cargo_scene: _Scene, caplog: pytest.LogCaptureFixture, files: dict[str, str], reads_the_crate_map: bool,
+    ) -> None:
+        cargo_scene.on_main({'Cargo.toml': '[workspace\n'})
+
+        with caplog.at_level('WARNING', logger='orchestrator.cargo_scope'):
+            await _decide(cargo_scene, files)
+
+        assert any('failed to parse' in r.getMessage() for r in caplog.records) is reads_the_crate_map
+
     async def test_an_rs_code_change_is_the_full_gate(self, cargo_scene: _Scene) -> None:
         decision = await _decide(cargo_scene, {_RS: 'pub fn f() -> u8 { 2 } // why\n'})
 
