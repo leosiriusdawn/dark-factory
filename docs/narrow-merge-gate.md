@@ -154,9 +154,12 @@ invocation, and `global_commands` is ignored while any module is registered.
   comments command carrying `--workspace` is rewritten to `-p <crate>` for the
   crates owning the changed `.rs` files
   (`orchestrator/src/orchestrator/verify_cmd.py::cargo_scope`); any other
-  command runs verbatim. A slot carrying a comments command is FILE_SCOPED to
-  those `.rs` files; one holding only the docs command is FULL_SUITE.
-- The crate map is read from the merge worktree on every decision, uncached
+  command runs verbatim. A slot whose comments command was rewritten to
+  crates is FILE_SCOPED to those `.rs` files. Every other slot, whether it
+  holds only the docs command or a verbatim comments command, runs project-wide
+  and is FULL_SUITE.
+- The crate map is read from the merge worktree on every `comments_gate`
+  decision, uncached
   (`orchestrator/src/orchestrator/cargo_scope.py::read_workspace_crates`). A
   merge worktree is re-decided in place after a rebase, and a stale map could
   scope clippy to the wrong crate.
@@ -478,6 +481,35 @@ crates, and derive macros such as clap or schemars turn doc comments into
 runtime help text and schema descriptions, which no narrow check sees. The same
 backstops apply.
 
+The global form has no counterpart of the module form's whole-tree guard
+family: it runs only the commands the project declares. Some Rust tests read
+`.rs` source as data, and a change `rust_comments_only` accepts can turn them
+red while the narrow set never runs them. Reify has three kinds:
+
+- trybuild snapshots (`crates/reify-eval-core/tests/must_not_compile/*.stderr`)
+  pin line and column positions such as `async_closure_section.rs:4:13`, and
+  quote `crates/reify-eval-core/src/cx.rs` lines verbatim. An added comment
+  line shifts the positions, and a trailing comment changes a quoted line;
+- `crates/reify-kernel-fidget/src/kernel.rs` tests read
+  `include_str!("kernel.rs")`;
+- `crates/reify-audit/tests/git_ops_shape.rs` reads `../src/git_ops.rs`.
+
+Unlike `python_comments_only`, which parses the head, the Rust predicate does
+not prove that the head still compiles. A doc comment or `#[doc]` attribute can
+break the build:
+
+- a dangling `///` with no item after it (E0585);
+- a `//!` or `#![doc]` where an inner attribute is not permitted (E0753);
+- `unused_doc_comments` under `-D warnings`;
+- a changed `#[doc = include_str!(path)]` path.
+
+So a project's global comments set must compile the touched crates, as
+clippy does. Self-reading sources and trybuild directories must be forced to
+the full gate, either by `git.merge_config_only_full_gate_globs`, which the
+narrow decision matches against every changed path, or by the project's
+`scripts/verify-pipeline-guard.sh`. Whatever a project leaves unforced, only
+the main-tip sweep catches.
+
 The guard family itself is only as complete as its census. A repo-reading test
 that reaches the tree through a helper imported from elsewhere is invisible to
 `shared/src/shared/testing_repo_wide_tests.py`, so it can stay out of the
@@ -513,6 +545,18 @@ branch cannot commit to the reify repo.
 - **`.claude/**/*.md` stays out of Reify's allowlist.** Rust test sources read
   it (`crates/reify-audit/tests/skill_registration_parity.rs` and more than
   fifteen others), and the docs set cannot run those cargo suites cheaply.
+- **Its comments set compiles, and source-reading tests are forced to the full
+  gate.** The comments set must include clippy over the touched crates, which
+  catches a doc comment that breaks the build. These must go to the full gate
+  through `git.merge_config_only_full_gate_globs` or reify's verify-pipeline
+  guard (see [Accepted residual risk](#accepted-residual-risk)):
+  - the trybuild directory `crates/reify-eval-core/tests/must_not_compile/`,
+    and `crates/reify-eval-core/src/cx.rs`, which its snapshots quote;
+  - the sources tests read as data, such as
+    `crates/reify-kernel-fidget/src/kernel.rs` and
+    `crates/reify-audit/src/git_ops.rs`.
+
+  The census of such tests is Reify's, made before it enables the gate.
 - **`merge_verify_workspace: true` no longer hides the decision.** Reify keeps
   that setting; the narrow plan now runs ahead of it (see
   [Where it sits in the merge lane](#where-it-sits-in-the-merge-lane)).
