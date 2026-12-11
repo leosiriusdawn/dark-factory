@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import sqlite3
 from pathlib import Path
@@ -141,3 +142,34 @@ class TestRefusals:
             EmbeddingCache.open_existing(cache_path)
 
         assert not cache_path.exists()
+
+
+class TestOpenedOffTheLoopThread:
+    """A coroutine opens the cache in a worker thread and then uses it on the loop thread."""
+
+    @pytest.mark.asyncio
+    async def test_a_cache_opened_in_a_worker_thread_serves_the_loop_thread(self, cache_path):
+        cache = await asyncio.to_thread(EmbeddingCache.open, cache_path, model=MODEL, dims=DIMS)
+
+        with cache:
+            cache.put_many({_key('a'): VECTOR})
+
+            assert cache.get(_key('a')) == VECTOR
+            assert cache.missing([_key('a'), _key('b')]) == [_key('b')]
+            assert len(cache) == 1
+
+    @pytest.mark.asyncio
+    async def test_an_existing_cache_opened_in_a_worker_thread_serves_the_loop_thread(
+        self, cache_path,
+    ):
+        with EmbeddingCache.open(cache_path, model=MODEL, dims=DIMS) as cache:
+            cache.put_many({_key('a'): VECTOR})
+
+        cache = await asyncio.to_thread(EmbeddingCache.open_existing, cache_path)
+
+        with cache:
+            cache.put_many({_key('b'): VECTOR})
+
+            assert cache.get(_key('a')) == VECTOR
+            assert cache.missing([_key('a'), _key('b'), _key('c')]) == [_key('c')]
+            assert len(cache) == 2
