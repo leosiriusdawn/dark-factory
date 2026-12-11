@@ -34,11 +34,13 @@ from orchestrator.verify_cache.observation_store import (
     ObservationStore,
     Observed,
     PassRecord,
+    PassRun,
     ShimBuilt,
     ShimNotBuilt,
     StoreMissing,
     Unusable,
     Usable,
+    observation_dir,
     usability,
 )
 from orchestrator.verify_cache.observation_store import TestRef as Ref
@@ -58,7 +60,16 @@ _LANE_BOUND_SECS = 28800.0
 _MODULE_LIMIT_SECS = 600.0
 
 
-def _config(root: Path, *, lane_bound: float = _LANE_BOUND_SECS, module_limits: dict[str, float] | None = None) -> OrchestratorConfig:
+_PLACEHOLDER_COMMAND = 'false  # placeholder: the fake leg runner never runs it'
+
+
+def _config(
+    root: Path,
+    *,
+    lane_bound: float = _LANE_BOUND_SECS,
+    module_limits: dict[str, float] | None = None,
+    test_command: str = _PLACEHOLDER_COMMAND,
+) -> OrchestratorConfig:
     """A project at *root* with placeholder modules alpha, beta and tests/scripts, loaded from its own yaml."""
     root.mkdir(parents=True, exist_ok=True)
     config_path = root / 'dark-factory-orchestrator.yaml'
@@ -71,7 +82,7 @@ def _config(root: Path, *, lane_bound: float = _LANE_BOUND_SECS, module_limits: 
     for prefix in _MODULES:
         directory = root / prefix
         directory.mkdir(parents=True, exist_ok=True)
-        declared: dict[str, object] = {'test_command': 'false  # placeholder: the fake leg runner never runs it'}
+        declared: dict[str, object] = {'test_command': test_command}
         if module_limits and prefix in module_limits:
             declared['verify_command_timeout_secs'] = module_limits[prefix]
         (directory / 'orchestrator.yaml').write_text(yaml.safe_dump(declared))
@@ -112,17 +123,22 @@ class _LegCall:
 
 @dataclass
 class _Legs:
-    """The fake observed-leg runner: records each call, advances the clock, leaves an observation file when scripted to."""
+    """The fake observed-leg runner: records each call, advances the clock, leaves an observation file when scripted to.
+
+    A module's ``queued`` legs are used first, one per call, then its ``script`` leg.
+    """
 
     clock: _Clock
     script: dict[str, _Leg] = field(default_factory=dict)
+    queued: dict[str, list[_Leg]] = field(default_factory=dict)
     calls: list[_LegCall] = field(default_factory=list)
     on_call: Callable[[_LegCall], None] | None = None
 
     async def __call__(self, mc: ModuleConfig, env: dict[str, str], timeout: float, log_dir: Path) -> ModuleRun:
         call = _LegCall(mc.prefix, dict(env), timeout, log_dir)
         self.calls.append(call)
-        leg = self.script.get(mc.prefix, _Leg())
+        queue = self.queued.get(mc.prefix)
+        leg = queue.pop(0) if queue else self.script.get(mc.prefix, _Leg())
         self.clock.advance(leg.seconds)
         observe_dir = Path(env[observed_pass.OBSERVE_DIR_ENV])
         if leg.observe:
@@ -617,3 +633,87 @@ class TestRerun:
     def test_a_pass_with_no_observed_failure_reruns_nothing(self, harness: _Harness) -> None:
         assert harness.run() == 0
         assert harness.rerun.calls == []
+
+
+_TIMED_OUT = _Leg(rc=-9, ended=EndedBy.TIMEOUT, observe=False)
+
+
+class TestSecondRun:
+    def test_a_week_without_one_runs_the_completed_modules_again_at_the_same_head_without_reruns(
+        self, harness: _Harness,
+    ) -> None:
+        harness.legs.script = {'alpha': _Leg(rc=1, failures=(_ONE.test,)), 'beta': _TIMED_OUT}
+        harness.legs.queued = {'tests/scripts': [_Leg(), _TIMED_OUT]}
+        harness.rerun.respond = _passes
+
+        assert harness.run() == 0
+
+        assert harness.legs.modules == ['alpha', 'beta', 'tests/scripts', 'alpha', 'tests/scripts']
+        assert [call.refs for call in harness.rerun.calls] == [(_ONE,)]
+        [pass_dir] = harness.pass_dirs()
+        first_calls, second_calls = harness.legs.calls[:3], harness.legs.calls[3:]
+        for call in second_calls:
+            second_dir = Path(call.env[observed_pass.OBSERVE_DIR_ENV])
+            assert second_dir == observation_dir(pass_dir, PassRun.SECOND, call.module)
+            assert second_dir != observation_dir(pass_dir, PassRun.FIRST, call.module)
+        assert {call.log_dir for call in second_calls}.isdisjoint({call.log_dir for call in first_calls})
+        [record] = harness.records()
+        assert record.observation is not None
+        second = record.observation.second
+        assert second is not None
+        assert [(module.module, module.completed) for module in second.modules] == [('alpha', True), ('tests/scripts', False)]
+        assert second.left_observations == {'alpha'}
+        assert second.not_run == ()
+        assert isinstance(usability(record), Usable)
+
+    def test_a_pass_inside_the_week_after_a_second_run_runs_none(self, harness: _Harness) -> None:
+        assert harness.run() == 0
+        assert len(harness.legs.calls) == 2 * len(_MODULES)
+        harness.legs.calls.clear()
+        harness.clock.now = _START + timedelta(days=6)
+        assert harness.run() == 0
+        assert harness.legs.modules == list(_MODULES)
+        newest = harness.records()[-1]
+        assert newest.observation is not None
+        assert newest.observation.second is None
+
+    def test_the_week_after_a_second_run_brings_the_next(self, harness: _Harness) -> None:
+        assert harness.run() == 0
+        harness.legs.calls.clear()
+        harness.clock.now = _START + timedelta(days=7)
+        assert harness.run() == 0
+        assert len(harness.legs.calls) == 2 * len(_MODULES)
+
+    def test_a_second_run_leg_whose_limit_no_longer_fits_is_not_run(self, tmp_path: Path) -> None:
+        limits = {'alpha': 100.0, 'beta': 100.0, 'tests/scripts': 2000.0}
+        provision_alpha_beta = 120.0 + 60.0 + 60.0
+        bound = observed_pass.PASS_MARGIN_SECS + provision_alpha_beta + 3000.0 + 100.0
+        harness = _Harness(tmp_path, _config(tmp_path, lane_bound=bound, module_limits=limits))
+
+        assert harness.run() == 0
+
+        assert harness.legs.modules == ['alpha', 'beta', 'tests/scripts', 'alpha', 'beta']
+        [record] = harness.records()
+        assert record.observation is not None
+        assert record.observation.not_run == ()
+        assert record.observation.second is not None
+        assert record.observation.second.not_run == (ModuleNotRun('tests/scripts', NotRunReason.BUDGET),)
+
+
+class TestRerunSelection:
+    def test_a_ref_is_narrowed_to_its_test_and_bounded_by_the_limit_and_a_missing_file_is_unrunnable(
+        self, tmp_path: Path,
+    ) -> None:
+        config = _config(tmp_path, test_command='uv run pytest -q')
+        (tmp_path / 'alpha' / 'tests').mkdir(parents=True)
+        (tmp_path / 'alpha' / 'tests' / 'test_a.py').write_text('def test_one():\n    pass\n')
+        missing = Ref('beta', 'tests/test_gone.py::test_x')
+
+        chosen = observed_pass.rerun_selection(tmp_path, config, [_ONE, missing], 42.0)
+
+        [alpha] = chosen.selection.modules
+        assert alpha.prefix == 'alpha'
+        assert alpha.verify_command_timeout_secs == 42.0
+        assert alpha.test_command is not None
+        assert 'test_a.py::test_one' in alpha.test_command
+        assert chosen.unrunnable == (missing,)
