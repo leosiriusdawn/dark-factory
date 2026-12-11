@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shlex
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -28,6 +29,7 @@ from orchestrator.verify_cache.observation_store import (
     OBSERVED_PASS_PREFIX,
     CpuTimes,
     ModuleNotRun,
+    ModulePass,
     NotRunReason,
     ObservationStore,
     Observed,
@@ -501,3 +503,117 @@ class TestBudget:
         harness.clock.now = _START + timedelta(hours=1)
         assert harness.run() == 0
         assert harness.legs.modules == ['beta', 'tests/scripts', 'alpha']
+
+
+_ONE = Ref('alpha', 'tests/test_a.py::test_one')
+
+
+def _rerun_run(module: str, *, failing: Sequence[str] = (), ended: EndedBy = EndedBy.EXIT) -> ModuleRun:
+    rc = -9 if ended is not EndedBy.EXIT else (1 if failing else 0)
+    failures = tuple(PytestFailure(test, FailureKind.FAILED, 'AssertionError') for test in failing)
+    return ModuleRun(module, rc, ended, failures, Path('/rerun') / f'{module}.log', cpu=CpuTimes(0.1, 0.0))
+
+
+def _fails_again(refs: Sequence[Ref]) -> RerunResult:
+    return RerunResult(tuple(_rerun_run(ref.module, failing=[ref.test]) for ref in refs), ())
+
+
+def _passes(refs: Sequence[Ref]) -> RerunResult:
+    return RerunResult(tuple(_rerun_run(ref.module) for ref in refs), ())
+
+
+def _flags(record: PassRecord) -> dict[str, frozenset[Ref]]:
+    assert record.observation is not None
+    return {
+        name: getattr(record.observation, name)
+        for name in ('failed_only_observed', 'failed_unobserved_too', 'rerun_without_verdict', 'no_longer_observed')
+    }
+
+
+def _only(**flags: frozenset[Ref]) -> dict[str, frozenset[Ref]]:
+    names = ('failed_only_observed', 'failed_unobserved_too', 'rerun_without_verdict', 'no_longer_observed')
+    return {name: flags.get(name, frozenset()) for name in names}
+
+
+class TestRerun:
+    def test_a_test_that_fails_unobserved_too_is_flagged_so(
+        self, harness: _Harness, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        harness.legs.script = {'alpha': _Leg(rc=1, failures=(_ONE.test,))}
+        harness.rerun.respond = _fails_again
+
+        assert harness.run() == 0
+
+        [call] = harness.rerun.calls
+        assert call.refs == (_ONE,)
+        assert 0 < call.limit <= _MODULE_LIMIT_SECS
+        assert call.log_dir not in {leg.log_dir for leg in harness.legs.calls}
+        [record] = harness.records()
+        assert _flags(record) == _only(failed_unobserved_too=frozenset({_ONE}))
+        out = _out(capsys)
+        assert 'test_one' not in out
+        assert 'failed unobserved too: 1' in out
+
+    def test_a_test_that_passes_unobserved_is_flagged_as_failing_only_under_observation(self, harness: _Harness) -> None:
+        harness.legs.script = {'alpha': _Leg(rc=1, failures=(_ONE.test,))}
+        harness.rerun.respond = _passes
+        assert harness.run() == 0
+        [record] = harness.records()
+        assert _flags(record) == _only(failed_only_observed=frozenset({_ONE}))
+
+    def test_three_passes_in_a_row_take_the_test_out_of_the_observed_legs(
+        self, harness: _Harness, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv('PYTEST_ADDOPTS', '-p no:cacheprovider')
+        harness.legs.script = {'alpha': _Leg(rc=1, failures=(_ONE.test,))}
+        harness.rerun.respond = _passes
+        for day in range(3):
+            harness.clock.now = _START + timedelta(hours=_EVERY_HOURS * day)
+            assert harness.run() == 0
+            assert _flags(harness.records()[-1])['failed_only_observed'] == {_ONE}
+        assert len(harness.rerun.calls) == 3
+
+        for day in (3, 4):
+            harness.legs.script = {}
+            harness.legs.calls.clear()
+            harness.clock.now = _START + timedelta(hours=_EVERY_HOURS * day)
+            assert harness.run() == 0
+            alpha = next(call for call in harness.legs.calls if call.module == 'alpha')
+            options = shlex.split(alpha.env['PYTEST_ADDOPTS'])
+            assert options == ['-p', 'no:cacheprovider', f'--deselect={_ONE.test}']
+            beta = next(call for call in harness.legs.calls if call.module == 'beta')
+            assert beta.env.get('PYTEST_ADDOPTS') == '-p no:cacheprovider'
+            assert _flags(harness.records()[-1]) == _only(no_longer_observed=frozenset({_ONE}))
+        assert len(harness.rerun.calls) == 3
+
+    @pytest.mark.parametrize(
+        'respond',
+        [
+            lambda refs: RerunResult(tuple(_rerun_run(ref.module, ended=EndedBy.TIMEOUT) for ref in refs), ()),
+            lambda refs: RerunResult((), tuple(refs)),
+            lambda refs: RerunResult((), ()),
+        ],
+        ids=['session-did-not-complete', 'unrunnable', 'no-session'],
+    )
+    def test_a_rerun_without_a_verdict_flags_the_test_so(
+        self, harness: _Harness, respond: Callable[[Sequence[Ref]], RerunResult],
+    ) -> None:
+        harness.legs.script = {'alpha': _Leg(rc=1, failures=(_ONE.test,))}
+        harness.rerun.respond = respond
+        assert harness.run() == 0
+        [record] = harness.records()
+        assert _flags(record) == _only(rerun_without_verdict=frozenset({_ONE}))
+
+    def test_a_session_that_did_not_complete_is_never_rerun_whole(self, harness: _Harness) -> None:
+        named = Ref('beta', 'tests/test_b.py::test_two')
+        harness.legs.script = {'beta': _Leg(rc=-9, ended=EndedBy.TIMEOUT, failures=(named.test,))}
+        harness.rerun.respond = _fails_again
+        assert harness.run() == 0
+        assert harness.legs.modules.count('beta') == 1
+        [record] = harness.records()
+        assert ModulePass('beta', CpuTimes(1.0, 0.5), EndedBy.TIMEOUT, False) in record.modules
+        assert [call.refs for call in harness.rerun.calls] == [(named,)]
+
+    def test_a_pass_with_no_observed_failure_reruns_nothing(self, harness: _Harness) -> None:
+        assert harness.run() == 0
+        assert harness.rerun.calls == []
