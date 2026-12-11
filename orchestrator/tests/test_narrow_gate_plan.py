@@ -1,7 +1,7 @@
 """What the narrow merge gate runs: narrow_gate_plan's command set (task 5411)."""
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 import pytest
 from _serial_recovery_helpers import ORCH_SHAPED_PYPROJECT
@@ -13,9 +13,16 @@ from orchestrator.narrow_gate_class import (
     MergeGateResolution,
     MissReason,
 )
-from orchestrator.narrow_gate_plan import NarrowGateDecision, module_test_lister, narrow_gate_plan
+from orchestrator.narrow_gate_config import NarrowCommandSet, NarrowGlobalCommands
+from orchestrator.narrow_gate_plan import (
+    NarrowGateDecision,
+    global_form_module_config,
+    module_test_lister,
+    narrow_gate_plan,
+)
 from orchestrator.verify_artifact_consumers import BEHAVIOURAL_ARTIFACTS
-from orchestrator.verify_cmd import parse_config_command
+from orchestrator.verify_cmd import parse_config_command, render
+from orchestrator.verify_evidence import Leg
 from orchestrator.verify_plan import (
     PlannedRun,
     ScopeKind,
@@ -91,7 +98,35 @@ def _plan(
 ) -> VerifyPlan | None:
     return narrow_gate_plan(
         resolution, paths, modules, list_pkg_tests=_list_pkg_tests, worktree_reader=reader or _reader(),
+        global_commands=NarrowGlobalCommands(), workspace_crates={},
     )
+
+
+_CRATES = {'crates/a': 'crate-a', 'crates/b': 'crate-b'}
+_CHECK_DOCS = './scripts/check-docs.sh'
+_DOCS_SET = NarrowCommandSet(test_command=_CHECK_DOCS)
+_COMMENTS_SET = NarrowCommandSet(
+    test_command='cargo test --doc --workspace', lint_command='cargo clippy --workspace --all-targets -- -D warnings',
+)
+
+
+def _global_plan(
+    resolution: MergeGateResolution,
+    paths: Sequence[str],
+    *,
+    docs: NarrowCommandSet = _DOCS_SET,
+    comments: NarrowCommandSet = _COMMENTS_SET,
+    modules: Sequence[ModuleConfig] = (),
+    crates: Mapping[str, str] = _CRATES,
+) -> VerifyPlan | None:
+    return narrow_gate_plan(
+        resolution, paths, modules, list_pkg_tests=_list_pkg_tests, worktree_reader=_reader(),
+        global_commands=NarrowGlobalCommands(docs=docs, comments=comments), workspace_crates=crates,
+    )
+
+
+def _rendered(run: PlannedRun) -> str | None:
+    return None if run.cmd is None else render(run.cmd)
 
 
 def _run(plan: VerifyPlan | None, prefix: str, tool: str) -> PlannedRun:
@@ -200,6 +235,11 @@ class TestCommentsGate:
     def test_a_py_owned_by_no_module_has_no_narrow_plan(self) -> None:
         assert _plan(MergeGateResolution.COMMENTS, ['setup.py', *self._PY], [ORCH, SHARED]) is None
 
+    def test_a_comment_checked_path_in_a_language_the_module_form_cannot_check_has_no_narrow_plan(self) -> None:
+        paths = ['orchestrator/src/orchestrator/x.py', 'crates/a/src/lib.rs', 'docs/a.md']
+
+        assert _plan(MergeGateResolution.COMMENTS, paths, [ORCH, SHARED]) is None
+
 
 class TestPlanShape:
 
@@ -220,6 +260,101 @@ class TestPlanShape:
         for run in plan.runs:
             assert planned_run_leg(run) is not None, run.reason
             assert (run.scope_kind is ScopeKind.FILE_SCOPED) == bool(run.scoped_targets), run
+
+    @pytest.mark.parametrize('resolution', [MergeGateResolution.DOCS, MergeGateResolution.COMMENTS])
+    def test_every_global_form_run_keeps_its_leg_and_the_scoped_targets_invariant(
+        self, resolution: MergeGateResolution,
+    ) -> None:
+        plan = _global_plan(resolution, ['README.md', 'crates/a/src/lib.rs'])
+
+        assert plan is not None
+        assert len(plan.runs) == 3
+        for run in plan.runs:
+            assert planned_run_leg(run) is not None, run.reason
+            assert (run.scope_kind is ScopeKind.FILE_SCOPED) == bool(run.scoped_targets), run
+
+
+class TestGlobalForm:
+
+    def test_the_docs_gate_runs_the_docs_set_verbatim(self) -> None:
+        plan = _global_plan(MergeGateResolution.DOCS, ['README.md', 'docs/x.md'])
+
+        assert plan is not None
+        assert [run.module_prefix for run in plan.runs] == ['', '', '']
+        test = _run(plan, '', 'pytest')
+        assert (_rendered(test), test.scope_kind, test.scoped_targets) == (_CHECK_DOCS, ScopeKind.FULL_SUITE, ())
+        for tool, slot in (('lint', 'lint_command'), ('pyright', 'type_check_command')):
+            run = _run(plan, '', tool)
+            assert (run.cmd, run.scope_kind, run.scoped_targets) == (None, ScopeKind.SKIPPED, ())
+            assert slot in run.reason
+        assert [planned_run_leg(run) for run in plan.runs] == [Leg.TEST, Leg.LINT, Leg.TYPE]
+
+    def test_an_empty_docs_set_has_no_docs_plan(self) -> None:
+        assert _global_plan(MergeGateResolution.DOCS, ['README.md'], docs=NarrowCommandSet()) is None
+
+    def test_the_comments_gate_chains_the_docs_and_crate_scoped_comments_commands(self) -> None:
+        plan = _global_plan(MergeGateResolution.COMMENTS, ['crates/a/src/lib.rs', 'docs/x.md'])
+
+        test = _run(plan, '', 'pytest')
+        assert _rendered(test) == './scripts/check-docs.sh && cargo test --doc -p crate-a'
+        lint = _run(plan, '', 'lint')
+        assert _rendered(lint) == 'cargo clippy -p crate-a --all-targets -- -D warnings'
+        for run in (test, lint):
+            assert (run.scope_kind, run.scoped_targets) == (ScopeKind.FILE_SCOPED, ('crates/a/src/lib.rs',))
+        assert _run(plan, '', 'pyright').scope_kind is ScopeKind.SKIPPED
+
+    def test_a_comments_command_without_workspace_runs_verbatim(self) -> None:
+        comments = NarrowCommandSet(lint_command='./scripts/ptodo-check.sh')
+
+        plan = _global_plan(MergeGateResolution.COMMENTS, ['crates/a/src/lib.rs'], comments=comments)
+
+        lint = _run(plan, '', 'lint')
+        assert _rendered(lint) == './scripts/ptodo-check.sh'
+        assert (lint.scope_kind, lint.scoped_targets) == (ScopeKind.FULL_SUITE, ())
+
+    def test_a_comments_gate_slot_with_only_a_docs_command_runs_it_verbatim(self) -> None:
+        docs = NarrowCommandSet(test_command=_CHECK_DOCS, lint_command='./scripts/lint-docs.sh')
+        comments = NarrowCommandSet(test_command='cargo test --doc --workspace')
+
+        plan = _global_plan(MergeGateResolution.COMMENTS, ['crates/a/src/lib.rs'], docs=docs, comments=comments)
+
+        lint = _run(plan, '', 'lint')
+        assert (_rendered(lint), lint.scope_kind, lint.scoped_targets) == (
+            './scripts/lint-docs.sh', ScopeKind.FULL_SUITE, (),
+        )
+
+    def test_rs_files_under_two_crates_scope_to_both(self) -> None:
+        plan = _global_plan(MergeGateResolution.COMMENTS, ['crates/b/src/lib.rs', 'crates/a/src/lib.rs'])
+
+        lint = _run(plan, '', 'lint')
+        assert _rendered(lint) == 'cargo clippy -p crate-a -p crate-b --all-targets -- -D warnings'
+        assert lint.scoped_targets == ('crates/a/src/lib.rs', 'crates/b/src/lib.rs')
+
+    def test_an_rs_under_no_crate_has_no_narrow_plan(self) -> None:
+        assert _global_plan(MergeGateResolution.COMMENTS, ['crates/a/src/lib.rs', 'build.rs']) is None
+
+    def test_a_comment_checked_py_has_no_narrow_plan(self) -> None:
+        assert _global_plan(MergeGateResolution.COMMENTS, ['crates/a/src/lib.rs', 'scripts/x.py']) is None
+
+    def test_an_empty_comments_set_has_no_comments_plan(self) -> None:
+        assert _global_plan(MergeGateResolution.COMMENTS, ['crates/a/src/lib.rs'], comments=NarrowCommandSet()) is None
+
+    def test_a_registered_module_ignores_the_global_commands(self) -> None:
+        paths = ['README.md', 'orchestrator/src/orchestrator/a.py']
+
+        for resolution in (MergeGateResolution.DOCS, MergeGateResolution.COMMENTS):
+            assert _global_plan(resolution, paths, modules=[ORCH, SHARED]) == _plan(resolution, paths, [ORCH, SHARED])
+
+    def test_a_global_plan_executes_as_one_global_module_config(self) -> None:
+        plan = _global_plan(MergeGateResolution.COMMENTS, ['crates/a/src/lib.rs'])
+        assert plan is not None
+
+        assert global_form_module_config(plan) == ModuleConfig(
+            prefix='',
+            test_command='./scripts/check-docs.sh && cargo test --doc -p crate-a',
+            lint_command='cargo clippy -p crate-a --all-targets -- -D warnings',
+            type_check_command=None,
+        )
 
 
 class TestWholeTreeGuardFamily:

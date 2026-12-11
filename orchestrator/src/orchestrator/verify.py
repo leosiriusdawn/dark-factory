@@ -81,7 +81,11 @@ from orchestrator import (
     verify_outcome_store,
     verify_plan,
 )
-from orchestrator.cargo_scope import discover_workspace_crates, files_to_crates
+from orchestrator.cargo_scope import (
+    discover_workspace_crates,
+    files_to_crates,
+    read_workspace_crates,
+)
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 
 # The discriminator's VOCABULARY only (flake-ledger PRD task β). Deliberately
@@ -4821,11 +4825,18 @@ async def _narrow_gate_decision_over_delta(
     classification = await classify()
     if classification.miss is not None:
         return NarrowGateDecision.full(classification.miss, changed)
-    # The guard-family scan reads and parses thousands of test files: keep it off the event loop (INV-8).
+    # The guard-family scan reads and parses thousands of test files, and the crate map reads every
+    # member Cargo.toml: keep both off the event loop (INV-8). Only the global form's comments gate
+    # scopes to crates, so only it reads the map, uncached: a merge worktree is re-decided in place
+    # after a rebase, and a stale map would mis-scope clippy.
+    scopes_to_crates = not modules and classification.resolution is MergeGateResolution.COMMENTS
     plan = await asyncio.to_thread(
-        narrow_gate_plan.narrow_gate_plan,
-        classification.resolution, changed, modules,
-        list_pkg_tests=lister, worktree_reader=_worktree_reader(worktree, cache={}),
+        lambda: narrow_gate_plan.narrow_gate_plan(
+            classification.resolution, changed, modules,
+            list_pkg_tests=lister, worktree_reader=_worktree_reader(worktree, cache={}),
+            global_commands=config.narrow_merge_gate.global_commands,
+            workspace_crates=read_workspace_crates(worktree) if scopes_to_crates else {},
+        ),
     )
     if plan is None:
         return NarrowGateDecision.full(GateMiss(MissReason.EMPTY_COMMAND_SET), changed)
@@ -10756,12 +10767,17 @@ async def _run_narrow_gate(
 ) -> VerifyResult | None:
     """The verdict of *decision*'s narrow plan over *registry*; None when the full gate must run instead.
 
-    A full decision carries no plan. A plan the registry would run no command of is refused too:
-    a merge verdict never vouches for a tree nothing ran on (INV-1).
+    An empty *registry* runs the plan's global form as its one ModuleConfig. A full decision carries
+    no plan. A plan that would run no command is refused too: a merge verdict never vouches for a
+    tree nothing ran on (INV-1).
     """
     if decision is None or decision.plan is None:
         return None
-    scoped = _executed_module_configs_from_plan(registry, decision.plan)
+    scoped = (
+        _executed_module_configs_from_plan(registry, decision.plan)
+        if registry
+        else [narrow_gate_plan.global_form_module_config(decision.plan)]
+    )
     commands = sum(cmd is not None for mc in scoped for cmd in (mc.test_command, mc.lint_command, mc.type_check_command))
     if not commands:
         logger.warning('Verification mode: %s has no registered command to run; full gate', decision.resolution)
@@ -11025,6 +11041,18 @@ async def _run_scoped_verification_body(
     # branch returns, preventing concurrent per-module prune races and removing
     # the repetitive guard at every return site.
     try:
+        # A narrow ruling is explicit and evidence-checked, so it outranks the workspace override below.
+        narrowed = await _run_narrow_gate(
+            narrow_gate if role == 'merge' else None,
+            list(config.module_configs_or_empty.values()),
+            lambda plan, scoped: _execute(plan, scoped, _verify_planned(plan)),
+            lambda plan_dict: _persist_verify_plan(
+                plan_dict, worktree, attempt_id=attempt_id, task_id=task_id, archive_root=archive_root,
+                run_key=run_key,
+            ),
+        )
+        if narrowed is not None:
+            return narrowed
         # Train-member workspace override: bypass ALL scoping and run the
         # project-wide workspace command verbatim (config.test_command/…).
         # Cargo --workspace→-p rewrites only fire when task_files are passed,
@@ -11132,17 +11160,6 @@ async def _run_scoped_verification_body(
         # manifest is read from disk at most once per attempt instead of once
         # per (module, observability) consumer.
         _content_cache: dict[str, str | None] = {}
-        narrowed = await _run_narrow_gate(
-            narrow_gate if role == 'merge' else None,
-            list(config.module_configs_or_empty.values()),
-            lambda plan, scoped: _execute(plan, scoped, _verify_planned(plan)),
-            lambda plan_dict: _persist_verify_plan(
-                plan_dict, worktree, attempt_id=attempt_id, task_id=task_id, archive_root=archive_root,
-                run_key=run_key,
-            ),
-        )
-        if narrowed is not None:
-            return narrowed
         screen: verify_plan.TaskScreen | None = None
         if task_files:
             # Tasks 5296 and 7920: the task-role module set is widened by the

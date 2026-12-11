@@ -1,5 +1,6 @@
 """Tests for cargo_scope.py — workspace-crate discovery and file→crate mapping."""
 
+import logging
 from pathlib import Path
 
 import pytest
@@ -8,6 +9,7 @@ from orchestrator.cargo_scope import (
     _clear_cache,
     discover_workspace_crates,
     files_to_crates,
+    read_workspace_crates,
 )
 
 
@@ -136,3 +138,18 @@ class TestFilesToCrates:
             crates,
         )
         assert result == ['reify-eval']
+
+
+class TestReadWorkspaceCrates:
+    def test_an_unparseable_root_cargo_toml_reads_as_no_crates_and_warns(
+        self, tmp_path, caplog,
+    ):
+        root_toml = tmp_path / 'Cargo.toml'
+        root_toml.write_text('[workspace\nmembers = [\n')
+        with caplog.at_level(logging.WARNING, logger='orchestrator.cargo_scope'):
+            assert read_workspace_crates(tmp_path) == {}
+        assert any(
+            record.levelno >= logging.WARNING
+            and str(root_toml.resolve()) in record.getMessage()
+            for record in caplog.records
+        )

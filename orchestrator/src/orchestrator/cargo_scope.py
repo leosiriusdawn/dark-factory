@@ -28,37 +28,43 @@ _WORKSPACE_CACHE: dict[Path, dict[str, str]] = {}
 
 
 def discover_workspace_crates(project_root: Path) -> dict[str, str]:
-    """Return ``{crate_dir_rel_to_root: crate_name}`` for *project_root*.
+    """:func:`read_workspace_crates` for *project_root*, cached per resolved path.
+
+    Call :func:`_clear_cache` from tests to force rediscovery.
+    """
+    project_root = project_root.resolve()
+    cached = _WORKSPACE_CACHE.get(project_root)
+    if cached is not None:
+        return cached
+    crates = read_workspace_crates(project_root)
+    _WORKSPACE_CACHE[project_root] = crates
+    return crates
+
+
+def read_workspace_crates(project_root: Path) -> dict[str, str]:
+    """Return ``{crate_dir_rel_to_root: crate_name}`` for *project_root*, read from disk now.
 
     Parses ``<project_root>/Cargo.toml`` for ``[workspace].members``,
     resolves each glob against the filesystem, and reads ``[package].name``
     from each member crate's own ``Cargo.toml``.
 
     Returns an empty dict when the root has no Cargo.toml, no ``[workspace]``
-    section, or when parsing fails.  Results are cached per *project_root*;
-    call :func:`_clear_cache` from tests to force rediscovery.
+    section, or when parsing fails.
     """
     project_root = project_root.resolve()
-    cached = _WORKSPACE_CACHE.get(project_root)
-    if cached is not None:
-        return cached
-
     root_toml = project_root / 'Cargo.toml'
     if not root_toml.exists():
-        _WORKSPACE_CACHE[project_root] = {}
         return {}
 
     try:
         with open(root_toml, 'rb') as f:
             root = tomllib.load(f)
     except Exception as e:
-        logger.debug('cargo_scope: failed to parse %s: %s', root_toml, e)
-        _WORKSPACE_CACHE[project_root] = {}
+        logger.warning('cargo_scope: failed to parse %s: %s', root_toml, e)
         return {}
 
     members = root.get('workspace', {}).get('members', [])
     if not isinstance(members, list) or not members:
-        _WORKSPACE_CACHE[project_root] = {}
         return {}
 
     crates: dict[str, str] = {}
@@ -87,7 +93,6 @@ def discover_workspace_crates(project_root: Path) -> dict[str, str]:
                 continue
             crates[str(rel)] = name
 
-    _WORKSPACE_CACHE[project_root] = crates
     return crates
 
 
