@@ -73,13 +73,18 @@ def reap(child: subprocess.Popen[str], *, budget: float = REAP_BUDGET_S) -> int:
 
 
 def finish(child: subprocess.Popen[str], *, budget: float = REAP_BUDGET_S) -> str:
-    """Close the child's stdin, kill it if still running, reap it and return its remaining stdout."""
+    """Close the child's stdin, kill it if still running, reap it and return its remaining stdout.
+
+    Idempotent: a second call returns ''.
+    """
     if child.stdin is not None:
         child.stdin.close()
     if child.returncode is None and not exited_unreaped(child.pid):
         child.kill()
     reap(child, budget=budget)
     assert child.stdout is not None
+    if child.stdout.closed:
+        return ''
     rest = child.stdout.read()
     child.stdout.close()
     return rest
