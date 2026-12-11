@@ -235,7 +235,7 @@ class TestPrepareWritesOnlyTheCache:
 
         [failed] = [row for row in report.rows if row.failure is not None]
         assert failed.container == 'task_curator_beta'
-        assert str(tmp_path / 'beta') in failed.failure
+        assert str(tmp_path / 'beta') in (failed.failure or '')
         assert not tasks_db(tmp_path / 'beta').exists()
         assert report.clean is False
         assert len([row for row in report.rows if row.failure is None]) == 4

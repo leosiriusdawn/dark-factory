@@ -23,7 +23,6 @@ from fused_memory.embedder.scope import EmbedderScope
 from fused_memory.embedder.width import ContainerFamily
 from fused_memory.embedder.width_probes import is_vector_dimension_mismatch
 from fused_memory.maintenance.reembed.context import EngineStores, read_scope
-from fused_memory.maintenance.reembed.derivation import mem0_payload_text
 from fused_memory.maintenance.reembed.graph_vectors import (
     DEFAULT_PAGING,
     GRAPH_VECTOR_PROPERTIES,
@@ -32,9 +31,9 @@ from fused_memory.maintenance.reembed.graph_vectors import (
     GraphVectorProperty,
 )
 from fused_memory.maintenance.reembed.profiles import ResolvedRegistry
+from fused_memory.maintenance.reembed.readers import read_mem0_texts
 
 _OP = 'reembed.census'
-_SCROLL_PAGE = 1000
 
 
 class CollectionShapeUnsupported(RuntimeError):
@@ -135,15 +134,7 @@ async def _qdrant_row(qdrant: AsyncQdrantClient, family: ContainerFamily, name: 
 
 async def _mem0_row(qdrant: AsyncQdrantClient, name: str) -> CensusRow:
     row = await _qdrant_row(qdrant, ContainerFamily.QDRANT_MEM0, name)
-    textless = 0
-    offset: Any = None
-    while True:
-        points, offset = await qdrant.scroll(
-            name, limit=_SCROLL_PAGE, offset=offset, with_payload=['data'], with_vectors=False,
-        )
-        textless += sum(mem0_payload_text(point.payload) is None for point in points)
-        if offset is None:
-            break
+    textless = sum(record.text is None for record in await read_mem0_texts(qdrant, name))
     return CensusRow(row.family, row.container, None, row.widths, row.count, textless=textless)
 
 
