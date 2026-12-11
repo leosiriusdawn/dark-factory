@@ -3,7 +3,8 @@
 import contextlib
 from collections.abc import Mapping, Sequence
 from enum import StrEnum
-from typing import Any, TypedDict
+from types import MappingProxyType
+from typing import Annotated, Any, TypedDict
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -182,6 +183,11 @@ class AddMemoryResponse(BaseModel):
     # Stores whose leg hit a transient provider error and is durably queued for
     # server-side retry; disjoint from stores_written, ids assigned when it lands.
     stores_pending_retry: list[SourceStore] = Field(default_factory=list)
+    # A failed leg's error text keyed by store, each entry non-empty; disjoint
+    # from the three lists above, so a leg queued for retry is never an error.
+    store_errors: dict[SourceStore, Annotated[str, Field(min_length=1)]] = Field(
+        default_factory=dict
+    )
     category: MemoryCategory | None = None
     message: str = ''
     # Set when category was not supplied and the classifier returned a default
@@ -190,17 +196,18 @@ class AddMemoryResponse(BaseModel):
 
     @model_validator(mode='after')
     def _each_store_has_one_outcome(self) -> 'AddMemoryResponse':
-        """A store is reported in at most one of the written / queued / pending-retry lists."""
-        outcome_lists = {
+        """A store is reported in at most one outcome: written, queued, pending retry or errored."""
+        outcomes = {
             'stores_written': self.stores_written,
             'stores_queued': self.stores_queued,
             'stores_pending_retry': self.stores_pending_retry,
+            'store_errors': self.store_errors,
         }
         for store in SourceStore:
-            reported_in = [name for name, stores in outcome_lists.items() if store in stores]
+            reported_in = [name for name, stores in outcomes.items() if store in stores]
             if len(reported_in) > 1:
                 raise ValueError(
-                    f'store {store.value!r} is reported in more than one outcome list: '
+                    f'store {store.value!r} is reported in more than one outcome: '
                     f'{", ".join(reported_in)}'
                 )
         return self
@@ -215,22 +222,19 @@ class AddMemoryResponse(BaseModel):
         return Mem0WriteState.NOT_LANDED
 
 
+_NO_STORE_ERRORS: Mapping[SourceStore, str] = MappingProxyType({})
+
+
 def render_add_memory_message(
     *,
     stores_written: Sequence[SourceStore],
     stores_queued: Sequence[SourceStore] = (),
     stores_pending_retry: Sequence[SourceStore] = (),
-    graphiti_error: str | None = None,
-    mem0_error: str | None = None,
-    mem0_empty_result: str | None = None,
+    store_errors: Mapping[SourceStore, str] = _NO_STORE_ERRORS,
     mem0_pending_retry: str | None = None,
     classification_fallback: ClassificationFallback | None = None,
 ) -> str:
-    """The one renderer of add_memory's ``message``; no code should parse its output.
-
-    Each failed store's error text is carried verbatim until task 9839 moves
-    its source to ``AddMemoryResponse.store_errors``.
-    """
+    """The one renderer of add_memory's ``message`` from the reply's fields, ``store_errors`` included; no code should parse its output."""
     outcomes = [
         (label, stores)
         for label, stores in (
@@ -246,12 +250,9 @@ def render_add_memory_message(
         )
     else:
         msg = 'Memory not written to any store'
-    if graphiti_error:
-        msg += f' [graphiti_error: {graphiti_error}]'
-    if mem0_error:
-        msg += f' [mem0_error: {mem0_error}]'
-    if mem0_empty_result:
-        msg += f' [{mem0_empty_result}]'
+    for store in SourceStore:
+        if store in store_errors:
+            msg += f' [{store.value}_error: {store_errors[store]}]'
     if mem0_pending_retry:
         msg += f' [mem0_pending_retry: {mem0_pending_retry}]'
     if classification_fallback is not None:

@@ -78,6 +78,45 @@ class TestStoresQueued:
         assert second in text
 
 
+class TestStoreErrors:
+    def test_no_store_errored_by_default(self) -> None:
+        assert AddMemoryResponse().store_errors == {}
+
+    def test_the_map_reaches_the_wire_keyed_by_store_value(self) -> None:
+        response = AddMemoryResponse(store_errors={SourceStore.mem0: 'qdrant down'})
+        assert response.model_dump(mode='json')['store_errors'] == {'mem0': 'qdrant down'}
+        assert response.model_dump()['store_errors'] == {'mem0': 'qdrant down'}
+
+    @pytest.mark.parametrize(
+        'outcome_list', ['stores_written', 'stores_queued', 'stores_pending_retry']
+    )
+    def test_an_errored_store_reported_in_a_list_is_rejected(self, outcome_list) -> None:
+        with pytest.raises(pydantic.ValidationError) as excinfo:
+            AddMemoryResponse.model_validate(
+                {'store_errors': {'graphiti': 'boom'}, outcome_list: ['graphiti']}
+            )
+        text = str(excinfo.value)
+        assert 'graphiti' in text
+        assert 'store_errors' in text
+        assert outcome_list in text
+
+    def test_an_empty_error_text_is_rejected_naming_the_store(self) -> None:
+        with pytest.raises(pydantic.ValidationError) as excinfo:
+            AddMemoryResponse.model_validate({'store_errors': {'mem0': ''}})
+        text = str(excinfo.value)
+        assert 'store_errors' in text
+        assert 'mem0' in text
+
+    def test_one_stores_error_beside_another_stores_landed_write(self) -> None:
+        response = AddMemoryResponse(
+            memory_ids=['m1'],
+            stores_written=[SourceStore.mem0],
+            store_errors={SourceStore.graphiti: 'RuntimeError: queue down'},
+        )
+        assert response.store_errors == {SourceStore.graphiti: 'RuntimeError: queue down'}
+        assert response.mem0_write_state is Mem0WriteState.LANDED
+
+
 class TestRenderAddMemoryMessage:
     def test_a_mem0_only_write(self) -> None:
         assert (
@@ -113,7 +152,9 @@ class TestRenderAddMemoryMessage:
 
     def test_nothing_landed(self) -> None:
         assert (
-            render_add_memory_message(stores_written=[], mem0_error='qdrant down')
+            render_add_memory_message(
+                stores_written=[], store_errors={SourceStore.mem0: 'qdrant down'}
+            )
             == 'Memory not written to any store [mem0_error: qdrant down]'
         )
 
@@ -121,28 +162,27 @@ class TestRenderAddMemoryMessage:
         assert (
             render_add_memory_message(
                 stores_written=[],
-                graphiti_error='G',
-                mem0_error='M',
-                mem0_empty_result='empty_result: E',
+                store_errors={SourceStore.mem0: 'M', SourceStore.graphiti: 'G'},
                 mem0_pending_retry='P',
                 classification_fallback=ClassificationFallback.llm_error,
             )
             == 'Memory not written to any store'
             ' [graphiti_error: G]'
             ' [mem0_error: M]'
-            ' [empty_result: E]'
             ' [mem0_pending_retry: P]'
             ' [classification_fallback: llm_error]'
         )
 
 
 class TestTheMessageKeepsEachFailedStoresErrorText:
-    def test_both_legs_failed(self) -> None:
+    def test_both_legs_failed_render_in_store_order(self) -> None:
         assert (
             render_add_memory_message(
                 stores_written=[],
-                graphiti_error='RuntimeError: queue down',
-                mem0_error='qdrant down',
+                store_errors={
+                    SourceStore.mem0: 'qdrant down',
+                    SourceStore.graphiti: 'RuntimeError: queue down',
+                },
             )
             == 'Memory not written to any store'
             ' [graphiti_error: RuntimeError: queue down] [mem0_error: qdrant down]'
@@ -152,7 +192,7 @@ class TestTheMessageKeepsEachFailedStoresErrorText:
         assert (
             render_add_memory_message(
                 stores_written=[SourceStore.mem0],
-                graphiti_error='RuntimeError: queue down',
+                store_errors={SourceStore.graphiti: 'RuntimeError: queue down'},
             )
             == "Memory written to ['mem0'] [graphiti_error: RuntimeError: queue down]"
         )
@@ -162,7 +202,10 @@ class TestTheMessageKeepsEachFailedStoresErrorText:
             render_add_memory_message(
                 stores_written=[],
                 stores_queued=[SourceStore.graphiti],
-                mem0_empty_result='empty_result: mem0 add returned zero memory_ids',
+                store_errors={
+                    SourceStore.mem0: 'empty_result: mem0 add returned zero memory_ids'
+                },
             )
-            == "Memory queued for ['graphiti'] [empty_result: mem0 add returned zero memory_ids]"
+            == "Memory queued for ['graphiti']"
+            ' [mem0_error: empty_result: mem0 add returned zero memory_ids]'
         )

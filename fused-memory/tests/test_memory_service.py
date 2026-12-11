@@ -334,7 +334,7 @@ class TestAddMemory:
         """success must be False when the only targeted store's direct call fails.
 
         For a Mem0-only write (preferences_and_norms), if mem0.add raises,
-        _graphiti_error is None and _mem0_error is set.
+        store_errors holds only the mem0 entry.
         """
         mock_journal = MagicMock()
         mock_journal.log_write_op = AsyncMock()
@@ -526,7 +526,7 @@ class TestAddMemory:
         (
             'backend_mock_kwargs',
             'expected_stores',
-            'expected_message_notes',
+            'expected_store_errors',
             'expected_journal_error',
         ),
         [
@@ -540,16 +540,23 @@ class TestAddMemory:
             pytest.param(
                 {'side_effect': RuntimeError('qdrant down')},
                 [],
-                {'mem0_error': 'qdrant down'},
+                {SourceStore.mem0: 'qdrant down'},
                 'qdrant down',
                 id='raised',
             ),
             pytest.param(
                 {'return_value': {'results': []}},
                 [],
-                {'mem0_empty_result': 'empty_result: mem0 add returned zero memory_ids'},
+                {SourceStore.mem0: 'empty_result: mem0 add returned zero memory_ids'},
                 'empty_result: mem0 add returned zero memory_ids',
                 id='zero_ids',
+            ),
+            pytest.param(
+                {'side_effect': RuntimeError()},
+                [],
+                {SourceStore.mem0: 'RuntimeError'},
+                'RuntimeError',
+                id='raised_without_message',
             ),
         ],
     )
@@ -558,7 +565,7 @@ class TestAddMemory:
         service,
         backend_mock_kwargs,
         expected_stores,
-        expected_message_notes,
+        expected_store_errors,
         expected_journal_error,
     ):
         """add_memory says mem0 was written — in the response, the journal and
@@ -581,10 +588,21 @@ class TestAddMemory:
         assert journal_kwargs['result_summary']['stores_queued'] == []
         assert journal_kwargs['success'] is (expected_journal_error is None)
         assert journal_kwargs['error'] == expected_journal_error
+        assert result.store_errors == expected_store_errors
+        for store in expected_store_errors:
+            assert store not in result.stores_written
+            assert store not in result.stores_queued
+            assert store not in result.stores_pending_retry
+        assert journal_kwargs['result_summary']['store_errors'] == {
+            s.value: t for s, t in expected_store_errors.items()
+        }
+        assert mock_journal.resolve_mem0_intent.await_args.kwargs.get(
+            'reason'
+        ) == expected_store_errors.get(SourceStore.mem0)
         assert result.message == render_add_memory_message(
-            stores_written=expected_stores, **expected_message_notes
+            stores_written=expected_stores, store_errors=expected_store_errors
         )
-        for error_text in expected_message_notes.values():
+        for error_text in expected_store_errors.values():
             assert error_text in result.message
 
     @pytest.mark.asyncio
@@ -613,10 +631,15 @@ class TestAddMemory:
         assert journal_kwargs['result_summary']['stores_queued'] == ['graphiti']
         assert journal_kwargs['success'] is False
         assert journal_kwargs['error'] == 'empty_result: mem0 add returned zero memory_ids'
+        assert result.store_errors == {
+            SourceStore.mem0: 'empty_result: mem0 add returned zero memory_ids'
+        }
         assert result.message == render_add_memory_message(
             stores_written=[],
             stores_queued=[SourceStore.graphiti],
-            mem0_empty_result='empty_result: mem0 add returned zero memory_ids',
+            store_errors={
+                SourceStore.mem0: 'empty_result: mem0 add returned zero memory_ids'
+            },
         )
         assert 'empty_result: mem0 add returned zero memory_ids' in result.message
 
@@ -635,13 +658,19 @@ class TestAddMemory:
         assert SourceStore.graphiti not in result.stores_written
         assert SourceStore.graphiti not in result.stores_queued
         assert SourceStore.graphiti not in result.stores_pending_retry
+        assert result.store_errors == {SourceStore.graphiti: 'RuntimeError: queue down'}
         assert '[graphiti_error: RuntimeError: queue down]' in result.message
-        assert mock_journal.log_write_op.call_args[1]['success'] is False
+        journal_kwargs = mock_journal.log_write_op.call_args[1]
+        assert journal_kwargs['success'] is False
+        assert journal_kwargs['result_summary']['store_errors'] == {
+            'graphiti': 'RuntimeError: queue down'
+        }
 
     @pytest.mark.asyncio
     async def test_a_dual_write_whose_both_legs_fail_keeps_both_error_texts(self, service):
         service.durable_queue.enqueue = AsyncMock(side_effect=RuntimeError('queue down'))
         injected_backends(service).mem0.add = AsyncMock(side_effect=RuntimeError('qdrant down'))
+        mock_journal = service.write_journal
 
         result = await service.add_memory(
             content='We decided to use PostgreSQL for its JSON support',
@@ -654,8 +683,18 @@ class TestAddMemory:
         assert result.stores_written == []
         assert result.stores_queued == []
         assert result.stores_pending_retry == []
+        assert result.store_errors == {
+            SourceStore.graphiti: 'RuntimeError: queue down',
+            SourceStore.mem0: 'qdrant down',
+        }
         assert '[graphiti_error: RuntimeError: queue down]' in result.message
         assert '[mem0_error: qdrant down]' in result.message
+        journal_kwargs = mock_journal.log_write_op.call_args[1]
+        assert journal_kwargs['error'] == 'RuntimeError: queue down'
+        assert journal_kwargs['result_summary']['store_errors'] == {
+            'graphiti': 'RuntimeError: queue down',
+            'mem0': 'qdrant down',
+        }
 
 
 class TestAddSystemRecord:
@@ -863,7 +902,7 @@ class TestAddSystemRecord:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ('backend_mock_kwargs', 'expected_stores', 'expected_message_notes'),
+        ('backend_mock_kwargs', 'expected_stores', 'expected_store_errors'),
         [
             pytest.param(
                 {'return_value': {'results': [{'id': 'sys-1'}]}},
@@ -874,23 +913,29 @@ class TestAddSystemRecord:
             pytest.param(
                 {'side_effect': RuntimeError('qdrant down')},
                 [],
-                {'mem0_error': 'qdrant down'},
+                {SourceStore.mem0: 'qdrant down'},
                 id='raised',
             ),
             pytest.param(
                 {'return_value': {'results': []}},
                 [],
                 {
-                    'mem0_empty_result': (
+                    SourceStore.mem0: (
                         'empty_result: mem0 add_system_record returned zero memory_ids'
                     ),
                 },
                 id='zero_ids',
             ),
+            pytest.param(
+                {'side_effect': RuntimeError()},
+                [],
+                {SourceStore.mem0: 'RuntimeError'},
+                id='raised_without_message',
+            ),
         ],
     )
     async def test_stores_written_and_journal_stores_reflect_mem0_outcome(
-        self, service, backend_mock_kwargs, expected_stores, expected_message_notes,
+        self, service, backend_mock_kwargs, expected_stores, expected_store_errors,
     ):
         """On the guaranteed-persistence system-write path, the response's
         stores_written and the journal's stores say mem0 only when Mem0
@@ -912,10 +957,16 @@ class TestAddSystemRecord:
         assert result.stores_written == expected_stores
         journal_kwargs = mock_journal.log_write_op.call_args[1]
         assert journal_kwargs['result_summary']['stores'] == expected_store_values
+        assert journal_kwargs['success'] is (SourceStore.mem0 not in expected_store_errors)
+        assert journal_kwargs['error'] == expected_store_errors.get(SourceStore.mem0)
+        assert result.store_errors == expected_store_errors
+        assert journal_kwargs['result_summary']['store_errors'] == {
+            s.value: t for s, t in expected_store_errors.items()
+        }
         assert result.message == render_add_memory_message(
-            stores_written=expected_stores, **expected_message_notes
+            stores_written=expected_stores, store_errors=expected_store_errors
         )
-        for error_text in expected_message_notes.values():
+        for error_text in expected_store_errors.values():
             assert error_text in result.message
 
     # -- Amendment (task 2620 review): same task_id normalization as add_memory --
