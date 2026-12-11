@@ -352,6 +352,38 @@ class TestSettle:
         assert settled == [cell.cell_id]
         assert cell.reference_kind is ReferenceKind.L0_DISMISSED
 
+    async def test_a_production_park_settles_escalated(self, rig):
+        l0 = rig.file_l0()
+        await rig.handle(l0)
+        rig.queue.park(l0.id, 'needs a human ruling', resolved_by='steward')
+
+        settled = await rig.coord.coordinator.settle_observed()
+
+        cell = rig.cell_of(l0)
+        assert settled == [cell.cell_id]
+        assert cell.state is _S.SETTLED
+        assert cell.reference_kind is ReferenceKind.L0_ESCALATED
+        events = [event['data'] for event in rig.coord.events_of(EventType.shadow_cell_settled)]
+        assert [(data['cell_id'], data['reference_kind']) for data in events] == [
+            (cell.cell_id, 'l0_escalated'),
+        ]
+
+    async def test_a_park_while_the_cell_runs_settles_escalated_when_the_run_ends(self, rig):
+        l0 = rig.file_l0()
+        rig.agent.block = asyncio.Event()
+        rig.coord.coordinator.notify_steward_l0(rig.l0(l0, production_mode='fresh_per_l0'))
+        await wait_responsive(rig.agent.started.wait(), label='the shadow steward agent to start')
+
+        rig.queue.park(l0.id, 'needs a human ruling', resolved_by='steward')
+        rig.coord.coordinator.notify_steward_ended(LINEAGE_ID)
+
+        rig.agent.block.set()
+        await rig.coord.coordinator.join()
+
+        cell = rig.cell_of(l0)
+        assert cell.state is _S.SETTLED
+        assert cell.reference_kind is ReferenceKind.L0_ESCALATED
+
     async def test_a_landing_never_settles_a_steward_cell(self, rig):
         l0 = rig.file_l0()
         await rig.handle(l0)

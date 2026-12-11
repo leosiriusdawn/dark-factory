@@ -15,12 +15,14 @@ from typing import Any, get_args
 
 import pytest
 from escalation.action_effects import ACTION_EFFECTS
+from escalation.queue import Escalation, EscalationQueue
 from shared.task_statuses import TaskStatus
 
 from orchestrator.evals.metrics import RoleUnderTest
 from orchestrator.evals.results import ResultLoadError
 from orchestrator.shadow_eval import candidate_has_credentials, cost_basis_of, shape_admits
 from orchestrator.shadow_steward import (
+    ProductionL0Record,
     RecordedCall,
     StewardCellResult,
     StewardConclusions,
@@ -56,11 +58,14 @@ _OUTCOME_VERDICTS: list[tuple[StewardOutcome, ReferenceKind | None]] = [
     (StewardTerminalDecision(new_status=TaskStatus.DONE), None),
 ]
 
-_RECORD_VERDICTS: list[tuple[str | None, ReferenceKind | None]] = [
-    ('resolved', _RK.L0_RESOLVED),
-    ('dismissed', _RK.L0_DISMISSED),
-    ('pending', None),
+_RECORD_VERDICTS: list[tuple[ProductionL0Record | None, ReferenceKind | None]] = [
+    (ProductionL0Record('resolved', 0), _RK.L0_RESOLVED),
+    (ProductionL0Record('dismissed', 0), _RK.L0_DISMISSED),
+    (ProductionL0Record('pending', 0), None),
     (None, None),
+    (ProductionL0Record('pending', 2), _RK.L0_ESCALATED),
+    (ProductionL0Record('resolved', 2), _RK.L0_ESCALATED),
+    (ProductionL0Record('dismissed', 2), _RK.L0_ESCALATED),
 ]
 
 
@@ -74,18 +79,36 @@ class TestProductionReference:
         [(o, k) for o, k in _OUTCOME_VERDICTS if k is not None],
         ids=repr,
     )
-    @pytest.mark.parametrize('status', ['resolved', 'dismissed', 'pending', None])
-    def test_an_outcome_that_says_enough_decides_whatever_the_record(self, outcome, kind, status):
-        assert production_reference(outcome, status) is kind
+    @pytest.mark.parametrize('record', [record for record, _ in _RECORD_VERDICTS], ids=repr)
+    def test_an_outcome_that_says_enough_decides_whatever_the_record(self, outcome, kind, record):
+        assert production_reference(outcome, record) is kind
 
     @pytest.mark.parametrize(
         'outcome',
         [o for o, k in _OUTCOME_VERDICTS if k is None] + [None],
         ids=repr,
     )
-    @pytest.mark.parametrize(('status', 'kind'), _RECORD_VERDICTS)
-    def test_otherwise_the_record_status_decides(self, outcome, status, kind):
-        assert production_reference(outcome, status) is kind
+    @pytest.mark.parametrize(('record', 'kind'), _RECORD_VERDICTS, ids=repr)
+    def test_otherwise_the_record_decides(self, outcome, record, kind):
+        assert production_reference(outcome, record) is kind
+
+    def test_the_view_reads_a_record_production_parked(self, tmp_path):
+        queue = EscalationQueue(tmp_path / 'escalations')
+        escalation = Escalation(
+            id=queue.make_id('42'),
+            task_id='42',
+            agent_role='implementer',
+            severity='blocking',
+            category='design_concern',
+            summary='the implementer needs a ruling',
+        )
+        queue.submit(escalation)
+
+        queue.park(escalation.id, 'needs a human ruling', resolved_by='steward')
+
+        parked = queue.get(escalation.id)
+        assert parked is not None
+        assert ProductionL0Record.of(parked) == ProductionL0Record('pending', 2)
 
 
 def _call(tool: str, **arguments: Any) -> RecordedCall:
