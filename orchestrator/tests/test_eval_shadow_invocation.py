@@ -12,6 +12,7 @@ and the null memory sentinel are inherited from ``EVAL_PROFILE``, never re-set.
 from __future__ import annotations
 
 import json
+import subprocess
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,13 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
+import yaml
+from _campaign_gate_helpers import eval_base_config
+from _eval_diff_repo import repo_with_commit
+from _eval_workflow_cell import executor_task, stub_workflow_cell
+from _terminal_report_doubles import ended
 
+from orchestrator import verify as verify_module
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.config import (
     OrchestratorConfig,
@@ -28,6 +35,7 @@ from orchestrator.config import (
     RuleSet,
     SandboxConfig,
     diff_config,
+    load_config,
 )
 from orchestrator.evals import runner
 from orchestrator.evals.architect_eval import ArchitectEvalDeps, open_eval_artifacts
@@ -35,7 +43,7 @@ from orchestrator.evals.configs import EVAL_CONFIGS, EvalConfig
 from orchestrator.evals.fixture_gate import fixture_task_gate
 from orchestrator.evals.live_fixture import build_live_fixture
 from orchestrator.evals.metrics import DECLINE_READERS, EndpointKind, RoleUnderTest
-from orchestrator.evals.results import ResultStore
+from orchestrator.evals.results import EvalResult, ResultStore
 from orchestrator.evals.runner import (
     CellProfile,
     build_eval_orch_config,
@@ -44,6 +52,7 @@ from orchestrator.evals.runner import (
 )
 from orchestrator.evals.shadow_invocation import (
     SHADOW_PROFILE,
+    ScopedFinalGate,
     build_shadow_orch_config,
     run_shadow_architect_eval,
     run_shadow_end_to_end,
@@ -57,7 +66,10 @@ from orchestrator.routing import (
     RoutingDecision,
     resolve_route,
 )
-from orchestrator.verify import run_scoped_verification
+from orchestrator.verify import VerifyResult, run_scoped_verification
+from orchestrator.workflow import WorkflowMetrics, WorkflowOutcome
+
+_REAL_COLLECT_METRICS = runner.collect_metrics
 
 _IMPL = EvalConfig('probe', 'claude', 'sonnet', 'high')
 _SANDBOXED = SandboxConfig(enabled=True, backend='landlock')
@@ -653,3 +665,160 @@ async def test_run_shadow_architect_eval_asks_the_architect_for_a_shadow_fixture
     assert invoke.await_args is not None
     assert invoke.await_args.kwargs['model'] == 'opus'
 
+
+
+_SHARED_FILE = 'shared/src/shared/x.py'
+_SHARED_SIBLING = 'shared/src/shared/z.py'
+_ORCH_FILE = 'orchestrator/src/orchestrator/y.py'
+
+
+class _RecordingVerify:
+    """A TaskVerifyPort that records each call and passes."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    async def __call__(self, worktree, config, module_configs, task_files=None, **kwargs) -> VerifyResult:
+        self.calls.append({
+            'worktree': worktree, 'config': config, 'module_configs': module_configs,
+            'task_files': task_files, **kwargs,
+        })
+        return _PASSED
+
+
+_PASSED = VerifyResult(passed=True, test_output='', lint_output='', type_output='', summary='')
+
+
+def _config_with_modules(project_root: Path, *prefixes: str) -> OrchestratorConfig:
+    for prefix in prefixes:
+        (project_root / prefix).mkdir(parents=True, exist_ok=True)
+        (project_root / prefix / 'orchestrator.yaml').write_text(f'test_command: test-{prefix}\n')
+    path = project_root / 'dark-factory-orchestrator.yaml'
+    path.write_text(yaml.safe_dump({'project_root': str(project_root)}))
+    return load_config(path)
+
+
+def _head_tree(repo: Path) -> str:
+    return subprocess.run(
+        ['git', 'rev-parse', 'HEAD^{tree}'], cwd=repo, check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+@pytest.mark.asyncio
+async def test_the_scoped_final_gate_verifies_the_modules_the_diff_touches(tmp_path: Path) -> None:
+    changed = [_ORCH_FILE, _SHARED_FILE, _SHARED_SIBLING]
+    repo, base = repo_with_commit(tmp_path / 'repo', dict.fromkeys(changed, 'x = 1\n'))
+    config = _config_with_modules(tmp_path / 'proj', 'shared', 'orchestrator')
+    verify = _RecordingVerify()
+
+    result = await ScopedFinalGate(verify=verify)(
+        repo, config, base_commit=base, task_id='shadow_1_a', attempt_id=3,
+    )
+
+    [call] = verify.calls
+    resolved = {mc.prefix for f in changed if (mc := config.for_module(f)) is not None}
+    assert sorted(mc.prefix for mc in call['module_configs']) == sorted(resolved) == [
+        'orchestrator', 'shared',
+    ]
+    assert sorted(call['task_files']) == sorted(changed)
+    assert (call['worktree'], call['config'], call['role']) == (repo, config, 'task')
+    assert (call['task_id'], call['attempt_id']) == ('shadow_1_a', 3)
+    assert call['archive_root'] == config.project_root / 'data' / 'verify-logs'
+    assert result is _PASSED
+
+
+def test_the_shadow_profile_final_gate_is_productions_scoped_verify() -> None:
+    gate = SHADOW_PROFILE.final_gate
+
+    assert isinstance(gate, ScopedFinalGate)
+    assert gate.verify is run_scoped_verification
+
+
+class _RecordingFinalGate:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    async def __call__(self, worktree, config, *, base_commit, task_id, attempt_id) -> VerifyResult:
+        self.calls.append({
+            'worktree': worktree, 'base_commit': base_commit, 'task_id': task_id,
+            'attempt_id': attempt_id,
+        })
+        return _PASSED
+
+
+def _finished_workflow() -> MagicMock:
+    workflow = MagicMock()
+
+    async def run():
+        return ended(WorkflowOutcome.DONE)
+
+    workflow.run = run
+    workflow.metrics = WorkflowMetrics()
+    workflow.artifacts.read_plan.return_value = {'steps': []}
+    workflow.artifacts.aggregate_reviews.return_value = None
+    return workflow
+
+
+async def _run_collected_cell(
+    tmp_path: Path, monkeypatch, *, profile: CellProfile | None,
+) -> tuple[EvalResult, Path, str, dict]:
+    """A corpus cell over a real repo whose metrics the real collect_metrics gathers."""
+    repo, base = repo_with_commit(tmp_path / 'repo', {_SHARED_FILE: 'x = 1\n'})
+    task = executor_task(
+        tmp_path, pre_task_commit=base, project_root=str(repo),
+        verify_commands={'test': 'fixture-test', 'lint': 'fixture-lint', 'typecheck': 'fixture-tc'},
+    )
+    workflow = _finished_workflow()
+    stub_workflow_cell(monkeypatch, task, workflow, collect=_REAL_COLLECT_METRICS)
+
+    def build_workflow(**kwargs: Any) -> MagicMock:
+        workflow.config = kwargs['config']
+        return workflow
+
+    monkeypatch.setattr(runner, 'build_workflow', build_workflow)
+    monkeypatch.setattr(runner, 'create_eval_worktree', AsyncMock(return_value=(repo, 'run-final')))
+    store = ResultStore(tmp_path / 'results')
+    result = await run_eval(
+        tmp_path / 'task.json', _IMPL, eval_base_config(tmp_path), usage_gate=None, store=store,
+        profile=profile,
+    )
+    return result, repo, base, task
+
+
+@pytest.mark.asyncio
+async def test_a_cell_is_finally_gated_by_its_profiles_final_gate_at_the_final_tree(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    final_gate = _RecordingFinalGate()
+    fixture_verify = AsyncMock(return_value=_PASSED)
+    monkeypatch.setattr(verify_module, 'run_verification', fixture_verify)
+
+    result, repo, base, task = await _run_collected_cell(
+        tmp_path, monkeypatch,
+        profile=CellProfile(build_eval_orch_config, fixture_task_gate, final_gate=final_gate),
+    )
+
+    assert final_gate.calls == [{
+        'worktree': repo, 'base_commit': base, 'task_id': task['id'], 'attempt_id': 1,
+    }]
+    fixture_verify.assert_not_awaited()
+    assert result.metrics['tests_pass'] is True
+    assert result.metrics['final_tree'] == _head_tree(repo)
+
+
+@pytest.mark.asyncio
+async def test_a_corpus_cell_is_finally_gated_by_its_fixtures_verify_commands(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    fixture_verify = AsyncMock(return_value=_PASSED)
+    monkeypatch.setattr(verify_module, 'run_verification', fixture_verify)
+
+    _, repo, _, _ = await _run_collected_cell(tmp_path, monkeypatch, profile=None)
+
+    fixture_verify.assert_awaited_once()
+    assert fixture_verify.await_args is not None
+    worktree, config = fixture_verify.await_args.args
+    assert worktree == repo
+    assert (config.test_command, config.lint_command, config.type_check_command) == (
+        'fixture-test', 'fixture-lint', 'fixture-tc',
+    )
