@@ -129,7 +129,7 @@ class TestCensus:
 
 class TestPrepare:
     def test_it_fills_the_cache_and_exits_0(self, tmp_path, mock_config, monkeypatch, capsys):
-        monkeypatch.delenv('OPENAI_API_KEY', raising=False)
+        monkeypatch.delenv(cli.API_KEY_VARIABLE, raising=False)
         context = asyncio.run(_context(tmp_path, mock_config))
         cache_path = tmp_path / 'cache.sqlite'
         with mock_openai_server() as server:
@@ -144,6 +144,38 @@ class TestPrepare:
         assert capsys.readouterr().out.splitlines()[0] == context.registry.header()
         with EmbeddingCache.open_existing(cache_path) as cache:
             assert len(cache) == 7
+
+    @pytest.mark.parametrize(
+        ('reembed_key', 'sent'),
+        [
+            pytest.param('target-key', 'target-key', id='reembed-key'),
+            pytest.param(None, cli.PLACEHOLDER_API_KEY, id='placeholder'),
+        ],
+    )
+    def test_only_the_reembed_key_reaches_the_target_never_the_openai_key(
+        self, tmp_path, mock_config, monkeypatch, reembed_key, sent,
+    ):
+        monkeypatch.setenv('OPENAI_API_KEY', 'sk-operator-openai-key')
+        if reembed_key is None:
+            monkeypatch.delenv(cli.API_KEY_VARIABLE, raising=False)
+        else:
+            monkeypatch.setenv(cli.API_KEY_VARIABLE, reembed_key)
+        context = asyncio.run(_context(tmp_path, mock_config))
+        with mock_openai_server() as server:
+            server.served_models = [MODEL]
+            server.embedding_len = W
+            _main(
+                ['prepare', '--target', _target(server.base_url), '--cache', str(tmp_path / 'cache.sqlite')],
+                ContextOpener(context),
+            )
+
+        authorizations = {
+            value
+            for request in server.requests
+            for name, value in request['headers'].items()
+            if name.lower() == 'authorization'
+        }
+        assert authorizations == {f'Bearer {sent}'}
 
     @pytest.mark.parametrize(
         'argv',

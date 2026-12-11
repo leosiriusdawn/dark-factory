@@ -8,6 +8,9 @@ Exit codes:
   1  the run finished but is not clean (an incomplete read, an unclassified container, a failed container)
   2  bad arguments
   3  the run could not finish; one JSON line names error_type and error
+
+The target endpoint gets the key in REEMBED_API_KEY, or a placeholder when that is unset; never
+OPENAI_API_KEY, which an operator shell usually holds and a non-OpenAI SPEC must not receive.
 """
 
 from __future__ import annotations
@@ -40,8 +43,9 @@ EXIT_NOT_CLEAN = 1
 EXIT_BAD_ARGUMENTS = 2
 EXIT_FAILED = 3
 
+API_KEY_VARIABLE = 'REEMBED_API_KEY'
 PLACEHOLDER_API_KEY = 'reembed-local-endpoint-no-key'
-"""Sent when OPENAI_API_KEY is unset: a local endpoint ignores the key, but the client requires one."""
+"""Sent when REEMBED_API_KEY is unset: a local endpoint ignores the key, but the client requires one."""
 
 OpenContext = Callable[[ReembedProfile | None], AbstractAsyncContextManager[RunContext]]
 
@@ -103,7 +107,7 @@ async def _run_prepare(args: Namespace, open_context: OpenContext) -> int:
     async with open_context(args.profile) as context:
         report = await prepare_command_flow(
             context, args.target, args.cache,
-            api_key=os.environ.get('OPENAI_API_KEY') or PLACEHOLDER_API_KEY,
+            api_key=os.environ.get(API_KEY_VARIABLE) or PLACEHOLDER_API_KEY,
             batch_size=args.batch_size, concurrency=args.concurrency,
         )
     print(report.render_text())
