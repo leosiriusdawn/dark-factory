@@ -69,6 +69,20 @@ def merge_no_ff(repo: Path, branch: str) -> str:
     return git(repo, 'rev-parse', 'HEAD')
 
 
+def merge_already_on_main(repo: Path, branch: str, path: str) -> str:
+    """Merge *branch* whose one change reached ``main`` first; return the merge sha.
+
+    The branch and ``main`` each commit the same text to *path*, so the merge's
+    first-parent diff is empty: the shape of task/6287's 0d5139f809.
+    """
+    text = f'{branch} change already on main\n'
+    git(repo, 'checkout', '-q', '-b', branch, 'main')
+    commit_file(repo, path, text, f'write {path} on {branch}')
+    git(repo, 'checkout', '-q', 'main')
+    commit_file(repo, path, text, f'write {path} on main')
+    return merge_no_ff(repo, branch)
+
+
 def merge_branch_writing(
     repo: Path, branch: str, paths: Sequence[str], *, tag_text: str = ''
 ) -> str:

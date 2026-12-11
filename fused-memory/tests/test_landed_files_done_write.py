@@ -8,7 +8,13 @@ import re
 import pytest
 from _fm_git_repos import ScriptedGitRunner
 from _landed_files_stack import LandedFilesStack, landed_files_stack
-from _merged_branch_repo import commit_file, first_parent_diff, git, merge_branch_writing
+from _merged_branch_repo import (
+    commit_file,
+    first_parent_diff,
+    git,
+    merge_already_on_main,
+    merge_branch_writing,
+)
 from shared.git_async import GitResult
 
 from fused_memory.backends.landed_files_index import LandedFilesResult, parse_landed_files_query
@@ -51,6 +57,26 @@ async def test_a_merged_done_write_indexes_the_merge(tmp_path):
     assert entry['commit'] == merge
     assert re.fullmatch(TASK_STORE_FORM, entry['landed_at'])
     assert reply['unindexed_merged_tasks'] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_merge_already_on_main_is_indexed_with_no_paths(tmp_path, caplog):
+    async with landed_files_stack(tmp_path) as stack:
+        task_id = await stack.seed('Landed before its merge')
+        merge = merge_already_on_main(stack.repo, 'task/2', 'z.py')
+
+        with caplog.at_level(logging.WARNING, logger=WRITER_LOGGER):
+            result = await _close_merged(stack, task_id, merge)
+        reply = await _lookup(stack, ['z.py'])
+
+    assert 'error' not in result, result
+    assert [
+        record for record in caplog.records
+        if record.name == WRITER_LOGGER and record.levelno == logging.WARNING
+    ] == []
+    assert reply['unindexed_merged_tasks'] == 0
+    assert reply['indexed_through'] is not None
+    assert reply['tasks'] == []
 
 
 @pytest.mark.asyncio

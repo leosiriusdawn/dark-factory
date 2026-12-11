@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -16,9 +17,11 @@ from _merged_branch_repo import (
     delete_file,
     first_parent_diff,
     git,
+    merge_already_on_main,
     merge_no_ff,
     rename_file,
 )
+from _out_of_band_task_writes import write_task_out_of_band
 from shared.git_async import GitResult, run_git
 from shared.task_timestamp import format_task_timestamp
 
@@ -62,6 +65,21 @@ def _merged_repo(tmp_path: Path) -> MergedRepo:
     return MergedRepo(repo, str(repo.resolve()), merge, 'unrelated.py')
 
 
+
+def _empty_merge_repo(tmp_path: Path) -> tuple[Path, str, str]:
+    """(repo, root, merge) for a merge whose change reached ``main`` before it."""
+    repo = tmp_path / 'project'
+    _init_git_repo(repo)
+    merge = merge_already_on_main(repo, 'task/6', 'z.py')
+    return repo, str(repo.resolve()), merge
+
+
+def _writer_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        record.getMessage() for record in caplog.records
+        if record.name == 'fused_memory.middleware.landed_files_writer'
+        and record.levelno == logging.WARNING
+    ]
 
 
 def _committer_date(repo: Path, merge: str) -> str:
@@ -127,6 +145,16 @@ class TestReadLanding:
             await read_landing(merged.root, 7, commit, git_runner=runner)
 
         assert commit in str(excinfo.value)
+
+    @pytest.mark.asyncio
+    async def test_a_merge_already_on_main_is_a_landing_with_no_paths(self, tmp_path):
+        repo, root, merge = _empty_merge_repo(tmp_path)
+
+        landing = await read_landing(root, 6, merge, git_runner=run_git)
+
+        assert landing.paths == ()
+        assert landing.commit_sha == merge
+        assert landing.landed_at == _committer_date(repo, merge)
 
     @pytest.mark.asyncio
     async def test_every_git_call_carries_a_timeout(self, tmp_path):
@@ -197,10 +225,28 @@ class TestIndexMergedCompletion:
             tasks = await _indexed_tasks(backend, merged.root, set(first_parent_diff(merged.repo, merged.merge)))
 
         assert tasks == []
-        warnings = [
-            record.getMessage() for record in caplog.records
-            if record.name == 'fused_memory.middleware.landed_files_writer'
-            and record.levelno == logging.WARNING
-        ]
+        warnings = _writer_warnings(caplog)
         assert len(warnings) == 1, warnings
         assert str(task_id) in warnings[0] and merged.merge in warnings[0]
+
+    @pytest.mark.asyncio
+    async def test_a_merge_already_on_main_is_indexed_without_a_warning(self, tmp_path, caplog):
+        repo, root, merge = _empty_merge_repo(tmp_path)
+        provenance = {'kind': 'merged', 'commit': merge}
+        async with _backend(root) as backend:
+            task_id = int((await backend.add_task(project_root=root, title='T'))['id'])
+            write_task_out_of_band(
+                root, str(task_id), status='done', metadata=json.dumps({'done_provenance': provenance}),
+            )
+
+            with caplog.at_level(logging.WARNING, logger='fused_memory.middleware.landed_files_writer'):
+                await index_merged_completion(
+                    backend, root, task_id, provenance, tag=None, git_runner=run_git,
+                )
+            unindexed = await backend.unindexed_merged_completions(root)
+            reply = await backend.find_tasks_by_landed_files(root, parse_landed_files_query(paths=['z.py']))
+
+        assert _writer_warnings(caplog) == []
+        assert unindexed == []
+        assert reply['unindexed_merged_tasks'] == 0
+        assert reply['indexed_through'] == _committer_date(repo, merge)
