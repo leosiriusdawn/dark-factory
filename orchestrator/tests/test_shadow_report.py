@@ -44,6 +44,7 @@ from orchestrator.evals.shadow_report import (
     read_shadow_report,
     render_text,
 )
+from orchestrator.shadow_eval import CellEndReason
 from orchestrator.shadow_types import CostBasis, ReferenceKind, ShadowCellState, ShadowShape
 
 _AFTER_OPEN = OPENED_AT + timedelta(hours=1)
@@ -96,6 +97,38 @@ class TestCounts:
 
         assert (line.pairs, line.unpaired) == (2, 1)
         assert (line.cap_excluded, line.expired, line.failed) == (1, 1, 1)
+
+    @pytest.mark.asyncio
+    async def test_a_cell_excluded_as_stuck_is_counted_stuck_not_cap_excluded_nor_failed(
+        self, project,
+    ):
+        seed_cell(
+            project.store, state=ShadowCellState.CAP_EXCLUDED, reason=CellEndReason.STUCK.value,
+        )
+        seed_cell(
+            project.store, state=ShadowCellState.CAP_EXCLUDED,
+            reason=CellEndReason.PROVIDER_LIMIT.value,
+        )
+
+        report = await _report(project)
+
+        line = _line(report, CANDIDATE)
+        assert (line.stuck, line.cap_excluded, line.failed) == (1, 1, 0)
+        assert (line.to_dict()['stuck'], line.to_dict()['cap_excluded']) == (1, 1)
+        row = table_row(render_text(report), CANDIDATE)
+        assert (row['stuck'], row['cap_excluded'], row['failed']) == ('1', '1', '0')
+
+    @pytest.mark.asyncio
+    async def test_a_cap_excluded_row_whose_reason_is_no_end_reason_is_refused_naming_the_cell(
+        self, project,
+    ):
+        unreadable = seed_cell(
+            project.store, state=ShadowCellState.CAP_EXCLUDED,
+            reason=f'{CellEndReason.STUCK.value}:after 25h',
+        )
+
+        with pytest.raises(ValueError, match=unreadable.cell_id):
+            await _report(project)
 
     @pytest.mark.asyncio
     async def test_a_candidate_with_only_in_flight_cells_still_gets_a_line(self, project):
@@ -440,7 +473,7 @@ class TestRenderText:
 
 _LINE_KEYS = {
     'shape', 'candidate', 'incumbent', 'cost_basis', 'pairs', 'unpaired', 'unreviewed',
-    'cap_excluded', 'expired', 'failed', 'primary_outcome', 'candidate_cost', 'incumbent_cost',
+    'cap_excluded', 'stuck', 'expired', 'failed', 'primary_outcome', 'candidate_cost', 'incumbent_cost',
     'terminal_kind', 'leg_one_ended', 'tags', 'result_missing',
 }
 _COST_KEYS = {'usd_per_usable', 'usd_imputed', 'credits_per_usable', 'cost_basis'}
@@ -592,6 +625,25 @@ class TestArchitectConsequence:
         )
         [payload] = json.loads(json.dumps(report.to_dict()))['lines']
         assert payload['leg_one_ended'] == {'cap_excluded': 1, 'expired': 1, 'failed': 2}
+
+    @pytest.mark.asyncio
+    async def test_a_leg_one_cell_excluded_as_stuck_is_counted_as_stuck(self, project):
+        seed_cell(
+            project.store, shape=ShadowShape.ARCHITECT, state=ShadowCellState.CAP_EXCLUDED,
+            reason=CellEndReason.STUCK.value,
+        )
+        seed_cell(project.store, shape=ShadowShape.ARCHITECT, state=ShadowCellState.CAP_EXCLUDED)
+
+        report = await _consequence_report(project)
+
+        line = _line(report, CANDIDATE)
+        assert line.leg_one_ended == (('cap_excluded', 1), ('stuck', 1))
+        assert (line.cap_excluded, line.stuck) == (0, 0)
+        assert table_row(render_text(report), CANDIDATE)['terminal_kind'] == (
+            'leg1_cap_excluded:1,leg1_stuck:1'
+        )
+        [payload] = json.loads(json.dumps(report.to_dict()))['lines']
+        assert payload['leg_one_ended'] == {'cap_excluded': 1, 'stuck': 1}
 
     @pytest.mark.asyncio
     async def test_an_unreadable_leg_one_result_is_missing_on_its_line(self, project):

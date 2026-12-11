@@ -410,10 +410,12 @@ async def test_run_forwards_the_borrowed_gate_and_no_wall_ceiling(
 @pytest.mark.parametrize(('outcome', 'end'), [
     (EvalOutcome.CAP_PATIENCE_SPENT, RunEnd.USAGE_CAP),
     (EvalOutcome.PROVIDER_LIMIT, RunEnd.PROVIDER_LIMIT),
+    (EvalOutcome.STUCK, RunEnd.STUCK),
     (EvalOutcome.DONE, RunEnd.COMPLETED),
     (EvalOutcome.BLOCKED, RunEnd.COMPLETED),
     (EvalOutcome.TIMEOUT, RunEnd.COMPLETED),
     ('provider_limit', RunEnd.PROVIDER_LIMIT),
+    ('stuck', RunEnd.STUCK),
 ])
 async def test_the_eval_outcome_maps_to_the_run_end(
     rig: _Rig, monkeypatch: pytest.MonkeyPatch, outcome: str, end: RunEnd,

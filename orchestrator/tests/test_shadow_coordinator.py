@@ -10,7 +10,7 @@ import asyncio
 import dataclasses
 import logging
 import threading
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -46,12 +46,14 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.run_store import CellChange, RunStore, ShadowCell, ShadowCellQuery
 from orchestrator.shadow_eval import (
     CREDIT_WINDOW,
+    CellEndReason,
     CellRunOutcome,
     HostVerdict,
     RunEnd,
     ShadowCoordinator,
     ShadowCoordinatorDeps,
     cost_basis_of,
+    run_end_change,
     sample_point,
     shape_admits,
 )
@@ -386,6 +388,41 @@ async def test_a_capped_run_is_cap_excluded_without_retry(tmp_path, costs, end, 
     assert len(rig.runner.ran) == 1
     [ended] = _ended_events(rig)
     assert (ended['data']['state'], ended['data']['reason']) == ('cap_excluded', reason)
+
+
+def test_a_stuck_run_is_cap_excluded_as_stuck_keeping_its_cost_and_served_model():
+    outcome = CellRunOutcome(
+        end=RunEnd.STUCK, cost_usd=1.25, cost_credits=40.0, served_model='glm-5.3',
+    )
+
+    change = run_end_change(outcome, datetime(2026, 12, 11, tzinfo=UTC))
+
+    assert change.state is _S.CAP_EXCLUDED
+    assert change.reason == CellEndReason.STUCK.value == 'stuck'
+    assert (change.cost_usd, change.cost_credits, change.served_model) == (1.25, 40.0, 'glm-5.3')
+
+
+@pytest.mark.asyncio
+async def test_a_stuck_run_neither_extends_nor_breaks_the_failure_streak(tmp_path, costs):
+    rig = build_coordinator(tmp_path, costs, config=shadow_config(failure_streak_pause=2))
+    candidate = 'claude-sonnet-max'
+
+    async def run_ending(task_id: str, **script) -> None:
+        rig.runner.script(ShadowShape.IMPLEMENTER, candidate, **script)
+        await _plan_exit(rig, make_task(task_id))
+        await rig.coordinator.join()
+        rig.clock.advance(timedelta(minutes=1))
+        await rig.coordinator.expire(rig.clock.now())
+
+    await run_ending('failed-1', run_raises=RuntimeError('runner broke'))
+    await run_ending('stuck', outcome=CellRunOutcome(end=RunEnd.STUCK))
+
+    assert rig.coordinator.storm_state().paused is False
+
+    await run_ending('failed-2', run_raises=RuntimeError('runner broke'))
+
+    assert [cell.state for cell in _cells(rig)].count(_S.CAP_EXCLUDED) == 1
+    assert rig.coordinator.storm_state().paused is True
 
 
 @pytest.mark.asyncio
