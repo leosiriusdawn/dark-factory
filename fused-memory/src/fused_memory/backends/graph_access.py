@@ -199,13 +199,16 @@ class OpBoundReader:
 
     handle: GraphHandle
     op: str
+    server_timeout_ms: int | None = None
 
     @property
     def name(self) -> str:
         return self.handle.name
 
     async def ro_query(self, cypher: str, params: dict[str, Any] | None = None) -> Any:
-        return await self.handle.ro_query(cypher, params, op=self.op)
+        return await self.handle.ro_query(
+            cypher, params, op=self.op, server_timeout_ms=self.server_timeout_ms,
+        )
 
 
 async def paged_ro_query(
@@ -218,10 +221,14 @@ async def paged_ro_query(
     page_size: int = DEFAULT_READ_PAGE_SIZE,
     resultset_size: int = RESULTSET_SIZE,
     max_pages: int = MAX_READ_PAGES,
+    server_timeout_ms: int | None = None,
 ) -> PagedRead:
-    """``paged_read.paged_ro_query`` over *graph*, the census and every page budgeted under *op*."""
+    """``paged_read.paged_ro_query`` over *graph*, the census and every page budgeted under *op*.
+
+    *server_timeout_ms*, when set, is FalkorDB's own query TIMEOUT on the census and every page.
+    """
     return await paged_read.paged_ro_query(
-        OpBoundReader(graph, op),
+        OpBoundReader(graph, op, server_timeout_ms),
         page_template,
         census_cypher,
         params=params,

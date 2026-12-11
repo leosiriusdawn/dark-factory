@@ -309,7 +309,7 @@ class TestOpBoundReader:
 
         result = await OpBoundReader(handle, op='x').ro_query('C', {'k': 1})
 
-        handle.ro_query.assert_awaited_once_with('C', {'k': 1}, op='x')
+        handle.ro_query.assert_awaited_once_with('C', {'k': 1}, op='x', server_timeout_ms=None)
         assert result is handle.ro_query.return_value
 
     @pytest.mark.asyncio
