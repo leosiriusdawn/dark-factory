@@ -20206,9 +20206,10 @@ class TaskWorkflow:
         """The review-cap arm with no escalation queue: defer the suggestions, then amend the blockers.
 
         Returns None once amendment round ``amendment_round + 1`` has run, and
-        the loop re-reviews in full. Otherwise it returns the outcome that ends
-        the loop: BLOCKED, with the review inlined, when the amendment allowance
-        is spent; ESCALATED when the amendment overwrote the plan.
+        the loop re-reviews in full. Otherwise it ends the loop BLOCKED, with
+        the review inlined: when the amendment allowance is spent, or when the
+        amendment overwrote the plan, which an escalation would otherwise leave
+        for a resolver this workflow does not have.
         """
         scoped, disposition = await self._defer_capped_review_suggestions(
             reviews, amendment_ctx, amendment_round,
@@ -20229,7 +20230,11 @@ class TaskWorkflow:
         if not await self._amend_review_blockers(
             reviews.blocking_issues, amendment_round + 1,
         ):
-            return WorkflowOutcome.ESCALATED
+            return await self._mark_blocked(
+                'The blocker amendment at the review cap overwrote the plan, and '
+                'there is no escalation queue to resolve it',
+                detail=scoped.format_for_escalation(),
+            )
         return None
 
     async def _amend_review_blockers(
