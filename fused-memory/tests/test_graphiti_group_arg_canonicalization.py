@@ -28,6 +28,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fm_helpers import extract_params
+from _width_guards import empty_registry_guard
 from _graph_access_fake import FakeGraphAccess
 
 from fused_memory.backends.graphiti_client import GraphitiBackend
@@ -130,7 +131,7 @@ class TestAddEpisodePropertyAgreement:
 
     @pytest.fixture
     def backend(self, mock_config):
-        b = GraphitiBackend(mock_config)
+        b = GraphitiBackend(mock_config, width_guard=empty_registry_guard(mock_config))
         mock_client = MagicMock()
         mock_client.add_episode = AsyncMock(return_value=None)
         b.client = mock_client
