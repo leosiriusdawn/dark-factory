@@ -281,7 +281,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'fused-memory/tests/test_curator_outage_deferral.py': 2,
     'fused-memory/tests/test_eval_link_adjudicator.py': 2,
     'fused-memory/tests/test_fm_sockets.py': 2,
-    'fused-memory/tests/test_integration_marker_config.py': 2,
     'fused-memory/tests/test_live_workflow_detector.py': 2,
     'fused-memory/tests/test_mem0_collection_provisioning.py': 2,
     'fused-memory/tests/test_thread_monitor.py': 2,
