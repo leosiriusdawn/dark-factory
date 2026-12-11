@@ -52,6 +52,7 @@ from orchestrator.mcp.escalation_recorder import (
     SERVER_NAME,
     read_recorded_calls,
     recorder_server_entry,
+    require_served,
     write_recorder_snapshot,
 )
 from orchestrator.run_store import ShadowCell
@@ -293,6 +294,8 @@ async def run_steward_l0(
 ) -> StewardL0Outcome:
     """Run the cell's arm on its L0 and measure it; an exhausted pool ends the run on the usage cap.
 
+    A recorder that never served its tool table fails the run with
+    ``RecorderNeverServed`` rather than reading as a give-up.
     No cost store is passed, so the shadow writes no production invocation row.
     """
     cell, l0, worktree = request.cell, request.l0, request.worktree
@@ -357,6 +360,7 @@ async def run_steward_l0(
             session_id=None, reported_total_usd=None, handled_entry=None,
         )
 
+    require_served(paths.calls)
     calls = read_recorded_calls(paths.calls)
     action = recorded_action(calls)
     committed, verify_passed = await _verified(

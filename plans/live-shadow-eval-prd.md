@@ -322,8 +322,12 @@ Leo's ruling on that knob. This section is the rationale home that `shadow_stewa
   lineage worktree's meta root, which the sandbox write set grants and cell release removes.
   It answers reads from a snapshot of the L0 and that pending list: `get_escalation` answers
   any of those records, and the list reads honour `task_id` and `level`. Nothing the arm files
-  reaches the live queue. The isolation probe has a steward leg. That leg is forced sandboxed
-  whenever the shadow config enables a sandbox, although production's steward is unsandboxed.
+  reaches the live queue. A client reaching the recorder's tool table leaves a `served` marker
+  beside `calls.jsonl`, and `run_steward_l0` fails a cell whose recorder never served
+  (`runner_raised:RecorderNeverServed`) rather than recording its silence as action `none`,
+  which the report counts as a give-up (task 13650). The isolation probe has a steward leg.
+  That leg is forced sandboxed whenever the shadow config enables a sandbox, although
+  production's steward is unsandboxed.
 - **Settle.** A steward cell settles on production's conclusion for the L0, never on a
   landing. `shadow_steward.py::production_reference` classifies the published
   `StewardOutcome` where it says more than the escalation record does:
