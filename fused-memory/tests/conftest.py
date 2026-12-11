@@ -92,7 +92,9 @@ from _fm_helpers import (  # noqa: E402
     resolve_xdist_worker_id,
 )
 from _graphiti_fake import FakeGraphitiClient  # noqa: E402
-from _width_guards import empty_registry_guard  # noqa: E402
+from _width_guards import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
+    empty_registry_guard,
+)
 from shared.pytest_fake_clock import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
     fake_clock as fake_clock,
 )
