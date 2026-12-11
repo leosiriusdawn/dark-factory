@@ -4,7 +4,10 @@ The entry points are ``run_shadow_eval``, ``run_shadow_architect_eval`` and
 ``run_shadow_end_to_end``: each is its corpus runner under ``SHADOW_PROFILE``.
 
 Leaf δ of ``plans/live-shadow-eval-prd.md`` (task 5386). The probe that refuses
-a cell until this profile isolates is ``evals/shadow_isolation.py``.
+a cell until this profile isolates is ``evals/shadow_isolation.py``. A shadow
+cell runs under production's conditions (contracts C3 and C4, decision 5;
+task 11768), so its comparison with the production arm measures the
+candidate and not the harness.
 """
 
 from __future__ import annotations
@@ -44,11 +47,18 @@ def build_shadow_orch_config(
     architect_config: EvalConfig | None = None,
     judge_config: EvalConfig | None = None,
 ) -> OrchestratorConfig:
-    """The corpus eval config for a shadow fixture; it refuses a memory endpoint and a non-shadow fixture id.
+    """The corpus eval config for a shadow fixture, under production's conditions.
 
-    Strict MCP, the null memory sentinel and the base's sandbox are inherited
-    through ``build_eval_orch_config``.
+    It refuses a memory endpoint and a non-shadow fixture id. Strict MCP, the
+    null memory sentinel and the base's sandbox are inherited through
+    ``build_eval_orch_config``; ``_production_parity`` then puts back what the
+    corpus profile pins and production resolves differently.
     """
+    if base_config is None:
+        raise ValueError(
+            "build_shadow_orch_config requires an explicit base_config: production's "
+            'conditions are read from it'
+        )
     if memory_endpoint is not None:
         raise ValueError(
             f'build_shadow_orch_config: memory_endpoint={memory_endpoint!r} is refused; '
@@ -62,10 +72,32 @@ def build_shadow_orch_config(
             f'minted by evals/live_fixture.py::build_live_fixture is contained by '
             f'escalation Gate 0'
         )
-    return build_eval_orch_config(
+    corpus_config = build_eval_orch_config(
         config, task, base_config,
         architect_config=architect_config, judge_config=judge_config,
     )
+    return _production_parity(corpus_config, base_config)
+
+
+def _production_parity(corpus_config: OrchestratorConfig, base: OrchestratorConfig) -> OrchestratorConfig:
+    """*corpus_config* with production's reviewer seat, debugger budget and effort, and loop limits from *base*.
+
+    The debugger keeps the candidate's model and backend. Turn caps,
+    ``max_verify_attempts``, ``max_amendment_rounds`` and ``review.*`` are
+    already the base's through ``build_eval_orch_config``.
+    """
+    return corpus_config.model_copy(update={
+        'models': corpus_config.models.model_copy(update={'reviewer': base.models.reviewer}),
+        'backends': corpus_config.backends.model_copy(update={'reviewer': base.backends.reviewer}),
+        'effort': corpus_config.effort.model_copy(update={
+            'reviewer': base.effort.reviewer, 'debugger': base.effort.debugger,
+        }),
+        'budgets': corpus_config.budgets.model_copy(update={
+            'reviewer': base.budgets.reviewer, 'debugger': base.budgets.debugger,
+        }),
+        'max_review_cycles': base.max_review_cycles,
+        'max_execute_iterations': base.max_execute_iterations,
+    })
 
 
 SHADOW_PROFILE = CellProfile(build_shadow_orch_config, run_scoped_verification)
