@@ -14,6 +14,7 @@ __all__ = [
     'StewardSessionMode',
     'carries_session_across_l0s',
     'other_session_mode',
+    'parse_session_mode',
 ]
 
 StewardSessionMode = Literal['fresh_per_l0', 'resume']
@@ -32,4 +33,16 @@ def other_session_mode(mode: StewardSessionMode) -> StewardSessionMode:
         return 'resume'
     if mode == 'resume':
         return 'fresh_per_l0'
-    raise ValueError(f'unknown steward_session_mode {mode!r}; expected one of {STEWARD_SESSION_MODES}')
+    raise _refusal(mode)
+
+
+def parse_session_mode(value: object) -> StewardSessionMode:
+    """*value* as a member of the axis, refusing anything that names no mode."""
+    for mode in STEWARD_SESSION_MODES:
+        if value == mode:
+            return mode
+    raise _refusal(value)
+
+
+def _refusal(value: object) -> ValueError:
+    return ValueError(f'unknown steward_session_mode {value!r}; expected one of {STEWARD_SESSION_MODES}')
