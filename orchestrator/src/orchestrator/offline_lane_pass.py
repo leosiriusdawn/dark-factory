@@ -45,10 +45,12 @@ from orchestrator.offline_lane_records import (
 )
 from orchestrator.offline_lane_runs import (
     ConfirmRunner,
+    LauncherResolver,
     ProbeSeam,
     RunBound,
     confirm_runner,
     run_probe,
+    unprefixed,
 )
 from orchestrator.offline_lane_starvation import PressureMeter, host_pressure_totals
 from orchestrator.verify_cache.audit_hook import VerifyCacheAuditHook
@@ -203,6 +205,7 @@ async def run_pass(
     probe_runner: ProbeSeam = run_probe,
     stopping: Callable[[], bool] = never_stopping,
     meter: PressureMeter = host_pressure_totals,
+    launcher_for: LauncherResolver = unprefixed,
 ) -> bool:
     """Run one pass of *target* at *head*; true when its detection was green.
 
@@ -212,7 +215,8 @@ async def run_pass(
     confirm answers ``Unconfirmable(NO_DETECT_RECORD)``.  A detect, outage probe or confirm
     ended by a signal while *stopping* holds is the lane's own stop killing it (PRD
     ``plans/offline-lane-red-path-prd.md`` D4, section 14 item 25), so the pass has no effect.
-    The confirm sub-run is bounded by *run_bound*, read when it launches, and its window pressure read by *meter*.
+    The confirm sub-run is bounded by *run_bound*, read when it launches, and its window pressure read by *meter*;
+    it starts through the launcher *launcher_for* resolves for *worktree*.
     """
     lane_pass = await asyncio.to_thread(store.allocate_pass, target.command, target.leg, head)
     started = time.monotonic()
@@ -236,7 +240,9 @@ async def run_pass(
             outcome = Outage(probe)
         else:
             confirm_target = ConfirmTarget(target.leg, worktree, target.lane_command)
-            confirmed = await confirm(confirm_target, detect_record, confirm_runner(store, lane_pass, run_bound, meter=meter))
+            launcher = await launcher_for(worktree)
+            runner = confirm_runner(store, lane_pass, run_bound, launcher=launcher, meter=meter)
+            confirmed = await confirm(confirm_target, detect_record, runner)
             confirm_record = store.last_record(target.command, Phase.CONFIRM)
             if _killed_by_the_stop(confirm_record, stopping):
                 _log_killed_by_the_stop(target, lane_pass, 'confirm sub-run', confirm_record.returncode)

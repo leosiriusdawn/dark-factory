@@ -38,6 +38,7 @@ from _serial_recovery_helpers import effective_worker_count
 from shared.proc_group import pid_running
 from shared.verify_admission import nice_prefix
 
+from orchestrator.build_canon import UNPREFIXED
 from orchestrator.config import LaneCommand
 from orchestrator.offline_lane_confirm import (
     CONFIRM_TEST_TIMEOUT_SECS,
@@ -1255,7 +1256,7 @@ class TestCancelledLaunch:
         sub_run = asyncio.create_task(launch(
             ['sh', '-c', script], cwd=tmp_path, env=dict(os.environ), store=store,
             lane_pass=lane_pass, phase=Phase.DETECT, output_format=OutputFormat.PYTEST,
-            timeout_secs=_unreached_bound(),
+            timeout_secs=_unreached_bound(), launcher=UNPREFIXED,
         ))
         root = Path(await _wait_for_file(started))
         sleeper = int(await _wait_for_file(grandchild))

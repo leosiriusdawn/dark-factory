@@ -206,6 +206,7 @@ async def _launch_exit_0(store: RunRecordStore, worktree: Path, meter: PressureM
         phase=Phase.DETECT,
         output_format=OutputFormat.OPAQUE,
         timeout_secs=_UNREACHED_BOUND_SECS,
+        launcher=UNPREFIXED,
         meter=meter,
     )
     return launched.record
