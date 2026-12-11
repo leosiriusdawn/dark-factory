@@ -418,4 +418,9 @@ def test_build_pool_degrades_a_missing_roster_to_an_empty_pool_without_raising(
         gate = mod.build_pool(accounts_file=absent, env_file=str(empty_env_file))
 
     assert gate.account_count == 0
-    assert any(absent in w for w in _module_warnings(caplog)), _module_warnings(caplog)
+    warnings = _module_warnings(caplog)
+    assert any(absent in w for w in warnings), warnings
+    assert any("could not load its roster" in w for w in warnings), (
+        f"the load-time refusal must reach build_pool and become a loud empty "
+        f"pool, not the empty-roster path; got {warnings}"
+    )

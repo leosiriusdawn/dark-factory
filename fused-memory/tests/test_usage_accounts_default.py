@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 
 import pytest
+import yaml
 from pydantic import ValidationError
 from shared.project_layout import (
     USAGE_ACCOUNTS_FILE_ENV,
@@ -73,3 +74,22 @@ def test_a_usage_accounts_file_naming_no_file_is_refused_at_load(
         FusedMemoryConfig()
 
     assert absent in str(refused.value)
+
+
+def test_a_reconciliation_accounts_file_naming_no_file_is_refused_at_load(
+    elsewhere: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The curator default stays valid, so only reconciliation.usage_cap can be what refuses."""
+    absent = str(elsewhere / 'absent.yaml')
+    tracked = yaml.safe_load(Path(os.environ['CONFIG_PATH']).read_text())
+    tracked['reconciliation']['usage_cap']['accounts_file'] = absent
+    config_path = elsewhere / 'config.yaml'
+    config_path.write_text(yaml.safe_dump(tracked))
+    monkeypatch.setenv('CONFIG_PATH', str(config_path))
+
+    with pytest.raises(ValidationError) as refused:
+        FusedMemoryConfig()
+
+    assert refused.value.title == FusedMemoryConfig.__name__
+    assert absent in str(refused.value)
+    assert any(error['loc'][:2] == ('reconciliation', 'usage_cap') for error in refused.value.errors())
