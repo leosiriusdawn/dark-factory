@@ -499,6 +499,10 @@ class EventType(StrEnum):
     # Task 11051 (§6.6): one row per start, the batch state's rebuild report {ok, reason,
     # checkpoint_age_secs, rows_applied, rows_skipped} from merge_lane/batch_state.py.
     merge_batch_state_rebuild = 'merge_batch_state_rebuild'
+    # Task 11052 (plans/merge-pool-batches-prd.md §6.4): one row per culprit scan applied or
+    # abandoned, data built by merge_lane/scan_lane.py::merge_scan_data ({observation_id,
+    # request_ids, outcome, reason, trees, verdict, waited_secs, probe}).
+    merge_scan = 'merge_scan'
     # Contract-currency (INV-2, plans/merge-verdict-integrity-prd.md §1, §3.1)
     # telemetry: a RemoteRunner's verdict is adoptable only if the remote ran
     # the dispatcher's own gate code.  Since task 6565 every remote verify runs

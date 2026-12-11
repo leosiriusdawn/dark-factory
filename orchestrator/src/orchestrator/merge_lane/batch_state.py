@@ -2,6 +2,7 @@
 
 plans/merge-pool-batches-prd.md 6.4 (the state and what a red batch does to it)
 and 6.6 (every change is a ``merge_batch_state`` row, replayed at start).
+``red_batch_route`` is 6.4's table for a red batch: a scan, or the fallback's reason.
 """
 from __future__ import annotations
 
@@ -49,9 +50,11 @@ __all__ = [
     'RebuildReport',
     'TAIL_LIMIT',
     'Kind',
+    'LapseReason',
     'MemberTip',
     'RowChange',
-    'fallback_reason',
+    'red_batch_route',
+    'scan_verdict_to_wire',
 ]
 
 
@@ -70,6 +73,20 @@ class AloneReason(StrEnum):
     REBASED_HEAD = 'rebased_head'
 
 
+class LapseReason(StrEnum):
+    """Why a culprit's conviction lapsed instead of blocking it.
+
+    ``moved``: its branch shows another tip than the one scanned. ``unreadable``:
+    its branch tip could not be read. ``unscanned``: no tip was scanned for it.
+    ``left``: its waiter already settled or cancelled it.
+    """
+
+    MOVED = 'moved'
+    UNREADABLE = 'unreadable'
+    UNSCANNED = 'unscanned'
+    LEFT = 'left'
+
+
 class RowChange(StrEnum):
     SCAN_BEGUN = 'scan_begun'
     SCAN_APPLIED = 'scan_applied'
@@ -81,6 +98,7 @@ class RowChange(StrEnum):
     BLOCKED = 'blocked'
     CONVICTED = 'convicted'
     FORGOTTEN = 'forgotten'
+    LAPSED = 'lapsed'
 
 
 class RebuildFailure(StrEnum):
@@ -152,11 +170,20 @@ class BatchStateStore(Protocol):
     ) -> list[dict]: ...
 
 
-def fallback_reason(facts: VerdictFacts | None) -> AloneReason:
-    """Why the members of a batch that did not pass verify alone (task sigma2 adds scanning)."""
-    if facts is not None and facts.evidence is Evidence.RED:
+def red_batch_route(
+    facts: VerdictFacts | None, scan: ScanInput | None, *, scanning: bool, busy: bool,
+) -> ScanInput | AloneReason:
+    """6.4: the scan a batch that did not pass begins, or why its members take the fallback.
+
+    *scan* is the batch's scannable candidate (root known, no blocker), None when it has none.
+    """
+    if facts is None or facts.evidence is not Evidence.RED:
+        return AloneReason.NO_EVIDENCE
+    if not scanning or scan is None:
         return AloneReason.UNSCANNABLE
-    return AloneReason.NO_EVIDENCE
+    if busy:
+        return AloneReason.SCAN_BUSY
+    return scan
 
 
 # ---------------------------------------------------------------------------
@@ -355,7 +382,8 @@ def _scan_from_wire(data: object, at: str) -> ScanInput:
     ))
 
 
-def _verdict_to_wire(verdict: ScanVerdict) -> dict[str, Any]:
+def scan_verdict_to_wire(verdict: ScanVerdict) -> dict[str, Any]:
+    """*verdict* as the ``scan_applied`` row (and the ``merge_scan`` row) carries it."""
     return {
         'outcome': verdict.outcome.value,
         'members': {rid: v.value for rid, v in verdict.members.items()},
@@ -610,6 +638,33 @@ class _ForgottenChange:
 
 
 @dataclass(frozen=True)
+class _LapsedChange:
+    """A culprit's conviction lapsed, with why and the tip read when there was one; its release count is kept."""
+
+    CHANGE: ClassVar[RowChange] = RowChange.LAPSED
+    request_id: str
+    reason: LapseReason
+    tip: str | None
+
+    def to_row(self) -> dict[str, Any]:
+        return {
+            'change': self.CHANGE.value, 'request_id': self.request_id, 'reason': self.reason.value,
+            'tip': self.tip,
+        }
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> _LapsedChange:
+        return cls(
+            request_id=_field(row, '', 'request_id', str),
+            reason=_member(LapseReason, row, '', 'reason'),
+            tip=_field(row, '', 'tip', str, optional=True),
+        )
+
+    def apply(self, tables: _Tables) -> None:
+        tables.convictions.pop(self.request_id, None)
+
+
+@dataclass(frozen=True)
 class _ScanBegunChange:
     CHANGE: ClassVar[RowChange] = RowChange.SCAN_BEGUN
     scan: ScanInput
@@ -635,7 +690,7 @@ class _ScanAppliedChange:
     def to_row(self) -> dict[str, Any]:
         return {
             'change': self.CHANGE.value, 'observation_id': self.observation_id,
-            'verdict': _verdict_to_wire(self.verdict),
+            'verdict': scan_verdict_to_wire(self.verdict),
             'evidence': {rid: _evidence_to_wire(e) for rid, e in self.evidence.items()},
         }
 
@@ -696,14 +751,14 @@ class _ScanAbandonedChange:
 
 _Change = (
     _AloneChange | _UnclearedChange | _ClearedChange | _OutcomeChange | _BlockedChange
-    | _ForgottenChange | _ScanBegunChange | _ScanAppliedChange | _ScanAbandonedChange
+    | _ForgottenChange | _LapsedChange | _ScanBegunChange | _ScanAppliedChange | _ScanAbandonedChange
 )
 
 _CHANGES: Mapping[RowChange, Callable[[Mapping[str, Any]], _Change]] = MappingProxyType({
     cls.CHANGE: cls.from_row
     for cls in (
         _AloneChange, _UnclearedChange, _ClearedChange, _OutcomeChange, _ConvictedChange, _BlockedChange,
-        _ForgottenChange, _ScanBegunChange, _ScanAppliedChange, _ScanAbandonedChange,
+        _ForgottenChange, _LapsedChange, _ScanBegunChange, _ScanAppliedChange, _ScanAbandonedChange,
     )
 })
 
@@ -850,13 +905,21 @@ class BatchState:
         passed: bool,
         facts: VerdictFacts | None,
         observation_id: str | None,
-    ) -> None:
-        """A dispatched entry's verdict over its own members (6.4's table, before sigma2)."""
+        scan: ScanInput | None,
+        scanning: bool,
+        scan_busy: bool,
+    ) -> bool:
+        """A dispatched entry's verdict over its own members (6.4's table); True when it began *scan*."""
         for member in members:
             self._tested[member.request_id] = member.tip
         if passed or len(members) < 2:
-            return
-        self._fallback(members, observation_id or uuid.uuid4().hex, fallback_reason(facts))
+            return False
+        route = red_batch_route(facts, scan, scanning=scanning, busy=scan_busy)
+        if isinstance(route, ScanInput):
+            self.begin_scan(route)
+            return True
+        self._fallback(members, observation_id or uuid.uuid4().hex, route, scanning=scanning)
+        return False
 
     def note_outcome(self, request_id: str, *, landed: bool) -> None:
         """A request's outcome was delivered; a landing is recorded with the kind it had."""
@@ -900,6 +963,13 @@ class BatchState:
         if conviction is None:
             raise BatchStateViolation('convicted', 'no conviction is pending', f'{request_id=}')
         self._commit(_ConvictedChange(request_id, self.kind(request_id, conviction.tip)))
+
+    def lapse_conviction(self, request_id: str, reason: LapseReason, tip: str | None = None) -> None:
+        """The culprit cannot be blocked for *reason* (*tip* is the one read, if any): it is no longer in scan."""
+        _require(
+            request_id in self._tables.convictions, 'lapsed', 'no conviction is pending', f'{request_id=}',
+        )
+        self._commit(_LapsedChange(request_id, reason, tip))
 
     # -- restart -------------------------------------------------------------
 
@@ -959,12 +1029,14 @@ class BatchState:
             raise BatchStateViolation('scan', 'no scan of this observation is open', f'{observation_id=}')
         return scan
 
-    def _fallback(self, members: Sequence[MemberTip], red_set: str, reason: AloneReason) -> None:
+    def _fallback(
+        self, members: Sequence[MemberTip], red_set: str, reason: AloneReason, *, scanning: bool,
+    ) -> None:
         new, cleared = _split_fallback(self._tables, members)
         if new:
-            self.verify_alone(new, red_set=red_set, reason=reason, scanning=False)
+            self.verify_alone(new, red_set=red_set, reason=reason, scanning=scanning)
         if cleared:
-            self.unclear(cleared, red_set=red_set, scanning=False)
+            self.unclear(cleared, red_set=red_set, scanning=scanning)
 
     def _commit(self, change: _Change) -> None:
         row = change.to_row()

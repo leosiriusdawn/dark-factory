@@ -66,6 +66,7 @@ from orchestrator.config import (
 )
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.harness import Harness
+from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.remote_gate import GateIdentity
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.task_verify_dispatch import TaskVerifyDispatcher
@@ -602,6 +603,7 @@ def _workstation_config(
         'verify_host_reprobe_interval_s': 1.0,
         'verify_host_policy': 'prefer_remote',
         'escalate_preexisting_main_break': False,
+        'merge_evidence': MergeEvidenceConfig(),
     }
     return OrchestratorConfig(**{**fields, **overrides})
 

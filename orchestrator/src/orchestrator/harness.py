@@ -207,6 +207,7 @@ from orchestrator.merge_lane.landing_evidence import (
     validate_attributed_landing,
 )
 from orchestrator.merge_lane.queue_store import MergeQueueStore, recover_pending_merges
+from orchestrator.merge_lane.scan_lane import CulpritScanRunner
 from orchestrator.merge_lane.skew_tripwire import emit_pipeline_landing_tripwire
 from orchestrator.merge_lane.tip_relation import select_recovery_winner
 from orchestrator.merge_lane.worker import (
@@ -12870,6 +12871,7 @@ class Harness:
                 NULL_FINALIZED_SINK if self._shadow_coordinator is None else self._shadow_coordinator
             ),
             merge_evidence=self.config.merge_evidence,
+            scan_runner=CulpritScanRunner(self.git_ops, self.config),
         )
         # Manage every remote host from the start, so a task-path bench before
         # the first merge lands on a tracked host (task 6670).  Without a

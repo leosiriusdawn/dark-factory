@@ -1,0 +1,469 @@
+"""The lane's culprit scans: which red batch is scanned, one scan at a time, and how its verdict is applied.
+
+plans/merge-pool-batches-prd.md 6.4. ``ScanQueue`` is the lane's single owner
+of running scans. The merger hands it each dispatched entry's verdict as an
+``EntryVerdict``; a red batch it can scan begins a scan in the batch state,
+and the queue runs open scans one at a time through a ``ScanRunner``
+(``CulpritScanRunner`` over ``culprit_scan.run_scan`` in production). A
+scan's verdict is applied to the batch state with no await, a ``merge_scan``
+row records it, and the merger is woken. A supervisor abandons a scan whose
+run dies or outlives twice its trees' budget; an open scan reached while
+``scan`` is off is abandoned unrun; a scan the lane's shutdown interrupts
+stays open and runs again after the restart (S3). When the root
+fails, the main-health probe is spawned for the owner, from the verify result
+kept in memory beside the scan.
+"""
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import functools
+import logging
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from enum import StrEnum
+from typing import Any, Protocol
+
+from shared.merge_evidence import Check, Evidence, VerdictFacts
+
+from orchestrator.config import OrchestratorConfig
+from orchestrator.event_store import EventStore, EventType
+from orchestrator.git_ops import GitOps, WorktreeKind
+from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_lane.batch_state import BatchState, MemberTip, scan_verdict_to_wire
+from orchestrator.merge_lane.culprit_scan import (
+    CheckStatus,
+    FailureEvidence,
+    MemberVerdict,
+    ScanInput,
+    ScanInputViolation,
+    ScanVerdict,
+    TreeRun,
+    attribute,
+    run_scan,
+    scan_input,
+)
+from orchestrator.merge_lane.ports import ClockPort, EscalationPort
+from orchestrator.merge_lane.tested_tree import TestedTree
+from orchestrator.merge_lane.types import EscalationRecord, MergeRequest
+from orchestrator.verify import VerifyResult
+from orchestrator.verify_evidence import Leg, module_leg_of, red_module_legs
+
+logger = logging.getLogger('orchestrator.merge_lane')
+
+__all__ = [
+    'AbandonReason',
+    'CulpritScanRunner',
+    'ESCALATION_TASK_ID',
+    'EntryVerdict',
+    'ScanEnd',
+    'ScanProbe',
+    'ScanQueue',
+    'ScanRunner',
+    'UNSETTLED_STREAK',
+    'merge_scan_data',
+    'scan_candidate',
+]
+
+
+class ScanEnd(StrEnum):
+    APPLIED = 'applied'
+    ABANDONED = 'abandoned'
+
+
+class AbandonReason(StrEnum):
+    DIED = 'died'
+    CANCELLED = 'cancelled'
+    OVERRAN = 'overran'
+    SCAN_OFF = 'scan_off'
+
+
+#: Scans in a row that neither convict nor clear a member before one L1 is filed.
+UNSETTLED_STREAK = 20
+#: The task id the scan queue's L1 is filed under.
+ESCALATION_TASK_ID = '__merge_scan__'
+
+
+class _Abandoned(Exception):
+    def __init__(self, reason: AbandonReason) -> None:
+        super().__init__(reason.value)
+        self.reason = reason
+
+
+def _tree_count(scan: ScanInput) -> int:
+    controls = 2 if scan.base_commit == scan.root_commit else 3
+    return controls + len(scan.members)
+
+
+def _settles(verdict: ScanVerdict) -> bool:
+    """Whether the verdict convicts or clears a member."""
+    return any(v in (MemberVerdict.CULPRIT, MemberVerdict.CLEARED) for v in verdict.members.values())
+
+
+def _shutting_down() -> bool:
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
+
+
+@dataclasses.dataclass(frozen=True)
+class EntryVerdict:
+    """A dispatched entry's verdict over its own members, as ``_take_verdict`` hands it to the lane.
+
+    *origin_is_local* records (never steers by) whether the verify ran on this host.
+    """
+
+    members: tuple[MemberTip, ...]
+    passed: bool
+    facts: VerdictFacts | None
+    observation_id: str | None
+    tree: TestedTree | None
+    result: VerifyResult | None
+    owner: MergeRequest
+    origin_is_local: bool
+
+
+@dataclasses.dataclass(frozen=True)
+class ScanProbe:
+    """The main-health probe a scan spawns for its batch's owner when the root fails."""
+
+    owner: MergeRequest
+    result: VerifyResult
+    origin_is_local: bool
+
+
+class ScanRunner(Protocol):
+    """Runs one scan's trees, and removes scan worktrees no live process owns."""
+
+    async def run(self, scan: ScanInput, *, tree_budget_secs: float, concurrency: int) -> tuple[TreeRun, ...]: ...
+
+    async def reclaim_leaked(self) -> None: ...
+
+
+@dataclasses.dataclass(frozen=True)
+class CulpritScanRunner:
+    """The production ``ScanRunner``: ``culprit_scan.run_scan`` over the project's full module set."""
+
+    git_ops: GitOps
+    config: OrchestratorConfig
+
+    async def run(self, scan: ScanInput, *, tree_budget_secs: float, concurrency: int) -> tuple[TreeRun, ...]:
+        return await run_scan(
+            self.git_ops, self.config, self.config.module_configs_or_empty, scan,
+            tree_budget_secs=tree_budget_secs, concurrency=concurrency,
+        )
+
+    async def reclaim_leaked(self) -> None:
+        await self.git_ops.reclaim_leaked(WorktreeKind.CULPRIT_SCAN)
+
+
+def _red_test_modules(result: VerifyResult | None) -> frozenset[str]:
+    """The modules whose test unit ran red in *result*."""
+    units = () if result is None or result.units is None else result.units
+    legs = filter(None, map(module_leg_of, red_module_legs(units)))
+    return frozenset(module for module, leg in legs if leg is Leg.TEST)
+
+
+def scan_candidate(verdict: EntryVerdict, observation_id: str) -> ScanInput | None:
+    """The scan of *verdict*'s red under *observation_id*, or None when it cannot be scanned."""
+    facts = verdict.facts
+    if verdict.passed or verdict.tree is None or facts is None:
+        return None
+    if facts.evidence is not Evidence.RED or facts.failing is None:
+        return None
+    try:
+        return scan_input(
+            observation_id, verdict.tree, facts.failing, red_test_modules=_red_test_modules(verdict.result),
+        )
+    except ScanInputViolation:
+        return None
+
+
+def _statuses_to_wire(statuses: Mapping[Check, CheckStatus]) -> list[dict[str, Any]]:
+    return [{'check': check.to_event_data(), 'status': status.value} for check, status in statuses.items()]
+
+
+def _run_to_wire(run: TreeRun) -> dict[str, Any]:
+    return {
+        'tree': run.tree,
+        'statuses': _statuses_to_wire(run.statuses),
+        'confirm': _statuses_to_wire(run.confirm),
+        'secs': run.secs,
+        'problem': None if run.problem is None else run.problem.value,
+    }
+
+
+def merge_scan_data(
+    scan: ScanInput,
+    *,
+    outcome: ScanEnd,
+    reason: str | None,
+    runs: Sequence[TreeRun],
+    verdict: ScanVerdict | None,
+    waited_secs: float | None,
+    probe: bool,
+) -> dict[str, Any]:
+    """The ``merge_scan`` row of one scan applied or abandoned."""
+    return {
+        'observation_id': scan.observation_id,
+        'request_ids': [m.request_id for m in scan.members],
+        'outcome': outcome.value,
+        'reason': reason,
+        'trees': [_run_to_wire(run) for run in runs],
+        'verdict': None if verdict is None else scan_verdict_to_wire(verdict),
+        'waited_secs': waited_secs,
+        'probe': probe,
+    }
+
+
+def _evidenced(verdict: ScanVerdict, runs: Sequence[TreeRun]) -> tuple[ScanVerdict, dict[str, FailureEvidence]]:
+    """*verdict* with each culprit whose tree recorded no failure evidence taking the fallback instead."""
+    failures = {run.tree: run.failure for run in runs if run.failure is not None}
+    members = {
+        rid: MemberVerdict.FALLBACK if v is MemberVerdict.CULPRIT and rid not in failures else v
+        for rid, v in verdict.members.items()
+    }
+    culprits = [rid for rid, v in members.items() if v is MemberVerdict.CULPRIT]
+    kept = dataclasses.replace(
+        verdict, members=members,
+        culprit_checks={rid: checks for rid, checks in verdict.culprit_checks.items() if rid in culprits},
+    )
+    return kept, {rid: failures[rid] for rid in culprits}
+
+
+class ScanQueue:
+    """The lane's scans: begun from red batches, run one at a time, applied to the batch state."""
+
+    def __init__(
+        self,
+        *,
+        batch_state: BatchState,
+        runner: ScanRunner | None,
+        settings: MergeEvidenceConfig,
+        event_store: EventStore | None,
+        escalations: EscalationPort,
+        clock: ClockPort,
+        wake: Callable[[], None],
+        spawn_probe: Callable[[ScanProbe], None],
+        background_tasks: set[asyncio.Task[Any]],
+    ) -> None:
+        self._batch_state = batch_state
+        self._runner = runner
+        self._settings = settings
+        self._event_store = event_store
+        self._escalations = escalations
+        self._clock = clock
+        self._wake = wake
+        self._spawn_probe = spawn_probe
+        self._background_tasks = background_tasks
+        self._ready = asyncio.Event()
+        self._running: str | None = None
+        self._begun_at: dict[str, float] = {}
+        self._probe_for: dict[str, ScanProbe] = {}
+        self._unsettled = 0
+        self._drain_task: asyncio.Task[None] | None = None
+
+    # -- reads ---------------------------------------------------------------
+
+    @property
+    def scanning(self) -> bool:
+        """Whether a red batch is scanned now; ``auto`` acts as ``on`` until task beta1."""
+        return self._runner is not None and self._settings.scan != 'off'
+
+    @property
+    def waiting(self) -> tuple[ScanInput, ...]:
+        """The open scans not running, in begin order."""
+        return tuple(s for s in self._batch_state.open_scans() if s.observation_id != self._running)
+
+    @property
+    def busy(self) -> bool:
+        return len(self.waiting) >= self._settings.scan_queue_max
+
+    def snapshot(self) -> list[dict[str, Any]]:
+        """The open scans in begin order, each with its request ids and whether it runs."""
+        return [
+            {
+                'observation_id': s.observation_id,
+                'request_ids': [m.request_id for m in s.members],
+                'running': s.observation_id == self._running,
+            }
+            for s in self._batch_state.open_scans()
+        ]
+
+    # -- the merger's call ---------------------------------------------------
+
+    def note_verdict(self, verdict: EntryVerdict) -> bool:
+        """Settle *verdict* in the batch state; True when it began a scan, which the drain then runs."""
+        observation_id = verdict.observation_id or uuid.uuid4().hex
+        scanning = self.scanning
+        began = self._batch_state.note_verdict(
+            verdict.members, passed=verdict.passed, facts=verdict.facts, observation_id=observation_id,
+            scan=scan_candidate(verdict, observation_id) if scanning else None,
+            scanning=scanning, scan_busy=self.busy,
+        )
+        if began:
+            self._begun_at[observation_id] = self._clock.monotonic()
+            if verdict.result is not None:
+                self._probe_for[observation_id] = ScanProbe(verdict.owner, verdict.result, verdict.origin_is_local)
+            self._ready.set()
+        return began
+
+    # -- lifetime ------------------------------------------------------------
+
+    def start(self) -> None:
+        """Run the drain in the background, open scans first; with no runner nothing is ever scanned."""
+        if self._runner is None or self._drain_task is not None:
+            return
+        self._drain_task = asyncio.create_task(self._drain(self._runner), name='merge-scan-queue')
+        self._background_tasks.add(self._drain_task)
+        self._drain_task.add_done_callback(self._background_tasks.discard)
+
+    async def stop(self) -> None:
+        task, self._drain_task = self._drain_task, None
+        if task is None:
+            return
+        task.cancel()
+        [ended] = await asyncio.gather(task, return_exceptions=True)
+        if isinstance(ended, Exception):
+            logger.error('merge scan queue: the drain had died', exc_info=ended)
+
+    # -- the drain -----------------------------------------------------------
+
+    async def _drain(self, runner: ScanRunner) -> None:
+        try:
+            await runner.reclaim_leaked()
+        except Exception:
+            logger.warning('merge scan queue: reclaiming leaked scan worktrees failed', exc_info=True)
+        while True:
+            scan = next(iter(self._batch_state.open_scans()), None)
+            if scan is None:
+                self._ready.clear()
+                await self._ready.wait()
+            elif self.scanning:
+                await self._run_one(runner, scan)
+            else:
+                self._abandon(scan, AbandonReason.SCAN_OFF, self._waited(scan.observation_id))
+
+    async def _run_one(self, runner: ScanRunner, scan: ScanInput) -> None:
+        waited = self._waited(scan.observation_id)
+        self._running = scan.observation_id
+        try:
+            runs = await self._supervised(runner, scan)
+        except _Abandoned as abandoned:
+            settle = functools.partial(self._abandon, scan, abandoned.reason, waited)
+        else:
+            settle = functools.partial(self._apply, scan, runs, waited)
+        finally:
+            self._running = None
+        try:
+            settle()
+        except Exception:
+            self._contain_settle_failure(scan)
+
+    def _contain_settle_failure(self, scan: ScanInput) -> None:
+        """Abandon *scan* if settling it left it open and file one L1, so the drain moves on.
+
+        Raises only when the scan cannot be abandoned either: the drain would otherwise run it forever.
+        """
+        logger.error('merge scan %s: settling the scan raised', scan.observation_id, exc_info=True)
+        self._probe_for.pop(scan.observation_id, None)
+        if any(s.observation_id == scan.observation_id for s in self._batch_state.open_scans()):
+            self._batch_state.abandon_scan(scan.observation_id)
+        try:
+            self._escalations.file(EscalationRecord(
+                task_id=ESCALATION_TASK_ID,
+                agent_role='orchestrator-merge-scan',
+                severity='blocking',
+                level=1,
+                category='infra_issue',
+                summary=f'merge culprit scan {scan.observation_id}: settling its verdict raised',
+                detail=(
+                    'The scan was abandoned and its members take the fallback; the drain carries on with '
+                    'the next scan. The orchestrator log holds the traceback.'
+                ),
+                suggested_action='Read the traceback beside this scan id in the orchestrator log.',
+            ))
+        except Exception:
+            logger.error('merge scan %s: filing the L1 for the failure raised', scan.observation_id, exc_info=True)
+        self._wake()
+
+    async def _supervised(self, runner: ScanRunner, scan: ScanInput) -> tuple[TreeRun, ...]:
+        """The scan's runs; ``_Abandoned`` when the run died, was cancelled or overran.
+
+        The lane's own shutdown cancels the run and re-raises, leaving the scan open.
+        """
+        budget = self._settings.scan_tree_budget_secs
+        child = asyncio.create_task(
+            runner.run(scan, tree_budget_secs=budget, concurrency=self._settings.scan_concurrency),
+            name=f'merge-scan-{scan.observation_id}',
+        )
+        try:
+            async with self._clock.deadline(budget * 2 * _tree_count(scan)):
+                return await child
+        except TimeoutError:
+            raise _Abandoned(AbandonReason.OVERRAN if child.cancelled() else AbandonReason.DIED) from None
+        except asyncio.CancelledError:
+            if _shutting_down():
+                raise
+            raise _Abandoned(AbandonReason.CANCELLED) from None
+        except Exception:
+            logger.warning('merge scan %s: the run raised', scan.observation_id, exc_info=True)
+            raise _Abandoned(AbandonReason.DIED) from None
+        finally:
+            if not child.done():
+                child.cancel()
+                await asyncio.wait([child])
+
+    def _waited(self, observation_id: str) -> float | None:
+        begun = self._begun_at.pop(observation_id, None)
+        return None if begun is None else self._clock.monotonic() - begun
+
+    def _apply(self, scan: ScanInput, runs: Sequence[TreeRun], waited: float | None) -> None:
+        verdict, evidence = _evidenced(attribute(scan, runs), runs)
+        self._batch_state.apply_scan(scan.observation_id, verdict, evidence)
+        probe = self._probe_for.pop(scan.observation_id, None)
+        if probe is not None and verdict.main_failed:
+            self._spawn_probe(probe)
+        self._write(merge_scan_data(
+            scan, outcome=ScanEnd.APPLIED, reason=None, runs=runs, verdict=verdict, waited_secs=waited,
+            probe=probe is not None and bool(verdict.main_failed),
+        ))
+        self._note_streak(settled=_settles(verdict))
+        self._wake()
+
+    def _abandon(self, scan: ScanInput, reason: AbandonReason, waited: float | None) -> None:
+        self._batch_state.abandon_scan(scan.observation_id)
+        self._probe_for.pop(scan.observation_id, None)
+        self._write(merge_scan_data(
+            scan, outcome=ScanEnd.ABANDONED, reason=reason.value, runs=(), verdict=None, waited_secs=waited,
+            probe=False,
+        ))
+        if reason is not AbandonReason.SCAN_OFF:
+            self._note_streak(settled=False)
+        self._wake()
+
+    def _note_streak(self, *, settled: bool) -> None:
+        if settled:
+            self._unsettled = 0
+            return
+        self._unsettled += 1
+        if self._unsettled == UNSETTLED_STREAK:
+            self._escalations.file(EscalationRecord(
+                task_id=ESCALATION_TASK_ID,
+                agent_role='orchestrator-merge-scan',
+                severity='blocking',
+                level=1,
+                category='infra_issue',
+                summary=f'merge culprit scans: {UNSETTLED_STREAK} scans in a row convicted and cleared nobody',
+                detail=(
+                    'Every red batch since took the fallback after its scan (merge_scan rows in the events db '
+                    'record each tree); the members verified alone, so merging continues at single-verify cost.'
+                ),
+                suggested_action=(
+                    "Read the newest merge_scan rows for why the scans settle nothing (a control failing, "
+                    "problems building trees, unmappable ids). merge_evidence.scan: off stops scanning."
+                ),
+            ))
+
+    def _write(self, data: dict[str, Any]) -> None:
+        if self._event_store is not None:
+            self._event_store.emit_checked(EventType.merge_scan, data=data)

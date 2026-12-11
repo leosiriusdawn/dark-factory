@@ -31,6 +31,7 @@ from orchestrator.merge_lane.batch_state import (
     BatchStateViolation,
     Conviction,
     Kind,
+    LapseReason,
     MemberTip,
     RebuildFailure,
 )
@@ -173,7 +174,7 @@ class TestReleaseRule:
 class TestNoteVerdict:
 
     def test_a_red_batch_sends_every_new_member_alone_as_unscannable(self, scene: Scene) -> None:
-        scene.state.note_verdict(_members(('a', 'ta'), ('b', 'tb')), passed=False, facts=_RED, observation_id='obs1')
+        scene.state.note_verdict(_members(('a', 'ta'), ('b', 'tb')), passed=False, facts=_RED, observation_id='obs1', scan=None, scanning=False, scan_busy=False)
 
         assert scene.state.alone_reason('a') == Alone(reason=AloneReason.UNSCANNABLE, red_set='obs1')
         assert scene.state.alone_reason('b') == Alone(reason=AloneReason.UNSCANNABLE, red_set='obs1')
@@ -184,25 +185,25 @@ class TestNoteVerdict:
     def test_no_evidence_sends_every_member_alone_as_no_evidence(
         self, scene: Scene, facts: VerdictFacts | None,
     ) -> None:
-        scene.state.note_verdict(_members(('a', 'ta'), ('b', 'tb')), passed=False, facts=facts, observation_id='obs1')
+        scene.state.note_verdict(_members(('a', 'ta'), ('b', 'tb')), passed=False, facts=facts, observation_id='obs1', scan=None, scanning=False, scan_busy=False)
 
         assert scene.state.alone_reason('a') == Alone(reason=AloneReason.NO_EVIDENCE, red_set='obs1')
         assert scene.state.alone('b')
 
     @pytest.mark.parametrize('facts', [_PASS, _none(NoEvidence.TRIVIAL)], ids=['pass', 'trivial'])
     def test_a_pass_changes_nothing(self, scene: Scene, facts: VerdictFacts) -> None:
-        scene.state.note_verdict(_members(('a', 'ta'), ('b', 'tb')), passed=True, facts=facts, observation_id='obs1')
+        scene.state.note_verdict(_members(('a', 'ta'), ('b', 'tb')), passed=True, facts=facts, observation_id='obs1', scan=None, scanning=False, scan_busy=False)
 
         assert _alone_ids(scene.state, ['a', 'b']) == set()
         assert scene.rows() == []
 
     def test_a_single_member_never_takes_the_fallback(self, scene: Scene) -> None:
-        scene.state.note_verdict(_members(('a', 'ta')), passed=False, facts=_RED, observation_id='obs1')
+        scene.state.note_verdict(_members(('a', 'ta')), passed=False, facts=_RED, observation_id='obs1', scan=None, scanning=False, scan_busy=False)
 
         assert not scene.state.alone('a')
 
     def test_no_observation_still_shares_one_red_set(self, scene: Scene) -> None:
-        scene.state.note_verdict(_members(('a', 'ta'), ('b', 'tb')), passed=False, facts=_RED, observation_id=None)
+        scene.state.note_verdict(_members(('a', 'ta'), ('b', 'tb')), passed=False, facts=_RED, observation_id=None, scan=None, scanning=False, scan_busy=False)
 
         red_a = scene.state.alone_reason('a')
         red_b = scene.state.alone_reason('b')
@@ -230,7 +231,7 @@ class TestClearedAndTheFallback:
 
         scene.state.note_verdict(
             _members(('a', 'ta'), ('b', 'tb'), ('c', 'tc'), ('d', 'td'), ('e', 'te')),
-            passed=False, facts=_RED, observation_id='obs1',
+            passed=False, facts=_RED, observation_id='obs1', scan=None, scanning=False, scan_busy=False,
         )
 
         assert _alone_ids(scene.state, 'abcde') == {'a', 'b', 'c'}
@@ -243,7 +244,7 @@ class TestClearedAndTheFallback:
     def test_a_member_cleared_at_another_tip_goes_alone(self, scene: Scene) -> None:
         scene.state.clear('b', 'old')
 
-        scene.state.note_verdict(_members(('a', 'ta'), ('b', 'tb')), passed=False, facts=_RED, observation_id='obs1')
+        scene.state.note_verdict(_members(('a', 'ta'), ('b', 'tb')), passed=False, facts=_RED, observation_id='obs1', scan=None, scanning=False, scan_busy=False)
 
         assert scene.state.alone('b')
 
@@ -252,7 +253,7 @@ class TestOutcomes:
 
     def test_a_landing_is_recorded_with_the_kind_kept_by_forget(self, scene: Scene) -> None:
         scene.state.clear('c', 't')
-        scene.state.note_verdict(_members(('c', 't')), passed=True, facts=_PASS, observation_id='obs1')
+        scene.state.note_verdict(_members(('c', 't')), passed=True, facts=_PASS, observation_id='obs1', scan=None, scanning=False, scan_busy=False)
 
         scene.state.forget('c')
         scene.state.note_outcome('c', landed=True)
@@ -269,7 +270,7 @@ class TestOutcomes:
 
     def test_an_outcome_with_no_forget_records_the_live_kind(self, scene: Scene) -> None:
         scene.state.clear('c', 't')
-        scene.state.note_verdict(_members(('c', 't')), passed=True, facts=_PASS, observation_id='obs1')
+        scene.state.note_verdict(_members(('c', 't')), passed=True, facts=_PASS, observation_id='obs1', scan=None, scanning=False, scan_busy=False)
 
         scene.state.note_outcome('c', landed=True)
 
@@ -279,7 +280,7 @@ class TestOutcomes:
         store = EventStore(tmp_path / 'events.db', 'run-a')
         state = _state(store, RecordingEscalations(), checkpoint_every=1)
         state.clear('c', 't')
-        state.note_verdict(_members(('c', 't')), passed=True, facts=_PASS, observation_id='obs1')
+        state.note_verdict(_members(('c', 't')), passed=True, facts=_PASS, observation_id='obs1', scan=None, scanning=False, scan_busy=False)
 
         state.forget('c')
         state.clear('x', 'tx')
@@ -754,3 +755,119 @@ class TestWriteFailures:
         for n in range(4):
             state.clear(f's{n}', 't')
         assert len(_l1s(escalations)) == 2
+
+
+# ---------------------------------------------------------------------------
+# Part C: routing a red batch to a scan or the fallback, and lapsing (6.4, task 11052)
+# ---------------------------------------------------------------------------
+
+
+def _scan_row(scan: ScanInput) -> dict[str, Any]:
+    return {
+        'observation_id': scan.observation_id, 'root_commit': scan.root_commit, 'base_commit': scan.base_commit,
+        'tip_commit': scan.tip_commit,
+        'members': [{'request_id': m.request_id, 'tip': m.tip, 'own_tree': m.own_tree} for m in scan.members],
+        'checks': [c.to_event_data() for c in scan.checks], 'complete': scan.complete,
+        'red_test_modules': sorted(scan.red_test_modules),
+    }
+
+
+_ROUTED = (('a', 'ta'), ('b', 'tb'), ('c', 'tc'))
+
+
+class TestRouting:
+
+    def test_a_scannable_red_batch_begins_its_scan(self, scene: Scene) -> None:
+        scan = _scan('obs1', *_ROUTED)
+
+        began = scene.state.note_verdict(
+            _members(*_ROUTED), passed=False, facts=_RED, observation_id='obs1',
+            scan=scan, scanning=True, scan_busy=False,
+        )
+
+        assert began is True
+        assert scene.state.open_scans() == (scan,)
+        assert all(scene.state.in_scan(rid) for rid in 'abc')
+        assert _alone_ids(scene.state, 'abc') == set()
+        assert scene.rows() == [{'change': 'scan_begun', 'scan': _scan_row(scan)}]
+
+    @pytest.mark.parametrize(('facts', 'with_scan', 'scanning', 'busy', 'reason'), [
+        (_RED, True, False, False, AloneReason.UNSCANNABLE),
+        (_RED, False, True, False, AloneReason.UNSCANNABLE),
+        (_RED, True, True, True, AloneReason.SCAN_BUSY),
+        (_none(NoEvidence.TIMED_OUT), True, True, False, AloneReason.NO_EVIDENCE),
+        (_none(NoEvidence.TIMED_OUT), False, False, False, AloneReason.NO_EVIDENCE),
+    ], ids=['scanning_off', 'no_candidate', 'queue_full', 'timed_out', 'timed_out_scanning_off'])
+    def test_what_cannot_be_scanned_takes_the_fallback(
+        self, scene: Scene, facts: VerdictFacts, with_scan: bool, scanning: bool, busy: bool, reason: AloneReason,
+    ) -> None:
+        scene.state.clear('c', 'tc')
+
+        began = scene.state.note_verdict(
+            _members(*_ROUTED), passed=False, facts=facts, observation_id='obs1',
+            scan=_scan('obs1', *_ROUTED) if with_scan else None, scanning=scanning, scan_busy=busy,
+        )
+
+        assert began is False
+        assert scene.state.open_scans() == ()
+        assert scene.state.alone_reason('a') == Alone(reason=reason, red_set='obs1')
+        assert scene.state.alone_reason('b') == Alone(reason=reason, red_set='obs1')
+        assert not scene.state.alone('c')
+        assert scene.state.kind('c', 'tc') is Kind.NEW
+        alone, uncleared = scene.rows()[-2:]
+        assert alone == {
+            'change': 'alone', 'request_ids': ['a', 'b'], 'red_set': 'obs1', 'reason': reason.value,
+            'scanning': scanning,
+        }
+        assert uncleared == {'change': 'uncleared', 'request_ids': ['c'], 'red_set': 'obs1', 'scanning': scanning}
+
+    @pytest.mark.parametrize('members', [_ROUTED, _ROUTED[:1]], ids=['passed', 'single'])
+    def test_a_pass_or_a_single_changes_nothing(self, scene: Scene, members: tuple[tuple[str, str], ...]) -> None:
+        passed = len(members) > 1
+        began = scene.state.note_verdict(
+            _members(*members), passed=passed, facts=_PASS if passed else _RED, observation_id='obs1',
+            scan=_scan('obs1', *members), scanning=True, scan_busy=False,
+        )
+
+        assert began is False
+        assert scene.rows() == []
+        assert scene.state.open_scans() == ()
+
+
+def _convict_a(state: BatchState) -> None:
+    state.begin_scan(_scan('obs1', ('a', 'ta'), ('b', 'tb')))
+    state.apply_scan('obs1', _verdict({'a': MemberVerdict.CULPRIT, 'b': MemberVerdict.CLEARED}), {'a': _EVIDENCE})
+
+
+class TestLapse:
+
+    def test_a_lapsed_conviction_leaves_the_scan_and_keeps_its_releases(self, scene: Scene) -> None:
+        scene.state.begin_scan(_scan('obs0', ('a', 'ta'), ('x', 'tx')))
+        scene.state.apply_scan('obs0', _verdict({'a': MemberVerdict.RELEASED, 'x': MemberVerdict.CLEARED}), {})
+        _convict_a(scene.state)
+
+        scene.state.lapse_conviction('a', LapseReason.MOVED, 'ta-new')
+
+        assert scene.state.pending_convictions() == {}
+        assert not scene.state.in_scan('a')
+        assert scene.rows()[-1] == {'change': 'lapsed', 'request_id': 'a', 'reason': 'moved', 'tip': 'ta-new'}
+        scene.state.begin_scan(_scan('obs2', ('a', 'ta'), ('y', 'ty')))
+        scene.state.apply_scan('obs2', _verdict({'a': MemberVerdict.RELEASED, 'y': MemberVerdict.CLEARED}), {})
+        assert scene.state.alone_reason('a') == Alone(reason=AloneReason.RELEASED_TWICE, red_set=None)
+
+    def test_lapsing_with_no_pending_conviction_is_refused(self, scene: Scene) -> None:
+        with pytest.raises(BatchStateViolation, match='nobody'):
+            scene.state.lapse_conviction('nobody', LapseReason.LEFT)
+
+    @pytest.mark.parametrize('checkpoint_every', [2, 1000], ids=['checkpointed', 'tail_only'])
+    def test_a_rebuild_replays_the_lapse(self, tmp_path: Path, checkpoint_every: int) -> None:
+        first = _state(EventStore(tmp_path / 'events.db', 'run-a'), RecordingEscalations(),
+                       checkpoint_every=checkpoint_every)
+        _record_a_history(first)
+        first.lapse_conviction('d', LapseReason.UNREADABLE)
+
+        second = _state(EventStore(tmp_path / 'events.db', 'run-b'), RecordingEscalations())
+        second.rebuild(set(_IDS))
+
+        assert _answers(second) == _answers(first)
+        assert second.pending_convictions() == {}

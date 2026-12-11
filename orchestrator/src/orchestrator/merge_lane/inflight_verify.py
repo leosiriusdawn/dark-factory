@@ -48,6 +48,7 @@ from orchestrator.merge_lane.liveness import (
 from orchestrator.merge_lane.no_progress_abort import NoProgressAbort, emit_no_progress_abort
 from orchestrator.merge_lane.observation import VerdictCapture, write_merge_observation
 from orchestrator.merge_lane.ports import ClockPort
+from orchestrator.merge_lane.scan_lane import EntryVerdict
 from orchestrator.merge_lane.shadow import (
     _alarm_warm_shadow_unparseable,
     build_warm_shadow_results,
@@ -570,7 +571,7 @@ class InflightVerifyRun:
         telemetry steps a failure to settle it raises."""
         out = verify_task.result()
         facts, observation_id = self._record_verdict(out)
-        self._lane.chain_planning.note_verdict(self._own_members(), out is None, facts, observation_id)
+        self._lane.chain_planning.note_verdict(self._entry_verdict(out is None, facts, observation_id))
         self._lane.custody.note_verify_completed(out, self._slot, self._lease)
         self._chain_adopting = self._chain is not None and out is None
         self._verify_wt_handed_on = True
@@ -605,6 +606,20 @@ class InflightVerifyRun:
                     facts=facts,
                 )
         return facts, observation_id
+
+    def _entry_verdict(
+        self, passed: bool, facts: VerdictFacts | None, observation_id: str | None,
+    ) -> EntryVerdict:
+        """The verdict over this dispatch's own members, as the lane settles it."""
+        delivered = self._verdicts.delivered
+        entry = self._slot.entry if self._slot is not None else None
+        return EntryVerdict(
+            members=self._own_members(), passed=passed, facts=facts, observation_id=observation_id,
+            tree=entry.tree if entry is not None else None,
+            result=delivered[1] if delivered is not None else None,
+            owner=self._req,
+            origin_is_local=self._lease.is_local,
+        )
 
     def _own_members(self) -> tuple[MemberTip, ...]:
         """The requests this verify's tree tested on their own account: the

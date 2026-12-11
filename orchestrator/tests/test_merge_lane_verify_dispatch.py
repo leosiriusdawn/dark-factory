@@ -63,6 +63,7 @@ from orchestrator.merge_lane.intake import MERGE_LANES
 from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
 from orchestrator.merge_lane.observation import skipped_facts
 from orchestrator.merge_lane.remerge_base import DispatchAnchor, RemergeClaim
+from orchestrator.merge_lane.scan_lane import EntryVerdict
 from orchestrator.merge_lane.speculation_controller import PermitLedger
 from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
 from orchestrator.merge_lane.types import (
@@ -165,6 +166,11 @@ class _Ports:
 
     def record(self, *call: Any) -> None:
         self.calls.append(call)
+
+    def _note_verdict(self, verdict: EntryVerdict) -> bool:
+        """Record the verdict; no scan is ever begun here."""
+        self.record('note_verdict', tuple(m.request_id for m in verdict.members), verdict.passed)
+        return False
 
     async def _teardown(self, lease: Any, verify_task: Any, task_id: str, **kwargs: Any) -> None:
         self.record('teardown_verify_task', task_id, kwargs.get('cancel'))
@@ -290,9 +296,7 @@ class _Ports:
             build_planned_chain=self._build_planned_chain,
             decide_successor_base=self._decide_successor_base,
             note_tip_result=lambda reason, depth, out: self.record('note_tip_result', depth),
-            note_verdict=lambda members, passed, facts, observation_id: self.record(
-                'note_verdict', tuple(m.request_id for m in members), passed,
-            ),
+            note_verdict=self._note_verdict,
             send_alone=lambda rid: self.record('send_alone', rid),
             end_chain_reservation=lambda rid: self.record('end_chain_reservation', rid),
         )

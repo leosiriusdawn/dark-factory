@@ -1,0 +1,36 @@
+{
+  "task_id": "11052",
+  "reason": "review amendments: conviction.py names why a conviction lapsed (moved, unreadable, unscanned, left) and warns on an unreadable tip; ScanQueue's drain abandons a waiting scan unrun when merge_evidence.scan is off (reason scan_off, kept out of the unsettled streak)",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/conviction.py",
+      "baseline": 9,
+      "current": 13
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/scan_lane.py",
+      "baseline": 63,
+      "current": 66
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/scan_lane.py::ScanQueue::_abandon",
+      "baseline": 0,
+      "current": 1
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/scan_lane.py::ScanQueue::_drain",
+      "baseline": 4,
+      "current": 6
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6309,
+      "current": 6316
+    }
+  ]
+}
