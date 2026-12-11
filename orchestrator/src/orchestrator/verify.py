@@ -81,6 +81,7 @@ from orchestrator import (
     verify_outcome_store,
     verify_plan,
 )
+from orchestrator.build_canon import leg_launcher
 from orchestrator.cargo_scope import (
     discover_workspace_crates,
     files_to_crates,
@@ -8770,6 +8771,10 @@ async def run_verification(
             'concurrent' if concurrent else 'sequential',
         )
 
+    # Once per call, before any leg: concurrent module verifies share the
+    # worktree, and the reap inside must run before a leg rebuilds (PRD C8).
+    launcher = await leg_launcher(config.build_canon, worktree, config.git.reap_build_artifact_dirs)
+
     # Resolve the streaming log path for each label.  Identical to the
     # filename computed in ``_persist_attempt_logs`` so that ``_run_cmd``'s
     # streamed file is the same file ``_persist_attempt_logs`` would have
@@ -8932,10 +8937,7 @@ async def run_verification(
         # so a misconfig never makes a verify spawn fail.
         cmd = _govern_cpu_str(cmd, _resolve_governed_exec_path(config, worktree, role))
         assert cmd is not None  # _govern_cpu_str returns None only when cmd is None; guarded above
-        if admission:
-            prefix = _resolve_nice_prefix(config, role)
-            if prefix:
-                cmd = f'{shlex.join(prefix)} /bin/bash -c {shlex.quote(cmd)}'
+        cmd = launcher.shell_command(cmd, _resolve_nice_prefix(config, role) if admission else [])
         if label is LegSlot.TEST and not admission:
             _mark_plan_granted(admission_request)
         slot_requested = time.monotonic()
@@ -9095,12 +9097,9 @@ async def run_verification(
                             capped, _resolve_governed_exec_path(config, worktree, role),
                         )
                         assert governed is not None  # None only for a None input
-                        if admission:
-                            seg_prefix = _resolve_nice_prefix(config, role)
-                            if seg_prefix:
-                                governed = (
-                                    f'{shlex.join(seg_prefix)} /bin/bash -c {shlex.quote(governed)}'
-                                )
+                        governed = launcher.shell_command(
+                            governed, _resolve_nice_prefix(config, role) if admission else [],
+                        )
                         segment_started_at = datetime.now(UTC).isoformat()
                         capture = await captures.enter_async_context(allocate_command_capture())
                         segment_outcome = await _run_cmd(
