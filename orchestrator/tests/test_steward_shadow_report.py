@@ -172,6 +172,22 @@ class TestAgreement:
         assert (task.spend_usd.shadow, task.spend_usd.production) == (3.0, 0.75)
         assert (task.give_ups.shadow, task.give_ups.production) == (1, 2)
 
+    def test_handing_the_l0_to_a_human_is_a_give_up_in_either_arm(self, project):
+        both_escalated = seed_steward_cell(
+            project, reference_kind=ReferenceKind.L0_ESCALATED,
+            result={'action': StewardAction.ESCALATE},
+        )
+        shadow_escalated = seed_steward_cell(
+            project, task_id=both_escalated.task_id, reference_kind=ReferenceKind.L0_RESOLVED,
+            result={'action': StewardAction.ESCALATE},
+        )
+        for cell in (both_escalated, shadow_escalated):
+            seed_production_steward_handling(project.db_path, cell, cost_usd=0.5)
+
+        [task] = _line(_read(project)).tasks
+
+        assert (task.give_ups.shadow, task.give_ups.production) == (2, 1)
+
 
 class TestCompleteness:
     def test_an_unreadable_result_is_listed_and_makes_the_report_incomplete(self, project):
