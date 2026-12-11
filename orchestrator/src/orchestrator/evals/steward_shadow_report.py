@@ -304,12 +304,15 @@ def _read_pair(cell: ShadowCell, handlings: _ProductionHandlings) -> _Pair | Mis
     return None if production is None else _Pair(cell, result, production)
 
 
+_RowsByEscalation = dict[object, list[dict[str, Any]]]
+
+
 class _ProductionHandlings:
     """Production's steward ``invocation_end`` rows, read once per task and indexed by escalation id."""
 
     def __init__(self, events: EventStore) -> None:
         self._events = events
-        self._by_task: dict[str, dict[Any, list[dict[str, Any]]]] = {}
+        self._by_task: dict[str, _RowsByEscalation] = {}
 
     def of(self, cell: ShadowCell) -> _Handlings | None:
         rows = self._steward_rows(cell.task_id).get(cell.escalation_id)
@@ -324,9 +327,9 @@ class _ProductionHandlings:
             resume_fallbacks=sum(int(entry.get('resume_fallbacks') or 0) for entry in data),
         )
 
-    def _steward_rows(self, task_id: str) -> dict[Any, list[dict[str, Any]]]:
+    def _steward_rows(self, task_id: str) -> _RowsByEscalation:
         if task_id not in self._by_task:
-            by_escalation: defaultdict[Any, list[dict[str, Any]]] = defaultdict(list)
+            by_escalation: defaultdict[object, list[dict[str, Any]]] = defaultdict(list)
             for row in self._events.fetch_events_by_type_all_runs(
                 EventType.invocation_end, task_id=task_id,
             ):
