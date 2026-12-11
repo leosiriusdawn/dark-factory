@@ -38,7 +38,7 @@ __all__ = [
     'Disagreement',
     'StewardLine',
     'StewardReport',
-    'TaskSteward',
+    'TaskArmFigures',
     'read_steward_report',
     'render_steward_text',
 ]
@@ -91,7 +91,7 @@ class Disagreement:
 
 
 @dataclass(frozen=True)
-class TaskSteward:
+class TaskArmFigures:
     """One task's paired steward spend and give-ups per arm."""
 
     task_id: str
@@ -155,7 +155,7 @@ class StewardLine:
     committed: int
     agreement_rate: float | None
     disagreements: tuple[Disagreement, ...]
-    tasks: tuple[TaskSteward, ...]
+    tasks: tuple[TaskArmFigures, ...]
     result_missing: tuple[MissingResult, ...]
     n_min: int
 
@@ -331,12 +331,12 @@ def _disagreement(pair: _Pair) -> Disagreement:
     )
 
 
-def _per_task(pairs: Sequence[_Pair]) -> tuple[TaskSteward, ...]:
+def _per_task(pairs: Sequence[_Pair]) -> tuple[TaskArmFigures, ...]:
     by_task: defaultdict[str, list[_Pair]] = defaultdict(list)
     for pair in pairs:
         by_task[pair.cell.task_id].append(pair)
     return tuple(
-        TaskSteward(
+        TaskArmFigures(
             task_id=task_id,
             spend_usd=ArmFigures(
                 sum(p.cell.cost_usd for p in task_pairs),
@@ -411,7 +411,7 @@ def _row(line: StewardLine) -> dict[str, str]:
     return dict(zip(_COLUMNS, cells, strict=True))
 
 
-def _task_row(line: StewardLine, task: TaskSteward) -> dict[str, str]:
+def _task_row(line: StewardLine, task: TaskArmFigures) -> dict[str, str]:
     cells = (
         line.candidate, task.task_id,
         _arms(task.spend_usd, precision=2), _arms(task.give_ups, precision=0),
