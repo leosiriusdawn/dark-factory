@@ -9,14 +9,17 @@ for operation, because ties at 12 digits decide a plan's members.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
 from orchestrator.merge_evidence_config import MergeEvidenceConfig, ScanMode
 
 __all__ = [
+    'BatchPlan',
     'BatchRuleViolation',
+    'Candidate',
     'Caps',
     'FallbackCost',
     'GoingCosts',
@@ -25,10 +28,13 @@ __all__ = [
     'RateCounts',
     'Rates',
     'RuleDidNotConverge',
+    'RulePlan',
     'TOLERANCE',
     'batch_cost',
     'fallback_cost',
     'going_costs',
+    'plan_batch',
+    'plan_members',
     'scanning',
 ]
 
@@ -216,4 +222,124 @@ def going_costs(
         'going_costs_settle', f'the going costs did not settle in {MAX_ITERATIONS} rounds',
         f'defect_rate={rates.defect_rate} cleared_defect_rate={rates.cleared_defect_rate} '
         f'unscannable_share={rates.unscannable_share} scanning={scanning}',
+    )
+
+
+@dataclass(frozen=True)
+class BatchPlan:
+    """How many members of each kind the rule batches, the chance the batch passes, and its expected cost.
+
+    ``converged`` is False when the going costs did not settle; the plan is then the front alone.
+    """
+
+    new: int
+    cleared: int
+    pass_chance: float
+    cost: float
+    converged: bool
+
+
+def _pass_chance(rates: Rates, new: int, cleared: int) -> float:
+    return (1 - rates.defect_rate) ** new * (1 - rates.cleared_defect_rate) ** cleared
+
+
+def _cheapest_size(cost_of: Callable[[int], float], top: int) -> int:
+    """The size in 1..top with the least cost per member, a tie at 12 digits going to the larger."""
+    return min(range(1, top + 1), key=lambda x: (round(cost_of(x) / x, 12), -x))
+
+
+def _joined(added_cost: Callable[[int], float], going: float, room: int) -> int:
+    """How many of the other kind join, one at a time while the cost each adds is below its going cost."""
+    joined = 0
+    while joined < room and added_cost(joined) < going:
+        joined += 1
+    return joined
+
+
+def _sized(
+    front: Kind, waiting: Sequence[Kind], caps: Caps, costs: GoingCosts, cost: Callable[[int, int], float],
+) -> tuple[int, int]:
+    """The front's kind sized directly, then the other kind joined; both counts include the front."""
+    count = Counter(waiting)
+    count[front] += 1
+    if front is Kind.NEW:
+        new = _cheapest_size(lambda x: cost(x, 0), min(caps.max_fresh, caps.max_total, count[Kind.NEW]))
+        room = min(count[Kind.CLEARED], caps.max_total - new)
+        return new, _joined(lambda c: cost(new, c + 1) - cost(new, c), costs.cleared, room)
+    cleared = _cheapest_size(lambda x: cost(0, x), min(caps.max_total, count[Kind.CLEARED]))
+    room = min(count[Kind.NEW], caps.max_total - cleared, caps.max_fresh)
+    return _joined(lambda f: cost(f + 1, cleared) - cost(f, cleared), costs.new, room), cleared
+
+
+def plan_batch(
+    front: Kind, waiting: Sequence[Kind], rates: Rates, *,
+    caps: Caps, scanning: bool, fallback: FallbackCost = fallback_cost,
+) -> BatchPlan:
+    """The batch the rule picks for *front* from *waiting*, which lists the other requests' kinds in pool order."""
+    try:
+        costs = going_costs(rates, caps=caps, scanning=scanning, fallback=fallback)
+    except RuleDidNotConverge:
+        new, cleared = (1, 0) if front is Kind.NEW else (0, 1)
+        return BatchPlan(new, cleared, _pass_chance(rates, new, cleared), 1.0, converged=False)
+
+    def cost(new: int, cleared: int) -> float:
+        return batch_cost(new, cleared, rates, costs, scanning=scanning, fallback=fallback)
+
+    new, cleared = _sized(front, waiting, caps, costs, cost)
+    return BatchPlan(new, cleared, _pass_chance(rates, new, cleared), cost(new, cleared), converged=True)
+
+
+@dataclass(frozen=True)
+class Candidate:
+    """A request the rule may batch, and its kind."""
+
+    request_id: str
+    kind: Kind
+
+
+@dataclass(frozen=True)
+class RulePlan:
+    """The members the rule picks, front first then in pool order, with what it predicted and the inputs it used."""
+
+    members: tuple[Candidate, ...]
+    pass_chance: float
+    cost: float
+    converged: bool
+    scanning: bool
+    rates: Rates
+
+    @property
+    def new(self) -> int:
+        return sum(member.kind is Kind.NEW for member in self.members)
+
+    @property
+    def cleared(self) -> int:
+        return sum(member.kind is Kind.CLEARED for member in self.members)
+
+    def to_wire(self) -> dict[str, object]:
+        return {
+            'members': [{'request_id': m.request_id, 'kind': m.kind.value} for m in self.members],
+            'pass_chance': self.pass_chance,
+            'cost': self.cost,
+            'converged': self.converged,
+            'scanning': self.scanning,
+            'rates': self.rates.to_wire(),
+        }
+
+
+def plan_members(
+    front: Candidate, waiting: Sequence[Candidate], rates: Rates, *, caps: Caps, scanning: bool,
+) -> RulePlan:
+    """The rule's batch for *front*: the first waiting requests of each kind, as many as plan_batch sizes."""
+    plan = plan_batch(front.kind, [c.kind for c in waiting], rates, caps=caps, scanning=scanning)
+    room = Counter({Kind.NEW: plan.new, Kind.CLEARED: plan.cleared})
+    room[front.kind] -= 1
+    joined: list[Candidate] = []
+    for candidate in waiting:
+        if room[candidate.kind] > 0:
+            room[candidate.kind] -= 1
+            joined.append(candidate)
+    return RulePlan(
+        members=(front, *joined), pass_chance=plan.pass_chance, cost=plan.cost,
+        converged=plan.converged, scanning=scanning, rates=rates,
     )

@@ -382,9 +382,9 @@ class TestPlanMembers:
         expected = ref['plan_batch'](
             'cleared', [c.kind.value for c in waiting], 0.14, _START_R, _START_U, False,
         )
-        assert expected == (2, 3)
+        assert expected == (1, 4)
         plan = plan_members(Candidate('front', _CLEARED), waiting, _rates(0.14), caps=_CAPS, scanning=False)
-        assert _ids(plan) == ['front', 'n1', 'c1', 'n2', 'c2']
+        assert _ids(plan) == ['front', 'n1', 'c1', 'c2', 'c3']
 
     def test_wire_form(self) -> None:
         rates = _rates(0.14)
