@@ -1,4 +1,4 @@
-"""The per-test recorder's pytest plugin: read classes, modes and enforcement (task 5656)."""
+"""The per-test recorder's pytest plugin: read classes and modes (task 5656)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import zlib
 from collections.abc import Mapping
 from pathlib import Path
 
+import df_pytest_cost_class
 import df_pytest_interception as interception
 import df_verify_cache_plugin as plugin
 import pytest
@@ -27,6 +28,8 @@ from orchestrator.verify_cache import recording, tree_objects
 pytestmark = pytest.mark.medium
 
 ReadClass = plugin.ReadClass
+VERIFY_ROLE_ENV = df_pytest_cost_class.VERIFY_ROLE_ENV
+_RETIRED_ENFORCEMENT_VARIABLE = 'DF_VERIFY_CACHE_ENFORCE_REPO_STATE'
 
 
 @pytest.fixture
@@ -257,11 +260,12 @@ class TestModesFromEnviron:
         assert modes.record_dir == tmp_path
         assert modes.records_or_enforces
 
-    @pytest.mark.parametrize(('role', 'enforced'), [('task', True), ('merge', False)])
-    def test_enforcement_is_armed_for_the_task_role_only(self, role, enforced):
-        modes = plugin.modes_from_environ({plugin.ROLE_ENV: role, plugin.ENFORCE_ENV: '1'})
+    @pytest.mark.parametrize('role', ['task', 'merge'])
+    @pytest.mark.parametrize('value', ['1', 'yes'])
+    def test_the_retired_enforcement_variable_arms_nothing(self, role, value):
+        modes = plugin.modes_from_environ({VERIFY_ROLE_ENV: role, _RETIRED_ENFORCEMENT_VARIABLE: value})
 
-        assert modes.enforce is enforced
+        assert modes == plugin.modes_from_environ({})
 
     def test_observe_traces_tests_and_neither_records_nor_enforces(self):
         modes = plugin.modes_from_environ({plugin.OBSERVE_ENV: '1'})
@@ -269,11 +273,11 @@ class TestModesFromEnviron:
         assert modes.observe_tests
         assert not modes.records_or_enforces
 
-    @pytest.mark.parametrize('variable', [plugin.RECORD_ENV, plugin.ENFORCE_ENV, plugin.OBSERVE_ENV])
+    @pytest.mark.parametrize('variable', [plugin.RECORD_ENV, plugin.OBSERVE_ENV])
     @pytest.mark.parametrize('value', ['yes', '2', 'true'])
     def test_a_switch_other_than_zero_or_one_is_a_usage_error_naming_it(self, variable, value):
         with pytest.raises(pytest.UsageError, match=variable):
-            plugin.modes_from_environ({variable: value, plugin.ROLE_ENV: 'task'})
+            plugin.modes_from_environ({variable: value})
 
     @pytest.mark.parametrize('record_dir', [None, 'relative/dir'])
     def test_record_without_an_absolute_dir_is_a_usage_error_naming_the_dir_variable(self, record_dir):
@@ -362,7 +366,6 @@ _CONNECT_NODE = 'tests/test_connect.py::test_connect'
 _OS_SYSTEM_NODE = 'tests/test_os_system.py::test_os_system'
 _POSIX_SPAWN_NODE = 'tests/test_posix_spawn.py::test_posix_spawn'
 _BOOKKEEPING_NODE = 'tests/test_listener_bookkeeping.py::test_listener_bookkeeping'
-_ENFORCE = {plugin.ROLE_ENV: 'task', plugin.ENFORCE_ENV: '1'}
 
 
 def _closed_port() -> int:
@@ -371,7 +374,7 @@ def _closed_port() -> int:
         return sock.getsockname()[1]
 
 
-class EnforcementRepo:
+class UnkeyableAccessRepo:
     def __init__(self, root: Path) -> None:
         self.port = _closed_port()
         self.repo = PluginRepo.create(root, {
@@ -398,65 +401,19 @@ class EnforcementRepo:
 
 
 @pytest.fixture(scope='class')
-def enforcement(tmp_path_factory: pytest.TempPathFactory) -> EnforcementRepo:
-    return EnforcementRepo(tmp_path_factory.mktemp('enforcement') / 'repo')
+def unkeyable_accesses(tmp_path_factory: pytest.TempPathFactory) -> UnkeyableAccessRepo:
+    return UnkeyableAccessRepo(tmp_path_factory.mktemp('unkeyable-accesses') / 'repo')
 
 
-def _message_line(output: str, nodeid: str) -> str:
-    lines = [line for line in output.splitlines() if line.startswith(f'{nodeid}: unkeyable input')]
-    assert len(lines) == 1, output
-    return lines[0]
-
-
-class TestEnforcement:
-    @pytest.mark.large
-    def test_task_role_enforcement_fails_exactly_the_unmarked_unkeyable_tests(self, enforcement):
-        done = enforcement.run('task', _ENFORCE)
-
-        assert outcomes(done.stdout) == {
-            _UNMARKED_GIT: 'FAILED',
-            _MARKED_GIT: 'PASSED',
-            _TMP_GIT: 'PASSED',
-            _TRACKED_READ: 'PASSED',
-            _UNTRACKED_READ: 'FAILED',
-            _CONNECT_NODE: 'FAILED',
-            _OS_SYSTEM_NODE: 'FAILED',
-            _POSIX_SPAWN_NODE: 'FAILED',
-            _BOOKKEEPING_NODE: 'PASSED',
-        }, done.stdout + done.stderr
-
-    @pytest.mark.large
-    def test_an_unmarked_subprocess_in_the_repo_names_its_cwd_and_the_marker(self, enforcement):
-        line = _message_line(enforcement.run('task', _ENFORCE).stdout, _UNMARKED_GIT)
-
-        assert f'subprocess {enforcement.repo.root}:' in line
-        assert '@pytest.mark.repo_state' in line
-
-    @pytest.mark.large
-    def test_an_os_system_in_the_repo_names_its_cwd(self, enforcement):
-        line = _message_line(enforcement.run('task', _ENFORCE).stdout, _OS_SYSTEM_NODE)
-
-        assert f'subprocess {enforcement.repo.root}:' in line
-
-    @pytest.mark.large
-    def test_an_untracked_existing_read_names_its_path(self, enforcement):
-        line = _message_line(enforcement.run('task', _ENFORCE).stdout, _UNTRACKED_READ)
-
-        assert 'data/state.json' in line
-
-    @pytest.mark.large
-    def test_a_connection_to_a_port_it_did_not_bind_names_host_and_port(self, enforcement):
-        line = _message_line(enforcement.run('task', _ENFORCE).stdout, _CONNECT_NODE)
-
-        assert f'127.0.0.1:{enforcement.port}' in line
-
+class TestRetiredEnforcement:
     @pytest.mark.large
     @pytest.mark.parametrize(('name', 'env'), [
-        ('merge', {plugin.ROLE_ENV: 'merge', plugin.ENFORCE_ENV: '1'}),
+        ('task', {VERIFY_ROLE_ENV: 'task', _RETIRED_ENFORCEMENT_VARIABLE: '1'}),
+        ('merge', {VERIFY_ROLE_ENV: 'merge', _RETIRED_ENFORCEMENT_VARIABLE: '1'}),
         ('inert', {}),
     ])
-    def test_without_task_role_enforcement_every_test_passes_and_the_marker_is_known(self, enforcement, name, env):
-        done = enforcement.run(name, env)
+    def test_every_test_passes_under_the_retired_variable_and_the_marker_is_known(self, unkeyable_accesses, name, env):
+        done = unkeyable_accesses.run(name, env)
 
         assert done.returncode == 0, done.stdout + done.stderr
         assert set(outcomes(done.stdout).values()) == {'PASSED'}, done.stdout
@@ -558,7 +515,7 @@ class TestRecordMode:
         assert 'pkg/src.py' not in tests[f'{_T}1']['reads']
 
     @pytest.mark.large
-    def test_a_subprocess_in_the_repo_is_recorded_unkeyable_but_not_enforced(self, recorded):
+    def test_a_subprocess_in_the_repo_is_recorded_unkeyable_and_passes(self, recorded):
         t3 = recorded.tests('serial')[f'{_T}3']
 
         assert len(t3['unkeyable']) == 1
@@ -1279,14 +1236,6 @@ class TestReplay:
         assert '1 skipped' in done.stdout, done.stdout
         assert set(outcomes(done.stdout)) == set(_ALL_REPLAY_NODES) - {f'{_RP}5'}, done.stdout
         assert 'deselected' not in done.stdout
-
-    @pytest.mark.large
-    def test_replay_under_task_role_enforcement_still_deselects(self, replaying):
-        done, verdicts = replaying.replay(_MIXED, '-n', '0', env=_ENFORCE)
-
-        assert set(outcomes(done.stdout)) == {f'{_RP}3', f'{_RP}4', _ENV_NODE}, done.stdout
-        (verdict,) = verdicts
-        assert len(verdict['replayed']) == 2
 
 
 class TestReplayModes:
