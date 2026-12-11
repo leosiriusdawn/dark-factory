@@ -1351,7 +1351,7 @@ def _merge_phase_ready_workflow(
     wf._maybe_defer_as_train_member = AsyncMock(return_value=None)  # type: ignore[method-assign]
     wf._enter_phase = MagicMock()  # type: ignore[method-assign]
     wf._check_escalations = MagicMock(return_value=[])  # type: ignore[method-assign]
-    wf._recover_before_merge = recover_before_merge or AsyncMock(return_value=None)  # type: ignore[method-assign]
+    monkeypatch.setattr(wf, '_recover_before_merge', recover_before_merge or AsyncMock(return_value=None))
     wf.git_ops.get_main_sha = AsyncMock(return_value='main_sha')
     wf.git_ops.is_ancestor = AsyncMock(return_value=False)
     wf.git_ops.is_ancestor_checked = AsyncMock(return_value=False)
