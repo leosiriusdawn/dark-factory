@@ -607,7 +607,7 @@ class Mem0Backend:
         Raises:
             TimeoutError: Per the class-wide timeout posture.  The consequence
                 specific to THIS read: it used to return ``{}``, which
-                ``MemoryService._search_mem0`` turned into ``[]`` without ever
+                ``services/memory_reads.py::MemoryReads._search_mem0`` turned into ``[]`` without ever
                 raising, so ``MemoryService.search``'s per-task
                 ``except Exception`` never ran and the ``search`` MCP response
                 was a bare ``{'results': []}`` — byte-identical to a genuinely

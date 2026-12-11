@@ -40,7 +40,7 @@ from fused_memory.server.recon_finding_index import (
     RunFindingIndex,
     cited_task_key,
 )
-from fused_memory.services.memory_service import MemoryNotFoundError
+from fused_memory.services.memory_reads import MemoryNotFoundError
 from fused_memory.utils.clip_disclosure import clip_text
 from fused_memory.utils.validation import is_full_uuid
 

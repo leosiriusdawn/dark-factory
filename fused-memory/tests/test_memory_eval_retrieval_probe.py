@@ -2240,7 +2240,7 @@ class TestBuildSeries:
 # exercised against the real semantics, not a double's imitation of them.
 # ---------------------------------------------------------------------------
 
-from fused_memory.services.memory_service import SearchResults  # noqa: E402
+from fused_memory.services.memory_reads import SearchResults  # noqa: E402
 
 
 def _degraded(results=(), *, stores=('mem0',), diagnostics=None):

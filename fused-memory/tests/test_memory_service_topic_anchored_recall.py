@@ -59,7 +59,7 @@ def service(mock_config, build_memory_service):
 def _sibling(n: int, *, topic: str | None = TOPIC, category: str = 'procedural_knowledge') -> dict:
     """One narrow sibling as Mem0Backend.search really returns it.
 
-    ``score`` is the raw COSINE; ``_search_mem0`` moves it to
+    ``score`` is the raw COSINE; ``MemoryReads._search_mem0`` moves it to
     ``metadata['store_score']`` and puts an ordinal RRF value in
     ``relevance_score`` (task 3658). Cosines here are high — these are tight
     matches — but all safely below the 0.92 near-dup threshold.
@@ -308,7 +308,7 @@ class TestPinnedAnchorWireShape:
     """ONE canonical must look the same however it was reached (INV-5).
 
     ``get_memories_by_metadata`` hands back the FULL raw Qdrant payload,
-    whereas ``_search_mem0`` builds a hit's ``metadata`` from mem0's
+    whereas ``MemoryReads._search_mem0`` builds a hit's ``metadata`` from mem0's
     already-normalized ``item['metadata']`` — the mem0-owned keys stripped.
     Forwarding the raw payload would give the same record two different wire
     shapes depending on whether it arrived by the pin or by its own cosine,
@@ -331,7 +331,7 @@ class TestPinnedAnchorWireShape:
     async def test_pinned_metadata_matches_the_same_record_as_a_direct_hit(self, service):
         """Key-set parity against the DIRECT-HIT shape, modulo the score keys.
 
-        ``store_rank``/``store_score`` are stamped by ``_search_mem0`` onto a
+        ``store_rank``/``store_score`` are stamped by ``MemoryReads._search_mem0`` onto a
         cosine hit and must NOT appear on a pinned one — that absence is the
         write-guard contract (see ``tests/test_topic_anchor.py::TestTopicPinScoreContract``) — so they are
         the one sanctioned difference. Everything else must agree.

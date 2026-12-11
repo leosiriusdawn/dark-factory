@@ -3296,7 +3296,7 @@ class TestCiteMemoryExceptionNarrowing:
     @pytest.mark.asyncio
     async def test_memory_not_found_error_caught_as_memory_not_found(self):
         """MemoryNotFoundError → {error:'memory_not_found'} and cited_memories unchanged."""
-        from fused_memory.services.memory_service import MemoryNotFoundError
+        from fused_memory.services.memory_reads import MemoryNotFoundError
 
         state, run_id, finding_id = self._state_and_finding(
             memory_raises=MemoryNotFoundError('not-found')

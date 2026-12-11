@@ -385,7 +385,7 @@ class TestAddMemoryNearDuplicateGate:
         procedural_knowledge lives only in Mem0, but memory_service.search
         defaults to text-based routing (see routing/router.py): content
         containing temporal keywords like "before"/"after" is classified
-        QueryType.temporal and routed graphiti-only, so _search_mem0 never
+        QueryType.temporal and routed graphiti-only, so MemoryReads._search_mem0 never
         runs and the guard would silently fail open on exactly the gotcha
         phrasing it exists to catch. Passing stores=['mem0'] short-circuits
         that routing decision via router.route()'s stores_override branch,

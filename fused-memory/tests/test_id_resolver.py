@@ -7,6 +7,8 @@ checked is never ``none`` — the resolver raises ResolverUnavailable(store).
 
 from __future__ import annotations
 
+from unittest.mock import AsyncMock
+
 import httpx
 import pytest
 from _id_resolver_fakes import FakeGraphiti, FakeMem0, RecordingTombstones, make_resolver
@@ -299,16 +301,18 @@ class TestMissReport:
 class TestMemoryServiceIdResolver:
     @pytest.mark.asyncio
     async def test_wires_the_services_stores_collection_prefix_and_tombstones(
-        self, mock_config, monkeypatch, build_memory_service,
+        self, mock_config, build_memory_service,
     ):
-        mem0, graphiti, tombstones = FakeMem0({_FULL: _memory('x')}), FakeGraphiti(), RecordingTombstones()
-        service = build_memory_service(mock_config, graphiti=graphiti, mem0=mem0)
-        monkeypatch.setattr(service, 'find_mem0_deletion_tombstones', tombstones)
+        mem0, graphiti = FakeMem0({_FULL: _memory('x')}), FakeGraphiti()
+        ledger = AsyncMock()
+        ledger.mem0_tombstones_with_prefix = AsyncMock(return_value=[])
+        service = build_memory_service(mock_config, graphiti=graphiti, mem0=mem0, recon_ledger=ledger)
         resolver = service.id_resolver()
 
         resolution = await resolver.resolve_prefix(_PROJECT, 'bff81530')
-        await resolver.miss_report(_PROJECT, 'bff81530', resolution)
+        report = await resolver.miss_report(_PROJECT, 'bff81530', resolution)
 
         assert mem0.scroll_calls[0][0] == f'{mock_config.mem0.collection_prefix}_reify'
         assert [group_id for _, _, group_id in graphiti.calls] == [_PROJECT, _PROJECT]
-        assert tombstones.calls == [(_PROJECT, 'bff81530')]
+        ledger.mem0_tombstones_with_prefix.assert_awaited_once_with(_PROJECT, 'bff81530')
+        assert report['mem0_tombstone'] == []

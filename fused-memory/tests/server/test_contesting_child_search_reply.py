@@ -20,7 +20,7 @@ from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.server.grouped_read import CONTESTED_METADATA_KEY
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import SearchResults
+from fused_memory.services.memory_reads import SearchResults
 
 pytestmark = [pytest.mark.whole_tree_guard]
 

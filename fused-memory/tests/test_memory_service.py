@@ -43,10 +43,8 @@ from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import render_add_memory_message
 from fused_memory.models.scope import Scope, resolve_project_id_for_root
 from fused_memory.services import memory_metadata_policy, memory_service
-from fused_memory.services.memory_service import (
-    MemoryService,
-    StoreInventory,
-)
+from fused_memory.services.memory_reads import StoreInventory
+from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.plan_route import PlanRouteSnapshot, PlanRouteStateName
 from fused_memory.services.queued_writes import (
     QueueCallback,
@@ -1557,7 +1555,7 @@ class TestSearch:
         assert results[0].temporal is None
         assert results[0].created_at == '2026-08-22T09:30:00+00:00', (
             'a Graphiti hit must carry a recency tiebreaker (esc-3578-5); created_at '
-            'is dropped at memory_service.py::MemoryService._search_graphiti'
+            'is dropped at services/memory_reads.py::MemoryReads._search_graphiti'
         )
 
     @pytest.mark.asyncio
@@ -1673,7 +1671,7 @@ class TestSearch:
 
     @pytest.mark.asyncio
     async def test_search_pushes_categories_to_mem0_backend(self, service):
-        """categories kwarg must be forwarded from MemoryService.search → _search_mem0
+        """categories kwarg must be forwarded from MemoryService.search → MemoryReads._search_mem0
         → Mem0Backend.search so the filter is applied server-side (task 1083)."""
         injected_backends(service).mem0.search = AsyncMock(return_value={'results': []})
         await service.search(
@@ -1684,7 +1682,7 @@ class TestSearch:
         )
         call_kwargs = injected_backends(service).mem0.search.call_args.kwargs
         assert 'categories' in call_kwargs, (
-            '_search_mem0 did not forward categories kwarg to mem0.search'
+            'MemoryReads._search_mem0 did not forward categories kwarg to mem0.search'
         )
         assert call_kwargs['categories'] == ['preferences_and_norms']
 
@@ -3595,7 +3593,7 @@ class TestGetEntity:
             side_effect=RuntimeError('search failed')
         )
 
-        with patch('fused_memory.services.memory_service.logger') as mock_logger, \
+        with patch('fused_memory.services.memory_reads.logger') as mock_logger, \
              pytest.raises(RuntimeError, match='search_nodes failed'):
             await service.get_entity('entity', project_id='test')
 
@@ -3624,7 +3622,7 @@ class TestGetEntity:
         )
         injected_backends(service).graphiti.search = AsyncMock(return_value=[])
 
-        with patch('fused_memory.services.memory_service.logger') as mock_logger, \
+        with patch('fused_memory.services.memory_reads.logger') as mock_logger, \
              pytest.raises(asyncio.CancelledError):
             await service.get_entity('entity', project_id='test')
 
@@ -3649,7 +3647,7 @@ class TestGetEntity:
             side_effect=asyncio.CancelledError()
         )
 
-        with patch('fused_memory.services.memory_service.logger') as mock_logger, \
+        with patch('fused_memory.services.memory_reads.logger') as mock_logger, \
              pytest.raises(asyncio.CancelledError):
             await service.get_entity('entity', project_id='test')
 
@@ -3682,7 +3680,7 @@ class TestGetEntity:
             side_effect=asyncio.CancelledError()
         )
 
-        with patch('fused_memory.services.memory_service.logger') as mock_logger, \
+        with patch('fused_memory.services.memory_reads.logger') as mock_logger, \
              pytest.raises(asyncio.CancelledError):
             await service.get_entity('entity', project_id='test')
 
@@ -3944,7 +3942,7 @@ class TestGetEntity:
 
         injected_backends(service).graphiti.get_valid_edges_for_node = AsyncMock(side_effect=fake_edges)
 
-        with patch('fused_memory.services.memory_service.logger') as mock_logger, \
+        with patch('fused_memory.services.memory_reads.logger') as mock_logger, \
              pytest.raises(RuntimeError, match='u-1 failed'):
             await service.get_entity('Alice', project_id='test')
 
@@ -3967,7 +3965,7 @@ class TestGetEntity:
             side_effect=asyncio.CancelledError()
         )
 
-        with patch('fused_memory.services.memory_service.logger') as mock_logger, \
+        with patch('fused_memory.services.memory_reads.logger') as mock_logger, \
              pytest.raises(asyncio.CancelledError):
             await service.get_entity('Task 138', project_id='test')
 
@@ -5190,7 +5188,7 @@ class TestSearchGraphitiIncludePlanned:
         """metadata['planned'] coexists with store_rank/store_score stamping."""
         from _fm_helpers import MockEdge
 
-        from fused_memory.services.memory_service import RRF_K
+        from fused_memory.services.memory_reads import RRF_K
 
         ep1 = 'plan-ep-1'
         service_with_registry.planned_episode_registry.get_planned_uuids = AsyncMock(
@@ -5304,7 +5302,7 @@ class TestSearchMem0RrfFields:
     @pytest.mark.asyncio
     async def test_rank_is_contiguous_over_survivors_and_score_is_rrf(self, service):
         """Ranks are 1-based over survivors; a planned skip does not consume one."""
-        from fused_memory.services.memory_service import RRF_K
+        from fused_memory.services.memory_reads import RRF_K
 
         injected_backends(service).mem0.search = AsyncMock(return_value={
             'results': [
@@ -5414,7 +5412,7 @@ class TestSearchMem0RrfFields:
     @pytest.mark.asyncio
     async def test_missing_score_defaults_to_zero_and_still_gets_a_rank(self, service):
         """A result with no 'score' key keeps the existing 0.0 default."""
-        from fused_memory.services.memory_service import RRF_K
+        from fused_memory.services.memory_reads import RRF_K
 
         injected_backends(service).mem0.search = AsyncMock(return_value={
             'results': [
@@ -5704,7 +5702,7 @@ class TestSearchGraphitiInvalidatedFiltering:
         """
         from _fm_helpers import MockEdge
 
-        from fused_memory.services.memory_service import RRF_K
+        from fused_memory.services.memory_reads import RRF_K
 
         dt_valid = datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC)
         dt_invalid = datetime(2024, 9, 1, 0, 0, 0, tzinfo=UTC)
@@ -5934,7 +5932,7 @@ class TestSearchRrfMerge:
     @pytest.mark.asyncio
     async def test_relevance_score_is_the_fused_ordinal(self, service):
         """Every merged result scores 1/(RRF_K + its own store_rank)."""
-        from fused_memory.services.memory_service import RRF_K
+        from fused_memory.services.memory_reads import RRF_K
 
         service.router.route = AsyncMock(return_value=self._route(SourceStore.graphiti))
         self._seed_both_stores(service)
@@ -7465,7 +7463,7 @@ class TestSearchFailureDiagnostics:
 
         RED: search() does not populate failure_diagnostics yet.
         """
-        from fused_memory.services.memory_service import SearchResults
+        from fused_memory.services.memory_reads import SearchResults
 
         injected_backends(service).graphiti.search = AsyncMock(side_effect=RuntimeError('cypher boom'))
         injected_backends(service).mem0.search = AsyncMock(return_value={
@@ -7605,7 +7603,7 @@ class TestSearchFailureDiagnostics:
         """
         injected_backends(service).graphiti.search = AsyncMock(side_effect=RuntimeError('cypher boom'))
 
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_reads'):
             await service.search(query='qshape', project_id='reify')
 
         matching = [r for r in caplog.records if r.message == 'search.store_failed']
@@ -7806,7 +7804,7 @@ class TestGetMemoryTimeoutNotCoercedToNotFound:
 
     @pytest.mark.asyncio
     async def test_mem0_read_timeout_propagates(self, service):
-        from fused_memory.services.memory_service import MemoryNotFoundError
+        from fused_memory.services.memory_reads import MemoryNotFoundError
 
         uuid = '77a3f6bc-0000-0000-0000-000000000000'
         injected_backends(service).mem0.get = AsyncMock(
@@ -8151,8 +8149,8 @@ class TestGetMem0DeletionTombstone:
     async def test_no_ledger_wired_returns_none_without_raising(self, service):
         """A deployment running recon_ledger_enabled=False degrades to None.
 
-        Same getattr(self, 'recon_ledger', None) optional-store precedent as
-        get_cycle_summary_presence and summary_pool.write_cycle_summary.
+        The service is built without a ledger, the same optional store
+        get_cycle_summary_presence and summary_pool.write_cycle_summary accept.
         """
         assert getattr(service, 'recon_ledger', None) is None
         assert await service.get_mem0_deletion_tombstone('dark_factory', 'm') is None
@@ -8170,7 +8168,7 @@ class TestGetMem0DeletionTombstone:
         )
         service = service_with_ledger(ledger)
 
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_reads'):
             result = await service.get_mem0_deletion_tombstone('dark_factory', 'mem-victim')
 
         assert result is None
@@ -8196,7 +8194,7 @@ class TestGetMem0DeletionTombstone:
         )
         service = service_with_ledger(ledger)
 
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_reads'):
             result = await service.get_mem0_deletion_tombstone('dark_factory', 'mem-victim')
 
         assert result is None
@@ -8219,7 +8217,7 @@ class TestGetMem0DeletionTombstone:
         ledger.get_mem0_tombstone = AsyncMock(return_value=None)
         ledgered = service_with_ledger(ledger)
 
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_reads'):
             assert await service.get_mem0_deletion_tombstone('dark_factory', 'm') is None
             assert await ledgered.get_mem0_deletion_tombstone('dark_factory', 'm') is None
 
@@ -8236,7 +8234,7 @@ class TestGetMem0DeletionTombstone:
         )
         service = service_with_ledger(ledger)
 
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_reads'):
             result = await service.get_mem0_deletion_tombstone('dark_factory', 'mem-victim')
 
         assert result is None

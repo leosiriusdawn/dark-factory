@@ -34,6 +34,7 @@ from fused_memory.models.reconciliation import (
 from fused_memory.recon_state.journal import ReconciliationJournal
 from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation.mem0_tombstone import record_mem0_deletion_tombstones
+from fused_memory.services.memory_reads import SearchResults
 from fused_memory.services.planned_episode_registry import PlannedEpisodeRegistry
 from fused_memory.services.write_journal import WriteJournal
 
@@ -186,6 +187,7 @@ class TestSearchParity:
         by_id = {r.id: r for r in via_reader}
         assert set(by_id) == {'edge-planned', 'edge-observed', 'm-1'}
         assert by_id['edge-planned'].metadata['planned'] is True
+        assert isinstance(via_reader, SearchResults)
         assert (via_service.degraded, via_service.failed_stores) == (False, [])
         assert (via_reader.degraded, via_reader.failed_stores) == (False, [])
         service_rows = await comparable_journal_rows(service_journal, 'search')

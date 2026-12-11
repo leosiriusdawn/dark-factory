@@ -107,7 +107,7 @@ from fused_memory.server.write_triage_judge import (
     resolve_judge_timeout,
     select_judge_candidates,
 )
-from fused_memory.services.memory_service import RRF_K, SearchResults
+from fused_memory.services.memory_reads import RRF_K, SearchResults
 from fused_memory.utils.clip_disclosure import TruncationFact, elision_marker
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]

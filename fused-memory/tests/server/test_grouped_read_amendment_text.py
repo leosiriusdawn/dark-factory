@@ -21,7 +21,7 @@ from fused_memory.server.grouped_read import (
     group_search_results,
 )
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import SearchResults
+from fused_memory.services.memory_reads import SearchResults
 from fused_memory.utils.clip_disclosure import elision_marker
 
 PROJECT_ID = 'dark_factory'

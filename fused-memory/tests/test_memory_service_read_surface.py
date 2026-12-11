@@ -25,10 +25,8 @@ from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.models.scope import Scope
 from fused_memory.services.graph_mutations import RemoveEdgesResult
 from fused_memory.services.id_resolver import IdResolver
-from fused_memory.services.memory_service import (
-    MemoryService,
-    StoreInventory,
-)
+from fused_memory.services.memory_reads import StoreInventory
+from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.write_journal import WriteJournal
 
 #: Enrolled in the whole-tree guard family for the boundary-16 scan below,

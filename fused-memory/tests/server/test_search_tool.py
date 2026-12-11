@@ -20,7 +20,7 @@ from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import SearchResults
+from fused_memory.services.memory_reads import SearchResults
 
 _PROJECT_ID = 'dark_factory'
 
@@ -369,7 +369,7 @@ class TestSearchToolBackendReadTimeoutSurfacing:
     file stubs `service.search` itself, so it asserts the MCP boundary's
     MAPPING of an already-degraded SearchResults.  The defect this class guards
     lived entirely BELOW that — `Mem0Backend.search` swallowed `TimeoutError`
-    into `{}`, `_search_mem0` read `.get('results', [])` -> `[]`, and no
+    into `{}`, `MemoryReads._search_mem0` read `.get('results', [])` -> `[]`, and no
     exception ever reached `MemoryService.search`'s per-task handler.  So the
     real `Mem0Backend` object must be in the path or the test is green before
     the fix and could never have caught it.

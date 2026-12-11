@@ -1387,7 +1387,7 @@ class TestChildRecordSchema:
 class TestIdLessHitsNeverCollapse:
     """An EMPTY id is an id-LESS hit, not a shared identity.
 
-    ``MemoryService._search_mem0`` builds every hit with ``id=item.get('id',
+    ``services/memory_reads.py::MemoryReads._search_mem0`` builds every hit with ``id=item.get('id',
     '')``, so ``''`` is reachable on the live path.  Keying entries on it would
     make two distinct id-less hits the same entry — silently dropping a result
     and its content, which is the very retrieval regression this module exists
@@ -1430,7 +1430,7 @@ class TestPromotedParentMetadataShape:
     """One canonical, ONE wire shape — however it was reached.
 
     A direct search hit's ``metadata`` is mem0-normalized
-    (``MemoryService._search_mem0`` forwards ``item['metadata']``), while
+    (``services/memory_reads.py::MemoryReads._search_mem0`` forwards ``item['metadata']``), while
     ``get_memory_by_id`` returns the FULL raw Qdrant payload.  An upward-resolved
     parent must not therefore leak mem0-owned keys (``hash``/``user_id``/``role``
     …) or duplicate the body inside ``metadata``.
@@ -1463,7 +1463,7 @@ class TestPromotedParentMetadataShape:
         promoted = (
             await group_search_results(upward_service, _PROJECT_ID, [_child_result(_AMEND_1, 0.77)])
         )[0]
-        # The SAME record arriving as a direct hit: _search_mem0 hands over
+        # The SAME record arriving as a direct hit: MemoryReads._search_mem0 hands over
         # mem0's already-normalized metadata, i.e. the custom half.
         direct = (
             await group_search_results(

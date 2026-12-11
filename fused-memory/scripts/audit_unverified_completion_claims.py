@@ -170,7 +170,7 @@ IN_SCOPE_CATEGORIES: frozenset[str] = frozenset({
 Both are GRAPHITI-primary (models/enums.py:36-40), which is exactly WHY the
 label has to be recovered from ``source_description`` above rather than read
 off a field: Graphiti persists no ``category`` property on Episodic nodes,
-Entity nodes, or RELATES_TO edges, and ``MemoryService._search_graphiti``
+Entity nodes, or RELATES_TO edges, and ``services/memory_reads.py::MemoryReads._search_graphiti``
 hardcodes ``category=None`` (:3521) when it reads them back.
 """
 

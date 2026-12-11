@@ -1115,7 +1115,7 @@ class TestFindMem0DeletionTombstones:
         ledger.mem0_tombstones_with_prefix = AsyncMock(side_effect=RuntimeError('sqlite locked'))
         service = build_memory_service(mock_config, recon_ledger=ledger)
 
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_reads'):
             found = await service.find_mem0_deletion_tombstones(self._PROJECT, 'bff81530')
 
         assert found is None
