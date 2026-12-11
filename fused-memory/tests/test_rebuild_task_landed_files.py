@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 from _fm_git_repos import _init_git_repo
 from _fm_helpers import load_script_module, make_zero_byte_task_store
-from _merged_branch_repo import first_parent_diff, merge_branch_writing
+from _merged_branch_repo import first_parent_diff, merge_already_on_main, merge_branch_writing
 from _out_of_band_task_writes import write_task_out_of_band
 from shared.git_async import run_git
 from shared.project_layout import tasks_db
@@ -41,8 +41,10 @@ class Seeded:
     b: int
     c: int
     d: int | None
+    e: int
     ma: str
     mb: str
+    me: str
 
 
 
@@ -67,19 +69,24 @@ async def _closed(backend: SqliteTaskBackend, root: str, title: str, kind: str, 
 
 
 async def _seed(tmp_path: Path, *, with_unreadable: bool) -> Seeded:
-    """A: merged, no rows. B: merged, indexed. C: found_on_main over A's merge. D: merged over an absent sha."""
+    """A: merged, no rows. B: merged, indexed. C: found_on_main over A's merge. D: merged over an absent sha.
+
+    E: merged, no rows, over a merge whose change reached main first (it changed no file).
+    """
     repo = tmp_path / 'project'
     _init_git_repo(repo)
     root = str(repo.resolve())
     ma = merge_branch_writing(repo, 'task/a', ['a/one.py', 'a/two.py'])
     mb = merge_branch_writing(repo, 'task/b', ['b/one.py'])
+    me = merge_already_on_main(repo, 'task/e', 'e.py')
     async with _backend(root) as backend:
         a = await _closed(backend, root, 'A', 'merged', ma)
         b = await _closed(backend, root, 'B', 'merged', mb)
         await backend.record_landed_files(root, await read_landing(root, b, mb, git_runner=run_git))
         c = await _closed(backend, root, 'C', 'found_on_main', ma)
         d = await _closed(backend, root, 'D', 'merged', ABSENT_COMMIT) if with_unreadable else None
-    return Seeded(root, a, b, c, d, ma, mb)
+        e = await _closed(backend, root, 'E', 'merged', me)
+    return Seeded(root, a, b, c, d, e, ma, mb, me)
 
 
 def _rows_by_task(root: str) -> dict[int, list[str]]:
@@ -111,7 +118,8 @@ async def test_a_dry_run_previews_every_unindexed_landing_and_writes_nothing(tmp
         )
 
     assert report['apply'] is False
-    assert report['unindexed_before'] == 2
+    assert report['unindexed_before'] == 3
+    assert report['empty'] == [{'task_id': seeded.e, 'commit': seeded.me}]
     [indexed] = report['indexed']
     assert (indexed['task_id'], indexed['commit']) == (seeded.a, seeded.ma)
     assert sorted(indexed['paths']) == first_parent_diff(seeded.root, seeded.ma)
@@ -119,7 +127,7 @@ async def test_a_dry_run_previews_every_unindexed_landing_and_writes_nothing(tmp
     [failure] = report['failures']
     assert (failure['task_id'], failure['commit']) == (seeded.d, ABSENT_COMMIT)
     assert ABSENT_COMMIT in failure['reason']
-    assert await _unindexed(seeded.root) == 2
+    assert await _unindexed(seeded.root) == 3
 
 
 def test_apply_fills_the_missing_rows_and_exits_1_on_an_unreadable_landing(tmp_path, capsys):
@@ -152,6 +160,15 @@ def test_apply_exits_0_when_every_landing_is_readable(tmp_path, capsys):
     assert code == 0
     assert report['failures'] == []
     assert [entry['task_id'] for entry in report['indexed']] == [seeded.a]
+    assert report['empty'] == [{'task_id': seeded.e, 'commit': seeded.me}]
+    assert asyncio.run(_unindexed(seeded.root)) == 0
+    assert seeded.e not in _rows_by_task(seeded.root)
+
+    code, again = _run_main(capsys, '--project-root', seeded.root, '--apply')
+
+    assert code == 0
+    assert again['unindexed_before'] == 0
+    assert (again['indexed'], again['empty']) == ([], [])
 
 
 def test_a_zero_byte_store_is_refused_before_a_backend_is_built(tmp_path):
