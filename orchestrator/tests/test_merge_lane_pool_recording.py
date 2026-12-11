@@ -1,12 +1,16 @@
-"""The facts the merge lane records for the merge-pool calibration (task 9908).
+"""The merge pool at the lane: what it records (task 9908) and the order it
+takes requests in (task 9935).
 
-Every key is additive: ``merge_queued`` names the request, its lane, tier, pin,
+Every recorded key is additive: ``merge_queued`` names the request, its lane, tier, pin,
 head and age; ``merge_dequeued`` names the pick and everything still waiting at
 that instant; ``merge_verify`` names the requests the verify covered. Each
 scene drives a real lane over a real tmp repo and reads the rows a real
 ``EventStore`` wrote. Recording must never change what the lane does, so the
 scenes without a lookup, or with a raising one, must land exactly as the
-scene with one does.
+scene with one does. The lane's readers (``unfrozen_suffix``,
+``chain_snapshot`` and ``snapshot()``, which ``get_merge_queue``,
+``merge_status`` and the heartbeat's head of line read) all list the waiting
+requests in the pool order ``merge_pool.order`` names.
 """
 from __future__ import annotations
 
@@ -34,7 +38,7 @@ from _orch_helpers import wait_responsive
 from _poll_responsive import poll_responsive
 from shared.scheduler_state import SchedulerStateSnapshot
 
-from orchestrator.config import DepthRow, GitConfig, MergeDeepConfig
+from orchestrator.config import DepthRow, GitConfig, MergeDeepConfig, apply_reload
 from orchestrator.eligibility_clock import EligibilityClock, EligibilityClockStore
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps, _run
@@ -45,6 +49,7 @@ from orchestrator.merge_lane import (
     QueuedBranch,
     enqueue_merge_request,
 )
+from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.overrides import OverrideStore
 from orchestrator.scheduler import Scheduler
 from orchestrator.task_priority import TaskPriority, TaskPriorityLookup
@@ -84,10 +89,13 @@ class _Scene:
         await _run(['git', 'add', 'shared.txt'], cwd=self.repo)
         await _run(['git', 'commit', '-m', 'seed shared.txt'], cwd=self.repo)
 
-    def lane(self, verifier: FakeVerifier, task_priority: TaskPriorityLookup | None) -> MergeLane:
+    def lane(
+        self, verifier: FakeVerifier, task_priority: TaskPriorityLookup | None,
+        *, merge_pool: MergePoolConfig | None = None,
+    ) -> MergeLane:
         return MergeLane(
             self.git_ops, self.queue, event_store=self.store, verifier=verifier,
-            task_priority=task_priority,
+            task_priority=task_priority, merge_pool=merge_pool,
         )
 
     async def request(
@@ -407,3 +415,77 @@ class TestBatchMembersOnMergeVerify:
         for (task_id, _), row in zip(scene.rows('merge_verify'), rows, strict=True):
             assert row['chain_items'] == 1
             assert row['chain_task_ids'] == [task_id]
+
+
+class TestTheLaneReadsThePoolOrder:
+    """Three low-tier requests, submitted youngest first, then a high-tier one,
+    all buffered while admission is halted so the merger picks none of them."""
+
+    _LOWS = (('pl-young', 3000.0), ('pl-mid', 2000.0), ('pl-old', 1000.0))
+    _PRIORITY = ['pl-high', 'pl-old', 'pl-mid', 'pl-young']
+    _ARRIVAL = ['pl-young', 'pl-mid', 'pl-old', 'pl-high']
+
+    async def _buffered_readers(
+        self, scene: _Scene, settings: MergePoolConfig, *, flip: MergePoolConfig | None = None,
+    ) -> tuple[list[str], list[str], list[tuple[str, str, int]], str | None]:
+        table = {tid: TaskPriority(tier='low') for tid, _ in self._LOWS}
+        table['pl-high'] = TaskPriority(tier='high')
+        priority = _lookup(table)
+        reqs = []
+        for tid, first in (*self._LOWS, ('pl-high', 4000.0)):
+            req = await scene.request(tid)
+            req.merge_first_enqueued_at = first
+            reqs.append(req)
+        lane = scene.lane(FakeVerifier(), priority, merge_pool=settings)
+        lane.halt_admission('task 9935: hold the pool still')
+        async with running_lane(lane):
+            for req in reqs:
+                await scene.submit(req, priority)
+            await poll_responsive(
+                lambda: len(lane.unfrozen_suffix()) == len(reqs),
+                timeout=REAL_GIT_MERGE_RESULT_TIMEOUT, label='all four buffered',
+            )
+            if flip is not None:
+                apply_reload(scene.config, flip)
+            by_rid = {req.request_id: req.task_id for req in reqs}
+            suffix = [by_rid[rid] for rid in lane.unfrozen_suffix()]
+            chain = [req.task_id for req in lane.chain_snapshot()]
+            snap = lane.snapshot()
+        entries = [(e['task_id'], e['state'], e['position']) for e in snap['entries']]
+        return suffix, chain, entries, snap['head_of_line']
+
+    @staticmethod
+    def _queued(order: list[str]) -> list[tuple[str, str, int]]:
+        return [(tid, 'queued', i) for i, tid in enumerate(order)]
+
+    async def test_under_priority_every_reader_lists_the_high_tier_first(self, tmp_path: Path) -> None:
+        suffix, chain, entries, head = await self._buffered_readers(
+            _Scene(tmp_path), MergePoolConfig(order='priority'),
+        )
+
+        assert suffix == chain == self._PRIORITY
+        assert entries == self._queued(self._PRIORITY)
+        assert head == 'pl-high'
+
+    async def test_under_arrival_every_reader_keeps_submission_order(self, tmp_path: Path) -> None:
+        suffix, chain, entries, head = await self._buffered_readers(
+            _Scene(tmp_path), MergePoolConfig(order='arrival'),
+        )
+
+        assert suffix == chain == self._ARRIVAL
+        assert entries == self._queued(self._ARRIVAL)
+        assert head == 'pl-young'
+
+    async def test_a_reload_of_the_held_config_reorders_the_readers(self, tmp_path: Path) -> None:
+        scene = _Scene(tmp_path)
+        fresh = scene.config.model_copy(deep=True)
+        fresh.merge_pool.order = 'priority'
+
+        suffix, chain, entries, head = await self._buffered_readers(
+            scene, scene.config.merge_pool, flip=fresh,
+        )
+
+        assert scene.config.merge_pool.order == 'priority'
+        assert suffix == chain == self._PRIORITY
+        assert entries == self._queued(self._PRIORITY)
+        assert head == 'pl-high'
