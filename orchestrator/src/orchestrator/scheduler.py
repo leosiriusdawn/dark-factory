@@ -360,7 +360,7 @@ __all__ = [
 # never fire for them.  The GC backstop uses this set to auto-resolve any open
 # starvation-watchdog INFO escalation when a task moves to one of these states.
 _STARVATION_NON_ELIGIBLE = frozenset(
-    {'blocked', 'deferred', 'review', 'merge-deferred'}
+    {TaskStatus.BLOCKED, TaskStatus.DEFERRED, TaskStatus.REVIEW, TaskStatus.MERGE_DEFERRED}
 )
 
 
@@ -1447,7 +1447,7 @@ def _iter_pending_deps_in(
     """
     for t in tasks:
         tid = str(t.get('id', ''))
-        if t.get('status') != 'pending' or not tid:
+        if t.get('status') != TaskStatus.PENDING or not tid:
             continue
         for d in t.get('dependencies') or []:
             dep_id = str(d.get('id', d) if isinstance(d, dict) else d)
@@ -3351,11 +3351,11 @@ class Scheduler:
             for dep in external_deps:
                 status = external_cache.get(dep)
 
-                if status == 'done':
+                if status == TaskStatus.DONE:
                     # Satisfied — reset any accumulated sentinel counter.
                     self._streak_external_unresolved.clear((task_id, dep))
 
-                elif status == 'cancelled':
+                elif status == TaskStatus.CANCELLED:
                     # Strict immediate escalation — no counter increment.
                     self._streak_external_unresolved.clear((task_id, dep))
                     summary = (
@@ -3999,7 +3999,7 @@ class Scheduler:
         if findings:
             statuses, err = await self.get_statuses([f.facts.task_id for f in findings])
             if err is None:
-                live = [f for f in findings if statuses.get(f.facts.task_id) == 'pending']
+                live = [f for f in findings if statuses.get(f.facts.task_id) == TaskStatus.PENDING]
                 await self._deliver_starvation_findings(ctx, live, free_slots, now)
             else:
                 logger.warning(
@@ -4332,7 +4332,7 @@ class Scheduler:
         tick (cooldown, PSI hold) keeps them, so its age is never reset by a gap.
         """
         tracked = self._eligibility.task_ids() | self._watchdog_state.task_ids()
-        gone = [tid for tid in tracked if status_map.get(tid) != 'pending']
+        gone = [tid for tid in tracked if status_map.get(tid) != TaskStatus.PENDING]
         self._eligibility.forget(gone)
         self._watchdog_state.forget(gone)
 
@@ -5002,7 +5002,7 @@ class Scheduler:
         """
         for task in tasks:
             try:
-                if task.get('status') != 'pending':
+                if task.get('status') != TaskStatus.PENDING:
                     continue
                 metadata = task.get('metadata') or {}
                 milestone = metadata.get('milestone')
@@ -5195,7 +5195,7 @@ class Scheduler:
         already-claimed worktree (reconcile/race/multi-host). Gated by
         ``config.claimant_dispatch_gate_enabled``.
         """
-        if task.get('status') != 'pending':
+        if task.get('status') != TaskStatus.PENDING:
             return False, None
         if self.config.claimant_dispatch_gate_enabled and has_live_claimant(
             task,
@@ -5562,7 +5562,7 @@ class Scheduler:
                     best_rank = boost_rank
             for parent_id in reverse_index.get(tid, ()):
                 parent_status = status_map.get(parent_id, '')
-                if parent_status in ('done', 'cancelled'):
+                if parent_status in TERMINAL_STATUSES:
                     continue
                 parent_eff = walk(parent_id)
                 parent_rank = PRIORITY_RANK[parent_eff]
@@ -5600,7 +5600,7 @@ class Scheduler:
                     if child in seen:
                         continue
                     seen.add(child)
-                    if status_map.get(child, '') in ('done', 'cancelled'):
+                    if status_map.get(child, '') in TERMINAL_STATUSES:
                         # Walk through to find further undone descendants (they
                         # may themselves unlock work).
                         queue.append(child)
@@ -6301,7 +6301,7 @@ class Scheduler:
         """Which terminal dep records the cache serves, and which the budget lets this read fetch."""
         needed: set[str] = set()
         for t in tasks:
-            if t.get('status') != 'pending':
+            if t.get('status') != TaskStatus.PENDING:
                 continue
             for d in (t.get('dependencies') or []):
                 dep_id = str(d.get('id', d) if isinstance(d, dict) else d)
@@ -6882,7 +6882,7 @@ class Scheduler:
         described: set[str] = set()
 
         for task in ctx.tasks:
-            if task.get('status') != 'blocked':
+            if task.get('status') != TaskStatus.BLOCKED:
                 continue
             tid = str(task.get('id', ''))
             try:
@@ -7075,7 +7075,7 @@ class Scheduler:
         pending_ext_deps: list[tuple[dict, list[str]]] = [
             (t, deps)
             for t in tasks
-            if t.get('status') == 'pending'
+            if t.get('status') == TaskStatus.PENDING
             and (deps := task_external_deps(t))
         ]
         if not pending_ext_deps:
@@ -7130,7 +7130,7 @@ class Scheduler:
         """
         if not self.config.delivered_checks.enabled:
             return None
-        pending = [t for t in tasks if t.get('status') == 'pending']
+        pending = [t for t in tasks if t.get('status') == TaskStatus.PENDING]
         try:
             return await self._compute_delivered_check_cache(pending, status_map, tasks_by_id, terminal_dep_records)
         except Exception:
@@ -7303,7 +7303,7 @@ class Scheduler:
         unstarted_pins = {
             tid for tid, row in rows.items()
             if row.pinned and row.source is OverrideSource.STARVATION_WATCHDOG
-            and status_map.get(tid) == 'pending' and tid not in self._dispatched
+            and status_map.get(tid) == TaskStatus.PENDING and tid not in self._dispatched
         }
         if unstarted_pins:
             self._watchdog_state.note_lapsed(
