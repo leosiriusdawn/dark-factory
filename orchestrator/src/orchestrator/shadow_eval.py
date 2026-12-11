@@ -47,6 +47,7 @@ from orchestrator.run_store import (
 )
 from orchestrator.shadow_scoring import ShadowReference, consequence_leg_warranted
 from orchestrator.shadow_steward import (
+    ProductionL0Record,
     StewardCellResult,
     StewardConclusions,
     production_reference,
@@ -827,8 +828,8 @@ class StewardShapeDeps:
     """The steward shape's effect boundaries.
 
     ``read_head`` reads production's worktree HEAD, a steward cell's base.
-    ``read_escalation`` reads production's escalation record, whose status a
-    settle reads. ``arm_config`` is the candidate a session-mode arm runs as
+    ``read_escalation`` reads production's escalation record, whose status and
+    level a settle reads. ``arm_config`` is the candidate a session-mode arm runs as
     for a task. ``runner`` is the steward cell runner, narrowed to its lineage
     lifecycle: its cells still run through ``ShadowCoordinatorDeps.runner``.
     """
@@ -1097,7 +1098,7 @@ class ShadowCoordinator:
         A cell still running takes the stash when its run ends, through the
         same settle path.
         """
-        kind = production_reference(outcome, await self._escalation_status(escalation_id))
+        kind = production_reference(outcome, await self._production_record(escalation_id))
         if kind is None:
             return
         self._conclusions.record(lineage_id, escalation_id, kind)
@@ -1117,8 +1118,8 @@ class ShadowCoordinator:
         if steward is not None:
             await steward.runner.end_lineage(lineage_id)
 
-    async def _escalation_status(self, escalation_id: str) -> str | None:
-        """Production's record status for the L0, or ``None`` when it cannot be read."""
+    async def _production_record(self, escalation_id: str) -> ProductionL0Record | None:
+        """Production's record of the L0, or ``None`` when it cannot be read."""
         steward = self._deps.steward
         if steward is None:
             return None
@@ -1129,10 +1130,10 @@ class ShadowCoordinator:
                 'shadow coordinator: reading escalation %s failed', escalation_id, exc_info=True,
             )
             return None
-        return None if record is None else record.status
+        return None if record is None else ProductionL0Record.of(record)
 
     async def _settle_l0_cells(self, cells: Sequence[ShadowCell]) -> list[str]:
-        """The one settle path of L0 cells: a stashed conclusion first, else the record's status.
+        """The one settle path of L0 cells: a stashed conclusion first, else production's record.
 
         Never raises; an unsettled cell stays awaiting for a later settle or expire.
         """
@@ -1154,7 +1155,7 @@ class ShadowCoordinator:
         stashed = self._conclusions.take(cell.escalation_id)
         if stashed is not None:
             return stashed
-        return production_reference(None, await self._escalation_status(cell.escalation_id))
+        return production_reference(None, await self._production_record(cell.escalation_id))
 
     # -- open ---------------------------------------------------------------
 

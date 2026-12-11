@@ -30,6 +30,7 @@ from escalation.action_effects import (
     WORKFLOW_RESTART,
     WORKFLOW_RESUME,
 )
+from escalation.models import Escalation
 
 from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.metrics import RoleUnderTest
@@ -46,6 +47,7 @@ from orchestrator.workflow_types import (
 )
 
 __all__ = [
+    'ProductionL0Record',
     'RecordedCall',
     'StewardCellResult',
     'StewardConclusions',
@@ -62,14 +64,28 @@ _RECORD_STATUS_KINDS: Mapping[str, ReferenceKind] = MappingProxyType({
 })
 
 
+@dataclass(frozen=True)
+class ProductionL0Record:
+    """The two fields of production's escalation record that a steward settle reads."""
+
+    status: str
+    level: int
+
+    @classmethod
+    def of(cls, record: Escalation) -> ProductionL0Record:
+        return cls(status=record.status, level=record.level)
+
+
 def production_reference(
-    outcome: StewardOutcome | None, record_status: str | None,
+    outcome: StewardOutcome | None, record: ProductionL0Record | None,
 ) -> ReferenceKind | None:
     """What production's steward concluded on one L0, or None while it has not concluded.
 
     The published outcome decides where it says more than the record can: an
     L1 hand-off (re-escalation, a spent budget, a wip-less interruption) and a
-    wip-gated give-up. Otherwise the escalation record's status decides.
+    wip-gated give-up. Otherwise the escalation record decides: its level
+    first, then its status (rationale: ``plans/live-shadow-eval-prd.md``
+    §"Steward shape (task 5820)").
     """
     match outcome:
         case StewardReescalatedL1() | StewardBudgetExhausted():
@@ -77,9 +93,17 @@ def production_reference(
         case StewardInterrupted(wip_commits_present=wip):
             return ReferenceKind.L0_ABANDONED if wip else ReferenceKind.L0_ESCALATED
         case StewardResolved() | StewardTerminalDecision() | None:
-            return _RECORD_STATUS_KINDS.get(record_status or '')
+            return _record_reference(record)
         case _:
             assert_never(outcome)
+
+
+def _record_reference(record: ProductionL0Record | None) -> ReferenceKind | None:
+    if record is None:
+        return None
+    if record.level > 0:
+        return ReferenceKind.L0_ESCALATED
+    return _RECORD_STATUS_KINDS.get(record.status)
 
 
 @dataclass(frozen=True)
