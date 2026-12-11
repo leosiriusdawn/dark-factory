@@ -38,13 +38,25 @@ def _spec(base_url: str, *, dims: int = _DIMS) -> EmbedderSpec:
     return EmbedderSpec(model=_MODEL, base_url=base_url, dims=dims)
 
 
-class BlockingSleep:
-    """Never returns on its own: a sibling backing off stays asleep until it is cancelled."""
+class SiblingFailed(Exception):
+    """The second batch's failure, raised from its backoff so it always follows the first's."""
+
+
+class BlockThenFailSleep:
+    """The first caller blocks until cancelled; the second raises SiblingFailed.
+
+    The second call happens only once both batches have failed once and the first is
+    already parked, so the sibling is always cancelled inside its sleep.
+    """
 
     def __init__(self) -> None:
+        self.calls = 0
         self.cancelled = 0
 
     async def __call__(self, delay: float) -> None:
+        self.calls += 1
+        if self.calls > 1:
+            raise SiblingFailed
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
@@ -272,16 +284,15 @@ class TestSpecClientEmbed:
 
     @pytest.mark.asyncio
     async def test_a_failed_batch_cancels_its_siblings_before_the_error_propagates(self):
-        sleep = BlockingSleep()
+        sleep = BlockThenFailSleep()
         with mock_openai_server() as server:
-            server.set_response_sequence('/embeddings', [_error(500), _error(400)])
+            server.set_response_sequence('/embeddings', [_error(500)])
             async with SpecClient(
                 _spec(server.base_url), api_key=_API_KEY, attempts=4, batch_size=1, concurrency=2, sleep=sleep,
             ) as client:
-                with pytest.raises(SpecEmbedError) as raised:
+                with pytest.raises(SiblingFailed):
                     await client.embed(['a', 'b'])
 
-        assert raised.value.attempts == 1
         assert sleep.cancelled == 1
 
     @pytest.mark.asyncio

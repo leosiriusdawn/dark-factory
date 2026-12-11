@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from _curator_helpers import capture_embedding_cuts, embedding_cuts
+from _curator_helpers import capture_embedding_cuts, embedding_cut_subjects
 
 from fused_memory.middleware.curator_types import (
     embedding_text,
@@ -70,5 +70,4 @@ class TestStoredTaskEmbeddingText:
 
         stored_task_embedding_text({'id': 42, 'title': 'T', 'description': 'x' * _OVER_THE_BOUND})
 
-        [record] = embedding_cuts(caplog)
-        assert record.__dict__['subject'] == '42'
+        assert embedding_cut_subjects(caplog) == ['42']
