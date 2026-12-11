@@ -85,6 +85,13 @@ def _task(task_id: str, priority: str, *, deps: tuple[str, ...] = (), **metadata
     }
 
 
+def _keeper() -> dict[str, Any]:
+    """Keeps the active fetch non-empty, so every tick runs its phases; never a candidate."""
+    task = _task('K', 'low')
+    task['status'] = 'deferred'
+    return task
+
+
 class _TaskStore(HermeticMcpSession):
     """The scheduler's task store: a mutable task list behind the MCP port."""
 
@@ -473,3 +480,88 @@ class TestPriorityGatesBoundary:
 
         after_landing = [row for tid, row in world.scene.rows('merge_dequeued') if tid in {'A', 'B'}]
         assert after_landing[0]['footprint_pair_count'] == 0
+
+    async def test_row_07_the_age_survives_dispatch_re_pend_rewrite_and_restart(
+        self, tmp_path: Path,
+    ) -> None:
+        world = _Boundary(tmp_path, [_task('T', 'medium')])
+        t0 = world.rig.at(hours_ago=10)
+        assert await world.rig.tick() == 'T'
+        world.rig.at(hours_ago=8)
+        world.rig.scheduler.release('T', requeued=True)
+        world.rig.store.set_status('T', 'pending')
+        await world.rig.tick()
+        world.rig.at(hours_ago=6)
+        world.rig.store.find('T')['metadata']['note'] = 'rewritten'
+        await world.rig.tick()
+
+        restarted = world.rig.restart()
+        assert restarted.task_priority('T').age_anchor == t0
+        req = await world.scene.request('T')
+        before = time.time()
+        await world.scene.submit(req, restarted.task_priority)
+        after = time.time()
+
+        queued = world.scene.queued('T')
+        assert queued['age_from'] == 'anchor'
+        rounding = 0.001
+        assert before - t0.timestamp() - rounding <= queued['age_secs'] <= after - t0.timestamp() + rounding
+
+    async def test_row_08_time_parked_behind_a_dependency_does_not_count(self, tmp_path: Path) -> None:
+        month_ago = (_NOW - timedelta(days=30)).isoformat()
+        world = _Boundary(tmp_path, [
+            _task('D', 'critical'), _task('X', 'medium'),
+            _task('Y', 'medium', deps=('D',), pending_since=month_ago, created_at=month_ago),
+        ])
+        world.rig.at(hours_ago=5 * 24)
+        assert await world.rig.tick() == 'D'
+        world.rig.at(hours_ago=0)
+        world.rig.finish('D')
+        await world.rig.tick()
+        reqs = [await world.scene.request('Y'), await world.scene.request('X')]
+
+        await world.land_buffered(world.lane(_PRIORITY), reqs)
+
+        assert world.scene.picks() == ['X', 'Y']
+        assert world.scene.queued('Y')['age_from'] == 'anchor'
+        assert world.scene.queued('Y')['age_secs'] < 24 * _HOUR
+
+    async def test_row_09_a_task_without_an_anchor_ages_from_its_first_submission(
+        self, tmp_path: Path,
+    ) -> None:
+        world = _Boundary(tmp_path, [_task('A', 'medium')])
+        world.rig.at(hours_ago=3)
+        await world.rig.tick()
+        world.rig.store.tasks.append(_task('C', 'medium'))
+        world.rig.at(hours_ago=1)
+        await world.rig.tick()
+        reqs = [
+            await world.scene.request('A'),
+            await world.scene.request('U', first_enqueued_at=time.time() - 2 * _HOUR),
+            await world.scene.request('C'),
+        ]
+
+        await world.land_buffered(world.lane(_PRIORITY), reqs)
+
+        assert world.scene.picks() == ['A', 'U', 'C']
+        unanchored = world.scene.queued('U')
+        assert (unanchored['age_from'], unanchored['tier']) == ('enqueue', None)
+
+    async def test_row_10_a_cancelled_and_re_pended_task_ages_from_its_new_candidacy(
+        self, tmp_path: Path,
+    ) -> None:
+        world = _Boundary(tmp_path, [_keeper(), _task('T', 'medium')])
+        world.rig.at(hours_ago=10)
+        assert await world.rig.tick() == 'T'
+        world.rig.finish('T', 'cancelled')
+        world.rig.at(hours_ago=9)
+        await world.rig.tick()
+        world.rig.store.set_status('T', 'pending')
+        world.rig.at(hours_ago=2)
+        await world.rig.tick()
+
+        await world.scene.submit(await world.scene.request('T'), world.rig.lookup)
+
+        queued = world.scene.queued('T')
+        assert queued['age_from'] == 'anchor'
+        assert 2 * _HOUR <= queued['age_secs'] < 3 * _HOUR
