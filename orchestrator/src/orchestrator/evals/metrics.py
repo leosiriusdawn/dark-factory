@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, fields
 from datetime import UTC, datetime
 from enum import StrEnum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
 from shared.vllm_bridge_route import BridgeSettings
 
@@ -130,6 +130,9 @@ class ReviewRoundRecord(TypedDict):
 
     blocking: int
     suggestions: int
+    # The tree the round reviewed; None when its lookup failed. A record
+    # written before task 11768 has no key, which reads as None.
+    tree: NotRequired[str | None]
 
 
 class ProviderRefusalRecord(TypedDict):
@@ -490,7 +493,8 @@ def dispatched_models(
 def review_round_records(rounds: Iterable[ReviewRoundCounts]) -> list[ReviewRoundRecord]:
     """The persisted form of each decided review round's counts, in order."""
     return [
-        ReviewRoundRecord(blocking=r.blocking, suggestions=r.suggestions) for r in rounds
+        ReviewRoundRecord(blocking=r.blocking, suggestions=r.suggestions, tree=r.tree)
+        for r in rounds
     ]
 
 

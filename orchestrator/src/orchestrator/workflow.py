@@ -9937,7 +9937,7 @@ class TaskWorkflow:
                         requeue_cause=triage.requeue_cause,
                     )
                 return await self._mark_blocked(triage.reason, detail=triage.detail)
-            self.metrics.review_rounds += (ReviewRoundCounts.of(reviews),)
+            self.metrics.review_rounds += (ReviewRoundCounts.of(reviews, review_tree_hash),)
             await self._apply_review_defect_rulings(reviews, verdict_cycle=review_cycle + 1)
             if not reviews.has_blocking_issues:
                 reviews = await self._scope_review_suggestions(
