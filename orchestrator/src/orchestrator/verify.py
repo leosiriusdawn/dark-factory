@@ -12429,6 +12429,7 @@ async def run_main_tip_sweep(
             warm_seed=seed_mode is SweepSeedMode.WARM, role='background',
         ) as sweep_tree:
             tmp_path = sweep_tree.path
+            own_roots = (str(tmp_path), *filter(None, [config.build_canon.root]))
 
             def _enoent_on_self(r: 'VerifyResult') -> bool:
                 """SECONDARY backstop (task 2507): True iff *r* is a
@@ -12445,14 +12446,15 @@ async def run_main_tip_sweep(
                 stops the warm-lane-GC race that used to cause exactly
                 this ENOENT); it backstops residual worktree-vanish causes
                 (disk fault, a manual ``rm``) after the flock closes the
-                GC race.
+                GC race. Compiler errors name CANON (build_canon.root), not
+                tmp_path, for a leg that ran there (PRD C8).
                 """
                 if r.passed or not r.cause_hint:
                     return False
                 hint_lower = r.cause_hint.lower()
                 return (
                     ('no such file or directory' in hint_lower or '[errno 2]' in hint_lower)
-                    and str(tmp_path) in r.cause_hint
+                    and any(root in r.cause_hint for root in own_roots)
                 )
 
             # Run full (unscoped) verification — all discovered subprojects, no scope filter.
