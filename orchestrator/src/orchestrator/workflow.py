@@ -4643,11 +4643,16 @@ class TaskWorkflow:
             return _defer
 
         self._enter_phase(WorkflowState.MERGE)
+        # The in-memory pre-enqueue stamp is written here at merge entry, so it
+        # covers the pre-loop git probes below, and again at each attempt. It is
+        # the signal of the self-redeploy coordinator and of the merge-phase
+        # strand sweep (task 4589).
+        self.scheduler.note_merge_phase_entered(self.task_id)
 
         # task 2991: write the durable merge-phase liveness stamp on merge
         # entry, BEFORE _check_scope_invariant, which reuses the returned
-        # metadata. (Distinct from the in-memory note_merge_phase_entered at the
-        # retry-loop top, which is the self-redeploy coordinator's signal.)
+        # metadata. (Distinct from the in-memory note_merge_phase_entered,
+        # written at merge entry and at each attempt.)
         _entry_metadata = await self._stamp_merge_phase_entered()
 
         # Tripwire (task 2505): plan.files must equal metadata.files by
@@ -4716,15 +4721,12 @@ class TaskWorkflow:
             return _r
 
         for _merge_attempt in range(self.config.max_merge_retries):
-            # task 2753: stamp the pre-enqueue MERGE-phase grace on the
-            # Scheduler at the TOP of the retry loop — this is the precise
-            # pre-enqueue window (Phase-1 rebase, and the rollback-only
-            # re-verify `pre_merge_reverify`, + Phase-2 submit, before
-            # register_and_enqueue_merge_request emits merge_queued). Re-stamps
-            # on each REQUEUED retry (each re-runs a vulnerable pre-enqueue
-            # window). The orchestrator self-redeploy
-            # coordinator reads this so a polite/force-fire restart does not
-            # cancel the workflow before it reaches the durable merge journal.
+            # task 2753: re-stamp the in-memory pre-enqueue MERGE-phase stamp
+            # (first written at merge entry, task 4589) at the top of every
+            # attempt: each REQUEUED retry opens a new pre-enqueue window
+            # (Phase-1 rebase, the rollback-only `pre_merge_reverify`, Phase-2
+            # submit) after the enqueue boundary cleared it. Read by the
+            # self-redeploy coordinator and the merge-phase strand sweep.
             # Cleared at the durable-enqueue boundary in _submit_to_merge_queue
             # and defensively in the harness _run_slot finally.
             self.scheduler.note_merge_phase_entered(self.task_id)

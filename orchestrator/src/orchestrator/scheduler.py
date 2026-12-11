@@ -1828,11 +1828,13 @@ class Scheduler:
         # ``_run_merge_phase`` (Phase-1 rebase + scoped re-verify), cleared at
         # the durable-enqueue boundary (clear_merge_phase, after
         # register_and_enqueue_merge_request) and defensively in the harness's
-        # slot-exit finally.  Read by the orchestrator self-redeploy
+        # slot-exit finally.  Two readers: the orchestrator self-redeploy
         # coordinator's precondition/force-fire hold via merge_phase_grace_active
         # so a pre-enqueue merge workflow — invisible to the merge-queue-depth
         # check — is not cancelled by a redeploy before it reaches the durable
-        # journal.  Per-task monotonic stamp (not a bare set) so a hung verify
+        # journal; and, via merge_phase_ages,
+        # orchestrator/src/orchestrator/merge_phase_strand.py::MergePhaseStrandSweep,
+        # which recovers a workflow stranded in that window.  Per-task monotonic stamp (not a bare set) so a hung verify
         # auto-expires and can never veto the redeploy forever.  Mirrors the
         # _workflow_cancel_at idiom above.
         self._merge_phase_at: dict[str, float] = {}
@@ -9626,6 +9628,11 @@ class Scheduler:
         return any(
             now - stamp < grace_secs for stamp in self._merge_phase_at.values()
         )
+
+    def merge_phase_ages(self) -> dict[str, float]:
+        """Seconds since each task's pre-enqueue merge-phase stamp, read by the merge-phase strand sweep (task 4589)."""
+        now = self._time_source()
+        return {tid: now - stamp for tid, stamp in self._merge_phase_at.items()}
 
     def held_task_ids(self) -> frozenset[str]:
         """The tasks :meth:`is_actively_held` counts, less a claim still being confirmed (see :meth:`_confirm_claim`).
