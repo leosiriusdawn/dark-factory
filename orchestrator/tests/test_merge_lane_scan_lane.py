@@ -645,6 +645,34 @@ class FullDiskEscalations(RecordingEscalations):
         raise OSError(errno.ENOSPC, 'No space left on device')
 
 
+class NextWriteRaisesOnceArmed(EventStore):
+    """An events store breaking ``emit_checked``'s never-raises contract: once armed, its next write raises a full disk."""
+
+    armed = False
+
+    def arm(self) -> None:
+        self.armed = True
+
+    def emit_checked(
+        self,
+        event_type: EventType,
+        *,
+        task_id: str | None = None,
+        phase: str | None = None,
+        role: str | None = None,
+        data: dict | None = None,
+        cost_usd: float | None = None,
+        duration_ms: int | None = None,
+    ) -> bool:
+        if self.armed:
+            self.armed = False
+            raise OSError(errno.ENOSPC, 'No space left on device')
+        return super().emit_checked(
+            event_type, task_id=task_id, phase=phase, role=role, data=data,
+            cost_usd=cost_usd, duration_ms=duration_ms,
+        )
+
+
 class FirstSpawnRaises:
     """A main-health probe spawner recording every probe it is handed and raising on the first."""
 
@@ -693,6 +721,30 @@ class TestASettleThatRaises:
         await scene.scanned(entry_verdict(('C1', 'C2'), observation_id='obs2'))
 
         assert len(spawner.calls) == 2
+
+    async def test_a_settle_that_raises_before_the_verdict_commits_abandons_the_scan(
+        self, make_scene: Callable[..., Scene], tmp_path: Path,
+    ) -> None:
+        store = NextWriteRaisesOnceArmed(tmp_path / 'raising.db', 'run-a')
+        scene = make_scene({'tip': {T: FAIL}, 'B2': {T: FAIL}, 'C2': {T: FAIL}}, store=store)
+        scene.runner.hold = asyncio.Event()
+        scene.queue.note_verdict(entry_verdict(observation_id='obs1'))
+        await _entered(scene)
+
+        store.arm()
+        scene.runner.hold.set()
+        await scene.wakes_reach(1)
+
+        assert tuple(scene.where(rid) for rid in _OWN) == ('alone:scan_fallback',) * 4
+        assert dict(scene.state.pending_convictions()) == {}
+        assert scene.state.open_scans() == ()
+        [l1] = [e for e in scene.escalations.filed if e.level == 1]
+        assert (l1.category, l1.level) == ('infra_issue', 1)
+        assert 'obs1' in l1.summary
+
+        await scene.scanned(entry_verdict(('C1', 'C2'), observation_id='obs2'))
+
+        assert scene.where('C2') == 'convicted'
 
 
 @pytest.mark.large
