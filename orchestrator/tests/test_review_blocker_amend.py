@@ -101,14 +101,18 @@ async def test_a_capped_blocker_after_the_allowance_is_spent_blocks(tmp_path: Pa
     assert wf.artifacts.get_amendment_rounds_total() == 1
 
 
-async def test_a_blocker_amendment_that_overwrote_the_plan_escalates_uncounted(tmp_path: Path):
+async def test_a_blocker_amendment_that_overwrote_the_plan_blocks_uncounted(tmp_path: Path):
     wf = review_loop_workflow(tmp_path, max_review_cycles=1)
     wf._amend = AsyncMock(return_value=False)
     wf._review = AsyncMock(return_value=review_aggregation([_B1], [_S1]))
+    mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
+    wf._mark_blocked = mark_blocked
 
     outcome = await wf._execute_verify_review_loop()
 
-    assert outcome == WorkflowOutcome.ESCALATED
+    assert outcome == WorkflowOutcome.BLOCKED
+    assert mark_blocked.await_args is not None
+    assert _B1['description'] in mark_blocked.await_args.kwargs['detail']
     cast(AsyncMock, wf._review).assert_awaited_once()
     assert wf.metrics.amendment_rounds == 0
 
