@@ -65,7 +65,7 @@ from orchestrator.shadow_steward import (
     write_steward_result,
 )
 from orchestrator.shadow_types import ShadowShape, StewardAction
-from orchestrator.steward_session_mode import STEWARD_SESSION_MODES, StewardSessionMode
+from orchestrator.steward_session_mode import parse_session_mode
 from orchestrator.task_verify_dispatch import TaskVerifyPort
 from orchestrator.workflow_types import (
     StewardL0,
@@ -209,17 +209,17 @@ class StewardL0Run:
                 f'StewardL0Run: cell {self.cell.cell_id} shadows {self.cell.escalation_id!r}, '
                 f'not the L0 {self.l0.escalation_id!r} it was handed'
             )
+        _turn_cap_of(self.cell, self.candidate)
 
 
-def _arm_of(cell: ShadowCell) -> StewardSessionMode:
-    """The session mode a steward cell's candidate names (``shadow_steward.py::steward_arm_config``)."""
-    for arm in STEWARD_SESSION_MODES:
-        if cell.candidate == arm:
-            return arm
-    raise ValueError(
-        f'steward cell {cell.cell_id}: candidate {cell.candidate!r} names no session mode; '
-        f'expected one of {STEWARD_SESSION_MODES}'
-    )
+def _turn_cap_of(cell: ShadowCell, candidate: EvalConfig) -> int:
+    """The turn cap a steward arm runs at: production's routed cap, carried on its candidate."""
+    if candidate.max_turns is None:
+        raise ValueError(
+            f'StewardL0Run: cell {cell.cell_id} candidate {candidate.name!r} carries no max_turns; '
+            f'a steward arm is built by shadow_steward.py::steward_arm_config'
+        )
+    return candidate.max_turns
 
 
 @dataclass(frozen=True)
@@ -307,7 +307,7 @@ async def run_steward_l0(
     No cost store is passed, so the shadow writes no production invocation row.
     """
     cell, l0, worktree = request.cell, request.l0, request.worktree
-    arm = _arm_of(cell)
+    arm = parse_session_mode(cell.candidate)
     paths = steward_record_paths(worktree, cell.cell_id)
     fixture = build_live_fixture(
         dict(l0.task),
@@ -336,7 +336,7 @@ async def run_steward_l0(
         prompt=await _prompt(briefing, choice, l0, worktree),
         model=request.candidate.model,
         effort=request.candidate.effort or base_config.effort.steward,
-        max_turns=base_config.max_turns.steward,
+        max_turns=_turn_cap_of(cell, request.candidate),
         max_budget_usd=base_config.budgets.steward,
         worktree=worktree,
         cell_id=cell.cell_id,

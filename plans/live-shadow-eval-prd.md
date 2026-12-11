@@ -296,8 +296,11 @@ Leo's ruling on that knob. This section is the rationale home that `shadow_stewa
   - whether the cost-ratio storm guard sees it.
 - **Role.** The arm's `EvalConfig` carries `RoleUnderTest.STEWARD`, and
   `shadow_eval._ADMITTED_ROLES` admits exactly that role for the shape. The candidate is named
-  by its arm. Its model and effort are what `resolve_route` gives production's steward for the
-  task, so a `model_overrides` pin is honoured.
+  by its arm. Its model, effort and turn cap are what `resolve_route` gives production's steward
+  for the task, so a `model_overrides` pin and a policy rule's `max_turns` are honoured. They are
+  resolved once, when the cell opens, from `roles.py::STEWARD_ROUTE_DEFAULTS` through
+  `routing_dispatch.py::route_inputs_for`, and the turn cap rides on the candidate as
+  `EvalConfig.max_turns`.
 - **Trigger.** `TaskSteward._handle_escalation` calls `notify_steward_l0` after every guard,
   just before production hands the L0 to its agent. The hook carries production's pending
   escalations for the task. Production reads them once per handling and briefs its first
@@ -367,7 +370,9 @@ Leo's ruling on that knob. This section is the rationale home that `shadow_stewa
   escalation reads answer from production's pending list as captured when production began
   the L0, so it sees only this task's records, no archived records and no later filings.
   Production's live history read includes the archive, and its unfiltered
-  `get_pending_escalations` answers every pending escalation in the project.
+  `get_pending_escalations` answers every pending escalation in the project. Production caps
+  each invocation at `budgets.steward` clamped by what remains of its steward lifetime budget,
+  while the shadow arm is capped at `budgets.steward` alone, with no lifetime budget.
 - **Activation.** The shape ships disabled, like every shape. Enabling it stays behind Leo's
   campaign gate, task 5393.
 

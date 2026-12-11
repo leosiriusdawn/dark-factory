@@ -7,6 +7,7 @@ are faked.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import subprocess
 from pathlib import Path
@@ -22,6 +23,7 @@ from _steward_shadow_doubles import (
     escalation_record,
     fake_linked_worktree,
     recorder_paths_of,
+    session_mode_refusal,
     steward_cell,
     steward_l0,
 )
@@ -33,7 +35,9 @@ from shared.testing_resume_rejection import measured_resume_rejection
 
 from orchestrator.agents.steward_digest import HandledL0
 from orchestrator.config import OrchestratorConfig, SandboxConfig
+from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.live_fixture import build_live_fixture, live_verify_commands
+from orchestrator.evals.metrics import RoleUnderTest
 from orchestrator.evals.shadow_invocation import build_shadow_orch_config
 from orchestrator.evals.snapshots import read_worktree_head, reseed_eval_worktree
 from orchestrator.evals.steward_shadow import (
@@ -53,6 +57,7 @@ from orchestrator.workflow_types import StewardReescalatedL1, StewardResolved
 pytestmark = pytest.mark.asyncio
 
 _NEW_HEAD = 'b' * 40
+_ROUTED_TURNS = 7
 
 
 def _base(tmp_path: Path) -> OrchestratorConfig:
@@ -123,7 +128,7 @@ class _Rig:
                 escalation_id, worktree=self.tmp_path / 'prod', production_mode=other,
                 pending=pending,
             ),
-            candidate=steward_arm_config(arm, model='opus', effort='high'),
+            candidate=steward_arm_config(arm, model='opus', effort='high', max_turns=_ROUTED_TURNS),
             worktree=self.worktree,
             carried_session_id=carried_session_id,
             carried_total_usd=carried_total_usd,
@@ -176,12 +181,13 @@ class TestInvocation:
 
         [kwargs] = rig.agent.invocations
         config = rig.shadow_config(request)
+        assert request.candidate.max_turns is not None
         expected = steward_shadow_invocation(
             config,
             prompt=kwargs['prompt'],
             model='opus',
             effort='high',
-            max_turns=rig.base.max_turns.steward,
+            max_turns=request.candidate.max_turns,
             max_budget_usd=rig.base.budgets.steward,
             worktree=rig.worktree,
             cell_id=request.cell.cell_id,
@@ -190,6 +196,7 @@ class TestInvocation:
         )
         assert {key: kwargs.get(key) for key in expected} == expected
         assert kwargs['cwd'] == rig.worktree
+        assert kwargs['max_turns'] == _ROUTED_TURNS != rig.base.max_turns.steward
         assert kwargs['max_budget_usd'] == rig.base.budgets.steward
         assert kwargs['timeout_seconds'] == rig.base.timeouts.steward
         assert 'resume_session_id' not in kwargs
@@ -477,6 +484,29 @@ class TestRunEnd:
         assert 'success=False' in message
         assert "subtype='error_during_execution'" in message
         assert "stderr='OAuth token expired'" in message
+
+
+class TestRefusal:
+    async def test_a_candidate_without_a_turn_cap_is_refused_naming_the_cell(self, tmp_path: Path):
+        rig = _Rig(tmp_path)
+        request = rig.request()
+        uncapped = EvalConfig('resume', 'claude', 'opus', 'high', role=RoleUnderTest.STEWARD)
+
+        with pytest.raises(ValueError, match=request.cell.cell_id):
+            dataclasses.replace(request, candidate=uncapped)
+
+    async def test_a_cell_naming_no_session_mode_is_refused_before_any_invocation(
+        self, tmp_path: Path,
+    ):
+        rig = _Rig(tmp_path)
+        request = rig.request()
+        refused = dataclasses.replace(
+            request, cell=dataclasses.replace(request.cell, candidate='carry'),
+        )
+
+        with pytest.raises(ValueError, match=session_mode_refusal('carry')):
+            await rig.run(refused)
+        assert rig.agent.invocations == []
 
 
 @pytest.mark.parametrize('arm', ['resume', 'fresh_per_l0'])

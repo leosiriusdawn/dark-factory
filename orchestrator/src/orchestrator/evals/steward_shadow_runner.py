@@ -43,9 +43,9 @@ from orchestrator.evals.steward_shadow import StewardL0Outcome, StewardL0Run, ru
 from orchestrator.shadow_eval import CellRequest, CellRunOutcome
 from orchestrator.shadow_types import ShadowShape
 from orchestrator.steward_session_mode import (
-    STEWARD_SESSION_MODES,
     StewardSessionMode,
     carries_session_across_l0s,
+    parse_session_mode,
 )
 from orchestrator.time_sources import resolve_wall_time_source
 from orchestrator.workflow_types import StewardL0
@@ -143,16 +143,6 @@ def _l0_of(request: CellRequest) -> StewardL0:
     return request.steward
 
 
-def _arm_of(request: CellRequest) -> StewardSessionMode:
-    for arm in STEWARD_SESSION_MODES:
-        if request.cell.candidate == arm:
-            return arm
-    raise ValueError(
-        f'Steward shadow cell {request.cell.cell_id}: candidate {request.cell.candidate!r} '
-        f'names no session mode; expected one of {STEWARD_SESSION_MODES}'
-    )
-
-
 class StewardShadowRunner:
     """Runs steward cells, one lineage worktree and one carried memory per production steward."""
 
@@ -205,7 +195,7 @@ class StewardShadowRunner:
     async def run(self, request: CellRequest, worktree: Path) -> CellRunOutcome:
         l0 = _l0_of(request)
         lineage = self._lineages[l0.lineage_id]
-        arm = _arm_of(request)
+        arm = parse_session_mode(request.cell.candidate)
         session_id, reported_total_usd = lineage.session_for(arm)
         started_at = self._clock()
         outcome = await self._run_l0(

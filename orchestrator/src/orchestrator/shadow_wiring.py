@@ -33,10 +33,9 @@ from typing import TYPE_CHECKING, Protocol
 
 from escalation.categories import EscalationCategory
 from shared.psi import read_psi_sample
-from shared.task_metadata import RoutingState
 from shared.task_read import TaskRead
 
-from orchestrator.agents.roles import STEWARD
+from orchestrator.agents.roles import STEWARD, STEWARD_ROUTE_DEFAULTS
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.results import ResultStore
@@ -50,7 +49,8 @@ from orchestrator.evals.shadow_runner import (
 )
 from orchestrator.evals.snapshots import read_worktree_head
 from orchestrator.evals.steward_shadow_runner import StewardShadowRunner
-from orchestrator.routing import RoleDefaults, RouteInputs, RoutingDecision, resolve_route
+from orchestrator.routing import RoutingDecision, resolve_route
+from orchestrator.routing_dispatch import route_inputs_for
 from orchestrator.sentinel_l1 import SentinelL1, file_sentinel_l1
 from orchestrator.shadow_eval import (
     CellRequest,
@@ -63,7 +63,7 @@ from orchestrator.shadow_eval import (
 )
 from orchestrator.shadow_steward import steward_arm_config
 from orchestrator.shadow_types import ShadowShape
-from orchestrator.steward_session_mode import STEWARD_SESSION_MODES
+from orchestrator.steward_session_mode import StewardSessionMode
 
 if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
@@ -185,28 +185,23 @@ def steward_shape_deps(
     return None if wiring is None else wiring.deps
 
 
-def _steward_arm_config(config: OrchestratorConfig, arm: str, task: Mapping) -> EvalConfig | None:
+def _steward_arm_config(
+    config: OrchestratorConfig, arm: StewardSessionMode, task: Mapping,
+) -> EvalConfig:
     """The candidate *arm* runs as for *task*: production's steward route, named by the arm."""
-    for mode in STEWARD_SESSION_MODES:
-        if mode == arm:
-            decision = _steward_route(config, task)
-            return steward_arm_config(mode, model=decision.model, effort=decision.effort)
-    return None
+    decision = _steward_route(config, task)
+    return steward_arm_config(
+        arm, model=decision.model, effort=decision.effort, max_turns=decision.max_turns,
+    )
 
 
 def _steward_route(config: OrchestratorConfig, task: Mapping) -> RoutingDecision:
     """The route production's steward resolves for *task*, before its ceiling-spend check."""
-    metadata: Mapping = task.get('metadata') or {}
-    return resolve_route(RouteInputs(
+    return resolve_route(route_inputs_for(
         role_name=STEWARD.name,
+        role_defaults=STEWARD_ROUTE_DEFAULTS,
         task_id=str(task.get('id', '')),
-        task_metadata=metadata,
-        plan_shape=None,
-        routing_tier=RoutingState.from_metadata(dict(metadata)).routing_tier,
-        dispatch_count=int(metadata.get('dispatch_count') or 0),
-        role_defaults=RoleDefaults(
-            STEWARD.default_model, 'high', STEWARD.default_budget, STEWARD.default_max_turns,
-        ),
+        task_metadata=task.get('metadata') or {},
     ), config)
 
 

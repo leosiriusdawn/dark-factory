@@ -9,7 +9,9 @@ the steward main invoke (``steward.py``), the deep reviewer
 (``workflow.py::_record_routing_decision``). This module gives the three
 out-of-band sites the SAME behaviour through one shared async helper
 (``resolve_and_record_route``) rather than N copied emit/mirror blocks
-(design-invariant: no-lockstep-duplication).
+(design-invariant: no-lockstep-duplication). Its pure half,
+``route_inputs_for``, is the one derivation of an out-of-band ``RouteInputs``,
+for a caller that resolves a route without recording it.
 
 Why a new module (not ``routing.py`` or ``workflow.py``):
 
@@ -163,6 +165,29 @@ def _out_of_band_inputs_digest(
     return hashlib.sha256(basis).hexdigest()[:16]
 
 
+def route_inputs_for(
+    *,
+    role_name: str,
+    role_defaults: RoleDefaults,
+    task_id: str | None = None,
+    task_metadata: Mapping[str, Any] | None = None,
+    plan_shape: PlanShape | None = None,
+    spend_by_model: Mapping[str, float] | None = None,
+) -> RouteInputs:
+    """The ``RouteInputs`` of one out-of-band invocation: tier and dispatch count read off the metadata."""
+    metadata: Mapping[str, Any] = task_metadata or {}
+    return RouteInputs(
+        role_name=role_name,
+        task_id=str(task_id) if task_id is not None else '',
+        task_metadata=metadata,
+        plan_shape=plan_shape,
+        routing_tier=RoutingState.from_metadata(dict(metadata)).routing_tier,
+        dispatch_count=int(metadata.get('dispatch_count') or 0),
+        role_defaults=role_defaults,
+        spend_by_model=spend_by_model or {},
+    )
+
+
 async def resolve_and_record_route(
     *,
     role_name: str,
@@ -239,18 +264,13 @@ async def resolve_and_record_route(
         phase that row carries.
         ``None`` (project-level deep_reviewer) leaves the column NULL.
     """
-    md: Mapping[str, Any] = task_metadata or {}
-    routing_state = RoutingState.from_metadata(dict(md))
-    spend_by_model = await _ceiling_spend_by_model(config, cost_store)
-    route_inputs = RouteInputs(
+    route_inputs = route_inputs_for(
         role_name=role_name,
-        task_id=str(task_id) if task_id is not None else '',
-        task_metadata=md,
-        plan_shape=plan_shape,
-        routing_tier=routing_state.routing_tier,
-        dispatch_count=int(md.get('dispatch_count') or 0),
         role_defaults=role_defaults,
-        spend_by_model=spend_by_model,
+        task_id=task_id,
+        task_metadata=task_metadata,
+        plan_shape=plan_shape,
+        spend_by_model=await _ceiling_spend_by_model(config, cost_store),
     )
     decision = resolve_route(route_inputs, config)
 
@@ -264,7 +284,7 @@ async def resolve_and_record_route(
             route_inputs.task_id,
             plan_shape.step_count if plan_shape is not None else 0,
             modules or [],
-            routing_state.routing_tier,
+            route_inputs.routing_tier,
         )
         mirror = RoutingDecisionMirror(
             role=role_name,
@@ -275,7 +295,7 @@ async def resolve_and_record_route(
             source_layer=decision.source_layer,
             rule_id=decision.rule_id,
             rejected=list(decision.rejected),
-            routing_tier=routing_state.routing_tier,
+            routing_tier=route_inputs.routing_tier,
             decided_at=datetime.now(UTC).isoformat(),
             **plan_shape_fields(plan_shape),
         )
@@ -311,6 +331,7 @@ async def resolve_and_record_route(
             data=event_data,
         )
 
+    routing_state = RoutingState.from_metadata(dict(route_inputs.task_metadata))
     new_state_dump = routing_state.with_decision(mirror).model_dump()
     # In-memory mirror is unconditional (regardless of the scheduler write's
     # outcome) so successive calls within one dispatch accumulate history

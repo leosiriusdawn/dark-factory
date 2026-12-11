@@ -14,11 +14,14 @@ Imported by bare module name (``from _steward_shadow_doubles import ...``);
   runner, and ``FakeRunL0`` for its one-L0 run.
 - ``steward_l0`` and ``steward_cell`` build the values a steward cell is
   opened from; ``l0_of_cell`` the L0 a request for any shape's cell carries.
+- ``session_mode_refusal`` is the pattern of the steward_session_mode axis's
+  own refusal of a value, for a test pinning that a str boundary uses it.
 """
 
 from __future__ import annotations
 
 import asyncio
+import re
 import shutil
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -26,6 +29,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import pytest
 from shared.cli_invoke import AgentResult
 
 from orchestrator.agents.steward_digest import HandledL0
@@ -43,9 +47,9 @@ from orchestrator.shadow_types import (
     StewardAction,
 )
 from orchestrator.steward_session_mode import (
-    STEWARD_SESSION_MODES,
     StewardSessionMode,
     other_session_mode,
+    parse_session_mode,
 )
 from orchestrator.workflow_types import StewardL0, StewardResolved
 
@@ -105,7 +109,7 @@ def steward_cell(
     *,
     cell_id: str = '01JSTEWARDAAAAAAAAAAAAAAAA',
     escalation_id: str | None = 'esc-4242-1',
-    candidate: StewardSessionMode = 'resume',
+    candidate: str = 'resume',
     incumbent: StewardSessionMode = 'fresh_per_l0',
     base_sha: str = BASE_SHA,
     task_id: str = TASK_ID,
@@ -130,6 +134,13 @@ def steward_cell(
     }
     fields.update(overrides)
     return ShadowCell(**fields)
+
+
+def session_mode_refusal(value: object) -> str:
+    """The pattern matching exactly the steward_session_mode axis's own refusal of *value*."""
+    with pytest.raises(ValueError) as refused:
+        parse_session_mode(value)
+    return re.escape(str(refused.value))
 
 
 def l0_of_cell(cell: ShadowCell, *, worktree: Path) -> StewardL0 | None:
@@ -332,7 +343,7 @@ class FakeRunL0:
                 end=self.end, result=None, result_path=None, session_id=None,
                 reported_total_usd=None, handled_entry=None,
             )
-        arm = _arm(request.cell.candidate)
+        arm = parse_session_mode(request.cell.candidate)
         result = steward_result(request.l0.escalation_id, arm=arm)
         return StewardL0Outcome(
             end=RunEnd.COMPLETED,
@@ -345,10 +356,3 @@ class FakeRunL0:
                 outcome=StewardResolved(resolution_text=f'ruling {n}'),
             ),
         )
-
-
-def _arm(candidate: str) -> StewardSessionMode:
-    for mode in STEWARD_SESSION_MODES:
-        if candidate == mode:
-            return mode
-    raise ValueError(candidate)

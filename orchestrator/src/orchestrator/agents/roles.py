@@ -47,6 +47,7 @@ from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.agents.sandbox_git_guidance import SANDBOX_PICK_MARKER_GUIDANCE
 from orchestrator.grant_edits import CLOSE_UNCHANGED_TOOL
 from orchestrator.review_issue_contract import IssueSeverity, LocationKind
+from orchestrator.routing import RoleDefaults
 
 # Maps each MCP-family name to the allowed_tools prefixes that "belong" to
 # it.  Used by AgentRole.__post_init__ (below) to enforce that wiring a tool
@@ -2276,6 +2277,13 @@ STEWARD = AgentRole(
     # references fused-memory/escalation tools above, so it must declare
     # 'orchestrator' too.
     mcp_families=frozenset({'orchestrator'}),
+)
+
+STEWARD_ROUTE_DEFAULTS = RoleDefaults(
+    model=STEWARD.default_model,
+    effort='high',
+    budget_usd=STEWARD.default_budget,
+    max_turns=STEWARD.default_max_turns,
 )
 
 

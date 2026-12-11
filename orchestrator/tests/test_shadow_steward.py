@@ -14,6 +14,7 @@ import json
 from typing import Any, get_args
 
 import pytest
+from _steward_shadow_doubles import session_mode_refusal
 from escalation.action_effects import ACTION_EFFECTS
 from escalation.queue import Escalation, EscalationQueue
 from shared.task_statuses import TaskStatus
@@ -176,6 +177,7 @@ def _result(**overrides: Any) -> StewardCellResult:
     return StewardCellResult(**fields)
 
 
+
 class TestStewardCellResult:
     def test_a_valid_result_constructs_and_is_frozen(self):
         result = _result()
@@ -209,10 +211,15 @@ class TestStewardCellResult:
     def test_to_dict_round_trips_exactly(self, result):
         assert StewardCellResult.from_dict(json.loads(json.dumps(result.to_dict()))) == result
 
-    @pytest.mark.parametrize(('field', 'value'), [('action', 'shrug'), ('arm', 'carry')])
-    def test_from_dict_refuses_an_unknown_vocabulary_value(self, field, value):
-        raw = {**_result().to_dict(), field: value}
-        with pytest.raises(ValueError, match=repr(value)):
+    def test_from_dict_refuses_an_unknown_action(self):
+        raw = {**_result().to_dict(), 'action': 'shrug'}
+        with pytest.raises(ValueError, match=repr('shrug')):
+            StewardCellResult.from_dict(raw)
+
+    @pytest.mark.parametrize('field', ['arm', 'production_mode'])
+    def test_from_dict_refuses_an_unknown_session_mode_as_the_axis_does(self, field):
+        raw = {**_result().to_dict(), field: 'carry'}
+        with pytest.raises(ValueError, match=session_mode_refusal('carry')):
             StewardCellResult.from_dict(raw)
 
     def test_write_then_load_round_trips(self, tmp_path):
@@ -285,21 +292,23 @@ class TestStewardConclusions:
 class TestStewardArmConfig:
     @pytest.mark.parametrize('arm', STEWARD_SESSION_MODES)
     def test_an_arm_is_a_metered_claude_steward_candidate_named_by_its_mode(self, arm):
-        config = steward_arm_config(arm, model='opus', effort='high')
+        config = steward_arm_config(arm, model='opus', effort='high', max_turns=60)
         assert config.name == arm
         assert config.backend == 'claude'
         assert config.model == 'opus'
         assert config.effort == 'high'
+        assert config.max_turns == 60
         assert config.role is RoleUnderTest.STEWARD
         assert cost_basis_of(config) is CostBasis.METERED
         assert candidate_has_credentials(config)
 
     @pytest.mark.parametrize('shape', list(ShadowShape), ids=lambda s: s.value)
     def test_only_the_steward_shape_admits_an_arm(self, shape):
-        config = steward_arm_config('resume', model='opus', effort='high')
+        config = steward_arm_config('resume', model='opus', effort='high', max_turns=60)
         assert shape_admits(shape, config.role) is (shape is ShadowShape.STEWARD)
 
     @pytest.mark.parametrize('arm', ['carry'])
     def test_an_unknown_arm_is_refused_naming_it(self, arm):
-        with pytest.raises(ValueError, match="'carry'"):
-            steward_arm_config(arm, model='opus', effort='high')
+        with pytest.raises(ValueError, match=session_mode_refusal(arm)):
+            steward_arm_config(arm, model='opus', effort='high', max_turns=60)
+

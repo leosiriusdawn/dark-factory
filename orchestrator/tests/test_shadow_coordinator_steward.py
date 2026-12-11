@@ -58,7 +58,7 @@ from orchestrator.shadow_types import (
     ShadowSubject,
     StewardAction,
 )
-from orchestrator.steward_session_mode import STEWARD_SESSION_MODES, StewardSessionMode
+from orchestrator.steward_session_mode import StewardSessionMode
 from orchestrator.workflow_types import (
     StewardL0,
     StewardReescalatedL1,
@@ -90,20 +90,17 @@ class _ArmConfig:
     def __init__(self) -> None:
         self.by_arm = True
         self.answer: EvalConfig | None = None
-        self.asked: list[str] = []
+        self.asked: list[StewardSessionMode] = []
 
     def override(self, answer: EvalConfig | None) -> None:
         self.by_arm = False
         self.answer = answer
 
-    def __call__(self, arm: str, task: Any) -> EvalConfig | None:
+    def __call__(self, arm: StewardSessionMode, task: Any) -> EvalConfig | None:
         self.asked.append(arm)
         if not self.by_arm:
             return self.answer
-        for mode in STEWARD_SESSION_MODES:
-            if mode == arm:
-                return steward_arm_config(mode, model='opus', effort='high')
-        return None
+        return steward_arm_config(arm, model='opus', effort='high', max_turns=100)
 
 
 class _RecordingCosts:

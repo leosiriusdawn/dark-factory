@@ -16,6 +16,7 @@ from _steward_shadow_doubles import (
     LINEAGE_ID,
     FakeRunL0,
     FakeWorkspace,
+    session_mode_refusal,
     steward_cell,
     steward_l0,
 )
@@ -71,7 +72,8 @@ class _Rig:
             production_mode=other_session_mode(arm),
         )
         return CellRequest(
-            cell=cell, task=dict(l0.task), candidate=steward_arm_config(arm, model='opus', effort='high'),
+            cell=cell, task=dict(l0.task),
+            candidate=steward_arm_config(arm, model='opus', effort='high', max_turns=100),
             steward=l0,
         )
 
@@ -358,3 +360,17 @@ class TestRefusal:
         with pytest.raises(ShapeNotWired, match='StewardShadowRunner'):
             await rig.runner.prepare(other)
         assert rig.workspace.created == []
+
+    async def test_a_cell_naming_no_session_mode_is_refused_before_its_run(self, rig: _Rig):
+        request = rig.request()
+        refused = CellRequest(
+            cell=steward_cell(candidate='carry'), task=request.task, candidate=request.candidate,
+            steward=request.steward,
+        )
+        worktree = await rig.runner.prepare(refused)
+        try:
+            with pytest.raises(ValueError, match=session_mode_refusal('carry')):
+                await rig.runner.run(refused, worktree)
+        finally:
+            await rig.runner.release(refused, worktree)
+        assert rig.run_l0.runs == []

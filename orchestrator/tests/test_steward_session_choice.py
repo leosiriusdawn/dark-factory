@@ -21,6 +21,7 @@ from orchestrator.steward_session_mode import (
     STEWARD_SESSION_MODES,
     carries_session_across_l0s,
     other_session_mode,
+    parse_session_mode,
 )
 from orchestrator.workflow_types import StewardResolved
 
@@ -46,6 +47,19 @@ class TestVocabulary:
     def test_the_other_mode_of_a_non_member_is_refused_naming_it(self, mode):
         with pytest.raises(ValueError, match="'fresh'"):
             other_session_mode(mode)
+
+    @pytest.mark.parametrize('mode', STEWARD_SESSION_MODES)
+    def test_parsing_a_member_returns_it_unchanged(self, mode):
+        assert parse_session_mode(mode) == mode
+
+    @pytest.mark.parametrize('value', ['fresh', '', 'RESUME', None])
+    def test_parsing_a_non_member_is_refused_naming_it_and_every_mode(self, value):
+        with pytest.raises(ValueError) as refused:
+            parse_session_mode(value)
+        message = str(refused.value)
+        assert repr(value) in message
+        for mode in STEWARD_SESSION_MODES:
+            assert mode in message
 
 
 class TestChooseStewardBriefing:
