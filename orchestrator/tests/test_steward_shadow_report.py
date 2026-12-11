@@ -87,21 +87,26 @@ class TestPairing:
     def test_a_tasks_invocation_end_rows_are_read_once_however_many_cells_it_has(
         self, project, monkeypatch,
     ):
-        cells = [seed_steward_cell(project, task_id='7') for _ in range(3)]
-        for cell in cells:
-            seed_production_steward_handling(project.db_path, cell, cost_usd=2.0)
-        reads: list[object] = []
+        for task_id, cost in (('7', 2.0), ('8', 5.0)):
+            cells = [seed_steward_cell(project, task_id=task_id) for _ in range(2)]
+            cells.append(seed_steward_cell(project, task_id=task_id, escalation_id='esc-shared-1'))
+            for cell in cells:
+                seed_production_steward_handling(project.db_path, cell, cost_usd=cost)
+        reads: list[str] = []
         fetch = EventStore.fetch_events_by_type_all_runs
 
         def counting_fetch(self, *args, **kwargs):
-            reads.append(kwargs.get('task_id'))
+            reads.append(kwargs['task_id'])
             return fetch(self, *args, **kwargs)
 
         monkeypatch.setattr(EventStore, 'fetch_events_by_type_all_runs', counting_fetch)
 
         line = _line(_read(project))
 
-        assert (line.pairs, reads) == (3, ['7'])
+        assert (line.pairs, sorted(reads)) == (6, ['7', '8'])
+        assert [(task.task_id, task.spend_usd.production) for task in line.tasks] == [
+            ('7', 6.0), ('8', 15.0),
+        ]
 
     def test_a_candidate_filter_reports_only_that_arm(self, project):
         seed_steward_cell(project)
