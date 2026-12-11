@@ -155,6 +155,15 @@ class _Legs:
     def modules(self) -> list[str]:
         return [call.module for call in self.calls]
 
+    @property
+    def first_calls(self) -> list[_LegCall]:
+        """The calls of each pass's first run, leaving out a weekly second run's."""
+        return [call for call in self.calls if call.log_dir.name == PassRun.FIRST.value]
+
+    @property
+    def first_modules(self) -> list[str]:
+        return [call.module for call in self.first_calls]
+
 
 @dataclass
 class _Provision:
@@ -256,7 +265,7 @@ class TestAFirstPass:
         self, harness: _Harness, capsys: pytest.CaptureFixture[str],
     ) -> None:
         assert harness.run() == 0
-        assert harness.legs.modules == list(_MODULES)
+        assert harness.legs.first_modules == list(_MODULES)
         [record] = harness.records()
         assert record.observed is Observed.YES
         assert record.head == _HEAD
@@ -289,7 +298,7 @@ class TestDue:
         assert (_START + timedelta(hours=_EVERY_HOURS)).isoformat() in line
         assert harness.provision.calls == 1
         assert len(harness.shim.calls) == 1
-        assert len(harness.legs.calls) == len(_MODULES)
+        assert len(harness.legs.first_calls) == len(_MODULES)
         assert list(harness.root.iterdir()) == dirs
 
     def test_a_pass_whose_modules_mostly_time_out_is_unusable_and_the_next_call_runs_again(
@@ -317,7 +326,7 @@ class TestRetryBound:
         assert isinstance(harness.store, ObservationStore)
         harness.store.start_observed_pass(_START - timedelta(hours=2))
         assert harness.run() == 0
-        assert harness.legs.modules == list(_MODULES)
+        assert harness.legs.first_modules == list(_MODULES)
 
     def test_two_starts_inside_the_interval_without_a_usable_pass_reach_the_bound(
         self, harness: _Harness, capsys: pytest.CaptureFixture[str],
@@ -337,7 +346,7 @@ class TestRetryBound:
 
         harness.clock.now = older + timedelta(hours=_EVERY_HOURS, seconds=1)
         assert harness.run() == 0
-        assert harness.legs.modules == list(_MODULES)
+        assert harness.legs.first_modules == list(_MODULES)
 
 
 def _no_leg_ran(harness: _Harness) -> None:
@@ -424,7 +433,7 @@ class TestObservedEnvironment:
             assert call.env[observed_pass.TRACER_SHIM_ENV] == str(built / 'shim.so')
             assert call.env[VERIFY_CACHE_ENV] == CacheMode.OFF.value
             assert call.env['OBSERVED_SHARED'] == 'top'
-        assert len(set(observe_dirs)) == len(_MODULES)
+        assert len(set(observe_dirs)) == len(harness.legs.calls)
         assert seen == dict.fromkeys(_MODULES, True)
 
     def test_without_a_shim_every_module_is_still_observed_and_the_summary_says_children_went_untraced(
@@ -433,7 +442,7 @@ class TestObservedEnvironment:
         not_built = ShimNotBuilt('no C compiler on PATH (cc, gcc, clang)')
         harness.shim.result = lambda directory: not_built
         assert harness.run() == 0
-        assert harness.legs.modules == list(_MODULES)
+        assert harness.legs.first_modules == list(_MODULES)
         for call in harness.legs.calls:
             assert observed_pass.TRACER_SHIM_ENV not in call.env
             assert call.env[observed_pass.OBSERVE_ENV] == '1'
@@ -466,7 +475,7 @@ class TestObserverStart:
     def test_a_module_whose_session_did_not_complete_does_not_stop_the_pass(self, harness: _Harness) -> None:
         harness.legs.script = {'alpha': _Leg(rc=-9, ended=EndedBy.TIMEOUT, observe=False)}
         assert harness.run() == 0
-        assert harness.legs.modules == list(_MODULES)
+        assert harness.legs.first_modules == list(_MODULES)
 
     def test_the_stop_applies_at_the_first_module_that_completed(self, harness: _Harness) -> None:
         harness.legs.script = {
@@ -499,7 +508,7 @@ class TestBudget:
 
         assert harness.run() == 0
 
-        assert harness.legs.modules == ['alpha', 'tests/scripts']
+        assert harness.legs.first_modules == ['alpha', 'tests/scripts']
         [record] = harness.records()
         assert record.observation is not None
         assert record.observation.not_run == (ModuleNotRun('beta', NotRunReason.BUDGET),)
@@ -511,14 +520,14 @@ class TestBudget:
         harness = _Harness(tmp_path, _config(tmp_path, lane_bound=bound, module_limits=limits))
         harness.legs.script = {'tests/scripts': _Leg(rc=-9, ended=EndedBy.TIMEOUT, observe=False)}
         assert harness.run() == EXIT_COULD_NOT_RUN
-        assert harness.legs.modules == ['alpha', 'tests/scripts']
+        assert harness.legs.first_modules == ['alpha', 'tests/scripts']
 
         harness.config = _config(tmp_path, module_limits=limits)
         harness.legs.script = {}
         harness.legs.calls.clear()
         harness.clock.now = _START + timedelta(hours=1)
         assert harness.run() == 0
-        assert harness.legs.modules == ['beta', 'tests/scripts', 'alpha']
+        assert harness.legs.first_modules == ['beta', 'tests/scripts', 'alpha']
 
 
 _ONE = Ref('alpha', 'tests/test_a.py::test_one')

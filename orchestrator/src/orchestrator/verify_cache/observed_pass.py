@@ -42,6 +42,7 @@ from orchestrator.verify_cache.observation_store import (
     PassRecord,
     PassRun,
     RunDirectory,
+    SecondRun,
     ShimBuilt,
     ShimNotBuilt,
     StoreMissing,
@@ -78,6 +79,10 @@ PASS_MARGIN_SECS = EXIT_ALLOWANCE_SECS + RERUN_RESERVE_SECS
 #: How many newest observed passes in a row must flag a test as failing only under observation
 #: before later passes leave it out of their observed legs.
 NO_LONGER_OBSERVED_AFTER = 3
+
+#: How often a pass runs its modules observed a second time at the same head, so a key that holds only
+#: at one tree is sampled twice there.
+SECOND_RUN_EVERY = timedelta(days=7)
 
 _ADDOPTS_ENV = 'PYTEST_ADDOPTS'
 
@@ -209,6 +214,15 @@ def no_longer_observed(observed: Sequence[PassRecord]) -> frozenset[TestRef]:
     return carried | frozenset.intersection(*(observation.failed_only_observed for observation in newest))
 
 
+def second_run_due(records: Sequence[PassRecord], now: datetime) -> bool:
+    """Whether a pass at *now* runs a second time: no record of *records* inside SECOND_RUN_EVERY holds one."""
+    return not any(
+        record.observation is not None and record.observation.second is not None
+        and now - record.started_at < SECOND_RUN_EVERY
+        for record in records
+    )
+
+
 def observed_env(
     config: OrchestratorConfig, mc: ModuleConfig, observations: Path, shim: Shim, deselected: Collection[str] = (),
 ) -> dict[str, str]:
@@ -321,6 +335,7 @@ async def _observe(inputs: ObservedPassInputs, seams: ObservedPassSeams, started
     modules = pass_order(audit_modules(inputs.config), observed[-1] if observed else None)
     first = await _run_observed(context, PassRun.FIRST, modules)
     reruns = await _rerun_failures(context, first.runs)
+    second = await _second_run(context, first, records, started_at)
     observation = PassObservation(
         shim=shim,
         not_run=first.not_run,
@@ -329,7 +344,7 @@ async def _observe(inputs: ObservedPassInputs, seams: ObservedPassSeams, started
         failed_unobserved_too=reruns.flagged(_Rerun.UNOBSERVED_TOO),
         rerun_without_verdict=reruns.flagged(_Rerun.NO_VERDICT),
         no_longer_observed=deselected,
-        second=None,
+        second=second,
     )
     record = _write_record(store, run_dir, seams, started_at, first.passes, observation)
     _summarise(record, run_dir)
@@ -421,6 +436,21 @@ class _Reruns:
         return frozenset(ref for ref, found in self.verdicts.items() if found is verdict)
 
 
+async def _second_run(
+    context: _PassContext, first: _RunOutcome, records: Sequence[PassRecord], started_at: datetime,
+) -> SecondRun | None:
+    """When due, every module that completed its first run with observations, observed again in first-run
+    order at the same head, under the same budget and with no re-runs; None when not due or none qualifies."""
+    by_prefix = {mc.prefix: mc for mc in audit_modules(context.config)}
+    again = [
+        by_prefix[run.module] for run in first.runs if run.completed and run.module in first.left_observations
+    ]
+    if not again or not second_run_due(records, started_at):
+        return None
+    outcome = await _run_observed(context, PassRun.SECOND, again)
+    return SecondRun(outcome.passes, outcome.not_run, outcome.left_observations)
+
+
 async def _rerun_failures(context: _PassContext, runs: Sequence[ModuleRun]) -> _Reruns:
     """Each test an observed session named as failing, re-run unobserved per module, whatever ended that
     session; a module is never re-run whole. A re-run the budget has no time left for reaches no verdict."""
@@ -479,11 +509,24 @@ def _summarise(record: PassRecord, run_dir: Path) -> None:
     say(f'not run: {_listed(f"{module.module} ({module.reason.value})" for module in observation.not_run)}')
     say(f'left observations: {_listed(sorted(observation.left_observations))}')
     say(_shim_line(observation.shim))
+    say(_second_line(observation.second))
     say(
         f'failed only under observation: {len(observation.failed_only_observed)}; '
         f'failed unobserved too: {len(observation.failed_unobserved_too)}; '
         f're-run without a verdict: {len(observation.rerun_without_verdict)}; '
         f'no longer observed: {len(observation.no_longer_observed)}',
+    )
+
+
+def _second_line(second: SecondRun | None) -> str:
+    if second is None:
+        return 'second run: none'
+    completed = (module.module for module in second.modules if module.completed)
+    return (
+        f'second run at the same head: run {_listed(module.module for module in second.modules)}; '
+        f'completed {_listed(completed)}; '
+        f'not run {_listed(f"{module.module} ({module.reason.value})" for module in second.not_run)}; '
+        f'left observations {_listed(sorted(second.left_observations))}'
     )
 
 
