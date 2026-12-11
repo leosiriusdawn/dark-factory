@@ -6968,19 +6968,18 @@ class SpeculativeMergeWorker:
         return tuple(e.item.request for e in self._frozen_inflight_entries())
 
     def unfrozen_suffix(self) -> tuple[str, ...]:
-        """Return request_ids of the unfrozen suffix in pick order (ε=1890).
+        """Return request_ids of the unfrozen suffix in pool order (ε=1890).
 
-        The unfrozen suffix is the lane-buffer region: items in the lane buffers
-        (high lane before normal, FIFO within each lane).  These may be
-        reordered / inserted freely; any reorder triggers a suffix-only
-        recompute (recompute_suffix_conflict_graph).
+        The unfrozen suffix is the lane-buffer region, listed in
+        :meth:`MergeIntake.pool_order` (lanes high, docs, normal; within a lane
+        FIFO under ``merge_pool.order`` ``'arrival'``, by task priority under
+        ``'priority'``, task 9935).  These may be reordered / inserted freely;
+        any reorder triggers a suffix-only recompute
+        (recompute_suffix_conflict_graph).
 
         Pure/synchronous (no await).
         """
-        rids: list[str] = []
-        for lane in MERGE_LANES:  # high → normal, FIFO within lane
-            rids.extend(req.request_id for req in self._intake.buffered(lane))
-        return tuple(rids)
+        return tuple(entry.request.request_id for entry in self._intake.pool_order())
 
     def chain_snapshot(self) -> tuple[MergeRequest, ...]:
         """Return the unfrozen suffix as request OBJECTS, in dispatch pick order.
@@ -7006,15 +7005,18 @@ class SpeculativeMergeWorker:
         read-only contract here is an enforced repo invariant rather than
         merely a PRD wish.
 
-        **Ordering is FIFO within lane, high lane first** — deliberately the
-        SAME order as :meth:`unfrozen_suffix`, so the checkable twin invariant
+        **Ordering is the pool order** (:meth:`MergeIntake.pool_order`, task
+        9935): high lane first, and within a lane FIFO under
+        ``merge_pool.order`` ``'arrival'`` or by task priority under
+        ``'priority'`` — deliberately the SAME order as
+        :meth:`unfrozen_suffix`, so the checkable twin invariant
         ``tuple(r.request_id for r in chain_snapshot()) == unfrozen_suffix()``
-        holds item for item.  Do NOT sort by :func:`_aging_key`: that key is
-        used only as a neighbor comparison inside :meth:`MergeIntake.pop_next_pickable`'s
-        clique-minimality test, never as a buffer sort key, and it diverges
-        from FIFO for a requeued item (``_note_requeue`` re-appends at the
-        tail while retaining an old ``merge_first_enqueued_at``).  FIFO is the
-        PRD's literal "submission order".
+        holds item for item.  Under ``'arrival'`` do NOT sort by the aging key:
+        that key is used only as a neighbor comparison inside
+        :meth:`MergeIntake.pop_next_pickable`'s clique-minimality test, never
+        as a buffer sort key, and it diverges from FIFO for a requeued item
+        (``_note_requeue`` re-appends at the tail while retaining an old
+        ``merge_first_enqueued_at``).
 
         **Deliberate divergence from** :meth:`MergeIntake.pop_next_pickable`: its
         clique-minimality tie-break over the suffix conflict graph (see
@@ -7046,19 +7048,21 @@ class SpeculativeMergeWorker:
         frozen/in-flight items.  The frozen prefix is the immutable head that
         supplies ``head_merge_commit`` via :meth:`frozen_prefix_tip`.
         """
-        items: list[MergeRequest] = []
-        for lane in MERGE_LANES:  # high → normal, FIFO within lane
-            if lane == 'docs' or self.is_lane_halted(lane):
-                continue
-            items.extend(
-                req for req in self._intake.buffered(lane)
-                if not self._chain_reservations.holds(req.request_id)
-                and req.request_id not in self._coalescing_ids
-                and not req.result.done()
-                and not self._batch_state.alone(req.request_id)
-                and not self._batch_state.in_scan(req.request_id)
-            )
-        return tuple(items)
+        return tuple(
+            entry.request for entry in self._intake.pool_order()
+            if entry.lane != 'docs' and not self.is_lane_halted(entry.lane)
+            and self._chainable(entry.request)
+        )
+
+    def _chainable(self, req: MergeRequest) -> bool:
+        """No other round owns *req*, its outcome is undecided, and it may verify chained."""
+        return (
+            not self._chain_reservations.holds(req.request_id)
+            and req.request_id not in self._coalescing_ids
+            and not req.result.done()
+            and not self._batch_state.alone(req.request_id)
+            and not self._batch_state.in_scan(req.request_id)
+        )
 
     def _newest_frozen_commit(self) -> str | None:
         """Return what a successor of the newest frozen entry stacks on, or None (ε=1890).
@@ -9403,15 +9407,15 @@ class SpeculativeMergeWorker:
 
         # 4. Queued (waiting for the merger; the incident blind spot)
         # Items may be in the external _queue OR already drained into the lane buffers.
-        # Enumerate the lane buffers first (items here are already waiting), then
-        # _queue for any not-yet-drained arrivals, and list them in the order
-        # the merger will pick: by each request's OWN lane, high first, which
-        # a relane (task 5246) changes before the merger re-buckets it.
+        # Enumerate the lane buffers first in pool order (items here are already
+        # waiting; task 9935), then _queue for any not-yet-drained arrivals, and
+        # list them by each request's OWN lane, high first, which a relane (task
+        # 5246) changes before the merger re-buckets it; the sort is stable.
         _waiting = sorted(
             (
                 req
                 for req in (
-                    *(_r for _ln in MERGE_LANES for _r in self._intake.buffered(_ln)),
+                    *(_pooled.request for _pooled in self._intake.pool_order()),
                     *_arrivals,
                 )
                 if req.request_id not in _decided
