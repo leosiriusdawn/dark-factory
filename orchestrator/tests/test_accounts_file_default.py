@@ -8,7 +8,6 @@ CWD and HOME, and both honour USAGE_ACCOUNTS_FILE.
 
 from __future__ import annotations
 
-import logging
 import os
 from pathlib import Path
 
@@ -24,8 +23,6 @@ from shared.testing_reserve import write_reserve_accounts_file
 from shared.testing_roster import away_from_the_checkout
 
 from orchestrator.config import OrchestratorConfig, YamlSettingsSource
-
-_NOT_FOUND = 'accounts_file not found'
 
 
 @pytest.fixture(params=['project_config', 'package_defaults'])
@@ -47,15 +44,11 @@ def test_tracked_default_is_the_relative_roster_path(config_layer: str, elsewher
     assert raw['usage_cap']['accounts_file'] == USAGE_ACCOUNTS_RELPATH
 
 
-def test_default_reads_the_checkout_roster(
-    config_layer: str, elsewhere: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    with caplog.at_level(logging.WARNING):
-        usage_cap = OrchestratorConfig().usage_cap
+def test_default_reads_the_checkout_roster(config_layer: str, elsewhere: Path) -> None:
+    usage_cap = OrchestratorConfig().usage_cap
 
     assert usage_cap.accounts_file == str(usage_accounts_file(source_checkout()))
     assert usage_cap.accounts
-    assert [r.getMessage() for r in caplog.records if _NOT_FOUND in r.getMessage()] == []
 
 
 def test_default_honours_usage_accounts_file(

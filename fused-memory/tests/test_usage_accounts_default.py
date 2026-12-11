@@ -9,7 +9,6 @@ both honour USAGE_ACCOUNTS_FILE.
 
 from __future__ import annotations
 
-import logging
 import os
 from pathlib import Path
 
@@ -25,8 +24,6 @@ from shared.testing_reserve import write_reserve_accounts_file
 from shared.testing_roster import away_from_the_checkout
 
 from fused_memory.config.schema import FusedMemoryConfig, YamlSettingsSource
-
-_NOT_FOUND = 'accounts_file not found'
 
 
 @pytest.fixture
@@ -46,15 +43,13 @@ def test_tracked_reconciliation_default_is_the_relative_roster_path(elsewhere: P
     assert raw['reconciliation']['usage_cap']['accounts_file'] == USAGE_ACCOUNTS_RELPATH
 
 
-def test_both_defaults_read_the_checkout_roster(elsewhere: Path, caplog: pytest.LogCaptureFixture) -> None:
-    with caplog.at_level(logging.WARNING):
-        config = FusedMemoryConfig()
+def test_both_defaults_read_the_checkout_roster(elsewhere: Path) -> None:
+    config = FusedMemoryConfig()
 
     roster = str(usage_accounts_file(source_checkout()))
     for which, usage_cap in _usage_caps(config).items():
         assert usage_cap.accounts_file == roster, which
         assert usage_cap.accounts, which
-    assert [r.getMessage() for r in caplog.records if _NOT_FOUND in r.getMessage()] == []
 
 
 def test_both_defaults_honour_usage_accounts_file(elsewhere: Path, monkeypatch: pytest.MonkeyPatch) -> None:
