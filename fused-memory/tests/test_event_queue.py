@@ -25,10 +25,12 @@ from _dead_letter_helpers import (
     record_dead_letter_writes,
     seed_dead_letters,
 )
+from shared.testing_virtual_clock import virtual_clock_test
 
 from fused_memory.models.reconciliation import ReconciliationEvent
 from fused_memory.recon_state.dead_letter_writer import DeadLetterWriter
 from fused_memory.recon_state.event_buffer import EventBuffer
+from fused_memory.recon_state.event_journal import EventJournal
 from fused_memory.recon_state.event_queue import EventQueue, _iter_lines_reversed
 
 pytestmark = pytest.mark.medium
@@ -418,42 +420,40 @@ async def test_shutdown_after_drain_leaves_no_dead_letters(
     assert not dl_path.exists() or dl_path.read_text() == ''
 
 
-@pytest.mark.asyncio
-async def test_graceful_shutdown_close_drains_in_flight_events(tmp_path, real_buffer):
+@virtual_clock_test
+async def test_graceful_shutdown_close_drains_in_flight_events(tmp_path):
     """close()'s own bounded flush drains events still in flight when called.
 
     test_shutdown_after_drain_leaves_no_dead_letters (above) drains the queue
-    before calling close(), so by the time close()
-    runs the queue is already empty and its
-    ``asyncio.wait_for(self._queue.join(), timeout=self._shutdown_flush)``
-    only ever performs a no-op flush. This test exercises the success branch
-    that leaves uncovered: close() called against a genuinely NON-EMPTY
-    queue, which must still drain everything and dead-letter nothing.
+    before close(), so close()'s ``wait_for(self._queue.join(), ...)`` is a
+    no-op there. This test covers the success branch that leaves uncovered:
+    close() called against a genuinely NON-EMPTY queue, which must still drain
+    everything and dead-letter nothing.
 
-    Gates the buffer's push on an ``asyncio.Event`` (not a sleep) so the
-    overlap between "close() is awaiting queue.join()" and "events are still
-    being committed" is deterministic rather than timing-dependent:
-    ``push_started`` confirms the drainer has retrieved the first event and
-    is blocked inside push() *before* close() is even invoked, and asyncio's
-    FIFO ``call_soon`` scheduling guarantees ``close()``'s
-    ``wait_for(queue.join())`` call runs — and suspends, since all 5 events
-    are still unfinished — before the gate-release wakes the drainer. So
-    close() is proven to observe a genuinely non-empty queue, not one that
-    merely happened to drain first.
+    The buffer's push is gated on an ``asyncio.Event``: ``push_started``
+    confirms the drainer holds the first event before close() is invoked, and
+    FIFO ``call_soon`` scheduling runs close() into its suspended
+    ``wait_for(queue.join())`` before the gate release wakes the drainer.
+
+    On the virtual clock the 5.0s window advances only while the loop idles,
+    so it can lapse only if the drainer stops making progress, never under
+    host load. A real EventBuffer is not used: its aiosqlite thread would race
+    the clock's idle jump. Real-buffer persistence is covered by
+    test_enqueue_persists_to_buffer.
     """
     push_started = asyncio.Event()
     gate = asyncio.Event()
-    original_push = real_buffer.push
+    pushed: list[ReconciliationEvent] = []
 
     async def gated_push(event):
         push_started.set()
         await gate.wait()
-        return await original_push(event)
+        pushed.append(event)
 
-    real_buffer.push = gated_push
-
+    buffer = AsyncMock()
+    buffer.push = AsyncMock(side_effect=gated_push)
     q = EventQueue(
-        real_buffer,
+        buffer,
         dead_letter_path=tmp_path / 'dl.jsonl',
         maxsize=100,
         retry_initial_seconds=0.01,
@@ -461,23 +461,17 @@ async def test_graceful_shutdown_close_drains_in_flight_events(tmp_path, real_bu
         shutdown_flush_seconds=5.0,
     )
     await q.start()
-    for _ in range(5):
-        await q.enqueue(make_event())
-    # Wait for the drainer to pick up the first event and block inside
-    # push() — guarantees all 5 events are still unfinished when close() is
-    # invoked below.
+    events = [make_event() for _ in range(5)]
+    for event in events:
+        await q.enqueue(event)
     await push_started.wait()
     close_task = asyncio.create_task(q.close())
-    # close_task's first step was scheduled above, before gate.set() below
-    # schedules the drainer's resume — FIFO call_soon ordering means close()
-    # has already entered (and suspended in) wait_for(queue.join()) against
-    # a non-empty queue by the time the drainer wakes up and starts
-    # committing.
     gate.set()
     await close_task
 
-    stats = await real_buffer.get_buffer_stats('test-project')
-    assert stats['size'] == 5
+    assert [e.id for e in pushed] == [e.id for e in events]
+    assert q.stats()['events_committed'] == 5
+    assert q.stats()['dead_letters'] == 0
     dl_path = tmp_path / 'dl.jsonl'
     assert not dl_path.exists() or dl_path.read_text() == ''
 
@@ -553,6 +547,122 @@ async def test_shutdown_timeout_dumps_remainder(tmp_path):
     assert len(lines) >= 1, 'expected dead-lettered residue on timeout'
     reasons = {json.loads(line)['reason'] for line in lines}
     assert 'shutdown_timeout' in reasons
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('held_in', ['push', 'retry_backoff'])
+async def test_close_dead_letters_the_event_the_drainer_holds_when_the_flush_window_lapses(
+    tmp_path, held_in,
+):
+    """An event the drainer has taken off the queue but not committed is
+    dead-lettered with the queued residue when close()'s window lapses.
+
+    The 0.0 window is expired by logic, not timing (see
+    test_shutdown_after_drain_leaves_no_dead_letters), and the queue has no
+    journal, so nothing but the dead-letter file could keep the held event.
+    """
+    drainer_holds = asyncio.Event()
+    never = asyncio.Event()
+
+    async def held_push(event):
+        drainer_holds.set()
+        if held_in == 'retry_backoff':
+            raise aiosqlite.OperationalError('database is locked')
+        await never.wait()
+
+    buffer = AsyncMock()
+    buffer.push = AsyncMock(side_effect=held_push)
+    dl = tmp_path / 'dl.jsonl'
+    q = EventQueue(
+        buffer,
+        dead_letter_path=dl,
+        shutdown_flush_seconds=0.0,
+        retry_initial_seconds=1000.0,
+        retry_max_seconds=1000.0,
+    )
+    await q.start()
+    events = [make_event() for _ in range(3)]
+    for event in events:
+        await q.enqueue(event)
+    await drainer_holds.wait()
+    await q.close()
+
+    records = [json.loads(line) for line in dl.read_text(encoding='utf-8').splitlines()]
+    ids = [r['event']['id'] for r in records]
+    assert sorted(ids) == sorted(e.id for e in events)
+    assert all(r['reason'] == 'shutdown_timeout' for r in records)
+    held_record = next(r for r in records if r['event']['id'] == events[0].id)
+    assert held_record['attempts'] == 1
+    assert q.stats()['dead_letters'] == 3
+
+
+@pytest.mark.asyncio
+async def test_close_does_not_dead_letter_again_an_event_already_handed_off_as_non_retriable(
+    tmp_path, monkeypatch,
+):
+    """A cancel while the drainer awaits a non-retriable dead-letter write
+    must not record the event a second time as ``shutdown_timeout``: the
+    writer has already accepted it and its futures cannot be cancelled."""
+    held_records: list[dict] = []
+
+    def hold(self, record, *, on_settled=None):
+        held_records.append(record)
+        never_written: Future[bool] = Future()
+        never_written.set_running_or_notify_cancel()
+        return never_written
+
+    monkeypatch.setattr(DeadLetterWriter, 'append', hold)
+    push_failed = asyncio.Event()
+
+    async def failing_push(event):
+        push_failed.set()
+        raise ValueError('schema mismatch')
+
+    buffer = AsyncMock()
+    buffer.push = AsyncMock(side_effect=failing_push)
+    q = EventQueue(buffer, dead_letter_path=tmp_path / 'dl.jsonl', shutdown_flush_seconds=0.0)
+    await q.start()
+    event = make_event()
+    await q.enqueue(event)
+    await push_failed.wait()
+    await q.close()
+
+    reasons = [r['reason'] for r in held_records if r['event']['id'] == event.id]
+    assert reasons == ['non_retriable']
+
+
+@pytest.mark.asyncio
+async def test_close_does_not_dead_letter_an_event_cancelled_after_its_push_returned(
+    tmp_path, monkeypatch,
+):
+    """The held span ends when push returns: a cancel while the drainer
+    releases the committed event's journal row must not also dead-letter it.
+    The row stays for recover() to redeliver, which the buffer ignores."""
+    releasing_row = asyncio.Event()
+    never = asyncio.Event()
+
+    async def held_mark_processed(self, event_id):
+        releasing_row.set()
+        await never.wait()
+
+    monkeypatch.setattr(EventJournal, 'mark_processed', held_mark_processed)
+    writes = record_dead_letter_writes(monkeypatch)
+    ej = tmp_path / 'ej.db'
+    q = EventQueue(
+        AsyncMock(),
+        dead_letter_path=tmp_path / 'dl.jsonl',
+        journal_path=ej,
+        shutdown_flush_seconds=0.0,
+    )
+    await q.start()
+    event = make_event()
+    await q.enqueue(event)
+    await releasing_row.wait()
+    await q.close()
+
+    assert writes == []
+    assert q.stats()['dead_letters'] == 0
+    assert await journaled_ids(ej) == {event.id}
 
 
 @pytest.mark.asyncio
@@ -1707,9 +1817,9 @@ async def test_failed_dead_letter_write_keeps_the_journal_row(tmp_path):
 async def test_close_leaves_every_handed_off_record_on_disk_and_its_row_released(
     tmp_path, caplog,
 ):
-    """After close(), every record handed to the dead-letter writer is on
-    disk with its journal row released; only the event the drainer held when
-    close() cancelled it may remain journaled.
+    """After close(), every event, including the one the drainer held when
+    close() cancelled it, is on disk as a dead-letter record with its journal
+    row released.
 
     Only set relations and counts are asserted: which event the drainer holds
     when close() cancels it depends on scheduling. Every assertion message
@@ -1763,7 +1873,8 @@ async def test_close_leaves_every_handed_off_record_on_disk_and_its_row_released
 
     assert all(len(stores) == 1 for stores in placement.values()), evidence
     assert dead_lettered | journaled == {e.id for e in events}, evidence
-    assert len(journaled) <= 1, evidence
+    assert journaled == set(), evidence
+    assert dead_lettered == {e.id for e in events}, evidence
     assert len(records) == len(dead_lettered), evidence
     assert stats['dead_letters_pending'] == 0, evidence
     assert stats['dead_letters'] == len(records), evidence
