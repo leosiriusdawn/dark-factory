@@ -14,7 +14,11 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import os
+import shlex
+import shutil
 import sqlite3
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -71,6 +75,7 @@ _PRIORITY = MergePoolConfig(order='priority')
 _ARRIVAL = MergePoolConfig(order='arrival')
 _HOUR = 3600.0
 _NOW = datetime.now(UTC)
+_SHARED = ''.join(f'line{i}\n' for i in range(1, 21))
 
 
 def _task(task_id: str, priority: str, *, deps: tuple[str, ...] = (), **metadata: Any) -> dict[str, Any]:
@@ -236,6 +241,10 @@ class _LaneScene:
             conn.close()
         return [(task_id, json.loads(data)) for task_id, data in found]
 
+    async def head_of(self, req: MergeRequest) -> str:
+        _, head, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=req.worktree)
+        return head.strip()
+
     def picks(self) -> list[str]:
         return [task_id for task_id, _ in self.rows('merge_dequeued')]
 
@@ -251,6 +260,33 @@ def _streak(gate: PriorityGate, queue: EscalationQueue) -> UnknownTierStreak:
         escalate=lambda l1: file_sentinel_l1(queue, l1),
         resolve=lambda sentinel, resolution: resolve_sentinel_l1(queue, sentinel, resolution),
     )
+
+
+def _failing_three_dot_diff(monkeypatch: pytest.MonkeyPatch, where: Path, head: str) -> Path:
+    """Put a ``git`` first on PATH that fails ``main...<head>`` while the returned flag file exists."""
+    real_git = shutil.which('git')
+    assert real_git is not None
+    bin_dir = where / 'failing-git-bin'
+    bin_dir.mkdir(parents=True)
+    flag = where / 'git-fails'
+    flag.touch()
+    shim = bin_dir / 'git'
+    shim.write_text(
+        '#!/bin/sh\n'
+        f'if [ -e {shlex.quote(str(flag))} ]; then\n'
+        '  for arg in "$@"; do\n'
+        f'    if [ "$arg" = {shlex.quote(f"main...{head}")} ]; then echo "injected failure" >&2; exit 1; fi\n'
+        '  done\n'
+        'fi\n'
+        f'exec {shlex.quote(real_git)} "$@"\n'
+    )
+    shim.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
+    return flag
+
+
+def _footprint_edges(lane: MergeLane) -> list[list[str]]:
+    return lane.snapshot()['suffix_conflict_graph']['footprint_edges']
 
 
 async def _buffered(lane: MergeLane, count: int) -> None:
@@ -359,3 +395,81 @@ class TestPriorityGatesBoundary:
 
         assert world.scene.picks()[0] == 'FIX'
         assert world.scene.queued('P')['tier'] == 'pinned'
+
+    async def test_row_03_promotion_lifts_a_waiting_request_one_tier_a_period_never_past_high(
+        self, tmp_path: Path,
+    ) -> None:
+        world = _Boundary(tmp_path, [_task('W1', 'low'), _task('W3', 'low')])
+        world.rig.at(hours_ago=5)
+        await world.rig.tick()
+        world.rig.store.tasks.extend([_task('C', 'critical'), _task('H', 'high'), _task('M', 'medium')])
+        world.rig.at(hours_ago=0)
+        await world.rig.tick()
+        margin = 120.0
+        reqs = [
+            await world.scene.request('W1', enqueued_at=time.time() - _HOUR - margin),
+            await world.scene.request('W3', enqueued_at=time.time() - 3 * _HOUR - margin),
+            *[await world.scene.request(tid) for tid in ('M', 'H', 'C')],
+        ]
+
+        await world.land_buffered(world.lane(MergePoolConfig(order='priority', promote_after_secs=_HOUR)), reqs)
+
+        assert world.scene.picks() == ['C', 'W3', 'H', 'W1', 'M']
+        w3 = next(row for tid, row in world.scene.rows('merge_dequeued') if tid == 'W3')
+        assert (w3['rank'], w3['base_rank']) == (_RANK['high'], _RANK['low'])
+
+    async def test_row_06_arrival_is_unchanged_and_a_resubmission_keeps_its_seniority(
+        self, tmp_path: Path,
+    ) -> None:
+        world = _Boundary(tmp_path, [_task('A', 'medium'), _task('B', 'medium'), _task('R', 'medium')])
+        await world.scene.commit('S.txt', _SHARED)
+        await world.rig.tick()
+        a = await world.scene.request(
+            'A', filename='S.txt', content=_SHARED.replace('line5\n', 'from-A\n'), first_enqueued_at=2000.0,
+        )
+        b = await world.scene.request('B', first_enqueued_at=3000.0)
+        r = await world.scene.request(
+            'R', filename='S.txt', content=_SHARED.replace('line15\n', 'from-R\n'), first_enqueued_at=1000.0,
+        )
+
+        await world.land_buffered(world.lane(_ARRIVAL), [a, b, r])
+
+        assert world.scene.picks() == ['B', 'R', 'A']
+        assert world.scene.queued('R')['first_enqueued_at'] == 1000.0
+
+    async def test_row_14_the_footprint_is_the_branch_own_and_a_git_error_is_a_probe_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        world = _Boundary(tmp_path, [_task(tid, 'medium') for tid in ('L', 'A', 'B', 'C', 'D')])
+        await world.scene.commit('S.txt', _SHARED)
+        await world.rig.tick()
+        a = await world.scene.request('A', filename='a.txt')
+        b = await world.scene.request('B', filename='b.txt')
+        landed_first = await world.scene.request('L', filename='F.txt')
+        lane = world.lane(_PRIORITY)
+
+        async with running_lane(lane):
+            await world.submit(landed_first)
+            await _landed([landed_first])
+            lane.halt_admission('task 9940: A and B wait on a moved main')
+            await world.submit(a, b)
+            await _buffered(lane, 2)
+            await lane.recompute_suffix_conflict_graph()
+            assert sorted([a.request_id, b.request_id]) not in _footprint_edges(lane)
+            lane.resume_admission()
+            await _landed([a, b])
+
+            c = await world.scene.request('C', filename='S.txt', content=_SHARED.replace('line5\n', 'from-C\n'))
+            d = await world.scene.request('D', filename='S.txt', content=_SHARED.replace('line15\n', 'from-D\n'))
+            flag = _failing_three_dot_diff(monkeypatch, tmp_path, await world.scene.head_of(c))
+            lane.halt_admission('task 9940: C and D wait while C cannot be probed')
+            await world.submit(c, d)
+            await _buffered(lane, 2)
+            await lane.recompute_suffix_conflict_graph()
+            assert sorted([c.request_id, d.request_id]) not in _footprint_edges(lane)
+            flag.unlink()
+            await lane.recompute_suffix_conflict_graph()
+            assert sorted([c.request_id, d.request_id]) in _footprint_edges(lane)
+
+        after_landing = [row for tid, row in world.scene.rows('merge_dequeued') if tid in {'A', 'B'}]
+        assert after_landing[0]['footprint_pair_count'] == 0
