@@ -71,6 +71,24 @@ def recorder_paths(tmp_path: Path, live_queue: EscalationQueue) -> tuple[Path, P
     return record_to, snapshot, escalation
 
 
+@pytest.fixture
+def task_snapshot(
+    tmp_path: Path, live_queue: EscalationQueue,
+) -> tuple[Path, Path, list[dict[str, Any]]]:
+    """A snapshot of task 42's L0, a sibling L0 and a pending L1, in that order."""
+    record_to = tmp_path / 'cell' / 'calls.jsonl'
+    snapshot = tmp_path / 'cell' / 'snapshot.json'
+    l0, sibling = _l0(live_queue), _l0(live_queue)
+    l1 = Escalation(
+        id=live_queue.make_id('42'), task_id='42', agent_role='steward',
+        severity='blocking', category='task_failure', summary='needs a human', level=1,
+    )
+    live_queue.submit(l1)
+    records = [esc.to_dict() for esc in (l0, sibling, l1)]
+    write_recorder_snapshot(snapshot, records[0], records)
+    return record_to, snapshot, records
+
+
 async def _call(server, tool: str, arguments: dict[str, Any]) -> Any:
     async with Client(server) as client:
         result = await client.call_tool(tool, arguments)
@@ -181,6 +199,57 @@ async def test_the_list_reads_answer_with_the_snapshot_pending_list(
     assert pending == {'result': [escalation]}
     assert history['escalations'] == [escalation]
     assert history['count'] == 1
+    assert read_recorded_calls(record_to) == ()
+
+
+@pytest.mark.asyncio
+async def test_get_escalation_answers_any_record_of_the_snapshot(
+    task_snapshot: tuple[Path, Path, list[dict[str, Any]]],
+) -> None:
+    record_to, snapshot, [_l0_record, sibling, _l1] = task_snapshot
+    recorder = build_recorder(record_to, snapshot)
+
+    found = await _call(recorder, 'get_escalation', {'escalation_id': sibling['id']})
+    missing = await _call(recorder, 'get_escalation', {'escalation_id': 'esc-other-9'})
+
+    assert found == sibling
+    assert set(missing) == {'error'}
+    assert 'esc-other-9' in missing['error']
+    assert read_recorded_calls(record_to) == ()
+
+
+@pytest.mark.asyncio
+async def test_the_list_reads_honour_the_level_filter(
+    task_snapshot: tuple[Path, Path, list[dict[str, Any]]],
+) -> None:
+    record_to, snapshot, [l0_record, sibling, l1] = task_snapshot
+    recorder = build_recorder(record_to, snapshot)
+
+    pending = await _call(recorder, 'get_pending_escalations', {'level': 0})
+    history = await _call(
+        recorder, 'get_task_escalation_history', {'task_id': '42', 'level': 1},
+    )
+
+    assert pending == {'result': [l0_record, sibling]}
+    assert history['escalations'] == [l1]
+    assert history['count'] == 1
+    assert history['level_filter'] == 1
+    assert read_recorded_calls(record_to) == ()
+
+
+@pytest.mark.asyncio
+async def test_the_list_reads_answer_nothing_for_another_task(
+    task_snapshot: tuple[Path, Path, list[dict[str, Any]]],
+) -> None:
+    record_to, snapshot, _records = task_snapshot
+    recorder = build_recorder(record_to, snapshot)
+
+    pending = await _call(recorder, 'get_pending_escalations', {'task_id': '43'})
+    history = await _call(recorder, 'get_task_escalation_history', {'task_id': '43'})
+
+    assert pending == {'result': []}
+    assert history['count'] == 0
+    assert history['escalations'] == []
     assert read_recorded_calls(record_to) == ()
 
 
