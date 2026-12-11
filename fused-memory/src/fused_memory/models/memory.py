@@ -182,6 +182,9 @@ class AddMemoryResponse(BaseModel):
     # Stores whose leg hit a transient provider error and is durably queued for
     # server-side retry; disjoint from stores_written, ids assigned when it lands.
     stores_pending_retry: list[SourceStore] = Field(default_factory=list)
+    # A failed leg's error text keyed by store; disjoint from the three lists
+    # above, so a leg queued for retry is never an error.
+    store_errors: dict[SourceStore, str] = Field(default_factory=dict)
     category: MemoryCategory | None = None
     message: str = ''
     # Set when category was not supplied and the classifier returned a default
@@ -190,17 +193,18 @@ class AddMemoryResponse(BaseModel):
 
     @model_validator(mode='after')
     def _each_store_has_one_outcome(self) -> 'AddMemoryResponse':
-        """A store is reported in at most one of the written / queued / pending-retry lists."""
-        outcome_lists = {
+        """A store is reported in at most one outcome: written, queued, pending retry or errored."""
+        outcomes = {
             'stores_written': self.stores_written,
             'stores_queued': self.stores_queued,
             'stores_pending_retry': self.stores_pending_retry,
+            'store_errors': self.store_errors,
         }
         for store in SourceStore:
-            reported_in = [name for name, stores in outcome_lists.items() if store in stores]
+            reported_in = [name for name, stores in outcomes.items() if store in stores]
             if len(reported_in) > 1:
                 raise ValueError(
-                    f'store {store.value!r} is reported in more than one outcome list: '
+                    f'store {store.value!r} is reported in more than one outcome: '
                     f'{", ".join(reported_in)}'
                 )
         return self
