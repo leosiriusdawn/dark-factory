@@ -20,6 +20,7 @@ from shared.eval_lane import SHADOW_FIXTURE_ID_RE
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig, RoutingConfig, RoutingRule
 from orchestrator.evals.architect_eval import ArchitectEvalDeps
+from orchestrator.evals.cell_run_limit import ActiveTimeLimit
 from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.eval_gate import GATE_UNSET, InjectedGate
 from orchestrator.evals.results import EvalResult, ResultStore
@@ -174,8 +175,13 @@ def _module_configs_of(config: OrchestratorConfig, files: list[str]) -> list[Mod
     return list(by_prefix.values())
 
 
-SHADOW_PROFILE = CellProfile(build_shadow_orch_config, run_scoped_verification, ScopedFinalGate())
-"""Shadow cells replay live tasks cut from recent main, so production's scoped gates fit, in the workflow and at the end."""
+SHADOW_PROFILE = CellProfile(
+    build_shadow_orch_config, run_scoped_verification, ScopedFinalGate(), ActiveTimeLimit(),
+)
+"""Shadow cells replay live tasks cut from recent main, so production's scoped gates fit, in the workflow and at the end.
+
+They wait on production's verify slots and account limits, so only active time ends one.
+"""
 
 
 async def run_shadow_eval(

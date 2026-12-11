@@ -425,6 +425,14 @@ class EvalMetrics:
     # None means not recorded (a cell before task 7994, or an unreadable failure record).
     candidate_refusals: list[ProviderRefusalRecord] | None = None
 
+    # How the cell's run divided its wall time (shared/wait_ledger.py::TimeLedger):
+    # waited_secs in verify-slot and limit waits, active_secs the rest, and
+    # verify_wall_secs inside its task gate. None means not recorded: a cell
+    # before task 11768.
+    active_secs: float | None = None
+    waited_secs: float | None = None
+    verify_wall_secs: float | None = None
+
     # Live shadow eval (plans/live-shadow-eval-prd.md C1/C4): the shadow_cells row
     # is the record's home and this is its pointer. None on every non-shadow cell
     # and on every result persisted before these fields existed.

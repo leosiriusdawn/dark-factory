@@ -46,7 +46,6 @@ from orchestrator.evals.metrics import (
 from orchestrator.evals.outcome import EvalOutcome
 from orchestrator.evals.results import EvalResult, ResultStore
 from orchestrator.evals.shadow_cell import (
-    SHADOW_CELL_CEILING_MINUTES,
     cell_fixture_path,
     charged_credits,
     open_cell_worktree,
@@ -217,7 +216,6 @@ async def _execute_plan(
         worktree_path=worktree,
         usage_gate=usage_gate,
         store=results,
-        timeout_override=SHADOW_CELL_CEILING_MINUTES,
     )
 
 
@@ -360,7 +358,6 @@ class EndToEndShadowRunner:
             worktree_path=worktree,
             usage_gate=self._usage_gate,
             store=self._results,
-            timeout_override=SHADOW_CELL_CEILING_MINUTES,
         )
         return _candidate_outcome(request, result, self._results, started_at, self._clock())
 

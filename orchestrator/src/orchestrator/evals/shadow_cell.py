@@ -2,21 +2,17 @@
 
 A cell is prepared as a detached eval worktree at the cell's base with its
 fixture beside it in a directory of the cell's own, and released by removing
-that whole directory. A runner refuses a cell of a shape it does not run, runs
-within one wall-clock ceiling, and charges a subscription cell the credits of
-its candidate's own tokens.
+that whole directory. A runner refuses a cell of a shape it does not run, and
+charges a subscription cell the credits of its candidate's own tokens.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import math
 from collections.abc import Collection
 from datetime import datetime
 from pathlib import Path
-
-from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS
 
 from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.evals.credits import credits_for_usage
@@ -30,7 +26,6 @@ from orchestrator.shadow_types import CostBasis, ShadowShape
 from orchestrator.tree_removal import remove_tree
 
 __all__ = [
-    'SHADOW_CELL_CEILING_MINUTES',
     'ShapeNotWired',
     'cell_fixture_path',
     'charged_credits',
@@ -41,9 +36,6 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
-
-SHADOW_CELL_CEILING_MINUTES = math.ceil(DEFAULT_CAP_WAIT_SANITY_SECS / 60)
-"""A cell's wall-clock ceiling: never shorter than a cap wait the gate may legitimately sit out (task 11768 replaces it)."""
 
 _FIXTURE_NAME = 'fixture.json'
 _WORKTREE_GLOB = 'run-*'

@@ -44,6 +44,7 @@ from orchestrator.config import (
 )
 from orchestrator.evals import runner, shadow_invocation
 from orchestrator.evals.architect_eval import ArchitectEvalDeps, open_eval_artifacts
+from orchestrator.evals.cell_run_limit import WallClockLimit
 from orchestrator.evals.configs import EVAL_CONFIGS, EvalConfig
 from orchestrator.evals.fixture_gate import fixture_final_gate, fixture_task_gate
 from orchestrator.evals.live_fixture import build_live_fixture
@@ -412,7 +413,7 @@ async def test_run_eval_builds_the_cell_config_with_the_injected_builder(
         await run_eval(
             tmp_path / 'task.json', _IMPL, base,
             worktree_path=tmp_path, memory_endpoint='http://127.0.0.1:54321',
-            judge_config=judge, profile=CellProfile(recorder, fixture_task_gate, fixture_final_gate),
+            judge_config=judge, profile=CellProfile(recorder, fixture_task_gate, fixture_final_gate, WallClockLimit()),
         )
 
     assert recorder.calls == [{
@@ -439,7 +440,7 @@ async def test_run_end_to_end_builds_the_cell_config_with_the_injected_builder(
         await run_end_to_end(
             tmp_path / 'task.json', architect, _IMPL, base,
             memory_endpoint='http://127.0.0.1:54321',
-            profile=CellProfile(recorder, fixture_task_gate, fixture_final_gate),
+            profile=CellProfile(recorder, fixture_task_gate, fixture_final_gate, WallClockLimit()),
         )
 
     assert recorder.calls == [{
@@ -483,7 +484,7 @@ async def test_run_eval_under_the_shadow_profile_gates_its_cell_with_productions
         ),
     )
 
-    assert kwargs['task_verify'] is run_scoped_verification
+    assert kwargs['task_verify'].gate is run_scoped_verification
 
 
 @pytest.mark.asyncio
@@ -568,7 +569,7 @@ async def test_run_eval_by_default_gates_its_cell_on_the_fixture_gate(
         ),
     )
 
-    assert kwargs['task_verify'] is fixture_task_gate
+    assert kwargs['task_verify'].gate is fixture_task_gate
 
 
 @pytest.mark.asyncio
@@ -582,7 +583,7 @@ async def test_run_shadow_eval_gates_its_cell_with_productions_scoped_verify(
         ),
     )
 
-    assert kwargs['task_verify'] is run_scoped_verification
+    assert kwargs['task_verify'].gate is run_scoped_verification
 
 
 @pytest.mark.asyncio
@@ -598,7 +599,7 @@ async def test_run_shadow_end_to_end_gates_its_cell_with_productions_scoped_veri
         ),
     )
 
-    assert kwargs['task_verify'] is run_scoped_verification
+    assert kwargs['task_verify'].gate is run_scoped_verification
 
 
 _ARCHITECT = EvalConfig('arch', 'claude', 'opus', 'high', role=RoleUnderTest.ARCHITECT)
@@ -810,7 +811,9 @@ async def test_a_cell_is_finally_gated_by_its_profiles_final_gate_at_the_final_t
 
     result, repo, base, task = await _run_collected_cell(
         tmp_path, monkeypatch,
-        profile=CellProfile(build_eval_orch_config, fixture_task_gate, final_gate=final_gate),
+        profile=CellProfile(
+            build_eval_orch_config, fixture_task_gate, final_gate=final_gate, run_limit=WallClockLimit(),
+        ),
     )
 
     assert final_gate.calls == [{

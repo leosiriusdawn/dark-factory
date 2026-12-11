@@ -19,12 +19,13 @@ prepare rather than after the candidate architect has run.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from shared.cli_invoke import AgentResult
+from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS, AgentResult
 from shared.usage_gate import UsageGate
 
 from orchestrator.agents.invoke import invoke_agent
@@ -42,7 +43,6 @@ from orchestrator.evals.measurement import MeasurementStage, UnmeasuredCause
 from orchestrator.evals.metrics import EvalMetrics
 from orchestrator.evals.results import EvalResult, ResultStore
 from orchestrator.evals.shadow_cell import (
-    SHADOW_CELL_CEILING_MINUTES,
     cell_fixture_path,
     charged_credits,
     open_cell_worktree,
@@ -56,6 +56,14 @@ from orchestrator.shadow_types import ShadowShape
 from orchestrator.time_sources import resolve_wall_time_source
 
 __all__ = ['ArchitectNotMeasured', 'ArchitectShadowRunner']
+
+_PLAN_ONLY_CELL_CEILING_MINUTES = math.ceil(DEFAULT_CAP_WAIT_SANITY_SECS / 60)
+"""A plan-only architect cell's wall-clock ceiling, sized to sit out the longest cap wait.
+
+Its one invocation runs under ``architect_eval.py::invoke_architect``'s own
+progress-aware timeout, not a workflow cell's run limit, so it has no
+active-time stuck-catcher yet.
+"""
 
 
 class ArchitectNotMeasured(RuntimeError):
@@ -157,7 +165,7 @@ class ArchitectShadowRunner:
             request.candidate,
             self._base_config,
             usage_gate=self._usage_gate,
-            timeout_override=SHADOW_CELL_CEILING_MINUTES,
+            timeout_override=_PLAN_ONLY_CELL_CEILING_MINUTES,
             deps=ArchitectEvalDeps(
                 store=self._results,
                 create_worktree=adopt_worktree,
