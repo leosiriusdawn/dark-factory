@@ -53,6 +53,7 @@ __all__ = [
     'MemberTip',
     'RowChange',
     'red_batch_route',
+    'scan_verdict_to_wire',
 ]
 
 
@@ -366,7 +367,8 @@ def _scan_from_wire(data: object, at: str) -> ScanInput:
     ))
 
 
-def _verdict_to_wire(verdict: ScanVerdict) -> dict[str, Any]:
+def scan_verdict_to_wire(verdict: ScanVerdict) -> dict[str, Any]:
+    """*verdict* as the ``scan_applied`` row (and the ``merge_scan`` row) carries it."""
     return {
         'outcome': verdict.outcome.value,
         'members': {rid: v.value for rid, v in verdict.members.items()},
@@ -664,7 +666,7 @@ class _ScanAppliedChange:
     def to_row(self) -> dict[str, Any]:
         return {
             'change': self.CHANGE.value, 'observation_id': self.observation_id,
-            'verdict': _verdict_to_wire(self.verdict),
+            'verdict': scan_verdict_to_wire(self.verdict),
             'evidence': {rid: _evidence_to_wire(e) for rid, e in self.evidence.items()},
         }
 

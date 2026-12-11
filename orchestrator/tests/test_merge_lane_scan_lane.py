@@ -75,7 +75,7 @@ def _owner() -> MergeRequest:
         git=GitConfig(main_branch='main', branch_prefix='task/', remote='origin', worktree_dir='.worktrees'),
     )
     return MergeRequest(
-        task_id='S', branch=QueuedBranch.parse('task/S', 'task/'), worktree=None, pre_rebased=False,
+        task_id='S', branch=QueuedBranch.parse('task/S', 'task/'), worktree=Path('/nonexistent/wt'), pre_rebased=False,
         task_files=None, module_configs=[], config=config, result=make_placeholder_future(), lane='normal',
     )
 
@@ -146,7 +146,7 @@ class Scene:
         self.wakes += 1
         self.woken.set()
 
-    async def woken(self, times: int) -> None:
+    async def wakes_reach(self, times: int) -> None:
         """Wait until the queue has woken the merger *times* times in all."""
         async def until() -> None:
             while self.wakes < times:
@@ -159,7 +159,7 @@ class Scene:
         target = self.wakes + 1
         self.queue.note_verdict(verdict)
         assert verdict.observation_id in {s.observation_id for s in self.state.open_scans()}
-        await self.woken(target)
+        await self.wakes_reach(target)
 
     def scan_rows(self) -> list[dict[str, Any]]:
         return [r['data'] for r in self.store.fetch_events_after([EventType.merge_scan], 0, 1000)]
@@ -264,7 +264,7 @@ def _stacked(**kw: Any) -> EntryVerdict:
 
 
 # Rows 5 to 19 and 24: (scene answers, the verdict, where each of S, B1, B2, B3 ends).
-_ROWS: dict[str, tuple[Mapping[str, Any], Callable[[], EntryVerdict], tuple[str, str, str, str]]] = {
+_ROWS: dict[str, tuple[Mapping[str, Any], Callable[[], EntryVerdict], tuple[str, ...]]] = {
     'row5_one_culprit': (
         {'tip': {T: FAIL}, 'B2': {T: FAIL}}, entry_verdict, ('cleared', 'cleared', 'convicted', 'cleared'),
     ),
@@ -419,7 +419,7 @@ class TestTheQueue:
         scene.queue.note_verdict(entry_verdict(('C1', 'C2'), observation_id='obs2'))
 
         scene.runner.hold.set()
-        await scene.woken(2)
+        await scene.wakes_reach(2)
 
         assert [c for c in scene.runner.calls if c.startswith('run:')] == ['run:obs1', 'run:obs2']
         assert scene.where('C2') == 'convicted'
