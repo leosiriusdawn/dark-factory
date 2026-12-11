@@ -76,7 +76,7 @@ def fails_where(*names: str) -> ScanAnswer:
     red_files = frozenset(f'{name}.txt' for name in names)
     check = Check(CheckKind.TEST, None, T)
 
-    def answer(tree: str, files: frozenset[str] | None, checks: tuple[Any, ...]) -> TreeAnswer:
+    def answer(tree: str, files: frozenset[str] | None, checks: tuple[Check, ...]) -> TreeAnswer:
         red = files is not None and bool(files & red_files)
         return TreeAnswer(statuses={check: CheckStatus.FAIL} if red and check in checks else {})
     return answer

@@ -36,7 +36,13 @@ from orchestrator.merge_evidence_config import MergeEvidenceConfig, ScanMode
 from orchestrator.merge_lane.batch_state import Alone, AloneReason, BatchState, Kind, MemberTip
 from orchestrator.merge_lane.culprit_scan import CheckStatus, ScanInput, ScanMember, TreeProblem
 from orchestrator.merge_lane.ports import escalation_port
-from orchestrator.merge_lane.scan_lane import CulpritScanRunner, EntryVerdict, ScanProbe, ScanQueue
+from orchestrator.merge_lane.scan_lane import (
+    ESCALATION_TASK_ID,
+    CulpritScanRunner,
+    EntryVerdict,
+    ScanProbe,
+    ScanQueue,
+)
 from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember
 from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
 from orchestrator.verify import VerifyResult
@@ -117,8 +123,16 @@ class ByTree:
 
 
 class Scene:
-    def __init__(self, tmp_path: Path, answer: Callable[..., TreeAnswer], **settings: Any) -> None:
-        self.store = EventStore(tmp_path / 'events.db', 'run-a')
+    def __init__(
+        self,
+        tmp_path: Path,
+        answer: Callable[..., TreeAnswer],
+        *,
+        spawn_probe: Callable[[ScanProbe], None] | None = None,
+        store: EventStore | None = None,
+        **settings: Any,
+    ) -> None:
+        self.store = EventStore(tmp_path / 'events.db', 'run-a') if store is None else store
         self.escalations = RecordingEscalations()
         self.settings = MergeEvidenceConfig(**{'scan': 'on', **settings})
         self.state = BatchState(
@@ -130,6 +144,7 @@ class Scene:
         self.woken = asyncio.Event()
         self.wakes = 0
         self.probes: list[ScanProbe] = []
+        self.spawn_probe = self.probes.append if spawn_probe is None else spawn_probe
         self.background: set[asyncio.Task[Any]] = set()
         self.queue = self.make_queue(self.state, self.runner)
 
@@ -142,7 +157,7 @@ class Scene:
             escalations=escalation_port(self.escalations),
             clock=self.clock,
             wake=self._wake,
-            spawn_probe=self.probes.append,
+            spawn_probe=self.spawn_probe,
             background_tasks=self.background,
         )
 
@@ -184,9 +199,15 @@ class Scene:
 async def make_scene(tmp_path: Path) -> AsyncIterator[Callable[..., Scene]]:
     scenes: list[Scene] = []
 
-    def build(answers: Mapping[str, Any] | Callable[..., TreeAnswer] | None = None, **settings: Any) -> Scene:
+    def build(
+        answers: Mapping[str, Any] | Callable[..., TreeAnswer] | None = None,
+        *,
+        spawn_probe: Callable[[ScanProbe], None] | None = None,
+        store: EventStore | None = None,
+        **settings: Any,
+    ) -> Scene:
         answer = answers if callable(answers) else ByTree(answers or {})
-        scene = Scene(tmp_path / f's{len(scenes)}', answer, **settings)
+        scene = Scene(tmp_path / f's{len(scenes)}', answer, spawn_probe=spawn_probe, store=store, **settings)
         scenes.append(scene)
         scene.queue.start()
         return scene
@@ -370,6 +391,23 @@ class TestApplyingAVerdict:
 
         assert tuple(scene.where(rid) for rid in _OWN) == ('cleared', 'cleared', 'alone:scan_fallback', 'cleared')
         assert scene.state.alone_reason('B2') == Alone(reason=AloneReason.SCAN_FALLBACK, red_set='obs1')
+
+    async def test_a_member_with_no_tree_gets_a_no_tree_run_and_is_released(
+        self, make_scene: Callable[..., Scene],
+    ) -> None:
+        built_on = TreeMember('X', 'X', 'mX', 'tX', False)
+        owner_with_no_tip = TreeMember('S', 'S', 'mS', None, True)
+        others = tuple(TreeMember(rid, rid, f'm{rid}', _tip(rid), True) for rid in _OWN[1:])
+        stacked = TestedTree(base_commit='mX', root_commit='root', members=(built_on, owner_with_no_tip, *others))
+        answer = ByTree({'tip': {T: FAIL}, 'B2': {T: FAIL}})
+        scene = make_scene(answer)
+
+        await scene.scanned(entry_verdict(tree=stacked))
+
+        [row] = scene.scan_rows()
+        assert [tree.get('problem') for tree in row['trees'] if tree['tree'] == 'S'] == ['no_tree']
+        assert 'S' not in answer.asked
+        assert tuple(scene.where(rid) for rid in _OWN) == ('new', 'cleared', 'convicted', 'cleared')
 
 
 class TestTheMergeScanRow:
@@ -630,6 +668,46 @@ class FullDiskEscalations(RecordingEscalations):
         raise OSError(errno.ENOSPC, 'No space left on device')
 
 
+class NextWriteRaisesOnceArmed(EventStore):
+    """An events store breaking ``emit_checked``'s never-raises contract: once armed, its next write raises a full disk."""
+
+    armed = False
+
+    def arm(self) -> None:
+        self.armed = True
+
+    def emit_checked(
+        self,
+        event_type: EventType,
+        *,
+        task_id: str | None = None,
+        phase: str | None = None,
+        role: str | None = None,
+        data: dict | None = None,
+        cost_usd: float | None = None,
+        duration_ms: int | None = None,
+    ) -> bool:
+        if self.armed:
+            self.armed = False
+            raise OSError(errno.ENOSPC, 'No space left on device')
+        return super().emit_checked(
+            event_type, task_id=task_id, phase=phase, role=role, data=data,
+            cost_usd=cost_usd, duration_ms=duration_ms,
+        )
+
+
+class FirstSpawnRaises:
+    """A main-health probe spawner recording every probe it is handed and raising on the first."""
+
+    def __init__(self) -> None:
+        self.calls: list[ScanProbe] = []
+
+    def __call__(self, probe: ScanProbe) -> None:
+        self.calls.append(probe)
+        if len(self.calls) == 1:
+            raise RuntimeError('spawning the main-health probe failed')
+
+
 class TestASettleThatRaises:
 
     async def test_a_failing_l1_leaves_the_drain_running_and_stop_clean(
@@ -648,6 +726,48 @@ class TestASettleThatRaises:
         assert not scene.state.in_scan('c1')
         assert scene.state.open_scans() == ()
         await scene.queue.stop()
+
+    async def test_a_probe_spawn_that_raises_keeps_the_applied_verdict(
+        self, make_scene: Callable[..., Scene],
+    ) -> None:
+        spawner = FirstSpawnRaises()
+        scene = make_scene({'root': {T: FAIL}, 'tip': {T: FAIL}}, spawn_probe=spawner)
+
+        await scene.scanned(entry_verdict(observation_id='obs1'))
+
+        assert tuple(scene.where(rid) for rid in _OWN) == ('new',) * 4
+        assert scene.state.open_scans() == ()
+        [l1] = [e for e in scene.escalations.filed if e.level == 1]
+        assert (l1.task_id, l1.category) == (ESCALATION_TASK_ID, 'infra_issue')
+        assert 'obs1' in l1.summary
+
+        await scene.scanned(entry_verdict(('C1', 'C2'), observation_id='obs2'))
+
+        assert len(spawner.calls) == 2
+
+    async def test_a_settle_that_raises_before_the_verdict_commits_abandons_the_scan(
+        self, make_scene: Callable[..., Scene], tmp_path: Path,
+    ) -> None:
+        store = NextWriteRaisesOnceArmed(tmp_path / 'raising.db', 'run-a')
+        scene = make_scene({'tip': {T: FAIL}, 'B2': {T: FAIL}, 'C2': {T: FAIL}}, store=store)
+        scene.runner.hold = asyncio.Event()
+        scene.queue.note_verdict(entry_verdict(observation_id='obs1'))
+        await _entered(scene)
+
+        store.arm()
+        scene.runner.hold.set()
+        await scene.wakes_reach(1)
+
+        assert tuple(scene.where(rid) for rid in _OWN) == ('alone:scan_fallback',) * 4
+        assert dict(scene.state.pending_convictions()) == {}
+        assert scene.state.open_scans() == ()
+        [l1] = [e for e in scene.escalations.filed if e.level == 1]
+        assert (l1.task_id, l1.category) == (ESCALATION_TASK_ID, 'infra_issue')
+        assert 'obs1' in l1.summary
+
+        await scene.scanned(entry_verdict(('C1', 'C2'), observation_id='obs2'))
+
+        assert scene.where('C2') == 'convicted'
 
 
 @pytest.mark.large

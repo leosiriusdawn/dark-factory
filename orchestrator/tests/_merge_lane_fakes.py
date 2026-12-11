@@ -76,6 +76,7 @@ from typing import Any, ClassVar, Protocol
 
 import pytest_asyncio
 from _merge_worker_drive import make_merge_request
+from shared.merge_evidence import Check
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
@@ -89,6 +90,7 @@ from orchestrator.merge_lane.culprit_scan import (
     ScanMember,
     TreeProblem,
     TreeRun,
+    live_checks,
 )
 from orchestrator.merge_lane.gates import PostMergePyrightResult
 from orchestrator.merge_lane.intake import enqueue_merge_request
@@ -1290,24 +1292,24 @@ class TreeAnswer:
     ``confirm`` None repeats ``statuses``; ``evidence`` False leaves a failing tree with no FailureEvidence.
     """
 
-    statuses: Mapping[Any, CheckStatus]
-    confirm: Mapping[Any, CheckStatus] | None = None
+    statuses: Mapping[Check, CheckStatus]
+    confirm: Mapping[Check, CheckStatus] | None = None
     problem: TreeProblem | None = None
     evidence: bool = True
 
 
 #: ``(tree name, its *.txt names or None with no repo, the checks asked) -> TreeAnswer``.
-ScanAnswer = Callable[[str, 'frozenset[str] | None', tuple[Any, ...]], TreeAnswer]
-
-_CLEAN_STATUSES = (CheckStatus.PASS, CheckStatus.ABSENT)
+ScanAnswer = Callable[[str, 'frozenset[str] | None', tuple[Check, ...]], TreeAnswer]
 
 
 class TreeScanRunner:
     """A ``ScanRunner`` answering each tree of a scan by name, or by its files when given *repo*.
 
     Runs the root, the base when it differs, the tip, then -- only on the live
-    checks, as ``run_scan`` does -- each member: a member's files are its own
-    tree's, or the root's plus its tip's. Records each run's
+    checks ``culprit_scan.live_checks`` names from those runs, as ``run_scan``
+    does -- each member: a member's files are its own tree's, or the root's
+    plus its tip's, and a member with neither tree gets the NO_TREE run
+    ``run_scan`` gives it, asking the answer nothing. Records each run's
     ``(scan, tree_budget_secs, concurrency)`` in ``runs`` and every call in
     ``calls`` (``'reclaim'`` or ``'run:<observation id>'``). ``running`` is
     the asyncio task of the run in progress; ``entered`` is set when a run
@@ -1338,11 +1340,18 @@ class TreeScanRunner:
             raise self.die
         names = ('root', 'tip') if scan.base_commit == scan.root_commit else ('root', 'base', 'tip')
         controls = [await self._tree(name, await self._control_files(scan, name), scan.checks) for name in names]
-        live = _live(scan, {run.tree: run for run in controls})
+        live = live_checks(scan, controls)
         if not live:
             return tuple(controls)
-        members = [await self._tree(m.request_id, await self._member_files(scan, m), live) for m in scan.members]
+        members = [await self._member(scan, m, live) for m in scan.members]
         return (*controls, *members)
+
+    async def _member(self, scan: ScanInput, member: ScanMember, live: tuple[Check, ...]) -> TreeRun:
+        if member.own_tree is None and member.tip is None:
+            return TreeRun(
+                tree=member.request_id, statuses={}, confirm={}, failure=None, secs=0.0, problem=TreeProblem.NO_TREE,
+            )
+        return await self._tree(member.request_id, await self._member_files(scan, member), live)
 
     async def _control_files(self, scan: ScanInput, name: str) -> frozenset[str] | None:
         if self.repo is None:
@@ -1355,11 +1364,10 @@ class TreeScanRunner:
             return None
         if member.own_tree is not None:
             return await commit_tree(self.repo, member.own_tree)
-        if member.tip is None:
-            return frozenset()
+        assert member.tip is not None, 'a member with neither tree gets its NO_TREE run before any file lookup'
         return await commit_tree(self.repo, scan.root_commit) | await commit_tree(self.repo, member.tip)
 
-    async def _tree(self, name: str, files: frozenset[str] | None, checks: tuple[Any, ...]) -> TreeRun:
+    async def _tree(self, name: str, files: frozenset[str] | None, checks: tuple[Check, ...]) -> TreeRun:
         said = self.answer(name, files, checks)
         statuses = {c: said.statuses.get(c, CheckStatus.PASS) for c in checks}
         confirm_from = statuses if said.confirm is None else said.confirm
@@ -1372,15 +1380,3 @@ class TreeScanRunner:
         )
         return TreeRun(tree=name, statuses=statuses, confirm=confirm, failure=failure, secs=1.0,
                        problem=said.problem)
-
-
-def _live(scan: ScanInput, by_tree: Mapping[str, TreeRun]) -> tuple[Any, ...]:
-    """The checks failing on the tip and clean on the root and base; none when a control has a problem."""
-    if any(run.problem is not None for run in by_tree.values()):
-        return ()
-    tip, root, base = by_tree['tip'], by_tree['root'], by_tree.get('base')
-    return tuple(
-        c for c in scan.checks
-        if tip.statuses.get(c) is CheckStatus.FAIL and root.statuses.get(c) in _CLEAN_STATUSES
-        and (base is None or base.statuses.get(c) in _CLEAN_STATUSES)
-    )

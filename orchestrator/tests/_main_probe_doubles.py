@@ -6,19 +6,25 @@ main-side ``run_verification`` of a narrowed probe, and the whole-tree
 ``run_scoped_verification``. The ``verify`` tests and the merge-queue
 main-health tests both drive the real baseline cache through it, so the doubles
 track the probe's call signature in one place.
+
+``script_bare_main`` scripts bare main's verdict for the merge-role signature
+probe; conftest's autouse ``_clear_probe_cache`` resets it.
 """
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from shared.task_metadata import RetryLedger
+
 from orchestrator import verify
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, WorktreeKind
-from orchestrator.verify import VerifyResult
+from orchestrator.verify import _PROBE_CACHE, VerifyResult
 
 PROBE_MODULES = {
     prefix: ModuleConfig(
@@ -27,6 +33,12 @@ PROBE_MODULES = {
     )
     for prefix in ('A', 'B', 'C')
 }
+
+
+def script_bare_main(verify_result: VerifyResult, *, fails: bool, main_sha: str) -> None:
+    """Bare main at *main_sha* fails *verify_result*'s signature, or passes."""
+    key = (main_sha, verify_result.category or '', RetryLedger.normalize_cause_hint(verify_result.cause_hint))
+    _PROBE_CACHE[key] = (time.monotonic(), fails)
 
 
 class MainProbeHarness:
