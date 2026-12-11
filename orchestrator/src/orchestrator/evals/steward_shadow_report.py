@@ -49,6 +49,9 @@ CONFOUNDS = (
     'it runs in a whole-worktree sandbox production does not',
     "its escalation reads answer from production's pending list as captured when production"
     " began the L0: only this task's records, no archived records and no later filings",
+    'production caps each invocation at budgets.steward clamped by what remains of its steward'
+    ' lifetime budget, while the shadow arm is capped at budgets.steward alone, with no lifetime'
+    ' budget',
 )
 _STEWARD_ROLE = 'steward'
 _GIVE_UP_ACTIONS = frozenset({StewardAction.ESCALATE, StewardAction.NONE})
