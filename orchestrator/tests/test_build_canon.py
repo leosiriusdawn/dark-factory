@@ -4,13 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import shlex
+import signal
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-from orchestrator.build_canon import UNPREFIXED, leg_launcher
+from orchestrator.build_canon import (
+    BWRAP,
+    UNPREFIXED,
+    agent_path,
+    leg_launcher,
+    session_bind_prefix,
+)
 from orchestrator.build_canon_config import BuildCanonConfig
 
 pytestmark = pytest.mark.medium
@@ -150,3 +159,96 @@ class TestReap:
         assert list(wt.iterdir()) == []
         warnings = [r for r in caplog.records if r.name == LOGGER and r.levelno == logging.WARNING]
         assert len(warnings) == 1
+
+
+def _bwrap_can_bind() -> bool:
+    if not Path(BWRAP).exists():
+        return False
+    try:
+        probe = subprocess.run(
+            [BWRAP, '--dev-bind', '/', '/', 'true'], capture_output=True, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return probe.returncode == 0
+
+
+_FORBIDDEN_BWRAP_FLAGS = ('--die-with-parent', '--new-session', '--unshare-pid', '--as-pid-1')
+
+
+class TestSessionBindPrefix:
+    def test_unset_root_binds_nothing(self, tmp_path):
+        assert session_bind_prefix('', tmp_path) == []
+
+    def test_root_binds_the_resolved_lane_at_canon(self, tmp_path):
+        lane = tmp_path / 'lane'
+        lane.mkdir()
+        assert session_bind_prefix(CANON, lane) == [
+            '/usr/bin/bwrap', '--dev-bind', '/', '/', '--bind', str(lane.resolve()), CANON,
+        ]
+
+    def test_bwrap_stays_in_the_sessions_process_group(self, tmp_path):
+        prefix = session_bind_prefix(CANON, tmp_path)
+        for flag in _FORBIDDEN_BWRAP_FLAGS:
+            assert flag not in prefix
+
+
+@pytest.mark.large
+class TestSessionBindRealBwrap:
+    @pytest.fixture
+    def lane_and_canon(self, tmp_path: Path) -> tuple[Path, Path]:
+        if not _bwrap_can_bind():
+            pytest.skip('bwrap cannot create a mount namespace here')
+        lane = tmp_path / 'lane'
+        lane.mkdir()
+        (lane / 'marker').write_text('here')
+        canon = tmp_path / 'canon'
+        canon.mkdir()
+        return lane, canon
+
+    @pytest.mark.asyncio
+    async def test_bwrap_leads_the_group_and_binds_the_lane(self, lane_and_canon):
+        lane, canon = lane_and_canon
+        probe = (
+            'import os, sys; '
+            'print(os.getpgrp(), os.getsid(0), os.path.exists(sys.argv[1]))'
+        )
+        proc = await asyncio.create_subprocess_exec(
+            *session_bind_prefix(str(canon), lane),
+            sys.executable, '-c', probe, str(canon / 'marker'),
+            stdout=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
+        pgrp, sid, visible = out.decode().split()
+        assert int(pgrp) == proc.pid
+        assert int(sid) == proc.pid
+        assert visible == 'True'
+
+    @pytest.mark.asyncio
+    async def test_session_receives_term_directly(self, lane_and_canon):
+        lane, canon = lane_and_canon
+        script = 'trap "echo got-term; exit 0" TERM; echo ready; while :; do sleep 0.05; done'
+        proc = await asyncio.create_subprocess_exec(
+            *session_bind_prefix(str(canon), lane),
+            'sh', '-c', script,
+            stdout=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        assert proc.stdout is not None
+        ready = await asyncio.wait_for(proc.stdout.readline(), timeout=30)
+        assert ready.strip() == b'ready'
+        os.killpg(proc.pid, signal.SIGTERM)
+        rest, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
+        assert b'got-term' in rest
+
+
+class TestAgentPath:
+    def test_unset_shim_dir_leaves_path_alone(self):
+        assert agent_path('', Path('/h'), '/usr/bin') is None
+
+    def test_shim_then_cargo_bin_then_the_rest(self):
+        assert agent_path('/s', Path('/h'), '/usr/bin:/bin') == '/s:/h/.cargo/bin:/usr/bin:/bin'
+
+    def test_empty_rest_is_omitted(self):
+        assert agent_path('/s', Path('/h'), '') == '/s:/h/.cargo/bin'
