@@ -14,6 +14,7 @@ from _task_store_shapes import full_store, store_held_at_v3, task_row
 from shared.project_layout import tasks_db
 
 from fused_memory.backends.landed_files_index import (
+    LandedFilesQuery,
     Landing,
     MergedCompletion,
     parse_landed_files_query,
@@ -78,8 +79,8 @@ EXPECTED_COLUMNS = [
 ]
 
 
-def _query(paths: list[str], **fields: object):
-    return parse_landed_files_query(paths=paths, **fields)
+def _query(paths: list[str], *, since: str | None = None) -> LandedFilesQuery:
+    return parse_landed_files_query(paths=paths, since=since)
 
 
 async def _merged_task(backend: SqliteTaskBackend, root: str, title: str, commit: str = SHA) -> int:

@@ -67,6 +67,14 @@ from fused_memory.backends.defect_records import (
     require_creation_floor,
 )
 from fused_memory.backends.defect_ref_lookup import require_refs_live
+from fused_memory.backends.landed_files_index import (
+    LandedFileHit,
+    LandedFilesQuery,
+    LandedFilesResult,
+    Landing,
+    MergedCompletion,
+    rank_landed_tasks,
+)
 from fused_memory.backends.metadata_lookup import (
     DEFAULT_LOOKUP_LIMIT,
     validate_metadata_lookup,
@@ -152,7 +160,10 @@ logger = logging.getLogger(__name__)
 #       rows an ``update_task`` replace left anchorless before it carried the
 #       stored anchor (task 13268). No column or index change. See
 #       ``_migrate_v6_to_v7``.
-_SCHEMA_VERSION = 7
+#   v8: + task_landed_files table and its (path, landed_at) index (task 12462,
+#       PRD plans/fused-recall-relations-and-routes-prd.md C5). See
+#       ``_migrate_v7_to_v8``.
+_SCHEMA_VERSION = 8
 
 # Per-process dedup set for the malformed-metadata WARNING below.  `_row_to_task`
 # is invoked once per row on every `get_tasks` / `get_task` call, so a project
@@ -396,6 +407,10 @@ async def _migrate(
     * v6 → v7: see :func:`_migrate_v6_to_v7` — the same one-shot
       ``metadata.pending_since`` back-fill as v4 → v5 (task 13268). Only a
       store that reached v6 runs it.
+    * v7 → v8: see :func:`_migrate_v7_to_v8` — ``task_landed_files`` (task
+      12462). ``TASK_STORE_DDL`` declares the table, so every open creates it,
+      a store the self-gating v3 → v4 step held below v4 included; this step
+      only stamps the version on a store that reached v7.
 
     Each ALTER step is column-presence-guarded, so a fresh DB whose
     ``TASK_STORE_DDL`` already created every column runs all steps as no-op
@@ -512,6 +527,10 @@ async def _migrate(
 
     if version == 6:
         await _migrate_v6_to_v7(conn)
+        version = 7
+
+    if version == 7:
+        await _migrate_v7_to_v8(conn)
 
 
 async def _migrate_v1_to_v2(conn: aiosqlite.Connection) -> None:
@@ -1120,6 +1139,16 @@ async def _migrate_v6_to_v7(conn: aiosqlite.Connection) -> None:
     """
     await _backfill_anchorless_pending(conn, step='v6->v7')
     await conn.execute('PRAGMA user_version = 7')
+    await conn.commit()
+
+
+async def _migrate_v7_to_v8(conn: aiosqlite.Connection) -> None:
+    """v7 -> v8 (task 12462, PRD C5): the landed-files index.
+
+    ``TASK_STORE_DDL``, run on every open before this ladder, creates the
+    ``task_landed_files`` table and its index, so this step only stamps.
+    """
+    await conn.execute('PRAGMA user_version = 8')
     await conn.commit()
 
 
@@ -1753,6 +1782,59 @@ SELECT id, title, status,
        {_done_provenance_text_sql('commit')} AS done_commit
 FROM tasks WHERE tag = ? AND id IN ({{placeholders}})
 """
+
+_UNINDEXED_MERGED_SQL = f"""
+tag = ? AND status = 'done' AND {_done_provenance_text_sql('kind')} = 'merged'
+AND NOT EXISTS (SELECT 1 FROM task_landed_files l WHERE l.task_id = tasks.id)
+"""
+
+_MERGED_WITHOUT_LANDED_FILES_SQL = f"""
+SELECT id, {_done_provenance_text_sql('commit')} AS done_commit
+FROM tasks WHERE {_UNINDEXED_MERGED_SQL} ORDER BY id
+"""
+
+_LANDED_FILES_STATE_SQL = f"""
+SELECT (SELECT MAX(landed_at) FROM task_landed_files) AS indexed_through,
+       (SELECT COUNT(*) FROM tasks WHERE {_UNINDEXED_MERGED_SQL}) AS unindexed
+"""
+
+_LANDED_FILE_HITS_SQL = """
+SELECT task_id, path, commit_sha, landed_at FROM task_landed_files
+WHERE path IN (SELECT value FROM json_each(?)) AND landed_at >= ?
+"""
+
+_LANDED_TASK_FACTS_SQL = """
+SELECT id, title, status FROM tasks
+WHERE tag = ? AND id IN (SELECT value FROM json_each(?))
+"""
+
+_INSERT_LANDED_FILE_SQL = """
+INSERT OR IGNORE INTO task_landed_files (task_id, path, commit_sha, landed_at)
+VALUES (?, ?, ?, ?)
+"""
+
+
+async def _read_landed_files(
+    read_all: _ReadAll, query: LandedFilesQuery,
+) -> LandedFilesResult:
+    """The reply behind :meth:`SqliteTaskBackend.find_tasks_by_landed_files`, ranked by the index module."""
+    hit_rows = await read_all(_LANDED_FILE_HITS_SQL, (json.dumps(query.paths), query.since or ''))
+    hits = [
+        LandedFileHit(row['task_id'], row['path'], row['commit_sha'], row['landed_at'])
+        for row in hit_rows
+    ]
+    hit_ids = sorted({hit.task_id for hit in hits})
+    fact_rows = await read_all(_LANDED_TASK_FACTS_SQL, (DEFAULT_TAG, json.dumps(hit_ids)))
+    facts = {row['id']: (row['title'], _stored_status(row['status'])) for row in fact_rows}
+    [state] = await read_all(_LANDED_FILES_STATE_SQL, (DEFAULT_TAG,))
+    tasks, omitted = rank_landed_tasks(hits, facts, query)
+    return LandedFilesResult(
+        indexed_through=state['indexed_through'],
+        unindexed_merged_tasks=state['unindexed'],
+        tasks=tasks,
+        omitted=omitted,
+    )
+
 
 _TASK_FACT_DEPENDENCIES_SQL = """
 SELECT d.task_id, d.depends_on, t.id AS dep_row, t.status AS dep_status
@@ -2444,6 +2526,34 @@ class SqliteTaskBackend:
             return {}
         access = await self._get_read_access(project_root)
         return await _read_task_facts(access.read_all, DEFAULT_TAG, int_ids)
+
+    async def find_tasks_by_landed_files(
+        self, project_root: str, query: LandedFilesQuery,
+    ) -> LandedFilesResult:
+        """The tasks whose merges landed on *query*'s paths, ranked (PRD C5)."""
+        await self.ensure_connected()
+        access = await self._get_read_access(project_root)
+        return await _read_landed_files(access.read_all, query)
+
+    async def merged_tasks_without_landed_files(
+        self, project_root: str,
+    ) -> list[MergedCompletion]:
+        """The merged done tasks of the default tag with no landed-files row, by id (PRD C5)."""
+        await self.ensure_connected()
+        access = await self._get_read_access(project_root)
+        rows = await access.read_all(_MERGED_WITHOUT_LANDED_FILES_SQL, (DEFAULT_TAG,))
+        return [MergedCompletion(row['id'], _text_or_none(row['done_commit'])) for row in rows]
+
+    async def record_landed_files(self, project_root: str, landing: Landing) -> int:
+        """Index *landing*'s paths; return how many rows were new (PRD C5)."""
+        await self.ensure_connected()
+        rows = [
+            (landing.task_id, path, landing.commit_sha, landing.landed_at)
+            for path in landing.paths
+        ]
+        async with self._write_unit(project_root) as conn:
+            cursor = await conn.executemany(_INSERT_LANDED_FILE_SQL, rows)
+            return cursor.rowcount
 
     async def get_statuses_raw(
         self,
