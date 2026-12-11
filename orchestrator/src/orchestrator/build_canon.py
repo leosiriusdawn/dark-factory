@@ -79,13 +79,17 @@ async def _reap_stamped(worktree: Path, build_dirs: Sequence[str]) -> None:
 
 
 def _claim_stamped(worktree: Path, build_dirs: Sequence[str]) -> list[tuple[Path, Path]]:
-    """Rename each stamped dir aside without awaiting, so concurrent resolvers reap it once."""
+    """Rename each stamped dir out of the worktree without awaiting, so concurrent resolvers reap it once.
+
+    The claim lands beside the worktree, not inside it, so a removal that is
+    cancelled, fails or is cut short by a crash leaves nothing a commit can stage.
+    """
     claims: list[tuple[Path, Path]] = []
     for name in build_dirs:
         path = worktree / name
         if not (path / STAMP_FILE).is_file():
             continue
-        claimed = path.with_name(f'.{path.name}.canon-reap-{secrets.token_hex(4)}')
+        claimed = worktree.parent / f'.canon-reap-{worktree.name}-{path.name}-{secrets.token_hex(4)}'
         try:
             os.rename(path, claimed)
         except FileNotFoundError:

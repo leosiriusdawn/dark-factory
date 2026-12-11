@@ -161,6 +161,17 @@ class TestReap:
         warnings = [r for r in caplog.records if r.name == LOGGER and r.levelno == logging.WARNING]
         assert len(warnings) == 1
 
+    @pytest.mark.asyncio
+    async def test_an_unfinished_removal_leaves_nothing_in_the_worktree(self, wt, monkeypatch):
+        _stamped_target(wt)
+
+        async def removal_never_finishes(path: Path, *, ignore_errors: bool = False) -> None:
+            return None
+
+        monkeypatch.setattr('orchestrator.build_canon.remove_tree', removal_never_finishes)
+        assert await leg_launcher(BuildCanonConfig(), wt, ['target']) == UNPREFIXED
+        assert list(wt.iterdir()) == []
+
 
 _BWRAP_PROBE_BUDGET_SECS = 10
 # Inside pytest-timeout's per-test budget, so a wedged child is named by the
