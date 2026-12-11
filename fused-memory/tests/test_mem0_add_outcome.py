@@ -82,6 +82,15 @@ def test_a_diagnostic_beside_ids_is_rejected_naming_both_values():
     assert "'x'" in message
 
 
+def test_an_empty_empty_result_error_is_rejected_naming_the_field():
+    with pytest.raises(ValueError) as excinfo:
+        Mem0AddOutcome(memory_ids=(), empty_result_error='')
+
+    message = str(excinfo.value)
+    assert 'empty_result_error' in message
+    assert "''" in message
+
+
 def test_outcome_is_frozen():
     outcome = read_mem0_add_result(
         {'results': [{'id': 'm-1'}]}, operation='add', zero_ids_anomalous=True
@@ -123,6 +132,15 @@ def test_a_leg_cannot_both_fail_and_be_deferred():
     message = str(excinfo.value)
     assert "'boom'" in message
     assert "'rate_limited'" in message
+
+
+def test_an_empty_leg_error_is_rejected_naming_the_field():
+    with pytest.raises(ValueError) as excinfo:
+        Mem0LegResult(RAISED_MEM0_ADD, error='')
+
+    message = str(excinfo.value)
+    assert 'error' in message
+    assert "''" in message
 
 
 @pytest.mark.parametrize(

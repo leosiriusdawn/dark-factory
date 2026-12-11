@@ -100,6 +100,13 @@ class TestStoreErrors:
         assert 'store_errors' in text
         assert outcome_list in text
 
+    def test_an_empty_error_text_is_rejected_naming_the_store(self) -> None:
+        with pytest.raises(pydantic.ValidationError) as excinfo:
+            AddMemoryResponse.model_validate({'store_errors': {'mem0': ''}})
+        text = str(excinfo.value)
+        assert 'store_errors' in text
+        assert 'mem0' in text
+
     def test_one_stores_error_beside_another_stores_landed_write(self) -> None:
         response = AddMemoryResponse(
             memory_ids=['m1'],
