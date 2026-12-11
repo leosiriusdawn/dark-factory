@@ -5953,7 +5953,11 @@ check `applied`/`restart_required` on your reload call, per
 **Multi-account failover (`usage_cap.*`)** is on in every shipped config. A
 pool whose roster resolves no token is EMPTY, and every invocation then raises
 in `UsageGate.before_invoke`: the gate never adopts the operator's `~/.claude`
-login unless told to (ruling 2026-11-01, task 8161). A single-user setup has two
+login unless told to (ruling 2026-11-01, task 8161). A
+`usage_cap.accounts_file` that names no file is not a silent empty pool: it is
+refused at config load (`shared/src/shared/config_models.py::UsageCapConfig`,
+task 6628). On a unit that means a startup crash loop whose journal names the
+path, and a hot reload that would load it is refused. A single-user setup has two
 supported routes: `usage_cap.enabled: false`, or
 `usage_cap.fallback_to_default_credential: true` (interactive or single-user
 only: the whole fleet then rides that login). The pool

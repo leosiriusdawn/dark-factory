@@ -407,3 +407,20 @@ def test_a_roster_that_cannot_be_loaded_is_a_loud_empty_pool_never_a_raise(
     assert any("Error" in w for w in warnings), (
         f"name what was wrong with it; got {warnings}"
     )
+
+
+def test_build_pool_degrades_a_missing_roster_to_an_empty_pool_without_raising(
+    tmp_path, caplog, empty_env_file,
+):
+    absent = str(tmp_path / "absent.yaml")
+
+    with caplog.at_level("WARNING", logger="legibility.account_pool"):
+        gate = mod.build_pool(accounts_file=absent, env_file=str(empty_env_file))
+
+    assert gate.account_count == 0
+    warnings = _module_warnings(caplog)
+    assert any(absent in w for w in warnings), warnings
+    assert any("could not load its roster" in w for w in warnings), (
+        f"the load-time refusal must reach build_pool and become a loud empty "
+        f"pool, not the empty-roster path; got {warnings}"
+    )

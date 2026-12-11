@@ -9,11 +9,12 @@ both honour USAGE_ACCOUNTS_FILE.
 
 from __future__ import annotations
 
-import logging
 import os
 from pathlib import Path
 
 import pytest
+import yaml
+from pydantic import ValidationError
 from shared.project_layout import (
     USAGE_ACCOUNTS_FILE_ENV,
     USAGE_ACCOUNTS_RELPATH,
@@ -24,8 +25,6 @@ from shared.testing_reserve import write_reserve_accounts_file
 from shared.testing_roster import away_from_the_checkout
 
 from fused_memory.config.schema import FusedMemoryConfig, YamlSettingsSource
-
-_NOT_FOUND = 'accounts_file not found'
 
 
 @pytest.fixture
@@ -45,15 +44,13 @@ def test_tracked_reconciliation_default_is_the_relative_roster_path(elsewhere: P
     assert raw['reconciliation']['usage_cap']['accounts_file'] == USAGE_ACCOUNTS_RELPATH
 
 
-def test_both_defaults_read_the_checkout_roster(elsewhere: Path, caplog: pytest.LogCaptureFixture) -> None:
-    with caplog.at_level(logging.WARNING):
-        config = FusedMemoryConfig()
+def test_both_defaults_read_the_checkout_roster(elsewhere: Path) -> None:
+    config = FusedMemoryConfig()
 
     roster = str(usage_accounts_file(source_checkout()))
     for which, usage_cap in _usage_caps(config).items():
         assert usage_cap.accounts_file == roster, which
         assert usage_cap.accounts, which
-    assert [r.getMessage() for r in caplog.records if _NOT_FOUND in r.getMessage()] == []
 
 
 def test_both_defaults_honour_usage_accounts_file(elsewhere: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -65,3 +62,34 @@ def test_both_defaults_honour_usage_accounts_file(elsewhere: Path, monkeypatch: 
     for which, usage_cap in _usage_caps(config).items():
         assert usage_cap.accounts_file == str(roster), which
         assert [account.name for account in usage_cap.accounts] == ['override-account'], which
+
+
+def test_a_usage_accounts_file_naming_no_file_is_refused_at_load(
+    elsewhere: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    absent = str(elsewhere / 'absent.yaml')
+    monkeypatch.setenv(USAGE_ACCOUNTS_FILE_ENV, absent)
+
+    with pytest.raises(ValidationError) as refused:
+        FusedMemoryConfig()
+
+    assert absent in str(refused.value)
+
+
+def test_a_reconciliation_accounts_file_naming_no_file_is_refused_at_load(
+    elsewhere: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The curator default stays valid, so only reconciliation.usage_cap can be what refuses."""
+    absent = str(elsewhere / 'absent.yaml')
+    tracked = yaml.safe_load(Path(os.environ['CONFIG_PATH']).read_text())
+    tracked['reconciliation']['usage_cap']['accounts_file'] = absent
+    config_path = elsewhere / 'config.yaml'
+    config_path.write_text(yaml.safe_dump(tracked))
+    monkeypatch.setenv('CONFIG_PATH', str(config_path))
+
+    with pytest.raises(ValidationError) as refused:
+        FusedMemoryConfig()
+
+    assert refused.value.title == FusedMemoryConfig.__name__
+    assert absent in str(refused.value)
+    assert any(error['loc'][:2] == ('reconciliation', 'usage_cap') for error in refused.value.errors())

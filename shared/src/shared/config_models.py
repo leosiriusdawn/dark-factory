@@ -9,7 +9,7 @@ import yaml
 from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
 from shared.account_reserve import InvalidReserve, Reserve, parse_reserve
-from shared.project_layout import source_checkout
+from shared.project_layout import USAGE_ACCOUNTS_FILE_ENV, source_checkout
 
 __all__ = [
     'AccountConfig',
@@ -111,7 +111,8 @@ class UsageCapConfig(BaseModel):
             'Path to shared YAML file with accounts list (overrides inline accounts). '
             'A relative path resolves against the dark-factory checkout this package '
             'was imported from (shared.project_layout.source_checkout), never the '
-            'process CWD; the field then holds that absolute path.'
+            'process CWD; the field then holds that absolute path. A path that '
+            'names no file is refused at load.'
         ),
     )
     scoped_cap_models: list[str] = Field(
@@ -145,16 +146,20 @@ class UsageCapConfig(BaseModel):
 
     @model_validator(mode='after')
     def _load_accounts_file(self) -> UsageCapConfig:
-        """Load accounts from external file when accounts_file is set."""
+        """Load the accounts file when one is set, and refuse one that names no file."""
         if not self.accounts_file:
             return self
         path = Path(self.accounts_file)
         if not path.is_absolute():
             path = source_checkout() / path
+        if not path.is_file():
+            raise ValueError(
+                f'usage_cap.accounts_file {self.accounts_file!r} names no file (resolved to {path}): '
+                'a configured account pool file must exist, because a missing one leaves only the '
+                f'inline accounts. Fix the path or the {USAGE_ACCOUNTS_FILE_ENV} override, or unset '
+                'accounts_file to use inline accounts.'
+            )
         self.accounts_file = str(path)
-        if not path.exists():
-            logger.warning(f'accounts_file not found: {path} — using inline accounts')
-            return self
         data = yaml.safe_load(path.read_text())
         entries = data.get('accounts', [])
         self.accounts = [AccountConfig(**entry) for entry in entries]
