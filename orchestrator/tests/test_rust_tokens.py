@@ -68,7 +68,7 @@ class TestCommentsOnly:
         ('/// A thing.\n', '#[doc(hidden)]\n'),
         ('//! Crate docs.\n', '#![doc = "x"]\n'),
         ('/// A thing.\n', '#[doc = concat!(\n    "a",\n    "]"\n)]\n'),
-        ('            let slash', '      let slash'),
+        ('        let slash', '  let slash'),
         ('Thing { name, count: 42 }', 'Thing {   name,\n count:  42 }'),
         ('// c', '// a changed comment after a lifetime'),
         ('fn größe', '/* über */ fn größe'),
