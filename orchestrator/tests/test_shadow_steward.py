@@ -238,32 +238,47 @@ class TestStewardCellResult:
 
 
 class TestStewardConclusions:
-    def test_take_returns_and_removes_a_recorded_kind(self):
-        stash = StewardConclusions()
-        stash.record('lin-1', 'esc-1', _RK.L0_RESOLVED)
-        assert stash.take('esc-1') is _RK.L0_RESOLVED
-        assert stash.take('esc-1') is None
+    _RESOLVED = StewardResolved(resolution_text='ruled')
+    _REESCALATED = StewardReescalatedL1(esc_id='esc-1-9')
 
-    def test_take_of_an_unknown_escalation_is_none(self):
-        assert StewardConclusions().take('esc-9') is None
+    def test_outcome_of_returns_a_recorded_outcome_without_consuming_it(self):
+        stash = StewardConclusions()
+        stash.record('lin-1', 'esc-1', self._RESOLVED)
+        assert stash.outcome_of('esc-1') == self._RESOLVED
+        assert stash.outcome_of('esc-1') == self._RESOLVED
+
+    def test_outcome_of_an_unknown_escalation_is_none(self):
+        assert StewardConclusions().outcome_of('esc-9') is None
 
     def test_a_later_record_replaces_an_earlier_one(self):
         stash = StewardConclusions()
-        stash.record('lin-1', 'esc-1', _RK.L0_ESCALATED)
-        stash.record('lin-1', 'esc-1', _RK.L0_DISMISSED)
-        assert stash.take('esc-1') is _RK.L0_DISMISSED
+        stash.record('lin-1', 'esc-1', self._RESOLVED)
+        stash.record('lin-1', 'esc-1', self._REESCALATED)
+        assert stash.outcome_of('esc-1') == self._REESCALATED
 
-    def test_forget_drops_only_that_lineages_entries(self):
+    def test_discard_drops_only_that_escalations_entry(self):
         stash = StewardConclusions()
-        stash.record('lin-1', 'esc-1', _RK.L0_RESOLVED)
-        stash.record('lin-1', 'esc-2', _RK.L0_DISMISSED)
-        stash.record('lin-2', 'esc-3', _RK.L0_ESCALATED)
+        stash.record('lin-1', 'esc-1', self._RESOLVED)
+        stash.record('lin-1', 'esc-2', self._REESCALATED)
 
-        stash.forget('lin-1')
+        stash.discard('esc-1')
 
-        assert stash.take('esc-1') is None
-        assert stash.take('esc-2') is None
-        assert stash.take('esc-3') is _RK.L0_ESCALATED
+        assert stash.outcome_of('esc-1') is None
+        assert stash.outcome_of('esc-2') == self._REESCALATED
+
+    def test_forget_drops_that_lineages_entries_except_the_kept_ones(self):
+        stash = StewardConclusions()
+        stash.record('lin-1', 'esc-1', self._RESOLVED)
+        stash.record('lin-1', 'esc-2', self._REESCALATED)
+        stash.record('lin-1', 'esc-3', self._RESOLVED)
+        stash.record('lin-2', 'esc-4', self._REESCALATED)
+
+        stash.forget('lin-1', keep=frozenset({'esc-2'}))
+
+        assert stash.outcome_of('esc-1') is None
+        assert stash.outcome_of('esc-2') == self._REESCALATED
+        assert stash.outcome_of('esc-3') is None
+        assert stash.outcome_of('esc-4') == self._REESCALATED
 
 
 class TestStewardArmConfig:

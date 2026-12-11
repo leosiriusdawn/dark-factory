@@ -117,6 +117,7 @@ class _StewardRig:
     production_head: _Head
     arm_config: _ArmConfig
     runner: StewardShadowRunner
+    lineages: _LineageSpy
     briefings: BriefingFactory
     isolation_reads: list[bool] = field(default_factory=list)
 
@@ -162,6 +163,25 @@ class _StewardRig:
         return {path: path.read_bytes() for path in sorted(self.queue.queue_dir.rglob('*.json'))}
 
 
+class _LineageSpy:
+    """The steward deps' lineage lifecycle, delegated to the real runner; ``ended`` is set once
+    an ``end_lineage`` has returned."""
+
+    def __init__(self, runner: StewardShadowRunner) -> None:
+        self._runner = runner
+        self.ended = asyncio.Event()
+
+    async def end_lineage(self, lineage_id: str) -> None:
+        await self._runner.end_lineage(lineage_id)
+        self.ended.set()
+
+    async def reclaim_orphans(self) -> None:
+        await self._runner.reclaim_orphans()
+
+    async def aclose(self) -> None:
+        await self._runner.aclose()
+
+
 def _base(tmp_path: Path) -> OrchestratorConfig:
     return OrchestratorConfig(
         project_root=tmp_path, sandbox=SandboxConfig(enabled=True, backend='landlock'),
@@ -203,8 +223,9 @@ def _build(
         isolation_reads.append(True)
         return True
 
+    lineages = _LineageSpy(runner)
     deps = StewardShapeDeps(
-        runner=runner, read_head=head, read_escalation=queue.get, arm_config=arm_config,
+        runner=lineages, read_head=head, read_escalation=queue.get, arm_config=arm_config,
     )
     coord = build_coordinator(
         tmp_path,
@@ -223,6 +244,7 @@ def _build(
         production_head=head,
         arm_config=arm_config,
         runner=runner,
+        lineages=lineages,
         briefings=briefings,
         isolation_reads=isolation_reads,
     )
@@ -384,6 +406,25 @@ class TestSettle:
         assert cell.state is _S.SETTLED
         assert cell.reference_kind is ReferenceKind.L0_ESCALATED
 
+    async def test_a_dismissal_is_never_settled_ahead_of_the_conclusion_published_with_it(self, rig):
+        l0 = rig.file_l0()
+        await rig.handle(l0)
+
+        rig.queue.resolve(
+            l0.id, 'Auto-dismissed: re-escalated to level 1 — cap', dismiss=True, resolved_by='steward',
+        )
+        rig.coord.coordinator.notify_steward_concluded(
+            LINEAGE_ID, l0.id, StewardReescalatedL1(esc_id='esc-4242-99'),
+        )
+        await rig.coord.coordinator.settle_observed()
+        await rig.coord.coordinator.join()
+
+        cell = rig.cell_of(l0)
+        assert cell.state is _S.SETTLED
+        assert cell.reference_kind is ReferenceKind.L0_ESCALATED
+        events = [event['data'] for event in rig.coord.events_of(EventType.shadow_cell_settled)]
+        assert [data['cell_id'] for data in events] == [cell.cell_id]
+
     async def test_a_landing_never_settles_a_steward_cell(self, rig):
         l0 = rig.file_l0()
         await rig.handle(l0)
@@ -487,7 +528,9 @@ class TestStorm:
 
 
 class TestLifetime:
-    async def test_ending_the_lineage_removes_its_worktree_and_drops_its_stash(self, rig):
+    async def test_ending_the_lineage_removes_its_worktree_and_drops_the_stash_of_l0s_with_no_live_cell(
+        self, rig,
+    ):
         l0 = rig.file_l0()
         rig.coord.coordinator.notify_steward_concluded(
             LINEAGE_ID, l0.id, StewardReescalatedL1(esc_id='esc-4242-99'),
@@ -502,6 +545,30 @@ class TestLifetime:
         assert rig.workspace.removed == [lineage_dir]
         await rig.handle(l0)
         assert rig.cell_of(l0).state is _S.AWAITING_REFERENCE
+
+    async def test_a_conclusion_outlives_its_lineage_while_its_cell_is_held(self, rig):
+        l0 = rig.file_l0()
+        rig.queue.resolve(
+            l0.id, 'Auto-dismissed: re-escalated to level 1 — cap', dismiss=True, resolved_by='steward',
+        )
+        rig.coord.coordinator.notify_steward_concluded(
+            LINEAGE_ID, l0.id, StewardReescalatedL1(esc_id='esc-4242-99'),
+        )
+        await rig.coord.coordinator.join()
+        rig.agent.block = asyncio.Event()
+        rig.coord.coordinator.notify_steward_l0(rig.l0(l0, production_mode='fresh_per_l0'))
+        await wait_responsive(rig.agent.started.wait(), label='the shadow steward agent to start')
+        lineage_dir = rig.workspace.root / rig.workspace.created[0][0]
+
+        rig.coord.coordinator.notify_steward_ended(LINEAGE_ID)
+        await wait_responsive(rig.lineages.ended.wait(), label='the lineage to end')
+        rig.agent.block.set()
+        await rig.coord.coordinator.join()
+
+        cell = rig.cell_of(l0)
+        assert cell.state is _S.SETTLED
+        assert cell.reference_kind is ReferenceKind.L0_ESCALATED
+        assert rig.workspace.removed == [lineage_dir]
 
     async def test_aclose_removes_lingering_lineage_worktrees(self, rig):
         await rig.handle(rig.file_l0())
