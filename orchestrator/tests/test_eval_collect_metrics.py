@@ -551,7 +551,8 @@ class TestCollectMetricsRecordsReviewRounds:
         m = await self._blocked_then_passed(tmp_path)
 
         assert m.review_rounds == [
-            {'blocking': 1, 'suggestions': 7}, {'blocking': 0, 'suggestions': 7},
+            {'blocking': 1, 'suggestions': 7, 'tree': None},
+            {'blocking': 0, 'suggestions': 7, 'tree': None},
         ]
         assert m.amendment_rounds == 1
         assert m.review_blocking_issues == 0
@@ -588,7 +589,8 @@ class TestFailedCollectionKeepsItsReviewRounds:
 
         m = EvalMetrics.from_dict(persisted.metrics)
         assert m.review_rounds == [
-            {'blocking': 1, 'suggestions': 2}, {'blocking': 0, 'suggestions': 2},
+            {'blocking': 1, 'suggestions': 2, 'tree': None},
+            {'blocking': 0, 'suggestions': 2, 'tree': None},
         ]
         assert m.amendment_rounds == 1
 

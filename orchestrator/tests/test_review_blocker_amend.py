@@ -62,7 +62,7 @@ async def test_a_capped_blocker_is_amended_with_the_blockers_alone(
     outcome = await wf._execute_verify_review_loop()
 
     assert outcome == WorkflowOutcome.DONE
-    assert wf.metrics.review_rounds[0] == ReviewRoundCounts(1, 1)
+    assert wf.metrics.review_rounds[0] == ReviewRoundCounts(1, 1, tree='TREE1')
     assert len(wf.metrics.review_rounds) == 2
     assert wf.metrics.amendment_rounds == 1
     assert wf.artifacts is not None
