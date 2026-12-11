@@ -262,3 +262,16 @@ def relates_to_edges(
 
 def engine_stores(graphs: Mapping[str, ScriptedGraph], qdrant: AsyncQdrantClient) -> EngineStores:
     return EngineStores(graph_access=scripted_graph_access(graphs), qdrant=qdrant)
+
+
+# --- The SPEC client's injected sleep -------------------------------------------------------------
+
+
+class RecordingSleep:
+    """Returns at once, recording each backoff delay the client asked for."""
+
+    def __init__(self) -> None:
+        self.delays: list[float] = []
+
+    async def __call__(self, delay: float) -> None:
+        self.delays.append(delay)

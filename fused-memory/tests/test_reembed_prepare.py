@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from _mock_openai_server import MockOpenAIServer, mock_openai_server
 from _reembed_fixtures import (
+    RecordingSleep,
     ScriptedGraph,
     SeededCollection,
     TaskSeed,
@@ -61,14 +62,6 @@ TASKS = {
     'master': (TaskSeed('Fix the parser', 'it drops quotes', ('a.py',)), TaskSeed('   ')),
     'feature': (TaskSeed('Add a cache', 'keyed on text'),),
 }
-
-
-class RecordingSleep:
-    def __init__(self) -> None:
-        self.delays: list[float] = []
-
-    async def __call__(self, delay: float) -> None:
-        self.delays.append(delay)
 
 
 @dataclass

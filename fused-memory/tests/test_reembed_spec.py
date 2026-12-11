@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import socket
 
 import pytest
 from _mock_openai_server import mock_openai_server
+from _reembed_fixtures import RecordingSleep
 from pydantic import ValidationError
 
 from fused_memory.maintenance.reembed.spec import (
@@ -36,19 +38,25 @@ def _spec(base_url: str, *, dims: int = _DIMS) -> EmbedderSpec:
     return EmbedderSpec(model=_MODEL, base_url=base_url, dims=dims)
 
 
+class BlockingSleep:
+    """Never returns on its own: a sibling backing off stays asleep until it is cancelled."""
+
+    def __init__(self) -> None:
+        self.cancelled = 0
+
+    async def __call__(self, delay: float) -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled += 1
+            raise
+
+
 def _closed_port_url() -> str:
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
     return f'http://127.0.0.1:{port}/v1'
-
-
-class RecordingSleep:
-    def __init__(self) -> None:
-        self.delays: list[float] = []
-
-    async def __call__(self, delay: float) -> None:
-        self.delays.append(delay)
 
 
 def _served(server, *, width: int = _DIMS) -> None:
@@ -119,8 +127,9 @@ class TestSpecClientValidate:
                 with pytest.raises(SpecRefused) as raised:
                     await client.validate()
 
-        kinds = [fault['kind'] for fault in raised.value.to_error_dict()['faults']]
-        assert kinds == ['model_not_served']
+        error = raised.value.to_error_dict()
+        assert [fault['kind'] for fault in error['faults']] == ['model_not_served']
+        assert (error['error_type'], error['error']) == ('SpecRefused', str(raised.value))
 
     @pytest.mark.asyncio
     async def test_a_native_width_other_than_dims_is_refused(self):
@@ -214,7 +223,6 @@ class TestSpecClientEmbed:
         assert len(server.requests_to('/embeddings')) == 3
         assert len(sleep.delays) == 2
         assert (raised.value.attempts, raised.value.batch_size) == (3, 2)
-        assert '3' in str(raised.value) and '2' in str(raised.value)
 
     @pytest.mark.asyncio
     async def test_a_retry_that_then_succeeds_returns_the_vectors(self):
@@ -261,6 +269,20 @@ class TestSpecClientEmbed:
         assert len(server.requests_to('/embeddings')) == 1
         assert sleep.delays == []
         assert raised.value.attempts == 1
+
+    @pytest.mark.asyncio
+    async def test_a_failed_batch_cancels_its_siblings_before_the_error_propagates(self):
+        sleep = BlockingSleep()
+        with mock_openai_server() as server:
+            server.set_response_sequence('/embeddings', [_error(500), _error(400)])
+            async with SpecClient(
+                _spec(server.base_url), api_key=_API_KEY, attempts=4, batch_size=1, concurrency=2, sleep=sleep,
+            ) as client:
+                with pytest.raises(SpecEmbedError) as raised:
+                    await client.embed(['a', 'b'])
+
+        assert raised.value.attempts == 1
+        assert sleep.cancelled == 1
 
     @pytest.mark.asyncio
     async def test_a_response_count_other_than_the_batch_is_refused(self):

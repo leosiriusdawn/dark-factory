@@ -71,6 +71,7 @@ class SpecRefused(RuntimeError):
     def to_error_dict(self) -> dict[str, Any]:
         return {
             'error_type': type(self).__name__,
+            'error': str(self),
             'spec': self.spec.model_dump(),
             'faults': [fault.as_status() for fault in self.faults],
         }
@@ -153,8 +154,13 @@ class SpecClient:
             async with in_flight:
                 return await self._embed_batch(batch)
 
-        results = await asyncio.gather(*(bounded(batch) for batch in batches))
-        return [vector for batch_vectors in results for vector in batch_vectors]
+        try:
+            async with asyncio.TaskGroup() as group:
+                tasks = [group.create_task(bounded(batch)) for batch in batches]
+        except ExceptionGroup as failed:
+            first = failed.exceptions[0]
+            raise first from first.__cause__
+        return [vector for task in tasks for vector in task.result()]
 
     async def _embed_batch(self, batch: list[str]) -> list[list[float]]:
         for attempt in range(1, self._attempts + 1):
