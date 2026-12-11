@@ -491,6 +491,53 @@ class TestMergePhaseGraceTracking:
         scheduler.clear_merge_phase('FRESH')
         assert scheduler.merge_phase_grace_active(100.0) is False
 
+    def test_merge_phase_ages_empty_when_nothing_stamped(self):
+        scheduler = Scheduler(OrchestratorConfig())
+        assert scheduler.merge_phase_ages() == {}
+
+    def test_merge_phase_ages_reports_seconds_since_the_stamp(self):
+        clock = {'t': 1000.0}
+        scheduler = Scheduler(OrchestratorConfig(), time_source=lambda: clock['t'])
+        scheduler.note_merge_phase_entered('T1')
+        clock['t'] = 1300.0
+        assert scheduler.merge_phase_ages() == {'T1': 300.0}
+
+    def test_merge_phase_ages_tracks_the_most_recent_stamp(self):
+        clock = {'t': 1000.0}
+        scheduler = Scheduler(OrchestratorConfig(), time_source=lambda: clock['t'])
+        scheduler.note_merge_phase_entered('T1')
+        clock['t'] = 1200.0
+        scheduler.note_merge_phase_entered('T1')
+        clock['t'] = 1300.0
+        assert scheduler.merge_phase_ages() == {'T1': 100.0}
+
+    def test_merge_phase_ages_drops_a_cleared_task(self):
+        clock = {'t': 1000.0}
+        scheduler = Scheduler(OrchestratorConfig(), time_source=lambda: clock['t'])
+        scheduler.note_merge_phase_entered('T1')
+        scheduler.clear_merge_phase('T1')
+        clock['t'] = 1300.0
+        assert scheduler.merge_phase_ages() == {}
+
+    def test_merge_phase_ages_reports_each_task_independently(self):
+        clock = {'t': 1000.0}
+        scheduler = Scheduler(OrchestratorConfig(), time_source=lambda: clock['t'])
+        scheduler.note_merge_phase_entered('T1')
+        clock['t'] = 1250.0
+        scheduler.note_merge_phase_entered('T2')
+        clock['t'] = 1300.0
+        assert scheduler.merge_phase_ages() == {'T1': 300.0, 'T2': 50.0}
+
+    def test_merge_phase_ages_returns_a_snapshot(self):
+        clock = {'t': 1000.0}
+        scheduler = Scheduler(OrchestratorConfig(), time_source=lambda: clock['t'])
+        scheduler.note_merge_phase_entered('T1')
+        clock['t'] = 1300.0
+        ages = scheduler.merge_phase_ages()
+        ages['T1'] = 0.0
+        ages['T9'] = 5.0
+        assert scheduler.merge_phase_ages() == {'T1': 300.0}
+
 
 class TestStartupGate:
     """(step-7) ``acquire_next()`` must not run before ``finish_startup()``.
