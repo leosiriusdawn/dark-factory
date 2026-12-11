@@ -105,7 +105,7 @@ async def test_a_v5_store_gains_both_columns_and_the_open_invents_no_value(tmp_p
     async with _backend(tmp_path) as backend:
         await backend.get_tasks(project_root=str(project_root))
 
-    assert _user_version(db_path) == 7
+    assert _user_version(db_path) == 8
     assert _created_at_column_shapes(db_path) == {
         'created_at': ('TEXT', 0),
         'created_at_source': ('TEXT', 0),
@@ -134,13 +134,13 @@ async def test_a_store_held_at_v3_by_the_candidate_key_self_gate_still_gains_bot
 
 
 @pytest.mark.asyncio
-async def test_a_fresh_store_opened_by_the_backend_lands_at_v7(tmp_path):
+async def test_a_fresh_store_opened_by_the_backend_lands_at_v8(tmp_path):
     project_root = tmp_path / 'proj'
 
     async with _backend(tmp_path) as backend:
         await backend.get_tasks(project_root=str(project_root))
 
-    assert _user_version(tasks_db(project_root)) == 7
+    assert _user_version(tasks_db(project_root)) == 8
 
 
 @pytest.mark.asyncio
