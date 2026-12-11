@@ -16,6 +16,7 @@ DEFAULT_LANDED_FILES_LIMIT = 20
 LANDED_FILES_LIMIT_CAP = 100
 
 _TASK_STORE_TIMESTAMP = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z')
+_COMMIT_SHA = re.compile(r'[0-9a-fA-F]{7,40}')
 
 
 class LandedTask(TypedDict):
@@ -56,6 +57,16 @@ def _check_limit(limit: int) -> None:
         raise ValueError(f'limit must be between 1 and {LANDED_FILES_LIMIT_CAP}, got {limit!r}')
 
 
+def check_commit_sha(value: object) -> None:
+    """Raise ValueError unless *value* is a commit SHA of 7-40 hex characters.
+
+    A landing's commit reaches git as a bare argument, so nothing else
+    (an option, a ref name, a revision expression) may pass.
+    """
+    if not isinstance(value, str) or not _COMMIT_SHA.fullmatch(value):
+        raise ValueError(f'a commit must be 7-40 hex characters, got {value!r}')
+
+
 def _check_task_store_timestamp(value: str, field: str) -> None:
     if not _TASK_STORE_TIMESTAMP.fullmatch(value):
         raise ValueError(f'{field} must be in task-store timestamp form, got {value!r}')
@@ -89,8 +100,7 @@ class Landing:
     def __post_init__(self) -> None:
         if self.task_id < 1:
             raise ValueError(f'task_id must be positive, got {self.task_id!r}')
-        if not self.commit_sha:
-            raise ValueError('a landing needs a commit')
+        check_commit_sha(self.commit_sha)
         _check_task_store_timestamp(self.landed_at, 'landed_at')
         object.__setattr__(self, 'paths', _distinct_paths(self.paths))
 

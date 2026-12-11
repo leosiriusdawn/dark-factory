@@ -101,6 +101,10 @@ class TestParseLandedFilesQuery:
 
 
 class TestLanding:
+    @pytest.mark.parametrize('commit', ['abcdef1', 'ABCDEF1', SHA_A])
+    def test_accepts_an_abbreviated_or_full_hex_commit(self, commit):
+        assert Landing(task_id=1, commit_sha=commit, landed_at=EARLY, paths=()).commit_sha == commit
+
     def test_paths_deduplicate(self):
         landing = Landing(task_id=1, commit_sha=SHA_A, landed_at=EARLY, paths=('a', 'b', 'a'))
         assert landing.paths == ('a', 'b')
@@ -110,6 +114,10 @@ class TestLanding:
         [
             {'task_id': 0},
             {'commit_sha': ''},
+            {'commit_sha': '--output=/tmp/x'},
+            {'commit_sha': 'abc12'},
+            {'commit_sha': 'g' * 40},
+            {'commit_sha': 'a' * 41},
             {'landed_at': '2026-12-01T08:00:00+00:00'},
             {'paths': ('a', '')},
         ],

@@ -146,6 +146,20 @@ class TestReadLanding:
 
         assert commit in str(excinfo.value)
 
+    @pytest.mark.parametrize('commit', ['--output=/tmp/landed', 'HEAD', 'deadbeef^1'])
+    @pytest.mark.asyncio
+    async def test_a_commit_that_is_not_a_hex_sha_is_unreadable_before_any_git_call(
+        self, tmp_path, commit,
+    ):
+        merged = _merged_repo(tmp_path)
+        runner = ScriptedGitRunner({})
+
+        with pytest.raises(LandingUnreadable) as excinfo:
+            await read_landing(merged.root, 7, commit, git_runner=runner)
+
+        assert commit in str(excinfo.value)
+        assert runner.calls == []
+
     @pytest.mark.asyncio
     async def test_a_merge_already_on_main_is_a_landing_with_no_paths(self, tmp_path):
         repo, root, merge = _empty_merge_repo(tmp_path)

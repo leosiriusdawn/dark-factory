@@ -14,7 +14,7 @@ from shared.git_async import GitResult
 from shared.task_tags import DEFAULT_TAG
 from shared.task_timestamp import format_task_timestamp
 
-from fused_memory.backends.landed_files_index import Landing
+from fused_memory.backends.landed_files_index import Landing, check_commit_sha
 from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
 from fused_memory.middleware.done_provenance import GitProbeRunner
 
@@ -63,13 +63,16 @@ async def _git(
 async def _landed_paths(git_runner: GitProbeRunner, project_root: str, commit: str) -> tuple[str, ...]:
     listing = await _git(
         git_runner, project_root, commit,
-        'diff', '--no-renames', '--no-ext-diff', '--name-only', '-z', f'{commit}^1', commit,
+        'diff', '--no-renames', '--no-ext-diff', '--name-only', '-z', '--end-of-options',
+        f'{commit}^1', commit,
     )
     return tuple(path for path in listing.split('\0') if path)
 
 
 async def _landed_at(git_runner: GitProbeRunner, project_root: str, commit: str) -> str:
-    stamp = await _git(git_runner, project_root, commit, 'show', '-s', '--format=%cI', commit)
+    stamp = await _git(
+        git_runner, project_root, commit, 'show', '-s', '--format=%cI', '--end-of-options', commit,
+    )
     try:
         return format_task_timestamp(datetime.fromisoformat(stamp.strip()))
     except ValueError as exc:
@@ -83,8 +86,13 @@ async def read_landing(
 
     A merge that changed no file against its first parent is a landing with
     no paths, which :func:`index_landing` still records, so the completion
-    counts as indexed.
+    counts as indexed. A *commit* that is not a hex SHA is unreadable before
+    any git call.
     """
+    try:
+        check_commit_sha(commit)
+    except ValueError as exc:
+        raise LandingUnreadable(commit, str(exc)) from exc
     paths = await _landed_paths(git_runner, project_root, commit)
     landed_at = await _landed_at(git_runner, project_root, commit)
     return Landing(task_id=task_id, commit_sha=commit, landed_at=landed_at, paths=paths)
