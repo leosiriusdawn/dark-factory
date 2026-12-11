@@ -15,8 +15,8 @@ kept in memory beside the scan.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import dataclasses
+import functools
 import logging
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -306,8 +306,9 @@ class ScanQueue:
         if task is None:
             return
         task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        [ended] = await asyncio.gather(task, return_exceptions=True)
+        if isinstance(ended, Exception):
+            logger.error('merge scan queue: the drain had died', exc_info=ended)
 
     # -- the drain -----------------------------------------------------------
 
@@ -330,11 +331,42 @@ class ScanQueue:
         try:
             runs = await self._supervised(runner, scan)
         except _Abandoned as abandoned:
-            self._abandon(scan, abandoned.reason, waited)
+            settle = functools.partial(self._abandon, scan, abandoned.reason, waited)
         else:
-            self._apply(scan, runs, waited)
+            settle = functools.partial(self._apply, scan, runs, waited)
         finally:
             self._running = None
+        try:
+            settle()
+        except Exception:
+            self._contain_settle_failure(scan)
+
+    def _contain_settle_failure(self, scan: ScanInput) -> None:
+        """Abandon *scan* if settling it left it open and file one L1, so the drain moves on.
+
+        Raises only when the scan cannot be abandoned either: the drain would otherwise run it forever.
+        """
+        logger.error('merge scan %s: settling the scan raised', scan.observation_id, exc_info=True)
+        self._probe_for.pop(scan.observation_id, None)
+        if any(s.observation_id == scan.observation_id for s in self._batch_state.open_scans()):
+            self._batch_state.abandon_scan(scan.observation_id)
+        try:
+            self._escalations.file(EscalationRecord(
+                task_id=ESCALATION_TASK_ID,
+                agent_role='orchestrator-merge-scan',
+                severity='blocking',
+                level=1,
+                category='infra_issue',
+                summary=f'merge culprit scan {scan.observation_id}: settling its verdict raised',
+                detail=(
+                    'The scan was abandoned and its members take the fallback; the drain carries on with '
+                    'the next scan. The orchestrator log holds the traceback.'
+                ),
+                suggested_action='Read the traceback beside this scan id in the orchestrator log.',
+            ))
+        except Exception:
+            logger.error('merge scan %s: filing the L1 for the failure raised', scan.observation_id, exc_info=True)
+        self._wake()
 
     async def _supervised(self, runner: ScanRunner, scan: ScanInput) -> tuple[TreeRun, ...]:
         """The scan's runs; ``_Abandoned`` when the run died, was cancelled or overran.

@@ -9,6 +9,7 @@ callables.
 from __future__ import annotations
 
 import asyncio
+import errno
 from collections.abc import AsyncIterator, Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -598,6 +599,33 @@ class TestTheUnsettledStreak:
         await self._scans(scene, 0, 20)
 
         assert len(self._l1s(scene)) == 1
+
+
+class FullDiskEscalations(RecordingEscalations):
+    """An escalation queue whose every submit fails as a full disk fails ``EscalationQueue.submit``'s fsync."""
+
+    def submit(self, escalation: Any) -> None:
+        raise OSError(errno.ENOSPC, 'No space left on device')
+
+
+class TestASettleThatRaises:
+
+    async def test_a_failing_l1_leaves_the_drain_running_and_stop_clean(
+        self, make_scene: Callable[..., Scene],
+    ) -> None:
+        scene = make_scene(_streak_answer)
+        await scene.queue.stop()
+        scene.escalations = FullDiskEscalations()
+        scene.queue = scene.make_queue(scene.state, scene.runner)
+        scene.queue.start()
+
+        for i in range(20):
+            await scene.scanned(entry_verdict((f'a{i}', f'b{i}'), observation_id=f'obs{i}'))
+        await scene.scanned(entry_verdict(('c1', 'c2'), observation_id='obs20'))
+
+        assert not scene.state.in_scan('c1')
+        assert scene.state.open_scans() == ()
+        await scene.queue.stop()
 
 
 @pytest.mark.large
