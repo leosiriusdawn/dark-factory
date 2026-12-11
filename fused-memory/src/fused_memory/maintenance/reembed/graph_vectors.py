@@ -6,14 +6,10 @@ from dataclasses import dataclass
 
 from fused_memory.backends.falkor_read_only import PagedQuery
 from fused_memory.backends.paged_read import DEFAULT_READ_PAGE_SIZE, MAX_READ_PAGES
+from fused_memory.embedder.width_probes import PROBE_SERVER_TIMEOUT_MS
 
-SERVER_TIMEOUT_MS = 20_000
-"""FalkorDB's own query TIMEOUT on every engine graph read.
-
-The same value, for the same measured reason, as
-``fused_memory/embedder/width_probes.py::PROBE_SERVER_TIMEOUT_MS``: the module default (1000 ms)
-kills whole-graph scans (plans/local-embedder-cutover-prd.md §2 fact 2).
-"""
+SERVER_TIMEOUT_MS = PROBE_SERVER_TIMEOUT_MS
+"""FalkorDB's own query TIMEOUT on every engine graph read: the width probes' value, for their reason."""
 
 
 @dataclass(frozen=True)

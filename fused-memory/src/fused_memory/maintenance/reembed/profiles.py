@@ -144,7 +144,7 @@ def _unwrapped(status: Mapping[str, Any]) -> Mapping[str, Any]:
 
 
 def _registry_status(status: Mapping[str, Any], endpoint: str) -> Mapping[str, Any]:
-    node: Any = status
+    node = status
     for part in _REGISTRY_PATH:
         if not isinstance(node, Mapping) or part not in node:
             raise RegistryUnavailable(

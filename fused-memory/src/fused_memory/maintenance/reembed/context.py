@@ -8,11 +8,15 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import AsyncIterator
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
+from typing import Protocol
 
 from qdrant_client import AsyncQdrantClient
 
 from fused_memory.backends.graph_access import FalkorGraphAccess, GraphAccess
+from fused_memory.backends.graphiti_client import _MultiTenantFalkorDriver
+from fused_memory.config.falkordb_endpoints import FalkorEndpoint
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.embedder.scope import EmbedderScope, ScopeRules, in_scope
 from fused_memory.embedder.width_probes import FalkorQdrantInventory
@@ -37,9 +41,6 @@ async def open_engine_stores(
     falkordb_uri: str, qdrant_url: str, *, config: FusedMemoryConfig,
 ) -> AsyncIterator[EngineStores]:
     """FalkorDB through budgeted graph access over a driver that provisions no index, and a raw Qdrant client."""
-    from fused_memory.backends.graphiti_client import _MultiTenantFalkorDriver
-    from fused_memory.config.falkordb_endpoints import FalkorEndpoint
-
     endpoint = FalkorEndpoint.from_uri(falkordb_uri)
     falkordb = config.graphiti.falkordb
     driver = _MultiTenantFalkorDriver(
@@ -61,14 +62,17 @@ async def open_engine_stores(
         await driver.client.aclose()
 
 
+class OpenStores(Protocol):
+    def __call__(
+        self, falkordb_uri: str, qdrant_url: str, *, config: FusedMemoryConfig,
+    ) -> AbstractAsyncContextManager[EngineStores]: ...
+
+
 @dataclass(frozen=True)
 class RunContext:
     config: FusedMemoryConfig
     registry: ResolvedRegistry
     stores: EngineStores
-
-    async def read_scope(self) -> EmbedderScope:
-        return await read_scope(self.config, self.registry, self.stores)
 
 
 async def read_scope(config: FusedMemoryConfig, registry: ResolvedRegistry, stores: EngineStores) -> EmbedderScope:
@@ -81,7 +85,10 @@ async def read_scope(config: FusedMemoryConfig, registry: ResolvedRegistry, stor
 
 @contextlib.asynccontextmanager
 async def open_run_context(
-    profile: ReembedProfile | None, *, fetch_status: FetchStatus = fetch_live_status,
+    profile: ReembedProfile | None,
+    *,
+    fetch_status: FetchStatus = fetch_live_status,
+    open_stores: OpenStores = open_engine_stores,
 ) -> AsyncIterator[RunContext]:
     """The profile's config, registry and stores; with no profile, this process's environment and config."""
     with override_config_path(None if profile is None else str(profile.config_path)):
@@ -89,5 +96,5 @@ async def open_run_context(
     registry = await resolve_registry(profile, config=config, fetch_status=fetch_status)
     falkordb_uri = config.graphiti.falkordb.uri if profile is None else profile.falkordb_uri
     qdrant_url = config.mem0.qdrant_url if profile is None else profile.qdrant_url
-    async with open_engine_stores(falkordb_uri, qdrant_url, config=config) as stores:
+    async with open_stores(falkordb_uri, qdrant_url, config=config) as stores:
         yield RunContext(config, registry, stores)

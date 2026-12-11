@@ -28,3 +28,8 @@ def mem0_payload_text(payload: Mapping[str, Any] | None) -> str | None:
     """The text a Mem0 point was embedded from, or None when its payload has no non-empty string ``data``."""
     data = (payload or {}).get('data')
     return mem0_text(data) if isinstance(data, str) and data else None
+
+
+def graph_record_text(value: Any) -> str | None:
+    """The text a graph vector was embedded from, or None when the stored name or fact is not a non-empty string."""
+    return graph_text(value) if isinstance(value, str) and value else None

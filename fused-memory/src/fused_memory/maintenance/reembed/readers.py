@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import Any
 
 from qdrant_client import AsyncQdrantClient
+from qdrant_client.models import Record
 from shared.project_layout import tasks_db
 
 from fused_memory.backends.graph_access import GraphAccess, paged_ro_query
 from fused_memory.backends.graphiti_client import ReadCompleteness, apply_incompleteness_policy
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import TaskmasterConfig
-from fused_memory.maintenance.reembed.derivation import curator_text, graph_text, mem0_payload_text
+from fused_memory.maintenance.reembed.derivation import (
+    curator_text,
+    graph_record_text,
+    mem0_payload_text,
+)
 from fused_memory.maintenance.reembed.graph_vectors import (
     DEFAULT_PAGING,
     SERVER_TIMEOUT_MS,
@@ -45,15 +50,30 @@ class TaskStoreAbsent(RuntimeError):
 
 
 async def read_mem0_texts(qdrant: AsyncQdrantClient, collection: str) -> list[RecordText]:
-    records: list[RecordText] = []
-    offset: Any = None
+    return [
+        RecordText(str(point.id), mem0_payload_text(point.payload))
+        async for page in _mem0_pages(qdrant, collection)
+        for point in page
+    ]
+
+
+async def count_textless_mem0_points(qdrant: AsyncQdrantClient, collection: str) -> int:
+    """How many points carry no derivable text, counted page by page without keeping any text."""
+    return sum([
+        sum(mem0_payload_text(point.payload) is None for point in page)
+        async for page in _mem0_pages(qdrant, collection)
+    ])
+
+
+async def _mem0_pages(qdrant: AsyncQdrantClient, collection: str) -> AsyncIterator[list[Record]]:
+    offset = None
     while True:
         points, offset = await qdrant.scroll(
             collection, limit=_SCROLL_PAGE, offset=offset, with_payload=['data'], with_vectors=False,
         )
-        records.extend(RecordText(str(point.id), mem0_payload_text(point.payload)) for point in points)
+        yield points
         if offset is None:
-            return records
+            return
 
 
 async def read_curator_texts(project_root: str) -> list[RecordText]:
@@ -87,7 +107,6 @@ async def read_graph_texts(
         noun=f'{prop.name} texts', consequence='they cannot stand for every vector to re-embed',
     )
     return GraphTexts(
-        tuple(RecordText(str(uuid), graph_text(text) if isinstance(text, str) and text else None)
-              for uuid, text in paged.rows),
+        tuple(RecordText(str(uuid), graph_record_text(text)) for uuid, text in paged.rows),
         ReadCompleteness.of(paged),
     )

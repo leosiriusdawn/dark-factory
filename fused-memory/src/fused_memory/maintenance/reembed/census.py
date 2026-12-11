@@ -31,7 +31,7 @@ from fused_memory.maintenance.reembed.graph_vectors import (
     GraphVectorProperty,
 )
 from fused_memory.maintenance.reembed.profiles import ResolvedRegistry
-from fused_memory.maintenance.reembed.readers import read_mem0_texts
+from fused_memory.maintenance.reembed.readers import count_textless_mem0_points
 
 _OP = 'reembed.census'
 
@@ -134,7 +134,7 @@ async def _qdrant_row(qdrant: AsyncQdrantClient, family: ContainerFamily, name: 
 
 async def _mem0_row(qdrant: AsyncQdrantClient, name: str) -> CensusRow:
     row = await _qdrant_row(qdrant, ContainerFamily.QDRANT_MEM0, name)
-    textless = sum(record.text is None for record in await read_mem0_texts(qdrant, name))
+    textless = await count_textless_mem0_points(qdrant, name)
     return CensusRow(row.family, row.container, None, row.widths, row.count, textless=textless)
 
 
