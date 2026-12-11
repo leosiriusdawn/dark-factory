@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import functools
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -21,6 +20,7 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 from _orch_helpers import wait_responsive
+from _poll_responsive import poll_responsive
 from _shadow_coordinator_doubles import (
     INCUMBENTS,
     PROJECT_ID,
@@ -181,11 +181,6 @@ class _LineageSpy:
 
     async def aclose(self) -> None:
         await self._runner.aclose()
-
-
-async def _until(condition: Callable[[], bool]) -> None:
-    while not condition():
-        await asyncio.sleep(0.01)
 
 
 def _base(tmp_path: Path) -> OrchestratorConfig:
@@ -584,8 +579,8 @@ class TestLifetime:
         await wait_responsive(rig.agent.started.wait(), label='the first shadow steward agent to start')
         give_up = rig.file_l0()
         rig.coord.coordinator.notify_steward_l0(rig.l0(give_up, production_mode='fresh_per_l0'))
-        await wait_responsive(
-            _until(lambda: any(cell.escalation_id == give_up.id for cell in rig.cells())),
+        await poll_responsive(
+            lambda: any(cell.escalation_id == give_up.id for cell in rig.cells()),
             label='the give-up cell to open',
         )
 
