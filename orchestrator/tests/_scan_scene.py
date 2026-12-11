@@ -24,22 +24,26 @@ from _merge_lane_fakes import (
     TreeVerdict,
     passes,
 )
-from shared.merge_evidence import Check, CheckKind
+from shared.merge_evidence import Check, CheckKind, Evidence, VerdictFacts
 
 from orchestrator.event_store import EventType
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
-from orchestrator.merge_lane.culprit_scan import CheckStatus
+from orchestrator.merge_lane.culprit_scan import CheckStatus, ScanInput, ScanMember, TreeRun
+from orchestrator.merge_lane.observation import write_merge_observation
+from orchestrator.merge_lane.scan_lane import ScanEnd, merge_scan_data
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_evidence import Leg, UnitOutcome, UnitTier, VerifyUnit, module_leg_name
 
 __all__ = [
     'T',
     'fails_where',
+    'observations',
     'red_on',
     'scan_on',
     'scan_rows',
     'scan_runner',
     'scanning',
+    'seed_scanned_trees',
 ]
 
 #: The failing test of every scene here.
@@ -103,3 +107,30 @@ def scan_rows(scene: RestartScene) -> list[dict[str, Any]]:
     """The data of every ``merge_scan`` row, from every run, oldest first."""
     rows = scene.events('reader').fetch_events_after([EventType.merge_scan], 0, _EVERY_ROW)
     return [row['data'] for row in rows]
+
+
+def observations(scene: RestartScene, task_id: str) -> list[dict[str, Any]]:
+    """The data of every ``merge_observation`` row of a verify *task_id* owned, from every run, oldest first."""
+    rows = scene.events('reader').fetch_events_after([EventType.merge_observation], 0, _EVERY_ROW)
+    return [row['data'] for row in rows if row['task_id'] == task_id]
+
+
+def seed_scanned_trees(scene: RestartScene, *, trees: int, tree_secs: float, verify_secs: float) -> None:
+    """An earlier run's rows: one scan of *trees* trees of *tree_secs* each, and one passed verify of *verify_secs*."""
+    store = scene.events('earlier')
+    check = Check(CheckKind.TEST, None, T)
+    scan = ScanInput(
+        observation_id='earlier-red', root_commit='root', base_commit='root', tip_commit='tip',
+        members=(ScanMember(request_id='earlier-1', tip='t1', own_tree='tree-1'),), checks=(check,), complete=True,
+    )
+    runs = [
+        TreeRun(tree=f'tree-{i}', statuses={}, confirm={}, failure=None, secs=tree_secs, problem=None)
+        for i in range(trees)
+    ]
+    store.emit_checked(EventType.merge_scan, data=merge_scan_data(
+        scan, outcome=ScanEnd.APPLIED, reason=None, runs=runs, verdict=None, waited_secs=None, probe=False,
+    ))
+    passed = VerdictFacts(evidence=Evidence.PASS, no_evidence=None, failing=None, duration_secs=verify_secs, host='local')
+    write_merge_observation(
+        store, task_id='earlier', request_id='earlier-1', merge_commit='m1', tree=None, facts=passed, rule_plan=None,
+    )
