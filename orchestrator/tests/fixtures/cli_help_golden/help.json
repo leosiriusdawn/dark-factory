@@ -313,7 +313,7 @@
         "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set)."
       ],
       [
-        "--shape [implementer|architect|architect-consequence|end-to-end]",
+        "--shape [implementer|architect|architect-consequence|end-to-end|steward]",
         "Cell shape to report.  [default: implementer]"
       ],
       [

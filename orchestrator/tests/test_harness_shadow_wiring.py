@@ -16,6 +16,7 @@ one file here that touches the merge lane.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import pytest_asyncio
 from _run_slot_driver import build_slot_harness
+from escalation.queue import EscalationQueue
 from shared.cost_store import CostStore
 from shared.task_read import TaskFound
 from shared.usage_gate import UsageGate
@@ -393,6 +395,47 @@ class TestSlotWiring:
             await harness._run_slot(_assignment(), _lease(harness))
 
         assert builds.kwargs['shadow_coordinator'] is None
+
+
+@pytest.mark.asyncio
+class TestStewardFactory:
+    """The steward a slot's workflow starts reports its L0s to the run's shadow coordinator."""
+
+    async def _factory(
+        self, harness: Harness, tmp_path: Path,
+    ) -> Callable[..., Any]:
+        harness._escalation_queue = EscalationQueue(tmp_path / 'escalations')
+        builds = _WorkflowBuilds(AsyncMock(return_value=_done()))
+        with builds.patching:
+            await harness._run_slot(_assignment(), _lease(harness))
+        factory = builds.kwargs['steward_factory']
+        assert factory is not None
+        return factory
+
+    async def test_the_steward_reports_to_the_runs_coordinator(
+        self, run_harness, tmp_path, monkeypatch,
+    ):
+        coordinator = _recording_coordinator()
+        _substitute(monkeypatch, coordinator)
+        await _managed(run_harness, 'shadow-eval').start()
+        factory = await self._factory(run_harness, tmp_path)
+
+        steward = factory(tmp_path / 'worktree')
+        await steward.stop()
+
+        coordinator.notify_steward_ended.assert_called_once()
+
+    async def test_without_a_coordinator_the_steward_has_no_shadow_sink(
+        self, tmp_path, monkeypatch,
+    ):
+        harness = build_slot_harness(_config(tmp_path), task_id=_TASK)
+        steward_class = MagicMock()
+        monkeypatch.setattr(harness_mod, 'TaskSteward', steward_class)
+        factory = await self._factory(harness, tmp_path)
+
+        factory(tmp_path / 'worktree')
+
+        assert steward_class.call_args.kwargs['shadow'] is None
 
 
 _LANDED_SHA = 'b' * 40

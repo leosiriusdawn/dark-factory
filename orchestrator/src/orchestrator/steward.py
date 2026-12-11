@@ -50,6 +50,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import uuid
 from collections.abc import MutableMapping, MutableSet
 from dataclasses import dataclass
 from datetime import timedelta
@@ -59,6 +60,7 @@ from typing import TYPE_CHECKING
 from escalation.classify import closed_by_non_sweep_resolver
 from shared.account_reserve import WorkClass, WorkKind
 from shared.cli_invoke import (
+    BUDGET_EXHAUSTED_SUBTYPE,
     invoke_with_cap_retry,
     is_timed_out_with_progress,
 )
@@ -68,7 +70,12 @@ from shared.process_cost import next_resume_prior
 from orchestrator.agents.invocation_scope import invocation_scope
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.roles import STEWARD
-from orchestrator.agents.steward_digest import EarlierAttempts, HandledL0
+from orchestrator.agents.steward_digest import (
+    EarlierAttempts,
+    HandledL0,
+    StewardBriefingChoice,
+    choose_steward_briefing,
+)
 from orchestrator.event_store import EventStore, EventType, cli_resume_failed_data
 from orchestrator.guard_state import PersistentMap, PersistentSet, guard_path
 from orchestrator.routing import RoleDefaults
@@ -77,8 +84,10 @@ from orchestrator.workflow_types import (
     PublishedStewardOutcome,
     StewardBudgetExhausted,
     StewardInterrupted,
+    StewardL0,
     StewardReescalatedL1,
     StewardResolved,
+    StewardShadowSink,
     WorkflowState,
 )
 
@@ -157,6 +166,7 @@ class TaskSteward:
         config_dir: TaskConfigDir | None = None,
         event_store: EventStore | None = None,
         cost_store: CostStore | None = None,
+        shadow: StewardShadowSink | None = None,
     ):
         self.task_id = task_id
         self.task = task
@@ -169,6 +179,9 @@ class TaskSteward:
         self._config_dir = config_dir
         self.event_store = event_store
         self.cost_store = cost_store
+        self._shadow = shadow
+        # One lineage per instance: the steward shadow carries its session across exactly these L0s.
+        self._lineage_id = uuid.uuid4().hex
 
         self._session_id: str | None = None
         self._session_reported_total_usd: float | None = None
@@ -302,39 +315,38 @@ class TaskSteward:
             self._outcome_channel.put_nowait(
                 PublishedStewardOutcome(escalation.id, outcome),
             )
+        self._tell_shadow(
+            lambda sink: sink.notify_steward_concluded(self._lineage_id, escalation.id, outcome),
+        )
 
-    def _carries_session_across_l0s(self) -> bool:
-        """The one membership rule of the ``steward_session_mode`` axis.
+    def _tell_shadow(self, call: Callable[[StewardShadowSink], None]) -> None:
+        """Hand the shadow sink one notification; the shadow never affects production."""
+        if self._shadow is None:
+            return
+        try:
+            call(self._shadow)
+        except Exception:
+            logger.exception(
+                'Steward for task %s: shadow sink raised; production continues', self.task_id,
+            )
 
-        Read at use time, so a hot reload applies from the next handling.
+    def _briefing_choice(self, escalation_id: str) -> StewardBriefingChoice:
+        """How the next session on *escalation_id* starts, per ``choose_steward_briefing``.
+
+        The earlier attempts are read off the per-escalation guard counters, so
+        a ``fresh_per_l0`` re-handle after a timeout kill, a left-pending
+        attempt or an empty output knows it is not the first.  The mode is read
+        at use time, so a hot reload applies from the next handling.
         """
-        return self.config.steward_session_mode == 'resume'
-
-    def _briefing_digest(self) -> tuple[HandledL0, ...]:
-        """The concluded L0s a full briefing carries: ``self._handled`` under ``fresh_per_l0``.
-
-        Under ``resume`` it is ``()`` on every full briefing, including the ones
-        built for a session that holds no history (the first L0, the L0 after an
-        empty-output drop, a fresh retry after a rejected resume). That keeps the
-        resume arm byte-identical to the pre-5819 steward, which is what makes it
-        the shadow-eval comparison arm (task 5820).
-        """
-        return () if self._carries_session_across_l0s() else self._handled
-
-    def _earlier_attempts(self, escalation_id: str) -> EarlierAttempts:
-        """The sessions that already ran on *escalation_id* without concluding it, for a full briefing.
-
-        Read off the per-escalation guard counters under ``fresh_per_l0``, so a
-        re-handle after a timeout kill, a left-pending attempt or an empty
-        output knows it is not the first.  Under ``resume`` it is always empty,
-        for the same byte parity as :meth:`_briefing_digest`.
-        """
-        if self._carries_session_across_l0s():
-            return EarlierAttempts()
-        return EarlierAttempts(
-            timed_out=self._timeout_counts.get(escalation_id, 0),
-            left_pending=self._retry_counts.get(escalation_id, 0),
-            no_output=self._empty_output_counts.get(escalation_id, 0),
+        return choose_steward_briefing(
+            self.config.steward_session_mode,
+            carried_session_id=self._session_id,
+            handled=self._handled,
+            earlier_attempts=EarlierAttempts(
+                timed_out=self._timeout_counts.get(escalation_id, 0),
+                left_pending=self._retry_counts.get(escalation_id, 0),
+                no_output=self._empty_output_counts.get(escalation_id, 0),
+            ),
         )
 
     async def stop(self) -> None:
@@ -345,6 +357,7 @@ class TaskSteward:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._task
             self._task = None
+        self._tell_shadow(lambda sink: sink.notify_steward_ended(self._lineage_id))
         logger.info(
             f'Steward stopped for task {self.task_id} '
             f'(invocations={self.metrics.invocations}, '
@@ -669,14 +682,22 @@ class TaskSteward:
             self._mark_capped(escalation.id)
             return
 
+        self._tell_shadow(lambda sink: sink.notify_steward_l0(StewardL0(
+            lineage_id=self._lineage_id,
+            task_id=self.task_id,
+            task=self.task,
+            escalation=escalation.to_dict(),
+            escalation_id=escalation.id,
+            worktree=self.worktree,
+            production_mode=self.config.steward_session_mode,
+        )))
+
         cwd = self.worktree
 
-        if not self._carries_session_across_l0s():
-            self._drop_session()
-
         # Prompt: initial (full briefing) vs continuation (just the escalation)
-        is_initial = self._session_id is None
-        if is_initial:
+        choice = self._briefing_choice(escalation.id)
+        if choice.initial:
+            self._drop_session()
             pending_dicts = [
                 e.to_dict()
                 for e in self.escalation_queue.get_by_task(
@@ -688,8 +709,8 @@ class TaskSteward:
                 escalation=escalation.to_dict(),
                 pending_escalations=pending_dicts,
                 worktree=self.worktree,
-                handled=self._briefing_digest(),
-                earlier_attempts=self._earlier_attempts(escalation.id),
+                handled=choice.handled,
+                earlier_attempts=choice.earlier_attempts,
             )
         else:
             prompt = await self.briefing.build_steward_continuation_prompt(
@@ -750,6 +771,8 @@ class TaskSteward:
                     'retry_aborted': result.retry_aborted,
                     'cost_basis': result.cost_basis.value,
                     'cost_delta_clamped': result.cost_delta_clamped,
+                    'budget_killed': result.subtype == BUDGET_EXHAUSTED_SUBTYPE,
+                    'resume_fallbacks': result.resume_fallbacks,
                 },
             )
 
@@ -910,13 +933,14 @@ class TaskSteward:
                     self.task_id, status='pending',
                 )
             ]
+            choice = self._briefing_choice(escalation.id)
             return await self.briefing.build_steward_initial_prompt(
                 task=self.task,
                 escalation=live.to_dict(),
                 pending_escalations=pending_dicts,
                 worktree=self.worktree,
-                handled=self._briefing_digest(),
-                earlier_attempts=self._earlier_attempts(escalation.id),
+                handled=choice.handled,
+                earlier_attempts=choice.earlier_attempts,
             )
 
         # Route resolution (task η): resolve model/effort/max_turns through the

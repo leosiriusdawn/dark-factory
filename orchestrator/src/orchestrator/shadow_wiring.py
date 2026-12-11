@@ -6,6 +6,8 @@ coordinator's dependencies to the run it lives in:
 - one runner per shape behind ``ShadowRunnerByShape``: the implementer
   shape, consequence leg 1 (the architect shape), consequence leg 2 and the
   end-to-end shape, all writing results to one store;
+- the steward shape's lineage runner, bound only when the run has an
+  escalation queue, with the steward deps the coordinator drives it through;
 - the scheduler's live task read;
 - the harness's own usage gate, borrowed so a cell waits out a cap exactly as
   production does;
@@ -14,7 +16,7 @@ coordinator's dependencies to the run it lives in:
 - the isolation probe, the host pressure sample and the escalation queue.
 
 Imports point downward only; nothing here imports the harness.
-Design: ``plans/live-shadow-eval-prd.md`` (tasks 5388, 5390 and 5391).
+Design: ``plans/live-shadow-eval-prd.md`` (tasks 5388, 5390, 5391 and 5820).
 """
 
 from __future__ import annotations
@@ -31,9 +33,12 @@ from typing import TYPE_CHECKING, Protocol
 
 from escalation.categories import EscalationCategory
 from shared.psi import read_psi_sample
+from shared.task_metadata import RoutingState
 from shared.task_read import TaskRead
 
+from orchestrator.agents.roles import STEWARD
 from orchestrator.artifacts import TaskArtifacts
+from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.results import ResultStore
 from orchestrator.evals.shadow_architect_runner import ArchitectShadowRunner
 from orchestrator.evals.shadow_cell import ShapeNotWired
@@ -43,6 +48,9 @@ from orchestrator.evals.shadow_runner import (
     EndToEndShadowRunner,
     ImplementerShadowRunner,
 )
+from orchestrator.evals.snapshots import read_worktree_head
+from orchestrator.evals.steward_shadow_runner import StewardShadowRunner
+from orchestrator.routing import RoleDefaults, RouteInputs, RoutingDecision, resolve_route
 from orchestrator.sentinel_l1 import SentinelL1, file_sentinel_l1
 from orchestrator.shadow_eval import (
     CellRequest,
@@ -50,9 +58,12 @@ from orchestrator.shadow_eval import (
     ShadowCoordinator,
     ShadowCoordinatorDeps,
     ShadowRunner,
+    StewardShapeDeps,
     StormTrip,
 )
+from orchestrator.shadow_steward import steward_arm_config
 from orchestrator.shadow_types import ShadowShape
+from orchestrator.steward_session_mode import STEWARD_SESSION_MODES
 
 if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
@@ -74,6 +85,7 @@ __all__ = [
     'build_shadow_coordinator',
     'incumbent_names',
     'production_plan_reader',
+    'steward_shape_deps',
     'storm_escalator',
 ]
 
@@ -112,16 +124,90 @@ class ShadowRunnerByShape:
         await self._for(request).release(request, worktree)
 
 
-def _shape_runners(config: OrchestratorConfig, usage_gate: UsageGate | None) -> ShadowRunnerByShape:
+def _shape_runners(
+    config: OrchestratorConfig, usage_gate: UsageGate | None, steward: _StewardWiring | None,
+) -> ShadowRunnerByShape:
     results = ResultStore(Path(config.project_root) / SHADOW_RESULTS_DIR)
-    return ShadowRunnerByShape({
+    runners: dict[ShadowShape, ShadowRunner] = {
         ShadowShape.IMPLEMENTER: ImplementerShadowRunner(config, usage_gate=usage_gate, results=results),
         ShadowShape.ARCHITECT: ArchitectShadowRunner(config, usage_gate=usage_gate, results=results),
         ShadowShape.ARCHITECT_CONSEQUENCE: ConsequenceShadowRunner(
             config, usage_gate=usage_gate, results=results,
         ),
         ShadowShape.END_TO_END: EndToEndShadowRunner(config, usage_gate=usage_gate, results=results),
-    })
+    }
+    if steward is not None:
+        runners[ShadowShape.STEWARD] = steward.runner
+    return ShadowRunnerByShape(runners)
+
+
+@dataclass(frozen=True)
+class _StewardWiring:
+    """The steward runner as the by-shape runner holds it, and the deps holding the same instance."""
+
+    runner: StewardShadowRunner
+    deps: StewardShapeDeps
+
+
+def _steward_wiring(
+    config: OrchestratorConfig,
+    escalation_queue: EscalationQueue | None,
+    usage_gate: UsageGate | None,
+) -> _StewardWiring | None:
+    if escalation_queue is None:
+        logger.info('shadow eval: no escalation queue this run, so the steward shape is not wired')
+        return None
+    runner = StewardShadowRunner(
+        config,
+        usage_gate=usage_gate,
+        results_dir=Path(config.project_root) / SHADOW_RESULTS_DIR / 'steward',
+    )
+    return _StewardWiring(runner, StewardShapeDeps(
+        runner=runner,
+        read_head=read_worktree_head,
+        read_escalation=escalation_queue.get,
+        arm_config=functools.partial(_steward_arm_config, config),
+    ))
+
+
+def steward_shape_deps(
+    config: OrchestratorConfig,
+    *,
+    escalation_queue: EscalationQueue | None,
+    usage_gate: UsageGate | None,
+) -> StewardShapeDeps | None:
+    """The steward shape's effect boundaries, or None (logged) when the run has no escalation queue.
+
+    A steward cell settles on production's escalation record, so without the
+    queue there is nothing to pair against and the shape stays unwired.
+    """
+    wiring = _steward_wiring(config, escalation_queue, usage_gate)
+    return None if wiring is None else wiring.deps
+
+
+def _steward_arm_config(config: OrchestratorConfig, arm: str, task: Mapping) -> EvalConfig | None:
+    """The candidate *arm* runs as for *task*: production's steward route, named by the arm."""
+    for mode in STEWARD_SESSION_MODES:
+        if mode == arm:
+            decision = _steward_route(config, task)
+            return steward_arm_config(mode, model=decision.model, effort=decision.effort)
+    return None
+
+
+def _steward_route(config: OrchestratorConfig, task: Mapping) -> RoutingDecision:
+    """The route production's steward resolves for *task*, before its ceiling-spend check."""
+    metadata: Mapping = task.get('metadata') or {}
+    return resolve_route(RouteInputs(
+        role_name=STEWARD.name,
+        task_id=str(task.get('id', '')),
+        task_metadata=metadata,
+        plan_shape=None,
+        routing_tier=RoutingState.from_metadata(dict(metadata)).routing_tier,
+        dispatch_count=int(metadata.get('dispatch_count') or 0),
+        role_defaults=RoleDefaults(
+            STEWARD.default_model, 'high', STEWARD.default_budget, STEWARD.default_max_turns,
+        ),
+    ), config)
 
 
 def incumbent_names(config: OrchestratorConfig) -> dict[ShadowShape, str]:
@@ -202,11 +288,12 @@ def build_shadow_coordinator(
         logger.warning('shadow eval: no coordinator this run, missing %s', missing)
         return None
     project_id = config.fused_memory.project_id
+    steward = _steward_wiring(config, escalation_queue, usage_gate)
     deps = ShadowCoordinatorDeps(
         store=run_store,
         events=event_store,
         costs=cost_store,
-        runner=_shape_runners(config, usage_gate),
+        runner=_shape_runners(config, usage_gate, steward),
         escalate=storm_escalator(escalation_queue, project_id),
         clock=_utc_now,
         isolation=functools.partial(shadow_isolation_available, config),
@@ -214,6 +301,7 @@ def build_shadow_coordinator(
         psi_config=config.psi_admission,
         read_task=scheduler.read_task,
         read_production_plan=production_plan_reader(git_ops),
+        steward=None if steward is None else steward.deps,
     )
     try:
         return ShadowCoordinator(

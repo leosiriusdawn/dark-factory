@@ -5,7 +5,8 @@ like ``_merge_queue_doubles`` -- ``orchestrator/tests/`` has no ``__init__.py``.
 
 Only the coordinator's effect boundaries are faked: the runner, the clock, the
 escalation sink, the host sample, the isolation probe, the live task read and
-the production plan read.
+the production plan read. A steward test passes its own runner (the real
+``StewardShadowRunner``) and the steward shape's deps bundle.
 The stores are real, on one tmp ``runs.db``, so a test observes the rows and
 events production would.
 """
@@ -16,7 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from shared.cost_store import CostStore
 from shared.psi import PsiSample
@@ -39,9 +40,13 @@ from orchestrator.shadow_eval import (
     RunEnd,
     ShadowCoordinator,
     ShadowCoordinatorDeps,
+    ShadowRunner,
     StormTrip,
 )
 from orchestrator.shadow_types import ShadowShape
+
+if TYPE_CHECKING:
+    from orchestrator.shadow_eval import StewardShapeDeps
 
 PROJECT_ID = 'dark_factory'
 RUN_ID = 'run-shadow-live'
@@ -278,7 +283,7 @@ class CoordinatorRig:
     store: RunStore
     events: EventStore
     costs: CostStore
-    runner: FakeRunner
+    runner: Any
     clock: FakeClock
     escalator: RecordingEscalator
     candidates: dict[str, EvalConfig]
@@ -311,7 +316,7 @@ def build_coordinator(
     config: ShadowEvalConfig | None = None,
     candidates: dict[str, EvalConfig] | None = None,
     resolve_candidate: Callable[[str], EvalConfig | None] | None = None,
-    runner: FakeRunner | None = None,
+    runner: ShadowRunner | None = None,
     clock: FakeClock | None = None,
     escalator: RecordingEscalator | None = None,
     store: RunStore | None = None,
@@ -320,6 +325,7 @@ def build_coordinator(
     isolation_probe: Callable[[], bool] | None = None,
     reader: FakeTaskReader | None = None,
     plan_reader: FakePlanReader | None = None,
+    steward: StewardShapeDeps | None = None,
 ) -> CoordinatorRig:
     db_path = tmp_path / 'runs.db'
     config = config or shadow_config()
@@ -346,6 +352,7 @@ def build_coordinator(
         resolve_candidate=resolve_candidate or candidates.get,
         read_task=reader,
         read_production_plan=plan_reader,
+        steward=steward,
     )
     coordinator = ShadowCoordinator(
         config, deps, project_id=PROJECT_ID, run_id=run_id, incumbents=INCUMBENTS,

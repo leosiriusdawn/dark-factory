@@ -34,6 +34,7 @@ __all__ = [
     'UnsupportedShapeError',
     'read_shadow_report',
     'render_text',
+    'underpowered_wording',
 ]
 
 UNMEASURED_KIND = 'unmeasured'
@@ -539,9 +540,16 @@ def _preamble(report: ShadowReport) -> str:
     return '\n'.join((
         f'shadow-eval report: project {report.project_id}, shape {report.shape.value}',
         f'runs.db: {report.db_path}',
-        f'n_min {report.n_min}: a line with fewer pairs is UNDERPOWERED '
-        f'(provisional, PRD open question 2; not a power calculation)',
+        underpowered_wording(report.n_min),
     ))
+
+
+def underpowered_wording(n_min: int) -> str:
+    """How every shadow report words its UNDERPOWERED threshold."""
+    return (
+        f'n_min {n_min}: a line with fewer pairs is UNDERPOWERED '
+        f'(provisional, PRD open question 2; not a power calculation)'
+    )
 
 
 def _row_cells(line: ReportLine) -> tuple[str, ...]:

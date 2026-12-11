@@ -1,10 +1,13 @@
 """Seeds a real project for the shadow-report tests, and reads the rendered table back.
 
-One home for what ``test_shadow_report.py`` and ``test_eval_shadow_cli.py``
-share: the seeded cells, their result JSONs and production spend, and the C5
-table's contracted columns with a parser for the rendered rows. Everything is
-written through the public ``RunStore``, ``ResultStore`` and ``CostStore``
-APIs, so a seeded store is one the production writers could have produced. A
+One home for what ``test_shadow_report.py``, ``test_steward_shadow_report.py``
+and ``test_eval_shadow_cli.py`` share: the seeded cells, their result JSONs and
+production spend, and the C5 table's contracted columns with a parser for the
+rendered rows. Steward cells carry a written ``StewardCellResult``, and
+production's steward handlings are ``invocation_end`` events. Everything is
+written through the public ``RunStore``, ``ResultStore``, ``CostStore`` and
+``EventStore`` APIs and ``write_steward_result``, so a seeded store is one the
+production writers could have produced. A
 module rather than ``conftest.py`` for the reason ``_briefing_helpers.py``
 gives.
 """
@@ -25,13 +28,16 @@ from shared.project_layout import runs_db
 
 from orchestrator.evals.metrics import EvalMetrics
 from orchestrator.evals.results import EvalResult, ResultStore
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.run_store import RunStore, ShadowCell
+from orchestrator.shadow_steward import StewardCellResult, write_steward_result
 from orchestrator.shadow_types import (
     CostBasis,
     PlanSource,
     ReferenceKind,
     ShadowCellState,
     ShadowShape,
+    StewardAction,
 )
 
 PROJECT_ID = 'demo'
@@ -262,3 +268,92 @@ def table_rows(text: str) -> list[dict[str, str]]:
 def table_row(text: str, candidate: str) -> dict[str, str]:
     [row] = [row for row in table_rows(text) if row['candidate'] == candidate]
     return row
+
+
+STEWARD_ARM = 'resume'
+STEWARD_INCUMBENT = 'fresh_per_l0'
+
+
+def seed_steward_cell(
+    project: SeededProject,
+    *,
+    result: Mapping[str, Any] | None = None,
+    write_result: bool = True,
+    **overrides: Any,
+) -> ShadowCell:
+    """A steward cell; a settled one has its StewardCellResult written first, so the row points at it.
+
+    *result* overrides the written result's fields; its ``cost_usd`` defaults
+    to the row's.
+    """
+    serial = next(_ids)
+    fields: dict[str, Any] = {
+        'shape': ShadowShape.STEWARD,
+        'candidate': STEWARD_ARM,
+        'incumbent': STEWARD_INCUMBENT,
+        'configured_model': 'opus',
+        'escalation_id': f'esc-{serial:04d}-1',
+    }
+    if overrides.get('state', ShadowCellState.SETTLED) is ShadowCellState.SETTLED:
+        fields['reference_kind'] = ReferenceKind.L0_RESOLVED
+    fields.update(overrides)
+    cell = build_cell(**fields)
+    if cell.state is not ShadowCellState.SETTLED or not write_result:
+        project.store.insert_shadow_cell(cell)
+        return cell
+    path = project.results_dir / 'steward' / f'{cell.cell_id}.json'
+    write_steward_result(path, _steward_result(cell, result or {}))
+    seeded = replace(cell, result_path=path)
+    project.store.insert_shadow_cell(seeded)
+    return seeded
+
+
+def _steward_result(cell: ShadowCell, overrides: Mapping[str, Any]) -> StewardCellResult:
+    assert cell.escalation_id is not None
+    fields: dict[str, Any] = {
+        'escalation_id': cell.escalation_id,
+        'arm': cell.candidate,
+        'production_mode': cell.incumbent,
+        'cost_usd': cell.cost_usd,
+        'turns': 10,
+        'duration_ms': 60_000,
+        'budget_killed': False,
+        'fresh_fallbacks': 0,
+        'resumed_session': False,
+        'action': StewardAction.RESOLVE,
+        'calls': (),
+        'committed': False,
+        'verify_passed': None,
+        'served_model': 'claude-opus',
+    }
+    fields.update(overrides)
+    return StewardCellResult(**fields)
+
+
+def seed_production_steward_handling(
+    db_path: Path,
+    cell: ShadowCell,
+    *,
+    cost_usd: float,
+    duration_ms: int = 60_000,
+    turns: int = 10,
+    budget_killed: bool = False,
+    resume_fallbacks: int = 0,
+    escalation_id: str | None = None,
+    role: str = 'steward',
+) -> None:
+    """One production steward handling of *cell*'s L0, as ``TaskSteward`` records its invocation_end."""
+    EventStore(db_path, 'run-production').emit(
+        EventType.invocation_end,
+        task_id=cell.task_id,
+        phase='escalated',
+        role=role,
+        cost_usd=cost_usd,
+        duration_ms=duration_ms,
+        data={
+            'turns': turns,
+            'escalation_id': escalation_id or cell.escalation_id,
+            'budget_killed': budget_killed,
+            'resume_fallbacks': resume_fallbacks,
+        },
+    )

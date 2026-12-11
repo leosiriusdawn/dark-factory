@@ -26,6 +26,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Protocol
 
+from escalation.models import Escalation
 from shared.cost_store import CostStore
 from shared.psi import PsiSample
 from shared.task_read import TaskAbsent, TaskFound, TaskRead, TaskReadFailed
@@ -45,14 +46,28 @@ from orchestrator.run_store import (
     ShadowStormRecord,
 )
 from orchestrator.shadow_scoring import ShadowReference, consequence_leg_warranted
+from orchestrator.shadow_steward import (
+    ProductionL0Record,
+    StewardCellResult,
+    StewardConclusions,
+    production_reference,
+)
 from orchestrator.shadow_types import (
     CostBasis,
     PlanSource,
+    ReferenceKind,
     ShadowCellState,
     ShadowShape,
     ShadowStormCause,
+    ShadowSubject,
 )
-from orchestrator.workflow_types import STATE_TO_STATUS, WorkflowState
+from orchestrator.steward_session_mode import other_session_mode
+from orchestrator.workflow_types import (
+    STATE_TO_STATUS,
+    StewardL0,
+    StewardOutcome,
+    WorkflowState,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +96,8 @@ __all__ = [
     'ShadowRunner',
     'StormFacts',
     'StormState',
+    'StewardLineages',
+    'StewardShapeDeps',
     'StormTrip',
     'budget_exhausted',
     'candidate_has_credentials',
@@ -227,6 +244,7 @@ _ADMITTED_ROLES: Mapping[ShadowShape, frozenset[RoleUnderTest]] = MappingProxyTy
     ShadowShape.ARCHITECT: frozenset({RoleUnderTest.ARCHITECT}),
     ShadowShape.ARCHITECT_CONSEQUENCE: frozenset({RoleUnderTest.ARCHITECT}),
     ShadowShape.END_TO_END: frozenset({RoleUnderTest.IMPLEMENTER, RoleUnderTest.ARCHITECT}),
+    ShadowShape.STEWARD: frozenset({RoleUnderTest.STEWARD}),
 })
 
 
@@ -565,8 +583,10 @@ def runner_raised_reason(exc: BaseException) -> str:
 class CellRunOutcome:
     """What a runner reports when a cell's run ends; a completed run has its result.
 
-    ``served_model`` is the model string the provider (or harness) reported for
-    the role under test, ``None`` when the run could not observe it.
+    A completed run carries exactly one measurement: ``metrics`` for a phase
+    cell, ``steward`` for a steward cell. ``served_model`` is the model string
+    the provider (or harness) reported for the role under test, ``None`` when
+    the run could not observe it.
     """
 
     end: RunEnd
@@ -576,12 +596,18 @@ class CellRunOutcome:
     cost_credits: float = 0.0
     plan: dict | None = None
     served_model: str | None = None
+    steward: StewardCellResult | None = None
 
     def __post_init__(self) -> None:
-        if self.end is RunEnd.COMPLETED and (self.metrics is None or self.result_path is None):
+        if self.end is not RunEnd.COMPLETED:
+            return
+        measurements = (self.metrics is not None) + (self.steward is not None)
+        if measurements != 1 or self.result_path is None:
             raise ValueError(
-                f'CellRunOutcome: a completed run carries its metrics and result_path '
-                f'(got metrics={self.metrics!r}, result_path={self.result_path!r})'
+                f'CellRunOutcome: a completed run carries its metrics (or, for a steward cell, '
+                f'its steward result instead) and result_path '
+                f'(got metrics={self.metrics!r}, steward={self.steward!r}, '
+                f'result_path={self.result_path!r})'
             )
 
 
@@ -592,13 +618,23 @@ class CellRequest:
     ``task`` is the production task record the cell shadows. ``plan`` is the
     plan the cell executes: production's plan as it stood at the PLAN ->
     EXECUTE edge for an implementer cell, the candidate's plan for a
-    consequence leg 2, and ``None`` otherwise.
+    consequence leg 2, and ``None`` otherwise. ``steward`` is the L0 a steward
+    cell shadows.
     """
 
     cell: ShadowCell
     task: dict
     candidate: EvalConfig
     plan: dict | None = None
+    steward: StewardL0 | None = None
+
+    def __post_init__(self) -> None:
+        shadows_l0 = self.cell.shape.subject is ShadowSubject.L0
+        if shadows_l0 is (self.steward is None):
+            raise ValueError(
+                f'CellRequest: a cell carries its L0 iff its shape shadows one '
+                f'(cell {self.cell.cell_id} is {self.cell.shape.value!r}, steward={self.steward!r})'
+            )
 
 
 class ShadowRunner(Protocol):
@@ -726,6 +762,7 @@ class ExpireSweep:
 # --------------------------------------------------------------------------- #
 
 _HELD_STATES = frozenset(state for state in ShadowCellState if state.held_by_run)
+_LIVE_L0_STATES = _HELD_STATES | {ShadowCellState.AWAITING_REFERENCE}
 
 # The runs a failure streak reads. A cap-excluded run says nothing about the
 # candidate, so it neither extends a streak nor breaks one.
@@ -758,6 +795,11 @@ def _task_id_of(task: Mapping[str, Any]) -> str:
     return task_id
 
 
+def _phase_cells(cells: Sequence[ShadowCell]) -> list[ShadowCell]:
+    """The cells a landing settles: those shadowing a phase, never an L0."""
+    return [cell for cell in cells if cell.shape.subject is ShadowSubject.PHASE]
+
+
 def _base_sha_of(task: Mapping[str, Any]) -> str | None:
     sha = (task.get('metadata') or {}).get('branch_base_sha')
     return sha.strip() if isinstance(sha, str) and sha.strip() else None
@@ -772,6 +814,49 @@ class _StormSnapshot:
     run_ends_newest_first: tuple[ShadowCell, ...]
 
 
+class StewardLineages(Protocol):
+    """The steward runner's lineage lifecycle, which the coordinator drives beyond ShadowRunner."""
+
+    async def end_lineage(self, lineage_id: str) -> None: ...
+
+    async def reclaim_orphans(self) -> None: ...
+
+    async def aclose(self) -> None: ...
+
+
+@dataclass(frozen=True)
+class StewardShapeDeps:
+    """The steward shape's effect boundaries.
+
+    ``read_head`` reads production's worktree HEAD, a steward cell's base.
+    ``read_escalation`` reads production's escalation record, whose status and
+    level a settle reads. ``arm_config`` is the candidate a session-mode arm runs as
+    for a task. ``runner`` is the steward cell runner, narrowed to its lineage
+    lifecycle: its cells still run through ``ShadowCoordinatorDeps.runner``.
+    """
+
+    runner: StewardLineages
+    read_head: Callable[[Path], Awaitable[str | None]]
+    read_escalation: Callable[[str], Escalation | None]
+    arm_config: Callable[[str, Mapping], EvalConfig | None]
+
+
+@dataclass(frozen=True)
+class _OpenSpec:
+    """One cell to open: what it shadows, what it runs, and what it is compared against."""
+
+    task: dict
+    task_id: str
+    shape: ShadowShape
+    candidate: EvalConfig
+    base_sha: str | None
+    incumbent: str
+    escalation_id: str | None = None
+    parent_cell_id: str | None = None
+    plan: dict | None = None
+    steward: StewardL0 | None = None
+
+
 @dataclass(frozen=True)
 class ShadowCoordinatorDeps:
     """Every effect boundary of the coordinator.
@@ -781,7 +866,8 @@ class ShadowCoordinatorDeps:
     task record a transition opens cells from and a settle reads a
     cancellation from. Nor has ``read_production_plan``, production's plan
     read at the edge an implementer cell opens on: a default would claim a
-    plan source nobody wired.
+    plan source nobody wired. ``steward`` is ``None`` where no steward shape is
+    wired, and every steward trigger then skips as ``shape_disabled``.
     """
 
     store: RunStore
@@ -796,6 +882,7 @@ class ShadowCoordinatorDeps:
     read_task: Callable[[str], Awaitable[TaskRead]]
     read_production_plan: Callable[[str], dict | None]
     resolve_candidate: Callable[[str], EvalConfig | None] = get_config_by_name
+    steward: StewardShapeDeps | None = None
 
 
 class ShadowCoordinator:
@@ -814,7 +901,11 @@ class ShadowCoordinator:
         run_id: str,
         incumbents: Mapping[ShadowShape, str],
     ) -> None:
-        missing = [shape.value for shape in ShadowShape if shape not in incumbents]
+        missing = [
+            shape.value
+            for shape in ShadowShape
+            if shape.subject is ShadowSubject.PHASE and shape not in incumbents
+        ]
         if missing:
             raise ValueError(f'ShadowCoordinator: no incumbent named for shape(s) {missing}')
         repo_of_project(project_id)
@@ -830,6 +921,7 @@ class ShadowCoordinator:
         self._storm_lock = asyncio.Lock()
         self._storm = _UNPAUSED
         self._cost_unreadable_streak = 0
+        self._conclusions = StewardConclusions()
 
     # -- notify: the synchronous callers' doors ------------------------------
 
@@ -871,6 +963,26 @@ class ShadowCoordinator:
     def notify_merge_finalized(self, payload: Mapping[str, Any]) -> None:
         """The merge lane's hook for every settled request. Returns at once; never raises."""
         self._spawn_trigger('shadow-merge-finalized', lambda: self.on_merge_finalized(payload))
+
+    def notify_steward_l0(self, l0: StewardL0) -> None:
+        """Production's steward is handing *l0* to its agent: pair it. Returns at once; never raises."""
+        self._spawn_trigger(f'shadow-steward-l0-{l0.escalation_id}', lambda: self._on_steward_l0(l0))
+
+    def notify_steward_concluded(
+        self, lineage_id: str, escalation_id: str, outcome: StewardOutcome,
+    ) -> None:
+        """Production's steward concluded an L0: stash it, then settle its cell. Returns at once; never raises."""
+        self._conclusions.record(lineage_id, escalation_id, outcome)
+        self._spawn_trigger(
+            f'shadow-steward-concluded-{escalation_id}',
+            lambda: self._on_steward_concluded(escalation_id),
+        )
+
+    def notify_steward_ended(self, lineage_id: str) -> None:
+        """Production's steward instance stopped: end its lineage. Returns at once; never raises."""
+        self._spawn_trigger(
+            f'shadow-steward-ended-{lineage_id}', lambda: self._on_steward_ended(lineage_id),
+        )
 
     def _spawn_trigger(self, name: str, work: Callable[[], Awaitable[object]]) -> None:
         """Start *work* as a trigger task the coordinator owns; none once closing."""
@@ -936,13 +1048,160 @@ class ShadowCoordinator:
             logger.warning('shadow coordinator: reading task %s failed: %s', task_id, read.reason)
         return read
 
+    # -- the steward shape ---------------------------------------------------
+
+    async def _on_steward_l0(self, l0: StewardL0) -> None:
+        """Open the other session-mode arm's cell for *l0*, based on production's HEAD now.
+
+        The HEAD read is the trigger's first await, so the base is as close as
+        it can be to the tree production's agent is handed.
+        """
+        shape, steward = ShadowShape.STEWARD, self._deps.steward
+        arm = other_session_mode(l0.production_mode)
+        if steward is None or self._config_refuses(shape, arm):
+            await self._emit_skip(l0.task_id, shape, arm, ShadowSkipReason.SHAPE_DISABLED)
+            return
+        base_sha = await self._read_production_head(steward, l0)
+        candidate = await self._resolve(
+            l0.task_id, shape, arm, resolver=lambda name: steward.arm_config(name, l0.task),
+        )
+        if candidate is None:
+            return
+        if not shape_admits(shape, candidate.role):
+            self._log_unadmitted(shape, candidate)
+            return
+        await self._open_cell(_OpenSpec(
+            task=dict(l0.task),
+            task_id=l0.task_id,
+            shape=shape,
+            candidate=candidate,
+            base_sha=base_sha,
+            incumbent=l0.production_mode,
+            escalation_id=l0.escalation_id,
+            steward=l0,
+        ))
+
+    @staticmethod
+    async def _read_production_head(steward: StewardShapeDeps, l0: StewardL0) -> str | None:
+        try:
+            return await steward.read_head(l0.worktree)
+        except Exception:
+            logger.warning(
+                'shadow coordinator: reading HEAD of %s for L0 %s failed',
+                l0.worktree, l0.escalation_id, exc_info=True,
+            )
+            return None
+
+    async def _on_steward_concluded(self, escalation_id: str) -> None:
+        """Settle the L0's cell if it awaits a reference already.
+
+        A cell still running reads the stash when its run ends, through the
+        same settle path.
+        """
+        awaiting = await asyncio.to_thread(
+            self._deps.store.find_shadow_cells,
+            self._query(
+                escalation_id=escalation_id,
+                states=frozenset({ShadowCellState.AWAITING_REFERENCE}),
+            ),
+        )
+        if await self._settle_l0_cells(awaiting):
+            await self._evaluate_storm()
+
+    async def _on_steward_ended(self, lineage_id: str) -> None:
+        try:
+            live = await asyncio.to_thread(
+                self._deps.store.find_shadow_cells,
+                self._query(shape=ShadowShape.STEWARD, states=_LIVE_L0_STATES),
+            )
+        except Exception:
+            logger.warning(
+                'shadow coordinator: reading live steward cells for lineage %s failed; '
+                'its stashed conclusions stay', lineage_id, exc_info=True,
+            )
+        else:
+            self._conclusions.forget(
+                lineage_id, keep=frozenset(cell.escalation_id for cell in live if cell.escalation_id),
+            )
+        steward = self._deps.steward
+        if steward is not None:
+            await steward.runner.end_lineage(lineage_id)
+
+    async def _production_record(self, escalation_id: str) -> ProductionL0Record | None:
+        """Production's record of the L0, or ``None`` when it cannot be read."""
+        steward = self._deps.steward
+        if steward is None:
+            return None
+        try:
+            record = await asyncio.to_thread(steward.read_escalation, escalation_id)
+        except Exception:
+            logger.warning(
+                'shadow coordinator: reading escalation %s failed', escalation_id, exc_info=True,
+            )
+            return None
+        return None if record is None else ProductionL0Record.of(record)
+
+    async def _settle_l0_cells(self, cells: Sequence[ShadowCell]) -> list[str]:
+        """The one settle path of L0 cells: a stashed conclusion first, else production's record.
+
+        Never raises; an unsettled cell stays awaiting for a later settle or expire.
+        """
+        settled: list[str] = []
+        try:
+            for cell in cells:
+                kind = await self._l0_reference(cell)
+                if kind is not None and await self._settle(cell, ShadowReference(kind)):
+                    self._discard_conclusion(cell)
+                    settled.append(cell.cell_id)
+        except Exception:
+            logger.warning(
+                'shadow coordinator: settling steward cells failed; a later settle or expire '
+                'still owns them', exc_info=True,
+            )
+        return settled
+
+    async def _l0_reference(self, cell: ShadowCell) -> ReferenceKind | None:
+        """Production's record first, the stash second: a dismissal and its outcome publish together."""
+        assert cell.escalation_id is not None  # an L0 cell carries its escalation (ShadowCell)
+        record = await self._production_record(cell.escalation_id)
+        return production_reference(self._conclusions.outcome_of(cell.escalation_id), record)
+
+    def _discard_conclusion(self, cell: ShadowCell) -> None:
+        if cell.escalation_id is not None:
+            self._conclusions.discard(cell.escalation_id)
+
     # -- open ---------------------------------------------------------------
 
     async def should_open(
         self, task: dict, shape: ShadowShape, candidate: EvalConfig,
     ) -> OpenDecision:
         """Whether a cell for this triple would open now; writes nothing."""
-        return decide_open(await asyncio.to_thread(self._open_inputs, task, shape, candidate))
+        return decide_open(
+            await asyncio.to_thread(self._open_inputs, self._phase_spec(task, shape, candidate)),
+        )
+
+    def _phase_spec(
+        self,
+        task: dict,
+        shape: ShadowShape,
+        candidate: EvalConfig,
+        *,
+        parent_cell_id: str | None = None,
+        plan: dict | None = None,
+    ) -> _OpenSpec:
+        """A phase cell: based where production's branch was, against the shape's static incumbent."""
+        if shape.subject is not ShadowSubject.PHASE:
+            raise ValueError(f'shadow coordinator: {shape.value!r} cells do not shadow a phase')
+        return _OpenSpec(
+            task=task,
+            task_id=_task_id_of(task),
+            shape=shape,
+            candidate=candidate,
+            base_sha=_base_sha_of(task),
+            incumbent=self._incumbents[shape],
+            parent_cell_id=parent_cell_id,
+            plan=plan,
+        )
 
     async def on_phase(
         self,
@@ -1004,7 +1263,7 @@ class ShadowCoordinator:
             if not shape_admits(shape, candidate.role):
                 self._log_unadmitted(shape, candidate)
                 return None
-            return await self._open_cell(task, shape, candidate, plan=plan)
+            return await self._open_cell(self._phase_spec(task, shape, candidate, plan=plan))
         except Exception:
             logger.exception(
                 'shadow coordinator: opening %s/%s for task %s failed', shape.value, name, task_id,
@@ -1025,14 +1284,20 @@ class ShadowCoordinator:
             candidate.name, candidate.role.value, shape.value,
         )
 
-    async def _resolve(self, task_id: str, shape: ShadowShape, name: str) -> EvalConfig | None:
+    async def _resolve(
+        self,
+        task_id: str,
+        shape: ShadowShape,
+        name: str,
+        resolver: Callable[[str], EvalConfig | None] | None = None,
+    ) -> EvalConfig | None:
         """The named candidate, or ``None`` after an ``unknown_candidate`` skip.
 
         A raising resolver is logged at ERROR and its exception class rides on
         the skip, so a broken resolver is told apart from a misnamed candidate.
         """
         try:
-            candidate = self._deps.resolve_candidate(name)
+            candidate = (resolver or self._deps.resolve_candidate)(name)
         except Exception as exc:
             logger.exception('shadow coordinator: resolving candidate %r raised', name)
             await self._emit_skip(
@@ -1044,15 +1309,7 @@ class ShadowCoordinator:
             await self._emit_skip(task_id, shape, name, ShadowSkipReason.UNKNOWN_CANDIDATE)
         return candidate
 
-    async def _open_cell(
-        self,
-        task: dict,
-        shape: ShadowShape,
-        candidate: EvalConfig,
-        *,
-        parent_cell_id: str | None = None,
-        plan: dict | None = None,
-    ) -> str | None:
+    async def _open_cell(self, spec: _OpenSpec) -> str | None:
         """Decide, then insert, announce and drive the cell; the one open path.
 
         The snapshot and the insert share one lock, so a concurrent opener
@@ -1063,20 +1320,19 @@ class ShadowCoordinator:
         the coordinator is closing. A shape the config refuses is skipped
         before the snapshot's store, host and isolation reads.
         """
+        shape, candidate = spec.shape, spec.candidate
         if self._config_refuses(shape, candidate.name):
             await self._emit_skip(
-                _task_id_of(task), shape, candidate.name, ShadowSkipReason.SHAPE_DISABLED,
+                spec.task_id, shape, candidate.name, ShadowSkipReason.SHAPE_DISABLED,
             )
             return None
         async with self._open_lock:
-            inputs = await asyncio.to_thread(
-                self._open_inputs, task, shape, candidate, parent_cell_id,
-            )
+            inputs = await asyncio.to_thread(self._open_inputs, spec)
             decision = decide_open(inputs)
             if decision.reason is not None:
                 await self._emit_skip(inputs.task_id, shape, candidate.name, decision.reason)
                 return None
-            cell = self._sampled_cell(inputs, candidate)
+            cell = self._sampled_cell(inputs, spec)
             try:
                 await asyncio.to_thread(self._deps.store.insert_shadow_cell, cell)
             except sqlite3.IntegrityError:
@@ -1087,7 +1343,9 @@ class ShadowCoordinator:
         try:
             await self._emit(EventType.shadow_cell_opened, cell, host=decision.host.value)
         finally:
-            self._spawn(CellRequest(cell=cell, task=task, candidate=candidate, plan=plan))
+            self._spawn(CellRequest(
+                cell=cell, task=spec.task, candidate=candidate, plan=spec.plan, steward=spec.steward,
+            ))
         return cell.cell_id
 
     def _config_refuses(self, shape: ShadowShape, candidate: str) -> bool:
@@ -1099,32 +1357,27 @@ class ShadowCoordinator:
             end_to_end_candidates=frozenset(config.end_to_end_candidates),
         )
 
-    def _open_inputs(
-        self,
-        task: dict,
-        shape: ShadowShape,
-        candidate: EvalConfig,
-        parent_cell_id: str | None = None,
-    ) -> OpenInputs:
+    def _open_inputs(self, spec: _OpenSpec) -> OpenInputs:
         config, store, now = self._config, self._deps.store, self._deps.clock()
-        task_id = _task_id_of(task)
+        task_id, shape, candidate = spec.task_id, spec.shape, spec.candidate
         storm = store.get_shadow_storm(self.project_id)
         since = storm_window_start(now, storm.resumed_at)
         return OpenInputs(
             task_id=task_id,
             shape=shape,
             candidate=candidate.name,
-            stratum=live_stratum(task, project=self.project_id),
-            base_sha=_base_sha_of(task),
+            stratum=live_stratum(spec.task, project=self.project_id),
+            base_sha=spec.base_sha,
             seed=config.seed,
             sample_rate=config.sample_rate_for(candidate.name),
             enabled=config.enabled,
             enabled_shapes=frozenset(config.shapes),
             end_to_end_candidates=frozenset(config.end_to_end_candidates),
             paused=storm.paused,
-            already_open=bool(store.find_shadow_cells(
-                self._query(task_id=task_id, shape=shape, candidate=candidate.name, limit=1),
-            )),
+            already_open=bool(store.find_shadow_cells(self._query(
+                task_id=task_id, shape=shape, candidate=candidate.name,
+                escalation_id=spec.escalation_id, limit=1,
+            ))),
             has_credentials=candidate_has_credentials(candidate),
             isolation_available=self._deps.isolation(),
             credits_exhausted_recently=self._credits_exhausted_since(
@@ -1135,7 +1388,7 @@ class ShadowCoordinator:
             held_cells=len(store.find_shadow_cells(self._query(states=_HELD_STATES))),
             max_concurrent=config.max_concurrent,
             host=self._host(),
-            parent_cell_id=parent_cell_id,
+            parent_cell_id=spec.parent_cell_id,
         )
 
     def _query(self, **filters: Any) -> ShadowCellQuery:
@@ -1156,8 +1409,8 @@ class ShadowCoordinator:
             return HostVerdict.CLEAR
         return host_verdict(self._deps.read_host_sample(), cfg)
 
-    def _sampled_cell(self, inputs: OpenInputs, candidate: EvalConfig) -> ShadowCell:
-        now = self._deps.clock()
+    def _sampled_cell(self, inputs: OpenInputs, spec: _OpenSpec) -> ShadowCell:
+        now, candidate = self._deps.clock(), spec.candidate
         assert inputs.base_sha is not None  # decide_open opened only with a base sha
         return ShadowCell(
             cell_id=uuid.uuid4().hex,
@@ -1166,7 +1419,7 @@ class ShadowCoordinator:
             task_id=inputs.task_id,
             shape=inputs.shape,
             candidate=candidate.name,
-            incumbent=self._incumbents[inputs.shape],
+            incumbent=spec.incumbent,
             stratum=inputs.stratum,
             base_sha=inputs.base_sha,
             plan_source=_PLAN_SOURCE_BY_SHAPE.get(inputs.shape),
@@ -1176,6 +1429,7 @@ class ShadowCoordinator:
             run_id=self.run_id,
             opened_at=now,
             settle_deadline=now + timedelta(hours=self._config.settle_deadline_hours),
+            escalation_id=spec.escalation_id,
         )
 
     # -- drive --------------------------------------------------------------
@@ -1244,7 +1498,11 @@ class ShadowCoordinator:
         if ended is None:
             return
         if ended.state is ShadowCellState.CAP_EXCLUDED:
+            self._discard_conclusion(ended)
             await self._emit_ended(ended)
+            return
+        if ended.shape.subject is ShadowSubject.L0:
+            await self._settle_l0_cells([ended])
             return
         await self._settle_observed(ended.task_id, [ended])
         if ended.shape is ShadowShape.ARCHITECT:
@@ -1264,13 +1522,13 @@ class ShadowCoordinator:
             )
             return
         try:
-            await self._open_cell(
+            await self._open_cell(self._phase_spec(
                 leg_one.task,
                 ShadowShape.ARCHITECT_CONSEQUENCE,
                 leg_one.candidate,
                 parent_cell_id=leg_one.cell.cell_id,
                 plan=outcome.plan,
-            )
+            ))
         except Exception:
             logger.exception('shadow cell %s: opening consequence leg 2 failed', leg_one.cell.cell_id)
 
@@ -1291,6 +1549,7 @@ class ShadowCoordinator:
         """Fail a cell this run still holds, from whatever held state it reached."""
         failed = await asyncio.to_thread(self._fail_held_sync, cell_id, reason)
         if failed is not None:
+            self._discard_conclusion(failed)
             await self._emit_ended(failed)
 
     def _fail_held_sync(self, cell_id: str, reason: str) -> ShadowCell | None:
@@ -1323,7 +1582,8 @@ class ShadowCoordinator:
 
         The periodic pass behind both live settles: a landing whose notice was
         missed or cancelled at shutdown, and a cancelled task, which has no
-        notice at all. Never raises.
+        notice at all. An L0 cell settles on its L0's conclusion instead, from
+        a stashed notice or the escalation record. Never raises.
         """
         settled: list[str] = []
         try:
@@ -1331,8 +1591,11 @@ class ShadowCoordinator:
                 self._deps.store.find_shadow_cells,
                 self._query(states=frozenset({ShadowCellState.AWAITING_REFERENCE})),
             )
+            settled.extend(await self._settle_l0_cells(
+                [cell for cell in awaiting if cell.shape.subject is ShadowSubject.L0],
+            ))
             by_task: dict[str, list[ShadowCell]] = {}
-            for cell in awaiting:
+            for cell in _phase_cells(awaiting):
                 by_task.setdefault(cell.task_id, []).append(cell)
             for task_id, cells in by_task.items():
                 settled.extend(await self._settle_observed(task_id, cells))
@@ -1343,14 +1606,17 @@ class ShadowCoordinator:
         return settled
 
     async def _settle_task(self, task_id: str, reference: ShadowReference) -> list[str]:
-        """The one settle path of both entry points; like on_phase, it never raises."""
+        """Settle the task's awaiting phase cells against a landing; like on_phase, it never raises.
+
+        An L0 cell is never settled by a landing: it settles on its own L0's conclusion.
+        """
         try:
             awaiting = await asyncio.to_thread(
                 self._deps.store.find_shadow_cells,
                 self._query(task_id=task_id, states=frozenset({ShadowCellState.AWAITING_REFERENCE})),
             )
             settled: list[str] = []
-            for cell in awaiting:
+            for cell in _phase_cells(awaiting):
                 if await self._settle(cell, reference):
                     settled.append(cell.cell_id)
             if settled:
@@ -1469,8 +1735,23 @@ class ShadowCoordinator:
         orphans = await asyncio.to_thread(self._fail_orphans)
         for cell in orphans:
             await self._emit_ended(cell)
+        await self._steward_lineages(
+            'reclaiming orphaned lineage worktrees', lambda lineages: lineages.reclaim_orphans(),
+        )
         await self._evaluate_storm()
         return [cell.cell_id for cell in orphans]
+
+    async def _steward_lineages(
+        self, doing: str, call: Callable[[StewardLineages], Awaitable[None]],
+    ) -> None:
+        """Drive one lineage-lifecycle call of the steward runner; a failure is logged, never raised."""
+        steward = self._deps.steward
+        if steward is None:
+            return
+        try:
+            await call(steward.runner)
+        except Exception:
+            logger.exception('shadow coordinator: %s failed', doing)
 
     def _fail_orphans(self) -> list[ShadowCell]:
         held = self._deps.store.find_shadow_cells(self._query(states=_HELD_STATES))
@@ -1534,8 +1815,11 @@ class ShadowCoordinator:
         if snapshot.storm.paused:
             self._storm = StormState.of(snapshot.storm)
             return None
-        settled = [cell for cell in snapshot.window if cell.state is ShadowCellState.SETTLED]
-        ratios = await self._measured_ratios(settled)
+        ratio_guarded = [
+            cell for cell in snapshot.window
+            if cell.state is ShadowCellState.SETTLED and cell.shape.subject.cost_ratio_guarded
+        ]
+        ratios = await self._measured_ratios(ratio_guarded)
         facts = StormFacts(
             spent_usd=metered_spend(snapshot.window),
             daily_budget_usd=self._config.daily_budget_usd,
@@ -1657,12 +1941,14 @@ class ShadowCoordinator:
         start's ``reconcile_on_start``; task 7674 makes that open refuse.
 
         Triggers are cancelled before drives, so none opens a cell mid-close.
+        The steward lineages close last, once no drive holds their worktrees.
         """
         self._closing = True
         await _cancel_and_gather(self._triggers)
         await _cancel_and_gather(self._drives)
         for cell in await asyncio.to_thread(self._fail_still_held):
             await self._emit_ended(cell)
+        await self._steward_lineages('closing steward lineages', lambda lineages: lineages.aclose())
 
     # -- events -------------------------------------------------------------
 

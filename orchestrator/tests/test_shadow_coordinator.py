@@ -1030,6 +1030,7 @@ _ADMITTED_ROLES = {
     ShadowShape.ARCHITECT: {RoleUnderTest.ARCHITECT},
     ShadowShape.ARCHITECT_CONSEQUENCE: {RoleUnderTest.ARCHITECT},
     ShadowShape.END_TO_END: {RoleUnderTest.IMPLEMENTER, RoleUnderTest.ARCHITECT},
+    ShadowShape.STEWARD: {RoleUnderTest.STEWARD},
 }
 
 

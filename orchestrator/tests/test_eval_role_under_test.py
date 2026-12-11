@@ -27,18 +27,27 @@ from orchestrator.evals.metrics import CANDIDATE_ROLES, EvalMetrics, RoleUnderTe
 
 def test_persisted_role_values_are_the_storage_vocabulary():
     assert {r.value for r in RoleUnderTest} == {
-        'implementer', 'architect', 'judge', 'end_to_end',
+        'implementer', 'architect', 'judge', 'end_to_end', 'steward',
     }
 
 
 def test_candidate_roles_exclude_the_end_to_end_stage():
-    expected = {RoleUnderTest.IMPLEMENTER, RoleUnderTest.ARCHITECT, RoleUnderTest.JUDGE}
+    expected = {
+        RoleUnderTest.IMPLEMENTER,
+        RoleUnderTest.ARCHITECT,
+        RoleUnderTest.JUDGE,
+        RoleUnderTest.STEWARD,
+    }
     assert expected == CANDIDATE_ROLES
 
 
 class TestEvalConfigRole:
     def test_defaults_to_implementer(self):
         assert EvalConfig('x', 'claude', 'sonnet', 'high').role is RoleUnderTest.IMPLEMENTER
+
+    def test_steward_is_a_candidate_role(self):
+        cfg = EvalConfig('resume', 'claude', 'opus', 'high', role=RoleUnderTest.STEWARD)
+        assert cfg.role is RoleUnderTest.STEWARD
 
     def test_end_to_end_is_not_a_candidate_role(self):
         with pytest.raises(ValueError, match='end_to_end') as excinfo:

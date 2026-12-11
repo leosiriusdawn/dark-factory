@@ -73,6 +73,7 @@ from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 from orchestrator.offline_lane_names import LEGACY_COMMANDS, command_key, name_slug
 from orchestrator.routing import DEFAULT_ALLOWED_MODELS, DEFAULT_LADDER
 from orchestrator.shadow_types import ShadowShape
+from orchestrator.steward_session_mode import StewardSessionMode
 from orchestrator.task_priority import PRIORITY_TIERS
 from orchestrator.verify_admission_gate import AdmissionOrder
 from orchestrator.verify_cache.modes import CacheMode, VerifyRole, forced_off, most_conservative
@@ -5252,7 +5253,7 @@ class OrchestratorConfig(BaseSettings):
     # digest of the L0s this steward already concluded; 'resume' keeps one resumed
     # session across L0s (the shadow-eval comparison arm, task 5820). Behaviour:
     # orchestrator/src/orchestrator/steward.py::TaskSteward.
-    steward_session_mode: Literal['fresh_per_l0', 'resume'] = Field(default='fresh_per_l0')
+    steward_session_mode: StewardSessionMode = Field(default='fresh_per_l0')
 
     # ── Architect cost optimisations ────────────────────────────────────
     # Lever B — skip the revalidation architect call when the diff main has

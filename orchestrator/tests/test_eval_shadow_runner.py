@@ -26,6 +26,7 @@ from uuid import uuid4
 import pytest
 from _briefing_helpers import MEMORY_TRANSPORT
 from _git_fixtures import seed_repo
+from _steward_shadow_doubles import l0_of_cell
 from _workflow_helpers import PLAN, AgentStub
 from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS, AgentResult
 from shared.usage_gate import UsageGate
@@ -49,7 +50,7 @@ from orchestrator.evals.shadow_runner import (
 from orchestrator.evals.snapshots import create_eval_worktree, eval_worktree_root
 from orchestrator.run_store import ShadowCell
 from orchestrator.shadow_eval import CellRequest, RunEnd, ShadowRunner
-from orchestrator.shadow_types import CostBasis, ShadowCellState, ShadowShape
+from orchestrator.shadow_types import CostBasis, ShadowCellState, ShadowShape, ShadowSubject
 
 pytestmark = pytest.mark.medium
 
@@ -88,6 +89,7 @@ def _cell(
         configured_model=candidate.model,
         opened_at=_OPENED_AT,
         settle_deadline=_OPENED_AT + timedelta(hours=48),
+        escalation_id='esc-4242-1' if shape.subject is ShadowSubject.L0 else None,
     )
 
 
@@ -156,11 +158,13 @@ class _Rig:
         cost_basis: CostBasis = CostBasis.METERED,
         plan: dict | None = None,
     ) -> CellRequest:
+        cell = _cell(self.base_sha, shape=shape, candidate=candidate, cost_basis=cost_basis)
         return CellRequest(
-            cell=_cell(self.base_sha, shape=shape, candidate=candidate, cost_basis=cost_basis),
+            cell=cell,
             task=dict(_TASK),
             candidate=candidate,
             plan=plan if plan is not None else _production_plan(),
+            steward=l0_of_cell(cell, worktree=self.repo),
         )
 
     def worktrees(self) -> str:

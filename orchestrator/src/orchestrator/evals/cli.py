@@ -14,7 +14,7 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.evals.paths import project_checkout
 from orchestrator.main_checkout_defaults import cli_default
 from orchestrator.routing import RoleDefaults, RouteInputs, RoutingDecision, resolve_route
-from orchestrator.shadow_types import ShadowShape
+from orchestrator.shadow_types import ShadowShape, ShadowSubject
 
 PACKAGED_TASKS_DIR = Path(__file__).parent / 'tasks'
 
@@ -710,10 +710,12 @@ def eval_shadow():
 @click.option('--candidate', default=None, help='Report only this candidate.')
 @click.option('--json', 'as_json', is_flag=True, help='Emit the report as JSON.')
 def eval_shadow_report_cmd(config, shape, candidate, as_json):
-    """C5 report of one project's shadow cells: one paired line per candidate.
+    """Report one project's shadow cells: one paired line per candidate.
 
-    Exits 1 when a settled cell's result is missing, in either form, so a
-    short table never reads as a complete measurement.
+    A phase shape prints the C5 report; the steward shape prints the steward
+    view (paired cost and action agreement per L0). Exits 1 when a settled
+    cell's result is missing, in either form, so a short table never reads as
+    a complete measurement.
     """
     from orchestrator.evals.shadow_report import (
         RunsDbMissingError,
@@ -721,14 +723,25 @@ def eval_shadow_report_cmd(config, shape, candidate, as_json):
         read_shadow_report,
         render_text,
     )
+    from orchestrator.evals.steward_shadow_report import (
+        read_steward_report,
+        render_steward_text,
+    )
+    chosen = ShadowShape(shape)
+    db_path = runs_db(config.project_root)
+    project_id = config.fused_memory.project_id
+    n_min = config.shadow_eval.n_min
     try:
-        report = asyncio.run(read_shadow_report(
-            runs_db(config.project_root),
-            project_id=config.fused_memory.project_id,
-            shape=ShadowShape(shape),
-            candidate=candidate,
-            n_min=config.shadow_eval.n_min,
-        ))
+        if chosen.subject is ShadowSubject.L0:
+            report = read_steward_report(
+                db_path, project_id=project_id, candidate=candidate, n_min=n_min,
+            )
+            rendered = render_steward_text(report)
+        else:
+            report = asyncio.run(read_shadow_report(
+                db_path, project_id=project_id, shape=chosen, candidate=candidate, n_min=n_min,
+            ))
+            rendered = render_text(report)
     except RunsDbMissingError as e:
         click.echo(f'Error: {e}. Does --config name the intended project?', err=True)
         sys.exit(1)
@@ -738,7 +751,7 @@ def eval_shadow_report_cmd(config, shape, candidate, as_json):
     if as_json:
         click.echo(json.dumps(report.to_dict(), indent=2))
     else:
-        click.echo(render_text(report), nl=False)
+        click.echo(rendered, nl=False)
     if not report.complete:
         sys.exit(1)
 
