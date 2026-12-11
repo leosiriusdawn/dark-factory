@@ -208,6 +208,36 @@ class TestAMovedCulpritLapses:
         assert reqs['B2'].request_id not in {row['request_id'] for row in batch_rows(scene, 'blocked')}
 
 
+class TestACancelledCulpritLeavesTheLane:
+    """6.4: a culprit whose waiter cancels during the scan has its conviction lapse and is dropped at the next pick."""
+
+    async def test_a_culprit_cancelled_in_scan_lapses_and_leaves_its_buffer(self, tmp_path: Path) -> None:
+        scene = deep_scene(tmp_path)
+        reqs = await _requests(scene, *_BATCH)
+        runner = _held(scene, 'B2')
+        assert runner.hold is not None
+        culprit = reqs['B2'].request_id
+        async with scanning(scene, TreeKeyedVerifier(red_on(T, 'B2')), runner) as run:
+            run.put(*reqs.values())
+            await run.run.reaches(runner.entered, label='the scan under way', unresolved=reqs.values())
+            verdict = run.lane.cancel_request(culprit)
+            runner.hold.set()
+            others = {name: reqs[name] for name in ('S', 'B1', 'B3')}
+            statuses = await _statuses(run, others)
+            await run.run.until(
+                lambda: not run.lane.batch_state.in_scan(culprit)
+                and 'B2' not in {entry['task_id'] for entry in run.lane.snapshot()['entries']},
+                label='the cancelled culprit gone from scan and from the lane', unresolved=others.values(),
+            )
+            pending = dict(run.lane.batch_state.pending_convictions())
+
+        assert verdict.refusal is None
+        assert statuses == dict.fromkeys(('S', 'B1', 'B3'), 'done')
+        assert pending == {}
+        assert [row['request_id'] for row in batch_rows(scene, 'lapsed')] == [culprit]
+        assert culprit not in {row['request_id'] for row in batch_rows(scene, 'blocked')}
+
+
 def _planted_conviction(scene: RestartScene, recovered: list[MergeRequest], culprit: MergeRequest) -> None:
     """Apply the open scan as another process would have: *culprit* convicted, every other member cleared."""
     state = BatchState(

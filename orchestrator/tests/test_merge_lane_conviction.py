@@ -158,3 +158,35 @@ async def test_a_conviction_settled_while_the_tip_was_read_is_not_resolved(tmp_p
 
     assert lane.resolved == [] and lane.dry_runs == []
     assert 'lapsed' not in lane.changes()
+
+
+async def test_a_culprit_whose_waiter_cancelled_lapses_without_a_tip_read(tmp_path: Path) -> None:
+    lane = FakeLane(tmp_path)
+    lane.waiting['B2'].result.cancel()
+
+    def no_read() -> None:
+        raise AssertionError('a settled culprit needs no tip read')
+
+    lane.while_reading = no_read
+
+    await apply_pending_convictions(lane.port())
+
+    assert lane.resolved == [] and lane.dry_runs == []
+    assert lane.changes()[-1] == 'lapsed'
+    assert not lane.state.in_scan('B2')
+    assert lane.state.pending_convictions() == {}
+
+
+async def test_a_culprit_cancelled_while_the_tip_was_read_lapses(tmp_path: Path) -> None:
+    lane = FakeLane(tmp_path)
+
+    def waiter_cancels() -> None:
+        lane.waiting['B2'].result.cancel()
+
+    lane.while_reading = waiter_cancels
+
+    await apply_pending_convictions(lane.port())
+
+    assert lane.resolved == [] and lane.dry_runs == []
+    assert lane.changes()[-1] == 'lapsed'
+    assert not lane.state.in_scan('B2')

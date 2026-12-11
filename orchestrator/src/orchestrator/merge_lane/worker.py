@@ -13563,9 +13563,9 @@ class SpeculativeMergeWorker:
         )
 
     def _waiting_request(self, request_id: str) -> MergeRequest | None:
-        """The request buffered under *request_id*, unreserved and unresolved, or None."""
+        """The request buffered under *request_id* and unreserved, or None; its result may be done."""
         req = self._intake.buffered_request(request_id)
-        if req is None or req.result.done() or self._chain_reservations.holds(request_id):
+        if req is None or self._chain_reservations.holds(request_id):
             return None
         return req
 
