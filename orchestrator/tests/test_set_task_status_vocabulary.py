@@ -36,13 +36,21 @@ def _scheduler(tmp_path: Path, session: _RecordingSession) -> Scheduler:
     return Scheduler(OrchestratorConfig(project_root=tmp_path), mcp_session=session)
 
 
+async def _untyped_caller_writes(scheduler, status):
+    await scheduler.set_task_status('42', status)
+
+
+async def _untyped_caller_clears_then_writes(scheduler, status):
+    await scheduler.clear_claim_then_set_status('42', status)
+
+
 @pytest.mark.asyncio
 async def test_a_misspelt_status_raises_before_dispatch(tmp_path: Path) -> None:
     session = _RecordingSession()
     scheduler = _scheduler(tmp_path, session)
 
     with pytest.raises(ValueError, match='in_progress'):
-        await scheduler.set_task_status('42', 'in_progress')  # pyright: ignore[reportArgumentType]
+        await _untyped_caller_writes(scheduler, 'in_progress')
 
     assert session.status_writes == []
 
@@ -53,7 +61,7 @@ async def test_clear_claim_then_set_status_refuses_a_misspelt_status(tmp_path: P
     scheduler = _scheduler(tmp_path, session)
 
     with pytest.raises(ValueError, match='in_progress'):
-        await scheduler.clear_claim_then_set_status('42', 'in_progress')  # pyright: ignore[reportArgumentType]
+        await _untyped_caller_clears_then_writes(scheduler, 'in_progress')
 
     assert session.status_writes == []
 
@@ -70,7 +78,7 @@ async def test_a_valid_status_reaches_the_wire_as_its_plain_value(
     session = _RecordingSession()
     scheduler = _scheduler(tmp_path, session)
 
-    await scheduler.set_task_status('42', status)  # pyright: ignore[reportArgumentType]
+    await _untyped_caller_writes(scheduler, status)
 
     [arguments] = session.status_writes
     assert arguments['status'] == wire_value
