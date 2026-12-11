@@ -17,6 +17,8 @@ that spent the cap-wait sanity bound, or that its provider refused on a limit,
 is excluded rather than scored. A subscription cell is charged the credits of
 its candidate's own tokens, and ends ``credits_exhausted`` when its plan's
 classifier reads the refusal of its last candidate invocation as exhaustion (``evals/credit_exhaustion.py``).
+However a run ends, its final tip is kept before the worktree is released
+(``shadow_cell.py::keep_cell_tip``); a tip that cannot be kept never fails the cell.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ from __future__ import annotations
 import copy
 import logging
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
@@ -48,6 +51,7 @@ from orchestrator.evals.results import EvalResult, ResultStore
 from orchestrator.evals.shadow_cell import (
     cell_fixture_path,
     charged_credits,
+    keep_cell_tip,
     open_cell_worktree,
     refuse_other_shapes,
     release_cell,
@@ -181,6 +185,19 @@ def _candidate_outcome(
     )
 
 
+async def _keeping_tip(
+    outcome: CellRunOutcome, request: CellRequest, worktree: Path, project_root: Path, result_path: Path,
+) -> CellRunOutcome:
+    """*outcome* carrying the cell's kept final tip; without one, logged at ERROR, when it could not be kept."""
+    cell = request.cell
+    try:
+        tip_sha = await keep_cell_tip(project_root, worktree, cell.cell_id, cell.base_sha, result_path)
+    except (OSError, RuntimeError) as e:
+        logger.error(f'Shadow cell {cell.cell_id}: its final tip was not kept: {type(e).__name__}: {e}')
+        return outcome
+    return replace(outcome, tip_sha=tip_sha)
+
+
 def _planned_fixture(
     request: CellRequest,
     plan: dict | None,
@@ -250,7 +267,10 @@ class ImplementerShadowRunner:
         result = await _execute_plan(
             worktree, request.candidate, self._base_config, self._usage_gate, self._results,
         )
-        return _candidate_outcome(request, result, self._results, started_at, self._clock())
+        outcome = _candidate_outcome(request, result, self._results, started_at, self._clock())
+        return await _keeping_tip(
+            outcome, request, worktree, self._base_config.project_root, self._results.path_for(result),
+        )
 
     async def release(self, request: CellRequest, worktree: Path) -> None:
         await release_cell(self._base_config.project_root, worktree)
@@ -311,7 +331,12 @@ class ConsequenceShadowRunner:
             worktree, implementer, self._base_config, self._usage_gate, self._results,
         )
         metrics = EvalMetrics.from_dict(result.metrics)
-        return _run_outcome(request, implementer, result, metrics, self._results, served_model=None, cost_credits=0.0)
+        outcome = _run_outcome(
+            request, implementer, result, metrics, self._results, served_model=None, cost_credits=0.0,
+        )
+        return await _keeping_tip(
+            outcome, request, worktree, self._base_config.project_root, self._results.path_for(result),
+        )
 
     async def release(self, request: CellRequest, worktree: Path) -> None:
         await release_cell(self._base_config.project_root, worktree)
@@ -360,7 +385,10 @@ class EndToEndShadowRunner:
             usage_gate=self._usage_gate,
             store=self._results,
         )
-        return _candidate_outcome(request, result, self._results, started_at, self._clock())
+        outcome = _candidate_outcome(request, result, self._results, started_at, self._clock())
+        return await _keeping_tip(
+            outcome, request, worktree, self._base_config.project_root, self._results.path_for(result),
+        )
 
     async def release(self, request: CellRequest, worktree: Path) -> None:
         await release_cell(self._base_config.project_root, worktree)

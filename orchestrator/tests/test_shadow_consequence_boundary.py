@@ -30,9 +30,11 @@ from _shadow_live_rig import (
     fixture_id_of,
     head_of,
     is_detached,
+    refs_naming,
     refs_of,
     report_of,
     shadow_config,
+    tip_ref_line,
 )
 from _shadow_report_seed import seed_production_cost
 from _workflow_helpers import _derive_meta_root_like_production
@@ -144,8 +146,9 @@ class TestRow9APlanningCandidateOpensLegTwo:
         assert isinstance(_result_metrics(leg_two).get('review_blocking_issues'), int)
 
         refs = refs_of(wired.production.repo)
+        assert refs_naming(wired.production.repo, leg_one) == []
+        assert refs_naming(wired.production.repo, leg_two) == [tip_ref_line(leg_two)]
         for cell in (leg_one, leg_two):
-            assert cell.cell_id not in refs
             assert fixture_id_of(cell) not in refs
         assert wired.events_of(EventType.merge_queued) == []
         assert wired.production.merge_queue.empty()

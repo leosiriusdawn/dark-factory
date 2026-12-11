@@ -50,10 +50,12 @@ from _shadow_live_rig import (
     observe_shadow_sessions,
     pool_frozen,
     probe_blocked_until,
+    refs_naming,
     refs_of,
     report_of,
     saturated_host,
     shadow_config,
+    tip_ref_line,
     two_account_gate,
 )
 from _workflow_helpers import _derive_meta_root_like_production
@@ -255,7 +257,7 @@ class TestRow8HostSaturated:
 
 @pytest.mark.asyncio
 class TestRow13NeverReachesTheMergeLane:
-    async def test_a_cell_that_ran_left_no_ref_no_merge_request_and_no_lane_worktree(self, live):
+    async def test_a_cell_that_ran_left_only_its_tip_ref_no_merge_request_and_no_lane_worktree(self, live):
         base = live.base_config(shadow_config(CANDIDATES[0]))
         baseline = await live.baseline(base)
         wired = live.wire(base)
@@ -267,7 +269,7 @@ class TestRow13NeverReachesTheMergeLane:
         [cell] = wired.cells()
         assert cell.state is ShadowCellState.AWAITING_REFERENCE
         refs = refs_of(wired.production.repo)
-        assert cell.cell_id not in refs
+        assert refs_naming(wired.production.repo, cell) == [tip_ref_line(cell)]
         assert fixture_id_of(cell) not in refs
         assert wired.events_of(EventType.merge_queued) == []
         assert wired.production.merge_queue.empty()

@@ -2,12 +2,15 @@
 
 A cell is prepared as a detached eval worktree at the cell's base with its
 fixture beside it in a directory of the cell's own, and released by removing
-that whole directory. A runner refuses a cell of a shape it does not run, and
-charges a subscription cell the credits of its candidate's own tokens.
+that whole directory. Before that, a workflow cell's final tip is kept under a
+bookkeeping ref and its diff beside its result. A runner refuses a cell of a
+shape it does not run, and charges a subscription cell the credits of its
+candidate's own tokens.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Collection
@@ -26,9 +29,12 @@ from orchestrator.shadow_types import CostBasis, ShadowShape
 from orchestrator.tree_removal import remove_tree
 
 __all__ = [
+    'CELL_TIP_REF_NAMESPACE',
     'ShapeNotWired',
+    'cell_diff_path',
     'cell_fixture_path',
     'charged_credits',
+    'keep_cell_tip',
     'open_cell_worktree',
     'refuse_other_shapes',
     'release_cell',
@@ -39,6 +45,10 @@ logger = logging.getLogger(__name__)
 
 _FIXTURE_NAME = 'fixture.json'
 _WORKTREE_GLOB = 'run-*'
+_DIFF_SUFFIX = '.diff'
+
+CELL_TIP_REF_NAMESPACE = 'refs/dark-factory/shadow-cell-tips/'
+"""Where each workflow cell's final tip is kept, outside ``refs/heads`` so no branch listing sees it."""
 
 
 class ShapeNotWired(ValueError):
@@ -88,6 +98,38 @@ async def open_cell_worktree(project_root: Path, fixture: dict, base_sha: str) -
         await remove_cell_directory(project_root, eval_worktree_root(project_root) / fixture['id'])
         raise
     return worktree
+
+
+def cell_diff_path(result_path: Path) -> Path:
+    """Where a cell's diff sits: beside its result, named after it."""
+    return result_path.with_suffix(_DIFF_SUFFIX)
+
+
+async def keep_cell_tip(
+    project_root: Path, worktree: Path, cell_id: str, base_sha: str, result_path: Path,
+) -> str:
+    """Keep *worktree*'s final tip under the cell's ref and its diff from *base_sha* beside the result.
+
+    Returns the tip sha. Nothing prunes the ref or the diff: they outlive the
+    worktree so the campaign's ruling can read what each cell produced.
+    """
+    tip = (await _git(worktree, 'rev-parse', '--verify', 'HEAD')).strip()
+    await _git(project_root, 'update-ref', f'{CELL_TIP_REF_NAMESPACE}{cell_id}', tip)
+    diff = cell_diff_path(result_path)
+    diff.parent.mkdir(parents=True, exist_ok=True)
+    await _git(project_root, 'diff', f'--output={diff}', base_sha, tip)
+    return tip
+
+
+async def _git(cwd: Path, *args: str) -> str:
+    proc = await asyncio.create_subprocess_exec(
+        'git', *args, cwd=str(cwd),
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await proc.communicate()
+    if proc.returncode != 0:
+        raise RuntimeError(f'git {" ".join(args)} failed (rc={proc.returncode}): {stderr.decode().strip()}')
+    return stdout.decode()
 
 
 async def release_cell(project_root: Path, worktree: Path) -> None:

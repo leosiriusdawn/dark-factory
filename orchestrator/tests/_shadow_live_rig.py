@@ -77,6 +77,7 @@ from orchestrator.evals.judge import PlanQualityVerdict
 from orchestrator.evals.measurement import Scored
 from orchestrator.evals.runner import build_eval_orch_config, eval_mcp_lifecycle
 from orchestrator.evals.shadow_architect_runner import ArchitectShadowRunner
+from orchestrator.evals.shadow_cell import CELL_TIP_REF_NAMESPACE
 from orchestrator.evals.shadow_runner import (
     ConsequenceShadowRunner,
     EndToEndShadowRunner,
@@ -123,6 +124,17 @@ def is_detached(worktree: Path) -> bool:
 
 def refs_of(repo: Path) -> str:
     return _git(repo, 'for-each-ref')
+
+
+def refs_naming(repo: Path, cell: ShadowCell) -> list[str]:
+    """*repo*'s ``for-each-ref`` lines that name *cell*."""
+    return [line for line in refs_of(repo).splitlines() if cell.cell_id in line]
+
+
+def tip_ref_line(cell: ShadowCell) -> str:
+    """The ``for-each-ref`` line of the ref keeping a workflow *cell*'s final tip, its only ref."""
+    assert cell.tip_sha is not None, f'cell {cell.cell_id} kept no tip'
+    return f'{cell.tip_sha} commit\t{CELL_TIP_REF_NAMESPACE}{cell.cell_id}'
 
 
 def rig_plan(steps: int = 2) -> dict:
