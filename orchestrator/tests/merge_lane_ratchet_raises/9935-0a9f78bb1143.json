@@ -1,0 +1,24 @@
+{
+  "task_id": "9935",
+  "reason": "Review amendment (reviewer_comprehensive suggestion 2, heuristics 11 and 12): PoolRanker.standing now returns PoolStanding with named rank, base_rank and age_secs fields instead of decoding order_key's tuple by index (rank = key[0], age_secs = -key[2]). The order_key 'now' anchor, with its datetime.now fallback, is held in a local so task_age reads the same instant. That local's 'or' is cognitive +1 (standing 0 -> 1, pool_order.py 18 -> 19). Suggestion 3 renames _aging_key to the public aging_key, which renames the key. Suggestion 5 rewrites take_buffered to prefer the reserved twin with no cognitive change.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/pool_order.py",
+      "baseline": 18,
+      "current": 19
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/pool_order.py::PoolRanker::standing",
+      "baseline": 0,
+      "current": 1
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6322,
+      "current": 6323
+    }
+  ]
+}

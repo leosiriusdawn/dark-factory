@@ -67,10 +67,10 @@ The pick order follows `merge_pool.order`. This section describes `arrival`, the
 Within a footprint conflict clique, items are ordered by **age of first submission**:
 
 ```python
-_aging_key(req) = (merge_first_enqueued_at or enqueued_at, request_id)
+aging_key(req) = (merge_first_enqueued_at or enqueued_at, request_id)
 ```
 
-The item with the smallest `_aging_key` (oldest first submission) has priority.  This preserves the most expensive work — the branch that has been waiting longest gets the cleanest landing shot.
+The item with the smallest `aging_key` (oldest first submission) has priority.  This preserves the most expensive work — the branch that has been waiting longest gets the cleanest landing shot.
 
 `merge_first_enqueued_at` (α=1886) is persisted **write-once** in task metadata at the per-task merge-submit chokepoint (`workflow.py`).  It survives orchestrator restarts.  Legacy entries without this field fall back to `enqueued_at`.
 
@@ -175,7 +175,7 @@ can hang on an ssh connect) or after it returned (a cross-check or gate re-verif
 |--------|----------|-------------|
 | `NEEDS_REBASE_REASON_PREFIX` | merge_lane/worker.py | Prefix of the `needs_rebase` bounce reason string |
 | `merge_pool.bounce_cap` | merge_pool_config.py | Max bounce count before thrash-backstop triggers (default 20; replaced `MERGE_BOUNCE_CAP = 3`, task 9935) |
-| `_aging_key(req)` | merge_lane/pool_order.py | Sort key under `arrival`: `(merge_first_enqueued_at or enqueued_at, request_id)` |
+| `aging_key(req)` | merge_lane/pool_order.py | Sort key under `arrival`: `(merge_first_enqueued_at or enqueued_at, request_id)` |
 | `merge_first_enqueued_at` | merge_lane/types.py | Write-once field: epoch of first submission to the merge queue |
 | `SuffixConflictGraph` | suffix_graph.py | In-memory conflict graph over the unfrozen suffix |
 | `NoLandingsCircuitBreaker` | merge_lane/worker.py | No-landings circuit-breaker decision object (θ=1893) |

@@ -479,7 +479,7 @@ Dispatch-time detector: `verify_base_divergences()` → `()` unless a real verif
 
 The pick order follows `merge_pool.order`. This section describes `arrival`, the default; under `priority` each lane is taken by task priority (`task_priority.order_key`) and the same-files rule below does not apply (`orchestrator/src/orchestrator/merge_lane/pool_order.py::pick_next`).
 
-Within a footprint conflict clique, items are ordered by **age of first submission** (`_aging_key = (merge_first_enqueued_at, request_id)`). The oldest first-submission wins — preserving the most expensive work. `merge_first_enqueued_at` is persisted write-once in task metadata and survives orchestrator restarts (falls back to `enqueued_at` for legacy entries).
+Within a footprint conflict clique, items are ordered by **age of first submission** (`aging_key = (merge_first_enqueued_at, request_id)`). The oldest first-submission wins — preserving the most expensive work. `merge_first_enqueued_at` is persisted write-once in task metadata and survives orchestrator restarts (falls back to `enqueued_at` for legacy entries).
 
 Items whose footprint is **disjoint from everything ahead** bypass out-of-order for throughput — a disjoint item never waits behind a blocked clique.
 

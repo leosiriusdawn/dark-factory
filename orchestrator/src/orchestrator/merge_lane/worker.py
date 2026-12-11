@@ -7014,7 +7014,7 @@ class SpeculativeMergeWorker:
         path, whereas ``build_chain`` performs real sequential ``git merge``es
         and truncates on actual textual conflict — a strictly stronger and
         more accurate test.  Applying clique-minimality would reorder the
-        chain away from submission order and break the contiguous in-order
+        chain away from pool order and break the contiguous in-order
         prefix property δ's CAS walk depends on.
 
         **Lane halts ARE honored**, unlike :meth:`unfrozen_suffix` (which

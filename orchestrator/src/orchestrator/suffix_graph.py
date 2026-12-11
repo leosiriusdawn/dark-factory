@@ -85,9 +85,9 @@ class SuffixConflictGraph:
       the current main tip (the δ user-signal).
 
     **Node identity** — request_id (the stable per-MergeRequest UUID, e.g.
-    ``'mr-a1b2c3d4'``).  Nodes are stored in pick order (high lane before
-    normal, FIFO within each lane) so the tuple doubles as the ordered view
-    of the suffix.
+    ``'mr-a1b2c3d4'``).  Nodes are stored in the pool order at the last
+    recompute (``MergeIntake.pool_order``; a reorder alone does not
+    recompute), so the tuple doubles as the ordered view of the suffix.
 
     **Immutability** — frozen dataclass; every field is a frozenset or tuple
     so the graph can be shared safely across the async event loop without
@@ -97,7 +97,7 @@ class SuffixConflictGraph:
     """
 
     nodes: tuple[str, ...]
-    """Request IDs in pick order (high lane → normal lane, FIFO within each lane)."""
+    """Request IDs in pool order at the last recompute (a reorder alone does not recompute)."""
 
     textual_edges: frozenset[frozenset[str]]
     """Unordered pairs {rid_a, rid_b} with a confirmed 3-way textual conflict."""
@@ -141,7 +141,8 @@ class SuffixConflictGraph:
         """Return a JSON-safe dict representation suitable for heartbeat snapshots.
 
         Output format:
-          nodes: list[str]                 — in pick order
+          nodes: list[str]                 — in pool order at the last recompute
+                                             (a reorder alone does not recompute)
           textual_edges: list[list[str]]   — each inner list sorted; outer sorted
           footprint_edges: list[list[str]] — same shape as textual_edges
           conflicts_with_main: list[str]   — sorted

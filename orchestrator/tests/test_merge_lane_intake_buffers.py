@@ -815,6 +815,19 @@ async def test_take_buffered_searches_pool_order_and_restores_exactly(tmp_path: 
     assert scene.intake.buffered('normal') == before
 
 
+async def test_take_buffered_takes_the_twin_the_chain_reserved_wherever_it_sorts(tmp_path: Path) -> None:
+    scene = pool_scene(tmp_path, PriorityTable({'102': LOW}), MergePoolConfig(order='priority'))
+    older_twin = aged(scene, '102', 200.0)
+    chained_twin = aged(scene, '102', 300.0)
+    buffer_all(scene, older_twin, chained_twin)
+    scene.reserved.add(chained_twin.request_id)
+
+    taken = scene.intake.take_buffered('102')
+
+    assert [entry.request for entry in scene.intake.pool_order()] == [older_twin]
+    assert taken == ('normal', 1, chained_twin)
+
+
 async def test_note_pick_hears_each_picked_requests_priority(tmp_path: Path) -> None:
     table = PriorityTable({'101': LOW, '102': HIGH_TIER})
     heard: list[TaskPriority] = []

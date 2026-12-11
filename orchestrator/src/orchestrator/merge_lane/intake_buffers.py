@@ -29,7 +29,7 @@ from orchestrator.merge_lane.intake import (
 from orchestrator.merge_lane.pool_order import (
     PoolEntry,
     PoolRanker,
-    _aging_key,
+    aging_key,
     order_pool,
     pick_next,
 )
@@ -234,9 +234,9 @@ def answers_to(req: MergeRequest, request_id: str | None, task_id: str | None) -
 
 
 def _insert_by_age(buf: collections.deque[MergeRequest], req: MergeRequest) -> None:
-    """Insert *req* into *buf* ahead of the first request younger than it by :func:`_aging_key`."""
-    key = _aging_key(req)
-    idx = next((i for i, queued in enumerate(buf) if _aging_key(queued) > key), len(buf))
+    """Insert *req* into *buf* ahead of the first request younger than it by :func:`aging_key`."""
+    key = aging_key(req)
+    idx = next((i for i, queued in enumerate(buf) if aging_key(queued) > key), len(buf))
     buf.insert(idx, req)
 
 
@@ -822,11 +822,13 @@ class MergeIntake:
         the buffers in the same synchronous beat it is resolved, or the merger
         re-picks a request that is already on main and merges it a second time.
 
-        Search order is :meth:`pool_order`'s (``merge_pool.order``), which is
-        ``chain_snapshot``'s order and so the order ``build_chain`` itself
-        snapshotted: a duplicate ``task_id`` (a regenerated request) resolves
-        to the SAME object the chain was built from rather than a later twin.
-        The index returned is the request's real place in its lane buffer.
+        A duplicate ``task_id`` (a regenerated request) resolves to the twin
+        the chain reserved, wherever it sorts: under ``'priority'`` the pool
+        order is recomputed at take time, after the head's verify, and a
+        promotion in between can reorder twins away from the order
+        ``build_chain`` snapshotted. With no twin reserved (the reservation
+        ended), the first in :meth:`pool_order` is taken. The index returned
+        is the request's real place in its lane buffer.
 
         Returns ``None`` when the request is no longer buffered.  That is a
         REAL state, not a defensive branch: ``_run_inflight_verify`` awaits a
@@ -849,7 +851,10 @@ class MergeIntake:
         None-return contract above is what covers the interleaving the guard
         would otherwise be protecting.
         """
-        entry = next((e for e in self.pool_order() if e.request.task_id == task_id), None)
+        entry = min(
+            (e for e in self.pool_order() if e.request.task_id == task_id),
+            key=lambda e: not self._is_reserved(e.request.request_id), default=None,
+        )
         if entry is None:
             return None
         buf = self._lane_buffers[entry.lane]

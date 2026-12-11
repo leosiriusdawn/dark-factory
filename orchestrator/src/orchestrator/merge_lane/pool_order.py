@@ -23,6 +23,7 @@ from orchestrator.task_priority import (
     anchor_from_epoch,
     order_key,
     read_task_priority,
+    task_age,
     tier_order,
 )
 
@@ -39,18 +40,13 @@ class PoolEntry:
 
 @dataclasses.dataclass(frozen=True)
 class PoolStanding:
-    """A request's place at the pick: its ``order_key`` and its unpromoted rank."""
+    """A request's place at the pick: its ``order_key``, its promoted and unpromoted
+    rank, and how long it has waited (``task_priority.task_age``)."""
 
     key: tuple[int, int, float]
+    rank: int
     base_rank: int
-
-    @property
-    def rank(self) -> int:
-        return self.key[0]
-
-    @property
-    def age_secs(self) -> float:
-        return -self.key[2]
+    age_secs: float
 
     def record_fields(self) -> dict[str, object]:
         """``rank`` and ``age_secs`` for a pick record, plus ``base_rank`` when promotion moved it."""
@@ -73,14 +69,18 @@ class PoolRanker:
 
     def standing(self, req: MergeRequest) -> PoolStanding:
         priority = self.priority(req)
+        now = anchor_from_epoch(self.now) or datetime.now(UTC)
+        fallback_anchor = anchor_from_epoch(req.first_enqueued_at)
         key = order_key(
-            priority,
-            now=anchor_from_epoch(self.now) or datetime.now(UTC),
-            waited_secs=self.now - req.enqueued_at,
-            promote_after_secs=self.promote_after_secs,
-            fallback_anchor=anchor_from_epoch(req.first_enqueued_at),
+            priority, now=now, waited_secs=self.now - req.enqueued_at,
+            promote_after_secs=self.promote_after_secs, fallback_anchor=fallback_anchor,
         )
-        return PoolStanding(key=key, base_rank=tier_order(priority)[0])
+        promoted_rank, _pin_order, _negated_age = key
+        base_rank, _ = tier_order(priority)
+        return PoolStanding(
+            key=key, rank=promoted_rank, base_rank=base_rank,
+            age_secs=task_age(priority, now=now, fallback_anchor=fallback_anchor).secs,
+        )
 
 
 def order_pool(
@@ -119,7 +119,7 @@ def pick_next(
     return _clique_minimal([entry for entry in candidates if entry.lane == lane], graph)
 
 
-def _aging_key(req: MergeRequest) -> tuple[float, str]:
+def aging_key(req: MergeRequest) -> tuple[float, str]:
     """Aging sort key for a merge request (ζ=1891).
 
     Returns a ``(wall_clock, request_id)`` tuple:
@@ -134,7 +134,8 @@ def _aging_key(req: MergeRequest) -> tuple[float, str]:
 
     Used by :func:`pick_next` under ``'arrival'`` to identify the
     clique-minimal item within a footprint clique — the buffered item whose
-    footprint-clique peers all have an equal-or-larger aging key.
+    footprint-clique peers all have an equal-or-larger aging key — and by the
+    intake to place a relaned request in its new lane's buffer.
     """
     return (req.first_enqueued_at, req.request_id)
 
@@ -154,7 +155,7 @@ def _clique_minimal(visible: list[PoolEntry], graph: SuffixConflictGraph) -> Poo
     by_rid = {entry.request.request_id: entry.request for entry in visible}
     for x in visible:
         neighbours = graph.footprint_neighbors(x.request.request_id) & by_rid.keys()
-        key_x = _aging_key(x.request)
-        if not any(_aging_key(by_rid[rid]) < key_x for rid in neighbours):
+        key_x = aging_key(x.request)
+        if not any(aging_key(by_rid[rid]) < key_x for rid in neighbours):
             return x
     return visible[0]
