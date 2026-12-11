@@ -41,7 +41,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import types
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -135,13 +135,21 @@ def _embedding_set_clause(
     ``EmbedderWidthMismatch`` naming *graph*, so a copy cannot introduce a new
     width into the target graph. The tokens are counted, never ``float()``-ed.
     """
-    if reply is None:
+    tokens = _width_checked_tokens(reply, expected_width=expected_width, graph=graph)
+    if tokens is None:
         return ''
+    return f', {assignment_target} = {format_vecf32_literal(tokens)}'
+
+
+def _width_checked_tokens(reply: str | None, *, expected_width: int, graph: str) -> list[str] | None:
+    """*reply*'s exact tokens, or None for an absent embedding; EmbedderWidthMismatch unless *expected_width* long."""
+    if reply is None:
+        return None
     tokens = parse_compact_vector_reply(reply)
     require_vector_width(
         len(tokens), expected=expected_width, family=ContainerFamily.GRAPH, container=graph,
     )
-    return f', {assignment_target} = {format_vecf32_literal(tokens)}'
+    return tokens
 
 
 def _quote_cypher_string(value: str) -> str:
@@ -322,6 +330,7 @@ async def _create_entity_in_target(
     *,
     op: str,
     rewrite_group_id: str | None = None,
+    before_target_writes: Callable[[], Awaitable[None]] | None = None,
 ) -> _NodeCreateOutcome:
     """Node-core read+CREATE shared by ``create_moved_node`` (Phase A) and
     ``move_entity_across_graphs`` (S5, still a single-call primitive).
@@ -338,6 +347,10 @@ async def _create_entity_in_target(
     full case analysis -- this helper implements exactly that analysis, up
     to (but not including) edges/mentions/delete, which remain the caller's
     responsibility.
+
+    *before_target_writes*, when given, is awaited once the node is known to
+    need moving (neither already moved nor a foreign duplicate) and before
+    any target write, so it can refuse the move with nothing written.
     """
     source = graphiti.graph_access.graph(source_graph)
     target = graphiti.graph_access.graph(target_graph)
@@ -401,6 +414,8 @@ async def _create_entity_in_target(
                 'cross-graph duplicate, not a partially-completed move. Route '
                 'it through merge_foreign_duplicate instead.'
             )
+        if before_target_writes is not None:
+            await before_target_writes()
         # Resuming after a crash strictly between the node CREATE and the
         # source DETACH DELETE: skip re-CREATE-ing the node (it's already
         # there) and let the caller fall straight through to (re-)attempting
@@ -430,6 +445,8 @@ async def _create_entity_in_target(
         'n.name_embedding', embedding_reply,
         expected_width=graphiti.config.embedder.dimensions, graph=target_graph,
     )
+    if before_target_writes is not None:
+        await before_target_writes()
 
     await target.query(
         'CREATE (n:Entity {uuid: $uuid}) '
@@ -641,6 +658,30 @@ async def _read_edge_fact_embedding(graph: GraphHandle, edge_uuid: str, *, op: s
     )
 
 
+@dataclass(frozen=True)
+class _EdgeCopySource:
+    """An incident edge and its ``--compact`` fact_embedding reply, already width-checked for its target."""
+
+    edge: _SourceEdge
+    embedding_reply: str | None
+
+
+async def _read_width_checked_edges(
+    graph: GraphHandle, entity_uuid: str, *, op: str, expected_width: int, target_graph: str,
+) -> list[_EdgeCopySource]:
+    """Every RELATES_TO edge incident to *entity_uuid*, with its fact_embedding reply.
+
+    Raises EmbedderWidthMismatch naming *target_graph* if any reply is not
+    *expected_width* long, before the caller writes any of them.
+    """
+    sources = []
+    for edge in await _read_incident_edges(graph, entity_uuid, op=op):
+        reply = await _read_edge_fact_embedding(graph, edge.uuid, op=op)
+        _width_checked_tokens(reply, expected_width=expected_width, graph=target_graph)
+        sources.append(_EdgeCopySource(edge, reply))
+    return sources
+
+
 async def _create_edge_copy(
     graph: GraphHandle,
     edge: _SourceEdge,
@@ -736,6 +777,9 @@ async def move_entity_across_graphs(
     creates nothing) when that endpoint is absent -- this is detected via
     the CREATE's own ``relationships_created`` stat, so it is counted in
     ``MoveResult.edges_skipped`` rather than being miscounted as moved.
+    Every incident edge's ``fact_embedding`` is read and width-checked
+    before the first target write, so an ``EmbedderWidthMismatch`` leaves
+    target_graph untouched rather than half-moved.
 
     Mentions (step-9/10, amended): every Episodic MENTIONS link onto the
     node is recreated in target_graph, provided the episode node already
@@ -820,10 +864,20 @@ async def move_entity_across_graphs(
             "Idempotency" section above. Callers hitting this should route
             *uuid* through ``merge_foreign_duplicate`` instead.
     """
+    expected_width = graphiti.config.embedder.dimensions
+    edge_sources: list[_EdgeCopySource] = []
+
+    async def read_edges_before_any_write() -> None:
+        edge_sources.extend(await _read_width_checked_edges(
+            graphiti.graph_access.graph(source_graph), uuid,
+            op='move_entity_across_graphs', expected_width=expected_width, target_graph=target_graph,
+        ))
+
     async with _identity_locks(graphiti, source_graph, target_graph):
         outcome = await _create_entity_in_target(
             graphiti, uuid, source_graph, target_graph,
             op='move_entity_across_graphs', rewrite_group_id=rewrite_group_id,
+            before_target_writes=read_edges_before_any_write,
         )
         if outcome.already_moved:
             return MoveResult(
@@ -841,11 +895,8 @@ async def move_entity_across_graphs(
         # --- RELATES_TO edges (step-7/8) ---
         edges_moved = 0
         edges_skipped = 0
-        for edge in await _read_incident_edges(source, uuid, op='move_entity_across_graphs'):
-            edge_embedding_reply = await _read_edge_fact_embedding(
-                source, edge.uuid, op='move_entity_across_graphs',
-            )
-
+        for edge_source in edge_sources:
+            edge = edge_source.edge
             # The other endpoint must already exist in target_graph for the
             # edge to be recreated -- otherwise it is silently skipped (left for
             # the caller to move the other endpoint too, or accept the drop; see
@@ -854,9 +905,9 @@ async def move_entity_across_graphs(
             # edges_moved only counts a genuine create, never a silent no-op MATCH.
             edge_create_result = await _create_edge_copy(
                 target, edge, group_id=new_group_id,
-                embedding_reply=edge_embedding_reply,
+                embedding_reply=edge_source.embedding_reply,
                 op='move_entity_across_graphs',
-                expected_width=graphiti.config.embedder.dimensions,
+                expected_width=expected_width,
             )
             if edge_create_result.relationships_created:
                 edges_moved += 1

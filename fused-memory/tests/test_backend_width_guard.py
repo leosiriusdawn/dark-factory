@@ -422,7 +422,6 @@ class TestLazyGuardFromConfig:
 
 @pytest.mark.asyncio
 async def test_the_interceptor_hands_its_guard_to_the_curator_it_builds(mock_config, monkeypatch):
-    """Calls the private ``_get_curator`` because its lazy build is the subject; an injected curator would bypass it."""
     config = mock_config.model_copy(deep=True)
     config.taskmaster = None
     guard = _guard(config)
@@ -430,6 +429,6 @@ async def test_the_interceptor_hands_its_guard_to_the_curator_it_builds(mock_con
     monkeypatch.setattr(task_interceptor, 'TaskCurator', curator_cls)
     interceptor = TaskInterceptor(None, None, MagicMock(), config=config, width_guard=guard)
 
-    assert await interceptor._get_curator() is curator_cls.return_value
+    assert await interceptor.curator() is curator_cls.return_value
 
     assert curator_cls.call_args.kwargs['width_guard'] is guard
