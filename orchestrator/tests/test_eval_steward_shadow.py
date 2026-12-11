@@ -445,6 +445,39 @@ class TestRunEnd:
         assert not (rig.results_dir / f'steward-{request.cell.cell_id}.json').exists()
         assert rig.verify.calls == []
 
+    async def test_an_earlier_attempts_served_recorder_does_not_vouch_for_the_last(
+        self, tmp_path: Path,
+    ):
+        agent = FakeStewardAgent(
+            replies=[measured_resume_rejection('sess-0')], recorder_serves=[True, False],
+        )
+        rig = _Rig(tmp_path, agent=agent)
+        rig.usage_gate = make_gate_mock(before_invoke=AsyncMock(return_value='tok'))
+
+        with pytest.raises(RecorderNeverServed):
+            await rig.run(rig.request(
+                arm='resume', carried_session_id='sess-0', carried_total_usd=1.0,
+            ))
+
+        assert len(agent.invocations) == 2
+
+    async def test_a_never_served_cell_names_how_the_agent_ended(self, tmp_path: Path):
+        agent = FakeStewardAgent(
+            default=agent_result(
+                success=False, subtype='error_during_execution', stderr='boot\nOAuth token expired\n',
+            ),
+            recorder_serves=False,
+        )
+        rig = _Rig(tmp_path, agent=agent)
+
+        with pytest.raises(RecorderNeverServed) as raised:
+            await rig.run(rig.request())
+
+        message = str(raised.value)
+        assert 'success=False' in message
+        assert "subtype='error_during_execution'" in message
+        assert "stderr='OAuth token expired'" in message
+
 
 @pytest.mark.parametrize('arm', ['resume', 'fresh_per_l0'])
 async def test_the_run_carries_its_session_for_the_runner(tmp_path: Path, arm: StewardSessionMode):

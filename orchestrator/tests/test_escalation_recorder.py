@@ -24,7 +24,9 @@ from orchestrator.mcp import escalation_recorder
 from orchestrator.mcp.escalation_recorder import (
     RecorderNeverServed,
     build_recorder,
+    clear_served,
     is_recorder_entry,
+    mark_served,
     read_recorded_calls,
     record_call,
     recorder_server_entry,
@@ -365,6 +367,16 @@ def test_a_recorder_no_client_reached_has_never_served(tmp_path: Path) -> None:
         require_served(tmp_path / 'cell' / 'calls.jsonl')
 
     assert str(tmp_path / 'cell') in str(raised.value)
+
+
+def test_a_cleared_marker_no_longer_vouches_for_the_recorder(tmp_path: Path) -> None:
+    record_to = tmp_path / 'cell' / 'calls.jsonl'
+    mark_served(record_to)
+    clear_served(record_to)
+    clear_served(record_to)
+
+    with pytest.raises(RecorderNeverServed):
+        require_served(record_to)
 
 
 @pytest.mark.asyncio

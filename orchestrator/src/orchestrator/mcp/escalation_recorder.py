@@ -29,6 +29,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+import mcp.types as mt
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 from fastmcp import FastMCP
@@ -43,6 +44,7 @@ __all__ = [
     'SERVER_NAME',
     'RecorderNeverServed',
     'build_recorder',
+    'clear_served',
     'is_recorder_entry',
     'mark_served',
     'read_recorded_calls',
@@ -75,13 +77,24 @@ def mark_served(record_to: Path) -> None:
     _served_marker(record_to).touch()
 
 
-def require_served(record_to: Path) -> None:
-    """Raise ``RecorderNeverServed`` unless the recorder writing *record_to* served its tool table."""
+def clear_served(record_to: Path) -> None:
+    """Forget that the recorder writing *record_to* served, before a fresh client starts one."""
+    _served_marker(record_to).unlink(missing_ok=True)
+
+
+def require_served(record_to: Path, *, agent_ended: str = '') -> None:
+    """Raise ``RecorderNeverServed`` unless the recorder writing *record_to* served its tool table.
+
+    *agent_ended* describes how the client's run ended, so the message tells a
+    recorder that never came up from an agent that never reached it.
+    """
     marker = _served_marker(record_to)
     if not marker.exists():
+        ending = f'; the agent ended {agent_ended}' if agent_ended else ''
         raise RecorderNeverServed(
             f'the escalation recorder for {record_to.parent} never served its tool table '
-            f'(no marker at {marker}): the shadow steward ran without its escalation tools',
+            f'(no marker at {marker}): the shadow steward ran without its escalation tools'
+            f'{ending}',
         )
 
 
@@ -233,7 +246,9 @@ class _MarksServed(Middleware):
         self._record_to = record_to
 
     async def on_list_tools(
-        self, context: MiddlewareContext[Any], call_next: CallNext[Any, Sequence[Tool]],
+        self,
+        context: MiddlewareContext[mt.ListToolsRequest],
+        call_next: CallNext[mt.ListToolsRequest, Sequence[Tool]],
     ) -> Sequence[Tool]:
         tools = await call_next(context)
         mark_served(self._record_to)

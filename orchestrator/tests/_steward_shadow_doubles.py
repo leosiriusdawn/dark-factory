@@ -178,7 +178,8 @@ class FakeStewardAgent:
     kwargs, or an exception to raise. Before replying it marks the recorder its
     kwargs name served and, on a successful reply, records ``calls`` to it.
     With ``recorder_serves`` false the recorder never came up: it is neither
-    marked nor written. ``started`` is set on every invocation;
+    marked nor written. A list scripts that per invocation, popping one entry
+    each time and serving once it runs out. ``started`` is set on every invocation;
     when ``block`` is set, each invocation waits on it before replying, so a
     test can observe a run in flight.
     """
@@ -189,7 +190,7 @@ class FakeStewardAgent:
     invocations: list[dict[str, Any]] = field(default_factory=list)
     block: asyncio.Event | None = None
     started: asyncio.Event = field(default_factory=asyncio.Event)
-    recorder_serves: bool = True
+    recorder_serves: bool | list[bool] = True
 
     async def __call__(self, **kwargs: Any) -> AgentResult:
         self.invocations.append(kwargs)
@@ -201,13 +202,18 @@ class FakeStewardAgent:
             raise scripted
         reply: AgentResult = scripted if isinstance(scripted, AgentResult) else scripted(kwargs)
         record_to, _snapshot = recorder_paths_of(kwargs)
-        if not self.recorder_serves:
+        if not self._serves():
             return reply
         mark_served(record_to)
         if reply.success:
             for tool, arguments in self.calls:
                 record_call(record_to, tool, arguments)
         return reply
+
+    def _serves(self) -> bool:
+        if isinstance(self.recorder_serves, bool):
+            return self.recorder_serves
+        return self.recorder_serves.pop(0) if self.recorder_serves else True
 
 
 @dataclass
