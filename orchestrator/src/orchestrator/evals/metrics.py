@@ -248,6 +248,10 @@ class EvalMetrics:
     # above stay final-round.
     review_rounds: list[ReviewRoundRecord] | None = None
     amendment_rounds: int | None = None
+    # The tree of the cell's final tip, which a passing review must have seen
+    # for the cell to be usable (shadow_scoring.implementer_verdict). None means
+    # not recorded: a cell before task 11768, or a git failure.
+    final_tree: str | None = None
     lines_changed: int = 0
     files_changed: int = 0
 

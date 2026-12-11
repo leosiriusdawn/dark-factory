@@ -15,16 +15,19 @@ shadow score of a ``reference_kind=none`` cell: C4 leaves that cell's composite
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import StrEnum
 
 from orchestrator.evals.judge import score_plan_structure
-from orchestrator.evals.metrics import EvalMetrics, compute_composite
+from orchestrator.evals.metrics import EvalMetrics, ReviewRoundRecord, compute_composite
 from orchestrator.shadow_types import ReferenceKind
 
 __all__ = [
     'ArchitectScore',
+    'CellVerdict',
     'ImplementerScore',
     'ShadowReference',
     'consequence_leg_warranted',
+    'implementer_verdict',
     'score_architect_cell',
     'score_implementer_cell',
 ]
@@ -54,9 +57,20 @@ class ShadowReference:
         return cls(ReferenceKind.NONE)
 
 
+class CellVerdict(StrEnum):
+    """Whether an implementer-shaped cell's work is usable, as C4 decides it."""
+
+    USABLE = 'usable'
+    """Green gates, and the last review passed on the final tree."""
+    NOT_USABLE = 'not_usable'
+    """A red or unmeasured gate, or a last review with blocking issues."""
+    UNREVIEWED = 'unreviewed'
+    """Green gates, but no review passed on the final tree: nothing vouches for it."""
+
+
 @dataclass(frozen=True)
 class ImplementerScore:
-    """C4's implementer row: gates and review always, a composite only against a landing."""
+    """C4's implementer row: gates, review and verdict always, a composite only against a landing."""
 
     reference_kind: ReferenceKind
     tests_pass: bool | None
@@ -64,6 +78,7 @@ class ImplementerScore:
     typecheck_clean: bool | None
     review_blocking_issues: int
     composite_score: float | None
+    verdict: CellVerdict
 
 
 @dataclass(frozen=True)
@@ -86,7 +101,27 @@ def score_implementer_cell(metrics: EvalMetrics, reference: ShadowReference) -> 
         typecheck_clean=metrics.typecheck_clean,
         review_blocking_issues=metrics.review_blocking_issues,
         composite_score=compute_composite(metrics) if landed else None,
+        verdict=implementer_verdict(metrics),
     )
+
+
+def implementer_verdict(metrics: EvalMetrics) -> CellVerdict:
+    """The cell's verdict: its gates first, then its last decided review round."""
+    if not all(gate is True for gate in (metrics.tests_pass, metrics.lint_clean, metrics.typecheck_clean)):
+        return CellVerdict.NOT_USABLE
+    last_round = _last_review_round(metrics)
+    if last_round is None:
+        return CellVerdict.UNREVIEWED
+    if last_round['blocking'] > 0:
+        return CellVerdict.NOT_USABLE
+    reviewed_tree = last_round.get('tree')
+    if reviewed_tree is None or reviewed_tree != metrics.final_tree:
+        return CellVerdict.UNREVIEWED
+    return CellVerdict.USABLE
+
+
+def _last_review_round(metrics: EvalMetrics) -> ReviewRoundRecord | None:
+    return metrics.review_rounds[-1] if metrics.review_rounds else None
 
 
 def score_architect_cell(
