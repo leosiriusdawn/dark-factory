@@ -38,7 +38,13 @@ from _orch_helpers import wait_responsive
 from _poll_responsive import poll_responsive
 from shared.scheduler_state import SchedulerStateSnapshot
 
-from orchestrator.config import DepthRow, GitConfig, MergeDeepConfig, apply_reload
+from orchestrator.config import (
+    DepthRow,
+    GitConfig,
+    MergeDeepConfig,
+    OrchestratorConfig,
+    apply_reload,
+)
 from orchestrator.eligibility_clock import EligibilityClock, EligibilityClockStore
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps, _run
@@ -428,7 +434,7 @@ class TestTheLaneReadsThePoolOrder:
     _ARRIVAL = ['pl-young', 'pl-mid', 'pl-old', 'pl-high']
 
     async def _buffered_readers(
-        self, scene: _Scene, settings: MergePoolConfig, *, flip: MergePoolConfig | None = None,
+        self, scene: _Scene, settings: MergePoolConfig, *, flip: OrchestratorConfig | None = None,
     ) -> tuple[list[str], list[str], list[tuple[str, str, int]], str | None]:
         table = {tid: TaskPriority(tier='low') for tid, _ in self._LOWS}
         table['pl-high'] = TaskPriority(tier='high')

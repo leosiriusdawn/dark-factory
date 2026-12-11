@@ -705,8 +705,9 @@ class MergeIntake:
         candidate and as a neighbour: it belongs to that chain's round, whose
         walk takes it through :meth:`take_buffered`.
 
-        One ranker, at one instant, orders the pool and tells ``note_pick``
-        the picked request's priority.
+        One ranker, at one instant, orders the pool, gives the pick record
+        each request's standing, and tells ``note_pick`` the picked request's
+        priority.
         """
         if self._admission_halted():
             return None
@@ -729,6 +730,7 @@ class MergeIntake:
         )
         self._pick_records.record(
             picked, entry.lane, _waiting_by_lane(entries, self._lanes, picked), self._suffix_tracker.graph,
+            rank_fields=lambda req: ranker.standing(req).record_fields(),
         )
         self._note_pick(ranker.priority(picked))
         return picked

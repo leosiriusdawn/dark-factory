@@ -388,7 +388,9 @@ class EventType(StrEnum):
     # data.queue_depth = remaining depth AFTER removal (excludes the dequeued item)
     # PLUS the pick record of task 9908 (absent if recording failed): the
     # picked request's id, lane, tier and pin and what still waited, from
-    # orchestrator/src/orchestrator/merge_pool_facts.py::PickRecords.
+    # orchestrator/src/orchestrator/merge_pool_facts.py::PickRecords; the pick
+    # and each waiting entry also carry rank, age_secs and, when promotion moved
+    # it, base_rank (task 9935).
     merge_dequeued = 'merge_dequeued'
     merge_coalesced = 'merge_coalesced'
     # Periodic queue-depth heartbeat: emitted while items wait in the pipeline.

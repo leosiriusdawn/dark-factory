@@ -802,6 +802,7 @@ async def test_take_buffered_searches_pool_order_and_restores_exactly(tmp_path: 
 
     taken = scene.intake.take_buffered('102')
 
+    assert taken is not None
     assert taken == ('normal', 3, other_102)
     lane, index, req = taken
     scene.intake.restore_buffered(lane, index, req)
