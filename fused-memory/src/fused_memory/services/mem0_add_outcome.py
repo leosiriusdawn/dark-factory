@@ -62,6 +62,11 @@ class Mem0LegResult:
     def pending_retry(self) -> bool:
         return self.pending_retry_reason is not None
 
+    @property
+    def failure(self) -> str | None:
+        """The leg's error text when it failed (the raise's text, or the empty-result diagnostic); None when it landed, was deferred for retry, or was a legitimate no-op."""
+        return self.error or self.outcome.empty_result_error
+
 
 def read_mem0_add_result(
     result: Mapping[str, Any] | None,
