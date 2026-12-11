@@ -72,7 +72,8 @@ class _Rig:
             production_mode=other_session_mode(arm),
         )
         return CellRequest(
-            cell=cell, task=dict(l0.task), candidate=steward_arm_config(arm, model='opus', effort='high'),
+            cell=cell, task=dict(l0.task),
+            candidate=steward_arm_config(arm, model='opus', effort='high', max_turns=100),
             steward=l0,
         )
 

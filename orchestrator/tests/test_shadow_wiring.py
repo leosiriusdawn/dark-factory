@@ -29,9 +29,17 @@ from shared.task_read import TaskAbsent, TaskFound, TaskRead
 from shared.usage_gate import UsageGate
 
 from orchestrator import shadow_wiring
-from orchestrator.agents.roles import STEWARD
+from orchestrator.agents.roles import STEWARD, STEWARD_ROUTE_DEFAULTS
 from orchestrator.artifacts import TaskArtifacts
-from orchestrator.config import ModelsConfig, OrchestratorConfig, ShadowEvalConfig
+from orchestrator.config import (
+    ModelsConfig,
+    OrchestratorConfig,
+    RoutingConfig,
+    RoutingRule,
+    RuleMatch,
+    RuleSet,
+    ShadowEvalConfig,
+)
 from orchestrator.evals.configs import EvalConfig, RoleUnderTest
 from orchestrator.evals.shadow_architect_runner import ArchitectShadowRunner
 from orchestrator.evals.shadow_cell import ShapeNotWired
@@ -44,7 +52,8 @@ from orchestrator.evals.snapshots import read_worktree_head
 from orchestrator.evals.steward_shadow_runner import StewardShadowRunner
 from orchestrator.event_store import EventStore, EventType, ShadowSkipReason
 from orchestrator.git_ops import GitOps
-from orchestrator.routing import RoleDefaults, RouteInputs, RoutingDecision, resolve_route
+from orchestrator.routing import RoutingDecision
+from orchestrator.routing_dispatch import resolve_and_record_route
 from orchestrator.run_store import RunStore, ShadowCell
 from orchestrator.shadow_eval import (
     CellRequest,
@@ -286,15 +295,16 @@ def _skip_reasons(event_store: EventStore) -> list[str]:
     ]
 
 
-def _steward_route(config: OrchestratorConfig, task: dict) -> RoutingDecision:
-    """The route production's steward resolves for *task*."""
-    return resolve_route(RouteInputs(
-        role_name='steward', task_id=str(task['id']), task_metadata=task.get('metadata') or {},
-        plan_shape=None, routing_tier=0, dispatch_count=0,
-        role_defaults=RoleDefaults(
-            STEWARD.default_model, 'high', STEWARD.default_budget, STEWARD.default_max_turns,
-        ),
-    ), config)
+async def _production_steward_route(config: OrchestratorConfig, task: dict) -> RoutingDecision:
+    """The route production's steward resolves for *task*: its own call, with no stores to record into."""
+    return await resolve_and_record_route(
+        role_name=STEWARD.name,
+        system_prompt=STEWARD.system_prompt,
+        role_defaults=STEWARD_ROUTE_DEFAULTS,
+        config=config,
+        task_id=str(task['id']),
+        task_metadata=task.get('metadata'),
+    )
 
 
 class TestStewardShapeDeps:
@@ -338,8 +348,9 @@ class TestStewardShapeDeps:
         assert deps is not None
         assert isinstance(deps.runner, StewardShadowRunner)
 
+    @pytest.mark.asyncio
     @pytest.mark.parametrize('arm', ['fresh_per_l0', 'resume'])
-    def test_an_arm_runs_as_the_claude_steward_production_would_route(self, tmp_path, arm):
+    async def test_an_arm_runs_as_the_claude_steward_production_would_route(self, tmp_path, arm):
         config = _config(tmp_path, models=ModelsConfig(steward='sonnet'))
         task = {'id': _TASK, 'metadata': {}}
         deps = steward_shape_deps(
@@ -349,14 +360,33 @@ class TestStewardShapeDeps:
 
         candidate = deps.arm_config(arm, task)
 
-        route = _steward_route(config, task)
+        route = await _production_steward_route(config, task)
         assert candidate is not None
         assert candidate == EvalConfig(
             arm, 'claude', route.model, route.effort, role=RoleUnderTest.STEWARD,
+            max_turns=route.max_turns,
         )
         assert candidate.model == 'sonnet'
 
-    def test_a_task_model_override_for_the_steward_is_honoured(self, tmp_path):
+    @pytest.mark.parametrize('arm', ['fresh_per_l0', 'resume'])
+    def test_an_arm_runs_on_a_policy_rules_turn_cap(self, tmp_path, arm):
+        config = _config(tmp_path, routing=RoutingConfig(rules=[RoutingRule(
+            id='steward-turns', match=RuleMatch(role=['steward']), set=RuleSet(max_turns=7),
+        )]))
+        task = {'id': _TASK, 'metadata': {}}
+        deps = steward_shape_deps(
+            config, escalation_queue=EscalationQueue(tmp_path / 'escalations'), usage_gate=None,
+        )
+        assert deps is not None
+
+        candidate = deps.arm_config(arm, task)
+
+        assert candidate is not None
+        assert candidate.max_turns == 7
+        assert config.max_turns.steward != 7
+
+    @pytest.mark.asyncio
+    async def test_a_task_model_override_for_the_steward_is_honoured(self, tmp_path):
         config = _config(tmp_path)
         task = {'id': _TASK, 'metadata': {'model_overrides': {'steward': 'haiku'}}}
         deps = steward_shape_deps(
@@ -367,7 +397,7 @@ class TestStewardShapeDeps:
         candidate = deps.arm_config('resume', task)
 
         assert candidate is not None
-        assert candidate.model == 'haiku' == _steward_route(config, task).model
+        assert candidate.model == 'haiku' == (await _production_steward_route(config, task)).model
         assert candidate.role is RoleUnderTest.STEWARD
 
 
@@ -397,7 +427,7 @@ def _steward_request(tmp_path: Path) -> CellRequest:
     return CellRequest(
         cell=cell,
         task={'id': cell.task_id},
-        candidate=steward_arm_config('resume', model='opus', effort='high'),
+        candidate=steward_arm_config('resume', model='opus', effort='high', max_turns=100),
         steward=steward_l0('esc-5820-1', worktree=tmp_path / 'production-worktree'),
     )
 

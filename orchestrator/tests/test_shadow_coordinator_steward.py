@@ -100,7 +100,7 @@ class _ArmConfig:
         self.asked.append(arm)
         if not self.by_arm:
             return self.answer
-        return steward_arm_config(arm, model='opus', effort='high')
+        return steward_arm_config(arm, model='opus', effort='high', max_turns=100)
 
 
 class _RecordingCosts:

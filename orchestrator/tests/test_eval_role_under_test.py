@@ -55,6 +55,28 @@ class TestEvalConfigRole:
         assert "'x'" in str(excinfo.value)
 
 
+class TestEvalConfigMaxTurns:
+    def test_defaults_to_none(self):
+        assert EvalConfig('x', 'claude', 'sonnet', 'high').max_turns is None
+
+    def test_a_steward_candidate_carries_a_positive_turn_cap(self):
+        cfg = EvalConfig('resume', 'claude', 'opus', 'high', role=RoleUnderTest.STEWARD, max_turns=60)
+        assert cfg.max_turns == 60
+
+    def test_a_role_whose_runner_never_reads_it_is_refused_naming_the_role_and_value(self):
+        with pytest.raises(ValueError) as excinfo:
+            EvalConfig('x', 'claude', 'sonnet', 'high', max_turns=7)
+        message = str(excinfo.value)
+        assert "'x'" in message
+        assert RoleUnderTest.IMPLEMENTER.value in message
+        assert '7' in message
+
+    @pytest.mark.parametrize('value', [0, -1, True])
+    def test_a_cap_that_is_not_a_positive_int_is_refused_naming_it(self, value):
+        with pytest.raises(ValueError, match=repr(value)):
+            EvalConfig('resume', 'claude', 'opus', 'high', role=RoleUnderTest.STEWARD, max_turns=value)
+
+
 def _shipped_candidates() -> list[EvalConfig]:
     return [
         *ofat_candidates(),

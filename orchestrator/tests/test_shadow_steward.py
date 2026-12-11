@@ -295,22 +295,23 @@ class TestStewardConclusions:
 class TestStewardArmConfig:
     @pytest.mark.parametrize('arm', STEWARD_SESSION_MODES)
     def test_an_arm_is_a_metered_claude_steward_candidate_named_by_its_mode(self, arm):
-        config = steward_arm_config(arm, model='opus', effort='high')
+        config = steward_arm_config(arm, model='opus', effort='high', max_turns=60)
         assert config.name == arm
         assert config.backend == 'claude'
         assert config.model == 'opus'
         assert config.effort == 'high'
+        assert config.max_turns == 60
         assert config.role is RoleUnderTest.STEWARD
         assert cost_basis_of(config) is CostBasis.METERED
         assert candidate_has_credentials(config)
 
     @pytest.mark.parametrize('shape', list(ShadowShape), ids=lambda s: s.value)
     def test_only_the_steward_shape_admits_an_arm(self, shape):
-        config = steward_arm_config('resume', model='opus', effort='high')
+        config = steward_arm_config('resume', model='opus', effort='high', max_turns=60)
         assert shape_admits(shape, config.role) is (shape is ShadowShape.STEWARD)
 
     @pytest.mark.parametrize('arm', ['carry'])
     def test_an_unknown_arm_is_refused_naming_it(self, arm):
         with pytest.raises(ValueError, match=session_mode_refusal(arm)):
-            steward_arm_config(arm, model='opus', effort='high')
+            steward_arm_config(arm, model='opus', effort='high', max_turns=60)
 
