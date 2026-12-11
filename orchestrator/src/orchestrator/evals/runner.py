@@ -33,6 +33,7 @@ from orchestrator.git_ops import GitOps
 from orchestrator.implementer_brief_variant import execute_iteration_cap
 from orchestrator.scheduler import Scheduler, TaskAssignment
 from orchestrator.task_verify_dispatch import TaskVerifyPort
+from orchestrator.verify import VerifyResult
 from orchestrator.workflow import (
     TaskWorkflow,
     WorkflowOutcome,
@@ -67,7 +68,7 @@ from .eval_gate import (
     owned_usage_gate,
 )
 from .fixture_agent_env import cell_role_env_overrides
-from .fixture_gate import fixture_task_gate, run_fixture_gate
+from .fixture_gate import fixture_final_gate, fixture_task_gate
 from .hermeticity import (
     NO_PRODUCTION_WRITERS,
     ProductionWriters,
@@ -433,16 +434,31 @@ class OrchConfigBuilder(Protocol):
     ) -> OrchestratorConfig: ...
 
 
+class FinalGate(Protocol):
+    """The gates a finished workflow cell is scored on, run over its final tip."""
+
+    async def __call__(
+        self,
+        worktree: Path,
+        config: OrchestratorConfig,
+        *,
+        base_commit: str,
+        task_id: str,
+        attempt_id: int,
+    ) -> VerifyResult: ...
+
+
 @dataclass(frozen=True)
 class CellProfile:
-    """The profile a workflow cell runs under: how its config is built, and its task gate."""
+    """The profile a workflow cell runs under: its config, its task gate and its final gate."""
 
     orch_config_builder: OrchConfigBuilder
     task_gate: TaskVerifyPort
+    final_gate: FinalGate
 
 
 def _corpus_profile() -> CellProfile:
-    return CellProfile(build_eval_orch_config, fixture_task_gate)
+    return CellProfile(build_eval_orch_config, fixture_task_gate, fixture_final_gate)
 
 
 WORKFLOW_CELL_TIMEOUT_MINUTES = 180
@@ -517,6 +533,7 @@ async def run_eval(
         usage_gate=usage_gate,
         store=store or ResultStore.packaged(),
         task_gate=cell_profile.task_gate,
+        final_gate=cell_profile.final_gate,
     )
 
 
@@ -656,6 +673,7 @@ async def run_end_to_end(
         usage_gate=usage_gate,
         store=store or ResultStore.packaged(),
         task_gate=cell_profile.task_gate,
+        final_gate=cell_profile.final_gate,
     )
 
 
@@ -684,6 +702,7 @@ async def _run_workflow_cell(
     usage_gate: InjectedGate,
     store: ResultStore,
     task_gate: TaskVerifyPort,
+    final_gate: FinalGate,
 ) -> EvalResult:
     """Run one workflow cell of *task* under *label* and persist it into *store*.
 
@@ -712,6 +731,7 @@ async def _run_workflow_cell(
         metrics = await _cell_metrics(
             workflow, worktree, task, role=role, replay_frame=replay_frame,
             sandbox_backend=sandbox_backend, endpoint_kind=endpoint_kind, outcome=outcome,
+            final_gate=final_gate,
         )
         result = EvalResult(
             task_id=address.task_id,
@@ -848,12 +868,14 @@ async def _cell_metrics(
     sandbox_backend: CellSandbox,
     endpoint_kind: EndpointKind,
     outcome: str,
+    final_gate: FinalGate,
 ) -> dict[str, Any]:
     """The cell's metrics; a collection that raised leaves only the stamps the executor knows."""
     try:
         metrics = await collect_metrics(
             workflow, worktree, task, role=role, replay_frame=replay_frame,
             sandbox_backend=sandbox_backend, endpoint_kind=endpoint_kind, outcome=outcome,
+            final_gate=final_gate,
         )
     except Exception as e:
         logger.warning(f'Metric collection failed: {e}')
@@ -928,9 +950,11 @@ async def collect_metrics(
     sandbox_backend: CellSandbox,
     endpoint_kind: EndpointKind,
     outcome: str,
+    final_gate: FinalGate,
 ) -> EvalMetrics:
     """Collect metrics from a completed workflow run, stamped with *role*, *replay_frame*, *sandbox_backend* and *endpoint_kind*.
 
+    The gates are *final_gate*'s, run over the worktree's final tip.
     Only a run whose *outcome* reached DONE persists a non-zero composite.
     """
     wf_metrics = workflow.metrics
@@ -942,8 +966,11 @@ async def collect_metrics(
     total_steps = len(steps) if steps else 1
     plan_completion = done_count / total_steps
 
-    # Verification results (re-read from last run)
-    verification = await run_fixture_gate(worktree, workflow.config)
+    verification = await final_gate(
+        worktree, workflow.config,
+        base_commit=task['pre_task_commit'], task_id=str(task['id']),
+        attempt_id=wf_metrics.verify_attempts + 1,
+    )
 
     # Review stats from artifacts
     reviews = workflow.artifacts.aggregate_reviews() if workflow.artifacts else None
@@ -1001,6 +1028,7 @@ async def collect_metrics(
         review_suggestions=suggestions,
         review_rounds=review_round_records(wf_metrics.review_rounds),
         amendment_rounds=wf_metrics.amendment_rounds,
+        final_tree=await _head_tree(worktree),
         lines_changed=lines_changed,
         files_changed=files_changed,
         tokens_per_second=round(tps, 2),
@@ -1106,6 +1134,26 @@ def _warn_refused_cell(task_id: str, taint: TaintStamps) -> None:
         'Eval cell %s is cap_tainted and excluded from aggregates: %s',
         task_id, format_invocation_errors(taint['invocation_errors']),
     )
+
+
+async def _head_tree(worktree: Path) -> str | None:
+    """The tree of *worktree*'s HEAD; None, logged, when git fails."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            'git', 'rev-parse', 'HEAD^{tree}',
+            cwd=str(worktree), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await proc.communicate()
+    except OSError as e:
+        logger.warning('_head_tree: git rev-parse HEAD^{tree} could not run in %s: %s', worktree, e)
+        return None
+    if proc.returncode != 0:
+        logger.warning(
+            '_head_tree: git rev-parse HEAD^{tree} failed (rc=%s) in %s: %s',
+            proc.returncode, worktree, stderr.decode(errors='replace')[:200],
+        )
+        return None
+    return stdout.decode().strip()
 
 
 async def _git_diff_stats(worktree: Path, base_commit: str) -> tuple[int, int]:

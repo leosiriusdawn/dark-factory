@@ -55,3 +55,19 @@ async def fixture_task_gate(
         worktree, config,
         attempt_id=attempt_id, task_id=task_id, archive_root=archive_root,
     )
+
+
+async def fixture_final_gate(
+    worktree: Path,
+    config: OrchestratorConfig,
+    *,
+    base_commit: str,
+    task_id: str,
+    attempt_id: int,
+) -> VerifyResult:
+    """``run_fixture_gate`` as a corpus cell's final gate, run as the scoring verify always ran it.
+
+    The tip's *base_commit*, *task_id* and *attempt_id* are not needed: the
+    fixture's commands cover the whole tree.
+    """
+    return await run_fixture_gate(worktree, config)

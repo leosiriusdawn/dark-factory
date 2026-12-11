@@ -40,7 +40,7 @@ from orchestrator.config import (
 from orchestrator.evals import runner
 from orchestrator.evals.architect_eval import ArchitectEvalDeps, open_eval_artifacts
 from orchestrator.evals.configs import EVAL_CONFIGS, EvalConfig
-from orchestrator.evals.fixture_gate import fixture_task_gate
+from orchestrator.evals.fixture_gate import fixture_final_gate, fixture_task_gate
 from orchestrator.evals.live_fixture import build_live_fixture
 from orchestrator.evals.metrics import DECLINE_READERS, EndpointKind, RoleUnderTest
 from orchestrator.evals.results import EvalResult, ResultStore
@@ -69,9 +69,11 @@ from orchestrator.routing import (
 from orchestrator.verify import VerifyResult, run_scoped_verification
 from orchestrator.workflow import WorkflowMetrics, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 _REAL_COLLECT_METRICS = runner.collect_metrics
 
-_IMPL = EvalConfig('probe', 'claude', 'sonnet', 'high')
+_IMPL =EvalConfig('probe', 'claude', 'sonnet', 'high')
 _SANDBOXED = SandboxConfig(enabled=True, backend='landlock')
 
 
@@ -404,7 +406,7 @@ async def test_run_eval_builds_the_cell_config_with_the_injected_builder(
         await run_eval(
             tmp_path / 'task.json', _IMPL, base,
             worktree_path=tmp_path, memory_endpoint='http://127.0.0.1:54321',
-            judge_config=judge, profile=CellProfile(recorder, fixture_task_gate),
+            judge_config=judge, profile=CellProfile(recorder, fixture_task_gate, fixture_final_gate),
         )
 
     assert recorder.calls == [{
@@ -431,7 +433,7 @@ async def test_run_end_to_end_builds_the_cell_config_with_the_injected_builder(
         await run_end_to_end(
             tmp_path / 'task.json', architect, _IMPL, base,
             memory_endpoint='http://127.0.0.1:54321',
-            profile=CellProfile(recorder, fixture_task_gate),
+            profile=CellProfile(recorder, fixture_task_gate, fixture_final_gate),
         )
 
     assert recorder.calls == [{
@@ -689,10 +691,15 @@ class _RecordingVerify:
 _PASSED = VerifyResult(passed=True, test_output='', lint_output='', type_output='', summary='')
 
 
-def _config_with_modules(project_root: Path, *prefixes: str) -> OrchestratorConfig:
+def _config_with_modules(monkeypatch, project_root: Path, *prefixes: str) -> OrchestratorConfig:
+    """A loaded config over *project_root* whose module registry holds *prefixes*.
+
+    ``ORCH_PROJECT_ROOT`` outranks the yaml, and conftest pins it to ``tmp_path``.
+    """
     for prefix in prefixes:
         (project_root / prefix).mkdir(parents=True, exist_ok=True)
         (project_root / prefix / 'orchestrator.yaml').write_text(f'test_command: test-{prefix}\n')
+    monkeypatch.setenv('ORCH_PROJECT_ROOT', str(project_root))
     path = project_root / 'dark-factory-orchestrator.yaml'
     path.write_text(yaml.safe_dump({'project_root': str(project_root)}))
     return load_config(path)
@@ -705,10 +712,12 @@ def _head_tree(repo: Path) -> str:
 
 
 @pytest.mark.asyncio
-async def test_the_scoped_final_gate_verifies_the_modules_the_diff_touches(tmp_path: Path) -> None:
+async def test_the_scoped_final_gate_verifies_the_modules_the_diff_touches(
+    tmp_path: Path, monkeypatch,
+) -> None:
     changed = [_ORCH_FILE, _SHARED_FILE, _SHARED_SIBLING]
     repo, base = repo_with_commit(tmp_path / 'repo', dict.fromkeys(changed, 'x = 1\n'))
-    config = _config_with_modules(tmp_path / 'proj', 'shared', 'orchestrator')
+    config = _config_with_modules(monkeypatch, tmp_path / 'proj', 'shared', 'orchestrator')
     verify = _RecordingVerify()
 
     result = await ScopedFinalGate(verify=verify)(

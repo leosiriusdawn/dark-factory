@@ -22,6 +22,7 @@ from orchestrator.config import ModelsConfig, PriceEntry
 from orchestrator.evals import metrics, runner
 from orchestrator.evals.cell_sandbox import CellSandbox
 from orchestrator.evals.configs import EvalConfig
+from orchestrator.evals.fixture_gate import fixture_final_gate
 from orchestrator.evals.metrics import EndpointKind, EvalMetrics, RoleUnderTest, compute_composite
 from orchestrator.evals.results import EvalResult, ResultStore
 from orchestrator.evals.runner import collect_metrics
@@ -76,7 +77,7 @@ async def _collect(
         return await collect_metrics(
             workflow or _workflow(), worktree, {'id': task_id, 'pre_task_commit': base_commit},
             role=role, replay_frame=replay_frame, sandbox_backend=sandbox_backend,
-            endpoint_kind=endpoint_kind, outcome=outcome,
+            endpoint_kind=endpoint_kind, outcome=outcome, final_gate=fixture_final_gate,
         )
 
 
@@ -695,7 +696,7 @@ class TestBridgeConfoundIsRecorded:
 
 
 async def _raising_collect(
-    _wf, _wt, _task, *, role, replay_frame, sandbox_backend, endpoint_kind, outcome,
+    _wf, _wt, _task, *, role, replay_frame, sandbox_backend, endpoint_kind, outcome, final_gate,
 ):
     raise RuntimeError('metric collection exploded')
 

@@ -12,11 +12,13 @@ candidate and not the harness.
 
 from __future__ import annotations
 
+import asyncio
+from dataclasses import dataclass
 from pathlib import Path
 
 from shared.eval_lane import SHADOW_FIXTURE_ID_RE
 
-from orchestrator.config import OrchestratorConfig, RoutingConfig, RoutingRule
+from orchestrator.config import ModuleConfig, OrchestratorConfig, RoutingConfig, RoutingRule
 from orchestrator.evals.architect_eval import ArchitectEvalDeps
 from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.eval_gate import GATE_UNSET, InjectedGate
@@ -28,10 +30,12 @@ from orchestrator.evals.runner import (
     run_end_to_end,
     run_eval,
 )
-from orchestrator.verify import run_scoped_verification
+from orchestrator.task_verify_dispatch import TaskVerifyPort
+from orchestrator.verify import VerifyResult, run_scoped_verification
 
 __all__ = [
     'SHADOW_PROFILE',
+    'ScopedFinalGate',
     'build_shadow_orch_config',
     'run_shadow_architect_eval',
     'run_shadow_end_to_end',
@@ -127,8 +131,51 @@ def _pin_roles_under_test(routing: RoutingConfig, roles: tuple[str, ...]) -> Rou
     return routing.model_copy(update={'rules': rules})
 
 
-SHADOW_PROFILE = CellProfile(build_shadow_orch_config, run_scoped_verification)
-"""Shadow cells replay live tasks cut from recent main, so production's scoped gate fits."""
+@dataclass(frozen=True)
+class ScopedFinalGate:
+    """Production's scoped task verify over the modules a cell's diff touches, at its final tip."""
+
+    verify: TaskVerifyPort = run_scoped_verification
+
+    async def __call__(
+        self,
+        worktree: Path,
+        config: OrchestratorConfig,
+        *,
+        base_commit: str,
+        task_id: str,
+        attempt_id: int,
+    ) -> VerifyResult:
+        files = await _changed_files(worktree, base_commit)
+        return await self.verify(
+            worktree, config, _module_configs_of(config, files),
+            task_files=files, attempt_id=attempt_id, task_id=task_id,
+            archive_root=config.project_root / 'data' / 'verify-logs', role='task',
+        )
+
+
+async def _changed_files(worktree: Path, base_commit: str) -> list[str]:
+    proc = await asyncio.create_subprocess_exec(
+        'git', 'diff', '--name-only', '-z', f'{base_commit}..HEAD',
+        cwd=str(worktree), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await proc.communicate()
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f'git diff --name-only {base_commit}..HEAD failed in {worktree} '
+            f'(rc={proc.returncode}): {stderr.decode(errors="replace")[:200]}'
+        )
+    return [name for name in stdout.decode().split('\0') if name]
+
+
+def _module_configs_of(config: OrchestratorConfig, files: list[str]) -> list[ModuleConfig]:
+    """One module config per registered prefix the *files* resolve to, as the workflow resolves its modules."""
+    by_prefix = {mc.prefix: mc for f in files if (mc := config.for_module(f)) is not None}
+    return list(by_prefix.values())
+
+
+SHADOW_PROFILE = CellProfile(build_shadow_orch_config, run_scoped_verification, ScopedFinalGate())
+"""Shadow cells replay live tasks cut from recent main, so production's scoped gates fit, in the workflow and at the end."""
 
 
 async def run_shadow_eval(
