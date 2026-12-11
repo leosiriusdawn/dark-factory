@@ -4,7 +4,8 @@ plans/merge-pool-batches-prd.md §6.3. The module holds no lane state: every
 call carries what it needs. ``scan_input`` builds a ``ScanInput`` from a
 tested tree and its failing checks; ``run_scan`` runs the trees and returns
 one ``TreeRun`` each; ``attribute`` turns those runs into a ``ScanVerdict``,
-purely. ``run_tree`` runs one tree on its own. ``main`` is the read-only
+purely. ``live_checks`` names the checks the control runs leave to the
+members. ``run_tree`` runs one tree on its own. ``main`` is the read-only
 command ``python -m orchestrator.merge_lane.culprit_scan <observation id>``.
 """
 
@@ -64,6 +65,7 @@ __all__ = [
     'TreeProblem',
     'TreeRun',
     'attribute',
+    'live_checks',
     'main',
     'run_scan',
     'run_tree',
@@ -749,7 +751,7 @@ def _control_specs(scan: ScanInput) -> tuple[_TreeSpec, ...]:
     return (root, _TreeSpec('base', scan.base_commit), tip)
 
 
-def _live_checks(scan: ScanInput, controls: Sequence[TreeRun]) -> tuple[Check, ...]:
+def live_checks(scan: ScanInput, controls: Sequence[TreeRun]) -> tuple[Check, ...]:
     """The checks that fail on the tip and pass or are absent on the root and the base; none after a problem."""
     found = _controls(scan, {run.tree: run for run in controls})
     return () if found is None else _classify(scan.checks, found).of(_Class.LIVE)
@@ -800,7 +802,7 @@ async def run_scan(
         controls.append(await _run_tree_spec(
             env, spec, scan.checks, mapper, budget_secs=tree_budget_secs, gate=_OpenGate(),
         ))
-    live = _live_checks(scan, controls)
+    live = live_checks(scan, controls)
     if not live:
         return tuple(controls)
     gate = _TreeGate(concurrency)
