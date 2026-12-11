@@ -78,6 +78,38 @@ class TestStoresQueued:
         assert second in text
 
 
+class TestStoreErrors:
+    def test_no_store_errored_by_default(self) -> None:
+        assert AddMemoryResponse().store_errors == {}
+
+    def test_the_map_reaches_the_wire_keyed_by_store_value(self) -> None:
+        response = AddMemoryResponse(store_errors={SourceStore.mem0: 'qdrant down'})
+        assert response.model_dump(mode='json')['store_errors'] == {'mem0': 'qdrant down'}
+        assert response.model_dump()['store_errors'] == {'mem0': 'qdrant down'}
+
+    @pytest.mark.parametrize(
+        'outcome_list', ['stores_written', 'stores_queued', 'stores_pending_retry']
+    )
+    def test_an_errored_store_reported_in_a_list_is_rejected(self, outcome_list) -> None:
+        with pytest.raises(pydantic.ValidationError) as excinfo:
+            AddMemoryResponse.model_validate(
+                {'store_errors': {'graphiti': 'boom'}, outcome_list: ['graphiti']}
+            )
+        text = str(excinfo.value)
+        assert 'graphiti' in text
+        assert 'store_errors' in text
+        assert outcome_list in text
+
+    def test_one_stores_error_beside_another_stores_landed_write(self) -> None:
+        response = AddMemoryResponse(
+            memory_ids=['m1'],
+            stores_written=[SourceStore.mem0],
+            store_errors={SourceStore.graphiti: 'RuntimeError: queue down'},
+        )
+        assert response.store_errors == {SourceStore.graphiti: 'RuntimeError: queue down'}
+        assert response.mem0_write_state is Mem0WriteState.LANDED
+
+
 class TestRenderAddMemoryMessage:
     def test_a_mem0_only_write(self) -> None:
         assert (
