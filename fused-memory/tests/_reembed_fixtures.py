@@ -5,22 +5,25 @@ task store written through ``SqliteTaskBackend.add_task`` under a tmp project ro
 exception: ``ScriptedGraph`` is a raw falkordb-shaped graph answering the engine's graph Cypher
 from in-memory nodes and edges, wrapped in the production ``BudgetedGraph`` by
 ``tests/_graph_access_fake.py::FakeGraphAccess``. It records every call with the server TIMEOUT
-that reached it, and fails loudly on Cypher it does not recognise.
+that reached it, and fails loudly on Cypher it does not recognise. ``FencedQdrant`` is the server
+Qdrant client a live test reaches Qdrant through: it sees and writes only its own collections.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import yaml
 from _graph_access_fake import FakeGraphAccess
 from qdrant_client import AsyncQdrantClient
-from qdrant_client.models import Distance, PointStruct, VectorParams
+from qdrant_client.models import CollectionsResponse, Distance, PointStruct, VectorParams
 from redis.exceptions import ResponseError
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
@@ -79,6 +82,51 @@ async def qdrant_snapshot(client: AsyncQdrantClient) -> dict[str, list[tuple[Any
     return snapshot
 
 
+class FencedQdrant(AsyncQdrantClient):
+    """A server Qdrant client that lists only *allowed* collections and refuses to write any other.
+
+    A live test's C0 then classifies only its own collections, and no run it drives can create,
+    drop, index or upsert into a collection the test does not own.
+    """
+
+    def __init__(self, *, allowed: Iterable[str], **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.allowed = frozenset(allowed)
+
+    def require_allowed(self, collection_name: str, operation: str) -> None:
+        if collection_name not in self.allowed:
+            raise AssertionError(
+                f'FencedQdrant refuses {operation} on {collection_name!r}; allowed: {sorted(self.allowed)}'
+            )
+
+    async def get_collections(self, **kwargs: Any) -> CollectionsResponse:
+        listed = await super().get_collections(**kwargs)
+        return CollectionsResponse(
+            collections=[collection for collection in listed.collections if collection.name in self.allowed],
+        )
+
+
+_FENCED_WRITES = (
+    'create_collection', 'recreate_collection', 'delete_collection', 'update_collection',
+    'create_payload_index', 'delete_payload_index', 'upsert', 'upload_points', 'upload_collection',
+    'delete', 'set_payload', 'overwrite_payload', 'delete_payload', 'clear_payload',
+    'update_vectors', 'delete_vectors', 'batch_update_points',
+)
+
+
+def _fenced_write(operation: str) -> Callable[..., Any]:
+    async def write(self: FencedQdrant, collection_name: str, *args: Any, **kwargs: Any) -> Any:
+        self.require_allowed(collection_name, operation)
+        return await getattr(AsyncQdrantClient, operation)(self, collection_name, *args, **kwargs)
+
+    write.__name__ = operation
+    return write
+
+
+for _operation in _FENCED_WRITES:
+    setattr(FencedQdrant, _operation, _fenced_write(_operation))
+
+
 # --- Project roots and task stores --------------------------------------------------------------
 
 
@@ -123,6 +171,27 @@ def resolved_registry(primary_root: Path | str, *extra_roots: Path | str, source
     )
 
 
+def backup_census_profile_yaml(
+    directory: Path, *, artifacts_dir: Path | str, primary_root: Path | str = '/p', name: str = 'scratch',
+) -> Path:
+    """A profile file at ``<directory>/<name>.yaml`` with an inline registry; *artifacts_dir* is written verbatim.
+
+    For CLI tests of the commands that require a profile; ``open_context`` is injected there, so no
+    store or config it names is ever opened.
+    """
+    path = directory / f'{name}.yaml'
+    path.write_text(yaml.safe_dump({
+        'name': name,
+        'config_path': 'config.yaml',
+        'falkordb_uri': 'redis://localhost:6380',
+        'qdrant_url': 'http://localhost:6334',
+        'mcp_endpoint': 'http://127.0.0.1:9/mcp',
+        'registry': {'source': 'inline', 'primary_root': str(primary_root)},
+        'artifacts_dir': str(artifacts_dir),
+    }))
+    return path
+
+
 # --- FalkorDB -----------------------------------------------------------------------------------
 
 
@@ -151,6 +220,12 @@ class GraphCall:
 
 
 _PAGE_BOUNDS = re.compile(r'SKIP (\d+) LIMIT (\d+)')
+_VECTOR_WRITE = re.compile(
+    r'UNWIND \$rows AS row MATCH (?P<pattern>.+) '
+    r'SET (?P<row>\w+)\.(?P<prop>\w+_embedding) = vecf32\(row\.v\) RETURN count\((?P=row)\)'
+)
+_NODE_WRITE_PATTERN = '(n:Entity {uuid: row.uuid})'
+_EDGE_WRITE_PATTERN = '()-[e:RELATES_TO {uuid: row.uuid}]->()'
 
 
 def mismatch_reply(expected: int, got: int) -> ResponseError:
@@ -163,8 +238,14 @@ class ScriptedGraph:
     It answers the shapes the engine issues over a vector population (``... IS NOT NULL``):
     the existence read, the one-vector sample, the typed count (which raises FalkorDB's
     dimension-mismatch reply when any stored vector's width differs from ``$zeros``), the
-    ``count(<row>)`` census and the ``ORDER BY <row>.uuid SKIP/LIMIT`` pages. ``census_extra``
-    adds rows the census counts but no page returns, to make a short read.
+    ``count(<row>)`` census and the ``ORDER BY <row>.uuid SKIP/LIMIT`` pages, each page row
+    projecting the uuid, text and vector columns it names. ``census_extra`` adds rows the census
+    counts but no page returns, to make a short read.
+
+    It also answers the batched vector write, ``UNWIND $rows AS row MATCH <pattern> SET
+    <row>.<prop> = vecf32(row.v) RETURN count(<row>)``, over a node pattern or a DIRECTED edge
+    pattern: it replaces each matched record's vector and returns the matched count.
+    ``short_write`` drops each batch's last row, unapplied, from that count.
     """
 
     def __init__(
@@ -173,11 +254,21 @@ class ScriptedGraph:
         nodes: Iterable[GraphNode] = (),
         edges: Iterable[GraphEdge] = (),
         census_extra: Mapping[str, int] | None = None,
+        short_write: bool = False,
     ) -> None:
-        self.nodes = tuple(nodes)
-        self.edges = tuple(edges)
+        self._nodes = {node.uuid: node for node in nodes}
+        self._edges = {edge.uuid: edge for edge in edges}
         self.census_extra = dict(census_extra or {})
+        self.short_write = short_write
         self.calls: list[GraphCall] = []
+
+    @property
+    def nodes(self) -> tuple[GraphNode, ...]:
+        return tuple(self._nodes.values())
+
+    @property
+    def edges(self) -> tuple[GraphEdge, ...]:
+        return tuple(self._edges.values())
 
     @property
     def writes(self) -> list[GraphCall]:
@@ -187,9 +278,9 @@ class ScriptedGraph:
     def reads(self) -> list[GraphCall]:
         return [call for call in self.calls if call.method == 'ro_query']
 
-    async def query(self, q: str, params: dict[str, Any] | None = None) -> Any:
-        self.calls.append(GraphCall('query', q, params, None))
-        return SimpleNamespace(result_set=[])
+    async def query(self, q: str, params: dict[str, Any] | None = None, *, timeout: int | None = None) -> Any:
+        self.calls.append(GraphCall('query', q, params, timeout))
+        return SimpleNamespace(result_set=self._write(q, params or {}))
 
     async def execute_command(self, *args: Any) -> Any:
         self.calls.append(GraphCall('execute_command', ' '.join(map(str, args)), None, None))
@@ -201,6 +292,25 @@ class ScriptedGraph:
     async def ro_query(self, q: str, params: dict[str, Any] | None = None, *, timeout: int | None = None) -> Any:
         self.calls.append(GraphCall('ro_query', q, params, timeout))
         return SimpleNamespace(result_set=self._answer(q, params or {}))
+
+    def _write(self, q: str, params: Mapping[str, Any]) -> list[list[Any]]:
+        shape = _VECTOR_WRITE.fullmatch(q)
+        if shape is None:
+            raise AssertionError(f'ScriptedGraph does not recognise the write {q!r}')
+        rows = list(params['rows'])
+        if self.short_write:
+            rows = rows[:-1]
+        match shape['pattern'], shape['prop']:
+            case (pattern, 'name_embedding') if pattern == _NODE_WRITE_PATTERN:
+                records: dict[str, Any] = self._nodes
+            case (pattern, 'fact_embedding') if pattern == _EDGE_WRITE_PATTERN:
+                records = self._edges
+            case _:
+                raise AssertionError(f'ScriptedGraph does not recognise the write pattern of {q!r}')
+        matched = [row for row in rows if row['uuid'] in records]
+        for row in matched:
+            records[row['uuid']] = dataclasses.replace(records[row['uuid']], vector=tuple(row['v']))
+        return [[len(matched)]]
 
     def _population(self, q: str) -> tuple[str, list[tuple[str, Any, tuple[float, ...]]]]:
         if 'RELATES_TO' in q:
@@ -225,12 +335,21 @@ class ScriptedGraph:
         bounds = _PAGE_BOUNDS.search(returned)
         if bounds is not None:
             skip, limit = int(bounds.group(1)), int(bounds.group(2))
-            wants_vector = 'embedding' in returned.split(' ORDER BY ', 1)[0]
+            columns = returned.split(' ORDER BY ', 1)[0].split(', ')
             ordered = sorted(population, key=lambda row: row[0])[skip:skip + limit]
-            return [[uuid, list(vector) if wants_vector else text] for uuid, text, vector in ordered]
+            return [[_projected(column, row) for column in columns] for row in ordered]
         if 'embedding' in returned and returned.endswith('LIMIT 1'):
             return [[list(population[0][2])]] if population else []
         raise AssertionError(f'ScriptedGraph does not recognise the read {q!r}')
+
+
+def _projected(column: str, row: tuple[str, Any, tuple[float, ...]]) -> Any:
+    uuid, text, vector = row
+    if column.endswith('.uuid'):
+        return uuid
+    if column.endswith('_embedding'):
+        return list(vector)
+    return text
 
 
 def scripted_graph_access(graphs: Mapping[str, ScriptedGraph]) -> FakeGraphAccess:
