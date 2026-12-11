@@ -79,6 +79,12 @@ EXPECTED_VECF32_LITERAL_FIXTURE = (
 FIXTURE_WIDTH = 3
 
 
+@pytest.fixture(autouse=True)
+def _configured_width_is_the_fixture_width(mock_config):
+    """The recorded replies are FIXTURE_WIDTH wide, so the graphs they come from are configured at it."""
+    mock_config.embedder.dimensions = FIXTURE_WIDTH
+
+
 # ---------------------------------------------------------------------------
 # step-1: parse_compact_vector_reply
 # ---------------------------------------------------------------------------

@@ -134,6 +134,7 @@ from fused_memory.config.schema import (
     FusedMemoryConfig,
     OpenAIProviderConfig,
 )
+from fused_memory.embedder.width import ContainerFamily, require_vector_width
 from fused_memory.models.enums import MemoryCategory
 from fused_memory.models.scope import configured_known_projects_map
 from fused_memory.utils.async_utils import gather_or_raise
@@ -5288,6 +5289,10 @@ class GraphitiBackend:
             'MATCH (n:Entity {uuid: $uuid}) '
             'SET n.name_embedding = vecf32($embedding)'
         )
+        require_vector_width(
+            len(embedding), expected=self.config.embedder.dimensions,
+            family=ContainerFamily.GRAPH, container=group_id,
+        )
         await graph.query(cypher, {'uuid': uuid, 'embedding': embedding}, op='update_node_embedding')
 
     @_canonicalize_group_args
@@ -5297,6 +5302,10 @@ class GraphitiBackend:
         cypher = (
             'MATCH ()-[e:RELATES_TO {uuid: $uuid}]->() '
             'SET e.fact_embedding = vecf32($embedding)'
+        )
+        require_vector_width(
+            len(embedding), expected=self.config.embedder.dimensions,
+            family=ContainerFamily.GRAPH, container=group_id,
         )
         await graph.query(cypher, {'uuid': uuid, 'embedding': embedding}, op='update_edge_embedding')
 

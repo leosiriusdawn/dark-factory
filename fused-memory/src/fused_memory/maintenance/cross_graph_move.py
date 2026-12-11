@@ -51,6 +51,7 @@ from fused_memory.backends.relates_to_schema import (
     CROSS_GRAPH_REASSERTED_PROPERTIES,
     cross_graph_property_map,
 )
+from fused_memory.embedder.width import ContainerFamily, require_vector_width
 from fused_memory.utils.validation import is_path_shaped_name
 
 logger = logging.getLogger(__name__)
@@ -114,7 +115,9 @@ def format_vecf32_literal(tokens: list[str]) -> str:
     return f"vecf32([{', '.join(tokens)}])"
 
 
-def _embedding_set_clause(assignment_target: str, reply: str | None) -> str:
+def _embedding_set_clause(
+    assignment_target: str, reply: str | None, *, expected_width: int, graph: str,
+) -> str:
     """Render an optional, comma-prefixed embedding SET fragment.
 
     This is the single seam that makes the embedding property optional at
@@ -127,10 +130,18 @@ def _embedding_set_clause(assignment_target: str, reply: str | None) -> str:
     UNCHANGED byte-exact ``format_vecf32_literal(parse_compact_vector_reply(
     ...))`` passthrough, so the non-null path stays byte-identical to before
     this helper existed.
+
+    A reply whose token count is not *expected_width* raises
+    ``EmbedderWidthMismatch`` naming *graph*, so a copy cannot introduce a new
+    width into the target graph. The tokens are counted, never ``float()``-ed.
     """
     if reply is None:
         return ''
-    return f', {assignment_target} = {format_vecf32_literal(parse_compact_vector_reply(reply))}'
+    tokens = parse_compact_vector_reply(reply)
+    require_vector_width(
+        len(tokens), expected=expected_width, family=ContainerFamily.GRAPH, container=graph,
+    )
+    return f', {assignment_target} = {format_vecf32_literal(tokens)}'
 
 
 def _quote_cypher_string(value: str) -> str:
@@ -415,6 +426,10 @@ async def _create_entity_in_target(
     embedding_reply = await _read_compact_vector(
         source, cypher=embedding_cypher, op=op,
     )
+    embedding_clause = _embedding_set_clause(
+        'n.name_embedding', embedding_reply,
+        expected_width=graphiti.config.embedder.dimensions, graph=target_graph,
+    )
 
     await target.query(
         'CREATE (n:Entity {uuid: $uuid}) '
@@ -422,7 +437,7 @@ async def _create_entity_in_target(
         '    n.group_id = $group_id, '
         '    n.summary = $summary, '
         '    n.created_at = $created_at'
-        f'{_embedding_set_clause("n.name_embedding", embedding_reply)}',
+        f'{embedding_clause}',
         {
             'uuid': node_uuid,
             'name': name,
@@ -548,7 +563,9 @@ def _sole_cross_graph_reasserted_property() -> str:
 _REASSERTED_EDGE_EMBEDDING = _sole_cross_graph_reasserted_property()
 
 
-def cross_graph_embedding_reassert(compact_reply: str | None) -> str:
+def cross_graph_embedding_reassert(
+    compact_reply: str | None, *, expected_width: int, graph: str,
+) -> str:
     """The comma-prefixed SET fragment re-asserting a copied edge's ``fact_embedding`` as ``r``.
 
     Renders the byte-exact ``--compact`` tokens of *compact_reply* (never
@@ -557,7 +574,9 @@ def cross_graph_embedding_reassert(compact_reply: str | None) -> str:
     transport, ``_embedding_set_clause``. Why the embedding is not carried in
     the property map: ``relates_to_schema.py::CROSS_GRAPH_REASSERTED_PROPERTIES``.
     """
-    return _embedding_set_clause(f'r.{_REASSERTED_EDGE_EMBEDDING}', compact_reply)
+    return _embedding_set_clause(
+        f'r.{_REASSERTED_EDGE_EMBEDDING}', compact_reply, expected_width=expected_width, graph=graph,
+    )
 
 
 @dataclass(frozen=True)
@@ -629,6 +648,7 @@ async def _create_edge_copy(
     group_id: str | None,
     embedding_reply: str | None,
     op: str,
+    expected_width: int,
 ) -> Any:
     """CREATE a copy of *edge* in *graph*, carrying every stored property verbatim
     except ``group_id``, re-assert its embedding from *embedding_reply*, and
@@ -638,10 +658,13 @@ async def _create_edge_copy(
     *graph* the MATCH yields no rows, nothing is created, and the result's
     ``relationships_created`` stat reads 0.
     """
+    reassert = cross_graph_embedding_reassert(
+        embedding_reply, expected_width=expected_width, graph=graph.name,
+    )
     return await graph.query(
         'MATCH (a:Entity {uuid: $src_uuid}), (b:Entity {uuid: $dst_uuid}) '
         'CREATE (a)-[r:RELATES_TO]->(b) '
-        f'SET r += $props{cross_graph_embedding_reassert(embedding_reply)}',
+        f'SET r += $props{reassert}',
         {
             'props': {**edge.properties, 'group_id': group_id},
             'src_uuid': edge.src_uuid,
@@ -833,6 +856,7 @@ async def move_entity_across_graphs(
                 target, edge, group_id=new_group_id,
                 embedding_reply=edge_embedding_reply,
                 op='move_entity_across_graphs',
+                expected_width=graphiti.config.embedder.dimensions,
             )
             if edge_create_result.relationships_created:
                 edges_moved += 1
@@ -1330,6 +1354,7 @@ async def _recreate_subgraph_relationships_batch(
             edge_create_result = await _create_edge_copy(
                 target, edge, group_id=target_graph_name,
                 embedding_reply=edge_embedding_reply, op=op,
+                expected_width=graphiti.config.embedder.dimensions,
             )
             if edge_create_result.relationships_created:
                 result.edges_recreated += 1
@@ -1546,6 +1571,7 @@ async def _recreate_subgraph_relationships_batch(
                 edge_create_result = await _create_edge_copy(
                     home, edge, group_id=edge.group_id,
                     embedding_reply=edge_embedding_reply, op=op,
+                    expected_width=graphiti.config.embedder.dimensions,
                 )
                 if edge_create_result.relationships_created:
                     result.edges_recreated += 1
@@ -1969,6 +1995,7 @@ async def merge_foreign_duplicate(
                 home, edge, group_id=edge.group_id,
                 embedding_reply=edge_embedding_reply,
                 op='merge_foreign_duplicate',
+                expected_width=graphiti.config.embedder.dimensions,
             )
             edges_recreated += 1
 
