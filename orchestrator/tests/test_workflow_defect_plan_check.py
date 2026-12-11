@@ -125,7 +125,7 @@ class _Fixture:
 
 
 def _make(
-    tmp_path: Path, mode: DefectTestsMode, *, defects: Sequence[str] = (REF,), architects: Sequence[Architect] = (),
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: DefectTestsMode, *, defects: Sequence[str] = (REF,), architects: Sequence[Architect] = (),
     extra_metadata: Mapping[str, Any] = MappingProxyType({}),
 ) -> _Fixture:
     """A workflow over *defects* whose n-th agent dispatch runs ``architects[n]``."""
@@ -179,11 +179,11 @@ def _make(
         return scripted.pop(0)(artifacts) or _ARCHITECT_SUCCESS
 
     invoke = AsyncMock(side_effect=dispatch)
-    wf._invoke = invoke  # type: ignore[method-assign]
+    monkeypatch.setattr(wf, '_invoke', invoke)
     mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
-    wf._mark_blocked = mark_blocked  # type: ignore[method-assign]
-    wf._handle_no_plan_failure = AsyncMock(return_value=WorkflowOutcome.BLOCKED)  # type: ignore[method-assign]
-    wf._write_decisions_to_memory = AsyncMock()  # type: ignore[method-assign]
+    monkeypatch.setattr(wf, '_mark_blocked', mark_blocked)
+    monkeypatch.setattr(wf, '_handle_no_plan_failure', AsyncMock(return_value=WorkflowOutcome.BLOCKED))
+    monkeypatch.setattr(wf, '_write_decisions_to_memory', AsyncMock())
     return _Fixture(
         wf=wf, artifacts=artifacts, scheduler=scheduler, events=events, briefing=briefing,
         invoke=invoke, mark_blocked=mark_blocked,
@@ -228,8 +228,8 @@ def _check_record(
 
 @pytest.mark.asyncio
 class TestPlanSite:
-    async def test_shadow_records_a_missing_reproduction_and_proceeds(self, tmp_path: Path):
-        f = _make(tmp_path, DefectTestsMode.SHADOW, architects=[_missing_plan])
+    async def test_shadow_records_a_missing_reproduction_and_proceeds(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        f = _make(tmp_path, monkeypatch, DefectTestsMode.SHADOW, architects=[_missing_plan])
 
         assert await f.wf._plan() is WorkflowOutcome.PLANNED
 
@@ -239,8 +239,8 @@ class TestPlanSite:
         assert f.invoke.await_count == 1
         f.briefing.build_defect_plan_repair_prompt.assert_not_awaited()
 
-    async def test_enforce_repairs_a_missing_reproduction_once(self, tmp_path: Path):
-        f = _make(tmp_path, DefectTestsMode.ENFORCE, architects=[_missing_plan, _repair_reproducing])
+    async def test_enforce_repairs_a_missing_reproduction_once(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        f = _make(tmp_path, monkeypatch, DefectTestsMode.ENFORCE, architects=[_missing_plan, _repair_reproducing])
 
         assert await f.wf._plan() is WorkflowOutcome.PLANNED
 
@@ -254,8 +254,8 @@ class TestPlanSite:
         assert [record['action'] for record in f.plan_checks()] == ['repair', 'proceed']
         f.mark_blocked.assert_not_awaited()
 
-    async def test_enforce_blocks_when_the_repair_still_misses(self, tmp_path: Path):
-        f = _make(tmp_path, DefectTestsMode.ENFORCE, architects=[_missing_plan, _repair_still_missing])
+    async def test_enforce_blocks_when_the_repair_still_misses(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        f = _make(tmp_path, monkeypatch, DefectTestsMode.ENFORCE, architects=[_missing_plan, _repair_still_missing])
 
         assert await f.wf._plan() is WorkflowOutcome.BLOCKED
 
@@ -267,8 +267,8 @@ class TestPlanSite:
         )
         assert json.loads(f.mark_blocked.await_args.kwargs['detail']) == blocking
 
-    async def test_enforce_blocks_without_repair_once_the_budget_is_spent(self, tmp_path: Path):
-        f = _make(tmp_path, DefectTestsMode.ENFORCE, architects=[_missing_plan])
+    async def test_enforce_blocks_without_repair_once_the_budget_is_spent(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        f = _make(tmp_path, monkeypatch, DefectTestsMode.ENFORCE, architects=[_missing_plan])
         f.artifacts.set_review_counters(defect_plan_repairs_total=1)
 
         assert await f.wf._plan() is WorkflowOutcome.BLOCKED
@@ -277,9 +277,9 @@ class TestPlanSite:
         f.briefing.build_defect_plan_repair_prompt.assert_not_awaited()
         assert [record['action'] for record in f.plan_checks()] == ['block']
 
-    async def test_enforce_does_not_act_on_a_check_against_the_dispatch_snapshot(self, tmp_path: Path):
-        f = _make(tmp_path, DefectTestsMode.ENFORCE, architects=[_missing_plan])
-        f.scheduler.get_task = AsyncMock(side_effect=RuntimeError('task store down'))  # type: ignore[method-assign]
+    async def test_enforce_does_not_act_on_a_check_against_the_dispatch_snapshot(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        f = _make(tmp_path, monkeypatch, DefectTestsMode.ENFORCE, architects=[_missing_plan])
+        monkeypatch.setattr(f.scheduler, 'get_task', AsyncMock(side_effect=RuntimeError('task store down')))
 
         assert await f.wf._plan() is WorkflowOutcome.PLANNED
 
@@ -289,10 +289,10 @@ class TestPlanSite:
         f.briefing.build_defect_plan_repair_prompt.assert_not_awaited()
         f.mark_blocked.assert_not_awaited()
 
-    async def test_a_repair_ended_by_a_server_error_requeues_without_spending_the_budget(self, tmp_path: Path):
-        f = _make(tmp_path, DefectTestsMode.ENFORCE, architects=[_missing_plan, _repair_hits_a_server_error])
+    async def test_a_repair_ended_by_a_server_error_requeues_without_spending_the_budget(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        f = _make(tmp_path, monkeypatch, DefectTestsMode.ENFORCE, architects=[_missing_plan, _repair_hits_a_server_error])
         requeue = AsyncMock(return_value=WorkflowOutcome.REQUEUED)
-        f.wf._requeue_on_server_error = requeue  # type: ignore[method-assign]
+        monkeypatch.setattr(f.wf, '_requeue_on_server_error', requeue)
 
         assert await f.wf._plan() is WorkflowOutcome.REQUEUED
 
@@ -300,10 +300,10 @@ class TestPlanSite:
         assert f.artifacts.get_defect_plan_repairs_total() == 0
         f.mark_blocked.assert_not_awaited()
 
-    async def test_a_repair_that_reports_ready_to_merge_is_routed_as_a_first_pass_is(self, tmp_path: Path):
-        f = _make(tmp_path, DefectTestsMode.ENFORCE, architects=[_missing_plan, _repair_reports_ready_to_merge])
+    async def test_a_repair_that_reports_ready_to_merge_is_routed_as_a_first_pass_is(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        f = _make(tmp_path, monkeypatch, DefectTestsMode.ENFORCE, architects=[_missing_plan, _repair_reports_ready_to_merge])
         ready = AsyncMock(return_value=WorkflowOutcome.DONE)
-        f.wf._handle_ready_to_merge_report = ready  # type: ignore[method-assign]
+        monkeypatch.setattr(f.wf, '_handle_ready_to_merge_report', ready)
 
         assert await f.wf._plan() is WorkflowOutcome.DONE
 
@@ -311,23 +311,23 @@ class TestPlanSite:
         assert f.artifacts.get_defect_plan_repairs_total() == 1
         f.mark_blocked.assert_not_awaited()
 
-    async def test_off_records_nothing_and_repairs_nothing(self, tmp_path: Path):
-        f = _make(tmp_path, DefectTestsMode.OFF, architects=[_missing_plan])
+    async def test_off_records_nothing_and_repairs_nothing(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        f = _make(tmp_path, monkeypatch, DefectTestsMode.OFF, architects=[_missing_plan])
 
         assert await f.wf._plan() is WorkflowOutcome.PLANNED
 
         assert f.plan_checks() == []
         assert f.invoke.await_count == 1
 
-    async def test_a_task_without_defects_or_reproductions_records_nothing(self, tmp_path: Path):
-        f = _make(tmp_path, DefectTestsMode.ENFORCE, defects=(), architects=[_missing_plan])
+    async def test_a_task_without_defects_or_reproductions_records_nothing(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        f = _make(tmp_path, monkeypatch, DefectTestsMode.ENFORCE, defects=(), architects=[_missing_plan])
 
         assert await f.wf._plan() is WorkflowOutcome.PLANNED
 
         assert f.plan_checks() == []
 
-    async def test_a_reproducing_plan_proceeds_in_enforce(self, tmp_path: Path):
-        f = _make(tmp_path, DefectTestsMode.ENFORCE, architects=[_reproducing_plan])
+    async def test_a_reproducing_plan_proceeds_in_enforce(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        f = _make(tmp_path, monkeypatch, DefectTestsMode.ENFORCE, architects=[_reproducing_plan])
 
         assert await f.wf._plan() is WorkflowOutcome.PLANNED
 
@@ -345,8 +345,8 @@ def _declaring_plan(artifacts: TaskArtifacts) -> None:
 
 @pytest.mark.asyncio
 class TestPlanDeclarationsReachTheTask:
-    async def test_closures_and_retirements_are_copied_and_a_pending_defect_is_not_checked(self, tmp_path: Path):
-        f = _make(tmp_path, DefectTestsMode.ENFORCE, defects=(REF, SECOND_REF), architects=[_declaring_plan])
+    async def test_closures_and_retirements_are_copied_and_a_pending_defect_is_not_checked(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        f = _make(tmp_path, monkeypatch, DefectTestsMode.ENFORCE, defects=(REF, SECOND_REF), architects=[_declaring_plan])
 
         assert await f.wf._plan() is WorkflowOutcome.PLANNED
 
@@ -509,8 +509,8 @@ def _stamped_missing_plan(artifacts: TaskArtifacts) -> dict[str, Any]:
 
 @pytest.mark.asyncio
 class TestRevalidationSkipSite:
-    async def test_enforce_falls_through_before_stamping_or_locking(self, tmp_path: Path):
-        f = _make(tmp_path, DefectTestsMode.ENFORCE)
+    async def test_enforce_falls_through_before_stamping_or_locking(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        f = _make(tmp_path, monkeypatch, DefectTestsMode.ENFORCE)
         plan = _stamped_missing_plan(f.artifacts)
 
         assert await f.wf._apply_revalidation_skip(plan, 'currentmain') is None
@@ -522,8 +522,8 @@ class TestRevalidationSkipSite:
             action='fall_through', repairs=0,
         )]
 
-    async def test_shadow_records_and_skips(self, tmp_path: Path):
-        f = _make(tmp_path, DefectTestsMode.SHADOW)
+    async def test_shadow_records_and_skips(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        f = _make(tmp_path, monkeypatch, DefectTestsMode.SHADOW)
         plan = _stamped_missing_plan(f.artifacts)
 
         assert await f.wf._apply_revalidation_skip(plan, 'currentmain') is WorkflowOutcome.PLANNED
@@ -575,9 +575,9 @@ class TestRevalidationPlanSite:
     """``_plan()`` down the revalidation branch in enforce: the defect repair is held to β and the prerequisite check."""
 
     @pytest.mark.defect('review:7052:0de7bc3790d6')
-    async def test_a_repair_dropping_the_done_step_is_refused_by_beta(self, tmp_path: Path):
+    async def test_a_repair_dropping_the_done_step_is_refused_by_beta(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         f = _make(
-            tmp_path, DefectTestsMode.ENFORCE,
+            tmp_path, monkeypatch, DefectTestsMode.ENFORCE,
             architects=[_keep_plan, _repair_reproducing, _repair_reproducing],
         )
         before = _stamped_plan_with_done_step(f.artifacts)
@@ -596,9 +596,9 @@ class TestRevalidationPlanSite:
         assert [record['action'] for record in f.plan_checks()] == ['repair']
 
     @pytest.mark.defect('review:7052:0de7bc3790d6')
-    async def test_a_beta_remedy_keeping_the_reproduction_is_checked_again_and_proceeds(self, tmp_path: Path):
+    async def test_a_beta_remedy_keeping_the_reproduction_is_checked_again_and_proceeds(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         f = _make(
-            tmp_path, DefectTestsMode.ENFORCE,
+            tmp_path, monkeypatch, DefectTestsMode.ENFORCE,
             architects=[_keep_plan, _repair_reproducing, _remedy_restoring_done_step],
         )
         _stamped_plan_with_done_step(f.artifacts)
@@ -610,9 +610,9 @@ class TestRevalidationPlanSite:
         assert f.invoke.await_count == 3
         assert [record['action'] for record in f.plan_checks()] == ['repair', 'proceed']
 
-    async def test_a_gate_block_restores_the_pre_revision_plan(self, tmp_path: Path):
+    async def test_a_gate_block_restores_the_pre_revision_plan(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         f = _make(
-            tmp_path, DefectTestsMode.ENFORCE,
+            tmp_path, monkeypatch, DefectTestsMode.ENFORCE,
             architects=[_rewrite_keeping_done_step, _rewrite_keeping_done_step],
         )
         before = _stamped_plan_with_done_step(f.artifacts)
@@ -642,16 +642,16 @@ class TestSimplePathVeto:
         (DefectTestsMode.ENFORCE, False), (DefectTestsMode.SHADOW, True), (DefectTestsMode.OFF, True),
     ])
     def test_an_open_defect_keeps_enforce_off_the_simple_path(
-        self, tmp_path: Path, mode: DefectTestsMode, expected: bool,
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: DefectTestsMode, expected: bool,
     ):
-        f = _make(tmp_path, mode, extra_metadata=_SIMPLE)
+        f = _make(tmp_path, monkeypatch, mode, extra_metadata=_SIMPLE)
         f.wf.config.simple_task_enabled = True
 
         assert f.wf._should_run_simple_task() is expected
 
-    def test_a_pending_defect_does_not_veto(self, tmp_path: Path):
+    def test_a_pending_defect_does_not_veto(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         f = _make(
-            tmp_path, DefectTestsMode.ENFORCE,
+            tmp_path, monkeypatch, DefectTestsMode.ENFORCE,
             extra_metadata={**_SIMPLE, DEFECTS_METADATA_KEY: [_pending_defect(REF)]},
         )
         f.wf.config.simple_task_enabled = True
@@ -670,9 +670,9 @@ def _simple_task_plan(artifacts: TaskArtifacts) -> None:
 
 @pytest.mark.asyncio
 class TestSimpleTaskSite:
-    async def test_shadow_records_the_simple_plan_and_copies_its_declarations(self, tmp_path: Path):
+    async def test_shadow_records_the_simple_plan_and_copies_its_declarations(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         f = _make(
-            tmp_path, DefectTestsMode.SHADOW, defects=(REF, SECOND_REF), architects=[_simple_task_plan],
+            tmp_path, monkeypatch, DefectTestsMode.SHADOW, defects=(REF, SECOND_REF), architects=[_simple_task_plan],
             extra_metadata=_SIMPLE,
         )
         f.wf.briefing.build_simple_task_prompt = AsyncMock(return_value='SIMPLE PROMPT')
