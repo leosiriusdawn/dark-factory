@@ -14,7 +14,6 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
 
 from shared.testing_own_time import exited_unreaped, wait_on_own_time
 
@@ -36,7 +35,7 @@ def fresh_test_namespace() -> str:
     return f'fmtest-{os.getpid()}-{uuid.uuid4().hex[:8]}'
 
 
-def spawn_python(body: str, *args: str, stdin: Any = subprocess.PIPE) -> subprocess.Popen[str]:
+def spawn_python(body: str, *args: str, stdin: int = subprocess.PIPE) -> subprocess.Popen[str]:
     """Run *body* in a fresh interpreter that imports this tree's fused_memory."""
     env = {
         **os.environ,
@@ -95,7 +94,9 @@ def holding(name: str) -> Iterator[subprocess.Popen[str]]:
     """A real child process holding *name* for the block."""
     child = spawn_python(HOLDER_BODY, name)
     try:
-        assert read_line(child) == 'held\n'
+        line = read_line(child)
+        if line != 'held\n':
+            raise RuntimeError(f'holder child for {name!r} reported {line!r}, not a hold')
         yield child
     finally:
         finish(child)

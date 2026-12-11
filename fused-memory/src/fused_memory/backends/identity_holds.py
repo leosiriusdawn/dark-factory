@@ -139,8 +139,10 @@ def find_holder(name: str) -> Holder | None:
 
     Sync /proc file reads, never a connect: async callers run it via asyncio.to_thread (INV-8).
     """
-    inode = _listening_table(stop_at=name).get(name)
+    table = _listening_table(stop_at=name)
+    inode = table.get(name)
     if inode is None:
+        _pid_cache.prune(table)
         return None
     return _holder(_holder_pids({name: inode}).get(name))
 
@@ -152,9 +154,11 @@ def held_names(namespace: str | None = None) -> list[tuple[str, Holder | None]]:
     """
     if namespace is not None:
         _validate_namespace(namespace)
+    table = _listening_table()
+    _pid_cache.prune(table)
     wanted = {
         name: inode
-        for name, inode in _listening_table().items()
+        for name, inode in table.items()
         if (found := _identity_namespace(name)) is not None and namespace in (None, found)
     }
     pids = _holder_pids(wanted)
@@ -188,8 +192,7 @@ def _listening_table(*, stop_at: str | None = None) -> dict[str, int]:
     for _ in range(_TABLE_READS):
         union.update(_read_listening_table())
         if stop_at is not None and stop_at in union:
-            return union
-    _pid_cache.prune(union)
+            break
     return union
 
 

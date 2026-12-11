@@ -234,8 +234,20 @@ def test_held_names_separates_namespaces(namespace: str) -> None:
         elsewhere.release()
 
 
-def test_held_names_ignores_a_listening_socket_that_is_no_identity_name(namespace: str) -> None:
-    plain_name = f'{namespace}-plain'
+@pytest.mark.parametrize(
+    'suffix',
+    [
+        '-plain',
+        ':other:g',
+        ':identity:',
+        ':identity-digest:xyz',
+        ':identity-digest:' + '0' * 31,
+        ':identity-digest:' + '0' * 33,
+        ':identity-digest:' + 'G' * 32,
+    ],
+)
+def test_held_names_ignores_a_listening_socket_that_is_no_identity_name(namespace: str, suffix: str) -> None:
+    plain_name = f'{namespace}{suffix}'
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as plain:
         plain.bind('\0' + plain_name)
         plain.listen(0)
