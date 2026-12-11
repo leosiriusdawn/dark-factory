@@ -154,12 +154,15 @@ class TestConvictionOutcome:
 
         assert out.failure_cause_hint == ''
 
-    def test_three_convictions_for_one_check_share_one_thrash_signature(self) -> None:
+    @pytest.mark.asyncio
+    async def test_a_conviction_shares_a_red_single_s_thrash_signature(self, scene: _Scene) -> None:
         """Row 42: the merge-thrash ladder keys a conviction as it keys a red single."""
-        outcomes = [conviction_outcome(_EVIDENCE, (_CHECK,)) for _ in range(3)]
+        single = await red_verify_outcome(_TEST_FAILURE, scene.context(own_members=1))
+        conviction = conviction_outcome(_EVIDENCE, (_CHECK,))
 
-        signatures = {
+        assert (_TEST_FAILURE.category, _TEST_FAILURE.cause_hint) == (_EVIDENCE.category, _EVIDENCE.cause_hint)
+        signature_of_single, signature_of_conviction = (
             RetryLedger.compute_merge_outcome_signature(o.failure_category, o.failure_cause_hint, o.reason)
-            for o in outcomes
-        }
-        assert len(signatures) == 1
+            for o in (single, conviction)
+        )
+        assert signature_of_single == signature_of_conviction
