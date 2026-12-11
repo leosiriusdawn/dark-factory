@@ -521,7 +521,54 @@ class TestCeilingSpendQuery:
                 task_metadata={},
                 cost_store=None,
             )
-        assert mock_resolve.call_args.args[0].spend_by_model == {}
+        # With no store wired every ceiling'd model is unevaluated, not $0.
+        assert mock_resolve.call_args.args[0].spend_by_model == {'opus': None}
+
+    async def test_a_failed_spend_read_is_handed_on_as_unevaluated(self) -> None:
+        cfg = _mk_cfg(ceilings={'opus': 50.0, 'sonnet': 50.0})
+        fake = _fake_decision()
+
+        async def _spend(model: str, *_args) -> float:
+            if model == 'sonnet':
+                raise RuntimeError('cost store down')
+            return 3.0
+
+        cost_store = MagicMock()
+        cost_store.model_cost_in_window = AsyncMock(side_effect=_spend)
+        with patch(f'{_HELPER}.resolve_route', return_value=fake) as mock_resolve:
+            await resolve_and_record_route(
+                role_name='steward',
+                system_prompt=_SYSTEM_PROMPT,
+                role_defaults=_STEWARD_DEFAULTS,
+                config=cfg,
+                task_id='2537',
+                task_metadata={},
+                cost_store=cost_store,
+            )
+        assert mock_resolve.call_args.args[0].spend_by_model == {'opus': 3.0, 'sonnet': None}
+
+    async def test_an_unreadable_ceiling_refuses_the_model_on_the_event(self) -> None:
+        cfg = _mk_cfg(ceilings={'sonnet': 50.0})
+        cost_store = MagicMock()
+        cost_store.model_cost_in_window = AsyncMock(side_effect=RuntimeError('cost store down'))
+        rec = _RecordingEventStore()
+
+        decision = await resolve_and_record_route(
+            role_name='steward',
+            system_prompt=_SYSTEM_PROMPT,
+            role_defaults=_STEWARD_DEFAULTS,
+            config=cfg,
+            task_id='2537',
+            task_metadata={},
+            event_store=rec,
+            cost_store=cost_store,
+        )
+
+        assert decision.model != 'sonnet'
+        assert decision.model == _STEWARD_DEFAULTS.model
+        assert 'config:model-ceiling-unevaluated' in decision.rejected
+        (entry,) = _routing_entries(rec)
+        assert 'config:model-ceiling-unevaluated' in entry['data']['rejected']
 
 
 @pytest.mark.asyncio

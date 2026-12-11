@@ -1024,19 +1024,22 @@ class TestCeilingFallbackDoesNotBlockDispatch:
 
     Seeds a REAL ``shared.cost_store.CostStore`` on a tmp runs.db with an
     actual completed 'opus' invocation row via the store's own write API, so
-    the ``>= ceiling`` comparison at routing.py:441-443 reads a genuine
-    ``model_cost_in_window`` result (cost_store.py:265) rather than a
-    stubbed number -- exercising ``TaskWorkflow._ceiling_spend_by_model``'s
-    trailing-24h window query (workflow.py:12121, ``_trailing_24h_window``
-    at :1140) as one wired path. ``cost_store`` is a plain post-construction
-    attribute (workflow.py:1192), attached the same way ``event_store`` is
-    attached elsewhere in this suite.
+    the ``>= ceiling`` comparison in ``routing.py::_model_rejection_reason``
+    reads a genuine ``CostStore.model_cost_in_window`` result rather than a
+    stubbed number -- exercising ``routing_dispatch.py::ceiling_spend_by_model``'s
+    trailing-24h window query as one wired path. ``cost_store`` is a plain
+    post-construction attribute of ``TaskWorkflow``, attached the same way
+    ``event_store`` is attached elsewhere in this suite.
 
     Uses 'opus' rather than ``claude-fable-5``: fable is deliberately absent
     from the stock ``allowed_models`` until xi admits it, so pinning fable
-    would reject on the allowlist FIRST (routing.py check order: allowlist
-    -> ceiling -> capacity, routing.py:439-445) and this suite would
-    silently assert the wrong rejection mechanism.
+    would reject on the allowlist FIRST (``_model_rejection_reason`` checks
+    allowlist -> ceiling -> capacity) and this suite would silently assert
+    the wrong rejection mechanism.
+
+    Task 5366: a spend read that fails is refused as
+    ``model-ceiling-unevaluated`` (fail closed) rather than read as $0, and
+    it falls back the same one layer without blocking the dispatch.
     """
 
     _CEILING_USD = 10.0
@@ -1098,6 +1101,35 @@ class TestCeilingFallbackDoesNotBlockDispatch:
             assert outcome == WorkflowOutcome.DONE
         finally:
             await cost_store.close()
+
+    async def test_unreadable_spend_fails_closed_without_blocking(
+        self, config, git_ops, task_assignment, monkeypatch,
+    ):
+        config.routing.per_model_daily_ceiling_usd = {'opus': self._CEILING_USD}
+        config.models.implementer = 'sonnet'
+        task_assignment.task['metadata']['model_overrides'] = {'implementer': 'opus'}
+
+        unreadable_store = MagicMock(spec=CostStore)
+        unreadable_store.model_cost_in_window = AsyncMock(
+            side_effect=RuntimeError('cost store down'),
+        )
+
+        stub = _RoutingRecorderStub()
+        workflow, _scheduler, rec = _make_rig(
+            config, git_ops, task_assignment, stub, monkeypatch,
+        )
+        workflow.cost_store = unreadable_store
+
+        outcome = (await workflow.run()).outcome
+
+        assert stub.route_by_role['implementer']['model'] == config.models.implementer
+        impl_events = [e for e in _routing_events(rec) if e['data']['role'] == 'implementer']
+        assert impl_events, f'expected an implementer routing_decision event: {rec.events!r}'
+        assert impl_events[-1]['data']['rejected'] == [
+            'metadata_override:model-ceiling-unevaluated',
+        ]
+        assert impl_events[-1]['data']['source_layer'] == 'config'
+        assert outcome == WorkflowOutcome.DONE
 
     async def test_below_ceiling_control_resolves_the_override(
         self, config, git_ops, task_assignment, tmp_path, monkeypatch,

@@ -739,6 +739,70 @@ class TestCeilingFallback:
         assert decision.rejected == ()
 
 
+class TestCeilingUnevaluatedFailsClosed:
+    """Task 5366: a ceiling'd model whose trailing-24h spend could not be read
+    (``None`` in ``spend_by_model``) is refused, not read as $0 spent. The
+    refusal falls back one layer like every other rejection, so dispatch is
+    never blocked. A ceiling'd model ABSENT from the mapping is the caller's
+    deliberate pre-ceiling route and is not checked."""
+
+    _CEILINGS = {'opus': 50.0}
+
+    def _cfg(self, *rules: RoutingRule) -> OrchestratorConfig:
+        return OrchestratorConfig(
+            models=ModelsConfig(implementer='sonnet'),
+            routing=RoutingConfig(rules=list(rules), per_model_daily_ceiling_usd=self._CEILINGS),
+        )
+
+    def _rule(self) -> RoutingRule:
+        return RoutingRule(id='r', match=RuleMatch(role=['implementer']), set=RuleSet(model='opus'))
+
+    def _inputs(self, spend_by_model: dict, task_metadata: dict | None = None) -> RouteInputs:
+        return RouteInputs(
+            role_name='implementer',
+            task_id='1',
+            task_metadata=task_metadata or {},
+            plan_shape=None,
+            routing_tier=0,
+            dispatch_count=0,
+            role_defaults=_role_defaults(model='haiku'),
+            spend_by_model=spend_by_model,
+        )
+
+    def test_an_unreadable_spend_refuses_the_policy_rule_model(self):
+        decision = resolve_route(self._inputs({'opus': None}), self._cfg(self._rule()))
+
+        assert decision.model == 'sonnet'
+        assert decision.source_layer == 'config'
+        assert decision.rule_id == 'r'
+        assert 'policy_rule:model-ceiling-unevaluated' in decision.rejected
+
+    def test_an_unreadable_spend_refuses_the_metadata_override_model(self):
+        inputs = self._inputs(
+            {'opus': None}, task_metadata={'model_overrides': {'implementer': 'opus'}},
+        )
+
+        decision = resolve_route(inputs, self._cfg())
+
+        assert decision.model == 'sonnet'
+        assert decision.source_layer == 'config'
+        assert 'metadata_override:model-ceiling-unevaluated' in decision.rejected
+
+    def test_a_model_absent_from_the_spend_mapping_keeps_the_pre_ceiling_route(self):
+        decision = resolve_route(self._inputs({}), self._cfg(self._rule()))
+
+        assert decision.model == 'opus'
+        assert decision.source_layer == 'policy_rule'
+        assert decision.rejected == ()
+
+    def test_a_measured_spend_under_the_ceiling_keeps_the_model(self):
+        decision = resolve_route(self._inputs({'opus': 10.0}), self._cfg(self._rule()))
+
+        assert decision.model == 'opus'
+        assert decision.source_layer == 'policy_rule'
+        assert decision.rejected == ()
+
+
 class TestFailSafeScopedToClaudeBackend:
     """Invariants 2/6's fail-safe validation is scoped to claude-backend
     roles ONLY -- mirrors config.py's ``_validate_models_in_allowlist``,
