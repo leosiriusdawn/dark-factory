@@ -39,6 +39,12 @@ from orchestrator.scheduler import (
 
 SCHEDULER_LOGGER = 'orchestrator.scheduler'
 
+HINTED_TIMEOUT_PAYLOAD = {
+    'error': 'ensure_connected timed out',
+    'error_type': 'TimeoutError',
+    'hint': 'taskmaster child restarting',
+}
+
 
 class _ScriptedReplySession(HermeticMcpSession):
     """Answers scripted tools from a per-tool queue and records each call it serves.
@@ -208,11 +214,7 @@ async def test_structured_timeout_carrying_a_hint_is_retried_until_it_lands(
     tmp_path: Path,
 ) -> None:
     session = _ScriptedReplySession({'set_task_status': [
-        json_text_result({
-            'error': 'ensure_connected timed out',
-            'error_type': 'TimeoutError',
-            'hint': 'taskmaster child restarting',
-        }),
+        json_text_result(HINTED_TIMEOUT_PAYLOAD),
         json_text_result({'id': '42', 'status': 'pending'}),
     ]})
     scheduler = _scheduler(tmp_path, session)
@@ -220,6 +222,29 @@ async def test_structured_timeout_carrying_a_hint_is_retried_until_it_lands(
     await scheduler.set_task_status('42', TaskStatus.PENDING)
 
     assert len(session.calls_to('set_task_status')) == 2
+
+
+@virtual_clock_test
+async def test_exhausted_transient_retries_name_the_error_type(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger=SCHEDULER_LOGGER)
+    session = _ScriptedReplySession(
+        {'set_task_status': [json_text_result(HINTED_TIMEOUT_PAYLOAD)] * 40},
+    )
+    scheduler = _scheduler(tmp_path, session)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        await scheduler.set_task_status('42', TaskStatus.PENDING)
+
+    assert 'TimeoutError' in str(excinfo.value)
+    retry_lines = [
+        r.getMessage() for r in caplog.records
+        if r.name == SCHEDULER_LOGGER and r.levelno == logging.INFO
+        and 'transient' in r.getMessage()
+    ]
+    assert len(retry_lines) == len(session.calls_to('set_task_status'))
+    assert all('TimeoutError' in line for line in retry_lines)
 
 
 @virtual_clock_test
@@ -327,3 +352,23 @@ async def test_json_rpc_error_metadata_update_fails_and_logs_code_and_message(
     message = ' '.join(r.getMessage() for r in _scheduler_warnings(caplog))
     assert '-32602' in message
     assert 'Invalid params' in message
+
+
+@pytest.mark.asyncio
+async def test_refused_metadata_update_logs_the_error_type_beside_the_hint(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.ERROR, logger=SCHEDULER_LOGGER)
+    session = _ScriptedReplySession({'update_task': [json_text_result({
+        'error': 'orchestrator/x.py is outside the lock charter',
+        'error_type': 'LockCharterViolation',
+        'hint': 'add the module to metadata.modules',
+    })]})
+    scheduler = _scheduler(tmp_path, session)
+
+    updated = await scheduler.update_task('42', {'k': 'v'})
+
+    assert updated is False
+    message = ' '.join(r.getMessage() for r in _scheduler_warnings(caplog))
+    assert 'LockCharterViolation' in message
+    assert 'add the module to metadata.modules' in message

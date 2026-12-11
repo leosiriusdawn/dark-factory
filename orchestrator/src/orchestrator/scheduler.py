@@ -2780,8 +2780,8 @@ class Scheduler:
                     self._record_blocked_transition(task_id)
                     self._maybe_fire_park_stop_trip()
                 return  # success
-            last_rejection = rejection.describe()
             if rejection.is_transient:
+                last_rejection = f'{rejection.error_type}: {rejection.describe()}'
                 logger.info(
                     'set_task_status(%s, %s) transient rejection '
                     '(attempt %d/%d): %s — retrying',
@@ -2799,7 +2799,7 @@ class Scheduler:
             ):
                 logger.warning(
                     'set_task_status(%s, %s) rejected by fused-memory: %s',
-                    task_id, status, last_rejection,
+                    task_id, status, rejection.describe(),
                 )
                 return
             raise _status_write_refusal(rejection, task_id=task_id, status=status.value)
@@ -4690,7 +4690,7 @@ class Scheduler:
             # level deeper.  Delegate to parse_rejection(result) which
             # correctly unwraps both shapes (mirrors set_task_status).
             if (rej := parse_rejection(result)) is not None:
-                logger.error('Failed to update task %s: rejected %s', task_id, rej.describe())
+                logger.error('Failed to update task %s: rejected %r', task_id, dict(rej.payload))
                 return False
             return True
         except Exception as e:
