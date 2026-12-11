@@ -100,7 +100,7 @@ def steward_l0(
 def steward_cell(
     *,
     cell_id: str = '01JSTEWARDAAAAAAAAAAAAAAAA',
-    escalation_id: str = 'esc-4242-1',
+    escalation_id: str | None = 'esc-4242-1',
     candidate: StewardSessionMode = 'resume',
     incumbent: StewardSessionMode = 'fresh_per_l0',
     base_sha: str = BASE_SHA,

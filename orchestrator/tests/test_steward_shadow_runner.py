@@ -11,6 +11,7 @@ import asyncio
 from pathlib import Path
 
 import pytest
+from _orch_helpers import wait_responsive
 from _steward_shadow_doubles import (
     LINEAGE_ID,
     FakeRunL0,
@@ -187,7 +188,7 @@ class TestConcurrency:
         assert not waiting.done()
 
         await rig.runner.release(first_request, first)
-        second = await asyncio.wait_for(waiting, timeout=5)
+        second = await wait_responsive(waiting, label='the second cell of the lineage to be prepared')
 
         assert second == first
         assert rig.workspace.reseeded == [(first, second_request.cell.base_sha)]
@@ -195,8 +196,9 @@ class TestConcurrency:
 
     async def test_another_lineage_does_not_wait(self, rig: _Rig):
         await rig.runner.prepare(rig.request())
-        other = await asyncio.wait_for(
-            rig.runner.prepare(rig.request(lineage_id=_OTHER_LINEAGE)), timeout=5,
+        other = await wait_responsive(
+            rig.runner.prepare(rig.request(lineage_id=_OTHER_LINEAGE)),
+            label='a cell of another lineage to be prepared',
         )
         assert other.exists()
 

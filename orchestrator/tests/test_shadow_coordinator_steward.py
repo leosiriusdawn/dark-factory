@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
+from _orch_helpers import wait_responsive
 from _shadow_coordinator_doubles import (
     INCUMBENTS,
     PROJECT_ID,
@@ -325,7 +326,7 @@ class TestSettle:
         l0 = rig.file_l0()
         rig.agent.block = asyncio.Event()
         rig.coord.coordinator.notify_steward_l0(rig.l0(l0, production_mode='fresh_per_l0'))
-        await asyncio.wait_for(rig.agent.started.wait(), timeout=10)
+        await wait_responsive(rig.agent.started.wait(), label='the shadow steward agent to start')
 
         rig.queue.resolve(l0.id, 'production ruled')
         rig.coord.coordinator.notify_steward_concluded(LINEAGE_ID, l0.id, StewardResolved('ruled'))
