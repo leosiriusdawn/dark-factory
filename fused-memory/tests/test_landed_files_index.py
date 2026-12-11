@@ -8,9 +8,9 @@ from fused_memory.backends.landed_files_index import (
     DEFAULT_LANDED_FILES_LIMIT,
     LANDED_FILES_LIMIT_CAP,
     MAX_LANDED_FILES_PATHS,
-    Landing,
     LandedFileHit,
     LandedFilesQuery,
+    Landing,
     parse_landed_files_query,
     rank_landed_tasks,
 )
