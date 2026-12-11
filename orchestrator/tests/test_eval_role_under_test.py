@@ -69,7 +69,7 @@ class TestEvalConfigMaxTurns:
         message = str(excinfo.value)
         assert "'x'" in message
         assert RoleUnderTest.IMPLEMENTER.value in message
-        assert '7' in message
+        assert '(got 7)' in message
 
     @pytest.mark.parametrize('value', [0, -1, True])
     def test_a_cap_that_is_not_a_positive_int_is_refused_naming_it(self, value):

@@ -211,12 +211,9 @@ class TestStewardCellResult:
     def test_to_dict_round_trips_exactly(self, result):
         assert StewardCellResult.from_dict(json.loads(json.dumps(result.to_dict()))) == result
 
-    @pytest.mark.parametrize(
-        ('field', 'value'), [('action', 'shrug'), ('arm', 'carry'), ('production_mode', 'carry')],
-    )
-    def test_from_dict_refuses_an_unknown_vocabulary_value(self, field, value):
-        raw = {**_result().to_dict(), field: value}
-        with pytest.raises(ValueError, match=repr(value)):
+    def test_from_dict_refuses_an_unknown_action(self):
+        raw = {**_result().to_dict(), 'action': 'shrug'}
+        with pytest.raises(ValueError, match=repr('shrug')):
             StewardCellResult.from_dict(raw)
 
     @pytest.mark.parametrize('field', ['arm', 'production_mode'])

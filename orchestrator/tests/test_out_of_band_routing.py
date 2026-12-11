@@ -111,7 +111,6 @@ class TestStewardMainAdoptsResolveRoute:
 
         mock_helper.assert_awaited_once()
         hk = mock_helper.call_args.kwargs
-        assert hk['role_name'] == 'steward'
         assert hk['role_name'] == STEWARD.name
         assert hk['role_defaults'] is STEWARD_ROUTE_DEFAULTS
         assert hk['system_prompt'] == STEWARD.system_prompt
