@@ -259,7 +259,7 @@ async def _prompt(
     return await briefing.build_steward_initial_prompt(
         task=task,
         escalation=escalation,
-        pending_escalations=[escalation],
+        pending_escalations=[dict(record) for record in l0.pending_escalations],
         worktree=worktree,
         handled=choice.handled,
         earlier_attempts=choice.earlier_attempts,
@@ -310,7 +310,7 @@ async def run_steward_l0(
     paths.fixture.parent.mkdir(parents=True, exist_ok=True)
     paths.fixture.write_text(json.dumps(fixture, indent=2))
     config = build_shadow_orch_config(request.candidate, fixture, base_config)
-    write_recorder_snapshot(paths.snapshot, l0.escalation, [l0.escalation])
+    write_recorder_snapshot(paths.snapshot, l0.escalation, l0.pending_escalations)
 
     choice = choose_steward_briefing(
         arm,
