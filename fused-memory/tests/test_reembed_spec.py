@@ -7,6 +7,7 @@ import socket
 
 import pytest
 from _mock_openai_server import mock_openai_server
+from pydantic import ValidationError
 
 from fused_memory.maintenance.reembed.spec import (
     EmbedderSpec,
@@ -68,7 +69,9 @@ class TestEmbedderSpecParse:
         spec = EmbedderSpec.parse(_spec_json())
 
         assert (spec.model, spec.base_url, spec.dims) == (_MODEL, 'http://127.0.0.1:1/v1', _DIMS)
-        assert {spec, EmbedderSpec.parse(_spec_json())} == {spec}
+        assert spec == EmbedderSpec.parse(_spec_json())
+        with pytest.raises(ValidationError):
+            spec.dims = _DIMS + 1
 
     @pytest.mark.parametrize(
         ('text', 'field'),
