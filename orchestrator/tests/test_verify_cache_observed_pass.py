@@ -460,3 +460,44 @@ class TestObserverStart:
         [record] = harness.records()
         assert record.observation is not None
         assert record.observation.not_run == (ModuleNotRun('tests/scripts', NotRunReason.STOPPED),)
+
+
+class TestBudget:
+    def test_each_leg_gets_its_observed_limit(self, tmp_path: Path) -> None:
+        harness = _Harness(tmp_path, _config(tmp_path, module_limits={'alpha': 100.0}))
+        assert harness.run() == 0
+        limits = {call.module: call.timeout for call in harness.legs.calls}
+        assert observed_pass.OBSERVED_LIMIT_FACTOR == 1.5
+        assert limits == {'alpha': 150.0, 'beta': 1.5 * _MODULE_LIMIT_SECS, 'tests/scripts': 1.5 * _MODULE_LIMIT_SECS}
+
+    def test_a_module_whose_limit_no_longer_fits_is_not_run_and_later_ones_that_fit_still_run(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        limits = {'alpha': 100.0, 'beta': 2000.0, 'tests/scripts': 100.0}
+        provision_and_alpha = 120.0 + 60.0
+        left_for_beta = 1000.0
+        bound = observed_pass.PASS_MARGIN_SECS + provision_and_alpha + left_for_beta
+        harness = _Harness(tmp_path, _config(tmp_path, lane_bound=bound, module_limits=limits))
+
+        assert harness.run() == 0
+
+        assert harness.legs.modules == ['alpha', 'tests/scripts']
+        [record] = harness.records()
+        assert record.observation is not None
+        assert record.observation.not_run == (ModuleNotRun('beta', NotRunReason.BUDGET),)
+        assert 'beta (budget)' in _out(capsys)
+
+    def test_the_next_pass_runs_what_the_last_left_not_run_or_not_completed_first(self, tmp_path: Path) -> None:
+        limits = {'alpha': 100.0, 'beta': 2000.0, 'tests/scripts': 100.0}
+        bound = observed_pass.PASS_MARGIN_SECS + 120.0 + 60.0 + 1000.0
+        harness = _Harness(tmp_path, _config(tmp_path, lane_bound=bound, module_limits=limits))
+        harness.legs.script = {'tests/scripts': _Leg(rc=-9, ended=EndedBy.TIMEOUT, observe=False)}
+        assert harness.run() == EXIT_COULD_NOT_RUN
+        assert harness.legs.modules == ['alpha', 'tests/scripts']
+
+        harness.config = _config(tmp_path, module_limits=limits)
+        harness.legs.script = {}
+        harness.legs.calls.clear()
+        harness.clock.now = _START + timedelta(hours=1)
+        assert harness.run() == 0
+        assert harness.legs.modules == ['beta', 'tests/scripts', 'alpha']
