@@ -55,6 +55,10 @@ Pending (non-blocking, confirmatory): the study's S/C control re-runs
    verify the tip. No `_merge_ahead_cap` interaction, no per-item chain
    worktrees (intermediate links are commit SHAs only), no persistent chain
    state — invalidation = rebuild-per-round. Merges cost ~1–2 s per 6-chain.
+   - 2026-12-10 (task 9935; `plans/priority-at-later-gates-prd.md` §6.4):
+     "in submission order" now reads "in pool order". The chain's links are
+     the waiting requests as `MergeIntake.pool_order()` lists them, which is
+     submission order only under `merge_pool.order: arrival`.
 2. **Anchor + deep tip allocation (v1).** Slot 1 is unchanged: head I0
    verified against real main (trust anchor). Slot 2 redirects to the chain
    tip. Nested/deeper allocations are explicitly deferred to the week-after
