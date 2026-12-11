@@ -10,12 +10,13 @@ candidate's own tokens.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 from collections.abc import Collection
 from datetime import datetime
 from pathlib import Path
+
+from shared.git_async import run_git
 
 from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.evals.credits import credits_for_usage
@@ -110,26 +111,24 @@ async def keep_cell_tip(
 ) -> str:
     """Keep *worktree*'s final tip under the cell's ref and its diff from *base_sha* beside the result.
 
-    Returns the tip sha. Nothing prunes the ref or the diff: they outlive the
-    worktree so the campaign's ruling can read what each cell produced.
+    Returns the tip sha. The ref is written last, so a ref exists only once
+    the cell's diff does and its tip sha is returned for the row. Nothing
+    prunes the ref or the diff: they outlive the worktree so the campaign's
+    ruling can read what each cell produced.
     """
     tip = (await _git(worktree, 'rev-parse', '--verify', 'HEAD')).strip()
-    await _git(project_root, 'update-ref', f'{CELL_TIP_REF_NAMESPACE}{cell_id}', tip)
     diff = cell_diff_path(result_path)
     diff.parent.mkdir(parents=True, exist_ok=True)
     await _git(project_root, 'diff', f'--output={diff}', base_sha, tip)
+    await _git(project_root, 'update-ref', f'{CELL_TIP_REF_NAMESPACE}{cell_id}', tip)
     return tip
 
 
 async def _git(cwd: Path, *args: str) -> str:
-    proc = await asyncio.create_subprocess_exec(
-        'git', *args, cwd=str(cwd),
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-    )
-    stdout, stderr = await proc.communicate()
-    if proc.returncode != 0:
-        raise RuntimeError(f'git {" ".join(args)} failed (rc={proc.returncode}): {stderr.decode().strip()}')
-    return stdout.decode()
+    result = await run_git(['git', *args], cwd=cwd)
+    if not result.ok:
+        raise RuntimeError(f'git {" ".join(args)} failed (rc={result.returncode}): {result.stderr.strip()}')
+    return result.stdout
 
 
 async def release_cell(project_root: Path, worktree: Path) -> None:

@@ -13,12 +13,19 @@ candidate and not the harness.
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 
 from shared.eval_lane import SHADOW_FIXTURE_ID_RE
+from shared.git_async import run_git
 
-from orchestrator.config import ModuleConfig, OrchestratorConfig, RoutingConfig, RoutingRule
+from orchestrator.config import (
+    OrchestratorConfig,
+    RoutingConfig,
+    RoutingRule,
+    resolve_module_configs,
+)
 from orchestrator.evals.architect_eval import ArchitectEvalDeps
 from orchestrator.evals.cell_run_limit import ActiveTimeLimit
 from orchestrator.evals.configs import EvalConfig
@@ -32,7 +39,10 @@ from orchestrator.evals.runner import (
     run_eval,
 )
 from orchestrator.task_verify_dispatch import TaskVerifyPort
-from orchestrator.verify import VerifyResult, run_scoped_verification
+from orchestrator.verify import VerifyInfraError, VerifyResult, run_scoped_verification
+from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     'SHADOW_PROFILE',
@@ -134,7 +144,14 @@ def _pin_roles_under_test(routing: RoutingConfig, roles: tuple[str, ...]) -> Rou
 
 @dataclass(frozen=True)
 class ScopedFinalGate:
-    """Production's scoped task verify over the modules a cell's diff touches, at its final tip."""
+    """Production's scoped task verify over the modules a cell's diff touches, at its final tip.
+
+    Each changed file resolves to its module as ``config.for_module`` resolves
+    a module path; a diff no registered module covers verifies globally, as
+    production does with no module configs. An infrastructure failure is
+    retried within production's ``verify_infra_retry_*`` window, as the
+    workflow's own verify is, so it is not read as the candidate's.
+    """
 
     verify: TaskVerifyPort = run_scoped_verification
 
@@ -148,31 +165,47 @@ class ScopedFinalGate:
         attempt_id: int,
     ) -> VerifyResult:
         files = await _changed_files(worktree, base_commit)
-        return await self.verify(
-            worktree, config, _module_configs_of(config, files),
-            task_files=files, attempt_id=attempt_id, task_id=task_id,
-            archive_root=config.project_root / 'data' / 'verify-logs', role='task',
-        )
+        modules = resolve_module_configs(config, files).configs
+
+        async def verify_once() -> VerifyResult:
+            return await self.verify(
+                worktree, config, modules,
+                task_files=files, attempt_id=attempt_id, task_id=task_id,
+                archive_root=config.project_root / 'data' / 'verify-logs', role='task',
+            )
+
+        for attempt in range(1, config.verify_infra_retry_max_attempts):
+            try:
+                result = await verify_once()
+            except VerifyInfraError as e:
+                logger.warning(f'Final gate of {task_id}: infra failure on attempt {attempt}, retrying: {e}')
+            else:
+                if not _infra_transient(result):
+                    return result
+                logger.warning(f'Final gate of {task_id}: infra-transient {result.category} on attempt {attempt}, retrying')
+            await asyncio.sleep(_infra_backoff_secs(config, attempt))
+        return await verify_once()
+
+
+def _infra_transient(result: VerifyResult) -> bool:
+    return not result.passed and (result.category or '') in INFRA_TRANSIENT_CATEGORIES
+
+
+def _infra_backoff_secs(config: OrchestratorConfig, attempt: int) -> float:
+    return min(
+        config.verify_infra_retry_backoff_secs * 2 ** (attempt - 1),
+        config.verify_infra_retry_max_backoff_secs,
+    )
 
 
 async def _changed_files(worktree: Path, base_commit: str) -> list[str]:
-    proc = await asyncio.create_subprocess_exec(
-        'git', 'diff', '--name-only', '-z', f'{base_commit}..HEAD',
-        cwd=str(worktree), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-    )
-    stdout, stderr = await proc.communicate()
-    if proc.returncode != 0:
+    diff = await run_git(['git', 'diff', '--name-only', '-z', f'{base_commit}..HEAD'], cwd=worktree)
+    if not diff.ok:
         raise RuntimeError(
             f'git diff --name-only {base_commit}..HEAD failed in {worktree} '
-            f'(rc={proc.returncode}): {stderr.decode(errors="replace")[:200]}'
+            f'(rc={diff.returncode}): {diff.stderr[:200]}'
         )
-    return [name for name in stdout.decode().split('\0') if name]
-
-
-def _module_configs_of(config: OrchestratorConfig, files: list[str]) -> list[ModuleConfig]:
-    """One module config per registered prefix the *files* resolve to, as the workflow resolves its modules."""
-    by_prefix = {mc.prefix: mc for f in files if (mc := config.for_module(f)) is not None}
-    return list(by_prefix.values())
+    return [name for name in diff.stdout.split('\0') if name]
 
 
 SHADOW_PROFILE = CellProfile(

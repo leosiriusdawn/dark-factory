@@ -32,7 +32,7 @@ from shared.wait_ledger import SpanKind, waiting
 
 from orchestrator import verify as verify_module
 from orchestrator.agents.review_briefing import ReviewBriefing
-from orchestrator.agents.token_pricing import TokenUsage
+from orchestrator.agents.token_pricing import TokenUsage, price_tokens
 from orchestrator.config import (
     OrchestratorConfig,
     RoutingRule,
@@ -73,7 +73,7 @@ from orchestrator.routing import (
     RoutingDecision,
     resolve_route,
 )
-from orchestrator.verify import VerifyResult, run_scoped_verification
+from orchestrator.verify import VerifyInfraError, VerifyResult, run_scoped_verification
 from orchestrator.workflow import InvocationUsage, WorkflowMetrics, WorkflowOutcome
 
 pytestmark = pytest.mark.medium
@@ -743,6 +743,79 @@ async def test_the_scoped_final_gate_verifies_the_modules_the_diff_touches(
     assert result is _PASSED
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('changed', [{}, {'docs/notes.md': 'n\n'}], ids=['no_diff', 'unregistered_only'])
+async def test_a_diff_no_registered_module_covers_is_verified_globally(
+    tmp_path: Path, monkeypatch, changed: dict[str, str],
+) -> None:
+    repo, base = repo_with_commit(tmp_path / 'repo', changed)
+    config = _config_with_modules(monkeypatch, tmp_path / 'proj', 'shared', 'orchestrator')
+    verify = _RecordingVerify()
+
+    await ScopedFinalGate(verify=verify)(repo, config, base_commit=base, task_id='shadow_1_a', attempt_id=1)
+
+    [call] = verify.calls
+    assert call['module_configs'] == []
+    assert call['task_files'] == list(changed)
+
+
+class _ScriptedVerify:
+    """A TaskVerifyPort that answers each call with the next of *answers*: a result, or an exception to raise."""
+
+    def __init__(self, *answers: VerifyResult | Exception) -> None:
+        self._answers = list(answers)
+        self.calls = 0
+
+    async def __call__(self, worktree, config, module_configs, task_files=None, **kwargs) -> VerifyResult:
+        answer = self._answers[self.calls]
+        self.calls += 1
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+_INFRA_TRANSIENT = VerifyResult(
+    passed=False, test_output='', lint_output='', type_output='', summary='disk full', category='disk_full',
+)
+_RED = VerifyResult(passed=False, test_output='1 failed', lint_output='', type_output='', summary='red')
+
+
+def _quick_infra_retry(config: OrchestratorConfig, attempts: int) -> OrchestratorConfig:
+    return config.model_copy(update={
+        'verify_infra_retry_max_attempts': attempts,
+        'verify_infra_retry_backoff_secs': 0.001,
+        'verify_infra_retry_max_backoff_secs': 0.001,
+    })
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('first', [VerifyInfraError('pytest', 28), _INFRA_TRANSIENT], ids=['raised', 'returned'])
+async def test_the_final_gate_retries_an_infra_failure_as_productions_verify_does(
+    tmp_path: Path, first: VerifyResult | Exception,
+) -> None:
+    repo, base = repo_with_commit(tmp_path / 'repo', {_SHARED_FILE: 'x = 1\n'})
+    verify = _ScriptedVerify(first, _RED)
+
+    result = await ScopedFinalGate(verify=verify)(
+        repo, _quick_infra_retry(OrchestratorConfig(project_root=tmp_path), 3),
+        base_commit=base, task_id='shadow_1_a', attempt_id=1,
+    )
+
+    assert (result, verify.calls) == (_RED, 2)
+
+
+@pytest.mark.asyncio
+async def test_the_final_gate_gives_up_after_productions_infra_retry_window(tmp_path: Path) -> None:
+    repo, base = repo_with_commit(tmp_path / 'repo', {_SHARED_FILE: 'x = 1\n'})
+    verify = _ScriptedVerify(_INFRA_TRANSIENT, VerifyInfraError('pytest', 28), VerifyInfraError('pytest', 5))
+    config = _quick_infra_retry(OrchestratorConfig(project_root=tmp_path), 3)
+
+    with pytest.raises(VerifyInfraError) as raised:
+        await ScopedFinalGate(verify=verify)(repo, config, base_commit=base, task_id='shadow_1_a', attempt_id=1)
+
+    assert (raised.value.errno, verify.calls) == (5, 3)
+
+
 def test_the_shadow_profile_final_gate_is_productions_scoped_verify() -> None:
     gate = SHADOW_PROFILE.final_gate
 
@@ -789,6 +862,7 @@ async def _run_collected_cell(
 
     def build_workflow(**kwargs: Any) -> MagicMock:
         workflow.config = kwargs['config']
+        workflow.git_ops = kwargs['git_ops']
         return workflow
 
     monkeypatch.setattr(runner, 'build_workflow', build_workflow)
@@ -857,29 +931,33 @@ class _SlowTaskGate:
         return _PASSED
 
 
+_HELD_CELL_TOKENS = TokenUsage(input_tokens=1_000_000)
+_HELD_CELL_MODELS = {'implementer': 'gpt-5.4', 'reviewer': 'o4-mini', 'judge': 'gemini-3-flash'}
+
+
 def _priced_usage(role: str, model: str) -> InvocationUsage:
-    """One invocation of *role* on *model*, a million input tokens, no CLI cost."""
+    """One invocation of *role* on *model*, _HELD_CELL_TOKENS, no CLI cost."""
     decision = RoutingDecision(
         model=model, effort='high', budget_usd=5.0, max_turns=90,
         source_layer='config', rule_id=None,
     )
-    return InvocationUsage(DispatchedRoute(role, decision, model), TokenUsage(input_tokens=1_000_000), 1, 0.0)
+    return InvocationUsage(DispatchedRoute(role, decision, model), _HELD_CELL_TOKENS, 1, 0.0)
 
 
 @pytest.mark.timing(reason='a cell run limit is the deadline under test; these sleeps are loop time on the virtual_clock_test that runs them')
 def _held_cell_workflow(*, waited_hours: float, active_hours: float) -> MagicMock:
     """Waits *waited_hours* for a verify slot, runs its task gate once, works *active_hours*, ends DONE."""
     workflow = _finished_workflow()
-    workflow.metrics.invocation_usages = (
-        _priced_usage('implementer', 'gpt-5.4'),
-        _priced_usage('reviewer', 'o4-mini'),
-        _priced_usage('judge', 'gemini-3-flash'),
+    workflow.metrics.invocation_usages = tuple(
+        _priced_usage(role, model) for role, model in _HELD_CELL_MODELS.items()
     )
 
     async def run():
         with waiting(SpanKind.VERIFY_SLOT_WAIT):
             await asyncio.sleep(waited_hours * _HOUR)
-        await workflow.task_verify(workflow.worktree, workflow.config, [])
+        await workflow.task_verify(
+            workflow.worktree, workflow.config, [], attempt_id=1, task_id='t', archive_root=None,
+        )
         await asyncio.sleep(active_hours * _HOUR)
         return ended(WorkflowOutcome.DONE)
 
@@ -890,6 +968,7 @@ def _held_cell_workflow(*, waited_hours: float, active_hours: float) -> MagicMoc
 def _capture_built_workflow(monkeypatch, workflow: MagicMock) -> None:
     def build_workflow(**kwargs: Any) -> MagicMock:
         workflow.config = kwargs['config']
+        workflow.git_ops = kwargs['git_ops']
         workflow.task_verify = kwargs['task_verify']
         return workflow
 
@@ -898,14 +977,15 @@ def _capture_built_workflow(monkeypatch, workflow: MagicMock) -> None:
 
 async def _run_held_shadow_cell(
     tmp_path: Path, monkeypatch, workflow: MagicMock, *, gate_hours: float = 2,
+    collect: Callable[..., Awaitable[Any]] = _REAL_COLLECT_METRICS,
 ) -> tuple[EvalResult, ResultStore]:
-    """*workflow* run through run_shadow_eval over a real repo, its task gate taking *gate_hours*."""
+    """*workflow* run through run_shadow_eval over a real repo, its task gate taking *gate_hours*, scored by *collect*."""
     repo, base = repo_with_commit(tmp_path / 'repo', {_SHARED_FILE: 'x = 1\n'})
     fixture = {**_shadow_fixture(repo), 'pre_task_commit': base}
     monkeypatch.setattr(shadow_invocation, 'SHADOW_PROFILE', replace(
         SHADOW_PROFILE, task_gate=_SlowTaskGate(gate_hours * _HOUR), final_gate=_RecordingFinalGate(),
     ))
-    stub_workflow_cell(monkeypatch, fixture, workflow, collect=_REAL_COLLECT_METRICS)
+    stub_workflow_cell(monkeypatch, fixture, workflow, collect=collect)
     _capture_built_workflow(monkeypatch, workflow)
     monkeypatch.setattr(runner, 'create_eval_worktree', AsyncMock(return_value=(repo, 'run-held')))
     store = ResultStore(tmp_path / 'results')
@@ -930,11 +1010,31 @@ async def test_a_shadow_cell_held_in_verify_admission_is_not_ended_by_the_clock(
     assert metrics['waited_secs'] == pytest.approx(30 * _HOUR)
     assert metrics['verify_wall_secs'] == pytest.approx(2 * _HOUR)
     assert metrics['active_secs'] == pytest.approx(3 * _HOUR)
-    role_usage = metrics['role_usage']
-    assert set(role_usage) == {'implementer', 'reviewer', 'judge'}
-    assert role_usage['implementer']['cost_usd'] == pytest.approx(2.50)
-    assert role_usage['reviewer']['cost_usd'] == pytest.approx(1.10)
-    assert role_usage['judge']['cost_usd'] == pytest.approx(0.075)
+    prices = workflow.config.prices
+    assert {role: usage['cost_usd'] for role, usage in metrics['role_usage'].items()} == pytest.approx({
+        role: price_tokens(prices[model], _HELD_CELL_TOKENS).cost_usd
+        for role, model in _HELD_CELL_MODELS.items()
+    })
+
+
+async def _collection_raises(*_args: Any, **_kwargs: Any) -> Any:
+    raise RuntimeError('metric collection failed')
+
+
+@virtual_clock_test
+async def test_a_shadow_cell_whose_metric_collection_raised_still_records_its_time_split(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    workflow = _held_cell_workflow(waited_hours=30, active_hours=1)
+
+    _, store = await _run_held_shadow_cell(tmp_path, monkeypatch, workflow, collect=_collection_raises)
+
+    [persisted] = store.load_all()
+    metrics = persisted.metrics
+    assert (metrics['waited_secs'], metrics['verify_wall_secs'], metrics['active_secs']) == pytest.approx(
+        (30 * _HOUR, 2 * _HOUR, 3 * _HOUR),
+    )
+    assert metrics.get('final_tree') is None
 
 
 @virtual_clock_test

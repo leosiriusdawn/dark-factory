@@ -143,6 +143,7 @@ from orchestrator.config import (
     EscalationConfig,
     ModuleConfig,
     OrchestratorConfig,
+    resolve_module_configs,
 )
 from orchestrator.curator_submit import SubmitBatchResult, submit_task_batch
 from orchestrator.decision_note import decision_note_fields
@@ -5198,22 +5199,14 @@ class TaskWorkflow:
         mods = modules if modules is not None else self.modules
         if not mods:
             return []
-        seen: dict[str, ModuleConfig] = {}
-        missing: set[str] = set()
-        for m in mods:
-            mc = self.config.for_module(m)
-            if mc:
-                seen[mc.prefix] = mc
-            else:
-                prefix = m.strip('/').split('/')[0]
-                missing.add(prefix)
-        if missing:
+        resolved = resolve_module_configs(self.config, mods)
+        if resolved.unconfigured:
             logger.warning(
                 'Task %s: subprojects without orchestrator.yaml: %s — '
                 'these will use global verification config',
-                self.task_id, missing,
+                self.task_id, resolved.unconfigured,
             )
-        return list(seen.values())
+        return resolved.configs
 
     def _maybe_warn_missing_escalation(self, role_name: str) -> None:
         """Emit a single WARNING when an escalation-capable role is invoked without a queue."""
@@ -10014,6 +10007,12 @@ class TaskWorkflow:
                     # the reviews-amend archive + set_review_counters above.
                     pre_amendment_head = await self._get_head_commit()
                     amend_ok = await self._amend(in_scope, amendment_round)
+                    if not amend_ok and self.escalation_queue is None:
+                        return await self._mark_blocked(
+                            'The suggestion amendment overwrote the plan, and '
+                            'there is no escalation queue to resolve it',
+                            detail=reviews.format_for_escalation(),
+                        )
                     if not amend_ok:
                         return WorkflowOutcome.ESCALATED
                     self.metrics.amendment_rounds += 1

@@ -399,10 +399,14 @@ puts back, from the base config, what the corpus profile pins differently:
   `workflow.py::_amend_or_block_at_review_cap` amends the blockers and then blocks once the
   amendment allowance is spent. A blocker amendment that overwrote the plan used to return
   `escalated`, which a queueless run re-entered at once; it now blocks too, so every
-  queueless review-cap end is deterministic.
+  queueless review-cap end is deterministic. An in-scope suggestion amendment that
+  overwrote the plan blocks the same way when there is no queue.
 - **The final check is production's scoped task verify** over the modules the cell's diff
   touches, at the cell's final tip (`shadow_invocation.py::ScopedFinalGate`), not the
-  corpus fixture's commands (C4).
+  corpus fixture's commands (C4). An infrastructure failure there is retried within
+  production's `verify_infra_retry_*` window, as the workflow's own verify is. A cell a
+  limit ended (`evals/outcome.py::EXCLUDED_OUTCOMES`) is never scored, so its final check
+  is not run and its gates stay unmeasured.
 
 Kept different from production on purpose, and the same for every arm, the control
 included: the judge runs after each iteration, and memory and escalation tools are off
@@ -456,12 +460,15 @@ included: the judge runs after each iteration, and memory and escalation tools a
    - **Waiting is not a timeout (task 11768).** A workflow cell's only whole-run limit is an
      active-time stuck-catcher: `shadow_eval.stuck_active_hours` (24 by default) of active
      time, never shorter than `config.py::production_work_limit_secs`, the longest limit
-     production applies to the same work. Active time is wall time less the time the cell
+     production applies to the same work, a module's own verify timeouts included. The
+     config refuses a shorter limit when it loads, and the stuck-catcher refuses it again
+     at use, once the modules are registered. Active time is wall time less the time the cell
      spends queued for a verify slot or parked on a usage limit (`shared/wait_ledger.py`);
      time spent running verify counts as active. A cell the stuck-catcher ends is
      `cap_excluded` with reason `stuck`, and is never scored. The plan-only architect cell
      (consequence leg 1) keeps its cap-wait-sized wall ceiling
-     (`evals/shadow_architect_runner.py::_PLAN_ONLY_CELL_CEILING_MINUTES`) for now.
+     (`evals/shadow_architect_runner.py::_PLAN_ONLY_CELL_CEILING_MINUTES`) until task
+     13613 gives it the stuck-catcher.
 
    A `cap_excluded` cell neither extends nor breaks a failure streak. Capped cells are not
    re-sampled.
@@ -900,7 +907,10 @@ verify over the modules the diff touches, at the cell's final tip. A cell's verd
 - **usable** only when the gates are green and the last decided (non-error) review round
   had no blocking issues and reviewed the final tree, the tree the cell ended on;
 - **not usable** when the gates are red or unmeasured, whatever the review, or when the last
-  decided review round had blocking issues, whatever the tip;
+  decided review round had blocking issues, whatever the tip. A final gate still failing on
+  infrastructure after production's retry window leaves the gates unmeasured, and so not
+  usable. This is deliberate: production holds such a task rather than landing it, so the
+  cell's work was not shown to be landable either;
 - **unreviewed** when the gates are green but no decided review round passed on the final
   tree: none was decided, or the last one reviewed an earlier tree. An unreviewed cell is
   counted on its own and never paired.

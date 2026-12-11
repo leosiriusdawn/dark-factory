@@ -9,7 +9,7 @@ import re
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Protocol
@@ -52,7 +52,7 @@ from .architect_eval import (
     open_eval_artifacts,
     read_reference_diff,
 )
-from .cell_run_limit import CellRunLimit, TimedTaskGate, WallClockLimit
+from .cell_run_limit import CellRunLimit, WallClockLimit
 from .cell_sandbox import CellSandbox, bind_cell_sandbox_backend
 from .configs import (
     EVAL_CONFIGS,
@@ -101,11 +101,13 @@ from .metrics import (
     sum_role_usage,
     workflow_taint_stamps,
 )
+from .outcome import is_excluded_outcome
 from .profile import apply_eval_profile
 from .replay_frame import REPLAY_FRAME_ID, ReplayFramedBriefingAssembler
 from .results import CellName, EvalResult, ResultStore
 from .scoring import recovery_score_for_run
 from .snapshots import create_eval_worktree, read_python_pin
+from .timed_task_gate import TimedTaskGate
 
 logger = logging.getLogger(__name__)
 
@@ -725,7 +727,7 @@ async def _run_workflow_cell(
             outcome = await profile.run_limit.await_outcome(
                 workflow, ledger, cell=cell, config=orch_config, timeout_minutes=timeout_minutes,
             )
-            time_split = _time_split(ledger)
+            time_split = TimeSplit.of(ledger)
             wall_clock_ms = int(time.monotonic() * 1000) - start_ms
             metrics = await _cell_metrics(
                 workflow, worktree, task, role=role, replay_frame=replay_frame,
@@ -830,7 +832,7 @@ async def _cell_metrics(
     endpoint_kind: EndpointKind,
     outcome: str,
     final_gate: FinalGate,
-    time_split: Mapping[str, float],
+    time_split: TimeSplit,
 ) -> dict[str, Any]:
     """The cell's metrics stamped with its *time_split*; a collection that raised leaves only the stamps the executor knows."""
     try:
@@ -849,18 +851,34 @@ async def _cell_metrics(
             **_taint_stamps_or_unrecorded(workflow),
             **_candidate_refusals_or_unrecorded(workflow, role),
             **_review_rounds_or_unrecorded(workflow),
-            **time_split,
+            **asdict(time_split),
         }
-    return {**metrics.to_dict(), **time_split}
+    return time_split.stamped_on(metrics).to_dict()
 
 
-def _time_split(ledger: TimeLedger) -> dict[str, float]:
-    """How the cell's run divided its wall time, keyed by the EvalMetrics fields that record it."""
-    return {
-        'active_secs': ledger.active(),
-        'waited_secs': ledger.waited(),
-        'verify_wall_secs': ledger.verifying(),
-    }
+@dataclass(frozen=True)
+class TimeSplit:
+    """How a cell's run divided its wall time, as its ledger measured it."""
+
+    active_secs: float
+    waited_secs: float
+    verify_wall_secs: float
+
+    @classmethod
+    def of(cls, ledger: TimeLedger) -> TimeSplit:
+        return cls(
+            active_secs=ledger.active(),
+            waited_secs=ledger.waited(),
+            verify_wall_secs=ledger.verifying(),
+        )
+
+    def stamped_on(self, metrics: EvalMetrics) -> EvalMetrics:
+        return replace(
+            metrics,
+            active_secs=self.active_secs,
+            waited_secs=self.waited_secs,
+            verify_wall_secs=self.verify_wall_secs,
+        )
 
 
 def _dispatched_models_or_none(workflow: TaskWorkflow) -> dict[str, list[DispatchRecord]] | None:
@@ -912,6 +930,28 @@ def _review_rounds_or_unrecorded(workflow: TaskWorkflow) -> ReviewRoundStamps | 
         return {}
 
 
+@dataclass(frozen=True)
+class _FinalGates:
+    """A cell's three final gates; None is unmeasured."""
+
+    tests_pass: bool | None
+    lint_clean: bool | None
+    typecheck_clean: bool | None
+
+    @classmethod
+    def of(cls, verification: VerifyResult | None) -> _FinalGates:
+        if not verification:
+            return cls(False, False, False)
+        return cls(
+            tests_pass=verification.passed,
+            lint_clean=not verification.lint_output,
+            typecheck_clean=not verification.type_output,
+        )
+
+
+_UNMEASURED_GATES = _FinalGates(None, None, None)
+
+
 async def collect_metrics(
     workflow: TaskWorkflow,
     worktree: Path,
@@ -926,8 +966,10 @@ async def collect_metrics(
 ) -> EvalMetrics:
     """Collect metrics from a completed workflow run, stamped with *role*, *replay_frame*, *sandbox_backend* and *endpoint_kind*.
 
-    The gates are *final_gate*'s, run over the worktree's final tip.
-    Only a run whose *outcome* reached DONE persists a non-zero composite.
+    The gates are *final_gate*'s, run over the worktree's final tip, and are
+    left unmeasured when a limit, not the candidate, ended the cell, since such
+    a cell is never scored. Only a run whose *outcome* reached DONE persists a
+    non-zero composite.
     """
     wf_metrics = workflow.metrics
 
@@ -938,10 +980,12 @@ async def collect_metrics(
     total_steps = len(steps) if steps else 1
     plan_completion = done_count / total_steps
 
-    verification = await final_gate(
-        worktree, workflow.config,
-        base_commit=task['pre_task_commit'], task_id=str(task['id']),
-        attempt_id=wf_metrics.verify_attempts + 1,
+    gates = _UNMEASURED_GATES if is_excluded_outcome(outcome) else _FinalGates.of(
+        await final_gate(
+            worktree, workflow.config,
+            base_commit=task['pre_task_commit'], task_id=str(task['id']),
+            attempt_id=wf_metrics.verify_attempts + 1,
+        )
     )
 
     # Review stats from artifacts
@@ -978,9 +1022,9 @@ async def collect_metrics(
     taint = workflow_taint_stamps(wf_metrics.failed_invocations)
 
     m = EvalMetrics(
-        tests_pass=verification.passed if verification else False,
-        lint_clean=(not verification.lint_output) if verification else False,
-        typecheck_clean=(not verification.type_output) if verification else False,
+        tests_pass=gates.tests_pass,
+        lint_clean=gates.lint_clean,
+        typecheck_clean=gates.typecheck_clean,
         plan_completion_pct=plan_completion,
         plan_steps=total_steps,
         cost_usd=cell_usage['cost_usd'],
@@ -1000,7 +1044,7 @@ async def collect_metrics(
         review_suggestions=suggestions,
         review_rounds=review_round_records(wf_metrics.review_rounds),
         amendment_rounds=wf_metrics.amendment_rounds,
-        final_tree=await _head_tree(worktree),
+        final_tree=await workflow.git_ops.get_head_tree_hash(worktree),
         lines_changed=lines_changed,
         files_changed=files_changed,
         tokens_per_second=round(tps, 2),
@@ -1106,26 +1150,6 @@ def _warn_refused_cell(task_id: str, taint: TaintStamps) -> None:
         'Eval cell %s is cap_tainted and excluded from aggregates: %s',
         task_id, format_invocation_errors(taint['invocation_errors']),
     )
-
-
-async def _head_tree(worktree: Path) -> str | None:
-    """The tree of *worktree*'s HEAD; None, logged, when git fails."""
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            'git', 'rev-parse', 'HEAD^{tree}',
-            cwd=str(worktree), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await proc.communicate()
-    except OSError as e:
-        logger.warning('_head_tree: git rev-parse HEAD^{tree} could not run in %s: %s', worktree, e)
-        return None
-    if proc.returncode != 0:
-        logger.warning(
-            '_head_tree: git rev-parse HEAD^{tree} failed (rc=%s) in %s: %s',
-            proc.returncode, worktree, stderr.decode(errors='replace')[:200],
-        )
-        return None
-    return stdout.decode().strip()
 
 
 async def _git_diff_stats(worktree: Path, base_commit: str) -> tuple[int, int]:

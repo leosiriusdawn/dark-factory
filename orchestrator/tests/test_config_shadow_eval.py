@@ -25,6 +25,7 @@ from orchestrator.config import (
     census_config_keys,
     load_config,
     production_work_limit_secs,
+    stuck_limit_shortfall,
 )
 from orchestrator.evals.configs import get_config_by_name
 from orchestrator.evals.metrics import RoleUnderTest
@@ -166,6 +167,25 @@ class TestStuckLimitCoversProduction:
         config = OrchestratorConfig(shadow_eval=ShadowEvalConfig(stuck_active_hours=hours))
 
         assert config.shadow_eval.stuck_active_hours * 3600 >= production_work_limit_secs(config)
+
+    def test_a_modules_own_verify_timeout_counts_once_the_module_is_registered(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        module = tmp_path / 'pkg'
+        module.mkdir()
+        (module / 'orchestrator.yaml').write_text(
+            'test_command: test-pkg\nverify_command_timeout_secs: 100000\n',
+        )
+        monkeypatch.setenv('ORCH_PROJECT_ROOT', str(tmp_path))
+        path = tmp_path / 'dark-factory-orchestrator.yaml'
+        path.write_text(yaml.safe_dump({'project_root': str(tmp_path)}))
+
+        config = load_config(path)
+
+        assert production_work_limit_secs(config) == 100000.0
+        shortfall = stuck_limit_shortfall(config)
+        assert shortfall is not None
+        assert 'pkg/orchestrator.yaml:verify_command_timeout_secs=100000' in shortfall
 
 
 def _write_yaml(tmp_path: Path, block: dict) -> Path:

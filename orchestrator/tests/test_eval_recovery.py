@@ -355,6 +355,7 @@ def _workflow(plan: dict, blocking_issues: list[dict]) -> MagicMock:
     reviews.blocking_issues = blocking_issues
     reviews.suggestions = []
     wf.artifacts.aggregate_reviews.return_value = reviews
+    wf.git_ops.get_head_tree_hash = AsyncMock(return_value='final-tree')
     return wf
 
 

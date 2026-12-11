@@ -37,7 +37,7 @@ from orchestrator.evals.configs import EvalConfig, get_config_by_name
 from orchestrator.evals.metrics import RoleUnderTest
 from orchestrator.evals.outcome import EXCLUDED_OUTCOMES, EvalOutcome
 from orchestrator.evals.results import EvalResult, ResultStore
-from orchestrator.evals.shadow_cell import ShapeNotWired, cell_diff_path
+from orchestrator.evals.shadow_cell import ShapeNotWired, cell_diff_path, keep_cell_tip
 from orchestrator.evals.shadow_runner import (
     ConsequenceShadowRunner,
     EndToEndShadowRunner,
@@ -1117,3 +1117,14 @@ async def test_a_tip_that_cannot_be_kept_is_logged_and_never_fails_the_cell(
     [error] = _records(caplog, _SHADOW_RUNNER_LOGGER, logging.ERROR)
     assert request.cell.cell_id in error
     assert 'No space left on device' in error
+
+
+@pytest.mark.asyncio
+async def test_a_diff_that_cannot_be_written_leaves_no_tip_ref(rig: _Rig, tmp_path: Path) -> None:
+    unknown_base = '0' * 40
+
+    with pytest.raises(RuntimeError, match=unknown_base):
+        await keep_cell_tip(rig.repo, rig.repo, 'cell-x', unknown_base, tmp_path / 'result.json')
+
+    ref = _git(rig.repo, 'rev-parse', '--verify', '--quiet', 'refs/dark-factory/shadow-cell-tips/cell-x', check=False)
+    assert (ref.returncode, ref.stdout) == (1, '')

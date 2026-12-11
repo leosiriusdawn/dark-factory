@@ -4,6 +4,9 @@ With no queue nobody can resolve a ``review_issues`` escalation, so the resume t
 never carries the blocker. The loop instead hands the blocking issues to the implementer as an
 amendment pass that counts against the amendment allowance, and blocks once that is spent. A
 workflow with a queue still escalates.
+
+An amendment that overwrote the plan, of the blockers or of in-scope suggestions, blocks when
+there is no queue to resolve it, and escalates when there is one (task 11768).
 """
 
 from __future__ import annotations
@@ -29,6 +32,7 @@ pytestmark = pytest.mark.asyncio
 
 _B1, _S1 = review_issue('b1', 'blocking'), review_issue('s1')
 _B2, _S2 = review_issue('b2', 'blocking'), review_issue('s2')
+_LOCKED_S = {**review_issue('s3'), 'location': 'src/foo/s3.py:2'}
 
 
 @pytest.fixture
@@ -128,3 +132,34 @@ async def test_a_capped_blocker_with_a_queue_still_escalates(tmp_path: Path):
     assert outcome == WorkflowOutcome.ESCALATED
     cast(AsyncMock, wf._amend).assert_not_awaited()
     assert [e.category for e in queue.get_by_task(wf.task_id)] == ['review_issues']
+
+
+async def test_a_suggestion_amendment_that_overwrote_the_plan_blocks_with_no_queue(tmp_path: Path):
+    wf = review_loop_workflow(tmp_path, modules=['src/foo'])
+    wf._amend = AsyncMock(return_value=False)
+    wf._review = AsyncMock(return_value=review_aggregation([], [_LOCKED_S]))
+    mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
+    wf._mark_blocked = mark_blocked
+
+    outcome = await wf._execute_verify_review_loop()
+
+    assert outcome == WorkflowOutcome.BLOCKED
+    cast(AsyncMock, wf._amend).assert_awaited_once_with([_LOCKED_S], 1)
+    assert mark_blocked.await_args is not None
+    assert _LOCKED_S['description'] in mark_blocked.await_args.kwargs['detail']
+    assert wf.metrics.amendment_rounds == 0
+
+
+async def test_a_suggestion_amendment_that_overwrote_the_plan_escalates_with_a_queue(tmp_path: Path):
+    wf = review_loop_workflow(tmp_path, modules=['src/foo'])
+    wf.escalation_queue = EscalationQueue(tmp_path / 'esc')
+    wf._amend = AsyncMock(return_value=False)
+    wf._review = AsyncMock(return_value=review_aggregation([], [_LOCKED_S]))
+    mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
+    wf._mark_blocked = mark_blocked
+
+    outcome = await wf._execute_verify_review_loop()
+
+    assert outcome == WorkflowOutcome.ESCALATED
+    cast(AsyncMock, wf._amend).assert_awaited_once_with([_LOCKED_S], 1)
+    mark_blocked.assert_not_awaited()

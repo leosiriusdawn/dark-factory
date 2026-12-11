@@ -138,6 +138,32 @@ class TestActiveTimeLimit:
 
         assert ActiveTimeLimit().ceiling_minutes(config, 180) == 24 * 60
 
+    @virtual_clock_test
+    async def test_a_cancelled_caller_cancels_the_cell_it_was_awaiting(self, tmp_path: Path):
+        workflow = _ScriptedWorkflow(_works(active_hours=2))
+        awaiting = asyncio.create_task(_await(ActiveTimeLimit(), workflow, _config(tmp_path)))
+        await asyncio.sleep(_HOUR)
+
+        awaiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await awaiting
+
+        assert workflow.cancelled
+
+    @pytest.mark.asyncio
+    async def test_a_stuck_limit_shorter_than_productions_is_refused_at_use(
+        self, tmp_path: Path,
+    ):
+        config = _config(tmp_path, stuck_active_hours=1.0)
+        workflow = _ScriptedWorkflow(_works(active_hours=0))
+
+        with pytest.raises(ValueError) as refused:
+            await _await(ActiveTimeLimit(), workflow, config)
+
+        message = str(refused.value)
+        assert 'shadow_eval.stuck_active_hours=1.0' in message
+        assert f'invocation_timeout={config.invocation_timeout}' in message
+
 
 class TestWallClockLimit:
     @virtual_clock_test

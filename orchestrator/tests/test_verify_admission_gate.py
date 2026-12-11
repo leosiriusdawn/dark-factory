@@ -24,7 +24,9 @@ from shared.testing_fake_clock import FakeClock
 from shared.verify_admission import acquire_task_slot, is_gated_role
 from shared.wait_ledger import SpanKind, TimeLedger, bound_ledger
 
+from orchestrator.config import OrchestratorConfig
 from orchestrator.task_priority import UNKNOWN_PRIORITY, TaskPriority
+from orchestrator.verify import _admission_slot
 from orchestrator.verify_admission_gate import (
     ROLE_CLASSES,
     AdmissionGrant,
@@ -1164,3 +1166,40 @@ class TestWaitLedger:
         assert legs.granted == ['A', 'B']
         assert (elsewhere.kinds, elsewhere.waited()) == ([], 0)
         await legs.finish()
+
+
+@pytest.mark.real_verify_admission
+@pytest.mark.asyncio
+async def test_a_leg_held_off_by_the_flock_records_the_wait_until_it_holds_the_slot(tmp_path):
+    clock = FakeClock()
+    ledger = _KindLedger(clock)
+    slots_dir = tmp_path / 'slots'
+    slots_dir.mkdir()
+    config = OrchestratorConfig(
+        verify_admission_slots_dir=str(slots_dir), verify_admission_task_slots=1,
+    )
+    holding = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def leg() -> bool:
+        request = AdmissionPlan.begin(role='task', task_id=None).request(module=None, scope_kind=None)
+        async with _admission_slot('task', config, request) as grant:
+            assert grant is not None, 'a gated task leg is admitted through the gate'
+            holding.set()
+            await finish.wait()
+            return grant.slot_held
+
+    with acquire_task_slot('task', slots_dir=slots_dir, n=1, wait=False) as held:
+        assert held is True, 'test setup: must own the only slot before the leg asks for it'
+        with bound_ledger(ledger):
+            task = asyncio.create_task(leg())
+        await _until(lambda: len(ledger.kinds) == 2, watching=task)
+        clock.advance(30)
+        assert not holding.is_set()
+    await _until(holding.is_set, watching=task)
+    clock.advance(50)
+    finish.set()
+
+    assert await task is True
+    assert (ledger.waited(), ledger.active()) == (30, 50)
+    assert ledger.kinds == [SpanKind.VERIFY_SLOT_WAIT, SpanKind.VERIFY_SLOT_WAIT]

@@ -62,7 +62,7 @@ _PLAN_ONLY_CELL_CEILING_MINUTES = math.ceil(DEFAULT_CAP_WAIT_SANITY_SECS / 60)
 
 Its one invocation runs under ``architect_eval.py::invoke_architect``'s own
 progress-aware timeout, not a workflow cell's run limit, so it has no
-active-time stuck-catcher yet.
+active-time stuck-catcher until task 13613.
 """
 
 

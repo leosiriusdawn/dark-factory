@@ -4,15 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Protocol
+from typing import Protocol
 
-from shared.wait_ledger import SpanKind, TimeLedger
+from shared.wait_ledger import TimeLedger
 
-from orchestrator.config import ModuleConfig, OrchestratorConfig
-from orchestrator.task_verify_dispatch import TaskVerifyPort
-from orchestrator.verify import VerifyResult
+from orchestrator.config import OrchestratorConfig, stuck_limit_shortfall
 from orchestrator.workflow_types import TerminalReport, WorkflowOutcome
 
 from .outcome import EvalOutcome
@@ -21,7 +17,6 @@ __all__ = [
     'PROVIDER_LIMIT_STATUSES',
     'ActiveTimeLimit',
     'CellRunLimit',
-    'TimedTaskGate',
     'WallClockLimit',
 ]
 
@@ -32,25 +27,6 @@ PROVIDER_LIMIT_STATUSES = frozenset({402, 429})
 
 _MIN_RECHECK_SECS = 1.0
 """The shortest wait between two reads of the ledger, so a float-thin remainder cannot spin the loop."""
-
-
-@dataclass(frozen=True)
-class TimedTaskGate:
-    """A cell's task gate, each call recorded on the cell's ledger as verifying."""
-
-    gate: TaskVerifyPort
-    ledger: TimeLedger
-
-    async def __call__(
-        self,
-        worktree: Path,
-        config: OrchestratorConfig,
-        module_configs: list[ModuleConfig],
-        task_files: list[str] | None = None,
-        **kwargs: Any,
-    ) -> VerifyResult:
-        with self.ledger.span(SpanKind.VERIFY):
-            return await self.gate(worktree, config, module_configs, task_files, **kwargs)
 
 
 class _Runnable(Protocol):
@@ -126,6 +102,9 @@ class ActiveTimeLimit:
 
     @staticmethod
     def _limit_secs(config: OrchestratorConfig) -> float:
+        """The stuck limit, refused when it is shorter than production's longest work limit, module ones included."""
+        if (shortfall := stuck_limit_shortfall(config)) is not None:
+            raise ValueError(shortfall)
         return config.shadow_eval.stuck_active_hours * 3600
 
 
