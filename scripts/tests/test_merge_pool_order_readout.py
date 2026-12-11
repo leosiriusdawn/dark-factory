@@ -107,3 +107,80 @@ def test_render_of_no_picks_says_so_and_prints_no_figures() -> None:
     assert 'no pick records yet' in lines
     assert 'rows skipped, no rank/age_secs: 9' in lines
     assert not any(line.startswith('picks that would differ') for line in lines)
+
+
+# ---------------------------------------------------------------------------
+# The replayed order
+# ---------------------------------------------------------------------------
+
+PICK_ROW_IDS = (734046, 771256, 779430, 784070, 819879, 874746, 962479, 970248)
+
+
+def whole_fixture_payloads() -> list[dict[str, Any]]:
+    return [ranked(row_id) for row_id in PICK_ROW_IDS] + [fixture_row(604142)['data']]
+
+
+def test_pins_highs_and_mediums_all_place_ahead_of_a_low_pick() -> None:
+    result = readout.replay([ranked(970248)])
+    assert result.positions == ((6, 1),)
+    assert (result.differ, result.higher_ranked_waited, result.with_others_waiting) == (1, 1, 1)
+
+
+def test_a_high_lane_pick_stays_first_over_normal_lane_pins() -> None:
+    # Lane precedence is PRD D10: the high lane is taken before any normal-lane request.
+    result = readout.replay([ranked(779430)])
+    assert result.positions == ((0, 1),)
+    assert (result.differ, result.higher_ranked_waited) == (0, 0)
+
+
+@pytest.mark.parametrize('row_id', [784070, 874746])
+def test_a_reserved_waiting_entry_is_not_a_candidate(row_id: int) -> None:
+    result = readout.replay([ranked(row_id)])
+    assert result.positions == ((0, 1),)
+    assert result.with_others_waiting == 0
+
+
+def test_an_empty_waiting_set_is_position_zero() -> None:
+    assert readout.replay([ranked(962479)]).positions == ((0, 1),)
+
+
+def test_an_older_same_rank_entry_differs_without_a_higher_rank_waiting() -> None:
+    result = readout.replay([ranked(734046)])
+    assert result.positions == ((1, 1),)
+    assert (result.differ, result.higher_ranked_waited) == (1, 0)
+
+
+@pytest.mark.parametrize(('picked_age_secs', 'position'), [(0.0, 9), (1e9, 7)])
+def test_age_orders_within_a_tier(picked_age_secs: float, position: int) -> None:
+    # The two older low-tier entries fall behind a picked request older than both.
+    result = readout.replay([ranked(819879, picked_age_secs=picked_age_secs)])
+    assert result.positions == ((position, 1),)
+
+
+def test_a_waiting_entry_in_a_halted_lane_is_not_a_candidate() -> None:
+    # No fixture row records a halt, so one is staged on a real row.
+    payload = ranked(970248)
+    waiting_entry(payload, 'mr-90ae220f')['lane'] = 'high'
+    payload['halted_lanes'] = ['high']
+    assert readout.replay([payload]).positions == ((5, 1),)
+
+
+def test_a_cut_waiting_set_is_counted() -> None:
+    payload = ranked(962479)
+    payload['waiting_dropped'] = 3
+    assert readout.replay([payload]).truncated == 1
+
+
+def test_the_recorded_promoted_rank_is_what_orders() -> None:
+    payload = ranked(734046)
+    entry = waiting_entry(payload, 'mr-16389d28')
+    entry['rank'], entry['base_rank'] = 2, 3
+    assert readout.replay([payload]).higher_ranked_waited == 1
+
+
+def test_the_whole_fixture_replays_eight_picks_and_skips_the_bare_row() -> None:
+    result = readout.replay(whole_fixture_payloads())
+    assert (result.picks, result.skipped) == (8, 1)
+    assert result.positions == ((0, 4), (1, 1), (2, 1), (6, 1), (9, 1))
+    assert (result.differ, result.higher_ranked_waited) == (4, 3)
+    assert (result.with_others_waiting, result.truncated) == (5, 0)
