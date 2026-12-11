@@ -3,9 +3,15 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 
 from orchestrator.config import ModuleConfig
-from orchestrator.narrow_gate_class import GateClassification, GateMiss, MergeGateResolution
+from orchestrator.narrow_gate_class import (
+    GateClassification,
+    GateMiss,
+    MergeGateResolution,
+    has_comment_predicate,
+)
 from orchestrator.verify_artifact_consumers import (
     BEHAVIOURAL_ARTIFACTS,
     ConsumerDemand,
@@ -25,6 +31,8 @@ from orchestrator.verify_plan import (
 
 WorktreeReader = Callable[[str], str | None]
 PkgTestLister = Callable[[str], list[str]]
+
+_MODULE_FORM_SUFFIX = '.py'
 
 
 @dataclass(frozen=True)
@@ -65,7 +73,8 @@ def narrow_gate_plan(
 
     Every module runs its whole-tree guard family plus the consumers of any touched behavioural
     artifact. The comments gate adds file-scoped ruff and pyright on each owning module's changed
-    ``.py`` files. A ``.py`` no module owns, or a set in which nothing would run, yields None.
+    ``.py`` files. A ``.py`` no module owns, a comment-checked path in another language, or a set in
+    which nothing would run, yields None.
     """
     if not resolution.is_narrow:
         raise ValueError(f'narrow_gate_plan builds a narrow command set; {resolution.value} has none')
@@ -114,9 +123,12 @@ def _owner(path: str, prefixes: Sequence[str]) -> str | None:
 def _changed_py_by_owner(
     changed_paths: Sequence[str], module_configs: Sequence[ModuleConfig],
 ) -> Mapping[str, tuple[str, ...]] | None:
+    checked = sorted(p for p in changed_paths if has_comment_predicate(p))
+    if any(PurePosixPath(path).suffix != _MODULE_FORM_SUFFIX for path in checked):
+        return None
     prefixes = [mc.prefix for mc in module_configs]
     owned: dict[str, list[str]] = {}
-    for path in sorted(p for p in changed_paths if p.endswith('.py')):
+    for path in checked:
         owner = _owner(path, prefixes)
         if owner is None:
             return None
