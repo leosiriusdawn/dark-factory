@@ -68,9 +68,9 @@ async def landed_files_stack(
     root = str(repo.resolve())
     backend = SqliteTaskBackend(TaskmasterConfig(project_root=root))
     await backend.start()
-    interceptor = TaskInterceptor(
-        backend, None, EventBuffer(db_path=None), git_runner=git_runner,
-    )
+    event_buffer = EventBuffer(db_path=None)
+    await event_buffer.initialize()
+    interceptor = TaskInterceptor(backend, None, event_buffer, git_runner=git_runner)
     try:
         yield LandedFilesStack(
             repo, root, backend, interceptor,
@@ -79,3 +79,4 @@ async def landed_files_stack(
     finally:
         await interceptor.close()
         await backend.close()
+        await event_buffer.close()
