@@ -47,6 +47,8 @@ CONFOUNDS = (
     'the shadow arm runs under null memory (no memory context, no fused-memory tools)',
     'its escalation tools are a recording escalation stub, so nothing it files takes effect',
     'it runs in a whole-worktree sandbox production does not',
+    "its escalation reads answer from production's pending list as captured when production"
+    ' began the L0: no archived records and no later filings',
 )
 _STEWARD_ROLE = 'steward'
 _GIVE_UP_ACTIONS = frozenset({StewardAction.ESCALATE, StewardAction.NONE})
