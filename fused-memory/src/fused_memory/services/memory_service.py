@@ -166,13 +166,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Per-sub-close timeout used by MemoryService._safe_close (task 2701). A healthy
-# FalkorDB/Qdrant localhost driver teardown completes in well under 1s; 3s gives
-# headroom under load while capping a hung network-driver close so no single
-# backend can consume the whole shutdown budget or starve the durable-flush
-# SQLite closes (_write_journal/the event buffer) that run after it. The paired
-# outer step budget lives in server/main.py as _MEMORY_CLOSE_STEP_TIMEOUT and
-# must dominate MemoryService.close_budget_secs() (guarded by TestShutdownBudgetArithmetic).
+# Per-sub-close budget for MemoryService._safe_close: a hung network-driver close
+# cannot starve the durable-flush closes after it. server/main.py's
+# _MEMORY_CLOSE_STEP_TIMEOUT must dominate MemoryService.close_budget_secs()
+# (TestShutdownBudgetArithmetic).
 _SUBCLOSE_TIMEOUT = 3.0
 
 # SDK connection-pool releases (classifier, router) only close local idle sockets: httpx opens its TLS streams with standard_compatible=False, so no close waits on the peer.
@@ -183,22 +180,15 @@ _POOL_RELEASE_TIMEOUT = 0.5
 # A cut at this budget abandons only that compaction; the connection still shuts (shared/src/shared/async_sqlite_base.py::AtomicConnection.close).
 _SHADOW_CLOSE_TIMEOUT = 0.5
 
-# The durable-queue group_id prefix that distinguishes a project's Mem0 writes
-# from its Graphiti ones, whose group_id is the bare project_id
-# (``Scope.graphiti_group_id``). Written by ``_dual_write_callback`` and read
-# back by ``_project_id_from_queue_group_id``; one constant so the two can
-# never drift apart.
+# The durable-queue group_id prefix of a project's Mem0 writes; its Graphiti
+# writes use the bare project_id. Written by _dual_write_callback, read by
+# _project_id_from_queue_group_id.
 _MEM0_GROUP_PREFIX = 'mem0_'
 
 
-# Mem0Backend.add() (backends/mem0_client.py) currently pins infer=False
-# unconditionally for every write, which guarantees a successful mem0.add()
-# always returns exactly one result with an id — so an empty result is
-# always anomalous (task 1974; see the empty-result WARNING below). Flip
-# this to False in lockstep if that pin is ever lifted or made
-# configurable, so the WARNING doesn't degenerate into a recurring,
-# non-actionable per-write log line under a legitimate infer-driven
-# dedup/no-op.
+# Mem0Backend.add() pins infer=False, so a successful add returns exactly one
+# result and an empty one is anomalous (the empty-result WARNING). Flip this in
+# lockstep if that pin is ever lifted.
 _MEM0_ADD_INFER_PINNED_FALSE = True
 
 
@@ -309,13 +299,8 @@ class MemoryService:
             recon_journal=recon_journal,
             planned_uuids=self._planned_uuids,
         )
-        # Mem0 metadata unknown-key storm detector (task 3195, leaf β).
-        # Constructed ONCE so warn counts survive across writes but never leak
-        # between processes; a per-write detector would reset its window every
-        # time and could never reach the threshold, leaving the escape hatch
-        # as dead code that still looked wired up. This is also why the two
-        # storm-tuning config leaves are restart-only rather than
-        # hot-reloadable — see MemoryMetadataConfig's docstring.
+        # One detector per process, so its window accumulates across writes;
+        # hence the storm-tuning config leaves are restart-only.
         self._metadata_storm_detector = UnknownKeyStormDetector(
             threshold=config.memory_metadata.unknown_key_storm_threshold,
             window_seconds=config.memory_metadata.unknown_key_storm_window_seconds,
@@ -353,16 +338,7 @@ class MemoryService:
 
     @property
     def write_journal(self) -> WriteJournal:
-        """The service's journal — a supported accessor for out-of-package readers.
-
-        ``reconciliation/context_assembler.py`` journals its memory_hints
-        executions (task 3212 item 3) and has no journal of its own: it receives
-        only (memory_service, taskmaster, config, project_root), and adding a
-        fifth constructor parameter would break six
-        ``fake_assembler_factory(...)`` stubs in ``tests/test_harness.py``.
-        This read-only property is the smallest honest alternative to reaching
-        across the package boundary into ``_write_journal``.
-        """
+        """The service's journal, for readers outside the package that journal through it (reconciliation/context_assembler.py)."""
         return self._write_journal
 
     @property
@@ -464,52 +440,23 @@ class MemoryService:
             return None
 
     async def _safe_close(self, label: str, resource: Any, timeout: float) -> None:
-        """Close one resource, time-boxed and logging any failure without re-raising.
+        """Close one resource within *timeout*; log a failure or an overrun, never raise.
 
-        Each close is bounded by ``timeout`` so a hung network-driver teardown
-        can neither consume the whole shutdown budget nor starve the
-        durable-flush closes that run after it. The bound applies
-        UNIFORMLY to every resource, including the durable-flush SQLite closes
-        (durable_queue/write_journal/event_buffer), not just the graphiti/mem0
-        network drivers — see the cancel-branch comment below for why hard-bounding
-        (and, on overrun, cancelling) even a durable close drops no committed data.
-        Both the timeout and the generic-failure paths swallow the error so close()
-        continues through every resource.
+        An overrun cancels the close, which is data-safe for every resource
+        here: the network drivers only tear down sockets, and the aiosqlite
+        stores commit every row before close(), which then only checkpoints.
         """
         start = time.monotonic()
         try:
             close_task = asyncio.ensure_future(resource.close())
         except Exception:
-            # resource.close() raised synchronously, or returned a
-            # non-awaitable (e.g. a bare Mock in tests, or a driver whose
-            # close() is a plain function). Match the pre-time-boxing
-            # `await resource.close()` behaviour: log and swallow so close()
-            # continues through every remaining resource.
+            # A synchronous raise, or a close() that is not awaitable.
             logger.exception('MemoryService.close: %s.close failed', label)
             return
-        # asyncio.wait signals a budget overrun structurally (via `pending`),
-        # never by raising — so a TimeoutError the resource's own close() raises
-        # stays a generic failure (ERROR) instead of being misread as an overrun.
+        # An overrun shows as `pending`, so a TimeoutError raised by close()
+        # itself stays a generic failure rather than an overrun.
         _, pending = await asyncio.wait({close_task}, timeout=timeout)
         if pending:
-            # Budget expired: the close is still running. Cancel it and move on
-            # so a hung backend can't starve the durable-flush closes that follow.
-            # Cancelling is data-safe for EVERY resource this bounds, not only the
-            # network drivers:
-            #  * graphiti/mem0 closes only tear down sockets; their writes are
-            #    already durable via durable_queue / synchronous commits, and the
-            #    OS reclaims the sockets on process exit.
-            #  * durable_queue/write_journal/event_buffer are aiosqlite (WAL mode,
-            #    full-durability pragmas): every row commits synchronously during
-            #    normal operation, so it is durable in the WAL BEFORE close() runs.
-            #    Their close() only drains already-persisted in-flight work and runs
-            #    a best-effort wal_checkpoint(TRUNCATE) + connection close — pure
-            #    housekeeping. Cancelling abandons that compaction, never a committed
-            #    row (SQLite replays the WAL on next open); and aiosqlite's
-            #    per-connection worker thread finishes any in-flight statement rather
-            #    than tearing it mid-write.
-            # The WARNING names the label + budget so the restart journal identifies
-            # the culprit.
             close_task.cancel()
             with contextlib.suppress(BaseException):
                 await close_task
@@ -588,28 +535,12 @@ class MemoryService:
         )
 
     def _project_id_from_queue_group_id(self, group_id: str) -> str:
-        """Resolve a durable-queue ``group_id`` to the project it belongs to.
+        """The project a durable-queue ``group_id`` belongs to, from injected data only.
 
-        The ORDER is the whole content of this method:
-
-        1. An EXACT match against ``self._known_projects`` wins. A project
-           literally named ``mem0_thing`` has a Graphiti group_id of
-           ``mem0_thing``, which is indistinguishable by shape from the Mem0
-           group of a project named ``thing``; the injected registry is the
-           only evidence that settles it, so it outranks the prefix strip.
-        2. Otherwise a ``mem0_`` prefix strips — the shape
-           ``_dual_write_callback`` writes — WHETHER OR NOT the remainder is
-           itself in the registry. The map may be empty or stale, and a prefix
-           this codebase itself writes is better evidence than none, so there
-           is deliberately no membership test on the stripped remainder.
-        3. Otherwise the group_id is returned UNCHANGED, so the caller reaches
-           its unresolvable-root WARNING rather than filing into a project it
-           guessed.
-
-        A pure function of injected data: no I/O, and deliberately no fallback
-        to ``config.taskmaster.project_root``, which defaults to ``'.'`` — a
-        fallback would file into the server's cwd where no operator watches,
-        and report success while doing it.
+        In order: an exact ``_known_projects`` match (a project may itself be
+        named ``mem0_x``); else the ``mem0_`` prefix stripped, whether or not
+        the rest is known; else *group_id* unchanged, so the caller warns
+        rather than guesses. Never ``config.taskmaster.project_root``.
         """
         if group_id in self._known_projects:
             return group_id
@@ -618,22 +549,13 @@ class MemoryService:
         return group_id
 
     async def _report_queue_dead_letter(self, event: DeadLetterEvent) -> None:
-        """Escalate a permanently-abandoned durable write to the operator queue.
+        """Escalate a permanently abandoned durable write to its project's queue.
 
-        Passed to ``DurableWriteQueue(on_dead_letter=...)`` in ``__init__``.
-        Because it lives at the queue seam, every enqueue site inherits the
-        alarm — ``add_episode``, ``add_memory``'s Graphiti leg, and each derived
-        ``mem0_classify_and_add`` alike — including ``replay_from_store`` and
-        legacy rows enqueued without a ``_write_op_id``, which the
-        terminal-outcome hook beside this one correctly skips.
-
-        PROJECT ROOT resolution has NO FALLBACK, exactly as in
-        ``services/graph_mutations.py::GraphMutations._record_entity_mint``. Falling back to
-        ``config.taskmaster.project_root`` is forbidden: it defaults to ``'.'``,
-        so the fallback would file into the server's cwd, where no operator
-        watches, and report success while doing it — a silent misfile is
-        strictly worse than a logged refusal, because it also destroys the
-        evidence that the alarm ever fired.
+        Wired as the queue's ``on_dead_letter``, so every enqueue site inherits
+        it, rows without a write_op_id included. A project with no known root
+        gets a WARNING and no filing: like
+        ``services/graph_mutations.py::GraphMutations._record_entity_mint``, it
+        never falls back to ``config.taskmaster.project_root``.
         """
         project_id = self._project_id_from_queue_group_id(event.group_id)
         project_root = self._known_projects.get(project_id)
@@ -656,12 +578,8 @@ class MemoryService:
         caller_reference = value.correlation_id if isinstance(value, QueuedEpisodeWrite) else None
 
         try:
-            # to_thread is LOAD-BEARING, not stylistic: EscalationQueue.submit
-            # is a synchronous fsync-flushed filesystem write and this hook runs
-            # on the event loop inside the durable queue's worker, so calling it
-            # directly would stall the pool that is draining every other group.
-            # Same call-site discipline as
-            # services/graph_mutations.py::GraphMutations._record_entity_mint.
+            # EscalationQueue.submit is a synchronous fsync'd write; off the
+            # loop, so it cannot stall the workers draining every other group.
             await asyncio.to_thread(
                 dead_letter_escalator.emit_dead_letter_escalation,
                 project_root,
@@ -680,9 +598,7 @@ class MemoryService:
         except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
             raise
         except Exception:
-            # The escalator is itself never-raise; this is the belt to its
-            # braces. The item is already committed dead, and the queue worker
-            # must keep draining whatever happens here.
+            # The escalator never raises; the queue worker must keep draining if it does.
             logger.exception(
                 'durable write dead-letter escalation failed for operation=%r '
                 'in project_id=%r (queue_item_id=%s)',
@@ -765,44 +681,15 @@ class MemoryService:
     async def _execute_graphiti_write(
         self, value: QueuedEpisodeWrite | QueuedGraphitiMemoryWrite
     ) -> Any:
-        """Dispatch a queued write to the Graphiti backend.
+        """Run a queued Graphiti write under its group's identity lock, then register a planning episode.
 
-        EPISODE-UUID CONTRACT (task 3561).  ``graphiti_core.Graphiti.add_episode``
-        treats its ``uuid=`` argument as a LOAD instruction, not a
-        create-with-this-id instruction (verified against the installed
-        0.28.2)::
-
-            episode = (await EpisodicNode.get_by_uuid(self.driver, uuid)
-                       if uuid is not None
-                       else EpisodicNode(...))
-
-        So a *freshly minted* uuid is unconditionally ``NodeNotFoundError``,
-        and only ``uuid=None`` reaches the CREATE branch.  Three consequences
-        are load-bearing here, and each has a guard below:
-
-        * The add_episode branch passes ``uuid=None`` unconditionally and is
-          deliberately not parameterised — there is no value other than None a
-          caller could legitimately supply at this seam.
-        * A legacy ``'uuid'`` key is ignored and warned about when the row is
-          decoded (``queued_writes``), so no value carries one. The durable
-          queue outlives the deploy that stopped writing that key; without
-          that, the defect would survive its own fix for as long as the
-          backlog does.
-        * Planning-episode registration keys on ``result.episode.uuid`` — the
-          uuid graphiti_core actually minted, and the ONLY place it is
-          observable.  Registering anything else is silently vacuous:
-          ``services/memory_reads.py::MemoryReads._search_graphiti`` matches
-          registered uuids against edge episode PROVENANCE, so a uuid naming
-          no graph node makes the planned-episode
-          filter permanently inert while ``is_planned()`` still answers True.
-
-        ANTI-REGRESSION.  ``GraphitiBackend.add_episode`` still accepts a
-        ``uuid=`` parameter, and task 3561 deliberately did not remove it —
-        that layer is a faithful pass-through to graphiti_core, and the
-        parameter is meaningful for its documented purpose (naming an episode
-        that ALREADY exists).  It is not a create-time id, and no caller may
-        pass it a freshly minted one.  This function is the only production
-        caller; keep it that way, or re-derive this contract at the new one.
+        ``add_episode`` always gets ``uuid=None``: graphiti_core treats
+        ``uuid=`` as a LOAD instruction, so any other value raises
+        ``NodeNotFoundError`` for a new episode. A planning episode registers
+        the uuid graphiti_core minted (``result.episode.uuid``), the only one
+        ``services/memory_reads.py::MemoryReads._search_graphiti`` can match
+        against edge provenance. This is the only production caller of
+        ``GraphitiBackend.add_episode``; a new caller must keep both rules.
         """
         try:
             episode_type = EpisodeType[value.source]
@@ -820,32 +707,18 @@ class MemoryService:
                 temporal_context = None
                 reference_time = None
                 correlation_id = None
-                # task 6137: the overreach shadow's class key.
+                # The overreach shadow's class key.
                 memory_category = overreach_guard.category_of(value.memory_category)
-        # task 3670: the referent set resolved at the write boundary. `refs`
-        # and `ambiguous` reach the identity reconciler's verification pass
-        # below, INSIDE the identity-lock critical section, so no
-        # wrongly-attached state is ever externally visible between the write
-        # and its verification. The backend sees only
-        # `entity_types_for(referents.refs)` (task 4876).
+        # Verified inside the identity-lock section below, so no wrongly
+        # attached state is visible between the write and its verification.
         referents = value.referents
-        # INV-4 escape: EVERY Graphiti write attempt is counted before
-        # add_episode, so the absent and degraded paths, and a write that
-        # fails, are counted rather than silently falling through.
+        # INV-4: every attempt is counted before add_episode, failures included.
         self.identity.record_referent_source(referents.source)
 
-        # Write-time identity gate (task 2202 / W6-β): add_episode and the
-        # folded post-write reconcile run as ONE critical section under α's
-        # (task 2198) per-group_id identity lock, so entity identity is a
-        # write-time guarantee rather than a best-effort post-hoc race. This
-        # is what obsoletes the recurring "duplicate Graphiti node -> manual
-        # FalkorDB merge" operator runbook (tasks 2073/2081/2110/2118, the
-        # /unblock Graphiti-dedup protocol). `_execute_durable_write` routes
-        # both Graphiti value types here, so ALL Graphiti writes for a given
-        # group_id fully serialize, not just add_episode (intended per B1;
-        # distinct group_ids/projects still proceed concurrently).
-        # Graphiti-only critical section — _execute_mem0_write never acquires
-        # this lock (B3). This is the ONE unbounded holder (D8).
+        # add_episode and the post-write reconcile are one critical section under
+        # the per-group identity lock, so entity identity is a write-time
+        # guarantee. Every Graphiti write for a group serializes here; Mem0
+        # writes never take this lock. The one unbounded holder.
         async with self._graphiti.identity_lock(group_id, timeout=None):
             result = await journaled_backend_call(
                 self._write_journal,
@@ -853,15 +726,8 @@ class MemoryService:
                 causation_id=envelope.causation_id,
                 backend='graphiti',
                 operation='add_episode',
-                # referent_source/referent_count (task 3670) are the DURABLE
-                # half of the telemetry split, and come from the ONE decode
-                # above — never re-derived, so the durable channel and the
-                # in-process counter cannot disagree. The counter is the
-                # unconditional INV-4 escape (it exists even when
-                # `_write_journal` is None); this row gives the
-                # referent-declaration rate per project, time-windowed, through
-                # a journal row that already exists — no new schema, no new
-                # table, no new write.
+                # The durable half of the referent telemetry, from the same
+                # decode as the in-process counter above.
                 payload={
                     'content': value.content[:200],
                     'group_id': group_id,
@@ -874,38 +740,22 @@ class MemoryService:
                     source=episode_type,
                     group_id=group_id,
                     source_description=value.source_description,
-                    # UNCONDITIONALLY None, and deliberately NOT parameterised
-                    # (task 3561). None is the only value graphiti_core's CREATE
-                    # branch accepts: any other value selects the LOAD branch
-                    # (EpisodicNode.get_by_uuid), which for a not-yet-existing
-                    # episode is NodeNotFoundError.
-                    uuid=None,
+                    uuid=None,  # always: see the docstring
                     temporal_context=temporal_context,
                     reference_time=reference_time,
                     unverified_claim=value.unverified_claim,
                     extraction_category=memory_category,
                     entity_types=entity_types_for(referents.refs),
                 ),
-                # The only LLM-bearing graphiti path. Deletes and edge updates
-                # spend no LLM, so they stay unprobed rather than journaling a
-                # zero that reads like a measurement.
+                # The only LLM-bearing Graphiti path; deletes and edge updates stay unprobed.
                 token_probe=self._graphiti.token_probe,
                 on_landed=release_attempt_budget,
             )
             reconcile_stats = await self.identity.run(
                 result, group_id=group_id, referents=referents.refs,
-                # THREE things zeta needs beyond the decoded set.
-                # `ambiguous` is the producer's own ambiguity set, threaded off
-                # the wire since task 5262, which is what lets zeta tell an
-                # AMBIGUOUS endpoint from a genuine conflation without
-                # re-deriving it. `None` means the row predates that key.
-                # `content` is now only the LEGACY fallback's input, for exactly
-                # that case -- still the FULL content, not the 200-char journal
-                # excerpt above, since a truncated body would silently lose the
-                # second half of an ambiguity pair.
-                # `referent_source` is so an ambient `metadata['task_id']`
-                # declaration is never mistaken for evidence about which node an
-                # edge belongs on.
+                # `ambiguous` is None for rows that predate it, and then the
+                # FULL `content` is the legacy fallback's input. `referent_source`
+                # keeps an ambient task_id from counting as edge evidence.
                 ambiguous=referents.ambiguous,
                 content=value.content,
                 referent_source=referents.source,
@@ -922,25 +772,10 @@ class MemoryService:
             result, group_id=group_id, content=value.content, category=memory_category,
         )
 
-        # Register planning episodes so they can be filtered from search results.
-        #
-        # Keys on the uuid graphiti_core actually MINTED (result.episode.uuid)
-        # (task 3561): no value carries an episode uuid, and the search filter
-        # at services/memory_reads.py::MemoryReads._search_graphiti matches
-        # these uuids against edge episode provenance, so any other key could
-        # never match anything.
-        #
-        # Read through EpisodeWriteResult.from_graphiti because a None or
-        # malformed result must not crash this path — see
-        # test_execute_graphiti_write_none_result_no_crash.
-        # The ONLY record tying the id returned at enqueue time to the node the
-        # write actually created (task 3561). AddEpisodeResponse.episode_id is
-        # a correlation id minted before the node exists, so without this line
-        # the mapping is unrecoverable — nothing else in the system records it.
-        # Tasks 3583/3584 key off this.
+        # from_graphiti tolerates a None or malformed result.
         real_uuid = EpisodeWriteResult.from_graphiti(result).episode_uuid
-        # Episodes only: a memory write carries no correlation_id, so logging
-        # it here would mislabel it in the one stream 3583/3584 mine.
+        # The only record tying the enqueue-time correlation id to the node
+        # created. Memory writes carry no correlation id.
         if isinstance(value, QueuedEpisodeWrite):
             logger.info(
                 '%s write executed: correlation_id=%r -> episode_uuid=%r '
@@ -949,14 +784,8 @@ class MemoryService:
                 group_id, envelope.causation_id,
             )
 
-        # INVARIANT (task 3561): every path below is either a register or a
-        # loud warning — never an implicit fallthrough. A planning episode is
-        # only ever OBSERVABLE via search results, so a missed registration
-        # does not surface as an error; it surfaces, much later, as
-        # aspirational PRD content leaking into default factual search. By
-        # then nothing points back to the write that missed. That is why the
-        # `if/elif`-with-no-else this replaced was a defect in its own right,
-        # and why the miss must be diagnosable from logs alone.
+        # Register or warn, never fall through: a missed registration is
+        # otherwise invisible until planning content leaks into default search.
         if temporal_context == 'planning' and self.planned_episode_registry is not None:
             episode_uuid = real_uuid
             if episode_uuid and group_id:
@@ -1047,9 +876,7 @@ class MemoryService:
             metadata['secondary_category'] = classification.secondary.value
         if temporal_context == 'planning':
             metadata['planned'] = True
-        # Omitted entirely when untagged (task 3142) rather than set False, so
-        # no existing record shape changes and a metadata filter for the key
-        # matches only genuinely flagged facts.
+        # Absent rather than False when untagged, so a filter on it matches only flagged facts.
         if unverified_claim:
             metadata['unverified_claim'] = True
 
@@ -1085,22 +912,11 @@ class MemoryService:
     async def _refresh_entity_summaries_from_result(
         self, result: Any, group_id: str
     ) -> None:
-        """Best-effort post-ingestion summary refresh for edge endpoints in *result*.
+        """Rebuild the summary of every node an edge in *result* touches, best-effort.
 
-        Graphiti's ``add_episode`` LLM extraction pipeline invalidates/supersedes/
-        dedups edges internally as a side effect of ingestion, without any
-        fused-memory code observing which edges changed. This helper closes that
-        gap: it reads the edges returned by the ingestion call (through
-        ``EpisodeWriteResult.from_graphiti``), collects the deduplicated set
-        of non-empty source/target node uuids, and calls
-        ``refresh_entity_summary`` for each — so the entity nodes touched by
-        this write get a freshly rebuilt summary.
-
-        Args:
-            result: The value returned by ``add_episode`` (or equivalent),
-                    typically carrying an ``edges`` (or ``entity_edges``)
-                    attribute. ``None`` and empty/missing edges are a no-op.
-            group_id: Graphiti graph id to refresh within.
+        graphiti_core changes edges during ingestion without telling the
+        caller which nodes moved. A ``None`` result or one without edges is a
+        no-op, and a failed refresh is logged and skipped.
         """
         edges = EpisodeWriteResult.from_graphiti(result).edges
         if not edges:
@@ -1125,16 +941,9 @@ class MemoryService:
                 )
 
     async def _dual_write_callback(self, value: QueuedWrite, result: Any) -> None:
-        """Post-process callback: extract facts and enqueue each for durable Mem0
-        write, then trigger a best-effort post-ingestion entity-summary refresh.
+        """Enqueue each extracted fact as its own Mem0 queue row, then refresh the touched nodes' summaries.
 
-        Instead of writing directly to Mem0 (fire-and-forget), we batch-enqueue
-        each extracted fact as a ``mem0_classify_and_add`` queue item so it gets
-        independent retry / dead-letter handling. After the Mem0 enqueue, we also
-        refresh the summary of every entity node touched by an edge endpoint in
-        this result — closing the ingestion-time staleness gap where graphiti_core
-        invalidates/supersedes/dedups edges internally without any fused-memory
-        code observing which nodes changed.
+        One row per fact gives each its own retry and dead-letter handling.
         """
         if not isinstance(value, QueuedEpisodeWrite):
             raise TypeError(
@@ -1154,9 +963,7 @@ class MemoryService:
                 session_id=envelope.session_id,
                 causation_id=envelope.causation_id,
             )
-            # task 3142: each derived fact is its own queue row, so the
-            # episode's unverified_claim tag is copied onto every one — those
-            # facts ARE the artefacts the incident produced.
+            # Every derived fact inherits the episode's unverified_claim tag.
             batch = [
                 (
                     QueuedMem0Fact.extracted(
@@ -1176,15 +983,7 @@ class MemoryService:
         await self._refresh_entity_summaries_from_result(result, group_id=envelope.group_id)
 
     async def _refresh_summaries_callback(self, value: QueuedWrite, result: Any) -> None:
-        """Refresh-only post-ingestion callback: no Mem0 enqueue.
-
-        Used by ingestion paths that already handle Mem0 elsewhere —
-        ``add_memory`` writes Mem0 directly and ``replay_from_store`` only
-        re-ingests into Graphiti — so, unlike ``_dual_write_callback``, this
-        callback must not also batch-enqueue a ``mem0_classify_and_add`` for
-        each edge (that would double-write Mem0). It only triggers the
-        best-effort post-ingestion entity-summary refresh.
-        """
+        """The summary refresh alone, for writes whose Mem0 leg is handled elsewhere (add_memory, replay_from_store)."""
         await self._refresh_entity_summaries_from_result(result, group_id=value.envelope.group_id)
 
     # ------------------------------------------------------------------
@@ -1206,74 +1005,28 @@ class MemoryService:
         _source: str = 'mcp_tool',
         declared_referents: list[dict] | None = None,
     ) -> AddEpisodeResponse:
-        """Full ingestion pipeline — durably enqueue episode, return immediately.
+        """Durably enqueue an episode and return at once.
 
-        ``unverified_claim`` (task 3142) marks an episode carrying a completion
-        claim that could not be confirmed against its live authority. It is a
-        LABEL, never a rejection: the episode is ingested either way, and the
-        flag follows the same payload -> backend path as ``temporal_context``
-        so both the Graphiti episodic node and every derived Mem0 fact carry
-        it.
+        ``unverified_claim`` labels, never rejects: the Graphiti node and every
+        derived Mem0 fact carry it.
 
-        THE ENQUEUE PAYLOAD MUST NEVER CARRY A ``'uuid'`` KEY (task 3561).
-        ``_execute_graphiti_write`` forwards the payload to graphiti_core,
-        where ``uuid=`` means "LOAD this existing episode" — so a uuid minted
-        here, before any node exists, is unconditionally ``NodeNotFoundError``.
-        That is precisely what commit 64cb2538fe ("fix: include uuid in
-        add_episode enqueue payload") introduced: from it until task 3561
-        every add_episode write failed this way (304 attempts, 0 successes,
-        0 of 28 historical episode_ids resolving to a real node).  The
-        correlation id below therefore rides a ``'correlation_id'`` key, which
-        no code path can mistake for a load instruction.
+        ``AddEpisodeResponse.episode_id`` is a ``corr_``-prefixed CORRELATION
+        id, not an episode uuid: the node does not exist until the queued write
+        runs, and ``_execute_graphiti_write`` logs the two together. The
+        enqueued value never carries a uuid (see that method's docstring).
 
-        ``AddEpisodeResponse.episode_id`` is consequently a CORRELATION id,
-        ``corr_``-prefixed, not an episode uuid: it is returned synchronously
-        at enqueue time, and the real uuid does not exist until the queued
-        write runs.  The two are tied together by an INFO log in
-        ``_execute_graphiti_write``, which is the only record of the mapping.
-
-        ``declared_referents`` (task 3669, PRD leaf delta) is the caller's
-        EXPLICIT statement of which referents this episode is about — the
-        strongest source in gamma's precedence chain. It arrives from the
-        ``entities`` parameter on the ``add_episode`` MCP tool, verbatim and
-        unparsed.
-
-        TRI-STATE, and all three states are distinct on the wire:
-        ``None`` = never considered (falls through to the derived scan);
-        ``[]`` = considered and none apply, HONOURED as a declaration and
-        stamped ``source='declared'`` with an empty set; ``[...]`` = declared.
-        The ``[]``/``None`` distinction is the "the agent considered referents
-        and none applied" versus "the agent never looked" signal the
-        referent-declaration counters record, so nothing on this path may
-        collapse one onto the other.
-
-        The chain is SHORTER here than at ``add_memory``, and by construction:
-        this method takes no ``metadata`` parameter at all, so the ladder is
-        ``declared > derived > none`` with the metadata rung absent rather than
-        merely unused. See the ``resolve_referents`` call below.
-
-        Deliberately UNVALIDATED here, exactly as at ``add_memory``: gamma's
-        ``_declared_referents`` owns the TOTAL ``InputValidationError``
-        contract, and a direct service caller that passes a malformed list gets
-        that raise — which is correct. A CONFLICTING declaration is likewise
-        legal at this layer: this is mechanism, and
-        ``server/entities_gate.py`` is the policy that refuses it at the tool
-        boundary.
+        ``declared_referents`` is tri-state and each state is distinct on the
+        wire: ``None`` never considered (the derived scan runs), ``[]``
+        considered and none apply (a declaration of the empty set), ``[...]``
+        declared. The precedence is ``declared > derived > none``; there is no
+        metadata rung, as this method takes no metadata. A malformed list
+        raises ``InputValidationError`` from ``resolve_referents``; a
+        contradicting declaration is refused at the tool boundary by
+        ``server/entities_gate.py``, not here.
         """
         scope = Scope(project_id=project_id, agent_id=agent_id, session_id=session_id)
-        # task 3561: this id is minted HERE, at enqueue time, before the queued
-        # write executes and therefore before any Graphiti node exists. It is a
-        # CORRELATION id for the queued write, never an episode uuid. The
-        # 'corr_' prefix is a legibility aid, not a validated guard: nothing
-        # rejects a 'corr_' id, but a caller who copies this value into e.g.
-        # delete_episode sees it verbatim in the resulting NodeNotFoundError
-        # (remove_episode loads by uuid first, so an unresolvable id — prefixed
-        # or bare — always failed loudly) and can tell at a glance WHY it
-        # failed. The bare uuid4 this used to return failed just as loudly
-        # while looking exactly like a real node uuid. The real uuid is minted
-        # by graphiti_core and read back off result.episode.uuid in
-        # _execute_graphiti_write, which logs the two together so the mapping
-        # is recoverable.
+        # The 'corr_' prefix is legibility, not a guard: a caller who passes it
+        # to delete_episode sees why the NodeNotFoundError happened.
         correlation_uuid = str(uuid_mod.uuid4())
         episode_id = f'corr_{correlation_uuid}'
 
@@ -1283,27 +1036,8 @@ class MemoryService:
         except (KeyError, AttributeError):
             source_name = 'text'
 
-        # Resolve WHICH referents this episode is about (task 3670, PRD leaf
-        # epsilon) BEFORE the journaled block below, for the same loud-over-silent reason
-        # add_memory's call sits outside its own try: gamma raises
-        # InputValidationError on a structural wiring bug, and that must not be
-        # absorbed by an enqueue-failure handler.
-        #
-        # metadata=None is not an oversight, and it is not a choice this method
-        # could make differently: add_episode takes no `metadata` parameter at
-        # all — the same fact that forced task 3142's `unverified_claim` onto
-        # this payload channel — so the bridge has nothing to read. It stays
-        # None now that leaf delta has landed: adding one "for symmetry with
-        # add_memory" would hand this producer a rung whose value nothing
-        # persists. tests/test_referent_queue_threading.py pins that absence on
-        # the signature.
-        #
-        # The seam leaf delta (task 3669) fills: `declared_referents` is the
-        # `entities` parameter on the add_episode MCP tool, forwarded verbatim.
-        # Its `entities_gate` has already rejected any declaration the content
-        # contradicts and any malformed entry, so neither can reach here FROM
-        # THAT PATH — a direct service caller still gets gamma's raise, which
-        # is the intended loud failure.
+        # Outside the journaled block, so an InputValidationError is not
+        # absorbed as an enqueue failure.
         resolution = resolve_referents(
             declared=declared_referents,
             metadata=None,
@@ -1319,21 +1053,6 @@ class MemoryService:
             source=_source, project_id=project_id, agent_id=agent_id,
             session_id=session_id, causation_id=causation_id,
         ) as op:
-            # NO 'uuid' KEY — deliberately (task 3561). graphiti_core
-            # (verified against the installed 0.28.2) does, in
-            # Graphiti.add_episode:
-            #     episode = (await EpisodicNode.get_by_uuid(self.driver, uuid)
-            #                if uuid is not None
-            #                else EpisodicNode(...))
-            # so a caller-supplied uuid means "LOAD this EXISTING episode",
-            # never "create the new episode under this uuid". Handing it a
-            # freshly-minted uuid is therefore unconditionally
-            # NodeNotFoundError — which is exactly what commit 64cb2538fe
-            # ("fix: include uuid in add_episode enqueue payload") did when it
-            # added this key, and every add_episode write failed from then
-            # until task 3561. Let graphiti_core mint the uuid and read the
-            # real one back off result.episode.uuid in
-            # _execute_graphiti_write.
             await self.durable_queue.enqueue(
                 QueuedEpisodeWrite(
                     envelope=WriteEnvelope(
@@ -1344,13 +1063,9 @@ class MemoryService:
                         causation_id=causation_id,
                         write_op_id=op.write_op_id,
                     ),
-                    # Off the RAW uuid4, deliberately — NOT off the prefixed
-                    # episode_id, so the correlation prefix never leaks into
-                    # episode names stored in the graph (task 3561).
+                    # The raw uuid4, so the 'corr_' prefix never reaches graph names.
                     name=f'episode_{correlation_uuid[:8]}',
                     content=content,
-                    # Not a uuid field, so it can never be forwarded to
-                    # graphiti_core as a load instruction.
                     correlation_id=episode_id,
                     source=source_name,
                     source_description=source_description,
@@ -1405,68 +1120,19 @@ class MemoryService:
     ) -> AddMemoryResponse:
         """Classified write: the Graphiti-primary leg enqueues a full Graphiti extraction, the Mem0-primary leg writes Mem0 directly.
 
-        ``unverified_claim`` (task 4715) is a LABEL set by the tool-layer
-        completion-claim gate, never a rejection: the write lands either way.
-        On the Graphiti leg it rides the queue payload exactly as add_episode's
-        does; on the Mem0 leg it is stamped into the record's metadata under
-        the same key episode-derived facts carry, and omitted when untagged.
-        Only this parameter sets it: the same key in ``metadata`` is discarded.
+        ``unverified_claim`` labels, never rejects. Only this parameter sets
+        it (the same key in ``metadata`` is discarded); the Mem0 record omits
+        it when untagged.
 
-        ``declared_referents`` (task 3669, PRD leaf delta) is the caller's
-        EXPLICIT statement of which referents this write is about — the
-        strongest source in gamma's precedence chain, outranking the
-        ``metadata['task_id']`` bridge, the derived content scan and ``none``.
-        It arrives from the ``entities`` parameter on the ``add_memory`` MCP
-        tool, verbatim and unparsed.
-
-        TRI-STATE, and all three states are distinct on the wire:
-        ``None`` = never considered (falls through to the tiers below);
-        ``[]`` = considered and none apply, HONOURED as a declaration and
-        stamped ``source='declared'`` with an empty set; ``[...]`` = declared.
-        The ``[]``/``None`` distinction is the "the agent considered referents
-        and none applied" versus "the agent never looked" signal the
-        referent-declaration counters record, so nothing on this path may
-        collapse one onto the other.
-
-        SCOPED TO THE GRAPHITI LEG, and say it plainly because the three
-        sentences above read as if it were universal: a declaration is
-        RESOLVED, encoded and stamped only on a write that actually reaches
-        Graphiti — a ``GRAPHITI_PRIMARY`` category, or ``dual_write=True``. On
-        a Mem0-primary write (``procedural_knowledge``,
-        ``preferences_and_norms``, ``observations_and_summaries``) the
-        ``resolve_referents`` call below never runs, no referent set is
-        encoded, and ``EpisodeIdentityReconciler.counts.referent_sources`` never increments. The
-        declaration is accepted and then discarded.
-
-        That is deliberate, not an oversight, and it follows from where the
-        referent set LIVES: it is a field on the Graphiti queue payload, read
-        by ``_execute_graphiti_write`` and verified against the resulting edges
-        by leaf zeta. A Mem0-primary write produces no queue row and no edges,
-        so there is nothing to stamp it onto and nothing for zeta to check.
-        Resolving anyway would compute a set with no destination. The
-        consequence: the referent-declaration rate's denominator is "every
-        Graphiti write", NOT "every add_memory call", so the Mem0-primary share
-        of traffic is outside the counter entirely rather than counted as
-        undeclared. Widening that denominator needs a second counting site — it
-        is not a thing this method can fix by moving one call.
-
-        The tool-boundary ``entities_gate`` shape-checks every declaration but
-        conflict-checks only one that will be RECORDED: an explicit
-        Mem0-primary category without ``dual_write`` discards the declaration
-        here, so a conflict verdict could only cost a false rejection (pinned
-        by
-        ``tests/server/test_entities_gate_ingestion.py::TestAddMemoryEntitiesGate::test_a_mem0_primary_write_is_never_conflict_rejected``).
-        Both sides read :func:`~fused_memory.models.enums.routes_to_graphiti`,
-        so they cannot disagree about which writes record it.
-
-        Deliberately UNVALIDATED here: gamma's ``_declared_referents`` owns the
-        TOTAL ``InputValidationError`` contract, and a direct service caller
-        that passes a malformed list gets that raise — which is correct. The
-        resolve sits OUTSIDE the enqueue ``try`` below precisely so a wiring
-        bug stays loud rather than degrading to a silently dropped Graphiti
-        write. A CONFLICTING declaration is likewise legal here: this layer is
-        mechanism, and ``server/entities_gate.py`` is the policy that refuses
-        it at the tool boundary.
+        ``declared_referents`` is tri-state, as at ``add_episode``, with the
+        precedence ``declared > metadata['task_id'] > derived > none``. It is
+        resolved and recorded only on a write that reaches Graphiti
+        (:func:`~fused_memory.models.enums.routes_to_graphiti`, which
+        ``server/entities_gate.py`` also reads); on a Mem0-only write it is
+        accepted and discarded, so the referent-declaration counters count
+        Graphiti writes, not add_memory calls. A malformed list raises
+        ``InputValidationError``; a contradicting declaration is refused at the
+        tool boundary, not here.
 
         ``defer_transient_mem0_failure=False`` is for callers that need the Mem0
         id synchronously because they act on it in the same call: a transient
@@ -1500,38 +1166,14 @@ class MemoryService:
         meta[CATEGORY_SOURCE_METADATA_KEY] = category_source.value
         stamp_unverified_claim(meta, unverified_claim)
 
-        # Normalize metadata.task_id to str at this shared write boundary
-        # (task 2620, sibling of task 2454's flag_dedup-specific fix; shared
-        # with add_system_record below per the task-2620 amendment review —
-        # see normalize_task_id_metadata's docstring for the full
-        # rationale).
         normalize_task_id_metadata(meta)
-
-        # Server-side cycle_summary metadata tagging (recon_pool auto-tag
-        # task 2077, run_id auto-backfill task 2109, missing-key warning
-        # task 2094/2109) — factored into a shared helper (task 2222
-        # amendment) so add_system_record gets the identical authoritative
-        # treatment. See apply_cycle_summary_metadata_tagging's docstring.
         apply_cycle_summary_metadata_tagging(
             meta, causation_id, project_id=project_id, agent_id=agent_id,
         )
 
-        # Mem0 metadata vocabulary validation (task 3195, leaf β). Placement is
-        # load-bearing at BOTH ends:
-        #   AFTER the two tagging helpers above, so category/recon_pool/run_id
-        #   are already in `meta` and get classified as server-stamped rather
-        #   than censused as unknown keys (the alternative is a second copy of
-        #   the server-stamped key list — an INV-5 violation);
-        #   BEFORE the write_graphiti/write_mem0 branching below, the
-        #   write-ahead mem0 intent, and every backend call, so a rejection can
-        #   never leave a pending intent for recover_mem0_intents to reconcile
-        #   or a half-written Graphiti twin. Being before the branching is also
-        #   what makes this cover Graphiti-primary writes, which never reach
-        #   Mem0 at all — V1 covers the seam, not just the Mem0 branch.
-        #
-        # `write_mem0` is HOISTED above the call (task 3508) so ONE value
-        # answers both "does this write go to Mem0" and the seam's
-        # `reaches_mem0`.
+        # Validation runs after the server-side tagging, so stamped keys are not
+        # censused as unknown, and before any intent or backend call, so a
+        # rejection leaves nothing half-written on either store.
         write_mem0 = routes_to_mem0(resolved_category, dual_write=dual_write)
 
         await apply_memory_metadata_validation(
@@ -1548,33 +1190,10 @@ class MemoryService:
         )
 
         write_graphiti = routes_to_graphiti(resolved_category, dual_write=dual_write)
-        # `write_mem0` is computed above, hoisted to feed the validation
-        # seam's `reaches_mem0`. See the comment at that call site.
 
-        # Resolve WHICH referents this write is about (task 3670, PRD leaf
-        # epsilon), so leaf zeta can verify the resulting edges against it.
-        #
-        # Placement is load-bearing at every end:
-        #   ONLY for a Graphiti-bound write — a Mem0-only write never reaches
-        #   Graphiti, so it pays for no scan;
-        #   BEFORE the journaled block, like add_episode's: gamma raises
-        #   InputValidationError on structural inputs (a non-str content or
-        #   group_id) precisely so a wiring bug is loud, and a rejected input
-        #   is a pre-write gate that leaves no write_ops row;
-        #   OUTSIDE the enqueue's `try:` below, which degrades to
-        #   `_graphiti_error` and DROPS the Graphiti write, so resolving inside
-        #   it would convert that loud signal into a silently skipped write.
-        #
-        # `meta` is read AFTER normalize_task_id_metadata has coerced
-        # task_id to a scalar str, which is the contract gamma's metadata
-        # bridge documents itself against.
-        #
-        # The seam leaf delta (task 3669) fills: `declared_referents` is
-        # the `entities` parameter on the add_memory MCP tool, forwarded
-        # verbatim. Its `entities_gate` has already rejected any declaration
-        # the content contradicts and any malformed entry, so neither can
-        # reach here FROM THAT PATH — a direct service caller still gets
-        # gamma's raise, which is the intended loud failure.
+        # Before the journaled block and outside the enqueue's try, so an
+        # InputValidationError leaves no write_ops row and is never absorbed
+        # as a dropped Graphiti write. Reads the normalized task_id.
         graphiti_referents = (
             DecodedReferents.from_resolution(
                 resolve_referents(
@@ -1633,12 +1252,7 @@ class MemoryService:
                     logger.error(f'Graphiti enqueue failed: {e}')
                     _graphiti_error = f'{type(e).__name__}: {e}'
 
-            # Mem0: direct synchronous call so memory_ids are returned to the caller.
-            # The durable-queue path cannot return server-assigned IDs because Mem0
-            # assigns IDs server-side and the queue worker has no path back to the caller.
-            # Durability is retained via write_journal (log_backend_op captures every call).
-            # QueueOperation.MEM0_ADD rows still decode and execute for backward
-            # compat — any in-flight queue items from before this fix still drain correctly.
+            # Mem0 is written directly, not queued, so the caller gets its ids.
             if write_mem0:
                 leg = await self._write_mem0_leg(
                     Mem0WriteMethod.ADD,
@@ -1662,10 +1276,6 @@ class MemoryService:
                     logger.error(f'Mem0 write failed: {leg.error}')
                     _mem0_error = leg.error
                 if _mem0_empty_result:
-                    # mem0.add() did not raise but returned no results — a silent
-                    # dedup/infer no-op drop (task 1974). Under the pinned
-                    # infer=False, a successful write always returns exactly one
-                    # result with an id, so this is always anomalous.
                     logger.warning(
                         'MemoryService.add_memory: mem0 add returned zero memory_ids '
                         '(silent empty-result drop; possible dedup/infer no-op)',
@@ -1927,39 +1537,20 @@ class MemoryService:
     ) -> dict[str, int]:
         """Reconcile every crash-mid-write mem0 intent still ``pending``.
 
-        A ``pending`` intent means the process died between the write-ahead
-        intent (committed before the mem0 await) and its terminal stamp.
-        Classify each by the existing per-call mem0 ``backend_op`` keyed on
-        ``write_op_id`` — reusing durable evidence rather than a second
-        bookkeeping channel:
+        Each is classified by the mem0 ``backend_op`` journaled under its
+        ``write_op_id``:
 
-        - a SUCCESS mem0 backend_op → the write provably landed (only the
-          completion stamp was lost) → mark ``completed``; NOT an orphan, no
-          re-issue.
-        - only FAILED mem0 backend_op(s) → ``add()`` raised. In the common
-          (clean, pre-persist) failure mem0 did not land, so re-issue is safe
-          (0 prior writes + 1 = 1): ``reissue_mem0_intent``; ``completed`` on
-          success, then ``on_landed`` is told what landed, as the retry pass
-          tells it; ``retrying`` on a transient provider error (the periodic
-          retry pass takes it over), ``dead`` on any other error. Crash
-          after re-issue: ``fused-memory/tests/test_mem0_intent_recovery.py::TestRecoverMem0Intents::test_crash_after_successful_reissue_is_reconciled_not_reissued_again``.
-          RESIDUAL DUPLICATE RISK (accepted, documented): a failure raised
-          AFTER mem0 committed but at/near the response (e.g. a read-timeout
-          on an otherwise-successful add) ALSO records a FAILED backend_op
-          while the write actually landed — re-issuing then mints a duplicate
-          twin, since the pinned ``infer=False`` add is non-idempotent. We
-          accept this narrow post-send-failure risk to heal the far more
-          common clean-failure case; the fully UNKNOWN no-beop case below is
-          the one we refuse to auto-re-issue.
-        - NO mem0 backend_op → outcome UNKNOWN (killed before/inside the
-          await) → dead-letter with a structured reason. ``mem0.add`` pins
-          ``infer=False`` and is non-idempotent, so a blind re-issue risks a
-          duplicate twin; the goal is that a partial write is never SILENT,
-          not automatic healing. Manual replay remains available.
+        - a SUCCESS backend_op: the write landed, only the stamp was lost →
+          ``completed``.
+        - only FAILED backend_op(s): re-issued with ``reissue_mem0_intent`` →
+          ``completed`` (and ``on_landed`` told), ``retrying`` on a transient
+          provider error, ``dead`` otherwise. A failure raised after mem0
+          committed can mint a duplicate here; that risk is accepted.
+        - NO backend_op: the outcome is unknown and the add is not idempotent,
+          so it is dead-lettered with a reason, never re-issued.
 
-        Every outcome is a durable row (readable via ``get_mem0_intents``)
-        plus a loud log line. Idempotent — no pending intents ⇒ zeroed
-        summary — so it is safe to run on every startup.
+        Every outcome is a durable row plus a log line. Idempotent, so it is
+        safe on every startup.
         """
         summary = {
             'scanned': 0,
@@ -1995,10 +1586,7 @@ class MemoryService:
                     write_op_id,
                 )
             elif mem0_beops:
-                # Only failed backend_op(s) → add() raised → re-issue. Heals the
-                # common pre-persist failure; see the RESIDUAL DUPLICATE RISK
-                # note in this method's docstring for the narrow
-                # post-commit-failure case where this can mint a duplicate twin.
+                # add() raised: re-issue (see the docstring's duplicate risk).
                 try:
                     landed = await self.reissue_mem0_intent(intent)
                     await self._write_journal.resolve_mem0_intent(
@@ -2077,18 +1665,12 @@ class MemoryService:
         session_id: str | None = None,
         _source: str = 'mcp_tool',
     ) -> AddMemoryResponse:
-        """Dedup-exempt, Mem0-only system write (task 2222 / W5-δ).
+        """Dedup-exempt, Mem0-only system write through ``Mem0Backend.add_system_record``.
 
-        Always writes through ``Mem0Backend.add_system_record`` — never the
-        general ``add()`` — so the write is structurally exempt from Mem0's
-        (future) dedup behaviour regardless of any change to the general
-        add path. Never routes to Graphiti, regardless of ``category``:
-        category is stamped into the metadata as a tag only, not used for
-        store routing. Models the Mem0 branch of :meth:`add_memory` minus
-        the Graphiti half and minus the general-add dedup-dependent path.
-        It writes ahead a mem0 intent naming ``add_system_record``, so a
+        Never routes to Graphiti: ``category`` is a metadata tag here. Like
+        :meth:`add_memory`'s Mem0 leg it writes ahead an intent, so a
         transient provider failure is acked ``stores_pending_retry`` and
-        re-issued through the same dedup-exempt method.
+        re-issued through the same method.
         """
         # Stage-1 flag-record write contract: flag_record_contract.py.
         meta = enforce_flag_record_write_contract(metadata, agent_id=agent_id)
@@ -2100,35 +1682,13 @@ class MemoryService:
         # No completion-claim gate runs on this path, so it never tags.
         stamp_unverified_claim(meta, False)
 
-        # Same task_id normalization add_memory applies (task 2620 amendment
-        # review): this Mem0-only path shares add_memory's exact-match read
-        # filters (count_memories_by_metadata/get_memories_by_metadata), so
-        # a task_id-keyed marker written here needs the same str convention.
-        # See normalize_task_id_metadata's docstring for the full rationale.
+        # The same task_id, cycle_summary and vocabulary handling as add_memory.
         normalize_task_id_metadata(meta)
-
-        # Same authoritative cycle_summary tagging add_memory applies (task
-        # 2222 amendment): the tool docstring names the cycle-summary Mem0
-        # mirror as the intended caller, and recon_pool/run_id are the keys
-        # the pool-cap trim and Path-2 triple-filter pre-check rely on — a
-        # system-record cycle_summary must not go untagged just because it
-        # bypassed add_memory.
         apply_cycle_summary_metadata_tagging(
             meta, causation_id, project_id=project_id, agent_id=agent_id,
         )
 
-        # Same vocabulary validation add_memory applies (task 3195, leaf β).
-        # PRD D8/§2 name add_system_record as the second unguarded write path
-        # that a tools-layer validator would leak past, so it shares the very
-        # same helper rather than getting a parallel implementation that could
-        # drift. Placed after the tagging helpers and before the write-ahead
-        # intent and backend call below, for the reasons spelled out at
-        # add_memory's call site.
-        #
-        # `reaches_mem0=True` unconditionally (task 3508): this path never
-        # routes to Graphiti (this method's docstring), and `category` is a
-        # metadata TAG here, so a canonical marker is always stored. Copying
-        # add_memory's category test would refuse valid records on a tag.
+        # reaches_mem0=True whatever the category: this path always stores in Mem0.
         await apply_memory_metadata_validation(
             meta,
             project_id=project_id,
@@ -2161,18 +1721,10 @@ class MemoryService:
             )
             mem0_outcome = leg.outcome
             if leg.error is not None:
-                # Without this the raise would leave no audit trail on the
-                # guaranteed-persistence system-write path (task 2222 amendment).
                 logger.error(f'Mem0 system-record write failed: {leg.error}')
 
-            # Mem0Backend.add_system_record pins infer=False LOCALLY and
-            # unconditionally (never inherited from the general add() pin — see
-            # its docstring; MUST NEVER pass infer=True), so a successful write
-            # always returns exactly one result with an id. An empty result is
-            # therefore always a silent-drop anomaly (mirrors the add_memory
-            # empty-result check, task 1974) — and silence is exactly what this
-            # guaranteed-persistence system-write path exists to rule out, so it
-            # must not be journaled as an unconditional success.
+            # add_system_record pins infer=False, so an empty result is a silent
+            # drop and must journal as a failure.
             mem0_ids = list(mem0_outcome.memory_ids)
             stores_written = mem0_outcome.stores_written
             stores_pending_retry = [SourceStore.mem0] if leg.pending_retry else []
@@ -2201,10 +1753,8 @@ class MemoryService:
                     or 'mem0 add_system_record did not land'
                 )
 
-        # A write that did not land is tagged on the event payload itself, not
-        # just the Layer-1 journal, so a reconciliation consumer keying off
-        # memory_added alone can tell a real write from a drop (task 2222
-        # amendment) and from one queued for retry.
+        # Tagged on the event itself, so a consumer of memory_added alone can
+        # tell a landed write from a drop or a queued retry.
         _event_payload = {
             'memory_ids': mem0_ids,
             'category': resolved_category.value,
@@ -2272,15 +1822,8 @@ class MemoryService:
             if not content:
                 continue
             if not isinstance(content, str):
-                # `resolve_referents` (task 3670) raises InputValidationError on
-                # a truthy non-str content, deliberately — but this call sits in
-                # a per-memory loop whose `enqueue_batch` only runs AFTER the
-                # loop completes, so letting it propagate would abort the WHOLE
-                # replay and enqueue nothing over ONE malformed Mem0 record.
-                # Skipping the record keeps the blast radius at one row, which
-                # is what it was before referents were threaded here. Loud
-                # rather than silent, unlike the empty-content skip above: an
-                # empty memory is ordinary, a non-str one is a Mem0 anomaly.
+                # One malformed record is skipped loudly rather than aborting
+                # the whole batch.
                 logger.warning(
                     'Skipping replay of a Mem0 record whose memory is not a '
                     'string (got %s): %s',
@@ -2289,25 +1832,8 @@ class MemoryService:
                 continue
             meta = mem.get('metadata', {}) or {}
             category = meta.get('category', 'observations_and_summaries')
-            # The THIRD and last producer of add_memory_graphiti rows (task
-            # 3670, PRD leaf epsilon). Threaded even though the PRD named only
-            # the two primary write-boundary sites: replayed rows carry real
-            # prose whose referents the derived scanner can see, so leaving
-            # them on the absent path would stamp them 'none' and inflate the
-            # undeclared referent bucket with writes that were plainly derivable
-            # — a false regression signal in the very counter this task exists
-            # to make trustworthy. They also produce real graph edges leaf zeta
-            # will want to verify.
-            #
-            # Unlike add_episode, this loop DOES hold a metadata dict (the Mem0
-            # record's own), so the bridge is live here. declared=None STAYS
-            # None now that leaf delta (task 3669) has landed: this producer
-            # replays STORED Mem0 rows and has no caller to declare anything.
-            # Its two siblings take `declared_referents` from the tool boundary;
-            # there is no tool boundary here.
-            #
-            # add_system_record is deliberately NOT threaded — it is Mem0-only
-            # and never routes to Graphiti.
+            # Replayed rows resolve referents from their stored metadata and
+            # content; nothing declares them.
             resolution = resolve_referents(
                 declared=None, metadata=meta, content=content, group_id=target,
                 known_project_ids=self._known_projects,
