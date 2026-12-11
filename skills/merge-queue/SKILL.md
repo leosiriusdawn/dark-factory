@@ -374,7 +374,7 @@ The outcome arrives from either the submit call (terminal at submit time) or the
   - CAS retry limit — main was moving too fast (rare at normal concurrency). Wait a moment and retry.
   - `.task/` contamination detected — check that `.task/` isn't committed on your branch.
   - No commits beyond the recorded creation point — there is nothing on the branch to merge, and the orchestrator did not check whether earlier work landed: a task whose merge landed and was later re-dispatched or rebased reads the same way. Run the [canonical ancestry check](#canonical-ancestry-check)'s exact-subject marker search first. If it finds the merge, treat the outcome as `already_merged`. If it comes back empty, the task's work was never committed on this branch: do not mark the task done; commit the work, then resubmit.
-  - Needs rebase — a `reason` starting with the needs-rebase prefix (`orchestrator/src/orchestrator/merge_lane/worker.py::NEEDS_REBASE_REASON_PREFIX`) means your branch was bounced at conflict-graph time against the frozen-prefix tip, before any verify slot was consumed: either the mechanical rebase hit a real conflict, or the branch was bounced more than `MERGE_BOUNCE_CAP` times. Fix the conflict against current main in your worktree and resubmit. A **clean** auto-rebase produces no outcome at all: the request stays live (`queued`) with its aging priority (`merge_first_enqueued_at`) unchanged — keep polling.
+  - Needs rebase — a `reason` starting with the needs-rebase prefix (`orchestrator/src/orchestrator/merge_lane/worker.py::NEEDS_REBASE_REASON_PREFIX`) means your branch was bounced at conflict-graph time against the frozen-prefix tip, before any verify slot was consumed: either the mechanical rebase hit a real conflict, or the branch was bounced more than `merge_pool.bounce_cap` times (default 20). Fix the conflict against current main in your worktree and resubmit. A **clean** auto-rebase produces no outcome at all: the request stays live (`queued`) with its aging priority (`merge_first_enqueued_at`) unchanged — keep polling.
 
 **`error`** — The merge worker encountered an unexpected error (surfaces from the submit call only; `merge_status` collapses this into `blocked`). Treat it the same as `blocked`: read any `failure_diagnostic` or `reason` field, fix the underlying problem, and resubmit.
 
@@ -460,7 +460,7 @@ The orchestrator's merge queue uses a **two-layer pipeline** to separate fast co
 The unfrozen suffix (the lane buffers in `MergeIntake`) holds items that are queued but not yet verifying. The **conflict graph** (`suffix_conflict_graph`) tracks footprint overlaps between suffix items. At each recompute cycle (`recompute_suffix_conflict_graph()`), the queue detects textual conflicts and:
 
 - **Bounces the younger conflicting suffix item** (`MergeIntake.bounce_conflicting_suffix_items`) — graph-time, disk-free, before any verify slot is consumed or `_merge-*` worktree is created.
-- Attempts a **mechanical speculative rebase** first: if clean, the item is re-queued with work preserved and `merge_first_enqueued_at` unchanged; if a real conflict is found, the bounce escalates; if the cap (`MERGE_BOUNCE_CAP=3`) is hit, the 1688 thrash-backstop triggers → blocked without further rebase.
+- Attempts a **mechanical speculative rebase** first: if clean, the item is re-queued with work preserved and `merge_first_enqueued_at` unchanged; if a real conflict is found, the bounce escalates; if the cap (`merge_pool.bounce_cap`, default 20, read at each bounce) is hit, the 1688 thrash-backstop triggers → blocked without further rebase.
 
 Reordering within the suffix is always disk-free (only recomputes the merge-tree for the affected suffix items, never touches in-flight verify state).
 
@@ -477,7 +477,9 @@ Dispatch-time detector: `verify_base_divergences()` → `()` unless a real verif
 
 ### Conflict-clique aging order and disjoint throughput bypass
 
-Within a footprint conflict clique, items are ordered by **age of first submission** (`_aging_key = (merge_first_enqueued_at, request_id)`). The oldest first-submission wins — preserving the most expensive work. `merge_first_enqueued_at` is persisted write-once in task metadata and survives orchestrator restarts (falls back to `enqueued_at` for legacy entries).
+The pick order follows `merge_pool.order`. This section describes `arrival`, the default; under `priority` each lane is taken by task priority (`task_priority.order_key`) and the same-files rule below does not apply (`orchestrator/src/orchestrator/merge_lane/pool_order.py::pick_next`).
+
+Within a footprint conflict clique, items are ordered by **age of first submission** (`aging_key = (merge_first_enqueued_at, request_id)`). The oldest first-submission wins — preserving the most expensive work. `merge_first_enqueued_at` is persisted write-once in task metadata and survives orchestrator restarts (falls back to `enqueued_at` for legacy entries).
 
 Items whose footprint is **disjoint from everything ahead** bypass out-of-order for throughput — a disjoint item never waits behind a blocked clique.
 

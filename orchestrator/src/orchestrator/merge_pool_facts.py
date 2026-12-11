@@ -3,7 +3,10 @@
 Each is an additive key on an existing event: who was queued at which tier
 (``merge_queued``), what was waiting at each pick and which of those pairs the
 suffix conflict graph held as conflicting (``merge_dequeued``), and which
-requests one verify covered (``merge_verify``). The graph may predate the pick,
+requests one verify covered (``merge_verify``). Each request at a pick also
+carries its standing in the pool (``rank``, ``age_secs`` and, when promotion
+moved it, ``base_rank``), from the ranker the pick itself used (task 9935).
+The graph may predate the pick,
 so each request also says whether it was in the suffix at the graph's last
 recompute (``in_graph``), though its pairs may still be unassessed; pairs are
 counted only among the listed requests. Nothing here
@@ -75,6 +78,10 @@ def queued_request_fields(
     }
 
 
+def _no_rank_fields(req: MergeRequest) -> Mapping[str, object]:
+    return {}
+
+
 class PickRecords:
     """What the lane buffers held at each pick, kept until the pick's
     ``merge_dequeued`` row takes it.
@@ -103,10 +110,16 @@ class PickRecords:
         lane: str,
         buffers: Mapping[str, Iterable[MergeRequest]],
         graph: SuffixConflictGraph,
+        *,
+        rank_fields: Callable[[MergeRequest], Mapping[str, object]] = _no_rank_fields,
     ) -> None:
-        """Note that *picked* left *lane* while *buffers* held the rest."""
+        """Note that *picked* left *lane* while *buffers* held the rest.
+
+        *rank_fields* names each request's standing at the pick; its keys are
+        added to the picked request's and to each waiting entry's.
+        """
         try:
-            snapshot = self._snapshot(picked, lane, buffers, graph)
+            snapshot = self._snapshot(picked, lane, buffers, graph, rank_fields)
         except Exception:
             logger.warning(
                 'merge pool facts: no pick record for %s', picked.request_id, exc_info=True,
@@ -127,6 +140,7 @@ class PickRecords:
         lane: str,
         buffers: Mapping[str, Iterable[MergeRequest]],
         graph: SuffixConflictGraph,
+        rank_fields: Callable[[MergeRequest], Mapping[str, object]],
     ) -> dict[str, object]:
         waiting = [(ln, req) for ln in self._lanes for req in buffers[ln]]
         listed = waiting[:WAITING_CAP]
@@ -139,11 +153,14 @@ class PickRecords:
             'tier': priority.tier,
             'pinned': priority.pinned,
             'in_graph': picked.request_id in in_graph,
-            'waiting': [self._waiting_entry(ln, req, in_graph) for ln, req in listed],
+            'waiting': [
+                {**self._waiting_entry(ln, req, in_graph), **rank_fields(req)} for ln, req in listed
+            ],
             'waiting_dropped': len(waiting) - len(listed),
             'halted_lanes': [ln for ln in self._lanes if self._is_lane_halted(ln)],
             'textual_conflict_pairs': _pairs_within(graph.textual_edges, members),
             'footprint_pair_count': sum(1 for pair in graph.footprint_edges if pair <= members),
+            **rank_fields(picked),
         }
 
     def _waiting_entry(

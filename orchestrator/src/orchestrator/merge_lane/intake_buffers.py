@@ -11,6 +11,7 @@ import collections
 import dataclasses
 import functools
 import logging
+import time
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
@@ -25,6 +26,13 @@ from orchestrator.merge_lane.intake import (
     normalize_lane,
     notify_merge_finalized,
 )
+from orchestrator.merge_lane.pool_order import (
+    PoolEntry,
+    PoolRanker,
+    aging_key,
+    order_pool,
+    pick_next,
+)
 from orchestrator.merge_lane.ports import NULL_FINALIZED_SINK, MergeFinalizedSink
 from orchestrator.merge_lane.types import (
     GroupMergeRequest,
@@ -35,9 +43,10 @@ from orchestrator.merge_lane.types import (
     MergeRequest,
     SpeculativeItem,
 )
+from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.merge_pool_facts import PickRecords
-from orchestrator.suffix_graph import SuffixConflictGraph, SuffixConflictTracker
-from orchestrator.task_priority import TaskPriorityLookup
+from orchestrator.suffix_graph import SuffixConflictGraph, SuffixConflictTracker, SuffixSignature
+from orchestrator.task_priority import TaskPriority, TaskPriorityLookup
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
@@ -214,26 +223,6 @@ def _alarm_coalesce_live_original(
         )
 
 
-def _aging_key(req: MergeRequest) -> tuple[float, str]:
-    """Aging sort key for a merge request (ζ=1891).
-
-    Returns a ``(wall_clock, request_id)`` tuple:
-
-    * **wall_clock** — ``merge_first_enqueued_at`` (persisted epoch of the
-      *first* merge submission, survives restart) with ``enqueued_at`` as
-      the legacy fallback for requests created before α=1886 was deployed
-      (field is ``None``).  Smaller = older = higher priority.
-
-    * **request_id** — lexical tie-break for equal timestamps (PRD §5.4 /
-      §11.3).  Lexically smaller wins.
-
-    Used by :meth:`MergeIntake.pop_next_pickable` to identify the
-    clique-minimal item within a footprint clique — the buffered item whose
-    footprint-clique peers all have an equal-or-larger aging key.
-    """
-    return (req.first_enqueued_at, req.request_id)
-
-
 def answers_to(req: MergeRequest, request_id: str | None, task_id: str | None) -> bool:
     """Whether *req* is the queue entry an operator named: by its own request id,
     or by a task id it carries — its own, or a coalesced member's (task 5246)."""
@@ -245,9 +234,9 @@ def answers_to(req: MergeRequest, request_id: str | None, task_id: str | None) -
 
 
 def _insert_by_age(buf: collections.deque[MergeRequest], req: MergeRequest) -> None:
-    """Insert *req* into *buf* ahead of the first request younger than it by :func:`_aging_key`."""
-    key = _aging_key(req)
-    idx = next((i for i, queued in enumerate(buf) if _aging_key(queued) > key), len(buf))
+    """Insert *req* into *buf* ahead of the first request younger than it by :func:`aging_key`."""
+    key = aging_key(req)
+    idx = next((i for i, queued in enumerate(buf) if aging_key(queued) > key), len(buf))
     buf.insert(idx, req)
 
 
@@ -274,6 +263,21 @@ class RelaneRefused:
 
     request: MergeRequest
     refusal: Literal['not_docs_only']
+
+
+def _waiting_by_lane(
+    entries: tuple[PoolEntry, ...], lanes: tuple[str, ...], picked: MergeRequest,
+) -> dict[str, list[MergeRequest]]:
+    """What still waits in each lane after *picked* left, in pool order."""
+    waiting: dict[str, list[MergeRequest]] = {lane: [] for lane in lanes}
+    for entry in entries:
+        if entry.request is not picked:
+            waiting[entry.lane].append(entry.request)
+    return waiting
+
+
+def ignore_pick(priority: TaskPriority) -> None:
+    """The default ``note_pick``: nobody listens to the picks."""
 
 
 def _no_outcome_listener(request: MergeRequest) -> None:
@@ -316,8 +320,17 @@ class MergeIntake:
         task_priority: TaskPriorityLookup | None = None,
         finalized_sink: MergeFinalizedSink = NULL_FINALIZED_SINK,
         on_outcome: Callable[[MergeRequest], None] = _no_outcome_listener,
+        merge_pool: MergePoolConfig | None = None,
+        now: Callable[[], float] = time.time,
+        note_pick: Callable[[TaskPriority], None] = ignore_pick,
     ) -> None:
         self._queue = queue
+        # Task 9935: the held merge_pool config (read at each pick, so a reload
+        # retunes it), the clock its promotion reads, and who hears each pick.
+        self._merge_pool = merge_pool if merge_pool is not None else MergePoolConfig()
+        self._now = now
+        self._note_pick = note_pick
+        self._task_priority = task_priority
         self._is_reserved = is_reserved
         # Task 5388: hears how each request first sighted here settled.
         self._finalized_sink = finalized_sink
@@ -363,6 +376,8 @@ class MergeIntake:
             frozen_prefix_tip=frozen_prefix_tip,
             retire_item=retire_item,
             is_reserved=is_reserved,
+            waiting=lambda: (entry.request for entry in self.pool_order()),
+            settings=self._merge_pool,
         )
         self._pick_records = PickRecords(
             lanes=lanes, is_reserved=is_reserved, is_lane_halted=halt.is_lane_halted,
@@ -374,6 +389,13 @@ class MergeIntake:
     def buffered(self, lane: str) -> tuple[MergeRequest, ...]:
         """The requests waiting in *lane*, FIFO."""
         return tuple(self._lane_buffers[lane])
+
+    def pool_order(self) -> tuple[PoolEntry, ...]:
+        """Every buffered request, in the order ``merge_pool.order`` takes them.
+
+        Reserved requests and halted lanes are listed too: the pick filters them.
+        """
+        return self._order(self._ranker())
 
     def buffered_request(self, request_id: str) -> MergeRequest | None:
         """The request waiting in a lane buffer under *request_id*, or None."""
@@ -409,7 +431,7 @@ class MergeIntake:
         return self._suffix_tracker.graph
 
     @property
-    def suffix_conflict_signature(self) -> tuple[tuple[str, ...], str] | None:
+    def suffix_conflict_signature(self) -> SuffixSignature | None:
         return self._suffix_tracker.signature
 
     @property
@@ -651,23 +673,22 @@ class MergeIntake:
         return False
 
     def pop_next_pickable(self) -> MergeRequest | None:
-        """Return the next pickable request using clique-scoped aging (ζ=1891).
+        """Remove and return the request the pool takes next, in ``merge_pool.order``.
 
-        Lanes are tried in ``MERGE_LANES`` order (high, docs, normal); halted
-        lanes are skipped.  Within the first non-empty non-halted lane, pick and remove the
-        **clique-minimal** item: the FIFO-earliest buffered item *x* such that
-        no footprint-neighbor of *x* (per :attr:`suffix_conflict_graph`) in
-        the same lane has a strictly smaller :func:`_aging_key`.
+        The order is :meth:`pool_order`'s: lanes in ``MERGE_LANES`` order (high,
+        docs, normal), and within a lane the buffer as it stands under
+        ``'arrival'`` or the task-priority ``order_key`` under ``'priority'``.
+        The one pick filter, :meth:`_pickable`, then skips halted lanes and
+        reserved requests, and the first lane holding an admitted request
+        decides. Under ``'arrival'`` that lane's pick is task 1891's
+        clique-minimal item: the FIFO-earliest admitted *x* that no admitted
+        footprint-neighbour (per :attr:`suffix_conflict_graph`) out-ages by
+        ``(first_enqueued_at, request_id)``, which degrades to FIFO when the
+        graph is empty. Under ``'priority'`` it is the first admitted request.
 
-        Aging key = ``(merge_first_enqueued_at or enqueued_at, request_id)`` —
-        older (smaller timestamp) wins; lexically-smaller request_id breaks ties.
-
-        Degrades to pure FIFO when the conflict graph is empty or the
-        request_id is absent from the graph (``footprint_neighbors`` returns
-        the empty set → item is vacuously minimal).
-
-        Returns None when every non-empty lane is halted or all buffers are
-        empty.  Pure/synchronous so unit tests run without an event loop.
+        Returns None while admission is halted (the worker's
+        ``halt_admission``), and when nothing is admitted. Pure/synchronous so
+        unit tests run without an event loop.
 
         MQ-reliability kappa (task 2169): every item in a lane buffer got
         there via :meth:`buffer_owned_request` (fresh drain) or the coalesce
@@ -677,64 +698,52 @@ class MergeIntake:
         pop here is always a LANE_BUFFERED->MERGING transition. This is the
         ONLY place that picks from the lane buffers (``_acquire_next_request``'s
         regular pick and the merger loop's speculative look-ahead both call
-        this method), so wiring the transition here — rather than at each
-        caller — covers both paths in one chokepoint; by the time either caller
-        resumes processing *req* as the merger loop's dequeued item, the
-        registry already reads MERGING for it (task 2435 kappa-b: formerly
-        illustrated by the now-deleted ``self._inflight_req = req``
-        assignment).
-
-        Returns None too while admission is halted (the worker's
-        ``halt_admission``).
+        this method), so wiring the transition here covers both paths in one
+        chokepoint.
 
         A request a deep chain reserves (task 7720) is invisible here, as a
         candidate and as a neighbour: it belongs to that chain's round, whose
-        walk takes it through :meth:`take_buffered`. A lane holding only
-        reserved requests falls through to the next lane.
+        walk takes it through :meth:`take_buffered`.
+
+        One ranker, at one instant, orders the pool, gives the pick record
+        each request's standing, and tells ``note_pick`` the picked request's
+        priority.
         """
         if self._admission_halted():
             return None
         self._rebucket_relaned_requests()
-        for lane in self._lanes:  # high → docs → normal
-            if self._halt.is_lane_halted(lane):
-                continue
-            picked = self._clique_minimal_visible(lane)
-            if picked is None:
-                continue
-            self._assert_merger_owns('_lane_buffers')
-            buf = self._lane_buffers[lane]
-            del buf[next(i for i, req in enumerate(buf) if req is picked)]
-            self._lifecycle.note_transition(
-                picked.request_id, ItemLifecycleState.LANE_BUFFERED, ItemLifecycleState.MERGING,
-                live_obj=picked,
-            )
-            self._pick_records.record(picked, lane, self._lane_buffers, self._suffix_tracker.graph)
-            return picked
-        return None
-
-    def _clique_minimal_visible(self, lane: str) -> MergeRequest | None:
-        """The FIFO-earliest unreserved request in *lane* that no unreserved
-        footprint-neighbour in *lane* out-ages; None when nothing is visible.
-
-        Items with no visible footprint-neighbour are vacuously minimal, so
-        disjoint items pick in pure FIFO, and the pick degrades to FIFO when the
-        graph is empty or a request is absent from it. The aging-minimal
-        visible item always qualifies, so the FIFO head is only a defensive
-        fallback.
-        """
-        visible = [
-            req for req in self._lane_buffers[lane] if not self._is_reserved(req.request_id)
-        ]
-        if not visible:
+        ranker = self._ranker()
+        entries = self._order(ranker)
+        entry = pick_next(
+            entries, order=self._merge_pool.order, pickable=self._pickable,
+            graph=self._suffix_tracker.graph,
+        )
+        if entry is None:
             return None
-        graph = self._suffix_tracker.graph
-        by_rid = {req.request_id: req for req in visible}
-        for x in visible:
-            neighbours = graph.footprint_neighbors(x.request_id) & by_rid.keys()
-            key_x = _aging_key(x)
-            if not any(_aging_key(by_rid[rid]) < key_x for rid in neighbours):
-                return x
-        return visible[0]
+        picked = entry.request
+        self._assert_merger_owns('_lane_buffers')
+        buf = self._lane_buffers[entry.lane]
+        del buf[next(i for i, req in enumerate(buf) if req is picked)]
+        self._lifecycle.note_transition(
+            picked.request_id, ItemLifecycleState.LANE_BUFFERED, ItemLifecycleState.MERGING,
+            live_obj=picked,
+        )
+        self._pick_records.record(
+            picked, entry.lane, _waiting_by_lane(entries, self._lanes, picked), self._suffix_tracker.graph,
+            rank_fields=lambda req: ranker.standing(req).record_fields(),
+        )
+        self._note_pick(ranker.priority(picked))
+        return picked
+
+    def _ranker(self) -> PoolRanker:
+        return PoolRanker(self._task_priority, self._merge_pool.promote_after_secs, self._now())
+
+    def _order(self, ranker: PoolRanker) -> tuple[PoolEntry, ...]:
+        return order_pool(self._lane_buffers, self._lanes, order=self._merge_pool.order, ranker=ranker)
+
+    def _pickable(self, entry: PoolEntry) -> bool:
+        """The one pick filter: the entry's lane is not halted and its request is not reserved."""
+        return not self._halt.is_lane_halted(entry.lane) and not self._is_reserved(entry.request.request_id)
 
     def _rebucket_relaned_requests(self) -> None:
         """Move each buffered request whose ``lane`` was changed by
@@ -813,10 +822,13 @@ class MergeIntake:
         the buffers in the same synchronous beat it is resolved, or the merger
         re-picks a request that is already on main and merges it a second time.
 
-        Search order is ``chain_snapshot``'s — high lane first, FIFO within
-        lane — because that is the order ``build_chain`` itself snapshotted, so
-        a duplicate ``task_id`` (a regenerated request) resolves to the SAME
-        object the chain was built from rather than a later twin.
+        A duplicate ``task_id`` (a regenerated request) resolves to the twin
+        the chain reserved, wherever it sorts: under ``'priority'`` the pool
+        order is recomputed at take time, after the head's verify, and a
+        promotion in between can reorder twins away from the order
+        ``build_chain`` snapshotted. With no twin reserved (the reservation
+        ended), the first in :meth:`pool_order` is taken. The index returned
+        is the request's real place in its lane buffer.
 
         Returns ``None`` when the request is no longer buffered.  That is a
         REAL state, not a defensive branch: ``_run_inflight_verify`` awaits a
@@ -839,13 +851,16 @@ class MergeIntake:
         None-return contract above is what covers the interleaving the guard
         would otherwise be protecting.
         """
-        for lane in self._lanes:
-            buf = self._lane_buffers[lane]
-            for idx, buffered in enumerate(buf):
-                if buffered.task_id == task_id:
-                    del buf[idx]
-                    return lane, idx, buffered
-        return None
+        entry = min(
+            (e for e in self.pool_order() if e.request.task_id == task_id),
+            key=lambda e: not self._is_reserved(e.request.request_id), default=None,
+        )
+        if entry is None:
+            return None
+        buf = self._lane_buffers[entry.lane]
+        idx = next(i for i, req in enumerate(buf) if req is entry.request)
+        del buf[idx]
+        return entry.lane, idx, entry.request
 
     def restore_buffered(self, lane: str, index: int, req: MergeRequest) -> None:
         """Put a taken-but-not-landed chain link back at its exact position.
