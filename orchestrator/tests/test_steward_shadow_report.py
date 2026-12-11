@@ -257,7 +257,7 @@ class TestRendering:
 
         assert 'n_min 3: a line with fewer pairs is UNDERPOWERED' in preamble
         assert 'not a power calculation' in preamble
-        for confound in ('null memory', 'recording escalation stub', 'sandbox'):
+        for confound in ('null memory', 'recording escalation stub', 'sandbox', 'lifetime budget'):
             assert confound in preamble
 
     def test_the_text_lists_each_disagreement(self, project):
