@@ -14,7 +14,7 @@ import pytest
 from _workflow_helpers import AgentStub, FakeBriefing, FakeScheduler, fixed_prompt
 from shared.python_env import without_python_env_selection
 
-from orchestrator.agents.roles import ARCHITECT, MERGER
+from orchestrator.agents.roles import ARCHITECT, MERGER, AgentRole
 from orchestrator.build_canon_config import BuildCanonConfig
 from orchestrator.config import (
     CpuGovernConfig,
@@ -57,8 +57,12 @@ def _workflow(tmp_path: Path, **overrides) -> TaskWorkflow:
     )
 
 
+def _agent_env(workflow: TaskWorkflow, role: AgentRole = ARCHITECT) -> dict[str, str] | None:
+    return workflow._build_agent_env(role)
+
+
 def _path_of(workflow: TaskWorkflow) -> str:
-    env = workflow._build_agent_env(ARCHITECT)
+    env = _agent_env(workflow)
     assert env is not None
     return env['PATH']
 
@@ -79,7 +83,7 @@ class TestAgentPath:
     def test_a_role_with_no_other_env_gets_the_canon_path(self, tmp_path, home):
         workflow = _workflow(tmp_path, build_canon=BuildCanonConfig(shim_dir=_SHIM))
 
-        env = workflow._build_agent_env(MERGER)
+        env = _agent_env(workflow, MERGER)
 
         assert env == {
             'PATH': _canon_head(home) + without_python_env_selection(os.environ)['PATH'],
@@ -116,8 +120,8 @@ class TestAgentPath:
     def test_an_unset_shim_dir_leaves_the_env_as_today(self, tmp_path, home):
         workflow = _workflow(tmp_path)
 
-        assert workflow._build_agent_env(MERGER) is None
-        assert 'PATH' not in (workflow._build_agent_env(ARCHITECT) or {})
+        assert _agent_env(workflow, MERGER) is None
+        assert 'PATH' not in (_agent_env(workflow) or {})
 
 
 @pytest.mark.usefixtures('code_default_config')
