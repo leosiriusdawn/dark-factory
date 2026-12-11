@@ -184,3 +184,41 @@ def test_the_whole_fixture_replays_eight_picks_and_skips_the_bare_row() -> None:
     assert result.positions == ((0, 4), (1, 1), (2, 1), (6, 1), (9, 1))
     assert (result.differ, result.higher_ranked_waited) == (4, 3)
     assert (result.with_others_waiting, result.truncated) == (5, 0)
+
+
+# ---------------------------------------------------------------------------
+# Would-be overtakes and their conflict class
+# ---------------------------------------------------------------------------
+
+
+def overtakes(result: readout.Readout) -> tuple[int, int, int]:
+    return (result.overtakes_conflict, result.overtakes_unknown, result.overtakes_clear)
+
+
+@pytest.mark.parametrize(('picked_age_secs', 'expected'), [(0.0, (1, 3, 5)), (1e9, (1, 2, 4))])
+def test_overtakes_split_into_conflict_unknown_and_clear(
+    picked_age_secs: float, expected: tuple[int, int, int],
+) -> None:
+    # mr-482c2886 is the recorded conflict pair; mr-daa94719, mr-70ab5be8 and
+    # mr-8b78057a are not in_graph. An old pick keeps the young low-tier mr-70ab5be8 behind it.
+    assert overtakes(readout.replay([ranked(819879, picked_age_secs=picked_age_secs)])) == expected
+
+
+def test_a_picked_request_not_in_graph_makes_every_overtake_unknown() -> None:
+    assert overtakes(readout.replay([ranked(771256)])) == (0, 2, 0)
+
+
+def test_overtakes_by_in_graph_requests_with_no_pair_are_clear() -> None:
+    assert overtakes(readout.replay([ranked(970248)])) == (0, 0, 6)
+
+
+def test_a_recorded_conflict_pair_is_a_conflict_whatever_in_graph_says() -> None:
+    payload = ranked(819879)
+    waiting_entry(payload, 'mr-482c2886')['in_graph'] = False
+    assert readout.replay([payload]).overtakes_conflict == 1
+
+
+def test_the_whole_fixture_overtakes_sum_to_the_positions() -> None:
+    result = readout.replay(whole_fixture_payloads())
+    assert overtakes(result) == (1, 6, 11)
+    assert sum(overtakes(result)) == sum(place * count for place, count in result.positions) == 18
