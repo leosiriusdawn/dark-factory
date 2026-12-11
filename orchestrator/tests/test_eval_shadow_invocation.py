@@ -21,13 +21,20 @@ from uuid import uuid4
 import pytest
 
 from orchestrator.agents.review_briefing import ReviewBriefing
-from orchestrator.config import OrchestratorConfig, SandboxConfig, diff_config
+from orchestrator.config import (
+    OrchestratorConfig,
+    RoutingRule,
+    RuleMatch,
+    RuleSet,
+    SandboxConfig,
+    diff_config,
+)
 from orchestrator.evals import runner
 from orchestrator.evals.architect_eval import ArchitectEvalDeps, open_eval_artifacts
-from orchestrator.evals.configs import EvalConfig
+from orchestrator.evals.configs import EVAL_CONFIGS, EvalConfig
 from orchestrator.evals.fixture_gate import fixture_task_gate
 from orchestrator.evals.live_fixture import build_live_fixture
-from orchestrator.evals.metrics import DECLINE_READERS, RoleUnderTest
+from orchestrator.evals.metrics import DECLINE_READERS, EndpointKind, RoleUnderTest
 from orchestrator.evals.results import ResultStore
 from orchestrator.evals.runner import (
     CellProfile,
@@ -43,6 +50,13 @@ from orchestrator.evals.shadow_invocation import (
     run_shadow_eval,
 )
 from orchestrator.fm_retry import FM_NULL_SENTINEL_URL
+from orchestrator.routing import (
+    PlanShape,
+    RoleDefaults,
+    RouteInputs,
+    RoutingDecision,
+    resolve_route,
+)
 from orchestrator.verify import run_scoped_verification
 
 _IMPL = EvalConfig('probe', 'claude', 'sonnet', 'high')
@@ -184,6 +198,111 @@ def test_a_shadow_cell_from_the_code_defaults_reviews_and_loops_as_production_do
     ) == ('opus', 'xhigh', 12.0, 90, ReviewBriefing.CONTEXT_COMPLETE)
     assert shadow.max_review_cycles == 2
     assert shadow.max_execute_iterations == 10
+
+
+_LARGE_PLAN = PlanShape(12, ('a/x.py', 'b/y.py', 'c/z.py'))
+_REVIEWER_ROLE = 'reviewer_comprehensive'
+
+
+def _rule(rule_id: str, roles: list[str], **set_fields: Any) -> RoutingRule:
+    return RoutingRule(id=rule_id, match=RuleMatch(role=roles), set=RuleSet(**set_fields))
+
+
+def _base_with_effort_experiment(tmp_path: Path) -> OrchestratorConfig:
+    """A base whose rules set the implementer's effort, ahead of the large-plan rules."""
+    base = OrchestratorConfig(project_root=tmp_path)
+    large_plan_rules = [
+        RoutingRule(
+            id='large-plan-steps',
+            match=RuleMatch(role=['implementer', 'debugger'], plan_min_steps=12),
+            set=RuleSet(model='opus', max_turns=120),
+        ),
+        RoutingRule(
+            id='large-plan-modules',
+            match=RuleMatch(role=['implementer', 'debugger'], plan_min_modules=3),
+            set=RuleSet(model='opus', max_turns=120),
+        ),
+    ]
+    return base.model_copy(update={'routing': base.routing.model_copy(update={'rules': [
+        _rule('reviewer-headroom', [_REVIEWER_ROLE], effort='max', budget_usd=15.0),
+        _rule('effort-experiment', ['implementer', 'debugger'], model='opus', effort='high', max_turns=120),
+        *large_plan_rules,
+    ]})})
+
+
+def _resolve(config: OrchestratorConfig, role_name: str) -> RoutingDecision:
+    return resolve_route(
+        RouteInputs(
+            role_name=role_name,
+            task_id='shadow_1_a',
+            task_metadata={},
+            plan_shape=_LARGE_PLAN,
+            routing_tier=0,
+            dispatch_count=0,
+            role_defaults=RoleDefaults('sonnet', 'high', 5.0, 50),
+        ),
+        config,
+    )
+
+
+def _endpoint_candidate() -> EvalConfig:
+    return next(c for c in EVAL_CONFIGS if c.endpoint_kind is EndpointKind.SELF_HOSTED_VLLM)
+
+
+_ROUTED_CANDIDATES = pytest.mark.parametrize(
+    'candidate',
+    [EvalConfig('c', 'claude', 'sonnet', 'medium'), _endpoint_candidate()],
+    ids=['claude-backend', 'endpoint'],
+)
+
+
+@_ROUTED_CANDIDATES
+@pytest.mark.usefixtures('code_default_config')
+def test_no_policy_rule_sets_the_implementers_model_or_effort(
+    tmp_path: Path, candidate: EvalConfig,
+) -> None:
+    shadow = build_shadow_orch_config(
+        candidate, _shadow_fixture(tmp_path), _base_with_effort_experiment(tmp_path),
+    )
+
+    decision = _resolve(shadow, 'implementer')
+
+    assert decision.model == candidate.model
+    assert decision.effort == candidate.effort
+    assert decision.max_turns == 120
+
+
+@_ROUTED_CANDIDATES
+@pytest.mark.usefixtures('code_default_config')
+def test_the_debugger_runs_the_candidates_model_on_productions_resolved_route(
+    tmp_path: Path, candidate: EvalConfig,
+) -> None:
+    base = _base_with_effort_experiment(tmp_path)
+    shadow = build_shadow_orch_config(candidate, _shadow_fixture(tmp_path), base)
+
+    decision = _resolve(shadow, 'debugger')
+    production = _resolve(base, 'debugger')
+
+    assert decision.model == candidate.model
+    assert (decision.effort, decision.budget_usd, decision.max_turns) == (
+        production.effort, production.budget_usd, production.max_turns,
+    )
+
+
+@_ROUTED_CANDIDATES
+@pytest.mark.usefixtures('code_default_config')
+def test_the_reviewer_runs_productions_resolved_route(
+    tmp_path: Path, candidate: EvalConfig,
+) -> None:
+    base = _base_with_effort_experiment(tmp_path)
+    shadow = build_shadow_orch_config(candidate, _shadow_fixture(tmp_path), base)
+
+    decision = _resolve(shadow, _REVIEWER_ROLE)
+    production = _resolve(base, _REVIEWER_ROLE)
+
+    assert (decision.model, decision.effort, decision.budget_usd) == (
+        production.model, production.effort, production.budget_usd,
+    )
 
 
 def test_architect_config_passes_through(tmp_path: Path) -> None:
