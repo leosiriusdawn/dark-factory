@@ -3,16 +3,29 @@
 from __future__ import annotations
 
 import errno
+import os
+import socket
 import subprocess
 from collections.abc import Iterator
 
 import pytest
-from _identity_hold_children import finish, fresh_test_namespace, read_line, spawn_python
+from _identity_hold_children import (
+    finish,
+    fresh_test_namespace,
+    holding,
+    read_line,
+    reap,
+    spawn_python,
+)
+from shared.proc_group import pid_running
 
 from fused_memory.backends import identity_holds
 from fused_memory.backends.identity_holds import (
     PRODUCTION_NAMESPACE,
+    Hold,
     default_namespace,
+    find_holder,
+    held_names,
     hold_name,
     scoped_namespace,
     try_hold,
@@ -154,3 +167,128 @@ def test_try_hold_raises_unavailable_when_the_host_refuses_a_socket(namespace: s
         assert read_line(child) == f'{name} {errno.EMFILE}\n'
     finally:
         finish(child)
+
+
+@pytest.fixture
+def held(namespace: str) -> Iterator[Hold]:
+    hold = try_hold(hold_name(namespace, 'g'))
+    assert hold is not None
+    try:
+        yield hold
+    finally:
+        hold.release()
+
+
+def test_find_holder_names_this_process_for_its_own_hold(held: Hold) -> None:
+    holder = find_holder(held.name)
+    assert holder is not None
+    assert holder.pid == os.getpid()
+    assert len(holder.state) == 1
+
+
+def test_find_holder_is_none_for_an_unheld_name(namespace: str) -> None:
+    assert find_holder(hold_name(namespace, 'unheld')) is None
+
+
+def test_find_holder_answers_repeatedly_without_connecting(namespace: str) -> None:
+    name = hold_name(namespace, 'g')
+    with holding(name) as child:
+        for _ in range(50):
+            holder = find_holder(name)
+            assert holder is not None
+            assert holder.pid == child.pid
+            assert len(holder.state) == 1
+
+
+def test_find_holder_names_the_new_holder_after_a_rebind(namespace: str) -> None:
+    name = hold_name(namespace, 'g')
+    with holding(name) as first:
+        holder = find_holder(name)
+        assert holder is not None
+        assert holder.pid == first.pid
+        first.kill()
+        reap(first)
+    with holding(name) as second:
+        holder = find_holder(name)
+        assert holder is not None
+        assert holder.pid == second.pid
+
+
+def test_held_names_lists_the_namespace_holds_sorted_with_holders(held: Hold, namespace: str) -> None:
+    other = hold_name(namespace, 'g2')
+    with holding(other) as child:
+        listed = held_names(namespace)
+    names = [name for name, _ in listed]
+    assert names == sorted([held.name, other])
+    pids = {name: holder.pid for name, holder in listed if holder is not None}
+    assert pids == {held.name: os.getpid(), other: child.pid}
+
+
+def test_held_names_separates_namespaces(namespace: str) -> None:
+    elsewhere = try_hold(hold_name(fresh_test_namespace(), 'g'))
+    assert elsewhere is not None
+    try:
+        assert elsewhere.name not in [name for name, _ in held_names(namespace)]
+        assert elsewhere.name in [name for name, _ in held_names(None)]
+    finally:
+        elsewhere.release()
+
+
+def test_held_names_ignores_a_listening_socket_that_is_no_identity_name(namespace: str) -> None:
+    plain_name = f'{namespace}-plain'
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as plain:
+        plain.bind('\0' + plain_name)
+        plain.listen(0)
+        assert plain_name not in [name for name, _ in held_names(namespace)]
+        assert plain_name not in [name for name, _ in held_names(None)]
+
+
+def test_held_names_lists_a_digest_name(namespace: str) -> None:
+    name = hold_name(namespace, 'g' * (_MAX_NAME_BYTES + 1))
+    hold = try_hold(name)
+    assert hold is not None
+    try:
+        assert name in [listed for listed, _ in held_names(namespace)]
+    finally:
+        hold.release()
+
+
+def test_a_crashed_holder_releases_its_hold(namespace: str) -> None:
+    name = hold_name(namespace, 'g')
+    with holding(name) as child:
+        child.kill()
+        reap(child)
+    assert find_holder(name) is None
+    assert name not in [listed for listed, _ in held_names(namespace)]
+    hold = try_hold(name)
+    assert hold is not None
+    hold.release()
+
+
+_SPAWNS_AN_INHERITING_CHILD_BODY = """
+import os, subprocess, sys
+from fused_memory.backends.identity_holds import try_hold
+hold = try_hold(sys.argv[1])
+assert hold is not None
+grandchild = subprocess.Popen(
+    [sys.executable, '-c', 'import sys; sys.stdin.read()'],
+    close_fds=False, stdout=subprocess.DEVNULL,
+)
+print(grandchild.pid, flush=True)
+os._exit(0)
+"""
+
+
+def test_a_hold_is_not_inherited_by_a_child_process(namespace: str) -> None:
+    name = hold_name(namespace, 'g')
+    holder = spawn_python(_SPAWNS_AN_INHERITING_CHILD_BODY, name)
+    try:
+        grandchild_pid = int(read_line(holder))
+        reap(holder)
+        assert find_holder(name) is None
+        hold = try_hold(name)
+        assert hold is not None
+        hold.release()
+        assert pid_running(grandchild_pid)
+    finally:
+        finish(holder)
