@@ -112,8 +112,9 @@ def _registry(args: Any) -> ProjectRegistry:
 
 async def _report(config: FusedMemoryConfig, registry: ProjectRegistry, stores: ReportStores) -> dict[str, Any]:
     width = config.embedder.dimensions
-    guard = EmbedderWidthGuard(ScopeRules.from_config(config, registry), configured_width=width)
-    scope = await in_scope(config, registry, FalkorQdrantInventory(stores.graph_access, stores.qdrant))
+    rules = ScopeRules.from_config(config, registry)
+    guard = EmbedderWidthGuard(rules, configured_width=width)
+    scope = await in_scope(rules, FalkorQdrantInventory(stores.graph_access, stores.qdrant))
     probe_for = store_probes(width, stores.graph_access, stores.qdrant)
     for family, name in scope.in_scope_containers():
         await guard.check(family, name, probe_for(family, name))

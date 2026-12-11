@@ -116,7 +116,7 @@ class EmbedderWidthGuard:
 
     async def require(self, family: ContainerFamily, name: str, access: Access, probe: Probe) -> None:
         """Return when *access* to container *name* may proceed; raise a width refusal otherwise."""
-        if not self._resolved_rules().is_in_scope(family, name):
+        if not self.scope_rules().is_in_scope(family, name):
             return
         verdict = await self._verdict(family, name, probe)
         if verdict.outcome is ProbeOutcome.MISMATCH:
@@ -135,7 +135,7 @@ class EmbedderWidthGuard:
     def cached_result(self) -> tuple[WidthVerdict, ...]:
         return tuple(self._verdicts.values())
 
-    def _resolved_rules(self) -> ScopeRules:
+    def scope_rules(self) -> ScopeRules:
         """The rules, built once on first use, in-loop.
 
         For a ``for_config`` guard that is an environment read and, per registry root, a path

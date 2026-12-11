@@ -15,7 +15,6 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from fused_memory.backends.graph_access import GraphAccess
-from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.embedder.scope import EmbedderScope, ProjectRegistry, StoreInventory, in_scope
 from fused_memory.embedder.width import ContainerFamily
 from fused_memory.embedder.width_guard import DEFAULT_STREAK_THRESHOLD, EmbedderWidthGuard, Probe
@@ -59,7 +58,6 @@ class WidthSweep:
     def __init__(
         self,
         guard: EmbedderWidthGuard,
-        config: FusedMemoryConfig,
         registry: ProjectRegistry,
         *,
         inventory: StoreInventory,
@@ -68,7 +66,6 @@ class WidthSweep:
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._guard = guard
-        self._config = config
         self._registry = registry
         self._inventory = inventory
         self._probe_for = probe_for
@@ -83,14 +80,13 @@ class WidthSweep:
     def over_stores(
         cls,
         guard: EmbedderWidthGuard,
-        config: FusedMemoryConfig,
         registry: ProjectRegistry,
         graph_access: GraphAccess,
         qdrant_client: AsyncQdrantClient,
     ) -> WidthSweep:
         """A sweep over FalkorDB and an async Qdrant client; the sweep owns, and closes, the client."""
         return cls(
-            guard, config, registry,
+            guard, registry,
             inventory=FalkorQdrantInventory(graph_access, qdrant_client),
             probe_for=store_probes(guard.configured_width, graph_access, qdrant_client),
             close=qdrant_client.close,
@@ -152,7 +148,7 @@ class WidthSweep:
         failures = 0
         while True:
             try:
-                self._scope = await in_scope(self._config, self._registry, self._inventory)
+                self._scope = await in_scope(self._guard.scope_rules(), self._inventory)
             except Exception as exc:  # a failed inventory read is unknown and retried
                 failures += 1
                 self._inventory_cause = {

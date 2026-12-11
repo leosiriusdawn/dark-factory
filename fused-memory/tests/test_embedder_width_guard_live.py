@@ -284,11 +284,11 @@ class TestB8aUnclassifiedAndExcluded:
         ):
             qdrant = AsyncQdrantClient(url=QDRANT_URL, timeout=10)
             try:
-                scope = await in_scope(config, _NO_ROOTS, FalkorQdrantInventory(backend.graph_access, qdrant))
+                scope = await in_scope(guard.scope_rules(), FalkorQdrantInventory(backend.graph_access, qdrant))
             finally:
                 await qdrant.close()
             sweep = WidthSweep.over_stores(
-                guard, config, _NO_ROOTS, backend.graph_access, AsyncQdrantClient(url=QDRANT_URL, timeout=10),
+                guard, _NO_ROOTS, backend.graph_access, AsyncQdrantClient(url=QDRANT_URL, timeout=10),
             )
             sweep.start()
             try:

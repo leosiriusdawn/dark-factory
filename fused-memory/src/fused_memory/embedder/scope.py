@@ -10,24 +10,24 @@ The rule, in precedence order (the first that applies wins):
    - a graph named by a rooted registry project id, or by an ``embedder_scope.extra_projects`` id;
    - every ``<mem0 collection_prefix>_*`` collection;
    - ``task_curator_<id>`` for a rooted registry id.
-2. Unclassified, because a phantom registry root (``models/scope.py::is_phantom_project_root``)
+2. Unvouched, because a phantom registry root (``models/scope.py::is_phantom_project_root``)
    cannot vouch for it: the graph and the ``task_curator_<id>`` collection of a phantom root's id.
    Its ``<prefix>_<id>`` collection stays in scope by rule 1.
 3. Excluded: the name matches an ``embedder_scope.excluded`` pattern, which carries its reason.
 4. Unrooted curator: any other ``task_curator_<id>``. An ``extra_projects`` id lands here too,
    because it has no root to derive task text from, so its curator collection is derived data.
-5. Leftover: anything else. A leftover is a container only when it holds a vector (a graph, by one
-   bounded existence read) or a point (a collection); it is then unclassified. A leftover whose
-   read fails is unclassified with the failure as its cause. An empty leftover is omitted.
+5. Unvouched, as a leftover: anything else.
+
+An unvouched name is a container only when it holds a vector (a graph, by one bounded existence
+read) or a point (a collection); it is then unclassified. One whose read fails is unclassified
+with the failure as its cause. An empty one is omitted.
 """
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from enum import StrEnum
-from typing import Any, Protocol
+from typing import Any, ClassVar, Protocol
 
 from fused_memory.config.embedder_scope import EmbedderScopeConfig
 from fused_memory.config.schema import FusedMemoryConfig, TaskmasterConfig
@@ -68,25 +68,55 @@ class ProjectRegistry:
         return cls(primary_root=status['primary_root'], extra_roots=tuple(status['extra_roots']))
 
 
-class ScopeKind(StrEnum):
-    IN_SCOPE = 'in_scope'
-    UNCLASSIFIED = 'unclassified'
-    EXCLUDED = 'excluded'
-    UNROOTED_CURATOR = 'unrooted_curator'
-    LEFTOVER = 'leftover'
+@dataclass(frozen=True)
+class InScopeGraph:
+    family: ClassVar[ContainerFamily] = ContainerFamily.GRAPH
 
 
 @dataclass(frozen=True)
-class Classification:
-    """Where one container name falls under the rule, with whatever the outcome needs to report."""
+class InScopeMem0Collection:
+    family: ClassVar[ContainerFamily] = ContainerFamily.QDRANT_MEM0
 
-    kind: ScopeKind
-    family: ContainerFamily | None = None
-    project_id: str | None = None
-    project_root: str | None = None
-    pattern: str | None = None
-    reason: str | None = None
-    cause: str | None = None
+
+@dataclass(frozen=True)
+class InScopeCuratorCollection:
+    project_id: str
+    project_root: str
+    family: ClassVar[ContainerFamily] = ContainerFamily.QDRANT_CURATOR
+
+
+@dataclass(frozen=True)
+class Excluded:
+    pattern: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class UnrootedCurator:
+    pass
+
+
+@dataclass(frozen=True)
+class Unvouched:
+    """No rule vouches for the name; its content decides whether it is unclassified or omitted."""
+
+    cause: str
+
+
+@dataclass(frozen=True)
+class Unclassified:
+    cause: str
+
+
+_IN_SCOPE = (InScopeGraph, InScopeMem0Collection, InScopeCuratorCollection)
+
+Placement = InScopeGraph | InScopeMem0Collection | InScopeCuratorCollection | Excluded | UnrootedCurator | Unclassified
+"""Where a container lands in the scope report."""
+
+Classification = Placement | Unvouched
+"""Where a container name falls under the rule, before any content is read."""
+
+_LEFTOVER = Unvouched('outside every scope')
 
 
 @dataclass(frozen=True)
@@ -118,8 +148,7 @@ class ScopeRules:
     mem0_collection_prefix: str
     rooted_projects: Mapping[str, str]
     phantom_projects: Mapping[str, str]
-    extra_projects: frozenset[str]
-    exclusions: EmbedderScopeConfig = field(repr=False)
+    scope_config: EmbedderScopeConfig = field(repr=False)
 
     @classmethod
     def from_config(cls, config: FusedMemoryConfig, registry: ProjectRegistry) -> ScopeRules:
@@ -128,50 +157,44 @@ class ScopeRules:
             mem0_collection_prefix=config.mem0.collection_prefix,
             rooted_projects={pid: root for pid, root in projects.items() if not is_phantom_project_root(root)},
             phantom_projects={pid: root for pid, root in projects.items() if is_phantom_project_root(root)},
-            extra_projects=frozenset(config.embedder_scope.extra_projects),
-            exclusions=config.embedder_scope,
+            scope_config=config.embedder_scope,
         )
 
     def is_in_scope(self, family: ContainerFamily, name: str) -> bool:
         if family is ContainerFamily.GRAPH:
-            return self.classify_graph(name).kind is ScopeKind.IN_SCOPE
-        classification = self.classify_collection(name)
-        return classification.kind is ScopeKind.IN_SCOPE and classification.family is family
+            classification = self.classify_graph(name)
+        else:
+            classification = self.classify_collection(name)
+        return isinstance(classification, _IN_SCOPE) and classification.family is family
 
     def classify_graph(self, name: str) -> Classification:
-        if name in self.rooted_projects or name in self.extra_projects:
-            return Classification(ScopeKind.IN_SCOPE, family=ContainerFamily.GRAPH, project_id=name)
+        if name in self.rooted_projects or name in self.scope_config.extra_projects:
+            return InScopeGraph()
         if name in self.phantom_projects:
             return self._phantom(name)
-        return self._excluded_or(name, Classification(ScopeKind.LEFTOVER))
+        return self._excluded_or(name, _LEFTOVER)
 
     def classify_collection(self, name: str) -> Classification:
         if name.startswith(f'{self.mem0_collection_prefix}_'):
-            return Classification(ScopeKind.IN_SCOPE, family=ContainerFamily.QDRANT_MEM0)
+            return InScopeMem0Collection()
         if not name.startswith(CURATOR_COLLECTION_PREFIX):
-            return self._excluded_or(name, Classification(ScopeKind.LEFTOVER))
+            return self._excluded_or(name, _LEFTOVER)
         project_id = name.removeprefix(CURATOR_COLLECTION_PREFIX)
         if project_id in self.rooted_projects:
-            return Classification(
-                ScopeKind.IN_SCOPE, family=ContainerFamily.QDRANT_CURATOR,
-                project_id=project_id, project_root=self.rooted_projects[project_id],
-            )
+            return InScopeCuratorCollection(project_id, self.rooted_projects[project_id])
         if project_id in self.phantom_projects:
             return self._phantom(project_id)
-        return self._excluded_or(name, Classification(ScopeKind.UNROOTED_CURATOR, project_id=project_id))
+        return self._excluded_or(name, UnrootedCurator())
 
-    def _phantom(self, project_id: str) -> Classification:
+    def _phantom(self, project_id: str) -> Unvouched:
         root = self.phantom_projects[project_id]
-        return Classification(
-            ScopeKind.UNCLASSIFIED, project_id=project_id, project_root=root,
-            cause=f'registry root {root!r} of project {project_id!r} is not a directory on this host',
-        )
+        return Unvouched(f'registry root {root!r} of project {project_id!r} is not a directory on this host')
 
     def _excluded_or(self, name: str, otherwise: Classification) -> Classification:
-        exclusion = self.exclusions.exclusion_for(name)
+        exclusion = self.scope_config.exclusion_for(name)
         if exclusion is None:
             return otherwise
-        return Classification(ScopeKind.EXCLUDED, pattern=exclusion.pattern, reason=exclusion.reason)
+        return Excluded(exclusion.pattern, exclusion.reason)
 
 
 @dataclass(frozen=True)
@@ -210,7 +233,7 @@ class EmbedderScope:
 
 
 class StoreInventory(Protocol):
-    """The store reads C0 needs; it calls the content reads only for leftovers."""
+    """The store reads C0 needs; it calls the content reads only for unvouched names."""
 
     async def list_graphs(self) -> list[str]: ...
 
@@ -230,27 +253,20 @@ class _ScopeBuilder:
     unrooted_curator: list[str] = field(default_factory=list)
     unclassified: list[UnclassifiedContainer] = field(default_factory=list)
 
-    def add(self, name: str, store: Store, classification: Classification) -> None:
-        match classification.kind:
-            case ScopeKind.IN_SCOPE if classification.family is ContainerFamily.GRAPH:
+    def add(self, name: str, store: Store, placement: Placement) -> None:
+        match placement:
+            case InScopeGraph():
                 self.graphs.append(name)
-            case ScopeKind.IN_SCOPE if classification.family is ContainerFamily.QDRANT_MEM0:
+            case InScopeMem0Collection():
                 self.qdrant_mem0.append(name)
-            case ScopeKind.IN_SCOPE:
-                assert classification.project_id is not None and classification.project_root is not None
-                self.qdrant_curator.append(
-                    CuratorCollection(name, classification.project_id, classification.project_root),
-                )
-            case ScopeKind.EXCLUDED:
-                assert classification.pattern is not None and classification.reason is not None
-                self.excluded.append(ExcludedContainer(name, store, classification.pattern, classification.reason))
-            case ScopeKind.UNROOTED_CURATOR:
+            case InScopeCuratorCollection(project_id=project_id, project_root=project_root):
+                self.qdrant_curator.append(CuratorCollection(name, project_id, project_root))
+            case Excluded(pattern=pattern, reason=reason):
+                self.excluded.append(ExcludedContainer(name, store, pattern, reason))
+            case UnrootedCurator():
                 self.unrooted_curator.append(name)
-            case ScopeKind.UNCLASSIFIED:
-                assert classification.cause is not None
-                self.unclassified.append(UnclassifiedContainer(name, store, classification.cause))
-            case ScopeKind.LEFTOVER:
-                raise ValueError(f'leftover {name!r} must be resolved by a content read first')
+            case Unclassified(cause=cause):
+                self.unclassified.append(UnclassifiedContainer(name, store, cause))
 
     def build(self) -> EmbedderScope:
         return EmbedderScope(
@@ -263,38 +279,35 @@ class _ScopeBuilder:
         )
 
 
-async def _resolve_leftover(
+async def _place(
     classification: Classification, holds_content: Callable[[], Awaitable[bool]],
-) -> Classification | None:
-    """A leftover holding content is unclassified, as is one whose read fails; an empty one is omitted."""
-    if classification.kind is not ScopeKind.LEFTOVER:
+) -> Placement | None:
+    """An unvouched container holding content is unclassified, as is one whose read fails; an empty one is omitted."""
+    if not isinstance(classification, Unvouched):
         return classification
     try:
         if not await holds_content():
             return None
     except Exception as exc:  # a failed read fails closed, as unclassified
-        return Classification(ScopeKind.UNCLASSIFIED, cause=f'content read failed: {type(exc).__name__}: {exc}')
-    return Classification(ScopeKind.UNCLASSIFIED, cause='leftover holding vectors outside every scope')
+        return Unclassified(f'{classification.cause}; content read failed: {type(exc).__name__}: {exc}')
+    return Unclassified(f'{classification.cause}; it holds content')
 
 
-async def in_scope(
-    config: FusedMemoryConfig, registry: ProjectRegistry, inventory: StoreInventory,
-) -> EmbedderScope:
-    """Classify every container the stores list; content is read only for leftovers."""
-    rules = await asyncio.to_thread(ScopeRules.from_config, config, registry)
+async def in_scope(rules: ScopeRules, inventory: StoreInventory) -> EmbedderScope:
+    """Classify every container the stores list under *rules*; content is read only for unvouched names."""
     builder = _ScopeBuilder()
     for name in await inventory.list_graphs():
-        graph_classification = await _resolve_leftover(
+        graph_placement = await _place(
             rules.classify_graph(name), lambda name=name: inventory.graph_has_vectors(name),
         )
-        if graph_classification is not None:
-            builder.add(name, Store.FALKORDB, graph_classification)
+        if graph_placement is not None:
+            builder.add(name, Store.FALKORDB, graph_placement)
     for name in await inventory.list_collections():
-        collection_classification = await _resolve_leftover(
+        collection_placement = await _place(
             rules.classify_collection(name), lambda name=name: _holds_points(inventory, name),
         )
-        if collection_classification is not None:
-            builder.add(name, Store.QDRANT, collection_classification)
+        if collection_placement is not None:
+            builder.add(name, Store.QDRANT, collection_placement)
     return builder.build()
 
 

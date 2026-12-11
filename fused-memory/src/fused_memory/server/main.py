@@ -640,7 +640,7 @@ async def run_server():
     )
     await memory_service.initialize()
     width_sweep = WidthSweep.over_stores(
-        width_guard, config, width_registry, graphiti.graph_access,
+        width_guard, width_registry, graphiti.graph_access,
         AsyncQdrantClient(url=config.mem0.qdrant_url, timeout=int(config.queue.backend_read_timeout_seconds)),
     )
     width_sweep.start()

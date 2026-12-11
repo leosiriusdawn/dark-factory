@@ -142,9 +142,9 @@ class RecordingSleep:
         self.blocks.append(self.sweep.status_block())
 
 
-def _sweep(guard, config, registry, *, inventory=None, probes=None, sleep=None) -> WidthSweep:
+def _sweep(guard, registry, *, inventory=None, probes=None, sleep=None) -> WidthSweep:
     return WidthSweep(
-        guard, config, registry,
+        guard, registry,
         inventory=inventory or FakeInventory(),
         probe_for=(probes or FakeProbes()).probe_for,
         sleep=sleep or RecordingSleep(),
@@ -159,10 +159,23 @@ async def _finished(sweep: WidthSweep) -> WidthSweep:
 
 class TestSweepCoverage:
     @pytest.mark.asyncio
-    async def test_start_returns_before_any_probe_finishes(self, guard, config, registry):
+    async def test_the_sweep_classifies_with_the_guards_own_rules(self, registry):
+        extra_config = FusedMemoryConfig(
+            mem0=Mem0BackendConfig(collection_prefix='fused'),
+            embedder_scope=EmbedderScopeConfig(extra_projects=[LEFTOVER_GRAPH]),
+        )
+        guard = EmbedderWidthGuard(ScopeRules.from_config(extra_config, registry), configured_width=WIDTH)
+        probes = FakeProbes()
+
+        await _finished(_sweep(guard, registry, probes=probes))
+
+        assert (ContainerFamily.GRAPH, LEFTOVER_GRAPH) in probes.probed
+
+    @pytest.mark.asyncio
+    async def test_start_returns_before_any_probe_finishes(self, guard, registry):
         gate = asyncio.Event()
         probes = FakeProbes(gate=gate)
-        sweep = _sweep(guard, config, registry, probes=probes)
+        sweep = _sweep(guard, registry, probes=probes)
 
         sweep.start()
         await asyncio.sleep(0)
@@ -175,20 +188,20 @@ class TestSweepCoverage:
 
     @pytest.mark.asyncio
     async def test_the_guard_holds_a_verdict_for_every_in_scope_container_and_nothing_else(
-        self, guard, config, registry,
+        self, guard, registry,
     ):
         probes = FakeProbes()
 
-        await _finished(_sweep(guard, config, registry, probes=probes))
+        await _finished(_sweep(guard, registry, probes=probes))
 
         assert {(v.family, v.container) for v in guard.cached_result()} == IN_SCOPE
         probed_names = {name for _, name in probes.probed}
         assert probed_names.isdisjoint({EXCLUDED_GRAPH, EXCLUDED_COLLECTION, LEFTOVER_GRAPH, LEFTOVER_COLLECTION})
 
     @pytest.mark.asyncio
-    async def test_start_is_idempotent(self, guard, config, registry):
+    async def test_start_is_idempotent(self, guard, registry):
         probes = FakeProbes()
-        sweep = _sweep(guard, config, registry, probes=probes)
+        sweep = _sweep(guard, registry, probes=probes)
 
         sweep.start()
         sweep.start()
@@ -197,15 +210,15 @@ class TestSweepCoverage:
         assert sorted(probes.probed) == sorted(IN_SCOPE)
 
     @pytest.mark.asyncio
-    async def test_wait_before_start_is_an_error(self, guard, config, registry):
+    async def test_wait_before_start_is_an_error(self, guard, registry):
         with pytest.raises(RuntimeError):
-            await _sweep(guard, config, registry).wait()
+            await _sweep(guard, registry).wait()
 
 
 class TestStatusBlock:
     @pytest.mark.asyncio
-    async def test_a_pending_block_names_the_registry_and_no_verdicts(self, guard, config, registry):
-        block = _sweep(guard, config, registry).status_block()
+    async def test_a_pending_block_names_the_registry_and_no_verdicts(self, guard, registry):
+        block = _sweep(guard, registry).status_block()
 
         assert block['status'] == SweepStatus.PENDING
         assert block['registry'] == registry.as_status()
@@ -213,9 +226,9 @@ class TestStatusBlock:
 
     @pytest.mark.asyncio
     async def test_a_finished_block_reports_verdicts_exclusions_and_unclassified(
-        self, guard, config, registry,
+        self, guard, registry,
     ):
-        sweep = await _finished(_sweep(guard, config, registry))
+        sweep = await _finished(_sweep(guard, registry))
 
         block = sweep.status_block()
 
@@ -244,16 +257,16 @@ class TestStatusBlock:
         ({ROOTED: MISMATCH}, SweepStatus.MISMATCH),
         ({ROOTED: MISMATCH, f'task_curator_{ROOTED}': UNKNOWN}, SweepStatus.MISMATCH),
     ])
-    async def test_overall_status_is_the_worst_verdict(self, guard, config, registry, answers, expected):
-        sweep = await _finished(_sweep(guard, config, registry, probes=FakeProbes(answers)))
+    async def test_overall_status_is_the_worst_verdict(self, guard, registry, answers, expected):
+        sweep = await _finished(_sweep(guard, registry, probes=FakeProbes(answers)))
 
         assert sweep.status_block()['status'] == expected
 
     @pytest.mark.asyncio
     async def test_unclassified_containers_are_reported_without_turning_status_to_mismatch(
-        self, guard, config, registry,
+        self, guard, registry,
     ):
-        sweep = await _finished(_sweep(guard, config, registry))
+        sweep = await _finished(_sweep(guard, registry))
 
         block = sweep.status_block()
 
@@ -268,7 +281,7 @@ class TestStatusBlock:
             clock=lambda: now[0],
         )
         collection = f'fused_{ROOTED}'
-        sweep = await _finished(_sweep(guard, config, registry, probes=FakeProbes({collection: UNKNOWN})))
+        sweep = await _finished(_sweep(guard, registry, probes=FakeProbes({collection: UNKNOWN})))
         assert sweep.status_block()['status'] == SweepStatus.UNKNOWN
 
         now[0] += BACKOFF.delay(1)
@@ -283,12 +296,12 @@ class TestStatusBlock:
 class TestInventoryFailure:
     @pytest.mark.asyncio
     async def test_a_failed_inventory_read_is_unknown_with_a_structured_cause_and_retried_on_backoff(
-        self, guard, config, registry,
+        self, guard, registry,
     ):
         inventory = FakeInventory(listing_failures=2)
         probes = FakeProbes()
         sleep = RecordingSleep()
-        sweep = _sweep(guard, config, registry, inventory=inventory, probes=probes, sleep=sleep)
+        sweep = _sweep(guard, registry, inventory=inventory, probes=probes, sleep=sleep)
         sleep.sweep = sweep
 
         await _finished(sweep)
@@ -307,11 +320,11 @@ class TestInventoryFailure:
         assert set(probes.finished) == IN_SCOPE
 
     @pytest.mark.asyncio
-    async def test_a_failed_inventory_read_probes_nothing(self, guard, config, registry):
+    async def test_a_failed_inventory_read_probes_nothing(self, guard, registry):
         inventory = FakeInventory(listing_failures=1)
         probes = FakeProbes()
         sleep = RecordingSleep()
-        sweep = _sweep(guard, config, registry, inventory=inventory, probes=probes, sleep=sleep)
+        sweep = _sweep(guard, registry, inventory=inventory, probes=probes, sleep=sleep)
         sleep.sweep = sweep
 
         await _finished(sweep)
@@ -323,14 +336,14 @@ class TestInventoryFailure:
 class TestOverStores:
     @pytest.mark.asyncio
     async def test_the_store_sweep_probes_over_the_given_graph_access_and_qdrant_client(
-        self, guard, config, registry,
+        self, guard, registry,
     ):
         raw = MagicMock()
         raw.ro_query = AsyncMock(return_value=SimpleNamespace(result_set=[[3]]))
         graph_access = FakeGraphAccess({ROOTED: raw}, listing=[ROOTED])
         qdrant = _qdrant_double({f'fused_{ROOTED}': WIDTH, f'task_curator_{ROOTED}': 1536})
 
-        sweep = await _finished(WidthSweep.over_stores(guard, config, registry, graph_access, qdrant))
+        sweep = await _finished(WidthSweep.over_stores(guard, registry, graph_access, qdrant))
 
         outcomes = {(v.family, v.container): v.outcome for v in guard.cached_result()}
         assert outcomes == {
@@ -342,9 +355,9 @@ class TestOverStores:
         raw.ro_query.assert_awaited()
 
     @pytest.mark.asyncio
-    async def test_aclose_closes_the_qdrant_client_it_owns(self, guard, config, registry):
+    async def test_aclose_closes_the_qdrant_client_it_owns(self, guard, registry):
         qdrant = _qdrant_double({})
-        sweep = WidthSweep.over_stores(guard, config, registry, FakeGraphAccess({}, listing=[]), qdrant)
+        sweep = WidthSweep.over_stores(guard, registry, FakeGraphAccess({}, listing=[]), qdrant)
         sweep.start()
 
         await sweep.aclose()
@@ -373,7 +386,7 @@ class TestEmbedderIdentityStatus:
     async def test_with_a_sweep_the_registry_and_width_guard_blocks_join_the_embedder_block(
         self, guard, config, registry,
     ):
-        sweep = await _finished(_sweep(guard, config, registry))
+        sweep = await _finished(_sweep(guard, registry))
         probe = EmbedderEndpointProbe(config.embedder)
 
         status = embedder_identity_status(config, probe, sweep)

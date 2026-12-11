@@ -112,7 +112,7 @@ class TestProjectRegistry:
 
 
 async def _scope(config, registry, inventory) -> EmbedderScope:
-    return await in_scope(config, registry, inventory)
+    return await in_scope(ScopeRules.from_config(config, registry), inventory)
 
 
 class TestGraphClassification:
@@ -137,6 +137,23 @@ class TestGraphClassification:
 
         assert scope.graphs == ()
         assert [(u.container, u.store) for u in scope.unclassified] == [(PHANTOM, Store.FALKORDB)]
+
+    @pytest.mark.asyncio
+    async def test_an_empty_phantom_roots_graph_is_omitted(self, config, registry):
+        inventory = FakeInventory(graphs={PHANTOM: False})
+
+        scope = await _scope(config, registry, inventory)
+
+        assert scope.unclassified == ()
+        assert PHANTOM in inventory.probed()
+
+    @pytest.mark.asyncio
+    async def test_a_phantom_roots_graph_whose_read_fails_is_unclassified_with_both_causes(self, config, registry):
+        scope = await _scope(config, registry, FakeInventory(graphs={PHANTOM: TimeoutError('slow read')}))
+
+        (unclassified,) = scope.unclassified
+        assert 'not a directory' in unclassified.cause
+        assert 'slow read' in unclassified.cause
 
     @pytest.mark.asyncio
     async def test_an_excluded_graph_is_reported_and_never_read(self, config, registry):
@@ -198,6 +215,15 @@ class TestCollectionClassification:
         assert [(u.container, u.store) for u in scope.unclassified] == [
             (f'task_curator_{PHANTOM}', Store.QDRANT),
         ]
+
+    @pytest.mark.asyncio
+    async def test_an_empty_phantom_curator_collection_is_omitted(self, config, registry):
+        inventory = FakeInventory(collections={f'task_curator_{PHANTOM}': 0})
+
+        scope = await _scope(config, registry, inventory)
+
+        assert scope.unclassified == ()
+        assert f'task_curator_{PHANTOM}' in inventory.probed()
 
     @pytest.mark.asyncio
     async def test_excluded_beats_unrooted(self, config, registry):
