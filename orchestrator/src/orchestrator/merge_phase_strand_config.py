@@ -15,6 +15,7 @@ class MergePhaseStrandConfig(BaseModel):
         default=1800.0, gt=0,
         description=(
             'Seconds a live workflow may hold the pre-enqueue merge-phase stamp before it is recovered. '
-            'Measured basis: OPERATIONS.md §"A merge phase stranded before enqueue (task 4589)".'
+            'Measured basis: OPERATIONS.md §"A merge phase stranded before enqueue '
+            '(`merge_phase_stranded`, task 4589)".'
         ),
     )

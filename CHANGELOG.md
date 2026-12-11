@@ -29,6 +29,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+#### A merge phase stranded before enqueue is recovered (task 4589)
+
+A live workflow could sit in the merge phase before it enqueued a merge
+request, `in-progress` with a fresh heartbeat and nothing in the merge lane,
+and no sweep recovered it (task 4471 sat three hours). The stranded-reconcile
+pass gains a fourth step, `merge_phase_strand.py::MergePhaseStrandSweep`. It
+reads the scheduler's in-memory pre-enqueue stamp through the new
+`Scheduler.merge_phase_ages()`; the workflow now writes that stamp at merge
+entry as well as at each merge attempt. A task holding the stamp past
+`merge_phase_strand.threshold_secs` (default 1800s) with a live slot, no
+merge-lane request or train and no pinning escalation is recovered. The age
+starts no earlier than the last usage-pause resume or the task's latest
+escalation resolution. A first strand files an `info` L0
+`merge_phase_stranded` receipt, then re-pends the task and cancels its
+workflow through the escalation `restart` teardown. A repeat, counted from the
+task's escalation history, files a pinning `blocking` L1 and parks it
+`blocked`. `merge_phase_strand.enabled` is the kill switch; both knobs are
+green-tier. The fleet-pause floor `ProgressAgeDetector` kept privately moves to
+`pause_floor.py::PauseFloor`, shared by both detectors. Runbook:
+`OPERATIONS.md` §"A merge phase stranded before enqueue
+(`merge_phase_stranded`, task 4589)".
+
 #### A premise the architect refuted is written back to the task text (task 4560)
 
 A new architect-only plan tool, `record_premise_correction(premise, evidence,

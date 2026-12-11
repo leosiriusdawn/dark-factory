@@ -2608,6 +2608,73 @@ held for as long as its request is live. The two-pass count starts only once
 the request resolves without landing (blocked, cancelled, or superseded into
 a train that derailed). Re-read the task after any non-landed outcome.
 
+### A merge phase stranded before enqueue (`merge_phase_stranded`, task 4589)
+
+A workflow in the merge phase can stall before it ever enqueues a merge
+request. Its task stays `in-progress`, its heartbeat stays fresh (the claimant
+lease beats from one per-process loop), and the merge lane holds nothing for
+it, so every liveness sweep calls it healthy. The specimen, task 4471, sat
+three hours in that window with no event.
+
+**The signal.** The scheduler keeps an in-memory stamp per task for the
+pre-enqueue window. The workflow writes it at merge entry and again at the top
+of each merge attempt. It is cleared when the merge request is durably
+enqueued, and when the workflow slot exits. The self-redeploy coordinator reads
+the same stamp for its merge-phase grace.
+
+**What holds a task.** A stamp past the threshold is recovered only if
+**none** of these holds the task:
+
+- no live workflow slot holds it (the stamp outlived its slot);
+- a merge request or a train in the merge lane holds it;
+- an open escalation pins it, such as an in-slot steward wait's L0.
+
+**When the age starts.** The age starts no earlier than the last resume from a
+fleet-wide usage pause. It also starts no earlier than the task's latest
+escalation resolution, so a steward wait that has just ended, whose workflow
+has not yet re-stamped, is not read as a strand. While `UsageGate.is_paused`
+holds, the sweep does nothing.
+
+**When it runs.** As the last step of every stranded-reconcile pass
+(`stranded_reconcile_interval_secs`, default 900s), so a strand is recovered
+within about threshold plus one interval.
+
+**What recovery does.** Each task is judged at its own turn. One read of its
+escalation history, archive included, counts its strands. The record is filed
+before anything is done, and a failed read or filing means no action.
+
+- **First strand** → an `info` L0 (`close_only`) receipt from
+  `harness-merge-phase-strand`, then the task is re-pended and its workflow
+  cancelled (soft, then hard), as an escalation `restart` would.
+- **Repeat strand** (any earlier record from `harness-merge-phase-strand`) →
+  a `blocking` L1 (`investigate_merge_phase_strand`), then the task is parked
+  `blocked`. The L1 pins it, so it waits for you. Find where the merge phase
+  hung (the task's runs.db events and the orchestrator log around the stamp
+  age the record gives), fix the cause, settle the task's status by hand,
+  then close the escalation.
+
+**Knobs.** Both are green-tier, so a reload applies them from the next pass:
+
+| knob | default | meaning |
+|---|---|---|
+| `merge_phase_strand.enabled` | `true` | kill switch |
+| `merge_phase_strand.threshold_secs` | 1800 | seconds a live workflow may hold the stamp |
+
+To hold one task by hand, keep a `blocking` escalation open on it: an open
+pinning escalation always holds it.
+
+**The threshold's basis.** Measured 2026-12-10 from `phase_enter merge` to
+the first `merge_queued` or `merge_coalesced` of the same run and task: DF
+runs.db since 2026-11-20, n=872, p99 212s, max 349s; reify runs.db since
+2026-11-20, n=479, p99 198s, max 364s. No window exceeded 600s. 1800s is
+about 5x the worst of the 1351 samples.
+
+**Relation to progress-age.** The progress-age detector (§"A workflow that
+makes no progress") sees the same quadrant, but for the merge phase it waits
+`progress_age.queue_wait_threshold_secs` (72h), shared with post-enqueue queue
+waits, and only escalates. This sweep is the pre-enqueue-specific edge, and the
+only one that recovers.
+
 ### Bringing up or checking a verify host (roster file, task 11733)
 
 The roster file, the contract and both scripts are described in SETUP.md §12;
