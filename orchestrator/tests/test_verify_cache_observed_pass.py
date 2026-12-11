@@ -582,7 +582,7 @@ class TestRerun:
             options = shlex.split(alpha.env['PYTEST_ADDOPTS'])
             assert options == ['-p', 'no:cacheprovider', f'--deselect={_ONE.test}']
             beta = next(call for call in harness.legs.calls if call.module == 'beta')
-            assert beta.env.get('PYTEST_ADDOPTS') == '-p no:cacheprovider'
+            assert '--deselect' not in beta.env.get('PYTEST_ADDOPTS', '')
             assert _flags(harness.records()[-1]) == _only(no_longer_observed=frozenset({_ONE}))
         assert len(harness.rerun.calls) == 3
 

@@ -9,19 +9,26 @@ left no usable record. It never reports a red test to the lane: it only collects
 from __future__ import annotations
 
 import asyncio
+import os
+import shlex
 import subprocess
-from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from pathlib import Path
 from typing import Protocol
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
+from orchestrator.verify_cache.audit_nodes import PytestNode
 from orchestrator.verify_cache.audit_run import (
+    AuditSelection,
     ModuleRun,
     audit_modules,
     module_env_overlay,
     module_timeout,
+    run_selected_modules,
+    select_runs,
     unlinked,
 )
 from orchestrator.verify_cache.observation_store import (
@@ -67,6 +74,12 @@ EXIT_ALLOWANCE_SECS = 300.0
 RERUN_RESERVE_SECS = 1500.0
 
 PASS_MARGIN_SECS = EXIT_ALLOWANCE_SECS + RERUN_RESERVE_SECS
+
+#: How many newest observed passes in a row must flag a test as failing only under observation
+#: before later passes leave it out of their observed legs.
+NO_LONGER_OBSERVED_AFTER = 3
+
+_ADDOPTS_ENV = 'PYTEST_ADDOPTS'
 
 Shim = ShimBuilt | ShimNotBuilt
 
@@ -184,13 +197,78 @@ def pass_order(modules: Sequence[ModuleConfig], previous: PassRecord | None) -> 
     return (*(mc for mc in modules if mc.prefix in behind), *(mc for mc in modules if mc.prefix not in behind))
 
 
-def observed_env(config: OrchestratorConfig, mc: ModuleConfig, observations: Path, shim: Shim) -> dict[str, str]:
+def no_longer_observed(observed: Sequence[PassRecord]) -> frozenset[TestRef]:
+    """The tests the next pass leaves out of its observed legs: those the newest of the *observed* records
+    left out, and those each of its NO_LONGER_OBSERVED_AFTER newest flagged as failing only under observation."""
+    newest = [record.observation for record in observed[-NO_LONGER_OBSERVED_AFTER:] if record.observation is not None]
+    if not newest:
+        return frozenset()
+    carried = newest[-1].no_longer_observed
+    if len(newest) < NO_LONGER_OBSERVED_AFTER:
+        return carried
+    return carried | frozenset.intersection(*(observation.failed_only_observed for observation in newest))
+
+
+def observed_env(
+    config: OrchestratorConfig, mc: ModuleConfig, observations: Path, shim: Shim, deselected: Collection[str] = (),
+) -> dict[str, str]:
     """What *mc*'s observed leg gets on top of the gate's environment: the audit's overlay, the observer
-    on and writing into *observations*, and the child-trace shim when one was built."""
+    on and writing into *observations*, the child-trace shim when one was built, and pytest told to
+    deselect each of *deselected* after whatever options the overlay or this process already give it."""
     env = {**module_env_overlay(config, mc), OBSERVE_ENV: '1', OBSERVE_DIR_ENV: str(observations)}
     if isinstance(shim, ShimBuilt):
         env[TRACER_SHIM_ENV] = str(shim.path)
+    if deselected:
+        given = env.get(_ADDOPTS_ENV, os.environ.get(_ADDOPTS_ENV, ''))
+        ours = (shlex.quote(f'--deselect={test}') for test in sorted(deselected))
+        env[_ADDOPTS_ENV] = ' '.join(part for part in (given, *ours) if part)
     return env
+
+
+class _Rerun(StrEnum):
+    """What an unobserved re-run of a test that failed under observation found."""
+
+    ONLY_OBSERVED = 'only_observed'
+    UNOBSERVED_TOO = 'unobserved_too'
+    NO_VERDICT = 'no_verdict'
+
+
+def _rerun_verdict(ref: TestRef, result: RerunResult) -> _Rerun:
+    """It passed when its module's re-run session completed and did not name it."""
+    if ref in result.unrunnable:
+        return _Rerun.NO_VERDICT
+    session = next((run for run in result.runs if run.module == ref.module), None)
+    if session is None or not session.completed:
+        return _Rerun.NO_VERDICT
+    named = {failure.node_id for failure in session.failures}
+    return _Rerun.UNOBSERVED_TOO if ref.test in named else _Rerun.ONLY_OBSERVED
+
+
+@dataclass(frozen=True)
+class RerunSelection:
+    """An unobserved re-run's narrowed modules, each bounded by the re-run's limit, and the refs it cannot run."""
+
+    selection: AuditSelection
+    unrunnable: tuple[TestRef, ...]
+
+
+def rerun_selection(tree: Path, config: OrchestratorConfig, refs: Sequence[TestRef], limit: float) -> RerunSelection:
+    """*refs* as the audit's narrowed re-run form (audit_run.select_runs), each module's session limited to *limit*."""
+    asked = {str(PytestNode(ref.module, ref.test)): ref for ref in refs}
+    selection = select_runs(tree, config, list(asked))
+    bounded = tuple(replace(mc, verify_command_timeout_secs=limit) for mc in selection.modules)
+    return RerunSelection(replace(selection, modules=bounded), tuple(asked[item.node] for item in selection.unrunnable))
+
+
+async def rerun_unobserved(
+    tree: Path, config: OrchestratorConfig, refs: Sequence[TestRef], limit: float, log_dir: Path,
+) -> RerunResult:
+    """Re-run *refs* on *tree* unobserved and serially, as the lane's narrowed confirm runs them."""
+    if not refs:
+        return RerunResult((), ())
+    chosen = rerun_selection(tree, config, refs, limit)
+    runs = await run_selected_modules(tree, config, chosen.selection, log_dir)
+    return RerunResult(tuple(runs), chosen.unrunnable)
 
 
 @dataclass(frozen=True)
@@ -238,12 +316,19 @@ async def _observe(inputs: ObservedPassInputs, seams: ObservedPassSeams, started
     run_dir = _start_pass(store, started_at)
     shim = await asyncio.to_thread(seams.build_shim, run_dir / 'shim')
     observed = [record for record in records if record.observed is Observed.YES]
-    context = _PassContext(inputs, seams, run_dir, shim, Budget.of(inputs.config, started_at))
+    deselected = no_longer_observed(observed)
+    context = _PassContext(inputs, seams, run_dir, shim, Budget.of(inputs.config, started_at), deselected)
     modules = pass_order(audit_modules(inputs.config), observed[-1] if observed else None)
     first = await _run_observed(context, PassRun.FIRST, modules)
+    reruns = await _rerun_failures(context, first.runs)
     observation = PassObservation(
-        shim=shim, not_run=first.not_run, left_observations=first.left_observations, failed_only_observed=frozenset(),
-        failed_unobserved_too=frozenset(), rerun_without_verdict=frozenset(), no_longer_observed=frozenset(),
+        shim=shim,
+        not_run=first.not_run,
+        left_observations=first.left_observations,
+        failed_only_observed=reruns.flagged(_Rerun.ONLY_OBSERVED),
+        failed_unobserved_too=reruns.flagged(_Rerun.UNOBSERVED_TOO),
+        rerun_without_verdict=reruns.flagged(_Rerun.NO_VERDICT),
+        no_longer_observed=deselected,
         second=None,
     )
     record = _write_record(store, run_dir, seams, started_at, first.passes, observation)
@@ -290,10 +375,14 @@ class _PassContext:
     run_dir: Path
     shim: Shim
     budget: Budget
+    deselected: frozenset[TestRef]
 
     @property
     def config(self) -> OrchestratorConfig:
         return self.inputs.config
+
+    def deselected_in(self, module: str) -> frozenset[str]:
+        return frozenset(ref.test for ref in self.deselected if ref.module == module)
 
 
 async def _run_observed(context: _PassContext, run: PassRun, modules: Sequence[ModuleConfig]) -> _RunOutcome:
@@ -313,7 +402,7 @@ async def _run_observed(context: _PassContext, run: PassRun, modules: Sequence[M
             not_run.append(ModuleNotRun(mc.prefix, NotRunReason.BUDGET))
             continue
         observations = _made(observation_dir(context.run_dir, run, mc.prefix))
-        env = observed_env(context.config, mc, observations, context.shim)
+        env = observed_env(context.config, mc, observations, context.shim, context.deselected_in(mc.prefix))
         module_run = await context.seams.run_leg(mc, env, limit, log_dir)
         runs.append(module_run)
         if _holds_a_file(observations):
@@ -322,6 +411,30 @@ async def _run_observed(context: _PassContext, run: PassRun, modules: Sequence[M
             not_run += [ModuleNotRun(rest.prefix, NotRunReason.STOPPED) for rest in modules[index + 1:]]
             return _RunOutcome(tuple(runs), tuple(not_run), frozenset(left), module_run)
     return _RunOutcome(tuple(runs), tuple(not_run), frozenset(left), None)
+
+
+@dataclass(frozen=True)
+class _Reruns:
+    verdicts: Mapping[TestRef, _Rerun]
+
+    def flagged(self, verdict: _Rerun) -> frozenset[TestRef]:
+        return frozenset(ref for ref, found in self.verdicts.items() if found is verdict)
+
+
+async def _rerun_failures(context: _PassContext, runs: Sequence[ModuleRun]) -> _Reruns:
+    """Each test an observed session named as failing, re-run unobserved per module, whatever ended that
+    session; a module is never re-run whole. A re-run the budget has no time left for reaches no verdict."""
+    modules = {mc.prefix: mc for mc in audit_modules(context.config)}
+    log_dir = context.run_dir / 'logs' / 'rerun'
+    verdicts: dict[TestRef, _Rerun] = {}
+    for run in runs:
+        refs = tuple(dict.fromkeys(TestRef(run.module, failure.node_id) for failure in run.failures))
+        if not refs:
+            continue
+        limit = context.budget.rerun_limit(module_timeout(context.config, modules[run.module]), context.seams.clock())
+        result = await context.seams.rerun(refs, limit, _made(log_dir)) if limit > 0 else RerunResult((), refs)
+        verdicts.update((ref, _rerun_verdict(ref, result)) for ref in refs)
+    return _Reruns(verdicts)
 
 
 def _observer_proven(runs: Sequence[ModuleRun], left: Collection[str]) -> bool:
