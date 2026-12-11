@@ -18,15 +18,17 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
+from _main_probe_doubles import script_bare_main
 from _merge_lane_fakes import FakeVerifier
 from _orch_helpers import make_placeholder_future
+from _recording_event_store import _RecordingEventStore
 from shared.merge_evidence import Check, CheckKind
 from shared.task_metadata import RetryLedger
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.culprit_scan import FailureEvidence
-from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
+from orchestrator.merge_lane.main_health_probe import MAIN_HEALTH_RED_REASON_PREFIX, MainHealthProbeHandles
 from orchestrator.merge_lane.types import (
     MergeBlockCategory,
     MergeOutcome,
@@ -47,6 +49,7 @@ _TEST_FAILURE = VerifyResult(
     passed=False, test_output='FAILED tests/test_x.py::test_y', lint_output='', type_output='',
     summary='pytest failed', cause_hint='AssertionError: 1 != 2', category='test_failure',
 )
+MAIN_SHA = 'a' * 40
 _UNSCOPED_RED = VerifyResult(
     passed=False, test_output='', lint_output='', type_output='error: bad type', summary='shared',
     category=UNSCOPED_TYPECHECK_FAILED_CATEGORY,
@@ -70,17 +73,24 @@ class _Scene:
         self.verifier = FakeVerifier()
         self.dry_runs = DryRunInvestigationHandles(scheduler=object())
         self.probes = MainHealthProbeHandles()
+        self.events = _RecordingEventStore()
 
     def context(self, *, own_members: int, deferred: bool = True) -> RedVerifyContext:
         return RedVerifyContext(
             git_ops=self.git_ops, req=self.req, verifier=self.verifier, timeouts={}, max_timeouts=3,
-            event_store=None, escalation_queue=None, dry_run_handles=self.dry_runs,
+            event_store=self.events, escalation_queue=None, dry_run_handles=self.dry_runs,
             main_health_probe_handles=self.probes if deferred else None,
             merge_base_sha=None, main_sha=None, origin_is_local=True, own_members=own_members,
         )
 
     def spawned(self) -> set[asyncio.Task]:
         return self.dry_runs.background_tasks | self.probes.background_tasks
+
+    def main_health_red_rows(self) -> list[dict]:
+        return [
+            row for event_type, row in self.events.events
+            if event_type == 'merge_attempt' and row['data'].get('outcome') == 'main_health_red'
+        ]
 
 
 @pytest_asyncio.fixture
@@ -122,14 +132,24 @@ class TestARedBatchOwnerInvestigatesNothing:
         assert out.block_category is MergeBlockCategory.POST_MERGE_VERIFY
         assert len(scene.verifier.investigations) == investigations
 
-    @pytest.mark.parametrize(('own_members', 'probed'), [(2, False), (1, True)], ids=['batch', 'single'])
-    async def test_the_synchronous_probe_runs_only_for_a_single(
-        self, scene: _Scene, own_members: int, probed: bool,
-    ) -> None:
-        out = await red_verify_outcome(_TEST_FAILURE, scene.context(own_members=own_members, deferred=False))
+    async def test_the_synchronous_probe_classifies_a_red_single(self, scene: _Scene) -> None:
+        scene.git_ops.get_main_sha.return_value = MAIN_SHA
+        script_bare_main(_TEST_FAILURE, fails=True, main_sha=MAIN_SHA)
 
-        assert out.status == 'blocked'
-        assert scene.git_ops.get_main_sha.await_count > 0 if probed else scene.git_ops.get_main_sha.await_count == 0
+        out = await red_verify_outcome(_TEST_FAILURE, scene.context(own_members=1, deferred=False))
+
+        assert out.reason.startswith(MAIN_HEALTH_RED_REASON_PREFIX)
+        assert [row['task_id'] for row in scene.main_health_red_rows()] == ['77']
+
+    async def test_the_synchronous_probe_never_runs_for_a_batch_owner(self, scene: _Scene) -> None:
+        scene.git_ops.get_main_sha.return_value = MAIN_SHA
+        script_bare_main(_TEST_FAILURE, fails=True, main_sha=MAIN_SHA)
+
+        out = await red_verify_outcome(_TEST_FAILURE, scene.context(own_members=2, deferred=False))
+
+        assert not out.reason.startswith(MAIN_HEALTH_RED_REASON_PREFIX)
+        assert out.block_category is MergeBlockCategory.POST_MERGE_VERIFY
+        assert scene.main_health_red_rows() == []
 
 
 _CHECK = Check(kind=CheckKind.TEST, module=None, test_id='tests/test_x.py::test_y')
