@@ -17,7 +17,7 @@ import pytest
 import pytest_asyncio
 from _culprit_scan_repo import init_scan_repo, probe_id, scan_worktrees, write_project_config
 from _merge_lane_fakes import FakeClock, RecordingEscalations, TreeAnswer, TreeScanRunner
-from _orch_helpers import make_placeholder_future
+from _orch_helpers import make_placeholder_future, wait_responsive
 from shared.merge_evidence import (
     Check,
     CheckKind,
@@ -154,7 +154,7 @@ class Scene:
             while self.wakes < times:
                 self.woken.clear()
                 await self.woken.wait()
-        await asyncio.wait_for(until(), timeout=10)
+        await wait_responsive(until(), label=f'the scan queue to wake the merger {times} times')
 
     async def scanned(self, verdict: EntryVerdict) -> None:
         """Note *verdict*, which must begin a scan, and wait for the scan to be applied or abandoned."""
@@ -403,7 +403,7 @@ class TestTheQueue:
         scene = make_scene({'tip': {T: FAIL}, 'B2': {T: FAIL}, 'C2': {T: FAIL}}, scan_queue_max=1)
         scene.runner.hold = asyncio.Event()
         scene.queue.note_verdict(entry_verdict(observation_id='obs1'))
-        await asyncio.wait_for(scene.runner.entered.wait(), timeout=10)
+        await wait_responsive(scene.runner.entered.wait(), label='the scan runner to enter its first scan')
 
         scene.queue.note_verdict(entry_verdict(('C1', 'C2'), observation_id='obs2'))
         scene.queue.note_verdict(entry_verdict(('D1', 'D2'), observation_id='obs3'))
@@ -417,7 +417,7 @@ class TestTheQueue:
         scene = make_scene({'tip': {T: FAIL}, 'B2': {T: FAIL}, 'C2': {T: FAIL}})
         scene.runner.hold = asyncio.Event()
         scene.queue.note_verdict(entry_verdict(observation_id='obs1'))
-        await asyncio.wait_for(scene.runner.entered.wait(), timeout=10)
+        await wait_responsive(scene.runner.entered.wait(), label='the scan runner to enter its first scan')
         scene.queue.note_verdict(entry_verdict(('C1', 'C2'), observation_id='obs2'))
 
         scene.runner.hold.set()
@@ -455,7 +455,7 @@ class TestTheMainHealthProbe:
 
 
 async def _entered(scene: Scene) -> asyncio.Task[Any]:
-    await asyncio.wait_for(scene.runner.entered.wait(), timeout=10)
+    await wait_responsive(scene.runner.entered.wait(), label='the scan runner to enter its first scan')
     assert scene.runner.running is not None
     return scene.runner.running
 

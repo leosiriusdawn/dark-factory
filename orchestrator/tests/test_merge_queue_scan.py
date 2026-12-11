@@ -58,7 +58,6 @@ from orchestrator.merge_lane.types import MergeBlockCategory
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _BATCH = ('S', 'B1', 'B2', 'B3')
-_SETTLE_SECS = 0.5
 
 
 async def _requests(scene: RestartScene, *names: str) -> dict[str, MergeRequest]:
@@ -151,17 +150,22 @@ class TestMembersWaitInScan:
                 lambda: all(_in_scan(run.lane).get(name) for name in _BATCH),
                 label='every member shown in scan', unresolved=reqs.values(),
             )
-            await asyncio.sleep(_SETTLE_SECS)
+            later = await task_request(scene, 'X')
+            run.put(later)
+            later_status = (await run.run.outcome(later)).status
             in_scan = _in_scan(run.lane)
             reservations = run.lane.snapshot()['chain_reservations']
-            calls_while_held = len(verifier.calls)
+            trees_while_held = _verified_trees(verifier)
             resolved_while_held = [name for name, request in reqs.items() if request.result.done()]
             runner.hold.set()
             statuses = await _statuses(run, reqs)
 
         assert {name: in_scan.get(name) for name in _BATCH} == dict.fromkeys(_BATCH, True)
+        assert later_status == 'done'
         assert reservations == []
-        assert calls_while_held == 1
+        assert len(trees_while_held) == 2
+        assert 'X.txt' in trees_while_held[1]
+        assert not trees_while_held[1] & {f'{name}.txt' for name in _BATCH}
         assert resolved_while_held == []
         assert statuses == {'S': 'done', 'B1': 'done', 'B2': 'blocked', 'B3': 'done'}
 
