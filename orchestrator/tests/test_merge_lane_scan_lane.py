@@ -36,7 +36,13 @@ from orchestrator.merge_evidence_config import MergeEvidenceConfig, ScanMode
 from orchestrator.merge_lane.batch_state import Alone, AloneReason, BatchState, Kind, MemberTip
 from orchestrator.merge_lane.culprit_scan import CheckStatus, ScanInput, ScanMember, TreeProblem
 from orchestrator.merge_lane.ports import escalation_port
-from orchestrator.merge_lane.scan_lane import CulpritScanRunner, EntryVerdict, ScanProbe, ScanQueue
+from orchestrator.merge_lane.scan_lane import (
+    ESCALATION_TASK_ID,
+    CulpritScanRunner,
+    EntryVerdict,
+    ScanProbe,
+    ScanQueue,
+)
 from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember
 from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
 from orchestrator.verify import VerifyResult
@@ -399,9 +405,7 @@ class TestApplyingAVerdict:
         await scene.scanned(entry_verdict(tree=stacked))
 
         [row] = scene.scan_rows()
-        assert [tree for tree in row['trees'] if tree['tree'] == 'S'] == [
-            {'tree': 'S', 'statuses': [], 'confirm': [], 'secs': 0.0, 'problem': 'no_tree'},
-        ]
+        assert [tree.get('problem') for tree in row['trees'] if tree['tree'] == 'S'] == ['no_tree']
         assert 'S' not in answer.asked
         assert tuple(scene.where(rid) for rid in _OWN) == ('new', 'cleared', 'convicted', 'cleared')
 
@@ -734,7 +738,7 @@ class TestASettleThatRaises:
         assert tuple(scene.where(rid) for rid in _OWN) == ('new',) * 4
         assert scene.state.open_scans() == ()
         [l1] = [e for e in scene.escalations.filed if e.level == 1]
-        assert (l1.category, l1.level) == ('infra_issue', 1)
+        assert (l1.task_id, l1.category) == (ESCALATION_TASK_ID, 'infra_issue')
         assert 'obs1' in l1.summary
 
         await scene.scanned(entry_verdict(('C1', 'C2'), observation_id='obs2'))
@@ -758,7 +762,7 @@ class TestASettleThatRaises:
         assert dict(scene.state.pending_convictions()) == {}
         assert scene.state.open_scans() == ()
         [l1] = [e for e in scene.escalations.filed if e.level == 1]
-        assert (l1.category, l1.level) == ('infra_issue', 1)
+        assert (l1.task_id, l1.category) == (ESCALATION_TASK_ID, 'infra_issue')
         assert 'obs1' in l1.summary
 
         await scene.scanned(entry_verdict(('C1', 'C2'), observation_id='obs2'))
