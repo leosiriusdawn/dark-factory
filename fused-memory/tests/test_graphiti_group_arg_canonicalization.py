@@ -28,8 +28,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fm_helpers import extract_params
-from _width_guards import empty_registry_guard
 from _graph_access_fake import FakeGraphAccess
+from _width_guards import empty_registry_guard
 
 from fused_memory.backends.graphiti_client import GraphitiBackend
 from fused_memory.utils.validation import PathShapedProjectIdError
