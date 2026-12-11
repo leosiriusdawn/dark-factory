@@ -18,6 +18,7 @@ from shared.project_layout import USAGE_ACCOUNTS_FILE_ENV, USAGE_ACCOUNTS_RELPAT
 
 from fused_memory.attempt_budget import AttemptBudgetPolicy
 from fused_memory.config.checkout_anchor import anchor_at_checkout
+from fused_memory.config.embedder_scope import EmbedderScopeConfig
 from fused_memory.config.overlay import (
     OVERLAY_ENV_VAR,
     PROVENANCE_FIELD,
@@ -4340,6 +4341,8 @@ class FusedMemoryConfig(BaseSettings):
     server: ServerConfig = Field(default_factory=ServerConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     embedder: EmbedderConfig = Field(default_factory=EmbedderConfig)
+    # Restart-only: the width guard captures its rules at construction.
+    embedder_scope: EmbedderScopeConfig = Field(default_factory=EmbedderScopeConfig)
     graphiti: GraphitiBackendConfig = Field(default_factory=GraphitiBackendConfig)
     mem0: Mem0BackendConfig = Field(default_factory=Mem0BackendConfig)
     routing: RoutingConfig = Field(default_factory=RoutingConfig)

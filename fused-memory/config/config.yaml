@@ -108,6 +108,25 @@ embedder:
     per_attempt_timeout_seconds: ${EMBEDDER_ATTEMPT_TIMEOUT:8}
     max_attempts: ${EMBEDDER_MAX_ATTEMPTS:3}
 
+# Embedder scope (plans/local-embedder-cutover-prd.md D13). Restart-only.
+embedder_scope:
+  extra_projects: []
+  excluded:
+    - pattern: "evalmem_*"
+      reason: "frozen eval reference"
+    - pattern: "_probe*"
+      reason: "probe graphs"
+    - pattern: "_test_*"
+      reason: "test fixtures"
+    - pattern: "task_curator_test_*"
+      reason: "test pollution"
+    - pattern: "task_dedup_*"
+      reason: "retired task_dedup module, no live writer"
+    - pattern: "test"
+      reason: "ad-hoc test collection"
+    - pattern: "mem0migrations"
+      reason: "mem0 telemetry placeholder, written only while MEM0_TELEMETRY is on (pinned off); gamma1 confirms"
+
 graphiti:
   provider: "falkordb"
   falkordb:
