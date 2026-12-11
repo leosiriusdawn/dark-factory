@@ -6522,6 +6522,7 @@ class SpeculativeMergeWorker:
                 ),
                 note_verdict=lambda members, passed, facts, observation_id: self._batch_state.note_verdict(
                     members, passed=passed, facts=facts, observation_id=observation_id,
+                    scan=None, scanning=False, scan_busy=False,
                 ),
                 send_alone=lambda rid: self._batch_state.verify_alone(
                     [rid], red_set=None, reason=AloneReason.VERIFY_RAISED, scanning=False,

@@ -112,9 +112,10 @@ class ChainPlanning:
     decide_successor_base: Callable[[InflightEntrySlot], None]
     """Decide what the merger held on the slot's entry stacks on."""
     note_tip_result: Callable[[ChainDepthReason | None, int, MergeOutcome | None], None]
-    note_verdict: Callable[[tuple[MemberTip, ...], bool, VerdictFacts | None, str | None], None]
+    note_verdict: Callable[[tuple[MemberTip, ...], bool, VerdictFacts | None, str | None], bool]
     """``(members, passed, facts, observation_id)``: settle a verdict over the
-    dispatch's own members in the batch state, before their reservation ends."""
+    dispatch's own members in the batch state, before their reservation ends;
+    True when it began a culprit scan."""
     send_alone: Callable[[str], None]
     """A raised batch verify's owner verifies alone until it leaves the lane."""
     end_chain_reservation: Callable[[str], None]
