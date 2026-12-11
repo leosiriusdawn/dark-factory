@@ -260,6 +260,47 @@ class TestPagedRoQuery:
         assert read.incomplete_kind == expected_kind
 
 
+class TestPagedRoQueryServerTimeout:
+    @pytest.mark.asyncio
+    async def test_the_census_and_every_page_carry_the_server_timeout(self, make_graph_mock):
+        raw = make_graph_mock([[f'u{i}'] for i in range(7)])
+
+        await paged_ro_query(
+            _budgeted(raw), _PAGE_TEMPLATE, _CENSUS, op='enum', page_size=3,
+            server_timeout_ms=_SERVER_TIMEOUT_MS,
+        )
+
+        calls = raw.ro_query.await_args_list
+        assert len(calls) >= 3
+        assert any('count(' in call.args[0] for call in calls)
+        assert all(call.kwargs == {'timeout': _SERVER_TIMEOUT_MS} for call in calls)
+
+    @pytest.mark.asyncio
+    async def test_without_it_no_timeout_reaches_the_raw_graph(self, make_graph_mock):
+        raw = make_graph_mock([[f'u{i}'] for i in range(7)])
+
+        await paged_ro_query(_budgeted(raw), _PAGE_TEMPLATE, _CENSUS, op='enum', page_size=3)
+
+        calls = raw.ro_query.await_args_list
+        assert len(calls) >= 3
+        assert all(call.kwargs == {} for call in calls)
+
+    @pytest.mark.asyncio
+    async def test_the_read_is_the_same_with_or_without_it(self, make_graph_mock):
+        rows = [[f'u{i}'] for i in range(7)]
+
+        timed = await paged_ro_query(
+            _budgeted(make_graph_mock(rows)), _PAGE_TEMPLATE, _CENSUS, op='enum', page_size=3,
+            server_timeout_ms=_SERVER_TIMEOUT_MS,
+        )
+        untimed = await paged_ro_query(
+            _budgeted(make_graph_mock(rows)), _PAGE_TEMPLATE, _CENSUS, op='enum', page_size=3,
+        )
+
+        assert timed == untimed
+        assert (timed.rows, timed.complete, timed.expected_rows) == (rows, True, 7)
+
+
 class TestOpBoundReader:
     @pytest.mark.asyncio
     async def test_it_reads_through_the_handle_under_its_op(self):
@@ -268,7 +309,7 @@ class TestOpBoundReader:
 
         result = await OpBoundReader(handle, op='x').ro_query('C', {'k': 1})
 
-        handle.ro_query.assert_awaited_once_with('C', {'k': 1}, op='x')
+        handle.ro_query.assert_awaited_once_with('C', {'k': 1}, op='x', server_timeout_ms=None)
         assert result is handle.ro_query.return_value
 
     @pytest.mark.asyncio

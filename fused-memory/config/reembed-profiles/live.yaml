@@ -1,0 +1,9 @@
+# The live fused-memory deployment's re-embed profile (task 6802).
+# δ (task 6805) extends this file with its cutover settings.
+name: live
+config_path: ../config.yaml
+falkordb_uri: redis://localhost:6379
+qdrant_url: http://localhost:6333
+mcp_endpoint: http://127.0.0.1:8002/mcp
+registry:
+  source: live_status
