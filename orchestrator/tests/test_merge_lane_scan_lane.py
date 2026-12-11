@@ -386,6 +386,25 @@ class TestApplyingAVerdict:
         assert tuple(scene.where(rid) for rid in _OWN) == ('cleared', 'cleared', 'alone:scan_fallback', 'cleared')
         assert scene.state.alone_reason('B2') == Alone(reason=AloneReason.SCAN_FALLBACK, red_set='obs1')
 
+    async def test_a_member_with_no_tree_gets_a_no_tree_run_and_is_released(
+        self, make_scene: Callable[..., Scene],
+    ) -> None:
+        built_on = TreeMember('X', 'X', 'mX', 'tX', False)
+        owner_with_no_tip = TreeMember('S', 'S', 'mS', None, True)
+        others = tuple(TreeMember(rid, rid, f'm{rid}', _tip(rid), True) for rid in _OWN[1:])
+        stacked = TestedTree(base_commit='mX', root_commit='root', members=(built_on, owner_with_no_tip, *others))
+        answer = ByTree({'tip': {T: FAIL}, 'B2': {T: FAIL}})
+        scene = make_scene(answer)
+
+        await scene.scanned(entry_verdict(tree=stacked))
+
+        [row] = scene.scan_rows()
+        assert [tree for tree in row['trees'] if tree['tree'] == 'S'] == [
+            {'tree': 'S', 'statuses': [], 'confirm': [], 'secs': 0.0, 'problem': 'no_tree'},
+        ]
+        assert 'S' not in answer.asked
+        assert tuple(scene.where(rid) for rid in _OWN) == ('new', 'cleared', 'convicted', 'cleared')
+
 
 class TestTheMergeScanRow:
 
