@@ -43,7 +43,7 @@ from orchestrator.evals.steward_shadow import (
     steward_shadow_invocation,
 )
 from orchestrator.fm_retry import FM_NULL_SENTINEL_URL
-from orchestrator.mcp.escalation_recorder import read_recorded_calls
+from orchestrator.mcp.escalation_recorder import RecorderNeverServed, read_recorded_calls
 from orchestrator.shadow_eval import RunEnd
 from orchestrator.shadow_steward import RecordedCall, load_steward_result, steward_arm_config
 from orchestrator.shadow_types import StewardAction
@@ -432,6 +432,18 @@ class TestRunEnd:
         rig = _Rig(tmp_path)
         outcome = await rig.run(rig.request())
         assert outcome.end is RunEnd.COMPLETED
+
+    async def test_a_cell_whose_recorder_never_served_fails_instead_of_measuring_a_give_up(
+        self, tmp_path: Path,
+    ):
+        rig = _Rig(tmp_path, agent=FakeStewardAgent(recorder_serves=False))
+        request = rig.request()
+
+        with pytest.raises(RecorderNeverServed):
+            await rig.run(request)
+
+        assert not (rig.results_dir / f'steward-{request.cell.cell_id}.json').exists()
+        assert rig.verify.calls == []
 
 
 @pytest.mark.parametrize('arm', ['resume', 'fresh_per_l0'])

@@ -6,7 +6,8 @@ Imported by bare module name (``from _steward_shadow_doubles import ...``);
 - ``FakeStewardAgent`` stands in for the agent subprocess: it records the
   kwargs it is invoked with and makes the escalation-tool calls it is scripted
   to make through the recorder's own writer, at the record path the recorder
-  entry in its kwargs names.
+  entry in its kwargs names. It also marks that recorder served, unless told
+  its recorder never came up.
 - ``FakeBriefing`` stands in for production's ``BriefingAssembler`` steward
   builders and records which builder ran with what.
 - ``FakeWorkspace`` stands in for the eval worktree operations of the steward
@@ -30,7 +31,7 @@ from shared.cli_invoke import AgentResult
 from orchestrator.agents.steward_digest import HandledL0
 from orchestrator.config import OrchestratorConfig
 from orchestrator.evals.steward_shadow import StewardL0Outcome, StewardL0Run
-from orchestrator.mcp.escalation_recorder import SERVER_NAME, record_call
+from orchestrator.mcp.escalation_recorder import SERVER_NAME, mark_served, record_call
 from orchestrator.run_store import ShadowCell
 from orchestrator.shadow_eval import RunEnd
 from orchestrator.shadow_steward import StewardCellResult
@@ -174,8 +175,10 @@ class FakeStewardAgent:
 
     Each invocation pops the next entry of ``replies``, when there is one; an
     entry is either an ``AgentResult``, a callable building one from the
-    kwargs, or an exception to raise. Before replying it records ``calls`` to
-    the recorder file its kwargs name. ``started`` is set on every invocation;
+    kwargs, or an exception to raise. Before replying it marks the recorder its
+    kwargs name served and, on a successful reply, records ``calls`` to it.
+    With ``recorder_serves`` false the recorder never came up: it is neither
+    marked nor written. ``started`` is set on every invocation;
     when ``block`` is set, each invocation waits on it before replying, so a
     test can observe a run in flight.
     """
@@ -186,6 +189,7 @@ class FakeStewardAgent:
     invocations: list[dict[str, Any]] = field(default_factory=list)
     block: asyncio.Event | None = None
     started: asyncio.Event = field(default_factory=asyncio.Event)
+    recorder_serves: bool = True
 
     async def __call__(self, **kwargs: Any) -> AgentResult:
         self.invocations.append(kwargs)
@@ -196,8 +200,11 @@ class FakeStewardAgent:
         if isinstance(scripted, BaseException):
             raise scripted
         reply: AgentResult = scripted if isinstance(scripted, AgentResult) else scripted(kwargs)
+        record_to, _snapshot = recorder_paths_of(kwargs)
+        if not self.recorder_serves:
+            return reply
+        mark_served(record_to)
         if reply.success:
-            record_to, _snapshot = recorder_paths_of(kwargs)
             for tool, arguments in self.calls:
                 record_call(record_to, tool, arguments)
         return reply

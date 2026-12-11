@@ -46,8 +46,9 @@ from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.steward_shadow import run_steward_l0
 from orchestrator.evals.steward_shadow_runner import StewardShadowRunner
 from orchestrator.event_store import EventType
+from orchestrator.mcp.escalation_recorder import RecorderNeverServed
 from orchestrator.run_store import ShadowCell, ShadowCellQuery
-from orchestrator.shadow_eval import StewardShapeDeps
+from orchestrator.shadow_eval import StewardShapeDeps, runner_raised_reason
 from orchestrator.shadow_steward import load_steward_result, steward_arm_config
 from orchestrator.shadow_types import (
     ReferenceKind,
@@ -321,6 +322,21 @@ class TestRecordingStub:
         record = rig.queue.get(l0.id)
         assert record is not None and record.status == 'pending'
         assert rig.queue_files() == before
+
+
+class TestRecorderFailure:
+    async def test_a_cell_whose_recorder_never_served_fails_rather_than_awaiting_a_reference(
+        self, rig,
+    ):
+        rig.agent.recorder_serves = False
+        l0 = rig.file_l0()
+
+        await rig.handle(l0)
+
+        cell = rig.cell_of(l0)
+        assert cell.state is _S.FAILED
+        assert cell.reason == runner_raised_reason(RecorderNeverServed('x'))
+        assert cell.result_path is None
 
 
 class TestSettle:
