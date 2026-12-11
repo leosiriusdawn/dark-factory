@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import operator
 import shutil
 from dataclasses import replace
 from pathlib import Path
@@ -156,10 +157,53 @@ class TestNotifyL0:
         await _Agent(queue, sink).handle(steward, l0)
         l0.summary = 'mutated afterwards'
         steward.task['title'] = 'mutated afterwards'
+        briefed = steward.briefing.build_steward_initial_prompt.await_args.kwargs
+        briefed['pending_escalations'][0]['summary'] = 'mutated afterwards'
 
         [reported] = sink.l0s
         assert reported.escalation == before
         assert reported.task['title'] == 'Test Task'
+        assert [dict(r) for r in reported.pending_escalations] == [before]
+        for record in reported.pending_escalations:
+            pytest.raises(TypeError, operator.setitem, record, 'summary', 'mutated')
+
+    async def test_the_reported_pending_list_is_the_one_productions_briefing_reads(
+        self, make_steward, queue, l0,
+    ):
+        sibling = _make_escalation(id=queue.make_id('42'), summary='a sibling problem')
+        queue.submit(sibling)
+        sink = _RecordingSink()
+        steward = _build(make_steward, queue, sink, mode='fresh_per_l0')
+
+        await _Agent(queue, sink).handle(steward, l0)
+
+        [reported] = sink.l0s
+        briefed = steward.briefing.build_steward_initial_prompt.await_args.kwargs
+        reported_pending = [dict(r) for r in reported.pending_escalations]
+        assert reported_pending == briefed['pending_escalations']
+        assert {r['id'] for r in reported_pending} == {l0.id, sibling.id}
+
+    async def test_a_continued_session_still_reports_the_pending_list(
+        self, make_steward, queue,
+    ):
+        first, second, third = (_make_escalation(id=queue.make_id('42')) for _ in range(3))
+        for escalation in (first, second, third):
+            queue.submit(escalation)
+        sink = _RecordingSink()
+        steward = _build(make_steward, queue, sink, mode='resume')
+        agent = _Agent(queue, sink)
+
+        await agent.handle(steward, first)
+        await agent.handle(steward, second)
+
+        steward.briefing.build_steward_continuation_prompt.assert_awaited_once()
+        assert (
+            steward.briefing.build_steward_continuation_prompt.await_args.kwargs['escalation']['id']
+            == second.id
+        )
+        reported = sink.l0s[1]
+        assert reported.escalation_id == second.id
+        assert {r['id'] for r in reported.pending_escalations} == {second.id, third.id}
 
     async def test_the_production_mode_is_read_at_each_handling(self, make_steward, queue):
         first = _make_escalation(id=queue.make_id('42'))
