@@ -66,6 +66,20 @@ def _schema(db_path: Path) -> tuple[int, list[tuple[str, str, int]], list[list[s
     return version, columns, indexes
 
 
+def _landings_schema(db_path: Path) -> tuple[list[tuple[str, str, int]], list[str]]:
+    """task_landings columns as (name, type, notnull), and its primary-key columns in key order."""
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        info = list(conn.execute('PRAGMA table_info(task_landings)'))
+    columns = [(name, declared, notnull) for _cid, name, declared, notnull, _default, _pk in info]
+    key = [name for _cid, name, _type, _notnull, _default, pk in sorted(info, key=lambda c: c[5]) if pk]
+    return columns, key
+
+
+def _landing_rows(db_path: Path) -> set[tuple[int, str, str]]:
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        return set(conn.execute('SELECT task_id, commit_sha, landed_at FROM task_landings'))
+
+
 def _landed_rows(db_path: Path) -> set[tuple[int, str, str, str]]:
     with contextlib.closing(sqlite3.connect(db_path)) as conn:
         return set(conn.execute('SELECT task_id, path, commit_sha, landed_at FROM task_landed_files'))
@@ -77,6 +91,11 @@ EXPECTED_COLUMNS = [
     ('commit_sha', 'TEXT', 1),
     ('landed_at', 'TEXT', 1),
 ]
+
+EXPECTED_LANDINGS_SCHEMA = (
+    [('task_id', 'INTEGER', 1), ('commit_sha', 'TEXT', 1), ('landed_at', 'TEXT', 1)],
+    ['task_id', 'commit_sha'],
+)
 
 
 def _query(paths: list[str], *, since: str | None = None) -> LandedFilesQuery:
@@ -102,6 +121,7 @@ class TestSchemaLadder:
         assert version == 8
         assert columns == EXPECTED_COLUMNS
         assert ['path', 'landed_at'] in indexes
+        assert _landings_schema(tasks_db(_root(tmp_path))) == EXPECTED_LANDINGS_SCHEMA
 
     @pytest.mark.asyncio
     async def test_a_v7_store_opens_to_v8_with_its_rows_intact(self, tmp_path):
@@ -114,6 +134,7 @@ class TestSchemaLadder:
         assert [task['id'] for task in tasks['tasks']] == ['1']
         version, columns, _ = _schema(db_path)
         assert (version, columns) == (8, EXPECTED_COLUMNS)
+        assert _landings_schema(db_path) == EXPECTED_LANDINGS_SCHEMA
 
     @pytest.mark.asyncio
     async def test_a_store_held_at_v3_gains_the_table_unstamped(self, tmp_path):
@@ -128,6 +149,7 @@ class TestSchemaLadder:
 
         version, columns, _ = _schema(db_path)
         assert (version, columns) == (3, EXPECTED_COLUMNS)
+        assert _landings_schema(db_path) == EXPECTED_LANDINGS_SCHEMA
         assert written == 1
         assert [task['task_id'] for task in reply['tasks']] == ['1']
 
@@ -139,7 +161,7 @@ class TestIndexReadsAndWrites:
         async with _backend(tmp_path) as backend:
             await backend.add_task(project_root=root, title='open')
             reply = await backend.find_tasks_by_landed_files(root, _query(['a.py']))
-            unindexed = await backend.merged_tasks_without_landed_files(root)
+            unindexed = await backend.unindexed_merged_completions(root)
 
         assert reply == EMPTY_REPLY
         assert unindexed == []
@@ -163,7 +185,7 @@ class TestIndexReadsAndWrites:
             write_task_out_of_band(root, malformed, status='done', metadata='{not json')
 
             reply = await backend.find_tasks_by_landed_files(root, _query(['a.py']))
-            unindexed = await backend.merged_tasks_without_landed_files(root)
+            unindexed = await backend.unindexed_merged_completions(root)
 
         assert reply['unindexed_merged_tasks'] == 1
         assert unindexed == [MergedCompletion(task_id=merged, commit=SHA)]
@@ -179,7 +201,7 @@ class TestIndexReadsAndWrites:
             first = await backend.record_landed_files(root, landing)
             again = await backend.record_landed_files(root, landing)
             reply = await backend.find_tasks_by_landed_files(root, _query(['b.py', 'z.py']))
-            unindexed = await backend.merged_tasks_without_landed_files(root)
+            unindexed = await backend.unindexed_merged_completions(root)
 
         assert (first, again) == (2, 0)
         assert unindexed == []
@@ -226,4 +248,60 @@ class TestIndexReadsAndWrites:
         [entry] = reply['tasks']
         assert (entry['commit'], entry['landed_at']) == (SHA_LATER, LANDED_LATER)
         assert entry['score'] == pytest.approx(1.0)
+        assert reply['indexed_through'] == LANDED_LATER
+
+    @pytest.mark.asyncio
+    async def test_an_empty_landing_is_a_recorded_landing(self, tmp_path):
+        root = _root(tmp_path)
+        async with _backend(tmp_path) as backend:
+            task_id = await _merged_task(backend, root, 'already on main')
+            landing = Landing(task_id=task_id, commit_sha=SHA, landed_at=LANDED_AT, paths=())
+            written = await backend.record_landed_files(root, landing)
+            again = await backend.record_landed_files(root, landing)
+            unindexed = await backend.unindexed_merged_completions(root)
+            reply = await backend.find_tasks_by_landed_files(root, _query(['a.py']))
+
+        assert (written, again) == (0, 0)
+        assert unindexed == []
+        assert reply['unindexed_merged_tasks'] == 0
+        assert reply['indexed_through'] == LANDED_AT
+        assert reply['tasks'] == []
+        assert _landed_rows(tasks_db(root)) == set()
+        assert _landing_rows(tasks_db(root)) == {(task_id, SHA, LANDED_AT)}
+
+    @pytest.mark.asyncio
+    async def test_unindexed_is_keyed_on_the_completions_own_commit(self, tmp_path):
+        root = _root(tmp_path)
+        async with _backend(tmp_path) as backend:
+            task_id = await _merged_task(backend, root, 'merged again', commit=SHA_LATER)
+            await backend.record_landed_files(
+                root, Landing(task_id=task_id, commit_sha=SHA, landed_at=LANDED_AT, paths=('a.py',)),
+            )
+            unindexed_before = await backend.unindexed_merged_completions(root)
+            count_before = (await backend.find_tasks_by_landed_files(root, _query(['a.py'])))[
+                'unindexed_merged_tasks'
+            ]
+            await backend.record_landed_files(
+                root,
+                Landing(task_id=task_id, commit_sha=SHA_LATER, landed_at=LANDED_LATER, paths=('a.py',)),
+            )
+            unindexed_after = await backend.unindexed_merged_completions(root)
+
+        assert unindexed_before == [MergedCompletion(task_id=task_id, commit=SHA_LATER)]
+        assert count_before == 1
+        assert unindexed_after == []
+
+    @pytest.mark.asyncio
+    async def test_indexed_through_is_the_latest_landing_empty_or_not(self, tmp_path):
+        root = _root(tmp_path)
+        async with _backend(tmp_path) as backend:
+            task_id = await _merged_task(backend, root, 'merged twice', commit=SHA_LATER)
+            await backend.record_landed_files(
+                root, Landing(task_id=task_id, commit_sha=SHA, landed_at=LANDED_AT, paths=('a.py',)),
+            )
+            await backend.record_landed_files(
+                root, Landing(task_id=task_id, commit_sha=SHA_LATER, landed_at=LANDED_LATER, paths=()),
+            )
+            reply = await backend.find_tasks_by_landed_files(root, _query(['a.py']))
+
         assert reply['indexed_through'] == LANDED_LATER
