@@ -8,9 +8,12 @@ from pathlib import Path
 
 import pytest
 from _graph_access_fake import FakeGraphAccess
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.backends.graphiti_client import GraphitiBackend
 from fused_memory.embedder.width import ContainerFamily, EmbedderWidthMismatch
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 FUSED_MEMORY_ROOT = Path(__file__).resolve().parent.parent
 SCANNED_TREES = ('src', 'scripts')

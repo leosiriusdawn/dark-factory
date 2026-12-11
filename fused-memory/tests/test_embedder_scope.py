@@ -21,7 +21,7 @@ from fused_memory.embedder.scope import (
     in_scope,
 )
 from fused_memory.embedder.width import ContainerFamily, Store
-from fused_memory.models.scope import configured_known_projects_map
+from fused_memory.models.scope import ORCHESTRATOR_CONFIG_NAME, configured_known_projects_map
 
 ROOTED = 'alpha_proj'
 SECOND_ROOTED = 'test_rooted'
@@ -33,7 +33,7 @@ UNREGISTERED = 'stranger'
 def _project_root(parent: Path, dirname: str, project_id: str) -> Path:
     root = parent / dirname
     root.mkdir()
-    (root / 'dark-factory-orchestrator.yaml').write_text(yaml.safe_dump({'project_id': project_id}))
+    (root / ORCHESTRATOR_CONFIG_NAME).write_text(yaml.safe_dump({'project_id': project_id}))
     return root
 
 

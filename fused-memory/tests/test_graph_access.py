@@ -41,6 +41,8 @@ _T = TypeVar('_T')
 _OUTER_GUARD_S = 5.0
 _READ_S = 0.05
 _WRITE_S = 0.08
+_SERVER_TIMEOUT_MS = 5000
+"""An arbitrary server TIMEOUT whose forwarding is checked; no read here waits on it."""
 
 _PAGE_TEMPLATE = 'MATCH (n:Entity) RETURN n.uuid ORDER BY n.uuid SKIP {skip} LIMIT {limit}'
 _CENSUS = 'MATCH (n:Entity) RETURN count(*)'
@@ -112,14 +114,14 @@ class TestBudgetedGraphForwardsTheRawCallShape:
         raw = MagicMock()
         raw.ro_query = AsyncMock()
 
-        await _budgeted(raw).ro_query('C', {'k': 1}, op='x', server_timeout_ms=5000)
+        await _budgeted(raw).ro_query('C', {'k': 1}, op='x', server_timeout_ms=_SERVER_TIMEOUT_MS)
 
-        raw.ro_query.assert_awaited_once_with('C', {'k': 1}, timeout=5000)
+        raw.ro_query.assert_awaited_once_with('C', {'k': 1}, timeout=_SERVER_TIMEOUT_MS)
 
     @pytest.mark.asyncio
     async def test_a_server_timeout_read_is_still_client_budgeted(self):
         with pytest.raises(TimeoutError) as raised:
-            await _guarded(_budgeted(HangingRawGraph()).ro_query('C', {'k': 1}, op='x', server_timeout_ms=5000))
+            await _guarded(_budgeted(HangingRawGraph()).ro_query('C', {'k': 1}, op='x', server_timeout_ms=_SERVER_TIMEOUT_MS))
 
         assert str(raised.value) == f'Graphiti x timed out after {_READ_S}s'
 
