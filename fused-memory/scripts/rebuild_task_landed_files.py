@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Fill the landed-files index for merged done tasks that have no rows (PRD C5).
+"""Fill the landed-files index for merged done tasks whose landing is not recorded (PRD C5).
 
 The landed-files index (``task_landed_files``, plans/fused-recall-relations-and-routes-prd.md
 C5) is written when a task is closed done with a ``merged`` completion record.
 This script is the one-off backfill for tasks closed before the index existed
 and the repair for a done-time write that failed: it lists the merged done
-tasks of the default tag with no rows and reads each merge's files from git
+tasks of the default tag whose merge has no recorded landing and reads each merge's files from git
 through ``fused_memory/middleware/landed_files_writer.py``, the same code the
 done-time write uses. ζ's timer wrapper runs it with ``--apply`` before each sweep.
 
@@ -14,6 +14,10 @@ its failures are real, but nothing is written. ``--apply`` records the rows.
 A missing or empty task store is refused before any backend is built:
 ``main`` raises ``TargetStoreUnpopulated``
 (``fused_memory/utils/target_store_preflight.py``).
+
+A merge that changed no file against its first parent is listed under
+``empty``, not ``indexed``: with ``--apply`` it is recorded as a landing with no
+path rows, and it is never a failure.
 
 Exit codes: 0 = every landing was readable, 1 = at least one was not (listed
 under ``failures``; it stays unindexed). A refused store is a traceback, so the
@@ -34,7 +38,7 @@ from typing import Any
 
 from shared.git_async import run_git
 
-from fused_memory.backends.landed_files_index import MergedCompletion
+from fused_memory.backends.landed_files_index import Landing, MergedCompletion
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
 from fused_memory.config.schema import TaskmasterConfig
@@ -51,11 +55,11 @@ async def _rebuild_one(
     *,
     apply: bool,
     git_runner: GitProbeRunner,
-) -> tuple[dict[str, Any], int]:
-    """The report entry for one completion and the rows it wrote."""
+) -> tuple[Landing, int]:
+    """One completion's landing and the path rows recording it wrote."""
     landing = await read_landing(project_root, completion.task_id, commit, git_runner=git_runner)
     written = await backend.record_landed_files(project_root, landing) if apply else 0
-    return {'task_id': completion.task_id, 'commit': commit, 'paths': list(landing.paths)}, written
+    return landing, written
 
 
 async def rebuild_landed_files(
@@ -65,9 +69,10 @@ async def rebuild_landed_files(
     apply: bool,
     git_runner: GitProbeRunner,
 ) -> dict[str, Any]:
-    """Read (and with *apply*, record) the landing of every merged done task with no rows."""
+    """Read (and with *apply*, record) the landing of every merged done task whose landing is not recorded."""
     completions = await backend.unindexed_merged_completions(project_root)
     indexed: list[dict[str, Any]] = []
+    empty: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
     rows_written = 0
     for completion in completions:
@@ -78,20 +83,25 @@ async def rebuild_landed_files(
             })
             continue
         try:
-            entry, written = await _rebuild_one(
+            landing, written = await _rebuild_one(
                 backend, project_root, completion, completion.commit,
                 apply=apply, git_runner=git_runner,
             )
         except LandingUnreadable as exc:
             failures.append({'task_id': completion.task_id, 'commit': exc.commit, 'reason': str(exc)})
             continue
-        indexed.append(entry)
+        entry = {'task_id': completion.task_id, 'commit': landing.commit_sha}
+        if landing.paths:
+            indexed.append({**entry, 'paths': list(landing.paths)})
+        else:
+            empty.append(entry)
         rows_written += written
     return {
         'project_root': project_root,
         'apply': apply,
         'unindexed_before': len(completions),
         'indexed': indexed,
+        'empty': empty,
         'rows_written': rows_written,
         'failures': failures,
     }
