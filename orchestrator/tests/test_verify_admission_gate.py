@@ -1149,17 +1149,18 @@ class TestWaitLedger:
         assert (ledger.waited(), ledger.active()) == (0, 40)
         await legs.finish()
 
-    async def test_with_no_bound_ledger_a_queued_leg_is_granted_as_before(self, tmp_path):
+    async def test_a_leg_queued_outside_a_binding_is_granted_as_before_and_reaches_no_ledger(self, tmp_path):
         clock = FakeClock()
-        unbound = TimeLedger(clock)
+        elsewhere = _KindLedger(clock)
         legs = _Legs(tmp_path, _policy(slots=1))
         await legs.hold('A')
         await legs.queue('B', hold=True)
 
-        clock.advance(30)
-        legs.release('A')
-        await _until(lambda: 'B' in legs.granted, watching=legs.tasks['B'])
+        with bound_ledger(elsewhere):
+            clock.advance(30)
+            legs.release('A')
+            await _until(lambda: 'B' in legs.granted, watching=legs.tasks['B'])
 
         assert legs.granted == ['A', 'B']
-        assert unbound.waited() == 0
+        assert (elsewhere.kinds, elsewhere.waited()) == ([], 0)
         await legs.finish()

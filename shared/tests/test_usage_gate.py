@@ -3031,11 +3031,13 @@ class TestParksAreLimitWaits:
         gate = make_gate(['a'])
         async with gate.invoke_slot(scope=SCOPE) as slot:
             slot.report(CapHit(
-                resets_at=datetime.now(UTC) + timedelta(seconds=0.2), reason='test cap',
+                resets_at=datetime.now(UTC) + timedelta(hours=5), reason='test cap',
             ))
         assert not gate.is_paused, 'a scope cap must leave the fleet open, or this is the all-capped park'
 
         parked = await _park_then(ledger, clock, gate, scope=SCOPE)
+        gate._accounts[0].scope_caps[SCOPE].capped = False
+        gate._scope_waiter(SCOPE).set()
         lease = await asyncio.wait_for(parked, timeout=_PARK_DEADLINE_SECS)
         clock.advance(4)
 
@@ -3054,9 +3056,9 @@ class TestParksAreLimitWaits:
         assert lease is not None
         assert ledger.kinds == []
 
-    async def test_with_no_bound_ledger_a_park_still_ends_when_an_account_reopens(self):
+    async def test_a_park_started_outside_a_binding_ends_as_before_and_reaches_no_ledger(self):
         clock = FakeClock()
-        unbound = TimeLedger(clock)
+        elsewhere = _SpanWatchingLedger(clock)
         gate = make_gate(['a'])
         acct = gate._accounts[0]
         acct.capped = True
@@ -3066,10 +3068,11 @@ class TestParksAreLimitWaits:
         for _ in range(5):
             await asyncio.sleep(0)
         assert not parked.done(), 'with every account capped, before_invoke must park'
-        clock.advance(30)
-        acct.capped = False
-        gate._open.set()
-        lease = await asyncio.wait_for(parked, timeout=_PARK_DEADLINE_SECS)
+        with bound_ledger(elsewhere):
+            clock.advance(30)
+            acct.capped = False
+            gate._open.set()
+            lease = await asyncio.wait_for(parked, timeout=_PARK_DEADLINE_SECS)
 
         assert lease is not None and lease.token == 'fake-token-a'
-        assert unbound.waited() == 0
+        assert (elsewhere.kinds, elsewhere.waited()) == ([], 0)
