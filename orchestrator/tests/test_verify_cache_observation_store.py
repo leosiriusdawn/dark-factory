@@ -38,6 +38,7 @@ from orchestrator.verify_cache.observation_store import (
     Shim,
     ShimBuilt,
     ShimNotBuilt,
+    StoredPass,
     StoreMissing,
     TestRef,
     Unusable,
@@ -559,3 +560,32 @@ class TestStartedPasses:
             store.observed_pass_starts()
         assert str(marker) in str(caught.value)
         assert 'started_at' in str(caught.value)
+
+
+class TestStoredPasses:
+    def test_each_directory_holding_a_record_is_one_stored_pass_oldest_first(self, store: ObservationStore) -> None:
+        observed = _observed()
+        later_record = PassRecord('e' * 40, Observed.YES, _STARTED + timedelta(hours=3), observed.modules, observed.observation)
+        earlier_record = PassRecord('f' * 40, Observed.YES, _STARTED, observed.modules, observed.observation)
+        later_dir = store.start_observed_pass(later_record.started_at)
+        store.write_record(later_dir, later_record)
+        earlier_dir = store.start_observed_pass(earlier_record.started_at)
+        store.write_record(earlier_dir, earlier_record)
+        store.new_run_directory(_STARTED + timedelta(hours=1))
+
+        assert store.passes() == (StoredPass(earlier_dir, earlier_record), StoredPass(later_dir, later_record))
+
+    def test_records_are_the_records_of_the_stored_passes(self, store: ObservationStore) -> None:
+        _written(store, _record(_STARTED + timedelta(hours=1), head='b' * 40))
+        _written(store, _record())
+        assert store.records() == tuple(stored.record for stored in store.passes())
+
+    def test_an_absent_store_holds_no_stored_pass(self, store: ObservationStore) -> None:
+        assert store.passes() == ()
+
+    def test_a_malformed_record_names_its_file(self, store: ObservationStore) -> None:
+        path = _record_file(_written(store, _record()))
+        path.write_text('{"format": 2}')
+        with pytest.raises(MalformedPassRecord) as caught:
+            store.passes()
+        assert str(path) in str(caught.value)
