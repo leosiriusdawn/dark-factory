@@ -150,6 +150,7 @@ from orchestrator.merge_lane.intake_buffers import (
     MergeIntake,
     RelaneRefused,
     answers_to,
+    ignore_pick,
     resolved_with_shutdown,
 )
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
@@ -317,6 +318,7 @@ from orchestrator.merge_lane.vouching_verdict import (
     VouchingVerdict,
     resting_verdict,
 )
+from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.merge_verify_facts import (
     ChainDepthReason,
 )
@@ -325,7 +327,7 @@ from orchestrator.narrow_gate_delta import train_exclusions
 from orchestrator.provenance_conflict import evidence_proven_stale
 from orchestrator.rebase_recovery import WedgedWorktreeError
 from orchestrator.scheduler import StaleEvidenceRejection
-from orchestrator.task_priority import TaskPriorityLookup
+from orchestrator.task_priority import TaskPriority, TaskPriorityLookup
 from orchestrator.task_status import WORKFLOW_PRESERVE_STATUSES
 from orchestrator.teardown import complete_despite_cancellation
 from orchestrator.verify import (
@@ -5064,6 +5066,8 @@ class SpeculativeMergeWorker:
         shadow_coordinator: MergeFinalizedSink = NULL_FINALIZED_SINK,
         merge_evidence: MergeEvidenceConfig | None = None,
         scan_runner: ScanRunner | None = None,
+        merge_pool: MergePoolConfig | None = None,
+        note_pick: Callable[[TaskPriority], None] = ignore_pick,
     ):
         self._git_ops = git_ops
         self._queue = queue
@@ -5524,6 +5528,9 @@ class SpeculativeMergeWorker:
             task_priority=task_priority,
             finalized_sink=shadow_coordinator,
             on_outcome=lambda request: self._note_outcome(request),
+            merge_pool=merge_pool,
+            now=self._clock.now,
+            note_pick=note_pick,
         )
         # Persistent queue.get() future — kept alive across iterations to
         # avoid the lost-item hazard of cancelling an in-flight get().

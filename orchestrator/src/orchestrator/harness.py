@@ -12872,6 +12872,8 @@ class Harness:
             ),
             merge_evidence=self.config.merge_evidence,
             scan_runner=CulpritScanRunner(self.git_ops, self.config),
+            merge_pool=self.config.merge_pool,
+            note_pick=self._unknown_tier_streak(PriorityGate.MERGE_POOL).note_pick,
         )
         # Manage every remote host from the start, so a task-path bench before
         # the first merge lands on a tracked host (task 6670).  Without a
@@ -12973,14 +12975,19 @@ class Harness:
     def _verify_admission_priority_wiring(self) -> AdmissionPriorityWiring:
         """Task-verify plans' priority wiring (task 8261): the scheduler lookup, and one
         unknown-tier streak whose L1s go to the late-bound escalation queue."""
-        streak = UnknownTierStreak(
-            PriorityGate.VERIFY_ADMISSION, lookup_wired=True,
+        streak = self._unknown_tier_streak(PriorityGate.VERIFY_ADMISSION)
+        return AdmissionPriorityWiring(lookup=self._task_priority, note_pick=streak.note_pick)
+
+    def _unknown_tier_streak(self, gate: PriorityGate) -> UnknownTierStreak:
+        """*gate*'s unknown-tier streak over the scheduler lookup, its L1s filed to and
+        resolved on the late-bound escalation queue."""
+        return UnknownTierStreak(
+            gate, lookup_wired=True,
             escalate=lambda l1: file_sentinel_l1(self._escalation_queue, l1),
             resolve=lambda sentinel, resolution: resolve_sentinel_l1(
                 self._escalation_queue, sentinel, resolution,
             ),
         )
-        return AdmissionPriorityWiring(lookup=self._task_priority, note_pick=streak.note_pick)
 
     def _note_verify_host_readmitted(self, name: str) -> None:
         """The merge lane's readmission hook: re-offer *name* to the task pool's waiters."""

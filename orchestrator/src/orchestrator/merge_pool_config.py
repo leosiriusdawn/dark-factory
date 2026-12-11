@@ -11,7 +11,8 @@ MergePoolOrder = Literal['arrival', 'priority']
 class MergePoolConfig(BaseModel):
     """The merge pool's knobs (plans/priority-at-later-gates-prd.md D9, D14 and 6.4).
 
-    Nothing reads them until the merge pool orders by priority (the PRD's γ).
+    The merge lane reads them where it uses them (task 9935), so a reload retunes
+    the held object in place: ``order`` and ``promote_after_secs`` at each pick.
     """
 
     order: MergePoolOrder = Field(

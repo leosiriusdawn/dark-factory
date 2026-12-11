@@ -276,8 +276,8 @@ def _waiting_by_lane(
     return waiting
 
 
-def _no_pick_listener(priority: TaskPriority) -> None:
-    """The default ``note_pick``: nobody listens."""
+def ignore_pick(priority: TaskPriority) -> None:
+    """The default ``note_pick``: nobody listens to the picks."""
 
 
 def _no_outcome_listener(request: MergeRequest) -> None:
@@ -322,7 +322,7 @@ class MergeIntake:
         on_outcome: Callable[[MergeRequest], None] = _no_outcome_listener,
         merge_pool: MergePoolConfig | None = None,
         now: Callable[[], float] = time.time,
-        note_pick: Callable[[TaskPriority], None] = _no_pick_listener,
+        note_pick: Callable[[TaskPriority], None] = ignore_pick,
     ) -> None:
         self._queue = queue
         # Task 9935: the held merge_pool config (read at each pick, so a reload
