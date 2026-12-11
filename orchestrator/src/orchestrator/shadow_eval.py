@@ -560,6 +560,7 @@ class RunEnd(StrEnum):
     USAGE_CAP = 'usage_cap'
     CREDITS_EXHAUSTED = 'credits_exhausted'
     PROVIDER_LIMIT = 'provider_limit'
+    STUCK = 'stuck'
 
 
 class CellEndReason(StrEnum):
@@ -572,6 +573,7 @@ class CellEndReason(StrEnum):
     PROVIDER_LIMIT = 'provider_limit'
     RUNNER_RAISED = 'runner_raised'
     CANCELLED_AT_SHUTDOWN = 'cancelled_at_shutdown'
+    STUCK = 'stuck'
 
 
 def runner_raised_reason(exc: BaseException) -> str:
@@ -656,6 +658,7 @@ _CAP_REASONS: Mapping[RunEnd, CellEndReason] = MappingProxyType({
     RunEnd.USAGE_CAP: CellEndReason.USAGE_CAP,
     RunEnd.CREDITS_EXHAUSTED: CellEndReason.CREDITS_EXHAUSTED,
     RunEnd.PROVIDER_LIMIT: CellEndReason.PROVIDER_LIMIT,
+    RunEnd.STUCK: CellEndReason.STUCK,
 })
 
 

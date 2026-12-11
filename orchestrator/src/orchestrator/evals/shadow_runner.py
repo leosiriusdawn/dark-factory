@@ -76,6 +76,7 @@ _EXECUTION_RECORDS = ('deviations',)
 _RUN_ENDS: Mapping[str, RunEnd] = MappingProxyType({
     EvalOutcome.CAP_PATIENCE_SPENT: RunEnd.USAGE_CAP,
     EvalOutcome.PROVIDER_LIMIT: RunEnd.PROVIDER_LIMIT,
+    EvalOutcome.STUCK: RunEnd.STUCK,
 })
 """The eval outcomes that say nothing of the candidate; every other outcome is a completed run."""
 
