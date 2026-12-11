@@ -126,6 +126,9 @@ from fused_memory.middleware.curator_types import (
     is_combine_eligible,
     item_count_of,
     render_declared_scope,
+    stored_task_embedding_text,
+    stored_task_files,
+    stored_task_title,
 )
 from fused_memory.middleware.followup_hold import is_holder
 from fused_memory.middleware.operational_ask_registry import (
@@ -2270,7 +2273,10 @@ class TaskCurator:
         if not tasks:
             return BackfillResult()
 
-        titled = [task for task in tasks if _task_title(task)]
+        titled = [
+            (task, text) for task in tasks
+            if (text := stored_task_embedding_text(task)) is not None
+        ]
         result = BackfillResult(skipped=len(tasks) - len(titled))
         collection = await self._ensure_collection(project_id)
         embedder = await self._get_embedder()
@@ -2291,7 +2297,8 @@ class TaskCurator:
                 )
                 break
             embedded = await asyncio.gather(*(
-                self._backfill_point(task, project_id, embedder, embed_slots) for task in batch
+                self._backfill_point(task, text, project_id, embedder, embed_slots)
+                for task, text in batch
             ))
             points = [point for point in embedded if point is not None]
             landed = await self._upsert_backfill_batch(
@@ -2356,20 +2363,19 @@ class TaskCurator:
     async def _backfill_point(
         self,
         task: dict,
+        text: str,
         project_id: str,
         embedder: CorpusEmbedder,
         embed_slots: asyncio.Semaphore,
     ) -> PointStruct | None:
-        """The corpus point for titled *task*, or None when its embed fails (logged)."""
+        """The corpus point for titled *task* embedded over *text*, or None when its embed fails (logged)."""
         task_id = str(task.get('id', '') or '')
-        title = _task_title(task)
+        title = stored_task_title(task)
         description = str(task.get('description', '') or '')
-        files = _task_files(task)
+        files = stored_task_files(task)
         try:
             async with embed_slots:
-                embedding = await embedder.create(
-                    embedding_text(title, description, files, subject=task_id),
-                )
+                embedding = await embedder.create(text)
         except Exception:
             logger.warning(
                 'task_curator: backfill embed failed for task %s', task_id, exc_info=True,
@@ -2715,7 +2721,7 @@ class TaskCurator:
             # ignored the filter must not widen the stream.
             if str(t.get('status', '')) not in _OPEN_BACKLOG_STATUSES:
                 continue
-            task_modules = set(files_to_modules(_task_files(t), depth=lock_depth))
+            task_modules = set(files_to_modules(stored_task_files(t), depth=lock_depth))
             if not (task_modules & candidate_modules):
                 continue
             entry = _to_pool_entry(t, source='module', lock_depth=lock_depth)
@@ -3580,30 +3586,6 @@ def _count_absent(task_ids: Iterable[str], admitted: set[str]) -> int:
     return len({tid for tid in task_ids if tid and tid not in admitted})
 
 
-def _task_title(task: dict) -> str:
-    """The stripped title of a raw taskmaster task dict; '' when it has none."""
-    return str(task.get('title', '') or '').strip()
-
-
-def _task_files(task: dict) -> list[str]:
-    """Extract files_to_modify from a raw taskmaster task dict.
-
-    Priority: top-level ``files_to_modify`` (curator wire shape) →
-    ``metadata.files`` (canonical orchestrator field) →
-    ``metadata.files_to_modify`` (legacy curator-internal name).
-    """
-    files = task.get('files_to_modify')
-    if files is None:
-        meta = task.get('metadata') or {}
-        if isinstance(meta, dict):
-            files = meta.get('files') or meta.get('files_to_modify')
-    if not files:
-        return []
-    if isinstance(files, str):
-        return [files]
-    return [str(f) for f in files if f]
-
-
 # The module and dependency streams pool the open backlog only: a done task
 # reaches the pool through the similarity-ordered embedding stream.
 _OPEN_BACKLOG_STATUSES: tuple[str, ...] = tuple(sorted(status.value for status in ACTIVE))
@@ -3648,7 +3630,7 @@ def _to_pool_entry(
     if not tid:
         return None
     status = str(task.get('status', 'unknown'))
-    files = _task_files(task)
+    files = stored_task_files(task)
     metadata = coerce_task_metadata(task.get('metadata')) or {}
     return PoolEntry(
         task_id=tid,
