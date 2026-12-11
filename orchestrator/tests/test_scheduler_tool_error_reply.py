@@ -18,6 +18,7 @@ from _orch_helpers import HermeticMcpSession
 from _tool_reply_fixtures import (
     DONE_GATE_PAYLOAD,
     JSONRPC_ERROR_BODY,
+    MESSAGELESS_TIMEOUT_PAYLOAD,
     TIMEOUT_ERROR_TEXT,
     VALIDATION_ERROR_TEXT,
     is_error_json_result,
@@ -219,6 +220,38 @@ async def test_structured_timeout_carrying_a_hint_is_retried_until_it_lands(
     await scheduler.set_task_status('42', TaskStatus.PENDING)
 
     assert len(session.calls_to('set_task_status')) == 2
+
+
+@virtual_clock_test
+async def test_timeout_without_a_message_is_retried_until_it_lands(tmp_path: Path) -> None:
+    session = _ScriptedReplySession({'set_task_status': [
+        json_text_result(MESSAGELESS_TIMEOUT_PAYLOAD),
+        json_text_result({'id': '42', 'status': 'pending'}),
+    ]})
+    scheduler = _scheduler(tmp_path, session)
+
+    await scheduler.set_task_status('42', TaskStatus.PENDING)
+
+    assert len(session.calls_to('set_task_status')) == 2
+
+
+@pytest.mark.asyncio
+async def test_exception_without_a_message_on_a_blocked_write_raises_and_is_not_counted(
+    tmp_path: Path,
+) -> None:
+    session = _ScriptedReplySession(
+        {'set_task_status': [json_text_result({'error': '', 'error_type': 'ValueError'})]},
+    )
+    on_trip = MagicMock()
+    scheduler = _scheduler(tmp_path, session, on_park_stop_trip=on_trip)
+
+    with pytest.raises(SetTaskStatusRejected) as excinfo:
+        await scheduler.set_task_status('42', TaskStatus.BLOCKED)
+
+    assert 'ValueError' in excinfo.value.raw
+    assert len(session.calls_to('set_task_status')) == 1
+    assert scheduler.parked_window_churn_count == 0
+    on_trip.assert_not_called()
 
 
 # --- Scheduler.set_task_claimant -----------------------------------------------

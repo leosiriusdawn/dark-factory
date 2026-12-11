@@ -12,6 +12,7 @@ import pytest
 from _tool_reply_fixtures import (
     DONE_GATE_PAYLOAD,
     JSONRPC_ERROR_BODY,
+    MESSAGELESS_TIMEOUT_PAYLOAD,
     TIMEOUT_ERROR_TEXT,
     VALIDATION_ERROR_TEXT,
     is_error_json_result,
@@ -112,6 +113,21 @@ def test_a_non_transient_error_type_is_not_transient(error_type: str) -> None:
     assert rejection.is_transient is False
 
 
+def test_a_timeout_without_a_message_is_a_transient_codeless_rejection() -> None:
+    rejection = _parsed(_body(json_text_result(MESSAGELESS_TIMEOUT_PAYLOAD)))
+
+    assert rejection.error_code is None
+    assert rejection.error_type == 'TimeoutError'
+    assert rejection.is_transient is True
+
+
+def test_any_exception_without_a_message_is_still_a_rejection() -> None:
+    rejection = _parsed(_body(json_text_result({'error': '', 'error_type': 'ValueError'})))
+
+    assert rejection.error_type == 'ValueError'
+    assert rejection.is_transient is False
+
+
 # --- isError replies ---------------------------------------------------------
 
 
@@ -195,13 +211,26 @@ def test_landed_write_is_not_a_rejection(response: dict | None) -> None:
         ),
         (_body(json_text_result(TRANSIENT_PAYLOAD)), 'ensure_connected timed out — TimeoutError'),
         (_body(json_text_result({'error': 'terminal_exit_rejected'})), 'terminal_exit_rejected'),
+        (_body(json_text_result(MESSAGELESS_TIMEOUT_PAYLOAD)), 'TimeoutError'),
+        (
+            _body(json_text_result({**MESSAGELESS_TIMEOUT_PAYLOAD, 'hint': 'child restarting'})),
+            'TimeoutError — child restarting',
+        ),
         (_body(is_error_text_result(VALIDATION_ERROR_TEXT)), f'IS_ERROR — {VALIDATION_ERROR_TEXT}'),
         (
             JSONRPC_ERROR_BODY,
             'JSON_RPC_ERROR — -32602: Invalid params: unknown tool set_task_status',
         ),
     ],
-    ids=['code-and-hint', 'code-and-error-type', 'code-only', 'is-error', 'json-rpc-error'],
+    ids=[
+        'code-and-hint',
+        'code-and-error-type',
+        'code-only',
+        'error-type-only',
+        'error-type-and-hint',
+        'is-error',
+        'json-rpc-error',
+    ],
 )
 def test_describe_renders_code_then_hint_or_error_type(response: dict, rendered: str) -> None:
     assert _parsed(response).describe() == rendered

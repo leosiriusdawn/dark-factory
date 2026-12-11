@@ -18,6 +18,11 @@ TIMEOUT_ERROR_TEXT = (
     "Error executing tool set_task_status: TimeoutError('ensure_connected timed out')"
 )
 
+# fused-memory's reply to an escaped exception
+# (fused-memory/src/fused_memory/server/tool_errors.py::mcp_tool_errors) when that
+# exception is the message-less TimeoutError an asyncio.wait_for expiry raises.
+MESSAGELESS_TIMEOUT_PAYLOAD = {'error': str(TimeoutError()), 'error_type': TimeoutError.__name__}
+
 DONE_GATE_PAYLOAD = {
     'error': 'done_gate_missing_files',
     'missing_files': ['a.py'],
