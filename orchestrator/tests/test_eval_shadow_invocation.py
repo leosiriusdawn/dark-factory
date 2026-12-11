@@ -1,10 +1,12 @@
-"""The shadow invocation profile a live shadow cell runs under (task 5386).
+"""The shadow invocation profile a live shadow cell runs under (tasks 5386, 11768).
 
 ``build_shadow_orch_config`` is the corpus eval config plus its two
-refusals: a memory endpoint and a non-shadow fixture id. It has no
-divergence of its own: the sandbox is the base's, inherited through
-``build_eval_orch_config`` as a corpus cell's is (task 9849). Strict MCP and
-the null memory sentinel are inherited from ``EVAL_PROFILE``, never re-set.
+refusals (a memory endpoint and a non-shadow fixture id) and production's
+conditions: the reviewer seat, the debugger's budget and effort, and the
+review and execute loop limits, each read from the base config. Everything
+else is the corpus config's: the sandbox is the base's, inherited through
+``build_eval_orch_config`` as a corpus cell's is (task 9849), and strict MCP
+and the null memory sentinel are inherited from ``EVAL_PROFILE``, never re-set.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ from uuid import uuid4
 
 import pytest
 
+from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.config import OrchestratorConfig, SandboxConfig, diff_config
 from orchestrator.evals import runner
 from orchestrator.evals.architect_eval import ArchitectEvalDeps, open_eval_artifacts
@@ -72,15 +75,115 @@ def test_strict_mcp_and_null_memory_are_inherited_from_the_eval_profile(tmp_path
     assert result.fused_memory.url == FM_NULL_SENTINEL_URL
 
 
-@pytest.mark.usefixtures('code_default_config')
-def test_shadow_config_equals_the_corpus_config(tmp_path: Path) -> None:
+def _production_shaped_base(tmp_path: Path) -> OrchestratorConfig:
+    """A base whose reviewer, debugger and loop limits all differ from the corpus eval literals."""
     base = OrchestratorConfig(project_root=tmp_path, sandbox=_SANDBOXED)
+    return base.model_copy(update={
+        'models': base.models.model_copy(update={'reviewer': 'opus'}),
+        'effort': base.effort.model_copy(update={'reviewer': 'xhigh', 'debugger': 'max'}),
+        'budgets': base.budgets.model_copy(update={'reviewer': 12.0, 'debugger': 7.5}),
+        'backends': base.backends.model_copy(update={'reviewer': 'claude'}),
+        'max_turns': base.max_turns.model_copy(update={'reviewer': 90}),
+        'review': base.review.model_copy(update={'reviewer_briefing': ReviewBriefing.CONTEXT_COMPLETE}),
+        'max_review_cycles': 2,
+        'max_execute_iterations': 10,
+        'max_verify_attempts': 5,
+        'max_amendment_rounds': 1,
+    })
+
+
+@pytest.mark.usefixtures('code_default_config')
+def test_shadow_config_differs_from_the_corpus_config_only_in_productions_conditions(
+    tmp_path: Path,
+) -> None:
+    base = _production_shaped_base(tmp_path)
     fixture = _shadow_fixture(tmp_path)
 
     shadow = build_shadow_orch_config(_IMPL, fixture, base)
     corpus = build_eval_orch_config(_IMPL, fixture, base)
 
-    assert _changed_leaf_paths(shadow, corpus) == set()
+    assert _changed_leaf_paths(shadow, corpus) == {
+        'effort.reviewer', 'budgets.reviewer', 'budgets.debugger', 'effort.debugger',
+        'max_review_cycles', 'max_execute_iterations',
+    }
+
+
+@pytest.mark.usefixtures('code_default_config')
+def test_shadow_config_carries_productions_reviewer_seat(tmp_path: Path) -> None:
+    base = _production_shaped_base(tmp_path)
+
+    shadow = build_shadow_orch_config(_IMPL, _shadow_fixture(tmp_path), base)
+
+    assert shadow.models.reviewer == base.models.reviewer
+    assert shadow.effort.reviewer == base.effort.reviewer
+    assert shadow.budgets.reviewer == base.budgets.reviewer
+    assert shadow.backends.reviewer == base.backends.reviewer
+    assert shadow.max_turns.reviewer == base.max_turns.reviewer
+    assert shadow.review.reviewer_briefing == base.review.reviewer_briefing
+
+
+@pytest.mark.usefixtures('code_default_config')
+def test_shadow_config_carries_productions_loop_limits(tmp_path: Path) -> None:
+    shadow = build_shadow_orch_config(
+        _IMPL, _shadow_fixture(tmp_path), _production_shaped_base(tmp_path),
+    )
+
+    assert shadow.max_review_cycles == 2
+    assert shadow.max_execute_iterations == 10
+    assert shadow.max_verify_attempts == 5
+    assert shadow.max_amendment_rounds == 1
+
+
+@pytest.mark.usefixtures('code_default_config')
+def test_shadow_debugger_runs_the_candidates_model_at_productions_budget_and_effort(
+    tmp_path: Path,
+) -> None:
+    base = _production_shaped_base(tmp_path)
+
+    shadow = build_shadow_orch_config(_IMPL, _shadow_fixture(tmp_path), base)
+
+    assert shadow.models.debugger == _IMPL.model
+    assert shadow.backends.debugger == _IMPL.backend
+    assert shadow.budgets.debugger == base.budgets.debugger
+    assert shadow.effort.debugger == base.effort.debugger
+
+
+@pytest.mark.usefixtures('code_default_config')
+def test_shadow_implementer_is_the_candidate(tmp_path: Path) -> None:
+    shadow = build_shadow_orch_config(
+        _IMPL, _shadow_fixture(tmp_path), _production_shaped_base(tmp_path),
+    )
+
+    assert shadow.models.implementer == _IMPL.model
+    assert shadow.effort.implementer == _IMPL.effort
+    assert shadow.budgets.implementer == _IMPL.max_budget_usd
+
+
+@pytest.mark.usefixtures('code_default_config')
+def test_shadow_config_keeps_the_eval_profiles_deliberate_divergences(tmp_path: Path) -> None:
+    shadow = build_shadow_orch_config(
+        _IMPL, _shadow_fixture(tmp_path), _production_shaped_base(tmp_path),
+    )
+
+    assert shadow.judge_after_each_iteration is True
+    assert shadow.strict_mcp_config is True
+    assert shadow.fused_memory.url == FM_NULL_SENTINEL_URL
+
+
+@pytest.mark.usefixtures('code_default_config')
+def test_a_shadow_cell_from_the_code_defaults_reviews_and_loops_as_production_does(
+    tmp_path: Path,
+) -> None:
+    shadow = build_shadow_orch_config(
+        _IMPL, _shadow_fixture(tmp_path), OrchestratorConfig(project_root=tmp_path),
+    )
+
+    assert (
+        shadow.models.reviewer, shadow.effort.reviewer, shadow.budgets.reviewer,
+        shadow.max_turns.reviewer, shadow.review.reviewer_briefing,
+    ) == ('opus', 'xhigh', 12.0, 90, ReviewBriefing.CONTEXT_COMPLETE)
+    assert shadow.max_review_cycles == 2
+    assert shadow.max_execute_iterations == 10
 
 
 def test_architect_config_passes_through(tmp_path: Path) -> None:
