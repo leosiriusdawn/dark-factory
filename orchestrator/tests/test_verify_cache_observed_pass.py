@@ -8,6 +8,7 @@ injected clock. Fixtures are module-local: a test file never imports from anothe
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shlex
 from collections.abc import Callable, Sequence
@@ -18,9 +19,13 @@ from pathlib import Path
 import df_verify_cache_plugin as plugin
 import pytest
 import yaml
+from _git_checkouts import main_checkout_with_lane
+from click.testing import CliRunner
 
+from orchestrator.cli import main
 from orchestrator.config import ModuleConfig, OrchestratorConfig, load_config
 from orchestrator.offline_lane_records import EndedBy
+from orchestrator.predicate_output import PREDICATE_NOTE_MAX_PAYLOAD_CHARS
 from orchestrator.verify import FailureKind, PytestFailure, parse_pytest_failures
 from orchestrator.verify_cache import observed_pass
 from orchestrator.verify_cache.audit_run import ModuleRun
@@ -33,6 +38,7 @@ from orchestrator.verify_cache.observation_store import (
     NotRunReason,
     ObservationStore,
     Observed,
+    PassObservation,
     PassRecord,
     PassRun,
     ShimBuilt,
@@ -41,6 +47,7 @@ from orchestrator.verify_cache.observation_store import (
     Unusable,
     Usable,
     observation_dir,
+    store_of,
     usability,
 )
 from orchestrator.verify_cache.observation_store import TestRef as Ref
@@ -726,3 +733,150 @@ class TestRerunSelection:
         assert alpha.test_command is not None
         assert 'test_a.py::test_one' in alpha.test_command
         assert chosen.unrunnable == (missing,)
+
+
+def _check(store: ObservationStore | StoreMissing, capsys: pytest.CaptureFixture[str]) -> tuple[int, list[str], dict]:
+    """run_check's exit, its human lines, and its last line as JSON, checked to fit the predicate's note."""
+    code = observed_pass.run_check(store)
+    lines = capsys.readouterr().out.splitlines()
+    assert lines
+    last = lines[-1]
+    assert len(last) <= PREDICATE_NOTE_MAX_PAYLOAD_CHARS
+    return code, lines[:-1], json.loads(last)
+
+
+def _observed_record(started_at: datetime, modules: Sequence[ModulePass], left: frozenset[str]) -> PassRecord:
+    observation = PassObservation(
+        shim=ShimNotBuilt('no compiler'), not_run=(), left_observations=left, failed_only_observed=frozenset(),
+        failed_unobserved_too=frozenset(), rerun_without_verdict=frozenset(), no_longer_observed=frozenset(),
+        second=None,
+    )
+    return PassRecord(_HEAD, Observed.YES, started_at, tuple(modules), observation)
+
+
+def _completed(name: str) -> ModulePass:
+    return ModulePass(name, CpuTimes(1.0, 0.0), EndedBy.EXIT, True)
+
+
+def _write(store: ObservationStore, record: PassRecord) -> None:
+    store.write_record(store.new_run_directory(record.started_at), record)
+
+
+class TestCheck:
+    def test_no_observed_record_is_not_yet(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        store = ObservationStore(tmp_path / 'store')
+        assert _check(store, capsys)[0] == os.EX_TEMPFAIL
+        unobserved = PassRecord(_HEAD, Observed.NO, _START, (_completed('alpha'),))
+        _write(store, unobserved)
+        code, _, finding = _check(store, capsys)
+        assert code == os.EX_TEMPFAIL
+        assert finding['verdict'] == 'not yet'
+
+    def test_a_usable_newest_observed_record_passes(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        store = ObservationStore(tmp_path / 'store')
+        _write(store, _observed_record(_START, [_completed('alpha'), _completed('beta')], frozenset({'alpha', 'beta'})))
+        code, _, finding = _check(store, capsys)
+        assert code == 0
+        assert finding['verdict'] == 'pass'
+        assert finding['head'] == _HEAD
+
+    def test_an_unusable_newest_record_fails_though_an_older_one_was_usable(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        store = ObservationStore(tmp_path / 'store')
+        _write(store, _observed_record(_START, [_completed('alpha')], frozenset({'alpha'})))
+        later = _START + timedelta(days=1)
+        _write(store, _observed_record(later, [_completed('alpha'), _completed('beta')], frozenset()))
+        code, lines, finding = _check(store, capsys)
+        assert code == 1
+        assert finding['verdict'] == 'fail'
+        assert finding['started_at'] == later.isoformat()
+        assert any('alpha' in line for line in lines)
+        assert any('beta' in line for line in lines)
+
+    def test_forty_missing_modules_are_clipped_to_the_note_with_a_count_of_the_rest(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        store = ObservationStore(tmp_path / 'store')
+        modules = [_completed(f'module-with-a-long-prefix-{index:02}') for index in range(40)]
+        _write(store, _observed_record(_START, modules, frozenset()))
+        code, lines, finding = _check(store, capsys)
+        assert code == 1
+        assert len(lines) >= 40
+        assert finding['missing']
+        assert len(finding['missing']) + finding['more'] == 40
+
+    def test_a_malformed_record_is_an_error(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        store = ObservationStore(tmp_path / 'store')
+        (store.new_run_directory(_START) / 'pass.json').write_text('{}')
+        code, _, finding = _check(store, capsys)
+        assert code == 1
+        assert finding['verdict'] == 'error'
+
+    def test_a_missing_store_is_an_error(self, capsys: pytest.CaptureFixture[str]) -> None:
+        code, lines, finding = _check(StoreMissing('no main checkout for /x'), capsys)
+        assert code == 1
+        assert finding['verdict'] == 'error'
+        assert any('no main checkout for /x' in line for line in lines)
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.medium
+class TestBuildShim:
+    def test_a_tree_without_the_build_script_builds_no_shim_and_names_it(self, tmp_path: Path) -> None:
+        built = observed_pass.build_shim_in(tmp_path, tmp_path / 'shim')
+        assert isinstance(built, ShimNotBuilt)
+        assert 'df_child_trace.py' in built.reason
+
+    def test_with_no_c_compiler_on_path_no_shim_is_built_and_the_compiler_is_named(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        empty = tmp_path / 'empty-bin'
+        empty.mkdir()
+        monkeypatch.setenv('PATH', str(empty))
+        built = observed_pass.build_shim_in(_REPO_ROOT, tmp_path / 'shim')
+        assert isinstance(built, ShimNotBuilt)
+        assert 'C compiler' in built.reason
+
+
+@pytest.mark.medium
+class TestCli:
+    def test_the_check_takes_no_option_and_reads_the_store_of_the_cwd_s_main_checkout(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        checkout, _ = main_checkout_with_lane(tmp_path)
+        monkeypatch.chdir(checkout)
+        result = CliRunner().invoke(main, ['verify-cache', 'observed-pass-check'])
+        assert result.exit_code == os.EX_TEMPFAIL, result.output
+        assert json.loads(result.output.splitlines()[-1])['verdict'] == 'not yet'
+
+    def test_observe_run_requires_every_hours(self, tmp_path: Path) -> None:
+        config_path = tmp_path / 'dark-factory-orchestrator.yaml'
+        config_path.write_text(yaml.safe_dump({'project_root': str(tmp_path)}))
+        result = CliRunner().invoke(main, ['verify-cache', 'observe-run', '--config', str(config_path)])
+        assert result.exit_code == 2
+        assert '--every-hours' in result.output
+
+    def test_observe_run_inside_the_interval_of_a_usable_pass_only_says_so(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _, lane = main_checkout_with_lane(tmp_path)
+        monkeypatch.setenv('ORCH_PROJECT_ROOT', str(lane))
+        config_path = lane / 'dark-factory-orchestrator.yaml'
+        config_path.write_text(yaml.safe_dump({'project_root': str(lane)}))
+        store = store_of(lane)
+        assert isinstance(store, ObservationStore)
+        an_hour_ago = datetime.now(UTC) - timedelta(hours=1)
+        _write(store, _observed_record(an_hour_ago, [_completed('alpha')], frozenset({'alpha'})))
+        before = sorted(store.root.iterdir())
+
+        result = CliRunner().invoke(
+            main, ['verify-cache', 'observe-run', '--every-hours', '24', '--config', str(config_path)],
+        )
+
+        assert result.exit_code == 0, result.output
+        [line] = [line for line in result.output.splitlines() if line.startswith('# ')]
+        assert 'not due' in line
+        assert sorted(store.root.iterdir()) == before
