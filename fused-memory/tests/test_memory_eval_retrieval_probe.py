@@ -38,6 +38,7 @@ from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.testing_streams import closed_pipe_stdout
 
 from fused_memory.eval import retrieval_probe, topic_registry
+from fused_memory.services.memory_reads import SearchResults
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
@@ -2239,8 +2240,6 @@ class TestBuildSeries:
 # collapse. These tests use the REAL SearchResults so that failure mode is
 # exercised against the real semantics, not a double's imitation of them.
 # ---------------------------------------------------------------------------
-
-from fused_memory.services.memory_reads import SearchResults  # noqa: E402
 
 
 def _degraded(results=(), *, stores=('mem0',), diagnostics=None):
