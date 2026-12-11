@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -17,6 +18,7 @@ from shared.testing_virtual_clock import virtual_clock_test
 from orchestrator.background_service import LifecycleService
 from orchestrator.claimant_lease import (
     CLAIMANT_LEASE_SESSION_ID,
+    CLEAR_ATTEMPTS,
     ClaimantLease,
     Ownership,
     lease_claimant_run_id,
@@ -383,6 +385,106 @@ class TestAStampThatDidNotLand:
 
         await lease.reconcile()
         assert len(session.claimant_writes) == 2
+
+
+def _raise_on_the_first_write(task_id: str):
+    """A write hook that raises on *task_id*'s first claimant write only."""
+    raised: list[str] = []
+
+    async def fail(written: str) -> None:
+        if written == task_id and not raised:
+            raised.append(written)
+            raise RuntimeError('fused-memory unreachable')
+
+    return fail
+
+
+class TestAClearThatDidNotLand:
+    """Task 5366: a release clear that did not land is retried, never silently forgotten (INV-6)."""
+
+    @staticmethod
+    async def _held_and_stamped() -> tuple[FakeClaimantRows, _Owned, ClaimantLease]:
+        rows, owned = FakeClaimantRows(), _Owned()
+        lease = _lease(rows, owned)
+        owned.set(held={'t'})
+        await lease.reconcile()
+        assert rows.rows['t'] == _STAMP
+        rows.writes.clear()
+        return rows, owned, lease
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('failure', ['rejected', 'raised'])
+    async def test_a_clear_that_did_not_land_is_retried_by_the_next_reconcile(self, failure):
+        rows, owned, lease = await self._held_and_stamped()
+        if failure == 'rejected':
+            rows.fail_writes = {'t': 1}
+        else:
+            rows.write_hook = _raise_on_the_first_write('t')
+
+        owned.set()
+        await lease.reconcile()
+        assert rows.rows['t'] == _STAMP
+
+        await lease.reconcile()
+        assert rows.rows['t'] == _CLEAR
+
+        sent = len(rows.writes_for('t'))
+        await lease.reconcile()
+        assert len(rows.writes_for('t')) == sent
+
+    @pytest.mark.asyncio
+    async def test_a_pending_clear_is_dropped_once_the_task_is_held_again(self):
+        rows, owned, lease = await self._held_and_stamped()
+        rows.fail_writes = {'t': 1}
+        owned.set()
+        await lease.reconcile()
+        assert rows.writes == [('t', _CLEAR)]
+
+        owned.set(held={'t'})
+        await lease.reconcile()
+        await lease.reconcile()
+
+        assert rows.writes[1:]
+        assert all(fields == _STAMP for fields in rows.writes_for('t')[1:])
+        assert rows.rows['t'] == _STAMP
+
+    @pytest.mark.asyncio
+    async def test_a_clear_that_never_lands_is_given_up_loudly_after_its_attempts(self, caplog):
+        rows, owned, lease = await self._held_and_stamped()
+        rows.fail_writes = {'t': 1000}
+        owned.set()
+
+        with caplog.at_level(logging.ERROR, logger='orchestrator.claimant_lease'):
+            for _ in range(CLEAR_ATTEMPTS + 3):
+                await lease.reconcile()
+
+        assert [fields for fields in rows.writes_for('t') if fields == _CLEAR] == [_CLEAR] * CLEAR_ATTEMPTS
+        errors = [record for record in caplog.records if record.levelno == logging.ERROR]
+        assert len(errors) == 1
+        assert 't' in errors[0].getMessage()
+        assert 'status-matches-liveness' in errors[0].getMessage()
+
+    @virtual_clock_test
+    async def test_a_clear_interrupted_by_a_cancelled_reconcile_is_sent_by_the_next(self):
+        rows, owned, lease = await self._held_and_stamped()
+        entered = asyncio.Event()
+
+        async def hang_the_first_clear(task_id: str) -> None:
+            if task_id == 't' and not entered.is_set():
+                entered.set()
+                await asyncio.Event().wait()
+
+        rows.write_hook = hang_the_first_clear
+        owned.set()
+        interrupted = asyncio.create_task(lease.reconcile())
+        await entered.wait()
+        interrupted.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await interrupted
+
+        await lease.reconcile()
+
+        assert rows.rows['t'] == _CLEAR
 
 
 class TestALateStampOnAWorkflowOwnedTask:
