@@ -56,6 +56,18 @@ EXIT_COULD_NOT_RUN = 1
 #: How many observed passes may start inside one interval without a usable one before the command stops trying.
 MAX_STARTS_PER_INTERVAL = 2
 
+#: An observed leg's session limit over the audit's for the same module: observing measured 1.16x
+#: in-process and about 1.26x to 1.62x on test time that starts children.
+OBSERVED_LIMIT_FACTOR = 1.5
+
+#: Of the lane's run bound, what the lane's launch before this process, the record write and the exit take.
+EXIT_ALLOWANCE_SECS = 300.0
+
+#: Of the lane's run bound, what is kept for the re-runs after the last observed leg.
+RERUN_RESERVE_SECS = 1500.0
+
+PASS_MARGIN_SECS = EXIT_ALLOWANCE_SECS + RERUN_RESERVE_SECS
+
 Shim = ShimBuilt | ShimNotBuilt
 
 
@@ -137,6 +149,41 @@ def _decide(
     return _Due()
 
 
+@dataclass(frozen=True)
+class Budget:
+    """The lane's run bound, counted from the command's own start, so provisioning comes out of it as measured."""
+
+    started_at: datetime
+    lane_bound_secs: float
+
+    @classmethod
+    def of(cls, config: OrchestratorConfig, started_at: datetime) -> Budget:
+        return cls(started_at, config.git.offline_lane_run_timeout_secs)
+
+    def fits(self, limit: float, now: datetime) -> bool:
+        """Whether an observed leg limited to *limit* seconds, started at *now*, ends before the legs' deadline."""
+        legs_deadline = self.started_at + timedelta(seconds=self.lane_bound_secs - PASS_MARGIN_SECS)
+        return limit <= (legs_deadline - now).total_seconds()
+
+    def rerun_limit(self, module_limit: float, now: datetime) -> float:
+        """A re-run's session limit at *now*: its module's own, or what is left before the exit allowance."""
+        exit_deadline = self.started_at + timedelta(seconds=self.lane_bound_secs - EXIT_ALLOWANCE_SECS)
+        return min(module_limit, (exit_deadline - now).total_seconds())
+
+
+def observed_limit(config: OrchestratorConfig, mc: ModuleConfig) -> float:
+    return OBSERVED_LIMIT_FACTOR * module_timeout(config, mc)
+
+
+def pass_order(modules: Sequence[ModuleConfig], previous: PassRecord | None) -> tuple[ModuleConfig, ...]:
+    """*modules*, those *previous* (the newest observed record) left not run or not completed first, each group in order."""
+    if previous is None or previous.observation is None:
+        return tuple(modules)
+    behind = {module.module for module in previous.modules if not module.completed}
+    behind |= {module.module for module in previous.observation.not_run}
+    return (*(mc for mc in modules if mc.prefix in behind), *(mc for mc in modules if mc.prefix not in behind))
+
+
 def observed_env(config: OrchestratorConfig, mc: ModuleConfig, observations: Path, shim: Shim) -> dict[str, str]:
     """What *mc*'s observed leg gets on top of the gate's environment: the audit's overlay, the observer
     on and writing into *observations*, and the child-trace shim when one was built."""
@@ -190,7 +237,10 @@ async def _observe(inputs: ObservedPassInputs, seams: ObservedPassSeams, started
         return EXIT_COULD_NOT_RUN
     run_dir = _start_pass(store, started_at)
     shim = await asyncio.to_thread(seams.build_shim, run_dir / 'shim')
-    first = await _run_observed(inputs, seams, run_dir, PassRun.FIRST, shim)
+    observed = [record for record in records if record.observed is Observed.YES]
+    context = _PassContext(inputs, seams, run_dir, shim, Budget.of(inputs.config, started_at))
+    modules = pass_order(audit_modules(inputs.config), observed[-1] if observed else None)
+    first = await _run_observed(context, PassRun.FIRST, modules)
     observation = PassObservation(
         shim=shim, not_run=first.not_run, left_observations=first.left_observations, failed_only_observed=frozenset(),
         failed_unobserved_too=frozenset(), rerun_without_verdict=frozenset(), no_longer_observed=frozenset(),
@@ -231,31 +281,47 @@ def _start_pass(store: ObservationStore, started_at: datetime) -> Path:
     return run_dir
 
 
-async def _run_observed(
-    inputs: ObservedPassInputs, seams: ObservedPassSeams, run_dir: Path, run: PassRun, shim: Shim,
-) -> _RunOutcome:
-    """Each audit module's test leg, observed into its own directory, in prefix order.
+@dataclass(frozen=True)
+class _PassContext:
+    """What every observed leg of one pass shares."""
+
+    inputs: ObservedPassInputs
+    seams: ObservedPassSeams
+    run_dir: Path
+    shim: Shim
+    budget: Budget
+
+    @property
+    def config(self) -> OrchestratorConfig:
+        return self.inputs.config
+
+
+async def _run_observed(context: _PassContext, run: PassRun, modules: Sequence[ModuleConfig]) -> _RunOutcome:
+    """Each of *modules*' test legs in turn, observed into its own directory, when its limit fits the budget.
 
     Until some module completes with observations, the first whose session completed and left none
     shows that the observer did not start, so the run stops there: only a completed session proves
     that tests ran.
     """
-    modules = audit_modules(inputs.config)
-    log_dir = _made(run_dir / 'logs' / run.value)
+    log_dir = _made(context.run_dir / 'logs' / run.value)
     runs: list[ModuleRun] = []
+    not_run: list[ModuleNotRun] = []
     left: set[str] = set()
     for index, mc in enumerate(modules):
-        observations = _made(observation_dir(run_dir, run, mc.prefix))
-        env = observed_env(inputs.config, mc, observations, shim)
-        module_run = await seams.run_leg(mc, env, module_timeout(inputs.config, mc), log_dir)
+        limit = observed_limit(context.config, mc)
+        if not context.budget.fits(limit, context.seams.clock()):
+            not_run.append(ModuleNotRun(mc.prefix, NotRunReason.BUDGET))
+            continue
+        observations = _made(observation_dir(context.run_dir, run, mc.prefix))
+        env = observed_env(context.config, mc, observations, context.shim)
+        module_run = await context.seams.run_leg(mc, env, limit, log_dir)
         runs.append(module_run)
-        observed = _holds_a_file(observations)
-        if observed:
+        if _holds_a_file(observations):
             left.add(mc.prefix)
         elif module_run.completed and not _observer_proven(runs, left):
-            stopped = tuple(ModuleNotRun(rest.prefix, NotRunReason.STOPPED) for rest in modules[index + 1:])
-            return _RunOutcome(tuple(runs), stopped, frozenset(left), module_run)
-    return _RunOutcome(tuple(runs), (), frozenset(left), None)
+            not_run += [ModuleNotRun(rest.prefix, NotRunReason.STOPPED) for rest in modules[index + 1:]]
+            return _RunOutcome(tuple(runs), tuple(not_run), frozenset(left), module_run)
+    return _RunOutcome(tuple(runs), tuple(not_run), frozenset(left), None)
 
 
 def _observer_proven(runs: Sequence[ModuleRun], left: Collection[str]) -> bool:
