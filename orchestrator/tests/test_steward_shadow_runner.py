@@ -263,6 +263,42 @@ class TestLifetime:
         await rig.runner.release(queued_request, worktree)
         assert rig.workspace.removed == [holder.parent]
 
+    async def test_a_queued_cell_cancelled_after_the_lineage_ends_leaves_removal_to_the_holder(
+        self, rig: _Rig,
+    ):
+        holder_request = rig.request()
+        holder = await rig.runner.prepare(holder_request)
+        queued = asyncio.create_task(rig.runner.prepare(rig.request()))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        await rig.runner.end_lineage(LINEAGE_ID)
+
+        queued.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await wait_responsive(queued, label='the cancelled queued cell to unwind')
+        assert rig.workspace.removed == []
+
+        await rig.runner.release(holder_request, holder)
+        assert rig.workspace.removed == [holder.parent]
+
+    async def test_a_queued_cell_whose_reseed_fails_on_an_ended_lineage_removes_the_worktree(
+        self, rig: _Rig,
+    ):
+        holder_request = rig.request()
+        holder = await rig.runner.prepare(holder_request)
+        queued = asyncio.create_task(rig.runner.prepare(rig.request()))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        await rig.runner.end_lineage(LINEAGE_ID)
+        rig.workspace.reseed_error = RuntimeError('reseed failed')
+
+        await rig.runner.release(holder_request, holder)
+        assert rig.workspace.removed == []
+
+        with pytest.raises(RuntimeError, match='reseed failed'):
+            await wait_responsive(queued, label='the queued cell whose reseed fails')
+        assert rig.workspace.removed == [holder.parent]
+
     async def test_a_lineage_ended_before_its_first_cell_is_removed_at_that_cells_release(
         self, rig: _Rig,
     ):
@@ -273,7 +309,7 @@ class TestLifetime:
         assert rig.workspace.removed == [worktree.parent]
         assert not worktree.parent.exists()
 
-    async def test_ending_an_unknown_lineage_is_a_no_op(self, rig: _Rig):
+    async def test_ending_an_unknown_lineage_removes_nothing_now(self, rig: _Rig):
         await rig.runner.end_lineage('0' * 32)
         assert rig.workspace.removed == []
 

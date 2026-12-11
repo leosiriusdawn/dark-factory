@@ -247,6 +247,7 @@ class FakeWorkspace:
     created: list[tuple[str, str]] = field(default_factory=list)
     reseeded: list[tuple[Path, str]] = field(default_factory=list)
     removed: list[Path] = field(default_factory=list)
+    reseed_error: Exception | None = None
 
     async def create(self, project_root: Path, fixture: dict, sha: str) -> Path:
         worktree = fake_linked_worktree(self.root / fixture['id'] / 'run-0')
@@ -254,6 +255,8 @@ class FakeWorkspace:
         return worktree
 
     async def reseed(self, worktree: Path, sha: str) -> None:
+        if self.reseed_error is not None:
+            raise self.reseed_error
         self.reseeded.append((worktree, sha))
 
     async def remove(self, project_root: Path, lineage_dir: Path) -> None:

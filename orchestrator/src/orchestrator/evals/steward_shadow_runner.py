@@ -187,7 +187,7 @@ class StewardShadowRunner:
             await lineage.lock.acquire()
         except BaseException:
             lineage.cells -= 1
-            await self._retire_when_unused(l0.lineage_id, lineage)
+            await self._retire_if_unused_locking(l0.lineage_id, lineage)
             raise
         try:
             if lineage.worktree is None:
@@ -251,7 +251,7 @@ class StewardShadowRunner:
         if lineage is None:
             return
         lineage.ended = True
-        await self._retire_when_unused(lineage_id, lineage)
+        await self._retire_if_unused_locking(lineage_id, lineage)
 
     async def reclaim_orphans(self) -> None:
         """Remove the lineage directories a previous process left; no other shape's cells are touched."""
@@ -269,16 +269,16 @@ class StewardShadowRunner:
         """A cell holding the lineage's lock leaves it; the last cell out retires an ended lineage."""
         lineage.cells -= 1
         try:
-            await self._retire_if_unused(lineage_id, lineage)
+            await self._retire_if_unused_while_held(lineage_id, lineage)
         finally:
             lineage.lock.release()
 
-    async def _retire_when_unused(self, lineage_id: str, lineage: _Lineage) -> None:
+    async def _retire_if_unused_locking(self, lineage_id: str, lineage: _Lineage) -> None:
         if lineage.ended and not lineage.cells:
             async with lineage.lock:
-                await self._retire_if_unused(lineage_id, lineage)
+                await self._retire_if_unused_while_held(lineage_id, lineage)
 
-    async def _retire_if_unused(self, lineage_id: str, lineage: _Lineage) -> None:
+    async def _retire_if_unused_while_held(self, lineage_id: str, lineage: _Lineage) -> None:
         """Remove an ended lineage no cell is on; a cell arriving meanwhile keeps it registered."""
         if not lineage.ended or lineage.cells:
             return
