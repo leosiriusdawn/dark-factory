@@ -66,6 +66,7 @@ from orchestrator.config_census_ignore import (  # noqa: F401 (re-exported for t
 from orchestrator.defect_tests_config import DefectTestsConfig
 from orchestrator.implementer_brief_variant import ImplementerBriefVariant
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_phase_strand_config import MergePhaseStrandConfig
 from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
@@ -6508,6 +6509,9 @@ class OrchestratorConfig(BaseSettings):
     # Progress-age detector (task 3171).
     progress_age: ProgressAgeConfig = Field(default_factory=ProgressAgeConfig)
 
+    # Merge-phase strand sweep (task 4589).
+    merge_phase_strand: MergePhaseStrandConfig = Field(default_factory=MergePhaseStrandConfig)
+
     # Structured recovery-decision emission (task 3535, PRD D5). An absent
     # stanza in orchestrator.yaml yields the ENABLED-by-default instance —
     # without it a stranded task held by an open escalation leaves no
@@ -7972,6 +7976,9 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         'progress_age.threshold_secs',
         'progress_age.escalated_threshold_secs',
         'progress_age.queue_wait_threshold_secs',
+        # Merge-phase strand sweep (task 4589): read on every stranded-reconcile pass.
+        'merge_phase_strand.enabled',
+        'merge_phase_strand.threshold_secs',
         # Loop-pass thresholds (+ the two crashloop-window params read live
         # per rotation; the misconfigured-guard params are a distinct
         # failure-mode family and stay restart-only)
