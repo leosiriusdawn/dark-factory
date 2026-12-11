@@ -16,7 +16,8 @@ Prints one JSON document. Exit status:
   0  every in-scope verdict is ok and no container is unclassified
   1  a verdict is mismatch or unknown, or a container is unclassified
   2  bad arguments
-  3  the stores could not be listed
+  3  the report could not be finished (a store unreadable, a bad config, a bug);
+     the JSON's error_type and error name the cause
 
 Usage:
   embedder_width_report.py --primary-root /home/leo/src/dark-factory \\
@@ -30,6 +31,7 @@ import contextlib
 import functools
 import json
 import sys
+import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
@@ -41,6 +43,7 @@ from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV, known_project_roots
 from fused_memory.backends.graph_access import GraphAccess
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.embedder.scope import ProjectRegistry, ScopeRules, in_scope
+from fused_memory.embedder.width import ContainerFamily
 from fused_memory.embedder.width_guard import EmbedderWidthGuard
 from fused_memory.embedder.width_probes import FalkorQdrantInventory, ProbeOutcome
 from fused_memory.embedder.width_sweep import store_probes
@@ -52,7 +55,7 @@ _DESCRIPTION = 'Report the embedder scope (C0) and the width of every in-scope c
 
 EXIT_CLEAN = 0
 EXIT_NOT_CLEAN = 1
-EXIT_STORES_UNREADABLE = 3
+EXIT_REPORT_FAILED = 3
 
 
 @dataclass(frozen=True)
@@ -116,8 +119,11 @@ async def _report(config: FusedMemoryConfig, registry: ProjectRegistry, stores: 
     guard = EmbedderWidthGuard(rules, configured_width=width)
     scope = await in_scope(rules, FalkorQdrantInventory(stores.graph_access, stores.qdrant))
     probe_for = store_probes(width, stores.graph_access, stores.qdrant)
+    probe_seconds: dict[tuple[ContainerFamily, str], float] = {}
     for family, name in scope.in_scope_containers():
+        started = time.monotonic()
         await guard.check(family, name, probe_for(family, name))
+        probe_seconds[family, name] = round(time.monotonic() - started, 3)
     verdicts = guard.cached_result()
     return {
         'ok': not scope.unclassified and all(v.outcome is ProbeOutcome.OK for v in verdicts),
@@ -125,7 +131,10 @@ async def _report(config: FusedMemoryConfig, registry: ProjectRegistry, stores: 
         'registry': registry.as_status(),
         'root_count': len(registry.projects()),
         'scope': scope.as_status(),
-        'verdicts': [verdict.as_status() for verdict in verdicts],
+        'verdicts': [
+            verdict.as_status() | {'probe_seconds': probe_seconds[verdict.family, verdict.container]}
+            for verdict in verdicts
+        ],
     }
 
 
@@ -142,9 +151,11 @@ def main(argv: list[str] | None = None, *, open_stores: StoreOpener | None = Non
 
     try:
         document = asyncio.run(run())
-    except Exception as exc:  # an unlistable store is a reported, distinct outcome
-        print(json.dumps({'ok': False, 'error_type': type(exc).__name__, 'error': str(exc)}, indent=2))
-        return EXIT_STORES_UNREADABLE
+    except Exception as exc:  # any failure to finish is reported with its cause, never as a verdict
+        print(json.dumps(
+            {'ok': False, 'report_failed': True, 'error_type': type(exc).__name__, 'error': str(exc)}, indent=2,
+        ))
+        return EXIT_REPORT_FAILED
     print(json.dumps(document, indent=2))
     return EXIT_CLEAN if document['ok'] else EXIT_NOT_CLEAN
 

@@ -174,3 +174,22 @@ def test_an_unclassified_container_exits_non_zero_without_being_probed(roots, ca
     assert [u['container'] for u in document['scope']['unclassified']] == ['orphan_graph']
     assert 'orphan_graph' not in {v['container'] for v in document['verdicts']}
     assert stores.store_calls() <= GRAPH_READS | QDRANT_READS
+
+
+def test_each_verdict_carries_how_long_its_probe_took(roots, capsys):
+    _code, document = _run(_clean_stores(), roots, capsys)
+
+    assert all(isinstance(v['probe_seconds'], float) and v['probe_seconds'] >= 0 for v in document['verdicts'])
+
+
+def test_any_failure_to_finish_the_report_exits_three_naming_its_cause(roots, capsys):
+    stores = _clean_stores()
+    stores.qdrant.get_collections = AsyncMock(side_effect=ConnectionError('qdrant refused the connection'))
+
+    code, document = _run(stores, roots, capsys)
+
+    assert code == report.EXIT_REPORT_FAILED == 3
+    assert document == {
+        'ok': False, 'report_failed': True,
+        'error_type': 'ConnectionError', 'error': 'qdrant refused the connection',
+    }

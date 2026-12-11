@@ -20,11 +20,13 @@ from fused_memory.backends.graph_access import GraphAccess
 if TYPE_CHECKING:
     from qdrant_client import AsyncQdrantClient
 
-PROBE_SERVER_TIMEOUT_MS = 10_000
+PROBE_SERVER_TIMEOUT_MS = 20_000
 """FalkorDB's server-side TIMEOUT for one probe or existence read, below the default 30 s read budget.
 
 Explicit because the module default (1000 ms) has killed whole-graph scans
-(plans/local-embedder-cutover-prd.md §2 fact 2 and C2).
+(plans/local-embedder-cutover-prd.md §2 fact 2 and C2). Measured 2026-12-11 on production
+dark_factory (86784 Entity, 119765 RELATES_TO vectors): 4.8 s and 3.4 s for the two typed probes
+alone, and a 10 s TIMEOUT expired under load.
 """
 
 VECTOR_DIMENSION_MISMATCH_PREFIX = 'Vector dimension mismatch'
