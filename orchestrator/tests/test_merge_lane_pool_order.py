@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from _merge_intake_fixtures import INTAKE_GIT
+from _merge_pool_fixtures import PriorityTable
 from _orch_helpers import make_placeholder_future
 
 from orchestrator.config import OrchestratorConfig
@@ -52,23 +53,11 @@ def _request(
     )
 
 
-class _Table:
-    """A TaskPriorityLookup over a dict, recording every task id it is asked about."""
-
-    def __init__(self, rows: dict[str, TaskPriority] | None = None) -> None:
-        self.rows = dict(rows or {})
-        self.asked: list[str] = []
-
-    def __call__(self, task_id: str, /) -> TaskPriority:
-        self.asked.append(task_id)
-        return self.rows.get(task_id, TaskPriority())
-
-
 def _at(epoch: float) -> datetime:
     return datetime.fromtimestamp(epoch, UTC)
 
 
-def _ranker(table: _Table, *, promote_after_secs: float | None = None) -> PoolRanker:
+def _ranker(table: PriorityTable, *, promote_after_secs: float | None = None) -> PoolRanker:
     return PoolRanker(lookup=table, promote_after_secs=promote_after_secs, now=NOW)
 
 
@@ -104,7 +93,7 @@ class TestArrivalOrder:
         docs_1 = _request('d1', lane='docs')
         normal_2 = _request('n2', lane='normal')
         high_2 = _request('h2', lane='high')
-        table = _Table({'n2': TaskPriority(tier='critical')})
+        table = PriorityTable({'n2': TaskPriority(tier='critical')})
 
         entries = order_pool(
             _buffers(normal_1, high_1, docs_1, normal_2, high_2), MERGE_LANES,
@@ -124,7 +113,7 @@ class TestPriorityOrder:
         """Boundary row 4: a pinned normal request follows a low-tier high-lane one."""
         pinned = _request('pinned', lane='normal')
         low_high_lane = _request('low', lane='high')
-        table = _Table({
+        table = PriorityTable({
             'pinned': TaskPriority(tier=PINNED, pin_order=0),
             'low': TaskPriority(tier='low'),
         })
@@ -139,7 +128,7 @@ class TestPriorityOrder:
         low = _request('low')
         critical = _request('critical')
         medium = _request('medium')
-        table = _Table({
+        table = PriorityTable({
             'low': TaskPriority(tier='low'),
             'critical': TaskPriority(tier='critical'),
             'medium': TaskPriority(tier='medium'),
@@ -155,7 +144,7 @@ class TestPriorityOrder:
         anchor = _at(NOW - HOUR)
         later = _request('t-later', request_id='mr-b')
         sooner = _request('t-sooner', request_id='mr-a')
-        table = _Table({
+        table = PriorityTable({
             't-later': TaskPriority(tier='high', age_anchor=anchor),
             't-sooner': TaskPriority(tier='high', age_anchor=anchor),
         })
@@ -171,7 +160,7 @@ class TestPriorityOrder:
         older = _request('older')
         unknown = _request('unknown', first_enqueued_at=NOW - 2 * HOUR)
         younger = _request('younger')
-        table = _Table({
+        table = PriorityTable({
             'older': TaskPriority(tier='medium', age_anchor=_at(NOW - 3 * HOUR)),
             'younger': TaskPriority(tier='medium', age_anchor=_at(NOW - HOUR)),
         })
@@ -190,7 +179,7 @@ class TestPromotion:
         waited = _request('waited', enqueued_at=NOW - HOUR - 60)
         fresh_1 = _request('fresh-1')
         fresh_2 = _request('fresh-2')
-        table = _Table({
+        table = PriorityTable({
             'waited': TaskPriority(tier='low'),
             'fresh-1': TaskPriority(tier='medium'),
             'fresh-2': TaskPriority(tier='medium'),
@@ -206,7 +195,7 @@ class TestPromotion:
     def test_a_fresh_high_request_still_leads_after_one_period(self):
         waited = _request('waited', enqueued_at=NOW - HOUR - 60)
         high = _request('high')
-        table = _Table({'waited': TaskPriority(tier='low'), 'high': TaskPriority(tier='high')})
+        table = PriorityTable({'waited': TaskPriority(tier='low'), 'high': TaskPriority(tier='high')})
 
         entries = order_pool(
             _buffers(waited, high), MERGE_LANES,
@@ -218,7 +207,7 @@ class TestPromotion:
     def test_promotion_stops_below_critical(self):
         waited = _request('waited', enqueued_at=NOW - 3 * HOUR - 60)
         critical = _request('critical')
-        table = _Table({'waited': TaskPriority(tier='low'), 'critical': TaskPriority(tier='critical')})
+        table = PriorityTable({'waited': TaskPriority(tier='low'), 'critical': TaskPriority(tier='critical')})
 
         entries = order_pool(
             _buffers(waited, critical), MERGE_LANES,
@@ -229,7 +218,7 @@ class TestPromotion:
 
     def test_record_fields_name_the_promoted_rank_and_its_base(self):
         waited = _request('waited', enqueued_at=NOW - HOUR - 60)
-        table = _Table({'waited': TaskPriority(tier='low', age_anchor=_at(NOW - 2 * HOUR))})
+        table = PriorityTable({'waited': TaskPriority(tier='low', age_anchor=_at(NOW - 2 * HOUR))})
 
         standing = _ranker(table, promote_after_secs=HOUR).standing(waited)
 
@@ -238,14 +227,14 @@ class TestPromotion:
 
     def test_record_fields_omit_base_rank_when_nothing_was_promoted(self):
         fresh = _request('fresh', first_enqueued_at=NOW - 90.5)
-        table = _Table({'fresh': TaskPriority(tier='low')})
+        table = PriorityTable({'fresh': TaskPriority(tier='low')})
 
         standing = _ranker(table, promote_after_secs=HOUR).standing(fresh)
 
         assert standing.record_fields() == {'rank': 4, 'age_secs': 90.5}
 
     def test_priority_reads_the_lookup(self):
-        table = _Table({'t': TaskPriority(tier='high')})
+        table = PriorityTable({'t': TaskPriority(tier='high')})
 
         assert _ranker(table).priority(_request('t')) == TaskPriority(tier='high')
         assert table.asked == ['t']

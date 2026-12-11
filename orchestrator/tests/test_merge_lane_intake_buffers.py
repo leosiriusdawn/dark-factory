@@ -21,6 +21,7 @@ from typing import Any
 import pytest
 from _git_fixtures import README_SEED, seed_repo
 from _merge_lane_fakes import lane_scene_config, make_lane, running_lane
+from _merge_pool_fixtures import PriorityTable, drain_picks
 from test_merge_lane_coalesce_admission import _TrainHooks
 
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -651,16 +652,6 @@ async def test_a_halted_docs_lane_is_skipped_until_unhalted(scene: Scene) -> Non
 POOL_NOW = 1_800_000_000.0
 
 
-class PriorityTable:
-    """A TaskPriorityLookup over a mutable dict; an absent task has no known tier."""
-
-    def __init__(self, rows: dict[str, TaskPriority] | None = None) -> None:
-        self.rows = dict(rows or {})
-
-    def __call__(self, task_id: str, /) -> TaskPriority:
-        return self.rows.get(task_id, TaskPriority())
-
-
 def pool_scene(tmp_path: Path, table: PriorityTable, settings: MergePoolConfig, **pool: Any) -> Scene:
     return build_scene(
         tmp_path, assert_merger_owns=any_writer,
@@ -677,13 +668,6 @@ def aged(scene: Scene, task_id: str, first: float, *, lane: MergeLaneName = 'nor
 def buffer_all(scene: Scene, *requests: MergeRequest) -> None:
     for req in requests:
         scene.intake.buffer_owned_request(req)
-
-
-def drain_picks(scene: Scene) -> list[str]:
-    picks: list[str] = []
-    while (picked := scene.intake.pop_next_pickable()) is not None:
-        picks.append(picked.task_id)
-    return picks
 
 
 def pick(scene: Scene) -> MergeRequest:
@@ -738,7 +722,7 @@ async def test_a_high_tier_request_is_picked_ahead_of_older_low_ones(tmp_path: P
     reqs = [aged(scene, tid, first) for tid, first in (('101', 100.0), ('102', 200.0), ('103', 300.0), ('104', 400.0))]
     buffer_all(scene, *reqs)
 
-    assert drain_picks(scene) == ['104', '101', '102', '103']
+    assert drain_picks(scene.intake) == ['104', '101', '102', '103']
     assert [hop for hop in scene.lifecycle.hops if hop[2] is State.MERGING] == [
         (reqs[i].request_id, State.LANE_BUFFERED, State.MERGING) for i in (3, 0, 1, 2)
     ]
@@ -753,7 +737,7 @@ async def test_under_priority_the_lane_still_leads_and_the_filter_still_holds(tm
     pinned = aged(scene, '102', 200.0)
     buffer_all(scene, pinned, high_low)
 
-    assert drain_picks(scene) == ['101', '102']
+    assert drain_picks(scene.intake) == ['101', '102']
 
     reserved_head = aged(scene, '103', 100.0, lane='high')
     normal_low = aged(scene, '104', 400.0)
@@ -762,7 +746,7 @@ async def test_under_priority_the_lane_still_leads_and_the_filter_still_holds(tm
     scene.reserved.add(reserved_head.request_id)
     scene.halt.halt_lane('docs', 'test halt')
 
-    assert drain_picks(scene) == ['104']
+    assert drain_picks(scene.intake) == ['104']
     assert scene.intake.buffered('high') == (reserved_head,)
     assert scene.intake.buffered('docs') == (halted_docs,)
 
@@ -777,7 +761,7 @@ async def test_a_pin_added_after_buffering_is_honoured_at_the_next_pick(tmp_path
 
     table.rows['103'] = TaskPriority(tier=PINNED, pin_order=0)
 
-    assert drain_picks(scene) == ['103', '102']
+    assert drain_picks(scene.intake) == ['103', '102']
 
 
 async def test_flipping_the_order_on_the_held_config_changes_the_next_pick(tmp_path: Path) -> None:
@@ -839,6 +823,6 @@ async def test_note_pick_hears_each_picked_requests_priority(tmp_path: Path) -> 
     assert heard == []
 
     scene.halt.unhalt_lane('normal')
-    drain_picks(scene)
+    drain_picks(scene.intake)
 
     assert heard == [LOW, HIGH_TIER]

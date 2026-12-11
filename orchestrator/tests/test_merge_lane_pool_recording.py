@@ -33,6 +33,7 @@ from _merge_lane_fakes import (
     passes,
     running_lane,
 )
+from _merge_pool_fixtures import PriorityTable
 from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT
 from _orch_helpers import wait_responsive
 from _poll_responsive import poll_responsive
@@ -143,10 +144,6 @@ class _Scene:
         return [data for tid, data in self.rows(event_type) if tid == task_id]
 
 
-def _lookup(table: dict[str, TaskPriority]) -> TaskPriorityLookup:
-    return lambda task_id: table.get(task_id, TaskPriority())
-
-
 def _raising(task_id: str) -> TaskPriority:
     raise RuntimeError(f'scheduler gone for {task_id}')
 
@@ -177,7 +174,7 @@ class TestSingleRequest:
     async def test_every_new_key_is_recorded_for_one_request(self, tmp_path: Path) -> None:
         scene = _Scene(tmp_path)
         req = await scene.request('solo', snapshot_tip=True)
-        priority = _lookup({'solo': TaskPriority(tier='high', pinned=True)})
+        priority = PriorityTable({'solo': TaskPriority(tier='high', pinned=True)})
 
         async with running_lane(scene.lane(FakeVerifier(), priority)):
             await scene.submit(req, priority)
@@ -242,7 +239,7 @@ class TestSingleRequest:
         scene = _Scene(tmp_path)
         req = await scene.request('aged')
         req.merge_first_enqueued_at = time.time() - 3600
-        priority = _lookup({
+        priority = PriorityTable({
             'aged': TaskPriority(tier='pinned', pinned=True, base_tier='low', pin_order=1),
         })
 
@@ -308,7 +305,7 @@ class TestLookupFailureLeavesTheLaneAlone:
     async def test_keys_are_null_and_the_lane_lands_as_it_does_with_a_lookup(
         self, tmp_path: Path, broken: TaskPriorityLookup | None,
     ) -> None:
-        good = _lookup({'pa': TaskPriority('high', False), 'pb': TaskPriority('low', True)})
+        good = PriorityTable({'pa': TaskPriority('high', False), 'pb': TaskPriority('low', True)})
         with_lookup, landed = await _two_sequential_merges(tmp_path / 'with', good)
         without, landed_without = await _two_sequential_merges(tmp_path / 'without', broken)
 
@@ -339,7 +336,7 @@ class TestWaitingSetAtThePick:
         )
         loner = await scene.request('wd')
         loner.lane = 'high'
-        priority = _lookup({'wb': TaskPriority('medium', False), 'wd': TaskPriority('high', True)})
+        priority = PriorityTable({'wb': TaskPriority('medium', False), 'wd': TaskPriority('high', True)})
         release, entered = asyncio.Event(), asyncio.Event()
         verifier = FakeVerifier(scripts={'wd': VerifyScript(
             result=passes().result, release=release, entered=entered,
@@ -347,11 +344,13 @@ class TestWaitingSetAtThePick:
         for req in (head, left, right, loner):
             await scene.submit(req, priority)
 
+        pick_not_before = time.time()
         async with running_lane(scene.lane(verifier, priority)):
             try:
                 await wait_responsive(entered.wait(), label='wd verify entry')
             finally:
                 release.set()
+        pick_not_after = time.time()
 
         first_task, first = scene.rows('merge_dequeued')[0]
         assert first_task == 'wd', 'the high lane picks first'
@@ -359,12 +358,14 @@ class TestWaitingSetAtThePick:
             ('wx', 'normal'), ('wb', 'normal'), ('wc', 'normal'),
         ]
         by_task = {w['task_id']: w for w in first['waiting']}
+        waited = by_task['wb'].pop('age_secs')
         assert by_task['wb'] == {
             'request_id': left.request_id, 'task_id': 'wb', 'lane': 'normal',
             'tier': 'medium', 'pinned': False, 'first_enqueued_at': _FIRST_SUBMITTED,
-            'reserved': False, 'in_graph': True,
-            'rank': _RANK['medium'], 'age_secs': pytest.approx(time.time() - _FIRST_SUBMITTED, abs=600),
+            'reserved': False, 'in_graph': True, 'rank': _RANK['medium'],
         }
+        rounding = 0.001
+        assert pick_not_before - _FIRST_SUBMITTED - rounding <= waited <= pick_not_after - _FIRST_SUBMITTED + rounding
         assert by_task['wx']['tier'] is None
         assert first['in_graph'] and all(w['in_graph'] for w in first['waiting'])
         assert (first['tier'], first['pinned'], first['lane']) == ('high', True, 'high')
@@ -438,7 +439,7 @@ class TestTheLaneReadsThePoolOrder:
     ) -> tuple[list[str], list[str], list[tuple[str, str, int]], str | None]:
         table = {tid: TaskPriority(tier='low') for tid, _ in self._LOWS}
         table['pl-high'] = TaskPriority(tier='high')
-        priority = _lookup(table)
+        priority = PriorityTable(table)
         reqs = []
         for tid, first in (*self._LOWS, ('pl-high', 4000.0)):
             req = await scene.request(tid)
@@ -530,7 +531,7 @@ class TestThePickTakesThePoolOrderAndRecordsTheStanding:
         high.merge_first_enqueued_at = _FIRST_SUBMITTED + 100
         table = {req.task_id: TaskPriority(tier='low') for req in lows}
         table['r1-high'] = TaskPriority(tier='high')
-        priority = _lookup(table)
+        priority = PriorityTable(table)
         lane = scene.lane(FakeVerifier(), priority, merge_pool=self._PRIORITY)
         lane.halt_admission('task 9935: hold the pool until all four wait')
 
@@ -558,7 +559,7 @@ class TestThePickTakesThePoolOrderAndRecordsTheStanding:
         scene = _Scene(tmp_path)
         low = await scene.request('r2-low')
         pinned = await scene.request('r2-pin')
-        priority = _lookup({
+        priority = PriorityTable({
             'r2-low': TaskPriority(tier='low'),
             'r2-pin': TaskPriority(tier='pinned', pinned=True, base_tier='low', pin_order=1),
         })

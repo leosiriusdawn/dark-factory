@@ -36,6 +36,7 @@ from _merge_lane_fakes import (
     running_lane,
     times_out,
 )
+from _merge_pool_fixtures import drain_picks
 from _merge_queue_harness import drive_verify_and_advance
 from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT
 from _orch_helpers import (
@@ -20464,24 +20465,17 @@ class TestAgingPickOrder:
         }
         return reqs, paths, tiers
 
-    @staticmethod
-    def _picks(intake: Any) -> list[str]:
-        picks: list[str] = []
-        while (picked := intake.pop_next_pickable()) is not None:
-            picks.append(picked.task_id)
-        return picks
-
     async def test_arrival_ignores_a_wired_priority_lookup(
         self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
     ):
         """O3 / boundary row 6: under 'arrival' a lookup changes no pick, and a
         re-submitted request keeps the seniority of its first submission."""
         reqs, paths, tiers = self._resubmission_scene(config, git_repo)
-        unwired = self._picks(await _intake_over_branches(git_ops, reqs, paths))
+        unwired = drain_picks(await _intake_over_branches(git_ops, reqs, paths))
         for req in reqs:
             req.result = asyncio.get_running_loop().create_future()
 
-        wired = self._picks(await _intake_over_branches(
+        wired = drain_picks(await _intake_over_branches(
             git_ops, reqs, {},  # the branches committed above still stand
             task_priority=tiers.__getitem__, merge_pool=MergePoolConfig(order='arrival'),
         ))
@@ -20499,7 +20493,7 @@ class TestAgingPickOrder:
             task_priority=tiers.__getitem__, merge_pool=MergePoolConfig(order='priority'),
         )
 
-        assert self._picks(intake) == ['t-young', 't-resub', 't-old']
+        assert drain_picks(intake) == ['t-young', 't-resub', 't-old']
 
 
 @pytest.mark.asyncio

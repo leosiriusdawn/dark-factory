@@ -2290,6 +2290,7 @@
     "orchestrator/tests/_merge_lane_census.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_merge_lane_fakes.py": {"patch_targets": [], "private_reads": 1},
     "orchestrator/tests/_merge_phase_fixtures.py": {"patch_targets": [], "private_reads": 6},
+    "orchestrator/tests/_merge_pool_fixtures.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_merge_queue_doubles.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_merge_queue_harness.py": {"patch_targets": [], "private_reads": 3},
     "orchestrator/tests/_merge_test_schedule_fixtures.py": {"patch_targets": [], "private_reads": 0},
