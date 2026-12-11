@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import os
-import uuid
+import errno
+import subprocess
 from collections.abc import Iterator
 
 import pytest
+from _identity_hold_children import finish, fresh_test_namespace, read_line, spawn_python
 
 from fused_memory.backends import identity_holds
 from fused_memory.backends.identity_holds import (
@@ -14,6 +15,7 @@ from fused_memory.backends.identity_holds import (
     default_namespace,
     hold_name,
     scoped_namespace,
+    try_hold,
 )
 
 pytestmark = [pytest.mark.medium]
@@ -23,7 +25,7 @@ _MAX_NAME_BYTES = 107
 
 @pytest.fixture(autouse=True)
 def namespace() -> Iterator[str]:
-    ns = f'fmtest-{os.getpid()}-{uuid.uuid4().hex[:8]}'
+    ns = fresh_test_namespace()
     with identity_holds.scoped_namespace(ns):
         yield ns
 
@@ -99,3 +101,56 @@ def test_scoped_namespace_refuses_an_invalid_namespace(namespace: str) -> None:
     with pytest.raises(ValueError, match='bad:ns'), scoped_namespace('bad:ns'):
         pass
     assert default_namespace() == namespace
+
+
+def test_try_hold_holds_once_and_release_frees_it(namespace: str) -> None:
+    name = hold_name(namespace, 'g')
+    hold = try_hold(name)
+    assert hold is not None
+    assert hold.name == name
+    try:
+        assert try_hold(name) is None
+    finally:
+        hold.release()
+    again = try_hold(name)
+    assert again is not None
+    again.release()
+    again.release()
+
+
+def test_try_hold_binds_a_name_of_exactly_the_capacity(namespace: str) -> None:
+    name = hold_name(namespace, _group_for_verbatim_bytes(namespace, _MAX_NAME_BYTES))
+    hold = try_hold(name)
+    assert hold is not None
+    hold.release()
+
+
+@pytest.mark.parametrize('name', ['n' * (_MAX_NAME_BYTES + 1), 'ns:identity:a\nb'])
+def test_try_hold_rejects_a_name_hold_name_cannot_produce(name: str) -> None:
+    with pytest.raises(ValueError):
+        try_hold(name)
+
+
+_EMFILE_BODY = """
+import os, resource, sys
+from fused_memory.backends.identity_holds import IdentityHoldUnavailable, try_hold
+lowest_free = os.open(os.devnull, os.O_RDONLY)
+os.close(lowest_free)
+_, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+resource.setrlimit(resource.RLIMIT_NOFILE, (lowest_free, hard))
+try:
+    try_hold(sys.argv[1])
+except IdentityHoldUnavailable as exc:
+    print(exc.name, exc.errno, flush=True)
+else:
+    print('no error', flush=True)
+"""
+
+
+def test_try_hold_raises_unavailable_when_the_host_refuses_a_socket(namespace: str) -> None:
+    name = hold_name(namespace, 'g')
+    child = spawn_python(_EMFILE_BODY, name, stdin=subprocess.DEVNULL)
+    try:
+        assert read_line(child) == f'{name} {errno.EMFILE}\n'
+    finally:
+        finish(child)
