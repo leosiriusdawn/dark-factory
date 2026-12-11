@@ -7,6 +7,7 @@ are faked.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import subprocess
 from pathlib import Path
@@ -22,6 +23,7 @@ from _steward_shadow_doubles import (
     escalation_record,
     fake_linked_worktree,
     recorder_paths_of,
+    session_mode_refusal,
     steward_cell,
     steward_l0,
 )
@@ -477,6 +479,21 @@ class TestRunEnd:
         assert 'success=False' in message
         assert "subtype='error_during_execution'" in message
         assert "stderr='OAuth token expired'" in message
+
+
+class TestRefusal:
+    async def test_a_cell_naming_no_session_mode_is_refused_before_any_invocation(
+        self, tmp_path: Path,
+    ):
+        rig = _Rig(tmp_path)
+        request = rig.request()
+        refused = dataclasses.replace(
+            request, cell=dataclasses.replace(request.cell, candidate='carry'),
+        )
+
+        with pytest.raises(ValueError, match=session_mode_refusal('carry')):
+            await rig.run(refused)
+        assert rig.agent.invocations == []
 
 
 @pytest.mark.parametrize('arm', ['resume', 'fresh_per_l0'])
