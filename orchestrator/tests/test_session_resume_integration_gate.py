@@ -1852,6 +1852,8 @@ async def test_delta_d10_sibling_session_archive_does_not_redeem_a_transcriptles
     rec = await _recover(harness, task_id)
 
     assert rec.session is not None
+    assert rec.session['session_id'] == session_id
+    assert rec.plan is not None
     assert rec.config_dir is None
 
     cap = await _dispatch_capture(harness, task_id)
