@@ -19,6 +19,7 @@ from shared.locking import directory_locks
 from shared.mcp_envelope import resolver_failed
 from shared.status_paging import STATUSES_SAFE_PAGE_SIZE, StatusPagingError
 from shared.task_metadata_wire import coerce_task_metadata
+from shared.task_statuses import TaskStatus
 
 from orchestrator.already_landed_tick_view import AlreadyLandedTickView
 from orchestrator.config import (
@@ -3791,7 +3792,7 @@ class TestSetTaskStatusForwarding:
         mcp_mock = AsyncMock(return_value={})
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mcp_mock)
 
-        await scheduler.set_task_status('1', 'done', done_provenance={'commit': 'abc123'})
+        await scheduler.set_task_status('1', TaskStatus.DONE, done_provenance={'commit': 'abc123'})
 
         mcp_mock.assert_called_once()
         arguments = mcp_mock.call_args[0][2]['arguments']
@@ -3805,7 +3806,7 @@ class TestSetTaskStatusForwarding:
         mcp_mock = AsyncMock(return_value={})
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mcp_mock)
 
-        await scheduler.set_task_status('1', 'in-progress')
+        await scheduler.set_task_status('1', TaskStatus.IN_PROGRESS)
 
         mcp_mock.assert_called_once()
         arguments = mcp_mock.call_args[0][2]['arguments']
@@ -3820,7 +3821,7 @@ class TestSetTaskStatusForwarding:
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mcp_mock)
 
         await scheduler.set_task_status(
-            '1', 'pending', reopen_reason='un-defer script',
+            '1', TaskStatus.PENDING, reopen_reason='un-defer script',
         )
 
         mcp_mock.assert_called_once()
@@ -3834,7 +3835,7 @@ class TestSetTaskStatusForwarding:
         mcp_mock = AsyncMock(return_value={})
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mcp_mock)
 
-        await scheduler.set_task_status('1', 'in-progress')
+        await scheduler.set_task_status('1', TaskStatus.IN_PROGRESS)
 
         mcp_mock.assert_called_once()
         arguments = mcp_mock.call_args[0][2]['arguments']
@@ -3904,7 +3905,7 @@ class TestSetTaskStatusForwarding:
 
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', AsyncMock(side_effect=_send))
 
-        await scheduler.set_task_status('5', 'in-progress')
+        await scheduler.set_task_status('5', TaskStatus.IN_PROGRESS)
 
         assert [arguments.get('agent_id') for arguments in sent] == [
             'orchestrator', 'orchestrator',
@@ -3933,7 +3934,7 @@ class TestSetTaskStatusForwarding:
         mock = AsyncMock(side_effect=OSError(2, 'No such file'))
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
         with caplog.at_level(_logging.ERROR, logger='orchestrator.scheduler'), pytest.raises(RuntimeError, match='3 transient retries'):
-            await scheduler.set_task_status('1', 'in-progress')
+            await scheduler.set_task_status('1', TaskStatus.IN_PROGRESS)
         # Three attempts before raising.
         assert mock.await_count == 3, (
             f'Expected 3 dispatch attempts, got {mock.await_count}'
@@ -3969,7 +3970,7 @@ class TestSetTaskStatusForwarding:
         mock = AsyncMock(side_effect=[transient, transient, success])
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
         with caplog.at_level(_logging.INFO, logger='orchestrator.scheduler'):
-            await scheduler.set_task_status('5', 'in-progress')
+            await scheduler.set_task_status('5', TaskStatus.IN_PROGRESS)
         assert mock.await_count == 3
         # Two transient-retry INFO logs (not WARNING — we only WARN for terminal rejections).
         retries = [r for r in caplog.records if 'transient rejection' in r.message]
@@ -3994,7 +3995,7 @@ class TestSetTaskStatusForwarding:
         mock = AsyncMock(return_value=transient)
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
         with pytest.raises(RuntimeError, match='TimeoutError'):
-            await scheduler.set_task_status('5', 'in-progress')
+            await scheduler.set_task_status('5', TaskStatus.IN_PROGRESS)
         assert mock.await_count == 3
 
     @pytest.mark.asyncio
@@ -4019,7 +4020,7 @@ class TestSetTaskStatusForwarding:
         mock = AsyncMock(return_value=rejection)
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
         with pytest.raises(DoneGateRejection) as excinfo:
-            await scheduler.set_task_status('42', 'done', done_provenance={
+            await scheduler.set_task_status('42', TaskStatus.DONE, done_provenance={
                 'kind': 'merged', 'commit': 'deadbeef',
             })
         assert mock.await_count == 1, 'non-transient rejection must not retry'
@@ -4051,7 +4052,7 @@ class TestSetTaskStatusForwarding:
             side_effect=[transient, transient, transient, transient, success],
         )
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
-        await scheduler.set_task_status('5', 'in-progress')
+        await scheduler.set_task_status('5', TaskStatus.IN_PROGRESS)
         assert mock.await_count == 5
 
     @pytest.mark.asyncio
@@ -4071,7 +4072,7 @@ class TestSetTaskStatusForwarding:
         mock = AsyncMock(return_value=transient)
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
         with pytest.raises(RuntimeError, match='5 transient retries'):
-            await scheduler.set_task_status('5', 'in-progress')
+            await scheduler.set_task_status('5', TaskStatus.IN_PROGRESS)
         assert mock.await_count == 5
 
     @pytest.mark.asyncio
@@ -4098,7 +4099,7 @@ class TestSetTaskStatusForwarding:
         monkeypatch.setattr('random.uniform', lambda lo, hi: hi)
         expected_attempts = len(fm_retry_backoffs(rng=lambda lo, hi: hi)) + 1
         with pytest.raises(RuntimeError):
-            await scheduler.set_task_status('5', 'in-progress')
+            await scheduler.set_task_status('5', TaskStatus.IN_PROGRESS)
         assert expected_attempts > 3
         assert mock.await_count == expected_attempts
 
@@ -4130,7 +4131,7 @@ class TestSetTaskStatusForwarding:
             AsyncMock(return_value=rejection_response),
         )
         with pytest.raises(ProvenanceValidationRejection) as excinfo:
-            await scheduler.set_task_status('42', 'done', done_provenance={
+            await scheduler.set_task_status('42', TaskStatus.DONE, done_provenance={
                 'kind': 'merged', 'commit': 'deadbeef',
             })
         assert excinfo.value.task_id == '42'
@@ -4154,7 +4155,7 @@ class TestSetTaskStatusForwarding:
             AsyncMock(return_value=rejection_response),
         )
         with pytest.raises(ProvenanceValidationRejection) as excinfo:
-            await scheduler.set_task_status('42', 'done')
+            await scheduler.set_task_status('42', TaskStatus.DONE)
         assert excinfo.value.error_code == 'done_provenance_required'
 
     @pytest.mark.asyncio
@@ -4182,7 +4183,7 @@ class TestSetTaskStatusForwarding:
         mock = AsyncMock(return_value=rejection_response)
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
         with pytest.raises(StaleEvidenceRejection) as excinfo:
-            await scheduler.set_task_status('42', 'done', done_provenance={
+            await scheduler.set_task_status('42', TaskStatus.DONE, done_provenance={
                 'kind': 'merged', 'commit': 'abc',
             })
         assert mock.await_count == 1, 'non-transient rejection must not retry'
@@ -4211,7 +4212,7 @@ class TestSetTaskStatusForwarding:
             AsyncMock(return_value=rejection_response),
         )
         with pytest.raises(SetTaskStatusRejected) as excinfo:
-            await scheduler.set_task_status('42', 'in-progress')
+            await scheduler.set_task_status('42', TaskStatus.IN_PROGRESS)
         assert excinfo.value.error_code == 'something_unexpected'
 
     @pytest.mark.asyncio
@@ -4237,7 +4238,7 @@ class TestSetTaskStatusForwarding:
             AsyncMock(return_value=success_response),
         )
         with caplog.at_level(_logging.WARNING, logger='orchestrator.scheduler'):
-            await scheduler.set_task_status('42', 'done', done_provenance={
+            await scheduler.set_task_status('42', TaskStatus.DONE, done_provenance={
                 'kind': 'merged', 'commit': 'deadbeef',
             })
         assert not any(
@@ -4263,7 +4264,7 @@ class TestSetTaskStatusForwarding:
             AsyncMock(return_value=noop_response),
         )
         with caplog.at_level(_logging.WARNING, logger='orchestrator.scheduler'):
-            await scheduler.set_task_status('42', 'in-progress')
+            await scheduler.set_task_status('42', TaskStatus.IN_PROGRESS)
         assert not any(
             'rejected by fused-memory' in rec.message for rec in caplog.records
         )
@@ -4299,7 +4300,7 @@ class TestSetTaskStatusForwarding:
             AsyncMock(return_value=rejection_response),
         )
         with pytest.raises(TerminalExitRejection) as excinfo:
-            await scheduler.set_task_status('42', 'blocked')
+            await scheduler.set_task_status('42', TaskStatus.BLOCKED)
         exc = excinfo.value
         assert exc.task_id == '42'
         assert exc.old_status == 'done'
@@ -4339,7 +4340,7 @@ class TestSetTaskStatusForwarding:
         )
         with caplog.at_level(_logging.WARNING, logger='orchestrator.scheduler'):
             # Must NOT raise — terminal target is not a logical contradiction.
-            await scheduler.set_task_status('42', 'done')
+            await scheduler.set_task_status('42', TaskStatus.DONE)
 
     @pytest.mark.asyncio
     async def test_set_task_status_silent_when_reopen_reason_supplied(
@@ -4367,7 +4368,7 @@ class TestSetTaskStatusForwarding:
         # Must NOT raise — caller passed reopen_reason; the rejection isn't a
         # logical contradiction, just a server-side validation message.
         await scheduler.set_task_status(
-            '42', 'blocked', reopen_reason='manual',
+            '42', TaskStatus.BLOCKED, reopen_reason='manual',
         )
 
 
@@ -5717,7 +5718,7 @@ class TestSchedulerMcpSessionDI:
             'orchestrator.scheduler.mcp_call',
             new=AsyncMock(side_effect=AssertionError('HTTP path must not be used when mcp_session is injected')),
         ):
-            await sched.set_task_status('42', 'in-progress')
+            await sched.set_task_status('42', TaskStatus.IN_PROGRESS)
 
         assert stub._statuses['42'] == 'in-progress'
 
@@ -5731,7 +5732,7 @@ class TestSchedulerMcpSessionDI:
         no_http = AsyncMock(side_effect=AssertionError('HTTP path must not be used when mcp_session is injected'))
 
         with patch('orchestrator.scheduler.mcp_call', new=no_http):
-            await sched.set_task_status('77', 'done')
+            await sched.set_task_status('77', TaskStatus.DONE)
             result = await sched.get_status('77')
             unknown = await sched.get_status('unknown-id')
 
@@ -5781,7 +5782,7 @@ class TestSchedulerMcpSessionDI:
             'orchestrator.scheduler.mcp_call',
             new=AsyncMock(side_effect=AssertionError('HTTP path must not be used when mcp_session is injected')),
         ):
-            await sched.set_task_status('42', 'done', done_provenance={'commit': 'abc123'})
+            await sched.set_task_status('42', TaskStatus.DONE, done_provenance={'commit': 'abc123'})
 
         assert stub._statuses['42'] == 'done'
 
@@ -5797,7 +5798,7 @@ class TestSchedulerMcpSessionDI:
             'orchestrator.scheduler.mcp_call',
             new=AsyncMock(side_effect=AssertionError('HTTP path must not be used when mcp_session is injected')),
         ):
-            await sched.set_task_status('42', 'pending', reopen_reason='un-defer script')
+            await sched.set_task_status('42', TaskStatus.PENDING, reopen_reason='un-defer script')
 
         assert stub._statuses['42'] == 'pending'
 
@@ -8662,7 +8663,7 @@ class TestSetTaskStatusBlockedRecording:
         mock = AsyncMock(return_value={})
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
 
-        await scheduler.set_task_status('42', 'blocked')
+        await scheduler.set_task_status('42', TaskStatus.BLOCKED)
 
         assert len(scheduler._blocked_transitions) == 1
         # Each entry is a (task_id, timestamp) tuple.
@@ -8678,7 +8679,7 @@ class TestSetTaskStatusBlockedRecording:
         mock = AsyncMock(return_value={})
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
 
-        await scheduler.set_task_status('42', 'pending')
+        await scheduler.set_task_status('42', TaskStatus.PENDING)
 
         assert len(scheduler._blocked_transitions) == 0
 
@@ -8711,7 +8712,7 @@ class TestSetTaskStatusBlockedRecording:
         mock = AsyncMock(return_value=rejection_response)
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
 
-        await scheduler.set_task_status('42', 'done')
+        await scheduler.set_task_status('42', TaskStatus.DONE)
 
         assert len(scheduler._blocked_transitions) == 0, (
             'Rejected (non-successful) transition must not be recorded in _blocked_transitions'
@@ -8748,7 +8749,7 @@ def _park_stop_scheduler(
 
 async def _block(scheduler: Scheduler, *task_ids: str) -> None:
     for task_id in task_ids:
-        await scheduler.set_task_status(task_id, 'blocked')
+        await scheduler.set_task_status(task_id, TaskStatus.BLOCKED)
 
 
 class TestParkStopTrip:
@@ -8831,7 +8832,7 @@ class TestParkStopTrip:
     async def test_concurrent_transitions_trip_once(self):
         scheduler, trips = _park_stop_scheduler()
 
-        await asyncio.gather(*[scheduler.set_task_status(str(i), 'blocked') for i in range(6)])
+        await asyncio.gather(*[scheduler.set_task_status(str(i), TaskStatus.BLOCKED) for i in range(6)])
 
         assert len(trips) == 1, f'expected one trip, got {trips!r}'
 
@@ -10933,7 +10934,7 @@ class TestSuppressBlockedWrite:
         scheduler.dispatch_tool = AsyncMock(return_value={})  # empty dict → success
         tid = 'task-baseline'
 
-        await scheduler.set_task_status(tid, 'blocked')
+        await scheduler.set_task_status(tid, TaskStatus.BLOCKED)
 
         scheduler.dispatch_tool.assert_called_once()
         # Blocked transition should be recorded (parked_live_count tracks unique tids in window).
@@ -10958,7 +10959,7 @@ class TestSuppressBlockedWrite:
         # Install the suppression predicate: suppress only this specific tid.
         scheduler._callbacks = dataclasses.replace(scheduler._callbacks, suppress_blocked_write=lambda t: t == tid)
 
-        await scheduler.set_task_status(tid, 'blocked')
+        await scheduler.set_task_status(tid, TaskStatus.BLOCKED)
 
         # RED: guard does not exist yet → dispatch_tool IS called → assertion fails.
         scheduler.dispatch_tool.assert_not_called()
@@ -10980,7 +10981,7 @@ class TestSuppressBlockedWrite:
         scheduler._callbacks = dataclasses.replace(scheduler._callbacks, suppress_blocked_write=lambda t: t == tid)
 
         # A 'pending' write must still dispatch.
-        await scheduler.set_task_status(tid, 'pending')
+        await scheduler.set_task_status(tid, TaskStatus.PENDING)
 
         scheduler.dispatch_tool.assert_called_once()
 
@@ -10995,7 +10996,7 @@ class TestSuppressBlockedWrite:
         # Only 'task-A' is suppressed.
         scheduler._callbacks = dataclasses.replace(scheduler._callbacks, suppress_blocked_write=lambda t: t == 'task-A')
 
-        await scheduler.set_task_status('task-B', 'blocked')
+        await scheduler.set_task_status('task-B', TaskStatus.BLOCKED)
 
         scheduler.dispatch_tool.assert_called_once()
         assert scheduler.parked_live_count == 1

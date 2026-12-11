@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock
 import pytest
 from _park_test_helpers import make_task
 from shared.task_read import TaskAbsent, TaskFound, TaskRead
+from shared.task_statuses import TaskStatus
 
 from orchestrator.claimant_lease import ClaimantLease, Ownership
 from orchestrator.config import OrchestratorConfig
@@ -56,7 +57,7 @@ class TestSetTaskStatusClaimantForwarding:
         tid = 'task-claimant-1'
 
         await scheduler.set_task_status(
-            tid, 'in-progress',
+            tid, TaskStatus.IN_PROGRESS,
             claimant_run_id='X', heartbeat_at='Y',
         )
 
@@ -74,7 +75,7 @@ class TestSetTaskStatusClaimantForwarding:
         scheduler.dispatch_tool = AsyncMock(return_value={})
         tid = 'task-claimant-2'
 
-        await scheduler.set_task_status(tid, 'in-progress')
+        await scheduler.set_task_status(tid, TaskStatus.IN_PROGRESS)
 
         scheduler.dispatch_tool.assert_called_once()
         arguments = _arguments_from(scheduler.dispatch_tool.call_args)
@@ -97,7 +98,7 @@ class TestSetTaskStatusClaimantForwarding:
         tid = 'task-claimant-retry'
 
         await scheduler.set_task_status(
-            tid, 'in-progress',
+            tid, TaskStatus.IN_PROGRESS,
             claimant_run_id='X', heartbeat_at='Y',
         )
 

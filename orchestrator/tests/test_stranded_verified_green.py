@@ -24,6 +24,7 @@ from _landing_evidence_helpers import stub_landing_commit_check
 from _orch_helpers import pydantic_spec, wire_scheduler_liveness_mock
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.task_statuses import TaskStatus
 
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.artifacts import TaskArtifacts
@@ -902,7 +903,7 @@ def _wire_on_main_mark_done(harness: Harness, tid: str, tmp_path: Path) -> None:
         prov = {'kind': kind, 'commit': sha}
         if note is not None:
             prov['note'] = note
-        await harness.scheduler.set_task_status(t, 'done', done_provenance=prov)
+        await harness.scheduler.set_task_status(t, TaskStatus.DONE, done_provenance=prov)
 
     harness.scheduler.mark_done = AsyncMock(side_effect=_fake_mark_done)  # type: ignore[attr-defined]
     harness.git_ops.is_ancestor = AsyncMock(return_value=False)
@@ -1425,7 +1426,7 @@ class TestStrandedVerifiedGreenHappyPathIntegration:
             prov = {'kind': kind, 'commit': sha}
             if note is not None:
                 prov['note'] = note
-            await harness.scheduler.set_task_status(t, 'done', done_provenance=prov)
+            await harness.scheduler.set_task_status(t, TaskStatus.DONE, done_provenance=prov)
         harness.scheduler.mark_done = AsyncMock(side_effect=_fake_mark_done)
         harness.git_ops.cleanup_worktree = AsyncMock()
         harness.git_ops.release_lane_for_terminal_task = AsyncMock()

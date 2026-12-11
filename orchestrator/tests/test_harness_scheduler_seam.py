@@ -49,6 +49,7 @@ import pytest
 from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from escalation.queue import EscalationQueue
 from shared.project_layout import escalation_queue_dir
+from shared.task_statuses import TaskStatus
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore
@@ -167,7 +168,7 @@ class TestConstructedWithCallbacks:
             'orchestrator.scheduler.mcp_call', AsyncMock(return_value={}),
         )
 
-        await harness.scheduler.set_task_status('T1', 'blocked')
+        await harness.scheduler.set_task_status('T1', TaskStatus.BLOCKED)
 
         [record] = queue.get_by_task('__park_stop__', status='pending')
         assert record.category == 'park_stop_exceeded'

@@ -38,7 +38,7 @@ from fused_memory.middleware.ticket_store import TicketStore
 from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.server.tools import create_mcp_server
 from shared.mcp_envelope import parse_tool_result
-from shared.task_statuses import TERMINAL
+from shared.task_statuses import TERMINAL, TaskStatus
 
 from orchestrator.config import (
     PREDICATE_RECHECK_STALL_CAP,
@@ -243,7 +243,7 @@ class StatusWriteFailing:
         if status == self._status:
             self.refused.append((task_id, status))
             raise RuntimeError('connection severed')
-        await self._scheduler.set_task_status(task_id, status, **kwargs)
+        await self._scheduler.set_task_status(task_id, TaskStatus(status), **kwargs)
 
 
 @dataclass(frozen=True)
@@ -381,7 +381,7 @@ class TriggerChainRig:
             resolution_class='actionable',
         )
         if effect.target_status is not None:
-            await self.scheduler.set_task_status(escalation.task_id, effect.target_status)
+            await self.scheduler.set_task_status(escalation.task_id, TaskStatus(effect.target_status))
 
     async def set_status(self, task_id: str, status: str) -> None:
         await self.call_ok('set_task_status', id=task_id, status=status, project_root=str(self.root))

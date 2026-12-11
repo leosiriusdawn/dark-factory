@@ -16,6 +16,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from _orch_helpers import HermeticMcpSession
+from shared.task_statuses import TaskStatus
 from shared.testing_virtual_clock import virtual_clock_test
 
 from orchestrator.config import OrchestratorConfig
@@ -136,7 +137,7 @@ async def test_is_error_blocked_write_raises_and_is_not_counted_as_parked(
     scheduler = _scheduler(tmp_path, session, on_park_stop_trip=on_trip)
 
     with pytest.raises(SetTaskStatusRejected) as excinfo:
-        await scheduler.set_task_status('42', 'blocked')
+        await scheduler.set_task_status('42', TaskStatus.BLOCKED)
 
     assert excinfo.value.error_code == 'IS_ERROR'
     assert '1 validation error' in excinfo.value.raw
@@ -155,7 +156,7 @@ async def test_json_rpc_error_blocked_write_raises_and_is_not_counted_as_parked(
     scheduler = _scheduler(tmp_path, session, on_park_stop_trip=on_trip)
 
     with pytest.raises(SetTaskStatusRejected) as excinfo:
-        await scheduler.set_task_status('42', 'blocked')
+        await scheduler.set_task_status('42', TaskStatus.BLOCKED)
 
     assert excinfo.value.error_code == 'JSON_RPC_ERROR'
     assert len(session.calls_to('set_task_status')) == 1
@@ -172,7 +173,7 @@ async def test_landed_blocked_write_is_counted_and_reports_park_stop(tmp_path: P
     on_trip = MagicMock()
     scheduler = _scheduler(tmp_path, session, on_park_stop_trip=on_trip)
 
-    await scheduler.set_task_status('42', 'blocked')
+    await scheduler.set_task_status('42', TaskStatus.BLOCKED)
 
     assert scheduler.parked_window_churn_count == 1
     on_trip.assert_called_once_with(
@@ -192,7 +193,7 @@ async def test_structured_done_gate_under_is_error_raises_done_gate_rejection(
     scheduler = _scheduler(tmp_path, session)
 
     with pytest.raises(DoneGateRejection) as excinfo:
-        await scheduler.set_task_status('42', 'pending')
+        await scheduler.set_task_status('42', TaskStatus.PENDING)
 
     assert excinfo.value.missing_files == ['a.py']
 
@@ -207,7 +208,7 @@ async def test_is_error_prose_naming_a_timeout_is_rejected_without_retry(
     scheduler = _scheduler(tmp_path, session)
 
     with pytest.raises(SetTaskStatusRejected) as excinfo:
-        await scheduler.set_task_status('42', 'pending')
+        await scheduler.set_task_status('42', TaskStatus.PENDING)
 
     assert excinfo.value.error_code == 'IS_ERROR'
     assert len(session.calls_to('set_task_status')) == 1
@@ -224,7 +225,7 @@ async def test_refusal_whose_hint_names_a_timeout_is_raised_without_retry(
     scheduler = _scheduler(tmp_path, session)
 
     with pytest.raises(ProvenanceValidationRejection):
-        await scheduler.set_task_status('42', 'done')
+        await scheduler.set_task_status('42', TaskStatus.DONE)
 
     assert len(session.calls_to('set_task_status')) == 1
 
@@ -243,7 +244,7 @@ async def test_structured_timeout_carrying_a_hint_is_retried_until_it_lands(
     ]})
     scheduler = _scheduler(tmp_path, session)
 
-    await scheduler.set_task_status('42', 'pending')
+    await scheduler.set_task_status('42', TaskStatus.PENDING)
 
     assert len(session.calls_to('set_task_status')) == 2
 

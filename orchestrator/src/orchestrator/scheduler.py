@@ -1086,7 +1086,7 @@ class SchedulerFacade(Protocol):
     async def set_task_status(
         self,
         task_id: str,
-        status: str,
+        status: TaskStatus,
         /,
         *,
         done_provenance: dict | None = ...,
@@ -2649,7 +2649,7 @@ class Scheduler:
     async def set_task_status(
         self,
         task_id: str,
-        status: str,
+        status: TaskStatus,
         *,
         done_provenance: dict | None = None,
         reopen_reason: str | None = None,
@@ -2714,6 +2714,7 @@ class Scheduler:
         writes every child before the parent. A ``cancel_children_*`` refusal
         raises ``CancelChildrenRejection``, carrying the payload and its rows.
         """
+        status = TaskStatus(status)
         arguments: dict = {
             'id': task_id,
             'status': status,
@@ -2743,7 +2744,7 @@ class Scheduler:
         # and _maybe_fire_park_stop_trip are then necessarily skipped for free.
         # (A guard placed at the post-write success branch :1190 would still let the
         # write reach fused-memory, defeating C3.2.)
-        if status == 'blocked' and self.blocked_writes_suppressed(task_id):
+        if status == TaskStatus.BLOCKED and self.blocked_writes_suppressed(task_id):
             logger.info(
                 'set_task_status(%s, blocked): suppressed by action-teardown — skipping write',
                 task_id,
@@ -2775,7 +2776,7 @@ class Scheduler:
                 # Success — record the blocked transition if applicable and
                 # fire the park-stop trip check.  These must run before return
                 # so that every confirmed write is counted exactly once.
-                if status == 'blocked':
+                if status == TaskStatus.BLOCKED:
                     self._record_blocked_transition(task_id)
                     self._maybe_fire_park_stop_trip()
                 return  # success
@@ -2801,7 +2802,7 @@ class Scheduler:
                     task_id, status, last_rejection,
                 )
                 return
-            raise _status_write_refusal(rejection, task_id=task_id, status=status)
+            raise _status_write_refusal(rejection, task_id=task_id, status=status.value)
 
         raise RuntimeError(
             f'set_task_status({task_id}, {status}) failed after '
@@ -2863,7 +2864,7 @@ class Scheduler:
             return False
         return True
 
-    async def clear_claim_then_set_status(self, task_id: str, status: str) -> None:
+    async def clear_claim_then_set_status(self, task_id: str, status: TaskStatus) -> None:
         """Clear a DEAD claimant, then write ``status``.
 
         Precondition: the caller has established that the claimant is not
@@ -2873,6 +2874,7 @@ class Scheduler:
         first: docs/prds/claimant-invariant-enforcement.md, D2 and the G7
         walk's ``status-matches-liveness`` entry.
         """
+        status = TaskStatus(status)
         await self.set_task_claimant(task_id, claimant_run_id=None, heartbeat_at=None)
         await self.set_task_status(task_id, status)
 
@@ -2900,7 +2902,7 @@ class Scheduler:
         if note is not None:
             provenance['note'] = note
         await self.set_task_status(
-            task_id, 'done', done_provenance=provenance,
+            task_id, TaskStatus.DONE, done_provenance=provenance,
         )
 
     async def get_status(self, task_id: str) -> str | None:
@@ -6999,7 +7001,7 @@ class Scheduler:
                     tid,
                     _describe_records_flipped_past(rows),
                 )
-                await self.clear_claim_then_set_status(tid, 'pending')
+                await self.clear_claim_then_set_status(tid, TaskStatus.PENDING)
             except Exception:
                 # Isolation guard (task 2849): a single task's predicate/write
                 # failure must never abort the batch — that previously
@@ -9358,7 +9360,7 @@ class Scheduler:
         # Cache expanded modules in memory so _get_modules uses them on retry
         self._write_module_cache(task_id, sorted(needed_set), source_files=recorded)
         try:
-            await self.set_task_status(task_id, 'pending')
+            await self.set_task_status(task_id, TaskStatus.PENDING)
         except RuntimeError as e:
             # Transient retries exhausted — keep locks held so the worktree
             # stays reserved for this task; the next reconcile cycle (mid-run
@@ -10497,7 +10499,7 @@ class Scheduler:
         # Best-effort set blocked BEFORE escalating so a resume-on-L1 flow
         # (pending→unblock) doesn't race an acquire.
         try:
-            await self.set_task_status(task_id, 'blocked')
+            await self.set_task_status(task_id, TaskStatus.BLOCKED)
         except Exception:
             logger.exception(
                 'Failed to set task %s status to blocked on retry-cap exhaust',

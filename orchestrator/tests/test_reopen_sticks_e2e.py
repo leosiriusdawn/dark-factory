@@ -50,6 +50,7 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
+from shared.task_statuses import TaskStatus
 
 pytest.importorskip('fused_memory')
 pytest.importorskip('graphiti_core')
@@ -222,7 +223,7 @@ async def _gate_tick(
     this test's provenance construction, not a case this e2e models.
     """
     try:
-        await rig.scheduler.set_task_status(task_id, status, **kwargs)
+        await rig.scheduler.set_task_status(task_id, TaskStatus(status), **kwargs)
     except StaleEvidenceRejection as exc:
         rig.sink.record_from_rejection(exc, gate_source='dispatch_gate')
         return exc

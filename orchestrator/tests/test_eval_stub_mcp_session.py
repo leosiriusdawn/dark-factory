@@ -8,6 +8,7 @@ import logging
 import pytest
 from shared.mcp_envelope import parse_tool_result
 from shared.task_read import TaskFound, TaskReadFailed
+from shared.task_statuses import TaskStatus
 from shared.task_submit import SubmitFailed, parse_submit_task_result
 
 from orchestrator.config import OrchestratorConfig
@@ -487,7 +488,7 @@ class TestBuildEvalScheduler:
         scheduler, _ = _build_eval_scheduler(
             OrchestratorConfig(), task_id, ['some_module'],
         )
-        await scheduler.set_task_status(task_id, 'in-progress')
+        await scheduler.set_task_status(task_id, TaskStatus.IN_PROGRESS)
 
         assert await scheduler.get_status(task_id) == 'in-progress'
         read = await scheduler.read_task(task_id)
@@ -502,7 +503,7 @@ class TestBuildEvalScheduler:
         scheduler, _ = _build_eval_scheduler(
             OrchestratorConfig(), 'df_task_12', ['some_module'],
         )
-        await scheduler.set_task_status(anchor, 'in-progress')
+        await scheduler.set_task_status(anchor, TaskStatus.IN_PROGRESS)
 
         assert await scheduler.get_status(anchor) is None
         assert isinstance(await scheduler.read_task(anchor), TaskReadFailed)

@@ -2130,7 +2130,7 @@ class TaskWorkflow:
         so the worktree is naturally preserved as γ₁'s observable signal.
         """
         self._enter_phase(WorkflowState.MERGE_DEFERRED)
-        await self.scheduler.set_task_status(self.task_id, 'merge-deferred')
+        await self.scheduler.set_task_status(self.task_id, TaskStatus.MERGE_DEFERRED)
         # Clear any requeue counter accumulated from prior failed attempts: the
         # task is workspace-green now, so those attempts are no longer relevant.
         # The harness's _handle_outcome_post only special-cases REQUEUED/DONE;
@@ -2175,7 +2175,7 @@ class TaskWorkflow:
         with merged provenance once the absorbing request lands.
         """
         self._enter_phase(WorkflowState.MERGE_DEFERRED)
-        await self.scheduler.set_task_status(self.task_id, 'merge-deferred')
+        await self.scheduler.set_task_status(self.task_id, TaskStatus.MERGE_DEFERRED)
         # Clear any requeue counter accumulated from prior failed attempts: the
         # task's work is structurally complete — its branch was absorbed — so
         # old retry counts are no longer relevant.  Mirrors _enter_merge_deferred.
@@ -3227,7 +3227,7 @@ class TaskWorkflow:
         # used to live here.
         # orchestrator/src/orchestrator/claimant_lease.py::ClaimantLease refreshes the heartbeat from here on (task 10941).
         await self.scheduler.set_task_status(
-            self.task_id, 'in-progress',
+            self.task_id, TaskStatus.IN_PROGRESS,
             claimant_run_id=self._filing_claimant_run_id,
             heartbeat_at=datetime.now(UTC).isoformat(),
         )
@@ -5921,7 +5921,7 @@ class TaskWorkflow:
         cancellation signal CX-1 requires be caught only in ``run()``.
         """
         try:
-            await self.scheduler.set_task_status(self.task_id, 'pending')
+            await self.scheduler.set_task_status(self.task_id, TaskStatus.PENDING)
         except TerminalExitRejection as exc:
             self._note_exit_status_write('pending', None)
             return self._observed_terminal_outcome(exc.old_status)
@@ -5979,7 +5979,7 @@ class TaskWorkflow:
                     f'Task {self.task_id}: plan.lock is held by session {lock_owner!r}, '
                     f'skipping architect — requeuing to avoid duplicate execution'
                 )
-                await self.scheduler.set_task_status(self.task_id, 'pending')
+                await self.scheduler.set_task_status(self.task_id, TaskStatus.PENDING)
                 return WorkflowOutcome.REQUEUED
             # Lock was stale and cleared.  Decide what to keep:
             #  - provenance-stamped or finalized → a complete plan from a prior
@@ -9002,7 +9002,7 @@ class TaskWorkflow:
         return WorkflowOutcome.BLOCKED
 
     async def _persist_blocked_row(
-        self, *, why: str, status: str = 'blocked',
+        self, *, why: str, status: TaskStatus = TaskStatus.BLOCKED,
     ) -> WorkflowOutcome | None:
         """Durably write the park *status* for a non-escalating terminal exit.
 
@@ -9679,7 +9679,7 @@ class TaskWorkflow:
                             detail=info.get('detail', ''),
                             category='infra_issue',
                             escalate_to_human=True,
-                            block_status='infra-hold',
+                            block_status=TaskStatus.INFRA_HOLD,
                         )
                     if self._inherited_break_info is not None:
                         return await self._block_on_inherited_break(
@@ -14768,7 +14768,7 @@ class TaskWorkflow:
 
         # Block each failer: set status blocked and submit an L1.
         for r in failers:
-            await self.scheduler.set_task_status(r.member_id, 'blocked')
+            await self.scheduler.set_task_status(r.member_id, TaskStatus.BLOCKED)
             if self.escalation_queue:
                 from escalation.models import Escalation
                 # Copy the base train_state and override failing_member to the
@@ -17175,7 +17175,7 @@ class TaskWorkflow:
         this edge existed — and that is logged rather than escalated.
         """
         try:
-            await self.scheduler.set_task_status(mid, 'pending')
+            await self.scheduler.set_task_status(mid, TaskStatus.PENDING)
         except Exception:
             logger.warning(
                 'Task %s: train %r member %s (%s) — delivered-checks withheld '
@@ -18505,7 +18505,7 @@ class TaskWorkflow:
         bypass_summary = clip_summary(f'bypass detected: {reason}')
         try:
             await self.scheduler.set_task_status(
-                self.task_id, 'blocked', reopen_reason=bypass_summary,
+                self.task_id, TaskStatus.BLOCKED, reopen_reason=bypass_summary,
             )
         except Exception as reopen_error:
             logger.exception(
@@ -18624,7 +18624,7 @@ class TaskWorkflow:
 
     async def _mark_blocked(
         self, reason: str, *, detail: str = '',
-        block_status: str = 'blocked',
+        block_status: TaskStatus = TaskStatus.BLOCKED,
         skip_escalation: bool = False,
         merge_phase: bool = False,
         escalate_to_human: bool = False,
@@ -18965,7 +18965,7 @@ class TaskWorkflow:
                             data={'outcome': 'requeued'},
                         )
                     if not merge_phase:
-                        await self.scheduler.set_task_status(self.task_id, 'pending')
+                        await self.scheduler.set_task_status(self.task_id, TaskStatus.PENDING)
                         logger.info(
                             f'Task {self.task_id}: steward resolved blocking '
                             f'escalation, reset to pending for re-scheduling'
@@ -19233,7 +19233,7 @@ class TaskWorkflow:
         )
 
     async def _park_merge_phase_row(
-        self, merge_phase: bool, block_status: str, *, why: str,
+        self, merge_phase: bool, block_status: TaskStatus, *, why: str,
     ) -> WorkflowOutcome | None:
         """Write the park status for a ``merge_phase=True`` SLOT-EXITING return.
 

@@ -186,7 +186,7 @@ class TestMergePhaseBlockedWritesParkStatus:
 
         outcome = await workflow._mark_blocked(
             'verify infra unavailable',
-            block_status='infra-hold',
+            block_status=TaskStatus.INFRA_HOLD,
             merge_phase=merge_phase,
             skip_escalation=True,
         )
