@@ -506,6 +506,32 @@
     ],
     "usage": "[OPTIONS]"
   },
+  "verify-cache observe-run": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Its project_root is the tree observed."
+      ],
+      [
+        "--every-hours FLOAT RANGE",
+        "How long a usable observed pass stays current before the next is due.  [x>0; required]"
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
+  "verify-cache observed-pass-check": {
+    "options": [
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
   "verify-cache record-run": {
     "options": [
       [

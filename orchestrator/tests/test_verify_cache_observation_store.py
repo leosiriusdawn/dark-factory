@@ -18,20 +18,34 @@ from shared.project_layout import orchestrator_data_dir
 
 from orchestrator.offline_lane_records import EndedBy
 from orchestrator.verify_cache.observation_store import (
+    OBSERVED_PASS_PREFIX,
     RECORD_FORMAT,
     RETENTION,
     STORE_DIRNAME,
     CpuTimes,
     MalformedPassRecord,
+    ModuleNotRun,
     ModulePass,
+    NotRunReason,
     ObservationStore,
     Observed,
+    PassObservation,
     PassRecord,
+    PassRun,
     Pruned,
     RunDirectory,
+    SecondRun,
+    Shim,
+    ShimBuilt,
+    ShimNotBuilt,
     StoreMissing,
+    TestRef,
+    Unusable,
+    Usable,
+    observation_dir,
     open_run_directory,
     store_of,
+    usability,
 )
 
 pytestmark = pytest.mark.medium
@@ -318,3 +332,230 @@ class TestRecordPass:
         shutil.rmtree(run.path)
         run.note('the run directory is gone')
         assert not run.path.exists()
+
+
+_SHIM = ShimBuilt(Path('/store/observed-x/shim/df_child_trace_shim.so'))
+_ALPHA = ModulePass('alpha', CpuTimes(2.0, 0.5), EndedBy.EXIT, True)
+_BETA = ModulePass('beta', CpuTimes(1.0, 0.25), EndedBy.EXIT, True)
+_SCRIPTS = ModulePass('tests/scripts', CpuTimes(0.5, 0.125), EndedBy.TIMEOUT, False)
+
+
+def _observation(
+    *,
+    shim: Shim = _SHIM,
+    not_run: tuple[ModuleNotRun, ...] = (),
+    left_observations: frozenset[str] = frozenset({'alpha', 'beta'}),
+    second: SecondRun | None = None,
+) -> PassObservation:
+    return PassObservation(
+        shim=shim,
+        not_run=not_run,
+        left_observations=left_observations,
+        failed_only_observed=frozenset({TestRef('alpha', 'tests/test_a.py::test_one')}),
+        failed_unobserved_too=frozenset({TestRef('beta', 'tests/test_b.py::test_two[x-y]')}),
+        rerun_without_verdict=frozenset({TestRef('tests/scripts', 'test_s.py::test_three')}),
+        no_longer_observed=frozenset({TestRef('alpha', 'tests/test_a.py::test_old'), TestRef('beta', 'tests/test_b.py::test_b')}),
+        second=second,
+    )
+
+
+def _observed(
+    modules: tuple[ModulePass, ...] = (_ALPHA, _BETA, _SCRIPTS),
+    *,
+    shim: Shim = _SHIM,
+    not_run: tuple[ModuleNotRun, ...] = (),
+    left_observations: frozenset[str] = frozenset({'alpha', 'beta'}),
+    second: SecondRun | None = None,
+) -> PassRecord:
+    observation = _observation(shim=shim, not_run=not_run, left_observations=left_observations, second=second)
+    return PassRecord('c' * 40, Observed.YES, _STARTED, modules, observation)
+
+
+_SECOND = SecondRun(
+    modules=(ModulePass('alpha', CpuTimes(2.5, 0.5), EndedBy.EXIT, True),),
+    not_run=(ModuleNotRun('beta', NotRunReason.BUDGET),),
+    left_observations=frozenset({'alpha'}),
+)
+
+
+class TestObservedPassRecord:
+    @pytest.mark.parametrize(
+        'record',
+        [
+            _observed(),
+            _observed(shim=ShimNotBuilt('no C compiler on PATH (cc, gcc, clang)')),
+            _observed(not_run=(ModuleNotRun('gamma', NotRunReason.BUDGET), ModuleNotRun('delta', NotRunReason.STOPPED))),
+            _observed(second=_SECOND),
+        ],
+        ids=['shim-built', 'shim-not-built', 'not-run', 'second-run'],
+    )
+    def test_an_observed_record_reads_back_equal(self, store: ObservationStore, record: PassRecord) -> None:
+        _written(store, record)
+        assert store.records() == (record,)
+
+    def test_a_record_is_written_at_the_current_format(self, store: ObservationStore) -> None:
+        path = _record_file(_written(store, _observed()))
+        assert json.loads(path.read_text())['format'] == RECORD_FORMAT == 2
+
+    def test_an_unobserved_record_carries_no_observation(self, store: ObservationStore) -> None:
+        record = _record()
+        _written(store, record)
+        assert store.records() == (record,)
+        assert record.observation is None
+
+    def test_a_format_1_record_from_the_audit_still_reads_as_unobserved(self, store: ObservationStore) -> None:
+        run_dir = store.new_run_directory(_STARTED)
+        payload = {
+            'format': 1,
+            'head': 'd' * 40,
+            'observed': 'no',
+            'started_at': '2026-12-09T03:00:00+00:00',
+            'modules': [{'module': 'alpha', 'cpu_user': 1.5, 'cpu_system': 0.25, 'ended': 'exit', 'completed': True}],
+        }
+        (run_dir / 'pass.json').write_text(json.dumps(payload))
+        assert store.records() == (
+            PassRecord('d' * 40, Observed.NO, _STARTED, (ModulePass('alpha', CpuTimes(1.5, 0.25), EndedBy.EXIT, True),)),
+        )
+
+
+class TestObservedIffObservation:
+    def test_an_observed_record_without_an_observation_is_refused(self) -> None:
+        with pytest.raises(ValueError, match='observation') as caught:
+            PassRecord('c' * 40, Observed.YES, _STARTED, (_ALPHA,))
+        assert "'yes'" in str(caught.value)
+        assert 'None' in str(caught.value)
+
+    def test_an_unobserved_record_with_an_observation_is_refused(self) -> None:
+        with pytest.raises(ValueError, match='observation') as caught:
+            PassRecord('c' * 40, Observed.NO, _STARTED, (_ALPHA,), _observation())
+        assert "'no'" in str(caught.value)
+        assert 'present' in str(caught.value)
+
+    def test_a_file_breaking_it_is_malformed_and_names_the_file(self, store: ObservationStore) -> None:
+        path = _record_file(_written(store, _observed()))
+        payload = json.loads(path.read_text())
+        payload['observed'] = 'no'
+        path.write_text(json.dumps(payload))
+        with pytest.raises(MalformedPassRecord) as caught:
+            store.records()
+        assert str(path) in str(caught.value)
+        assert 'observation' in str(caught.value)
+
+
+def _drop_observation(payload: dict) -> None:
+    del payload['observation']
+
+
+def _flag_module_as_int(payload: dict) -> None:
+    payload['observation']['failed_only_observed'][0]['module'] = 1
+
+
+def _unknown_shim(payload: dict) -> None:
+    payload['observation']['shim'] = {'maybe': 'x'}
+
+
+def _unknown_not_run_reason(payload: dict) -> None:
+    payload['observation']['not_run'] = [{'module': 'gamma', 'reason': 'bored'}]
+
+
+def _second_without_left(payload: dict) -> None:
+    payload['observation']['second'] = {'modules': [], 'not_run': []}
+
+
+class TestStrictObservedDecoding:
+    @pytest.mark.parametrize(
+        ('corrupt', 'field_name'),
+        [
+            (_drop_observation, 'observation'),
+            (_flag_module_as_int, 'failed_only_observed[0].module'),
+            (_unknown_shim, 'shim'),
+            (_unknown_not_run_reason, 'reason'),
+            (_second_without_left, 'left_observations'),
+        ],
+    )
+    def test_a_malformed_observed_record_names_its_field_and_its_file(
+        self, store: ObservationStore, corrupt: Callable[[dict], None], field_name: str,
+    ) -> None:
+        path = _record_file(_written(store, _observed()))
+        payload = json.loads(path.read_text())
+        corrupt(payload)
+        path.write_text(json.dumps(payload))
+        with pytest.raises(MalformedPassRecord) as caught:
+            store.records()
+        assert field_name in str(caught.value)
+        assert str(path) in str(caught.value)
+
+
+class TestUsability:
+    def test_two_of_three_modules_completed_with_observations_is_usable(self) -> None:
+        assert usability(_observed()) == Usable(usable=2, modules=3)
+
+    def test_exactly_half_is_unusable_and_names_the_module_that_did_not_complete(self) -> None:
+        verdict = usability(_observed((_ALPHA, _SCRIPTS), left_observations=frozenset({'alpha'})))
+        assert isinstance(verdict, Unusable)
+        [reason] = verdict.missing
+        assert 'tests/scripts' in reason
+        assert 'timeout' in reason
+
+    def test_a_completed_module_that_left_no_observations_does_not_count(self) -> None:
+        verdict = usability(_observed((_ALPHA, _BETA, _SCRIPTS), left_observations=frozenset({'alpha'})))
+        assert isinstance(verdict, Unusable)
+        assert len(verdict.missing) == 2
+        assert any('beta' in reason and 'no observations' in reason for reason in verdict.missing)
+
+    def test_a_module_not_run_counts_against_the_pass_and_says_why(self) -> None:
+        not_run = (ModuleNotRun('gamma', NotRunReason.BUDGET), ModuleNotRun('delta', NotRunReason.STOPPED))
+        verdict = usability(_observed((_ALPHA, _BETA), not_run=not_run))
+        assert isinstance(verdict, Unusable)
+        assert any('gamma' in reason and 'budget' in reason for reason in verdict.missing)
+        assert any('delta' in reason and 'stopped' in reason for reason in verdict.missing)
+
+    def test_an_unobserved_record_is_unusable(self) -> None:
+        assert usability(_record()) == Unusable(missing=('not an observed pass',))
+
+    def test_a_pass_that_knew_no_audit_module_is_unusable_and_says_so(self) -> None:
+        verdict = usability(_observed((), left_observations=frozenset()))
+        assert verdict == Unusable(missing=('the pass knew no audit module',))
+
+
+class TestObservationDirectory:
+    def test_each_run_and_module_has_its_own_directory_inside_the_run_directory(self, tmp_path: Path) -> None:
+        run_dir = tmp_path / 'observed-run'
+        names = ('alpha', 'tests', 'scripts', 'tests/scripts')
+        dirs = [observation_dir(run_dir, run, module) for run in PassRun for module in names]
+        assert len(set(dirs)) == len(dirs)
+        for path in dirs:
+            assert path.is_relative_to(run_dir)
+            assert path != run_dir
+
+    def test_a_module_with_a_slash_is_one_directory_deep(self, tmp_path: Path) -> None:
+        path = observation_dir(tmp_path, PassRun.FIRST, 'tests/scripts')
+        assert path.parent == observation_dir(tmp_path, PassRun.FIRST, 'alpha').parent
+
+
+class TestStartedPasses:
+    def test_a_started_pass_is_a_new_prefixed_directory_whose_start_reads_back(self, store: ObservationStore) -> None:
+        later = store.start_observed_pass(_STARTED + timedelta(hours=2))
+        earlier = store.start_observed_pass(_STARTED)
+        assert later != earlier
+        for path in (earlier, later):
+            assert path.parent == store.root
+            assert path.name.startswith(OBSERVED_PASS_PREFIX)
+        assert store.observed_pass_starts() == (_STARTED, _STARTED + timedelta(hours=2))
+
+    def test_other_run_directories_and_an_unmarked_one_are_ignored(self, store: ObservationStore) -> None:
+        store.new_run_directory(_STARTED)
+        (store.root / f'{OBSERVED_PASS_PREFIX}unmarked').mkdir()
+        assert store.observed_pass_starts() == ()
+
+    def test_an_absent_store_has_started_no_pass(self, store: ObservationStore) -> None:
+        assert store.observed_pass_starts() == ()
+
+    def test_a_malformed_marker_names_its_file(self, store: ObservationStore) -> None:
+        run_dir = store.start_observed_pass(_STARTED)
+        [marker] = run_dir.iterdir()
+        marker.write_text(json.dumps({'format': 1, 'started_at': '2026-12-09T03:00:00'}))
+        with pytest.raises(MalformedPassRecord) as caught:
+            store.observed_pass_starts()
+        assert str(marker) in str(caught.value)
+        assert 'started_at' in str(caught.value)
