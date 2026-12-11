@@ -34,6 +34,7 @@ from shared.process_cost import ProcessCostBasis
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import IMPLEMENTER
+from orchestrator.build_canon_config import BuildCanonConfig
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.routing import RoutingDecision
@@ -94,6 +95,7 @@ def _make_workflow(
     cfg.jobserver.agent_env.return_value = {}
     cfg.cpu_priority.agent_env.return_value = {}
     cfg.cpu_governance.agent_env.return_value = {}
+    cfg.build_canon = BuildCanonConfig()
 
     return TaskWorkflow(
         assignment=assignment,
