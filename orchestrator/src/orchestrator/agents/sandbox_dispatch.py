@@ -19,6 +19,8 @@ from shared.sandbox.backends import (
     resolve_available_backend,
 )
 
+from orchestrator.build_canon import session_bind_prefix
+
 logger = logging.getLogger(__name__)
 
 _preferred: Backend = 'auto'
@@ -168,11 +170,16 @@ def wrap_command(
     cwd: Path,
     writable_modules: list[str],
     writable_extras: list[str] | None = None,
+    *,
+    canon_root: str = '',
 ) -> list[str]:
     """Wrap ``inner_cmd`` with the preferred sandbox backend.
 
     Fail-open: when the preference is ``none`` or resolves to no available
     backend, logs and returns ``inner_cmd`` unchanged.
+    A set *canon_root* binds *cwd* there ahead of the sandbox helper, so a
+    sandboxed session sees the lane at CANON (PRD C8 decision 7); a bwrap
+    failure is then a failed launch.
     """
     preferred = _checked_preferred()
     if preferred == 'none':
@@ -182,6 +189,9 @@ def wrap_command(
     if resolved == 'none':
         logger.warning('sandbox backend=%s resolved to none — running unsandboxed', preferred)
         return inner_cmd
-    return build_wrapped_command(
-        resolved, inner_cmd, cwd, writable_modules, writable_extras=writable_extras or (),
-    )
+    return [
+        *session_bind_prefix(canon_root, cwd),
+        *build_wrapped_command(
+            resolved, inner_cmd, cwd, writable_modules, writable_extras=writable_extras or (),
+        ),
+    ]
