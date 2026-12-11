@@ -32,7 +32,7 @@ from orchestrator.config import GitConfig, OrchestratorConfig, load_config
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_evidence_config import MergeEvidenceConfig, ScanMode
-from orchestrator.merge_lane.batch_state import BatchState, Kind, MemberTip
+from orchestrator.merge_lane.batch_state import Alone, AloneReason, BatchState, Kind, MemberTip
 from orchestrator.merge_lane.culprit_scan import CheckStatus, ScanInput, ScanMember, TreeProblem
 from orchestrator.merge_lane.ports import escalation_port
 from orchestrator.merge_lane.scan_lane import CulpritScanRunner, EntryVerdict, ScanQueue
@@ -367,7 +367,7 @@ class TestApplyingAVerdict:
         await scene.scanned(entry_verdict())
 
         assert tuple(scene.where(rid) for rid in _OWN) == ('cleared', 'cleared', 'alone:scan_fallback', 'cleared')
-        assert scene.state.alone_reason('B2').red_set == 'obs1'  # type: ignore[union-attr]
+        assert scene.state.alone_reason('B2') == Alone(reason=AloneReason.SCAN_FALLBACK, red_set='obs1')
 
 
 class TestTheMergeScanRow:
@@ -464,7 +464,7 @@ class TestSupervision:
 
     def _abandoned_as(self, scene: Scene, reason: str) -> None:
         assert {scene.where(rid) for rid in _OWN} == {'alone:scan_fallback'}
-        assert {scene.state.alone_reason(rid).red_set for rid in _OWN} == {'obs1'}  # type: ignore[union-attr]
+        assert {scene.state.alone_reason(rid) for rid in _OWN} == {Alone(reason=AloneReason.SCAN_FALLBACK, red_set='obs1')}
         [row] = scene.scan_rows()
         assert (row['outcome'], row['reason'], row['verdict'], row['trees']) == ('abandoned', reason, None, [])
         assert scene.wakes == 1
