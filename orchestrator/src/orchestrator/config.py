@@ -4440,6 +4440,14 @@ class ShadowEvalConfig(BaseModel):
         description='Pairs below which a report line is UNDERPOWERED (provisional, PRD open question 2).',
     )
     seed: int = Field(default=0, description='Seed of the sampling RNG.')
+    stuck_active_hours: float = Field(
+        default=24.0, gt=0,
+        description=(
+            "Active hours (wall time less verify-slot, limit and verify waits) after "
+            "which a workflow cell is ended as stuck; never shorter than "
+            "production_work_limit_secs."
+        ),
+    )
 
     @model_validator(mode='after')
     def _listed_candidates_only(self) -> 'ShadowEvalConfig':
@@ -4458,6 +4466,24 @@ class ShadowEvalConfig(BaseModel):
 
     def sample_rate_for(self, candidate: str) -> float:
         return self.candidate_sample_rates.get(candidate, self.sample_rate)
+
+
+def _production_work_limits(config: 'OrchestratorConfig') -> dict[str, float]:
+    """Each limit production applies to one task's work, in seconds, by config path."""
+    limits = {
+        'invocation_timeout': config.invocation_timeout,
+        'verify_command_timeout_secs': config.verify_command_timeout_secs,
+    }
+    if config.verify_cold_command_timeout_secs is not None:
+        limits['verify_cold_command_timeout_secs'] = config.verify_cold_command_timeout_secs
+    for name, secs in config.timeouts.model_dump().items():
+        limits[f'timeouts.{name}'] = secs
+    return limits
+
+
+def production_work_limit_secs(config: 'OrchestratorConfig') -> float:
+    """The longest limit production applies to the same work a shadow cell does."""
+    return max(_production_work_limits(config).values())
 
 
 def _prefix_shape_problem(prefix: str) -> str | None:
@@ -6977,6 +7003,21 @@ class OrchestratorConfig(BaseSettings):
             raise ValueError(
                 f'claimant_heartbeat_interval_secs={self.claimant_heartbeat_interval_secs} and '
                 f'claimant_liveness_ttl_secs={self.claimant_liveness_ttl_secs}: {violation}'
+            )
+        return self
+
+    @model_validator(mode='after')
+    def _shadow_stuck_limit_covers_production(self) -> 'OrchestratorConfig':
+        """A shadow cell is never ended as stuck sooner than production would end the same work."""
+        stuck_secs = self.shadow_eval.stuck_active_hours * 3600
+        limits = _production_work_limits(self)
+        bound_by = max(limits, key=limits.__getitem__)
+        if stuck_secs < limits[bound_by]:
+            raise ValueError(
+                f'shadow_eval.stuck_active_hours={self.shadow_eval.stuck_active_hours} '
+                f'({stuck_secs}s) is shorter than production\'s longest work limit, '
+                f'{bound_by}={limits[bound_by]}s. Raise shadow_eval.stuck_active_hours '
+                f'to at least {limits[bound_by] / 3600} hours.'
             )
         return self
 
