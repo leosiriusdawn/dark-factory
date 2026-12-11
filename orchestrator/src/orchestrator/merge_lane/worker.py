@@ -362,23 +362,12 @@ Two cases produce this prefix:
 * **Real rebase conflict** — the mechanical rebase onto the frozen tip fails;
   the item is removed from the lane buffer and escalated to the steward.
 * **Bounce-cap exceeded** — the branch has been bounced
-  :data:`MERGE_BOUNCE_CAP` times already; escalated WITHOUT attempting a
-  further rebase (prevents an A↔B flapping conflict from burning rebase
-  attempts without limit, mirroring the 1688 thrash-signature pattern).
-"""
-
-MERGE_BOUNCE_CAP = 3
-"""Maximum number of times a branch may be mechanically rebased before the
-bounce logic escalates instead of rebasing again (η=1892 cap backstop).
-
-Mirrors the 1688 thrash-signature pattern (:data:`MAIN_HEALTH_AUTO_HEAL_MAX_ATTEMPTS`):
-a flapping A↔B conflict where both branches keep rebasing onto each other
-cannot become an unbounded agent/rebase fire — after this many bounces the
-branch is escalated to the steward.
-
-The count is sha-independent (keyed by branch name in
-:class:`MergeBounceRegistry`) so a successful rebase that advances the HEAD
-still counts toward the cap for this branch lineage.
+  ``merge_pool.bounce_cap`` times already (read at each bounce, so a config
+  reload retunes it); escalated WITHOUT attempting a further rebase (prevents
+  an A↔B flapping conflict from burning rebase attempts without limit,
+  mirroring the 1688 thrash-signature pattern).  The count is keyed by branch
+  name in :class:`MergeBounceRegistry`, so a clean rebase that advances the
+  HEAD still counts toward the cap.
 """
 
 MAX_AUTO_CHAINED_GENERATIONS = 2

@@ -73,7 +73,6 @@ from orchestrator.harness import Harness
 from orchestrator.merge_lane.intake_buffers import MergeIntake
 from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import (
-    MERGE_BOUNCE_CAP,
     NEEDS_REBASE_REASON_PREFIX,
     DecidedItem,
     InflightEntry,
@@ -85,6 +84,7 @@ from orchestrator.merge_lane.worker import (
     SpeculativeItem,
     SpeculativeMergeWorker,
 )
+from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.run_store import RunStore
 from orchestrator.suffix_graph import SuffixConflictGraph
 from orchestrator.verify_runner import HostLease
@@ -221,11 +221,12 @@ class _StubRebaseGitOps:
 
 
 def _make_rebase_stubbed_worker(
-    git_ops: GitOps, *, clean: bool,
+    git_ops: GitOps, *, clean: bool, merge_pool: MergePoolConfig | None = None,
 ) -> tuple[SpeculativeMergeWorker, _StubRebaseGitOps]:
     """Return (worker, stub) with the rebase probe injected at the git_ops port."""
     stub = _StubRebaseGitOps(git_ops, clean=clean)
-    return SpeculativeMergeWorker(stub, asyncio.Queue()), stub  # type: ignore[arg-type]
+    worker = SpeculativeMergeWorker(stub, asyncio.Queue(), merge_pool=merge_pool)  # type: ignore[arg-type]
+    return worker, stub
 
 
 # ── Public observation surfaces ───────────────────────────────────────────────
@@ -1185,7 +1186,7 @@ class TestScenario3RealConflictCapped:
         - req.result 'blocked' with NEEDS_REBASE_REASON_PREFIX
         - rebase_onto_main was awaited (conflict probed)
 
-      CASE B — bounce count already at MERGE_BOUNCE_CAP:
+      CASE B — bounce count already at the worker's merge_pool.bounce_cap:
         - Next bounce escalates WITHOUT attempting a rebase (no probe recorded)
         - req removed from lane buffer
         - req.result 'blocked' with NEEDS_REBASE_REASON_PREFIX
@@ -1203,6 +1204,7 @@ class TestScenario3RealConflictCapped:
         git_repo: Path,
         config: OrchestratorConfig,
         git_ops: GitOps,
+        merge_pool: MergePoolConfig | None = None,
     ) -> tuple[SpeculativeMergeWorker, MergeRequest, str, _StubRebaseGitOps]:
         """Return (worker, conflicting_req, frozen_tip_sha, rebase_stub).
 
@@ -1218,7 +1220,9 @@ class TestScenario3RealConflictCapped:
             'line1\nCONFLICT-LINE2\nline3\n',
         )
 
-        worker, rebase_stub = _make_rebase_stubbed_worker(git_ops, clean=False)
+        worker, rebase_stub = _make_rebase_stubbed_worker(
+            git_ops, clean=False, merge_pool=merge_pool,
+        )
         _, main_sha_raw, _ = await _run(['git', 'rev-parse', 'main'], cwd=git_repo)
         main_sha = main_sha_raw.strip()
 
@@ -1281,20 +1285,22 @@ class TestScenario3RealConflictCapped:
     ) -> None:
         """CASE B: bounce count at cap → escalate WITHOUT rebase (1688 thrash backstop).
 
-        Pre-seed registry to MERGE_BOUNCE_CAP for the branch.  The next
-        bounce_conflicting_suffix_items() call must NOT attempt rebase_onto_main,
-        remove the req, and resolve it 'blocked' with NEEDS_REBASE_REASON_PREFIX.
+        Pre-seed registry to the worker's merge_pool.bounce_cap for the
+        branch.  The next bounce_conflicting_suffix_items() call must NOT
+        attempt rebase_onto_main, remove the req, and resolve it 'blocked' with
+        NEEDS_REBASE_REASON_PREFIX.
         """
+        merge_pool = MergePoolConfig(bounce_cap=3)
         worker, req, _, rebase_stub = await self._setup_conflict_worker(
-            git_repo, config, git_ops,
+            git_repo, config, git_ops, merge_pool,
         )
         branch = req.branch.bare_id
 
-        # Pre-seed registry to MERGE_BOUNCE_CAP.
-        for _ in range(MERGE_BOUNCE_CAP):
+        # Pre-seed registry to the cap.
+        for _ in range(merge_pool.bounce_cap):
             intake = worker._intake
             intake.bounce_registry.record_bounce(branch)
-        assert intake.bounce_registry.count(branch) == MERGE_BOUNCE_CAP
+        assert intake.bounce_registry.count(branch) == merge_pool.bounce_cap
 
         await intake.bounce_conflicting_suffix_items()
 
@@ -1327,7 +1333,7 @@ class TestScenario3RealConflictCapped:
     ) -> None:
         """Per-branch bounce count climbs monotonically until cap reached.
 
-        Drive N = MERGE_BOUNCE_CAP cycles.  Each cycle: re-seed graph,
+        Drive N = merge_pool.bounce_cap cycles.  Each cycle: re-seed graph,
         call bounce_conflicting_suffix_items() against a real-conflict port.
         After each cycle (under cap), the req is removed and the registry
         resets (cleared on escalation) — we verify the count was incremented

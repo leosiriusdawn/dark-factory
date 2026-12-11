@@ -25,5 +25,5 @@ class MergePoolConfig(BaseModel):
     )
     bounce_cap: int = Field(
         default=20, ge=1,
-        description='Most mechanical rebases of one branch before the lane escalates instead; to replace MERGE_BOUNCE_CAP.',
+        description='Most mechanical rebases of one branch before the lane escalates instead.',
     )

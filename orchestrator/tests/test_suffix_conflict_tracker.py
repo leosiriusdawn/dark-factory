@@ -38,7 +38,6 @@ from orchestrator.merge_lane.intake import MERGE_LANES
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence, MergeBlockCategory
 from orchestrator.merge_lane.types import MergeBounceRegistry, QueuedBranch
 from orchestrator.merge_lane.worker import (
-    MERGE_BOUNCE_CAP,
     NEEDS_REBASE_REASON_PREFIX,
     GroupMergeRequest,
     MergeOutcome,
@@ -649,9 +648,10 @@ class TestTrackerBounceWithoutWorker:
         """Bounce cap already exceeded -> escalate WITHOUT calling rebase_onto_main."""
         req = _make_req('591', '591', config, git_repo)
         buffers = _lane_buffers([req])
+        settings = MergePoolConfig(bounce_cap=3)
         tracker = _make_tracker(
             git_ops, lane_buffers=lambda: buffers,
-            frozen_prefix_tip=lambda s: 'FROZENTIP',
+            frozen_prefix_tip=lambda s: 'FROZENTIP', settings=settings,
         )
         tracker.graph = SuffixConflictGraph(
             nodes=(req.request_id,),
@@ -661,10 +661,10 @@ class TestTrackerBounceWithoutWorker:
         )
         tracker.signature = SuffixSignature(frozenset({req.request_id}), 'deadbeef0000', 'arrival')
 
-        # Pre-bump the registry to MERGE_BOUNCE_CAP so the NEXT record_bounce exceeds it.
-        for _ in range(MERGE_BOUNCE_CAP):
+        # Pre-bump the registry to the cap so the NEXT record_bounce exceeds it.
+        for _ in range(settings.bounce_cap):
             tracker.bounce_registry.record_bounce('591')
-        assert tracker.bounce_registry.count('591') == MERGE_BOUNCE_CAP
+        assert tracker.bounce_registry.count('591') == settings.bounce_cap
 
         rebase_spy = AsyncMock(return_value=True)
         git_ops.rebase_onto_main = rebase_spy
@@ -900,14 +900,15 @@ class TestBounceRecordsItsConflict:
         frozen_req = _make_req('frozen-task', 'frozen', config, git_repo)
         suffix_req = _make_req('suffix-task', 'suffix', config, git_repo)
         buffers = _lane_buffers([suffix_req])
+        settings = MergePoolConfig(bounce_cap=3)
         tracker = _make_tracker(
             git_ops, lane_buffers=lambda: buffers,
             frozen_requests=lambda: (frozen_req,),
-            frozen_prefix_tip=lambda _s: frozen_sha,
+            frozen_prefix_tip=lambda _s: frozen_sha, settings=settings,
         )
         await tracker.recompute()
         if arm == 'cap_exceeded':
-            for _ in range(MERGE_BOUNCE_CAP):
+            for _ in range(settings.bounce_cap):
                 tracker.bounce_registry.record_bounce('suffix')
         git_ops.rebase_onto_main = AsyncMock(return_value=False)
 

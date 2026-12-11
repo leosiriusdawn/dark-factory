@@ -26,8 +26,8 @@ unit-testable standalone AND stays correct if the caller later reassigns e.g.
 ``worker._git_ops`` (amend: reviewer
 robustness_stale_reference / consistency, task δ=1988).
 
-A moved method that reads a worker-resident constant (``MERGE_BOUNCE_CAP``,
-``NEEDS_REBASE_REASON_PREFIX``, which stay in ``merge_lane/worker.py``)
+The escalation path reads the worker-resident constant
+``NEEDS_REBASE_REASON_PREFIX``, which stays in ``merge_lane/worker.py``, and
 resolves it through a function-local (deferred) import from
 :mod:`orchestrator.merge_lane.worker` rather than a top-level import.  This
 mirrors the reach-back convention of :mod:`orchestrator.merge_lane.liveness` /
@@ -35,7 +35,9 @@ mirrors the reach-back convention of :mod:`orchestrator.merge_lane.liveness` /
 top-level import of the worker (which would deadlock module load, since the
 worker imports this module at module level and needs it fully defined first).
 ``MERGE_LANES`` is imported at the top from :mod:`orchestrator.merge_lane.intake`,
-which loads neither the worker nor this module.
+which loads neither the worker nor this module.  The bounce cap is not a
+constant: it is ``merge_pool.bounce_cap`` on the :class:`MergePoolConfig` the
+tracker holds, read at each bounce (task 9935).
 """
 
 from __future__ import annotations
@@ -177,23 +179,20 @@ class SuffixSignature:
 
 
 @functools.lru_cache(maxsize=1)
-def _worker_constants() -> tuple[int, str]:
-    """Resolve MERGE_BOUNCE_CAP / NEEDS_REBASE_REASON_PREFIX once.
+def _needs_rebase_reason_prefix() -> str:
+    """Resolve the worker's NEEDS_REBASE_REASON_PREFIX once.
 
-    Both stay in ``merge_lane/worker.py`` (see module docstring).  The
+    It stays in ``merge_lane/worker.py`` (see module docstring).  The
     function-local (deferred) import is required to avoid deadlocking the
     worker's own module load, but that constraint only binds at *module import
-    time*; by the time :meth:`SuffixConflictTracker.bounce_conflicting_suffix_items`
-    or its escalation path actually run (the merge-acquire hot path), both
-    modules are already fully loaded.  Memoizing the lookup here means those
-    hot-path calls pay for the sys.modules dict lookup + attribute rebind once,
-    not on every call (amend: reviewer performance).
+    time*; by the time :meth:`SuffixConflictTracker._escalate` actually runs
+    (the merge-acquire hot path), both modules are already fully loaded.
+    Memoizing the lookup here means those hot-path calls pay for the
+    sys.modules dict lookup + attribute rebind once, not on every call (amend:
+    reviewer performance).
     """
-    from orchestrator.merge_lane.worker import (
-        MERGE_BOUNCE_CAP,
-        NEEDS_REBASE_REASON_PREFIX,
-    )
-    return MERGE_BOUNCE_CAP, NEEDS_REBASE_REASON_PREFIX
+    from orchestrator.merge_lane.worker import NEEDS_REBASE_REASON_PREFIX
+    return NEEDS_REBASE_REASON_PREFIX
 
 
 class SuffixConflictTracker:
@@ -266,7 +265,7 @@ class SuffixConflictTracker:
         item that never lands.  Accepted: the steward resolves it, and if the
         frozen item fails, the branch requeues without prejudice.
         """
-        _, NEEDS_REBASE_REASON_PREFIX = _worker_constants()
+        NEEDS_REBASE_REASON_PREFIX = _needs_rebase_reason_prefix()
         self._escalations_issued += 1
         ordinal = self._escalations_issued
         branch = req.branch.bare_id
@@ -594,8 +593,8 @@ class SuffixConflictTracker:
         1. Skip :class:`GroupMergeRequest` items (trains keep their existing
            TRAIN_REBASE_CONFLICT path), and requests a deep chain reserves.
         2. Emit a structured ``needs_rebase`` log line.
-        3. Bump the bounce registry; if the count exceeds :data:`MERGE_BOUNCE_CAP`
-           → escalate via :meth:`_escalate` (ordinal-bearing reason) WITHOUT
+        3. Bump the bounce registry; if the count exceeds
+           ``merge_pool.bounce_cap`` (read now, so a reload retunes it) → escalate via :meth:`_escalate` (ordinal-bearing reason) WITHOUT
            rebasing.
         4. Else: attempt a mechanical rebase onto the frozen tip via
            ``rebase_onto_main(req.worktree, onto=frozen_tip)``.
@@ -616,10 +615,6 @@ class SuffixConflictTracker:
         Fail-open: if ``get_main_sha()`` raises, log a warning and return
         without touching any item.
         """
-        # Deferred reach-back, memoized after the first call — see
-        # _worker_constants() (amend: reviewer performance).
-        MERGE_BOUNCE_CAP, _ = _worker_constants()
-
         if not self.graph.conflicts_with_main:
             return  # nothing to bounce — leave signature intact
 
@@ -677,16 +672,17 @@ class SuffixConflictTracker:
             count = self.bounce_registry.record_bounce(branch)
             _any_bounced = True
 
-            if count > MERGE_BOUNCE_CAP:
+            bounce_cap = self._settings.bounce_cap
+            if count > bounce_cap:
                 # Cap exceeded — escalate WITHOUT rebasing.
                 ordinal = self._escalate(
-                    lane, req, f'bounce cap exceeded (count={count}, cap={MERGE_BOUNCE_CAP})',
+                    lane, req, f'bounce cap exceeded (count={count}, cap={bounce_cap})',
                     self.graph.conflict_evidence.get(rid),
                 )
                 logger.warning(
                     '_bounce_conflicting_suffix_items: cap exceeded task_id=%s '
                     'branch=%s count=%d cap=%d escalation=#%d; escalating without rebase',
-                    req.task_id, branch, count, MERGE_BOUNCE_CAP, ordinal,
+                    req.task_id, branch, count, bounce_cap, ordinal,
                 )
                 continue
 
