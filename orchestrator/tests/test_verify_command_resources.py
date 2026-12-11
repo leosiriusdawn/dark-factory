@@ -1013,17 +1013,24 @@ class TestRunCmdCapturesInItsRealScope:
     @pytest.mark.host
     @pytest.mark.asyncio
     @pytest.mark.timeout(60)
-    @pytest.mark.timing(reason='the watcher must sample while the inner scope lives')
     async def test_a_relocating_command_that_exits_reads_relocated(
         self, tmp_path, inner_unit, real_project_slice: RealProjectSlice
     ):
+        release = tmp_path / 'release'
         async with allocate_command_capture() as capture:
-            rc, _output, _ = await _scoped(
-                _relocating(inner_unit, 4),
-                tmp_path,
-                real_project_slice.slice_name,
-                capture=capture,
+            run = asyncio.create_task(
+                _scoped(
+                    _relocating_until_released(inner_unit, release),
+                    tmp_path,
+                    real_project_slice.slice_name,
+                    capture=capture,
+                )
             )
+            try:
+                await _until_relocation_noted(capture, inner_unit, run)
+            finally:
+                release.touch()
+            rc, _output, _ = await run
             record = capture.record(**IDENTITY)
 
         assert rc == 0
