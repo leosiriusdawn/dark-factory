@@ -9,22 +9,31 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from functools import partial
 from pathlib import Path
 
 import pytest
+from _canon_stub import canon_calls, write_canon_stub
 from shared.lane_probe import LANE_ROLE_VARIABLE, OFFLINE_LANE_ROLE
+from shared.verify_admission import nice_prefix
 
+from orchestrator.build_canon import PRIMITIVE, UNPREFIXED, LegLauncher
 from orchestrator.config import LaneCommand
+from orchestrator.offline_lane_names import LEGACY_INFRA_COMMAND, LEGACY_NUMERIC_COMMAND
 from orchestrator.offline_lane_records import Leg, Phase, RunRecord, RunRecordStore, WindowPressure
 from orchestrator.offline_lane_runs import (
+    INFRA_SCOPE,
+    RUN_ALL_INFRA_SCRIPT,
+    RUN_OFFLINE_DEEP_SCRIPT,
     OutputFormat,
     command_cwd,
     command_runner,
     confirm_runner,
+    infra_runner,
     launch,
     provision_worktree,
+    suite_runner,
 )
 from orchestrator.offline_lane_starvation import (
     HostStallSnapshot,
@@ -271,3 +280,120 @@ async def test_a_generic_commands_detect_records_its_window(tmp_path: Path):
 
     assert returncode == 0
     assert _stored(store, 'q', Phase.DETECT).pressure == _STARVED_WINDOW
+
+
+# Task 10785 (PRD C8): a lane run goes through the tree's build primitive when the launcher says so.
+
+
+def _store_with_canon_pass(tmp_path: Path, command: str = 'q', leg: Leg = Leg.GENERIC) -> tuple[RunRecordStore, Path]:
+    store = RunRecordStore(tmp_path / 'project')
+    store.allocate_pass(command, leg, _HEAD)
+    worktree = tmp_path / 'wt'
+    worktree.mkdir(exist_ok=True)
+    write_canon_stub(worktree)
+    return store, worktree
+
+
+def _prefixed(worktree: Path) -> LegLauncher:
+    return LegLauncher.through(worktree / PRIMITIVE)
+
+
+def _resolver(launcher: LegLauncher) -> Callable[[Path], Awaitable[LegLauncher]]:
+    async def launcher_for(worktree: Path) -> LegLauncher:
+        return launcher
+
+    return launcher_for
+
+
+async def _launch_through(store: RunRecordStore, worktree: Path, launcher: LegLauncher) -> RunRecord:
+    lane_pass = store.current_pass('q')
+    assert lane_pass is not None
+    launched = await launch(
+        ['sh', '-c', 'exit 0'],
+        cwd=worktree,
+        env={'PATH': os.environ['PATH']},
+        store=store,
+        lane_pass=lane_pass,
+        phase=Phase.DETECT,
+        output_format=OutputFormat.OPAQUE,
+        timeout_secs=_UNREACHED_BOUND_SECS,
+        launcher=launcher,
+    )
+    return launched.record
+
+
+@pytest.mark.asyncio
+async def test_a_prefixed_launch_runs_its_argv_through_the_primitive(tmp_path: Path):
+    store, worktree = _store_with_canon_pass(tmp_path)
+
+    record = await _launch_through(store, worktree, _prefixed(worktree))
+
+    assert record.returncode == 0
+    assert canon_calls(worktree) == [['exec', '--', 'sh', '-c', 'exit 0']]
+
+
+@pytest.mark.asyncio
+async def test_an_unprefixed_launch_never_starts_the_primitive(tmp_path: Path):
+    store, worktree = _store_with_canon_pass(tmp_path)
+
+    record = await _launch_through(store, worktree, UNPREFIXED)
+
+    assert record.returncode == 0
+    assert canon_calls(worktree) is None
+
+
+@pytest.mark.asyncio
+async def test_a_generic_commands_detect_goes_through_the_resolved_launcher(tmp_path: Path):
+    store, worktree = _store_with_canon_pass(tmp_path)
+    run_command = command_runner(
+        store, lambda: _UNREACHED_BOUND_SECS, launcher_for=_resolver(_prefixed(worktree)),
+    )
+
+    returncode, _tail = await run_command(LaneCommand(name='q', command='true'), worktree, _HEAD)
+
+    assert returncode == 0
+    assert canon_calls(worktree) == [['exec', '--', *nice_prefix('background'), 'sh', '-c', 'true']]
+
+
+@pytest.mark.asyncio
+async def test_a_confirm_sub_run_goes_through_its_launcher(tmp_path: Path):
+    store, worktree = _store_with_canon_pass(tmp_path)
+    lane_pass = store.current_pass('q')
+    assert lane_pass is not None
+    confirm = confirm_runner(
+        store, lane_pass, lambda: _UNREACHED_BOUND_SECS, launcher=_prefixed(worktree),
+    )
+
+    launched = await confirm(['sh', '-c', 'exit 0'], cwd=worktree, output_format=OutputFormat.OPAQUE, junit_path=None)
+
+    assert launched.record.phase == Phase.CONFIRM.value
+    assert canon_calls(worktree) == [['exec', '--', 'sh', '-c', 'exit 0']]
+
+
+def _write_script(worktree: Path, relative: str) -> None:
+    script = worktree / relative
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text('#!/bin/sh\nexit 0\n')
+    script.chmod(0o755)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('factory', 'command', 'leg', 'script', 'args'),
+    [
+        (suite_runner, LEGACY_NUMERIC_COMMAND, Leg.NUMERIC, RUN_OFFLINE_DEEP_SCRIPT, ['--test-threads=2']),
+        (infra_runner, LEGACY_INFRA_COMMAND, Leg.INFRA, RUN_ALL_INFRA_SCRIPT, ['--scope', INFRA_SCOPE]),
+    ],
+    ids=['suite', 'infra'],
+)
+async def test_the_legacy_detect_seams_go_through_the_resolved_launcher(
+    tmp_path: Path, factory, command: str, leg: Leg, script: str, args: list[str],
+):
+    store, worktree = _store_with_canon_pass(tmp_path, command, leg)
+    _write_script(worktree, script)
+    run = factory(store, lambda: _UNREACHED_BOUND_SECS, launcher_for=_resolver(_prefixed(worktree)))
+
+    returncode, _tail = await run(worktree, _HEAD, 2)
+
+    assert returncode == 0
+    assert canon_calls(worktree) == [['exec', '--', script, *args]]
