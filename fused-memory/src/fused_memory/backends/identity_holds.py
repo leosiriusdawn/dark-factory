@@ -5,11 +5,13 @@ Contract C1 of plans/fm-cross-process-identity-exclusion-prd.md.
 
 from __future__ import annotations
 
+import errno as errno_codes
 import hashlib
 import os
+import socket
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Final
 
 PRODUCTION_NAMESPACE: Final = 'fused-memory'
@@ -84,3 +86,35 @@ def scoped_namespace(ns: str) -> Iterator[None]:
         yield
     finally:
         _scoped = previous
+
+
+@dataclass(frozen=True)
+class Hold:
+    """A held name. Keep it referenced while held: dropping the last reference
+    closes the socket and releases it. Process death releases it too. Never fork
+    without exec while holding one."""
+
+    name: str
+    _socket: socket.socket = field(repr=False, compare=False)
+
+    def release(self) -> None:
+        self._socket.close()
+
+
+def try_hold(name: str) -> Hold | None:
+    """Take *name* host-wide without blocking; None if another socket holds it."""
+    if not _fits_verbatim(name):
+        raise ValueError(f'not an identity hold name (over {MAX_NAME_BYTES} bytes or non-printable): {name!r}')
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    except OSError as exc:
+        raise IdentityHoldUnavailable(name, exc.errno) from exc
+    try:
+        sock.bind('\0' + name)
+        sock.listen(0)
+    except OSError as exc:
+        sock.close()
+        if exc.errno == errno_codes.EADDRINUSE:
+            return None
+        raise IdentityHoldUnavailable(name, exc.errno) from exc
+    return Hold(name, sock)
