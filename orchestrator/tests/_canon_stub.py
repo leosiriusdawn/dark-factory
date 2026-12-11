@@ -1,0 +1,40 @@
+"""A recording stand-in for a project's ``scripts/canon_run.py`` build primitive.
+
+The stub appends its argv to ``<worktree>/canon_calls.jsonl``, found through its
+own path because ``-I`` ignores PYTHON* variables, then execs the command after
+``--``, as the real primitive does.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+CALLS_FILE = 'canon_calls.jsonl'
+
+_STUB = '''\
+import json, os, sys
+from pathlib import Path
+
+calls = Path(__file__).resolve().parents[1] / {calls!r}
+with calls.open('a') as handle:
+    handle.write(json.dumps(sys.argv[1:]) + '\\n')
+command = sys.argv[sys.argv.index('--') + 1:]
+os.execvp(command[0], command)
+'''
+
+
+def write_canon_stub(worktree: Path) -> Path:
+    """Write the stub at ``<worktree>/scripts/canon_run.py`` and return its path."""
+    script = worktree / 'scripts' / 'canon_run.py'
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text(_STUB.format(calls=CALLS_FILE))
+    return script
+
+
+def canon_calls(worktree: Path) -> list[list[str]] | None:
+    """Every argv the stub recorded, in order; None when it never ran."""
+    calls = worktree / CALLS_FILE
+    if not calls.exists():
+        return None
+    return [json.loads(line) for line in calls.read_text().splitlines()]
