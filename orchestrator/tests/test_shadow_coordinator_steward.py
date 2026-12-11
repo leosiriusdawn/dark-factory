@@ -473,18 +473,18 @@ class TestKeysAndGates:
             ('shape_disabled', 'steward'),
         ]
 
-    async def test_a_steward_shape_absent_from_config_stays_silent_before_any_read(self, tmp_path, costs):
-        rig = _build(tmp_path, costs, shapes=[ShadowShape.IMPLEMENTER])
-
-        await rig.handle(rig.file_l0())
-
-        assert rig.cells() == []
-        assert rig.skips() == []
-        assert rig.production_head.read == []
-        assert rig.isolation_reads == []
-
-    async def test_shadow_eval_off_stays_silent_before_any_read(self, tmp_path, costs):
-        rig = _build(tmp_path, costs, enabled=False)
+    @pytest.mark.parametrize('refusal', [
+        pytest.param({'shapes': [ShadowShape.IMPLEMENTER]}, id='shape_unlisted'),
+        pytest.param({'enabled': False}, id='shadow_eval_off'),
+        pytest.param(
+            {'shapes': [ShadowShape.IMPLEMENTER], 'with_steward': False}, id='shape_unlisted_without_deps',
+        ),
+        pytest.param({'enabled': False, 'with_steward': False}, id='shadow_eval_off_without_deps'),
+    ])
+    async def test_the_door_stays_silent_before_any_read_while_config_refuses_the_shape(
+        self, tmp_path, costs, refusal,
+    ):
+        rig = _build(tmp_path, costs, **refusal)
 
         await rig.handle(rig.file_l0())
 
