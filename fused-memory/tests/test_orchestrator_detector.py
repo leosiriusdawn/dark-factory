@@ -22,14 +22,16 @@ from fused_memory.utils.orchestrator_detector import (
 
 pytestmark = pytest.mark.medium
 
-_ABOVE_UTILS = (
-    'fused_memory.services',
-    'fused_memory.middleware',
-    'fused_memory.reconciliation',
-    'fused_memory.recon_state',
-    'fused_memory.maintenance',
-    'fused_memory.server',
-)
+
+def _fused_memory_units_other_than_utils() -> tuple[str, ...]:
+    package = SRC / 'fused_memory'
+    units = {
+        entry.stem
+        for entry in package.iterdir()
+        if (entry.suffix == '.py' and entry.name != '__init__.py')
+        or (entry / '__init__.py').is_file()
+    }
+    return tuple(f'fused_memory.{unit}' for unit in sorted(units - {'utils'}))
 
 
 def _lock_path(root: Path) -> Path:
@@ -77,8 +79,11 @@ def test_lock_naming_a_pid_no_pid_t_can_hold_reads_not_live(tmp_path):
     assert is_orchestrator_live_for(tmp_path) is False
 
 
-def test_the_detector_lives_in_utils_and_loads_nothing_above_it():
-    probe = modules_loaded_by_importing('fused_memory.utils.orchestrator_detector', _ABOVE_UTILS)
+def test_the_detector_lives_in_utils_and_loads_no_other_fused_memory_unit():
+    other_units = _fused_memory_units_other_than_utils()
+    assert {'fused_memory.config', 'fused_memory.services', 'fused_memory.server'} <= set(other_units)
+
+    probe = modules_loaded_by_importing('fused_memory.utils.orchestrator_detector', other_units)
 
     assert Path(probe.file).resolve() == SRC / 'fused_memory' / 'utils' / 'orchestrator_detector.py'
     assert probe.loaded == ()
