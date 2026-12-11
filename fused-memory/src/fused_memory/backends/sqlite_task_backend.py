@@ -162,8 +162,8 @@ logger = logging.getLogger(__name__)
 #       ``_migrate_v6_to_v7``.
 #   v8: + task_landed_files table and its (path, landed_at) index, and the
 #       task_landings table (task 12462,
-#       PRD plans/fused-recall-relations-and-routes-prd.md C5). See
-#       ``_migrate_v7_to_v8``.
+#       PRD plans/fused-recall-relations-and-routes-prd.md C5), + the
+#       ix_tasks_done_provenance index on tasks. See ``_migrate_v7_to_v8``.
 _SCHEMA_VERSION = 8
 
 # Per-process dedup set for the malformed-metadata WARNING below.  `_row_to_task`
@@ -412,7 +412,8 @@ async def _migrate(
       ``task_landings`` (task 12462). ``TASK_STORE_DDL`` declares both
       tables, so every open creates them,
       a store the self-gating v3 → v4 step held below v4 included; this step
-      only stamps the version on a store that reached v7.
+      adds the ``ix_tasks_done_provenance`` index and stamps the version on a
+      store that reached v7.
 
     Each ALTER step is column-presence-guarded, so a fresh DB whose
     ``TASK_STORE_DDL`` already created every column runs all steps as no-op
@@ -1149,8 +1150,10 @@ async def _migrate_v7_to_v8(conn: aiosqlite.Connection) -> None:
 
     ``TASK_STORE_DDL``, run on every open before this ladder, creates the
     ``task_landed_files`` table with its index and the ``task_landings``
-    table, so this step only stamps.
+    table. This step adds ``ix_tasks_done_provenance``, which lets the
+    unindexed-merged count read no task's metadata, and stamps.
     """
+    await conn.execute(_DONE_PROVENANCE_INDEX_SQL)
     await conn.execute('PRAGMA user_version = 8')
     await conn.commit()
 
@@ -1784,6 +1787,12 @@ SELECT id, title, status,
        {_done_provenance_text_sql('kind')} AS done_kind,
        {_done_provenance_text_sql('commit')} AS done_commit
 FROM tasks WHERE tag = ? AND id IN ({{placeholders}})
+"""
+
+_DONE_PROVENANCE_INDEX_SQL = f"""
+CREATE INDEX IF NOT EXISTS ix_tasks_done_provenance ON tasks (
+    tag, status, ({_done_provenance_text_sql('kind')}), ({_done_provenance_text_sql('commit')}), id
+)
 """
 
 _UNINDEXED_MERGED_SQL = f"""

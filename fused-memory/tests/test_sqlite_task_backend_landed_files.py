@@ -19,7 +19,7 @@ from fused_memory.backends.landed_files_index import (
     MergedCompletion,
     parse_landed_files_query,
 )
-from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
+from fused_memory.backends.sqlite_task_backend import _LANDED_FILES_STATE_SQL, SqliteTaskBackend
 from fused_memory.config.schema import TaskmasterConfig
 
 pytestmark = pytest.mark.medium
@@ -135,6 +135,25 @@ class TestSchemaLadder:
         version, columns, _ = _schema(db_path)
         assert (version, columns) == (8, EXPECTED_COLUMNS)
         assert _landings_schema(db_path) == EXPECTED_LANDINGS_SCHEMA
+
+    @pytest.mark.asyncio
+    async def test_the_unindexed_count_reads_an_index_not_every_done_tasks_metadata(self, tmp_path):
+        db_path = tasks_db(_root(tmp_path))
+        store_before_landed_files(db_path, user_version=7, rows=[task_row(1)])
+
+        async with _backend(tmp_path) as backend:
+            await backend.get_tasks(project_root=_root(tmp_path))
+
+        with contextlib.closing(sqlite3.connect(db_path)) as conn:
+            plan = [
+                row[3]
+                for row in conn.execute(f'EXPLAIN QUERY PLAN {_LANDED_FILES_STATE_SQL}', ('master',))
+            ]
+        task_scans = [step for step in plan if ' tasks ' in f'{step} ']
+        assert task_scans == [
+            'SEARCH tasks USING COVERING INDEX ix_tasks_done_provenance '
+            '(tag=? AND status=? AND <expr>=?)'
+        ]
 
     @pytest.mark.asyncio
     async def test_a_store_held_at_v3_gains_the_table_unstamped(self, tmp_path):
