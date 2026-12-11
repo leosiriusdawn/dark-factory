@@ -112,6 +112,10 @@ class EmbedderWidthGuard:
     def configured_width(self) -> int:
         return self._configured_width
 
+    @property
+    def backoff(self) -> UnknownBackoff:
+        return self._backoff
+
     async def require(self, family: ContainerFamily, name: str, access: Access, probe: Probe) -> None:
         """Return when *access* to container *name* may proceed; raise a width refusal otherwise."""
         if not self._resolved_rules().is_in_scope(family, name):

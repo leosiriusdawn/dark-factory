@@ -61,6 +61,7 @@ from fused_memory.config.schema import (
 )
 from fused_memory.embedder.endpoint_probe import EmbedderEndpointProbe
 from fused_memory.embedder.status import embedder_identity_status
+from fused_memory.embedder.width_sweep import WidthSweep
 from fused_memory.mcp_tools.scheduler_state import (
     read_scheduler_events,
     served_scheduler_state,
@@ -1521,6 +1522,7 @@ def create_mcp_server(
     id_resolver: IdResolver | None = None,
     markup_residue_spool: MarkupResidueSpool | None = None,
     embedder_probe: EmbedderEndpointProbe | None = None,
+    width_sweep: WidthSweep | None = None,
     read_deadline: ReadDeadline | None = None,
 ) -> FastMCP:
     """Create and configure the FastMCP server with all tools."""
@@ -8347,7 +8349,12 @@ def create_mcp_server(
 
         When the server runs the startup embedder probe, the top-level
         ``embedder`` block reports the probed endpoint, and ``config_overlay``
-        the active config overlay's provenance.
+        the active config overlay's provenance. With the startup width sweep,
+        ``embedder.scope.registry`` names the project registry the vector
+        containers were classified against, and ``embedder.width_guard``
+        reports each in-scope container's width verdict (``status`` is
+        ``pending``, ``ok``, ``unknown`` or ``mismatch``) beside the
+        ``excluded`` and ``unclassified`` containers.
 
         The top-level ``plan_route`` field is the ChatGPT-plan route's cap
         latch (task 9944): ``state`` (``ok``, ``capped`` or ``unconfigured``),
@@ -8446,7 +8453,7 @@ def create_mcp_server(
             result['markup_residue'] = await asyncio.to_thread(markup_residue_spool.status)
 
         if embedder_probe is not None and isinstance(result, dict) and 'error' not in result:
-            result.update(embedder_identity_status(memory_service.config, embedder_probe))
+            result.update(embedder_identity_status(memory_service.config, embedder_probe, width_sweep))
 
         return result
 
