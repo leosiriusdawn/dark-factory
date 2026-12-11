@@ -228,18 +228,50 @@ class TestLifetime:
         await rig.runner.release(request, worktree)
         assert rig.workspace.removed == [worktree.parent]
 
-    async def test_an_ended_lineage_forgets_its_session_and_digest(self, rig: _Rig):
+    async def test_a_cell_after_the_lineage_ended_carries_nothing_and_cleans_up(self, rig: _Rig):
         await rig.cycle(rig.request(arm='resume'))
         await rig.cycle(rig.request(arm='fresh_per_l0'))
         await rig.runner.end_lineage(LINEAGE_ID)
 
-        await rig.cycle(rig.request(arm='resume'))
-        await rig.cycle(rig.request(arm='fresh_per_l0'))
+        late_resume, _ = await rig.cycle(rig.request(arm='resume'))
+        late_fresh, _ = await rig.cycle(rig.request(arm='fresh_per_l0'))
 
         after = rig.run_l0.runs[2:]
         assert after[0].carried_session_id is None
         assert after[1].handled == ()
-        assert len(rig.workspace.created) == 2
+        assert rig.workspace.removed[-2:] == [late_resume.parent, late_fresh.parent]
+
+    async def test_a_cell_queued_when_the_lineage_ends_still_runs_with_its_session(self, rig: _Rig):
+        holder_request = rig.request(arm='resume')
+        holder = await rig.runner.prepare(holder_request)
+        await rig.runner.run(holder_request, holder)
+        queued_request = rig.request(arm='resume')
+        queued = asyncio.create_task(rig.runner.prepare(queued_request))
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+        await rig.runner.end_lineage(LINEAGE_ID)
+        await rig.runner.release(holder_request, holder)
+        assert rig.workspace.removed == []
+
+        worktree = await wait_responsive(queued, label='the queued cell of the ended lineage')
+        ran = await rig.runner.run(queued_request, worktree)
+        assert ran.steward is not None
+        assert rig.run_l0.runs[1].carried_session_id == 's1'
+        assert worktree == holder
+
+        await rig.runner.release(queued_request, worktree)
+        assert rig.workspace.removed == [holder.parent]
+
+    async def test_a_lineage_ended_before_its_first_cell_is_removed_at_that_cells_release(
+        self, rig: _Rig,
+    ):
+        await rig.runner.end_lineage(LINEAGE_ID)
+
+        worktree, _ = await rig.cycle(rig.request())
+
+        assert rig.workspace.removed == [worktree.parent]
+        assert not worktree.parent.exists()
 
     async def test_ending_an_unknown_lineage_is_a_no_op(self, rig: _Rig):
         await rig.runner.end_lineage('0' * 32)

@@ -10,7 +10,9 @@ total, and the handled digest a fresh arm is briefed with.
 
 The lineage registry is this runner's process state, with one owner. A
 lineage's worktree is its only shared resource, and a per-lineage lock held
-from ``prepare`` to ``release`` serialises the lineage's cells.
+from ``prepare`` to ``release`` serialises the lineage's cells. Ending a
+lineage never drops a cell already queued on it: the lineage, its carried
+memory and its worktree live until the last such cell has released.
 
 Rationale: ``plans/live-shadow-eval-prd.md`` §"Steward shape (task 5820)".
 """
@@ -50,7 +52,6 @@ from orchestrator.workflow_types import StewardL0
 
 __all__ = [
     'EvalLineageWorkspace',
-    'LineageEnded',
     'StewardShadowRunner',
     'StewardWorkspace',
     'is_lineage_directory',
@@ -59,6 +60,7 @@ __all__ = [
 
 _LINEAGE_MARK = 'lineage'
 _LINEAGE_DIRECTORY_RE = re.compile(rf'^shadow_\S+_{_LINEAGE_MARK}[0-9A-Za-z]+$')
+_ENDED_LINEAGE_MEMORY = 1024
 
 
 def lineage_fixture_cell_id(lineage_id: str) -> str:
@@ -105,13 +107,6 @@ class EvalLineageWorkspace:
         return sorted(path for path in root.iterdir() if path.is_dir() and is_lineage_directory(path))
 
 
-class LineageEnded(RuntimeError):
-    """A cell reached its lineage after production's steward had ended it."""
-
-    def __init__(self, cell_id: str, lineage_id: str) -> None:
-        super().__init__(f'Steward shadow cell {cell_id}: lineage {lineage_id} has ended')
-
-
 @dataclass
 class _Lineage:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -121,6 +116,8 @@ class _Lineage:
     last_arm: StewardSessionMode | None = None
     handled: tuple[HandledL0, ...] = ()
     ended: bool = False
+    cells: int = 0
+    """The cells between ``prepare`` and ``release``, the lock holder included."""
 
     def session_for(self, arm: StewardSessionMode) -> tuple[str | None, float | None]:
         """The session a cell of *arm* is handed: the resume arm's own, never another arm's."""
@@ -176,15 +173,23 @@ class StewardShadowRunner:
         self._run_l0 = run_l0
         self._clock = resolve_wall_time_source(clock)
         self._lineages: dict[str, _Lineage] = {}
+        self._ended_ids: dict[str, None] = {}
 
     async def prepare(self, request: CellRequest) -> Path:
         refuse_other_shapes(self, ShadowShape.STEWARD, request)
         l0 = _l0_of(request)
-        lineage = self._lineages.setdefault(l0.lineage_id, _Lineage())
-        await lineage.lock.acquire()
+        lineage = self._lineages.get(l0.lineage_id)
+        if lineage is None:
+            lineage = _Lineage(ended=l0.lineage_id in self._ended_ids)
+            self._lineages[l0.lineage_id] = lineage
+        lineage.cells += 1
         try:
-            if lineage.ended:
-                raise LineageEnded(request.cell.cell_id, l0.lineage_id)
+            await lineage.lock.acquire()
+        except BaseException:
+            lineage.cells -= 1
+            await self._retire_when_unused(l0.lineage_id, lineage)
+            raise
+        try:
             if lineage.worktree is None:
                 lineage.worktree = await self._workspace.create(
                     self._base_config.project_root, self._lineage_fixture(request, l0),
@@ -193,7 +198,7 @@ class StewardShadowRunner:
             else:
                 await self._workspace.reseed(lineage.worktree, request.cell.base_sha)
         except BaseException:
-            lineage.lock.release()
+            await self._leave(l0.lineage_id, lineage)
             raise
         return lineage.worktree
 
@@ -231,27 +236,22 @@ class StewardShadowRunner:
 
     async def release(self, request: CellRequest, worktree: Path) -> None:
         l0 = _l0_of(request)
-        lineage = self._lineages[l0.lineage_id]
-        try:
-            if lineage.ended:
-                await self._remove(lineage)
-                self._lineages.pop(l0.lineage_id, None)
-        finally:
-            lineage.lock.release()
+        await self._leave(l0.lineage_id, self._lineages[l0.lineage_id])
 
     async def end_lineage(self, lineage_id: str) -> None:
-        """Forget the lineage; its worktree goes now when idle, else at its holder's release."""
+        """End the lineage; it goes now when no cell is on it, else when its last cell releases.
+
+        A lineage this runner does not know yet is remembered as ended, so a
+        cell that reaches it later runs once and removes its worktree at release.
+        """
+        self._ended_ids[lineage_id] = None
+        while len(self._ended_ids) > _ENDED_LINEAGE_MEMORY:
+            del self._ended_ids[next(iter(self._ended_ids))]
         lineage = self._lineages.get(lineage_id)
         if lineage is None:
             return
         lineage.ended = True
-        lineage.session_id = lineage.reported_total_usd = lineage.last_arm = None
-        lineage.handled = ()
-        if lineage.lock.locked():
-            return
-        async with lineage.lock:
-            await self._remove(lineage)
-            self._lineages.pop(lineage_id, None)
+        await self._retire_when_unused(lineage_id, lineage)
 
     async def reclaim_orphans(self) -> None:
         """Remove the lineage directories a previous process left; no other shape's cells are touched."""
@@ -264,6 +264,27 @@ class StewardShadowRunner:
         lineages, self._lineages = list(self._lineages.values()), {}
         for lineage in lineages:
             await self._remove(lineage)
+
+    async def _leave(self, lineage_id: str, lineage: _Lineage) -> None:
+        """A cell holding the lineage's lock leaves it; the last cell out retires an ended lineage."""
+        lineage.cells -= 1
+        try:
+            await self._retire_if_unused(lineage_id, lineage)
+        finally:
+            lineage.lock.release()
+
+    async def _retire_when_unused(self, lineage_id: str, lineage: _Lineage) -> None:
+        if lineage.ended and not lineage.cells:
+            async with lineage.lock:
+                await self._retire_if_unused(lineage_id, lineage)
+
+    async def _retire_if_unused(self, lineage_id: str, lineage: _Lineage) -> None:
+        """Remove an ended lineage no cell is on; a cell arriving meanwhile keeps it registered."""
+        if not lineage.ended or lineage.cells:
+            return
+        await self._remove(lineage)
+        if not lineage.cells:
+            self._lineages.pop(lineage_id, None)
 
     async def _remove(self, lineage: _Lineage) -> None:
         if lineage.worktree is None:

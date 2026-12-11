@@ -307,7 +307,11 @@ Leo's ruling on that knob. This section is the rationale home that `shadow_stewa
   cell's base, because the resume arm needs a stable cwd. The runner also holds the arm's
   carried memory: the session id and reported total for `resume`, and the handled-L0 digest a
   `fresh_per_l0` arm is briefed with. A per-lineage lock serialises its cells, in order. The
-  steward's `stop` ends the lineage. Lineage directories left by an earlier process are
+  steward's `stop` ends the lineage, but never drops a cell already queued on it: the lineage,
+  its carried memory and its worktree live until its last queued cell releases, so a give-up
+  production handles just before it stops is still measured. A lineage ended before its first
+  cell reaches the runner is remembered as ended (a bounded set of ids), so that cell runs once
+  and its worktree goes at release. Lineage directories left by an earlier process are
   reclaimed at start.
 - **Recording escalation MCP.** The shadow arm's only MCP server is a per-invocation stdio
   server named `escalation` (`mcp/escalation_recorder.py`). It mirrors the live tool schemas.

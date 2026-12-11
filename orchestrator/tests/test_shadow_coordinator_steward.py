@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -180,6 +181,11 @@ class _LineageSpy:
 
     async def aclose(self) -> None:
         await self._runner.aclose()
+
+
+async def _until(condition: Callable[[], bool]) -> None:
+    while not condition():
+        await asyncio.sleep(0.01)
 
 
 def _base(tmp_path: Path) -> OrchestratorConfig:
@@ -569,6 +575,36 @@ class TestLifetime:
         assert cell.state is _S.SETTLED
         assert cell.reference_kind is ReferenceKind.L0_ESCALATED
         assert rig.workspace.removed == [lineage_dir]
+
+    async def test_a_give_up_queued_behind_the_lineage_when_it_ends_still_settles(self, tmp_path, costs):
+        rig = _build(tmp_path, costs, max_concurrent=4)
+        rig.agent.block = asyncio.Event()
+        first = rig.file_l0()
+        rig.coord.coordinator.notify_steward_l0(rig.l0(first, production_mode='fresh_per_l0'))
+        await wait_responsive(rig.agent.started.wait(), label='the first shadow steward agent to start')
+        give_up = rig.file_l0()
+        rig.coord.coordinator.notify_steward_l0(rig.l0(give_up, production_mode='fresh_per_l0'))
+        await wait_responsive(
+            _until(lambda: any(cell.escalation_id == give_up.id for cell in rig.cells())),
+            label='the give-up cell to open',
+        )
+
+        rig.queue.resolve(
+            give_up.id, 'Auto-dismissed: re-escalated to level 1 — cap', dismiss=True, resolved_by='steward',
+        )
+        rig.coord.coordinator.notify_steward_concluded(
+            LINEAGE_ID, give_up.id, StewardReescalatedL1(esc_id='esc-4242-99'),
+        )
+        rig.coord.coordinator.notify_steward_ended(LINEAGE_ID)
+        await wait_responsive(rig.lineages.ended.wait(), label='the lineage to end')
+        rig.agent.block.set()
+        await rig.coord.coordinator.join()
+
+        cell = rig.cell_of(give_up)
+        assert cell.state is _S.SETTLED
+        assert cell.reference_kind is ReferenceKind.L0_ESCALATED
+        assert len(rig.agent.invocations) == 2
+        assert len(rig.workspace.removed) == 1
 
     async def test_aclose_removes_lingering_lineage_worktrees(self, rig):
         await rig.handle(rig.file_l0())
