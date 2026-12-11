@@ -33,8 +33,8 @@ from orchestrator.agents.prompt_digest import digest_for_role
 from orchestrator.agents.roles import STEWARD
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.routing import PlanShape, RoleDefaults, RoutingDecision
-from orchestrator.routing_dispatch import resolve_and_record_route
+from orchestrator.routing import PlanShape, RoleDefaults, RouteInputs, RoutingDecision
+from orchestrator.routing_dispatch import resolve_and_record_route, route_inputs_for
 from orchestrator.workflow_types import WorkflowState
 
 _HELPER = 'orchestrator.routing_dispatch'
@@ -78,6 +78,46 @@ def _routing_entries(rec: _RecordingEventStore) -> list[dict]:
     return [entry for (etype, entry) in rec.events if etype == EventType.routing_decision]
 
 
+class TestRouteInputsFor:
+    """The one derivation of an out-of-band invocation's ``RouteInputs``."""
+
+    def test_tier_and_dispatch_count_come_from_the_metadata(self) -> None:
+        metadata = {'routing': {'routing_tier': 3}, 'dispatch_count': 5}
+        inputs = route_inputs_for(
+            role_name='steward', role_defaults=_STEWARD_DEFAULTS, task_id='2537',
+            task_metadata=metadata,
+        )
+        assert inputs == RouteInputs(
+            role_name='steward',
+            task_id='2537',
+            task_metadata=metadata,
+            plan_shape=None,
+            routing_tier=3,
+            dispatch_count=5,
+            role_defaults=_STEWARD_DEFAULTS,
+            spend_by_model={},
+        )
+
+    def test_no_task_degrades_to_an_empty_id_and_metadata(self) -> None:
+        inputs = route_inputs_for(
+            role_name='steward', role_defaults=_STEWARD_DEFAULTS, task_id=None, task_metadata=None,
+        )
+        assert inputs.task_id == ''
+        assert inputs.task_metadata == {}
+        assert inputs.routing_tier == 0
+        assert inputs.dispatch_count == 0
+
+    def test_a_plan_shape_and_spend_pass_through(self) -> None:
+        shape = PlanShape(step_count=12, module_paths=('a/x.py', 'b/y.py'))
+        spend = {'opus': 4.5}
+        inputs = route_inputs_for(
+            role_name='steward', role_defaults=_STEWARD_DEFAULTS, plan_shape=shape,
+            spend_by_model=spend,
+        )
+        assert inputs.plan_shape is shape
+        assert inputs.spend_by_model == spend
+
+
 @pytest.mark.asyncio
 class TestReturnsDecisionAndBuildsInputs:
     """(a) resolve_and_record_route returns resolve_route's decision and builds
@@ -105,6 +145,13 @@ class TestReturnsDecisionAndBuildsInputs:
         assert route_inputs.role_defaults == _STEWARD_DEFAULTS
         assert route_inputs.spend_by_model == {}
         assert mock_resolve.call_args.args[1] is cfg
+        assert route_inputs == route_inputs_for(
+            role_name='steward',
+            role_defaults=_STEWARD_DEFAULTS,
+            task_id='2537',
+            task_metadata={'routing': {'routing_tier': 3}, 'dispatch_count': 5},
+            spend_by_model={},
+        )
 
 
 @pytest.mark.asyncio

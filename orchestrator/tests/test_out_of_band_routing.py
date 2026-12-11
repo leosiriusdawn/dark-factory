@@ -30,7 +30,7 @@ from _recording_event_store import _RecordingEventStore
 from escalation.models import Escalation
 
 from orchestrator.agents.prompt_digest import digest_for_role
-from orchestrator.agents.roles import DEEP_REVIEWER, STEWARD
+from orchestrator.agents.roles import DEEP_REVIEWER, STEWARD, STEWARD_ROUTE_DEFAULTS
 from orchestrator.config import EffortConfig, OrchestratorConfig, TranscriptArchiveConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.review_checkpoint import ReviewCheckpoint
@@ -112,6 +112,8 @@ class TestStewardMainAdoptsResolveRoute:
         mock_helper.assert_awaited_once()
         hk = mock_helper.call_args.kwargs
         assert hk['role_name'] == 'steward'
+        assert hk['role_name'] == STEWARD.name
+        assert hk['role_defaults'] is STEWARD_ROUTE_DEFAULTS
         assert hk['system_prompt'] == STEWARD.system_prompt
         assert hk['task_metadata'] == {'dispatch_count': 2}
         assert hk['task_id'] == '42'
