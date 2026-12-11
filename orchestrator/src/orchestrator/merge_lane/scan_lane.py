@@ -30,6 +30,8 @@ from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, WorktreeKind
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_lane import batch_rule
+from orchestrator.merge_lane.batch_rule import Rates
 from orchestrator.merge_lane.batch_state import BatchState, MemberTip, scan_verdict_to_wire
 from orchestrator.merge_lane.culprit_scan import (
     CheckStatus,
@@ -52,6 +54,7 @@ from orchestrator.verify_evidence import Leg, module_leg_of, red_module_legs
 logger = logging.getLogger('orchestrator.merge_lane')
 
 __all__ = [
+    'AUTO_OFF_TASK_ID',
     'AbandonReason',
     'CulpritScanRunner',
     'ESCALATION_TASK_ID',
@@ -82,6 +85,8 @@ class AbandonReason(StrEnum):
 UNSETTLED_STREAK = 20
 #: The task id the scan queue's L1 is filed under.
 ESCALATION_TASK_ID = '__merge_scan__'
+#: The task id of the L1 filed while ``scan: auto`` is off by the tree cost.
+AUTO_OFF_TASK_ID = '__merge_scan_auto_off__'
 
 
 class _Abandoned(Exception):
@@ -239,6 +244,7 @@ class ScanQueue:
         batch_state: BatchState,
         runner: ScanRunner | None,
         settings: MergeEvidenceConfig,
+        rates: Callable[[], Rates],
         event_store: EventStore | None,
         escalations: EscalationPort,
         clock: ClockPort,
@@ -249,6 +255,7 @@ class ScanQueue:
         self._batch_state = batch_state
         self._runner = runner
         self._settings = settings
+        self._rates = rates
         self._event_store = event_store
         self._escalations = escalations
         self._clock = clock
@@ -266,8 +273,13 @@ class ScanQueue:
 
     @property
     def scanning(self) -> bool:
-        """Whether a red batch is scanned now; ``auto`` acts as ``on`` until task beta1."""
-        return self._runner is not None and self._settings.scan != 'off'
+        """Whether a red batch is scanned now: a runner exists and the scan mode, at the fitted tree cost, says so."""
+        return self._scanning_at(self._rates())
+
+    def _scanning_at(self, rates: Rates) -> bool:
+        return self._runner is not None and batch_rule.scanning(
+            self._settings.scan, rates, max_tree_cost=self._settings.scan_max_tree_cost,
+        )
 
     @property
     def waiting(self) -> tuple[ScanInput, ...]:
@@ -294,7 +306,7 @@ class ScanQueue:
     def note_verdict(self, verdict: EntryVerdict) -> bool:
         """Settle *verdict* in the batch state; True when it began a scan, which the drain then runs."""
         observation_id = verdict.observation_id or uuid.uuid4().hex
-        scanning = self.scanning
+        scanning = self._scanning_noted()
         began = self._batch_state.note_verdict(
             verdict.members, passed=verdict.passed, facts=verdict.facts, observation_id=observation_id,
             scan=scan_candidate(verdict, observation_id) if scanning else None,
@@ -306,6 +318,43 @@ class ScanQueue:
                 self._probe_for[observation_id] = ScanProbe(verdict.owner, verdict.result, verdict.origin_is_local)
             self._ready.set()
         return began
+
+    def _scanning_noted(self) -> bool:
+        """``scanning``, filing the auto-off L1 when ``auto`` is off by the tree cost."""
+        rates = self._rates()
+        scanning = self._scanning_at(rates)
+        if self._runner is not None and self._settings.scan == 'auto' and not scanning:
+            self._file_auto_off(rates)
+        return scanning
+
+    def _file_auto_off(self, rates: Rates) -> None:
+        """One L1 while ``auto`` is off by the tree cost, unless one is open; a failure is logged, never raised."""
+        try:
+            if self._escalations.has_open_l1(AUTO_OFF_TASK_ID, category='infra_issue'):
+                return
+            self._escalations.file(EscalationRecord(
+                task_id=AUTO_OFF_TASK_ID,
+                agent_role='orchestrator-merge-scan',
+                severity='blocking',
+                level=1,
+                category='infra_issue',
+                summary=(
+                    f'merge culprit scans are off under scan: auto: a scanned tree costs '
+                    f'{rates.scan_tree_cost:.3g} of a verify, above scan_max_tree_cost '
+                    f'{self._settings.scan_max_tree_cost:g} (fitted over {rates.n.scan_tree_cost} trees)'
+                ),
+                detail=(
+                    'Red batches now take the fallback: their members verify alone instead of being scanned '
+                    'for their culprit. No tree is scanned while scanning is off, so the fitted tree cost '
+                    'stays where it is and auto stays off.'
+                ),
+                suggested_action=(
+                    'Decide whether scanning pays in this project: set merge_evidence.scan to on (scan whatever '
+                    'a tree costs) or off (always take the fallback), and apply it with reload_config.'
+                ),
+            ))
+        except Exception:
+            logger.error('merge scan queue: filing the auto-off L1 raised', exc_info=True)
 
     # -- lifetime ------------------------------------------------------------
 

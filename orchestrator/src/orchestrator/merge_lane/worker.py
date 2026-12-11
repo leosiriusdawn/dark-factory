@@ -218,7 +218,8 @@ from orchestrator.merge_lane.reverify_gate_decision import (
     GateClearance,
     ReverifyDispatch,
 )
-from orchestrator.merge_lane.scan_lane import ScanProbe, ScanQueue, ScanRunner
+from orchestrator.merge_lane.rule_rates import RateWindow
+from orchestrator.merge_lane.scan_lane import EntryVerdict, ScanProbe, ScanQueue, ScanRunner
 from orchestrator.merge_lane.screen import Bounce, ScreenPort, ScreenSite, screen_or_proceed
 from orchestrator.merge_lane.shadow import (
     _maybe_schedule_shadow_compare,
@@ -5112,12 +5113,16 @@ class SpeculativeMergeWorker:
         # Alone, cleared, released and in scan, per request (task 11051,
         # plans/merge-pool-batches-prd.md 6.4); rebuilt from the events db in run().
         evidence_settings = MergeEvidenceConfig() if merge_evidence is None else merge_evidence
+        self._merge_evidence = evidence_settings
         self._batch_state = BatchState(
             store=event_store, escalations=self._escalation, settings=evidence_settings, now=clock.now,
         )
+        # The batch rule's rates, fitted to the events db's rows (task 11053).
+        self._rate_window = RateWindow(store=event_store, settings=evidence_settings)
         # The red batches' culprit scans (task 11052); None as scan_runner scans nothing.
         self._scan_queue = ScanQueue(
             batch_state=self._batch_state, runner=scan_runner, settings=evidence_settings,
+            rates=lambda: self._rate_window.rates,
             event_store=event_store, escalations=self._escalation, clock=clock,
             wake=lambda: self._resume_signal.set(),
             spawn_probe=self._spawn_scan_probe,
@@ -6530,7 +6535,7 @@ class SpeculativeMergeWorker:
                 note_tip_result=lambda reason, depth, out: self._note_tip_result(
                     reason, depth, out,
                 ),
-                note_verdict=lambda verdict: self._scan_queue.note_verdict(verdict),
+                note_verdict=self._note_verdict,
                 send_alone=lambda rid: self._batch_state.verify_alone(
                     [rid], red_set=None, reason=AloneReason.VERIFY_RAISED,
                     scanning=self._scan_queue.scanning,
@@ -10298,6 +10303,7 @@ class SpeculativeMergeWorker:
         self._loops_finished.clear()
         self.seed_chain_policy()
         self._batch_state.rebuild(self._recovered_request_ids())
+        self._rate_window.refresh()
         self._scan_queue.start()
         # Spawn merger and verifier via _spawn_loop so the supervisor callbacks
         # are registered from the very first iteration.
@@ -13571,6 +13577,11 @@ class SpeculativeMergeWorker:
     def _resolve_convicted(self, req: MergeRequest, outcome: MergeOutcome) -> None:
         self._intake.remove_buffered([req.request_id])
         self._resolve_or_drop_abandoned(req, outcome)
+
+    def _note_verdict(self, verdict: EntryVerdict) -> bool:
+        """Route *verdict* through the scan queue at rates fitted to the rows written so far."""
+        self._rate_window.refresh()
+        return self._scan_queue.note_verdict(verdict)
 
     def _spawn_scan_probe(self, probe: ScanProbe) -> None:
         """The deferred main-health probe for a scanned batch's owner whose root failed."""
