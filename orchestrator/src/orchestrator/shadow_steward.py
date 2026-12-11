@@ -16,7 +16,7 @@ Rationale: ``plans/live-shadow-eval-prd.md`` §"Steward shape (task 5820)".
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -248,26 +248,31 @@ def load_steward_result(path: Path) -> StewardCellResult:
 class StewardConclusions:
     """Production conclusions waiting for their steward cell to become settleable.
 
-    In-process only: a cell that could consume a stashed conclusion never
+    An entry lives until its escalation's cell settles or otherwise ends; a
+    lineage end drops only the entries whose escalation has no live cell.
+    In-process only: a cell that could read a stashed conclusion never
     outlives the process that stashed it, because a restart fails every cell
     its dead run held.
     """
 
     def __init__(self) -> None:
-        self._by_escalation: dict[str, tuple[str, ReferenceKind]] = {}
+        self._by_escalation: dict[str, tuple[str, StewardOutcome]] = {}
 
-    def record(self, lineage_id: str, escalation_id: str, kind: ReferenceKind) -> None:
-        self._by_escalation[escalation_id] = (lineage_id, kind)
+    def record(self, lineage_id: str, escalation_id: str, outcome: StewardOutcome) -> None:
+        self._by_escalation[escalation_id] = (lineage_id, outcome)
 
-    def take(self, escalation_id: str) -> ReferenceKind | None:
-        entry = self._by_escalation.pop(escalation_id, None)
+    def outcome_of(self, escalation_id: str) -> StewardOutcome | None:
+        entry = self._by_escalation.get(escalation_id)
         return None if entry is None else entry[1]
 
-    def forget(self, lineage_id: str) -> None:
+    def discard(self, escalation_id: str) -> None:
+        self._by_escalation.pop(escalation_id, None)
+
+    def forget(self, lineage_id: str, *, keep: Collection[str]) -> None:
         self._by_escalation = {
             escalation_id: entry
             for escalation_id, entry in self._by_escalation.items()
-            if entry[0] != lineage_id
+            if entry[0] != lineage_id or escalation_id in keep
         }
 
 

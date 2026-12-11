@@ -762,6 +762,7 @@ class ExpireSweep:
 # --------------------------------------------------------------------------- #
 
 _HELD_STATES = frozenset(state for state in ShadowCellState if state.held_by_run)
+_LIVE_L0_STATES = _HELD_STATES | {ShadowCellState.AWAITING_REFERENCE}
 
 # The runs a failure streak reads. A cap-excluded run says nothing about the
 # candidate, so it neither extends a streak nor breaks one.
@@ -970,10 +971,11 @@ class ShadowCoordinator:
     def notify_steward_concluded(
         self, lineage_id: str, escalation_id: str, outcome: StewardOutcome,
     ) -> None:
-        """Production's steward concluded an L0: settle its cell. Returns at once; never raises."""
+        """Production's steward concluded an L0: stash it, then settle its cell. Returns at once; never raises."""
+        self._conclusions.record(lineage_id, escalation_id, outcome)
         self._spawn_trigger(
             f'shadow-steward-concluded-{escalation_id}',
-            lambda: self._on_steward_concluded(lineage_id, escalation_id, outcome),
+            lambda: self._on_steward_concluded(escalation_id),
         )
 
     def notify_steward_ended(self, lineage_id: str) -> None:
@@ -1090,18 +1092,12 @@ class ShadowCoordinator:
             )
             return None
 
-    async def _on_steward_concluded(
-        self, lineage_id: str, escalation_id: str, outcome: StewardOutcome,
-    ) -> None:
-        """Stash what production concluded, then settle the L0's cell if it awaits it already.
+    async def _on_steward_concluded(self, escalation_id: str) -> None:
+        """Settle the L0's cell if it awaits a reference already.
 
-        A cell still running takes the stash when its run ends, through the
+        A cell still running reads the stash when its run ends, through the
         same settle path.
         """
-        kind = production_reference(outcome, await self._production_record(escalation_id))
-        if kind is None:
-            return
-        self._conclusions.record(lineage_id, escalation_id, kind)
         awaiting = await asyncio.to_thread(
             self._deps.store.find_shadow_cells,
             self._query(
@@ -1113,7 +1109,20 @@ class ShadowCoordinator:
             await self._evaluate_storm()
 
     async def _on_steward_ended(self, lineage_id: str) -> None:
-        self._conclusions.forget(lineage_id)
+        try:
+            live = await asyncio.to_thread(
+                self._deps.store.find_shadow_cells,
+                self._query(shape=ShadowShape.STEWARD, states=_LIVE_L0_STATES),
+            )
+        except Exception:
+            logger.warning(
+                'shadow coordinator: reading live steward cells for lineage %s failed; '
+                'its stashed conclusions stay', lineage_id, exc_info=True,
+            )
+        else:
+            self._conclusions.forget(
+                lineage_id, keep=frozenset(cell.escalation_id for cell in live if cell.escalation_id),
+            )
         steward = self._deps.steward
         if steward is not None:
             await steward.runner.end_lineage(lineage_id)
@@ -1142,6 +1151,7 @@ class ShadowCoordinator:
             for cell in cells:
                 kind = await self._l0_reference(cell)
                 if kind is not None and await self._settle(cell, ShadowReference(kind)):
+                    self._discard_conclusion(cell)
                     settled.append(cell.cell_id)
         except Exception:
             logger.warning(
@@ -1151,11 +1161,14 @@ class ShadowCoordinator:
         return settled
 
     async def _l0_reference(self, cell: ShadowCell) -> ReferenceKind | None:
+        """Production's record first, the stash second: a dismissal and its outcome publish together."""
         assert cell.escalation_id is not None  # an L0 cell carries its escalation (ShadowCell)
-        stashed = self._conclusions.take(cell.escalation_id)
-        if stashed is not None:
-            return stashed
-        return production_reference(None, await self._production_record(cell.escalation_id))
+        record = await self._production_record(cell.escalation_id)
+        return production_reference(self._conclusions.outcome_of(cell.escalation_id), record)
+
+    def _discard_conclusion(self, cell: ShadowCell) -> None:
+        if cell.escalation_id is not None:
+            self._conclusions.discard(cell.escalation_id)
 
     # -- open ---------------------------------------------------------------
 
@@ -1485,6 +1498,7 @@ class ShadowCoordinator:
         if ended is None:
             return
         if ended.state is ShadowCellState.CAP_EXCLUDED:
+            self._discard_conclusion(ended)
             await self._emit_ended(ended)
             return
         if ended.shape.subject is ShadowSubject.L0:
@@ -1535,6 +1549,7 @@ class ShadowCoordinator:
         """Fail a cell this run still holds, from whatever held state it reached."""
         failed = await asyncio.to_thread(self._fail_held_sync, cell_id, reason)
         if failed is not None:
+            self._discard_conclusion(failed)
             await self._emit_ended(failed)
 
     def _fail_held_sync(self, cell_id: str, reason: str) -> ShadowCell | None:
