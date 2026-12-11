@@ -117,6 +117,10 @@ class TestMem0Parity:
         memory = AsyncMemory.from_config({
             'version': 'v1.1',
             'history_db_path': str(tmp_path / 'history.db'),
+            'llm': {'provider': 'openai', 'config': {
+                'api_key': provider.api_key,
+                'openai_base_url': endpoint.base_url,
+            }},
             'vector_store': {'provider': 'qdrant', 'config': {
                 'path': str(tmp_path / 'qdrant'),
                 'collection_name': _B3_COLLECTION,
