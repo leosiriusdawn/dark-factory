@@ -69,7 +69,7 @@ from shared.process_cost import next_resume_prior
 
 from orchestrator.agents.invocation_scope import invocation_scope
 from orchestrator.agents.invoke import invoke_agent
-from orchestrator.agents.roles import STEWARD
+from orchestrator.agents.roles import STEWARD, STEWARD_ROUTE_DEFAULTS
 from orchestrator.agents.steward_digest import (
     EarlierAttempts,
     HandledL0,
@@ -78,7 +78,6 @@ from orchestrator.agents.steward_digest import (
 )
 from orchestrator.event_store import EventStore, EventType, cli_resume_failed_data
 from orchestrator.guard_state import PersistentMap, PersistentSet, guard_path
-from orchestrator.routing import RoleDefaults
 from orchestrator.routing_dispatch import resolve_and_record_route
 from orchestrator.workflow_types import (
     PublishedStewardOutcome,
@@ -952,12 +951,9 @@ class TaskSteward:
         # advisory resolved budget_usd as the enforced ceiling.
         system_prompt = STEWARD.system_prompt
         decision = await resolve_and_record_route(
-            role_name='steward',
+            role_name=STEWARD.name,
             system_prompt=system_prompt,
-            role_defaults=RoleDefaults(
-                STEWARD.default_model, 'high',
-                STEWARD.default_budget, STEWARD.default_max_turns,
-            ),
+            role_defaults=STEWARD_ROUTE_DEFAULTS,
             config=self.config,
             task_id=self.task_id,
             task_metadata=self.task.get('metadata'),

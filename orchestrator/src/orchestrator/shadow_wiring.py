@@ -33,10 +33,9 @@ from typing import TYPE_CHECKING, Protocol
 
 from escalation.categories import EscalationCategory
 from shared.psi import read_psi_sample
-from shared.task_metadata import RoutingState
 from shared.task_read import TaskRead
 
-from orchestrator.agents.roles import STEWARD
+from orchestrator.agents.roles import STEWARD, STEWARD_ROUTE_DEFAULTS
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.results import ResultStore
@@ -50,7 +49,8 @@ from orchestrator.evals.shadow_runner import (
 )
 from orchestrator.evals.snapshots import read_worktree_head
 from orchestrator.evals.steward_shadow_runner import StewardShadowRunner
-from orchestrator.routing import RoleDefaults, RouteInputs, RoutingDecision, resolve_route
+from orchestrator.routing import RoutingDecision, resolve_route
+from orchestrator.routing_dispatch import route_inputs_for
 from orchestrator.sentinel_l1 import SentinelL1, file_sentinel_l1
 from orchestrator.shadow_eval import (
     CellRequest,
@@ -195,17 +195,11 @@ def _steward_arm_config(
 
 def _steward_route(config: OrchestratorConfig, task: Mapping) -> RoutingDecision:
     """The route production's steward resolves for *task*, before its ceiling-spend check."""
-    metadata: Mapping = task.get('metadata') or {}
-    return resolve_route(RouteInputs(
+    return resolve_route(route_inputs_for(
         role_name=STEWARD.name,
+        role_defaults=STEWARD_ROUTE_DEFAULTS,
         task_id=str(task.get('id', '')),
-        task_metadata=metadata,
-        plan_shape=None,
-        routing_tier=RoutingState.from_metadata(dict(metadata)).routing_tier,
-        dispatch_count=int(metadata.get('dispatch_count') or 0),
-        role_defaults=RoleDefaults(
-            STEWARD.default_model, 'high', STEWARD.default_budget, STEWARD.default_max_turns,
-        ),
+        task_metadata=task.get('metadata') or {},
     ), config)
 
 
