@@ -22,6 +22,7 @@ from orchestrator.narrow_gate_plan import (
 )
 from orchestrator.verify_artifact_consumers import BEHAVIOURAL_ARTIFACTS
 from orchestrator.verify_cmd import parse_config_command, render
+from orchestrator.verify_evidence import Leg
 from orchestrator.verify_plan import (
     PlannedRun,
     ScopeKind,
@@ -286,9 +287,7 @@ class TestGlobalForm:
             run = _run(plan, '', tool)
             assert (run.cmd, run.scope_kind, run.scoped_targets) == (None, ScopeKind.SKIPPED, ())
             assert slot in run.reason
-        assert [planned_run_leg(run) for run in plan.runs] == [
-            planned_run_leg(_run(plan, '', tool)) for tool in ('pytest', 'lint', 'pyright')
-        ]
+        assert [planned_run_leg(run) for run in plan.runs] == [Leg.TEST, Leg.LINT, Leg.TYPE]
 
     def test_an_empty_docs_set_has_no_docs_plan(self) -> None:
         assert _global_plan(MergeGateResolution.DOCS, ['README.md'], docs=NarrowCommandSet()) is None
@@ -309,7 +308,20 @@ class TestGlobalForm:
 
         plan = _global_plan(MergeGateResolution.COMMENTS, ['crates/a/src/lib.rs'], comments=comments)
 
-        assert _rendered(_run(plan, '', 'lint')) == './scripts/ptodo-check.sh'
+        lint = _run(plan, '', 'lint')
+        assert _rendered(lint) == './scripts/ptodo-check.sh'
+        assert (lint.scope_kind, lint.scoped_targets) == (ScopeKind.FULL_SUITE, ())
+
+    def test_a_comments_gate_slot_with_only_a_docs_command_runs_it_verbatim(self) -> None:
+        docs = NarrowCommandSet(test_command=_CHECK_DOCS, lint_command='./scripts/lint-docs.sh')
+        comments = NarrowCommandSet(test_command='cargo test --doc --workspace')
+
+        plan = _global_plan(MergeGateResolution.COMMENTS, ['crates/a/src/lib.rs'], docs=docs, comments=comments)
+
+        lint = _run(plan, '', 'lint')
+        assert (_rendered(lint), lint.scope_kind, lint.scoped_targets) == (
+            './scripts/lint-docs.sh', ScopeKind.FULL_SUITE, (),
+        )
 
     def test_rs_files_under_two_crates_scope_to_both(self) -> None:
         plan = _global_plan(MergeGateResolution.COMMENTS, ['crates/b/src/lib.rs', 'crates/a/src/lib.rs'])

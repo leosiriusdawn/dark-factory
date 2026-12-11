@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
+from types import MappingProxyType
 
 from orchestrator.cargo_scope import files_to_crates
 from orchestrator.config import ModuleConfig
@@ -20,7 +21,7 @@ from orchestrator.verify_artifact_consumers import (
     consumer_demand,
 )
 from orchestrator.verify_cmd import cargo_scope, parse_config_command, render
-from orchestrator.verify_evidence import COMMAND_FIELD_BY_LEG
+from orchestrator.verify_evidence import COMMAND_FIELD_BY_LEG, Leg
 from orchestrator.verify_plan import (
     FileKind,
     PlannedRun,
@@ -39,11 +40,7 @@ PkgTestLister = Callable[[str], list[str]]
 _MODULE_FORM_SUFFIX = '.py'
 _GLOBAL_FORM_SUFFIX = '.rs'
 GLOBAL_FORM_PREFIX = ''
-_GLOBAL_SLOTS: tuple[tuple[str, str], ...] = (
-    ('pytest', 'test_command'),
-    ('lint', 'lint_command'),
-    ('pyright', 'type_check_command'),
-)
+_GLOBAL_SLOT_TOOLS: Mapping[Leg, str] = MappingProxyType({Leg.TEST: 'pytest', Leg.LINT: 'lint', Leg.TYPE: 'pyright'})
 
 
 @dataclass(frozen=True)
@@ -152,36 +149,38 @@ def _global_form_plan(
             return None
         rs_files, crates = checked, owning
     runs = tuple(
-        _global_run(tool, slot, resolution, getattr(global_commands.docs, slot), getattr(comments, slot), crates, rs_files)
-        for tool, slot in _GLOBAL_SLOTS
+        _global_run(leg, resolution, global_commands.docs, comments, crates, rs_files) for leg in _GLOBAL_SLOT_TOOLS
     )
     return _plan_if_any_command(runs)
 
 
 def _has_a_command(command_set: NarrowCommandSet) -> bool:
-    return any(getattr(command_set, slot) for _, slot in _GLOBAL_SLOTS)
+    return any(getattr(command_set, slot) for slot in COMMAND_FIELD_BY_LEG.values())
 
 
 def _global_run(
-    tool: str,
-    slot: str,
+    leg: Leg,
     resolution: MergeGateResolution,
-    docs_command: str | None,
-    comments_command: str | None,
+    docs: NarrowCommandSet,
+    comments: NarrowCommandSet,
     crates: list[str],
     rs_files: tuple[str, ...],
 ) -> PlannedRun:
-    label = f'{tool}: {resolution.value}:'
+    """The *leg* slot's run: FILE_SCOPED over *rs_files* only when its comments command was narrowed to *crates*."""
+    slot = COMMAND_FIELD_BY_LEG[leg]
+    label = f'{_GLOBAL_SLOT_TOOLS[leg]}: {resolution.value}:'
+    docs_command, comments_command = getattr(docs, slot), getattr(comments, slot)
     scoped = _crate_scoped(comments_command, crates) if comments_command else None
-    command = ' && '.join(c for c in (docs_command, scoped) if c)
+    command = ' && '.join(c for c in (docs_command, scoped or comments_command) if c)
     if not command:
         return PlannedRun(
             GLOBAL_FORM_PREFIX, None, ScopeKind.SKIPPED, f'{label} no {slot} in narrow_merge_gate.global_commands',
         )
     if scoped is None:
+        declared = ' and '.join(name for name, c in (('docs', docs_command), ('comments', comments_command)) if c)
         return PlannedRun(
             GLOBAL_FORM_PREFIX, parse_config_command(command), ScopeKind.FULL_SUITE,
-            f'{label} the project-declared docs {slot}',
+            f'{label} the project-declared {declared} {slot}, unscoped',
         )
     return PlannedRun(
         GLOBAL_FORM_PREFIX,
@@ -193,10 +192,11 @@ def _global_run(
     )
 
 
-def _crate_scoped(command: str, crates: list[str]) -> str:
+def _crate_scoped(command: str, crates: list[str]) -> str | None:
+    """*command* with its ``--workspace`` narrowed to *crates*; None when it names no workspace to narrow."""
     parsed = parse_config_command(command)
     scoped = cargo_scope(parsed, crates)
-    return command if scoped is parsed else render(scoped)
+    return None if scoped is parsed else render(scoped)
 
 
 def global_form_module_config(plan: VerifyPlan) -> ModuleConfig:
