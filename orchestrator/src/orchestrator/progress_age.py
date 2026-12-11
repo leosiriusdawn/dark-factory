@@ -28,6 +28,7 @@ from escalation.models import EvidenceEntry
 from orchestrator.config import ProgressAgeConfig
 from orchestrator.critical_gate import critical_filing_gate
 from orchestrator.event_store import EventType
+from orchestrator.pause_floor import PauseFloor
 from orchestrator.sentinel_alarm_wrappers import discharge_sentinel_wrappers
 from orchestrator.sentinel_l1 import (
     SentinelL1,
@@ -269,8 +270,8 @@ class ProgressAgeDetector:
 
     Collaborators are read when a pass runs, because the harness binds the
     event store and the escalation queue after it builds its services.  The
-    instance keeps only what must outlive a pass: whether the fleet was paused,
-    when it resumed, and the streak of unreadable passes.
+    instance keeps only what must outlive a pass: its fleet-pause floor and the
+    streak of unreadable passes.
     """
 
     def __init__(
@@ -289,8 +290,7 @@ class ProgressAgeDetector:
         self._fleet_paused = fleet_paused
         self._settings = settings
         self._clock = clock
-        self._paused = False
-        self._resumed_at: datetime | None = None
+        self._pause_floor = PauseFloor()
         self._unreadable_passes = 0
 
     async def run_pass(self) -> None:
@@ -316,7 +316,9 @@ class ProgressAgeDetector:
             return
         self._unreadable_passes = 0
         ages = {
-            task_id: measure(task_id, slot, events[task_id], resumed_at=self._resumed_at, now=now, cfg=settings)
+            task_id: measure(
+                task_id, slot, events[task_id], resumed_at=self._pause_floor.resumed_at, now=now, cfg=settings
+            )
             for task_id, slot in slots.items()
         }
         for age in ages.values():
@@ -332,13 +334,7 @@ class ProgressAgeDetector:
 
     def _fleet_running(self, now: datetime) -> bool:
         """False while the fleet is paused; the first pass after a pause floors every age at *now*."""
-        if self._fleet_paused():
-            self._paused = True
-            return False
-        if self._paused:
-            self._paused = False
-            self._resumed_at = now
-        return True
+        return self._pause_floor.observe(paused=self._fleet_paused(), now=now)
 
     def _on_unreadable_pass(self, queue: EscalationQueue, exc: EventReadError) -> None:
         self._unreadable_passes += 1
