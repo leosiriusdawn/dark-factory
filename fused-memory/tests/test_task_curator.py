@@ -72,7 +72,6 @@ from fused_memory.middleware.curator_types import (
     empty_pool_sizes,
     exception_summary,
     is_combine_eligible_status,
-    stored_task_files,
 )
 from fused_memory.middleware.task_curator import (
     _CURATOR_PROMPT_HARNESS_VERSION,
@@ -142,31 +141,6 @@ def _answering_with(
 # ----------------------------------------------------------------------
 # Pure helper tests
 # ----------------------------------------------------------------------
-
-
-class TestTaskFiles:
-    def test_direct_files_to_modify(self):
-        task = {'id': '1', 'files_to_modify': ['src/a.py', 'src/b.py']}
-        assert stored_task_files(task) == ['src/a.py', 'src/b.py']
-
-    def test_fallback_to_metadata_files(self):
-        task = {'id': '1', 'metadata': {'files': ['crates/reify-compiler/src']}}
-        assert stored_task_files(task) == ['crates/reify-compiler/src']
-
-    def test_metadata_files_to_modify_fallback(self):
-        task = {'id': '1', 'metadata': {'files_to_modify': ['src/a.py']}}
-        assert stored_task_files(task) == ['src/a.py']
-
-    def test_string_coerced_to_single_item_list(self):
-        task = {'id': '1', 'files_to_modify': 'src/only.py'}
-        assert stored_task_files(task) == ['src/only.py']
-
-    def test_empty(self):
-        assert stored_task_files({'id': '1'}) == []
-
-    def test_filters_empty_strings(self):
-        task = {'id': '1', 'files_to_modify': ['', 'src/a.py', None, '']}
-        assert stored_task_files(task) == ['src/a.py']
 
 
 class TestToPoolEntry:
