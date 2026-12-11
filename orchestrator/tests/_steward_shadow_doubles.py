@@ -85,15 +85,18 @@ def steward_l0(
     lineage_id: str = LINEAGE_ID,
     task_id: str = TASK_ID,
     production_mode: StewardSessionMode = 'fresh_per_l0',
+    pending: Sequence[Mapping[str, Any]] | None = None,
 ) -> StewardL0:
+    escalation = escalation_record(escalation_id, task_id)
     return StewardL0(
         lineage_id=lineage_id,
         task_id=task_id,
         task=steward_task(task_id),
-        escalation=escalation_record(escalation_id, task_id),
+        escalation=escalation,
         escalation_id=escalation_id,
         worktree=worktree,
         production_mode=production_mode,
+        pending_escalations=(escalation,) if pending is None else tuple(pending),
     )
 
 

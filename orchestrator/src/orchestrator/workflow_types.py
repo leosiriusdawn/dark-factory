@@ -1115,6 +1115,9 @@ class StewardL0:
     the shadow can carry a session across that instance's L0s. ``task`` and
     ``escalation`` are read-only copies taken at the handling, so a later
     mutation of either record never reaches the shadow.
+    ``pending_escalations`` is every pending escalation of the task as
+    production read it at the handling, the handled L0 included, and is the
+    list both arms are briefed on.
     """
 
     lineage_id: str
@@ -1124,6 +1127,7 @@ class StewardL0:
     escalation_id: str
     worktree: Path
     production_mode: StewardSessionMode
+    pending_escalations: tuple[Mapping, ...]
 
     def __post_init__(self) -> None:
         for name in ('lineage_id', 'task_id', 'escalation_id'):
@@ -1134,6 +1138,10 @@ class StewardL0:
         object.__setattr__(
             self, 'escalation', MappingProxyType(copy.deepcopy(dict(self.escalation))),
         )
+        object.__setattr__(self, 'pending_escalations', tuple(
+            MappingProxyType(copy.deepcopy(dict(record)))
+            for record in self.pending_escalations
+        ))
 
 
 class StewardShadowSink(Protocol):
