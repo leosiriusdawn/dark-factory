@@ -15,6 +15,7 @@ from typing import Any
 
 import merge_pool_order_readout as readout
 import pytest
+from shared.project_layout import runs_db
 
 pytestmark = pytest.mark.medium
 
@@ -222,3 +223,85 @@ def test_the_whole_fixture_overtakes_sum_to_the_positions() -> None:
     result = readout.replay(whole_fixture_payloads())
     assert overtakes(result) == (1, 6, 11)
     assert sum(overtakes(result)) == sum(place * count for place, count in result.positions) == 18
+
+
+# ---------------------------------------------------------------------------
+# The CLI over a project root's runs.db
+# ---------------------------------------------------------------------------
+
+NOW = datetime(2026, 12, 11, 18, 30, tzinfo=UTC)
+FIXTURE_WINDOW = '2026-11-15T00:00:00+00:00..2026-12-12T00:00:00+00:00'
+
+
+def pick_event(row: Mapping[str, Any], data: Mapping[str, Any]) -> dict[str, Any]:
+    return {'event_type': 'merge_dequeued', 'timestamp': row['timestamp'], 'task_id': row['task_id'], 'data': data}
+
+
+def seeded_root(tmp_path: Path, make_runs_db, events: list[dict[str, Any]]) -> Path:
+    root = tmp_path / 'project'
+    runs_db(root).parent.mkdir(parents=True)
+    make_runs_db(events, directory=runs_db(root).parent)
+    return root
+
+
+def verbatim_root(tmp_path: Path, make_runs_db) -> Path:
+    return seeded_root(tmp_path, make_runs_db, [pick_event(row, row['data']) for row in fixture_rows()])
+
+
+def run(capsys, *argv: str) -> tuple[int, list[str], str]:
+    code = readout.main(list(argv), now=NOW)
+    out, err = capsys.readouterr()
+    return code, out.splitlines(), err
+
+
+def test_cli_over_the_verbatim_rows_prints_no_pick_records(tmp_path: Path, make_runs_db, capsys) -> None:
+    root = verbatim_root(tmp_path, make_runs_db)
+    code, lines, _ = run(capsys, '--window', FIXTURE_WINDOW, '--project-root', str(root))
+    assert code == 0
+    assert 'rows skipped, no rank/age_secs: 9' in lines
+    assert 'no pick records yet' in lines
+
+
+def test_cli_over_an_empty_window_prints_no_pick_records(tmp_path: Path, make_runs_db, capsys) -> None:
+    root = verbatim_root(tmp_path, make_runs_db)
+    window = '2026-10-01T00:00:00+00:00..2026-10-02T00:00:00+00:00'
+    code, lines, _ = run(capsys, '--window', window, '--project-root', str(root))
+    assert code == 0
+    assert 'no pick records yet' in lines
+    assert 'rows skipped, no rank/age_secs: 0' in lines
+    assert not any(line.startswith(('picks ', 'would-be overtakes')) for line in lines)
+
+
+def test_cli_prints_the_figures_for_the_picks_inside_its_window(tmp_path: Path, make_runs_db, capsys) -> None:
+    events = [pick_event(fixture_row(row_id), ranked(row_id)) for row_id in PICK_ROW_IDS]
+    events.insert(0, pick_event(fixture_row(604142), fixture_row(604142)['data']))
+    root = seeded_root(tmp_path, make_runs_db, events)
+    window = '2026-11-20T00:00:00+00:00..2026-12-12T00:00:00+00:00'
+    code, lines, _ = run(capsys, '--window', window, '--project-root', str(root))
+    assert code == 0
+    for expected in (
+        'rows skipped, no rank/age_secs: 0',
+        'picks replayed: 8 (5 with another eligible request waiting, 0 with waiting entries cut from the record)',
+        'picks that would differ under order_key: 4 of 8',
+        'picks taken while a higher-ranked request waited: 3 of 8',
+        "picked request's place in the priority order (0 = first): 0: 4, 1: 1, 2: 1, 6: 1, 9: 1",
+        'would-be overtakes: 18; crossing a recorded confirmed conflict: 1; '
+        'unknown (a request not in_graph): 6; no recorded conflict: 11',
+    ):
+        assert expected in lines
+    assert 'no pick records yet' not in lines
+
+
+def test_cli_refuses_a_root_with_no_runs_db_and_creates_none(tmp_path: Path, capsys) -> None:
+    root = tmp_path / 'empty'
+    root.mkdir()
+    code, _, err = run(capsys, '--window', FIXTURE_WINDOW, '--project-root', str(root))
+    assert code == 2
+    assert str(runs_db(root).resolve()) in err
+    assert not runs_db(root).exists()
+
+
+def test_cli_refuses_a_malformed_window(tmp_path: Path, make_runs_db, capsys) -> None:
+    root = verbatim_root(tmp_path, make_runs_db)
+    code, _, _ = run(capsys, '--window', 'abc', '--project-root', str(root))
+    assert code == 2
