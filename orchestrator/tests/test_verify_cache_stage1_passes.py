@@ -31,7 +31,13 @@ from df_observation_file import (
     Phase,
 )
 
-from orchestrator.verify_cache.observation_store import ObservationStore, StoreMissing, TestRef
+from orchestrator.verify_cache.observation_store import (
+    ObservationStore,
+    PassRun,
+    StoreMissing,
+    TestRef,
+    observation_dir,
+)
 from orchestrator.verify_cache.stage1.passes import (
     ChargedWork,
     ModuleObservations,
@@ -65,6 +71,11 @@ def _one_test_pass(**changes: object) -> PassSpec:
     return PassSpec(**{'observations': observations, **changes})  # type: ignore[arg-type]
 
 
+def _alpha_file(run_dir: Path) -> Path:
+    [path] = observation_dir(run_dir, PassRun.FIRST, 'alpha').iterdir()
+    return path
+
+
 class TestNoProducer:
     def test_a_store_whose_root_does_not_exist_has_no_producer(self, store: ObservationStore) -> None:
         assert read_store(store) == NoProducer()
@@ -90,7 +101,7 @@ class TestReadFailure:
 
     def test_an_observation_file_of_another_format_names_its_file(self, store: ObservationStore) -> None:
         run_dir = observed_pass(store, _one_test_pass())
-        [path] = (run_dir / 'observations').rglob('observations-*.jsonl')
+        path = _alpha_file(run_dir)
         lines = path.read_text().splitlines(keepends=True)
         path.write_text(lines[0].replace('"format": 2', '"format": 1') + ''.join(lines[1:]))
         failure = read_store(store)
@@ -99,7 +110,7 @@ class TestReadFailure:
 
     def test_an_observation_file_with_a_malformed_line_names_its_file(self, store: ObservationStore) -> None:
         run_dir = observed_pass(store, _one_test_pass())
-        [path] = (run_dir / 'observations').rglob('observations-*.jsonl')
+        path = _alpha_file(run_dir)
         with path.open('a') as stream:
             stream.write('not json\n')
         failure = read_store(store)
@@ -108,11 +119,10 @@ class TestReadFailure:
 
     def test_a_torn_last_line_is_not_a_failure(self, store: ObservationStore) -> None:
         run_dir = observed_pass(store, _one_test_pass())
-        [path] = (run_dir / 'observations').rglob('observations-*.jsonl')
+        path = _alpha_file(run_dir)
         with path.open('a') as stream:
             stream.write('{"record": "te')
-        read = _read(store)
-        [alpha] = read.modules
+        [alpha] = [module for module in _read(store).modules if module.module == 'alpha']
         [observed_file] = alpha.files
         assert observed_file.torn_tail
 

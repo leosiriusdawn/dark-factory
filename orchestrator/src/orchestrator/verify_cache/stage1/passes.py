@@ -1,0 +1,167 @@
+"""The observation store as the stage-1 report reads it, and the observed work charged to each test.
+
+The report's tables read the newest usable observed pass, first run only, module by module; its
+flags table reads every observed pass's record (plans/verify-result-cache-prd-a7-per-test.md A7.4).
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
+
+from df_observation_file import (
+    ChildObservation,
+    LoadObservation,
+    ModuleOwner,
+    ObservationFile,
+    ObservationFileError,
+    ObservedAccess,
+    PackageOwner,
+    TestObservation,
+    UnplacedAccess,
+    read_observation_dir,
+)
+
+from orchestrator.verify_cache.observation_store import (
+    MalformedPassRecord,
+    ObservationStore,
+    PassRun,
+    StoredPass,
+    StoreMissing,
+    TestRef,
+    Unusable,
+    observation_dir,
+    usability,
+)
+
+COLLECTION = 'collection'
+
+
+@dataclass(frozen=True)
+class ModuleObservations:
+    """One module's first-run observation files in the tables' pass, one per worker."""
+
+    module: str
+    files: tuple[ObservationFile, ...]
+
+
+@dataclass(frozen=True)
+class ReadPasses:
+    """What the store holds: every observed pass oldest first, the newest usable one the tables read
+    (None when none is usable), the newest pass's reasons when it is unusable, and the tables' modules."""
+
+    observed: tuple[StoredPass, ...]
+    tables_pass: StoredPass | None
+    newest_unusable: tuple[str, ...]
+    modules: tuple[ModuleObservations, ...]
+
+
+@dataclass(frozen=True)
+class NoProducer:
+    """The store holds no observed pass: nothing has produced what the report reads."""
+
+
+@dataclass(frozen=True)
+class ReadFailure:
+    """The report could not read what the passes wrote; each reason names its file."""
+
+    reasons: tuple[str, ...]
+
+
+StoreRead = ReadPasses | NoProducer | ReadFailure
+
+
+def read_store(store: ObservationStore | StoreMissing) -> StoreRead:
+    if isinstance(store, StoreMissing):
+        return ReadFailure((f'no observation store: {store.reason}',))
+    try:
+        observed = tuple(stored for stored in store.passes() if stored.record.observation is not None)
+        if not observed:
+            return NoProducer()
+        tables_pass = _newest_usable(observed)
+        modules = () if tables_pass is None else _module_observations(tables_pass)
+    except (MalformedPassRecord, ObservationFileError) as exc:
+        return ReadFailure((str(exc),))
+    except OSError as exc:
+        return ReadFailure((f'{type(exc).__name__}: {exc}',))
+    newest = usability(observed[-1].record)
+    unusable = newest.missing if isinstance(newest, Unusable) else ()
+    return ReadPasses(observed, tables_pass, unusable, modules)
+
+
+def _newest_usable(observed: tuple[StoredPass, ...]) -> StoredPass | None:
+    return next((stored for stored in reversed(observed) if not isinstance(usability(stored.record), Unusable)), None)
+
+
+def _module_observations(stored: StoredPass) -> tuple[ModuleObservations, ...]:
+    observation = stored.record.observation
+    assert observation is not None
+    return tuple(
+        ModuleObservations(module, read_observation_dir(observation_dir(stored.directory, PassRun.FIRST, module)))
+        for module in sorted(observation.left_observations)
+    )
+
+
+@dataclass(frozen=True)
+class ChargedWork:
+    """One test window, wider-fixture phase or load, and the tests its work is charged to; ``owner`` is a load's."""
+
+    tests: frozenset[TestRef]
+    accesses: tuple[ObservedAccess, ...]
+    unplaced: tuple[UnplacedAccess, ...]
+    children: tuple[ChildObservation, ...]
+    owner: ModuleOwner | PackageOwner | None
+
+
+def works(module: ModuleObservations) -> tuple[ChargedWork, ...]:
+    """Every piece of observed work in *module*'s run, each charged to its tests.
+
+    A test's own work and its wider fixtures' work during it are its own; a load triggered in a test
+    is that test's; a module's load at collection is charged to the tests that ran a function of
+    its file; a package's load at collection is charged to no test.
+    """
+    tests = [test for observed in module.files for test in observed.tests]
+    runners = _runners_by_path(module.module, tests)
+    charged = [work for test in tests for work in _test_works(module.module, test)]
+    charged += [
+        _load_work(module.module, load, runners) for observed in module.files for load in observed.loads
+    ]
+    return tuple(charged)
+
+
+def seconds_by_test(module: ModuleObservations) -> Mapping[TestRef, float]:
+    return MappingProxyType({
+        TestRef(module.module, test.nodeid): test.seconds for observed in module.files for test in observed.tests
+    })
+
+
+def _runners_by_path(module: str, tests: list[TestObservation]) -> Mapping[str, frozenset[TestRef]]:
+    runners: defaultdict[str, set[TestRef]] = defaultdict(set)
+    for test in tests:
+        functions = test.functions.union(*(fixture.functions for fixture in test.fixtures.values()))
+        for function in functions:
+            runners[function.path].add(TestRef(module, test.nodeid))
+    return {path: frozenset(refs) for path, refs in runners.items()}
+
+
+def _test_works(module: str, test: TestObservation) -> list[ChargedWork]:
+    own = frozenset({TestRef(module, test.nodeid)})
+    fixtures = [
+        ChargedWork(own, fixture.accesses, fixture.unplaced, fixture.children, None)
+        for fixture in test.fixtures.values()
+    ]
+    return [ChargedWork(own, test.accesses, test.unplaced, test.children, None), *fixtures]
+
+
+def _load_work(module: str, load: LoadObservation, runners: Mapping[str, frozenset[TestRef]]) -> ChargedWork:
+    return ChargedWork(_load_tests(module, load, runners), load.accesses, load.unplaced, load.children, load.owner)
+
+
+def _load_tests(module: str, load: LoadObservation, runners: Mapping[str, frozenset[TestRef]]) -> frozenset[TestRef]:
+    if load.triggered_in != COLLECTION:
+        return frozenset({TestRef(module, load.triggered_in)})
+    if isinstance(load.owner, ModuleOwner):
+        return runners.get(load.owner.path, frozenset())
+    return frozenset()
