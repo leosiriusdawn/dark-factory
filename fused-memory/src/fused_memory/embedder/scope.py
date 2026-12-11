@@ -272,7 +272,7 @@ async def _resolve_leftover(
     try:
         if not await holds_content():
             return None
-    except Exception as exc:  # noqa: BLE001 -- a failed read fails closed, as unclassified
+    except Exception as exc:  # a failed read fails closed, as unclassified
         return Classification(ScopeKind.UNCLASSIFIED, cause=f'content read failed: {type(exc).__name__}: {exc}')
     return Classification(ScopeKind.UNCLASSIFIED, cause='leftover holding vectors outside every scope')
 

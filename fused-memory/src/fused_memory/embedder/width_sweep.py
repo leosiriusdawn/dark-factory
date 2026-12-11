@@ -150,7 +150,7 @@ class WidthSweep:
         while True:
             try:
                 self._scope = await in_scope(self._config, self._registry, self._inventory)
-            except Exception as exc:  # noqa: BLE001 -- a failed inventory read is unknown and retried
+            except Exception as exc:  # a failed inventory read is unknown and retried
                 failures += 1
                 self._inventory_cause = {
                     'stage': 'inventory', 'error_type': type(exc).__name__, 'error': str(exc),

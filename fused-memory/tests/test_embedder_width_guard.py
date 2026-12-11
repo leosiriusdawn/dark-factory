@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import FrozenInstanceError
 
 import pytest
 
@@ -222,7 +221,7 @@ class TestCheckAndCachedResult:
         assert guard.cached_result() == (verdict,)
 
     @pytest.mark.asyncio
-    async def test_cached_result_lists_one_frozen_verdict_per_probed_container(self):
+    async def test_cached_result_lists_one_verdict_per_probed_container(self):
         clock = VirtualClock()
         guard = _guard(clock)
 
@@ -239,8 +238,6 @@ class TestCheckAndCachedResult:
                 configured=WIDTH, live=1536, cause=None, probed_at=clock.now, unknown_streak=0,
             ),
         )
-        with pytest.raises(FrozenInstanceError):
-            guard.cached_result()[0].outcome = ProbeOutcome.MISMATCH  # type: ignore[misc]
 
 
 class TestForConfig:

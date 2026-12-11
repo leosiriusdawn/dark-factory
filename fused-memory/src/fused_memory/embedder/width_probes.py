@@ -76,7 +76,7 @@ async def probe_graph_width(
             await graph.ro_query(
                 cypher, {'zeros': [0.0] * width}, op=_PROBE_OP, server_timeout_ms=server_timeout_ms,
             )
-    except Exception as exc:  # noqa: BLE001 -- every failure is classified, none propagates
+    except Exception as exc:  # every failure is classified, none propagates
         if is_vector_dimension_mismatch(exc):
             return WidthProbeResult(ProbeOutcome.MISMATCH)
         return _unknown(exc)
@@ -89,7 +89,7 @@ async def probe_collection_width(client: Any, name: str, *, width: int) -> Width
         if not await client.collection_exists(name):
             return WidthProbeResult(ProbeOutcome.OK)
         vectors = (await client.get_collection(name)).config.params.vectors
-    except Exception as exc:  # noqa: BLE001 -- every failure is classified, none propagates
+    except Exception as exc:  # every failure is classified, none propagates
         return _unknown(exc)
     if not isinstance(vectors, VectorParams) or not isinstance(vectors.size, int):
         return WidthProbeResult(

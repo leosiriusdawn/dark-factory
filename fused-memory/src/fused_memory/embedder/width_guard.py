@@ -196,5 +196,5 @@ class EmbedderWidthGuard:
 async def _run(probe: Probe) -> WidthProbeResult:
     try:
         return await probe()
-    except Exception as exc:  # noqa: BLE001 -- a probe that raises is an unknown verdict, never a mismatch
+    except Exception as exc:  # a probe that raises is an unknown verdict, never a mismatch
         return WidthProbeResult(ProbeOutcome.UNKNOWN, cause=f'{type(exc).__name__}: {exc}')

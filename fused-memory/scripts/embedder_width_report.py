@@ -138,7 +138,7 @@ def main(argv: list[str] | None = None, *, open_stores: StoreOpener | None = Non
 
     try:
         document = asyncio.run(run())
-    except Exception as exc:  # noqa: BLE001 -- an unlistable store is a reported, distinct outcome
+    except Exception as exc:  # an unlistable store is a reported, distinct outcome
         print(json.dumps({'ok': False, 'error_type': type(exc).__name__, 'error': str(exc)}, indent=2))
         return EXIT_STORES_UNREADABLE
     print(json.dumps(document, indent=2))
