@@ -13,12 +13,14 @@ from pathlib import Path
 import pytest
 import pytest_asyncio
 from _shadow_report_seed import (
+    BLOCKED_REVIEW_METRICS,
     CANDIDATE,
     CONTRACTED_COLUMNS,
     INCUMBENT,
     OPENED_AT,
     OTHER_CANDIDATE,
     PROJECT_ID,
+    UNREVIEWED_METRICS,
     SeededProject,
     make_project,
     seed_cell,
@@ -122,7 +124,7 @@ class TestPrimaryOutcome:
     ):
         for _ in range(3):
             seed_scored_cell(project)
-        seed_scored_cell(project, metrics={'review_blocking_issues': 2})
+        seed_scored_cell(project, metrics=BLOCKED_REVIEW_METRICS)
 
         report = await _report(project)
         line = _line(report, CANDIDATE)
@@ -139,6 +141,52 @@ class TestPrimaryOutcome:
         line = _line(await _report(project), CANDIDATE)
 
         assert line.primary.mean == -0.5
+
+
+class TestReviewVerdict:
+    @pytest.mark.asyncio
+    async def test_green_gates_with_no_completed_review_are_unreviewed_and_never_paired(
+        self, project,
+    ):
+        seed_scored_cell(project, cost_usd=4.0)
+        unreviewed = seed_scored_cell(project, cost_usd=100.0, metrics=UNREVIEWED_METRICS)
+        await seed_production_cost(
+            project.db_path, PROJECT_ID, unreviewed.task_id, 1000.0, _AFTER_OPEN,
+        )
+
+        report = await _report(project)
+        line = _line(report, CANDIDATE)
+
+        assert (line.pairs, line.unpaired, line.unreviewed) == (1, 0, 1)
+        assert (line.primary.n, line.primary.mean) == (1, 0.0)
+        assert line.candidate_cost.usd_per_usable == 4.0
+        assert line.incumbent_cost.usd_per_usable == 0.0
+        assert line.to_dict()['unreviewed'] == 1
+        assert table_row(render_text(report), CANDIDATE)['unreviewed'] == '1'
+
+    @pytest.mark.asyncio
+    async def test_an_unreviewed_cell_without_a_landing_is_unreviewed_not_unpaired(self, project):
+        seed_scored_cell(project, reference_kind=ReferenceKind.NONE, metrics=UNREVIEWED_METRICS)
+
+        line = _line(await _report(project), CANDIDATE)
+
+        assert (line.pairs, line.unpaired, line.unreviewed) == (0, 0, 1)
+
+    @pytest.mark.asyncio
+    async def test_a_last_review_with_blocking_issues_is_a_pair_that_is_not_usable(self, project):
+        seed_scored_cell(project, metrics=BLOCKED_REVIEW_METRICS)
+
+        line = _line(await _report(project), CANDIDATE)
+
+        assert (line.pairs, line.unreviewed, line.primary.mean) == (1, 0, -1.0)
+
+    @pytest.mark.asyncio
+    async def test_a_passing_review_on_the_final_tree_is_a_usable_pair(self, project):
+        seed_scored_cell(project)
+
+        line = _line(await _report(project), CANDIDATE)
+
+        assert (line.pairs, line.unreviewed, line.primary.mean) == (1, 0, 0.0)
 
 
 class TestCostPerUsable:
