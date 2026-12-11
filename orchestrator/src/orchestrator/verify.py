@@ -69,6 +69,7 @@ from shared.secret_env import without_account_pool
 from shared.task_metadata import RetryLedger
 from shared.verify_admission import acquire_task_slot, is_gated_role, nice_prefix
 from shared.verify_scope_tag import scope_tag_for, verify_scope_unit_name
+from shared.wait_ledger import SpanKind, waiting
 
 from orchestrator import (
     junit_executions,
@@ -8244,7 +8245,9 @@ async def _admission_slot(
     the cross-process flock slot.
 
     Yields the gate's grant with the flock's answer stamped on as
-    ``slot_held``. Only an admitted waiter polls the flock, so the admission
+    ``slot_held``. Both waits, for the turn and for the flock, are verify-slot
+    waits on any bound ``shared.wait_ledger`` ledger; the held slot is not.
+    Only an admitted waiter polls the flock, so the admission
     executor holds at most ``verify_admission_task_slots`` pollers, plus any
     cancelled leg's thread still finishing its poll. Callers gate only a
     verify's test leg; WHICH roles are gated is T1's ``is_gated_role`` to
@@ -8264,7 +8267,9 @@ async def _admission_slot(
     async with gate.admit(request, lambda: admission_policy(config)) as grant:
         _mark_plan_granted(grant.request)
         report_pick(grant)
-        async with _flock_slot(role, config) as held:
+        async with contextlib.AsyncExitStack() as holding:
+            with waiting(SpanKind.VERIFY_SLOT_WAIT):
+                held = await holding.enter_async_context(_flock_slot(role, config))
             yield replace(grant, slot_held=held)
 
 
