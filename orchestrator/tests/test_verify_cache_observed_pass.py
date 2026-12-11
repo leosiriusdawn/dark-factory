@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import df_verify_cache_plugin as plugin
 import pytest
 import yaml
 
@@ -22,9 +23,12 @@ from orchestrator.offline_lane_records import EndedBy
 from orchestrator.verify import FailureKind, PytestFailure, parse_pytest_failures
 from orchestrator.verify_cache import observed_pass
 from orchestrator.verify_cache.audit_run import ModuleRun
+from orchestrator.verify_cache.modes import VERIFY_CACHE_ENV, CacheMode
 from orchestrator.verify_cache.observation_store import (
     OBSERVED_PASS_PREFIX,
     CpuTimes,
+    ModuleNotRun,
+    NotRunReason,
     ObservationStore,
     Observed,
     PassRecord,
@@ -373,3 +377,86 @@ class TestCouldNotRun:
                 pass_dir.chmod(0o755)
         assert str(harness.root) in _out(capsys)
         assert harness.records() == ()
+
+
+class TestContract:
+    @pytest.mark.parametrize('name', ['OBSERVE_ENV', 'OBSERVE_DIR_ENV', 'TRACER_SHIM_ENV'])
+    def test_the_command_and_the_plugin_agree(self, name: str) -> None:
+        assert getattr(observed_pass, name) == getattr(plugin, name)
+
+
+class TestObservedEnvironment:
+    def test_each_leg_observes_into_its_own_existing_directory_inside_the_pass_with_the_shim_and_the_cache_off(
+        self, harness: _Harness,
+    ) -> None:
+        seen: dict[str, bool] = {}
+        harness.legs.on_call = lambda call: seen.update(
+            {call.module: Path(call.env[observed_pass.OBSERVE_DIR_ENV]).is_dir()},
+        )
+        assert harness.run() == 0
+        [pass_dir] = harness.pass_dirs()
+        [built] = harness.shim.calls
+        observe_dirs = []
+        for call in harness.legs.calls:
+            observe_dir = Path(call.env[observed_pass.OBSERVE_DIR_ENV])
+            observe_dirs.append(observe_dir)
+            assert call.env[observed_pass.OBSERVE_ENV] == '1'
+            assert observe_dir.is_absolute()
+            assert observe_dir.is_relative_to(pass_dir)
+            assert call.env[observed_pass.TRACER_SHIM_ENV] == str(built / 'shim.so')
+            assert call.env[VERIFY_CACHE_ENV] == CacheMode.OFF.value
+            assert call.env['OBSERVED_SHARED'] == 'top'
+        assert len(set(observe_dirs)) == len(_MODULES)
+        assert seen == dict.fromkeys(_MODULES, True)
+
+    def test_without_a_shim_every_module_is_still_observed_and_the_summary_says_children_went_untraced(
+        self, harness: _Harness, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        not_built = ShimNotBuilt('no C compiler on PATH (cc, gcc, clang)')
+        harness.shim.result = lambda directory: not_built
+        assert harness.run() == 0
+        assert harness.legs.modules == list(_MODULES)
+        for call in harness.legs.calls:
+            assert observed_pass.TRACER_SHIM_ENV not in call.env
+            assert call.env[observed_pass.OBSERVE_ENV] == '1'
+        [record] = harness.records()
+        assert record.observation is not None
+        assert record.observation.shim == not_built
+        assert isinstance(usability(record), Usable)
+        out = _out(capsys)
+        assert 'children not traced' in out
+        assert 'no C compiler' in out
+
+
+class TestObserverStart:
+    def test_a_first_completed_module_with_no_observations_stops_the_pass(
+        self, harness: _Harness, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        harness.legs.script = {'alpha': _Leg(observe=False)}
+        assert harness.run() == EXIT_COULD_NOT_RUN
+        assert harness.legs.modules == ['alpha']
+        [record] = harness.records()
+        assert record.observation is not None
+        assert record.observation.not_run == (
+            ModuleNotRun('beta', NotRunReason.STOPPED), ModuleNotRun('tests/scripts', NotRunReason.STOPPED),
+        )
+        assert isinstance(usability(record), Unusable)
+        out = _out(capsys)
+        assert 'the observer did not start in alpha' in out
+        assert str(harness.legs.calls[0].log_dir) in out
+
+    def test_a_module_whose_session_did_not_complete_does_not_stop_the_pass(self, harness: _Harness) -> None:
+        harness.legs.script = {'alpha': _Leg(rc=-9, ended=EndedBy.TIMEOUT, observe=False)}
+        assert harness.run() == 0
+        assert harness.legs.modules == list(_MODULES)
+
+    def test_the_stop_applies_at_the_first_module_that_completed(self, harness: _Harness) -> None:
+        harness.legs.script = {
+            'alpha': _Leg(rc=-9, ended=EndedBy.TIMEOUT, observe=False),
+            'beta': _Leg(observe=False),
+        }
+        assert harness.run() == EXIT_COULD_NOT_RUN
+        assert harness.legs.modules == ['alpha', 'beta']
+        [record] = harness.records()
+        assert record.observation is not None
+        assert record.observation.not_run == (ModuleNotRun('tests/scripts', NotRunReason.STOPPED),)
