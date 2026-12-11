@@ -305,6 +305,22 @@ def test_the_reviewer_runs_productions_resolved_route(
     )
 
 
+@pytest.mark.usefixtures('code_default_config')
+def test_an_end_to_end_cell_pins_the_architects_effort_too(tmp_path: Path) -> None:
+    base = OrchestratorConfig(project_root=tmp_path)
+    base = base.model_copy(update={'routing': base.routing.model_copy(update={'rules': [
+        _rule('architect-effort', ['architect', 'implementer'], effort='max', max_turns=150),
+    ]})})
+    architect = EvalConfig('arch', 'claude', 'opus', 'low')
+
+    shadow = build_shadow_orch_config(
+        _IMPL, _shadow_fixture(tmp_path), base, architect_config=architect,
+    )
+
+    decision = _resolve(shadow, 'architect')
+    assert (decision.effort, decision.max_turns, decision.rule_id) == ('low', 150, 'architect-effort')
+
+
 def test_architect_config_passes_through(tmp_path: Path) -> None:
     architect = EvalConfig('arch', 'claude', 'haiku', 'low')
 

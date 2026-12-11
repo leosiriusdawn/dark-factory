@@ -16,7 +16,7 @@ from pathlib import Path
 
 from shared.eval_lane import SHADOW_FIXTURE_ID_RE
 
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import OrchestratorConfig, RoutingConfig, RoutingRule
 from orchestrator.evals.architect_eval import ArchitectEvalDeps
 from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.eval_gate import GATE_UNSET, InjectedGate
@@ -76,7 +76,11 @@ def build_shadow_orch_config(
         config, task, base_config,
         architect_config=architect_config, judge_config=judge_config,
     )
-    return _production_parity(corpus_config, base_config)
+    roles_under_test = ('implementer', 'architect') if architect_config else ('implementer',)
+    parity = _production_parity(corpus_config, base_config)
+    return parity.model_copy(update={
+        'routing': _pin_roles_under_test(parity.routing, roles_under_test),
+    })
 
 
 def _production_parity(corpus_config: OrchestratorConfig, base: OrchestratorConfig) -> OrchestratorConfig:
@@ -98,6 +102,29 @@ def _production_parity(corpus_config: OrchestratorConfig, base: OrchestratorConf
         'max_review_cycles': base.max_review_cycles,
         'max_execute_iterations': base.max_execute_iterations,
     })
+
+
+def _pin_roles_under_test(routing: RoutingConfig, roles: tuple[str, ...]) -> RoutingConfig:
+    """*routing* with no policy rule setting a role under test's effort or model.
+
+    Before each rule that could match a role in *roles* and sets an effort, a
+    copy narrowed to that role, with its effort and model cleared, takes the
+    first match. The role keeps the rule's id, budget and turn headroom and the
+    candidate's effort; every other role still meets the original rule.
+    """
+    rules: list[RoutingRule] = []
+    for rule in routing.rules:
+        for role in roles:
+            if rule.set.effort is None or (rule.match.role is not None and role not in rule.match.role):
+                continue
+            pinned = rule.model_copy(update={
+                'match': rule.match.model_copy(update={'role': [role]}),
+                'set': rule.set.model_copy(update={'effort': None, 'model': None}),
+            })
+            if pinned not in rules:
+                rules.append(pinned)
+        rules.append(rule)
+    return routing.model_copy(update={'rules': rules})
 
 
 SHADOW_PROFILE = CellProfile(build_shadow_orch_config, run_scoped_verification)
