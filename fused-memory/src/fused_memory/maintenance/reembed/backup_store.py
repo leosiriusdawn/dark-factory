@@ -49,6 +49,7 @@ _SCHEMA = (
 )
 
 PointId = int | str
+"""A Qdrant point id as the engine keeps it: an int stays an int, a uuid is its canonical str."""
 
 
 class BackupRole(StrEnum):

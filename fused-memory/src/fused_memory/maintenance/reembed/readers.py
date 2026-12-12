@@ -18,6 +18,7 @@ from fused_memory.backends.graphiti_client import (
 )
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import TaskmasterConfig
+from fused_memory.maintenance.reembed.backup_store import PointId
 from fused_memory.maintenance.reembed.derivation import (
     curator_text,
     graph_record_text,
@@ -36,8 +37,8 @@ _GRAPH_OP = 'reembed.read_texts'
 _RECORDS_OP = 'reembed.read_records'
 
 
-RecordId = int | str
-"""A record's own id: a Qdrant point id unchanged (an int stays an int, a uuid a str), or a graph uuid."""
+RecordId = PointId
+"""A record's own id: a Qdrant point id unchanged, or a graph uuid, which is a str and so a PointId too."""
 
 
 @dataclass(frozen=True)

@@ -27,6 +27,7 @@ from fused_memory.maintenance.reembed.backup_store import (
     BackupRole,
     BackupStore,
     BackupWriter,
+    PointId,
 )
 from fused_memory.maintenance.reembed.cache import text_sha256
 from fused_memory.maintenance.reembed.census import Census, CensusRow, CollectionShapeUnsupported
@@ -203,12 +204,12 @@ def _no_hash(_point: Record) -> None:
 
 def _curator_hash(project_id: str, tasks: Sequence[Mapping[str, Any]]) -> TextHash:
     """A corpus point's task text digest, joined on ``TaskCurator._point_id``; an id two tasks share with different texts has none."""
-    hashes: dict[str, str | None] = {}
+    hashes: dict[PointId, str | None] = {}
     for task in tasks:
         point_id = TaskCurator._point_id(project_id, str(task.get('id', '')))
         digest = text_sha256(curator_text(task))
         hashes[point_id] = digest if hashes.get(point_id, digest) == digest else None
-    return lambda point: hashes.get(str(point.id))
+    return lambda point: hashes.get(qdrant_record_id(point.id))
 
 
 def verify_backup_covers(backup: BackupStore, census: Census) -> None:
