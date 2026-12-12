@@ -1,7 +1,6 @@
 """The batch rule's rates, fitted to the lane's rows (plans/merge-pool-batches-prd.md 6.5, row 46)."""
 from __future__ import annotations
 
-import json
 import logging
 import math
 import sqlite3
@@ -11,6 +10,7 @@ from typing import Any
 
 import pytest
 from _merge_lane_fakes import RecordingEscalations
+from _recent_rows_event_store import RecentRowsEventStore
 from shared.merge_evidence import Check, CheckKind, Evidence, FailingChecks, VerdictFacts
 
 from orchestrator.event_store import EventStore, EventType
@@ -216,33 +216,6 @@ def _batch_state(store: Any) -> BatchState:
     )
 
 
-class _MemoryEvents:
-    """An events db in memory, read as EventStore reads it.
-
-    The volume tests write hundreds of rows; EventStore commits each durably,
-    at about 25 ms a row, so they write through the real BatchState into this.
-    """
-
-    def __init__(self) -> None:
-        self.events: list[dict[str, Any]] = []
-
-    def emit_checked(self, event_type: EventType, *, data: dict | None = None) -> bool:
-        self.events.append({
-            'id': len(self.events) + 1, 'event_type': event_type.value, 'data': json.loads(json.dumps(data or {})),
-        })
-        return True
-
-    def fetch_newest(self, event_type: EventType) -> dict | None:
-        return next((e for e in reversed(self.events) if e['event_type'] == event_type.value), None)
-
-    def fetch_events_after(self, event_types: Collection[EventType], after_id: int, limit: int) -> list[dict]:
-        wanted = {t.value for t in event_types}
-        return [e for e in self.events if e['event_type'] in wanted and e['id'] > after_id][:limit]
-
-    def fetch_recent_events_by_type(self, event_type: EventType, *, limit: int) -> list[dict]:
-        return [e for e in self.events if e['event_type'] == event_type.value][-limit:]
-
-
 def _landed(state: BatchState, count: int, prefix: str = 'l') -> None:
     for i in range(count):
         state.note_outcome(f'{prefix}{i}', landed=True)
@@ -316,21 +289,34 @@ class _Rows:
 
 
 class _FailingStore:
-    """The events db, whose reads raise while ``failing`` is set."""
+    """The events db, its reads failing as EventStore's reads fail.
+
+    While ``failing`` is set every read fails: ``fetch_recent_events_by_type``
+    answers no rows, as EventStore's does, and the other reads raise. A type in
+    ``recent_fails`` fails only its recent-rows read, as one read of a seed may.
+    """
 
     def __init__(self, store: EventStore) -> None:
         self.store = store
         self.failing = False
+        self.recent_fails: set[EventType] = set()
 
     def fetch_recent_events_by_type(self, event_type: EventType, *, limit: int) -> list[dict]:
-        if self.failing:
-            raise sqlite3.OperationalError('disk I/O error')
+        if self.failing or event_type in self.recent_fails:
+            return []
         return self.store.fetch_recent_events_by_type(event_type, limit=limit)
 
+    def fetch_newest(self, event_type: EventType) -> dict | None:
+        self._raise_if_failing()
+        return self.store.fetch_newest(event_type)
+
     def fetch_events_after(self, event_types: Collection[EventType], after_id: int, limit: int) -> list[dict]:
+        self._raise_if_failing()
+        return self.store.fetch_events_after(event_types, after_id, limit)
+
+    def _raise_if_failing(self) -> None:
         if self.failing:
             raise sqlite3.OperationalError('disk I/O error')
-        return self.store.fetch_events_after(event_types, after_id, limit)
 
 
 def _undecodable_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
@@ -397,7 +383,7 @@ class TestRateWindow:
         assert window.rates.scan_tree_cost == pytest.approx(30 / 1800)
 
     def test_the_window_holds_the_newest_outcomes(self) -> None:
-        store = _MemoryEvents()
+        store = RecentRowsEventStore()
         _landed(_batch_state(store), OUTCOME_ROWS + 10)
         window = RateWindow(store=store, settings=_SETTINGS)
         window.refresh()
@@ -418,7 +404,7 @@ class TestRateWindow:
         window.refresh()
         assert window.rates.n.defect_rate == 3 + 4
 
-    def test_a_raising_seed_leaves_the_start_and_seeds_on_the_next_refresh(self, tmp_path: Path) -> None:
+    def test_a_failed_seed_leaves_the_start_and_seeds_on_the_next_refresh(self, tmp_path: Path) -> None:
         rows = _Rows(tmp_path)
         rows.a_mix()
         store = _FailingStore(rows.store)
@@ -430,8 +416,20 @@ class TestRateWindow:
         window.refresh()
         assert window.rates.n.defect_rate == 3
 
+    def test_a_seed_whose_read_of_one_type_answers_no_rows_is_retried_whole(self, tmp_path: Path) -> None:
+        rows = _Rows(tmp_path)
+        expected = rows.a_mix()
+        store = _FailingStore(rows.store)
+        store.recent_fails = {EventType.merge_batch_state}
+        window = RateWindow(store=store, settings=_SETTINGS)
+        window.refresh()
+        assert window.rates == start_rates(_SETTINGS)
+        store.recent_fails = set()
+        window.refresh()
+        assert window.rates == lane_rates(expected, _SETTINGS)
+
     def test_more_rows_than_one_read_reseeds_from_the_newest(self) -> None:
-        store = _MemoryEvents()
+        store = RecentRowsEventStore()
         state = _batch_state(store)
         window = RateWindow(store=store, settings=_SETTINGS)
         window.refresh()

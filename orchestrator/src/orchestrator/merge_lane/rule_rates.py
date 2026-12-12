@@ -267,6 +267,8 @@ class RateRowStore(Protocol):
 
     def fetch_recent_events_by_type(self, event_type: EventType, *, limit: int) -> list[dict]: ...
 
+    def fetch_newest(self, event_type: EventType) -> dict | None: ...
+
     def fetch_events_after(
         self, event_types: Collection[EventType], after_id: int, limit: int,
     ) -> list[dict]: ...
@@ -277,6 +279,22 @@ _SEED_LIMITS = (
     (EventType.merge_scan, SCAN_ROWS),
     (EventType.merge_observation, OBSERVATION_ROWS),
 )
+
+
+class _SeedReadFailed(Exception):
+    """A seed's read of the newest rows of one type answered none, though rows of it exist."""
+
+
+def _newest_rows(store: RateRowStore, event_type: EventType, limit: int) -> list[dict]:
+    """The newest *limit* rows of *event_type*; raises when the read failed.
+
+    ``fetch_recent_events_by_type`` answers a failed read with no rows, so no
+    rows is confirmed with ``fetch_newest``, which raises on a failed read.
+    """
+    events = store.fetch_recent_events_by_type(event_type, limit=limit)
+    if not events and store.fetch_newest(event_type) is not None:
+        raise _SeedReadFailed(f'reading the newest {event_type.value} rows answered none, though there are some')
+    return events
 
 
 def _decoded(events: Iterable[Mapping[str, Any]]) -> list[RateRow]:
@@ -300,8 +318,9 @@ class RateWindow:
     """The one owner of the rows the batch rule's rates are fitted over, pulled from the events db.
 
     ``refresh`` seeds the window from the newest rows of each kind, then appends
-    the rows written after the last id it saw; it never raises. ``rates`` is a
-    pure fit over the window with the live settings.
+    the rows written after the last id it saw; it never raises. A seed one of
+    whose reads failed is dropped whole, and the next refresh seeds again.
+    ``rates`` is a pure fit over the window with the live settings.
     """
 
     def __init__(self, *, store: RateRowStore | None, settings: MergeEvidenceConfig) -> None:
@@ -335,8 +354,7 @@ class RateWindow:
 
     def _seed(self, store: RateRowStore) -> None:
         events = sorted(
-            (event for event_type, limit in _SEED_LIMITS
-             for event in store.fetch_recent_events_by_type(event_type, limit=limit)),
+            (event for event_type, limit in _SEED_LIMITS for event in _newest_rows(store, event_type, limit)),
             key=lambda event: int(event['id']),
         )
         self._rows = RateRows().appended(_decoded(events))
