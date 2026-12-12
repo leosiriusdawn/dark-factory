@@ -966,3 +966,30 @@ class TestCli:
         [line] = [line for line in result.output.splitlines() if line.startswith('# ')]
         assert 'not due' in line
         assert sorted(store.root.iterdir()) == before
+
+
+OBSERVE_LANE_COMMAND = (
+    'DF_VERIFY_CACHE=off PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator '
+    'verify-cache observe-run --every-hours 24 --config dark-factory-orchestrator.yaml'
+)
+COMMITTED_CONFIG_PATH = Path(__file__).resolve().parents[2] / 'dark-factory-orchestrator.yaml'
+
+
+class TestCommittedLaneEntry:
+    def test_one_enabled_entry_runs_the_observed_pass_once_a_day_with_no_confirm_or_probe(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv('ORCH_CONFIG_PATH', str(COMMITTED_CONFIG_PATH))
+        config = OrchestratorConfig()
+
+        entries = [
+            entry for entry in config.git.offline_lane_commands
+            if entry.name == 'verify-cache-observe' and entry.enabled
+        ]
+
+        assert len(entries) == 1, entries
+        [entry] = entries
+        assert entry.command == OBSERVE_LANE_COMMAND
+        assert entry.cwd == '.'
+        assert entry.confirm_appends_ids is False
+        assert entry.outage_probe is None
