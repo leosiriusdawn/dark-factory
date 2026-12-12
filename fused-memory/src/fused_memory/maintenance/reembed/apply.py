@@ -338,6 +338,26 @@ def _titled_tasks(
 
 
 @dataclass(frozen=True)
+class _VerbatimRestore:
+    """A Qdrant collection recreated exactly as backed up: its config, payload indexes, ids, payloads and vectors."""
+
+    container: BackupContainer
+    records: None = None
+
+    async def write(self, ctx: _WriteContext) -> ApplyReportRow:
+        await recreate_collection(ctx.stores.qdrant, self.container, dims=ctx.dims)
+        points = (
+            PointWrite(point.id, point.vector, point.payload)
+            for chunk in ctx.backup.iter_points(self.container.name, chunk_size=_CHUNK)
+            for point in chunk
+        )
+        written = await upsert_points(
+            ctx.stores.qdrant, self.container.name, points, family=self.container.family, dims=ctx.dims,
+        )
+        return ApplyReportRow(self.container.family, self.container.name, None, written)
+
+
+@dataclass(frozen=True)
 class _Drop:
     """An unrooted curator collection: it has no task store to rebuild from, so a re-embed drops it."""
 
@@ -385,24 +405,33 @@ async def _plan(
     backup: BackupStore,
     paging: GraphPaging,
 ) -> list[_Unit]:
-    if mode is ApplyMode.RESTORE:
-        raise NotImplementedError('restore mode: task 6803 step-14')
+    """The backup's containers as units of work. Only a re-embed reads the live scope: a restore never depends on it."""
     containers = backup.containers()
-    await _require_covers(config, registry, stores, backup, containers)
+    if mode is ApplyMode.REEMBED:
+        await _require_covers(config, registry, stores, backup, containers)
     units: list[_Unit] = []
     for container in containers:
-        match container.role:
-            case BackupRole.MEM0:
-                units.append(_Mem0Rewrite.plan(container, backup))
-            case BackupRole.CURATOR:
-                units.append(await _CuratorRebuild.plan(container))
-            case BackupRole.UNROOTED_CURATOR:
-                units.append(_Drop(container))
-            case BackupRole.GRAPH:
-                units.extend([
-                    await _GraphRewrite.plan(stores, container.name, prop, paging) for prop in GRAPH_VECTOR_PROPERTIES
-                ])
+        if container.role is BackupRole.GRAPH:
+            units.extend([
+                await _GraphRewrite.plan(stores, container.name, prop, paging) for prop in GRAPH_VECTOR_PROPERTIES
+            ])
+        elif mode is ApplyMode.RESTORE:
+            units.append(_VerbatimRestore(container))
+        else:
+            units.append(await _reembed_collection(container, backup))
     return units
+
+
+async def _reembed_collection(container: BackupContainer, backup: BackupStore) -> _Unit:
+    match container.role:
+        case BackupRole.MEM0:
+            return _Mem0Rewrite.plan(container, backup)
+        case BackupRole.CURATOR:
+            return await _CuratorRebuild.plan(container)
+        case BackupRole.UNROOTED_CURATOR:
+            return _Drop(container)
+        case _:
+            raise ValueError(f'{container.role} container {container.name!r} is not a Qdrant collection')
 
 
 async def _require_covers(
