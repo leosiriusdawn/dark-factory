@@ -26,21 +26,23 @@ from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from shared.cli_boundary import LoudArgumentParser
 
-from fused_memory.maintenance.reembed.apply import run_apply
+from fused_memory.config.schema import FusedMemoryConfig
+from fused_memory.maintenance.reembed.apply import ApplyReport, run_apply
 from fused_memory.maintenance.reembed.backup import run_backup
 from fused_memory.maintenance.reembed.backup_store import BackupStore
 from fused_memory.maintenance.reembed.cache import EmbeddingCache
 from fused_memory.maintenance.reembed.census import run_census
-from fused_memory.maintenance.reembed.context import RunContext, open_run_context
+from fused_memory.maintenance.reembed.context import EngineStores, RunContext, open_run_context
 from fused_memory.maintenance.reembed.prepare import prepare_command_flow
 from fused_memory.maintenance.reembed.profiles import (
     ProfileInvalid,
     ProfileNotFound,
     ReembedProfile,
+    ResolvedRegistry,
     load_profile,
 )
 from fused_memory.maintenance.reembed.sources import BackupSource, CacheSource, VectorSource
@@ -56,6 +58,28 @@ PLACEHOLDER_API_KEY = 'reembed-local-endpoint-no-key'
 """Sent when REEMBED_API_KEY is unset: a local endpoint ignores the key, but the client requires one."""
 
 OpenContext = Callable[[ReembedProfile | None], AbstractAsyncContextManager[RunContext]]
+
+
+class ApplyRunner(Protocol):
+    async def __call__(
+        self,
+        config: FusedMemoryConfig,
+        registry: ResolvedRegistry,
+        stores: EngineStores,
+        *,
+        target: EmbedderSpec,
+        backup: BackupStore,
+        source: VectorSource,
+        client: SpecClient,
+    ) -> ApplyReport: ...
+
+
+@dataclass(frozen=True)
+class Seams:
+    """What every command reaches the stores and the apply engine through: main's keyword arguments."""
+
+    open_context: OpenContext
+    run_apply: ApplyRunner
 
 
 class ArgumentRefused(ValueError):
@@ -74,7 +98,7 @@ class Command:
     name: str
     help: str
     add_arguments: Callable[[ArgumentParser], None]
-    run: Callable[[Namespace, OpenContext], Awaitable[int]]
+    run: Callable[[Namespace, Seams], Awaitable[int]]
     requires_profile: bool = False
 
 
@@ -90,8 +114,8 @@ def _census_arguments(parser: ArgumentParser) -> None:
     parser.add_argument('--json', action='store_true', help='Print one JSON document instead of text.')
 
 
-async def _run_census(args: Namespace, open_context: OpenContext) -> int:
-    async with open_context(args.profile) as context:
+async def _run_census(args: Namespace, seams: Seams) -> int:
+    async with seams.open_context(args.profile) as context:
         census = await run_census(context.config, context.registry, context.stores)
     print(json.dumps(census.as_json(), indent=2) if args.json else census.render_text())
     return _exit_for(census.clean)
@@ -131,8 +155,8 @@ def _prepare_arguments(parser: ArgumentParser) -> None:
     parser.add_argument('--cache', type=Path, required=True, help='The cache file for this SPEC identity.')
 
 
-async def _run_prepare(args: Namespace, open_context: OpenContext) -> int:
-    async with open_context(args.profile) as context:
+async def _run_prepare(args: Namespace, seams: Seams) -> int:
+    async with seams.open_context(args.profile) as context:
         report = await prepare_command_flow(
             context, args.target, args.cache,
             api_key=_target_api_key(), batch_size=args.batch_size, concurrency=args.concurrency,
@@ -161,9 +185,9 @@ def _artifact_path(profile: ReembedProfile, out: Path) -> Path:
     return resolved
 
 
-async def _run_backup(args: Namespace, open_context: OpenContext) -> int:
+async def _run_backup(args: Namespace, seams: Seams) -> int:
     out = _artifact_path(args.profile, args.out)
-    async with open_context(args.profile) as context:
+    async with seams.open_context(args.profile) as context:
         report = await run_backup(context.config, context.registry, context.stores, out=out)
     print(report.render_text())
     return EXIT_CLEAN
@@ -193,14 +217,14 @@ async def _open_source(cache: Path | None, backup: BackupStore, held: contextlib
     return CacheSource(held.enter_context(await asyncio.to_thread(EmbeddingCache.open_existing, cache)))
 
 
-async def _run_apply(args: Namespace, open_context: OpenContext) -> int:
+async def _run_apply(args: Namespace, seams: Seams) -> int:
     with contextlib.ExitStack() as held:
         backup = held.enter_context(await asyncio.to_thread(BackupStore.open_existing, args.backup))
         source = await _open_source(args.cache, backup, held)
         async with SpecClient(
             args.target, api_key=_target_api_key(), batch_size=args.batch_size, concurrency=args.concurrency,
-        ) as client, open_context(args.profile) as context:
-            report = await run_apply(
+        ) as client, seams.open_context(args.profile) as context:
+            report = await seams.run_apply(
                 context.config, context.registry, context.stores,
                 target=args.target, backup=backup, source=source, client=client,
             )
@@ -252,13 +276,18 @@ def _error(exc: Exception) -> dict[str, Any]:
     return {'error_type': type(exc).__name__, 'error': str(exc)}
 
 
-def main(argv: list[str] | None = None, *, open_context: OpenContext = open_run_context) -> int:
+def main(
+    argv: list[str] | None = None,
+    *,
+    open_context: OpenContext = open_run_context,
+    run_apply: ApplyRunner = run_apply,
+) -> int:
     try:
         args = build_parser().parse_args(argv)
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else EXIT_BAD_ARGUMENTS
     try:
-        return asyncio.run(args.run(args, open_context))
+        return asyncio.run(args.run(args, Seams(open_context, run_apply)))
     except ArgumentRefused as exc:
         print(json.dumps(_error(exc)))
         return EXIT_BAD_ARGUMENTS

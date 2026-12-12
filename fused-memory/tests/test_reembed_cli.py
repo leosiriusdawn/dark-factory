@@ -344,13 +344,16 @@ class ApplyRig:
         argv = ['apply', '--profile', str(self.backup.profile), '--target', target, '--backup', str(self.backup.out)]
         return [*argv, *(['--cache', str(self.cache)] if cache else []), *extra]
 
+    def main(self, argv: list[str]) -> int:
+        """The CLI with this rig's opener and its recording runner injected in place of run_apply."""
+        return cli.main(argv, open_context=self.backup.opener, run_apply=self.run)
 
-def _apply_rig(backup_rig: BackupRig, monkeypatch: pytest.MonkeyPatch, run: RecordingApply) -> ApplyRig:
+
+def _apply_rig(backup_rig: BackupRig, run: RecordingApply) -> ApplyRig:
     scene = backup_rig.scene
     asyncio.run(run_backup(scene.config, scene.registry, scene.stores, out=backup_rig.out))
     cache = backup_rig.artifacts / 'cache.sqlite'
     EmbeddingCache.open(cache, model=TARGET_MODEL, dims=W2).close()
-    monkeypatch.setattr(cli, 'run_apply', run)
     return ApplyRig(backup_rig, cache, run)
 
 
@@ -369,12 +372,12 @@ class TestApply:
         'drop',
         [pytest.param('--target', id='no-target'), pytest.param('--backup', id='no-backup')],
     )
-    def test_a_missing_required_argument_exits_2_and_opens_nothing(self, backup_rig, monkeypatch, drop):
-        rig = _apply_rig(backup_rig, monkeypatch, RecordingApply())
+    def test_a_missing_required_argument_exits_2_and_opens_nothing(self, backup_rig, drop):
+        rig = _apply_rig(backup_rig, RecordingApply())
         argv = rig.argv()
         at = argv.index(drop)
 
-        code = _main([*argv[:at], *argv[at + 2:]], backup_rig.opener)
+        code = rig.main([*argv[:at], *argv[at + 2:]])
 
         assert code == 2
         assert backup_rig.opener.profiles == []
@@ -387,10 +390,10 @@ class TestApply:
             pytest.param(False, (BackupSource, BackupIdentity(SCENE_MODEL, SCENE_WIDTH)), id='backup-source'),
         ],
     )
-    def test_the_cache_option_selects_the_vector_source(self, backup_rig, monkeypatch, with_cache, expected):
-        rig = _apply_rig(backup_rig, monkeypatch, RecordingApply())
+    def test_the_cache_option_selects_the_vector_source(self, backup_rig, with_cache, expected):
+        rig = _apply_rig(backup_rig, RecordingApply())
 
-        code = _main(rig.argv(cache=with_cache), backup_rig.opener)
+        code = rig.main(rig.argv(cache=with_cache))
 
         assert code == 0
         [call] = rig.run.calls
@@ -401,18 +404,18 @@ class TestApply:
         assert call.target == EmbedderSpec(model=TARGET_MODEL, base_url='http://127.0.0.1:9/v1', dims=W2)
         assert backup_rig.opener.profiles == [load_profile(str(backup_rig.profile))]
 
-    def test_it_prints_the_report_under_the_registry_header(self, backup_rig, monkeypatch, capsys):
-        rig = _apply_rig(backup_rig, monkeypatch, RecordingApply())
+    def test_it_prints_the_report_under_the_registry_header(self, backup_rig, capsys):
+        rig = _apply_rig(backup_rig, RecordingApply())
 
-        code = _main(rig.argv(cache=True), backup_rig.opener)
+        code = rig.main(rig.argv(cache=True))
 
         assert code == 0
         assert capsys.readouterr().out.splitlines()[0] == backup_rig.scene.registry.header()
 
-    def test_batch_size_and_concurrency_reach_the_spec_client(self, backup_rig, monkeypatch):
-        rig = _apply_rig(backup_rig, monkeypatch, RecordingApply())
+    def test_batch_size_and_concurrency_reach_the_spec_client(self, backup_rig):
+        rig = _apply_rig(backup_rig, RecordingApply())
 
-        _main(rig.argv('http://127.0.0.1:9/v1', '--batch-size', '5', '--concurrency', '2'), backup_rig.opener)
+        rig.main(rig.argv('http://127.0.0.1:9/v1', '--batch-size', '5', '--concurrency', '2'))
 
         [call] = rig.run.calls
         assert (call.batch_size, call.concurrency) == (5, 2)
@@ -433,12 +436,12 @@ class TestApply:
         ],
     )
     def test_a_refusal_exits_3_with_one_json_error_line(
-        self, backup_rig, monkeypatch, capsys, error: Callable[[Path], Exception],
+        self, backup_rig, capsys, error: Callable[[Path], Exception],
     ):
         raised = error(backup_rig.out)
-        rig = _apply_rig(backup_rig, monkeypatch, RecordingApply(error=raised))
+        rig = _apply_rig(backup_rig, RecordingApply(error=raised))
 
-        code = _main(rig.argv(cache=True), backup_rig.opener)
+        code = rig.main(rig.argv(cache=True))
 
         captured = capsys.readouterr()
         assert code == 3
@@ -447,14 +450,14 @@ class TestApply:
         }
         assert 'Traceback' not in captured.out + captured.err
 
-    def test_a_partial_backup_is_refused_before_any_store_is_opened(self, backup_rig, monkeypatch, capsys):
-        rig = _apply_rig(backup_rig, monkeypatch, RecordingApply())
+    def test_a_partial_backup_is_refused_before_any_store_is_opened(self, backup_rig, capsys):
+        rig = _apply_rig(backup_rig, RecordingApply())
         partial = backup_rig.artifacts / 'b2.sqlite.partial'
         partial.write_bytes(backup_rig.out.read_bytes())
         argv = rig.argv()
         argv[argv.index('--backup') + 1] = str(partial)
 
-        code = _main(argv, backup_rig.opener)
+        code = rig.main(argv)
 
         assert code == 3
         assert json.loads(capsys.readouterr().out.strip().splitlines()[-1])['error_type'] == 'BackupIncomplete'
@@ -476,11 +479,11 @@ class TestApply:
             monkeypatch.delenv(cli.API_KEY_VARIABLE, raising=False)
         else:
             monkeypatch.setenv(cli.API_KEY_VARIABLE, reembed_key)
-        rig = _apply_rig(backup_rig, monkeypatch, RecordingApply(embed=['a changed fact']))
+        rig = _apply_rig(backup_rig, RecordingApply(embed=['a changed fact']))
         with mock_openai_server() as server:
             server.served_models = [TARGET_MODEL]
             server.embedding_len = W2
-            code = _main(rig.argv(server.base_url), backup_rig.opener)
+            code = rig.main(rig.argv(server.base_url))
 
         assert code == 0
         assert _authorizations(server.requests) == {f'Bearer {sent}'}
