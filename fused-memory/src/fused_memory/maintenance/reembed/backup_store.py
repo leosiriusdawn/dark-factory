@@ -342,26 +342,27 @@ class BackupStore:
             (collection,),
         )
         while rows := cursor.fetchmany(chunk_size):
-            yield [
-                BackupPoint(json.loads(point_id), json.loads(payload), unpack_vector(vector), text_sha256)
-                for point_id, payload, vector, text_sha256 in rows
-            ]
+            yield [_point_from_row(row) for row in rows]
+
+    def points_by_id(self, collection: str, ids: Sequence[PointId]) -> dict[PointId, BackupPoint]:
+        """The backed-up point of every id the backup holds in *collection*, keyed by its own typed id; others are absent.
+
+        An id matches only a point id of the same type: the str ``'1'`` never finds the int ``1``.
+        """
+        rows = self._select_in(
+            'SELECT point_id_json, payload_json, vector, text_sha256 FROM qdrant_points WHERE collection = ?',
+            (collection,), key_column='point_id_json', keys=[json.dumps(point_id) for point_id in ids],
+        )
+        points = (_point_from_row(row) for row in rows)
+        return {point.id: point for point in points}
 
     def graph_records(self, graph: str, prop: str, uuids: Sequence[str]) -> dict[str, BackupGraphRecord]:
         """The backed-up record of every uuid the backup holds for (*graph*, *prop*); others are absent."""
-        wanted = list(dict.fromkeys(uuids))
-        found: dict[str, BackupGraphRecord] = {}
-        for start in range(0, len(wanted), _LOOKUP_CHUNK):
-            chunk = wanted[start:start + _LOOKUP_CHUNK]
-            rows = self._conn.execute(
-                'SELECT uuid, vector, text_sha256 FROM graph_vectors WHERE graph = ? AND property = ? '
-                f"AND uuid IN ({','.join('?' * len(chunk))})",
-                (graph, prop, *chunk),
-            )
-            found.update(
-                (uuid, BackupGraphRecord(uuid, unpack_vector(vector), text_sha256)) for uuid, vector, text_sha256 in rows
-            )
-        return found
+        rows = self._select_in(
+            'SELECT uuid, vector, text_sha256 FROM graph_vectors WHERE graph = ? AND property = ?',
+            (graph, prop), key_column='uuid', keys=uuids,
+        )
+        return {uuid: BackupGraphRecord(uuid, unpack_vector(vector), text_sha256) for uuid, vector, text_sha256 in rows}
 
     def iter_graph_records(
         self, graph: str, prop: str, *, chunk_size: int = DEFAULT_READ_CHUNK,
@@ -372,6 +373,22 @@ class BackupStore:
         )
         while rows := cursor.fetchmany(chunk_size):
             yield [BackupGraphRecord(uuid, unpack_vector(vector), text_sha256) for uuid, vector, text_sha256 in rows]
+
+    def _select_in(
+        self, select: str, params: tuple[str, ...], *, key_column: str, keys: Sequence[str],
+    ) -> Iterator[tuple[Any, ...]]:
+        """The rows of *select* whose *key_column* is one of *keys*, read in chunks of at most ``_LOOKUP_CHUNK`` keys."""
+        wanted = list(dict.fromkeys(keys))
+        for start in range(0, len(wanted), _LOOKUP_CHUNK):
+            chunk = wanted[start:start + _LOOKUP_CHUNK]
+            yield from self._conn.execute(
+                f"{select} AND {key_column} IN ({','.join('?' * len(chunk))})", (*params, *chunk),
+            )
+
+
+def _point_from_row(row: tuple[str, str, bytes, str | None]) -> BackupPoint:
+    point_id, payload, vector, text_sha256 = row
+    return BackupPoint(json.loads(point_id), json.loads(payload), unpack_vector(vector), text_sha256)
 
 
 def _read_manifest(conn: sqlite3.Connection, path: Path) -> _Manifest:
