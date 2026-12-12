@@ -354,6 +354,49 @@ class TestBackupStore:
         assert set(found) == set(range(1200))
         assert all(pack_vector(found[point.id].vector) == pack_vector(point.vector) for point in written)
 
+    def test_point_digests_answer_each_held_typed_id_of_the_named_collection_with_its_recorded_digest(self, tmp_path):
+        uuid_id = str(uuid.UUID(int=11))
+        out = tmp_path / 'b.sqlite'
+        with _writer(out) as writer:
+            writer.write_points(MEM0, [
+                BackupPoint(1, {'data': 'one'}, _vector(1), SHA_A),
+                BackupPoint(2, {'data': 'two'}, _vector(2), SHA_B),
+                BackupPoint(uuid_id, {'user_id': 'u3'}, _vector(11), None),
+            ])
+            writer.write_points(CURATOR, [BackupPoint(1, {'task_id': '1'}, _vector(9), SHA_B)])
+            writer.mark_complete()
+
+        with BackupStore.open_existing(out) as backup:
+            found = backup.point_digests(MEM0, [1, uuid_id, 7, '2', 1])
+            from_curator = backup.point_digests(CURATOR, [1, 2])
+
+        assert found == {1: SHA_A, uuid_id: None}
+        assert {type(point_id) for point_id in found} == {int, str}
+        assert from_curator == {1: SHA_B}
+
+    def test_graph_digests_answer_each_held_uuid_of_the_named_property_with_its_recorded_digest(self, tmp_path):
+        records = [BackupGraphRecord('n0001', _vector(1), SHA_A), BackupGraphRecord('n0002', _vector(2), None)]
+
+        with BackupStore.open_existing(_complete_backup(tmp_path / 'b.sqlite', records=records)) as backup:
+            found = backup.graph_digests(GRAPH, 'name_embedding', ['n0001', 'n0002', 'n0009'])
+            other_property = backup.graph_digests(GRAPH, 'fact_embedding', ['n0001'])
+
+        assert found == {'n0001': SHA_A, 'n0002': None}
+        assert other_property == {}
+
+    def test_digests_answer_a_request_of_any_length(self, tmp_path):
+        points = [BackupPoint(index, {'data': f'p{index}'}, _vector(index), SHA_A) for index in range(1200)]
+        records = [BackupGraphRecord(f'n{index:04d}', _vector(index), SHA_B) for index in range(1200)]
+
+        with BackupStore.open_existing(
+            _complete_backup(tmp_path / 'b.sqlite', points=points, records=records),
+        ) as backup:
+            point_digests = backup.point_digests(MEM0, [point.id for point in points])
+            graph_digests = backup.graph_digests(GRAPH, 'name_embedding', [record.uuid for record in records])
+
+        assert point_digests == dict.fromkeys(range(1200), SHA_A)
+        assert graph_digests == {record.uuid: SHA_B for record in records}
+
 
 # --- Taking a backup of the scene's stores -------------------------------------------------------
 

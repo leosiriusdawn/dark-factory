@@ -112,6 +112,26 @@ class TestCacheSource:
 
         assert found == {'2': _vector(2)}
 
+    @pytest.mark.parametrize(
+        ('family', 'container', 'prop_name', 'records', 'expected'),
+        [
+            pytest.param(
+                ContainerFamily.GRAPH, GRAPH, NAMES,
+                [RecordText('n1', 'alice'), RecordText('n2', 'alice'), RecordText('n3', None), RecordText('n4', 'x')],
+                {'n1', 'n2'}, id='graph',
+            ),
+            pytest.param(
+                ContainerFamily.QDRANT_MEM0, 'mem0', None, [RecordText(1, 'alice'), RecordText(2, 'one')], {2},
+                id='keyed-on-family',
+            ),
+        ],
+    )
+    def test_held_names_exactly_the_records_lookup_returns(self, cache, family, container, prop_name, records, expected):
+        source = CacheSource(cache)
+
+        assert source.held(family, container, prop_name, records) == expected
+        assert set(source.lookup(family, container, prop_name, records)) == expected
+
 
 class TestBackupSource:
     def test_it_is_a_vector_source_with_the_backup_identity(self, backup):
@@ -184,3 +204,55 @@ class TestBackupSource:
         assert source.lookup(ContainerFamily.QDRANT_CURATOR, CURATOR, None, [
             RecordText(CURATOR_POINT, 'Fix the parser and the lexer'),
         ]) == {}
+
+    @pytest.mark.parametrize(
+        ('family', 'container', 'prop_name', 'records', 'expected'),
+        [
+            pytest.param(
+                ContainerFamily.GRAPH, GRAPH, NAMES,
+                [RecordText('n1', 'alice'), RecordText('n2', 'alice'), RecordText('n3', None)],
+                {'n1', 'n2', 'n3'}, id='graph-texts-unchanged',
+            ),
+            pytest.param(
+                ContainerFamily.GRAPH, GRAPH, NAMES,
+                [RecordText('n4', 'bobby'), RecordText('n1', None), RecordText('n3', 'now named'), RecordText('n9', 'a')],
+                set(), id='graph-texts-changed-or-unheld',
+            ),
+            pytest.param(ContainerFamily.GRAPH, GRAPH, FACTS, [RecordText('n1', 'alice')], set(), id='another-property'),
+            pytest.param(ContainerFamily.GRAPH, GRAPH, NAMES, [RecordText('m1', 'alice')], set(), id='another-graph'),
+            pytest.param(
+                ContainerFamily.QDRANT_MEM0, MEM0, None,
+                [RecordText(1, 'one'), RecordText(2, None), RecordText(UUID_ID, 'three')],
+                {1, 2, UUID_ID}, id='mem0-texts-unchanged',
+            ),
+            pytest.param(
+                ContainerFamily.QDRANT_MEM0, MEM0, None,
+                [RecordText(1, 'uno'), RecordText(2, 'two'), RecordText(9, 'one'), RecordText('1', 'one')],
+                set(), id='mem0-texts-changed-unheld-or-of-another-type',
+            ),
+            pytest.param(
+                ContainerFamily.QDRANT_CURATOR, CURATOR, None, [RecordText(CURATOR_POINT, CURATOR_TEXT)],
+                {CURATOR_POINT}, id='curator',
+            ),
+        ],
+    )
+    def test_held_names_exactly_the_records_lookup_returns(
+        self, backup, family, container, prop_name, records, expected,
+    ):
+        source = BackupSource(backup)
+
+        assert source.held(family, container, prop_name, records) == expected
+        assert set(source.lookup(family, container, prop_name, records)) == expected
+
+    @pytest.mark.parametrize(
+        ('family', 'prop_name'),
+        [pytest.param(ContainerFamily.GRAPH, None, id='graph-without-property'),
+         pytest.param(ContainerFamily.QDRANT_MEM0, NAMES, id='collection-with-property')],
+    )
+    def test_held_refuses_a_misaddressed_container_as_lookup_does(self, backup, family, prop_name):
+        source = BackupSource(backup)
+
+        with pytest.raises(ValueError, match='vector property'):
+            source.held(family, GRAPH, prop_name, [RecordText('n1', 'alice')])
+        with pytest.raises(ValueError, match='vector property'):
+            source.lookup(family, GRAPH, prop_name, [RecordText('n1', 'alice')])

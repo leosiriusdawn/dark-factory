@@ -187,13 +187,16 @@ class _Resolver:
         return len(self._embedded)
 
     async def resolve(self, planned: Sequence[_Records]) -> None:
-        """Refuse every record with no text and no source vector, then embed every text the source lacks."""
+        """Refuse every record with no text and no source vector, then embed every text the source lacks.
+
+        Asks the source only which records it holds; their vectors are fetched per write chunk by :meth:`vectors`.
+        """
         unresolvable: list[RecordRef] = []
         texts: dict[str, None] = {}
         for records in planned:
             for start in range(0, len(records.records), _CHUNK):
                 chunk = records.records[start:start + _CHUNK]
-                held = self._lookup(records, chunk)
+                held = self._source.held(records.family, records.container, records.vector_property, chunk)
                 for record in chunk:
                     if record.record_id in held:
                         continue
@@ -215,7 +218,7 @@ class _Resolver:
             self._embedded.update(zip(batch, map(pack_vector, vectors), strict=True))
 
     def vectors(self, records: _Records, chunk: Sequence[RecordText]) -> list[list[float]]:
-        held = self._lookup(records, chunk)
+        held = self._source.lookup(records.family, records.container, records.vector_property, chunk)
 
         def vector(record: RecordText) -> list[float]:
             if record.record_id in held:
@@ -226,9 +229,6 @@ class _Resolver:
             return unpack_vector(packed)
 
         return [vector(record) for record in chunk]
-
-    def _lookup(self, records: _Records, chunk: Sequence[RecordText]) -> dict[RecordId, list[float]]:
-        return self._source.lookup(records.family, records.container, records.vector_property, chunk)
 
 
 # --- What apply writes, planned before any write --------------------------------------------------

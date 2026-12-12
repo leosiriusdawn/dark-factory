@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import math
 import sqlite3
+from collections import Counter
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -204,6 +205,11 @@ class _OneShortVector:
     def identity(self) -> SourceIdentity:
         return self._inner.identity
 
+    def held(
+        self, family: ContainerFamily, container: str, prop_name: str | None, records: Sequence[RecordText],
+    ) -> set[RecordId]:
+        return self._inner.held(family, container, prop_name, records)
+
     def lookup(
         self, family: ContainerFamily, container: str, prop_name: str | None, records: Sequence[RecordText],
     ) -> dict[RecordId, list[float]]:
@@ -211,6 +217,29 @@ class _OneShortVector:
         if self._record_id in found:
             found[self._record_id] = found[self._record_id][:-1]
         return found
+
+
+class _CountingLookups:
+    """Wraps a source, counting how often each record's vector is fetched through lookup."""
+
+    def __init__(self, inner: VectorSource) -> None:
+        self._inner = inner
+        self.fetched: Counter[tuple[str, str | None, RecordId]] = Counter()
+
+    @property
+    def identity(self) -> SourceIdentity:
+        return self._inner.identity
+
+    def held(
+        self, family: ContainerFamily, container: str, prop_name: str | None, records: Sequence[RecordText],
+    ) -> set[RecordId]:
+        return self._inner.held(family, container, prop_name, records)
+
+    def lookup(
+        self, family: ContainerFamily, container: str, prop_name: str | None, records: Sequence[RecordText],
+    ) -> dict[RecordId, list[float]]:
+        self.fetched.update((container, prop_name, record.record_id) for record in records)
+        return self._inner.lookup(family, container, prop_name, records)
 
 
 @pytest_asyncio.fixture
@@ -436,6 +465,16 @@ class TestReembedResolution:
             await rig.apply()
 
         assert rig.server.requests == []
+
+    @pytest.mark.asyncio
+    async def test_each_written_records_vector_is_fetched_from_the_source_once(self, scene, out):
+        await _backup(scene, out)
+        async with _rig(scene, out) as rig:
+            counting = _CountingLookups(CacheSource(rig.cache))
+            report = await rig.apply(counting)
+
+        assert sum(row.records for row in report.rows) == len(counting.fetched) == 9
+        assert set(counting.fetched.values()) == {1}
 
     @pytest.mark.asyncio
     async def test_a_cache_miss_is_embedded_once_through_the_spec_after_one_validation(self, scene, out):
