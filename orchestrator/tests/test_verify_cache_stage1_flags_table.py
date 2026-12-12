@@ -158,6 +158,20 @@ class TestAnchor:
         assert row.unfileable_reason is not None
         assert 'tests/test_a.py' in row.unfileable_reason
 
+    def test_a_flagged_file_node_is_anchored_at_its_module(self, store: ObservationStore, tree: Path) -> None:
+        _pass(store, 0, only=['tests/test_a.py'])
+        row = _only_row(store, tree)
+        assert row.site == CodeSite('orchestrator/tests/test_a.py')
+        assert row.unfileable_reason is None
+
+    def test_an_anchor_f1_refuses_is_not_fileable_rather_than_raised(self, store: ObservationStore, tree: Path) -> None:
+        (tree / MODULE / 'test_b.py').write_text('')
+        _pass(store, 0, only=['tests/../test_b.py::test_z'])
+        row = _only_row(store, tree)
+        assert row.site is None
+        assert row.unfileable_reason is not None
+        assert '..' in row.unfileable_reason
+
 
 class TestToDefectRow:
     def test_a_row_becomes_an_f1_row_of_table_3(self, store: ObservationStore, tree: Path) -> None:
