@@ -56,8 +56,9 @@ when neither of them rewrote the pytest slot. Its checks run in order:
      the worktree root. A `cd`, a chain, another tool, a positional target or
      a `-c` config each makes it unscopable.
    - `unmodelled_pytest_config`: the governing config is not a pyproject with
-     a `[tool.pytest.ini_options]` table, or `testpaths` holds `.`, a glob or
-     a path that leaves the worktree.
+     a `[tool.pytest.ini_options]` table, `testpaths` holds `.`, a glob or a
+     path that leaves the worktree, or `testpaths` or `python_files` is empty
+     or not a list of strings.
    - `unlistable_path`: a target path holds whitespace or a glob character, so
      a `python_files` pattern cannot name it literally.
    - `readers_unavailable`: git could not list the repo-wide readers.
@@ -115,6 +116,13 @@ the fixed-string signature of such a test. The module greps the committed HEAD
 tree for it and caches the answer by tree. Over-inclusion only adds tests to
 the run.
 
+The grep covers the roots pytest collects from. With `testpaths` declared,
+those are its entries. With no `testpaths`, or no pytest config at all,
+pytest collects from the worktree root, so the grep covers the whole tree: a
+reader such as `scripts/test_layout.py` is still selected when its name
+matches `python_files`. The tests-only check in step 2 still uses `tests` as
+its root in that case.
+
 Tests that read docs need no rule of their own. A declared doc outside the
 test roots makes the diff not tests-only, and one inside the roots declines
 as `non_python_test_file`.
@@ -129,12 +137,21 @@ it, as it does for projects with module configs.
 
 ## Residual risks
 
-- **rc=5.** If every target is excluded by a collection rule the advisory
-  filter does not model, the narrowed run collects nothing and exits 5.
-  Unmodelled rules include `norecursedirs`, a computed `collect_ignore` and a
-  `pytest_ignore_collect` hook. That task verify reads red although no test
-  failed. Setting the project back to `log` restores the full suite while the
-  rule is extended.
+- **rc=5 from an unmodelled collection rule.** If every target is excluded by
+  a collection rule the advisory filter does not model, the narrowed run
+  collects nothing and exits 5. Unmodelled rules include `norecursedirs`
+  (pytest's default skips `.*`, `build` and `dist`, which a whole-tree reader
+  grep can reach), a computed `collect_ignore` and a `pytest_ignore_collect`
+  hook. That task verify reads red although no test failed.
+- **rc=5 from function-level marks.** The `all_deselected` check reads only
+  module-level and class-level marks. Suppose every test function in the
+  targets carries a mark that the command's `-m` deselects, and no reader
+  survives the filter: for example a new file whose functions are each
+  `@pytest.mark.slow` under `-m 'not slow'`. The narrowed run then
+  deselects everything and exits 5. The task verify reads as a
+  `no_tests_ran` red, although the full suite would pass.
+- In both rc=5 cases, setting the project back to `log` restores the full
+  suite while the rule is extended.
 - **A test importing another test module.** A touched collectable test that
   another test file imports is not followed to its importer. The merge gate
   catches the miss.
