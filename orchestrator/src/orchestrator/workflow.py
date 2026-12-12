@@ -213,6 +213,7 @@ from orchestrator.grant_edits import (
     unmade_grant_edits,
 )
 from orchestrator.implementer_brief_variant import execute_iteration_cap
+from orchestrator.invocation_provenance import cap_hit_resume_data, invocation_provenance_data
 from orchestrator.invocation_sidecar import InvocationSidecar
 from orchestrator.l0_promotion import promote_l0_to_l1
 from orchestrator.main_health_actions import MainHealthNextAction
@@ -16479,8 +16480,21 @@ class TaskWorkflow:
                     'cost_basis': result.cost_basis.value,
                     'cost_delta_clamped': result.cost_delta_clamped,
                     'billing_mode': billing.value if billing else None,
+                    # orchestrator/src/orchestrator/invocation_provenance.py
+                    **invocation_provenance_data(result),
                 },
             )
+            cap_hit_resume = cap_hit_resume_data(
+                role=role.name, session_ids=result.cap_hit_resume_session_ids,
+            )
+            if cap_hit_resume is not None:
+                self.event_store.emit(
+                    EventType.cap_hit_resume,
+                    task_id=self.task_id,
+                    phase=self.state.value,
+                    role=role.name,
+                    data=cap_hit_resume,
+                )
 
         await self._record_routing_decision(
             role,
@@ -16514,6 +16528,9 @@ class TaskWorkflow:
                     capped_reason=capped_reason,
                     model_id=result.model_id,
                     billing_mode=billing,
+                    resumed=result.resumed,
+                    session_id=result.session_id or None,
+                    sysprompt_sha=result.sysprompt_sha,
                     started_at=started_at,
                     completed_at=completed_at,
                 )
