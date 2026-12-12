@@ -96,7 +96,7 @@ class TestPauseAndResumeFlush:
         harness = _harness(_config(tmp_path))
         await harness.pause_scheduler(_COST_REASON, PauseClass.COST_CEILING, file_escalation=False)
 
-        await harness.resume_scheduler()
+        await harness.resume_scheduler(PauseClass.COST_CEILING)
 
         assert _file(tmp_path)['is_paused'] is False
         view = _read(tmp_path)
@@ -126,7 +126,7 @@ class TestPauseAndResumeFlush:
         monkeypatch.setattr(harness.scheduler, 'flush_state_snapshot', recording_flush)
 
         await harness.pause_scheduler(_COST_REASON, PauseClass.COST_CEILING, file_escalation=False)
-        await harness.resume_scheduler()
+        await harness.resume_scheduler(PauseClass.COST_CEILING)
 
         assert order == ['scheduler_paused', 'flush', 'scheduler_resumed', 'flush']
 

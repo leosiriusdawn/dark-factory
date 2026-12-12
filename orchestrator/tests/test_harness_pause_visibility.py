@@ -299,7 +299,7 @@ class TestPausedWaitingDigest:
         pause_esc_id, _ = await _pause_with_overdue_l1_and_repend(digest_rig)
         await _write_digest(digest_rig)
 
-        await digest_rig.harness.resume_scheduler()
+        await digest_rig.harness.resume_scheduler(PauseClass.WATCHER_GUARD)
         section = _paused_waiting(await _write_digest(digest_rig))
 
         assert '- Not paused' in section.splitlines()

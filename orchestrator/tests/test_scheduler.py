@@ -17,6 +17,7 @@ from _recording_event_store import _RecordingEventStore
 from escalation.models import ParkStopTripFacts
 from shared.locking import directory_locks
 from shared.mcp_envelope import resolver_failed
+from shared.scheduler_state import HoldRecord
 from shared.status_paging import STATUSES_SAFE_PAGE_SIZE, StatusPagingError
 from shared.task_metadata_wire import coerce_task_metadata
 from shared.task_statuses import TaskStatus
@@ -8409,6 +8410,20 @@ class TestMilestoneSweepDrivenByAcquireNext:
 # Park-and-stop pause mechanism (task 1322)
 # ---------------------------------------------------------------------------
 
+_HELD_AT_10 = datetime(2026, 11, 27, 10, 0, tzinfo=UTC)
+_HELD_AT_11 = datetime(2026, 11, 27, 11, 0, tzinfo=UTC)
+
+
+def _dispatchable_task() -> dict:
+    return {
+        'id': '1',
+        'title': 'Task one',
+        'status': 'pending',
+        'dependencies': [],
+        'metadata': {'files': ['backend']},
+    }
+
+
 class TestSchedulerPause:
     """Unit tests for Scheduler.pause() / resume() / is_paused / pause_reason."""
 
@@ -8426,7 +8441,7 @@ class TestSchedulerPause:
 
     def test_resume_clears_pause(self, scheduler: Scheduler):
         scheduler.pause('watcher-crashloop', PauseClass.WATCHER_GUARD)
-        scheduler.resume()
+        scheduler.resume(PauseClass.WATCHER_GUARD)
         assert scheduler.is_paused is False
         assert scheduler.pause_reason is None
 
@@ -8437,19 +8452,85 @@ class TestSchedulerPause:
 
     def test_resume_clears_the_class(self, scheduler: Scheduler):
         scheduler.pause('cost_ceiling_orch_exceeded', PauseClass.COST_CEILING)
-        scheduler.resume()
+        scheduler.resume(PauseClass.COST_CEILING)
         assert scheduler.pause_class is None
 
-    def test_second_pause_keeps_the_original_class(self, scheduler: Scheduler):
+    def test_second_pause_holds_both_classes_and_reports_the_first(self, scheduler: Scheduler):
         scheduler.pause('cost_ceiling_orch_exceeded', PauseClass.COST_CEILING)
         scheduler.pause('operator halt', PauseClass.OPERATOR)
+        assert scheduler.active_holds.classes() == (PauseClass.COST_CEILING, PauseClass.OPERATOR)
         assert scheduler.pause_class is PauseClass.COST_CEILING
         assert scheduler.pause_reason == 'cost_ceiling_orch_exceeded'
+
+    def test_pause_reports_whether_the_class_is_newly_held(self, scheduler: Scheduler):
+        assert scheduler.pause('over budget', PauseClass.COST_CEILING) is True
+        assert scheduler.pause('over budget again', PauseClass.COST_CEILING) is False
+        assert scheduler.active_holds.get(PauseClass.COST_CEILING).reason == 'over budget'
+
+    def test_two_classes_held_report_the_oldest(self, scheduler: Scheduler):
+        scheduler.pause('over budget', PauseClass.COST_CEILING, held_since=_HELD_AT_10)
+        scheduler.pause('quiesce', PauseClass.OPERATOR, held_since=_HELD_AT_11)
+
+        assert scheduler.is_paused is True
+        assert set(scheduler.active_holds.classes()) == {
+            PauseClass.COST_CEILING, PauseClass.OPERATOR,
+        }
+        assert scheduler.pause_class is PauseClass.COST_CEILING
+        assert scheduler.pause_reason == 'over budget'
+
+    def test_held_since_decides_the_oldest_not_insertion_order(self, scheduler: Scheduler):
+        scheduler.pause('quiesce', PauseClass.OPERATOR, held_since=_HELD_AT_11)
+        scheduler.pause('over budget', PauseClass.COST_CEILING, held_since=_HELD_AT_10)
+
+        assert scheduler.pause_class is PauseClass.COST_CEILING
+        assert scheduler.pause_reason == 'over budget'
+        assert scheduler.active_holds.classes() == (PauseClass.COST_CEILING, PauseClass.OPERATOR)
+
+    @pytest.mark.asyncio
+    async def test_resuming_one_class_leaves_the_other_held(self, scheduler: Scheduler):
+        scheduler.get_tasks = AsyncMock(return_value=[_dispatchable_task()])
+        scheduler.pause('over budget', PauseClass.COST_CEILING, held_since=_HELD_AT_10)
+        scheduler.pause('quiesce', PauseClass.OPERATOR, held_since=_HELD_AT_11)
+
+        assert scheduler.resume(PauseClass.OPERATOR) is True
+
+        assert scheduler.is_paused is True
+        assert scheduler.active_holds.classes() == (PauseClass.COST_CEILING,)
+        assert scheduler.pause_class is PauseClass.COST_CEILING
+        assert await scheduler.acquire_next() is None
+
+    def test_resuming_an_unheld_class_changes_nothing(self, scheduler: Scheduler):
+        scheduler.pause('over budget', PauseClass.COST_CEILING, held_since=_HELD_AT_10)
+        before = scheduler.active_holds
+
+        assert scheduler.resume(PauseClass.OPERATOR) is False
+
+        assert scheduler.active_holds == before
+        assert scheduler.is_paused is True
+
+    def test_snapshot_lists_every_hold_then_only_the_survivor(self, scheduler: Scheduler):
+        scheduler.pause('over budget', PauseClass.COST_CEILING, held_since=_HELD_AT_10)
+        scheduler.pause('quiesce', PauseClass.OPERATOR, held_since=_HELD_AT_11)
+
+        both = scheduler.get_state_snapshot().active_holds
+        assert both == (
+            HoldRecord(
+                pause_class='cost_ceiling', reason='over budget',
+                held_since=_HELD_AT_10.isoformat(),
+            ),
+            HoldRecord(
+                pause_class='operator', reason='quiesce', held_since=_HELD_AT_11.isoformat(),
+            ),
+        )
+
+        scheduler.resume(PauseClass.COST_CEILING)
+
+        assert scheduler.get_state_snapshot().active_holds == both[1:]
 
     def test_snapshot_reports_the_pause_class(self, scheduler: Scheduler):
         scheduler.pause('cost_ceiling_orch_exceeded', PauseClass.COST_CEILING)
         assert scheduler.get_state_snapshot().pause_class == 'cost_ceiling'
-        scheduler.resume()
+        scheduler.resume(PauseClass.COST_CEILING)
         assert scheduler.get_state_snapshot().pause_class is None
 
     @pytest.mark.parametrize('refused', [PauseClass.EWA_RATE, PauseClass.PARK_STOP])
@@ -8499,8 +8580,15 @@ class TestSchedulerPause:
             f'Expected None while paused; got {result_paused}'
         )
 
-        # Resume and confirm the task is dispatchable again.
-        scheduler.resume()
+        # A second class keeps dispatch held until every class is resumed.
+        scheduler.pause('over budget', PauseClass.COST_CEILING)
+        scheduler.resume(PauseClass.OPERATOR)
+        assert await scheduler.acquire_next() is None, (
+            'Expected None while a COST_CEILING hold remains'
+        )
+
+        # Resume the last class and confirm the task is dispatchable again.
+        scheduler.resume(PauseClass.COST_CEILING)
         result_resumed = await scheduler.acquire_next()
         assert result_resumed is not None, (
             'Expected TaskAssignment after resume; got None'
@@ -8534,7 +8622,7 @@ class TestSchedulerPause:
         )
 
         # After resume — snapshot must return to unpaused state.
-        scheduler.resume()
+        scheduler.resume(PauseClass.WATCHER_GUARD)
         snap_resumed = scheduler.get_state_snapshot()
         assert snap_resumed.is_paused is False, (
             f"Expected is_paused=False after resume; got {snap_resumed.is_paused!r}"

@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from _harness_mock_rig import query_events
 from escalation.queue import EscalationQueue
 
 from orchestrator.config import OrchestratorConfig
@@ -371,6 +372,50 @@ class TestHarnessNoLandingsResume:
         assert not harness.scheduler.is_paused, (
             'scheduler should be unpaused after disk recovery above absolute floor'
         )
+
+
+    @pytest.mark.asyncio
+    async def test_clean_landing_releases_only_the_no_landings_hold(
+        self, tmp_path: Path,
+    ) -> None:
+        """PRD §7 row 9: the breaker's resume never clears an operator hold."""
+        harness, run_store, _escalations = _make_harness(
+            tmp_path, window=3, floor=10_000_000,
+        )
+        await self._drive_to_trip(harness)
+        await harness.force_halt_scheduler('quiesce')
+
+        _stub_merge_worker(harness, landings_total=6)
+        with patch('shutil.disk_usage') as mock_du:
+            mock_du.return_value = MagicMock(free=150_000)
+            await harness._run_no_landings_breaker_pass()
+
+        assert harness.scheduler.is_paused is True
+        assert harness.scheduler.active_holds.classes() == (PauseClass.OPERATOR,)
+        assert harness.event_store is not None
+        assert query_events(harness.event_store, 'scheduler_resumed') == []
+        assert [c.args for c in run_store.clear_scheduler_pause.call_args_list] == [
+            (harness.config.fused_memory.project_id, PauseClass.NO_LANDINGS),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_an_external_no_landings_resume_rearms_beside_an_operator_hold(
+        self, tmp_path: Path,
+    ) -> None:
+        """Re-arm keys on NO_LANDINGS no longer being held, not on dispatch resuming."""
+        harness, _rs, _escalations = _make_harness(
+            tmp_path, window=3, floor=10_000_000,
+        )
+        await self._drive_to_trip(harness)
+        await harness.force_halt_scheduler('quiesce')
+        await harness.force_resume_scheduler('manual clear', pause_class='no_landings')
+        assert harness.scheduler.is_paused is True, 'precondition: the operator hold remains'
+
+        with patch('shutil.disk_usage') as mock_du:
+            mock_du.return_value = MagicMock(free=150_000)
+            await harness._run_no_landings_breaker_pass()
+
+        assert harness._no_landings_breaker.is_tripped is False
 
 
 # ---------------------------------------------------------------------------

@@ -173,11 +173,13 @@ class TestHarnessPauseScheduler:
         harness, mock_run_store, event_store = _make_harness_with_mocks(tmp_path)
 
         await harness.pause_scheduler('will be resumed', PauseClass.OPERATOR)
-        await harness.resume_scheduler()
+        await harness.resume_scheduler(PauseClass.OPERATOR)
 
         assert harness.scheduler.is_paused is False
         assert harness.scheduler.pause_reason is None
-        assert {c.args[1] for c in mock_run_store.clear_scheduler_pause.call_args_list} == set(PauseClass)
+        mock_run_store.clear_scheduler_pause.assert_called_once_with(
+            harness.config.fused_memory.project_id, PauseClass.OPERATOR,
+        )
         rows = _query_events(event_store, 'scheduler_resumed')
         assert len(rows) == 1, f'Expected 1 scheduler_resumed event; got {len(rows)}'
 
@@ -210,7 +212,7 @@ class TestHarnessPauseScheduler:
         harness._ewa_value = 73.59
         await harness.pause_scheduler('any reason', pause_class)
 
-        await harness.resume_scheduler()
+        await harness.resume_scheduler(pause_class)
 
         assert harness._ewa_value == pytest.approx(73.59)
 
@@ -374,7 +376,7 @@ class TestHarnessRestartPersistence:
         )
 
         await harness._load_persisted_scheduler_pause()
-        await harness.resume_scheduler()
+        await harness.resume_scheduler(PauseClass.WATCHER_GUARD)
 
         assert harness.scheduler.is_paused is False, 'The operator resume must take effect'
         assert harness._ewa_value == pytest.approx(0.0), (
@@ -877,7 +879,7 @@ class TestHarnessIdleWhilePaused:
                 assert harness.scheduler.is_paused is True, (
                     'loop must still be paused on the first idle tick'
                 )
-                harness.scheduler.resume()
+                harness.scheduler.resume(PauseClass.OPERATOR)
                 return
             if sleep_calls['n'] > 3:
                 raise _IdleLoopStuck(
@@ -2390,6 +2392,7 @@ class TestForceHaltScheduler:
             'prior_pause_class': None,
             'reason': 'operator halt: bad main',
             'requested_pause_class': 'operator',
+            'active_holds': ['operator'],
         }
         assert harness.scheduler.is_paused is True
         assert harness.scheduler.pause_reason == 'operator halt: bad main'
@@ -2430,9 +2433,12 @@ class TestForceHaltScheduler:
         resume = await harness.force_resume_scheduler('all clear')
 
         assert resume['resumed'] is True
-        assert resume['prior_pause_class'] == 'operator'
+        assert resume['pause_class'] == 'operator'
+        assert resume['active_holds'] == []
         assert harness.scheduler.is_paused is False
-        assert {c.args[1] for c in mock_run_store.clear_scheduler_pause.call_args_list} == set(PauseClass)
+        mock_run_store.clear_scheduler_pause.assert_called_once_with(
+            harness.config.fused_memory.project_id, PauseClass.OPERATOR,
+        )
 
     @pytest.mark.asyncio
     async def test_force_halt_defaults_to_the_operator_class(self, tmp_path: Path) -> None:
@@ -2448,10 +2454,10 @@ class TestForceHaltScheduler:
         assert result['requested_pause_class'] == 'operator'
 
     @pytest.mark.asyncio
-    async def test_force_halt_over_a_held_pause_does_not_claim_its_class_is_held(
+    async def test_force_halt_over_a_held_pause_holds_both_classes(
         self, tmp_path: Path,
     ) -> None:
-        """Memory is first-wins, so the response separates the held class from the asked one."""
+        """The operator hold joins the held one; the scalar still reports the oldest."""
         harness, _, _ = _make_harness_with_mocks(tmp_path)
         await harness.pause_scheduler(
             'watcher_crashloop: 5 exits in 600s', PauseClass.WATCHER_GUARD,
@@ -2460,9 +2466,13 @@ class TestForceHaltScheduler:
         result = await harness.force_halt_scheduler('operator halt: belt and braces')
 
         assert harness.scheduler.pause_class is PauseClass.WATCHER_GUARD
+        assert set(harness.scheduler.active_holds.classes()) == {
+            PauseClass.WATCHER_GUARD, PauseClass.OPERATOR,
+        }
         assert result['was_paused'] is True
         assert result['prior_pause_class'] == 'watcher_guard'
         assert result['requested_pause_class'] == 'operator'
+        assert result['active_holds'] == ['watcher_guard', 'operator']
         assert 'pause_class' not in result
 
     @pytest.mark.asyncio

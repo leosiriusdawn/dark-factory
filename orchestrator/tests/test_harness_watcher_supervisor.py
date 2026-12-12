@@ -4467,7 +4467,7 @@ class TestWatcherOutageL2HeldOpenWhileSchedulerPaused:
         h.scheduler.pause('cost_ceiling_watcher_exceeded', PauseClass.COST_CEILING)
         h._file_watcher_outage_l2('cost_ceiling_watcher_exceeded')
         l2_id = _pending_outage_l2_id(h, queue)
-        h.scheduler.resume()
+        h.scheduler.resume(PauseClass.COST_CEILING)
 
         rotation_spy, sleep_durations = await _run_one_drained_supervisor_iteration(h)
 

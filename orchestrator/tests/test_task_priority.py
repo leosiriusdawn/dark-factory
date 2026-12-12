@@ -267,7 +267,7 @@ class TestSchedulerTaskPriority:
         scene.pin_a()
         await scene.poll_after(60.0)
 
-        scene.scheduler.resume()
+        scene.scheduler.resume(PauseClass.OPERATOR)
         await scene.scheduler.acquire_next()
 
         pinned = scene.events.fetch_events_by_type(EventType.task_pinned)
