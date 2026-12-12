@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from _fake_task_server import FakeTaskServer
 from _git_checkouts import main_checkout_with_lane
 from _stage1_report_fixtures import (
@@ -24,18 +25,21 @@ from _stage1_report_fixtures import (
     observed_test,
     path_access,
 )
+from click.testing import CliRunner, Result
 from df_access_classes import Row
 from df_observation_file import ChildTrace, FunctionId, PackageOwner, Record
 from shared.finding_area import load_area_map
 from shared.project_layout import main_checkout_of
 from shared.testing_sockets import refused_port
 
+from orchestrator.cli import main
 from orchestrator.verify_cache import registry
 from orchestrator.verify_cache.defect_filing import (
     CodeSite,
     DefectRow,
     DefectTable,
     Instrument,
+    read_run_record,
     row_key,
     run_record_path,
 )
@@ -493,3 +497,43 @@ async def test_row_48_the_report_changes_no_registry_entry_and_writes_only_its_r
     changed = {path for path in files_before.keys() | files_after.keys() if files_before.get(path) != files_after.get(path)}
     assert changed <= allowed
     assert report_record_path(layout.checkout) in changed
+
+
+# --- the CLI ------------------------------------------------------------------------------------
+
+
+class TestCli:
+    @pytest.fixture
+    def config_path(self, layout: Layout, server_url: str, monkeypatch: pytest.MonkeyPatch) -> Path:
+        monkeypatch.setenv('ORCH_PROJECT_ROOT', str(layout.lane))
+        path = layout.lane / 'dark-factory-orchestrator.yaml'
+        path.write_text(yaml.safe_dump({'project_root': str(layout.lane), 'fused_memory': {'url': server_url}}))
+        return path
+
+    def _invoke(self, config_path: Path, *options: str) -> Result:
+        return CliRunner().invoke(main, ['verify-cache', 'report', '--config', str(config_path), *options])
+
+    def test_an_empty_store_exits_0_and_says_no_producer_has_written(self, config_path: Path) -> None:
+        result = self._invoke(config_path)
+        assert result.exit_code == 0, result.output
+        assert NO_PRODUCER_TEXT in result.output
+
+    @pytest.mark.parametrize(('options', 'hours'), [(('--file-every-hours', '6'), 6.0), ((), 24.0)], ids=['6', 'default'])
+    def test_the_filing_window_reaches_the_filing_attempt(
+        self, layout: Layout, config_path: Path, options: tuple[str, ...], hours: float,
+    ) -> None:
+        result = self._invoke(config_path, *options)
+        assert result.exit_code == 0, result.output
+        attempt = read_run_record(layout.checkout, Instrument.REPORT).last_attempt
+        assert attempt is not None
+        assert attempt.since_last_filing_hours == hours
+
+    def test_a_zero_window_is_refused(self, config_path: Path) -> None:
+        result = self._invoke(config_path, '--file-every-hours', '0')
+        assert result.exit_code == 2
+        assert '--file-every-hours' in result.output
+
+    def test_a_malformed_pass_record_exits_1(self, layout: Layout, config_path: Path) -> None:
+        run_dir = observed_pass(layout.store, PassSpec(observations={MODULE: (observed_test(T),)}))
+        (run_dir / 'pass.json').write_text('{"format": 2}')
+        assert self._invoke(config_path).exit_code == EXIT_COULD_NOT_READ
