@@ -581,6 +581,102 @@ class TestHarnessRestartPersistence:
         assert seeder.load_scheduler_pauses('dark_factory') != []
 
 
+    @staticmethod
+    def _seed_hold(seeder: RunStore, pause_class: PauseClass, reason: str, pause_at: str) -> None:
+        seeder.save_scheduler_pause(
+            project_id='dark_factory',
+            reason=reason,
+            pause_at_iso=pause_at,
+            set_by_run_id='prior-run-id',
+            pause_class=pause_class,
+        )
+
+    @pytest.mark.asyncio
+    async def test_every_held_class_is_restored_with_its_own_held_since(
+        self, tmp_path: Path,
+    ) -> None:
+        seeder, _ = self._seeder(tmp_path)
+        self._seed_hold(
+            seeder, PauseClass.WATCHER_GUARD, 'watcher_crashloop: prior',
+            '2026-05-13T22:00:00+00:00',
+        )
+        self._seed_hold(seeder, PauseClass.OPERATOR, 'quiesce', '2026-05-13T23:00:00+00:00')
+        rows_before = seeder.load_scheduler_pauses('dark_factory')
+        harness = self._harness_over(tmp_path, seeder, 24.6)
+
+        await harness._load_persisted_scheduler_pause()
+
+        assert [
+            (hold.pause_class, hold.reason, hold.held_since.isoformat())
+            for hold in harness.scheduler.active_holds
+        ] == [
+            (PauseClass.WATCHER_GUARD, 'watcher_crashloop: prior', '2026-05-13T22:00:00+00:00'),
+            (PauseClass.OPERATOR, 'quiesce', '2026-05-13T23:00:00+00:00'),
+        ]
+        assert harness.scheduler.pause_class is PauseClass.WATCHER_GUARD
+        assert seeder.load_scheduler_pauses('dark_factory') == rows_before
+        assert harness.event_store is not None
+        restored = [
+            json.loads(row['data'])
+            for row in _query_events(harness.event_store, 'scheduler_pause_restored')
+        ]
+        assert [(e['pause_class'], e['reasserted']) for e in restored] == [
+            ('watcher_guard', True), ('operator', True),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_declined_class_is_cleared_while_a_held_one_survives(
+        self, tmp_path: Path,
+    ) -> None:
+        seeder, _ = self._seeder(tmp_path)
+        self._seed_hold(
+            seeder, PauseClass.PARK_STOP, 'park-stop: 5 blocked', '2026-05-13T21:00:00+00:00',
+        )
+        self._seed_hold(
+            seeder, PauseClass.WATCHER_GUARD, 'watcher_crashloop: prior',
+            '2026-05-13T22:00:00+00:00',
+        )
+        harness = self._harness_over(tmp_path, seeder, 24.6)
+
+        await harness._load_persisted_scheduler_pause()
+
+        assert harness.scheduler.active_holds.classes() == (PauseClass.WATCHER_GUARD,)
+        assert [row['pause_class'] for row in seeder.load_scheduler_pauses('dark_factory')] == [
+            PauseClass.WATCHER_GUARD,
+        ]
+        assert harness.event_store is not None
+        events = _query_events(harness.event_store, 'scheduler_pause_restored')
+        by_reasserted = {json.loads(row['data'])['reasserted']: row['id'] for row in events}
+        assert len(events) == 2
+        assert by_reasserted[False] < by_reasserted[True], (
+            'The last restore event must leave the pause held for its readers'
+        )
+        assert harness._restored_pause_reason is not None
+        assert 'watcher_crashloop: prior' in harness._restored_pause_reason
+        assert 'park-stop' not in harness._restored_pause_reason
+
+    @pytest.mark.asyncio
+    async def test_an_unparseable_pause_at_still_restores_every_hold(
+        self, tmp_path: Path,
+    ) -> None:
+        """One bad row never fails the restore open; its hold is kept from now."""
+        seeder, _ = self._seeder(tmp_path)
+        self._seed_hold(seeder, PauseClass.OPERATOR, 'quiesce', '2026-05-13T23:00:00+00:00')
+        self._seed_hold(seeder, PauseClass.WATCHER_GUARD, 'watcher_crashloop: prior', 'garbled')
+        harness = self._harness_over(tmp_path, seeder, 24.6)
+        before = datetime.now(UTC)
+
+        await harness._load_persisted_scheduler_pause()
+
+        after = datetime.now(UTC)
+        operator = harness.scheduler.active_holds.get(PauseClass.OPERATOR)
+        guard = harness.scheduler.active_holds.get(PauseClass.WATCHER_GUARD)
+        assert operator is not None
+        assert operator.held_since.isoformat() == '2026-05-13T23:00:00+00:00'
+        assert guard is not None
+        assert before <= guard.held_since <= after
+
+
 class TestSchedulerPauseEscalation:
     """A scheduler pause must file an L1 escalation so an AFK operator is notified.
 
@@ -739,6 +835,36 @@ class TestSchedulerPauseEscalation:
         assert sentinel[0].id == pre.id, (
             'The surviving pre-seeded L1 must remain the single open escalation'
         )
+
+    @pytest.mark.asyncio
+    async def test_two_restored_holds_file_one_l1_naming_both_classes(
+        self, tmp_path: Path,
+    ) -> None:
+        db_dir = tmp_path / 'data' / 'orchestrator'
+        db_dir.mkdir(parents=True)
+        seeder = RunStore(db_dir / 'runs.db')
+        for pause_class, reason, pause_at in (
+            (PauseClass.WATCHER_GUARD, 'watcher_crashloop: prior', '2026-05-27T09:00:00+00:00'),
+            (PauseClass.OPERATOR, 'quiesce', '2026-05-27T10:00:00+00:00'),
+        ):
+            seeder.save_scheduler_pause(
+                project_id='dark_factory',
+                reason=reason,
+                pause_at_iso=pause_at,
+                set_by_run_id='prior-run-xyz',
+                pause_class=pause_class,
+            )
+        harness, _, _ = _make_harness_with_mocks(tmp_path)
+        harness._run_store = seeder
+        queue = EscalationQueue(tmp_path / 'esc')
+        harness._escalation_queue = queue
+
+        await harness._load_persisted_scheduler_pause()
+        harness._file_restored_pause_escalation()
+
+        [sentinel] = [e for e in queue.get_pending() if e.task_id == '__scheduler__']
+        assert 'watcher_guard' in sentinel.detail
+        assert 'operator' in sentinel.detail
 
     @staticmethod
     def _restart_over_a_park_stop_hold(
