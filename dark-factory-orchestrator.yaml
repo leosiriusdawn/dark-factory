@@ -2027,6 +2027,18 @@ merge_deep:
 merge_evidence:
   scan: auto
 
+# MERGE POOL PROMOTION PERIOD (2026-12-12, task 13626,
+# plans/priority-at-later-gates-prd.md D9). Under merge_pool.order: priority, a
+# request below 'high' rises one tier per promote_after_secs waited since its own
+# enqueue. That period is what scripts/merge_pool_promotion_period.py printed for
+# 2026-11-28..2026-12-12: n=402 merge requests, p95 33947 s, rounded up to the
+# hour. Order stays arrival until gate ι2 (the human gate of D14) flips it; picks
+# still record the promoted rank. Both leaves are green tier: they apply at the
+# next mcp__escalation__reload_config.
+merge_pool:
+  order: arrival
+  promote_after_secs: 36000
+
 # Merge pre-verify screen (task 7919). Kill switch: a hot reload of manifest: null.
 # It fails open; a streak of errored screens files merge_screen_unavailable.
 # See plans/merge-pre-verify-screen-prd.md decisions 3, 4 and 8.
