@@ -2573,7 +2573,7 @@ async def _save_attempt_row(
             started_at=attempt.started_at,
             completed_at=attempt.completed_at,
             resumed=attempt.resumed,
-            session_id=result.session_id or None,
+            session_id=result.session_id,
             sysprompt_sha=attempt.sysprompt_sha,
         )
     except Exception:

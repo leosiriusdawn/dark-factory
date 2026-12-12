@@ -84,11 +84,11 @@ async def test_backend_stamped_digest_of_the_composed_prompt_outranks_the_caller
     assert row['sysprompt_sha'] == sysprompt_sha(_COMPOSED_SP)
 
 
-async def test_empty_reported_session_id_is_recorded_as_none():
+async def test_reported_session_id_reaches_the_store_verbatim():
     _, cost_store, _ = await _run(_succeeded(''))
 
     [row] = _rows(cost_store)
-    assert row['session_id'] is None
+    assert row['session_id'] == ''
 
 
 @pytest.mark.parametrize('gated', [True, False], ids=['gated', 'gateless'])
