@@ -1,12 +1,20 @@
-"""The promotion-period arithmetic the gate scripts share: a half-open window, a linear p95, rounded up to the hour (plans/priority-at-later-gates-prd.md D9)."""
+"""What the promotion-period gate scripts share (plans/priority-at-later-gates-prd.md D9).
+
+The arithmetic: a half-open window, a linear p95, rounded up to the hour. The
+CLI: ISO-8601 instant parsing and ``run_cli``, which owns every script's
+``--db``/``--days``/``--end`` contract and its read-only-store error handling.
+"""
 from __future__ import annotations
 
 import argparse
 import math
+import sqlite3
 import statistics
-from collections.abc import Sequence
+import sys
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 SECS_PER_HOUR = 3600
 DEFAULT_DAYS = 14.0
@@ -25,7 +33,7 @@ def window_ending(end: datetime, *, days: float) -> Window:
     return Window(start=end - timedelta(days=days), end=end)
 
 
-def at(iso: str) -> datetime:
+def parse_instant(iso: str) -> datetime:
     parsed = datetime.fromisoformat(iso)
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
@@ -43,7 +51,7 @@ def promotion_period(p95_secs: float) -> int:
 
 def end_instant(value: str) -> datetime:
     try:
-        return at(value)
+        return parse_instant(value)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(f'expected an ISO-8601 instant, got {value!r}') from exc
 
@@ -53,3 +61,17 @@ def positive_days(value: str) -> float:
     if not days > 0:
         raise argparse.ArgumentTypeError(f'expected a positive number of days, got {value!r}')
     return days
+
+
+def run_cli(argv: list[str] | None, *, description: str | None, report: Callable[[Path, Window], int]) -> int:
+    parser = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--db', type=Path, required=True, metavar='PATH')
+    parser.add_argument('--days', type=positive_days, default=DEFAULT_DAYS)
+    parser.add_argument('--end', type=end_instant, default=None, metavar='ISO')
+    args = parser.parse_args(argv)
+    end = args.end if args.end is not None else datetime.now(UTC)
+    try:
+        return report(args.db, window_ending(end, days=args.days))
+    except sqlite3.OperationalError as exc:
+        print(f'{args.db}: {exc}', file=sys.stderr)
+        return 1

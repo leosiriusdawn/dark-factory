@@ -6,8 +6,10 @@ the period is that p95 rounded up to the whole hour.
 from __future__ import annotations
 
 import argparse
+import sqlite3
 import statistics
 from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
 
 import _promotion_period as pp
 import pytest
@@ -55,14 +57,14 @@ def test_the_period_is_the_p95_rounded_up_to_the_hour(p95_secs, period):
 
 
 def test_a_naive_instant_is_read_as_utc():
-    parsed = pp.at('2026-11-30T12:00:00')
+    parsed = pp.parse_instant('2026-11-30T12:00:00')
 
     assert parsed.tzinfo is not None
     assert parsed == datetime(2026, 11, 30, 12, tzinfo=UTC)
 
 
 def test_an_offset_instant_keeps_its_instant():
-    parsed = pp.at('2026-11-30T12:00:00+02:00')
+    parsed = pp.parse_instant('2026-11-30T12:00:00+02:00')
 
     assert parsed == datetime(2026, 11, 30, 12, tzinfo=timezone(timedelta(hours=2)))
     assert parsed == datetime(2026, 11, 30, 10, tzinfo=UTC)
@@ -81,3 +83,48 @@ def test_positive_days_parses_a_number():
 def test_an_end_that_is_not_an_instant_is_an_argument_error():
     with pytest.raises(argparse.ArgumentTypeError):
         pp.end_instant('not-a-date')
+
+
+def _recording_report(calls: list):
+    def report(db: Path, window: pp.Window) -> int:
+        calls.append((db, window))
+        return 0
+    return report
+
+
+def test_run_cli_hands_the_report_the_db_and_the_window_ending_at_end():
+    calls: list = []
+
+    rc = pp.run_cli(
+        ['--db', 'runs.db', '--end', END.isoformat(), '--days', '14'],
+        description='d', report=_recording_report(calls),
+    )
+
+    assert rc == 0
+    assert calls == [(Path('runs.db'), WINDOW)]
+
+
+def test_run_cli_defaults_to_fourteen_days_ending_now():
+    calls: list = []
+    before = datetime.now(UTC)
+
+    pp.run_cli(['--db', 'runs.db'], description='d', report=_recording_report(calls))
+
+    (_, window), = calls
+    assert before <= window.end <= datetime.now(UTC)
+    assert window.end - window.start == timedelta(days=pp.DEFAULT_DAYS)
+
+
+def test_run_cli_requires_a_db():
+    with pytest.raises(SystemExit):
+        pp.run_cli([], description='d', report=_recording_report([]))
+
+
+def test_run_cli_reports_a_store_error_on_stderr_and_exits_non_zero(capsys):
+    def report(db: Path, window: pp.Window) -> int:
+        raise sqlite3.OperationalError('unable to open database file')
+
+    rc = pp.run_cli(['--db', 'absent.db'], description='d', report=report)
+
+    assert rc == 1
+    assert 'absent.db: unable to open database file' in capsys.readouterr().err

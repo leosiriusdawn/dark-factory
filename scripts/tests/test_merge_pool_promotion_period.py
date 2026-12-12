@@ -131,6 +131,31 @@ def test_a_queued_row_with_no_request_id_is_skipped_and_counted(make_runs_db):
     assert sample.unkeyed == 1
 
 
+def test_a_dequeue_before_the_first_queue_is_not_its_pick(make_runs_db):
+    db = make_runs_db([
+        _dequeued(MID - timedelta(seconds=10), 'mr-a'),
+        _queued(MID, 'mr-a'),
+        _dequeued(MID + timedelta(seconds=60), 'mr-a'),
+        _dequeued(MID - timedelta(seconds=10), 'mr-b'),
+        _queued(MID, 'mr-b'),
+    ])
+
+    sample = mod.load_pick_waits(db, WINDOW)
+
+    assert sample.waits == (60.0,)
+    assert sample.never_picked == 1
+
+
+def test_a_queued_row_with_no_request_id_outside_the_window_is_not_counted(make_runs_db):
+    db = make_runs_db([
+        _queued(START - timedelta(seconds=1), None),
+        _queued(MID, 'mr-a'),
+        _dequeued(MID + timedelta(seconds=5), 'mr-a'),
+    ])
+
+    assert mod.load_pick_waits(db, WINDOW).unkeyed == 0
+
+
 def test_the_report_names_n_the_window_the_raw_p95_and_the_config_line(make_runs_db, capsys):
     rows = []
     for i in range(21):

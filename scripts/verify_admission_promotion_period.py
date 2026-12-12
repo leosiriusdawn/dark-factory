@@ -14,25 +14,20 @@ interpolation, rounded up to the whole hour. The runs.db is opened read-only.
 """
 from __future__ import annotations
 
-import argparse
-import sqlite3
 import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 from _admission_plan_rows import plan_rows
 from _promotion_period import (
-    DEFAULT_DAYS,
     Window,
-    at,
-    end_instant,
     p95,
-    positive_days,
+    parse_instant,
     promotion_period,
-    window_ending,
+    run_cli,
 )
 
 TASK_ROLE = 'task'
@@ -50,7 +45,7 @@ class Sample:
 
 def _plan_payloads(db_path: Path, window: Window) -> Iterator[dict[str, Any]]:
     for timestamp, payload in plan_rows(db_path):
-        if window.holds(at(timestamp), grace=ROW_GRACE):
+        if window.holds(parse_instant(timestamp), grace=ROW_GRACE):
             yield payload
 
 
@@ -58,7 +53,7 @@ def load_task_waits(db_path: Path, window: Window) -> Sample:
     waits: list[float] = []
     background = ungranted = 0
     for payload in _plan_payloads(db_path, window):
-        legs = [leg for leg in payload.get('legs') or () if window.holds(at(leg['arrived_at']))]
+        legs = [leg for leg in payload.get('legs') or () if window.holds(parse_instant(leg['arrived_at']))]
         if payload.get('role') == BACKGROUND_ROLE:
             background += len(legs)
             continue
@@ -68,7 +63,7 @@ def load_task_waits(db_path: Path, window: Window) -> Sample:
             if leg.get('granted_at') is None:
                 ungranted += 1
                 continue
-            waits.append((at(leg['granted_at']) - at(leg['arrived_at'])).total_seconds())
+            waits.append((parse_instant(leg['granted_at']) - parse_instant(leg['arrived_at'])).total_seconds())
     return Sample(waits=tuple(waits), background_legs=background, ungranted_legs=ungranted)
 
 
@@ -90,17 +85,7 @@ def _report(db_path: Path, window: Window) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--db', type=Path, required=True, metavar='PATH')
-    parser.add_argument('--days', type=positive_days, default=DEFAULT_DAYS)
-    parser.add_argument('--end', type=end_instant, default=None, metavar='ISO')
-    args = parser.parse_args(argv)
-    end = args.end if args.end is not None else datetime.now(UTC)
-    try:
-        return _report(args.db, window_ending(end, days=args.days))
-    except sqlite3.OperationalError as exc:
-        print(f'{args.db}: {exc}', file=sys.stderr)
-        return 1
+    return run_cli(argv, description=__doc__, report=_report)
 
 
 if __name__ == '__main__':
