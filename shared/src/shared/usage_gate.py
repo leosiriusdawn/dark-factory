@@ -85,6 +85,7 @@ from shared.invocation_outcome import (
 from shared.invocation_outcome import _parse_resets_at as _parse_resets_at_strict
 from shared.proc_group import terminate_process_group
 from shared.secret_env import agent_subprocess_env
+from shared.wait_ledger import SpanKind, waiting
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
@@ -1490,12 +1491,7 @@ class UsageGate:
         so ``_open`` and ``paused_reason`` are left alone, and the same deadline
         raises a :class:`PoolFrozen` naming the reserve and its release time.
         """
-        # Session budget check
-        if (
-            self._config.session_budget_usd is not None
-            and self._cumulative_cost >= self._config.session_budget_usd
-        ):
-            raise SessionBudgetExhausted(self._cumulative_cost)
+        self.check_session_budget()
 
         if not self._accounts:
             raise RuntimeError(f'No OAuth accounts available {_EMPTY_POOL_FIX_HINT}')
@@ -1724,7 +1720,7 @@ class UsageGate:
             sleep_for = min(sleep_for, _SCOPE_WAIT_REPOLL_CEIL_SECS)
         if park_left is not None:
             sleep_for = min(sleep_for, park_left)
-        with contextlib.suppress(TimeoutError):
+        with waiting(SpanKind.LIMIT_WAIT), contextlib.suppress(TimeoutError):
             await asyncio.wait_for(evt.wait(), timeout=sleep_for)
         return clock
 
@@ -1853,7 +1849,7 @@ class UsageGate:
                 wait_for = _ALL_CAPPED_PARK_LOG_INTERVAL_SECS
                 if deadline is not None:
                     wait_for = min(wait_for, deadline - now)
-                with contextlib.suppress(TimeoutError):
+                with waiting(SpanKind.LIMIT_WAIT), contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self._open.wait(), timeout=wait_for)
         except BaseException:
             # Abandoned park: cancellation (the routine case — callers wrap
@@ -1961,7 +1957,7 @@ class UsageGate:
                 sleep_for = min(_RESERVE_WAIT_REPOLL_SECS, until_release)
                 if time_left is not None:
                     sleep_for = min(sleep_for, time_left)
-                with contextlib.suppress(TimeoutError):
+                with waiting(SpanKind.LIMIT_WAIT), contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(wake.wait(), timeout=sleep_for)
         finally:
             self._reserve_wait_count -= 1
@@ -3079,6 +3075,12 @@ class UsageGate:
     def on_agent_complete(self, cost: float) -> None:
         """Accumulate cost for session budget tracking."""
         self._cumulative_cost += cost
+
+    def check_session_budget(self) -> None:
+        """Raise SessionBudgetExhausted once this run's tally reaches usage_cap.session_budget_usd."""
+        budget = self._config.session_budget_usd
+        if budget is not None and self._cumulative_cost >= budget:
+            raise SessionBudgetExhausted(self._cumulative_cost)
 
     async def _account_resume_probe_loop(self, acct: AccountState) -> None:
         """Repeatedly probe an account until it uncaps.

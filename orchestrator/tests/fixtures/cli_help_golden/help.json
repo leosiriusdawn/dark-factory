@@ -313,7 +313,7 @@
         "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set)."
       ],
       [
-        "--shape [implementer|architect|architect-consequence|end-to-end]",
+        "--shape [implementer|architect|architect-consequence|end-to-end|steward]",
         "Cell shape to report.  [default: implementer]"
       ],
       [
@@ -343,6 +343,23 @@
       ]
     ],
     "usage": "[OPTIONS]"
+  },
+  "flake-ledger-accept": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+      ],
+      [
+        "--ruling TEXT",
+        "The human won't-fix ruling this cites: who ruled, when, and the item, for example \"Leo 2026-11-28, item 731\".  [required]"
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS] TEST_ID"
   },
   "gate-identity": {
     "options": [
@@ -427,10 +444,6 @@
         "project_root with uncommitted changes always starts; this silently skips filing the born-at-L2 cleanup escalation"
       ],
       [
-        "--retag-modules",
-        "Force re-tag all non-done/cancelled tasks with code modules"
-      ],
-      [
         "--until-idle",
         "Exit when the task queue drains (default: run forever, idling for newly-scheduled tasks)"
       ],
@@ -470,10 +483,6 @@
         "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Its project_root is the tree audited."
       ],
       [
-        "--log-dir PATH",
-        "Where each module's raw output is written (default: <project_root>/.df-verify-cache-audit)."
-      ],
-      [
         "--help",
         "Show this message and exit."
       ]
@@ -490,6 +499,32 @@
         "--config PATH",
         "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project."
       ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
+  "verify-cache observe-run": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Its project_root is the tree observed."
+      ],
+      [
+        "--every-hours FLOAT RANGE",
+        "How long a usable observed pass stays current before the next is due.  [x>0; required]"
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
+  "verify-cache observed-pass-check": {
+    "options": [
       [
         "--help",
         "Show this message and exit."

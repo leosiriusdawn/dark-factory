@@ -1,6 +1,6 @@
 """Await a condition polled off-loop, raced against the run whose side effects should make it true.
 
-Pairs with ``_held_loop_clock.py``: while the loop clock is held ``asyncio.sleep``
+Pairs with ``shared.testing_held_loop_clock``: while the loop clock is held ``asyncio.sleep``
 never completes, so the condition is polled in a worker thread and the loop stays
 free to drive the run's I/O.
 

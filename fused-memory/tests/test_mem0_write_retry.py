@@ -108,6 +108,12 @@ class TestMem0RetryPolicy:
             with pytest.raises(dataclasses.FrozenInstanceError):
                 setattr(self._POLICY, field.name, 1)
 
+    @pytest.mark.parametrize('name', [field.name for field in dataclasses.fields(Mem0RetryPolicy)])
+    @pytest.mark.parametrize('bad', [0, -1])
+    def test_every_field_must_be_positive(self, name, bad):
+        with pytest.raises(ValueError, match=rf'Mem0RetryPolicy\.{name} must be positive'):
+            dataclasses.replace(DEFAULT_MEM0_RETRY_POLICY, **{name: bad})
+
     def test_backoff_doubles_from_the_initial_delay_and_is_capped(self):
         now = datetime(2026, 10, 26, 12, 0, tzinfo=UTC)
         assert self._POLICY.retry_at(attempts=1, now=now) == now + timedelta(seconds=30)

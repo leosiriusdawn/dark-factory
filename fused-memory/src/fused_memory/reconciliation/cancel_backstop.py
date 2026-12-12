@@ -31,13 +31,13 @@ from shared.task_statuses import TaskStatus
 from fused_memory.middleware.cancel_children_gate import ExecutionOutcome
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
 from fused_memory.models.scope import ProjectRoot
-from fused_memory.reconciliation.journal import ReconciliationJournal
+from fused_memory.recon_state.journal import ReconciliationJournal
 from fused_memory.reconciliation.reconciler_escalation import (
     EscalationQueueFactory,
     file_reconciler_l1,
 )
 from fused_memory.reconciliation.write_outcome import WriteOutcome, journalled_write
-from fused_memory.services.orchestrator_detector import is_orchestrator_live_for
+from fused_memory.utils.orchestrator_detector import is_orchestrator_live_for
 
 __all__ = [
     'BACKSTOP_AGENT_ID',

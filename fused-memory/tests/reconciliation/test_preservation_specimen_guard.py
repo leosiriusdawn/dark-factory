@@ -40,8 +40,9 @@ from fused_memory.models.reconciliation import (
     StageId,
     StageReport,
 )
+from fused_memory.recon_state.journal import ReconciliationJournal
 from fused_memory.reconciliation import preservation_specimen_guard
-from fused_memory.reconciliation.journal import ReconciliationJournal
+from fused_memory.reconciliation.flag_identity import FamilyMatch
 from fused_memory.reconciliation.preservation_specimen_guard import (
     CANDIDATE_TASK_IDS_STAT,
     CATEGORY_PRESERVATION_SPECIMEN_STORM,
@@ -50,7 +51,7 @@ from fused_memory.reconciliation.preservation_specimen_guard import (
     PRESERVATION_SUPPRESSION_STORM_THRESHOLD_PER_CYCLE,
     PRESERVATION_TOKEN_FAMILY,
     PRESERVED_SPECIMEN_COMPONENTS_KEY,
-    STRANDED_FLAG_TOKEN_FAMILY,
+    STRANDED_FLAG_FAMILY,
     UNRESOLVED_CORROBORATION_STREAK_THRESHOLD,
     UNRESOLVED_CORROBORATION_SUBJECT,
     UNRESOLVED_TASK_IDS_STAT,
@@ -380,7 +381,7 @@ class TestFlagAssertsStranded:
         assert flag_asserts_stranded('stranded') is False
 
     def test_matching_is_case_insensitive(self):
-        """Casefolded, like ``_flag_type_in_grounds_family``."""
+        """Casefolded, like ``flag_dedup.py::ENTITY_STANDING_GROUNDS_FAMILIES``."""
         assert flag_asserts_stranded({'flag_type': 'TASK_STRANDED_NO_CLAIMANT'}) is True
 
     def test_family_stem_covers_all_three_namings(self):
@@ -392,9 +393,20 @@ class TestFlagAssertsStranded:
         stem family keeps up with naming drift where a (task_id, flag_type)
         list cannot.
         """
-        assert 'strand' in STRANDED_FLAG_TOKEN_FAMILY
+        assert STRANDED_FLAG_FAMILY.match is FamilyMatch.STEMS
+        assert STRANDED_FLAG_FAMILY.spellings == {'strand'}
         for naming in OBSERVED_STRANDED_FLAG_TYPES:
-            assert any(stem in naming for stem in STRANDED_FLAG_TOKEN_FAMILY)
+            assert STRANDED_FLAG_FAMILY.matches(naming)
+
+    @pytest.mark.parametrize(
+        'respelled', ['Stranded-Merge-Phase-Liveness', 'no_claimant_task_stranded'],
+    )
+    def test_a_respelled_member_asserts_stranded(self, respelled):
+        assert flag_asserts_stranded({'task_id': '3105', 'flag_type': respelled}) is True
+
+    @pytest.mark.parametrize('flag_type', UNRELATED_LIVE_FLAG_TYPES)
+    def test_the_family_matches_no_unrelated_live_flag_type(self, flag_type):
+        assert STRANDED_FLAG_FAMILY.matches(flag_type) is False
 
 
 # ── filter_preservation_specimen_flags ───────────────────────────────────────
@@ -446,7 +458,7 @@ LIVE_GRAPHITI_ENTITY = {
 }
 
 #: ``get_entity``'s degraded-fallback superset dict, verbatim from
-#: ``services/memory_service.py::_graphiti_degraded_entity_result``.  A
+#: ``services/store_records.py::graphiti_degraded_entity_result``.  A
 #: rate-limit/quota error does NOT propagate out of ``get_entity`` — it is
 #: absorbed and THIS is returned instead, whose empty ``nodes``/``edges`` are
 #: byte-identical to a genuine "this task has no preservation fact".
@@ -536,6 +548,48 @@ def _make_memory_service(*, rows=None, entities=None, mem0_error=None, entity_er
     memory_service.get_memories_by_metadata = AsyncMock(side_effect=_scroll)
     memory_service.get_entity = AsyncMock(side_effect=_entity)
     return memory_service
+
+
+class TestStrandedFlagFamilyDrift:
+    """filter_preservation_specimen_flags logs a stranded-vocabulary miss."""
+
+    @staticmethod
+    def _neutral_flag(flag_type: str) -> dict[str, Any]:
+        return {
+            'task_id': '3105',
+            'flag_type': flag_type,
+            'description': 'Task 3105 has had no claimant for nine days.',
+            'suggested_action': 'Investigate why no worker picked it up.',
+        }
+
+    @pytest.mark.asyncio
+    async def test_possible_drift_log_names_the_family_and_the_outside_spelling(self, caplog):
+        memory_service = _make_memory_service()
+        flag = self._neutral_flag('task_stuck_no_claimant')
+
+        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+            result = await filter_preservation_specimen_flags(memory_service, PROJECT, [flag])
+
+        drift = [
+            r.getMessage()
+            for r in caplog.records
+            if 'preservation_specimen_filter_possible_drift' in r.getMessage()
+        ]
+        assert len(drift) == 1, drift
+        assert drift[0].startswith('reconciliation.preservation_specimen_filter_possible_drift ')
+        assert 'family=stranded' in drift[0]
+        assert "unmatched_flag_types=['task_stuck_no_claimant']" in drift[0]
+        assert result.kept_flags == [flag]
+        memory_service.get_memories_by_metadata.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_batch_holding_non_dict_entries_does_not_raise(self):
+        flag = self._neutral_flag('task_stuck_no_claimant')
+        batch: list[Any] = [None, 'task_stranded_no_claimant', flag]
+
+        result = await filter_preservation_specimen_flags(_make_memory_service(), PROJECT, batch)
+
+        assert result.kept_flags == batch
 
 
 class TestFilterPreservationSpecimenFlagsMem0Channel:
@@ -1262,7 +1316,7 @@ class TestDegradedCorroborationReads:
     # ── The third outcome: a channel that degrades by RETURNING ──────────────
     #
     # ``try``/``except`` is not full coverage of the Graphiti channel.  On a
-    # rate-limit/quota error ``get_entity`` does not raise: ``_degrade_or_reraise``
+    # rate-limit/quota error ``get_entity`` does not raise: ``store_records.py::degrade_or_reraise``
     # absorbs it and returns a superset dict with empty ``nodes``/``edges``.
     # That reads as a clean "no preservation fact for this task" — the exact
     # silent fail-soft INV-11 forbids, arriving through the success path.

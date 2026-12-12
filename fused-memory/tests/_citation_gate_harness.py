@@ -15,8 +15,8 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 from fused_memory.memory_metadata import ParentHasChildrenError
-from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
-from fused_memory.services.memory_service import DescendantScan
+from fused_memory.recon_state.recon_ledger import ReconLedgerStore
+from fused_memory.services.memory_mutations import DescendantScan
 
 
 def task_record(task_id: str, status: str, metadata: dict[str, Any]) -> dict[str, Any]:

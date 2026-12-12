@@ -27,8 +27,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _flake_golden import merge_gate_deflake_description
+from _flake_ledger_fakes import FakeLedgerTaskClient
+from _flake_verify_answers import REMOTE, chronic_warning_line, over_the_wire, remote_runner
 from escalation.queue import EscalationQueue
-from test_flake_debt_drain import _FakeLedgerTaskClient
 from test_merge_boundary_effective_module_configs import (
     _ALPHA_TEST,
     _BETA_FAILING_ID,
@@ -65,10 +66,8 @@ from orchestrator.merge_lane.ports import ProductionVerifier, VerifyPort
 from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER
 from orchestrator.verify import VerifyResult
-from orchestrator.verify_runner import VerifyRunner, result_from_json, result_to_json
 
 _MERGE_SHA = 'd' * 40
-_REMOTE = 'remote-lab-1'
 
 
 @pytest.fixture(autouse=True)
@@ -100,15 +99,6 @@ def _suppression(
         psi_cpu_some10=88.0,
         unconfirmable_reason=reason,
     )
-
-
-def _wired(result: VerifyResult) -> VerifyResult:
-    """Round-trip through the REAL runner codec, as the remote path does.
-
-    Not decoration: this is what makes the recorder's ``==``-not-``is`` verdict
-    comparison load-bearing, since JSON hands ``verdict`` back as a plain ``str``.
-    """
-    return result_from_json(result_to_json(result))
 
 
 def _suppressed_pass(s: FlakeSuppression) -> VerifyResult:
@@ -174,15 +164,6 @@ class _ScriptedRed:
             scoped=lambda: self._scoped,
             unscoped=lambda: self._unscoped,
         )
-
-
-def _remote_runner(*results: VerifyResult) -> MagicMock:
-    """A fake REMOTE runner returning *results* in order (one per dispatch)."""
-    r = MagicMock(spec=VerifyRunner)
-    r.name = _REMOTE
-    r.is_local = False
-    r.run_merge_verify = AsyncMock(side_effect=list(results))
-    return r
 
 
 async def _drive(
@@ -284,7 +265,7 @@ class TestDispatcherRecordsTheFlakeObservation:
 
         outcome = await _drive(
             tmp_path, task_id='b3-remote',
-            runner=_remote_runner(_wired(_suppressed_pass(_suppression()))),
+            runner=remote_runner(over_the_wire(_suppressed_pass(_suppression()))),
             event_store=store, escalation_queue=queue,
         )
 
@@ -302,7 +283,7 @@ class TestDispatcherRecordsTheFlakeObservation:
         assert rows[0].test_id == _BETA_FAILING_ID
         assert rows[0].verdict == 'passes_in_isolation'
         assert rows[0].call_site == 'merge_gate'
-        assert rows[0].runner == _REMOTE
+        assert rows[0].runner == REMOTE
         assert rows[0].merge_sha == _MERGE_SHA
         assert rows[0].task_id == 'b3-remote'
 
@@ -367,7 +348,7 @@ class TestDispatcherRecordsTheFlakeObservation:
         assert green.flake_suppression is None
 
         outcome = await _drive(
-            tmp_path, task_id='b13', runner=_remote_runner(_wired(green)),
+            tmp_path, task_id='b13', runner=remote_runner(over_the_wire(green)),
             event_store=store, escalation_queue=queue,
         )
 
@@ -393,7 +374,7 @@ class TestDispatcherRecordsTheFlakeObservation:
         )
 
         outcome = await _drive(
-            tmp_path, task_id='unconf', runner=_remote_runner(_wired(_still_failing(s))),
+            tmp_path, task_id='unconf', runner=remote_runner(over_the_wire(_still_failing(s))),
             event_store=store, escalation_queue=queue,
         )
 
@@ -420,7 +401,7 @@ class TestDispatcherRecordsTheFlakeObservation:
 
         outcome = await _drive(
             tmp_path, task_id='xcheck',
-            runner=_remote_runner(_wired(_passing_result())),
+            runner=remote_runner(over_the_wire(_passing_result())),
             event_store=store, escalation_queue=queue,
             cross_check=True,
         )
@@ -459,7 +440,7 @@ class TestDispatcherRecordsTheFlakeObservation:
 
         outcome = await _drive(
             tmp_path, task_id='xcheck2',
-            runner=_remote_runner(_wired(_suppressed_pass(_suppression()))),
+            runner=remote_runner(over_the_wire(_suppressed_pass(_suppression()))),
             event_store=store, escalation_queue=queue,
             cross_check=True,
         )
@@ -469,7 +450,7 @@ class TestDispatcherRecordsTheFlakeObservation:
         assert len(rows) == 2, f'one row per OBSERVATION, not per merge; got {rows}'
         assert {r.verdict for r in rows} == {'passes_in_isolation'}
         # The remote's row is re-stamped by dispatch; the cross-check ran locally.
-        assert sorted(r.runner or '' for r in rows) == ['local', _REMOTE], rows
+        assert sorted(r.runner or '' for r in rows) == ['local', REMOTE], rows
         assert len(_suppression_events(store)) == 2, store.emits
         assert flake_recorder._merge_flake_suppression_streak == 2
 
@@ -495,8 +476,8 @@ class TestDispatcherRecordsTheFlakeObservation:
 
         outcome = await _drive(
             tmp_path, task_id='retry',
-            runner=_remote_runner(
-                _wired(transient), _wired(_suppressed_pass(_suppression())),
+            runner=remote_runner(
+                over_the_wire(transient), over_the_wire(_suppressed_pass(_suppression())),
             ),
             event_store=store, escalation_queue=queue,
         )
@@ -537,8 +518,8 @@ class TestDispatcherRecordsTheFlakeObservation:
 
         outcome = await _drive(
             tmp_path, task_id='superseded',
-            runner=_remote_runner(
-                _wired(suppressed_then_broke), _wired(_passing_result()),
+            runner=remote_runner(
+                over_the_wire(suppressed_then_broke), over_the_wire(_passing_result()),
             ),
             event_store=store, escalation_queue=queue,
         )
@@ -609,7 +590,7 @@ class TestDispatcherEnqueuesDebt:
 
         outcome = await _drive(
             tmp_path, task_id='debt-remote',
-            runner=_remote_runner(_wired(_suppressed_pass(_suppression()))),
+            runner=remote_runner(over_the_wire(_suppressed_pass(_suppression()))),
             event_store=store, escalation_queue=queue,
         )
 
@@ -633,7 +614,7 @@ class TestDispatcherEnqueuesDebt:
 
         outcome = await _drive(
             tmp_path, task_id='debt-unconf',
-            runner=_remote_runner(_wired(_still_failing(s))),
+            runner=remote_runner(over_the_wire(_still_failing(s))),
             event_store=_FakeEventStore(), escalation_queue=_FakeEscalationQueue(),
         )
 
@@ -657,7 +638,7 @@ class TestDispatcherEnqueuesDebt:
             )
             outcome = await _drive(
                 tmp_path, task_id=f'storm-{n}',
-                runner=_remote_runner(_wired(_suppressed_pass(observed))),
+                runner=remote_runner(over_the_wire(_suppressed_pass(observed))),
                 event_store=store, escalation_queue=queue,
             )
             assert outcome is None, f'suppression {n} must still land; got {outcome!r}'
@@ -666,7 +647,7 @@ class TestDispatcherEnqueuesDebt:
         assert sorted(r.task_id or '' for r in rows) == [f'storm-{n}' for n in range(5)], rows
         for r in rows:
             assert (r.test_id, r.verdict, r.call_site, r.runner, r.merge_sha, r.detail) == (
-                _BETA_FAILING_ID, 'passes_in_isolation', 'merge_gate', _REMOTE, _MERGE_SHA, '{}',
+                _BETA_FAILING_ID, 'passes_in_isolation', 'merge_gate', REMOTE, _MERGE_SHA, '{}',
             )
         assert len(_due_items(tmp_path)) == 5
         assert _debt(tmp_path) == [], 'nothing is filed before the drain runs'
@@ -678,7 +659,7 @@ class TestDispatcherEnqueuesDebt:
             'last reset (merge_gate: merge-verify reds)',
         )
 
-        client = _FakeLedgerTaskClient()
+        client = FakeLedgerTaskClient()
         report = await run_drain_pass(
             ledger_db_path(tmp_path),
             _make_config(tmp_path).fused_memory.project_id,
@@ -708,12 +689,6 @@ class TestDispatcherEnqueuesDebt:
 
 
 _CHRONIC = 'test_reify_member.sh'
-# reify tests/infra/run_all.sh::_ra_flaky_chronic_check's WARNING line, byte for byte.
-_CHRONIC_WARNING = (
-    f'WARNING: chronic flaky member {_CHRONIC} (flaky in 4 of last 20 recorded runs; N=3) '
-    f'-- run_all.sh serial retry-once is masking it; observability only, not '
-    f'hard-failing (policy deferred, task #5142)'
-)
 _RETIRED_JSONL = 'data/verify-logs/flaky-ledger.jsonl'
 
 
@@ -721,7 +696,7 @@ def _green_with_marker() -> VerifyResult:
     """A PASSING verify whose output carries reify's chronic-flaky WARNING line: reify's
     own retry-once absorbed the red, so the merge gate had nothing to suppress."""
     return dataclasses.replace(
-        _passing_result(), test_output=f'running tests/infra/run_all.sh\n{_CHRONIC_WARNING}\n',
+        _passing_result(), test_output=f'running tests/infra/run_all.sh\n{chronic_warning_line(_CHRONIC)}\n',
     )
 
 
@@ -749,7 +724,7 @@ class TestChronicMarkerFeedsTheLedger:
     ) -> None:
         store, queue = _FakeEventStore(), _FakeEscalationQueue()
         verifier = _marker_red_on_local()
-        runner = _remote_runner(_wired(_green_with_marker())) if host == 'remote' else None
+        runner = remote_runner(over_the_wire(_green_with_marker())) if host == 'remote' else None
 
         outcome = await _drive(
             tmp_path, task_id=f'b14-{host}', runner=runner,
@@ -768,13 +743,13 @@ class TestChronicMarkerFeedsTheLedger:
     async def test_a_test_with_a_live_owner_gets_no_second_task(self, tmp_path: Path) -> None:
         db = ledger_db_path(tmp_path)
         project_id = _make_config(tmp_path).fused_memory.project_id
-        client = _FakeLedgerTaskClient()
+        client = FakeLedgerTaskClient()
         seeded = await open_debt(db, project_id, _CHRONIC, task_client=client)
         assert seeded is not None and seeded.owner_task_id, seeded
         assert len(client.submit_calls) == 1
 
         outcome = await _drive(
-            tmp_path, task_id='b14-owned', runner=_remote_runner(_wired(_green_with_marker())),
+            tmp_path, task_id='b14-owned', runner=remote_runner(over_the_wire(_green_with_marker())),
             event_store=_FakeEventStore(), escalation_queue=_FakeEscalationQueue(),
             chronic_markers=True,
         )
@@ -794,10 +769,10 @@ class TestChronicMarkerFeedsTheLedger:
 
     async def test_a_first_marker_files_one_task_worded_for_reify(self, tmp_path: Path) -> None:
         project_id = _make_config(tmp_path).fused_memory.project_id
-        client = _FakeLedgerTaskClient()
+        client = FakeLedgerTaskClient()
 
         await _drive(
-            tmp_path, task_id='b14-first', runner=_remote_runner(_wired(_green_with_marker())),
+            tmp_path, task_id='b14-first', runner=remote_runner(over_the_wire(_green_with_marker())),
             event_store=_FakeEventStore(), escalation_queue=_FakeEscalationQueue(),
             chronic_markers=True,
         )
@@ -818,7 +793,7 @@ class TestChronicMarkerFeedsTheLedger:
         config = _make_config(tmp_path)
 
         await _drive(
-            tmp_path, task_id='b14-report', runner=_remote_runner(_wired(_green_with_marker())),
+            tmp_path, task_id='b14-report', runner=remote_runner(over_the_wire(_green_with_marker())),
             event_store=_FakeEventStore(), escalation_queue=_FakeEscalationQueue(),
             chronic_markers=True,
         )
@@ -837,7 +812,7 @@ class TestChronicMarkerFeedsTheLedger:
 
         outcome = await _drive(
             tmp_path, task_id='b14-superseded',
-            runner=_remote_runner(_wired(marked_then_broke), _wired(_passing_result())),
+            runner=remote_runner(over_the_wire(marked_then_broke), over_the_wire(_passing_result())),
             event_store=_FakeEventStore(), escalation_queue=_FakeEscalationQueue(),
             chronic_markers=True,
         )

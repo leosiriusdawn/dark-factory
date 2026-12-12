@@ -21,7 +21,6 @@ _STUBBED_STARTUP_METHODS: tuple[str, ...] = (
     '_start_escalation_server',
     '_start_merge_worker',
     '_dismiss_stale_escalations',
-    '_tag_task_modules',
     '_recover_crashed_tasks',
     '_reconcile_lane_checkouts',
     '_reconcile_stranded_in_progress',

@@ -53,6 +53,7 @@ from escalation.queue import EscalationQueue
 
 from fused_memory.config.schema import Mem0UpdateConfig
 from fused_memory.models.reconciliation import StageId, StageReport
+from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation.consolidation_adjudicator import (
     INPUT_TEMPLATE,
     Decision,
@@ -98,7 +99,6 @@ from fused_memory.reconciliation.consolidation_proposal import (
     record_outcome,
     refusal_streak,
 )
-from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation.summary_pool import write_cycle_summary
 from fused_memory.services.consolidation_ops import RetainArmApplied
 

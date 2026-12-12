@@ -1,10 +1,13 @@
 """Seeds a real project for the shadow-report tests, and reads the rendered table back.
 
-One home for what ``test_shadow_report.py`` and ``test_eval_shadow_cli.py``
-share: the seeded cells, their result JSONs and production spend, and the C5
-table's contracted columns with a parser for the rendered rows. Everything is
-written through the public ``RunStore``, ``ResultStore`` and ``CostStore``
-APIs, so a seeded store is one the production writers could have produced. A
+One home for what ``test_shadow_report.py``, ``test_steward_shadow_report.py``
+and ``test_eval_shadow_cli.py`` share: the seeded cells, their result JSONs and
+production spend, and the C5 table's contracted columns with a parser for the
+rendered rows. Steward cells carry a written ``StewardCellResult``, and
+production's steward handlings are ``invocation_end`` events. Everything is
+written through the public ``RunStore``, ``ResultStore``, ``CostStore`` and
+``EventStore`` APIs and ``write_steward_result``, so a seeded store is one the
+production writers could have produced. A
 module rather than ``conftest.py`` for the reason ``_briefing_helpers.py``
 gives.
 """
@@ -25,8 +28,18 @@ from shared.project_layout import runs_db
 
 from orchestrator.evals.metrics import EvalMetrics
 from orchestrator.evals.results import EvalResult, ResultStore
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.run_store import RunStore, ShadowCell
-from orchestrator.shadow_types import CostBasis, ReferenceKind, ShadowCellState, ShadowShape
+from orchestrator.shadow_eval import CellEndReason
+from orchestrator.shadow_steward import StewardCellResult, write_steward_result
+from orchestrator.shadow_types import (
+    CostBasis,
+    PlanSource,
+    ReferenceKind,
+    ShadowCellState,
+    ShadowShape,
+    StewardAction,
+)
 
 PROJECT_ID = 'demo'
 CANDIDATE = 'glm-5.3-endpoint'
@@ -38,17 +51,30 @@ LANDED_SHA = 'b' * 40
 
 # The contracted C5 columns, spelled out as the pin rather than imported from the report.
 CONTRACTED_COLUMNS = (
-    'shape', 'candidate', 'incumbent', 'pairs', 'unpaired', 'cap_excluded', 'expired',
-    'failed', 'usable \u0394 [95% CI]', '$/usable cand', '$/usable inc',
+    'shape', 'candidate', 'incumbent', 'pairs', 'unpaired', 'unreviewed', 'cap_excluded',
+    'stuck', 'expired', 'failed', 'usable \u0394 [95% CI]', '$/usable cand', '$/usable inc',
     'credits/usable cand', 'credits/usable inc', 'terminal_kind', 'tags',
 )
+
+FINAL_TREE = 'f' * 40
 
 USABLE_METRICS: Mapping[str, Any] = {
     'tests_pass': True,
     'lint_clean': True,
     'typecheck_clean': True,
     'review_blocking_issues': 0,
+    'review_rounds': [{'blocking': 0, 'suggestions': 0, 'tree': FINAL_TREE}],
+    'final_tree': FINAL_TREE,
 }
+
+BLOCKED_REVIEW_METRICS: Mapping[str, Any] = {
+    'review_blocking_issues': 2,
+    'review_rounds': [{'blocking': 2, 'suggestions': 0, 'tree': FINAL_TREE}],
+}
+"""Green gates, and a last review round that did not pass."""
+
+UNREVIEWED_METRICS: Mapping[str, Any] = {'review_rounds': None}
+"""Green gates, and no decided review: an errored or absent review."""
 
 _ids = itertools.count(1)
 
@@ -101,6 +127,8 @@ def build_cell(**overrides: Any) -> ShadowCell:
 
 def _coherent(fields: dict[str, Any]) -> dict[str, Any]:
     state: ShadowCellState = fields['state']
+    if state is ShadowCellState.CAP_EXCLUDED:
+        fields.setdefault('reason', CellEndReason.USAGE_CAP.value)
     if state.requires_reason:
         fields.setdefault('reason', f'seeded {state.value}')
     if state.stamps_settled_at:
@@ -120,10 +148,12 @@ def seed_cell(store: RunStore, **overrides: Any) -> ShadowCell:
 
 def write_result(results_dir: Path, cell: ShadowCell, **metric_overrides: Any) -> Path:
     """Persist *cell*'s EvalResult; the metrics are usable unless overridden."""
+    return _save_result(results_dir, cell, {**USABLE_METRICS, **metric_overrides})
+
+
+def _save_result(results_dir: Path, cell: ShadowCell, measured: Mapping[str, Any]) -> Path:
     metrics = EvalMetrics(
-        **{**USABLE_METRICS, **metric_overrides},
-        shadow_cell_id=cell.cell_id,
-        reference_kind=cell.reference_kind,
+        **measured, shadow_cell_id=cell.cell_id, reference_kind=cell.reference_kind,
     )
     result = EvalResult(
         task_id=cell.task_id,
@@ -147,6 +177,49 @@ def seed_scored_cell(
     return scored
 
 
+@dataclass(frozen=True)
+class ConsequenceChain:
+    """One task's consequence legs: the architect cell and, when it planned, its leg 2."""
+
+    leg_one: ShadowCell
+    leg_two: ShadowCell | None
+
+
+def seed_consequence_chain(
+    project: SeededProject,
+    *,
+    terminal_kind: str,
+    leg_two_metrics: Mapping[str, Any] | None = None,
+    leg_two_reference: ReferenceKind = ReferenceKind.LANDED,
+    with_leg_two: bool = True,
+    **overrides: Any,
+) -> ConsequenceChain:
+    """A settled leg-1 architect cell resolved to *terminal_kind*, and optionally its leg 2.
+
+    Leg 1's result carries only what an architect run measures; leg 2 is linked
+    through ``parent_cell_id`` and scored on the implementer gates.
+    """
+    first = build_cell(shape=ShadowShape.ARCHITECT, **overrides)
+    leg_one = replace(
+        first,
+        result_path=_save_result(project.results_dir, first, {'terminal_kind': terminal_kind}),
+    )
+    project.store.insert_shadow_cell(leg_one)
+    if not with_leg_two:
+        return ConsequenceChain(leg_one, None)
+    leg_two = seed_scored_cell(
+        project,
+        metrics=leg_two_metrics,
+        shape=ShadowShape.ARCHITECT_CONSEQUENCE,
+        task_id=leg_one.task_id,
+        parent_cell_id=leg_one.cell_id,
+        plan_source=PlanSource.CANDIDATE,
+        reference_kind=leg_two_reference,
+        **overrides,
+    )
+    return ConsequenceChain(leg_one, leg_two)
+
+
 def seed_two_lines(project: SeededProject) -> ShadowCell:
     """Four metered pairs for CANDIDATE and two subscription pairs for OTHER_CANDIDATE.
 
@@ -163,12 +236,13 @@ def seed_two_lines(project: SeededProject) -> ShadowCell:
 
 async def seed_production_cost(
     db_path: Path, project_id: str, task_id: str, cost_usd: float, completed_at: datetime,
+    *, role: str = 'implementer',
 ) -> None:
     stamp = completed_at.astimezone(UTC).isoformat()
     async with CostStore(db_path) as costs:
         await costs.save_invocation(
             run_id='run-production', task_id=task_id, project_id=project_id,
-            account_name='max-a', model='opus', role='implementer',
+            account_name='max-a', model='opus', role=role,
             cost_usd=cost_usd, input_tokens=None, output_tokens=None,
             cache_read_tokens=None, cache_create_tokens=None, duration_ms=100,
             capped=False, started_at=stamp, completed_at=stamp,
@@ -213,3 +287,92 @@ def table_rows(text: str) -> list[dict[str, str]]:
 def table_row(text: str, candidate: str) -> dict[str, str]:
     [row] = [row for row in table_rows(text) if row['candidate'] == candidate]
     return row
+
+
+STEWARD_ARM = 'resume'
+STEWARD_INCUMBENT = 'fresh_per_l0'
+
+
+def seed_steward_cell(
+    project: SeededProject,
+    *,
+    result: Mapping[str, Any] | None = None,
+    write_result: bool = True,
+    **overrides: Any,
+) -> ShadowCell:
+    """A steward cell; a settled one has its StewardCellResult written first, so the row points at it.
+
+    *result* overrides the written result's fields; its ``cost_usd`` defaults
+    to the row's.
+    """
+    serial = next(_ids)
+    fields: dict[str, Any] = {
+        'shape': ShadowShape.STEWARD,
+        'candidate': STEWARD_ARM,
+        'incumbent': STEWARD_INCUMBENT,
+        'configured_model': 'opus',
+        'escalation_id': f'esc-{serial:04d}-1',
+    }
+    if overrides.get('state', ShadowCellState.SETTLED) is ShadowCellState.SETTLED:
+        fields['reference_kind'] = ReferenceKind.L0_RESOLVED
+    fields.update(overrides)
+    cell = build_cell(**fields)
+    if cell.state is not ShadowCellState.SETTLED or not write_result:
+        project.store.insert_shadow_cell(cell)
+        return cell
+    path = project.results_dir / 'steward' / f'{cell.cell_id}.json'
+    write_steward_result(path, _steward_result(cell, result or {}))
+    seeded = replace(cell, result_path=path)
+    project.store.insert_shadow_cell(seeded)
+    return seeded
+
+
+def _steward_result(cell: ShadowCell, overrides: Mapping[str, Any]) -> StewardCellResult:
+    assert cell.escalation_id is not None
+    fields: dict[str, Any] = {
+        'escalation_id': cell.escalation_id,
+        'arm': cell.candidate,
+        'production_mode': cell.incumbent,
+        'cost_usd': cell.cost_usd,
+        'turns': 10,
+        'duration_ms': 60_000,
+        'budget_killed': False,
+        'fresh_fallbacks': 0,
+        'resumed_session': False,
+        'action': StewardAction.RESOLVE,
+        'calls': (),
+        'committed': False,
+        'verify_passed': None,
+        'served_model': 'claude-opus',
+    }
+    fields.update(overrides)
+    return StewardCellResult(**fields)
+
+
+def seed_production_steward_handling(
+    db_path: Path,
+    cell: ShadowCell,
+    *,
+    cost_usd: float,
+    duration_ms: int = 60_000,
+    turns: int = 10,
+    budget_killed: bool = False,
+    resume_fallbacks: int = 0,
+    escalation_id: str | None = None,
+    role: str = 'steward',
+) -> None:
+    """One production steward handling of *cell*'s L0, as ``TaskSteward`` records its invocation_end."""
+    EventStore(db_path, 'run-production').emit(
+        EventType.invocation_end,
+        task_id=cell.task_id,
+        phase='escalated',
+        role=role,
+        cost_usd=cost_usd,
+        duration_ms=duration_ms,
+        data={
+            'turns': turns,
+            'escalation_id': escalation_id or cell.escalation_id,
+            'budget_killed': budget_killed,
+            'resume_fallbacks': resume_fallbacks,
+        },
+    )

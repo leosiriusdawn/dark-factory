@@ -25,19 +25,26 @@ escalations using only POSITIVE, fail-safe evidence, split across two homes:
 This file covers:
   step-1: test_config_defaults_escalation_revalidation
   task 3587: TestReconSweepClosesMootEscalations, TestReconSweepSourceCWiring
+  task 3048: TestReconSweepWithdrawsStaleDepCapabilityPremise
   step-7: TestCloseSupersededMainSweepEscalations
   step-9: TestMainTipSweepSelfHealWiring
 """
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from _orch_helpers import _init_harness_state_for_test
+from _abandon_rig import build_abandon_harness
+from _orch_helpers import (
+    _init_harness_state_for_test,
+    claimant_row,
+    wire_scheduler_liveness_mock,
+)
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
@@ -152,6 +159,11 @@ def _make_esc(
 # ---------------------------------------------------------------------------
 
 
+def _stub_recon_sources_a_and_b(h: Harness) -> None:
+    h._recover_stranded_deterministic_task = AsyncMock()  # type: ignore[method-assign]
+    h._revalidate_open_deterministic_escalation = AsyncMock()  # type: ignore[method-assign]
+
+
 def _real_queue_harness(
     tmp_path: Path,
     *,
@@ -178,8 +190,7 @@ def _real_queue_harness(
     h._escalation_queue = EscalationQueue(tmp_path / 'esc')
     h.event_store = EventStore(tmp_path / 'runs.db', 'run-test')
     h._recon_unit_inspector = None
-    h._recover_stranded_deterministic_task = AsyncMock()  # type: ignore[method-assign]
-    h._revalidate_open_deterministic_escalation = AsyncMock()  # type: ignore[method-assign]
+    _stub_recon_sources_a_and_b(h)
     return h
 
 
@@ -257,6 +268,7 @@ class TestReconSweepClosesMootEscalations:
     async def test_an_l2_on_a_landed_branch_with_no_workflow_closes(self, tmp_path):
         h = _real_queue_harness(
             tmp_path, statuses={'300': 'in-progress'}, marker='abc123',
+            rows={'300': {'id': '300', 'status': 'in-progress', 'metadata': {}}},
         )
         _file(h, 'esc-300-1', '300', level=2)
 
@@ -354,6 +366,148 @@ class TestReconSweepSourceCWiring:
 
         assert _status_of(h, 'esc-100-1') == 'pending'
         _async_mock(h._revalidate_open_deterministic_escalation).assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# Task 3048: the recon sweep dismisses a dependency_capability L2 whose cited
+# dependency premise was withdrawn, and the harness's own resolve callback
+# re-pends the blocked dependent.  The judge and the sweep's evidence reads are
+# covered in test_dep_capability_premise.py.
+# ---------------------------------------------------------------------------
+
+_INCIDENT_CHECK = 'bare-literal-rejected-by-nominal-overload'
+
+
+def _premise_rows(*, dependent_deps: list[int]) -> dict[str, dict]:
+    return {
+        '5413': {**claimant_row('blocked', task_id='5413'), 'dependencies': dependent_deps},
+        '5408': {
+            'id': '5408', 'status': 'done',
+            'metadata': {'delivered_checks': [
+                {'name': _INCIDENT_CHECK, 'kind': 'command', 'command': 'true'},
+            ]},
+        },
+        '5409': {'id': '5409', 'status': 'pending', 'metadata': {}},
+        '5476': {'id': '5476', 'status': 'pending', 'metadata': {}},
+    }
+
+
+async def _premise_harness(
+    tmp_path: Path, config: MagicMock, rows: dict[str, dict], *, enabled: bool = True,
+) -> Harness:
+    """A real Harness whose queue resolve callback is its own, over *rows*."""
+    config.escalation_revalidation_enabled = enabled
+    config.escalation_revalidation_allowlist = frozenset(
+        {'task_failure', 'stranded_blocked', 'milestone_gate'},
+    )
+    h = build_abandon_harness(config)
+    h._loop = asyncio.get_running_loop()
+    scheduler = MagicMock()
+    wire_scheduler_liveness_mock(scheduler)
+    scheduler.get_tasks = AsyncMock(
+        return_value=[row for row in rows.values() if row['status'] == 'blocked'],
+    )
+    scheduler.get_statuses = AsyncMock(side_effect=lambda ids=None: (
+        {tid: row['status'] for tid, row in rows.items() if ids is None or tid in ids}, None,
+    ))
+    scheduler.get_task = AsyncMock(side_effect=lambda tid: rows.get(tid))
+    scheduler.get_status = AsyncMock(return_value='blocked')
+    scheduler.update_task = AsyncMock(return_value=True)
+    scheduler.set_task_status = AsyncMock()
+    h.scheduler = scheduler
+    h.git_ops = MagicMock()
+    h.git_ops.find_merge_marker = AsyncMock(return_value=None)
+    queue = EscalationQueue(tmp_path / 'esc')
+    queue.set_resolve_callback(h._on_escalation_resolved)
+    h._escalation_queue = queue
+    h.event_store = EventStore(tmp_path / 'runs.db', 'run-test')
+    _stub_recon_sources_a_and_b(h)
+    return h
+
+
+def _file_premise_record(h: Harness) -> Escalation:
+    return _file(
+        h, 'esc-5413-1', '5413', agent_role='orchestrator-scheduler',
+        severity='critical', category='dependency_capability', level=2,
+        summary='dependency 5408 has not delivered its capability',
+        delivered_check_owner={
+            'task_id': '5408', 'check_name': _INCIDENT_CHECK, 'sidecar': None,
+        },
+    )
+
+
+async def _recon_pass(h: Harness) -> None:
+    await h._run_deterministic_recon_sweep()
+    await asyncio.gather(*h._background_tasks)
+
+
+def _repended(h: Harness, task_id: str) -> bool:
+    return any(
+        call.args[:2] == (task_id, 'pending')
+        for call in _async_mock(h.scheduler.set_task_status).await_args_list
+    )
+
+
+@pytest.mark.asyncio
+class TestReconSweepWithdrawsStaleDepCapabilityPremise:
+    async def test_a_dep_rewired_away_is_dismissed_and_the_dependent_repended(
+        self, tmp_path, mock_orch_config,
+    ):
+        h = await _premise_harness(
+            tmp_path, mock_orch_config, _premise_rows(dependent_deps=[5409, 5476]),
+        )
+        _file_premise_record(h)
+
+        await _recon_pass(h)
+
+        assert h._escalation_queue is not None
+        record = h._escalation_queue.get('esc-5413-1')
+        assert record is not None
+        assert (record.status, record.resolution_class, record.resolution_action) == (
+            'dismissed', 'stale-premise', 'resume',
+        )
+        assert _repended(h, '5413')
+
+    async def test_an_intact_premise_keeps_the_record_and_the_block(
+        self, tmp_path, mock_orch_config,
+    ):
+        h = await _premise_harness(
+            tmp_path, mock_orch_config, _premise_rows(dependent_deps=[5408, 5409]),
+        )
+        _file_premise_record(h)
+
+        await _recon_pass(h)
+
+        assert _status_of(h, 'esc-5413-1') == 'pending'
+        assert not _repended(h, '5413')
+
+    async def test_the_kill_switch_keeps_a_withdrawn_premise_open(
+        self, tmp_path, mock_orch_config,
+    ):
+        h = await _premise_harness(
+            tmp_path, mock_orch_config, _premise_rows(dependent_deps=[5409, 5476]),
+            enabled=False,
+        )
+        _file_premise_record(h)
+
+        await _recon_pass(h)
+
+        assert _status_of(h, 'esc-5413-1') == 'pending'
+        assert not _repended(h, '5413')
+
+    async def test_source_b_skips_the_dismissed_record_and_sees_an_open_one(
+        self, tmp_path, mock_orch_config,
+    ):
+        rows = _premise_rows(dependent_deps=[5409, 5476])
+        rows['600'] = {'id': '600', 'status': 'in-progress', 'metadata': {}}
+        h = await _premise_harness(tmp_path, mock_orch_config, rows)
+        _file_premise_record(h)
+        _file(h, 'esc-600-1', '600', category='infra_issue')
+
+        await _recon_pass(h)
+
+        spy = _async_mock(h._revalidate_open_deterministic_escalation)
+        assert [call.args[0].id for call in spy.await_args_list] == ['esc-600-1']
 
 
 # ---------------------------------------------------------------------------

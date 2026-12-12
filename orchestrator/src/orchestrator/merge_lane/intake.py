@@ -21,6 +21,7 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.lane_assignment import assign_queue_lane, lane_assigned_by
 from orchestrator.merge_lane.liveness import INFLIGHT_MERGE_WORKTREE_LIVENESS_SECS
+from orchestrator.merge_lane.ports import MergeFinalizedSink
 from orchestrator.merge_lane.tip_relation import (
     C3SubmitAction,
     TipRelation,
@@ -236,6 +237,15 @@ async def _assign_lane(req: MergeRequest) -> None:
         req.lane = req.lane_assignment.lane
     elif req.lane == 'docs':
         req.lane = 'normal'
+
+
+def notify_merge_finalized(sink: MergeFinalizedSink, req: MergeRequest, fut: asyncio.Future) -> None:
+    """Tell *sink* how *req* settled, in the ``merge_finalized`` event's own payload shape."""
+    record = _terminal_record(req, fut)
+    sink.notify_merge_finalized({
+        'task_id': record.task_id,
+        **record.merge_finalized_data(absorbed_request_ids=[], queue_to_land_secs=None),
+    })
 
 
 def _terminal_record(req: MergeRequest, fut: asyncio.Future) -> TerminalOutcomeRecord:

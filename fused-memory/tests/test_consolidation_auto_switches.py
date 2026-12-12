@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 import pytest_asyncio
 
+from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation.consolidation_adjudicator_calibration import (
     CalibrationFinding,
     CalibrationRecord,
@@ -29,7 +30,6 @@ from fused_memory.reconciliation.consolidation_auto_switches import (
     read_previous_stage1_stats,
     resolve_switches,
 )
-from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 
 NOW = datetime(2026, 7, 1, 12, 0, tzinfo=UTC)
 

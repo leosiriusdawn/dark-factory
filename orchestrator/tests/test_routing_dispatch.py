@@ -2,8 +2,8 @@
 plans/adaptive-model-routing-prd.md).
 
 ``orchestrator.routing_dispatch.resolve_and_record_route`` centralizes, for
-the five out-of-band LLM dispatch sites (steward main + inner triage,
-deep_reviewer, module_tagger, unblock_auto), the same resolve → emit → mirror
+the three out-of-band LLM dispatch sites (steward main, deep_reviewer,
+unblock_auto), the same resolve → emit → mirror
 telemetry that ``TaskWorkflow._invoke``/``_record_routing_decision`` do inline
 (workflow.py, task ε/γ — out of this task's locked scope). It:
 
@@ -33,8 +33,12 @@ from orchestrator.agents.prompt_digest import digest_for_role
 from orchestrator.agents.roles import STEWARD
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.routing import PlanShape, RoleDefaults, RoutingDecision
-from orchestrator.routing_dispatch import resolve_and_record_route
+from orchestrator.routing import PlanShape, RoleDefaults, RouteInputs, RoutingDecision
+from orchestrator.routing_dispatch import (
+    ceiling_spend_by_model,
+    resolve_and_record_route,
+    route_inputs_for,
+)
 from orchestrator.workflow_types import WorkflowState
 
 _HELPER = 'orchestrator.routing_dispatch'
@@ -78,6 +82,46 @@ def _routing_entries(rec: _RecordingEventStore) -> list[dict]:
     return [entry for (etype, entry) in rec.events if etype == EventType.routing_decision]
 
 
+class TestRouteInputsFor:
+    """The one derivation of an out-of-band invocation's ``RouteInputs``."""
+
+    def test_tier_and_dispatch_count_come_from_the_metadata(self) -> None:
+        metadata = {'routing': {'routing_tier': 3}, 'dispatch_count': 5}
+        inputs = route_inputs_for(
+            role_name='steward', role_defaults=_STEWARD_DEFAULTS, task_id='2537',
+            task_metadata=metadata,
+        )
+        assert inputs == RouteInputs(
+            role_name='steward',
+            task_id='2537',
+            task_metadata=metadata,
+            plan_shape=None,
+            routing_tier=3,
+            dispatch_count=5,
+            role_defaults=_STEWARD_DEFAULTS,
+            spend_by_model={},
+        )
+
+    def test_no_task_degrades_to_an_empty_id_and_metadata(self) -> None:
+        inputs = route_inputs_for(
+            role_name='steward', role_defaults=_STEWARD_DEFAULTS, task_id=None, task_metadata=None,
+        )
+        assert inputs.task_id == ''
+        assert inputs.task_metadata == {}
+        assert inputs.routing_tier == 0
+        assert inputs.dispatch_count == 0
+
+    def test_a_plan_shape_and_spend_pass_through(self) -> None:
+        shape = PlanShape(step_count=12, module_paths=('a/x.py', 'b/y.py'))
+        spend = {'opus': 4.5}
+        inputs = route_inputs_for(
+            role_name='steward', role_defaults=_STEWARD_DEFAULTS, plan_shape=shape,
+            spend_by_model=spend,
+        )
+        assert inputs.plan_shape is shape
+        assert inputs.spend_by_model == spend
+
+
 @pytest.mark.asyncio
 class TestReturnsDecisionAndBuildsInputs:
     """(a) resolve_and_record_route returns resolve_route's decision and builds
@@ -105,6 +149,13 @@ class TestReturnsDecisionAndBuildsInputs:
         assert route_inputs.role_defaults == _STEWARD_DEFAULTS
         assert route_inputs.spend_by_model == {}
         assert mock_resolve.call_args.args[1] is cfg
+        assert route_inputs == route_inputs_for(
+            role_name='steward',
+            role_defaults=_STEWARD_DEFAULTS,
+            task_id='2537',
+            task_metadata={'routing': {'routing_tier': 3}, 'dispatch_count': 5},
+            spend_by_model={},
+        )
 
 
 @pytest.mark.asyncio
@@ -351,14 +402,14 @@ class TestMirrorsMetadata:
         assert task['metadata']['routing']['latest']['model'] == 'haiku'
 
     async def test_no_scheduler_mirror_without_task_id(self) -> None:
-        """module_tagger's batch shape: scheduler present but task_id None → no mirror."""
+        """A project-level call: scheduler present but task_id None → no mirror."""
         cfg = _mk_cfg()
         fake = _fake_decision()
         scheduler = MagicMock()
         scheduler.update_task = AsyncMock(return_value=True)
         with patch(f'{_HELPER}.resolve_route', return_value=fake):
             await resolve_and_record_route(
-                role_name='module_tagger',
+                role_name='deep_reviewer',
                 system_prompt=_SYSTEM_PROMPT,
                 role_defaults=_STEWARD_DEFAULTS,
                 config=cfg,
@@ -461,20 +512,43 @@ class TestCeilingSpendQuery:
         # The gathered spend flows into RouteInputs.spend_by_model.
         assert mock_resolve.call_args.args[0].spend_by_model == {'opus': 0.0}
 
-    async def test_no_cost_store_fires_zero_queries(self) -> None:
+    async def test_no_cost_store_leaves_every_ceiling_unevaluated(self) -> None:
         cfg = _mk_cfg(ceilings={'opus': 50.0})
-        fake = _fake_decision()
-        with patch(f'{_HELPER}.resolve_route', return_value=fake) as mock_resolve:
-            await resolve_and_record_route(
-                role_name='steward',
-                system_prompt=_SYSTEM_PROMPT,
-                role_defaults=_STEWARD_DEFAULTS,
-                config=cfg,
-                task_id='2537',
-                task_metadata={},
-                cost_store=None,
-            )
-        assert mock_resolve.call_args.args[0].spend_by_model == {}
+        assert await ceiling_spend_by_model(cfg, None) == {'opus': None}
+
+    async def test_a_failed_spend_read_is_unevaluated(self) -> None:
+        async def _spend(model: str, *_args) -> float:
+            if model == 'sonnet':
+                raise RuntimeError('cost store down')
+            return 3.0
+
+        cost_store = MagicMock()
+        cost_store.model_cost_in_window = AsyncMock(side_effect=_spend)
+        cfg = _mk_cfg(ceilings={'opus': 50.0, 'sonnet': 50.0})
+        assert await ceiling_spend_by_model(cfg, cost_store) == {'opus': 3.0, 'sonnet': None}
+
+    async def test_an_unreadable_ceiling_refuses_the_model_on_the_event(self) -> None:
+        cfg = _mk_cfg(ceilings={'sonnet': 50.0})
+        cost_store = MagicMock()
+        cost_store.model_cost_in_window = AsyncMock(side_effect=RuntimeError('cost store down'))
+        rec = _RecordingEventStore()
+
+        decision = await resolve_and_record_route(
+            role_name='steward',
+            system_prompt=_SYSTEM_PROMPT,
+            role_defaults=_STEWARD_DEFAULTS,
+            config=cfg,
+            task_id='2537',
+            task_metadata={},
+            event_store=rec,
+            cost_store=cost_store,
+        )
+
+        assert decision.model != 'sonnet'
+        assert decision.model == _STEWARD_DEFAULTS.model
+        assert 'config:model-ceiling-unevaluated' in decision.rejected
+        (entry,) = _routing_entries(rec)
+        assert 'config:model-ceiling-unevaluated' in entry['data']['rejected']
 
 
 @pytest.mark.asyncio

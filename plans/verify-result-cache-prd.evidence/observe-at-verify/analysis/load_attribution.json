@@ -1,0 +1,1386 @@
+{
+ "client-feed": {
+  "test_files": 43,
+  "tests": 1739,
+  "test_seconds": 295.0,
+  "tests_with_unplaced_file": 0,
+  "today": {
+   "refused_entries": 25,
+   "owning_files": 2,
+   "unowned_entries": 0,
+   "unowned_reasons": [],
+   "process_rule_blocks_all": true,
+   "blocked_test_files": 38,
+   "blocked_tests": 1621,
+   "blocked_seconds": 293.2,
+   "owners_by_tests_blocked": [
+    [
+     "client-feed/src/client_feed/contract.py",
+     1474
+    ],
+    [
+     "client-feed/tests/test_import_boundary.py",
+     147
+    ]
+   ]
+  },
+  "a7": {
+   "refused_entries": 0,
+   "owning_files": 0,
+   "unowned_entries": 0,
+   "unowned_reasons": [],
+   "process_rule_blocks_all": false,
+   "blocked_test_files": 0,
+   "blocked_tests": 0,
+   "blocked_seconds": 0,
+   "owners_by_tests_blocked": []
+  },
+  "a7_subprocess_keyed": {
+   "refused_entries": 0,
+   "owning_files": 0,
+   "unowned_entries": 0,
+   "unowned_reasons": [],
+   "process_rule_blocks_all": false,
+   "blocked_test_files": 0,
+   "blocked_tests": 0,
+   "blocked_seconds": 0,
+   "owners_by_tests_blocked": []
+  }
+ },
+ "cockpit": {
+  "test_files": 27,
+  "tests": 542,
+  "test_seconds": 76.8,
+  "tests_with_unplaced_file": 0,
+  "today": {
+   "refused_entries": 4,
+   "owning_files": 1,
+   "unowned_entries": 0,
+   "unowned_reasons": [],
+   "process_rule_blocks_all": true,
+   "blocked_test_files": 1,
+   "blocked_tests": 8,
+   "blocked_seconds": 7.1,
+   "owners_by_tests_blocked": [
+    [
+     "cockpit/tests/test_collection_preloads_capped_test_imports.py",
+     8
+    ]
+   ]
+  },
+  "a7": {
+   "refused_entries": 0,
+   "owning_files": 0,
+   "unowned_entries": 0,
+   "unowned_reasons": [],
+   "process_rule_blocks_all": false,
+   "blocked_test_files": 0,
+   "blocked_tests": 0,
+   "blocked_seconds": 0,
+   "owners_by_tests_blocked": []
+  },
+  "a7_subprocess_keyed": {
+   "refused_entries": 0,
+   "owning_files": 0,
+   "unowned_entries": 0,
+   "unowned_reasons": [],
+   "process_rule_blocks_all": false,
+   "blocked_test_files": 0,
+   "blocked_tests": 0,
+   "blocked_seconds": 0,
+   "owners_by_tests_blocked": []
+  }
+ },
+ "dashboard": {
+  "test_files": 160,
+  "tests": 5076,
+  "test_seconds": 1091.7,
+  "tests_with_unplaced_file": 0,
+  "today": {
+   "refused_entries": 7,
+   "owning_files": 0,
+   "unowned_entries": 7,
+   "unowned_reasons": [
+    "read /etc/apache/mime.types: /etc/apache/mime.types lies in outside the repository and the scratch dirs",
+    "read /etc/apache2/mime.types: /etc/apache2/mime.types lies in outside the repository and the scratch dirs",
+    "read /etc/httpd/conf/mime.types: /etc/httpd/conf/mime.types lies in outside the repository and the scratch dirs",
+    "read /etc/httpd/mime.types: /etc/httpd/mime.types lies in outside the repository and the scratch dirs",
+    "read /etc/mime.types: /etc/mime.types lies in outside the repository and the scratch dirs",
+    "read <scratch>/clone: listing of repository directory '.', which is not a tracked directory"
+   ],
+   "process_rule_blocks_all": true,
+   "blocked_test_files": 0,
+   "blocked_tests": 0,
+   "blocked_seconds": 0,
+   "owners_by_tests_blocked": []
+  },
+  "a7": {
+   "refused_entries": 0,
+   "owning_files": 0,
+   "unowned_entries": 0,
+   "unowned_reasons": [],
+   "process_rule_blocks_all": false,
+   "blocked_test_files": 0,
+   "blocked_tests": 0,
+   "blocked_seconds": 0,
+   "owners_by_tests_blocked": []
+  },
+  "a7_subprocess_keyed": {
+   "refused_entries": 0,
+   "owning_files": 0,
+   "unowned_entries": 0,
+   "unowned_reasons": [],
+   "process_rule_blocks_all": false,
+   "blocked_test_files": 0,
+   "blocked_tests": 0,
+   "blocked_seconds": 0,
+   "owners_by_tests_blocked": []
+  }
+ },
+ "escalation": {
+  "test_files": 96,
+  "tests": 3700,
+  "test_seconds": 535.7,
+  "tests_with_unplaced_file": 0,
+  "today": {
+   "refused_entries": 1,
+   "owning_files": 0,
+   "unowned_entries": 1,
+   "unowned_reasons": [
+    "read <scratch>/clone: listing of repository directory '.', which is not a tracked directory"
+   ],
+   "process_rule_blocks_all": true,
+   "blocked_test_files": 0,
+   "blocked_tests": 0,
+   "blocked_seconds": 0,
+   "owners_by_tests_blocked": []
+  },
+  "a7": {
+   "refused_entries": 0,
+   "owning_files": 0,
+   "unowned_entries": 0,
+   "unowned_reasons": [],
+   "process_rule_blocks_all": false,
+   "blocked_test_files": 0,
+   "blocked_tests": 0,
+   "blocked_seconds": 0,
+   "owners_by_tests_blocked": []
+  },
+  "a7_subprocess_keyed": {
+   "refused_entries": 0,
+   "owning_files": 0,
+   "unowned_entries": 0,
+   "unowned_reasons": [],
+   "process_rule_blocks_all": false,
+   "blocked_test_files": 0,
+   "blocked_tests": 0,
+   "blocked_seconds": 0,
+   "owners_by_tests_blocked": []
+  }
+ },
+ "fused-memory": {
+  "test_files": 891,
+  "tests": 42100,
+  "test_seconds": 4385.9,
+  "tests_with_unplaced_file": 0,
+  "today": {
+   "refused_entries": 124,
+   "owning_files": 52,
+   "unowned_entries": 1,
+   "unowned_reasons": [
+    "connect 127.0.0.1:6333: connection to 127.0.0.1:6333, not a loopback port this process bound"
+   ],
+   "process_rule_blocks_all": true,
+   "blocked_test_files": 891,
+   "blocked_tests": 42100,
+   "blocked_seconds": 4385.9,
+   "owners_by_tests_blocked": [
+    [
+     "fused-memory/src/fused_memory/backends/mem0_client.py",
+     42100
+    ],
+    [
+     "fused-memory/src/fused_memory/server/main.py",
+     1577
+    ],
+    [
+     "fused-memory/tests/test_script_loader_routing_guard.py",
+     1041
+    ],
+    [
+     "fused-memory/tests/test_bake_off_storage_shape.py",
+     611
+    ],
+    [
+     "fused-memory/tests/test_memory_eval_retrieval_probe.py",
+     323
+    ],
+    [
+     "fused-memory/tests/test_local_memory_models_eval_corpus.py",
+     273
+    ],
+    [
+     "fused-memory/tests/test_memory_eval_staleness_sweep.py",
+     186
+    ],
+    [
+     "fused-memory/tests/test_mem0_client.py",
+     177
+    ],
+    [
+     "fused-memory/tests/test_graph_read_pagination.py",
+     156
+    ],
+    [
+     "fused-memory/tests/test_config_reload.py",
+     147
+    ],
+    [
+     "fused-memory/tests/test_scripts_sibling_loader_routing_guard.py",
+     117
+    ],
+    [
+     "fused-memory/tests/test_store_mutation_conformance.py",
+     86
+    ],
+    [
+     "fused-memory/tests/test_refresh_entity_summary.py",
+     85
+    ],
+    [
+     "fused-memory/tests/test_write_time_identity.py",
+     75
+    ],
+    [
+     "fused-memory/tests/test_graph_access.py",
+     73
+    ],
+    [
+     "fused-memory/tests/test_cleanup_litter_graphs.py",
+     66
+    ],
+    [
+     "fused-memory/tests/test_bake_off_fetch_cache.py",
+     60
+    ],
+    [
+     "fused-memory/tests/test_merge_entities.py",
+     60
+    ],
+    [
+     "fused-memory/tests/test_link_adjudicator.py",
+     59
+    ],
+    [
+     "fused-memory/tests/test_link_heal_store.py",
+     55
+    ],
+    [
+     "fused-memory/tests/test_falkor_read_only.py",
+     45
+    ],
+    [
+     "fused-memory/tests/test_cross_graph_leak_census.py",
+     42
+    ],
+    [
+     "fused-memory/tests/test_reassign_edge.py",
+     29
+    ],
+    [
+     "fused-memory/tests/test_falkor_index_barrier_guard.py",
+     27
+    ],
+    [
+     "fused-memory/tests/reconciliation/test_recon_sandbox_guard.py",
+     23
+    ],
+    [
+     "fused-memory/tests/test_lane_dependency_probe.py",
+     21
+    ],
+    [
+     "fused-memory/tests/test_add_episode_uuid_identity.py",
+     20
+    ],
+    [
+     "fused-memory/tests/test_startup_identity_scan.py",
+     13
+    ],
+    [
+     "fused-memory/tests/test_retrieve_episodes_bounded_read.py",
+     13
+    ],
+    [
+     "fused-memory/tests/test_episode_toolcall_leak_scan.py",
+     13
+    ],
+    [
+     "fused-memory/tests/test_falkordb_soak_shapes.py",
+     12
+    ],
+    [
+     "fused-memory/tests/test_graphiti_uuid_prefix_queries.py",
+     9
+    ],
+    [
+     "fused-memory/tests/test_falkor_string_upper_bounds.py",
+     9
+    ],
+    [
+     "fused-memory/tests/test_graphiti_update_edge.py",
+     9
+    ],
+    [
+     "fused-memory/tests/test_seed_scratch_reference_graph.py",
+     9
+    ],
+    [
+     "fused-memory/tests/test_cgl_eta_auto_apply_wrapper.py",
+     5
+    ],
+    [
+     "fused-memory/tests/test_cross_graph_move_carried_edge_properties.py",
+     5
+    ],
+    [
+     "fused-memory/tests/test_graphiti_search_active_edges.py",
+     1
+    ],
+    [
+     "fused-memory/tests/test_recon_dedup_premise.py",
+     1
+    ],
+    [
+     "fused-memory/tests/arm_harness/test_live_replay_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/test_index_provisioning_wiring_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/test_drop_vector_indices_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/test_rrf_cross_store_merge.py",
+     0
+    ],
+    [
+     "fused-memory/tests/test_list_indices_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/test_falkor_fulltext_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/test_ensure_indices_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/arm_harness/test_live_fork_slot_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/test_falkor_graph_operations_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/test_bm25_serving_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/arm_harness/test_live_embedding_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/test_falkor_edge_search_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/test_mem0_qdrant_integration.py",
+     0
+    ]
+   ]
+  },
+  "a7": {
+   "refused_entries": 74,
+   "owning_files": 45,
+   "unowned_entries": 1,
+   "unowned_reasons": [
+    "connect 127.0.0.1:6333: connection to 127.0.0.1:6333, not a loopback port this process bound"
+   ],
+   "process_rule_blocks_all": true,
+   "blocked_test_files": 891,
+   "blocked_tests": 42100,
+   "blocked_seconds": 4385.9,
+   "owners_by_tests_blocked": [
+    [
+     "fused-memory/src/fused_memory/backends/mem0_client.py",
+     42100
+    ],
+    [
+     "fused-memory/tests/test_bake_off_storage_shape.py",
+     611
+    ],
+    [
+     "fused-memory/tests/test_memory_eval_retrieval_probe.py",
+     323
+    ],
+    [
+     "fused-memory/tests/test_local_memory_models_eval_corpus.py",
+     273
+    ],
+    [
+     "fused-memory/tests/test_memory_eval_staleness_sweep.py",
+     186
+    ],
+    [
+     "fused-memory/tests/test_mem0_client.py",
+     177
+    ],
+    [
+     "fused-memory/tests/test_graph_read_pagination.py",
+     156
+    ],
+    [
+     "fused-memory/tests/test_config_reload.py",
+     147
+    ],
+    [
+     "fused-memory/tests/test_refresh_entity_summary.py",
+     85
+    ],
+    [
+     "fused-memory/tests/test_write_time_identity.py",
+     75
+    ],
+    [
+     "fused-memory/tests/test_graph_access.py",
+     73
+    ],
+    [
+     "fused-memory/tests/test_cleanup_litter_graphs.py",
+     66
+    ],
+    [
+     "fused-memory/tests/test_bake_off_fetch_cache.py",
+     60
+    ],
+    [
+     "fused-memory/tests/test_merge_entities.py",
+     60
+    ],
+    [
+     "fused-memory/tests/test_link_adjudicator.py",
+     59
+    ],
+    [
+     "fused-memory/tests/test_link_heal_store.py",
+     55
+    ],
+    [
+     "fused-memory/tests/test_falkor_read_only.py",
+     45
+    ],
+    [
+     "fused-memory/tests/test_cross_graph_leak_census.py",
+     42
+    ],
+    [
+     "fused-memory/tests/test_reassign_edge.py",
+     29
+    ],
+    [
+     "fused-memory/tests/test_lane_dependency_probe.py",
+     21
+    ],
+    [
+     "fused-memory/tests/test_add_episode_uuid_identity.py",
+     20
+    ],
+    [
+     "fused-memory/tests/test_startup_identity_scan.py",
+     13
+    ],
+    [
+     "fused-memory/tests/test_retrieve_episodes_bounded_read.py",
+     13
+    ],
+    [
+     "fused-memory/tests/test_episode_toolcall_leak_scan.py",
+     13
+    ],
+    [
+     "fused-memory/tests/test_falkordb_soak_shapes.py",
+     12
+    ],
+    [
+     "fused-memory/tests/test_graphiti_uuid_prefix_queries.py",
+     9
+    ],
+    [
+     "fused-memory/tests/test_falkor_string_upper_bounds.py",
+     9
+    ],
+    [
+     "fused-memory/tests/test_graphiti_update_edge.py",
+     9
+    ],
+    [
+     "fused-memory/tests/test_seed_scratch_reference_graph.py",
+     9
+    ],
+    [
+     "fused-memory/tests/test_cross_graph_move_carried_edge_properties.py",
+     5
+    ],
+    [
+     "fused-memory/tests/test_graphiti_search_active_edges.py",
+     1
+    ],
+    [
+     "fused-memory/tests/test_recon_dedup_premise.py",
+     1
+    ],
+    [
+     "fused-memory/tests/arm_harness/test_live_replay_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/test_index_provisioning_wiring_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/test_drop_vector_indices_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/test_rrf_cross_store_merge.py",
+     0
+    ],
+    [
+     "fused-memory/tests/test_list_indices_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/test_falkor_fulltext_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/test_ensure_indices_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/arm_harness/test_live_fork_slot_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/test_falkor_graph_operations_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/test_bm25_serving_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/arm_harness/test_live_embedding_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/test_falkor_edge_search_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/test_mem0_qdrant_integration.py",
+     0
+    ]
+   ]
+  },
+  "a7_subprocess_keyed": {
+   "refused_entries": 74,
+   "owning_files": 45,
+   "unowned_entries": 1,
+   "unowned_reasons": [
+    "connect 127.0.0.1:6333: connection to 127.0.0.1:6333, not a loopback port this process bound"
+   ],
+   "process_rule_blocks_all": true,
+   "blocked_test_files": 891,
+   "blocked_tests": 42100,
+   "blocked_seconds": 4385.9,
+   "owners_by_tests_blocked": [
+    [
+     "fused-memory/src/fused_memory/backends/mem0_client.py",
+     42100
+    ],
+    [
+     "fused-memory/tests/test_bake_off_storage_shape.py",
+     611
+    ],
+    [
+     "fused-memory/tests/test_memory_eval_retrieval_probe.py",
+     323
+    ],
+    [
+     "fused-memory/tests/test_local_memory_models_eval_corpus.py",
+     273
+    ],
+    [
+     "fused-memory/tests/test_memory_eval_staleness_sweep.py",
+     186
+    ],
+    [
+     "fused-memory/tests/test_mem0_client.py",
+     177
+    ],
+    [
+     "fused-memory/tests/test_graph_read_pagination.py",
+     156
+    ],
+    [
+     "fused-memory/tests/test_config_reload.py",
+     147
+    ],
+    [
+     "fused-memory/tests/test_refresh_entity_summary.py",
+     85
+    ],
+    [
+     "fused-memory/tests/test_write_time_identity.py",
+     75
+    ],
+    [
+     "fused-memory/tests/test_graph_access.py",
+     73
+    ],
+    [
+     "fused-memory/tests/test_cleanup_litter_graphs.py",
+     66
+    ],
+    [
+     "fused-memory/tests/test_bake_off_fetch_cache.py",
+     60
+    ],
+    [
+     "fused-memory/tests/test_merge_entities.py",
+     60
+    ],
+    [
+     "fused-memory/tests/test_link_adjudicator.py",
+     59
+    ],
+    [
+     "fused-memory/tests/test_link_heal_store.py",
+     55
+    ],
+    [
+     "fused-memory/tests/test_falkor_read_only.py",
+     45
+    ],
+    [
+     "fused-memory/tests/test_cross_graph_leak_census.py",
+     42
+    ],
+    [
+     "fused-memory/tests/test_reassign_edge.py",
+     29
+    ],
+    [
+     "fused-memory/tests/test_lane_dependency_probe.py",
+     21
+    ],
+    [
+     "fused-memory/tests/test_add_episode_uuid_identity.py",
+     20
+    ],
+    [
+     "fused-memory/tests/test_startup_identity_scan.py",
+     13
+    ],
+    [
+     "fused-memory/tests/test_retrieve_episodes_bounded_read.py",
+     13
+    ],
+    [
+     "fused-memory/tests/test_episode_toolcall_leak_scan.py",
+     13
+    ],
+    [
+     "fused-memory/tests/test_falkordb_soak_shapes.py",
+     12
+    ],
+    [
+     "fused-memory/tests/test_graphiti_uuid_prefix_queries.py",
+     9
+    ],
+    [
+     "fused-memory/tests/test_falkor_string_upper_bounds.py",
+     9
+    ],
+    [
+     "fused-memory/tests/test_graphiti_update_edge.py",
+     9
+    ],
+    [
+     "fused-memory/tests/test_seed_scratch_reference_graph.py",
+     9
+    ],
+    [
+     "fused-memory/tests/test_cross_graph_move_carried_edge_properties.py",
+     5
+    ],
+    [
+     "fused-memory/tests/test_graphiti_search_active_edges.py",
+     1
+    ],
+    [
+     "fused-memory/tests/test_recon_dedup_premise.py",
+     1
+    ],
+    [
+     "fused-memory/tests/arm_harness/test_live_replay_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/test_index_provisioning_wiring_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/test_drop_vector_indices_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/test_rrf_cross_store_merge.py",
+     0
+    ],
+    [
+     "fused-memory/tests/test_list_indices_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/test_falkor_fulltext_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/test_ensure_indices_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/arm_harness/test_live_fork_slot_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/test_falkor_graph_operations_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/test_bm25_serving_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/arm_harness/test_live_embedding_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/test_falkor_edge_search_integration.py",
+     0
+    ],
+    [
+     "fused-memory/tests/test_mem0_qdrant_integration.py",
+     0
+    ]
+   ]
+  }
+ },
+ "orchestrator": {
+  "test_files": 1363,
+  "tests": 47449,
+  "test_seconds": 10336.5,
+  "tests_with_unplaced_file": 0,
+  "today": {
+   "refused_entries": 113,
+   "owning_files": 17,
+   "unowned_entries": 1,
+   "unowned_reasons": [
+    "read <scratch>/clone: listing of repository directory '.', which is not a tracked directory"
+   ],
+   "process_rule_blocks_all": true,
+   "blocked_test_files": 25,
+   "blocked_tests": 4599,
+   "blocked_seconds": 419.1,
+   "owners_by_tests_blocked": [
+    [
+     "orchestrator/tests/_config_default_scan.py",
+     2837
+    ],
+    [
+     "orchestrator/tests/test_verify_plan.py",
+     854
+    ],
+    [
+     "orchestrator/tests/test_verify_cmd.py",
+     499
+    ],
+    [
+     "orchestrator/tests/test_warm_lane_scripts_shipped.py",
+     191
+    ],
+    [
+     "orchestrator/tests/test_lane_state_lib.py",
+     83
+    ],
+    [
+     "orchestrator/tests/test_verify_plan_task_screen.py",
+     63
+    ],
+    [
+     "orchestrator/tests/test_verify_scope_spawn_failure.py",
+     46
+    ],
+    [
+     "fused-memory/src/fused_memory/backends/graphiti_client.py",
+     42
+    ],
+    [
+     "fused-memory/src/fused_memory/backends/mem0_client.py",
+     42
+    ],
+    [
+     "fused-memory/src/fused_memory/middleware/task_curator.py",
+     42
+    ],
+    [
+     "orchestrator/tests/test_verify_plan_integration.py",
+     39
+    ],
+    [
+     "orchestrator/tests/test_landlock.py",
+     21
+    ],
+    [
+     "orchestrator/tests/test_eval_bootstrap_smoke.py",
+     17
+    ],
+    [
+     "orchestrator/tests/test_cost_class_lane_placement.py",
+     15
+    ],
+    [
+     "orchestrator/tests/test_harness_verify_scope_reaper.py",
+     13
+    ],
+    [
+     "orchestrator/tests/test_live_refs_lib.py",
+     7
+    ],
+    [
+     "orchestrator/tests/test_zcode_dotenv_live.py",
+     1
+    ]
+   ]
+  },
+  "a7": {
+   "refused_entries": 30,
+   "owning_files": 10,
+   "unowned_entries": 0,
+   "unowned_reasons": [],
+   "process_rule_blocks_all": true,
+   "blocked_test_files": 18,
+   "blocked_tests": 3956,
+   "blocked_seconds": 318.9,
+   "owners_by_tests_blocked": [
+    [
+     "orchestrator/tests/_config_default_scan.py",
+     2837
+    ],
+    [
+     "orchestrator/tests/test_verify_plan.py",
+     854
+    ],
+    [
+     "orchestrator/tests/test_lane_state_lib.py",
+     83
+    ],
+    [
+     "orchestrator/tests/test_verify_plan_task_screen.py",
+     63
+    ],
+    [
+     "orchestrator/tests/test_verify_scope_spawn_failure.py",
+     46
+    ],
+    [
+     "fused-memory/src/fused_memory/backends/mem0_client.py",
+     42
+    ],
+    [
+     "orchestrator/tests/test_verify_plan_integration.py",
+     39
+    ],
+    [
+     "orchestrator/tests/test_eval_bootstrap_smoke.py",
+     17
+    ],
+    [
+     "orchestrator/tests/test_harness_verify_scope_reaper.py",
+     13
+    ],
+    [
+     "orchestrator/tests/test_zcode_dotenv_live.py",
+     1
+    ]
+   ]
+  },
+  "a7_subprocess_keyed": {
+   "refused_entries": 26,
+   "owning_files": 6,
+   "unowned_entries": 0,
+   "unowned_reasons": [],
+   "process_rule_blocks_all": true,
+   "blocked_test_files": 13,
+   "blocked_tests": 3797,
+   "blocked_seconds": 257.4,
+   "owners_by_tests_blocked": [
+    [
+     "orchestrator/tests/_config_default_scan.py",
+     2837
+    ],
+    [
+     "orchestrator/tests/test_verify_plan.py",
+     854
+    ],
+    [
+     "orchestrator/tests/test_verify_plan_task_screen.py",
+     63
+    ],
+    [
+     "fused-memory/src/fused_memory/backends/mem0_client.py",
+     42
+    ],
+    [
+     "orchestrator/tests/test_verify_plan_integration.py",
+     39
+    ],
+    [
+     "orchestrator/tests/test_zcode_dotenv_live.py",
+     1
+    ]
+   ]
+  }
+ },
+ "sampler": {
+  "test_files": 10,
+  "tests": 385,
+  "test_seconds": 12.2,
+  "tests_with_unplaced_file": 0,
+  "today": {
+   "refused_entries": 0,
+   "owning_files": 0,
+   "unowned_entries": 0,
+   "unowned_reasons": [],
+   "process_rule_blocks_all": false,
+   "blocked_test_files": 0,
+   "blocked_tests": 0,
+   "blocked_seconds": 0,
+   "owners_by_tests_blocked": []
+  },
+  "a7": {
+   "refused_entries": 0,
+   "owning_files": 0,
+   "unowned_entries": 0,
+   "unowned_reasons": [],
+   "process_rule_blocks_all": false,
+   "blocked_test_files": 0,
+   "blocked_tests": 0,
+   "blocked_seconds": 0,
+   "owners_by_tests_blocked": []
+  },
+  "a7_subprocess_keyed": {
+   "refused_entries": 0,
+   "owning_files": 0,
+   "unowned_entries": 0,
+   "unowned_reasons": [],
+   "process_rule_blocks_all": false,
+   "blocked_test_files": 0,
+   "blocked_tests": 0,
+   "blocked_seconds": 0,
+   "owners_by_tests_blocked": []
+  }
+ },
+ "scripts": {
+  "test_files": 456,
+  "tests": 17410,
+  "test_seconds": 4760.4,
+  "tests_with_unplaced_file": 0,
+  "today": {
+   "refused_entries": 166,
+   "owning_files": 24,
+   "unowned_entries": 3,
+   "unowned_reasons": [
+    "read /etc/os-release: /etc/os-release lies in outside the repository and the scratch dirs",
+    "read <scratch>/clone: listing of repository directory '.', which is not a tracked directory"
+   ],
+   "process_rule_blocks_all": true,
+   "blocked_test_files": 26,
+   "blocked_tests": 1045,
+   "blocked_seconds": 409.0,
+   "owners_by_tests_blocked": [
+    [
+     "fused-memory/src/fused_memory/backends/mem0_client.py",
+     394
+    ],
+    [
+     "fused-memory/src/fused_memory/backends/sdk_request_timeout.py",
+     394
+    ],
+    [
+     "tests/scripts/test_uv_run_venv_isolation.py",
+     158
+    ],
+    [
+     "scripts/tests/test_load_threshold_calibration.py",
+     107
+    ],
+    [
+     "scripts/tests/test_build_cache_store.py",
+     55
+    ],
+    [
+     "scripts/tests/test_memory_metadata_coverage_census_wrapper.py",
+     46
+    ],
+    [
+     "tests/scripts/test_no_raw_envelope_literal.py",
+     38
+    ],
+    [
+     "tests/scripts/test_cost_class_enforcement.py",
+     35
+    ],
+    [
+     "scripts/tests/test_routing_experiment_arm.py",
+     31
+    ],
+    [
+     "scripts/tests/test_resolve_uv_lib.py",
+     28
+    ],
+    [
+     "tests/scripts/test_merge_marker_search_snippets.py",
+     28
+    ],
+    [
+     "tests/scripts/test_cost_class_arming_coverage.py",
+     23
+    ],
+    [
+     "tests/scripts/test_systemd_restart_backoff.py",
+     17
+    ],
+    [
+     "scripts/tests/test_flag_marker_sweep_wrapper.py",
+     14
+    ],
+    [
+     "scripts/tests/test_flag_marker_check_wrapper.py",
+     13
+    ],
+    [
+     "tests/scripts/test_know_live_installed_unit_parity.py",
+     11
+    ],
+    [
+     "tests/scripts/test_review_report_home_gitignore.py",
+     11
+    ],
+    [
+     "scripts/tests/test_link_heal_sweep_wrapper.py",
+     10
+    ],
+    [
+     "scripts/tests/test_fused_memory_memory_eval_wrapper.py",
+     9
+    ],
+    [
+     "scripts/tests/test_duplicate_audit_wrapper.py",
+     9
+    ],
+    [
+     "tests/scripts/test_dashboard_unit_restart_policy.py",
+     8
+    ],
+    [
+     "tests/scripts/test_pump_web_ui_installed_unit_parity.py",
+     0
+    ],
+    [
+     "tests/scripts/test_dashboard_installed_unit_parity.py",
+     0
+    ],
+    [
+     "tests/scripts/test_fused_memory_installed_unit_parity.py",
+     0
+    ]
+   ]
+  },
+  "a7": {
+   "refused_entries": 17,
+   "owning_files": 7,
+   "unowned_entries": 0,
+   "unowned_reasons": [],
+   "process_rule_blocks_all": true,
+   "blocked_test_files": 13,
+   "blocked_tests": 770,
+   "blocked_seconds": 296.7,
+   "owners_by_tests_blocked": [
+    [
+     "fused-memory/src/fused_memory/backends/mem0_client.py",
+     394
+    ],
+    [
+     "tests/scripts/test_uv_run_venv_isolation.py",
+     158
+    ],
+    [
+     "scripts/tests/test_load_threshold_calibration.py",
+     107
+    ],
+    [
+     "scripts/tests/test_build_cache_store.py",
+     55
+    ],
+    [
+     "tests/scripts/test_merge_marker_search_snippets.py",
+     28
+    ],
+    [
+     "tests/scripts/test_systemd_restart_backoff.py",
+     17
+    ],
+    [
+     "tests/scripts/test_review_report_home_gitignore.py",
+     11
+    ]
+   ]
+  },
+  "a7_subprocess_keyed": {
+   "refused_entries": 10,
+   "owning_files": 3,
+   "unowned_entries": 0,
+   "unowned_reasons": [],
+   "process_rule_blocks_all": true,
+   "blocked_test_files": 9,
+   "blocked_tests": 556,
+   "blocked_seconds": 280.6,
+   "owners_by_tests_blocked": [
+    [
+     "fused-memory/src/fused_memory/backends/mem0_client.py",
+     394
+    ],
+    [
+     "scripts/tests/test_load_threshold_calibration.py",
+     107
+    ],
+    [
+     "scripts/tests/test_build_cache_store.py",
+     55
+    ]
+   ]
+  }
+ },
+ "shared": {
+  "test_files": 241,
+  "tests": 13261,
+  "test_seconds": 301.2,
+  "tests_with_unplaced_file": 0,
+  "today": {
+   "refused_entries": 8,
+   "owning_files": 1,
+   "unowned_entries": 1,
+   "unowned_reasons": [
+    "read <scratch>/clone: listing of repository directory '.', which is not a tracked directory"
+   ],
+   "process_rule_blocks_all": true,
+   "blocked_test_files": 0,
+   "blocked_tests": 0,
+   "blocked_seconds": 0,
+   "owners_by_tests_blocked": [
+    [
+     "shared/tests/test_wildcard_deny_live_inventory.py",
+     0
+    ]
+   ]
+  },
+  "a7": {
+   "refused_entries": 6,
+   "owning_files": 1,
+   "unowned_entries": 0,
+   "unowned_reasons": [],
+   "process_rule_blocks_all": true,
+   "blocked_test_files": 0,
+   "blocked_tests": 0,
+   "blocked_seconds": 0,
+   "owners_by_tests_blocked": [
+    [
+     "shared/tests/test_wildcard_deny_live_inventory.py",
+     0
+    ]
+   ]
+  },
+  "a7_subprocess_keyed": {
+   "refused_entries": 6,
+   "owning_files": 1,
+   "unowned_entries": 0,
+   "unowned_reasons": [],
+   "process_rule_blocks_all": true,
+   "blocked_test_files": 0,
+   "blocked_tests": 0,
+   "blocked_seconds": 0,
+   "owners_by_tests_blocked": [
+    [
+     "shared/tests/test_wildcard_deny_live_inventory.py",
+     0
+    ]
+   ]
+  }
+ },
+ "tests--scripts": {
+  "test_files": 167,
+  "tests": 5284,
+  "test_seconds": 2210.9,
+  "tests_with_unplaced_file": 0,
+  "today": {
+   "refused_entries": 82,
+   "owning_files": 14,
+   "unowned_entries": 1,
+   "unowned_reasons": [
+    "read <scratch>/clone: listing of repository directory '.', which is not a tracked directory"
+   ],
+   "process_rule_blocks_all": true,
+   "blocked_test_files": 167,
+   "blocked_tests": 5284,
+   "blocked_seconds": 2210.9,
+   "owners_by_tests_blocked": [
+    [
+     "orchestrator/src/orchestrator/narrow_gate_config.py",
+     5284
+    ],
+    [
+     "shared/src/shared/vllm_bridge.py",
+     5284
+    ],
+    [
+     "tests/scripts/test_uv_run_venv_isolation.py",
+     158
+    ],
+    [
+     "tests/scripts/test_no_raw_envelope_literal.py",
+     38
+    ],
+    [
+     "tests/scripts/test_cost_class_enforcement.py",
+     35
+    ],
+    [
+     "tests/scripts/test_merge_marker_search_snippets.py",
+     28
+    ],
+    [
+     "tests/scripts/test_cost_class_arming_coverage.py",
+     23
+    ],
+    [
+     "tests/scripts/test_systemd_restart_backoff.py",
+     17
+    ],
+    [
+     "tests/scripts/test_review_report_home_gitignore.py",
+     11
+    ],
+    [
+     "tests/scripts/test_know_live_installed_unit_parity.py",
+     11
+    ],
+    [
+     "tests/scripts/test_dashboard_unit_restart_policy.py",
+     8
+    ],
+    [
+     "tests/scripts/test_fused_memory_installed_unit_parity.py",
+     0
+    ],
+    [
+     "tests/scripts/test_pump_web_ui_installed_unit_parity.py",
+     0
+    ],
+    [
+     "tests/scripts/test_dashboard_installed_unit_parity.py",
+     0
+    ]
+   ]
+  },
+  "a7": {
+   "refused_entries": 7,
+   "owning_files": 4,
+   "unowned_entries": 0,
+   "unowned_reasons": [],
+   "process_rule_blocks_all": true,
+   "blocked_test_files": 4,
+   "blocked_tests": 214,
+   "blocked_seconds": 21.3,
+   "owners_by_tests_blocked": [
+    [
+     "tests/scripts/test_uv_run_venv_isolation.py",
+     158
+    ],
+    [
+     "tests/scripts/test_merge_marker_search_snippets.py",
+     28
+    ],
+    [
+     "tests/scripts/test_systemd_restart_backoff.py",
+     17
+    ],
+    [
+     "tests/scripts/test_review_report_home_gitignore.py",
+     11
+    ]
+   ]
+  },
+  "a7_subprocess_keyed": {
+   "refused_entries": 0,
+   "owning_files": 0,
+   "unowned_entries": 0,
+   "unowned_reasons": [],
+   "process_rule_blocks_all": false,
+   "blocked_test_files": 0,
+   "blocked_tests": 0,
+   "blocked_seconds": 0,
+   "owners_by_tests_blocked": []
+  }
+ },
+ "_unmapped_reasons": [
+  [
+   "unmapped:subprocess (decided by the child trace of A7.4, not by reason text)",
+   "subprocess <R>/orchestrator: subprocess runs in the repository at <R>/orchestrator",
+   4
+  ],
+  [
+   "unmapped:subprocess (decided by the child trace of A7.4, not by reason text)",
+   "subprocess <R>: subprocess runs in the repository at <R>",
+   14
+  ],
+  [
+   "unmapped:the home directory itself (pass-through or file of the user?)",
+   "read ~: ~ lies in outside the repository and the scratch dirs",
+   3
+  ],
+  [
+   "unmapped:uv binary on PATH (toolchain or file of the user?)",
+   "read ~/.local/bin/uv: ~/.local/bin/uv lies in outside the repository and the scratch dirs",
+   4
+  ]
+ ]
+}

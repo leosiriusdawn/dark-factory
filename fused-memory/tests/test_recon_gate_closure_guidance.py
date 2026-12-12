@@ -34,9 +34,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 import yaml
+from reconciliation.stage_builders import build_stage, set_stage_inputs
 
 from fused_memory.config.schema import ReconciliationConfig
-from fused_memory.models.reconciliation import StageId
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.reconciliation.prompts import (
     _GATE_CLOSURE_ARCHIVE_GUIDANCE,
@@ -70,16 +70,15 @@ def _make_consolidator(recon_report_port: int = 8003) -> MemoryConsolidator:
     config = ReconciliationConfig()
     memory_mock = AsyncMock()
     memory_mock.get_episodes = AsyncMock(return_value=[])
-    memory_mock.mem0 = AsyncMock()
-    memory_mock.mem0.get_all = AsyncMock(return_value={'results': []})
+    memory_mock.list_memories = AsyncMock(return_value={'results': []})
     memory_mock.get_status = AsyncMock(return_value={})
 
-    return MemoryConsolidator(
-        StageId.memory_consolidator,
-        memory_mock,
-        AsyncMock(),  # taskmaster
-        AsyncMock(),  # journal
-        config,
+    return build_stage(
+        MemoryConsolidator,
+        memory_service=memory_mock,
+        taskmaster=AsyncMock(),
+        journal=AsyncMock(),
+        config=config,
         scope=ProjectScope(ProjectId('test_project'), ProjectRoot('/tmp/test')),
         recon_report_port=recon_report_port,
     )
@@ -256,7 +255,10 @@ class TestReconStageEscalationServerIdentity:
         cfg = ReconciliationConfig()
 
         # Exactly how harness._start_escalation_server builds it (harness.py:2034).
-        stage._escalation_url = f'http://{cfg.escalation_host}:{cfg.escalation_port}/mcp'
+        set_stage_inputs(
+            stage,
+            escalation_url=f'http://{cfg.escalation_host}:{cfg.escalation_port}/mcp',
+        )
 
         servers = stage._build_mcp_config()['mcpServers']
 

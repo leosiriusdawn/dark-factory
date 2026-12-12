@@ -25,6 +25,7 @@ from dashboard.data.active_tasks import (
     collect_census_snapshots,
     collect_tasks_with_counts,
     shape_terminal_rows,
+    wire_rows,
 )
 from dashboard.data.datum import (
     Datum,
@@ -169,8 +170,15 @@ async def _terminal_window(
     if window.value is None:
         return window
     return replace(
-        window, value=shape_terminal_rows(label, window.value, now=now),
+        window, value=wire_rows(shape_terminal_rows(label, window.value, now=now)),
     )
+
+
+def _with_wire_rows(snapshot: TaskSnapshot) -> TaskSnapshot:
+    """*snapshot* with its rows as served (``active_tasks.wire_rows``); unchanged when it holds none."""
+    if snapshot.rows.value is None:
+        return snapshot
+    return replace(snapshot, rows=replace(snapshot.rows, value=wire_rows(snapshot.rows.value)))
 
 
 async def _terminal_answer(
@@ -242,10 +250,10 @@ async def api_tasks(
     """TASKS_SNAPSHOT per project root (lock state surfaced via the scheduler endpoint — see /api/v2/dashboard/scheduler).
 
     The rows travel only as ``TASKS_SNAPSHOT[p].rows``, a ``Datum`` per root;
-    there is no flat row list on the wire. Each row includes a ``meta_files``
-    field (taskmaster ``metadata.files``) that is retained on the wire for
-    debugging and tooling. No frontend UI reads it directly — lock display
-    routes through D.SCHEDULER.
+    there is no flat row list on the wire. Each row crosses it through
+    ``active_tasks.wire_rows``, so the in-process-only ``meta_files`` (the
+    scheduler's lock set source) is not served — lock display routes through
+    D.SCHEDULER.
 
     **Five distinct failure facts (plus a denominator), deliberately not
     collapsed:**
@@ -408,7 +416,7 @@ async def api_tasks(
     }
     for label, acquired in snapshots.items():
         snapshot = _validated(label, as_served(acquired, served_at), served_at)
-        wire_snapshots[label] = snapshot.to_wire()
+        wire_snapshots[label] = _with_wire_rows(snapshot).to_wire()
         # SnapshotHealth.OK routes nowhere, which is the whole point: a healthy
         # root is named in no banner list.
         banner = banners.get(classify(snapshot))

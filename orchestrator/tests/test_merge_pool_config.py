@@ -69,6 +69,13 @@ class TestInProjectYaml:
 
         assert 'merge_pool.bounce_capp' in [uk.path for uk in census_config_keys(path).unknown]
 
+    def test_the_operational_yaml_gives_the_pool_a_whole_hour_promotion_period(self) -> None:
+        pool = load_config(Path(__file__).resolve().parents[2] / 'dark-factory-orchestrator.yaml').merge_pool
+
+        assert pool.promote_after_secs is not None
+        assert pool.promote_after_secs > 0
+        assert pool.promote_after_secs % 3600 == 0
+
 
 class TestHotReload:
 

@@ -27,7 +27,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from typing import TYPE_CHECKING, Any, Protocol, TypeGuard
+from typing import Any, Protocol, TypeGuard
 
 from shared.uuid_prefix import find_prefix_tokens
 from shared.uuid_prefix_guard import (
@@ -43,9 +43,6 @@ from fused_memory.backends.mem0_client import is_missing_collection_error
 from fused_memory.models.scope import Scope
 from fused_memory.utils.mem0_content_keys import mem0_payload_text
 from fused_memory.utils.validation import is_full_uuid
-
-if TYPE_CHECKING:
-    from fused_memory.services.memory_service import MemoryService
 
 logger = logging.getLogger(__name__)
 
@@ -134,17 +131,6 @@ class IdResolver:
         self._tombstones = tombstones
         self._collection_prefix = collection_prefix
         self._read_timeout = read_timeout_seconds
-
-    @classmethod
-    def for_memory_service(cls, memory_service: MemoryService) -> IdResolver:
-        """Wire a resolver to a service's stores. Reads attributes only; no I/O."""
-        return cls(
-            mem0=memory_service.mem0,
-            graphiti=memory_service.graphiti,
-            tombstones=memory_service.find_mem0_deletion_tombstones,
-            collection_prefix=memory_service.config.mem0.collection_prefix,
-            read_timeout_seconds=memory_service.config.queue.backend_read_timeout_seconds,
-        )
 
     async def resolve_prefix(self, project_id: str, prefix: str) -> Resolution:
         """Classify *prefix* against every id in *project_id*, Mem0 first, then Graphiti.

@@ -41,6 +41,8 @@ _T = TypeVar('_T')
 _OUTER_GUARD_S = 5.0
 _READ_S = 0.05
 _WRITE_S = 0.08
+_SERVER_TIMEOUT_MS = 5000
+"""An arbitrary server TIMEOUT whose forwarding is checked; no read here waits on it."""
 
 _PAGE_TEMPLATE = 'MATCH (n:Entity) RETURN n.uuid ORDER BY n.uuid SKIP {skip} LIMIT {limit}'
 _CENSUS = 'MATCH (n:Entity) RETURN count(*)'
@@ -106,6 +108,22 @@ class TestBudgetedGraphForwardsTheRawCallShape:
 
         with pytest.raises(RuntimeError, match='^boom$'):
             await getattr(_budgeted(raw), method)('C', op='x')
+
+    @pytest.mark.asyncio
+    async def test_a_server_timeout_reaches_the_raw_read_as_its_timeout(self):
+        raw = MagicMock()
+        raw.ro_query = AsyncMock()
+
+        await _budgeted(raw).ro_query('C', {'k': 1}, op='x', server_timeout_ms=_SERVER_TIMEOUT_MS)
+
+        raw.ro_query.assert_awaited_once_with('C', {'k': 1}, timeout=_SERVER_TIMEOUT_MS)
+
+    @pytest.mark.asyncio
+    async def test_a_server_timeout_read_is_still_client_budgeted(self):
+        with pytest.raises(TimeoutError) as raised:
+            await _guarded(_budgeted(HangingRawGraph()).ro_query('C', {'k': 1}, op='x', server_timeout_ms=_SERVER_TIMEOUT_MS))
+
+        assert str(raised.value) == f'Graphiti x timed out after {_READ_S}s'
 
     @pytest.mark.asyncio
     async def test_ro_query_compact_issues_the_compact_read_command_verbatim(self):
@@ -242,6 +260,47 @@ class TestPagedRoQuery:
         assert read.incomplete_kind == expected_kind
 
 
+class TestPagedRoQueryServerTimeout:
+    @pytest.mark.asyncio
+    async def test_the_census_and_every_page_carry_the_server_timeout(self, make_graph_mock):
+        raw = make_graph_mock([[f'u{i}'] for i in range(7)])
+
+        await paged_ro_query(
+            _budgeted(raw), _PAGE_TEMPLATE, _CENSUS, op='enum', page_size=3,
+            server_timeout_ms=_SERVER_TIMEOUT_MS,
+        )
+
+        calls = raw.ro_query.await_args_list
+        assert len(calls) >= 3
+        assert any('count(' in call.args[0] for call in calls)
+        assert all(call.kwargs == {'timeout': _SERVER_TIMEOUT_MS} for call in calls)
+
+    @pytest.mark.asyncio
+    async def test_without_it_no_timeout_reaches_the_raw_graph(self, make_graph_mock):
+        raw = make_graph_mock([[f'u{i}'] for i in range(7)])
+
+        await paged_ro_query(_budgeted(raw), _PAGE_TEMPLATE, _CENSUS, op='enum', page_size=3)
+
+        calls = raw.ro_query.await_args_list
+        assert len(calls) >= 3
+        assert all(call.kwargs == {} for call in calls)
+
+    @pytest.mark.asyncio
+    async def test_the_read_is_the_same_with_or_without_it(self, make_graph_mock):
+        rows = [[f'u{i}'] for i in range(7)]
+
+        timed = await paged_ro_query(
+            _budgeted(make_graph_mock(rows)), _PAGE_TEMPLATE, _CENSUS, op='enum', page_size=3,
+            server_timeout_ms=_SERVER_TIMEOUT_MS,
+        )
+        untimed = await paged_ro_query(
+            _budgeted(make_graph_mock(rows)), _PAGE_TEMPLATE, _CENSUS, op='enum', page_size=3,
+        )
+
+        assert timed == untimed
+        assert (timed.rows, timed.complete, timed.expected_rows) == (rows, True, 7)
+
+
 class TestOpBoundReader:
     @pytest.mark.asyncio
     async def test_it_reads_through_the_handle_under_its_op(self):
@@ -250,7 +309,7 @@ class TestOpBoundReader:
 
         result = await OpBoundReader(handle, op='x').ro_query('C', {'k': 1})
 
-        handle.ro_query.assert_awaited_once_with('C', {'k': 1}, op='x')
+        handle.ro_query.assert_awaited_once_with('C', {'k': 1}, op='x', server_timeout_ms=None)
         assert result is handle.ro_query.return_value
 
     @pytest.mark.asyncio
@@ -291,8 +350,8 @@ _UNPAGED_CYPHER_METHODS = [
                  'redirect_node_edges', _WRITE_S, id='redirect_node_edges'),
     pytest.param(lambda b: b.redirect_node_mentions('old', 'new', group_id='g'),
                  'redirect_node_mentions', _READ_S, id='redirect_node_mentions'),
-    pytest.param(lambda b: b.delete_entity_node('n', group_id='g'),
-                 'delete_entity_node', _READ_S, id='delete_entity_node'),
+    pytest.param(lambda b: b._detach_delete_entity_node('n', group_id='g'),
+                 '_detach_delete_entity_node', _READ_S, id='_detach_delete_entity_node'),
     pytest.param(lambda b: b.get_node_text('n', group_id='g'),
                  'get_node_text', _READ_S, id='get_node_text'),
     pytest.param(lambda b: b.get_node_names_by_uuids(['n'], group_id='g'),
@@ -314,13 +373,15 @@ _UNPAGED_CYPHER_METHODS = [
                  'update_node_name', _WRITE_S, id='update_node_name'),
     pytest.param(lambda b: b.get_edge_text('e', group_id='g'),
                  'get_edge_text', _READ_S, id='get_edge_text'),
+    pytest.param(lambda b: b.get_edge_detail('e', group_id='g'),
+                 'get_edge_detail', _READ_S, id='get_edge_detail'),
     pytest.param(lambda b: b.get_edges_by_uuids(['e'], group_id='g'),
                  'get_edges_by_uuids', _READ_S, id='get_edges_by_uuids'),
     pytest.param(lambda b: b.get_edge_invalid_at('e', group_id='g'),
                  'get_edge_invalid_at', _READ_S, id='get_edge_invalid_at'),
-    pytest.param(lambda b: b.update_node_embedding('n', [0.5], group_id='g'),
+    pytest.param(lambda b: b.update_node_embedding('n', [0.5] * b.config.embedder.dimensions, group_id='g'),
                  'update_node_embedding', _WRITE_S, id='update_node_embedding'),
-    pytest.param(lambda b: b.update_edge_embedding('e', [0.5], group_id='g'),
+    pytest.param(lambda b: b.update_edge_embedding('e', [0.5] * b.config.embedder.dimensions, group_id='g'),
                  'update_edge_embedding', _WRITE_S, id='update_edge_embedding'),
     pytest.param(lambda b: b.list_indices(group_id='g'), 'list_indices', _READ_S,
                  id='list_indices'),

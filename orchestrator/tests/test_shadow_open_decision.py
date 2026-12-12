@@ -232,6 +232,54 @@ class TestGatePrecedence:
         assert decide_open(_open_inputs(spent_usd=49.99)).open is True
 
 
+def _consequence_sampled_out_task() -> str:
+    """A task whose consequence-shape point lies above 0.5 at seed 0."""
+    return next(
+        str(task)
+        for task in range(1000)
+        if sample_point(
+            str(task), 'glm-5.3-endpoint', ShadowShape.ARCHITECT_CONSEQUENCE, _STRATUM, 0,
+        ) >= 0.5
+    )
+
+
+def _consequence_inputs(**overrides) -> OpenInputs:
+    return _open_inputs(**{
+        'task_id': _consequence_sampled_out_task(),
+        'shape': ShadowShape.ARCHITECT_CONSEQUENCE,
+        'enabled_shapes': frozenset({ShadowShape.ARCHITECT_CONSEQUENCE}),
+        'sample_rate': 0.5,
+        **overrides,
+    })
+
+
+# Every gate but sampling, each failed alone, as a consequence leg-2 cell meets it.
+_CHILD_GATE_FAILURES = [
+    (reason, failure) for reason, failure in _GATE_FAILURES
+    if reason is not _R.SAMPLED_OUT and 'shape' not in failure
+]
+
+
+class TestConsequenceLegInheritsSampling:
+    def test_a_parentless_cell_outside_the_rate_is_sampled_out(self):
+        assert decide_open(_consequence_inputs()).reason is _R.SAMPLED_OUT
+
+    def test_a_child_cell_was_sampled_with_its_parent(self):
+        decision = decide_open(_consequence_inputs(parent_cell_id='leg-one'))
+
+        assert decision == OpenDecision(open=True, reason=None, host=HostVerdict.CLEAR)
+
+    @pytest.mark.parametrize(
+        'reason,failure',
+        _CHILD_GATE_FAILURES,
+        ids=[f'{reason.value}-{i}' for i, (reason, _) in enumerate(_CHILD_GATE_FAILURES)],
+    )
+    def test_every_other_gate_still_refuses_a_child_cell(self, reason, failure):
+        decision = decide_open(_consequence_inputs(parent_cell_id='leg-one', **failure))
+
+        assert decision.reason is reason
+
+
 class TestShapeTriggers:
     def test_architect_is_enabled_by_the_consequence_shape_alone(self):
         decision = decide_open(

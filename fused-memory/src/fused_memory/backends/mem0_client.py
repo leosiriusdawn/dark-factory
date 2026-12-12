@@ -17,6 +17,9 @@ from fused_memory.backends.timeout_budget import await_within, socket_timeout_ou
 from fused_memory.config.env_precedence import warn_if_ambient_base_url_is_overridden
 from fused_memory.config.request_attempts import RequestAttemptsConfig
 from fused_memory.config.schema import FusedMemoryConfig
+from fused_memory.embedder.width import ContainerFamily
+from fused_memory.embedder.width_guard import Access, EmbedderWidthGuard
+from fused_memory.embedder.width_probes import WidthProbeResult, probe_collection_width
 from fused_memory.models.scope import Scope
 from fused_memory.utils.mem0_content_keys import MEM0_TEXT_KEY, mem0_payload_text
 from fused_memory.utils.toolcall_xml_leak import PREFILTER_NEEDLES, find_toolcall_xml_leak
@@ -269,7 +272,7 @@ class Mem0Backend:
     ATTRIBUTABILITY.  Every one of those timeouts NAMES itself — the operation
     and the budget it blew.  ``asyncio.wait_for``'s own ``TimeoutError``
     stringifies EMPTY, so a bare one reaches an operator's log, and
-    ``MemoryService._store_failure_diagnostics['error']``, as no text at all.
+    ``services/store_records.py::store_failure_diagnostics['error']``, as no text at all.
     Propagating a fault while discarding the one detail that attributes it is
     only half a fix, so both halves are enforced in one place: every timed
     call on this class goes through :meth:`_timed_read` / :meth:`_timed_write`
@@ -292,8 +295,9 @@ class Mem0Backend:
     that is tolerated drift, not licence to add more.
     """
 
-    def __init__(self, config: FusedMemoryConfig):
+    def __init__(self, config: FusedMemoryConfig, *, width_guard: EmbedderWidthGuard | None = None):
         self.config = config
+        self._width_guard = EmbedderWidthGuard.for_config(config) if width_guard is None else width_guard
         self._instances: dict[str, AsyncMemory] = {}
         self._instance_creations: dict[str, asyncio.Task[AsyncMemory]] = {}
         self._read_timeout: float = config.queue.backend_read_timeout_seconds
@@ -469,6 +473,19 @@ class Mem0Backend:
             awaitable, store='Mem0', op=op, budget_s=self._write_timeout,
         )
 
+    async def _require_width(self, scope: Scope, access: Access) -> None:
+        """Pass the embedder width guard (``embedder/width_guard.py``) for *scope*'s collection, probing over this backend's async client."""
+        collection_name = scope.mem0_collection_name(self.config.mem0.collection_prefix)
+
+        async def probe() -> WidthProbeResult:
+            client = await self._get_async_qdrant()
+            return await self._timed_read(
+                probe_collection_width(client, collection_name, width=self._width_guard.configured_width),
+                'embedder_width_probe',
+            )
+
+        await self._width_guard.require(ContainerFamily.QDRANT_MEM0, collection_name, access, probe)
+
     async def _timed_collection_read(
         self, awaitable: Awaitable[_T], op: str, collection_name: str, *, if_absent: _T,
     ) -> _T:
@@ -508,6 +525,7 @@ class Mem0Backend:
         (normative/procedural/behavioral text) and returns
         ``{'results': []}`` with no error.
         """
+        await self._require_width(scope, Access.WRITE)
         instance = await self._get_instance(scope)
         return await self._timed_write(
             instance.add(
@@ -549,6 +567,7 @@ class Mem0Backend:
         MUST NEVER pass ``infer=True`` — doing so would reintroduce the
         similarity-based dedup this method exists to be exempt from.
         """
+        await self._require_width(scope, Access.WRITE)
         instance = await self._get_instance(scope)
         return await self._timed_write(
             instance.add(
@@ -588,12 +607,13 @@ class Mem0Backend:
         Raises:
             TimeoutError: Per the class-wide timeout posture.  The consequence
                 specific to THIS read: it used to return ``{}``, which
-                ``MemoryService._search_mem0`` turned into ``[]`` without ever
+                ``services/memory_reads.py::MemoryReads._search_mem0`` turned into ``[]`` without ever
                 raising, so ``MemoryService.search``'s per-task
                 ``except Exception`` never ran and the ``search`` MCP response
                 was a bare ``{'results': []}`` — byte-identical to a genuinely
                 empty store.
         """
+        await self._require_width(scope, Access.SEARCH)
         instance = await self._get_instance(scope)
         # Build Qdrant payload filter for category scoping.
         # Pushing the filter down here ensures top-N is computed within the
@@ -692,6 +712,7 @@ class Mem0Backend:
         callers must pass the point's full existing metadata payload back
         as ``metadata=``.
         """
+        await self._require_width(scope, Access.WRITE)
         instance = await self._get_instance(scope)
         return await self._timed_write(
             instance.update(memory_id, data, metadata=metadata),
@@ -1758,6 +1779,7 @@ class Mem0Backend:
 
         if not memory_ids:
             return {}
+        await self._require_width(scope, Access.SEARCH)
         instance = await self._get_instance(scope)
         vector = await self._timed_read(
             asyncio.to_thread(instance.embedding_model.embed, query, 'search'),
@@ -1779,6 +1801,46 @@ class Mem0Backend:
             if_absent=qmodels.QueryResponse(points=[]),
         )
         return {str(point.id): float(point.score) for point in response.points}
+
+    async def nearest_points(
+        self,
+        scope: Scope,
+        vector: Sequence[float],
+        *,
+        limit: int,
+        score_threshold: float | None = None,
+        category: str | None = None,
+    ) -> list[tuple[str, float]]:
+        """The *limit* points nearest *vector* in *scope*'s collection, as ``(id, score)``.
+
+        The public ANN read for operator scripts, which never reach the Qdrant
+        client themselves. *category*, when given, keeps the neighbours to
+        records carrying that payload category; *score_threshold* drops
+        points scoring below it. Best match first, as Qdrant ranks them. An
+        unprovisioned collection reads as no neighbours.
+        """
+        from qdrant_client.http import models as qmodels
+
+        await self._require_width(scope, Access.SEARCH)
+        query_filter = None if category is None else qmodels.Filter(must=[
+            qmodels.FieldCondition(key='category', match=qmodels.MatchValue(value=category)),
+        ])
+        collection_name = scope.mem0_collection_name(self.config.mem0.collection_prefix)
+        client = await self._get_async_qdrant()
+        response = await self._timed_collection_read(
+            client.query_points(
+                collection_name=collection_name,
+                query=list(vector),
+                limit=limit,
+                score_threshold=score_threshold,
+                query_filter=query_filter,
+                with_payload=False,
+            ),
+            'nearest_points',
+            collection_name,
+            if_absent=qmodels.QueryResponse(points=[]),
+        )
+        return [(str(point.id), float(point.score)) for point in response.points]
 
     async def close(self) -> None:
         """Drop the cached AsyncMemory instances and release the two Qdrant clients this backend owns.

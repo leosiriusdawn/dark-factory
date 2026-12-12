@@ -9,9 +9,16 @@ from escalation.models import Escalation
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.grant_edits import (
+    CLOSE_UNCHANGED_TOOL,
+    GrantClosure,
+    GrantClosureRefused,
+    ScopeGrants,
     UnmadeGrantEdit,
     append_grant_steps,
+    close_grant_step,
+    grant_closure,
     granted_files,
+    scope_grants,
     unmade_grant_edits,
 )
 
@@ -131,7 +138,13 @@ class TestUnmadeGrantEditStep:
             'files': ['lib.py', 'tests/test_lib.py'],
             'escalation_id': 'esc-42-4',
         }
-        for fragment in ('lib.py', 'tests/test_lib.py', 'esc-42-4', 'Add the history leg assertion to lib.py.'):
+        for fragment in (
+            'lib.py',
+            'tests/test_lib.py',
+            'esc-42-4',
+            'Add the history leg assertion to lib.py.',
+            CLOSE_UNCHANGED_TOOL,
+        ):
             assert fragment in step['description']
 
 
@@ -180,3 +193,182 @@ class TestAppendGrantSteps:
 
         assert append_grant_steps(artifacts, [edit]) == ()
         assert not artifacts.artifact_path('plan.json').exists()
+
+
+_GRANT = UnmadeGrantEdit(escalation_id='esc-42-4', files=('lib.py',), resolution='r')
+
+
+def _closure_plan(*, grant: UnmadeGrantEdit = _GRANT, files: list[str] | None = None) -> dict:
+    return {
+        'files': ['a.py', 'b.py', 'lib.py'] if files is None else files,
+        'prerequisites': [],
+        'steps': [
+            {'id': 'step-15', 'type': 'impl', 'description': 'census', 'status': 'done', 'commit': 'c15'},
+            {'id': 'step-16', 'type': 'impl', 'description': 'later', 'status': 'pending', 'commit': None},
+            grant.as_step(),
+        ],
+    }
+
+
+def _refusal(plan: dict, **overrides: str) -> str:
+    arguments = {'step_id': 'grant-esc-42-4', 'confirmed_by_step': 'step-15', 'reason': 'census found no change'}
+    arguments.update(overrides)
+    try:
+        grant_closure(plan, **arguments)
+    except GrantClosureRefused as refused:
+        return str(refused)
+    raise AssertionError(f'grant_closure accepted {arguments}')
+
+
+class TestGrantClosure:
+    def test_closes_a_pending_grant_step_at_the_confirming_steps_commit(self) -> None:
+        closure = grant_closure(
+            _closure_plan(), step_id='grant-esc-42-4', confirmed_by_step='step-15', reason='census found no change'
+        )
+
+        assert closure == GrantClosure(
+            step_id='grant-esc-42-4', confirmed_by_step='step-15', commit='c15', files=('lib.py',)
+        )
+
+    def test_drops_only_grant_files_the_plan_still_declares_in_grant_order(self) -> None:
+        grant = UnmadeGrantEdit(escalation_id='esc-42-4', files=('lib.py', 'gone.py', 'a.py'), resolution='r')
+
+        closure = grant_closure(
+            _closure_plan(grant=grant), step_id='grant-esc-42-4', confirmed_by_step='step-15', reason='why'
+        )
+
+        assert closure.files == ('lib.py', 'a.py')
+
+    def test_a_grant_whose_files_are_all_already_undeclared_still_closes(self) -> None:
+        closure = grant_closure(
+            _closure_plan(files=['a.py', 'b.py']), step_id='grant-esc-42-4', confirmed_by_step='step-15', reason='why'
+        )
+
+        assert closure.files == ()
+
+    def test_a_done_prerequisite_may_confirm(self) -> None:
+        plan = _closure_plan()
+        plan['prerequisites'] = [{'id': 'pre-1', 'description': 'census', 'status': 'done', 'commit': 'p1'}]
+
+        closure = grant_closure(plan, step_id='grant-esc-42-4', confirmed_by_step='pre-1', reason='why')
+
+        assert closure.commit == 'p1'
+
+    def test_a_blank_reason_is_refused(self) -> None:
+        assert 'reason' in _refusal(_closure_plan(), reason='   ')
+
+    def test_closing_marks_only_the_grant_step_done_at_the_closure_commit(self) -> None:
+        plan = _closure_plan()
+        closure = grant_closure(plan, step_id='grant-esc-42-4', confirmed_by_step='step-15', reason='why')
+
+        close_grant_step(plan, closure)
+
+        assert [(step['id'], step['status'], step['commit']) for step in plan['steps']] == [
+            ('step-15', 'done', 'c15'),
+            ('step-16', 'pending', None),
+            ('grant-esc-42-4', 'done', 'c15'),
+        ]
+
+    def test_an_unknown_step_is_refused(self) -> None:
+        assert 'grant-esc-42-9' in _refusal(_closure_plan(), step_id='grant-esc-42-9')
+
+    def test_a_step_that_is_not_a_grant_step_is_refused(self) -> None:
+        message = _refusal(_closure_plan(), step_id='step-16')
+
+        assert 'step-16' in message
+        assert 'grant step' in message
+
+    def test_a_grant_prefixed_step_without_an_escalation_is_refused(self) -> None:
+        plan = _closure_plan()
+        plan['steps'].append({'id': 'grant-handmade', 'type': 'impl', 'status': 'pending', 'commit': None})
+
+        message = _refusal(plan, step_id='grant-handmade')
+
+        assert 'grant-handmade' in message
+        assert 'grant step' in message
+
+    def test_a_grant_step_already_done_is_refused(self) -> None:
+        plan = _closure_plan()
+        plan['steps'][-1].update(status='done', commit='c99')
+
+        message = _refusal(plan)
+
+        assert 'grant-esc-42-4' in message
+        assert 'pending' in message
+
+    def test_an_unknown_confirming_step_is_refused(self) -> None:
+        assert 'step-99' in _refusal(_closure_plan(), confirmed_by_step='step-99')
+
+    def test_a_pending_confirming_step_is_refused(self) -> None:
+        message = _refusal(_closure_plan(), confirmed_by_step='step-16')
+
+        assert 'step-16' in message
+        assert 'done' in message
+
+    def test_a_confirming_step_without_a_commit_is_refused(self) -> None:
+        plan = _closure_plan()
+        plan['steps'][0]['commit'] = None
+
+        message = _refusal(plan)
+
+        assert 'step-15' in message
+        assert 'commit' in message
+
+    def test_a_grant_step_cannot_confirm_a_grant_step(self) -> None:
+        plan = _closure_plan()
+        other = UnmadeGrantEdit(escalation_id='esc-42-2', files=('b.py',), resolution='r').as_step()
+        other.update(status='done', commit='c2')
+        plan['steps'].append(other)
+
+        message = _refusal(plan, confirmed_by_step='grant-esc-42-2')
+
+        assert 'grant-esc-42-2' in message
+        assert 'grant step' in message
+
+
+class TestScopeGrants:
+    def test_granted_is_the_ordered_union_over_resolved_records_only(self) -> None:
+        records = [
+            _record(1, granted=['b.py', 'a.py']),
+            _record(2, granted=['p.py'], status='pending', resolution=None, resolved_at=None),
+            _record(3, granted=['a.py', 'c.py']),
+        ]
+
+        grants = scope_grants(records, resolving=frozenset())
+
+        assert grants.granted == ('b.py', 'a.py', 'c.py')
+        assert grants.regranted == ()
+
+    def test_regranted_is_the_union_over_the_resolving_records(self) -> None:
+        records = [_record(1, granted=['b.py']), _record(2, granted=['c.py', 'd.py']), _record(3, granted=['d.py'])]
+
+        assert scope_grants(records, resolving={'esc-42-2', 'esc-42-3'}).regranted == ('c.py', 'd.py')
+
+    def test_a_pending_resolving_record_regrants_nothing(self) -> None:
+        records = [_record(1, granted=['b.py'], status='pending', resolution=None, resolved_at=None)]
+
+        assert scope_grants(records, resolving={'esc-42-1'}) == ScopeGrants(granted=(), regranted=())
+
+    def test_to_fold_skips_declared_and_historically_dropped_paths_but_folds_a_regrant(self) -> None:
+        plan = {
+            'files': ['a.py'],
+            'dropped_files': [{'path': 'b.py', 'reason': 'no change'}, {'path': 'd.py', 'reason': 'no change'}],
+        }
+        records = [_record(1, granted=['a.py', 'b.py', 'c.py']), _record(2, granted=['d.py'])]
+
+        assert scope_grants(records, resolving={'esc-42-2'}).to_fold(plan) == ['c.py', 'd.py']
+
+    def test_a_plan_without_drops_folds_every_undeclared_grant(self) -> None:
+        grants = ScopeGrants(granted=('b.py', 'a.py'), regranted=())
+
+        assert grants.to_fold({'files': ['a.py']}) == ['b.py']
+
+    def test_malformed_drop_records_are_ignored(self) -> None:
+        plan = {'files': [], 'dropped_files': ['b.py', {'reason': 'pathless'}, {'path': 7}, {'path': 'c.py'}]}
+
+        assert ScopeGrants(granted=('b.py', 'c.py'), regranted=()).to_fold(plan) == ['b.py']
+
+    def test_a_non_list_dropped_files_is_ignored(self) -> None:
+        grants = ScopeGrants(granted=('b.py',), regranted=())
+
+        assert grants.to_fold({'files': [], 'dropped_files': 'b.py'}) == ['b.py']

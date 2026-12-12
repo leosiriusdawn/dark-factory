@@ -42,6 +42,7 @@ from _merge_lane_fakes import (
     FakeVerifier,
     fails,
     hangs_until,
+    healthy_verify_clock,
     lane_scene_config,
     main_health_probe_spawned,
     raises,
@@ -649,7 +650,7 @@ class TestRunInflightVerifyHappyPath:
 
 
 # ---------------------------------------------------------------------------
-# step-7 RED: _run_inflight_verify abort-poll (abandon + operator halt)
+# _run_inflight_verify abort-poll (abandon + operator halt)
 # ---------------------------------------------------------------------------
 
 
@@ -657,7 +658,8 @@ class TestRunInflightVerifyHappyPath:
 class TestRunInflightVerifyAbortPoll:
     """_run_inflight_verify abort-poll: abandon → DROPPED, halt → REQUEUED.
 
-    RED until step-8 GREEN ports the abort-poll loop into _run_inflight_verify.
+    The gated runner is never released, so a run whose poll loop misses the
+    abandon or the halt fails at the wait bound instead of hanging.
     """
 
     async def _make_merged_item(
@@ -703,12 +705,7 @@ class TestRunInflightVerifyAbortPoll:
         self, git_ops: GitOps, config: OrchestratorConfig,
     ) -> None:
         """Sole-waiter abandon mid-verify → inner task cancelled, merge_wt cleaned,
-        returns status=DROPPED.
-
-        RED (step-6): current code has no poll loop — verify runs to completion
-        when gate is released, result.status is None.
-        GREEN (step-8): poll loop detects abandon before gate released → DROPPED.
-        """
+        returns status=DROPPED."""
         from orchestrator.verify_runner import HostLease
 
         gate_release = asyncio.Event()
@@ -734,17 +731,12 @@ class TestRunInflightVerifyAbortPoll:
         # Trigger sole-waiter abandon
         req.result.cancel()
 
-        # Give poll loop a chance to fire (step-6: will not detect — no loop)
-        await asyncio.sleep(worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS * 2)
+        # The gate is never released: the run returns only if the poll loop
+        # aborts the gated verify, and a run that never notices the abandon
+        # fails at the bound instead of hanging.
+        result = await wait_responsive(verify_future, label='the abandoned verify is aborted')
 
-        # Release gate so RED case doesn't hang
-        gate_release.set()
-
-        result = await verify_future
-
-        # GREEN: poll loop detected abandon before gate → DROPPED
-        # RED: verify ran to completion (gate released) → status=None
-        assert result.status == 'DROPPED'  # RED: fails (None != 'DROPPED')
+        assert result.status == 'DROPPED'
 
     async def test_abandon_mid_verify_cleans_merge_wt(
         self, git_ops: GitOps, config: OrchestratorConfig,
@@ -769,23 +761,15 @@ class TestRunInflightVerifyAbortPoll:
         verify_future = asyncio.ensure_future(worker.verify_dispatch.run_inflight_verify(item, lease))
         await asyncio.wait_for(gate_entered.wait(), timeout=GATE_ENTRY_TIMEOUT)
         req.result.cancel()
-        await asyncio.sleep(worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS * 2)
-        gate_release.set()
+        result = await wait_responsive(verify_future, label='the abandoned verify is aborted')
 
-        result = await verify_future
-
-        # GREEN: wt cleaned by abort handler → result.merge_wt is None
-        # RED: verify ran normally → result.merge_wt is not None
-        assert result.merge_wt is None  # RED: fails (merge_wt is not None)
+        # The abort handler cleaned the worktree.
+        assert result.merge_wt is None
 
     async def test_operator_halt_mid_verify_returns_requeued(
         self, git_ops: GitOps, config: OrchestratorConfig,
     ) -> None:
-        """Operator halt mid-verify → inner task cancelled, req re-queued, status=REQUEUED.
-
-        RED (step-6): current code has no poll loop — verify completes normally.
-        GREEN (step-8): poll loop detects halt, requeues req, returns REQUEUED.
-        """
+        """Operator halt mid-verify → inner task cancelled, req re-queued, status=REQUEUED."""
         from orchestrator.verify_runner import HostLease
 
         gate_release = asyncio.Event()
@@ -807,15 +791,11 @@ class TestRunInflightVerifyAbortPoll:
 
         worker.operator_halt('test: halt mid-verify')
 
-        await asyncio.sleep(worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS * 2)
-        # Release gate so RED case doesn't hang
-        gate_release.set()
+        # The gate is never released: the run returns only if the poll loop
+        # aborts the gated verify on the halt.
+        result = await wait_responsive(verify_future, label='the halted verify is aborted')
 
-        result = await verify_future
-
-        # GREEN: poll loop detected halt → REQUEUED
-        # RED: verify ran to completion → status=None
-        assert result.status == 'REQUEUED'  # RED: fails (None != 'REQUEUED')
+        assert result.status == 'REQUEUED'
 
     async def test_operator_halt_requeues_request_on_queue(
         self, git_ops: GitOps, config: OrchestratorConfig,
@@ -841,14 +821,10 @@ class TestRunInflightVerifyAbortPoll:
         await asyncio.wait_for(gate_entered.wait(), timeout=GATE_ENTRY_TIMEOUT)
 
         worker.operator_halt('test: halt mid-verify')
-        await asyncio.sleep(worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS * 2)
-        gate_release.set()
+        await wait_responsive(verify_future, label='the halted verify is aborted')
 
-        await verify_future
-
-        # GREEN: req put_nowait onto _queue (which is worker._queue == q)
-        # RED: _queue is empty
-        assert not q.empty(), 'req should be back on _queue after halt'  # RED: fails
+        # The abort put req back on the worker's queue, which is q.
+        assert not q.empty(), 'req should be back on _queue after halt'
 
 
 # ---------------------------------------------------------------------------
@@ -3460,6 +3436,10 @@ class TestRunInflightVerifyRemoteCancelOnAbort:
 
     RED (step-1 / step-3) until the fix inserts cancel_verify() before
     verify_task.cancel() in both abort branches.
+
+    The scenes run on ``healthy_verify_clock()``, so the progress watch's seed
+    and probes answer in-loop instead of by a host-speed-dependent ``/proc``
+    scan and worktree walk.
     """
 
     async def _make_merged_item(
@@ -3523,7 +3503,7 @@ class TestRunInflightVerifyRemoteCancelOnAbort:
             git_ops, config, 'rca-abandon-a', 'rca_a.py', 'x=1\n',
         )
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        worker = SpeculativeMergeWorker(git_ops, q)
+        worker = SpeculativeMergeWorker(git_ops, q, clock=healthy_verify_clock())
         worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
         worker._register_owned_merge_worktree(item.merge_wt)
 
@@ -3584,7 +3564,7 @@ class TestRunInflightVerifyRemoteCancelOnAbort:
             git_ops, config, 'rca-halt-a', 'rca_halt_a.py', 'h=1\n',
         )
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        worker = SpeculativeMergeWorker(git_ops, q)
+        worker = SpeculativeMergeWorker(git_ops, q, clock=healthy_verify_clock())
         worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
         worker._register_owned_merge_worktree(item.merge_wt)
 
@@ -3657,7 +3637,9 @@ class TestRunInflightVerifyRemoteCancelOnAbort:
             git_ops, config, 'rca-local-a', 'rca_local_a.py', 'l=1\n',
         )
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        worker = SpeculativeMergeWorker(git_ops, q, verifier=verifier)
+        worker = SpeculativeMergeWorker(
+            git_ops, q, verifier=verifier, clock=healthy_verify_clock(),
+        )
         worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
         worker._register_owned_merge_worktree(item.merge_wt)
 

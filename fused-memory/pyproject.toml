@@ -45,6 +45,11 @@ markers = [
 ]
 pythonpath = ["src", "../orchestrator/src"]
 asyncio_mode = "strict"
+filterwarnings = [
+    # Rationale and the two emission paths: orchestrator/pyproject.toml's filterwarnings block.
+    "error:coroutine .* was never awaited:RuntimeWarning",
+    "error:Exception ignored.*coroutine object:pytest.PytestUnraisableExceptionWarning",
+]
 # --max-worker-restart=0 (task 5114) stays under signal, as in
 # orchestrator/pyproject.toml, for the worker deaths a timeout no longer causes.
 # The reason, the recorded set that pins it (RESTART_DISABLED_CONFIGS), and an
@@ -100,6 +105,10 @@ line-length = 100
 [tool.ruff.lint]
 select = ["E", "F", "UP", "B", "SIM", "I"]
 ignore = ["E501"]
+
+# Held by tests/scripts/test_member_ruff_first_party_isort.py.
+[tool.ruff.lint.isort]
+known-first-party = ["fused_memory"]
 
 # NOT an enforced gate — style config only: it shapes an ad-hoc or editor-on-save
 # `ruff format` into a repo-consistent single-quoted diff. Do not delete as unused,

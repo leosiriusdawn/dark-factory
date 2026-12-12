@@ -163,11 +163,12 @@ STATUS_NON_TERMINAL = "non_terminal"
 # ``_lock_echoes_guess`` — and the whole never_reconciled class — treats a
 # stamped record's ``metadata.files`` as the tagger's guess. For a large
 # sub-population that is FALSE.
-# ``orchestrator/src/orchestrator/harness.py::Harness._tag_task_modules`` stamps
-# ``files_tagged_at`` onto EVERY task in the untagged batch, but writes the
+# The retired ``Harness._tag_task_modules`` (deleted by task 4523; read it with
+# ``git show d64af395f0:orchestrator/src/orchestrator/harness.py``) stamped
+# ``files_tagged_at`` onto EVERY task in the untagged batch, but wrote the
 # ``files`` key only when
-# the prediction sanitizes to a non-empty file-level list; otherwise the
-# sentinel goes in alone and ``update_task``'s default merge mode "preserves
+# the prediction sanitized to a non-empty file-level list; otherwise the
+# sentinel went in alone and ``update_task``'s default merge mode "preserves
 # any pre-existing real files rather than clobbering them". Such a record
 # carries a GENUINE plan-derived scope, so a post-stamp lock derived from it is
 # correctly an echo — of a real scope, not of a guess — and the census reports
@@ -412,7 +413,8 @@ def _files_match_prior_plan(
     tagger's guess". The tagger stamped ``files_tagged_at`` on every task in
     its batch but wrote ``files`` only when its prediction sanitized to a
     non-empty file-level list
-    (``orchestrator/src/orchestrator/harness.py::Harness._tag_task_modules``),
+    (the retired ``Harness._tag_task_modules``, deleted by task 4523; read it
+    with ``git show d64af395f0:orchestrator/src/orchestrator/harness.py``),
     and ``update_task``'s default merge preserves pre-existing real files. So a
     stamped record may be carrying a genuine pre-tagger scope that was never
     damaged, and a repair acting on the strict live-victim cell could "fix" it.
@@ -524,8 +526,9 @@ def classify_record(
     #
     # THAT REASONING ASSUMES A RECORD IS STAMPED ONCE, and under the tagger's
     # DEFAULT path it is:
-    # ``orchestrator/src/orchestrator/harness.py::Harness._tag_task_modules``
-    # skips any task already carrying ``files`` or ``files_tagged_at``. A
+    # the retired ``Harness._tag_task_modules`` (deleted by task 4523; read it
+    # with ``git show d64af395f0:orchestrator/src/orchestrator/harness.py``)
+    # skipped any task already carrying ``files`` or ``files_tagged_at``. A
     # FORCE-RETAG (that same function's ``force=True`` path) breaks
     # the assumption — ``files_tagged_at`` is a single mutable field overwritten
     # in place, so a lock derived from the FIRST guess predates the SECOND stamp
@@ -897,7 +900,8 @@ def census_project(project_root: str) -> ProjectCensus:
 #      that is false: the tagger stamped every task in its batch but wrote the
 #      ``files`` key only when its prediction sanitized to a non-empty
 #      file-level list
-#      (``orchestrator/src/orchestrator/harness.py::Harness._tag_task_modules``),
+#      (the retired ``Harness._tag_task_modules``, deleted by task 4523; read
+#      it with ``git show d64af395f0:orchestrator/src/orchestrator/harness.py``),
 #      so a record can carry a GENUINE pre-tagger scope the sentinel-only write
 #      preserved. Such a record can
 #      land in the strict live-victim cell without ever having been damaged.

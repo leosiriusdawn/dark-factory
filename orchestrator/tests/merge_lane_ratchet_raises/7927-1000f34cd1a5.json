@@ -1,0 +1,12 @@
+{
+  "task_id": "7927",
+  "reason": "Net-additive test: test_workflow_markup_outbox_delivery.py pins that TaskWorkflow._invoke's finally delivers the sandboxed plan-tools markup outbox (synchronous, run on cancellation, never masking the result), the same _invoke probe test_transcript_archive_producer_hook.py uses. The four probes route through ONE helper, so the new path adds a single private read.",
+  "measures": [
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6108,
+      "current": 6109
+    }
+  ]
+}

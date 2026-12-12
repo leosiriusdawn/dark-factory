@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from types import MappingProxyType
 
+from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation.consolidation_proposal import (
     RECORD_KIND_CONSOLIDATION_PROPOSAL,
     ProposalOutcome,
@@ -26,7 +27,6 @@ from fused_memory.reconciliation.consolidation_proposal import (
     outcome_from_record,
     row_expired,
 )
-from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 
 __all__ = ['MEMO_STATES', 'MemoEntry', 'MemoIndex', 'build_memo_index', 'load_memo_index']
 

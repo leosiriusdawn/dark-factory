@@ -31,8 +31,8 @@ from pathlib import Path
 from typing import NamedTuple
 
 import pytest
-from script_virtual_clock import VirtualClock, install_virtual_clock
 from shared.testing_own_time import ProcessTreeOwnTimeClock
+from shared.testing_script_virtual_clock import VirtualClock, install_virtual_clock
 
 # The repo-wide deploy-clock guard's OWN snapshot/compare (task 3797), reused
 # rather than re-implemented here: two copies of the same "(bytes, mtime_ns) or
@@ -2204,30 +2204,25 @@ def test_lease_is_held_mid_sweep_and_names_the_sweeps_own_pid(tmp_path):
         )
 
 
-def test_lease_current_unit_advances_in_ordered_units_order(tmp_path):
-    """(b) `current_unit` names the unit being restarted RIGHT NOW.
-
-    This is the field the liveness probe scopes its suppression on, so a lease
-    that named only "some sweep is running" would force a blanket liveness
-    disable -- which I5 forbids. Two units, with SELF_UNIT among them, also
-    pins the deferred-self ordering: ordered_units puts everything except
-    SELF_UNIT first in enumeration order and appends SELF_UNIT last, so
-    current_unit must walk [UNIT_S, UNIT_R] even though list-units reported
-    [UNIT_R, UNIT_S].
-    """
+def _assert_lease_current_unit_walks_ordered_units(tmp_path, *, spawn_latency_secs=None) -> int:
+    """Returns how many interpreter starts the sweep made."""
     fleet_dir = tmp_path / "fleet"
     lease_path = tmp_path / "lease.json"
+    trace_path = tmp_path / "drain-poll-trace.tsv"
     bin_dir, state_path = _make_fake_systemctl(
         tmp_path,
         running_units=[UNIT_R, UNIT_S],
         units={UNIT_R: {"scenario": "fresh"}, UNIT_S: {"scenario": "fresh"}},
     )
+    if spawn_latency_secs is not None:
+        _install_spawn_latency(bin_dir, spawn_latency_secs)
 
-    result = _run_script(
-        bin_dir, state_path, fleet_dir,
+    result = _run_sweep_while_progressing(
+        bin_dir, state_path, fleet_dir, trace_path,
         env={
             "RESTART_VERIFY_TIMEOUT": "5",
             "ORCH_FLEET_LEASE": str(lease_path),
+            "ORCH_DRAIN_POLL_TRACE_FILE": str(trace_path),
             "SELF_UNIT": UNIT_R,
         },
     )
@@ -2258,6 +2253,48 @@ def test_lease_current_unit_advances_in_ordered_units_order(tmp_path):
     assert first_for_self["lease"]["current_unit"] == UNIT_R, (
         f"the lease must already name {UNIT_R} by the time it is restarted; "
         f"got {first_for_self!r}"
+    )
+    return len(_load_state(state_path)["calls"])
+
+
+def test_lease_current_unit_advances_in_ordered_units_order(tmp_path):
+    """(b) `current_unit` names the unit being restarted RIGHT NOW.
+
+    This is the field the liveness probe scopes its suppression on, so a lease
+    that named only "some sweep is running" would force a blanket liveness
+    disable -- which I5 forbids. Two units, with SELF_UNIT among them, also
+    pins the deferred-self ordering: ordered_units puts everything except
+    SELF_UNIT first in enumeration order and appends SELF_UNIT last, so
+    current_unit must walk [UNIT_S, UNIT_R] even though list-units reported
+    [UNIT_R, UNIT_S].
+    """
+    _assert_lease_current_unit_walks_ordered_units(tmp_path)
+
+
+# Same rationale as _STARVED_STALE_GRACE_SPAWN_LATENCY_SECS.
+_STARVED_LEASE_WALK_SPAWN_LATENCY_SECS = 4
+
+
+@pytest.mark.timing(
+    reason=(
+        "interpreter-start latency is under test: a starved but progressing sweep must "
+        "still walk current_unit in ordered_units order, and must not trip the stall bound"
+    ),
+)
+def test_lease_current_unit_advances_when_every_interpreter_start_is_starved(tmp_path):
+    """The offline-lane red of task 13548 (pass 20261210T042510-d9c692) made
+    deterministic. The sweep is correct and keeps making progress, so its lease
+    must walk ordered_units however slow its interpreter starts are."""
+    started = time.monotonic()
+    starts = _assert_lease_current_unit_walks_ordered_units(
+        tmp_path, spawn_latency_secs=_STARVED_LEASE_WALK_SPAWN_LATENCY_SECS,
+    )
+    _assert_genuinely_starved(
+        sweep_secs=time.monotonic() - started,
+        starts=starts,
+        latency_secs=_STARVED_LEASE_WALK_SPAWN_LATENCY_SECS,
+        latency_name="_STARVED_LEASE_WALK_SPAWN_LATENCY_SECS",
+        whole_run_bound_secs=inspect.signature(_run_script).parameters["timeout"].default,
     )
 
 
@@ -2832,7 +2869,7 @@ def test_each_units_verify_wait_cap_counts_from_its_own_request(tmp_path):
     """Two units whose verifies never end: each is force-restarted by the cap,
     and the second gets the cap's full wait from ITS request rather than
     whatever is left of a sweep-wide clock the first unit already used up.
-    Runs on the script's virtual clock (script_virtual_clock), so each poll is one
+    Runs on the script's virtual clock (shared.testing_script_virtual_clock), so each poll is one
     second of the cap."""
     _assert_each_units_cap_counts_from_its_own_request(tmp_path)
 
@@ -2868,11 +2905,10 @@ def test_the_per_unit_verify_wait_cap_holds_when_every_interpreter_start_is_star
     )
 
 
-def test_the_orchestrator_honours_the_request_this_script_writes(tmp_path):
-    """Cross-tier pin: the writer here and orchestrator.fleet_drain's reader
-    cannot import each other, so this is where a drift between them goes red.
-    The request the sweep wrote must read as well-formed, at the path the
-    reader derives, and be honoured by the incarnation it names."""
+def _assert_the_orchestrator_honours_the_written_request(
+    tmp_path, *, spawn_latency_secs=None,
+) -> int:
+    """Returns how many interpreter starts the sweep made."""
     from orchestrator.fleet_drain import (
         DrainIdentity,
         DrainRequest,
@@ -2882,19 +2918,28 @@ def test_the_orchestrator_honours_the_request_this_script_writes(tmp_path):
     )
 
     fleet_dir = tmp_path / "fleet"
+    trace_path = tmp_path / "drain-poll-trace.tsv"
     bin_dir, state_path = _make_fake_systemctl(
         tmp_path, running_units=[UNIT_R],
         units={UNIT_R: {"scenario": "fresh", "InvocationID": _INVOCATION_R}},
     )
     _install_fixed_epoch(bin_dir, _REQUESTED_TS)
+    if spawn_latency_secs is not None:
+        _install_spawn_latency(bin_dir, spawn_latency_secs)
     _write_heartbeat(fleet_dir, UNIT_R, **_HB_IDLE)
 
-    result = _run_script(
-        bin_dir, state_path, fleet_dir, "--drain", env={"RESTART_VERIFY_TIMEOUT": "5"},
+    result = _run_sweep_while_progressing(
+        bin_dir, state_path, fleet_dir, trace_path, "--drain",
+        env={
+            "RESTART_VERIFY_TIMEOUT": "5",
+            "ORCH_DRAIN_POLL_TRACE_FILE": str(trace_path),
+            "ORCH_DRAIN_FRESH_WINDOW_SECS": str(_WALL_CLOCK_HORIZON_SECS),
+        },
     )
 
     assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
-    [(_, held)] = _drain_observations(_load_state(state_path))
+    state = _load_state(state_path)
+    [(_, held)] = _drain_observations(state)
     [(name, body)] = held.items()
     assert name == drain_request_path(fleet_dir, UNIT_R).name
     copy = tmp_path / name
@@ -2908,6 +2953,47 @@ def test_the_orchestrator_honours_the_request_this_script_writes(tmp_path):
         pid_alive=lambda pid: True,
     )
     assert verdict is not None and verdict.honoured, verdict
+    polls = read_drain_poll_trace(trace_path)
+    assert polls == [("idle", UNIT_R)], (
+        f"the gate must poll once and take the idle fast path; ledger={polls!r} "
+        f"stdout={result.stdout!r}"
+    )
+    return len(state["calls"]) + len(polls)
+
+
+def test_the_orchestrator_honours_the_request_this_script_writes(tmp_path):
+    """Cross-tier pin: the writer here and orchestrator.fleet_drain's reader
+    cannot import each other, so this is where a drift between them goes red.
+    The request the sweep wrote must read as well-formed, at the path the
+    reader derives, and be honoured by the incarnation it names."""
+    _assert_the_orchestrator_honours_the_written_request(tmp_path)
+
+
+# Same 6-start sweep shape, so same value and rationale as _STARVED_STALE_GRACE_SPAWN_LATENCY_SECS.
+_STARVED_HONOURED_REQUEST_SPAWN_LATENCY_SECS = 4
+
+
+@pytest.mark.timing(
+    reason=(
+        "interpreter-start latency is under test: a starved but progressing sweep must "
+        "still write a request the orchestrator honours, and must not trip the stall bound"
+    ),
+)
+def test_the_written_request_is_honoured_when_every_interpreter_start_is_starved(tmp_path):
+    """The offline-lane red of task 12980 (pass 20261206T091859-77417b) made
+    deterministic. The sweep is correct and keeps making progress, so the
+    request it writes must be honoured however slow its interpreter starts are."""
+    started = time.monotonic()
+    starts = _assert_the_orchestrator_honours_the_written_request(
+        tmp_path, spawn_latency_secs=_STARVED_HONOURED_REQUEST_SPAWN_LATENCY_SECS,
+    )
+    _assert_genuinely_starved(
+        sweep_secs=time.monotonic() - started,
+        starts=starts,
+        latency_secs=_STARVED_HONOURED_REQUEST_SPAWN_LATENCY_SECS,
+        latency_name="_STARVED_HONOURED_REQUEST_SPAWN_LATENCY_SECS",
+        whole_run_bound_secs=inspect.signature(_run_script).parameters["timeout"].default,
+    )
 
 
 def test_an_empty_invocation_id_still_writes_a_request(tmp_path):
@@ -3075,7 +3161,7 @@ def test_the_sweep_wide_ceiling_counts_from_sweep_start_and_force_restarts_the_r
     would allow; UNIT_SELF still gets its request and is restarted at its first
     acknowledged poll instead of awaited.
 
-    Runs on the script's virtual clock (script_virtual_clock): the gate's
+    Runs on the script's virtual clock (shared.testing_script_virtual_clock): the gate's
     deadlines advance only through its own poll sleeps, and UNIT_R's drained
     heartbeat lands inside the sleep that reaches its second, so each poll is
     exactly one second of the ceiling. drain_check.py still classifies on the
@@ -3202,7 +3288,7 @@ def test_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(tmp_
     does not cut). UNIT_S then announces it on entry, still gets its request,
     and is force-restarted at its first acknowledged poll.
 
-    Runs on the script's virtual clock (script_virtual_clock): the gate's
+    Runs on the script's virtual clock (shared.testing_script_virtual_clock): the gate's
     deadlines advance only through its own poll sleeps, so each poll is exactly
     one second of the busy grace and of the ceiling. drain_check.py's wall-clock
     inputs, heartbeat freshness and UNIT_S's verify deadline, are put an hour out."""

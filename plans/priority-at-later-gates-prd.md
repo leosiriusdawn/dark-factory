@@ -422,7 +422,11 @@ Notes for decompose:
 2. **How `pool_order()` learns task 8528's suspect list.** Its planned form is an ordered list of task ids; γ maps
    each to its first buffered request, as `take_buffered` does. If 8528 lands a set, γ orders its members by buffer
    position, which is where 8528 put them. Decide in γ.
+   *Void (task 9935, 2026-12-10):* no suspect list exists, per §6.4's 2026-11-20 note.
 3. **Whether a promoted waiter's `rank` is recorded raw or promoted.** Suggested: both, as `rank` and
    `base_rank`. Decide in γ.
+   *Resolved in γ (task 9935, 2026-12-10):* both. `rank` is the promoted rank the pick sorted by, and `base_rank`,
+   the unpromoted one, is added only when promotion moved it
+   (`orchestrator/src/orchestrator/merge_lane/pool_order.py::PoolStanding.record_fields`).
 4. **Whether γ splits.** The footprint and the bounce cap separate cleanly from the pool order if γ outgrows the
    sizing band. Decide at decompose.

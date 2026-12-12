@@ -39,6 +39,7 @@ __all__ = [
     'CaseTimingTable',
     'JunitCase',
     'case_outcome',
+    'is_pytest_timeout_message',
     'iter_junit_cases',
     'retained',
 ]
@@ -74,13 +75,18 @@ class JunitCase:
     outcome: CaseOutcome
 
 
+def is_pytest_timeout_message(message: str) -> bool:
+    """Whether *message* IS pytest-timeout's failure, as a call failure or a setup or teardown error; quoting it is not."""
+    return _PYTEST_TIMEOUT.match(message) is not None
+
+
 def case_outcome(children: Iterable[tuple[str, str]]) -> CaseOutcome:
     """The outcome of a row whose child elements are *children*, each a ``(tag, message)`` pair."""
     tags_and_messages = tuple(children)
     messages = [message for tag, message in tags_and_messages if tag in ('error', 'failure')]
     if any(_WORKER_CRASH.search(message) for message in messages):
         return CaseOutcome.CENSORED
-    if any(_PYTEST_TIMEOUT.match(message) for message in messages):
+    if any(is_pytest_timeout_message(message) for message in messages):
         return CaseOutcome.TIMED_OUT
     if messages:
         return CaseOutcome.FAILED

@@ -446,6 +446,20 @@ class TestNormalizeGateOwnedSuggestedActions:
         )
         assert result[0]['suggested_action'].startswith(CANONICAL_HUMAN_GATE_ACTION)
 
+    def test_matches_a_composite_same_project_citation(self):
+        """A cited_tasks entry's task_id is parsed like the top-level one."""
+        flag = _gate_owned_flag(
+            task_id=None,
+            cited_tasks=[{'project_id': 'dark_factory', 'task_id': '645,652', 'title': 'Gates'}],
+        )
+
+        result, count = normalize_gate_owned_suggested_actions(
+            [flag], ['652'], project_id='dark_factory',
+        )
+
+        assert count == 1, f'either component of a composite citation may be the gate; got {count!r}'
+        assert result[0]['suggested_action'].startswith(CANONICAL_HUMAN_GATE_ACTION)
+
     def test_leaves_a_non_gate_finding_byte_identical(self):
         """A finding citing only non-gate tasks is returned untouched."""
         flag = _gate_owned_flag(task_id='4242')

@@ -82,6 +82,15 @@ def test_a_diagnostic_beside_ids_is_rejected_naming_both_values():
     assert "'x'" in message
 
 
+def test_an_empty_empty_result_error_is_rejected_naming_the_field():
+    with pytest.raises(ValueError) as excinfo:
+        Mem0AddOutcome(memory_ids=(), empty_result_error='')
+
+    message = str(excinfo.value)
+    assert 'empty_result_error' in message
+    assert "''" in message
+
+
 def test_outcome_is_frozen():
     outcome = read_mem0_add_result(
         {'results': [{'id': 'm-1'}]}, operation='add', zero_ids_anomalous=True
@@ -125,6 +134,15 @@ def test_a_leg_cannot_both_fail_and_be_deferred():
     assert "'rate_limited'" in message
 
 
+def test_an_empty_leg_error_is_rejected_naming_the_field():
+    with pytest.raises(ValueError) as excinfo:
+        Mem0LegResult(RAISED_MEM0_ADD, error='')
+
+    message = str(excinfo.value)
+    assert 'error' in message
+    assert "''" in message
+
+
 @pytest.mark.parametrize(
     'raised_field', [{'error': 'boom'}, {'pending_retry_reason': 'rate_limited'}]
 )
@@ -152,3 +170,18 @@ def test_a_raised_leg_is_exactly_the_raised_outcome(raised_field):
 )
 def test_only_a_deferred_leg_is_pending_retry(outcome, raised_fields, pending):
     assert Mem0LegResult(outcome, **raised_fields).pending_retry is pending
+
+
+@pytest.mark.parametrize(
+    ('outcome', 'raised_fields', 'failure'),
+    [
+        (_LANDED, {}, None),
+        (_EMPTY, {}, 'empty_result: mem0 add returned zero memory_ids'),
+        (RAISED_MEM0_ADD, {'error': 'boom'}, 'boom'),
+        (RAISED_MEM0_ADD, {'pending_retry_reason': 'rate_limited'}, None),
+        (Mem0AddOutcome(memory_ids=(), empty_result_error=None), {}, None),
+    ],
+    ids=['landed', 'empty-result', 'raised', 'deferred', 'legitimate-no-op'],
+)
+def test_a_legs_failure_is_its_error_text_or_none(outcome, raised_fields, failure):
+    assert Mem0LegResult(outcome, **raised_fields).failure == failure

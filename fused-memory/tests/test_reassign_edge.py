@@ -1,10 +1,10 @@
 """Tests for reassign_edge across backend, service, and MCP tool.
 
 reassign_edge re-points ONE existing RELATES_TO edge's endpoint (source or
-target) to a different Entity node, LOSSLESSLY — preserving the edge uuid,
-fact text, fact_embedding, valid_at/invalid_at/expired_at, created_at,
-group_id, episode links and any superseded_edge_uuid merge stamp — then
-refreshes the two affected node summaries.
+target) to a different Entity node, LOSSLESSLY — every stored property is
+carried by relates_to_schema.py's relocation rule, the uuid and any
+superseded_edge_uuid merge stamp included — then refreshes the two affected
+node summaries. tests/test_relates_to_relocation_parity.py executes that rule.
 It is the single-edge, uuid-targeted sibling of redirect_node_edges (the
 bulk merge-time endpoint mover).
 
@@ -29,6 +29,7 @@ from _fm_helpers import (
     extract_params,
 )
 from _graph_access_fake import FakeGraphAccess
+from _injected_backends import injected_backends
 from falkordb.asyncio import FalkorDB
 from graphiti_core.errors import EdgeNotFoundError
 
@@ -36,6 +37,11 @@ from fused_memory.backends.graphiti_client import (
     GraphitiBackend,
     NodeNotFoundError,
     _MultiTenantFalkorDriver,
+)
+from fused_memory.backends.relates_to_schema import relocation_set_clause
+
+_REASSIGN_SET_CLAUSE = relocation_set_clause(
+    new='new', old='old', overrides={'reassigned_from_node_uuid': '$old_endpoint_uuid'},
 )
 
 # ---------------------------------------------------------------------------
@@ -137,21 +143,13 @@ class TestReassignEdgeBackendValidation:
 
 class TestReassignEdgeBackendMove:
     """The endpoint-move issues a single atomic CREATE-new + DELETE-old query
-    that PRESERVES the edge uuid, copies every property by direct old.<prop>
-    reference, sets the moved endpoint from the new-endpoint param, and pins the
-    UNCHANGED endpoint from the matched TOPOLOGY node (never the unreliable
-    old.<end>_node_uuid property). A no-op guard skips the write entirely when
-    the new endpoint already equals the endpoint being moved."""
-
-    _COPIED_PROPS = (
-        'name', 'fact', 'fact_embedding', 'valid_at', 'invalid_at',
-        'expired_at', 'created_at', 'group_id', 'episodes', 'superseded_edge_uuid',
-    )
+    that renders the schema's relocation rule with no uuid override, so the edge
+    keeps its uuid. A no-op guard skips the write entirely when the new endpoint
+    already equals the endpoint being moved."""
 
     @pytest.mark.asyncio
     async def test_source_move_cypher_shape(self, mock_config, make_backend, make_graph_mock):
-        """which_end='source': CREATE (new_src)->(target), uuid preserved,
-        props copied, source set from param, target pinned from topology."""
+        """which_end='source': CREATE (new_src)->(target) under the relocation rule."""
         graph = _topology_graph(make_graph_mock, source_uuid='src-uuid', target_uuid='tgt-uuid')
         backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.reassign_edge(
@@ -169,20 +167,8 @@ class TestReassignEdgeBackendMove:
         # New source node on the left, unchanged target on the right.
         assert 'CREATE (new_src)-[new:RELATES_TO]->(target)' in cypher
         # uuid PRESERVED (not re-minted like redirect_node_edges does).
-        assert 'new.uuid = old.uuid' in cypher
         assert '$new_uuid' not in cypher
-        # Every preserved property copied by direct old.<prop> reference.
-        for prop in self._COPIED_PROPS:
-            assert f'new.{prop} = old.{prop}' in cypher, f'missing copy of {prop}'
-        # Moved endpoint set from the new-endpoint param.
-        assert 'new.source_node_uuid = $new_endpoint_uuid' in cypher
-        # UNCHANGED endpoint pinned from TOPOLOGY node, NOT the old property.
-        assert 'new.target_node_uuid = target.uuid' in cypher
-        assert 'old.target_node_uuid' not in cypher
-        # An existing merge stamp is carried, never re-stamped with the kept uuid.
-        assert 'new.superseded_edge_uuid = old.uuid' not in cypher
-        # Audit trail records the last hop + old edge removed.
-        assert 'new.reassigned_from_node_uuid = $old_endpoint_uuid' in cypher
+        assert _REASSIGN_SET_CLAUSE in cypher
         assert 'DELETE old' in cypher
         # Params carry the edge, the new endpoint, and the audit source.
         assert params.get('edge_uuid') == 'edge-uuid'
@@ -191,8 +177,7 @@ class TestReassignEdgeBackendMove:
 
     @pytest.mark.asyncio
     async def test_target_move_cypher_shape(self, mock_config, make_backend, make_graph_mock):
-        """which_end='target': CREATE (source)->(new_tgt), target set from param,
-        source pinned from topology."""
+        """which_end='target': CREATE (source)->(new_tgt) under the relocation rule."""
         graph = _topology_graph(make_graph_mock, source_uuid='src-uuid', target_uuid='tgt-uuid')
         backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.reassign_edge(
@@ -209,15 +194,8 @@ class TestReassignEdgeBackendMove:
 
         # Unchanged source on the left, new target node on the right.
         assert 'CREATE (source)-[new:RELATES_TO]->(new_tgt)' in cypher
-        assert 'new.uuid = old.uuid' in cypher
-        for prop in self._COPIED_PROPS:
-            assert f'new.{prop} = old.{prop}' in cypher, f'missing copy of {prop}'
-        # Moved endpoint set from param; unchanged endpoint pinned from topology.
-        assert 'new.target_node_uuid = $new_endpoint_uuid' in cypher
-        assert 'new.source_node_uuid = source.uuid' in cypher
-        assert 'old.source_node_uuid' not in cypher
-        assert 'new.superseded_edge_uuid = old.uuid' not in cypher
-        assert 'new.reassigned_from_node_uuid = $old_endpoint_uuid' in cypher
+        assert '$new_uuid' not in cypher
+        assert _REASSIGN_SET_CLAUSE in cypher
         assert 'DELETE old' in cypher
         assert params.get('old_endpoint_uuid') == 'tgt-uuid'
         assert params.get('new_endpoint_uuid') == 'new-tgt-uuid'
@@ -639,7 +617,7 @@ class TestMemoryServiceReassignEdge:
     def service(self, mock_config, build_memory_service):
         """MemoryService with a mocked graphiti backend."""
         svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
-        svc.graphiti.reassign_edge = AsyncMock(return_value={
+        injected_backends(svc).graphiti.reassign_edge = AsyncMock(return_value={
             'uuid': 'edge-uuid',
             'which_end': 'source',
             'old_endpoint_uuid': 'old-uuid',
@@ -649,6 +627,7 @@ class TestMemoryServiceReassignEdge:
             'refreshed_nodes': ['old-uuid', 'new-uuid'],
         })
         svc.durable_queue = MagicMock()
+        svc.durable_queue.started = False
         svc.durable_queue.enqueue = AsyncMock(return_value=1)
         return svc
 
@@ -662,7 +641,7 @@ class TestMemoryServiceReassignEdge:
             which_end='source',
             project_id='dark_factory',
         )
-        service.graphiti.reassign_edge.assert_awaited_once_with(
+        injected_backends(service).graphiti.reassign_edge.assert_awaited_once_with(
             'edge-uuid', 'new-uuid', which_end='source', group_id='dark_factory',
         )
         assert result['status'] == 'reassigned'
@@ -706,15 +685,17 @@ class TestMemoryServiceReassignEdge:
     async def test_emits_memory_updated_event(self, service):
         """A memory_updated ReconciliationEvent is emitted for the edge."""
         from fused_memory.models.reconciliation import EventType
-        service._emit_event = AsyncMock()
+        buffer = MagicMock()
+        buffer.push = AsyncMock()
+        service.set_event_buffer(buffer)
         await service.reassign_edge(
             edge_uuid='edge-uuid',
             new_endpoint_uuid='new-uuid',
             which_end='source',
             project_id='dark_factory',
         )
-        service._emit_event.assert_awaited_once()
-        event = service._emit_event.call_args[0][0]
+        buffer.push.assert_awaited_once()
+        event = buffer.push.await_args.args[0]
         assert event.type == EventType.memory_updated
         assert event.payload.get('edge_uuid') == 'edge-uuid'
         assert event.payload.get('store') == 'graphiti'
@@ -725,7 +706,7 @@ class TestMemoryServiceReassignEdge:
         already equals the current one) changed nothing in the graph, so it must
         NOT emit a memory_updated event (which would trigger spurious downstream
         reconciliation). The call still succeeds and returns the no-op audit."""
-        service.graphiti.reassign_edge = AsyncMock(return_value={
+        injected_backends(service).graphiti.reassign_edge = AsyncMock(return_value={
             'uuid': 'edge-uuid',
             'which_end': 'source',
             'old_endpoint_uuid': 'same-uuid',
@@ -734,14 +715,16 @@ class TestMemoryServiceReassignEdge:
             'moved': False,
             'refreshed_nodes': [],
         })
-        service._emit_event = AsyncMock()
+        buffer = MagicMock()
+        buffer.push = AsyncMock()
+        service.set_event_buffer(buffer)
         result = await service.reassign_edge(
             edge_uuid='edge-uuid',
             new_endpoint_uuid='same-uuid',
             which_end='source',
             project_id='dark_factory',
         )
-        service._emit_event.assert_not_awaited()
+        buffer.push.assert_not_awaited()
         assert result['status'] == 'reassigned'
         assert result['moved'] is False
 
@@ -749,7 +732,7 @@ class TestMemoryServiceReassignEdge:
     async def test_backend_failure_is_journaled(self, service):
         """When the backend raises, the journal is still called with success=False
         and the error is re-raised."""
-        service.graphiti.reassign_edge = AsyncMock(
+        injected_backends(service).graphiti.reassign_edge = AsyncMock(
             side_effect=ValueError('edge not found')
         )
         mock_journal = service.write_journal

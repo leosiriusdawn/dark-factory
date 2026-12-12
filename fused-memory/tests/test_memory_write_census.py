@@ -78,7 +78,7 @@ CENSUS: dict[CensusKey, CensusRow] = {
         1, Disposition.CODE_WRITER, "the suppression mirror has no subject task: its ids may name other projects' tasks, so it declares no link",
         tests=('test_flag_dedup.py::TestWriteSuppressionRecord::test_the_mirror_declares_no_task_link',),
     ),
-    ('reconciliation/audit_trail_rotation.py', '_MemoryServiceArchive.write', 'add_memory'): CensusRow(
+    ('recon_state/audit_trail_rotation.py', '_MemoryServiceArchive.write', 'add_memory'): CensusRow(
         1, Disposition.CODE_WRITER, "the rotation archive, declaring its task; the body is the task's own shed history",
         tests=('test_audit_trail_rotation.py::TestMemoryServiceArchiveLinksItsTask::test_a_rotation_archive_declares_its_task',),
     ),
@@ -111,8 +111,8 @@ CENSUS: dict[CensusKey, CensusRow] = {
     ('server/tools.py', 'create_mcp_server.add_episode', 'add_episode'): CensusRow(
         1, Disposition.RELAY, "the MCP tool body; the caller authors the text",
     ),
-    ('server/tools.py', 'create_mcp_server.add_memory', 'add_memory'): CensusRow(
-        2, Disposition.RELAY, "the MCP tool body; the caller authors the text",
+    ('server/tools.py', 'create_mcp_server._add_memory_unkeyed', 'add_memory'): CensusRow(
+        2, Disposition.RELAY, "the MCP tool body under its replay key; the caller authors the text",
     ),
     ('server/tools.py', 'create_mcp_server.add_system_record', 'add_system_record'): CensusRow(
         1, Disposition.RELAY, "the MCP tool body; the caller authors the text",
@@ -144,14 +144,14 @@ CENSUS: dict[CensusKey, CensusRow] = {
     ('backends/graphiti_client.py', 'GraphitiBackend.add_episode', 'add_episode'): CensusRow(
         1, Disposition.STORE_LAYER, 'the Graphiti backend write every episode goes through',
     ),
+    ('services/memory_service.py', 'MemoryService.update_memory', 'update_memory'): CensusRow(
+        1, Disposition.RELAY, "the service's delegate to MemoryMutations; the caller authors the text",
+    ),
     ('services/memory_service.py', 'MemoryService._call_mem0_write', 'add_system_record'): CensusRow(
         1, Disposition.STORE_LAYER, 'the Mem0 store write behind MemoryService',
     ),
     ('services/memory_service.py', 'MemoryService._execute_graphiti_write', 'add_episode'): CensusRow(
         1, Disposition.STORE_LAYER, 'the Graphiti store write behind MemoryService',
-    ),
-    ('reconciliation/stale_status_snapshot_edge_sweep.py', '_sweep_under_lock', 'add_memory'): CensusRow(
-        1, Disposition.RETIRING, 'interpolates a task status; deleted by task 10087 (κ), which removes this row',
     ),
 }
 

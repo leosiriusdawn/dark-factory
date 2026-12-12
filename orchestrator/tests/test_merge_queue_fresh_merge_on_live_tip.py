@@ -22,6 +22,7 @@ from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
     FakeRemoteRunner,
     FakeVerifier,
+    LaneRun,
     RecordingEscalations,
     hangs_until,
     healthy_verify_clock,
@@ -30,7 +31,7 @@ from _merge_lane_fakes import (
     raises,
     running_lane,
 )
-from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, wait_responsive
+from _orch_helpers import wait_responsive
 
 from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
@@ -131,10 +132,6 @@ async def _main_task_files(scene: _Scene) -> Tree:
     return _task_files(stdout.decode().split())
 
 
-async def _entered(event: asyncio.Event, label: str) -> None:
-    await wait_responsive(event.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT, label=label)
-
-
 async def _status(req: MergeRequest) -> str:
     outcome = await wait_responsive(req.result, label=f'{req.task_id} outcome')
     return outcome.status
@@ -142,16 +139,22 @@ async def _status(req: MergeRequest) -> str:
 
 @dataclasses.dataclass
 class _Run:
-    """A running lane: H's verify is held until ``release_h``."""
+    """A running lane: H's verify is held until ``release_h``; its gate
+    barriers wait on ``lane_run``, the lane's ``run()`` task."""
 
     scene: _Scene
     lane: MergeLane
+    lane_run: LaneRun
     queue: asyncio.Queue[Any]
     local: FakeVerifier
     release_h: asyncio.Event
 
     def put(self, req: MergeRequest) -> None:
         self.queue.put_nowait(req)
+
+    async def reaches(self, barrier: asyncio.Event, label: str, *unresolved: MergeRequest) -> None:
+        """Wait for *barrier* on lane state alone; fail at once if the lane stops or a request in *unresolved* resolves first."""
+        await self.lane_run.reaches(barrier, label=label, unresolved=unresolved)
 
     def tree_at_call(self, i: int) -> Tree:
         """The task files in the worktree the *i*-th local verify was handed,
@@ -181,10 +184,10 @@ async def _running_with_head(
         speculation_depth=speculation_depth, remote_runners=remote_runners,
         event_store=scene.events, escalation_queue=scene.escalations,
     )
-    async with running_lane(lane):
-        run = _Run(scene, lane, queue, local, release_h)
+    async with running_lane(lane) as lane_run:
+        run = _Run(scene, lane, lane_run, queue, local, release_h)
         run.put(head)
-        await _entered(h_entered, f'{head.task_id} verifying')
+        await run.reaches(h_entered, f'{head.task_id} verifying', head)
         yield run
 
 
@@ -237,10 +240,10 @@ class TestARequeuedRequestRemergesOnTheLiveHead:
         ])
         async with _running(scene, h, local) as run:
             run.put(s)
-            await _entered(s_entered, 'S verifying on local behind H')
+            await run.reaches(s_entered, 'S verifying on local behind H', h, s)
 
             release_s.set()
-            await _entered(s2_entered, "S's re-merge verifying on local")
+            await run.reaches(s2_entered, "S's re-merge verifying on local", h, s)
             assert run.tree_at_call(1) == {'H.txt', 'S.txt'}, (
                 "S's re-merge did not stack on H's live commit"
             )
@@ -278,10 +281,10 @@ class TestAFreshDequeueAfterARequestThatBuiltNothing:
         local = FakeVerifier(scripts={'X': hangs_until(release_x, entered=x_entered)})
         async with _running(scene, h, local) as run:
             run.put(y)
-            await _entered(scene.events.dequeued['Y'], 'Y dequeued behind H')
+            await run.reaches(scene.events.dequeued['Y'], 'Y dequeued behind H', h)
 
             run.put(x)
-            await _entered(x_entered, 'X verifying on local')
+            await run.reaches(x_entered, 'X verifying on local', h, x)
             assert run.tree_at_call(0) == {'H.txt', 'X.txt'}, (
                 "X did not stack on H's live commit"
             )
@@ -322,13 +325,13 @@ class TestAFreshDequeueBehindABuildAwaitingAHost:
         ) as run:
             run.put(m)
             run.put(y)
-            await _entered(scene.events.dequeued['Y'], 'Y dequeued behind M')
+            await run.reaches(scene.events.dequeued['Y'], 'Y dequeued behind M', h, m)
 
             run.put(x)
-            await _entered(scene.events.dequeued['X'], 'X dequeued behind M')
+            await run.reaches(scene.events.dequeued['X'], 'X dequeued behind M', h, m, x)
 
             run.release_h.set()
-            await _entered(x_entered, 'X verifying on local')
+            await run.reaches(x_entered, 'X verifying on local', x)
             assert run.tree_at_call(-1) == {'H.txt', 'M.txt', 'X.txt'}, (
                 "X did not stack on M's build awaiting a host"
             )

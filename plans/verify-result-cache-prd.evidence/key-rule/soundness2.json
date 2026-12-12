@@ -1,0 +1,21 @@
+{
+ "covered_files": 1239,
+ "totals": {
+  "side_statements": 435,
+  "side_statement_referring_to_a_top_level_name": 420,
+  "top_level_if_or_try": 357,
+  "top_level_bare_call": 69,
+  "string_annotation_in_class_body": 16,
+  "string_annotation_on_parameter": 121,
+  "top_level_attribute_or_item_mutation": 4
+ },
+ "files_with": {
+  "side_statements": 307,
+  "side_statement_referring_to_a_top_level_name": 303,
+  "top_level_if_or_try": 284,
+  "top_level_bare_call": 37,
+  "string_annotation_in_class_body": 4,
+  "string_annotation_on_parameter": 11,
+  "top_level_attribute_or_item_mutation": 3
+ }
+}

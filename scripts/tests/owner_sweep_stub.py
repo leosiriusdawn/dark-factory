@@ -11,7 +11,7 @@ from __future__ import annotations
 import datetime
 import json
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from _task_db_scan import decode_metadata, tasks_db_path
@@ -52,6 +52,8 @@ class StubMcp:
     :meth:`route_info_notes` plays the info-L0 router: it converts a note into
     a task titled by the note's summary, which folds onto any non-cancelled
     row of the same candidate key, as a submission does.
+    ``foreign_pending`` are compact rows another filer left pending: answered
+    verbatim by ``get_pending_escalations``, never routed by :meth:`route_info_notes`.
     """
 
     def __init__(
@@ -62,12 +64,14 @@ class StubMcp:
         submit_outcome: str = 'created',
         combine_into: int | None = None,
         fail_on: frozenset[str] = frozenset(),
+        foreign_pending: Sequence[Mapping[str, object]] = (),
     ) -> None:
         self.db = db
         self.owner_tickets = dict(owner_tickets or {})
         self.submit_outcome = submit_outcome
         self.combine_into = combine_into
         self.fail_on = fail_on
+        self.foreign_pending = tuple(dict(row) for row in foreign_pending)
         self.calls: list[tuple[str, str, dict]] = []
         self.pending: list[dict] = []
         self.filed: list[dict] = []
@@ -149,7 +153,8 @@ class StubMcp:
     def escalation(self, tool: str, args: Mapping[str, object]) -> Mapping[str, object]:
         self._record('escalation', tool, args)
         if tool == 'get_pending_escalations':
-            return {'result': [{'task_id': entry['task_id']} for entry in self.pending]}
+            own = [{'task_id': entry['task_id']} for entry in self.pending]
+            return {'result': [*self.foreign_pending, *own]}
         if tool == 'get_task_escalations':
             fields = ('id', 'task_id', 'status', 'level')
             return {

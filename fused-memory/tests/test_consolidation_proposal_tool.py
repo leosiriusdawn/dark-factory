@@ -24,12 +24,12 @@ import pytest_asyncio
 from _fused_memory_tool_surface import registered_fused_memory_tools
 
 from fused_memory.config.schema import ConsolidationAutoConfig
+from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 from fused_memory.reconciliation.consolidation_proposal import (
     RECORD_KIND_CONSOLIDATION_PROPOSAL,
     ConsolidationProposal,
     from_ledger_record,
 )
-from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
 from fused_memory.server.tools import create_mcp_server
 
 PROJECT_ID = 'dark_factory'

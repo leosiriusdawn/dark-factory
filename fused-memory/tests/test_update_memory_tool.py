@@ -194,7 +194,7 @@ class TestCategoryIsProtectedAtTheBoundary:
 
     The service layer already stops `category` being lost SILENTLY: a
     `metadata_mode='replace'` that never named the key carries it through
-    (`_apply_metadata_delta`). This closes the EXPLICIT half of the same hole —
+    (`apply_metadata_delta`). This closes the EXPLICIT half of the same hole —
     a caller-supplied delta that names the key destructively — which that
     carry-through deliberately leaves reachable.
 
@@ -442,7 +442,7 @@ class TestVocabularyRejectionIsNeverSwallowed:
     a rejection — never as a `{'status': 'updated'}` success envelope.
 
     Task 3523 routes `update_memory`'s metadata patch through
-    `_apply_memory_metadata_validation`, so this tool grew a second rejection
+    `memory_metadata_policy.py::apply_memory_metadata_validation`, so this tool grew a second rejection
     CLASS the caller can see: alongside the `ValidationError` envelopes every
     other class here pins (argument shape, decided before dispatch), a
     well-formed argument set can now be turned away by the seam AFTER dispatch.

@@ -105,12 +105,13 @@ async def test_row_1_first_gate_records(gate):
 
 @pytest.mark.asyncio
 async def test_row_2_disjoint_change_replays(gate):
-    first, first_cpu = await gate.merge_on_own_time()
+    first = await gate.merge()
     assert first.passed, first.summary
+    first_legs = gate.leg_runs()
     (first_row,) = gate.events()
     gate.commit('beta/src/beta/__init__.py', 'B = 2\n')
 
-    second, second_cpu = await gate.merge_on_own_time()
+    second = await gate.merge()
 
     assert second.passed, second.summary
     units = units_by_id(second)
@@ -120,7 +121,7 @@ async def test_row_2_disjoint_change_replays(gate):
     assert not gate.ran_legs('alpha')
     assert {units[unit_id].outcome for unit_id in module_units('beta')} == {UnitOutcome.RAN_GREEN}
     assert gate.ran_legs('beta') == _ALL_LEGS
-    assert second_cpu < first_cpu
+    assert gate.leg_runs() < first_legs
 
 
 @pytest.mark.asyncio
@@ -290,6 +291,7 @@ async def test_row_7_flake_suppressed_green_not_recorded(gate):
 
     assert result.passed, result.summary
     assert result.flake_suppression is not None
+    assert gate.leg_runs()['alpha:test'] == 2
     assert await gate.registry.candidates([*sorted(KEYED_UNITS), keys.TREE_UNIT_ID], per_unit=16) == ()
 
 
@@ -342,20 +344,6 @@ async def test_row_16_observed_repo_read_keyed(gate):
     assert 't3' in gate.ran_tests('alpha')
     assert not {'t1', 't2'} & gate.ran_tests('alpha')
     assert {'t1', 't2'} <= set(replayed_tests(result, 'alpha'))
-
-
-@pytest.mark.asyncio
-async def test_row_17_unkeyable_read_without_marker_fails(gate):
-    gate.add_unmarked_git_test()
-
-    result = await gate.task([_ALPHA_C], gate.enforcing())
-
-    assert not result.passed
-    failed = [line for line in result.test_output.splitlines() if line.startswith('FAILED')]
-    assert any('::test_t4' in line for line in failed), failed
-    assert not any('::test_control' in line for line in failed), failed
-    assert 'repo_state' in result.test_output
-    assert {'t4', 'control'} <= gate.ran_tests('alpha')
 
 
 @pytest.mark.asyncio

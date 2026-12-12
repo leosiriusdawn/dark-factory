@@ -24,7 +24,7 @@ from fused_memory.middleware.scope_violation_escalator import ScopeViolationEsca
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.middleware.ticket_store import TicketStore
 from fused_memory.models.scope import ORCHESTRATOR_CONFIG_NAME
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 
 PROSE = (
     'Record the starter plan into sessions/plans/lp-starter-v1.toml and the '

@@ -5,10 +5,15 @@ REQUIREMENTS is the one table of what a remote verify host must provide:
 check_verify_host.py evaluates every row and provision_verify_host.sh runs one
 step per row id. The renders a host installs (its per-project YAML, its
 orchestrator wrapper) are built here from the private verify-host roster.
+render takes host.env's REF_* values from the workstation facts observed under
+the orchestrator daemon's environment (verify_host_reference.py), printing to
+stderr any fact the calling shell sees differently. --without-reference leaves
+REF_* out of host.env and reads no daemon environment, for a caller (such as
+provision_verify_host.sh --sync-config) that installs only the per-host YAML.
 
 Usage:
   verify_host_contract.py requirements [--titles]
-  verify_host_contract.py render HOST [--roster FILE] --out DIR
+  verify_host_contract.py render HOST [--roster FILE] --out DIR [--without-reference]
 """
 
 import argparse
@@ -28,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import _checkout as _checkout
 import verify_host_observe
+import verify_host_reference
 import yaml
 from orchestrator.config import GitConfig, VerifyRunnerConfig
 from orchestrator.verify_cancel import SSH_SERVER_ALIVE_COUNT_MAX, SSH_SERVER_ALIVE_INTERVAL
@@ -213,7 +219,17 @@ def render_wrapper(spec: HostSpec) -> str:
     return template
 
 
-def render_host_env(spec: HostSpec, reference: EnvironmentFacts, ssh_bin: str) -> str:
+def _reference_scalars(reference: EnvironmentFacts) -> dict[str, str]:
+    return {
+        'REF_TIME_ZONE': reference.time_zone or '',
+        'REF_LOCALE': reference.locale or '',
+        'REF_UV_VERSION': reference.uv_version or '',
+        'REF_NODE_VERSION': reference.node_version or '',
+    }
+
+
+def render_host_env(spec: HostSpec, reference: EnvironmentFacts | None, ssh_bin: str) -> str:
+    """host.env; with no *reference* it carries no REF_* values."""
     scalars = {
         'HOST_NAME': spec.name,
         'SSH_HOST': spec.ssh_host,
@@ -225,10 +241,7 @@ def render_host_env(spec: HostSpec, reference: EnvironmentFacts, ssh_bin: str) -
         'REQUIRED_OS_ID': REQUIRED_OS[0],
         'REQUIRED_OS_VERSION_ID': REQUIRED_OS[1],
         'MIN_KERNEL': '.'.join(map(str, MIN_KERNEL)),
-        'REF_TIME_ZONE': reference.time_zone or '',
-        'REF_LOCALE': reference.locale or '',
-        'REF_UV_VERSION': reference.uv_version or '',
-        'REF_NODE_VERSION': reference.node_version or '',
+        **(_reference_scalars(reference) if reference is not None else {}),
     }
     arrays = {
         'SSH_OPTS': DISPATCHER_SSH_OPTS,
@@ -580,7 +593,7 @@ REQUIREMENTS = (
 )
 
 
-def renders(spec: HostSpec, reference: EnvironmentFacts, ssh_bin: str) -> dict[str, str]:
+def renders(spec: HostSpec, reference: EnvironmentFacts | None, ssh_bin: str) -> dict[str, str]:
     """Every file `render` writes, by name, built before any is written."""
     files = {f'{project.project_id}.yaml': render_host_config(project.host_config) for project in spec.projects}
     files['wrapper.sh'] = render_wrapper(spec)
@@ -597,6 +610,8 @@ def _parser() -> argparse.ArgumentParser:
     render.add_argument('host')
     render.add_argument('--roster', type=Path, help='roster file (default: the ORCH_VERIFY_HOSTS_FILE resolution)')
     render.add_argument('--out', type=Path, required=True)
+    render.add_argument('--without-reference', action='store_true',
+                        help="leave host.env's REF_* values out and read no daemon environment")
     return parser
 
 
@@ -610,10 +625,16 @@ def main(argv: list[str] | None = None) -> int:
             load_roster(args.roster or roster_file_path(os.environ)), args.host,
             os.environ.get(WRAPPER_PATH_ENV, DEFAULT_WRAPPER_PATH),
         )
-        files = renders(spec, verify_host_observe.observe_environment(), os.environ.get(SSH_BIN_ENV, DEFAULT_SSH_BIN))
-    except (ContractError, RosterFileError) as exc:
+        reference = None if args.without_reference else verify_host_reference.observe_reference(
+            verify_host_reference.read_daemon_environment(os.environ), os.environ,
+        )
+        daemon_facts = reference.daemon if reference is not None else None
+        files = renders(spec, daemon_facts, os.environ.get(SSH_BIN_ENV, DEFAULT_SSH_BIN))
+    except (ContractError, RosterFileError, verify_host_reference.DaemonEnvironmentUnread) as exc:
         print(f'verify_host_contract: {exc}', file=sys.stderr)
         return 1
+    for line in verify_host_reference.difference_lines(reference) if reference is not None else ():
+        print(line, file=sys.stderr)
     args.out.mkdir(parents=True, exist_ok=True)
     for name, text in files.items():
         (args.out / name).write_text(text)

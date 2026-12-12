@@ -34,7 +34,7 @@ from fused_memory.middleware.pack_sweep import PackSweep, TaskRows
 from fused_memory.middleware.task_curator import TaskCurator
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.models.scope import resolve_project_id
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 
 SWEEP_DELAY: Final = timedelta(days=30)
 PADDING: Final = 110

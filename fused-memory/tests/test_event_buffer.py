@@ -18,8 +18,8 @@ from fused_memory.models.reconciliation import (
     EventType,
     ReconciliationEvent,
 )
-from fused_memory.reconciliation import event_buffer as event_buffer_mod
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state import event_buffer as event_buffer_mod
+from fused_memory.recon_state.event_buffer import EventBuffer
 
 
 def _make_event(

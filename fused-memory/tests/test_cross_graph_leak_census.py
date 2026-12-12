@@ -479,24 +479,25 @@ class TestTheSummariesAreDerivedNotSupplied:
 # The entrypoint: which graphs a run sweeps, and how the store is opened
 # ---------------------------------------------------------------------------
 
-_ENTRYPOINT_SEAM = 'fused_memory.maintenance.cross_graph_leak_census.maintenance_service'
+_ENTRYPOINT_SEAM = 'fused_memory.maintenance.cross_graph_leak_census.maintenance_stores'
 
 
-def leak_service(graphs: dict[str, LeakGraph], listed: list[str]) -> MagicMock:
-    """A maintenance service whose graphiti exposes *graphs* and lists *listed*."""
-    service = MagicMock()
-    service.graphiti.graph_access = FakeGraphAccess(graphs)
-    service.graphiti.list_graphs = AsyncMock(return_value=listed)
-    return service
+def leak_graphiti(graphs: dict[str, LeakGraph], listed: list[str]) -> MagicMock:
+    """A graph backend that exposes *graphs* and lists *listed*."""
+    graphiti = MagicMock()
+    graphiti.graph_access = FakeGraphAccess(graphs)
+    graphiti.list_graphs = AsyncMock(return_value=listed)
+    return graphiti
 
 
 class TestRunCrossGraphLeakCensus:
     @pytest.mark.asyncio
-    async def test_opens_the_store_for_reads_only(self, make_fake_maintenance_service):
-        service = leak_service({'home': LeakGraph(HOME_NODES)}, ['home'])
+    async def test_opens_the_store_for_reads_only(self, make_fake_maintenance_stores):
+        graphiti = leak_graphiti({'home': LeakGraph(HOME_NODES)}, ['home'])
 
         with patch(
-            _ENTRYPOINT_SEAM, side_effect=make_fake_maintenance_service(MagicMock(), service),
+            _ENTRYPOINT_SEAM,
+            side_effect=make_fake_maintenance_stores(MagicMock(), MagicMock(), graphiti=graphiti),
         ) as entered:
             await run_cross_graph_leak_census(config_path='/tmp/config.yaml')
 
@@ -504,16 +505,17 @@ class TestRunCrossGraphLeakCensus:
 
     @pytest.mark.asyncio
     async def test_without_a_graph_key_sweeps_every_graph_the_backend_lists(
-        self, make_fake_maintenance_service,
+        self, make_fake_maintenance_stores,
     ):
         unlisted = LeakGraph(HOME_NODES)
-        service = leak_service(
+        graphiti = leak_graphiti(
             {'home': LeakGraph(HOME_NODES), 'other': LeakGraph(OTHER_NODES), 'default_db': unlisted},
             ['home', 'other'],
         )
 
         with patch(
-            _ENTRYPOINT_SEAM, side_effect=make_fake_maintenance_service(MagicMock(), service),
+            _ENTRYPOINT_SEAM,
+            side_effect=make_fake_maintenance_stores(MagicMock(), MagicMock(), graphiti=graphiti),
         ):
             sweep = await run_cross_graph_leak_census()
 
@@ -522,19 +524,20 @@ class TestRunCrossGraphLeakCensus:
 
     @pytest.mark.asyncio
     async def test_a_graph_key_reads_only_that_graph_and_lists_nothing(
-        self, make_fake_maintenance_service,
+        self, make_fake_maintenance_stores,
     ):
         other = LeakGraph(OTHER_NODES)
-        service = leak_service({'home': LeakGraph(HOME_NODES), 'other': other}, ['home', 'other'])
+        graphiti = leak_graphiti({'home': LeakGraph(HOME_NODES), 'other': other}, ['home', 'other'])
 
         with patch(
-            _ENTRYPOINT_SEAM, side_effect=make_fake_maintenance_service(MagicMock(), service),
+            _ENTRYPOINT_SEAM,
+            side_effect=make_fake_maintenance_stores(MagicMock(), MagicMock(), graphiti=graphiti),
         ):
             sweep = await run_cross_graph_leak_census(graph_key='home')
 
         assert [graph.graph_key for graph in sweep.graphs] == ['home']
         assert other.ro_calls == []
-        service.graphiti.list_graphs.assert_not_awaited()
+        graphiti.list_graphs.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------

@@ -460,7 +460,7 @@ writer passes through them. Five writers of task text run in-process below
 | `fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._dispatch_ticket_decision` | the curator worker's deferred replay of a ticket, hours after the guarded submit |
 | `fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._submit_task_planning_mode` | a `deferred` insert under planning mode |
 | `fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor.update_task` | description and details, for any in-process caller |
-| `fused-memory/src/fused_memory/reconciliation/stages/task_knowledge_sync.py::queue_briefing_refresh_tasks` | a briefing-refresh task composed from stage output, bypassing the curator |
+| `fused-memory/src/fused_memory/reconciliation/policies/briefing_refresh.py::queue_briefing_refresh_tasks` | a briefing-refresh task composed from stage output, bypassing the curator |
 
 Both sinks call
 `fused-memory/src/fused_memory/backends/task_text_markup_gate.py::refuse_leaked_task_text`
@@ -627,11 +627,11 @@ rather than dropped silently.
 ### The sweep verifies persistence; it does not trust a returned response
 
 `MemoryService.add_memory` **swallows a Mem0 write failure**: it catches
-`Exception`, logs it, folds the failure into `AddMemoryResponse.message` as
-`[mem0_error: ...]`, and returns *normally*. A returned response is therefore
+`Exception`, logs it, reports the failure in `AddMemoryResponse.store_errors`
+under `mem0`, and returns *normally*. A returned response is therefore
 not by itself evidence that anything was written. The sweep checks three
 independent things before marking a record repaired — non-empty `memory_ids`,
-`mem0` present in `stores_written`, and no `mem0_error` in `message` — and a
+`mem0` present in `stores_written`, and no `mem0` entry in `store_errors` — and a
 non-raising add that fails any of them is treated **identically to a throw**.
 
 ### The four non-zero exit conditions that need a human

@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 
 import pytest
-from escalation.models import Escalation, TaskMetaGcFailureFacts
+from escalation.models import Escalation, EvidenceEntry, TaskMetaGcFailureFacts
 from escalation.queue import EscalationQueue
 
 from orchestrator.sentinel_l1 import (
@@ -175,3 +175,62 @@ def test_a_sentinel_without_gc_facts_files_none(queue):
 
     [record] = queue.get_by_task('__s__', status='pending')
     assert record.task_meta_gc_failure is None
+
+
+class TestAnotherFilingRole:
+    ROLE = 'orchestrator-x'
+    EVIDENCE: EvidenceEntry = {
+        'observation': 'no event for 13h',
+        'measured_at': '2026-12-07T09:30:00+00:00',
+        'ref': 'run-1',
+    }
+
+    def _role_l1(self, sentinel: str) -> SentinelL1:
+        return SentinelL1(
+            sentinel=sentinel,
+            category='infra_issue',
+            summary=f'{sentinel} condition holds',
+            detail='The condition this sentinel watches is holding.',
+            suggested_action='none',
+            agent_role=self.ROLE,
+            workflow_state='escalated',
+            evidence=(self.EVIDENCE,),
+        )
+
+    def test_the_role_state_and_evidence_persist_on_the_filed_record(self, tmp_path):
+        esc_dir = tmp_path / 'esc'
+
+        file_sentinel_l1(EscalationQueue(esc_dir), self._role_l1('__x__'))
+
+        [record] = EscalationQueue(esc_dir).get_by_task('__x__', status='pending')
+        assert record.agent_role == self.ROLE
+        assert record.workflow_state == 'escalated'
+        assert record.evidence == [self.EVIDENCE]
+
+    def test_without_them_a_record_files_as_before(self, queue):
+        file_sentinel_l1(queue, _l1('__s__'))
+
+        [record] = queue.get_by_task('__s__', status='pending')
+        assert record.agent_role == SENTINEL_L1_ROLE
+        assert record.workflow_state is None
+        assert record.evidence == []
+
+    def test_resolving_for_a_role_leaves_the_scheduler_l1_on_that_sentinel_open(self, queue):
+        role_id = _submit(queue, '__shared__', agent_role=self.ROLE, level=1)
+        scheduler_id = _submit(queue, '__shared__', agent_role=SENTINEL_L1_ROLE, level=1)
+
+        resolve_sentinel_l1(queue, '__shared__', 'condition cleared', agent_role=self.ROLE)
+
+        resolved = queue.get(role_id)
+        assert resolved is not None
+        assert resolved.status == 'resolved'
+        assert resolved.resolved_by == self.ROLE
+        assert {esc.id for esc in queue.get_pending()} == {scheduler_id}
+
+    def test_listing_for_a_role_names_only_that_roles_sentinels(self, queue):
+        file_sentinel_l1(queue, self._role_l1('__x__'))
+        file_sentinel_l1(queue, _l1('__scheduler__'))
+        _submit(queue, '__x_level_0__', agent_role=self.ROLE, level=0)
+
+        assert open_sentinel_l1s(queue, agent_role=self.ROLE) == frozenset({'__x__'})
+        assert open_sentinel_l1s(queue) == frozenset({'__scheduler__'})

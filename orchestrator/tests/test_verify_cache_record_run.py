@@ -19,17 +19,16 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
-import df_verify_cache_plugin as plugin
 import pytest
 import yaml
 from _git_fixtures import RepoSeed, build_repo
-from _held_loop_clock import held_loop_clock, step_held_loop_clock
 from _off_loop_wait import await_off_loop
 from _orch_helpers import git_env_with_ceiling
 from click.testing import CliRunner
+from shared.testing_held_loop_clock import held_loop_clock, step_held_loop_clock
 
 from orchestrator.cli import main
-from orchestrator.config import OrchestratorConfig, load_config
+from orchestrator.config import LaneCommand, OrchestratorConfig, load_config
 from orchestrator.verify_cache import record_run, recording, registry
 
 pytestmark = pytest.mark.medium
@@ -603,15 +602,19 @@ def _committed_config(monkeypatch: pytest.MonkeyPatch) -> OrchestratorConfig:
     return OrchestratorConfig()
 
 
-class TestCommittedRecordLaneEntry:
-    def test_the_lane_records_uncached_against_the_heads_own_config(self, monkeypatch):
-        entries = [
-            entry for entry in _committed_config(monkeypatch).git.offline_lane_commands
-            if entry.enabled and entry.name == record_run.RECORD_COMMAND
-        ]
+def _committed_record_entry(config: OrchestratorConfig) -> LaneCommand:
+    entries = [entry for entry in config.git.offline_lane_commands if entry.name == record_run.RECORD_COMMAND]
+    assert len(entries) == 1, entries
+    return entries[0]
 
-        assert len(entries) == 1, entries
-        entry = entries[0]
+
+class TestCommittedRecordLaneEntry:
+    def test_the_lane_entry_is_switched_off_until_the_recorder_is_rebuilt(self, monkeypatch):
+        assert _committed_record_entry(_committed_config(monkeypatch)).enabled is False
+
+    def test_the_lane_records_uncached_against_the_heads_own_config(self, monkeypatch):
+        entry = _committed_record_entry(_committed_config(monkeypatch))
+
         assert entry.command.startswith('DF_VERIFY_CACHE=off '), entry.command
         assert 'PROJECT_ROOT="$PWD"' in entry.command, entry.command
         assert (
@@ -619,10 +622,3 @@ class TestCommittedRecordLaneEntry:
             in entry.command
         ), entry.command
         assert entry.cwd == '.'
-
-    def test_repo_state_enforcement_stays_off_until_the_markers_land(self, monkeypatch):
-        config = _committed_config(monkeypatch)
-        entry = next(entry for entry in config.git.offline_lane_commands if entry.name == record_run.RECORD_COMMAND)
-
-        assert plugin.ENFORCE_ENV not in entry.command
-        assert plugin.ENFORCE_ENV not in config.verify_env

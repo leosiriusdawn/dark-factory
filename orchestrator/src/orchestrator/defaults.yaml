@@ -199,18 +199,15 @@ steward_max_attempts: 1
 steward_completion_timeout: 900.0
 steward_max_timeouts_per_escalation: 3
 
-# Pre-triage threshold for review suggestions (count)
-suggestion_triage_threshold: 10
-
 # Wall-clock backstop for any single agent invocation (seconds). Two live
 # uses: (1) per-role timeout fallback for a role whose FULL name (routing
 # alpha, task 2531 retired the old split('_')[0] derivation) has no
 # matching field below — every role _invoke currently routes has one, so
 # today this is a defensive catch-all rather than a live fallback, and
 # _invoke logs a WARNING whenever it engages;
-# module_tagger/deep_reviewer never reach this path at all, since both are
-# dispatched out-of-band via their own full-name config lookups, not
-# through _invoke; (2) the working-regime absolute cap on the post-turn-1
+# deep_reviewer never reaches this path at all, since it is dispatched
+# out-of-band via its own full-name config lookup, not through _invoke;
+# (2) the working-regime absolute cap on the post-turn-1
 # progress extension (see timeouts.working_idle_secs).
 invocation_timeout: 7200.0
 
@@ -219,9 +216,8 @@ invocation_timeout: 7200.0
 # wall-clock kill only until the first assistant turn; after that it is the
 # floor of the no-new-turn idle window (see working_idle_secs below), capped by
 # invocation_timeout above. An _invoke role routed to a non-claude backend,
-# and steward and triage (steward.py::TaskSteward), keep it as a flat
-# wall-clock limit. module_tagger's value is unread: harness.py dispatches it
-# out-of-band with no timeout.
+# and steward (steward.py::TaskSteward), keep it as a flat wall-clock
+# limit.
 timeouts:
   architect: 2400
   implementer: 1200
@@ -229,8 +225,6 @@ timeouts:
   reviewer: 1200
   merger: 600
   steward: 1800
-  triage: 300
-  module_tagger: 300
   judge: 300
   resettled_adjudicator: 1200
   # Dedicated per-role knob, deliberately decoupled from invocation_timeout
@@ -405,8 +399,6 @@ models:
   reviewer: "opus"
   merger: "opus"
   steward: "opus"
-  triage: "sonnet"
-  module_tagger: "haiku"
   deep_reviewer: "opus"
   judge: "sonnet"
   simple_task: "sonnet"
@@ -427,8 +419,6 @@ budgets:
   reviewer: 12.0
   merger: 5.0
   steward: 5.0
-  triage: 2.0
-  module_tagger: 2.0
   deep_reviewer: 15.0
   judge: 0.50
   # task λ (2797): scaled proportionally with the 30→50 turn raise
@@ -455,8 +445,6 @@ max_turns:
   reviewer: 90
   merger: 50
   steward: 100
-  triage: 25
-  module_tagger: 30
   deep_reviewer: 100
   judge: 15
   # task λ (2797) / PRD adaptive-model-routing Open-Q 4: 30→50. simple_task's
@@ -479,8 +467,6 @@ effort:
   reviewer: "xhigh"
   merger: "xhigh"
   steward: "high"
-  triage: "medium"
-  module_tagger: "medium"
   deep_reviewer: "xhigh"
   judge: "medium"
   simple_task: "high"
@@ -493,8 +479,6 @@ backends:
   reviewer: "claude"
   merger: "claude"
   steward: "claude"
-  triage: "claude"
-  module_tagger: "claude"
   deep_reviewer: "claude"
   judge: "claude"
   simple_task: "claude"
@@ -858,7 +842,7 @@ unblock_auto:
 # coerces to None, which this dict[str, str] field rejects) rather than
 # silently forwarding an empty auth token.
 #
-# Unrecognized role-name keys (typos) log a WARNING at config load/reload
+# Unrecognized (typo'd) or retired role-name keys log a WARNING at config load/reload
 # instead of being silently never read -- see
 # OrchestratorConfig._warn_unknown_role_env_overrides_keys.
 #
@@ -898,7 +882,8 @@ usage_cap:
   wait_for_reset: true
   probe_interval_secs: 300
   max_probe_interval_secs: 1800
-  accounts_file: "${DARK_FACTORY_ROOT:/home/leo/src/dark-factory}/config/usage-accounts.yaml"
+  # A relative path resolves against the dark-factory checkout the code runs from; USAGE_ACCOUNTS_FILE overrides it.
+  accounts_file: "${USAGE_ACCOUNTS_FILE:config/usage-accounts.yaml}"
 
 # Scheduler park-and-stop trip (AFK hardening, task 1322; escalate-only since task 4688)
 #

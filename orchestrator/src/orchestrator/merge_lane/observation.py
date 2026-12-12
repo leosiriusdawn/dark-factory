@@ -26,6 +26,7 @@ from shared.merge_evidence import (
 )
 
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.merge_lane.batch_rule import RulePlan
 from orchestrator.merge_lane.tested_tree import TestedTree
 from orchestrator.merge_lane.types import MergeOutcome
 from orchestrator.merge_lane.verify_failure_outcome import infra_red
@@ -197,14 +198,19 @@ def merge_observation_data(
     merge_commit: str,
     tree: TestedTree | None,
     facts: VerdictFacts,
+    rule_plan: RulePlan | None,
 ) -> dict[str, Any]:
-    """The data of one ``merge_observation`` row: the verdict of *request_id*'s verify of *merge_commit*."""
+    """The data of one ``merge_observation`` row: the verdict of *request_id*'s verify of *merge_commit*.
+
+    *rule_plan* is the batch rule's shadow plan for the dispatch, None when the deep policy was not asked.
+    """
     return {
         'observation_id': observation_id,
         'request_id': request_id,
         'merge_commit': merge_commit,
         'tree': None if tree is None else tree.to_wire(),
         'facts': facts.to_event_data(),
+        'rule_plan': None if rule_plan is None else rule_plan.to_wire(),
     }
 
 
@@ -216,6 +222,7 @@ def write_merge_observation(
     merge_commit: str,
     tree: TestedTree | None,
     facts: VerdictFacts,
+    rule_plan: RulePlan | None,
 ) -> str | None:
     """Write one ``merge_observation`` row keyed on *task_id*, the owner; its observation id, or None with no store."""
     if event_store is None:
@@ -230,6 +237,7 @@ def write_merge_observation(
             merge_commit=merge_commit,
             tree=tree,
             facts=facts,
+            rule_plan=rule_plan,
         ),
     )
     return observation_id

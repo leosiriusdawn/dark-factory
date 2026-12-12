@@ -20,10 +20,15 @@ from orchestrator.config import (
     RELOADABLE_FIELDS,
     OrchestratorConfig,
     ShadowEvalConfig,
+    TimeoutsConfig,
     apply_reload,
     census_config_keys,
     load_config,
+    production_work_limit_secs,
+    stuck_limit_shortfall,
 )
+from orchestrator.evals.configs import get_config_by_name
+from orchestrator.evals.metrics import RoleUnderTest
 from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
 from orchestrator.shadow_types import ShadowShape
@@ -42,6 +47,7 @@ _FULL_BLOCK = {
     'cost_ratio_ceiling': 2.5,
     'n_min': 20,
     'seed': 7,
+    'consequence_implementer': 'implementer-fable52-high',
 }
 
 
@@ -61,6 +67,13 @@ class TestDefaults:
         assert cfg.cost_ratio_ceiling == 3.0
         assert cfg.n_min == 12
         assert cfg.seed == 0
+        assert cfg.consequence_implementer == 'implementer-opus-xhigh-control'
+        assert cfg.stuck_active_hours == 24.0
+
+    def test_the_default_consequence_implementer_names_an_implementer_config(self):
+        incumbent = get_config_by_name(ShadowEvalConfig().consequence_implementer)
+        assert incumbent is not None
+        assert incumbent.role is RoleUnderTest.IMPLEMENTER
 
     @pytest.mark.usefixtures('code_default_config')
     def test_orchestrator_config_carries_the_code_defaults(self):
@@ -84,6 +97,8 @@ class TestValidation:
             ({'candidates': ['']}, 'candidates'),
             ({'candidates': ['c'], 'end_to_end_candidates': ['ghost']}, 'ghost'),
             ({'candidates': ['c'], 'candidate_sample_rates': {'phantom': 0.5}}, 'phantom'),
+            ({'consequence_implementer': ''}, 'consequence_implementer'),
+            ({'stuck_active_hours': 0}, 'stuck_active_hours'),
         ],
     )
     def test_out_of_contract_values_are_rejected(self, overrides, named):
@@ -111,6 +126,66 @@ class TestSampleRateFor:
 @pytest.mark.parametrize('leaf', list(ShadowEvalConfig.model_fields))
 def test_every_leaf_is_green_tier(leaf):
     assert f'shadow_eval.{leaf}' in RELOADABLE_FIELDS
+
+
+def test_the_stuck_limit_is_hot_reloadable():
+    assert 'shadow_eval.stuck_active_hours' in RELOADABLE_FIELDS
+
+
+@pytest.mark.usefixtures('code_default_config')
+class TestStuckLimitCoversProduction:
+    """A shadow cell's stuck-catcher is never shorter than production's longest limit on the same work."""
+
+    def test_productions_longest_work_limit_over_the_code_defaults(self):
+        config = OrchestratorConfig()
+
+        assert production_work_limit_secs(config) == 7200.0
+        assert config.invocation_timeout == config.timeouts.simple_task == 7200.0
+
+    @pytest.mark.parametrize(
+        'overrides, bound_by, limit',
+        [
+            ({'verify_cold_command_timeout_secs': 20000.0}, 'verify_cold_command_timeout_secs', '20000'),
+            ({'verify_command_timeout_secs': 20000.0}, 'verify_command_timeout_secs', '20000'),
+            ({'invocation_timeout': 20000.0}, 'invocation_timeout', '20000'),
+            ({'timeouts': TimeoutsConfig(architect=20000.0)}, 'timeouts.architect', '20000'),
+        ],
+    )
+    def test_a_shorter_stuck_limit_is_refused_naming_both_values_and_the_limit(
+        self, overrides, bound_by, limit,
+    ):
+        with pytest.raises(ValueError) as excinfo:
+            OrchestratorConfig(shadow_eval=ShadowEvalConfig(stuck_active_hours=5.0), **overrides)
+
+        message = str(excinfo.value)
+        assert 'shadow_eval.stuck_active_hours' in message
+        assert '5.0' in message and limit in message
+        assert bound_by in message
+
+    @pytest.mark.parametrize('hours', [2.0, 24.0])
+    def test_an_equal_or_longer_stuck_limit_is_accepted(self, hours):
+        config = OrchestratorConfig(shadow_eval=ShadowEvalConfig(stuck_active_hours=hours))
+
+        assert config.shadow_eval.stuck_active_hours * 3600 >= production_work_limit_secs(config)
+
+    def test_a_modules_own_verify_timeout_counts_once_the_module_is_registered(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        module = tmp_path / 'pkg'
+        module.mkdir()
+        (module / 'orchestrator.yaml').write_text(
+            'test_command: test-pkg\nverify_command_timeout_secs: 100000\n',
+        )
+        monkeypatch.setenv('ORCH_PROJECT_ROOT', str(tmp_path))
+        path = tmp_path / 'dark-factory-orchestrator.yaml'
+        path.write_text(yaml.safe_dump({'project_root': str(tmp_path)}))
+
+        config = load_config(path)
+
+        assert production_work_limit_secs(config) == 100000.0
+        shortfall = stuck_limit_shortfall(config)
+        assert shortfall is not None
+        assert 'pkg/orchestrator.yaml:verify_command_timeout_secs=100000' in shortfall
 
 
 def _write_yaml(tmp_path: Path, block: dict) -> Path:

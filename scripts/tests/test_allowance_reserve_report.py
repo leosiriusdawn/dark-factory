@@ -118,6 +118,12 @@ class TestWaitSweep:
 
 WEEK = report.Week(T, T + timedelta(days=7), T + timedelta(days=5, hours=12), in_progress=False)
 NEXT_WEEK = report.Week(WEEK.end, WEEK.end + timedelta(days=7), WEEK.end + timedelta(days=5, hours=12), False)
+MID_DEFAULT_WEEK = report.DEFAULT_CALENDAR.last_reset(T) + report.WEEK / 2
+
+
+def _report_at(now: datetime, stores: list[report.Store], weeks: int, capsys: pytest.CaptureFixture[str]) -> str:
+    assert report.run_report(stores, weeks, now) == 0
+    return capsys.readouterr().out
 
 
 def _config(state: str, created_at: datetime) -> report.ConfigRow:
@@ -600,19 +606,19 @@ class TestReportStates:
         assert _block(current, 'Waits per store')
         assert _line_with(current, 'Interactive proxy requests').startswith('Interactive proxy requests to max-h: 2 ')
 
-    async def test_a_store_reached_twice_is_read_once(self, tmp_path: Path):
+    async def test_a_store_reached_twice_is_read_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ):
+        now = MID_DEFAULT_WEEK
         delta = tmp_path / 'delta'
-        await project_store_without_reserve(delta, tmp_path, now=real_now(), spent_usd=3.0)
+        await project_store_without_reserve(delta, tmp_path, now=now, spent_usd=3.0)
+        monkeypatch.setenv('HOME', str(tmp_path))
 
-        result = run_report(
-            ['--weeks', '1', '--project-root', str(delta), '--project-root', str(delta), '--store', str(runs_db(delta))],
-            {'HOME': str(tmp_path)},
-        )
+        stdout = _report_at(now, report.discover_stores([delta, delta], [runs_db(delta)], {}), 1, capsys)
 
-        assert result.returncode == 0, result.stdout + result.stderr
-        assert _store_line(_block(_header(result.stdout), 'Stores'), delta) == f'{delta}: {report.NOT_ACTIVE}'
-        assert str(runs_db(delta)) not in result.stdout
-        assert _block(_weeks(result.stdout)[-1], 'Recorded spend on max-h by project') == ['delta: 1 call, $3.00']
+        assert _store_line(_block(_header(stdout), 'Stores'), delta) == f'{delta}: {report.NOT_ACTIVE}'
+        assert str(runs_db(delta)) not in stdout
+        assert _block(_weeks(stdout)[-1], 'Recorded spend on max-h by project') == ['delta: 1 call, $3.00']
 
     def test_a_file_that_is_not_a_store_is_left_closed(self, tmp_path: Path):
         not_a_db = tmp_path / 'not_a_database.db'
@@ -626,25 +632,25 @@ class TestReportStates:
 
         assert [str(w.message) for w in caught if str(w.message).startswith('unclosed database')] == []
 
-    async def test_before_switch_on_the_defaults_still_give_limit_and_spend(self, tmp_path: Path):
-        now = real_now()
+    async def test_before_switch_on_the_defaults_still_give_limit_and_spend(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ):
+        now = MID_DEFAULT_WEEK
         delta, epsilon = tmp_path / 'delta', tmp_path / 'epsilon'
         await project_store_without_reserve(delta, tmp_path, now=now, spent_usd=3.0)
         await project_store_without_reserve(epsilon, tmp_path, now=now, spent_usd=2.0)
+        monkeypatch.setenv('HOME', str(tmp_path))
 
-        result = run_report(
-            ['--weeks', '2', '--project-root', str(delta), '--project-root', str(epsilon)], {'HOME': str(tmp_path)}
-        )
+        stdout = _report_at(now, report.discover_stores([delta, epsilon], None, {}), 2, capsys)
 
-        assert result.returncode == 0, result.stdout + result.stderr
-        header = _header(result.stdout)
+        header = _header(stdout)
         calendar = _line_with(header, 'Calendar:')
         assert 'defaults: no store has an active reserve_config row' in calendar
         assert report.DEFAULT_CALENDAR.weekly_reset_text() in calendar
         stores = _block(header, 'Stores')
         for root in (delta, epsilon):
             assert _store_line(stores, root) == f'{root}: reserve not active in this process'
-        weeks = _weeks(result.stdout)
+        weeks = _weeks(stdout)
         for week in weeks:
             assert _line_with(week, 'Limit:')
             assert _block(week, 'Recorded spend on max-h by project')

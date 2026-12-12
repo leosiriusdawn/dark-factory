@@ -11,11 +11,11 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _campaign_gate_helpers import eval_base_config
+from _terminal_report_doubles import ended
 
 import orchestrator.evals.results as results_module
 from orchestrator.evals import runner
@@ -518,7 +518,7 @@ async def _fake_create_wt(*_a, **_k):
 
 async def _fake_collect(
     _wf, _wt, _task, *, role, replay_frame=None, sandbox_backend=None, endpoint_kind=None,
-    outcome,
+    outcome, final_gate,
 ):
     return EvalMetrics(
         composite_score=0.9, tests_pass=True, role_under_test=role, replay_frame=replay_frame,
@@ -532,7 +532,7 @@ async def test_b1_an_executor_cell_reads_back_through_the_store(
 ):
     store = ResultStore(tmp_path / 'results')
     workflow = MagicMock()
-    workflow.run = AsyncMock(return_value=SimpleNamespace(outcome=WorkflowOutcome.DONE))
+    workflow.run = AsyncMock(return_value=ended(WorkflowOutcome.DONE))
     monkeypatch.setattr(runner, 'create_eval_worktree', _fake_create_wt)
     monkeypatch.setattr(runner, 'build_workflow', lambda **_kw: workflow)
     monkeypatch.setattr(runner, 'collect_metrics', AsyncMock(side_effect=_fake_collect))

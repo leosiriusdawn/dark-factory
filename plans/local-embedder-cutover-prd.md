@@ -462,6 +462,12 @@ journal record `{phase, status, started_at, pid, boot_id, deadline, counts, erro
   `fused-memory/scripts`: at least `GraphitiBackend.update_node_embedding`,
   `cross_graph_move._embedding_set_clause`, and the recovery-dump re-apply path of
   `scripts/cgl_eta_auto_apply_impl.py`.
+- **Partial registries (amendment, task 13662, 2026-12-11):** a guard built outside the server
+  resolves its registry from its own process environment, which may name fewer projects than the
+  server's (`EmbedderWidthGuard.for_config`). Such a guard also probes a WRITE to an unvouched graph
+  (a C0 leftover or a phantom root's), read-only and with the same three outcomes. Searches of such
+  a graph, excluded containers and collections stay unprobed: Qdrant refuses a wrong-size upsert
+  itself.
 
 ### C3 — embedder endpoint (β1)
 

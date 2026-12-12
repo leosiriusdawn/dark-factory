@@ -23,8 +23,8 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import pytest_asyncio
 
-from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
-from fused_memory.reconciliation.standing_decision_constants import (
+from fused_memory.recon_state.recon_ledger import ReconLedgerStore
+from fused_memory.recon_state.standing_decision_constants import (
     GROUNDS_STRUCTURAL_SIZE_CONFLATION,
     STATE_ACTIVE,
 )

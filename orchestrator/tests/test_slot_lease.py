@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Coroutine
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 from _orch_helpers import wait_responsive
 
-from orchestrator.slot_lease import SlotLease
+from orchestrator.slot_lease import SlotLease, SuspendedTask, await_listing
 
 pytestmark = pytest.mark.asyncio
 
@@ -132,3 +133,48 @@ class TestLockReleaseFailure:
         assert lease.released
         assert await free_permits(pool) == 1
         assert _completes_without_suspending(lease.wait_released())
+
+
+class TestGrantedAt:
+
+    async def test_a_given_grant_time_is_kept(
+        self, scheduler: _RecordingScheduler, pool: asyncio.Semaphore,
+    ) -> None:
+        granted = datetime(2026, 12, 7, 9, 30, tzinfo=UTC)
+
+        lease = SlotLease(TASK, scheduler, pool, granted_at=granted)
+
+        assert lease.granted_at == granted
+
+    async def test_without_one_the_grant_time_is_now_in_utc(
+        self, scheduler: _RecordingScheduler, pool: asyncio.Semaphore,
+    ) -> None:
+        before = datetime.now(UTC)
+        lease = SlotLease(TASK, scheduler, pool)
+        after = datetime.now(UTC)
+
+        assert lease.granted_at.tzinfo is not None
+        assert lease.granted_at.utcoffset() == UTC.utcoffset(None)
+        assert before <= lease.granted_at <= after
+
+
+class TestAwaitListing:
+
+    async def test_each_task_is_named_then_its_awaits_indented(self) -> None:
+        stuck = (
+            SuspendedTask('slot-7', ('a.py:1 in run', 'b.py:2 in wait')),
+            SuspendedTask('slot-7/body', ('c.py:3 in body',)),
+        )
+
+        assert await_listing(stuck) == (
+            'slot-7:\n'
+            '  a.py:1 in run\n'
+            '  b.py:2 in wait\n'
+            'slot-7/body:\n'
+            '  c.py:3 in body'
+        )
+
+    async def test_a_task_without_awaits_says_so(self) -> None:
+        stuck = (SuspendedTask('slot-7', ()),)
+
+        assert await_listing(stuck) == 'slot-7:\n  (no suspended coroutine frame)'

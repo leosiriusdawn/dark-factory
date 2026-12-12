@@ -256,7 +256,7 @@ class TestExitCode:
 
 
 @pytest.fixture
-def wiring(monkeypatch, tmp_path):
+def wiring(monkeypatch, tmp_path, stub_maintenance_backends):
     """Stand in for the three live constructions ``main()`` makes.
 
     ``_run_live`` imports each one INSIDE the function, so patching the
@@ -296,7 +296,7 @@ def wiring(monkeypatch, tmp_path):
 
     monkeypatch.setattr('fused_memory.config.schema.FusedMemoryConfig', FakeConfig)
     monkeypatch.setattr(
-        'fused_memory.reconciliation.journal.ReconciliationJournal', FakeJournal
+        'fused_memory.recon_state.journal.ReconciliationJournal', FakeJournal
     )
     monkeypatch.setattr(
         'fused_memory.services.memory_service.MemoryService', FakeMemory
@@ -438,7 +438,7 @@ class TestMainStartupFailures:
                 wiring['closed'].append('journal')
 
         monkeypatch.setattr(
-            'fused_memory.reconciliation.journal.ReconciliationJournal',
+            'fused_memory.recon_state.journal.ReconciliationJournal',
             ExplodingJournal,
         )
         monkeypatch.setattr(sys, 'argv', ['repair_recon_citation', *_REQUIRED])
@@ -474,7 +474,7 @@ class TestMainStartupFailures:
                 raise RuntimeError('close failed too')
 
         monkeypatch.setattr(
-            'fused_memory.reconciliation.journal.ReconciliationJournal',
+            'fused_memory.recon_state.journal.ReconciliationJournal',
             ExplodingJournal,
         )
         monkeypatch.setattr(sys, 'argv', ['repair_recon_citation', *_REQUIRED])

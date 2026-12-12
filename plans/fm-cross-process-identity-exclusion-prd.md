@@ -273,7 +273,7 @@ queue folder stamp it through the public `DurableWriteQueue.start()`/`close()` p
 PRODUCTION_NAMESPACE: Final = 'fused-memory'
 def default_namespace() -> str                                  # the constant unless scoped_namespace is active
 @contextmanager def scoped_namespace(ns: str) -> Iterator[None] # test suite only; refuses PRODUCTION_NAMESPACE
-class IdentityHoldUnavailable(RuntimeError): name: str; errno: int
+class IdentityHoldUnavailable(RuntimeError): name: str; errno: int | None # None when the OSError carried no errno
 @dataclass(frozen=True) class Hold: name: str; def release(self) -> None        # idempotent
 @dataclass(frozen=True) class Holder: pid: int; state: str                       # state from /proc/<pid>/stat
 def hold_name(namespace: str, group: str) -> str                # whole-name digest past 107 bytes

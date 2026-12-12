@@ -103,7 +103,7 @@ async def attribute(head: str, reproduced: Sequence[str], registry: Registry) ->
     entries: dict[int, Entry] = {}
     unattributed: list[str] = []
     for node in dict.fromkeys(reproduced):
-        replayed = consumed.get(_unit_of(node) or '', [])
+        replayed = [entry for unit_id in _unit_ids_of(node) for entry in consumed.get(unit_id, ())]
         if not replayed:
             unattributed.append(node)
         for entry in replayed:
@@ -113,9 +113,9 @@ async def attribute(head: str, reproduced: Sequence[str], registry: Registry) ->
     return AuditVerdict(attributions, tuple(unattributed))
 
 
-def _unit_of(node: str) -> str | None:
+def _unit_ids_of(node: str) -> tuple[str, ...]:
     parsed = parse_node(node)
-    return None if parsed is None else parsed.unit_id
+    return () if parsed is None else parsed.unit_ids
 
 
 @dataclass(frozen=True)

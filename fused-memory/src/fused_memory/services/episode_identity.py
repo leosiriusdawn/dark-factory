@@ -1,4 +1,4 @@
-"""The nine post-write identity passes over one Graphiti episode write, run under the caller's identity lock."""
+"""The ten post-write identity passes over one Graphiti episode write, run under the caller's identity lock."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import asyncio
 import dataclasses
 import logging
 import re
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable, Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from shared.streak import KeyedStreaks
 
 from fused_memory.backends.graphiti_client import ActiveEdgesError, AmbiguousEntityError
+from fused_memory.backends.relates_to_schema import edge_is_active
 from fused_memory.middleware.dependency_direction_check import (
     DependencyDirectionFinding,
     build_dependency_index,
@@ -25,6 +26,7 @@ from fused_memory.middleware.dependency_direction_check import (
 from fused_memory.middleware.referent_repair_storm_escalator import (
     emit_referent_repair_storm_escalation,
 )
+from fused_memory.services.corroboration_commentary import remove_corroboration_commentary_edges
 from fused_memory.utils.canonical_labels import Referent, parse_node_name, scan_content
 from fused_memory.utils.referent_resolution import (
     REFERENT_SOURCES,
@@ -137,6 +139,7 @@ class ReconcileStats:
     ``errors`` means the episode was already converged.
     """
 
+    corroboration_commentary_edges_removed: int = 0
     edges_deduped: int = 0
     dependency_edges_restored: int = 0
     sibling_edges_restored: int = 0
@@ -337,6 +340,24 @@ class EpisodeWriteResult:
             episode_uuid=uuid if isinstance(uuid, str) and uuid else None,
             edges=tuple(edges),
             nodes=tuple(nodes),
+        )
+
+    @property
+    def minted_edges(self) -> tuple[Any, ...]:
+        """The edges this episode extracted; graphiti_core sets ``episodes=[episode.uuid]`` on extraction and appends on a dedupe hit.
+
+        Source: docs/ruling-overreach-guard-design-2026-10-01/design.md §2.5.
+        """
+        if self.episode_uuid is None:
+            return ()
+        return tuple(
+            edge for edge in self.edges
+            if (episodes := getattr(edge, 'episodes', None)) and episodes[0] == self.episode_uuid
+        )
+
+    def without_edges(self, uuids: Collection[str]) -> EpisodeWriteResult:
+        return dataclasses.replace(
+            self, edges=tuple(edge for edge in self.edges if getattr(edge, 'uuid', None) not in uuids),
         )
 
 
@@ -569,7 +590,7 @@ class EpisodeIdentityReconciler:
         restored = 0
         failed = 0
         for edge in edges:
-            if getattr(edge, 'invalid_at', None) is None:
+            if edge_is_active(edge):
                 continue
             fact = getattr(edge, 'fact', '') or ''
             if not is_dependency_fact(fact):
@@ -624,7 +645,7 @@ class EpisodeIdentityReconciler:
 
         restated_pairs: set[tuple[str, str]] = set()
         for edge in edges:
-            if getattr(edge, 'invalid_at', None) is not None:
+            if not edge_is_active(edge):
                 continue
             src = getattr(edge, 'source_node_uuid', '') or ''
             tgt = getattr(edge, 'target_node_uuid', '') or ''
@@ -633,7 +654,7 @@ class EpisodeIdentityReconciler:
         restored = 0
         failed = 0
         for edge in edges:
-            if getattr(edge, 'invalid_at', None) is None:
+            if edge_is_active(edge):
                 continue
             if is_dependency_fact(getattr(edge, 'fact', '') or ''):
                 # Exclusively _restore_superseded_dependency_edges's domain —
@@ -709,7 +730,7 @@ class EpisodeIdentityReconciler:
         subject_predicates: dict[str, set[str]] = {}
         subject_stamps: dict[str, datetime] = {}
         for edge in edges:
-            if getattr(edge, 'invalid_at', None) is not None:
+            if not edge_is_active(edge):
                 continue
             fresh_predicates = priority_override_scalar_predicates(
                 getattr(edge, 'fact', '') or ''
@@ -1789,14 +1810,14 @@ class EpisodeIdentityReconciler:
         content: str,
         referent_source: str,
     ) -> ReconcileStats:
-        """Run the nine identity passes over one ``add_episode`` *result*, in body order.
+        """Run the ten identity passes over one ``add_episode`` *result*, in body order.
 
         The caller must hold ``graphiti.identity_lock(group_id)``; otherwise
         this raises ``IdentityLockNotHeld`` before touching the backend.
         *result* is read once through ``EpisodeWriteResult.from_graphiti``.
 
-        The passes run in the order the body awaits them: the four edge
-        passes, node dedup, task-name normalisation, referent verification,
+        The passes run in the order the body awaits them: the
+        corroboration-commentary removal, the four edge passes, node dedup, task-name normalisation, referent verification,
         the repair of what verification found, and the dependency-direction
         check. Why that order:
         ``plans/review-all-s26-memory-service-write-path-and-graph-client-prd.md``
@@ -1816,6 +1837,16 @@ class EpisodeIdentityReconciler:
             raise IdentityLockNotHeld(group_id)
         write = EpisodeWriteResult.from_graphiti(result)
         stats = ReconcileStats()
+        removed = await self._run_pass(
+            stats, 'remove_corroboration_commentary_edges',
+            remove_corroboration_commentary_edges(
+                self._graphiti, write.minted_edges,
+                group_id=group_id, episode_uuid=write.episode_uuid or '',
+            ),
+            (),
+        )
+        stats.corroboration_commentary_edges_removed = len(removed)
+        write = write.without_edges(removed)
         stats.edges_deduped = await self._run_pass(
             stats, '_dedup_episode_edges',
             self._dedup_episode_edges(write, group_id=group_id), 0,

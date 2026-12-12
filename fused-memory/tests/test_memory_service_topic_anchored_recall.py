@@ -28,6 +28,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fm_helpers import install_identity_mocks
+from _injected_backends import injected_backends
 from _topic_anchor_payloads import CANONICAL_BODY, CANONICAL_ID, TOPIC, canonical_payload
 
 from fused_memory.models.enums import SourceStore
@@ -46,19 +47,19 @@ def service(mock_config, build_memory_service):
     not a re-implementation of it.
     """
     svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
-    svc.graphiti.search = AsyncMock(return_value=[])
-    svc.graphiti.search_nodes = AsyncMock(return_value=[])
-    install_identity_mocks(svc.graphiti)
+    injected_backends(svc).graphiti.search = AsyncMock(return_value=[])
+    injected_backends(svc).graphiti.search_nodes = AsyncMock(return_value=[])
+    install_identity_mocks(injected_backends(svc).graphiti)
 
-    svc.mem0.search = AsyncMock(return_value={'results': []})
-    svc.mem0.scroll_by_metadata = AsyncMock(return_value=[])
+    injected_backends(svc).mem0.search = AsyncMock(return_value={'results': []})
+    injected_backends(svc).mem0.scroll_by_metadata = AsyncMock(return_value=[])
     return svc
 
 
 def _sibling(n: int, *, topic: str | None = TOPIC, category: str = 'procedural_knowledge') -> dict:
     """One narrow sibling as Mem0Backend.search really returns it.
 
-    ``score`` is the raw COSINE; ``_search_mem0`` moves it to
+    ``score`` is the raw COSINE; ``MemoryReads._search_mem0`` moves it to
     ``metadata['store_score']`` and puts an ordinal RRF value in
     ``relevance_score`` (task 3658). Cosines here are high — these are tight
     matches — but all safely below the 0.92 near-dup threshold.
@@ -76,10 +77,10 @@ def _sibling(n: int, *, topic: str | None = TOPIC, category: str = 'procedural_k
 
 def _seed(service, *, siblings: int = 9, scroll: list[dict] | None = None) -> None:
     """Nine tight siblings in the store, one canonical reachable only by scroll."""
-    service.mem0.search = AsyncMock(
+    injected_backends(service).mem0.search = AsyncMock(
         return_value={'results': [_sibling(n) for n in range(1, siblings + 1)]}
     )
-    service.mem0.scroll_by_metadata = AsyncMock(
+    injected_backends(service).mem0.scroll_by_metadata = AsyncMock(
         return_value=[canonical_payload()] if scroll is None else scroll
     )
 
@@ -181,8 +182,8 @@ class TestPromotingTopicPin:
             limit=5,
         )
 
-        assert service.mem0.scroll_by_metadata.await_count == 1
-        _scope, filters, _limit = service.mem0.scroll_by_metadata.await_args.args
+        assert injected_backends(service).mem0.scroll_by_metadata.await_count == 1
+        _scope, filters, _limit = injected_backends(service).mem0.scroll_by_metadata.await_args.args
         assert filters == {'topic': TOPIC, 'canonical': True}
 
 
@@ -202,7 +203,7 @@ class TestTopicPinFailOpenAndGating:
     async def test_timeout_fails_open_and_warns(self, service, caplog):
         """A propagated backend timeout leaves the un-pinned results intact."""
         _seed(service)
-        service.mem0.scroll_by_metadata = AsyncMock(side_effect=TimeoutError('qdrant scroll'))
+        injected_backends(service).mem0.scroll_by_metadata = AsyncMock(side_effect=TimeoutError('qdrant scroll'))
 
         with caplog.at_level('WARNING'):
             results = await service.search(
@@ -221,7 +222,7 @@ class TestTopicPinFailOpenAndGating:
     async def test_generic_exception_fails_open(self, service):
         """Same for any other transient backend failure."""
         _seed(service)
-        service.mem0.scroll_by_metadata = AsyncMock(side_effect=RuntimeError('qdrant down'))
+        injected_backends(service).mem0.scroll_by_metadata = AsyncMock(side_effect=RuntimeError('qdrant down'))
 
         results = await service.search(
             query=_QUERY, project_id=_PROJECT_ID,
@@ -240,7 +241,7 @@ class TestTopicPinFailOpenAndGating:
         the transform inert in production behind nothing but a WARNING.
         """
         _seed(service)
-        service.mem0.scroll_by_metadata = AsyncMock(side_effect=wiring_bug('signature drift'))
+        injected_backends(service).mem0.scroll_by_metadata = AsyncMock(side_effect=wiring_bug('signature drift'))
 
         with pytest.raises(wiring_bug):
             await service.search(
@@ -259,7 +260,7 @@ class TestTopicPinFailOpenAndGating:
             categories=['procedural_knowledge'], stores=['mem0'], limit=5,
         )
 
-        service.mem0.scroll_by_metadata.assert_not_awaited()
+        injected_backends(service).mem0.scroll_by_metadata.assert_not_awaited()
         assert [r.id for r in results] == [f'sibling-{n}' for n in range(1, 6)]
 
     @pytest.mark.asyncio
@@ -271,7 +272,7 @@ class TestTopicPinFailOpenAndGating:
             query=_QUERY, project_id=_PROJECT_ID, stores=['graphiti'], limit=5,
         )
 
-        service.mem0.scroll_by_metadata.assert_not_awaited()
+        injected_backends(service).mem0.scroll_by_metadata.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_fires_for_a_scoped_agent_search(self, service):
@@ -298,7 +299,7 @@ class TestTopicPinFailOpenAndGating:
             limit=5,
         )
 
-        assert service.mem0.scroll_by_metadata.await_count == 1
+        assert injected_backends(service).mem0.scroll_by_metadata.await_count == 1
         assert results[0].id == CANONICAL_ID
         assert results[0].topic_anchored is True
 
@@ -307,7 +308,7 @@ class TestPinnedAnchorWireShape:
     """ONE canonical must look the same however it was reached (INV-5).
 
     ``get_memories_by_metadata`` hands back the FULL raw Qdrant payload,
-    whereas ``_search_mem0`` builds a hit's ``metadata`` from mem0's
+    whereas ``MemoryReads._search_mem0`` builds a hit's ``metadata`` from mem0's
     already-normalized ``item['metadata']`` — the mem0-owned keys stripped.
     Forwarding the raw payload would give the same record two different wire
     shapes depending on whether it arrived by the pin or by its own cosine,
@@ -330,7 +331,7 @@ class TestPinnedAnchorWireShape:
     async def test_pinned_metadata_matches_the_same_record_as_a_direct_hit(self, service):
         """Key-set parity against the DIRECT-HIT shape, modulo the score keys.
 
-        ``store_rank``/``store_score`` are stamped by ``_search_mem0`` onto a
+        ``store_rank``/``store_score`` are stamped by ``MemoryReads._search_mem0`` onto a
         cosine hit and must NOT appear on a pinned one — that absence is the
         write-guard contract (see ``tests/test_topic_anchor.py::TestTopicPinScoreContract``) — so they are
         the one sanctioned difference. Everything else must agree.
@@ -338,7 +339,7 @@ class TestPinnedAnchorWireShape:
         # The same record reached BOTH ways: as a scroll payload (pinned) and
         # as a cosine hit (direct). The scroll payload carries the mem0-managed
         # noise a raw Qdrant payload really has; the search item does not.
-        service.mem0.search = AsyncMock(return_value={'results': [
+        injected_backends(service).mem0.search = AsyncMock(return_value={'results': [
             _sibling(1),
             {
                 'id': CANONICAL_ID,
@@ -351,15 +352,15 @@ class TestPinnedAnchorWireShape:
                 },
             },
         ]})
-        service.mem0.scroll_by_metadata = AsyncMock(return_value=[])
+        injected_backends(service).mem0.scroll_by_metadata = AsyncMock(return_value=[])
         direct = await service.search(
             query=_QUERY, project_id=_PROJECT_ID,
             categories=['procedural_knowledge'], stores=['mem0'], limit=5,
         )
         direct_hit = next(r for r in direct if r.id == CANONICAL_ID)
 
-        service.mem0.search = AsyncMock(return_value={'results': [_sibling(1)]})
-        service.mem0.scroll_by_metadata = AsyncMock(
+        injected_backends(service).mem0.search = AsyncMock(return_value={'results': [_sibling(1)]})
+        injected_backends(service).mem0.scroll_by_metadata = AsyncMock(
             return_value=[canonical_payload(**self._MANAGED_NOISE)]
         )
         anchored = await service.search(
@@ -375,8 +376,8 @@ class TestPinnedAnchorWireShape:
     @pytest.mark.asyncio
     async def test_mem0_managed_keys_never_reach_the_wire(self, service):
         """No hash/user_id/role leak, and no second copy of the body."""
-        service.mem0.search = AsyncMock(return_value={'results': [_sibling(1)]})
-        service.mem0.scroll_by_metadata = AsyncMock(
+        injected_backends(service).mem0.search = AsyncMock(return_value={'results': [_sibling(1)]})
+        injected_backends(service).mem0.scroll_by_metadata = AsyncMock(
             return_value=[canonical_payload(**self._MANAGED_NOISE)]
         )
 
@@ -423,7 +424,7 @@ class TestAnchorTopicsOptOut:
             anchor_topics=False,
         )
 
-        assert service.mem0.scroll_by_metadata.await_count == 0
+        assert injected_backends(service).mem0.scroll_by_metadata.await_count == 0
         assert [r.id for r in results] == [f'sibling-{n}' for n in range(1, 6)]
         assert not any(r.topic_anchored for r in results)
 

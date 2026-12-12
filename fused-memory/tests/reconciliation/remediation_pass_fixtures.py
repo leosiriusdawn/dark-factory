@@ -31,7 +31,7 @@ from fused_memory.reconciliation.harness import (
     _INTEGRITY_FINDING_RECURRENCE_THRESHOLD,
     TierConfig,
 )
-from fused_memory.reconciliation.stages.task_knowledge_sync import IntegrityCheck
+from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.task_filter import FilteredTaskTree
 from reconciliation.consolidator_fixtures import make_scope
 from reconciliation.harness_fixtures import (

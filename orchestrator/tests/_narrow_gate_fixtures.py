@@ -32,20 +32,22 @@ REGISTERED_MODULE: dict[str, str] = {
 class NarrowGateRecorder:
     """A scoped verify that records the narrow decision it was handed and answers as the executor would.
 
-    A workspace-forced verify runs the full gate before any narrow plan is reached.
-    The verdict is *passed* with *summary*, so a test can make the narrow check red.
+    With *runs_narrow* it ran a narrow decision's plan and stamps its resolution; without it, it
+    stands for a verify that ran the full gate instead. The verdict is *passed* with *summary*,
+    so a test can make the narrow check red.
     """
 
-    def __init__(self, *, passed: bool = True, summary: str = 'ok') -> None:
+    def __init__(self, *, passed: bool = True, summary: str = 'ok', runs_narrow: bool = True) -> None:
         self.decisions: list[NarrowGateDecision | None] = []
         self.trivial = False
         self.passed = passed
         self.summary = summary
+        self.runs_narrow = runs_narrow
 
     async def __call__(self, *_args: Any, **options: Any) -> VerifyResult:
         decision = options.get('narrow_gate')
         self.decisions.append(decision)
-        ran = None if decision is None or options.get('force_workspace') else decision.resolution
+        ran = decision.resolution if decision is not None and self.runs_narrow else None
         return VerifyResult(
             passed=self.passed, test_output='', lint_output='', type_output='', summary=self.summary,
             failing_test_ids=[], skipped_test_ids=[], trivial=self.trivial, narrow_gate=ran,

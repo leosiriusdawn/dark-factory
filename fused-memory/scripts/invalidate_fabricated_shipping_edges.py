@@ -221,15 +221,15 @@ async def _run(args: argparse.Namespace) -> int:
 
     from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
     from fused_memory.config.schema import FusedMemoryConfig
-    from fused_memory.maintenance._utils import maintenance_service
+    from fused_memory.maintenance._utils import maintenance_stores
 
     if args.config:
         os.environ['CONFIG_PATH'] = str(args.config)
 
     config = FusedMemoryConfig()
-    async with maintenance_service(config=config) as (_, memory):
+    async with maintenance_stores(config=config) as stores:
         candidates = await find_shipping_edges(
-            memory.graphiti, args.project, op='invalidate_fabricated_shipping_edges',
+            stores.graphiti, args.project, op='invalidate_fabricated_shipping_edges',
         )
         logger.info('Found %d candidate shipping-edge(s) in %s',
                     len(candidates), args.project)
@@ -266,7 +266,7 @@ async def _run(args: argparse.Namespace) -> int:
         invalidation_time = datetime.now(UTC)
         for c in to_invalidate:
             try:
-                await memory.update_edge(
+                await stores.service.update_edge(
                     edge_uuid=c.edge_uuid,
                     project_id=c.project_id,
                     invalid_at=invalidation_time,

@@ -27,6 +27,7 @@ import pytest
 import pytest_asyncio
 from _fm_helpers import MockNode
 from _fm_polling import poll_until
+from _injected_backends import injected_backends
 from _queued_write_fixtures import enqueued, queued
 from graphiti_core.nodes import EpisodeType
 
@@ -57,11 +58,11 @@ def service(mock_config, build_memory_service):
     from _fm_helpers import install_identity_mocks
 
     svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
-    svc.graphiti.add_episode = AsyncMock(return_value=None)
-    svc.graphiti._require_client = MagicMock()
-    install_identity_mocks(svc.graphiti)
+    injected_backends(svc).graphiti.add_episode = AsyncMock(return_value=None)
+    injected_backends(svc).graphiti._require_client = MagicMock()
+    install_identity_mocks(injected_backends(svc).graphiti)
 
-    svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
+    injected_backends(svc).mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
 
     svc.durable_queue = MagicMock()
     svc.durable_queue.enqueue = AsyncMock(return_value=1)
@@ -123,7 +124,7 @@ class TestAddMemoryStampsReferents:
     async def test_metadata_task_id_outranks_the_derived_scan(self, service):
         """Same prose naming 3127, but ambient metadata says 3129. The bridge
         wins — and reading an INT proves the resolver sees `meta` AFTER
-        `_normalize_task_id_metadata` has coerced it to a str."""
+        `memory_metadata_policy.py::normalize_task_id_metadata` has coerced it to a str."""
         await service.add_memory(
             content='the fix for Task 3127 landed',
             category='decisions_and_rationale',
@@ -718,8 +719,8 @@ class TestExecuteGraphitiWriteConsumesReferents:
         await service._execute_graphiti_write(
             _graphiti_value())
 
-        assert service.graphiti.add_episode.call_count == 1
-        assert service.graphiti.add_episode.call_args[1] == {
+        assert injected_backends(service).graphiti.add_episode.call_count == 1
+        assert injected_backends(service).graphiti.add_episode.call_args[1] == {
             **_TODAYS_BACKEND_KWARGS, 'source': EpisodeType.text,
         }
         service.identity.run.assert_awaited_once()
@@ -732,7 +733,7 @@ class TestExecuteGraphitiWriteConsumesReferents:
             _graphiti_value(referents=_encoded('derived', Referent(number='3127'))),
         )
 
-        assert 'referents' not in service.graphiti.add_episode.call_args[1]
+        assert 'referents' not in injected_backends(service).graphiti.add_episode.call_args[1]
 
     @pytest.mark.asyncio
     async def test_a_row_naming_a_task_adds_only_the_task_entity_type(self, service):
@@ -740,7 +741,7 @@ class TestExecuteGraphitiWriteConsumesReferents:
             _graphiti_value(referents=_encoded('derived', Referent(number='3127'))),
         )
 
-        assert service.graphiti.add_episode.call_args[1] == {
+        assert injected_backends(service).graphiti.add_episode.call_args[1] == {
             **_TODAYS_BACKEND_KWARGS, 'source': EpisodeType.text,
             'entity_types': entity_types_for((Referent(number='3127'),)),
         }
@@ -751,7 +752,7 @@ class TestExecuteGraphitiWriteConsumesReferents:
             _graphiti_value(referents=_encoded('derived')),
         )
 
-        assert service.graphiti.add_episode.call_args[1]['entity_types'] is None
+        assert injected_backends(service).graphiti.add_episode.call_args[1]['entity_types'] is None
 
     @pytest.mark.asyncio
     async def test_a_declared_row_naming_a_task_passes_the_task_entity_type(self, service):
@@ -759,7 +760,7 @@ class TestExecuteGraphitiWriteConsumesReferents:
             _graphiti_value(referents=_encoded('declared', Referent(number='605', project_id='reify'))),
         )
 
-        assert service.graphiti.add_episode.call_args[1]['entity_types'] == entity_types_for(
+        assert injected_backends(service).graphiti.add_episode.call_args[1]['entity_types'] == entity_types_for(
             (Referent(number='605', project_id='reify'),),
         )
 
@@ -770,8 +771,8 @@ class TestExecuteGraphitiWriteConsumesReferents:
             _graphiti_value(referents='garbage'),
         )
 
-        assert service.graphiti.add_episode.call_count == 1
-        assert service.graphiti.add_episode.call_args[1]['entity_types'] is None
+        assert injected_backends(service).graphiti.add_episode.call_count == 1
+        assert injected_backends(service).graphiti.add_episode.call_args[1]['entity_types'] is None
 
 
 class TestReferentSourceCounter:
@@ -858,7 +859,7 @@ class TestReferentSourceCounter:
         attempt-vs-write skew by moving the increment past the backend call
         without re-reading `EpisodeIdentityReconciler.counts`' field doc.
         """
-        service.graphiti.add_episode = AsyncMock(side_effect=RuntimeError('backend down'))
+        injected_backends(service).graphiti.add_episode = AsyncMock(side_effect=RuntimeError('backend down'))
         value = _graphiti_value(
             referents=_encoded('derived', Referent(number='3127')),
         )
@@ -947,7 +948,7 @@ class TestReplayFromStoreStampsReferents:
 
     @staticmethod
     def _stub_memories(service, memories):
-        service.mem0.get_all = AsyncMock(return_value={'results': memories})
+        injected_backends(service).mem0.get_all = AsyncMock(return_value={'results': memories})
 
     @pytest.mark.asyncio
     async def test_every_replayed_row_carries_a_referent_blob(self, service):
@@ -1103,7 +1104,7 @@ class TestReferentsSurviveTheRealQueue:
             lambda: service.identity.counts.referent_sources['derived'] == 1,
             message='the derived bucket never incremented',
         )
-        assert service.graphiti.add_episode.call_count == 1
+        assert injected_backends(service).graphiti.add_episode.call_count == 1
         await poll_until(
             lambda: _completed_count_is(real_queue, 1),
             message="the row never reached 'completed'",
@@ -1154,7 +1155,7 @@ class TestReferentsSurviveTheRealQueue:
         from _episode_identity_fixtures import edge as _edge
         from _episode_identity_fixtures import episode_result as _episode
 
-        service.graphiti.add_episode = AsyncMock(return_value=_episode(
+        injected_backends(service).graphiti.add_episode = AsyncMock(return_value=_episode(
             edges=[_edge('e1', fact='the mirror was reconciled',
                          source='n-end', target='n-mirror')],
             nodes=[MockNode(name='Task 6379', uuid='n-end'),
@@ -1262,7 +1263,7 @@ class TestExecuteGraphitiWriteHandsReferentsToZeta:
             _graphiti_value(referents=_encoded('derived', Referent(number='3127'))),
         )
 
-        assert service.graphiti.add_episode.call_args[1] == {
+        assert injected_backends(service).graphiti.add_episode.call_args[1] == {
             **_TODAYS_BACKEND_KWARGS, 'source': EpisodeType.text,
             'entity_types': entity_types_for((Referent(number='3127'),)),
         }
@@ -1272,13 +1273,13 @@ class TestExecuteGraphitiWriteHandsReferentsToZeta:
         """No wrongly-attached state may be externally visible between the write
         and its verification, so zeta must run INSIDE the critical section —
         mirrors the TestWriteTimeIdentityGate probe in test_memory_service.py."""
-        lock = service.graphiti._identity_lock_for('test')
+        lock = injected_backends(service).graphiti._identity_lock_for('test')
         observed = {}
 
         async def _probe(result, *, group_id, referents, content, referent_source,
                          ambiguous):
             observed['locked'] = lock.locked()
-            observed['same_lock'] = service.graphiti._identity_lock_for(group_id) is lock
+            observed['same_lock'] = injected_backends(service).graphiti._identity_lock_for(group_id) is lock
             observed['referents'] = referents
             # zeta reads the producer's ambiguity set off the wire, falls back to
             # the FULL episode body for a legacy row, and reads the source to

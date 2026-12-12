@@ -1,0 +1,24 @@
+{
+  "task_id": "9935",
+  "reason": "MergeIntake gains the held merge_pool config (a fresh MergePoolConfig when none is passed, +1 in __init__) and _waiting_by_lane, which lists the pick record's waiting requests in pool order (+1); pop_next_pickable stays at 4 while it now orders by merge_pool.order and reports each pick to note_pick.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/intake_buffers.py",
+      "baseline": 82,
+      "current": 84
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/intake_buffers.py::MergeIntake::__init__",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6326,
+      "current": 6328
+    }
+  ]
+}

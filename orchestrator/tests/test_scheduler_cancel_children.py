@@ -20,6 +20,7 @@ from shared.cancel_dispositions import (
     rows_to_json,
 )
 from shared.mcp_session import McpSession
+from shared.task_statuses import TaskStatus
 from shared.testing_cancel_children import child_row, family_view
 from shared.testing_mcp_stub import StubMcpServer
 
@@ -69,7 +70,7 @@ class TestSetTaskStatusForwardsTheCancelArguments:
     async def test_the_three_arguments_are_sent(self, tmp_path):
         with StubMcpServer(stateful=False, tools=_answering(_LANDED)) as server:
             await _scheduler(server, tmp_path).set_task_status(
-                str(TASK), 'cancelled', children=CHILDREN, superseded_by=[30], co_cancelled=[12],
+                str(TASK), TaskStatus.CANCELLED, children=CHILDREN, superseded_by=[30], co_cancelled=[12],
             )
             [(name, arguments)] = _tool_calls(server)
 
@@ -80,7 +81,7 @@ class TestSetTaskStatusForwardsTheCancelArguments:
 
     async def test_a_plain_cancel_sends_none_of_them(self, tmp_path):
         with StubMcpServer(stateful=False, tools=_answering(_LANDED)) as server:
-            await _scheduler(server, tmp_path).set_task_status(str(TASK), 'cancelled')
+            await _scheduler(server, tmp_path).set_task_status(str(TASK), TaskStatus.CANCELLED)
             [(_, arguments)] = _tool_calls(server)
 
         assert not set(_NEW_ARGUMENTS) & set(arguments)
@@ -106,7 +107,7 @@ async def _dispatched_timeout(tmp_path: Path, **cancel_args: Any) -> float:
     with StubMcpServer(stateful=False, tools=_answering(_LANDED)) as server:
         scheduler = _scheduler(server, tmp_path)
         with patch.object(scheduler, 'dispatch_tool', wraps=scheduler.dispatch_tool) as dispatch:
-            await scheduler.set_task_status(str(TASK), 'cancelled', **cancel_args)
+            await scheduler.set_task_status(str(TASK), TaskStatus.CANCELLED, **cancel_args)
     assert dispatch.await_args is not None
     return dispatch.await_args.kwargs['timeout']
 
@@ -165,7 +166,7 @@ class TestCancelChildrenRejection:
             pytest.raises(CancelChildrenRejection) as raised,
         ):
             await _scheduler(server, tmp_path).set_task_status(
-                str(TASK), 'cancelled', children=CHILDREN,
+                str(TASK), TaskStatus.CANCELLED, children=CHILDREN,
             )
 
         rejection = raised.value
@@ -178,7 +179,7 @@ class TestCancelChildrenRejection:
     async def test_a_terminal_cancel_still_returns(self, tmp_path):
         payload = {'error': 'terminal_exit_rejected', 'from_status': 'cancelled'}
         with StubMcpServer(stateful=False, tools=_answering(payload)) as server:
-            await _scheduler(server, tmp_path).set_task_status(str(TASK), 'cancelled')
+            await _scheduler(server, tmp_path).set_task_status(str(TASK), TaskStatus.CANCELLED)
 
 
 @pytest.mark.asyncio

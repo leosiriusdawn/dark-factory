@@ -33,14 +33,15 @@ from orchestrator.verify_cache.registry import (
 )
 from orchestrator.verify_cache.remote_view import ShippedView
 from orchestrator.verify_evidence import (
-    COMMAND_FIELD_BY_LEG,
     GREEN_OUTCOMES,
     Leg,
+    UnitFailure,
     UnitOutcome,
     UnitTier,
     VerifyUnit,
     module_leg_name,
     module_unit_ids,
+    without_legs,
 )
 from orchestrator.verify_plan import VerifyPlan
 from orchestrator.verify_spec_shared import canonical_json
@@ -178,14 +179,9 @@ class ReplayPlan:
         return None if prefix is None else self.tests.get(prefix)
 
     def without_replayed(self, mc: ModuleConfig) -> ModuleConfig | None:
-        """*mc* minus its replayed legs; None when nothing is left to run."""
+        """*mc* minus its replayed legs; None when replaying left nothing to run."""
         replayed = self.replayed_legs(mc.prefix)
-        if not replayed:
-            return mc
-        remaining = dataclasses.replace(mc, **{COMMAND_FIELD_BY_LEG[leg]: None for leg in replayed})
-        if not any(getattr(remaining, attr) for attr in COMMAND_FIELD_BY_LEG.values()):
-            return None
-        return remaining
+        return without_legs(mc, replayed) if replayed else mc
 
     def settle(
         self, ran_units: Sequence[VerifyUnit], legs: Sequence[LegRun],
@@ -201,7 +197,11 @@ class ReplayPlan:
         for unit_id, decided in self.modules.items():
             if unit_id not in ran and decided.decision.decision is not Decision.HIT:
                 continue
-            module = _settled(unit_id, UnitTier.MODULE, decided, _outcome_of(ran.get(unit_id)), leg_of.get(unit_id))
+            ran_unit = ran.get(unit_id)
+            module = _settled(
+                unit_id, UnitTier.MODULE, decided, _outcome_of(ran_unit), leg_of.get(unit_id),
+                failure=None if ran_unit is None else ran_unit.failure,
+            )
             decisions = tests_by_unit.get(unit_id)
             if decisions is not None:
                 leg_run = leg_runs.get(unit_id)
@@ -227,11 +227,13 @@ class ReplayPlan:
 
 def _settled(
     unit_id: str, tier: UnitTier, decided: UnitDecision, ran: UnitOutcome | None, leg: LegResult | None,
+    *, failure: UnitFailure | None = None,
 ) -> RecordedUnit:
     outcome, evidence = settled_outcome(decided.decision, ran)
     unit = VerifyUnit(
         unit=unit_id, tier=tier, key=None if decided.key is None else decided.key.key,
         outcome=outcome, evidence_event_id=evidence, reason=decided.decision.reason,
+        failure=failure if outcome is UnitOutcome.RAN_RED else None,
     )
     return RecordedUnit(unit, decided.key, leg, decided.decision.entry)
 

@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from fused_memory.llm.openai_responses import ResponsesCall
+from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation.consolidation_adjudicator import (
     Adjudication,
     AdjudicationRequest,
@@ -52,7 +53,6 @@ from fused_memory.reconciliation.consolidation_proposal import (
     RECORD_KIND_ADJUDICATOR_CALIBRATION,
     adjudicator_calibration_key,
 )
-from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 
 logger = logging.getLogger(__name__)
 

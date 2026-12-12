@@ -10,7 +10,7 @@ from typing import Any
 
 from shared.mcp_envelope import write_failure_reason
 
-from fused_memory.reconciliation.journal import ReconciliationJournal
+from fused_memory.recon_state.journal import ReconciliationJournal
 
 __all__ = ['WriteOutcome', 'WriteResult', 'journalled_write', 'write_error_code']
 

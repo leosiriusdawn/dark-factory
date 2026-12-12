@@ -17,6 +17,10 @@ provenance of the studies they cite, not live counts.
 
 > **Amended 2026-12-06** (task 9027, Leo ruling 2026-12-06): module keys do not cover every path a member module's tests read, and the audit cannot charge per-test replays; see § Pre-conditions for activating.
 
+> **Amended 2026-12-07** (task 13049): the audit now charges per-test replays, and § Per-test tier (DF)'s claim that keys "self-heal on every miss" is corrected there.
+
+> **Amended 2026-12-08** (A7, Leo): the per-test level is being redesigned in two stages. Stage 1, `plans/verify-result-cache-prd-a7-per-test.md`, observes tests inside the audit pass and reports on them; observing changes nothing at a verify. It also changes two things about every test run: the working directory and the home directory. The enforcement mode of § "Per-test tier (DF)", boundary row 17 and open question 4 are superseded there; the recording lane command of A3 stays switched off. Everything else in this plan stands until stage 2, whose starting point is `plans/verify-result-cache-prd-a7-stage2-design-record.md`.
+
 ## Goal
 
 A verify replays a recorded green verdict for every **unit** whose inputs are
@@ -211,6 +215,10 @@ G4: the multihost PRD's scope guard is answered by R-cache-1 and R-cache-2 toget
 points are a projection (above). G7 `corroborate-before-acting`: the runner keys its own tree,
 and the dispatcher re-reads the registry before it uses a hit.
 
+## Amendment — 2026-12-08: the per-test level, stage 1 (A7)
+
+The amendment is `plans/verify-result-cache-prd-a7-per-test.md`. It continues this plan's numbering: invariants I11 to I21, boundary rows 26 to 51, open questions 9 to 16. Its decisions are in its section A7.11 and take numbers in the plan's list only with stage 2.
+
 ## Background
 
 - The 09-10 verify-speed study (`plans/verify-speed-study-df-2026-09-10.md` §B8,
@@ -340,10 +348,30 @@ result at verdict time, not at landing, so nothing in 5036's Appendix A is touch
   produced by an audit run simply runs; recordings follow landings by one lane cycle.
 - **Unkeyable inputs must be declared**: a test that reads outside the repo tree
   (home, `~/.config/systemd`, `data/`, the network) or runs a subprocess in the
-  repo carries `@pytest.mark.repo_state`; the observer fails the test under
-  `role='task'` when it observes such a read without the marker. Keyable inputs
-  are observed, so keys self-heal on every miss; unkeyable ones are enforced, so
-  they cannot leak (INV-10: the guard runs the behaviour).
+  repo carries `@pytest.mark.repo_state`; the observer is meant to fail the test
+  under `role='task'` when it observes such a read without the marker, once task
+  11957 enables that enforcement (see below).
+  *Corrected 2026-12-07 (task 13049).* This bullet said keyable inputs "are observed,
+  so keys self-heal on every miss" and unkeyable ones "are enforced, so they cannot
+  leak". As built, neither holds:
+  - *Keyable inputs* are observed only where recording runs, on the record lane. A
+    verify keys each test from its module's last recording
+    (`verify_cache/per_test.py::key_module_tests`; `verify_cache/keys.py::test_unit_key`
+    hashes the recorded read list at the current tree), and a green that verify earns
+    is stored under that same key (`verify_cache/per_test.py::_settled_by_verdict`). So
+    a read a landing adds is in no key until the record lane re-records the module: at
+    the next record pass, or, while the module's recorded session keeps ending red
+    (`verify_cache/record_run.py::_record_module` records nothing then), not until the
+    recording dies at `verify_cache/recording.py::RECORDING_MAX_AGE` (30 days). A
+    change to a read already recorded misses at once, and a changed test file or
+    conftest voids the recording (A4). A replay that goes stale in that window is the
+    audit's to catch (§ Audit).
+  - *Unkeyable accesses* seen at recording refuse the recording
+    (`verify_cache/recording.py::_refusal`, `RefusalKind.UNKEYABLE`), so that test is
+    never keyed. The task-role enforcement that fails such a test at verify time is
+    built (`df_verify_cache_plugin.py::ENFORCE_ENV`), but no `verify_env` sets it until
+    task 11957 marks the flagged tests. An unkeyable access a landing adds after
+    recording therefore has the same window as a new keyable read.
 - **Replay**: at collection, the plugin computes each item's key from the recorded
   input set, deselects hits, and writes a per-test verdict file that the verify
   layer merges with the fresh junit into the module verdict. A test with no
@@ -413,6 +441,14 @@ result at verdict time, not at landing, so nothing in 5036's Appendix A is touch
   as coverage, and 117 of 183 replayable units in merge verifies from 2026-12-03 to
   2026-12-06 were lint or type units (measured while planning task 9094), so an
   unaudited leg leak would go unseen.
+- *Amendment — 2026-12-07 (task 13049).* A per-test leak is charged to the test's
+  `test:<repo nodeid>` unit and, like any leak, evicts by key. A per-test key hashes
+  no input that names the test (`verify_cache/keys.py::test_unit_key`), so tests of
+  one file whose recordings read the same paths share a key, and the eviction removes
+  their greens too. That is sound: a shared key means a shared recorded read set, so
+  a read missing from one test's key is missing from the others' too. Only the
+  charged entry counts as a leak. Each charged per-test unit counts as its own leak
+  toward decision 7's streak; whether it should is open question 8.
 
 ### Modes and rollout
 
@@ -571,13 +607,24 @@ key-input gap recorded in § Pre-conditions for activating.
   - **Audit attribution holes (Leo ruling 2026-12-06).**
     - An audit head that is a direct-to-main commit (19 of 104 heads, 2026-11-24 to 12-06) has
       no consumed rows, so nothing is charged or evicted.
-    - `verify_cache/audit.py::attribute` maps every failure to a module unit
-      (`verify_cache/audit.py::_unit_of`), so per-test replays consumed as `test:<nodeid>` are
-      never charged, evicted or counted toward the kill switch. That contradicts decision 3's
-      tier-agnostic audit.
-    - Owner: follow-up ticket `tkt_0RXV3HPME3662GT17167Z4CPTY` (filed by task 9027). It also
-      owns § Per-test tier's claim that keys "self-heal on every miss", which the 2026-12-06
-      per-test investigation reported false.
+    - *Closed 2026-12-07 by task 13049.* `verify_cache/audit.py::attribute` mapped every
+      failure to a module unit, so per-test replays consumed as `test:<nodeid>` were never
+      charged, evicted or counted toward the kill switch, contradicting decision 3's
+      tier-agnostic audit. It now charges a pytest node to its module test unit and to its
+      per-test unit under either rooting of its id
+      (`verify_cache/audit_nodes.py::PytestNode.unit_ids`). Each per-test unit counts as its
+      own leak toward the kill switch, so two per-test units failing in one pass trip it, as
+      two module units already do. Whether decision 7 should count leaks that way is open
+      question 8.
+    - Task-role replays write no consumed row
+      (`verify_runner.py::RemoteRunner.run_task_verify` settles with `landing_sha=None`; a
+      local task verify consumes nothing). This is by design, not a hole: a task verify lands
+      nothing, and the merge verify before landing decides every unit again (A3, decision
+      15), consuming its own replays for its landing (decision 10).
+    - Owner: follow-up ticket `tkt_0RXVB0NAC6DS7H3K8Q6MSEW1W3` (filed by task 13049) owns the
+      direct-to-main head hole, and the hypothesis that coalesced landings which are not pass
+      heads are never read either. § Per-test tier's self-heal claim is corrected there
+      (task 13049).
 
 ## Cross-PRD relationship (G4)
 
@@ -773,7 +820,7 @@ points with an injected registry path.
 | # | Scenario | Preconditions | Postconditions |
 |---|---|---|---|
 | 1 | first gate records | empty registry, mode `on`, green tree | all units `ran_green`; registry holds one entry per unit; event lists units |
-| 2 | disjoint change replays | entry for `alpha`; change only `beta/` | `alpha` legs `cache_hit` with evidence id; `beta` `ran_green`; wall < run 1 |
+| 2 | disjoint change replays | entry for `alpha`; change only `beta/` | `alpha` legs `cache_hit` with evidence id; `beta` `ran_green`; run 2's leg executions are a strict sub-multiset of run 1's: no `alpha` leg runs and none re-runs (amended task 13396: measured as leg executions, not time) |
 | 3 | dep change misses | change `alpha/src` | `beta` misses (closure), `alpha` misses |
 | 4 | root input change misses all | edit `uv.lock` | every unit misses |
 | 5 | toolchain change misses all | pyright version bump in lockfile | every unit misses |
@@ -856,3 +903,13 @@ Phase 1 = α, β. Phase 2 (vertical slice, user-observable) = γ, γ2, δ, ε, �
    ship the view as a file. Decide in γ2.
 7. **Per-test tier on remote runners** (A5.3). Revisit once ζ2 has landed and its recordings'
    size is known.
+8. **What one leak is, for the kill switch's streak** (decision 7; raised 2026-12-07 in task
+   13049's review). Decision 7 was ruled when every leak was a whole module. Since task 13049,
+   each charged per-test unit counts as its own leak (`verify_cache/audit.py::_next_state`
+   counts leak identities). So one cause that fails two replayed tests of a module at one
+   landing, such as a read neither recording captured, trips the 14-day disable in a single
+   pass, where the same cause on a module-tier replay only starts the streak. That errs
+   toward disabling, which costs throughput and an L2 blocker but never a false green. The
+   alternative is one leak per (landing, module), or per root cause. Needs Leo's ruling
+   before the per-test tier replays in merge mode: ticket `tkt_0RXVH85F5FCJCH4FHGFMJG33VG`
+   (filed by task 13049).

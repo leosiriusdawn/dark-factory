@@ -151,6 +151,32 @@ class TestTryAcquire:
         assert lane is None
 
 
+@pytest.mark.asyncio
+class TestTryAcquireExclude:
+    """try_acquire(exclude=...) never re-draws a lane the caller already tried."""
+
+    async def test_an_excluded_lane_is_skipped_and_stays_free(self, tmp_path: Path):
+        pool = WarmLanePool(tmp_path, 3, name_prefix='_spec-')
+        lane0, lane1, _ = pool.lane_paths()
+
+        assert await pool.try_acquire(exclude=[lane0]) == lane1
+        assert pool.state(lane0) == LaneState.FREE
+
+    async def test_excluding_every_free_lane_returns_none_and_leaves_them_free(
+        self, tmp_path: Path
+    ):
+        pool = WarmLanePool(tmp_path, 3, name_prefix='_spec-')
+        lanes = pool.lane_paths()
+
+        assert await pool.try_acquire(exclude=lanes) is None
+        assert [pool.state(lane) for lane in lanes] == [LaneState.FREE] * 3
+
+    async def test_no_exclude_returns_the_lowest_index_free_lane(self, tmp_path: Path):
+        pool = WarmLanePool(tmp_path, 3, name_prefix='_spec-')
+
+        assert await pool.try_acquire() == pool.lane_paths()[0]
+
+
 # ---------------------------------------------------------------------------
 # release
 # ---------------------------------------------------------------------------

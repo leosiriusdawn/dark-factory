@@ -13,7 +13,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from legibility import census_findings, codebook, entry_join, finding_area, report_text, verdict
+from legibility import census_findings, codebook, entry_join, report_text, verdict
+
+from shared import finding_area
 
 
 class Rule(enum.StrEnum):

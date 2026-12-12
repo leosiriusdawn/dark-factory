@@ -19,6 +19,7 @@ from types import MappingProxyType
 
 from shared.cli_invoke import AgentFailureKind, AgentResult, classify_agent_failure
 
+from orchestrator.requeue_cause import RequeueCause
 from orchestrator.server_error_failure import is_server_error_failure
 from orchestrator.zero_work_failure import is_zero_work_failure
 
@@ -210,18 +211,25 @@ def should_retry_reviewer(outcome: object) -> bool:
 
 @dataclass(frozen=True)
 class ReviewErrorTriage:
-    requeue: bool
+    requeue_cause: RequeueCause | None
     reason: str
     detail: str
     api_error_status: int | None
+
+    @property
+    def requeue(self) -> bool:
+        return self.requeue_cause is not None
 
 
 def triage_reviewer_errors(errored_reviews: Mapping[str, Mapping]) -> ReviewErrorTriage:
     """Decide the review arm's exit for a panel's errored reviews, keyed by reviewer.
 
     Requeue only when EVERY errored reviewer is requeue-eligible; any cap,
-    quality or unclassified failure blocks. A 5xx status, when present, is
-    carried so the requeue rides the scheduler's transient lane.
+    quality or unclassified failure blocks. A requeue whose every failure is a
+    provider 5xx carries PROVIDER_SERVER_ERROR, any other requeue-eligible
+    panel REVIEWER_TRANSIENT (plans/server-side-api-error-handling-prd.md,
+    Phase-2 gate observations ruling). A 5xx status, when present, is carried
+    so the requeue rides the scheduler's transient lane.
     """
     if not errored_reviews:
         raise ValueError(
@@ -232,18 +240,27 @@ def triage_reviewer_errors(errored_reviews: Mapping[str, Mapping]) -> ReviewErro
         name: ReviewerFailure.from_review(errored_reviews[name])
         for name in sorted(errored_reviews)
     }
-    requeue = all(failure.requeue_eligible for failure in failures.values())
+    requeue_cause = _panel_requeue_cause(failures.values())
     listing = '; '.join(f'{name}: {failure.describe()}' for name, failure in failures.items())
-    if requeue:
+    if requeue_cause is not None:
         reason = f'Review requeued: {len(failures)} reviewer(s) hit transient failures: {listing}'
     else:
         reason = f'{len(failures)} reviewer(s) failed without a usable verdict: {listing}'
     return ReviewErrorTriage(
-        requeue=requeue,
+        requeue_cause=requeue_cause,
         reason=reason,
         detail=_triage_detail(failures),
         api_error_status=_first_server_error_status(failures.values()),
     )
+
+
+def _panel_requeue_cause(failures: Iterable[ReviewerFailure]) -> RequeueCause | None:
+    failures = list(failures)
+    if not all(failure.requeue_eligible for failure in failures):
+        return None
+    if all(failure.kind is ReviewerFailureKind.SERVER_ERROR for failure in failures):
+        return RequeueCause.PROVIDER_SERVER_ERROR
+    return RequeueCause.REVIEWER_TRANSIENT
 
 
 def _first_server_error_status(failures: Iterable[ReviewerFailure]) -> int | None:

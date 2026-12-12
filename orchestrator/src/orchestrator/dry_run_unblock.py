@@ -54,6 +54,7 @@ from orchestrator.reserve_work_class import task_work_class
 from orchestrator.routing import RoleDefaults
 from orchestrator.routing_dispatch import resolve_and_record_route
 from orchestrator.task_priority import TaskPriorityLookup
+from orchestrator.triage_text import clip_passage
 from orchestrator.unblock_types import BlockClass, BlockRecord, classify_block_reason
 from orchestrator.workflow_types import BlockDisposition, WorkflowState, classify_failure
 
@@ -176,9 +177,8 @@ def _failure_diagnostics(result: Any) -> dict[str, Any]:
 _TASK_TEXT_FIELD_CHARS = 4000
 """Per-field cap on rendered task text in the investigation prompt.
 
-Generous enough that ordinary task text survives whole — unlike the 160/120-
-char clips the block `detail` already suffers — but bounded, so one oversized
-task record cannot crowd out the rest of the prompt.
+Generous enough that ordinary task text survives whole, but bounded, so one
+oversized task record cannot crowd out the rest of the prompt.
 """
 
 _TASK_UNAVAILABLE_STATE = '**Task record:** unavailable'
@@ -1205,7 +1205,7 @@ def _build_entry(result: Any, *, reason: str, budget_usd: float) -> dict[str, An
             'status': 'investigation_failed',
             'proposal_text': (
                 f'Investigation failed: subtype={result.subtype}; '
-                f'output={result.output[:200]}'
+                f'output={clip_passage(result.output or "")}'
             ),
             'risk_label': _HUMAN_REVIEW_REQUIRED,
             'files_referenced': [],

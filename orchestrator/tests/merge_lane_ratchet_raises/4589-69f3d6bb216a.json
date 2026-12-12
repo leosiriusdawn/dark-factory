@@ -1,0 +1,12 @@
+{
+  "task_id": "4589",
+  "reason": "review amendment: the merge-phase strand wiring test gains a train-custody case (review suggestion 6), whose one helper binds a spec'd merge worker through Harness._merge_worker, the only seam for the train half of Harness._merge_lane_held_task_ids; test_workflow.py falls 148 -> 143 in the same change by sharing one merge-phase stub builder",
+  "measures": [
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_harness_merge_phase_strand_wiring.py",
+      "baseline": 5,
+      "current": 6
+    }
+  ]
+}

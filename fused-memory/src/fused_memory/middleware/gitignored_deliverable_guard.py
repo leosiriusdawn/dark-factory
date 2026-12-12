@@ -18,7 +18,7 @@ and a gitignored path can never be committed. The usual right routing is
 
 - ``task_kind`` is not ``'normal'``.
 - ``metadata.execution_class`` is a non-``'code_tdd'`` member of
-  :data:`fused_memory.reconciliation.recon_self_model.EXECUTION_CLASSES`.
+  :data:`fused_memory.recon_state.recon_self_model.EXECUTION_CLASSES`.
 - ``metadata.cross_repo`` is truthy — a HAND-SET task-3004 marker. The
   interceptor stamps its own marker only after this boundary has run.
 - No non-blank declared files (``files=[]`` is the defer-to-architect value).
@@ -46,7 +46,7 @@ from typing import Any
 from fused_memory.middleware.deterministic_task_guard import DETERMINISTIC_ROUTING_HINT
 from fused_memory.middleware.lock_charter_guard import extract_files
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
-from fused_memory.reconciliation.recon_self_model import EXECUTION_CLASSES
+from fused_memory.recon_state.recon_self_model import EXECUTION_CLASSES
 
 logger = logging.getLogger(__name__)
 

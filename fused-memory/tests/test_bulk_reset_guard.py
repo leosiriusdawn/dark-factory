@@ -31,7 +31,7 @@ from pathlib import Path
 import pytest
 from shared.project_layout import escalation_queue_dir
 
-from fused_memory.reconciliation.bulk_reset_guard import (
+from fused_memory.recon_state.bulk_reset_guard import (
     BulkResetGuard,
     BulkResetVerdict,
     _reversal_kind,

@@ -17,8 +17,8 @@ from fused_memory.reconciliation.sqlite_failures import await_best_effort
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
-    from fused_memory.reconciliation.event_buffer import EventBuffer
-    from fused_memory.reconciliation.journal import ReconciliationJournal
+    from fused_memory.recon_state.event_buffer import EventBuffer
+    from fused_memory.recon_state.journal import ReconciliationJournal
 
 logger = logging.getLogger(__name__)
 

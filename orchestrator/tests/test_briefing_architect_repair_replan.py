@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -23,8 +24,18 @@ from _briefing_helpers import (
 )
 from _prompt_action_items import action_items
 from _roles_helpers import tool_is_granted
+from shared.defects import (
+    DEFECTS_METADATA_KEY,
+    DefectDeclaration,
+    DefectOrigin,
+    DefectStatus,
+    PlanCheck,
+    PlanCheckOutcome,
+    mint_human_ref,
+)
 
 from orchestrator.agents.briefing import BriefingAssembler
+from orchestrator.agents.defect_plan_repair import render_defect_plan_repair
 from orchestrator.agents.roles import ARCHITECT
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.mcp import plan_tools
@@ -126,6 +137,55 @@ class TestReplanPrompt:
         assert 'FINAL' in items[-1]
 
 
+_DEFECT_REF = mint_human_ref(datetime(2026, 12, 1, 11, 0, tzinfo=UTC), 'farewell crashes')
+_DEFECT_TASK = {
+    **_TASK,
+    'metadata': {
+        **_TASK['metadata'],
+        DEFECTS_METADATA_KEY: [
+            DefectDeclaration(
+                ref=_DEFECT_REF,
+                origin=DefectOrigin.HUMAN,
+                summary='farewell crashes',
+                declared_at=datetime(2026, 12, 1, 12, 0, tzinfo=UTC),
+                declared_by='leo',
+                status=DefectStatus.OPEN,
+            ).model_dump(mode='json'),
+        ],
+    },
+}
+_MISSING = PlanCheck(outcome=PlanCheckOutcome.MISSING, defect_refs=(_DEFECT_REF,))
+
+
+class TestDefectPlanRepairPrompt:
+    @pytest.mark.asyncio
+    async def test_carries_task_identity_and_context(self, briefing: BriefingAssembler):
+        prompt = await briefing.build_defect_plan_repair_prompt(
+            _DEFECT_TASK, _MISSING, context='CONTEXT-SENTINEL',
+        )
+        _assert_carries_task_identity_and_context(prompt)
+
+    @pytest.mark.asyncio
+    async def test_the_task_block_and_its_declared_defects_precede_the_repair_section(
+        self, briefing: BriefingAssembler,
+    ):
+        prompt = await briefing.build_defect_plan_repair_prompt(_DEFECT_TASK, _MISSING, context='')
+        section = render_defect_plan_repair(_MISSING)
+        assert prompt.endswith(section)
+        preamble = prompt[: -len(section)]
+        assert _TASK['title'] in preamble
+        assert _DEFECT_REF in preamble
+
+    @pytest.mark.asyncio
+    async def test_recalls_memory_when_no_context_is_passed(
+        self, briefing: BriefingAssembler,
+    ):
+        mcp = AsyncMock(return_value=_memory_reply())
+        with memory_transport(mcp):
+            prompt = await briefing.build_defect_plan_repair_prompt(_DEFECT_TASK, _MISSING)
+        _assert_recalled_under_architect_identity(prompt, mcp)
+
+
 async def _repair_prompt(briefing: BriefingAssembler) -> str:
     return await briefing.build_plan_schema_repair_prompt(_TASK, context='')
 
@@ -134,8 +194,12 @@ async def _replan_prompt(briefing: BriefingAssembler) -> str:
     return await briefing.build_replan_prompt(_TASK, 'FEEDBACK', context='')
 
 
+async def _defect_repair_prompt(briefing: BriefingAssembler) -> str:
+    return await briefing.build_defect_plan_repair_prompt(_DEFECT_TASK, _MISSING, context='')
+
+
 _BUILDERS: list[Callable[[BriefingAssembler], Awaitable[str]]] = [
-    _repair_prompt, _replan_prompt,
+    _repair_prompt, _replan_prompt, _defect_repair_prompt,
 ]
 
 

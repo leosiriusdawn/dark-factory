@@ -16,6 +16,7 @@ from shared.cli_invoke import AgentResult
 from shared.config_models import UsageCapConfig
 
 from orchestrator.agents.briefing import BriefingAssembler
+from orchestrator.config import SandboxConfig
 from orchestrator.evals import eval_gate, runner
 from orchestrator.evals.architect_eval import ArchitectEvalDeps
 from orchestrator.evals.judge import PlanQualityVerdict
@@ -87,7 +88,7 @@ async def run_architect_eval_hermetic(
     invoke_side_effect=None,
     arch_result=None,
     orch_prices: dict | None = None,
-    orch_config_side_effect=None,
+    open_artifacts_side_effect=None,
     task_override=None,
     reference_diff: str = '--- a/x\n+++ b/x\n+ landed change\n',
     usage_gate=None,
@@ -162,11 +163,11 @@ async def run_architect_eval_hermetic(
     doubles from — the harness fills it BEFORE the run starts, which the
     returned ``mocks`` (available only afterwards) cannot do.
 
-    ``orch_config_side_effect`` makes the patched ``build_eval_orch_config``
-    RAISE — the harness-crash shape where the eval orch config (and therefore
-    the price table) is never bound at all. It has to live here rather than in
-    a caller-side ``patch``: this helper patches the same name from inside, so
-    an outer patch would be shadowed.
+    ``open_artifacts_side_effect`` makes the injected ``open_artifacts`` RAISE
+    — the harness-crash shape where the architect is never invoked and no
+    artifact is ever opened, so the cell lands as a harness_error cell. (A
+    raising config builder is not that shape: the cell builds its config
+    before any worktree is cut, and a builder raise propagates.)
 
     ``task_override`` replaces the task dict ``load_task`` returns (e.g.
     ``arch_task_no_reference()``), and ``reference_diff`` is what the injected
@@ -259,10 +260,15 @@ async def run_architect_eval_hermetic(
     # NOT named *_config/*_cfg on purpose: this is the anonymous stand-in for
     # build_eval_orch_config's RETURN value, and a bare MagicMock() bound to a
     # config-named local is rejected by check_bare_magicmock_config.py. Only
-    # ``.usage_cap`` is pinned to a real model — every other attribute stays a
-    # permissive Mock, exactly as before.
+    # ``.usage_cap``, ``.sandbox`` and ``.role_env_overrides`` are pinned to
+    # real values — every other attribute stays a permissive Mock, exactly as
+    # before. The sandbox is off
+    # because the worktree is the fake ``/fake/wt``, which compute_write_set
+    # cannot parse; these cells are not about the sandbox.
     orch_stub = MagicMock()
     orch_stub.usage_cap = UsageCapConfig(enabled=False)
+    orch_stub.sandbox = SandboxConfig(enabled=False)
+    orch_stub.role_env_overrides = {}
     orch_stub.prices = orch_prices if orch_prices is not None else {}
 
     # Bound to a local (rather than inlined into the patch below) so a test can
@@ -294,7 +300,9 @@ async def run_architect_eval_hermetic(
         store=result_store,
         create_worktree=AsyncMock(return_value=(Path('/fake/wt'), 'run-abc')),
         cleanup_worktree=mock_cleanup,
-        open_artifacts=MagicMock(return_value=artifacts_instance),
+        open_artifacts=MagicMock(
+            return_value=artifacts_instance, side_effect=open_artifacts_side_effect,
+        ),
         invoke=mock_invoke,
         judge=mock_judge,
         read_reference_diff=AsyncMock(return_value=reference_diff),
@@ -312,10 +320,7 @@ async def run_architect_eval_hermetic(
         p(patch.object(BriefingAssembler, 'build_architect_prompt',
                        production_architect_prompt))
         p(patch('orchestrator.evals.runner.build_eval_orch_config',
-                MagicMock(
-                    return_value=orch_stub,
-                    side_effect=orch_config_side_effect,
-                )))
+                MagicMock(return_value=orch_stub)))
         p(patch('orchestrator.evals.runner.load_task',
                 MagicMock(return_value=_task_def)))
         p(patch('orchestrator.verify.run_verification', mock_verify))

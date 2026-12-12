@@ -10,6 +10,8 @@ from enum import StrEnum
 from pathlib import PurePosixPath
 from typing import Literal
 
+from orchestrator.rust_tokens import rust_comments_only
+
 ChangeStatus = Literal['A', 'M', 'D']
 ReadPair = Callable[[str], tuple[str | None, str | None]]
 CommentPredicate = Callable[[str, str], bool]
@@ -191,7 +193,7 @@ def _starts_with_docstring(body: Sequence[ast.stmt]) -> bool:
     return isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str)
 
 
-_COMMENT_PREDICATES: Mapping[str, CommentPredicate] = {'.py': python_comments_only}
+_COMMENT_PREDICATES: Mapping[str, CommentPredicate] = {'.py': python_comments_only, '.rs': rust_comments_only}
 
 
 def has_comment_predicate(path: str) -> bool:

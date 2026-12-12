@@ -240,6 +240,26 @@ class TestTerminalWindow:
             'the window claims to be measured after it was served'
         )
 
+    def test_the_window_rows_carry_no_meta_files(
+        self, client, monkeypatch, tmp_path
+    ):
+        """A terminal row's ``metadata.files`` stays off the wire.
+
+        ``meta_files`` is an in-process row field (the scheduler's lock set
+        reads it); no client reads it from this endpoint.
+        """
+        rows = [
+            {**_terminal_row(i), 'metadata': {'files': ['a.py', 'b/c.py']}}
+            for i in range(100, 105)
+        ]
+        body, _calls = _terminal_render(
+            client, monkeypatch, tmp_path, terminal='dark-factory', terminal_rows=rows,
+        )
+
+        window_rows = body['TASKS_TERMINAL:dark-factory']['value']
+        assert window_rows, 'the window served no rows, so the field went unchecked'
+        assert [row for row in window_rows if 'meta_files' in row] == []
+
     def test_the_answer_reads_only_the_named_roots_unit(
         self, client, monkeypatch, tmp_path
     ):

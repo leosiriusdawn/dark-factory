@@ -1,10 +1,12 @@
-"""How the offline lane runs a sub-run: one streaming launcher, the three detection seams, the outage probe.
+"""How the offline lane runs its children: one streaming launcher, the three detection seams, the outage probe, the worktree provision.
 
 Every sub-run, detection or confirm, streams its child's combined output
 straight to a file in its pass directory and leaves a run record beside it
 (``orchestrator/src/orchestrator/offline_lane_records.py::RunRecordStore``).
 The outage probe (PRD ``plans/offline-lane-red-path-prd.md`` D7) is not a sub-run:
 :func:`run_probe` answers a ``ProbeResult``, which the pass writes onto its detect record.
+Nor is the provision: :func:`provision_worktree` rebuilds what a reset deleted
+from the worktree before any sub-run, and only logs what it did.
 """
 
 from __future__ import annotations
@@ -45,6 +47,12 @@ from orchestrator.offline_lane_records import (
     RunRecordStore,
     classify_exit,
 )
+from orchestrator.offline_lane_starvation import (
+    HostStallSnapshot,
+    PressureMeter,
+    host_pressure_totals,
+    window_pressure,
+)
 from orchestrator.pytest_temp_root import private_pytest_temp_root
 from orchestrator.verify import (
     _extract_failing_test_ids_from_junit,
@@ -64,6 +72,8 @@ _T = TypeVar('_T')
 ProbeSeam: TypeAlias = 'Callable[[LaneCommand, Path], Awaitable[ProbeResult]]'
 # The wall-clock bound, in seconds, of one lane run; read at each launch, so a reload reaches the next run.
 RunBound: TypeAlias = Callable[[], float]
+# Provisions a reset worktree with a shell command, bounded in seconds; true if it did.
+Provisioner: TypeAlias = Callable[[Path, str, float], Awaitable[bool]]
 
 RUN_OFFLINE_DEEP_SCRIPT = 'scripts/run-offline-deep.sh'
 
@@ -280,6 +290,10 @@ class _Overran:
 
     killed: bool
 
+    @property
+    def aftermath(self) -> str:
+        return 'its process group was killed' if self.killed else 'not every process it left could be killed'
+
 
 async def _terminate_group(proc: asyncio.subprocess.Process) -> None:
     await terminate_process_group(proc, proc.pid)
@@ -302,11 +316,22 @@ async def _within_bound(
             await _terminate_group(proc)
 
 
+def _pressure_reading(meter: PressureMeter, lane_pass: LanePass, phase: Phase) -> HostStallSnapshot | None:
+    """One reading of *meter*; a meter that fails is logged and reads as none, never failing the sub-run."""
+    try:
+        return meter()
+    except Exception as exc:
+        logger.warning(
+            'offline-lane: %s %s run head=%s: no pressure reading: %s',
+            lane_pass.command, phase.value, lane_pass.head[:12], exc,
+        )
+        return None
+
+
 def _log_overrun(lane_pass: LanePass, phase: Phase, timeout_secs: float, overran: _Overran) -> None:
     logger.warning(
         'offline-lane: %s %s run head=%s timed out after %ss; %s',
-        lane_pass.command, phase.value, lane_pass.head[:12], timeout_secs,
-        'its process group was killed' if overran.killed else 'not every process it left could be killed',
+        lane_pass.command, phase.value, lane_pass.head[:12], timeout_secs, overran.aftermath,
     )
 
 
@@ -321,6 +346,7 @@ async def launch(
     output_format: OutputFormat,
     timeout_secs: float,
     junit_path: Path | None = None,
+    meter: PressureMeter = host_pressure_totals,
 ) -> Launched:
     """Run *argv* with its output streamed to *lane_pass*'s *phase* log, then record it.
 
@@ -331,16 +357,19 @@ async def launch(
     The whole output comes back as ``text``; ``tail`` is its last ``_TAIL_CHARS`` characters.
     A child still running after *timeout_secs* has its process group killed, and any other group still
     under *cwd* with it, and its run is recorded ``ended_by`` timeout.
+    The record's ``pressure`` is the window between *meter*'s readings just before the spawn and after the end.
     """
     output_path = lane_pass.output_path(phase)
     started_at = store.now()
     async with private_pytest_temp_root() as temp_root:
         with output_path.open('wb') as output:
+            before = _pressure_reading(meter, lane_pass, phase)
             proc = await spawn_group_leader(
                 *argv, kill_group=_terminate_group, cwd=str(cwd), env=temp_root.export_into(env),
                 stdout=output.fileno(), stderr=asyncio.subprocess.STDOUT,
             )
             ended = await _within_bound(proc, proc.wait(), timeout_secs, cwd)
+            after = _pressure_reading(meter, lane_pass, phase)
         ended_at = store.now()
     returncode = proc.returncode or 0
     ended_by = EndedBy.TIMEOUT if isinstance(ended, _Overran) else classify_exit(returncode)
@@ -366,6 +395,7 @@ async def launch(
             outcomes=_outcomes(text, output_format, junit_path, cwd),
             session_complete=_session_complete(text, output_format, ended_by),
             probe=None,
+            pressure=window_pressure(before, after),
         )
         store.write_run(lane_pass, record)
         return Launched(record, text[-_TAIL_CHARS:], text)
@@ -411,6 +441,42 @@ def _no_exit(started: float) -> ProbeResult:
     return ProbeResult(ProbeKind.BROKEN, None, None, '', time.monotonic() - started)
 
 
+class _Captured(NamedTuple):
+    """A bounded child's exit status and decoded output; ``stderr`` is empty when it was merged into ``stdout``."""
+
+    returncode: int | None
+    stdout: str
+    stderr: str
+
+
+async def _run_captured(
+    argv: Sequence[str], *, cwd: Path, timeout_secs: float, stderr: int, what: str,
+) -> _Captured | None:
+    """Run *argv* as a new session's leader in *cwd* under the lane env, bounded by *timeout_secs*, capturing its output.
+
+    *stderr* is where its stderr goes: ``asyncio.subprocess.PIPE`` apart, ``asyncio.subprocess.STDOUT`` merged.
+    None if it never exited, because it could not start or outlived its bound; the log names *what* and says which.
+    """
+    try:
+        proc = await spawn_group_leader(
+            *argv,
+            kill_group=_terminate_group,
+            cwd=str(cwd),
+            env=_lane_env(),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=stderr,
+        )
+    except OSError:
+        logger.exception('offline-lane: %s could not start', what)
+        return None
+    answer = await _within_bound(proc, proc.communicate(), timeout_secs, cwd)
+    if isinstance(answer, _Overran):
+        logger.error('offline-lane: %s timed out after %ss; %s', what, timeout_secs, answer.aftermath)
+        return None
+    out, err = answer
+    return _Captured(proc.returncode, out.decode(errors='replace'), (err or b'').decode(errors='replace'))
+
+
 async def run_probe(command: LaneCommand, worktree: Path) -> ProbeResult:
     """Run *command*'s ``outage_probe`` once in its cwd, at normal priority, bounded by its timeout.
 
@@ -420,32 +486,50 @@ async def run_probe(command: LaneCommand, worktree: Path) -> ProbeResult:
         raise ValueError(f'{command.name}: declares no outage_probe')
     started = time.monotonic()
     cwd = await asyncio.to_thread(command_cwd, worktree, command)
-    try:
-        proc = await spawn_group_leader(
-            'sh', '-c', command.outage_probe,
-            kill_group=_terminate_group,
-            cwd=str(cwd),
-            env=_lane_env(),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-    except OSError:
-        logger.exception('offline-lane: %s: outage probe could not start', command.name)
+    captured = await _run_captured(
+        ('sh', '-c', command.outage_probe),
+        cwd=cwd,
+        timeout_secs=command.outage_probe_timeout_secs,
+        stderr=asyncio.subprocess.PIPE,
+        what=f'{command.name}: outage probe',
+    )
+    if captured is None:
         return _no_exit(started)
-    answer = await _within_bound(proc, proc.communicate(), command.outage_probe_timeout_secs, cwd)
-    if isinstance(answer, _Overran):
-        logger.error(
-            'offline-lane: %s: outage probe timed out after %ss', command.name, command.outage_probe_timeout_secs,
-        )
-        return _no_exit(started)
-    stdout, stderr = answer
-    result = probe_result(proc.returncode, stdout.decode(errors='replace'), time.monotonic() - started)
+    result = probe_result(captured.returncode, captured.stdout, time.monotonic() - started)
     if result.result == ProbeKind.BROKEN:
         logger.warning(
             'offline-lane: %s: outage probe is broken (exit %s); stderr tail: %s',
-            command.name, proc.returncode, stderr.decode(errors='replace')[-_TAIL_CHARS:],
+            command.name, captured.returncode, captured.stderr[-_TAIL_CHARS:],
         )
     return result
+
+
+async def provision_worktree(worktree: Path, command: str, timeout_secs: float) -> bool:
+    """Run *command* through ``sh -c`` in *worktree* at background nice, bounded by *timeout_secs*; true if it exited 0.
+
+    An empty *command* provisions nothing and is true.  Fail-open: a command that cannot start,
+    times out or exits non-zero is logged and answers false, and the lane's legs run anyway.
+    """
+    if not command:
+        return True
+    started = time.monotonic()
+    captured = await _run_captured(
+        (*nice_prefix('background'), 'sh', '-c', command),
+        cwd=worktree,
+        timeout_secs=timeout_secs,
+        stderr=asyncio.subprocess.STDOUT,
+        what=f'provision {command!r} in {worktree}',
+    )
+    if captured is None:
+        return False
+    if captured.returncode != 0:
+        logger.warning(
+            'offline-lane: provision %r in %s failed (exit %s); the legs run anyway; output tail: %s',
+            command, worktree, captured.returncode, captured.stdout[-_TAIL_CHARS:],
+        )
+        return False
+    logger.info('offline-lane: provisioned %s in %.1fs', worktree, time.monotonic() - started)
+    return True
 
 
 class ConfirmRunner(Protocol):
@@ -470,6 +554,7 @@ class _PassConfirmRunner:
     lane_pass: LanePass
     junit_path: Path
     run_bound: RunBound
+    meter: PressureMeter
 
     async def __call__(
         self,
@@ -489,12 +574,19 @@ class _PassConfirmRunner:
             output_format=output_format,
             timeout_secs=self.run_bound(),
             junit_path=junit_path,
+            meter=self.meter,
         )
 
 
-def confirm_runner(store: RunRecordStore, lane_pass: LanePass, run_bound: RunBound) -> ConfirmRunner:
+def confirm_runner(
+    store: RunRecordStore,
+    lane_pass: LanePass,
+    run_bound: RunBound,
+    *,
+    meter: PressureMeter = host_pressure_totals,
+) -> ConfirmRunner:
     """*lane_pass*'s confirm seam: ``launch`` in the confirm phase with the lane's environment, bounded by *run_bound*."""
-    return _PassConfirmRunner(store, lane_pass, lane_pass.junit_path(Phase.CONFIRM), run_bound)
+    return _PassConfirmRunner(store, lane_pass, lane_pass.junit_path(Phase.CONFIRM), run_bound, meter)
 
 
 def require_current_pass(store: RunRecordStore, command: str) -> LanePass:
@@ -512,7 +604,9 @@ def _with_junit(command: str, junit_path: Path) -> tuple[str, Path | None]:
     return render(rewritten), junit_path
 
 
-def suite_runner(store: RunRecordStore, run_bound: RunBound) -> SuiteRunner:
+def suite_runner(
+    store: RunRecordStore, run_bound: RunBound, *, meter: PressureMeter = host_pressure_totals,
+) -> SuiteRunner:
     """The numeric leg's detect seam: reify's offline-deep script, which self-nices."""
 
     async def run_suite(wt_path: Path, head: str, threads: int) -> tuple[int, str]:
@@ -525,13 +619,16 @@ def suite_runner(store: RunRecordStore, run_bound: RunBound) -> SuiteRunner:
             phase=Phase.DETECT,
             output_format=OutputFormat.OPAQUE,
             timeout_secs=run_bound(),
+            meter=meter,
         )
         return launched.record.returncode, launched.tail
 
     return run_suite
 
 
-def infra_runner(store: RunRecordStore, run_bound: RunBound) -> SuiteRunner:
+def infra_runner(
+    store: RunRecordStore, run_bound: RunBound, *, meter: PressureMeter = host_pressure_totals,
+) -> SuiteRunner:
     """The infra leg's detect seam: H9's host-infra scope, serial under its own flock."""
 
     async def run_infra(wt_path: Path, head: str, threads: int) -> tuple[int, str]:
@@ -544,13 +641,16 @@ def infra_runner(store: RunRecordStore, run_bound: RunBound) -> SuiteRunner:
             phase=Phase.DETECT,
             output_format=OutputFormat.INFRA,
             timeout_secs=run_bound(),
+            meter=meter,
         )
         return launched.record.returncode, launched.tail
 
     return run_infra
 
 
-def command_runner(store: RunRecordStore, run_bound: RunBound) -> CommandRunner:
+def command_runner(
+    store: RunRecordStore, run_bound: RunBound, *, meter: PressureMeter = host_pressure_totals,
+) -> CommandRunner:
     """A generic command's detect seam: ``sh -c`` at idle nice/ionice in ``<wt>/<cmd.cwd>``.
 
     A structured pytest command also writes a junit report into the pass directory.
@@ -569,6 +669,7 @@ def command_runner(store: RunRecordStore, run_bound: RunBound) -> CommandRunner:
             output_format=OutputFormat.PYTEST,
             timeout_secs=run_bound(),
             junit_path=junit_path,
+            meter=meter,
         )
         return launched.record.returncode, launched.tail
 

@@ -4,6 +4,7 @@ row that records a branch verdict at its tip or the TipUnresolved reason it has 
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -11,10 +12,14 @@ from enum import Enum, StrEnum
 from types import MappingProxyType
 from typing import Any, Protocol
 
+from orchestrator.config import ModuleConfig
 from orchestrator.verify_cache.modes import CacheMode
+from orchestrator.verify_categories import FailureCategory
+from orchestrator.verify_selection import TaskSelectionRecord
 from orchestrator.verify_spec_shared import canonical_json
 
-_PROSE_RUN_KEYS = frozenset({'reason'})
+#: Run keys that record why a run was planned, never what it executes.
+_PROVENANCE_RUN_KEYS = frozenset({'reason', 'kept_by'})
 
 #: The unit module of a run that had no ModuleConfig (the global commands).
 GLOBAL_MODULE = '__global__'
@@ -149,6 +154,21 @@ class PerTestTally:
 
 
 @dataclass(frozen=True)
+class UnitFailure:
+    """How a ran_red unit failed: its leg's failure category and cause hint."""
+
+    category: FailureCategory
+    cause_hint: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {'category': str(self.category), 'cause_hint': self.cause_hint}
+
+    @classmethod
+    def from_dict(cls, d: Mapping[str, Any]) -> UnitFailure:
+        return cls(category=FailureCategory(d['category']), cause_hint=d['cause_hint'])
+
+
+@dataclass(frozen=True)
 class VerifyUnit:
     """One verified unit and how its verdict was reached; ``key`` is its cache key, when it has one.
 
@@ -156,7 +176,8 @@ class VerifyUnit:
     ``evidence_event_id`` is the replayed green (cache_hit), the green a replay
     would have served (would_hit), or, on ran_red, the green a log-mode replay
     would have wrongly served. ``tests`` is a module test leg's per-test tally,
-    when some of its tests were decided one by one.
+    when some of its tests were decided one by one. ``failure`` is a ran_red
+    unit's own failure signature, when it was recorded.
     """
 
     unit: str
@@ -166,6 +187,13 @@ class VerifyUnit:
     evidence_event_id: int | None = None
     reason: str | None = None
     tests: PerTestTally | None = None
+    failure: UnitFailure | None = None
+
+    def __post_init__(self) -> None:
+        if self.failure is not None and self.outcome is not UnitOutcome.RAN_RED:
+            raise ValueError(
+                f'only a ran_red unit carries a failure: {self.unit} is {self.outcome}',
+            )
 
     @property
     def would_have_leaked(self) -> bool:
@@ -186,16 +214,20 @@ class VerifyUnit:
         }
         if self.tests is not None:
             fields['tests'] = self.tests.to_dict()
+        if self.failure is not None:
+            fields['failure'] = self.failure.to_dict()
         return fields
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> VerifyUnit:
         tests = d.get('tests')
+        failure = d.get('failure')
         return cls(**{
             **d,
             'tier': UnitTier(d['tier']),
             'outcome': UnitOutcome(d['outcome']),
             'tests': None if tests is None else PerTestTally.from_dict(tests),
+            'failure': None if failure is None else UnitFailure.from_dict(failure),
         })
 
 
@@ -250,13 +282,24 @@ def module_unit_ids(module_prefix: str | None, commands: LegCommands) -> tuple[s
     )
 
 
-def module_leg_unit(module_prefix: str | None, leg: str, rc: int) -> VerifyUnit:
-    """The unit for one module leg that ran and exited *rc*."""
+def without_legs(mc: ModuleConfig, legs: Iterable[Leg]) -> ModuleConfig | None:
+    """*mc* minus the commands of *legs*; None when no command is left."""
+    remaining = dataclasses.replace(mc, **{COMMAND_FIELD_BY_LEG[leg]: None for leg in legs})
+    if not any(getattr(remaining, attr) for attr in COMMAND_FIELD_BY_LEG.values()):
+        return None
+    return remaining
+
+
+def module_leg_unit(
+    module_prefix: str | None, leg: str, rc: int, failure: UnitFailure | None = None,
+) -> VerifyUnit:
+    """The unit for one module leg that ran and exited *rc*, failing as *failure* said."""
     return VerifyUnit(
         unit=module_leg_name(module_prefix, leg),
         tier=UnitTier.MODULE,
         key=None,
         outcome=UnitOutcome.RAN_GREEN if rc == 0 else UnitOutcome.RAN_RED,
+        failure=failure,
     )
 
 
@@ -267,7 +310,7 @@ def units_from_wire(units: Iterable[VerifyUnit | Mapping[str, Any]]) -> tuple[Ve
 
 
 def plan_hash(plan: Mapping[str, Any] | None) -> str | None:
-    """sha256 of the plan's rendered runs minus their prose; None when no plan ran.
+    """sha256 of the plan's rendered runs minus their provenance; None when no plan ran.
 
     Keys are denied rather than allowed, so a new execution-relevant run field
     can only make two hashes more distinct, never collide them.
@@ -279,12 +322,12 @@ def plan_hash(plan: Mapping[str, Any] | None) -> str | None:
 
 
 def run_spec_hash(run: Mapping[str, Any]) -> str:
-    """sha256 of one rendered run minus its prose, by the same deny-list as :func:`plan_hash`."""
+    """sha256 of one rendered run minus its provenance, by the same deny-list as :func:`plan_hash`."""
     return hashlib.sha256(canonical_json(_execution_spec(run)).encode()).hexdigest()
 
 
 def _execution_spec(run: Mapping[str, Any]) -> dict[str, Any]:
-    return {key: value for key, value in run.items() if key not in _PROSE_RUN_KEYS}
+    return {key: value for key, value in run.items() if key not in _PROVENANCE_RUN_KEYS}
 
 
 class VerifyEvidence(Protocol):
@@ -294,26 +337,32 @@ class VerifyEvidence(Protocol):
     def cache_mode(self) -> CacheMode: ...
     @property
     def units(self) -> tuple[VerifyUnit, ...] | None: ...
+    @property
+    def run_key(self) -> str | None: ...
 
 
 def verify_event_fields(result: VerifyEvidence | None) -> dict[str, Any]:
     """The always-present slice of a verify event that *result* attests; all None without a verdict."""
     if result is None:
-        return {'plan_hash': None, 'cache_mode': None, 'units': None}
+        return {'plan_hash': None, 'cache_mode': None, 'units': None, 'run_key': None}
     return {
         'plan_hash': plan_hash(result.plan),
         'cache_mode': str(result.cache_mode),
         'units': None if result.units is None else [unit.to_dict() for unit in result.units],
+        'run_key': result.run_key,
     }
 
 
 class TimedVerifyEvidence(VerifyEvidence, Protocol):
-    """VerifyEvidence plus the run's own wall time and admission wait, which a workflow_verify row records."""
+    """VerifyEvidence plus what only a workflow_verify row records: the run's own
+    wall time and admission wait, and what it selected per test file."""
 
     @property
     def duration_secs(self) -> float: ...
     @property
     def slot_wait_secs(self) -> float | None: ...
+    @property
+    def task_selection(self) -> TaskSelectionRecord | None: ...
 
 
 def workflow_verify_event_data(
@@ -333,6 +382,7 @@ def workflow_verify_event_data(
             'a workflow_verify tip_sha is a commit sha or a TipUnresolved reason, never '
             f'empty: got tip_sha={tip_sha!r} for branch={branch!r} site={site}',
         )
+    selection = None if result is None else result.task_selection
     return {
         'passed': passed,
         'tip_sha': None if unresolved else tip_sha,
@@ -344,5 +394,6 @@ def workflow_verify_event_data(
         'slot_wait_secs': None if result is None else result.slot_wait_secs,
         'site': str(site),
         'runner': runner,
+        'selection': None if selection is None else selection.to_dict(),
         **verify_event_fields(result),
     }

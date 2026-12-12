@@ -57,6 +57,7 @@ import pytest
 import pytest_asyncio
 from _fm_falkor_live import FALKOR_HOST, FALKOR_PORT, falkor_skipif, unique_graph_name
 from _graphiti_fake import FakeGraphitiClient
+from _injected_backends import injected_backends
 from _queued_write_fixtures import queued
 from _unreached_provider import skip_if_provider_unreached
 
@@ -83,8 +84,8 @@ def svc_and_fake(build_memory_service, mock_config, make_backend_over_fake_graph
         graphiti=make_backend_over_fake_graphiti(mock_config, fake),
         mem0=MagicMock(),
     )
-    svc.mem0.search = AsyncMock(return_value={'results': []})
-    svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
+    injected_backends(svc).mem0.search = AsyncMock(return_value={'results': []})
+    injected_backends(svc).mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
 
     svc.durable_queue = MagicMock()
     svc.durable_queue.enqueue = AsyncMock(return_value=1)
@@ -432,7 +433,7 @@ class TestDegenerateResultNeverRegistersSilently:
         self, svc_fake_registry, caplog, degenerate_result
     ):
         svc, _fake, reg = svc_fake_registry
-        svc.graphiti.add_episode = AsyncMock(return_value=degenerate_result)
+        injected_backends(svc).graphiti.add_episode = AsyncMock(return_value=degenerate_result)
         register_spy = AsyncMock(wraps=reg.register)
         reg.register = register_spy  # type: ignore[method-assign]
 
@@ -467,7 +468,7 @@ class TestDegenerateResultNeverRegistersSilently:
     ):
         """Registration is genuinely not wanted here, so warning would be noise."""
         svc, _fake, reg = svc_fake_registry
-        svc.graphiti.add_episode = AsyncMock(return_value=degenerate_result)
+        injected_backends(svc).graphiti.add_episode = AsyncMock(return_value=degenerate_result)
         register_spy = AsyncMock(wraps=reg.register)
         reg.register = register_spy  # type: ignore[method-assign]
 
@@ -646,7 +647,7 @@ async def _graphiti_only_search(svc, query: str, **kwargs: Any) -> list[Any]:
     """``svc.search`` restricted to the seam under test.
 
     ``stores=['graphiti']`` takes ``ReadRouter.route``'s override branch, so no
-    classification (and no LLM) runs, and ``_search_mem0`` is never scheduled.
+    classification (and no LLM) runs, and ``MemoryReads._search_mem0`` is never scheduled.
     ``anchor_topics=False`` skips the topic-anchoring pin, whose Qdrant
     round-trip is unrelated to planned-episode filtering.
     """
@@ -661,7 +662,7 @@ class TestPlanningEpisodeIsFilteredFromSearch:
     The three tests in :class:`TestPlanningRegistrationKeysOnTheRealUuid` prove
     ``is_planned(minted_uuid)``.  That is necessary but not sufficient: before
     this task, registration stored a uuid naming no graph node, so
-    ``_search_graphiti`` compared ``get_planned_uuids(...)`` against edge
+    ``MemoryReads._search_graphiti`` compared ``get_planned_uuids(...)`` against edge
     episode provenance and never matched — the criterion passed as a
     registration fact while failing as a *filtering* fact, silently, which is
     exactly the shape the task description calls out.  These tests close that
@@ -684,7 +685,7 @@ class TestPlanningEpisodeIsFilteredFromSearch:
 
         # THE IDENTITY, asserted directly — this is the whole fix. Registration
         # keys on result.episode.uuid and provenance carries the same minted
-        # uuid, so the set-membership test in _search_graphiti can match.
+        # uuid, so the set-membership test in MemoryReads._search_graphiti can match.
         assert edge.episodes == [minted_uuid]
         assert await reg.get_planned_uuids('p') == {minted_uuid}, (
             'The registry must hold exactly the minted uuid, under the group the '
@@ -910,7 +911,7 @@ async def test_the_write_creates_a_real_episodic_node_in_falkordb(
         await backend.ensure_indices(group_id=graph_name)
 
         svc = build_memory_service(config, graphiti=backend, mem0=MagicMock())
-        svc.mem0.add = AsyncMock(return_value={'results': []})
+        injected_backends(svc).mem0.add = AsyncMock(return_value={'results': []})
         svc.durable_queue = MagicMock()
         svc.durable_queue.enqueue = AsyncMock(return_value=1)
 

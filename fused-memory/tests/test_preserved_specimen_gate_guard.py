@@ -515,7 +515,7 @@ class TestTaughtToTheFilingStage:
         from fused_memory.middleware.preserved_specimen_gate_guard import (
             preserved_specimen_reset_error,
         )
-        from fused_memory.reconciliation.recon_self_model import (
+        from fused_memory.recon_state.recon_self_model import (
             render_source_completion_section,
         )
 

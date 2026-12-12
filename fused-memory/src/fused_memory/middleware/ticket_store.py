@@ -30,6 +30,7 @@ cannot re-file what it already reported.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import secrets
@@ -388,7 +389,7 @@ class TicketStore:
             # leaks the aiosqlite worker thread and raises "Event loop is
             # closed" on GC (tasks 1560, 1562).
             await self.close()
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(self._db_path.parent.mkdir, parents=True, exist_ok=True)
         conn = await connect_daemon(str(self._db_path))
         conn.row_factory = aiosqlite.Row
         await apply_full_durability_pragmas(conn, busy_timeout_ms=5000)

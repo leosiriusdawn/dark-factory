@@ -9,8 +9,10 @@ from pathlib import Path
 
 import pytest
 import yaml
-from legibility import census_findings, check_census_report, codebook, finding_area, verdict
+from legibility import census_findings, check_census_report, codebook, verdict
 from shared.finding_key import finding_key
+
+from shared import finding_area
 
 _RUN = "census-dark_factory-20261010"
 _OLD_RUN = "census-dark_factory-20260701"

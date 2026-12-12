@@ -2187,7 +2187,7 @@ class TestReadOnlyByConstruction:
     FORBIDDEN_CALLS = frozenset({
         'query', 'update_edge', 'reassign_edge', 'merge_entities',
         'bulk_remove_edges', 'remove_edge', 'delete_entity',
-        'delete_entity_node', 'redirect_node_edges', 'add_memory',
+        '_detach_delete_entity_node', 'redirect_node_edges', 'add_memory',
         'add_episode', 'rename_entity_node',
     })
 

@@ -10,7 +10,9 @@ retro-critic ruling R1; reify's reference reader is
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import functools
 import json
 import logging
 import os
@@ -18,9 +20,11 @@ import stat
 import tempfile
 import time
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+
+from shared.asyncio_tasks import await_all_through_cancels
 
 from orchestrator.verify_categories import IncompleteRunCause
 
@@ -212,6 +216,9 @@ class VerifyEventLog:
             )
         return channel
 
+    async def read_off_loop(self) -> VerifyEventChannel:
+        return await asyncio.to_thread(self.read)
+
 
 _CHANNEL_FILE_PREFIX = 'df-verify-events-'
 
@@ -261,6 +268,14 @@ def _create_with_header(*, role: str, verify_id: str, directory: Path | None) ->
     return Path(name)
 
 
+def _create_or_warn(*, role: str, verify_id: str, directory: Path | None) -> Path | None:
+    try:
+        return _create_with_header(role=role, verify_id=verify_id, directory=directory)
+    except OSError as exc:
+        logger.warning('could not allocate a verify event channel; running without one: %s', exc)
+        return None
+
+
 def _remove(path: Path) -> None:
     try:
         path.unlink(missing_ok=True)
@@ -281,14 +296,38 @@ def allocate_verify_event_log(
     with no channel (C3 rule 2) rather than failing.
     """
     verify_id = uuid.uuid4().hex
-    path: Path | None
-    try:
-        path = _create_with_header(role=role, verify_id=verify_id, directory=directory)
-    except OSError as exc:
-        logger.warning('could not allocate a verify event channel; running without one: %s', exc)
-        path = None
+    path = _create_or_warn(role=role, verify_id=verify_id, directory=directory)
     try:
         yield VerifyEventLog(path, verify_id)
     finally:
         if path is not None:
             _remove(path)
+
+
+async def _remove_through_cancels(loop: asyncio.AbstractEventLoop, path: Path) -> None:
+    removal = loop.run_in_executor(None, _remove, path)
+    try:
+        await await_all_through_cancels([removal])
+    finally:
+        removal.result()
+
+
+@contextlib.asynccontextmanager
+async def allocate_verify_event_log_off_loop(
+    *, role: str, directory: Path | None = None,
+) -> AsyncIterator[VerifyEventLog]:
+    """:func:`allocate_verify_event_log` with its create, read and remove off the event loop (INV-8).
+
+    A cancel, however often repeated, cuts short neither the create nor the removal.
+    """
+    loop = asyncio.get_running_loop()
+    verify_id = uuid.uuid4().hex
+    creation = loop.run_in_executor(
+        None, functools.partial(_create_or_warn, role=role, verify_id=verify_id, directory=directory),
+    )
+    try:
+        await await_all_through_cancels([creation])
+        yield VerifyEventLog(creation.result(), verify_id)
+    finally:
+        if creation.done() and (path := creation.result()) is not None:
+            await _remove_through_cancels(loop, path)

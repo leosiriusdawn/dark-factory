@@ -1,9 +1,9 @@
 """Gather moot evidence for the open L1/L2 escalations and act on the verdicts.
 
 One pass reads every subject task's status in one batch, fetches only the
-evidence the judge can use (a task row for a done subject, a merge marker for
-a running subject no workflow is finishing, a successor lookup for an info
-record on a terminal subject), asks ``orchestrator/src/orchestrator/escalation_moot.py::judge``
+evidence the judge can use (a merge marker for a running subject no workflow
+is finishing, a task row for a done or landed subject, a successor lookup for
+an info record on a terminal subject), asks ``orchestrator/src/orchestrator/escalation_moot.py::judge``
 about each record, and then closes the moot ones and flags the ones a human
 must decide.
 
@@ -24,6 +24,7 @@ from typing import Protocol
 from escalation.amendments import RepeatScope
 from escalation.models import Escalation, cascade_parent_id
 from escalation.queue import EscalationQueue, ResolveOutcome, blank_resolve_outcome
+from shared.task_fields import is_deterministic
 from shared.task_statuses import TaskStatus
 
 # Named for its first caller; here it is a general task-metadata client.
@@ -147,13 +148,24 @@ class MootSweep:
         return {tid: await self._subject_state(tid, statuses.get(tid)) for tid in task_ids}
 
     async def _subject_state(self, task_id: str, status: str | None) -> SubjectState:
-        task = await self._ports.get_task(task_id) if status == TaskStatus.DONE else None
         landed = (
             needs_landing_evidence(status)
             and not self._ports.workflow_live(task_id)
             and await self._ports.merge_marker(task_id) is not None
         )
-        return subject_state(status, task, landed=landed)
+        task = await self._ports.get_task(task_id) if status == TaskStatus.DONE or landed else None
+        state = subject_state(status, task, landed=landed)
+        if landed and state is not SubjectState.LANDED:
+            logger.warning(
+                'Escalation-revalidation-sweep: task %s has a landed branch on main that '
+                'the judge does not count as landing (%s), so its escalations stay open; '
+                "a deterministic task completes only through its runner or its gate's "
+                "resolve, and a landed branch under a gate's id usually means a session "
+                'named a fix branch after the gate',
+                task_id,
+                'task row unreadable' if task is None else f'deterministic={is_deterministic(task)}',
+            )
+        return state
 
     async def _successor_owned(
         self, candidates: list[Escalation], subjects: Mapping[str, SubjectState],

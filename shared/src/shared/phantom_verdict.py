@@ -33,9 +33,9 @@ The rule was born in ``fused_memory.reconciliation.judge`` (task 3070), which
 is still its model-typed home — but neither of the two consumers that need it
 next CAN import that module:
 
-* ``fused_memory.reconciliation.journal`` importing ``judge`` would be a
+* ``fused_memory.recon_state.journal`` importing ``judge`` would be a
   CIRCULAR import — ``judge.py`` already does
-  ``from fused_memory.reconciliation.journal import ReconciliationJournal`` at
+  ``from fused_memory.recon_state.journal import ReconciliationJournal`` at
   module scope.
 * The ``dashboard`` package deliberately does not depend on ``fused-memory`` at
   all: ``dashboard/pyproject.toml`` declares the workspace deps ``escalation``

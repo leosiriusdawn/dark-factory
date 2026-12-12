@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 import pytest
 from _workflow_helpers import FakeScheduler
 from escalation.models import ParkStopTripFacts
+from shared.task_statuses import TaskStatus
 
 from orchestrator.config import OrchestratorConfig, StarvationWatchdogConfig
 from orchestrator.scheduler import Scheduler, SchedulerCallbacks
@@ -118,7 +119,7 @@ class TestConstructorInjectedHooksFire:
         mock = AsyncMock(return_value={})
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
 
-        await scheduler.set_task_status('1', 'blocked')
+        await scheduler.set_task_status('1', TaskStatus.BLOCKED)
 
         spy.assert_called_once_with(
             {'blocked_in_window': 1, 'window_secs': 3600.0, 'threshold': 1},
@@ -138,7 +139,7 @@ class TestConstructorInjectedHooksFire:
             config, callbacks=SchedulerCallbacks(suppress_blocked_write=suppress)
         )
 
-        await scheduler.set_task_status('T1', 'blocked')
+        await scheduler.set_task_status('T1', TaskStatus.BLOCKED)
 
         suppress.assert_called_once_with('T1')
         assert len(scheduler._blocked_transitions) == 0, (
@@ -363,6 +364,11 @@ class TestWorkflowCancelGraceAndActivelyHeld:
         scheduler.lock_table.try_acquire('T1', ['backend'])
         assert scheduler.is_actively_held('T1') is True
 
+    def test_is_actively_held_true_for_a_keyless_lock_holder(self):
+        scheduler = Scheduler(OrchestratorConfig())
+        assert scheduler.lock_table.try_acquire('G', [])
+        assert scheduler.is_actively_held('G') is True
+
     def test_is_actively_held_true_when_only_recent_cancel_stamp(self):
         scheduler = Scheduler(OrchestratorConfig())
         scheduler.note_workflow_cancelled('T1')
@@ -375,6 +381,48 @@ class TestWorkflowCancelGraceAndActivelyHeld:
         scheduler.note_workflow_cancelled('other-cancelled-task')
 
         assert scheduler.is_actively_held('T1') is False
+
+    @staticmethod
+    def _assert_scalar_agrees_with_set(scheduler: Scheduler, *tids: str) -> None:
+        held = scheduler.held_task_ids()
+        for tid in tids:
+            assert scheduler.is_actively_held(tid) is (tid in held)
+
+    def test_held_task_ids_empty_by_default(self):
+        scheduler = Scheduler(OrchestratorConfig())
+        assert scheduler.held_task_ids() == frozenset()
+        self._assert_scalar_agrees_with_set(scheduler, 'T1')
+
+    def test_held_task_ids_contains_a_dispatched_task(self):
+        scheduler = Scheduler(OrchestratorConfig())
+        scheduler._dispatched.add('T1')
+        assert scheduler.held_task_ids() == frozenset({'T1'})
+        self._assert_scalar_agrees_with_set(scheduler, 'T1', 'T2')
+
+    def test_held_task_ids_contains_a_lock_holder_that_was_never_dispatched(self):
+        scheduler = Scheduler(OrchestratorConfig())
+        scheduler.lock_table.try_acquire('T1', ['backend'])
+        assert scheduler.held_task_ids() == frozenset({'T1'})
+        self._assert_scalar_agrees_with_set(scheduler, 'T1', 'T2')
+
+    def test_held_task_ids_holds_a_cancelled_task_only_inside_the_grace_window(self):
+        clock = {'t': 1000.0}
+        scheduler = Scheduler(OrchestratorConfig(), time_source=lambda: clock['t'])
+        scheduler.note_workflow_cancelled('T1')
+        assert scheduler.held_task_ids() == frozenset({'T1'})
+        self._assert_scalar_agrees_with_set(scheduler, 'T1')
+
+        clock['t'] = 1000.0 + scheduler._RECONCILE_CANCEL_GRACE_S
+        assert scheduler.held_task_ids() == frozenset()
+        self._assert_scalar_agrees_with_set(scheduler, 'T1')
+
+    def test_held_task_ids_is_the_union_of_every_form(self):
+        scheduler = Scheduler(OrchestratorConfig())
+        scheduler._dispatched.add('dispatched')
+        scheduler.lock_table.try_acquire('locked', ['backend'])
+        scheduler.note_workflow_cancelled('cancelled')
+        assert scheduler.held_task_ids() == frozenset({'dispatched', 'locked', 'cancelled'})
+        self._assert_scalar_agrees_with_set(scheduler, 'dispatched', 'locked', 'cancelled', 'idle')
 
 
 class TestMergePhaseGraceTracking:
@@ -442,6 +490,53 @@ class TestMergePhaseGraceTracking:
         assert scheduler.merge_phase_grace_active(100.0) is True
         scheduler.clear_merge_phase('FRESH')
         assert scheduler.merge_phase_grace_active(100.0) is False
+
+    def test_merge_phase_ages_empty_when_nothing_stamped(self):
+        scheduler = Scheduler(OrchestratorConfig())
+        assert scheduler.merge_phase_ages() == {}
+
+    def test_merge_phase_ages_reports_seconds_since_the_stamp(self):
+        clock = {'t': 1000.0}
+        scheduler = Scheduler(OrchestratorConfig(), time_source=lambda: clock['t'])
+        scheduler.note_merge_phase_entered('T1')
+        clock['t'] = 1300.0
+        assert scheduler.merge_phase_ages() == {'T1': 300.0}
+
+    def test_merge_phase_ages_tracks_the_most_recent_stamp(self):
+        clock = {'t': 1000.0}
+        scheduler = Scheduler(OrchestratorConfig(), time_source=lambda: clock['t'])
+        scheduler.note_merge_phase_entered('T1')
+        clock['t'] = 1200.0
+        scheduler.note_merge_phase_entered('T1')
+        clock['t'] = 1300.0
+        assert scheduler.merge_phase_ages() == {'T1': 100.0}
+
+    def test_merge_phase_ages_drops_a_cleared_task(self):
+        clock = {'t': 1000.0}
+        scheduler = Scheduler(OrchestratorConfig(), time_source=lambda: clock['t'])
+        scheduler.note_merge_phase_entered('T1')
+        scheduler.clear_merge_phase('T1')
+        clock['t'] = 1300.0
+        assert scheduler.merge_phase_ages() == {}
+
+    def test_merge_phase_ages_reports_each_task_independently(self):
+        clock = {'t': 1000.0}
+        scheduler = Scheduler(OrchestratorConfig(), time_source=lambda: clock['t'])
+        scheduler.note_merge_phase_entered('T1')
+        clock['t'] = 1250.0
+        scheduler.note_merge_phase_entered('T2')
+        clock['t'] = 1300.0
+        assert scheduler.merge_phase_ages() == {'T1': 300.0, 'T2': 50.0}
+
+    def test_merge_phase_ages_returns_a_snapshot(self):
+        clock = {'t': 1000.0}
+        scheduler = Scheduler(OrchestratorConfig(), time_source=lambda: clock['t'])
+        scheduler.note_merge_phase_entered('T1')
+        clock['t'] = 1300.0
+        ages = scheduler.merge_phase_ages()
+        ages['T1'] = 0.0
+        ages['T9'] = 5.0
+        assert scheduler.merge_phase_ages() == {'T1': 300.0}
 
 
 class TestStartupGate:

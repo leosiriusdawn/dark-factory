@@ -149,7 +149,7 @@ async def test_a_copy_is_re_embedded_and_moved_through_both_index_configurations
             embedder = ArmEmbedder(
                 DeterministicInner(), spec, EmbedSettings(batch_size=2, concurrency=1)
             )
-            reembed = await reembed_graph(target, copy, embedder)
+            reembed = await reembed_graph(target, copy, embedder, expected_width=ARM_DIM)
             assert reembed.written == 3
             assert reembed.raw_norms is not None
             assert reembed.raw_norms.max == pytest.approx(RAW_SCALE)

@@ -22,8 +22,6 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from types import CodeType, FunctionType, MappingProxyType
 
 from orchestrator.agents.briefing import BriefingAssembler
-from orchestrator.agents.triage import build_triage_prompt
-from orchestrator.module_tagger_prompt import build_tagger_prompt
 from orchestrator.review_suggestions.prior_round import build_resettled_adjudicator_prompt
 
 logger = logging.getLogger(__name__)
@@ -37,6 +35,7 @@ ROLE_BRIEFINGS: Mapping[str, tuple[Callable[..., object], ...]] = MappingProxyTy
         _B.build_plan_completion_prompt,
         _B.build_plan_tightening_prompt,
         _B.build_plan_schema_repair_prompt,
+        _B.build_defect_plan_repair_prompt,
         _B.build_replan_prompt,
     ),
     'implementer': (
@@ -54,8 +53,6 @@ ROLE_BRIEFINGS: Mapping[str, tuple[Callable[..., object], ...]] = MappingProxyTy
     'merger': (_B.build_merger_prompt,),
     'simple_task': (_B.build_simple_task_prompt,),
     'steward': (_B.build_steward_initial_prompt, _B.build_steward_continuation_prompt),
-    'triage': (build_triage_prompt,),
-    'module_tagger': (build_tagger_prompt,),
     'resettled_adjudicator': (build_resettled_adjudicator_prompt,),
 })
 """Role name to the briefing builders that role is dispatched with.

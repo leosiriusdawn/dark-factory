@@ -454,7 +454,7 @@ It is already taken:
 
 **The read sites** any marker must reach are every valid-edge read:
 
-* `services/memory_service.py::MemoryService._search_graphiti` (a Python-side
+* `services/memory_reads.py::MemoryReads._search_graphiti` (a Python-side
   `invalid_at` check on search results);
 * `services/memory_service.py::MemoryService.get_entity`, whose exact branch is
   `backends/graphiti_client.py::GraphitiBackend.get_valid_edges_for_node` and

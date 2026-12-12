@@ -14,6 +14,7 @@ import pytest
 import pytest_asyncio
 from _fm_helpers import mock_memory_backends
 from _fm_polling import poll_until
+from _injected_backends import injected_backends
 from _sdk_client_stubs import completion_client, raising_client
 from shared.testing_timeout_headroom import UNDER_LOAD_HEADROOM_FACTOR
 
@@ -54,9 +55,9 @@ def _queued_service(
         config, graphiti=graphiti, mem0=MagicMock(), write_journal=journal,
         known_projects=known_projects,
     )
-    svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
-    svc.mem0.count_by_metadata = AsyncMock(return_value=0)
-    svc.mem0.scroll_by_metadata = AsyncMock(return_value=[])
+    injected_backends(svc).mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
+    injected_backends(svc).mem0.count_by_metadata = AsyncMock(return_value=0)
+    injected_backends(svc).mem0.scroll_by_metadata = AsyncMock(return_value=[])
     svc.classifier = WriteClassifier(config, openai_client=openai_client)
     return svc
 
@@ -169,7 +170,7 @@ async def queued_service(llm_config, build_memory_service, journal, failing_clie
         llm_config, build_memory_service, journal, failing_client,
         known_projects={'p1': str(tmp_path)}, graphiti=mock_memory_backends()['graphiti'],
     )
-    svc.mem0.close = AsyncMock()
+    injected_backends(svc).mem0.close = AsyncMock()
     await svc.initialize()
     await svc.start()
     yield svc
@@ -290,7 +291,7 @@ class TestTheEpisodePathFeedsTheStormAlarm:
         self, queued_service, journal, tmp_path,
     ):
         facts = [f'{_NO_HEURISTIC_MATCH} {n}' for n in range(DEFAULT_THRESHOLD)]
-        queued_service.graphiti.add_episode.return_value = _extracting(*facts)
+        injected_backends(queued_service).graphiti.add_episode.return_value = _extracting(*facts)
 
         await queued_service.add_episode('an episode', project_id='p1')
         await _drain(queued_service, completed=1 + len(facts))
@@ -303,11 +304,11 @@ class TestTheEpisodePathFeedsTheStormAlarm:
     @pytest.mark.asyncio
     async def test_a_retried_fact_is_counted_once(self, queued_service, tmp_path):
         facts = [f'{_NO_HEURISTIC_MATCH} {n}' for n in range(DEFAULT_THRESHOLD - 1)]
-        queued_service.graphiti.add_episode.return_value = _extracting(*facts)
-        queued_service.mem0.add = _fails_once_per_fact()
+        injected_backends(queued_service).graphiti.add_episode.return_value = _extracting(*facts)
+        injected_backends(queued_service).mem0.add = _fails_once_per_fact()
 
         await queued_service.add_episode('an episode', project_id='p1')
         await _drain(queued_service, completed=1 + len(facts))
 
-        assert queued_service.mem0.add.await_count == 2 * len(facts)
+        assert injected_backends(queued_service).mem0.add.await_count == 2 * len(facts)
         assert _pending(tmp_path) == []

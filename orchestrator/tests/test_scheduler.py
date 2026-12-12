@@ -19,6 +19,7 @@ from shared.locking import directory_locks
 from shared.mcp_envelope import resolver_failed
 from shared.status_paging import STATUSES_SAFE_PAGE_SIZE, StatusPagingError
 from shared.task_metadata_wire import coerce_task_metadata
+from shared.task_statuses import TaskStatus
 
 from orchestrator.already_landed_tick_view import AlreadyLandedTickView
 from orchestrator.config import (
@@ -1448,67 +1449,6 @@ class TestGetModulesWriteThroughCache:
         assert '53' not in scheduler._module_cache
 
 
-class TestSeedModules:
-    """Scheduler.seed_modules is the harness's public entry point for
-    deriving-and-caching modules from freshly-tagged files (task 2122
-    step-7/8) — it must route through derive_modules + the single
-    _write_module_cache seam, matching the harness's pre-migration
-    ``if derived:`` skip-when-empty guard.
-    """
-
-    @pytest.fixture
-    def scheduler(self) -> Scheduler:
-        config = OrchestratorConfig(max_per_module=1, lock_depth=2)
-        scheduler = Scheduler(config)
-        scheduler.finish_startup()
-        return scheduler
-
-    def test_seed_modules_caches_derived_modules_for_real_files(
-        self, scheduler: Scheduler
-    ):
-        """A real file-level charter derives and caches at the configured depth."""
-        result = scheduler.seed_modules('60', ['src/config/schema.py'])
-        assert result == ['src/config']
-        assert list(scheduler._module_cache['60'].modules) == ['src/config']
-
-    def test_seed_modules_all_directory_returns_empty_and_is_not_cached(
-        self, scheduler: Scheduler
-    ):
-        """An all-directory charter derives to [] and must NOT enter the
-        cache (parity with the harness's pre-migration ``if derived:`` guard).
-        """
-        result = scheduler.seed_modules('61', ['crates/reify-eval/src'])
-        assert result == []
-        assert '61' not in scheduler._module_cache
-
-    def test_seed_modules_routes_through_write_module_cache_seam(
-        self, scheduler: Scheduler
-    ):
-        """The write must go through the single seam: called for the
-        real-file case, NOT called for the all-directory case.
-        """
-        calls: list[tuple[str, list[str]]] = []
-        original_write = scheduler._write_module_cache
-
-        def spy(
-            task_id: str, modules: list[str], *, source_files: frozenset[str] | None
-        ) -> list[str]:
-            calls.append((task_id, modules))
-            return original_write(task_id, modules, source_files=source_files)
-
-        scheduler._write_module_cache = spy  # type: ignore[method-assign]
-
-        scheduler.seed_modules('62', ['src/config/schema.py'])
-        assert calls == [('62', ['src/config'])]
-
-        calls.clear()
-        scheduler.seed_modules('63', ['crates/reify-eval/src'])
-        assert calls == [], (
-            f'Expected _write_module_cache NOT called for an all-directory '
-            f'charter; got {calls}'
-        )
-
-
 class TestLockKeysFollowDeclaredFiles:
     """A lock-free pending task's lock keys follow its row's metadata.files:
     a write that lands after the first derivation is honoured on the next
@@ -2149,7 +2089,7 @@ class TestUpdateTaskStructuredRejection:
     The old hand-rolled check read ``error_type`` off ``content`` (= ``result['result']``),
     but the field lives one level deeper under ``structuredContent``, so it was always
     ``None`` and a LockCharterViolation rejection was silently reported as success.
-    The fix delegates to ``extract_structured_rejection(result)`` which correctly
+    The fix delegates to ``parse_rejection(result)`` which correctly
     unwraps both the ``structuredContent`` and the text-block fallback.
     """
 
@@ -2169,7 +2109,7 @@ class TestUpdateTaskStructuredRejection:
         Exercises the exact wire shape returned by the production HTTP path:
         ``dispatch_tool`` returns ``{'result': {'structuredContent': {...}, 'content': [...]}}``.
         The old ``content.get('error_type')`` was always ``None`` here (nesting bug);
-        the fix passes the full ``result`` envelope to ``extract_structured_rejection``.
+        the fix passes the full ``result`` envelope to ``parse_rejection``.
         """
         import json
 
@@ -2201,7 +2141,7 @@ class TestUpdateTaskStructuredRejection:
     ):
         """Rejection in a text content block (no structuredContent) must return False.
 
-        Exercises the ``extract_structured_rejection`` text-block fallback — the helper
+        Exercises the ``parse_rejection`` text-block fallback — the helper
         parses the JSON text block when ``structuredContent`` is absent.
         """
         import json
@@ -2233,13 +2173,13 @@ class TestUpdateTaskStructuredRejection:
         ``sqlite_task_backend.update_task`` — ``{'id', 'message', 'updated', 'updated_task'}``.
         This is more than a proxy: it pins that no field in the real production envelope
         (``updated``, ``updated_task``, etc.) is accidentally treated as a rejection signal
-        by ``extract_structured_rejection``.
+        by ``parse_rejection``.
         """
         import json
 
         # Real structuredContent shape from sqlite_task_backend.update_task (line ~928):
         # {'id': task_id, 'message': 'Task <id> updated', 'updated': True, 'updated_task': ...}
-        # No 'error' / 'error_type' keys — extract_structured_rejection must return None.
+        # No 'error' / 'error_type' keys — parse_rejection must return None.
         success_payload = {
             'id': '1',
             'message': 'Task 1 updated',
@@ -3852,7 +3792,7 @@ class TestSetTaskStatusForwarding:
         mcp_mock = AsyncMock(return_value={})
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mcp_mock)
 
-        await scheduler.set_task_status('1', 'done', done_provenance={'commit': 'abc123'})
+        await scheduler.set_task_status('1', TaskStatus.DONE, done_provenance={'commit': 'abc123'})
 
         mcp_mock.assert_called_once()
         arguments = mcp_mock.call_args[0][2]['arguments']
@@ -3866,7 +3806,7 @@ class TestSetTaskStatusForwarding:
         mcp_mock = AsyncMock(return_value={})
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mcp_mock)
 
-        await scheduler.set_task_status('1', 'in-progress')
+        await scheduler.set_task_status('1', TaskStatus.IN_PROGRESS)
 
         mcp_mock.assert_called_once()
         arguments = mcp_mock.call_args[0][2]['arguments']
@@ -3881,7 +3821,7 @@ class TestSetTaskStatusForwarding:
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mcp_mock)
 
         await scheduler.set_task_status(
-            '1', 'pending', reopen_reason='un-defer script',
+            '1', TaskStatus.PENDING, reopen_reason='un-defer script',
         )
 
         mcp_mock.assert_called_once()
@@ -3895,7 +3835,7 @@ class TestSetTaskStatusForwarding:
         mcp_mock = AsyncMock(return_value={})
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mcp_mock)
 
-        await scheduler.set_task_status('1', 'in-progress')
+        await scheduler.set_task_status('1', TaskStatus.IN_PROGRESS)
 
         mcp_mock.assert_called_once()
         arguments = mcp_mock.call_args[0][2]['arguments']
@@ -3965,7 +3905,7 @@ class TestSetTaskStatusForwarding:
 
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', AsyncMock(side_effect=_send))
 
-        await scheduler.set_task_status('5', 'in-progress')
+        await scheduler.set_task_status('5', TaskStatus.IN_PROGRESS)
 
         assert [arguments.get('agent_id') for arguments in sent] == [
             'orchestrator', 'orchestrator',
@@ -3994,7 +3934,7 @@ class TestSetTaskStatusForwarding:
         mock = AsyncMock(side_effect=OSError(2, 'No such file'))
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
         with caplog.at_level(_logging.ERROR, logger='orchestrator.scheduler'), pytest.raises(RuntimeError, match='3 transient retries'):
-            await scheduler.set_task_status('1', 'in-progress')
+            await scheduler.set_task_status('1', TaskStatus.IN_PROGRESS)
         # Three attempts before raising.
         assert mock.await_count == 3, (
             f'Expected 3 dispatch attempts, got {mock.await_count}'
@@ -4030,7 +3970,7 @@ class TestSetTaskStatusForwarding:
         mock = AsyncMock(side_effect=[transient, transient, success])
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
         with caplog.at_level(_logging.INFO, logger='orchestrator.scheduler'):
-            await scheduler.set_task_status('5', 'in-progress')
+            await scheduler.set_task_status('5', TaskStatus.IN_PROGRESS)
         assert mock.await_count == 3
         # Two transient-retry INFO logs (not WARNING — we only WARN for terminal rejections).
         retries = [r for r in caplog.records if 'transient rejection' in r.message]
@@ -4055,7 +3995,7 @@ class TestSetTaskStatusForwarding:
         mock = AsyncMock(return_value=transient)
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
         with pytest.raises(RuntimeError, match='TimeoutError'):
-            await scheduler.set_task_status('5', 'in-progress')
+            await scheduler.set_task_status('5', TaskStatus.IN_PROGRESS)
         assert mock.await_count == 3
 
     @pytest.mark.asyncio
@@ -4080,7 +4020,7 @@ class TestSetTaskStatusForwarding:
         mock = AsyncMock(return_value=rejection)
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
         with pytest.raises(DoneGateRejection) as excinfo:
-            await scheduler.set_task_status('42', 'done', done_provenance={
+            await scheduler.set_task_status('42', TaskStatus.DONE, done_provenance={
                 'kind': 'merged', 'commit': 'deadbeef',
             })
         assert mock.await_count == 1, 'non-transient rejection must not retry'
@@ -4112,7 +4052,7 @@ class TestSetTaskStatusForwarding:
             side_effect=[transient, transient, transient, transient, success],
         )
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
-        await scheduler.set_task_status('5', 'in-progress')
+        await scheduler.set_task_status('5', TaskStatus.IN_PROGRESS)
         assert mock.await_count == 5
 
     @pytest.mark.asyncio
@@ -4132,7 +4072,7 @@ class TestSetTaskStatusForwarding:
         mock = AsyncMock(return_value=transient)
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
         with pytest.raises(RuntimeError, match='5 transient retries'):
-            await scheduler.set_task_status('5', 'in-progress')
+            await scheduler.set_task_status('5', TaskStatus.IN_PROGRESS)
         assert mock.await_count == 5
 
     @pytest.mark.asyncio
@@ -4159,7 +4099,7 @@ class TestSetTaskStatusForwarding:
         monkeypatch.setattr('random.uniform', lambda lo, hi: hi)
         expected_attempts = len(fm_retry_backoffs(rng=lambda lo, hi: hi)) + 1
         with pytest.raises(RuntimeError):
-            await scheduler.set_task_status('5', 'in-progress')
+            await scheduler.set_task_status('5', TaskStatus.IN_PROGRESS)
         assert expected_attempts > 3
         assert mock.await_count == expected_attempts
 
@@ -4191,7 +4131,7 @@ class TestSetTaskStatusForwarding:
             AsyncMock(return_value=rejection_response),
         )
         with pytest.raises(ProvenanceValidationRejection) as excinfo:
-            await scheduler.set_task_status('42', 'done', done_provenance={
+            await scheduler.set_task_status('42', TaskStatus.DONE, done_provenance={
                 'kind': 'merged', 'commit': 'deadbeef',
             })
         assert excinfo.value.task_id == '42'
@@ -4215,7 +4155,7 @@ class TestSetTaskStatusForwarding:
             AsyncMock(return_value=rejection_response),
         )
         with pytest.raises(ProvenanceValidationRejection) as excinfo:
-            await scheduler.set_task_status('42', 'done')
+            await scheduler.set_task_status('42', TaskStatus.DONE)
         assert excinfo.value.error_code == 'done_provenance_required'
 
     @pytest.mark.asyncio
@@ -4243,7 +4183,7 @@ class TestSetTaskStatusForwarding:
         mock = AsyncMock(return_value=rejection_response)
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
         with pytest.raises(StaleEvidenceRejection) as excinfo:
-            await scheduler.set_task_status('42', 'done', done_provenance={
+            await scheduler.set_task_status('42', TaskStatus.DONE, done_provenance={
                 'kind': 'merged', 'commit': 'abc',
             })
         assert mock.await_count == 1, 'non-transient rejection must not retry'
@@ -4272,7 +4212,7 @@ class TestSetTaskStatusForwarding:
             AsyncMock(return_value=rejection_response),
         )
         with pytest.raises(SetTaskStatusRejected) as excinfo:
-            await scheduler.set_task_status('42', 'in-progress')
+            await scheduler.set_task_status('42', TaskStatus.IN_PROGRESS)
         assert excinfo.value.error_code == 'something_unexpected'
 
     @pytest.mark.asyncio
@@ -4298,7 +4238,7 @@ class TestSetTaskStatusForwarding:
             AsyncMock(return_value=success_response),
         )
         with caplog.at_level(_logging.WARNING, logger='orchestrator.scheduler'):
-            await scheduler.set_task_status('42', 'done', done_provenance={
+            await scheduler.set_task_status('42', TaskStatus.DONE, done_provenance={
                 'kind': 'merged', 'commit': 'deadbeef',
             })
         assert not any(
@@ -4324,7 +4264,7 @@ class TestSetTaskStatusForwarding:
             AsyncMock(return_value=noop_response),
         )
         with caplog.at_level(_logging.WARNING, logger='orchestrator.scheduler'):
-            await scheduler.set_task_status('42', 'in-progress')
+            await scheduler.set_task_status('42', TaskStatus.IN_PROGRESS)
         assert not any(
             'rejected by fused-memory' in rec.message for rec in caplog.records
         )
@@ -4360,7 +4300,7 @@ class TestSetTaskStatusForwarding:
             AsyncMock(return_value=rejection_response),
         )
         with pytest.raises(TerminalExitRejection) as excinfo:
-            await scheduler.set_task_status('42', 'blocked')
+            await scheduler.set_task_status('42', TaskStatus.BLOCKED)
         exc = excinfo.value
         assert exc.task_id == '42'
         assert exc.old_status == 'done'
@@ -4400,7 +4340,7 @@ class TestSetTaskStatusForwarding:
         )
         with caplog.at_level(_logging.WARNING, logger='orchestrator.scheduler'):
             # Must NOT raise — terminal target is not a logical contradiction.
-            await scheduler.set_task_status('42', 'done')
+            await scheduler.set_task_status('42', TaskStatus.DONE)
 
     @pytest.mark.asyncio
     async def test_set_task_status_silent_when_reopen_reason_supplied(
@@ -4428,91 +4368,8 @@ class TestSetTaskStatusForwarding:
         # Must NOT raise — caller passed reopen_reason; the rejection isn't a
         # logical contradiction, just a server-side validation message.
         await scheduler.set_task_status(
-            '42', 'blocked', reopen_reason='manual',
+            '42', TaskStatus.BLOCKED, reopen_reason='manual',
         )
-
-
-class TestExtractRejection:
-    """Direct tests of the response-shape parser used by set_task_status."""
-
-    def test_structured_content_with_error(self):
-        from orchestrator.scheduler import extract_rejection
-        msg = extract_rejection({
-            'result': {'structuredContent': {
-                'success': False, 'error': 'done_gate_missing_files',
-                'hint': 'metadata.files lists missing paths',
-            }},
-        })
-        assert msg is not None
-        assert 'done_gate_missing_files' in msg
-        assert 'metadata.files' in msg
-
-    def test_text_block_fallback(self):
-        """When structuredContent is absent, parse the JSON text block."""
-        import json as _json
-
-        from orchestrator.scheduler import extract_rejection
-        payload = {'success': False, 'error': 'terminal_exit_rejected'}
-        msg = extract_rejection({
-            'result': {
-                'content': [{'type': 'text', 'text': _json.dumps(payload)}],
-            },
-        })
-        assert msg is not None
-        assert 'terminal_exit_rejected' in msg
-
-    def test_success_returns_none(self):
-        from orchestrator.scheduler import extract_rejection
-        assert extract_rejection({
-            'result': {'structuredContent': {
-                'message': 'Successfully updated', 'tasks': [{'success': True}],
-            }},
-        }) is None
-
-    def test_no_op_returns_none(self):
-        from orchestrator.scheduler import extract_rejection
-        assert extract_rejection({
-            'result': {'structuredContent': {
-                'success': True, 'no_op': True, 'task_id': '7',
-            }},
-        }) is None
-
-    def test_empty_response_returns_none(self):
-        from orchestrator.scheduler import extract_rejection
-        assert extract_rejection({}) is None
-        assert extract_rejection(None) is None
-
-
-class TestIsTransientRejection:
-    """Classifier for retry decisions in ``Scheduler.set_task_status``."""
-
-    def test_timeout_error_is_transient(self):
-        from orchestrator.scheduler import is_transient_rejection
-        assert is_transient_rejection("TimeoutError('ensure_connected timed out') — TimeoutError")
-        assert is_transient_rejection('asyncio.TimeoutError')
-
-    def test_connection_error_is_transient(self):
-        from orchestrator.scheduler import is_transient_rejection
-        assert is_transient_rejection('ConnectionError: read timeout')
-        assert is_transient_rejection('httpx.ConnectError: refused')
-
-    def test_done_gate_is_not_transient(self):
-        """Phantom-done-gate rejection is a workflow bug, not a backend blip."""
-        from orchestrator.scheduler import is_transient_rejection
-        assert not is_transient_rejection(
-            'done_gate_missing_files — metadata.files lists missing paths'
-        )
-
-    def test_terminal_exit_is_not_transient(self):
-        from orchestrator.scheduler import is_transient_rejection
-        assert not is_transient_rejection(
-            "terminal_exit_rejected — Cannot transition from 'done' to 'pending'"
-        )
-
-    def test_none_and_empty_return_false(self):
-        from orchestrator.scheduler import is_transient_rejection
-        assert not is_transient_rejection(None)
-        assert not is_transient_rejection('')
 
 
 # ---------------------------------------------------------------------------
@@ -5861,7 +5718,7 @@ class TestSchedulerMcpSessionDI:
             'orchestrator.scheduler.mcp_call',
             new=AsyncMock(side_effect=AssertionError('HTTP path must not be used when mcp_session is injected')),
         ):
-            await sched.set_task_status('42', 'in-progress')
+            await sched.set_task_status('42', TaskStatus.IN_PROGRESS)
 
         assert stub._statuses['42'] == 'in-progress'
 
@@ -5875,7 +5732,7 @@ class TestSchedulerMcpSessionDI:
         no_http = AsyncMock(side_effect=AssertionError('HTTP path must not be used when mcp_session is injected'))
 
         with patch('orchestrator.scheduler.mcp_call', new=no_http):
-            await sched.set_task_status('77', 'done')
+            await sched.set_task_status('77', TaskStatus.DONE)
             result = await sched.get_status('77')
             unknown = await sched.get_status('unknown-id')
 
@@ -5925,7 +5782,7 @@ class TestSchedulerMcpSessionDI:
             'orchestrator.scheduler.mcp_call',
             new=AsyncMock(side_effect=AssertionError('HTTP path must not be used when mcp_session is injected')),
         ):
-            await sched.set_task_status('42', 'done', done_provenance={'commit': 'abc123'})
+            await sched.set_task_status('42', TaskStatus.DONE, done_provenance={'commit': 'abc123'})
 
         assert stub._statuses['42'] == 'done'
 
@@ -5941,7 +5798,7 @@ class TestSchedulerMcpSessionDI:
             'orchestrator.scheduler.mcp_call',
             new=AsyncMock(side_effect=AssertionError('HTTP path must not be used when mcp_session is injected')),
         ):
-            await sched.set_task_status('42', 'pending', reopen_reason='un-defer script')
+            await sched.set_task_status('42', TaskStatus.PENDING, reopen_reason='un-defer script')
 
         assert stub._statuses['42'] == 'pending'
 
@@ -8806,7 +8663,7 @@ class TestSetTaskStatusBlockedRecording:
         mock = AsyncMock(return_value={})
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
 
-        await scheduler.set_task_status('42', 'blocked')
+        await scheduler.set_task_status('42', TaskStatus.BLOCKED)
 
         assert len(scheduler._blocked_transitions) == 1
         # Each entry is a (task_id, timestamp) tuple.
@@ -8822,7 +8679,7 @@ class TestSetTaskStatusBlockedRecording:
         mock = AsyncMock(return_value={})
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
 
-        await scheduler.set_task_status('42', 'pending')
+        await scheduler.set_task_status('42', TaskStatus.PENDING)
 
         assert len(scheduler._blocked_transitions) == 0
 
@@ -8855,7 +8712,7 @@ class TestSetTaskStatusBlockedRecording:
         mock = AsyncMock(return_value=rejection_response)
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
 
-        await scheduler.set_task_status('42', 'done')
+        await scheduler.set_task_status('42', TaskStatus.DONE)
 
         assert len(scheduler._blocked_transitions) == 0, (
             'Rejected (non-successful) transition must not be recorded in _blocked_transitions'
@@ -8892,7 +8749,7 @@ def _park_stop_scheduler(
 
 async def _block(scheduler: Scheduler, *task_ids: str) -> None:
     for task_id in task_ids:
-        await scheduler.set_task_status(task_id, 'blocked')
+        await scheduler.set_task_status(task_id, TaskStatus.BLOCKED)
 
 
 class TestParkStopTrip:
@@ -8975,7 +8832,7 @@ class TestParkStopTrip:
     async def test_concurrent_transitions_trip_once(self):
         scheduler, trips = _park_stop_scheduler()
 
-        await asyncio.gather(*[scheduler.set_task_status(str(i), 'blocked') for i in range(6)])
+        await asyncio.gather(*[scheduler.set_task_status(str(i), TaskStatus.BLOCKED) for i in range(6)])
 
         assert len(trips) == 1, f'expected one trip, got {trips!r}'
 
@@ -11077,7 +10934,7 @@ class TestSuppressBlockedWrite:
         scheduler.dispatch_tool = AsyncMock(return_value={})  # empty dict → success
         tid = 'task-baseline'
 
-        await scheduler.set_task_status(tid, 'blocked')
+        await scheduler.set_task_status(tid, TaskStatus.BLOCKED)
 
         scheduler.dispatch_tool.assert_called_once()
         # Blocked transition should be recorded (parked_live_count tracks unique tids in window).
@@ -11102,7 +10959,7 @@ class TestSuppressBlockedWrite:
         # Install the suppression predicate: suppress only this specific tid.
         scheduler._callbacks = dataclasses.replace(scheduler._callbacks, suppress_blocked_write=lambda t: t == tid)
 
-        await scheduler.set_task_status(tid, 'blocked')
+        await scheduler.set_task_status(tid, TaskStatus.BLOCKED)
 
         # RED: guard does not exist yet → dispatch_tool IS called → assertion fails.
         scheduler.dispatch_tool.assert_not_called()
@@ -11124,7 +10981,7 @@ class TestSuppressBlockedWrite:
         scheduler._callbacks = dataclasses.replace(scheduler._callbacks, suppress_blocked_write=lambda t: t == tid)
 
         # A 'pending' write must still dispatch.
-        await scheduler.set_task_status(tid, 'pending')
+        await scheduler.set_task_status(tid, TaskStatus.PENDING)
 
         scheduler.dispatch_tool.assert_called_once()
 
@@ -11139,7 +10996,7 @@ class TestSuppressBlockedWrite:
         # Only 'task-A' is suppressed.
         scheduler._callbacks = dataclasses.replace(scheduler._callbacks, suppress_blocked_write=lambda t: t == 'task-A')
 
-        await scheduler.set_task_status('task-B', 'blocked')
+        await scheduler.set_task_status('task-B', TaskStatus.BLOCKED)
 
         scheduler.dispatch_tool.assert_called_once()
         assert scheduler.parked_live_count == 1

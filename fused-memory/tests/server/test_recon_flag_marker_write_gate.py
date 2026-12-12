@@ -1,6 +1,6 @@
 """Integration tests for the stage1_flag_marker write-gate in add_memory (task 2596).
 
-Mirrors tests/server/test_add_memory_snapshot_gate.py's harness. Task 2406
+Harness: an AsyncMock memory service wired through create_mcp_server. Task 2406
 retired the deterministic Mem0 marker WRITE path — flag_dedup.dedup_flags
 now UPSERTs stage1_flag_marker records only into the recon_ledger SQLite
 table — so markers are code-managed and no legitimate add_memory call
@@ -94,8 +94,8 @@ class TestReconFlagMarkerWriteGate:
         """Same source/kind metadata but non-recon agent_id -> allowed through.
 
         The gate must NOT fire for agent_ids that don't start with
-        'recon-stage-' (consistent with the sibling count_snapshot/
-        mixed_framing guards — non-recon agents are unaffected).
+        'recon-stage-' (consistent with the sibling mixed_framing guard —
+        non-recon agents are unaffected).
         """
         mock_service = AsyncMock()
         _mem_result = MagicMock()

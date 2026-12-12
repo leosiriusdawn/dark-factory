@@ -22,7 +22,9 @@ from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _injected_backends import injected_backends
 from _queued_write_fixtures import queued
+from _width_guards import empty_registry_guard
 
 from fused_memory.backends.graphiti_client import GraphitiBackend
 from fused_memory.server.tools import create_mcp_server
@@ -35,7 +37,7 @@ from fused_memory.server.tools import create_mcp_server
 @pytest.fixture
 def backend(mock_config):
     """GraphitiBackend with a mocked graphiti_core client."""
-    b = GraphitiBackend(mock_config)
+    b = GraphitiBackend(mock_config, width_guard=empty_registry_guard(mock_config))
     mock_client = MagicMock()
     mock_client.add_episode = AsyncMock(return_value=None)
     b.client = mock_client
@@ -53,17 +55,17 @@ def service(mock_config, build_memory_service):
     from _fm_helpers import install_identity_mocks
 
     svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
-    svc.graphiti.add_episode = AsyncMock(return_value=None)
-    svc.graphiti.search = AsyncMock(return_value=[])
-    svc.graphiti.search_nodes = AsyncMock(return_value=[])
-    svc.graphiti.retrieve_episodes = AsyncMock(return_value=[])
-    svc.graphiti.remove_episode = AsyncMock()
-    svc.graphiti.remove_edge = AsyncMock()
-    svc.graphiti._require_client = MagicMock()
-    install_identity_mocks(svc.graphiti)
+    injected_backends(svc).graphiti.add_episode = AsyncMock(return_value=None)
+    injected_backends(svc).graphiti.search = AsyncMock(return_value=[])
+    injected_backends(svc).graphiti.search_nodes = AsyncMock(return_value=[])
+    injected_backends(svc).graphiti.retrieve_episodes = AsyncMock(return_value=[])
+    injected_backends(svc).graphiti.remove_episode = AsyncMock()
+    injected_backends(svc).graphiti.remove_edge = AsyncMock()
+    injected_backends(svc).graphiti._require_client = MagicMock()
+    install_identity_mocks(injected_backends(svc).graphiti)
 
-    svc.mem0.search = AsyncMock(return_value={'results': []})
-    svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
+    injected_backends(svc).mem0.search = AsyncMock(return_value={'results': []})
+    injected_backends(svc).mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
 
     svc.durable_queue = MagicMock()
     svc.durable_queue.enqueue = AsyncMock(return_value=1)
@@ -173,7 +175,7 @@ class TestExecuteGraphitiWriteTemporalContext:
             'temporal_context': 'retrospective',
         }
         await service._execute_graphiti_write(queued('add_episode', payload))
-        call_kwargs = service.graphiti.add_episode.call_args[1]
+        call_kwargs = injected_backends(service).graphiti.add_episode.call_args[1]
         assert call_kwargs.get('temporal_context') == 'retrospective'
 
     @pytest.mark.asyncio
@@ -188,7 +190,7 @@ class TestExecuteGraphitiWriteTemporalContext:
             'source_description': 'notes',
         }
         await service._execute_graphiti_write(queued('add_episode', payload))
-        call_kwargs = service.graphiti.add_episode.call_args[1]
+        call_kwargs = injected_backends(service).graphiti.add_episode.call_args[1]
         assert call_kwargs.get('temporal_context') is None
 
 
@@ -569,7 +571,7 @@ class TestExecuteGraphitiWriteReferenceTime:
             'reference_time': ref_iso,
         }
         await service._execute_graphiti_write(queued('add_episode', payload))
-        call_kwargs = service.graphiti.add_episode.call_args[1]
+        call_kwargs = injected_backends(service).graphiti.add_episode.call_args[1]
         assert call_kwargs.get('reference_time') == ref_expected
 
     @pytest.mark.asyncio
@@ -584,7 +586,7 @@ class TestExecuteGraphitiWriteReferenceTime:
             'source_description': 'notes',
         }
         await service._execute_graphiti_write(queued('add_episode', payload))
-        call_kwargs = service.graphiti.add_episode.call_args[1]
+        call_kwargs = injected_backends(service).graphiti.add_episode.call_args[1]
         assert call_kwargs.get('reference_time') is None
 
 
@@ -786,7 +788,7 @@ class TestReferenceTimeTemporalContextInteraction:
             'reference_time': ref_iso,
         }
         await service._execute_graphiti_write(queued('add_episode', payload))
-        call_kwargs = service.graphiti.add_episode.call_args[1]
+        call_kwargs = injected_backends(service).graphiti.add_episode.call_args[1]
         assert call_kwargs.get('temporal_context') == 'retrospective'
         assert call_kwargs.get('reference_time') == ref_expected
 
@@ -825,7 +827,7 @@ class TestExecuteGraphitiWriteReferenceTimeErrorHandling:
             await service._execute_graphiti_write(queued('add_episode', payload))
 
         # graphiti.add_episode must still be called with reference_time=None
-        call_kwargs = service.graphiti.add_episode.call_args[1]
+        call_kwargs = injected_backends(service).graphiti.add_episode.call_args[1]
         assert call_kwargs.get('reference_time') is None
 
         # A warning must be emitted containing the invalid value
@@ -855,7 +857,7 @@ class TestExecuteGraphitiWriteReferenceTimeErrorHandling:
             # Must NOT raise
             await service._execute_graphiti_write(queued('add_episode', payload))
 
-        call_kwargs = service.graphiti.add_episode.call_args[1]
+        call_kwargs = injected_backends(service).graphiti.add_episode.call_args[1]
         assert call_kwargs.get('reference_time') is None
 
         warning_texts = [r.message for r in caplog.records if r.levelno == logging.WARNING]

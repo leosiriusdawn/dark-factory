@@ -23,7 +23,9 @@ Record what happened, with its date, and declare the task it is about in `entiti
 
 Every reply of `add_memory`, `add_episode` and `update_memory` whose text names a task, or whose `entities` declares one, carries `task_facts`: each task's live status, title, unfinished dependencies and how it finished. Read it. When no task store is configured, `task_facts` says `unavailable` instead. The write is stored either way.
 
-### `add_memory` — preferred for discrete facts (0-3 LLM calls)
+### `add_memory` — preferred for discrete facts
+
+An entities_and_relations, temporal_facts or decisions_and_rationale write (or `dual_write=True`) runs Graphiti's full entity and edge extraction on its content, as `add_episode` does; only the Mem0-primary categories skip it (0-3 LLM calls).
 
 Use when you have a specific, distilled piece of knowledge. Always include `project_id` and `agent_id`.
 

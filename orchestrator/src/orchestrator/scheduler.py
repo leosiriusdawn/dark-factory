@@ -12,6 +12,7 @@ import re
 import time
 from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -47,10 +48,8 @@ from shared.locking import (
 )
 from shared.mcp_envelope import (
     EnvelopeParseError,
-    EnvelopeShape,
     parse_tool_result,
     tool_error_text,
-    tool_text_blocks,
 )
 from shared.mcp_idempotency import maybe_inject_client_op_id
 from shared.project_layout import scheduler_state_json
@@ -111,6 +110,7 @@ from orchestrator.config import (
     coerce_tier,
 )
 from orchestrator.delivered_check_owner import derive_check_owner
+from orchestrator.delivered_check_premise_warn import PremiseRecheckWarner
 from orchestrator.delivered_checks import (
     ChecksAtCommit,
     DeliveredCheckResult,
@@ -225,6 +225,8 @@ from orchestrator.task_status import ACTIVE_TASK_STATUSES, TERMINAL_STATUSES
 from orchestrator.time_sources import resolve_monotonic_time_source, resolve_wall_time_source
 from orchestrator.timed_gates import timed_gates
 from orchestrator.tip_checks import TipChecks
+from orchestrator.tool_rejection import ToolRejection, parse_rejection
+from orchestrator.triage_text import clip_cause, clip_passage, clip_summary, tail_passage
 from orchestrator.work_product import (
     BranchWork,
     WorkProductProbe,
@@ -347,9 +349,6 @@ __all__ = [
     'CancelChildrenRejection',
     'cancel_call_timeout',
     'ExternalResolverError',
-    'extract_rejection',
-    'extract_structured_rejection',
-    'is_transient_rejection',
     'is_transient_api_requeue',
     'transient_api_error_status',
 ]
@@ -361,7 +360,7 @@ __all__ = [
 # never fire for them.  The GC backstop uses this set to auto-resolve any open
 # starvation-watchdog INFO escalation when a task moves to one of these states.
 _STARVATION_NON_ELIGIBLE = frozenset(
-    {'blocked', 'deferred', 'review', 'merge-deferred'}
+    {TaskStatus.BLOCKED, TaskStatus.DEFERRED, TaskStatus.REVIEW, TaskStatus.MERGE_DEFERRED}
 )
 
 
@@ -542,6 +541,49 @@ class CancelChildrenRejection(SetTaskStatusRejected):
         )
 
 
+def _status_write_refusal(
+    rejection: ToolRejection, *, task_id: str, status: str,
+) -> SetTaskStatusRejected:
+    """The SetTaskStatusRejected family member a non-transient set_task_status refusal raises."""
+    code = rejection.error_code
+    payload = rejection.payload
+    raw = rejection.describe()
+    from_status = str(payload['from_status']) if payload.get('from_status') else None
+    if code == 'terminal_exit_rejected':
+        return TerminalExitRejection(
+            task_id=task_id, old_status=from_status or '', target_status=status, raw=raw,
+        )
+    if code == 'done_gate_missing_files':
+        missing = payload.get('missing_files')
+        return DoneGateRejection(
+            task_id=task_id,
+            missing_files=[m for m in missing if isinstance(m, str)] if isinstance(missing, list) else [],
+            raw=raw,
+        )
+    if code in ('done_provenance_required', 'done_provenance_invalid'):
+        return ProvenanceValidationRejection(task_id=task_id, error_code=code, raw=raw)
+    if code == 'done_evidence_stale':
+        return StaleEvidenceRejection(
+            task_id=task_id,
+            evidence_commit=str(payload.get('evidence_commit', '')),
+            evidence_committed_at=str(payload.get('evidence_committed_at', '')),
+            reopen_at=str(payload.get('reopen_at', '')),
+            agent_id=str(payload.get('agent_id', '')),
+            raw=raw,
+        )
+    if code is not None and code in CancelChildrenRefusalCode:
+        return CancelChildrenRejection(
+            task_id, CancelChildrenRefusalCode(code), payload, raw, target_status=status,
+        )
+    return SetTaskStatusRejected(
+        task_id=task_id,
+        error_code=code or 'unknown',
+        raw=raw,
+        old_status=from_status,
+        target_status=status,
+    )
+
+
 _SET_TASK_STATUS_TIMEOUT_SECS = 15.0
 _CANCEL_TIMEOUT_PER_ENTRY_SECS = 0.5
 _GET_CANCEL_CHILDREN_TIMEOUT_SECS = 15.0
@@ -571,113 +613,6 @@ class ExternalResolverError(RuntimeError):
     In both cases ``_external_resolver_failed`` becomes ``True`` via the existing
     ``external_err is not None`` plumbing — no gate-logic changes needed.
     """
-
-
-# Error-type names that indicate a transient backend failure (taskmaster
-# child reconnecting, fused-memory crashed mid-call, network blip).  Matches
-# substring so wrapper-formatted strings like ``"TimeoutError(...)"`` and
-# ``"asyncio.TimeoutError"`` both classify as transient.
-TRANSIENT_ERROR_TYPES = (
-    'TimeoutError',
-    'ConnectionError',
-    'ConnectError',
-    'ReadTimeout',
-    'WriteTimeout',
-    'asyncio.TimeoutError',
-)
-
-
-def _decoded_payload(result: dict) -> Any:
-    """The tool's payload: a dict ``structuredContent``, else the JSON of the first text block."""
-    structured = result.get('structuredContent')
-    if isinstance(structured, dict):
-        return structured
-    texts = tool_text_blocks(result)
-    if not texts:
-        return None
-    try:
-        return json.loads(texts[0])
-    except (ValueError, TypeError):
-        return None
-
-
-def _json_rpc_error_payload(error: Mapping) -> dict:
-    """The rejection payload standing for a JSON-RPC body's ``error`` object."""
-    return {
-        'error': EnvelopeShape.JSON_RPC_ERROR.value,
-        'hint': f"{error.get('code')}: {error.get('message')}",
-    }
-
-
-def _rejection_payload(response: Any) -> dict | None:
-    """The rejection payload of a fused-memory tool reply, or None when the write landed.
-
-    *response* is the whole JSON-RPC body or its CallToolResult, never a bare
-    tool payload.
-    """
-    if not isinstance(response, dict):
-        return None
-    if isinstance(response.get('error'), Mapping):
-        return _json_rpc_error_payload(response['error'])
-    result = response.get('result', response)
-    if not isinstance(result, dict):
-        return None
-    payload = _decoded_payload(result)
-    if isinstance(payload, dict) and (payload.get('error') or payload.get('success') is False):
-        return payload
-    error_text = tool_error_text(result)
-    if error_text is not None:
-        return {'error': EnvelopeShape.IS_ERROR.value, 'hint': error_text}
-    return None
-
-
-def extract_rejection(response: Any) -> str | None:
-    """Return a one-line description of a fused-memory rejection, or None on success.
-
-    fused-memory's set_task_status returns structured error dicts (terminal-exit
-    gate, phantom-done gate, done_provenance validation) without raising, as the
-    reply's ``structuredContent`` or JSON text block. A rejection has either
-    ``error`` (truthy) or ``success: False`` in that payload. An ``isError`` reply
-    is a rejection even when its text is not JSON, rendered ``IS_ERROR — <prose>``,
-    and so is a JSON-RPC error body, rendered ``JSON_RPC_ERROR — <code>: <message>``.
-    A no-op (same-status) returns ``success: True, no_op: True`` and is treated
-    as success.
-    """
-    payload = _rejection_payload(response)
-    if payload is None:
-        return None
-    if payload.get('error'):
-        hint = payload.get('hint') or payload.get('error_type') or ''
-        return f'{payload["error"]}{" — " + hint if hint else ""}'
-    return f'success=False payload={payload!r}'
-
-
-def extract_structured_rejection(response: Any) -> dict | None:
-    """Return the structured rejection payload as a dict, or None on success.
-
-    Parallel to :func:`extract_rejection`, but returns the raw payload so
-    callers can inspect typed fields (``error``, ``from_status``, …) without
-    re-parsing the rendered string. Used by ``set_task_status`` to classify
-    ``terminal_exit_rejected`` responses as logical contradictions worthy of
-    raising ``TerminalExitRejection``. An ``isError`` reply whose text carries
-    no structured error yields ``{'error': 'IS_ERROR', 'hint': <its prose>}``,
-    and a JSON-RPC error body ``{'error': 'JSON_RPC_ERROR', 'hint': <code: message>}``.
-    """
-    return _rejection_payload(response)
-
-
-def is_transient_rejection(rejection: str | None) -> bool:
-    """True when ``rejection`` text names a known transient backend error.
-
-    Used by the ``set_task_status`` retry loop to distinguish recoverable
-    backend failures (taskmaster child restarting, fused-memory crashed
-    mid-call) from terminal-business rejections (phantom-done gate,
-    done_provenance validation, terminal-exit gate).  Transient rejections
-    are retried; everything else is surfaced as a warning and returned.
-    """
-    if not rejection:
-        return False
-    return any(name in rejection for name in TRANSIENT_ERROR_TYPES)
 
 
 # LEGACY FALLBACK ONLY as of task 3315 (PRD contract C2).  The PRIMARY
@@ -905,7 +840,9 @@ class _ProviderOutage:
         return {str(status): count for status, count in self.status_counts}
 
     def last_error_tail(self) -> str:
-        return self.last_error_detail[-500:]
+        """The end of the last provider error on one line; a marker counts chars of that one-line rendering."""
+        one_line =' '.join(self.last_error_detail.split())
+        return tail_passage(one_line)
 
 
 @dataclass(frozen=True)
@@ -1022,7 +959,7 @@ def _render_retry_cap_report(
             '- **Outcome:** REQUEUED',
             f'- **Lane:** {record.lane.value}{status}',
             f'- **Block reason:** {record.reason}',
-            f'- **Block detail:** {record.detail[:500]}',
+            f'- **Block detail:** {clip_passage(record.detail)}',
             f'- **Cost (this attempt):** ${record.cost_usd:.2f}',
             '',
         ])
@@ -1149,19 +1086,11 @@ class SchedulerFacade(Protocol):
     async def set_task_status(
         self,
         task_id: str,
-        status: str,
+        status: TaskStatus,
         /,
         *,
         done_provenance: dict | None = ...,
         reopen_reason: str | None = ...,
-        claimant_run_id: str | None = ...,
-        heartbeat_at: str | None = ...,
-    ) -> None: ...
-    async def set_task_claimant(
-        self,
-        task_id: str,
-        /,
-        *,
         claimant_run_id: str | None = ...,
         heartbeat_at: str | None = ...,
     ) -> None: ...
@@ -1190,6 +1119,16 @@ class SchedulerFacade(Protocol):
     async def get_task(self, task_id: str, /) -> dict | None: ...
     async def update_task(
         self, task_id: str, metadata: str | dict, *, append: bool = ...,
+    ) -> bool: ...
+    async def amend_task_text(
+        self,
+        task_id: str,
+        /,
+        *,
+        description: str,
+        title: str | None,
+        metadata: dict,
+        expected_text_fp: str,
     ) -> bool: ...
     async def dispatch_tool(
         self, name: str, arguments: dict, *, timeout: float = ...,
@@ -1508,7 +1447,7 @@ def _iter_pending_deps_in(
     """
     for t in tasks:
         tid = str(t.get('id', ''))
-        if t.get('status') != 'pending' or not tid:
+        if t.get('status') != TaskStatus.PENDING or not tid:
             continue
         for d in t.get('dependencies') or []:
             dep_id = str(d.get('id', d) if isinstance(d, dict) else d)
@@ -1848,6 +1787,9 @@ class Scheduler:
         self._backfill_scan_cache: _BackfillScanCache | None = None
         self._mcp_session = mcp_session
         self._dispatched: set[str] = set()
+        # Claims held by nothing before them whose row _confirm_claim is still
+        # re-reading; held_task_ids withholds them from the claimant lease.
+        self._unconfirmed_claims: set[str] = set()
         # Tasks whose locks are a hold restore_hold took and no dispatch has
         # superseded since; _claim and release end the mark, so it never returns.
         self._restored_holds: set[str] = set()
@@ -1886,11 +1828,13 @@ class Scheduler:
         # ``_run_merge_phase`` (Phase-1 rebase + scoped re-verify), cleared at
         # the durable-enqueue boundary (clear_merge_phase, after
         # register_and_enqueue_merge_request) and defensively in the harness's
-        # slot-exit finally.  Read by the orchestrator self-redeploy
+        # slot-exit finally.  Two readers: the orchestrator self-redeploy
         # coordinator's precondition/force-fire hold via merge_phase_grace_active
         # so a pre-enqueue merge workflow — invisible to the merge-queue-depth
         # check — is not cancelled by a redeploy before it reaches the durable
-        # journal.  Per-task monotonic stamp (not a bare set) so a hung verify
+        # journal; and, via merge_phase_ages,
+        # orchestrator/src/orchestrator/merge_phase_strand.py::MergePhaseStrandSweep,
+        # which recovers a workflow stranded in that window.  Per-task monotonic stamp (not a bare set) so a hung verify
         # auto-expires and can never veto the redeploy forever.  Mirrors the
         # _workflow_cancel_at idiom above.
         self._merge_phase_at: dict[str, float] = {}
@@ -2123,6 +2067,7 @@ class Scheduler:
         # deliberately never written here and is re-run every sweep (see
         # the FAILED branch below).
         self._delivered_check_cache: dict[tuple[str, str, str], bool] = {}
+        self._premise_recheck_warner = PremiseRecheckWarner()
         # The main SHA the cache above was last pruned/keyed against. None
         # before the first sweep that finds at least one checked dep.
         self._delivered_check_sha: str | None = None
@@ -2706,7 +2651,7 @@ class Scheduler:
     async def set_task_status(
         self,
         task_id: str,
-        status: str,
+        status: TaskStatus,
         *,
         done_provenance: dict | None = None,
         reopen_reason: str | None = None,
@@ -2732,13 +2677,15 @@ class Scheduler:
         **Transient-failure retry.** When fused-memory's taskmaster child
         is restarting or the fused-memory process itself just crashed, the
         tool wrapper returns ``{'error': 'TimeoutError(...)', 'error_type':
-        'TimeoutError'}`` (or similar).  Without this loop the workflow
-        would treat the call as successful and proceed, leaving the task
-        stranded in-progress.  Retry using the shared
-        ``orchestrator.fm_retry.fm_retry_backoffs()`` schedule; raise on
-        persistent transient failure
-        so callers (notably ``handle_blast_radius_expansion``) can decide
-        whether to release locks.
+        'TimeoutError'}`` (or similar).  Transience is that structured
+        ``error_type`` alone
+        (``orchestrator/src/orchestrator/tool_rejection.py::ToolRejection.is_transient``);
+        an ``isError`` or JSON-RPC error reply is never transient, and no
+        prose is searched.  A transient refusal, like a raised transport
+        error, is retried on the shared
+        ``orchestrator.fm_retry.fm_retry_backoffs()`` schedule; persistent
+        failure raises so callers (notably ``handle_blast_radius_expansion``)
+        can decide whether to release locks.
 
         ``claimant_run_id``/``heartbeat_at`` (task 2188, PRD
         task-status-authority C4/D4) are forwarded only when the caller
@@ -2769,6 +2716,7 @@ class Scheduler:
         writes every child before the parent. A ``cancel_children_*`` refusal
         raises ``CancelChildrenRejection``, carrying the payload and its rows.
         """
+        status = TaskStatus(status)
         arguments: dict = {
             'id': task_id,
             'status': status,
@@ -2798,7 +2746,7 @@ class Scheduler:
         # and _maybe_fire_park_stop_trip are then necessarily skipped for free.
         # (A guard placed at the post-write success branch :1190 would still let the
         # write reach fused-memory, defeating C3.2.)
-        if status == 'blocked' and self.blocked_writes_suppressed(task_id):
+        if status == TaskStatus.BLOCKED and self.blocked_writes_suppressed(task_id):
             logger.info(
                 'set_task_status(%s, blocked): suppressed by action-teardown — skipping write',
                 task_id,
@@ -2825,119 +2773,38 @@ class Scheduler:
                     await asyncio.sleep(backoffs[attempt])
                 continue
 
-            rejection = extract_rejection(response)
+            rejection = parse_rejection(response)
             if rejection is None:
                 # Success — record the blocked transition if applicable and
                 # fire the park-stop trip check.  These must run before return
                 # so that every confirmed write is counted exactly once.
-                if status == 'blocked':
+                if status == TaskStatus.BLOCKED:
                     self._record_blocked_transition(task_id)
                     self._maybe_fire_park_stop_trip()
                 return  # success
-            last_rejection = rejection
-            if not is_transient_rejection(rejection):
-                # Non-transient rejection: classify and raise so callers can
-                # react instead of finding out via a divergent on-disk state.
-                # Two terminal-target carve-outs preserve idempotency:
-                #   1. ``terminal_exit_rejected`` for a TERMINAL target with
-                #      no reopen_reason — the server treats this as a no-op,
-                #      not a contradiction. Log and return.
-                #   2. ``terminal_exit_rejected`` when the caller passed
-                #      reopen_reason — the caller already acknowledged the
-                #      terminal state; surface as a warning.
-                structured = extract_structured_rejection(response)
-                error_code = (
-                    str(structured.get('error', ''))
-                    if isinstance(structured, dict)
-                    else ''
+            if rejection.is_transient:
+                last_rejection = f'{rejection.error_type}: {rejection.describe()}'
+                logger.info(
+                    'set_task_status(%s, %s) transient rejection '
+                    '(attempt %d/%d): %s — retrying',
+                    task_id, status, attempt + 1, attempts, last_rejection,
                 )
-                from_status = (
-                    str(structured['from_status'])
-                    if isinstance(structured, dict) and structured.get('from_status')
-                    else None
+                if attempt < len(backoffs):
+                    await asyncio.sleep(backoffs[attempt])
+                continue
+            # A terminal_exit_rejected refusal is idempotent, not a
+            # contradiction, when the target is itself terminal (the server
+            # treats it as a no-op) or the caller passed reopen_reason (it
+            # already acknowledged the terminal state): warn and return.
+            if rejection.error_code == 'terminal_exit_rejected' and (
+                status in TERMINAL_STATUSES or reopen_reason is not None
+            ):
+                logger.warning(
+                    'set_task_status(%s, %s) rejected by fused-memory: %s',
+                    task_id, status, rejection.describe(),
                 )
-                if error_code == 'terminal_exit_rejected':
-                    # Terminal classification reuses the shared TERMINAL_STATUSES
-                    # set (imported above) rather than a separate local copy.
-                    if status in TERMINAL_STATUSES or reopen_reason is not None:
-                        logger.warning(
-                            'set_task_status(%s, %s) rejected by fused-memory: %s',
-                            task_id, status, rejection,
-                        )
-                        return
-                    raise TerminalExitRejection(
-                        task_id=task_id,
-                        old_status=from_status or '',
-                        target_status=status,
-                        raw=rejection,
-                    )
-                if error_code == 'done_gate_missing_files':
-                    missing = []
-                    if isinstance(structured, dict):
-                        raw_missing = structured.get('missing_files') or []
-                        if isinstance(raw_missing, list):
-                            missing = [
-                                m for m in raw_missing if isinstance(m, str)
-                            ]
-                    raise DoneGateRejection(
-                        task_id=task_id,
-                        missing_files=missing,
-                        raw=rejection,
-                    )
-                if error_code in (
-                    'done_provenance_required',
-                    'done_provenance_invalid',
-                ):
-                    raise ProvenanceValidationRejection(
-                        task_id=task_id,
-                        error_code=error_code,
-                        raw=rejection,
-                    )
-                if error_code == 'done_evidence_stale':
-                    # reviewer_comprehensive amendment (task 2677,
-                    # code_duplication): compute the dict-or-empty guard
-                    # once instead of repeating `if isinstance(structured,
-                    # dict) else ''` per field. `structured` is guaranteed
-                    # to be a dict here (error_code is only ever
-                    # 'done_evidence_stale' when structured.get('error', '')
-                    # produced that string, which requires `structured` to
-                    # already be a dict — see the error_code assignment
-                    # above), so `s` below is never actually the `{}`
-                    # fallback in practice; it exists for defensive/typing
-                    # symmetry with the sibling branches.
-                    s = structured if isinstance(structured, dict) else {}
-                    raise StaleEvidenceRejection(
-                        task_id=task_id,
-                        evidence_commit=str(s.get('evidence_commit', '')),
-                        evidence_committed_at=str(s.get('evidence_committed_at', '')),
-                        reopen_at=str(s.get('reopen_at', '')),
-                        agent_id=str(s.get('agent_id', '')),
-                        raw=rejection,
-                    )
-                if error_code in CancelChildrenRefusalCode:
-                    raise CancelChildrenRejection(
-                        task_id,
-                        CancelChildrenRefusalCode(error_code),
-                        structured if isinstance(structured, dict) else {},
-                        rejection,
-                        target_status=status,
-                    )
-                # Any other non-transient rejection: raise the family base
-                # so callers can catch SetTaskStatusRejected uniformly.
-                raise SetTaskStatusRejected(
-                    task_id=task_id,
-                    error_code=error_code or 'unknown',
-                    raw=rejection,
-                    old_status=from_status,
-                    target_status=status,
-                )
-            logger.info(
-                'set_task_status(%s, %s) transient rejection '
-                '(attempt %d/%d): %s — retrying',
-                task_id, status, attempt + 1, attempts, rejection,
-            )
-            if attempt < len(backoffs):
-                await asyncio.sleep(backoffs[attempt])
+                return
+            raise _status_write_refusal(rejection, task_id=task_id, status=status.value)
 
         raise RuntimeError(
             f'set_task_status({task_id}, {status}) failed after '
@@ -2950,7 +2817,7 @@ class Scheduler:
         *,
         claimant_run_id: str | None = _CLAIMANT_ABSENT,  # type: ignore[assignment]
         heartbeat_at: str | None = _CLAIMANT_ABSENT,  # type: ignore[assignment]
-    ) -> None:
+    ) -> bool:
         """Stamp/refresh/clear claimant_run_id/heartbeat_at without touching status.
 
         Dedicated status-untouching path (task 2188, PRD
@@ -2967,12 +2834,15 @@ class Scheduler:
         default of ``None`` could not express this distinction since
         ``None`` is itself the clear value — see ``_CLAIMANT_ABSENT``.
 
-        Best-effort: any exception (including a raised transient MCP error,
-        or a rejection embedded in the response, an ``isError`` reply
-        included) is logged and swallowed.
-        Unlike ``set_task_status``, a lost heartbeat/clear does not strand
-        the caller — a missed refresh self-corrects on the next cadence
-        tick, and a missed clear self-heals (next heartbeat, or W10's
+        Best-effort, and never raises: returns True only when the dispatch
+        returned with no rejection. Any exception (a raised transient MCP
+        error or the 15s timeout included) and any rejection embedded in the
+        response (an ``isError`` reply included) is logged and returns False.
+        A caller that must re-assert a write reads the result:
+        ``orchestrator/src/orchestrator/claimant_lease.py::ClaimantLease``'s
+        stamp does. Unlike ``set_task_status``, a lost heartbeat/clear does
+        not strand the caller — a missed refresh self-corrects on the next
+        cadence tick, and a missed clear self-heals (next heartbeat, or W10's
         stranded-task sweep).
         """
         arguments: dict = {'id': task_id, 'project_root': self._project_root}
@@ -2981,19 +2851,22 @@ class Scheduler:
         ))
         try:
             response = await self.dispatch_tool('set_task_claimant', arguments, timeout=15)
-            rejection = extract_rejection(response)
-            if rejection is not None:
-                logger.warning(
-                    'set_task_claimant(%s) rejected by fused-memory: %s',
-                    task_id, rejection,
-                )
+            rejection = parse_rejection(response)
         except Exception as e:
             logger.warning(
                 'set_task_claimant(%s) failed (non-fatal, best-effort): %s: %s',
                 task_id, type(e).__name__, e,
             )
+            return False
+        if rejection is not None:
+            logger.warning(
+                'set_task_claimant(%s) rejected by fused-memory: %s',
+                task_id, rejection.describe(),
+            )
+            return False
+        return True
 
-    async def clear_claim_then_set_status(self, task_id: str, status: str) -> None:
+    async def clear_claim_then_set_status(self, task_id: str, status: TaskStatus) -> None:
         """Clear a DEAD claimant, then write ``status``.
 
         Precondition: the caller has established that the claimant is not
@@ -3003,6 +2876,7 @@ class Scheduler:
         first: docs/prds/claimant-invariant-enforcement.md, D2 and the G7
         walk's ``status-matches-liveness`` entry.
         """
+        status = TaskStatus(status)
         await self.set_task_claimant(task_id, claimant_run_id=None, heartbeat_at=None)
         await self.set_task_status(task_id, status)
 
@@ -3030,7 +2904,7 @@ class Scheduler:
         if note is not None:
             provenance['note'] = note
         await self.set_task_status(
-            task_id, 'done', done_provenance=provenance,
+            task_id, TaskStatus.DONE, done_provenance=provenance,
         )
 
     async def get_status(self, task_id: str) -> str | None:
@@ -3479,11 +3353,11 @@ class Scheduler:
             for dep in external_deps:
                 status = external_cache.get(dep)
 
-                if status == 'done':
+                if status == TaskStatus.DONE:
                     # Satisfied — reset any accumulated sentinel counter.
                     self._streak_external_unresolved.clear((task_id, dep))
 
-                elif status == 'cancelled':
+                elif status == TaskStatus.CANCELLED:
                     # Strict immediate escalation — no counter increment.
                     self._streak_external_unresolved.clear((task_id, dep))
                     summary = (
@@ -3720,11 +3594,30 @@ class Scheduler:
         ``get_task`` fetch upstream in ``_phase_backfill_terminal_dep_records``,
         which logs a bounded WARNING for it) is likewise skipped — a
         conscious fail-OPEN, not a silent gap; see the skip site below.
+
+        The overdue-premise warning (task 4700) runs only after the projection
+        is fixed and swallows its own failures, so it cannot change a verdict.
         """
         sweep = await self._read_delivered_checks(
             pending_tasks, status_map, tasks_by_id, terminal_dep_records,
         )
-        return await self._apply_delivered_check_sweep(sweep, status_map)
+        projection = await self._apply_delivered_check_sweep(sweep, status_map)
+        self._warn_overdue_premises(sweep)
+        return projection
+
+    def _warn_overdue_premises(self, sweep: DeliveredCheckSweep) -> None:
+        if sweep.main_sha is None:
+            return
+        try:
+            self._premise_recheck_warner.warn(
+                self.escalation_queue,
+                sweep.checked_deps,
+                today=self._wall_now().date(),
+                recheck_after_days=self.config.delivered_checks.premise_recheck_after_days,
+                main_sha=sweep.main_sha,
+            )
+        except Exception:
+            logger.warning('delivered_check premise recheck warning failed', exc_info=True)
 
     async def _read_delivered_checks(
         self,
@@ -4108,7 +4001,7 @@ class Scheduler:
         if findings:
             statuses, err = await self.get_statuses([f.facts.task_id for f in findings])
             if err is None:
-                live = [f for f in findings if statuses.get(f.facts.task_id) == 'pending']
+                live = [f for f in findings if statuses.get(f.facts.task_id) == TaskStatus.PENDING]
                 await self._deliver_starvation_findings(ctx, live, free_slots, now)
             else:
                 logger.warning(
@@ -4441,51 +4334,48 @@ class Scheduler:
         tick (cooldown, PSI hold) keeps them, so its age is never reset by a gap.
         """
         tracked = self._eligibility.task_ids() | self._watchdog_state.task_ids()
-        gone = [tid for tid in tracked if status_map.get(tid) != 'pending']
+        gone = [tid for tid in tracked if status_map.get(tid) != TaskStatus.PENDING]
         self._eligibility.forget(gone)
         self._watchdog_state.forget(gone)
 
-    async def _drop_finished_first_eligible(self, ctx: TickContext) -> None:
-        """One status read for the stamped tasks this tick's active fetch left out.
+    async def _terminal_among_absent(
+        self, tracked: AbstractSet[str], ctx: TickContext,
+    ) -> dict[str, str] | None:
+        """One status read for the *tracked* ids this tick's active fetch left out.
 
-        A stamp is dropped only on a ``done`` or ``cancelled`` answer; a failed
-        read, a missing answer or any other status keeps it.
+        Returns the ``done`` / ``cancelled`` answers by id.  A missing answer or
+        any other status is not in the result, so tracked state ends only on a
+        live terminal read, never on absence.  ``None`` means the read failed
+        (warned); callers keep their state until the next tick.
         """
-        absent = sorted(self._eligibility.first_eligible_ids() - ctx.tasks_by_id.keys())
+        absent = sorted(tracked - ctx.tasks_by_id.keys())
         if not absent:
-            return
+            return {}
         statuses, err = await self.get_statuses(absent)
         if err is not None:
             logger.warning(
-                'first_eligible cleanup: status read for %d stamped task(s) failed '
-                '(%s); keeping their stamps until the next tick', len(absent), err,
+                'stale sweep: status read for %d tracked task(s) absent from the '
+                'active fetch failed (%s); keeping their state until the next tick',
+                len(absent), err,
             )
-            return
-        self._eligibility.drop_first_eligible(
-            [tid for tid in absent if statuses.get(tid) in TERMINAL_STATUSES],
-        )
+            return None
+        return {tid: statuses[tid] for tid in absent if statuses.get(tid) in TERMINAL_STATUSES}
 
-    async def _end_finished_storm_escapes(self, ctx: TickContext) -> None:
-        """One status read for the escaped tasks this tick's active fetch left out.
+    async def _end_finished_tracked_state(self, ctx: TickContext) -> None:
+        """Drop the first-eligible stamp and end the storm escape of each task read done or cancelled.
 
-        An escape, with its escalation, ends only on a ``done`` or
-        ``cancelled`` answer; a failed read, a missing answer or any other
-        status keeps it, because the escalation is an escalating streak's.
+        Ending a storm escape also resolves its escalation.
         """
-        absent = sorted(self._storm_escapes.escaped_tasks - ctx.tasks_by_id.keys())
-        if not absent:
+        stamped = self._eligibility.first_eligible_ids()
+        escaped = self._storm_escapes.escaped_tasks
+        finished = await self._terminal_among_absent(stamped | escaped, ctx)
+        if not finished:
             return
-        statuses, err = await self.get_statuses(absent)
-        if err is not None:
-            logger.warning(
-                'storm escape cleanup: status read for %d escaped task(s) failed '
-                '(%s); keeping their escapes until the next tick', len(absent), err,
+        self._eligibility.drop_first_eligible(sorted(stamped & finished.keys()))
+        for tid in sorted(escaped & finished.keys()):
+            self._storm_escapes.forget(
+                tid, f'Task {tid} is {finished[tid]}, which ends its storm escape.',
             )
-            return
-        for tid in absent:
-            status = statuses.get(tid)
-            if status in TERMINAL_STATUSES:
-                self._storm_escapes.forget(tid, f'Task {tid} is {status}, which ends its storm escape.')
 
     async def _settle_starvation_on_dispatch(self, task_id: str) -> None:
         """Close *task_id*'s watchdog state now that it is dispatching.
@@ -4692,8 +4582,8 @@ class Scheduler:
             Explicit merge mode forwarded to fused-memory (#1827 contract).
             ``'merge'`` (default): shallow last-write-wins — omitted keys are
             preserved, supplied keys overwrite wholesale.  This is the #4271
-            fix: no-append callers (prd-tagger, module-tagger, auto-eval
-            back-link) now preserve sibling keys like _causation_id and
+            fix: no-append callers (prd-tagger, auto-eval back-link) now
+            preserve sibling keys like _causation_id and
             memory_hints instead of silently clobbering them.  Passing
             ``'merge'`` together with ``append=True`` is a contradiction and
             raises :class:`ValueError` — see the ``append`` parameter below.
@@ -4750,6 +4640,39 @@ class Scheduler:
             'project_root': self._project_root,
             'metadata_mode': mode,
         }
+        return await self._dispatch_update_task(task_id, arguments)
+
+    async def amend_task_text(
+        self,
+        task_id: str,
+        /,
+        *,
+        description: str,
+        title: str | None,
+        metadata: dict,
+        expected_text_fp: str,
+    ) -> bool:
+        """Replace the task's description (and title, unless None) with a metadata merge.
+
+        A compare-and-swap: fused-memory's ``update_task`` refuses the write
+        when the stored description and details no longer fingerprint to
+        *expected_text_fp* (task 4650). Returns False on that refusal, any
+        other rejection, or a transport failure.
+        """
+        arguments: dict = {
+            'id': task_id,
+            'project_root': self._project_root,
+            'description': description,
+            'metadata': json.dumps(metadata),
+            'metadata_mode': 'merge',
+            'expected_text_fp': expected_text_fp,
+        }
+        if title is not None:
+            arguments['title'] = title
+        return await self._dispatch_update_task(task_id, arguments)
+
+    async def _dispatch_update_task(self, task_id: str, arguments: dict) -> bool:
+        """Send fused-memory ``update_task``; True only when it neither errored nor rejected."""
         try:
             result = await self.dispatch_tool(
                 'update_task',
@@ -4766,10 +4689,10 @@ class Scheduler:
             # (or, as a fallback, in a JSON text content block).  On the production
             # HTTP/mcp_call wire path, content = result['result'] is the CallToolResult
             # dict, so content.get('error_type') is always None — the fields are one
-            # level deeper.  Delegate to extract_structured_rejection(result) which
-            # correctly unwraps both shapes (mirrors set_task_status at :1608).
-            if (rej := extract_structured_rejection(result)) is not None:
-                logger.error('Failed to update task %s: rejected %r', task_id, rej)
+            # level deeper.  Delegate to parse_rejection(result) which
+            # correctly unwraps both shapes (mirrors set_task_status).
+            if (rej := parse_rejection(result)) is not None:
+                logger.error('Failed to update task %s: rejected %r', task_id, dict(rej.payload))
                 return False
             return True
         except Exception as e:
@@ -5081,7 +5004,7 @@ class Scheduler:
         """
         for task in tasks:
             try:
-                if task.get('status') != 'pending':
+                if task.get('status') != TaskStatus.PENDING:
                     continue
                 metadata = task.get('metadata') or {}
                 milestone = metadata.get('milestone')
@@ -5274,7 +5197,7 @@ class Scheduler:
         already-claimed worktree (reconcile/race/multi-host). Gated by
         ``config.claimant_dispatch_gate_enabled``.
         """
-        if task.get('status') != 'pending':
+        if task.get('status') != TaskStatus.PENDING:
             return False, None
         if self.config.claimant_dispatch_gate_enabled and has_live_claimant(
             task,
@@ -5641,7 +5564,7 @@ class Scheduler:
                     best_rank = boost_rank
             for parent_id in reverse_index.get(tid, ()):
                 parent_status = status_map.get(parent_id, '')
-                if parent_status in ('done', 'cancelled'):
+                if parent_status in TERMINAL_STATUSES:
                     continue
                 parent_eff = walk(parent_id)
                 parent_rank = PRIORITY_RANK[parent_eff]
@@ -5679,7 +5602,7 @@ class Scheduler:
                     if child in seen:
                         continue
                     seen.add(child)
-                    if status_map.get(child, '') in ('done', 'cancelled'):
+                    if status_map.get(child, '') in TERMINAL_STATUSES:
                         # Walk through to find further undone descendants (they
                         # may themselves unlock work).
                         queue.append(child)
@@ -5984,10 +5907,10 @@ class Scheduler:
                 agent_role='orchestrator-scheduler',
                 severity='blocking',
                 category='infra_issue',
-                summary=(
+                summary=clip_summary(
                     f'fused-memory unreadable for {streak} consecutive dispatch '
                     f'ticks — park-eviction drain deferred each tick'
-                )[:200],
+                ),
                 detail=(
                     'Scheduler.get_tasks() has failed (exception or parse error) '
                     f'for {streak} consecutive acquire_next ticks. The '
@@ -6380,7 +6303,7 @@ class Scheduler:
         """Which terminal dep records the cache serves, and which the budget lets this read fetch."""
         needed: set[str] = set()
         for t in tasks:
-            if t.get('status') != 'pending':
+            if t.get('status') != TaskStatus.PENDING:
                 continue
             for d in (t.get('dependencies') or []):
                 dep_id = str(d.get('id', d) if isinstance(d, dict) else d)
@@ -6639,8 +6562,7 @@ class Scheduler:
                 stale_ids.add(tid_str)
         self.age_anchors.record_departures(stale_ids)
         self._forget_starvation_inputs(ctx.status_map)
-        await self._drop_finished_first_eligible(ctx)
-        await self._end_finished_storm_escapes(ctx)
+        await self._end_finished_tracked_state(ctx)
         starvation_non_eligible = {
             tid for tid in self._starvation_escalated
             if ctx.status_map.get(tid) in _STARVATION_NON_ELIGIBLE
@@ -6962,7 +6884,7 @@ class Scheduler:
         described: set[str] = set()
 
         for task in ctx.tasks:
-            if task.get('status') != 'blocked':
+            if task.get('status') != TaskStatus.BLOCKED:
                 continue
             tid = str(task.get('id', ''))
             try:
@@ -7081,7 +7003,7 @@ class Scheduler:
                     tid,
                     _describe_records_flipped_past(rows),
                 )
-                await self.clear_claim_then_set_status(tid, 'pending')
+                await self.clear_claim_then_set_status(tid, TaskStatus.PENDING)
             except Exception:
                 # Isolation guard (task 2849): a single task's predicate/write
                 # failure must never abort the batch — that previously
@@ -7155,7 +7077,7 @@ class Scheduler:
         pending_ext_deps: list[tuple[dict, list[str]]] = [
             (t, deps)
             for t in tasks
-            if t.get('status') == 'pending'
+            if t.get('status') == TaskStatus.PENDING
             and (deps := task_external_deps(t))
         ]
         if not pending_ext_deps:
@@ -7210,7 +7132,7 @@ class Scheduler:
         """
         if not self.config.delivered_checks.enabled:
             return None
-        pending = [t for t in tasks if t.get('status') == 'pending']
+        pending = [t for t in tasks if t.get('status') == TaskStatus.PENDING]
         try:
             return await self._compute_delivered_check_cache(pending, status_map, tasks_by_id, terminal_dep_records)
         except Exception:
@@ -7383,7 +7305,7 @@ class Scheduler:
         unstarted_pins = {
             tid for tid, row in rows.items()
             if row.pinned and row.source is OverrideSource.STARVATION_WATCHDOG
-            and status_map.get(tid) == 'pending' and tid not in self._dispatched
+            and status_map.get(tid) == TaskStatus.PENDING and tid not in self._dispatched
         }
         if unstarted_pins:
             self._watchdog_state.note_lapsed(
@@ -8413,6 +8335,7 @@ class Scheduler:
             task_id, modules, built_on=plan.attempts, admitted_parks=admitted_parks,
         ):
             return _ClaimOutcome.LOCKS_REFUSED
+        held_before = self.is_actively_held(task_id)
         attempt = self._create_claim_attempt(task_id)
         try:
             acquired = self.lock_table.try_acquire(
@@ -8429,6 +8352,8 @@ class Scheduler:
             )
         self._dispatched.add(task_id)
         self._restored_holds.discard(task_id)
+        if not held_before:
+            self._unconfirmed_claims.add(task_id)
         return _ClaimOutcome.CLAIMED
 
     def _plan_claim(
@@ -8559,13 +8484,18 @@ class Scheduler:
         only when the winner is confirmed: a refused winner is unclaimed, and
         so is one whose confirmation raised or was cancelled.  A winner the
         store no longer holds dispatchable joins
-        ``ctx.dropped_at_confirmation``.
+        ``ctx.dropped_at_confirmation``.  Until it is judged, a claim held by
+        nothing before it is withheld from :meth:`held_task_ids`: the re-read
+        refuses a row with a live claimant, so a claimant lease stamp landing
+        before it would make this scheduler refuse its own claim.
         """
         try:
             outcome = await self._judge_claimed_row(ctx, task_id, snapshot_row)
         except BaseException:
             self._unclaim(task_id)
             raise
+        finally:
+            self._unconfirmed_claims.discard(task_id)
         if isinstance(outcome, _ConfirmedClaim):
             return outcome
         self._unclaim(task_id)
@@ -9432,7 +9362,7 @@ class Scheduler:
         # Cache expanded modules in memory so _get_modules uses them on retry
         self._write_module_cache(task_id, sorted(needed_set), source_files=recorded)
         try:
-            await self.set_task_status(task_id, 'pending')
+            await self.set_task_status(task_id, TaskStatus.PENDING)
         except RuntimeError as e:
             # Transient retries exhausted — keep locks held so the worktree
             # stays reserved for this task; the next reconcile cycle (mid-run
@@ -9699,14 +9629,35 @@ class Scheduler:
             now - stamp < grace_secs for stamp in self._merge_phase_at.values()
         )
 
+    def merge_phase_ages(self) -> dict[str, float]:
+        """Seconds since each task's pre-enqueue merge-phase stamp, read by the merge-phase strand sweep (task 4589)."""
+        now = self._time_source()
+        return {tid: now - stamp for tid, stamp in self._merge_phase_at.items()}
+
+    def held_task_ids(self) -> frozenset[str]:
+        """The tasks :meth:`is_actively_held` counts, less a claim still being confirmed (see :meth:`_confirm_claim`).
+
+        The input of ``orchestrator/src/orchestrator/claimant_lease.py::ClaimantLease``.
+        A lock holder is enumerated from ``LockTable.snapshot_held_by_task``,
+        which omits a keyless holder; every keyless hold a dispatch takes is
+        also in the dispatched set, so this misses only a keyless hold taken
+        outside :meth:`_claim`.
+        """
+        cancelled = {tid for tid in self._workflow_cancel_at if self.workflow_cancel_recent(tid)}
+        held = (
+            frozenset(self._dispatched)
+            | frozenset(self.lock_table.snapshot_held_by_task())
+            | cancelled
+        )
+        return held - self._unconfirmed_claims
+
     def is_actively_held(self, tid: str) -> bool:
-        """True if *tid* is dispatched, holds a module lock, or was recently
-        cancelled (still inside the reconcile grace window).
+        """True if *tid* is dispatched (a claim still being confirmed included),
+        holds a module lock, or was recently cancelled (still inside the
+        reconcile grace window).
 
         The single public liveness check a reconcile sweep should use before
-        acting on a task — folds together the three liveness signals the
-        Scheduler owns so callers no longer reach into ``_dispatched`` /
-        ``lock_table._held`` / the cancel-grace stamp individually.
+        acting on a task.
         """
         return (
             tid in self._dispatched
@@ -10154,11 +10105,11 @@ class Scheduler:
                 agent_role='orchestrator-scheduler',
                 severity='blocking',
                 category='risk_identified',
-                summary=(
+                summary=clip_summary(
                     f'EASY-backfill overstay rate {rate * 100:.0f}% '
                     f'({breaches} of the last {settled} settled grants) — '
                     f'well above the modelled 7-9% at safety x2.5'
-                )[:200],
+                ),
                 detail=(
                     f'{breaches} of the last {settled} settled backfill '
                     f'grants held their locks LONGER than the bound their '
@@ -10555,7 +10506,7 @@ class Scheduler:
         # Best-effort set blocked BEFORE escalating so a resume-on-L1 flow
         # (pending→unblock) doesn't race an acquire.
         try:
-            await self.set_task_status(task_id, 'blocked')
+            await self.set_task_status(task_id, TaskStatus.BLOCKED)
         except Exception:
             logger.exception(
                 'Failed to set task %s status to blocked on retry-cap exhaust',
@@ -10570,7 +10521,7 @@ class Scheduler:
                 data={
                     'requeue_count': n_attempts,
                     'cap': cap,
-                    'last_reason': last_reason[:200],
+                    'last_reason': clip_cause(last_reason),
                     'requeue_cause': last_cause.value,
                     'report_path': str(report_path) if report_path else '',
                     'n_genuine': n_genuine,
@@ -10591,7 +10542,7 @@ class Scheduler:
                 summary = (
                     f'Retry cap hit: {n_attempts} REQUEUED iterations '
                     f'({n_genuine} genuine/{n_transient} transient, cap={cap}); '
-                    f'{outage_clause}last reason: {last_reason[:120]}'
+                    f'{outage_clause}last reason: {last_reason}'
                 )
                 detail_lines = [
                     f'Task {task_id} exceeded requeue cap after {n_attempts} '
@@ -10622,7 +10573,7 @@ class Scheduler:
                     agent_role='orchestrator',
                     severity='blocking',
                     category='retry_cap_exhausted',
-                    summary=summary[:200],
+                    summary=clip_summary(summary),
                     detail='\n'.join(detail_lines),
                     suggested_action='investigate_and_retry',
                     level=1,
@@ -10647,13 +10598,13 @@ class Scheduler:
     ) -> list[str]:
         """The ONLY call site that assigns into ``self._module_cache``.
 
-        Every derive-and-cache path (``_get_modules``, both the success and
-        acquire-failure branches of ``handle_blast_radius_expansion``,
-        ``seed_modules``) routes through here so the cache has a single
-        writer.  Before task 2122, ``_get_modules`` derived
-        without caching while ``handle_blast_radius_expansion`` and
-        ``Harness._tag_task_modules`` each wrote ``_module_cache`` directly —
-        three independent writers that could diverge.  The terminal/redispatch
+        Every derive-and-cache path (``_get_modules`` and both the success
+        and acquire-failure branches of ``handle_blast_radius_expansion``)
+        routes through here so the cache has a single writer.  Before task
+        2122, ``_get_modules`` derived without caching while
+        ``handle_blast_radius_expansion`` and the retired harness module
+        tagger each wrote ``_module_cache`` directly — three independent
+        writers that could diverge.  The terminal/redispatch
         eviction sweep's ``self._module_cache.pop(tid_str, None)`` is a
         delete, not a write, and does not violate this invariant.
 
@@ -10718,17 +10669,3 @@ class Scheduler:
         if not files:
             return []
         return derive_modules(files, self.config.lock_depth, task_id=str(task.get('id', '')))
-
-    def seed_modules(self, task_id: str, files: list[str]) -> list[str]:
-        """Public entry point for the harness module-tagger.
-
-        Derives modules from *files* via ``derive_modules`` (the α strip
-        applies) and, when non-empty, writes them through the single
-        cache-writing seam (``_write_module_cache``).  An empty derivation
-        (an all-directory charter) is NOT cached — parity with
-        ``_get_modules``'s fall-through to the task-<id> fallback.
-        """
-        derived = derive_modules(files, self.config.lock_depth, task_id=task_id)
-        if derived:
-            self._write_module_cache(task_id, derived, source_files=None)
-        return derived

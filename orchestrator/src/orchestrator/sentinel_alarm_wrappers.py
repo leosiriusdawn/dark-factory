@@ -4,7 +4,8 @@
 
 Some detectors file a monitor alarm against a synthetic sentinel task id
 (``recovery_emission.RECOVERY_VETO_STREAK_SENTINEL_PREFIX``,
-``zero_progress_requeue.ZERO_PROGRESS_SENTINEL_PREFIX``).  The auto-watcher
+``zero_progress_requeue.ZERO_PROGRESS_SENTINEL_PREFIX``,
+``progress_age.PROGRESS_STALL_SENTINEL_PREFIX``).  The auto-watcher
 may cluster those alarms into L2 WRAPPERS whose task_id and category an LLM
 chose.  When a detector stands its alarm down, it must stand those wrappers
 down too, or a stale blocking L2 outlives the condition it reports.

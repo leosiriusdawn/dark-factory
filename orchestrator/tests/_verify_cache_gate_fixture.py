@@ -6,10 +6,10 @@ from __future__ import annotations
 import contextlib
 import io
 import os
-import resource
 import shlex
 import sqlite3
 import sys
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -29,11 +29,11 @@ from _verify_cache_fixtures import (
     entries_for,
     gate_code,
     head_of,
+    marker_counts,
     merge_gate,
     merge_pool,
     module_units,
     pin_interpreter,
-    ran_legs,
     record_outcome,
     record_run,
     task_verify,
@@ -43,7 +43,6 @@ from _verify_cache_fixtures import (
 )
 from _verify_cache_plugin_fixture import plugin_seed_files
 from _verify_cache_remote_host import RemoteHost
-from df_verify_cache_plugin import ENFORCE_ENV
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
@@ -147,7 +146,7 @@ def _leg_conftest(prefix: str) -> str:
 def _test_prelude(prefix: str) -> str:
     """A test module's head: the repo root, and ``_ran(name)`` leaving ``<prefix>:<name>`` in the markers file."""
     return (
-        'import os\nimport subprocess\nimport sys\nfrom pathlib import Path\n\nimport pytest\n\n'
+        'import os\nimport sys\nfrom pathlib import Path\n\nimport pytest\n\n'
         'ROOT = Path(__file__).resolve().parents[2]\n\n\n'
         f"def _ran(name):\n    with open(os.environ['{MARKERS_ENV}'], 'a') as markers:\n"
         f"        markers.write(f'{prefix}:{{name}}\\n')\n\n\n"
@@ -156,11 +155,6 @@ def _test_prelude(prefix: str) -> str:
 
 _ALPHA_T1 = "def test_t1():\n    _ran('t1')\n    assert alpha.a.f() == 1\n"
 _ALPHA_T1_CALLS_C = _ALPHA_T1 + '    assert alpha.c.h() == 3\n'
-#: A test reading repository state it cannot key: it spawns git in the repo, with no repo_state mark.
-_ALPHA_T4 = (
-    "def test_t4():\n    _ran('t4')\n"
-    "    subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=ROOT, check=True, capture_output=True)\n"
-)
 _ALPHA_T5 = "def test_t5():\n    _ran('t5')\n"
 
 
@@ -274,12 +268,6 @@ def replayed_tests(result: VerifyResult, module: str) -> dict[str, int]:
     return {} if tally is None else {hit.nodeid.rpartition('::test_')[2]: hit.evidence_event_id for hit in tally.hits}
 
 
-def children_cpu_seconds() -> float:
-    """The CPU time this process's reaped children (and theirs) have spent, user plus system."""
-    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
-    return usage.ru_utime + usage.ru_stime
-
-
 @dataclass(frozen=True)
 class GateWorkspace:
     """A built gate workspace: its repo and registry, and drivers running real verifies against them."""
@@ -365,15 +353,8 @@ class GateWorkspace:
 
     def ran_tests(self, module: str) -> set[str]:
         """Which of *module*'s tests ran since the last verify started, by name (``t1``, ``flag``...)."""
-        return {name for marker in ran_legs(self.markers) for prefix, _, name in [marker.partition(':')]
-                if prefix == module and name not in _LEGS}
-
-    def enforcing(self) -> OrchestratorConfig:
-        """The loaded config, its legs failing a test that reads repository state without the repo_state mark."""
-        return self.config().model_copy(update={'verify_env': {ENFORCE_ENV: '1'}})
-
-    def add_unmarked_git_test(self) -> None:
-        self._commit_alpha_tests(extra=(_ALPHA_T4,))
+        return {name for prefix, _, name in (marker.partition(':') for marker in self._marker_runs(legs=False))
+                if prefix == module}
 
     def add_new_test(self) -> None:
         self._commit_alpha_tests(extra=(_ALPHA_T5,))
@@ -432,12 +413,6 @@ class GateWorkspace:
         workspace_git(self.repo, 'add', *paths)
         workspace_git(self.repo, 'commit', '-q', '-m', f'flags {values}')
 
-    async def merge_on_own_time(self, modes: VerifyCacheConfig = ON_MODES) -> tuple[VerifyResult, float]:
-        """:meth:`merge`, and the CPU seconds its legs spent."""
-        before = children_cpu_seconds()
-        result = await self.merge(modes)
-        return result, children_cpu_seconds() - before
-
     async def recorded_gate(self, modes: VerifyCacheConfig = ON_MODES) -> VerifyResult:
         """A green merge gate at HEAD that recorded every keyed unit's green."""
         result = await self.merge(modes)
@@ -459,10 +434,18 @@ class GateWorkspace:
         """Commit a uv.lock whose blob moves while every locked tool stays put."""
         self.commit('uv.lock', uv_lock(revision=2))
 
+    def leg_runs(self) -> Counter[str]:
+        """Each ``<module>:<leg>`` execution since the last verify started, counted: a re-run counts twice."""
+        return self._marker_runs(legs=True)
+
+    def _marker_runs(self, *, legs: bool) -> Counter[str]:
+        """The markers since the last verify started, counted: leg markers when *legs*, test-name markers otherwise."""
+        return Counter({marker: runs for marker, runs in marker_counts(self.markers).items()
+                        if (marker.partition(':')[2] in _LEGS) == legs})
+
     def ran_legs(self, module: str) -> set[str]:
         """Which legs of *module* ran since the last verify started."""
-        return {leg for marker in ran_legs(self.markers) for prefix, _, leg in [marker.partition(':')]
-                if prefix == module and leg in _LEGS}
+        return {leg for prefix, _, leg in (marker.partition(':') for marker in self.leg_runs()) if prefix == module}
 
     def events(self) -> list[dict]:
         return self.store.fetch_events_by_type(EventType.merge_verify)
