@@ -19,6 +19,7 @@ from pathlib import Path
 import df_verify_cache_plugin as plugin
 import pytest
 import yaml
+from _dark_factory_config import load_dark_factory_config
 from _git_checkouts import main_checkout_with_lane
 from click.testing import CliRunner
 
@@ -972,15 +973,13 @@ OBSERVE_LANE_COMMAND = (
     'DF_VERIFY_CACHE=off PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator '
     'verify-cache observe-run --every-hours 24 --config dark-factory-orchestrator.yaml'
 )
-COMMITTED_CONFIG_PATH = Path(__file__).resolve().parents[2] / 'dark-factory-orchestrator.yaml'
 
 
 class TestCommittedLaneEntry:
     def test_one_enabled_entry_runs_the_observed_pass_once_a_day_with_no_confirm_or_probe(
         self, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        monkeypatch.setenv('ORCH_CONFIG_PATH', str(COMMITTED_CONFIG_PATH))
-        config = OrchestratorConfig()
+        config = load_dark_factory_config(monkeypatch)
 
         entries = [
             entry for entry in config.git.offline_lane_commands
