@@ -233,7 +233,6 @@ class _LaneScene:
         worktree = (await self.git_ops.create_worktree(task_id)).path
         (worktree / (filename or f'{task_id}.py')).write_text(content or f'v_{task_id} = 1\n')
         await self.git_ops.commit(worktree, f'{task_id}: own work')
-        stamps = {} if enqueued_at is None else {'enqueued_at': enqueued_at}
         return MergeRequest(
             task_id=task_id,
             branch=QueuedBranch.parse(f'task/{task_id}', _GIT.branch_prefix),
@@ -245,7 +244,7 @@ class _LaneScene:
             result=asyncio.get_running_loop().create_future(),
             merge_first_enqueued_at=first_enqueued_at,
             lane=lane,
-            **stamps,
+            enqueued_at=time.time() if enqueued_at is None else enqueued_at,
         )
 
     async def submit(self, req: MergeRequest, lookup: TaskPriorityLookup | None) -> None:
