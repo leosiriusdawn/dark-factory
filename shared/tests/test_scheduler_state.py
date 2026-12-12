@@ -23,8 +23,8 @@ from shared.project_layout import runs_db, scheduler_state_json
 from shared.scheduler_state import (
     BuiltOnRecord,
     CheckedSchedulerState,
-    HoldRecord,
     HolderRoles,
+    HoldRecord,
     MalformedSnapshotError,
     OverrideRecord,
     ParkRecord,

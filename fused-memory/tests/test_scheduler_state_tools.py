@@ -99,6 +99,7 @@ _COLD_START = {
     'is_paused': False,
     'pause_reason': None,
     'pause_class': None,
+    'active_holds': [],
     'requeue_cooldowns': {},
     'snapshot_at': None,
     'snapshot_age_s': None,
