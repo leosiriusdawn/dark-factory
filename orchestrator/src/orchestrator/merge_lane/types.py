@@ -29,6 +29,7 @@ from shared.merge_evidence import MergeEvidenceViolation, VerdictFacts
 from orchestrator.branch_stack import PreStackTip
 from orchestrator.critical_gate import critical_filing_gate
 from orchestrator.git_ops import MergeResult
+from orchestrator.merge_lane.batch_rule import RulePlan
 from orchestrator.merge_lane.disposition import MergeFailureDisposition, SkewEvidence
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence, MergeBlockCategory
 from orchestrator.merge_lane.reverify_gate_decision import GateClearance, ReverifyDispatch
@@ -1705,11 +1706,14 @@ class ChainPlan:
 class DeepPlacement:
     """What the deep gate decided for one dispatch: the chain it planned and
     reserved, if any, and why the policy chose its depth (``None`` when it
-    was not asked). The dispatch's verify task builds *plan*.
+    was not asked). The dispatch's verify task builds *plan*. *rule_plan* is
+    the batch rule's plan for the same dispatch, recorded in shadow (task
+    11053); ``None`` when the policy was not asked.
     """
 
     plan: ChainPlan | None
     depth_reason: ChainDepthReason | None
+    rule_plan: RulePlan | None = None
 
 
 NO_DEEP_PLACEMENT = DeepPlacement(plan=None, depth_reason=None)
@@ -2288,6 +2292,9 @@ class InflightEntry:
                      and read there to defer the look-ahead decision to the
                      build; it holds only the reserved links. ``None`` when
                      the dispatch planned no chain.
+    rule_plan      : the batch rule's shadow plan for this dispatch, recorded
+                     on its ``merge_observation`` row; ``None`` when the deep
+                     policy was not asked (task 11053).
     """
 
     item: SpeculativeItem
@@ -2311,6 +2318,7 @@ class InflightEntry:
     tree: TestedTree | None = None
     verdict_facts: VerdictFacts | None = None
     chain_plan: ChainPlan | None = None
+    rule_plan: RulePlan | None = None
 
     @property
     def lands_on_vouch(self) -> bool:

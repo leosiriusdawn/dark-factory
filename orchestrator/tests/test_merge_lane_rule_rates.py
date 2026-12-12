@@ -257,6 +257,7 @@ class _Rows:
     def observe(self, facts: VerdictFacts) -> str:
         observation_id = write_merge_observation(
             self.store, task_id='t1', request_id='r-owner', merge_commit='m1', tree=None, facts=facts,
+            rule_plan=None,
         )
         assert observation_id is not None
         return observation_id

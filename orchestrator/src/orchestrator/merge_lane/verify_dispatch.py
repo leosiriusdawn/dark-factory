@@ -22,6 +22,7 @@ from typing import Any, ClassVar
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import GitOps
+from orchestrator.merge_lane.batch_rule import RulePlan
 from orchestrator.merge_lane.dead_base_ledger import DeadBaseSite, VoidPoint
 from orchestrator.merge_lane.dispatch_ports import (
     ChainPlanning,
@@ -133,6 +134,7 @@ class _Placement:
     depth: int
     probe_base: str | None
     plan: ChainPlan | None
+    rule_plan: RulePlan | None
     divergence: VerifyBaseDivergence | None
     base_on_main: bool
 
@@ -673,6 +675,7 @@ class VerifyDispatcher:
             depth=depth,
             probe_base=probe.base if probe is not None else None,
             plan=deep.plan,
+            rule_plan=deep.rule_plan,
             divergence=divergence,
             base_on_main=base_on_main,
         )
@@ -757,6 +760,7 @@ class VerifyDispatcher:
             verify_wt=verify_wt,
             verify_base_divergence=placement.divergence,
             chain_plan=placement.plan,
+            rule_plan=placement.rule_plan,
         )
         entry_slot.entry = entry
         if placement.plan is None:

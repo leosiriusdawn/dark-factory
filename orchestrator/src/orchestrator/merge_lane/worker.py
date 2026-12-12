@@ -73,6 +73,7 @@ from orchestrator.main_health_fix_owner import (
 )
 from orchestrator.main_probe_turns import MainProbeTurns
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_lane.batch_rule import Candidate, Caps, Kind, RulePlan, plan_members
 from orchestrator.merge_lane.batch_state import AloneReason, BatchState
 from orchestrator.merge_lane.chain_policy import (
     ChainPolicyState,
@@ -7810,10 +7811,34 @@ class SpeculativeMergeWorker:
             return NO_DEEP_PLACEMENT
         snapshot = self.chain_snapshot()
         d, reason = choose_depth(self._chain_policy, 1 + len(snapshot), deep.depth_table)
+        rule_plan = self._shadow_rule_plan(item, snapshot)
         if d < 2:
-            return DeepPlacement(plan=None, depth_reason=reason)
+            return DeepPlacement(plan=None, depth_reason=reason, rule_plan=rule_plan)
         plan = self._reserve_chain(item, snapshot, d, verify_is_local=verify_is_local)
-        return DeepPlacement(plan=plan, depth_reason=reason)
+        return DeepPlacement(plan=plan, depth_reason=reason, rule_plan=rule_plan)
+
+    def _shadow_rule_plan(self, item: RealMergeItem, snapshot: tuple[MergeRequest, ...]) -> RulePlan | None:
+        """The batch rule's plan for this dispatch, recorded in shadow beside the depth table's (task 11053).
+
+        A waiting request counts as cleared when the batch state holds a cleared
+        tip for it; its branch is not read, because this placement is synchronous
+        (task 7824). A raise is logged and gives None: the shadow never steers a dispatch.
+        """
+        try:
+            self._rate_window.refresh()
+            rid = item.request.request_id
+            front = Candidate(rid, self._batch_state.kind(rid, item.merged_branch_tip))
+            waiting = [
+                Candidate(r.request_id, Kind.NEW if self._batch_state.cleared_at(r.request_id) is None else Kind.CLEARED)
+                for r in snapshot
+            ]
+            return plan_members(
+                front, waiting, self._rate_window.rates,
+                caps=Caps.of(self._merge_evidence), scanning=self._scan_queue.scanning,
+            )
+        except Exception:
+            logger.exception('merge lane: the batch rule\'s shadow plan for %s raised', item.request.task_id)
+            return None
 
     def _reserve_chain(
         self, item: RealMergeItem, snapshot: tuple[MergeRequest, ...], d: int,
@@ -9440,6 +9465,8 @@ class SpeculativeMergeWorker:
                 'scanning': self._scan_queue.scanning,
                 'scan_queue': self._scan_queue.snapshot(),
             },
+            # task 11053 additive key: the batch rule's fitted rates and their counts.
+            'rates': self._rate_window.rates.to_wire(),
             # task 5371 additive key: the restart drain's view — admission
             # halt state and every merge verify a restart would kill.
             'restart_drain': {
