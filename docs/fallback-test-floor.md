@@ -140,3 +140,6 @@ declared no files.
   the whole configured `test_command`, not that subproject's suite alone.
 - The module-config branch.
 - `force_workspace` and `merge_verify_workspace`.
+- The tests-only task selection (task 8400, `docs/tests-only-task-selection.md`).
+  It acts only where this floor did not fire and the fallback runs the
+  configured `test_command` verbatim.
