@@ -1293,6 +1293,8 @@ CREATE INDEX IF NOT EXISTS idx_inv_run ON invocations(run_id);
 
 _NEW_INVOCATION_COLUMNS = ('model_id', 'capped_reason')
 _NEW_INVOCATION_COLUMNS_SET = set(_NEW_INVOCATION_COLUMNS)
+_RESUME_PROVENANCE_COLUMNS = ('resumed', 'session_id', 'sysprompt_sha')
+_ADDED_COLUMNS_IN_ORDER = (*_NEW_INVOCATION_COLUMNS, 'billing_mode', *_RESUME_PROVENANCE_COLUMNS)
 
 
 def _legacy_cost_db(path: Path) -> None:
@@ -1390,8 +1392,8 @@ class TestInvocationsSchemaColumns:
     async def test_cap_columns_directly_follow_completed_at(self, tmp_path: Path):
         """On a FRESH DB the two new columns directly follow ``completed_at``, in order.
 
-        Columns added later still append after them (``billing_mode`` is pinned
-        last by :class:`TestInvocationsBillingModeColumn`).
+        Columns added later still append after them, in
+        ``_ADDED_COLUMNS_IN_ORDER``.
         ``ALTER TABLE ... ADD COLUMN`` can only append, so a migrated runs.db
         necessarily carries them at the end.  Declaring them anywhere else in
         ``_SCHEMA`` would give a freshly-created DB a different physical column
@@ -1689,15 +1691,15 @@ def _pre_billing_mode_cost_db(path: Path) -> None:
 
 
 class TestInvocationsBillingModeColumn:
-    """``billing_mode`` is the LAST invocations column on a fresh and a migrated DB."""
+    """``billing_mode`` directly follows ``capped_reason`` on a fresh and a migrated DB."""
 
-    async def test_fresh_db_declares_billing_mode_last(self, tmp_path: Path):
+    async def test_fresh_db_declares_the_added_columns_in_order(self, tmp_path: Path):
         db = tmp_path / 'fresh.db'
         async with CostStore(db):
             pass
 
         columns = _invocation_columns(db)
-        assert columns[-3:] == ['model_id', 'capped_reason', 'billing_mode'], columns
+        assert columns[-len(_ADDED_COLUMNS_IN_ORDER):] == list(_ADDED_COLUMNS_IN_ORDER), columns
 
     async def test_billing_mode_is_nullable_with_no_default(self, tmp_path: Path):
         db = tmp_path / 'fresh.db'
@@ -1718,8 +1720,106 @@ class TestInvocationsBillingModeColumn:
         ) as cur:
             rows = await cur.fetchall()
 
-        assert _invocation_columns(db)[-1] == 'billing_mode'
+        columns = _invocation_columns(db)
+        assert columns[-len(_ADDED_COLUMNS_IN_ORDER):] == list(_ADDED_COLUMNS_IN_ORDER), columns
         assert list(rows) == [('legacy-run', None)]
+
+
+def _pre_resume_provenance_cost_db(path: Path) -> None:
+    """Create a cost DB at the post-billing_mode, pre-3986 shape, carrying one row.
+
+    Built with plain ``sqlite3`` for the same reason as :func:`_legacy_cost_db`.
+    """
+    _pre_billing_mode_cost_db(path)
+    conn = sqlite3.connect(str(path))
+    conn.execute('ALTER TABLE invocations ADD COLUMN billing_mode TEXT')
+    conn.commit()
+    conn.close()
+
+
+class TestInvocationsResumeProvenanceColumns:
+    """``resumed``, ``session_id`` and ``sysprompt_sha`` are the last three columns."""
+
+    async def test_fresh_db_appends_them_after_billing_mode(self, tmp_path: Path):
+        db = tmp_path / 'fresh.db'
+        async with CostStore(db):
+            pass
+
+        columns = _invocation_columns(db)
+        assert columns[-4:] == ['billing_mode', *_RESUME_PROVENANCE_COLUMNS], columns
+
+    async def test_each_is_nullable_with_no_default(self, tmp_path: Path):
+        db = tmp_path / 'fresh.db'
+        async with CostStore(db):
+            pass
+
+        specs = _invocation_column_specs(db)
+        for column in _RESUME_PROVENANCE_COLUMNS:
+            assert specs[column] == (0, None), column
+
+    async def test_pre_3986_db_gains_them_and_old_row_reads_null(self, tmp_path: Path):
+        fresh = tmp_path / 'fresh.db'
+        async with CostStore(fresh):
+            pass
+        db = tmp_path / 'pre-3986.db'
+        _pre_resume_provenance_cost_db(db)
+        assert not set(_RESUME_PROVENANCE_COLUMNS) & set(_invocation_columns(db))
+
+        async with CostStore(db) as store, _conn(store).execute(
+            'SELECT resumed, session_id, sysprompt_sha FROM invocations'
+        ) as cur:
+            rows = await cur.fetchall()
+
+        assert list(rows) == [(None, None, None)]
+        assert _invocation_columns(db) == _invocation_columns(fresh)
+
+    async def test_reopening_adds_each_column_once(self, tmp_path: Path):
+        db = tmp_path / 'pre-3986.db'
+        _pre_resume_provenance_cost_db(db)
+        async with CostStore(db):
+            pass
+        async with CostStore(db):
+            pass
+
+        columns = _invocation_columns(db)
+        for column in _RESUME_PROVENANCE_COLUMNS:
+            assert columns.count(column) == 1, columns
+
+
+class TestSaveInvocationResumeProvenance:
+    """``save_invocation`` records whether the attempt resumed, its session and prompt digest."""
+
+    async def _saved(self, tmp_path: Path, **overrides: Any) -> tuple[Any, ...] | None:
+        async with CostStore(tmp_path / 'costs.db') as store:
+            await store.save_invocation(**_invocation_kwargs(**overrides))
+            async with _conn(store).execute(
+                'SELECT resumed, session_id, sysprompt_sha, typeof(resumed) FROM invocations'
+            ) as cur:
+                return await cur.fetchone()
+
+    async def test_recorded_values_round_trip(self, tmp_path: Path):
+        row = await self._saved(
+            tmp_path, resumed=True, session_id='sess-1', sysprompt_sha='ab' * 32,
+        )
+
+        assert row == (1, 'sess-1', 'ab' * 32, 'integer')
+
+    async def test_not_resumed_is_stored_as_zero(self, tmp_path: Path):
+        row = await self._saved(tmp_path, resumed=False)
+
+        assert row is not None
+        assert row[0] == 0
+
+    async def test_omitted_fields_are_stored_as_null(self, tmp_path: Path):
+        row = await self._saved(tmp_path)
+
+        assert row == (None, None, None, 'null')
+
+    async def test_empty_session_id_is_stored_as_null(self, tmp_path: Path):
+        row = await self._saved(tmp_path, session_id='')
+
+        assert row is not None
+        assert row[1] is None
 
 
 class TestSaveInvocationBillingMode:
