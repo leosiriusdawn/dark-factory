@@ -20,6 +20,7 @@ from _stage1_report_fixtures import (
     Flags,
     PassSpec,
     child,
+    child_read,
     observed_load,
     observed_pass,
     observed_test,
@@ -27,7 +28,7 @@ from _stage1_report_fixtures import (
 )
 from click.testing import CliRunner, Result
 from df_access_classes import Row
-from df_observation_file import ChildTrace, FunctionId, PackageOwner, Record
+from df_observation_file import ChildTrace, FunctionId, ModuleOwner, PackageOwner, Record
 from shared.finding_area import load_area_map
 from shared.project_layout import main_checkout_of
 from shared.testing_sockets import refused_port
@@ -290,6 +291,18 @@ def _last_run(layout: Layout) -> dict[str, Any]:
 THING_ANCHOR = 'orchestrator/src/orchestrator/x.py::Thing.read'
 OTHER_ANCHOR = 'orchestrator/src/orchestrator/y.py::Other.read'
 FLAGGED_ANCHOR = 'orchestrator/tests/test_x.py::test_t2'
+CONF_ANCHOR = 'orchestrator/src/orchestrator/conf.py'
+
+
+async def _report_beside_a_filed_row(
+    layout: Layout, url: str, capsys: pytest.CaptureFixture[str], unfileable: Record,
+) -> list[str]:
+    """Report one pass holding an ordinary Table 1 row at THING_ANCHOR and *unfileable*; the exit must be 0."""
+    records = (_read_at('/srv/data', THING_READ, 2.0), unfileable)
+    observed_pass(layout.store, PassSpec(observations={MODULE: records}))
+    status, lines = await _report(layout, url, capsys)
+    assert status == 0
+    return lines
 
 
 @pytest.mark.asyncio
@@ -380,6 +393,28 @@ class TestFiling:
         _, lines = await _report(layout, server_url, capsys)
         assert fake.submitted_keys() == ()
         assert any('library package yaml' in line for line in lines)
+
+    async def test_a_collection_load_no_test_ran_a_function_of_is_printed_not_filed_beside_a_filed_row(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        owner = ModuleOwner(CONF_ANCHOR, None)
+        load = observed_load(owner, accesses=(path_access('/srv/conf', Row.UNLISTED_OUTSIDE_PATH, owner),))
+        lines = await _report_beside_a_filed_row(layout, server_url, capsys, load)
+        assert any(CONF_ANCHOR in line and 'not filed:' in line and 'no test was charged' in line for line in lines)
+        unfiled = _site_key(CONF_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout)
+        assert fake.submitted_keys() == (_site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),)
+        assert unfiled not in fake.submitted_keys()
+        assert _last_run(layout)['filing']['attempted'] is True
+
+    async def test_a_child_read_f1_cannot_write_is_printed_not_filed_beside_a_filed_row(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        read = child_read('/srv/x', Row.UNLISTED_OUTSIDE_PATH, '/opt/my tool')
+        reader = observed_test(T2, children=(child(OTHER_READ, accesses=(read,)),))
+        lines = await _report_beside_a_filed_row(layout, server_url, capsys, reader)
+        assert any('my tool' in line and 'not filed:' in line and 'F1 cannot write' in line for line in lines)
+        assert fake.submitted_keys() == (_site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),)
+        assert _last_run(layout)['filing']['attempted'] is True
 
     async def test_at_most_ten_are_submitted_and_a_second_run_in_the_window_submits_none(
         self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],

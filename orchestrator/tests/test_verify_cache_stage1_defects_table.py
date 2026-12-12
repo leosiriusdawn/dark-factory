@@ -134,6 +134,38 @@ class TestSiteRule:
         assert 'library package' in row.unfileable_reason
         assert '§13' in row.unfileable_reason
 
+    def test_a_collection_load_no_test_ran_a_function_of_is_a_row_that_is_not_fileable(
+        self, store: ObservationStore, tree: Path, home: Path,
+    ) -> None:
+        owner = ModuleOwner('orchestrator/src/orchestrator/conf.py', None)
+        records = (
+            observed_test(T),
+            observed_load(owner, accesses=(path_access('/srv/conf', Row.UNLISTED_OUTSIDE_PATH, owner),)),
+        )
+        [row] = _table(store, tree, home, records)
+        assert row.site == CodeSite('orchestrator/src/orchestrator/conf.py')
+        assert row.tests == frozenset()
+        assert not row.fileable
+        assert row.unfileable_reason is not None
+        assert 'no test was charged' in row.unfileable_reason
+
+    @pytest.mark.parametrize(
+        ('program', 'path', 'program_text'),
+        [('/opt/my tool', '/srv/x', 'my tool'), ('/usr/bin/cat', '/srv/x:12', 'cat')],
+        ids=['whitespace-in-program', 'line-pin-suffix'],
+    )
+    def test_a_child_read_f1_cannot_write_is_a_row_that_is_not_fileable(
+        self, store: ObservationStore, tree: Path, home: Path, program: str, path: str, program_text: str,
+    ) -> None:
+        read = child_read(path, Row.UNLISTED_OUTSIDE_PATH, program)
+        records = (observed_test(T, children=(child(THING_READ, accesses=(read,)),)),)
+        [row] = _table(store, tree, home, records)
+        assert not row.fileable
+        assert row.unfileable_reason is not None
+        assert 'F1 cannot write this child read as a site' in row.unfileable_reason
+        assert program_text in row.site_text
+        assert path in row.site_text
+
 
 class TestRows:
     def test_two_tests_at_one_site_are_one_row_with_their_seconds_summed(
