@@ -11,6 +11,9 @@ Usage:
 
 STRICTLY READ-ONLY: runs.db is opened through a ``mode=ro`` URI, and the one
 query is a timestamp-bounded read of the pick rows.
+
+Known gap: a pick record carries no pin_order, so pinned requests tie on rank
+and are ordered by recorded age instead (task 13719).
 """
 from __future__ import annotations
 
@@ -23,7 +26,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from enum import Enum
+from enum import Enum, auto
 from pathlib import Path
 
 import merge_lane_throughput as mlt
@@ -86,9 +89,13 @@ def _strict_int(value: object) -> int | None:
 
 
 def _age(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, int | float):
         return None
-    return float(value)
+    try:
+        age = float(value)
+    except OverflowError:
+        return None
+    return age if math.isfinite(age) else None
 
 
 def _standing(entry: object) -> Standing | None:
@@ -160,9 +167,9 @@ def higher_ranked_waited(pick: Pick) -> bool:
 class Overtake(Enum):
     """How a candidate placed ahead of the picked request relates to it, in precedence order."""
 
-    CONFLICT = 'a recorded confirmed textual conflict'
-    UNKNOWN = 'either request not in_graph'
-    CLEAR = 'no recorded conflict'
+    CONFLICT = auto()
+    UNKNOWN = auto()
+    CLEAR = auto()
 
 
 def overtake_classes(pick: Pick) -> Counter[Overtake]:
@@ -185,15 +192,16 @@ def _overtake_class(pick: Pick, candidate: Standing) -> Overtake:
 def replay(payloads: Iterable[Mapping[str, object]]) -> Readout:
     rows = list(payloads)
     picks = [pick for pick in map(parse_pick, rows) if pick is not None]
+    places = [position(pick) for pick in picks]
     overtakes = sum(map(overtake_classes, picks), Counter[Overtake]())
     return Readout(
         picks=len(picks),
         skipped=len(rows) - len(picks),
         with_others_waiting=sum(1 for pick in picks if pick.candidates),
         truncated=sum(1 for pick in picks if pick.truncated),
-        differ=sum(1 for pick in picks if position(pick) > 0),
+        differ=sum(1 for place in places if place > 0),
         higher_ranked_waited=sum(1 for pick in picks if higher_ranked_waited(pick)),
-        positions=tuple(sorted(Counter(map(position, picks)).items())),
+        positions=tuple(sorted(Counter(places).items())),
         overtakes_conflict=overtakes[Overtake.CONFLICT],
         overtakes_unknown=overtakes[Overtake.UNKNOWN],
         overtakes_clear=overtakes[Overtake.CLEAR],

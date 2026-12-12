@@ -95,7 +95,14 @@ def _nan_waiting_age(payload: dict[str, Any]) -> None:
     payload['waiting'][0]['age_secs'] = float('nan')
 
 
-@pytest.mark.parametrize('spoil', [_without_waiting_age, _bool_rank, _string_rank, _nan_waiting_age])
+def _float_overflowing_waiting_age(payload: dict[str, Any]) -> None:
+    # json.loads turns a huge integer literal into an int beyond float range.
+    payload['waiting'][0]['age_secs'] = json.loads('1' + '0' * 400)
+
+
+@pytest.mark.parametrize(
+    'spoil', [_without_waiting_age, _bool_rank, _string_rank, _nan_waiting_age, _float_overflowing_waiting_age],
+)
 def test_a_row_with_incomplete_or_mistyped_standings_is_skipped(spoil) -> None:
     payload = ranked(970248)
     spoil(payload)
@@ -156,6 +163,22 @@ def test_age_orders_within_a_tier(picked_age_secs: float, position: int) -> None
     # The two older low-tier entries fall behind a picked request older than both.
     result = readout.replay([ranked(819879, picked_age_secs=picked_age_secs)])
     assert result.positions == ((position, 1),)
+
+
+@pytest.mark.parametrize(('tier', 'higher_ranked_waited'), [('high', 1), ('polish', 0)])
+def test_an_earlier_lane_entry_places_ahead_and_counts_only_when_higher_ranked(
+    tier: str, higher_ranked_waited: int,
+) -> None:
+    # No pre-flip row holds an admitted earlier-lane entry, so one is staged on a real
+    # row. An old pick would keep the entry behind it in its own lane; the high lane
+    # puts it ahead whatever its rank, and only a smaller rank counts as higher-ranked.
+    payload = ranked(734046, picked_age_secs=1e9)
+    assert readout.replay([payload]).positions == ((0, 1),)
+    entry = waiting_entry(payload, 'mr-16389d28')
+    entry['lane'], entry['rank'] = 'high', _rank(tier)
+    result = readout.replay([payload])
+    assert result.positions == ((1, 1),)
+    assert result.higher_ranked_waited == higher_ranked_waited
 
 
 def test_a_waiting_entry_in_a_halted_lane_is_not_a_candidate() -> None:
@@ -275,6 +298,7 @@ def test_cli_over_an_empty_window_prints_no_pick_records(tmp_path: Path, make_ru
 def test_cli_prints_the_figures_for_the_picks_inside_its_window(tmp_path: Path, make_runs_db, capsys) -> None:
     events = [pick_event(fixture_row(row_id), ranked(row_id)) for row_id in PICK_ROW_IDS]
     events.insert(0, pick_event(fixture_row(604142), fixture_row(604142)['data']))
+    events.append(pick_event({**fixture_row(970248), 'timestamp': '2026-12-12T00:00:00+00:00'}, ranked(970248)))
     root = seeded_root(tmp_path, make_runs_db, events)
     window = '2026-11-20T00:00:00+00:00..2026-12-12T00:00:00+00:00'
     code, lines, _ = run(capsys, '--window', window, '--project-root', str(root))
