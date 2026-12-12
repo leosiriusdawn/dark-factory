@@ -416,6 +416,24 @@ class TestFiling:
         assert fake.submitted_keys() == (_site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),)
         assert _last_run(layout)['filing']['attempted'] is True
 
+    async def test_rows_f1_refuses_are_printed_and_recorded_as_not_filed_and_the_exit_is_0(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        records = (
+            _read_at('/srv/a', FunctionId('orchestrator/src/orchestrator/Conf.py', 'f', 1), 2.0),
+            _read_at('/srv/b', FunctionId('orchestrator/src/orchestrator/conf.py', 'f', 1), 1.0, T2),
+        )
+        observed_pass(layout.store, PassSpec(observations={MODULE: records}))
+        status, lines = await _report(layout, server_url, capsys)
+        assert status == 0
+        assert any('orchestrator/src/orchestrator/Conf.py:f' in line for line in lines)
+        assert any('orchestrator/src/orchestrator/conf.py:f' in line for line in lines)
+        assert any(line.startswith('# Filing: not attempted:') and 'mint the finding key' in line for line in lines)
+        assert fake.submitted_keys() == ()
+        filing = _last_run(layout)['filing']
+        assert filing['attempted'] is False
+        assert 'mint the finding key' in filing['why_not']
+
     async def test_at_most_ten_are_submitted_and_a_second_run_in_the_window_submits_none(
         self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
     ) -> None:
