@@ -922,7 +922,10 @@ class EventType(StrEnum):
     # scheduler_paused: emitted when Harness.pause_scheduler() is called
     #   (whether by the park-stop trip, a sibling cost-ceiling watcher, or a
     #   human operator).  Data payload: {reason, threshold, window_hours}.
-    # scheduler_resumed: emitted when Harness.resume_scheduler() clears the pause.
+    # scheduler_resumed: emitted when Harness.resume_scheduler() releases the
+    #   last hold, so dispatch resumes.  Data payload: {pause_class}.
+    # scheduler_hold_cleared: a partial release (task 4691); other holds remain
+    #   and dispatch stays paused.  Data payload: {pause_class, active_holds}.
     # scheduler_pause_restored: emitted on orchestrator restart when a persisted
     #   pause is loaded from runs.db.  Distinct from scheduler_paused so the
     #   event timeline self-documents cross-run continuity.  Data payload:
@@ -931,6 +934,7 @@ class EventType(StrEnum):
     #   digest.py::repended_during_current_pause).
     scheduler_paused = 'scheduler_paused'
     scheduler_resumed = 'scheduler_resumed'
+    scheduler_hold_cleared = 'scheduler_hold_cleared'
     scheduler_pause_restored = 'scheduler_pause_restored'
     # A resolution re-pended a task while dispatch is paused (task 5311).
     #   Emitted by Harness._flag_repend_while_paused; payload {escalation_id, pause_reason}.

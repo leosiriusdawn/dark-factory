@@ -8947,7 +8947,7 @@ class TestParkStopTrip:
         assert len(trips) == 1
 
         scheduler.pause('watcher', PauseClass.WATCHER_GUARD)
-        scheduler.resume()
+        scheduler.resume(PauseClass.WATCHER_GUARD)
 
         assert scheduler.parked_window_churn_count == 3
 

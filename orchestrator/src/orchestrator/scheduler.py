@@ -57,6 +57,7 @@ from shared.psi import PsiSample, read_psi_sample
 from shared.scheduler_state import (
     BuiltOnRecord,
     HolderRoles,
+    HoldRecord,
     OverrideRecord,
     ParkRecord,
     PinQueueEntry,
@@ -144,6 +145,7 @@ from orchestrator.module_charter import derive_modules, sanitize_files_for_persi
 from orchestrator.overrides import OverrideRow, OverrideSource, OverrideStore
 from orchestrator.park_eviction_requests import ParkEvictionRequestStore
 from orchestrator.park_refusal import ParkRefusalEpisodes, is_park_refusal
+from orchestrator.pause_holds import ActiveHolds, PauseHold
 from orchestrator.pause_policy import PauseClass, PausePolicy, policy_for
 from orchestrator.pending_age import AnchorReading, read_pending_age
 from orchestrator.pin_reservation import (
@@ -1984,10 +1986,8 @@ class Scheduler:
         # this — a runtime check for the "startup reconcile sweeps run
         # before the first dispatch tick" invariant (previously comment-only).
         self._started: bool = False
-        # --- Pause state (task 1322) ---
-        self._paused: bool = False
-        self._pause_reason: str | None = None
-        self._pause_class: PauseClass | None = None
+        # --- Pause state: one hold per pause class (tasks 1322, 4691) ---
+        self._holds: ActiveHolds = ActiveHolds()
         # --- Park-stop trip window (escalates, never pauses; task 4688) ---
         # Rolling deque of (task_id, monotonic_timestamp) pairs for each
         # successful blocked transition.  Entries older than
@@ -2191,7 +2191,7 @@ class Scheduler:
         # SINGLETON latch — one host-scoped warm-lane CoW seed base, so exactly
         # one signal/window/L2 (unlike the starvation watchdog's per-task dict/
         # set above).  True while the base is a definite ABSENT; also HALTS
-        # acquire_next (mirrors the _paused short-circuit) so no
+        # acquire_next (mirrors the paused short-circuit) so no
         # task is dispatched into a base that cannot seed it.
         self._warm_base_hard_down: bool = False
         # Wall-clock timestamp (from _time_source) the latch was engaged —
@@ -2293,18 +2293,24 @@ class Scheduler:
 
     @property
     def is_paused(self) -> bool:
-        """True when the scheduler is paused and acquire_next() returns None."""
-        return self._paused
+        """True while any hold is active; acquire_next() then returns None."""
+        return bool(self._holds)
+
+    @property
+    def active_holds(self) -> ActiveHolds:
+        return self._holds
 
     @property
     def pause_reason(self) -> str | None:
-        """Human-readable reason for the current pause, or None if not paused."""
-        return self._pause_reason
+        """The oldest hold's reason, or None if not paused."""
+        oldest = self._holds.oldest()
+        return oldest.reason if oldest is not None else None
 
     @property
     def pause_class(self) -> PauseClass | None:
-        """The class of the current pause, or None if not paused."""
-        return self._pause_class
+        """The oldest hold's class, or None if not paused."""
+        oldest = self._holds.oldest()
+        return oldest.pause_class if oldest is not None else None
 
     @property
     def parked_live_count(self) -> int:
@@ -2326,46 +2332,53 @@ class Scheduler:
         """
         return len(self._blocked_transitions)
 
-    def pause(self, reason: str, pause_class: PauseClass) -> None:
-        """Pause the scheduler.  acquire_next() will return None until resume().
+    def pause(
+        self, reason: str, pause_class: PauseClass, *, held_since: datetime | None = None,
+    ) -> bool:
+        """Hold *pause_class*; acquire_next() returns None while any class is held.
 
         Every halt passes through here, so this is where a class whose policy
-        forbids halting is refused (PRD §6 invariant 1).
+        forbids halting is refused (PRD §6 invariant 1).  First-wins per class:
+        a class already held keeps its original reason and ``held_since``.
+        In-memory only; Harness.pause_scheduler persists.
 
-        Idempotent: if already paused, the original reason and class are kept
-        and a DEBUG log is emitted.  The pause state is in-memory only; callers
-        that need persistence (e.g. Harness.pause_scheduler) must persist
-        separately.
+        Returns:
+            True when *pause_class* is newly held, False when it already was.
 
         Raises:
             HaltNotPermittedError: *pause_class* may not halt.
         """
         self._pause_policy_lookup(pause_class).require_may_halt()
-        if self._paused:
+        existing = self._holds.get(pause_class)
+        if existing is not None:
             logger.debug(
-                'Scheduler.pause() called while already paused '
-                '(existing reason=%r class=%s, new reason=%r class=%s) '
-                '— keeping original',
-                self._pause_reason, self._pause_class, reason, pause_class,
+                'Scheduler.pause(): %s already held (reason=%r) — keeping it over %r',
+                pause_class, existing.reason, reason,
             )
-            return
-        self._paused = True
-        self._pause_reason = reason
-        self._pause_class = pause_class
+            return False
+        self._holds = self._holds.with_hold(PauseHold(
+            pause_class=pause_class,
+            reason=reason,
+            held_since=held_since if held_since is not None else self._wall_now(),
+        ))
         logger.info('Scheduler paused (%s): %s', pause_class, reason)
+        return True
 
-    def resume(self) -> None:
-        """Resume the scheduler.  Next acquire_next() tick will dispatch normally.
+    def resume(self, pause_class: PauseClass) -> bool:
+        """Release *pause_class*'s hold; dispatch resumes once no hold remains.
 
-        Idempotent: if not paused, this is a no-op.
+        Returns:
+            True when *pause_class* was held, False when it was not (no change).
         """
-        if not self._paused:
-            logger.debug('Scheduler.resume() called while not paused — no-op')
-            return
-        self._paused = False
-        self._pause_reason = None
-        self._pause_class = None
-        logger.info('Scheduler resumed')
+        if pause_class not in self._holds:
+            logger.debug('Scheduler.resume(%s): not held — no-op', pause_class)
+            return False
+        self._holds = self._holds.without(pause_class)
+        logger.info(
+            'Scheduler hold released (%s); still held: %s',
+            pause_class, [str(cls) for cls in self._holds.classes()] or 'none',
+        )
+        return True
 
     def _maybe_fire_park_stop_trip(self) -> None:
         """Report a park-stop trip when the window reaches the threshold; never pause.
@@ -8636,10 +8649,10 @@ class Scheduler:
             '(task 2235)'
         )
         self._last_tick_reserve_hold = None
-        if self._paused:
+        if self._holds:
             logger.debug(
-                'acquire_next() short-circuit: scheduler is paused (reason=%r)',
-                self._pause_reason,
+                'acquire_next() short-circuit: scheduler is paused (held: %s)',
+                [str(cls) for cls in self._holds.classes()],
             )
             await self._lookup_pins.refresh_if_due()
             return None
@@ -8893,6 +8906,14 @@ class Scheduler:
             is_paused=self.is_paused,
             pause_reason=self.pause_reason,
             pause_class=self.pause_class.value if self.pause_class else None,
+            active_holds=tuple(
+                HoldRecord(
+                    pause_class=hold.pause_class.value,
+                    reason=hold.reason,
+                    held_since=hold.held_since.isoformat(),
+                )
+                for hold in self._holds
+            ),
             requeue_cooldowns=dict(self._requeue_cooldown_meta),
             snapshot_at=datetime.now(UTC),
         )
