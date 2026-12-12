@@ -475,6 +475,18 @@ class TestApplyingAVerdict:
         assert conviction.checks == (T,)
         assert conviction.evidence.report == 'B2 failed tests/test_t.py::test_t'
 
+    async def test_a_conviction_whose_evidence_carries_a_failure_category_is_applied(
+        self, make_scene: Callable[..., Scene],
+    ) -> None:
+        scene = make_scene({'tip': {T: FAIL}, 'B2': {T: FAIL}})
+
+        await scene.scanned(entry_verdict())
+
+        assert scene.where('B2') == 'convicted'
+        [row] = scene.scan_rows()
+        assert row['outcome'] == 'applied'
+        assert [e for e in scene.escalations.filed if e.task_id == ESCALATION_TASK_ID] == []
+
     async def test_row11_no_member_tree_is_asked_for(self, make_scene: Callable[..., Scene]) -> None:
         answer = ByTree({'base': {T: FAIL}, 'tip': {T: FAIL}})
         scene = make_scene(answer)

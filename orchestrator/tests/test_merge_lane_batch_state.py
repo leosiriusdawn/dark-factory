@@ -48,6 +48,7 @@ from orchestrator.merge_lane.culprit_scan import (
     ScanVerdict,
 )
 from orchestrator.merge_lane.ports import escalation_port
+from orchestrator.verify_categories import FailureCategory
 
 _NOW = 1_800_000_000.0
 _CHECK = Check(kind=CheckKind.TEST, module=None, test_id='tests/test_x.py::test_y')
@@ -676,6 +677,27 @@ class TestRebuild:
         report = state.rebuild({'a'})
 
         assert report.ok and not state.alone('a')
+
+
+class TestEvidenceOfARedVerify:
+
+    @pytest.mark.parametrize('checkpoint_every', [1, 1000], ids=['checkpointed', 'tail_only'])
+    def test_a_conviction_with_a_failure_category_rebuilds_as_it_was_applied(
+        self, tmp_path: Path, checkpoint_every: int,
+    ) -> None:
+        first = _state(EventStore(tmp_path / 'events.db', 'run-a'), RecordingEscalations(),
+                       checkpoint_every=checkpoint_every)
+        first.begin_scan(_scan('obs1', ('a', 'ta'), ('b', 'tb')))
+        evidence = FailureEvidence(category=FailureCategory.TEST_FAILURE, cause_hint='assert', report='1 failed')
+        first.apply_scan('obs1', _verdict({'a': MemberVerdict.CULPRIT, 'b': MemberVerdict.CLEARED}), {'a': evidence})
+
+        second = _state(EventStore(tmp_path / 'events.db', 'run-b'), RecordingEscalations())
+        assert second.rebuild({'a', 'b'}).ok
+
+        live, replayed = first.pending_convictions()['a'], second.pending_convictions()['a']
+        assert live == replayed
+        assert type(live.evidence.category) is type(replayed.evidence.category)
+        assert live.evidence.category == 'test_failure'
 
 
 def _plant_checkpoint_garbage(store: EventStore, store_port: _Store) -> None:
