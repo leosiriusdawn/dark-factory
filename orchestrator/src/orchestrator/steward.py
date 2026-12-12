@@ -78,6 +78,7 @@ from orchestrator.agents.steward_digest import (
 )
 from orchestrator.event_store import EventStore, EventType, cli_resume_failed_data
 from orchestrator.guard_state import PersistentMap, PersistentSet, guard_path
+from orchestrator.invocation_provenance import cap_hit_resume_data, invocation_provenance_data
 from orchestrator.routing_dispatch import resolve_and_record_route
 from orchestrator.workflow_types import (
     PublishedStewardOutcome,
@@ -775,8 +776,21 @@ class TaskSteward:
                     'cost_delta_clamped': result.cost_delta_clamped,
                     'budget_killed': result.subtype == BUDGET_EXHAUSTED_SUBTYPE,
                     'resume_fallbacks': result.resume_fallbacks,
+                    # orchestrator/src/orchestrator/invocation_provenance.py
+                    **invocation_provenance_data(result),
                 },
             )
+            cap_hit_resume = cap_hit_resume_data(
+                role='steward', session_ids=result.cap_hit_resume_session_ids,
+            )
+            if cap_hit_resume is not None:
+                self.event_store.emit(
+                    EventType.cap_hit_resume,
+                    task_id=self.task_id,
+                    phase=WorkflowState.ESCALATED.value,
+                    role='steward',
+                    data=cap_hit_resume,
+                )
 
         # A declined retry means the escalation stopped being pending during
         # the run, so the returned attempt is no verdict on it: neither
