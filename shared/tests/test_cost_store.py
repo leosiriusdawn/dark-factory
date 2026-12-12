@@ -1789,7 +1789,7 @@ class TestInvocationsResumeProvenanceColumns:
 class TestSaveInvocationResumeProvenance:
     """``save_invocation`` records whether the attempt resumed, its session and prompt digest."""
 
-    async def _saved(self, tmp_path: Path, **overrides: Any) -> Any:
+    async def _saved(self, tmp_path: Path, **overrides: Any) -> aiosqlite.Row | None:
         async with CostStore(tmp_path / 'costs.db') as store:
             await store.save_invocation(**_invocation_kwargs(**overrides))
             async with _conn(store).execute(
