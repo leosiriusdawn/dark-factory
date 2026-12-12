@@ -137,7 +137,7 @@ class EmbeddingCache:
             'SELECT vector FROM vectors WHERE model = ? AND family = ? AND text_sha256 = ?',
             (key.model, key.family.value, key.text_sha256),
         ).fetchone()
-        return None if row is None else _unpack(row[0])
+        return None if row is None else unpack_vector(row[0])
 
     def missing(self, keys: Iterable[CacheKey]) -> list[CacheKey]:
         wanted = list(dict.fromkeys(keys))
@@ -167,7 +167,7 @@ class EmbeddingCache:
             self._conn.executemany(
                 'INSERT OR REPLACE INTO vectors VALUES (?, ?, ?, ?)',
                 [
-                    (key.model, key.family.value, key.text_sha256, _pack(vector))
+                    (key.model, key.family.value, key.text_sha256, pack_vector(vector))
                     for key, vector in vectors.items()
                 ],
             )
@@ -200,9 +200,10 @@ def _read_identity(conn: sqlite3.Connection, path: Path) -> CacheIdentity:
     return CacheIdentity(model=row[0], dims=row[1])
 
 
-def _pack(vector: Sequence[float]) -> bytes:
+def pack_vector(vector: Sequence[float]) -> bytes:
+    """Little-endian float32, the one vector encoding of the cache and the backup."""
     return struct.pack(f'<{len(vector)}f', *vector)
 
 
-def _unpack(blob: bytes) -> list[float]:
+def unpack_vector(blob: bytes) -> list[float]:
     return list(struct.unpack(f'<{len(blob) // 4}f', blob))

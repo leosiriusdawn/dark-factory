@@ -13,6 +13,7 @@ from qdrant_client.models import (
     CollectionConfig,
     Distance,
     IntegerIndexParams,
+    IntegerIndexType,
     PayloadIndexInfo,
     PayloadSchemaType,
     VectorParams,
@@ -62,7 +63,7 @@ PAYLOAD_SCHEMA = {
     'user_id': PayloadIndexInfo(data_type=PayloadSchemaType.KEYWORD, points=0),
     'n': PayloadIndexInfo(
         data_type=PayloadSchemaType.INTEGER,
-        params=IntegerIndexParams(type='integer', lookup=True, range=False),
+        params=IntegerIndexParams(type=IntegerIndexType.INTEGER, lookup=True, range=False),
         points=3,
     ),
 }
