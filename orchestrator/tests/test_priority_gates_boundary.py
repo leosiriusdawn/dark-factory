@@ -87,7 +87,6 @@ _RANK = {'pinned': 0, 'critical': 1, 'high': 2, 'medium': 3, 'low': 4}
 _PRIORITY = MergePoolConfig(order='priority')
 _ARRIVAL = MergePoolConfig(order='arrival')
 _HOUR = 3600.0
-_NOW = datetime.now(UTC)
 _SHARED = ''.join(f'line{i}\n' for i in range(1, 21))
 
 
@@ -136,10 +135,11 @@ class _SchedulerRig:
     """A real Scheduler over a task store, injected clocks and on-disk stores in *root*."""
 
     def __init__(self, root: Path, project_root: Path, tasks: list[dict[str, Any]]) -> None:
+        self.now = datetime.now(UTC)
         self.root = root
         self.project_root = project_root
         self.store = _TaskStore(tasks)
-        self.wall = [_NOW]
+        self.wall = [self.now]
         self.mono = [1_000_000.0]
         self.overrides = OverrideStore(root / 'scheduler_overrides.db')
         self.scheduler = self._build()
@@ -170,8 +170,8 @@ class _SchedulerRig:
         return self.scheduler.task_priority
 
     def at(self, hours_ago: float) -> datetime:
-        """Set both clocks to *hours_ago* before the module's now; returns the wall time."""
-        self.wall[0] = _NOW - timedelta(hours=hours_ago)
+        """Set both clocks to *hours_ago* before the rig's now; returns the wall time."""
+        self.wall[0] = self.now - timedelta(hours=hours_ago)
         self.mono[0] = 1_000_000.0 - hours_ago * _HOUR
         return self.wall[0]
 
@@ -594,11 +594,11 @@ class TestPriorityGatesBoundary:
         assert before - t0.timestamp() - rounding <= queued['age_secs'] <= after - t0.timestamp() + rounding
 
     async def test_row_08_time_parked_behind_a_dependency_does_not_count(self, tmp_path: Path) -> None:
-        month_ago = (_NOW - timedelta(days=30)).isoformat()
-        world = _Boundary(tmp_path, [
-            _task('D', 'critical'), _task('X', 'medium'),
+        world = _Boundary(tmp_path, [_task('D', 'critical'), _task('X', 'medium')])
+        month_ago = (world.rig.now - timedelta(days=30)).isoformat()
+        world.rig.store.tasks.append(
             _task('Y', 'medium', deps=('D',), pending_since=month_ago, created_at=month_ago),
-        ])
+        )
         world.rig.at(hours_ago=5 * 24)
         assert await world.rig.tick() == 'D'
         world.rig.at(hours_ago=0)
