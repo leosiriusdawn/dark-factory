@@ -191,8 +191,13 @@ class TestTreeUnderHome:
             ('{tree}/scripts/run.sh', '{tree}/data/state.json', ChildReadSite('scripts/run.sh', 'data/state.json')),
             ('/usr/bin/cat', '{home}/.gitconfig', ChildReadSite('cat', '~/.gitconfig')),
             ('/usr/bin/git', '{main}/.git/objects/ab/cdef', ChildReadSite('git', '.git/objects/ab/cdef')),
+            ('/usr/bin/ls', '{tree}', ChildReadSite('ls', '.')),
+            ('/usr/bin/git', '{main}', ChildReadSite('git', '.')),
         ],
-        ids=['read-in-tree', 'program-and-read-in-tree', 'read-in-home', 'read-in-main-checkout'],
+        ids=[
+            'read-in-tree', 'program-and-read-in-tree', 'read-in-home', 'read-in-main-checkout',
+            'read-of-the-tree-root', 'read-of-the-main-checkout-root',
+        ],
     )
     def test_a_child_read_inside_the_repository_is_repo_relative(
         self, store: ObservationStore, nested_tree: Path, main_checkout: Path, home: Path,

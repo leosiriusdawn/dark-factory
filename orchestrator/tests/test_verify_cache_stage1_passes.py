@@ -275,6 +275,26 @@ def test_the_report_imports_in_production_form_without_the_test_suite_s_path(tmp
     assert done.returncode == 0, done.stderr
 
 
+class TestFlaggedSeconds:
+    def test_a_flagged_test_s_seconds_come_from_the_newest_pass_that_flagged_and_observed_it(
+        self, store: ObservationStore,
+    ) -> None:
+        flagged = Flags(failed_only_observed=frozenset({TestRef('alpha', 'tests/test_a.py::test_one')}))
+        for hour, spent in ((0, 1.0), (1, 4.0)):
+            observations = {'alpha': (observed_test('tests/test_a.py::test_one', seconds=spent),)}
+            observed_pass(store, _one_test_pass(started_at=STARTED + timedelta(hours=hour), observations=observations, flags=flagged))
+        observed_pass(store, _one_test_pass(started_at=STARTED + timedelta(hours=2)))
+        assert _read(store).flagged_seconds == {TestRef('alpha', 'tests/test_a.py::test_one'): 4.0}
+
+    def test_an_older_pass_is_not_read_once_every_flagged_test_has_its_seconds(self, store: ObservationStore) -> None:
+        flagged = Flags(failed_only_observed=frozenset({TestRef('alpha', 'tests/test_a.py::test_one')}))
+        older = observed_pass(store, _one_test_pass(flags=flagged))
+        observed_pass(store, _one_test_pass(started_at=STARTED + timedelta(hours=1), flags=flagged))
+        older_file = _alpha_file(older)
+        older_file.write_text('not json\n')
+        assert _read(store).flagged_seconds == {TestRef('alpha', 'tests/test_a.py::test_one'): 1.0}
+
+
 def test_flags_are_not_needed_to_read_a_pass(store: ObservationStore) -> None:
     observed_pass(store, _one_test_pass(flags=Flags(failed_only_observed=frozenset({TestRef('alpha', 'x')}))))
     assert _read(store).tables_pass is not None

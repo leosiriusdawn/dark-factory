@@ -9,6 +9,7 @@ import pytest
 from _stage1_report_fixtures import (
     PassSpec,
     child,
+    child_access,
     child_read,
     header,
     observed_pass,
@@ -16,7 +17,7 @@ from _stage1_report_fixtures import (
     path_access,
     write_observations,
 )
-from df_access_classes import Row
+from df_access_classes import Connection, Row
 from df_observation_file import ChildRoute, ChildTrace, FunctionId, Record, UnplacedAccess
 
 from orchestrator.verify_cache.observation_store import (
@@ -98,6 +99,25 @@ class TestGapKinds:
         [row] = _table(store, records)
         assert (row.gap, row.site) == (ToolGap.UNPLACED_ACCESS, None)
         assert any('/srv/data' in detail for detail in row.details)
+
+    def test_a_child_s_defect_connection_with_no_child_site_is_an_unplaced_row(self, store: ObservationStore) -> None:
+        reach = child_access(Connection('10.0.0.1', 443), Row.OTHER_CONNECTION, '/usr/bin/curl')
+        [row] = _table(store, (observed_test(T, children=(child(None, accesses=(reach,)),)),))
+        assert (row.gap, row.site) == (ToolGap.UNPLACED_ACCESS, None)
+        assert row.tests == {TestRef(MODULE, T)}
+        assert any('10.0.0.1' in detail for detail in row.details)
+
+    @pytest.mark.parametrize(
+        'reach',
+        [
+            child_access(Connection('10.0.0.1', 443), Row.OTHER_CONNECTION, '/usr/bin/curl'),
+            child_read('/srv/data', Row.UNLISTED_OUTSIDE_PATH),
+        ],
+        ids=['connection-at-a-sited-child', 'path-read'],
+    )
+    def test_a_child_s_defect_access_table_1_places_is_no_gap(self, store: ObservationStore, reach: object) -> None:
+        site = SPAWNER if isinstance(reach.access, Connection) else None  # type: ignore[attr-defined]
+        assert _table(store, (observed_test(T, children=(child(site, accesses=(reach,)),)),)) == ()
 
     def test_an_access_with_no_row_is_an_unclassified_row(self, store: ObservationStore) -> None:
         [row] = _table(store, (observed_test(T, accesses=(path_access('/srv/data', None, SPAWNER),)),))

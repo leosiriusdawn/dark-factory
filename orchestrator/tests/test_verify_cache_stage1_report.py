@@ -16,6 +16,7 @@ import yaml
 from _fake_task_server import FakeTaskServer
 from _git_checkouts import main_checkout_with_lane
 from _stage1_report_fixtures import (
+    HEAD,
     STARTED,
     Flags,
     PassSpec,
@@ -57,12 +58,12 @@ from orchestrator.verify_cache.registry import Registry, registry_db_path
 from orchestrator.verify_cache.stage1.home_switch import HOME_SWITCH_GUARD
 from orchestrator.verify_cache.stage1_report import (
     EXIT_COULD_NOT_READ,
-    FILING_CAP,
     NO_PRODUCER_TEXT,
     ReportInputs,
     report_record_path,
     run_report,
 )
+from orchestrator.verify_cache.stage1_report_limits import FILING_CAP
 from orchestrator.verify_evidence import UnitTier
 
 pytestmark = pytest.mark.medium
@@ -181,6 +182,27 @@ class TestStates:
             assert any('no observed pass is usable' in line for line in section)
             assert any('did not complete' in line for line in section)
             assert not any(NO_PRODUCER_TEXT in line for line in section)
+
+    async def test_each_measured_section_names_the_passes_it_read(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        newest_head = 'b' * 40
+        observed_pass(layout.store, PassSpec(observations={MODULE: (observed_test(T),)}))
+        observed_pass(
+            layout.store,
+            PassSpec(
+                started_at=STARTED + timedelta(hours=1), head=newest_head,
+                observations={MODULE: (observed_test(T),)}, incomplete=frozenset({MODULE}),
+            ),
+        )
+        _, lines = await _report(layout, server_url, capsys)
+        for heading in ('Table 1', 'Table 2'):
+            [provenance] = [line for line in _section(lines, heading) if 'observed pass started' in line]
+            assert HEAD in provenance and newest_head not in provenance, provenance
+        [every] = [line for line in _section(lines, 'Table 3') if 'observed pass' in line]
+        assert 'the 2 observed passes' in every and every.index(HEAD) < every.index(newest_head), every
+        [newest] = [line for line in _section(lines, 'Failed unobserved too')[1:] if 'observed pass started' in line]
+        assert newest_head in newest and HEAD not in newest, newest
 
     async def test_a_malformed_pass_record_exits_1_names_it_and_files_nothing(
         self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
@@ -527,7 +549,7 @@ class TestRunRecord:
         assert record['read']['tables_pass'] == str(usable)
         table_1 = record['sections']['table_1']
         assert table_1 == {'state': 'measured', 'rows': 1, 'tests': 1, 'seconds': 2.0}
-        assert record['sections']['table_4']['state'] == NO_PRODUCER_TEXT
+        assert record['sections']['table_4']['state'] == 'no_producer'
         filing = record['filing']
         assert filing['attempted'] is True
         assert filing['server_answered'] is True
@@ -537,6 +559,17 @@ class TestRunRecord:
         f1_record = Path(record['filing_run_record'])
         assert f1_record == run_record_path(layout.checkout, Instrument.REPORT)
         assert json.loads(f1_record.read_text())['last_filing_at'] is not None
+
+    async def test_a_section_s_seconds_count_each_test_once_however_many_sites_it_reaches(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        reads = (
+            path_access('/srv/one', Row.UNLISTED_OUTSIDE_PATH, THING_READ),
+            path_access('/srv/two', Row.UNLISTED_OUTSIDE_PATH, OTHER_READ),
+        )
+        observed_pass(layout.store, PassSpec(observations={MODULE: (observed_test(T, seconds=2.0, accesses=reads),)}))
+        await _report(layout, server_url, capsys)
+        assert _last_run(layout)['sections']['table_1'] == {'state': 'measured', 'rows': 2, 'tests': 1, 'seconds': 2.0}
 
 
 def _data_files(checkout: Path) -> dict[Path, tuple[int, int]]:

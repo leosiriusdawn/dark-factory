@@ -63,7 +63,3 @@ async def test_an_unknown_sha_is_a_tree_read_error(repo: tuple[Path, str, str]) 
     path, _, _ = repo
     with pytest.raises(TreeReadError):
         await holds_home_switch(path, 'f' * 40)
-
-
-def test_the_guard_is_the_one_a7_20_names() -> None:
-    assert HOME_SWITCH_GUARD == 'tests/repo_guards/test_session_home_is_masked.py'

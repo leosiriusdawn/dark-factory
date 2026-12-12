@@ -139,10 +139,11 @@ class _Paths:
         return path.name or _UNKNOWN_PROGRAM
 
     def read_path(self, path: PurePosixPath) -> str:
-        if path.is_relative_to(self.tree) and path != self.tree:
-            return str(path.relative_to(self.tree))
-        if path.is_relative_to(self.main_checkout) and path != self.main_checkout:
-            return str(path.relative_to(self.main_checkout))
+        """A read path repo-relative inside the tree or the main checkout (either root itself is '.'),
+        '~/...' elsewhere under home, absolute otherwise: the same on every host and lane."""
+        for root in (self.tree, self.main_checkout):
+            if path.is_relative_to(root):
+                return str(path.relative_to(root))
         if path.is_relative_to(self.home):
             return str(PurePosixPath('~') / path.relative_to(self.home))
         return str(path)

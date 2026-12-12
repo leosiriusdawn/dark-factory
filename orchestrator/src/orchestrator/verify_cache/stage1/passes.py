@@ -84,7 +84,7 @@ def read_store(store: ObservationStore | StoreMissing) -> StoreRead:
             return NoProducer()
         tables_pass = _newest_usable(observed)
         modules = () if tables_pass is None else _module_observations(tables_pass)
-        flagged_seconds = _flagged_seconds(observed)
+        flagged_seconds = _flagged_seconds(observed, tables_pass, modules)
     except (MalformedPassRecord, ObservationFileError) as exc:
         return ReadFailure((str(exc),))
     except OSError as exc:
@@ -101,24 +101,42 @@ def _newest_usable(observed: tuple[StoredPass, ...]) -> StoredPass | None:
 def _module_observations(stored: StoredPass) -> tuple[ModuleObservations, ...]:
     observation = stored.record.observation
     assert observation is not None
-    return tuple(
-        ModuleObservations(module, read_observation_dir(observation_dir(stored.directory, PassRun.FIRST, module)))
-        for module in sorted(observation.left_observations)
-    )
+    return tuple(_first_run(stored, module) for module in sorted(observation.left_observations))
 
 
-def _flagged_seconds(observed: tuple[StoredPass, ...]) -> Mapping[TestRef, float]:
-    """Each flagged test's seconds in the newest pass that flagged it and observed it, reading only its module."""
+def _flagged_seconds(
+    observed: tuple[StoredPass, ...], tables_pass: StoredPass | None, tables_modules: tuple[ModuleObservations, ...],
+) -> Mapping[TestRef, float]:
+    """Each flagged test's seconds in the newest pass that flagged it and observed it.
+
+    Passes are read newest first, only the modules of tests still without their seconds, the tables'
+    pass's modules as already read, and reading stops once every flagged test has its seconds.
+    """
+    unfound = {ref for stored in observed for ref in _flagged_in(stored)}
     found: dict[TestRef, float] = {}
-    for stored in observed:
+    already_read = {module.module: module for module in tables_modules}
+    for stored in reversed(observed):
+        if not unfound:
+            break
+        wanted = _flagged_in(stored) & unfound
         observation = stored.record.observation
         assert observation is not None
-        flagged = observation.failed_only_observed
-        for module in sorted({ref.module for ref in flagged} & observation.left_observations):
-            files = read_observation_dir(observation_dir(stored.directory, PassRun.FIRST, module))
-            seconds = seconds_by_test(ModuleObservations(module, files))
-            found.update({ref: seconds[ref] for ref in flagged if ref in seconds})
+        for module in sorted({ref.module for ref in wanted} & observation.left_observations):
+            reused = already_read.get(module) if stored is tables_pass else None
+            seconds = seconds_by_test(reused or _first_run(stored, module))
+            found.update({ref: seconds[ref] for ref in wanted if ref in seconds})
+        unfound -= found.keys()
     return MappingProxyType(found)
+
+
+def _flagged_in(stored: StoredPass) -> frozenset[TestRef]:
+    observation = stored.record.observation
+    assert observation is not None
+    return observation.failed_only_observed
+
+
+def _first_run(stored: StoredPass, module: str) -> ModuleObservations:
+    return ModuleObservations(module, read_observation_dir(observation_dir(stored.directory, PassRun.FIRST, module)))
 
 
 @dataclass(frozen=True)

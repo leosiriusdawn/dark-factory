@@ -10,7 +10,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 
-from df_access_classes import AccessClass
+from df_access_classes import Access, AccessClass, PathAccess
 from df_observation_file import (
     ChildObservation,
     ChildRoute,
@@ -141,8 +141,16 @@ def _child_gaps(child: ChildObservation) -> Iterator[_Gap]:
     for access in child.accesses:
         if access.row is None:
             yield _Gap(ToolGap.UNCLASSIFIED_ACCESS, child.site, f'{command}: {access.access!r}')
+        elif _is_unplaced_defect(access.access, access.row.access_class, child):
+            yield _Gap(ToolGap.UNPLACED_ACCESS, None, f'{command}: {access.access} ({access.row.name}) at no site')
     if child.unparsed:
         yield _Gap(ToolGap.UNPARSED_TRACE, child.site, f'{command}: {len(child.unparsed)} unparsed trace lines')
+
+
+def _is_unplaced_defect(access: Access, access_class: AccessClass, child: ChildObservation) -> bool:
+    """A child's defect access Table 1 cannot place: not a path read (sited by its program and path) and the
+    child started at no site."""
+    return access_class is AccessClass.DEFECT and not isinstance(access, PathAccess) and child.site is None
 
 
 def _trace_gap(child: ChildObservation) -> ToolGap | None:

@@ -36,6 +36,13 @@ class FlaggedTest:
     seconds: float
 
     @property
+    def window_text(self) -> str:
+        """The first and last day of its flagged passes as a clause, or '' once they were pruned."""
+        if self.first_day is None or self.last_day is None:
+            return ''
+        return f', from {self.first_day.isoformat()} to {self.last_day.isoformat()}'
+
+    @property
     def likely_flake(self) -> bool:
         """It also failed unobserved, so it is more likely a flake than a dependence on being unobserved."""
         return self.only_observed_passes > 0 and self.unobserved_too_passes > 0
@@ -71,16 +78,10 @@ class FlagsTableRow:
         parts = [
             f'{PytestNode(test.ref.module, test.ref.test)} failed only under observation in '
             f'{test.only_observed_passes} observed passes and unobserved too in {test.unobserved_too_passes}'
-            f'{_days(test)}'
+            f'{test.window_text}'
             for test in self.tests
         ]
         return 'The test fails when observed and passes when re-run unobserved: ' + '; '.join(parts)
-
-
-def _days(test: FlaggedTest) -> str:
-    if test.first_day is None or test.last_day is None:
-        return ''
-    return f', from {test.first_day.isoformat()} to {test.last_day.isoformat()}'
 
 
 def flags_table(read: ReadPasses, tree: Path) -> tuple[FlagsTableRow, ...]:

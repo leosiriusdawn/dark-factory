@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
+from types import MappingProxyType
 
 from shared.finding_area import load_area_map
 from shared.safe_io import atomic_write_text
@@ -32,6 +33,7 @@ from orchestrator.verify_cache.defect_filing import (
 )
 from orchestrator.verify_cache.observation_store import (
     ObservationStore,
+    StoredPass,
     StoreMissing,
     TestRef,
     Usable,
@@ -58,11 +60,11 @@ from orchestrator.verify_cache.stage1.passes import (
     ReadPasses,
     StoreRead,
     read_store,
+    seconds_by_test,
 )
+from orchestrator.verify_cache.stage1_report_limits import FILING_CAP
 from orchestrator.verify_cache.tree_objects import TreeReadError
 
-FILING_CAP = 10
-FILE_EVERY_HOURS_DEFAULT = 24.0
 EXIT_COULD_NOT_READ = 1
 NO_PRODUCER_TEXT = 'no producer has written here'
 REPORT_RECORD_FORMAT = 1
@@ -75,10 +77,20 @@ def report_record_path(main_checkout: Path) -> Path:
 
 
 class SectionState(StrEnum):
-    NO_PRODUCER = NO_PRODUCER_TEXT
-    NO_USABLE_PASS = 'no observed pass is usable'
+    """A section's state as the run record holds it; STATE_TEXT is how the report prints it."""
+
+    NO_PRODUCER = 'no_producer'
+    NO_USABLE_PASS = 'no_usable_pass'
     MEASURED = 'measured'
-    COULD_NOT_READ = 'could not read what the passes wrote'
+    COULD_NOT_READ = 'could_not_read'
+
+
+STATE_TEXT: Mapping[SectionState, str] = MappingProxyType({
+    SectionState.NO_PRODUCER: NO_PRODUCER_TEXT,
+    SectionState.NO_USABLE_PASS: 'no observed pass is usable',
+    SectionState.MEASURED: 'measured',
+    SectionState.COULD_NOT_READ: 'could not read what the passes wrote',
+})
 
 
 @dataclass(frozen=True)
@@ -127,7 +139,7 @@ async def run_report(inputs: ReportInputs) -> int:
     """Read the store, build the tables, file tables 1 and 3, print, and write the run record (I19)."""
     read = await asyncio.to_thread(read_store, inputs.store)
     if isinstance(read, ReadFailure):
-        report = Report(read, Tables(), FilingNotAttempted(SectionState.COULD_NOT_READ.value))
+        report = Report(read, Tables(), FilingNotAttempted(STATE_TEXT[SectionState.COULD_NOT_READ]))
     else:
         tables = await asyncio.to_thread(_tables, read, inputs)
         home_hold = await _home_hold(read, tables, inputs.tree)
@@ -203,16 +215,18 @@ def render(report: Report) -> Iterator[str]:
     """The report's lines, section by section; each becomes one lane-inert comment."""
     read = report.read
     if isinstance(read, ReadFailure):
-        yield f'{SectionState.COULD_NOT_READ.value}:'
+        yield f'{STATE_TEXT[SectionState.COULD_NOT_READ]}:'
         yield from (f'  {reason}' for reason in read.reasons)
         return
-    yield from _section('Table 1: depends on what it should not', _tables_state(read), read)
+    yield from _section('Table 1: depends on what it should not', _tables_state(read), read, _from_tables_pass)
     yield from (_defects_line(row) for row in report.tables.defects)
-    yield from _section('Table 2: where the observer could not see', _tables_state(read), read)
+    yield from _section('Table 2: where the observer could not see', _tables_state(read), read, _from_tables_pass)
     yield from (_gaps_line(row) for row in report.tables.gaps)
-    yield from _section('Table 3: fails only under observation', _flags_state(read), read)
+    yield from _section('Table 3: fails only under observation', _flags_state(read), read, _from_every_pass)
     yield from (_flags_line(row) for row in report.tables.flags)
-    yield from _section('Failed unobserved too, in the newest observed pass (not filed)', _flags_state(read), read)
+    yield from _section(
+        'Failed unobserved too, in the newest observed pass (not filed)', _flags_state(read), read, _from_newest_pass,
+    )
     yield from (f'  {ref.module}: {ref.test}' for ref in report.tables.unobserved_too)
     yield 'Table 4: On the widest key'
     yield f'  {NO_PRODUCER_TEXT}'
@@ -229,20 +243,44 @@ def _flags_state(read: NoProducer | ReadPasses) -> SectionState:
     return SectionState.NO_PRODUCER if isinstance(read, NoProducer) else SectionState.MEASURED
 
 
-def _section(heading: str, state: SectionState, read: NoProducer | ReadPasses) -> Iterator[str]:
+def _section(
+    heading: str, state: SectionState, read: NoProducer | ReadPasses, provenance: Callable[[ReadPasses], str],
+) -> Iterator[str]:
+    """A section's heading and its state; a measured section names the passes it read, by *provenance*."""
     yield heading
     match state:
         case SectionState.NO_PRODUCER:
-            yield f'  {NO_PRODUCER_TEXT}'
+            yield f'  {STATE_TEXT[SectionState.NO_PRODUCER]}'
         case SectionState.NO_USABLE_PASS:
-            yield f'  {SectionState.NO_USABLE_PASS.value}; the newest observed pass:'
+            yield f'  {STATE_TEXT[SectionState.NO_USABLE_PASS]}; the newest observed pass:'
             assert isinstance(read, ReadPasses)
             yield from (f'    {reason}' for reason in read.newest_unusable)
-        case SectionState.MEASURED if isinstance(read, ReadPasses) and read.tables_pass is not None:
-            record = read.tables_pass.record
-            yield f'  from the observed pass started {record.started_at.astimezone(UTC).isoformat()} at {record.head}'
-        case _:
+        case SectionState.MEASURED:
+            assert isinstance(read, ReadPasses)
+            yield f'  from {provenance(read)}'
+        case SectionState.COULD_NOT_READ:
             pass
+
+
+def _from_tables_pass(read: ReadPasses) -> str:
+    assert read.tables_pass is not None, 'tables 1 and 2 are measured only from a usable pass'
+    return _pass_text(read.tables_pass)
+
+
+def _from_every_pass(read: ReadPasses) -> str:
+    first, last = read.observed[0], read.observed[-1]
+    if first is last:
+        return _pass_text(first)
+    return f'the {len(read.observed)} observed passes, {_pass_text(first)} to {_pass_text(last)}'
+
+
+def _from_newest_pass(read: ReadPasses) -> str:
+    return _pass_text(read.observed[-1])
+
+
+def _pass_text(stored: StoredPass) -> str:
+    record = stored.record
+    return f'the observed pass started {record.started_at.astimezone(UTC).isoformat()} at {record.head}'
 
 
 def _counted(tests: int, seconds: float) -> str:
@@ -265,16 +303,12 @@ def _flags_line(row: FlagsTableRow) -> str:
     site = row.site.anchor if row.site is not None else row.tests[0].ref.test
     per_test = '; '.join(
         f'{test.ref.test} only observed {test.only_observed_passes}, unobserved too {test.unobserved_too_passes}'
-        f'{_days(test.first_day, test.last_day)}{", more likely a flake" if test.likely_flake else ""}'
+        f'{test.window_text}{", more likely a flake" if test.likely_flake else ""}'
         for test in row.tests
     )
     state = f'; held: {row.hold}' if row.hold else ''
     unfiled = f'; not filed: {row.unfileable_reason}' if row.unfileable_reason else ''
     return f'  {site}: {_counted(len(row.tests), row.seconds)}; {per_test}{state}{unfiled}'
-
-
-def _days(first: object, last: object) -> str:
-    return '' if first is None else f', the same days {first} to {last}'
 
 
 def _filing_lines(filing: FilingOutcome) -> Iterator[str]:
@@ -367,10 +401,11 @@ def _sections(report: Report) -> dict[str, SectionRecord]:
         failed = SectionRecord(SectionState.COULD_NOT_READ, 0, 0, 0.0)
         return dict.fromkeys(('table_1', 'table_2', 'table_3', 'failed_unobserved_too', 'table_4'), failed)
     flagged = [test for row in tables.flags for test in row.tests]
+    seconds = _tables_seconds(read)
     return {
-        'table_1': _counts(_tables_state(read), tables.defects, {test for row in tables.defects for test in row.tests}),
-        'table_2': _counts(_tables_state(read), tables.gaps, {test for row in tables.gaps for test in row.tests}),
-        'table_3': SectionRecord(_flags_state(read), len(tables.flags), len(flagged), sum(row.seconds for row in tables.flags)),
+        'table_1': _counts(_tables_state(read), tables.defects, seconds),
+        'table_2': _counts(_tables_state(read), tables.gaps, seconds),
+        'table_3': SectionRecord(_flags_state(read), len(tables.flags), len(flagged), sum(test.seconds for test in flagged)),
         'failed_unobserved_too': SectionRecord(
             _flags_state(read), len(tables.unobserved_too), len(tables.unobserved_too), 0.0,
         ),
@@ -378,10 +413,20 @@ def _sections(report: Report) -> dict[str, SectionRecord]:
     }
 
 
+def _tables_seconds(read: NoProducer | ReadPasses) -> dict[TestRef, float]:
+    if isinstance(read, NoProducer):
+        return {}
+    return {test: seconds for module in read.modules for test, seconds in seconds_by_test(module).items()}
+
+
 def _counts(
-    state: SectionState, rows: tuple[DefectsTableRow, ...] | tuple[GapsTableRow, ...], tests: set[TestRef],
+    state: SectionState,
+    rows: tuple[DefectsTableRow, ...] | tuple[GapsTableRow, ...],
+    seconds: Mapping[TestRef, float],
 ) -> SectionRecord:
-    return SectionRecord(state, len(rows), len(tests), sum(row.seconds for row in rows))
+    """A section's rows, its distinct tests and their seconds, each test counted once however many rows it reaches."""
+    tests = {test for row in rows for test in row.tests}
+    return SectionRecord(state, len(rows), len(tests), sum(seconds.get(test, 0.0) for test in tests))
 
 
 def _filing_json(filing: FilingOutcome) -> dict[str, object]:
