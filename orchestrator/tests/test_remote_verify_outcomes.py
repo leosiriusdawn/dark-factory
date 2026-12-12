@@ -6,19 +6,38 @@ Rows are read back only through orchestrator/src/orchestrator/verify_outcome_sto
 from __future__ import annotations
 
 import dataclasses
+import json
+import logging
+from collections.abc import Awaitable, Callable
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _gate_fixtures import gated_remote_runner
+from _task_verify_fixtures import task_verify_spec
+from shared.project_layout import verify_outcomes_db
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.leg_timings import JunitReportRef
-from orchestrator.verify import VerifyResult
-from orchestrator.verify_outcome_store import Outcome
+from orchestrator.merge_verify_facts import RunnerReason
+from orchestrator.verify import VerifyResult, unconsumed_replay_result
+from orchestrator.verify_outcome_store import (
+    NodeExecution,
+    Outcome,
+    RunIdentity,
+    Stage,
+    node_totals,
+    non_passing,
+    run_identity,
+)
 from orchestrator.verify_runner import (
     MergeVerifySpec,
+    RemoteRunner,
+    RunnerUnavailable,
     UnscopedTypecheckSpec,
+    result_to_json,
     run_merge_verify_on_worktree,
 )
 
@@ -76,3 +95,143 @@ async def test_a_runners_merge_verify_ships_its_legs_outcomes(tmp_path: Path) ->
     assert [(e.node_id, e.outcome, e.exc_type, e.message) for e in leg.non_passing] == [
         (f'{_MERGE_TEST_FILE}::test_fails', Outcome.FAIL, 'AssertionError', 'AssertionError: one is not two'),
     ]
+
+
+_TIP = 'a' * 40
+_BASE = 'b' * 40
+_MERGE_SHA = 'c' * 40
+_FILE = 'mod/test_x.py'
+_PASS = NodeExecution(f'{_FILE}::test_passes', Outcome.PASS, 0.25)
+_FAIL = NodeExecution(f'{_FILE}::test_fails', Outcome.FAIL, 0.5, 'AssertionError', 'AssertionError: one is not two')
+_SETUP_ERROR = NodeExecution(
+    f'{_FILE}::test_setup_errors', Outcome.ERROR, 0.125, 'RuntimeError', 'RuntimeError: setup broke',
+)
+_REMOTE_LEG = LegOutcomes.of('mod', None, [_PASS, _FAIL, _SETUP_ERROR])
+
+
+def _answering(verdict: VerifyResult) -> Callable[..., Awaitable[tuple[int, str, str]]]:
+    """A transport whose git calls succeed and whose verify ssh answers *verdict*."""
+    wire = result_to_json(verdict)
+
+    async def run(argv: list[str], *, cwd: object = None) -> tuple[int, str, str]:
+        return (0, '', '') if argv[0] == 'git' else (0, wire, '')
+
+    return run
+
+
+def _laptop(verdict: VerifyResult, *, outcomes_db: Path | None) -> RemoteRunner:
+    return gated_remote_runner('laptop', 'laptop.local', 'origin', '/repo', outcomes_db=outcomes_db, run=_answering(verdict))
+
+
+def _window() -> tuple[date, date]:
+    today = datetime.now(UTC).date()
+    return today - timedelta(days=1), today + timedelta(days=1)
+
+
+def _recorded_non_passing(db: Path) -> list[tuple[str, str, Outcome, str | None, str | None]]:
+    now = datetime.now(UTC)
+    rows = non_passing(db, since=now - timedelta(hours=1), until=now + timedelta(hours=1))
+    assert rows is not None
+    return sorted((r.run_key, r.node_id, r.outcome, r.exc_type, r.message) for r in rows)
+
+
+class TestRemoteRunnerRecordsItsVerdictsOutcomes:
+    @pytest.mark.asyncio
+    async def test_a_task_verify_records_under_the_runners_own_name(self, tmp_path: Path) -> None:
+        db = verify_outcomes_db(tmp_path)
+        spec = task_verify_spec(_TIP, 'pytest')
+        runner = _laptop(_green(passed=False, leg_outcomes=(_REMOTE_LEG,)), outcomes_db=db)
+
+        result = await runner.run_task_verify(
+            spec, task_id=spec.task_id, archive_root=tmp_path / 'logs', base_sha=_BASE, dispatch_reason='remote',
+        )
+
+        assert result.run_key is not None
+        assert result.leg_outcomes is None
+        assert run_identity(db, result.run_key) == RunIdentity(
+            result.run_key, Stage.TASK, 'laptop', spec.task_id, spec.attempt_id, spec.tip_sha, _BASE, None,
+            dispatch_reason='remote',
+        )
+        since, until = _window()
+        totals = node_totals(db, _PASS.node_id, since=since, until=until)
+        assert totals is not None
+        assert [(t.stage, t.runner, t.leg, t.executions) for t in totals] == [(Stage.TASK, 'laptop', 'mod', 1)]
+        assert _recorded_non_passing(db) == sorted([
+            (result.run_key, _FAIL.node_id, Outcome.FAIL, 'AssertionError', 'AssertionError: one is not two'),
+            (result.run_key, _SETUP_ERROR.node_id, Outcome.ERROR, 'RuntimeError', 'RuntimeError: setup broke'),
+        ])
+
+    @pytest.mark.asyncio
+    async def test_a_merge_verify_records_its_chain_and_reason(self, tmp_path: Path) -> None:
+        db = verify_outcomes_db(tmp_path)
+        runner = _laptop(_green(leg_outcomes=(LegOutcomes.of('mod', None, [_PASS]),)), outcomes_db=db)
+
+        result = await runner.run_merge_verify(
+            _MERGE_SHA, _merge_spec(), task_id='6667', archive_root=tmp_path / 'logs',
+            chain_task_ids=('7', '8'), dispatch_reason=RunnerReason.PREFER_REMOTE_FREE,
+        )
+
+        assert result.run_key is not None
+        assert result.leg_outcomes is None
+        assert run_identity(db, result.run_key) == RunIdentity(
+            result.run_key, Stage.MERGE, 'laptop', '6667', 1, _MERGE_SHA, None, ('7', '8'),
+            dispatch_reason='prefer_remote_free',
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_verify_without_an_archive_records_nothing(self, tmp_path: Path) -> None:
+        db = verify_outcomes_db(tmp_path)
+        spec = task_verify_spec(_TIP, 'pytest')
+        runner = _laptop(_green(leg_outcomes=(_REMOTE_LEG,)), outcomes_db=db)
+
+        result = await runner.run_task_verify(spec, task_id=spec.task_id, archive_root=None, dispatch_reason='remote')
+
+        assert (result.run_key, result.leg_outcomes) == (None, None)
+        assert not db.exists()
+
+    @pytest.mark.asyncio
+    async def test_a_runner_built_without_a_store_records_nothing(self, tmp_path: Path) -> None:
+        db = verify_outcomes_db(tmp_path)
+        runner = _laptop(_green(leg_outcomes=(_REMOTE_LEG,)), outcomes_db=None)
+
+        result = await runner.run_merge_verify(
+            _MERGE_SHA, _merge_spec(), task_id='6667', archive_root=tmp_path / 'logs',
+        )
+
+        assert (result.run_key, result.leg_outcomes) == (None, None)
+        assert not db.exists()
+
+    @pytest.mark.asyncio
+    async def test_a_host_that_ships_no_outcomes_returns_its_verdict_and_warns_once(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        db = verify_outcomes_db(tmp_path)
+        verdict = _green()
+        runner = _laptop(verdict, outcomes_db=db)
+
+        with caplog.at_level(logging.WARNING):
+            result = await runner.run_merge_verify(
+                _MERGE_SHA, _merge_spec(), task_id='6667', archive_root=tmp_path / 'logs',
+            )
+
+        assert result == verdict
+        assert result.run_key is not None
+        assert run_identity(db, result.run_key) is None
+        assert len([r for r in caplog.records if r.levelno == logging.WARNING and result.run_key in r.getMessage()]) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_no_verdict_still_records_and_its_record_names_the_run(self, tmp_path: Path) -> None:
+        db = verify_outcomes_db(tmp_path)
+        no_verdict = unconsumed_replay_result(_green(leg_outcomes=(_REMOTE_LEG,)), 'consumption unrecorded')
+        runner = _laptop(no_verdict, outcomes_db=db)
+
+        with pytest.raises(RunnerUnavailable) as excinfo:
+            await runner.run_merge_verify(
+                _MERGE_SHA, _merge_spec(), task_id='6667', archive_root=tmp_path / 'logs',
+            )
+
+        assert excinfo.value.kind == 'no_verdict'
+        (record_path,) = (tmp_path / 'logs' / '6667').glob('attempt-1.remote-laptop.no-verdict-*.json')
+        run_key = json.loads(record_path.read_text(encoding='utf-8'))['run_key']
+        assert run_identity(db, run_key) is not None
+        assert {row[0] for row in _recorded_non_passing(db)} == {run_key}
