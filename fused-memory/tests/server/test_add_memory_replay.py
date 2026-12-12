@@ -188,6 +188,22 @@ class TestSingleFlight:
         assert retry['memory_ids'] == ['m-1']
 
     @pytest.mark.asyncio
+    async def test_giving_up_on_wait_idle_does_not_abort_the_write(self, journal):
+        replay = patient_replay(journal)
+        write = FakeWrite(gated=True)
+
+        caller = asyncio.create_task(replay.run(a_key(), write))
+        await write.entered.wait()
+        waiter = asyncio.create_task(replay.wait_idle())
+        await asyncio.sleep(0)
+        waiter.cancel()
+        write.gate.set()
+        ack = await caller
+
+        assert waiter.cancelled()
+        assert ack == LANDED_ACK
+
+    @pytest.mark.asyncio
     async def test_a_call_joining_a_rejected_write_shares_the_rejection_unmarked(self, journal):
         replay = patient_replay(journal)
         write = FakeWrite(REJECTION, reached_a_store=False, gated=True)

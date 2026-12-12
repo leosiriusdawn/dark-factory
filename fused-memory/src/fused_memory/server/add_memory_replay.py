@@ -216,8 +216,12 @@ class AddMemoryReplay:
         return copy.deepcopy(ack)
 
     async def wait_idle(self) -> None:
-        """Wait until every write in flight now has finished, however it ended."""
-        await asyncio.gather(*self._in_flight.values(), return_exceptions=True)
+        """Wait until every write in flight now has finished, however it ended.
+
+        A waiter that gives up leaves the writes running, as every caller of run() does.
+        """
+        if self._in_flight:
+            await asyncio.wait(list(self._in_flight.values()))
 
     def _launch(self, key: str, write: AddMemoryWrite) -> asyncio.Task[_FlightOutcome]:
         flight = asyncio.create_task(self._fly(key, write))
