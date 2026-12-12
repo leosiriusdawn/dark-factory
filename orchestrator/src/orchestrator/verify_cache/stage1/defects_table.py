@@ -141,6 +141,8 @@ class _Paths:
     def read_path(self, path: PurePosixPath) -> str:
         if path.is_relative_to(self.tree) and path != self.tree:
             return str(path.relative_to(self.tree))
+        if path.is_relative_to(self.main_checkout) and path != self.main_checkout:
+            return str(path.relative_to(self.main_checkout))
         if path.is_relative_to(self.home):
             return str(PurePosixPath('~') / path.relative_to(self.home))
         return str(path)

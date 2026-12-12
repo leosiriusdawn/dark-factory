@@ -190,14 +190,15 @@ class TestTreeUnderHome:
             ('/usr/bin/cat', '{tree}/data/state.json', ChildReadSite('cat', 'data/state.json')),
             ('{tree}/scripts/run.sh', '{tree}/data/state.json', ChildReadSite('scripts/run.sh', 'data/state.json')),
             ('/usr/bin/cat', '{home}/.gitconfig', ChildReadSite('cat', '~/.gitconfig')),
+            ('/usr/bin/git', '{main}/.git/objects/ab/cdef', ChildReadSite('git', '.git/objects/ab/cdef')),
         ],
-        ids=['read-in-tree', 'program-and-read-in-tree', 'read-in-home'],
+        ids=['read-in-tree', 'program-and-read-in-tree', 'read-in-home', 'read-in-main-checkout'],
     )
-    def test_a_child_read_inside_the_tree_is_repo_relative(
+    def test_a_child_read_inside_the_repository_is_repo_relative(
         self, store: ObservationStore, nested_tree: Path, main_checkout: Path, home: Path,
         program: str, path: str, expected: ChildReadSite,
     ) -> None:
-        filled = {'home': home, 'tree': nested_tree}
+        filled = {'home': home, 'tree': nested_tree, 'main': main_checkout}
         read = child_read(path.format(**filled), Row.UNLISTED_OUTSIDE_PATH, program.format(**filled))
         records = (observed_test(T, children=(child(THING_READ, accesses=(read,)),)),)
         [row] = _table(store, nested_tree, home, records, main_checkout=main_checkout)
