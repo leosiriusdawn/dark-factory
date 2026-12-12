@@ -18,7 +18,14 @@ from _stage1_report_fixtures import (
     write_observations,
 )
 from df_access_classes import Connection, Row
-from df_observation_file import ChildRoute, ChildTrace, FunctionId, Record, UnplacedAccess
+from df_observation_file import (
+    ChildAccess,
+    ChildRoute,
+    ChildTrace,
+    FunctionId,
+    Record,
+    UnplacedAccess,
+)
 
 from orchestrator.verify_cache.observation_store import (
     ObservationStore,
@@ -115,8 +122,8 @@ class TestGapKinds:
         ],
         ids=['connection-at-a-sited-child', 'path-read'],
     )
-    def test_a_child_s_defect_access_table_1_places_is_no_gap(self, store: ObservationStore, reach: object) -> None:
-        site = SPAWNER if isinstance(reach.access, Connection) else None  # type: ignore[attr-defined]
+    def test_a_child_s_defect_access_table_1_places_is_no_gap(self, store: ObservationStore, reach: ChildAccess) -> None:
+        site = SPAWNER if isinstance(reach.access, Connection) else None
         assert _table(store, (observed_test(T, children=(child(site, accesses=(reach,)),)),)) == ()
 
     def test_an_access_with_no_row_is_an_unclassified_row(self, store: ObservationStore) -> None:

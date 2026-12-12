@@ -561,7 +561,7 @@
       ],
       [
         "--file-every-hours FLOAT RANGE",
-        "At most ten defect tasks are filed per this many hours; the report's own window (24) when omitted.  [x>0]"
+        "At most 10 defect tasks are filed per this many hours; the report's own window (24) when omitted.  [x>0]"
       ],
       [
         "--help",
