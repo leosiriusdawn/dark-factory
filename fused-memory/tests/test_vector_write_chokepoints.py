@@ -141,14 +141,18 @@ class TestConformance:
         assert issuers == {'_write_vectors'}
 
     def test_the_reembed_write_statements_are_issued_only_by_write_graph_vectors(self):
-        issuers = {
-            (path.name, function.name)
-            for path in sorted(REEMBED_PACKAGE.glob('*.py'))
-            for function in ast.walk(ast.parse(path.read_text()))
-            if isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef)
-            for node in ast.walk(function)
-            if isinstance(node, ast.Attribute) and node.attr == 'write'
-        }
+        """A ``GraphVectorProperty.write`` is a statement, read and never called; a called ``.write`` is another method."""
+        issuers = set()
+        for path in sorted(REEMBED_PACKAGE.glob('*.py')):
+            tree = ast.parse(path.read_text())
+            called = {id(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
+            issuers.update(
+                (path.name, function.name)
+                for function in ast.walk(tree)
+                if isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef)
+                for node in ast.walk(function)
+                if isinstance(node, ast.Attribute) and node.attr == 'write' and id(node) not in called
+            )
 
         assert issuers == {('graph_writes.py', 'write_graph_vectors')}
 

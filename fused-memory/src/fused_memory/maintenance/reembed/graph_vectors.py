@@ -25,9 +25,12 @@ DEFAULT_PAGING = GraphPaging()
 
 @dataclass(frozen=True)
 class GraphVectorProperty:
-    """One vector property: the population carrying it, its row variable, and its text and vector expressions.
+    """One vector property: the population carrying it, its row variable, its text and vector expressions,
+    and the batched in-place SET that writes it.
 
-    ``match`` must yield one row per binding of ``row`` (see ``PagedQuery``).
+    ``match`` must yield one row per binding of ``row`` (see ``PagedQuery``). ``write`` takes
+    ``$rows`` of ``{uuid, v}`` and returns how many records it matched; it is a literal so
+    tests/test_vector_write_chokepoints.py sees it as a vector write site.
     """
 
     name: str
@@ -35,6 +38,7 @@ class GraphVectorProperty:
     row: str
     text_expr: str
     vector_expr: str
+    write: str
 
     def text_read(self) -> PagedQuery:
         return PagedQuery(self.match, self.row, (f'{self.row}.uuid', self.text_expr))
@@ -60,6 +64,10 @@ ENTITY_NAME = GraphVectorProperty(
     row='n',
     text_expr='n.name',
     vector_expr='n.name_embedding',
+    write=(
+        'UNWIND $rows AS row MATCH (n:Entity {uuid: row.uuid}) '
+        'SET n.name_embedding = vecf32(row.v) RETURN count(n)'
+    ),
 )
 
 RELATES_TO_FACT = GraphVectorProperty(
@@ -68,6 +76,10 @@ RELATES_TO_FACT = GraphVectorProperty(
     row='e',
     text_expr='e.fact',
     vector_expr='e.fact_embedding',
+    write=(
+        'UNWIND $rows AS row MATCH ()-[e:RELATES_TO {uuid: row.uuid}]->() '
+        'SET e.fact_embedding = vecf32(row.v) RETURN count(e)'
+    ),
 )
 
 GRAPH_VECTOR_PROPERTIES = (ENTITY_NAME, RELATES_TO_FACT)

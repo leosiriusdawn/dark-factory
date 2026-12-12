@@ -99,6 +99,13 @@ class BackupContainer:
     def family(self) -> ContainerFamily:
         return self.role.family
 
+    @property
+    def project(self) -> tuple[str, str]:
+        """A rooted curator's (project_id, project_root)."""
+        if self.project_id is None or self.project_root is None:
+            raise ValueError(f'{self.role} container {self.name!r} has no project and root')
+        return self.project_id, self.project_root
+
 
 @dataclass(frozen=True, slots=True)
 class BackupPoint:
@@ -296,6 +303,11 @@ class BackupStore:
 
     def close(self) -> None:
         self._conn.close()
+
+    def require_complete(self) -> None:
+        """Re-read the complete marker: the file must still be a finished restore point when it is restored from."""
+        if not _read_manifest(self._conn, self.path).complete:
+            raise BackupIncomplete(self.path, 'its complete marker is gone')
 
     def containers(self) -> list[BackupContainer]:
         rows = self._conn.execute(
