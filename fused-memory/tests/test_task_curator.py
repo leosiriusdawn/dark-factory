@@ -3472,6 +3472,7 @@ class TestBuildCorpus:
         }
         taskmaster.get_task = AsyncMock(return_value=anchor_task)
         taskmaster.get_tasks = AsyncMock(return_value={'tasks': []})
+        taskmaster.get_dependency_edges = AsyncMock(return_value={})
 
         curator = TaskCurator(config=config, taskmaster=taskmaster)
 
