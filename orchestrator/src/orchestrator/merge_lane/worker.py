@@ -73,6 +73,7 @@ from orchestrator.main_health_fix_owner import (
 )
 from orchestrator.main_probe_turns import MainProbeTurns
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_lane.batch_rule import Candidate, Caps, Kind, RulePlan, plan_members
 from orchestrator.merge_lane.batch_state import AloneReason, BatchState
 from orchestrator.merge_lane.chain_policy import (
     ChainPolicyState,
@@ -218,7 +219,8 @@ from orchestrator.merge_lane.reverify_gate_decision import (
     GateClearance,
     ReverifyDispatch,
 )
-from orchestrator.merge_lane.scan_lane import ScanProbe, ScanQueue, ScanRunner
+from orchestrator.merge_lane.rule_rates import RateWindow
+from orchestrator.merge_lane.scan_lane import EntryVerdict, ScanProbe, ScanQueue, ScanRunner
 from orchestrator.merge_lane.screen import Bounce, ScreenPort, ScreenSite, screen_or_proceed
 from orchestrator.merge_lane.shadow import (
     _maybe_schedule_shadow_compare,
@@ -5112,12 +5114,16 @@ class SpeculativeMergeWorker:
         # Alone, cleared, released and in scan, per request (task 11051,
         # plans/merge-pool-batches-prd.md 6.4); rebuilt from the events db in run().
         evidence_settings = MergeEvidenceConfig() if merge_evidence is None else merge_evidence
+        self._merge_evidence = evidence_settings
         self._batch_state = BatchState(
             store=event_store, escalations=self._escalation, settings=evidence_settings, now=clock.now,
         )
+        # The batch rule's rates, fitted to the events db's rows (task 11053).
+        self._rate_window = RateWindow(store=event_store, settings=evidence_settings)
         # The red batches' culprit scans (task 11052); None as scan_runner scans nothing.
         self._scan_queue = ScanQueue(
             batch_state=self._batch_state, runner=scan_runner, settings=evidence_settings,
+            rates=lambda: self._rate_window.rates,
             event_store=event_store, escalations=self._escalation, clock=clock,
             wake=lambda: self._resume_signal.set(),
             spawn_probe=self._spawn_scan_probe,
@@ -6530,7 +6536,7 @@ class SpeculativeMergeWorker:
                 note_tip_result=lambda reason, depth, out: self._note_tip_result(
                     reason, depth, out,
                 ),
-                note_verdict=lambda verdict: self._scan_queue.note_verdict(verdict),
+                note_verdict=self._note_verdict,
                 send_alone=lambda rid: self._batch_state.verify_alone(
                     [rid], red_set=None, reason=AloneReason.VERIFY_RAISED,
                     scanning=self._scan_queue.scanning,
@@ -7805,10 +7811,34 @@ class SpeculativeMergeWorker:
             return NO_DEEP_PLACEMENT
         snapshot = self.chain_snapshot()
         d, reason = choose_depth(self._chain_policy, 1 + len(snapshot), deep.depth_table)
+        rule_plan = self._shadow_rule_plan(item, snapshot)
         if d < 2:
-            return DeepPlacement(plan=None, depth_reason=reason)
+            return DeepPlacement(plan=None, depth_reason=reason, rule_plan=rule_plan)
         plan = self._reserve_chain(item, snapshot, d, verify_is_local=verify_is_local)
-        return DeepPlacement(plan=plan, depth_reason=reason)
+        return DeepPlacement(plan=plan, depth_reason=reason, rule_plan=rule_plan)
+
+    def _shadow_rule_plan(self, item: RealMergeItem, snapshot: tuple[MergeRequest, ...]) -> RulePlan | None:
+        """The batch rule's plan for this dispatch, recorded in shadow beside the depth table's (task 11053).
+
+        A waiting request counts as cleared when the batch state holds a cleared
+        tip for it; its branch is not read, because this placement is synchronous
+        (task 7824). A raise is logged and gives None: the shadow never steers a dispatch.
+        """
+        try:
+            self._rate_window.refresh()
+            rid = item.request.request_id
+            front = Candidate(rid, self._batch_state.kind(rid, item.merged_branch_tip))
+            waiting = [
+                Candidate(r.request_id, Kind.NEW if self._batch_state.cleared_at(r.request_id) is None else Kind.CLEARED)
+                for r in snapshot
+            ]
+            return plan_members(
+                front, waiting, self._rate_window.rates,
+                caps=Caps.of(self._merge_evidence), scanning=self._scan_queue.scanning,
+            )
+        except Exception:
+            logger.exception('merge lane: the batch rule\'s shadow plan for %s raised', item.request.task_id)
+            return None
 
     def _reserve_chain(
         self, item: RealMergeItem, snapshot: tuple[MergeRequest, ...], d: int,
@@ -9435,6 +9465,8 @@ class SpeculativeMergeWorker:
                 'scanning': self._scan_queue.scanning,
                 'scan_queue': self._scan_queue.snapshot(),
             },
+            # task 11053 additive key: the batch rule's fitted rates and their counts.
+            'rates': self._rate_window.rates.to_wire(),
             # task 5371 additive key: the restart drain's view — admission
             # halt state and every merge verify a restart would kill.
             'restart_drain': {
@@ -10298,6 +10330,7 @@ class SpeculativeMergeWorker:
         self._loops_finished.clear()
         self.seed_chain_policy()
         self._batch_state.rebuild(self._recovered_request_ids())
+        self._rate_window.refresh()
         self._scan_queue.start()
         # Spawn merger and verifier via _spawn_loop so the supervisor callbacks
         # are registered from the very first iteration.
@@ -13571,6 +13604,11 @@ class SpeculativeMergeWorker:
     def _resolve_convicted(self, req: MergeRequest, outcome: MergeOutcome) -> None:
         self._intake.remove_buffered([req.request_id])
         self._resolve_or_drop_abandoned(req, outcome)
+
+    def _note_verdict(self, verdict: EntryVerdict) -> bool:
+        """Route *verdict* through the scan queue at rates fitted to the rows written so far."""
+        self._rate_window.refresh()
+        return self._scan_queue.note_verdict(verdict)
 
     def _spawn_scan_probe(self, probe: ScanProbe) -> None:
         """The deferred main-health probe for a scanned batch's owner whose root failed."""

@@ -9,6 +9,7 @@ callables.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import errno
 from collections.abc import AsyncIterator, Callable, Mapping
 from pathlib import Path
@@ -24,6 +25,7 @@ from shared.merge_evidence import (
     CheckKind,
     Evidence,
     FailingChecks,
+    MergeEvidenceDecodeError,
     NoEvidence,
     ScanBlocker,
     VerdictFacts,
@@ -33,15 +35,26 @@ from orchestrator.config import GitConfig, OrchestratorConfig, load_config
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_evidence_config import MergeEvidenceConfig, ScanMode
-from orchestrator.merge_lane.batch_state import Alone, AloneReason, BatchState, Kind, MemberTip
-from orchestrator.merge_lane.culprit_scan import CheckStatus, ScanInput, ScanMember, TreeProblem
+from orchestrator.merge_lane.batch_rule import Kind, Rates
+from orchestrator.merge_lane.batch_state import Alone, AloneReason, BatchState, MemberTip
+from orchestrator.merge_lane.culprit_scan import (
+    CheckStatus,
+    MemberVerdict,
+    ScanInput,
+    ScanMember,
+    TreeProblem,
+)
 from orchestrator.merge_lane.ports import escalation_port
+from orchestrator.merge_lane.rule_rates import start_rates
 from orchestrator.merge_lane.scan_lane import (
+    AUTO_OFF_TASK_ID,
     ESCALATION_TASK_ID,
     CulpritScanRunner,
     EntryVerdict,
+    ScanEnd,
     ScanProbe,
     ScanQueue,
+    read_merge_scan,
 )
 from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember
 from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
@@ -135,6 +148,7 @@ class Scene:
         self.store = EventStore(tmp_path / 'events.db', 'run-a') if store is None else store
         self.escalations = RecordingEscalations()
         self.settings = MergeEvidenceConfig(**{'scan': 'on', **settings})
+        self.rates: Rates = start_rates(self.settings)
         self.state = BatchState(
             store=self.store, escalations=escalation_port(self.escalations), settings=self.settings,
             now=lambda: _NOW,
@@ -153,6 +167,7 @@ class Scene:
             batch_state=state,
             runner=runner,
             settings=self.settings,
+            rates=lambda: self.rates,
             event_store=self.store,
             escalations=escalation_port(self.escalations),
             clock=self.clock,
@@ -240,6 +255,100 @@ class TestScanning:
         scene.settings.scan = 'off'
 
         assert scene.queue.scanning is False
+
+    @pytest.mark.parametrize(('tree_cost', 'scanning'), [(0.4, True), (0.41, False)])
+    async def test_auto_scans_while_a_tree_costs_at_most_the_max(
+        self, make_scene: Callable[..., Scene], tree_cost: float, scanning: bool,
+    ) -> None:
+        scene = make_scene(scan='auto', scan_max_tree_cost=0.4)
+
+        scene.rates = dataclasses.replace(scene.rates, scan_tree_cost=tree_cost)
+
+        assert scene.queue.scanning is scanning
+
+    async def test_on_scans_whatever_a_tree_costs(self, make_scene: Callable[..., Scene]) -> None:
+        scene = make_scene(scan='on')
+
+        scene.rates = dataclasses.replace(scene.rates, scan_tree_cost=5.0)
+
+        assert scene.queue.scanning is True
+
+
+class ProbeRaisesEscalations(RecordingEscalations):
+    """An escalation queue whose open-L1 probe fails."""
+
+    def has_open_l1(self, task_id: str, *, category: str | None = None) -> bool:
+        raise OSError(errno.EIO, 'escalation store unreadable')
+
+
+class TestAutoOffByCost:
+
+    def _expensive(self, scene: Scene) -> None:
+        counts = dataclasses.replace(scene.rates.n, scan_tree_cost=25)
+        scene.rates = dataclasses.replace(scene.rates, scan_tree_cost=0.55, n=counts)
+
+    def _l1s(self, scene: Scene) -> list[Any]:
+        return [e for e in scene.escalations.filed if e.level == 1]
+
+    async def test_a_red_batch_takes_the_fallback_and_files_one_l1(self, make_scene: Callable[..., Scene]) -> None:
+        scene = make_scene(scan='auto', scan_max_tree_cost=0.4)
+        self._expensive(scene)
+
+        began = scene.queue.note_verdict(entry_verdict(observation_id='obs1'))
+
+        assert began is False
+        assert scene.state.open_scans() == ()
+        assert tuple(scene.where(rid) for rid in _OWN) == ('alone:unscannable',) * 4
+        [l1] = self._l1s(scene)
+        assert (l1.task_id, l1.category, l1.severity) == (AUTO_OFF_TASK_ID, 'infra_issue', 'blocking')
+        assert '0.55' in l1.summary
+        assert '0.4' in l1.summary
+        assert '25' in l1.summary
+        assert 'reload_config' in l1.suggested_action
+
+    async def test_an_open_l1_is_not_filed_again(self, make_scene: Callable[..., Scene]) -> None:
+        scene = make_scene(scan='auto')
+        self._expensive(scene)
+        scene.queue.note_verdict(entry_verdict(('A1', 'A2'), observation_id='obs1'))
+        scene.escalations.open_it()
+
+        scene.queue.note_verdict(entry_verdict(('B1', 'B2'), observation_id='obs2'))
+        assert len(self._l1s(scene)) == 1
+
+        scene.escalations.open_l1 = False
+        scene.queue.note_verdict(entry_verdict(('C1', 'C2'), observation_id='obs3'))
+        assert len(self._l1s(scene)) == 2
+
+    async def test_on_with_an_expensive_tree_files_nothing(self, make_scene: Callable[..., Scene]) -> None:
+        scene = make_scene({'tip': {T: FAIL}}, scan='on')
+        self._expensive(scene)
+
+        await scene.scanned(entry_verdict(observation_id='obs1'))
+
+        assert self._l1s(scene) == []
+
+    async def test_auto_with_no_runner_files_nothing(self, make_scene: Callable[..., Scene]) -> None:
+        scene = make_scene(scan='auto')
+        self._expensive(scene)
+        queue = scene.make_queue(scene.state, None)
+
+        queue.note_verdict(entry_verdict(observation_id='obs1'))
+
+        assert self._l1s(scene) == []
+        assert tuple(scene.where(rid) for rid in _OWN) == ('alone:unscannable',) * 4
+
+    async def test_a_probe_that_raises_still_settles_the_red_batch(self, make_scene: Callable[..., Scene]) -> None:
+        scene = make_scene(scan='auto')
+        self._expensive(scene)
+        await scene.queue.stop()
+        scene.escalations = ProbeRaisesEscalations()
+        scene.queue = scene.make_queue(scene.state, scene.runner)
+        scene.queue.start()
+
+        began = scene.queue.note_verdict(entry_verdict(observation_id='obs1'))
+
+        assert began is False
+        assert tuple(scene.where(rid) for rid in _OWN) == ('alone:unscannable',) * 4
 
 
 class TestWhatIsScanned:
@@ -433,6 +542,24 @@ class TestTheMergeScanRow:
         assert row['waited_secs'] == 0.0
         assert row['probe'] is False
         assert scene.wakes == 1
+
+    async def test_the_row_reads_back_as_the_scan_it_records(self, make_scene: Callable[..., Scene]) -> None:
+        scene = make_scene({'tip': {T: FAIL}, 'B2': {T: FAIL}})
+
+        await scene.scanned(entry_verdict())
+
+        [row] = scene.scan_rows()
+        record = read_merge_scan(row)
+        assert (record.observation_id, record.outcome, record.tree_secs) == ('obs1', ScanEnd.APPLIED, (1.0,) * 6)
+        assert record.verdict is not None
+        assert record.verdict.members['B2'] is MemberVerdict.CULPRIT
+
+    @pytest.mark.parametrize('secs', [float('nan'), float('inf'), -1.0, None, True])
+    async def test_a_tree_without_finite_seconds_is_refused_naming_its_field(self, secs: object) -> None:
+        row = {'observation_id': 'o', 'outcome': 'abandoned', 'verdict': None, 'trees': [{'secs': 1.0}, {'secs': secs}]}
+        with pytest.raises(MergeEvidenceDecodeError) as raised:
+            read_merge_scan(row)
+        assert raised.value.field == 'trees[1].secs'
 
 
 class TestTheQueue:

@@ -584,7 +584,7 @@ def _observe(root: Path, tree: tested_tree.TestedTree, facts: VerdictFacts) -> s
     store = EventStore(runs_db(root), run_id='culprit-scan-test')
     observation_id = write_merge_observation(
         store, task_id=tree.owner.task_id, request_id=tree.owner.request_id,
-        merge_commit=tree.verified_commit, tree=tree, facts=facts,
+        merge_commit=tree.verified_commit, tree=tree, facts=facts, rule_plan=None,
     )
     assert observation_id is not None
     return observation_id

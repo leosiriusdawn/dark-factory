@@ -37,10 +37,20 @@ from _merge_lane_fakes import (
     running_lane,
     stopped,
 )
-from _scan_scene import T, red_on, scan_on, scan_rows, scan_runner, scanning
+from _scan_scene import (
+    T,
+    observations,
+    red_on,
+    scan_on,
+    scan_rows,
+    scan_runner,
+    scanning,
+    seed_scanned_trees,
+)
 from shared.merge_evidence import Check, CheckKind
 
 from orchestrator.git_ops import GitOps
+from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane import MergeRequest
 from orchestrator.merge_lane.batch_state import BatchState
 from orchestrator.merge_lane.culprit_scan import (
@@ -52,6 +62,7 @@ from orchestrator.merge_lane.culprit_scan import (
     ScanVerdict,
 )
 from orchestrator.merge_lane.ports import escalation_port
+from orchestrator.merge_lane.scan_lane import AUTO_OFF_TASK_ID
 from orchestrator.merge_lane.types import MergeBlockCategory
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
@@ -412,3 +423,30 @@ class TestSnapshotEvidence:
             evidence = run.lane.snapshot()['evidence']
 
         assert (evidence['scanning'], evidence['scan_queue']) == (False, [])
+
+
+class TestAutoOffByTheTreeCost:
+    """Row 32: under scan: auto, scanned trees dearer than scan_max_tree_cost turn scanning off.
+
+    A red batch then takes the fallback unscanned, and one L1 asks for scan to be set on or off.
+    """
+
+    async def test_a_red_batch_takes_the_fallback_and_one_l1_is_filed(self, tmp_path: Path) -> None:
+        scene = deep_scene(tmp_path)
+        seed_scanned_trees(scene, trees=20, tree_secs=1000.0, verify_secs=1000.0)
+        reqs = await _requests(scene, *_BATCH)
+        escalations = RecordingEscalations(open_once_filed=True)
+        async with scanning(
+            scene, TreeKeyedVerifier(red_on(T, 'B2')), scan_runner(scene, 'B2'),
+            merge_evidence=MergeEvidenceConfig(scan='auto'), escalation_queue=escalations,
+        ) as run:
+            run.put(*reqs.values())
+            statuses = await _statuses(run, reqs)
+
+        assert statuses['B2'] == 'blocked'
+        [alone] = batch_rows(scene, 'alone')
+        assert (alone['reason'], alone['scanning']) == ('unscannable', False)
+        assert sorted(alone['request_ids']) == sorted(_ids(reqs, *_BATCH))
+        assert [row['observation_id'] for row in scan_rows(scene)] == ['earlier-red']
+        assert len([e for e in escalations.filed if e.task_id == AUTO_OFF_TASK_ID]) == 1
+        assert observations(scene, 'S')[0]['rule_plan']['scanning'] is False

@@ -933,15 +933,19 @@ class RecordingEscalations:
     injected ``escalation_queue`` -- ``make_id`` and ``submit`` -- plus the
     ``has_open_l1`` dedup probe the lane asks before filing. Every submitted
     ``Escalation`` lands in ``filed`` in order; ``open_it`` makes the next
-    probe report a prior open L1.
+    probe report a prior open L1. With *open_once_filed* the probe also
+    reports an L1 this queue has filed under the task id as still open.
     """
 
-    def __init__(self, *, open_l1: bool = False) -> None:
+    def __init__(self, *, open_l1: bool = False, open_once_filed: bool = False) -> None:
         self.open_l1 = open_l1
+        self.open_once_filed = open_once_filed
         self.filed: list[Any] = []
 
     def has_open_l1(self, task_id: str, *, category: str | None = None) -> bool:
-        return self.open_l1
+        return self.open_l1 or (
+            self.open_once_filed and any(e.task_id == task_id and e.level == 1 for e in self.filed)
+        )
 
     def make_id(self, task_id: str) -> str:
         return f'esc-{task_id}-{len(self.filed) + 1}'
