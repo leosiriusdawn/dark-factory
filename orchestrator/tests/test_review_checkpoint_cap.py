@@ -305,6 +305,21 @@ class TestReviewCheckpointInvocationRecord:
         assert save_kw['model_id'] == 'claude-opus-5'
         assert save_kw['model'] != save_kw['model_id']
 
+    async def test_resume_provenance_is_recorded(self, monkeypatch):
+        """The row names the attempt's resume flag, session and system-prompt
+        digest (task 3986)."""
+        save_kw, _ = await self._drive(
+            monkeypatch,
+            AgentResult(
+                success=True, output='', subtype='success',
+                structured_output=_REVIEW_PAYLOAD, session_id='rv-1',
+                resumed=False, sysprompt_sha='12' * 32,
+            ),
+        )
+        assert save_kw['resumed'] is False
+        assert save_kw['session_id'] == 'rv-1'
+        assert save_kw['sysprompt_sha'] == '12' * 32
+
     async def test_budget_cap_kill_is_recorded(self, monkeypatch):
         save_kw, invoke_kw = await self._drive(
             monkeypatch,
