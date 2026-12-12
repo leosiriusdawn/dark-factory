@@ -102,6 +102,7 @@ from orchestrator.flake_ledger import (
     FlakeSuppression,
     FlakeVerdict,
 )
+from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
 from orchestrator.main_tip_sweep_cadence import SweepSeedMode
 from orchestrator.narrow_gate_class import (
@@ -5829,6 +5830,8 @@ class VerifyResult:
     # None when the run was not eligible to record; off-wire because a runner records no rows.
     run_key: str | None = remote_gate.off_wire_field(default=None, compare=False)
     case_timings: tuple[LegCaseTimings, ...] | None = field(default=None, compare=False)
+    # Task 12335: set on a runner host, consumed and dropped by RemoteRunner (orchestrator/src/orchestrator/leg_outcomes.py).
+    leg_outcomes: tuple[LegOutcomes, ...] | None = field(default=None, compare=False)
     # Task 5411: the narrow merge gate this verdict ran, or None for every other verify.
     narrow_gate: MergeGateResolution | None = None
     # Task 10736: lane facts of a remote task verify (plans/task-verify-lanes-prd.md

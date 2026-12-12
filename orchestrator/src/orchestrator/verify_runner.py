@@ -78,6 +78,7 @@ from orchestrator.drift_conclusion import (
     divergence_escalation,
 )
 from orchestrator.event_store import EventType
+from orchestrator.leg_outcomes import leg_outcomes_from_wire
 from orchestrator.leg_timings import LegCaseTimings, case_timings_from_wire, case_timings_of
 from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts, RunnerReason
 from orchestrator.narrow_gate_plan import NarrowGateDecision
@@ -541,7 +542,7 @@ def result_from_dict(d: dict) -> VerifyResult:
     """Reconstruct a VerifyResult from a dict (as produced by result_to_dict).
 
     Generic ``VerifyResult(**d)`` for every field but the nested wire fields
-    ``flake_suppression``, ``cache_report`` and ``case_timings``, each rebuilt typed by
+    ``flake_suppression``, ``cache_report``, ``case_timings`` and ``leg_outcomes``, each rebuilt typed by
     its own ``*_from_wire``.  ``flake_suppression`` (task
     3789 ε) is a nested dataclass, so ``asdict``/JSON hands it back as a plain dict with
     ``verdict``/``call_site`` as strings and ``test_ids`` as a list — passing that
@@ -552,7 +553,7 @@ def result_from_dict(d: dict) -> VerifyResult:
     its optional nested ``global_verify_command`` — this file's established idiom for a
     newly-added optional field.
 
-    None of the three rebuilds raises: a malformed sub-payload degrades to
+    None of the four rebuilds raises: a malformed sub-payload degrades to
     ``None`` with a loud warning, because anything raising out of here becomes a
     ``RunnerUnavailable`` in
     ``orchestrator/src/orchestrator/verify_runner.py::RemoteRunner.run_merge_verify`` and
@@ -579,6 +580,9 @@ def result_from_dict(d: dict) -> VerifyResult:
         raw_timings = d.get('case_timings')
         if raw_timings is not None:
             d = {**d, 'case_timings': case_timings_from_wire(raw_timings)}
+        raw_outcomes = d.get('leg_outcomes')
+        if raw_outcomes is not None:
+            d = {**d, 'leg_outcomes': leg_outcomes_from_wire(raw_outcomes)}
     return VerifyResult(**d)
 
 

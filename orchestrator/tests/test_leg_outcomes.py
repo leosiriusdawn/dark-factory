@@ -172,8 +172,10 @@ class TestRecordRemoteLegOutcomes:
         record_remote_leg_outcomes(db, _remote_run(), outcomes, recorded_at=_AT)
 
 
-def _verdict(**fields: object) -> VerifyResult:
-    return VerifyResult(passed=False, test_output='', lint_output='', type_output='', summary='red', **fields)
+def _verdict(leg_outcomes: tuple[LegOutcomes, ...] | None = None) -> VerifyResult:
+    return VerifyResult(
+        passed=False, test_output='', lint_output='', type_output='', summary='red', leg_outcomes=leg_outcomes,
+    )
 
 
 class TestOnTheVerifyResultWire:
