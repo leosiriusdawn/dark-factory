@@ -81,6 +81,7 @@ from orchestrator import (
     verify_fallback_floor,
     verify_outcome_store,
     verify_plan,
+    verify_tests_only_selection,
 )
 from orchestrator.cargo_scope import (
     discover_workspace_crates,
@@ -11574,6 +11575,16 @@ async def _run_scoped_verification_body(
                     verify_plan.PytestSlotRewrite(fallback_pytest_reason)
                     if fallback_pytest_reason is not None else None
                 )
+                if fallback_pytest_rewrite is None:
+                    fallback, fallback_pytest_rewrite = await asyncio.to_thread(
+                        verify_tests_only_selection.apply_tests_only_selection,
+                        fallback, list(task_files), existing_files,
+                        test_command=config.test_command, role=role,
+                        mode=config.verify_task_tests_only_selection,
+                        worktree=worktree, reader=fallback_reader,
+                    )
+                    if fallback_pytest_rewrite is not None:
+                        logger.info('Tests-only selection: %s', fallback_pytest_rewrite.reason)
                 logger.info('Verification mode: fallback-scoped (%d files)', len(existing_files))
                 # Plan-authoritative execution (task κ,
                 # verify-scope-inversion-prd.md): derive_verify_plan's
