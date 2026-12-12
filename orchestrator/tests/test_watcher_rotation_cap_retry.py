@@ -214,6 +214,8 @@ class TestWatcherRotationTranscriptScope:
             detect_cap_hit=MagicMock(side_effect=[True, False]),
         )
         h = _rotation_harness(tmp_path, gate)
+        save_invocation = AsyncMock()
+        h.cost_store = MagicMock(save_invocation=save_invocation)
         digest = AgentResult(
             success=True, output='digest', cost_usd=0.5, session_id='sess-done',
         )
@@ -225,5 +227,5 @@ class TestWatcherRotationTranscriptScope:
         ):
             await h._run_watcher_rotation()
 
-        rows = [c.kwargs['session_id'] for c in h.cost_store.save_invocation.call_args_list]
+        rows = [c.kwargs['session_id'] for c in save_invocation.call_args_list]
         assert rows == ['sess-w', 'sess-done']
