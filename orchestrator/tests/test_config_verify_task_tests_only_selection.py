@@ -16,11 +16,12 @@ class TestVerifyTaskTestsOnlySelectionValues:
 
     @pytest.mark.parametrize(('raw', 'mode'), [('log', SelectorMode.LOG), ('on', SelectorMode.ON)])
     def test_string_values_coerce_to_the_selector_mode(self, raw, mode):
-        assert OrchestratorConfig(verify_task_tests_only_selection=raw).verify_task_tests_only_selection is mode
+        config = OrchestratorConfig.model_validate({'verify_task_tests_only_selection': raw})
+        assert config.verify_task_tests_only_selection is mode
 
     def test_an_unknown_value_is_refused(self):
         with pytest.raises(ValidationError):
-            OrchestratorConfig(verify_task_tests_only_selection='maybe')
+            OrchestratorConfig.model_validate({'verify_task_tests_only_selection': 'maybe'})
 
 
 class TestVerifyTaskTestsOnlySelectionReload:
@@ -29,8 +30,8 @@ class TestVerifyTaskTestsOnlySelectionReload:
 
     @pytest.mark.usefixtures('code_default_config')
     def test_edit_lands_in_applied_candidates_not_restart_required(self):
-        live = OrchestratorConfig(verify_task_tests_only_selection='off')
-        fresh = OrchestratorConfig(verify_task_tests_only_selection='on')
+        live = OrchestratorConfig(verify_task_tests_only_selection=SelectorMode.OFF)
+        fresh = OrchestratorConfig(verify_task_tests_only_selection=SelectorMode.ON)
 
         diff = diff_config(live, fresh)
 
