@@ -6051,15 +6051,17 @@ one account gets capped, plus the per-(account, model) scoped-cap
 dimension described in [§7](#7-model-routing). This whole block is
 restart-tier, not hot-reloadable.
 
-**Park-and-stop breaker.** If ≥15 distinct tasks transition to `blocked`
-within a rolling 1-hour window, the scheduler pauses itself entirely — no
-new dispatch, and the merge queue drains what's in flight but accepts
-nothing new. This is a circuit breaker against a systemic problem causing
-a blocking cascade, not a per-task limit. Recovery is **not** automatic:
-an operator must call `mcp__escalation__resume_scheduler` once the
-underlying cause is understood and addressed. Check `get_pending_escalations`
-first — a park-and-stop trip is usually accompanied by a cluster of related
-escalations worth triaging before you resume, not just resuming blind.
+**Scheduler holds.** Dispatch is held while any hold is active, with at
+most one hold per pause class (`operator`, `cost_ceiling`, `no_landings`,
+`watcher_guard`; park-stop and the EWA escalate and never hold, since tasks
+4688 and 4687). `mcp__escalation__resume_scheduler` clears ONE class: the
+default is `operator`, the class `halt_scheduler` sets; pass `pause_class`
+to clear `cost_ceiling`, `no_landings` or `watcher_guard`. Its reply lists
+the surviving `active_holds`, and dispatch resumes only when that list is
+empty. Resolving the `__scheduler__` L1 releases the automatic holds but
+never an operator hold. `get_scheduler_state`'s `active_holds` shows the
+whole set. Check `get_pending_escalations` before clearing an automatic
+hold, so you triage its cause rather than resuming blind.
 
 ### The allowance reserve (`reserve:` in `config/usage-accounts.yaml`)
 

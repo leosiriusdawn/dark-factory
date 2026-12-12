@@ -781,11 +781,13 @@ and are not restated here.
   `max_consecutive_merge_thrash`, `max_failure_signature_repeat`; shipped
   values in `orchestrator/src/orchestrator/defaults.yaml`) — past the cap,
   the task escalates instead of looping.
-- **Park-and-stop.** If 15 or more distinct tasks land in `blocked` within
-  an hour, the scheduler pauses itself entirely (in-flight work and the
-  merge queue drain, then dispatch halts) until a human calls
-  `resume_scheduler` — a circuit breaker against systemic breakage, not a
-  per-task response.
+- **Park-and-stop** escalates and never pauses: 15 or more distinct tasks
+  landing in `blocked` within an hour files `park_stop_exceeded` on
+  `__park_stop__` (task 4688). What does pause dispatch is the **hold set**
+  (`orchestrator/src/orchestrator/pause_holds.py::ActiveHolds`): one hold per
+  pause class, with dispatch held while any is active. `resume_scheduler`
+  releases one class (default `operator`), and resolving the `__scheduler__`
+  L1 releases only the automatic holds (task 4691).
 
 ### 3.8 Deterministic tasks (no LLM in the loop)
 
