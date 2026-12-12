@@ -11,7 +11,16 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from df_access_classes import AccessClass
-from df_observation_file import ChildObservation, ChildRoute, ChildTrace, ObservationFile, Site
+from df_observation_file import (
+    ChildObservation,
+    ChildRoute,
+    ChildTrace,
+    FunctionId,
+    ModuleOwner,
+    ObservationFile,
+    PackageOwner,
+    Site,
+)
 
 from orchestrator.verify_cache.observation_store import TestRef
 from orchestrator.verify_cache.stage1.passes import (
@@ -52,6 +61,20 @@ class GapsTableRow:
     tests: frozenset[TestRef]
     seconds: float
     details: tuple[str, ...]
+
+    @property
+    def site_text(self) -> str:
+        match self.site:
+            case None:
+                return 'no site'
+            case WorkerSession(module=module, worker=worker):
+                return f'{module} worker {worker}'
+            case FunctionId(path=path, qualname=qualname):
+                return f'{path}::{qualname}'
+            case ModuleOwner(path=path):
+                return path
+            case PackageOwner(name=name):
+                return f'library package {name}'
 
 
 @dataclass(frozen=True)
