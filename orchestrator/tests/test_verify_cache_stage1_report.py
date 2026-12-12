@@ -6,7 +6,7 @@ import fcntl
 import json
 import subprocess
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -374,6 +374,17 @@ class TestFiling:
         records = (_read_at(f'{layout.home}/.netrc', THING_READ, 2.0),)
         observed_pass(layout.store, PassSpec(head=with_guard, observations={MODULE: records}))
         await _report(layout, server_url, capsys)
+        assert fake.submitted_keys() == (_site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),)
+
+    async def test_a_read_of_the_tree_under_home_is_filed_before_the_home_switch(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        without, _ = _heads(layout)
+        under_home = replace(layout, home=layout.checkout.parent)
+        state = path_access(f'{layout.lane}/data/state.json', Row.UNTRACKED_STATE, THING_READ)
+        observed_pass(layout.store, PassSpec(head=without, observations={MODULE: (observed_test(T, accesses=(state,)),)}))
+        status, _ = await _report(under_home, server_url, capsys)
+        assert status == 0
         assert fake.submitted_keys() == (_site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),)
 
     async def test_rows_seen_only_in_an_older_pass_are_never_submitted(

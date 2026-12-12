@@ -55,13 +55,19 @@ def store(tmp_path: Path) -> ObservationStore:
 
 
 def _table(
-    store: ObservationStore, tree: Path, home: Path, records: Sequence[Record], *, module: str = 'orchestrator',
+    store: ObservationStore,
+    tree: Path,
+    home: Path,
+    records: Sequence[Record],
+    *,
+    module: str = 'orchestrator',
+    main_checkout: Path | None = None,
 ) -> tuple[DefectsTableRow, ...]:
     observations: Mapping[str, Sequence[Record]] = {module: records}
     observed_pass(store, PassSpec(observations=observations))
     read = read_store(store)
     assert isinstance(read, ReadPasses)
-    return defects_table(read, tree=tree, home=home)
+    return defects_table(read, tree=tree, home=home, main_checkout=main_checkout or tree)
 
 
 def _ref(test: str, module: str = 'orchestrator') -> TestRef:
@@ -165,6 +171,68 @@ class TestSiteRule:
         assert 'F1 cannot write this child read as a site' in row.unfileable_reason
         assert program_text in row.site_text
         assert path in row.site_text
+
+
+class TestTreeUnderHome:
+    """The lane's tree is a worktree of the main checkout, and both sit under the user's home on this host."""
+
+    @pytest.fixture
+    def main_checkout(self, home: Path) -> Path:
+        return home / 'src' / 'repo'
+
+    @pytest.fixture
+    def nested_tree(self, main_checkout: Path) -> Path:
+        return main_checkout / '.worktrees' / 'lane'
+
+    @pytest.mark.parametrize(
+        ('program', 'path', 'expected'),
+        [
+            ('/usr/bin/cat', '{tree}/data/state.json', ChildReadSite('cat', 'data/state.json')),
+            ('{tree}/scripts/run.sh', '{tree}/data/state.json', ChildReadSite('scripts/run.sh', 'data/state.json')),
+            ('/usr/bin/cat', '{home}/.gitconfig', ChildReadSite('cat', '~/.gitconfig')),
+        ],
+        ids=['read-in-tree', 'program-and-read-in-tree', 'read-in-home'],
+    )
+    def test_a_child_read_inside_the_tree_is_repo_relative(
+        self, store: ObservationStore, nested_tree: Path, main_checkout: Path, home: Path,
+        program: str, path: str, expected: ChildReadSite,
+    ) -> None:
+        filled = {'home': home, 'tree': nested_tree}
+        read = child_read(path.format(**filled), Row.UNLISTED_OUTSIDE_PATH, program.format(**filled))
+        records = (observed_test(T, children=(child(THING_READ, accesses=(read,)),)),)
+        [row] = _table(store, nested_tree, home, records, main_checkout=main_checkout)
+        assert row.site == expected
+
+    @pytest.mark.parametrize(
+        ('path', 'row_class'),
+        [
+            ('{tree}/data/state.json', Row.UNTRACKED_STATE),
+            ('{main}/.git/objects/ab/cdef', Row.GIT_STORE),
+        ],
+        ids=['untracked-state', 'git-store'],
+    )
+    def test_a_read_of_the_repository_is_not_home_only(
+        self, store: ObservationStore, nested_tree: Path, main_checkout: Path, home: Path, path: str, row_class: Row,
+    ) -> None:
+        filled = path.format(tree=nested_tree, main=main_checkout)
+        records = (observed_test(T, accesses=(path_access(filled, row_class, THING_READ),)),)
+        [row] = _table(store, nested_tree, home, records, main_checkout=main_checkout)
+        assert not row.home_only
+
+    def test_a_child_read_inside_the_tree_is_not_home_only(
+        self, store: ObservationStore, nested_tree: Path, main_checkout: Path, home: Path,
+    ) -> None:
+        read = child_read(f'{nested_tree}/data/state.json', Row.UNTRACKED_STATE)
+        records = (observed_test(T, children=(child(THING_READ, accesses=(read,)),)),)
+        [row] = _table(store, nested_tree, home, records, main_checkout=main_checkout)
+        assert not row.home_only
+
+    def test_a_read_of_home_outside_the_repository_stays_home_only(
+        self, store: ObservationStore, nested_tree: Path, main_checkout: Path, home: Path,
+    ) -> None:
+        records = (observed_test(T, accesses=(path_access(f'{home}/.netrc', Row.UNLISTED_OUTSIDE_PATH, THING_READ),)),)
+        [row] = _table(store, nested_tree, home, records, main_checkout=main_checkout)
+        assert row.home_only
 
 
 class TestRows:

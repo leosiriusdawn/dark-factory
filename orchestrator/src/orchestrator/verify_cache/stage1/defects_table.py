@@ -68,7 +68,7 @@ class DefectAccess:
 @dataclass(frozen=True)
 class DefectsTableRow:
     """One site, the tests whose work reached it, their summed seconds, its defect accesses, and whether
-    every one of them was a path under the user's home."""
+    every one of them was a path under the user's home and outside the repository."""
 
     site: TableSite
     tests: frozenset[TestRef]
@@ -124,9 +124,11 @@ class DefectsTableRow:
 
 @dataclass(frozen=True)
 class _Paths:
-    """Where the report's tree and the user's home are, to write a child read's site."""
+    """Where the report's tree, its main checkout and the user's home are, to write a child read's site and
+    to tell a path the home switch removes. The tree and the main checkout may sit under home, so they win."""
 
     tree: PurePosixPath
+    main_checkout: PurePosixPath
     home: PurePosixPath
 
     def program(self, program: str | None, child: ChildObservation) -> str:
@@ -137,16 +139,23 @@ class _Paths:
         return path.name or _UNKNOWN_PROGRAM
 
     def read_path(self, path: PurePosixPath) -> str:
-        if path.is_relative_to(self.home):
-            return str(PurePosixPath('~') / path.relative_to(self.home))
         if path.is_relative_to(self.tree) and path != self.tree:
             return str(path.relative_to(self.tree))
+        if path.is_relative_to(self.home):
+            return str(PurePosixPath('~') / path.relative_to(self.home))
         return str(path)
 
+    def is_home_only(self, access: Access) -> bool:
+        if not isinstance(access, PathAccess):
+            return False
+        path = access.path
+        in_repository = path.is_relative_to(self.tree) or path.is_relative_to(self.main_checkout)
+        return path.is_relative_to(self.home) and not in_repository
 
-def defects_table(read: ReadPasses, *, tree: Path, home: Path) -> tuple[DefectsTableRow, ...]:
+
+def defects_table(read: ReadPasses, *, tree: Path, home: Path, main_checkout: Path) -> tuple[DefectsTableRow, ...]:
     """Table 1 of *read*'s tables pass: one row per site, largest summed seconds first."""
-    paths = _Paths(PurePosixPath(tree), PurePosixPath(home))
+    paths = _Paths(PurePosixPath(tree), PurePosixPath(main_checkout), PurePosixPath(home))
     tests: defaultdict[TableSite, set[TestRef]] = defaultdict(set)
     accesses: defaultdict[TableSite, dict[DefectAccess, None]] = defaultdict(dict)
     seconds: dict[TestRef, float] = {}
@@ -156,7 +165,7 @@ def defects_table(read: ReadPasses, *, tree: Path, home: Path) -> tuple[DefectsT
             for site, access in _sited_defects(work, paths):
                 tests[site].update(work.tests)
                 accesses[site][access] = None
-    rows = (_row(site, frozenset(tests[site]), tuple(found), seconds, paths.home) for site, found in accesses.items())
+    rows = (_row(site, frozenset(tests[site]), tuple(found), seconds, paths) for site, found in accesses.items())
     return tuple(sorted(rows, key=lambda row: (-row.seconds, row.site_text)))
 
 
@@ -165,9 +174,9 @@ def _row(
     tests: frozenset[TestRef],
     found: tuple[DefectAccess, ...],
     seconds: Mapping[TestRef, float],
-    home: PurePosixPath,
+    paths: _Paths,
 ) -> DefectsTableRow:
-    home_only = all(isinstance(item.access, PathAccess) and item.access.path.is_relative_to(home) for item in found)
+    home_only = all(paths.is_home_only(item.access) for item in found)
     return DefectsTableRow(site, tests, sum(seconds.get(test, 0.0) for test in tests), found, home_only)
 
 

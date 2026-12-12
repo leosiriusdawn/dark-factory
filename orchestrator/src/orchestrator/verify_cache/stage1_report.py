@@ -145,7 +145,7 @@ def _tables(read: StoreRead, inputs: ReportInputs) -> Tables:
     if not isinstance(read, ReadPasses):
         return Tables()
     return Tables(
-        defects=defects_table(read, tree=inputs.tree, home=inputs.home),
+        defects=defects_table(read, tree=inputs.tree, home=inputs.home, main_checkout=inputs.main_checkout),
         gaps=gaps_table(read),
         flags=flags_table(read, inputs.tree),
         unobserved_too=unobserved_too_list(read),
