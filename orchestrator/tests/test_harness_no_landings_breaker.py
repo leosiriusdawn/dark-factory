@@ -264,6 +264,12 @@ class TestHarnessNoLandingsResume:
             for _ in range(window):
                 await harness._run_no_landings_breaker_pass()
 
+    async def _steady_disk_pass(self, harness: Harness) -> None:
+        """Run one breaker pass with free disk holding steady."""
+        with patch('shutil.disk_usage') as mock_du:
+            mock_du.return_value = MagicMock(free=150_000)
+            await harness._run_no_landings_breaker_pass()
+
     @pytest.mark.asyncio
     async def test_clean_landing_resumes_scheduler(self, tmp_path: Path) -> None:
         """A pass where landings_total increased unpauses the scheduler.
@@ -278,9 +284,7 @@ class TestHarnessNoLandingsResume:
 
         # Recovery: landings_total increased (clean landing happened)
         _stub_merge_worker(harness, landings_total=6)
-        with patch('shutil.disk_usage') as mock_du:
-            mock_du.return_value = MagicMock(free=150_000)
-            await harness._run_no_landings_breaker_pass()
+        await self._steady_disk_pass(harness)
 
         assert not harness.scheduler.is_paused, (
             'scheduler should be unpaused after clean landing'
@@ -309,9 +313,7 @@ class TestHarnessNoLandingsResume:
 
         # Recovery pass
         _stub_merge_worker(harness, landings_total=6)
-        with patch('shutil.disk_usage') as mock_du:
-            mock_du.return_value = MagicMock(free=150_000)
-            await harness._run_no_landings_breaker_pass()
+        await self._steady_disk_pass(harness)
 
         # After resume, no open breaker INFO escalation
         after = [
@@ -340,9 +342,7 @@ class TestHarnessNoLandingsResume:
         escalations.park(filed.id, 'parked for a human')
 
         _stub_merge_worker(harness, landings_total=6)
-        with patch('shutil.disk_usage') as mock_du:
-            mock_du.return_value = MagicMock(free=150_000)
-            await harness._run_no_landings_breaker_pass()
+        await self._steady_disk_pass(harness)
 
         closed = escalations.get(filed.id)
         assert closed is not None
@@ -386,9 +386,7 @@ class TestHarnessNoLandingsResume:
         await harness.force_halt_scheduler('quiesce')
 
         _stub_merge_worker(harness, landings_total=6)
-        with patch('shutil.disk_usage') as mock_du:
-            mock_du.return_value = MagicMock(free=150_000)
-            await harness._run_no_landings_breaker_pass()
+        await self._steady_disk_pass(harness)
 
         assert harness.scheduler.is_paused is True
         assert harness.scheduler.active_holds.classes() == (PauseClass.OPERATOR,)
@@ -411,9 +409,7 @@ class TestHarnessNoLandingsResume:
         await harness.force_resume_scheduler('manual clear', pause_class='no_landings')
         assert harness.scheduler.is_paused is True, 'precondition: the operator hold remains'
 
-        with patch('shutil.disk_usage') as mock_du:
-            mock_du.return_value = MagicMock(free=150_000)
-            await harness._run_no_landings_breaker_pass()
+        await self._steady_disk_pass(harness)
 
         assert harness._no_landings_breaker.is_tripped is False
 

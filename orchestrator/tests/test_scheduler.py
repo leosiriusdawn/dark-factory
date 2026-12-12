@@ -8465,7 +8465,9 @@ class TestSchedulerPause:
     def test_pause_reports_whether_the_class_is_newly_held(self, scheduler: Scheduler):
         assert scheduler.pause('over budget', PauseClass.COST_CEILING) is True
         assert scheduler.pause('over budget again', PauseClass.COST_CEILING) is False
-        assert scheduler.active_holds.get(PauseClass.COST_CEILING).reason == 'over budget'
+        hold = scheduler.active_holds.get(PauseClass.COST_CEILING)
+        assert hold is not None
+        assert hold.reason == 'over budget'
 
     def test_two_classes_held_report_the_oldest(self, scheduler: Scheduler):
         scheduler.pause('over budget', PauseClass.COST_CEILING, held_since=_HELD_AT_10)
