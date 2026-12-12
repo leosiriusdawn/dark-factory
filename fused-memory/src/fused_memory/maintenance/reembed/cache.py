@@ -3,7 +3,7 @@
 ``prepare`` fills it and apply reads it, so a key is the same derivation on both sides:
 :meth:`CacheKey.of` is its one definition. Vectors are little-endian float32, which is
 what both stores hold (FalkorDB Vectorf32, Qdrant float32). The conventional location
-is the untracked ``data/embedding-cutover/``.
+is a profile's artifacts dir, by default ``profiles.py::DEFAULT_ARTIFACTS_DIR``.
 """
 
 from __future__ import annotations

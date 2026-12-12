@@ -1,12 +1,14 @@
 """The re-embed engine's command line: one dispatch table of subcommands, each run over a RunContext.
 
-Every subcommand takes ``--profile`` (a tracked profile name or a profile file); without one, the
-run uses this process's config and environment, and its output says so on its first line.
+Every subcommand takes ``--profile`` (a tracked profile name or a profile file). census and prepare
+run without one on this process's config and environment, and their output says so on its first
+line. backup and apply refuse to run without one, so the registry that scopes a store write never
+comes from an operator shell's environment.
 
 Exit codes:
   0  the run finished and is clean
   1  the run finished but is not clean (an incomplete read, an unclassified container, a failed container)
-  2  bad arguments
+  2  bad arguments, including one a command refuses before opening anything; one JSON line names it
   3  the run could not finish; one JSON line names error_type and error
 
 The target endpoint gets the key in REEMBED_API_KEY, or a placeholder when that is unset; never
@@ -16,6 +18,7 @@ OPENAI_API_KEY, which an operator shell usually holds and a non-OpenAI SPEC must
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 from argparse import ArgumentParser, ArgumentTypeError, Namespace
@@ -27,6 +30,10 @@ from typing import Any
 
 from shared.cli_boundary import LoudArgumentParser
 
+from fused_memory.maintenance.reembed.apply import run_apply
+from fused_memory.maintenance.reembed.backup import run_backup
+from fused_memory.maintenance.reembed.backup_store import BackupStore
+from fused_memory.maintenance.reembed.cache import EmbeddingCache
 from fused_memory.maintenance.reembed.census import run_census
 from fused_memory.maintenance.reembed.context import RunContext, open_run_context
 from fused_memory.maintenance.reembed.prepare import prepare_command_flow
@@ -36,7 +43,8 @@ from fused_memory.maintenance.reembed.profiles import (
     ReembedProfile,
     load_profile,
 )
-from fused_memory.maintenance.reembed.spec import EmbedderSpec, SpecInvalid, SpecRefused
+from fused_memory.maintenance.reembed.sources import BackupSource, CacheSource, VectorSource
+from fused_memory.maintenance.reembed.spec import EmbedderSpec, SpecClient, SpecInvalid, SpecRefused
 
 EXIT_CLEAN = 0
 EXIT_NOT_CLEAN = 1
@@ -50,16 +58,32 @@ PLACEHOLDER_API_KEY = 'reembed-local-endpoint-no-key'
 OpenContext = Callable[[ReembedProfile | None], AbstractAsyncContextManager[RunContext]]
 
 
+class ArgumentRefused(ValueError):
+    """An argument the parser accepted but its command refuses before opening anything: exit 2."""
+
+
+class BackupOutsideArtifactsDir(ArgumentRefused):
+    def __init__(self, out: Path, artifacts_dir: Path) -> None:
+        self.out = out
+        self.artifacts_dir = artifacts_dir
+        super().__init__(f'backup --out {out} is outside the profile artifacts dir {artifacts_dir}')
+
+
 @dataclass(frozen=True)
 class Command:
     name: str
     help: str
     add_arguments: Callable[[ArgumentParser], None]
     run: Callable[[Namespace, OpenContext], Awaitable[int]]
+    requires_profile: bool = False
 
 
 def _exit_for(clean: bool) -> int:
     return EXIT_CLEAN if clean else EXIT_NOT_CLEAN
+
+
+def _target_api_key() -> str:
+    return os.environ.get(API_KEY_VARIABLE) or PLACEHOLDER_API_KEY
 
 
 def _census_arguments(parser: ArgumentParser) -> None:
@@ -93,22 +117,25 @@ def _positive_int(text: str) -> int:
     return value
 
 
-def _prepare_arguments(parser: ArgumentParser) -> None:
+def _target_arguments(parser: ArgumentParser) -> None:
     parser.add_argument(
         '--target', type=_spec, required=True,
         help='The target embedder SPEC as JSON: {"model": ..., "base_url": ..., "dims": ...}.',
     )
-    parser.add_argument('--cache', type=Path, required=True, help='The cache file for this SPEC identity.')
     parser.add_argument('--batch-size', type=_positive_int, default=64, help='Texts per embedding request.')
     parser.add_argument('--concurrency', type=_positive_int, default=8, help='Embedding requests in flight.')
+
+
+def _prepare_arguments(parser: ArgumentParser) -> None:
+    _target_arguments(parser)
+    parser.add_argument('--cache', type=Path, required=True, help='The cache file for this SPEC identity.')
 
 
 async def _run_prepare(args: Namespace, open_context: OpenContext) -> int:
     async with open_context(args.profile) as context:
         report = await prepare_command_flow(
             context, args.target, args.cache,
-            api_key=os.environ.get(API_KEY_VARIABLE) or PLACEHOLDER_API_KEY,
-            batch_size=args.batch_size, concurrency=args.concurrency,
+            api_key=_target_api_key(), batch_size=args.batch_size, concurrency=args.concurrency,
         )
     print(report.render_text())
     return _exit_for(report.clean)
@@ -119,7 +146,74 @@ PREPARE = Command(
     _prepare_arguments, _run_prepare,
 )
 
-COMMANDS: tuple[Command, ...] = (CENSUS, PREPARE)
+
+def _backup_arguments(parser: ArgumentParser) -> None:
+    parser.add_argument(
+        '--out', type=Path, required=True,
+        help="The backup file to write, inside the profile's artifacts dir; an existing file is refused.",
+    )
+
+
+def _artifact_path(profile: ReembedProfile, out: Path) -> Path:
+    resolved = out.resolve()
+    if not resolved.is_relative_to(profile.artifacts_dir.resolve()):
+        raise BackupOutsideArtifactsDir(out, profile.artifacts_dir)
+    return resolved
+
+
+async def _run_backup(args: Namespace, open_context: OpenContext) -> int:
+    out = _artifact_path(args.profile, args.out)
+    async with open_context(args.profile) as context:
+        report = await run_backup(context.config, context.registry, context.stores, out=out)
+    print(report.render_text())
+    return EXIT_CLEAN
+
+
+BACKUP = Command(
+    'backup', 'Copy every in-scope and unrooted container into one complete restore point. Writes only the backup.',
+    _backup_arguments, _run_backup, requires_profile=True,
+)
+
+
+def _apply_arguments(parser: ArgumentParser) -> None:
+    _target_arguments(parser)
+    parser.add_argument(
+        '--backup', type=Path, required=True,
+        help='A complete backup: the record set of every Qdrant write, and the restore source.',
+    )
+    parser.add_argument(
+        '--cache', type=Path, default=None,
+        help="A cache at the target identity to take vectors from; default: the backup's own vectors.",
+    )
+
+
+async def _open_source(cache: Path | None, backup: BackupStore, held: contextlib.ExitStack) -> VectorSource:
+    if cache is None:
+        return BackupSource(backup)
+    return CacheSource(held.enter_context(await asyncio.to_thread(EmbeddingCache.open_existing, cache)))
+
+
+async def _run_apply(args: Namespace, open_context: OpenContext) -> int:
+    with contextlib.ExitStack() as held:
+        backup = held.enter_context(await asyncio.to_thread(BackupStore.open_existing, args.backup))
+        source = await _open_source(args.cache, backup, held)
+        async with SpecClient(
+            args.target, api_key=_target_api_key(), batch_size=args.batch_size, concurrency=args.concurrency,
+        ) as client, open_context(args.profile) as context:
+            report = await run_apply(
+                context.config, context.registry, context.stores,
+                target=args.target, backup=backup, source=source, client=client,
+            )
+    print(report.render_text())
+    return EXIT_CLEAN
+
+
+APPLY = Command(
+    'apply', "Rewrite every backed-up container's vectors at the target SPEC, from a cache or the backup itself.",
+    _apply_arguments, _run_apply, requires_profile=True,
+)
+
+COMMANDS: tuple[Command, ...] = (CENSUS, PREPARE, BACKUP, APPLY)
 
 
 def _profile(value: str) -> ReembedProfile:
@@ -127,6 +221,12 @@ def _profile(value: str) -> ReembedProfile:
         return load_profile(value)
     except (ProfileNotFound, ProfileInvalid) as exc:
         raise ArgumentTypeError(str(exc)) from exc
+
+
+def _profile_help(required: bool) -> str:
+    if required:
+        return 'A tracked profile name or a profile file; required, so the registry never comes from this shell.'
+    return "A tracked profile name or a profile file; default: this process's config and environment."
 
 
 def build_parser() -> LoudArgumentParser:
@@ -138,8 +238,8 @@ def build_parser() -> LoudArgumentParser:
     for command in COMMANDS:
         subparser = subcommands.add_parser(command.name, help=command.help, description=command.help)
         subparser.add_argument(
-            '--profile', type=_profile, default=None,
-            help="A tracked profile name or a profile file; default: this process's config and environment.",
+            '--profile', type=_profile, default=None, required=command.requires_profile,
+            help=_profile_help(command.requires_profile),
         )
         command.add_arguments(subparser)
         subparser.set_defaults(run=command.run)
@@ -159,6 +259,9 @@ def main(argv: list[str] | None = None, *, open_context: OpenContext = open_run_
         return exc.code if isinstance(exc.code, int) else EXIT_BAD_ARGUMENTS
     try:
         return asyncio.run(args.run(args, open_context))
+    except ArgumentRefused as exc:
+        print(json.dumps(_error(exc)))
+        return EXIT_BAD_ARGUMENTS
     except Exception as exc:  # the boundary: every failure becomes exit 3 and one error line
         print(json.dumps(_error(exc)))
         return EXIT_FAILED
