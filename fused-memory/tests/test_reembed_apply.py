@@ -18,6 +18,7 @@ from _reembed_fixtures import (
     SCENE_EXCLUDED,
     SCENE_GRAPH,
     SCENE_MEM0,
+    SCENE_MODEL,
     SCENE_PREFIX,
     SCENE_PROJECT,
     SCENE_STALE_TASK_ID,
@@ -28,6 +29,7 @@ from _reembed_fixtures import (
     RecordingSleep,
     TaskSeed,
     backup_scene,
+    closed_port_url,
     qdrant_snapshot,
     stored_tasks,
 )
@@ -43,10 +45,16 @@ from fused_memory.maintenance.reembed.apply import (
     CuratorTaskIdAmbiguous,
     SourceIdentityMismatch,
     UnresolvableRecords,
+    apply_mode,
     run_apply,
 )
 from fused_memory.maintenance.reembed.backup import run_backup
-from fused_memory.maintenance.reembed.backup_store import BackupIncomplete, BackupPoint, BackupStore
+from fused_memory.maintenance.reembed.backup_store import (
+    BackupIdentity,
+    BackupIncomplete,
+    BackupPoint,
+    BackupStore,
+)
 from fused_memory.maintenance.reembed.cache import CacheKey, EmbeddingCache, pack_vector
 from fused_memory.maintenance.reembed.derivation import (
     curator_text,
@@ -60,8 +68,18 @@ from fused_memory.maintenance.reembed.graph_vectors import (
 )
 from fused_memory.maintenance.reembed.graph_writes import GraphWriteShort
 from fused_memory.maintenance.reembed.readers import RecordText
-from fused_memory.maintenance.reembed.sources import CacheSource, SourceIdentity, VectorSource
-from fused_memory.maintenance.reembed.spec import EmbedderSpec, SpecClient
+from fused_memory.maintenance.reembed.sources import (
+    BackupSource,
+    CacheSource,
+    SourceIdentity,
+    VectorSource,
+)
+from fused_memory.maintenance.reembed.spec import (
+    EmbedderSpec,
+    SpecClient,
+    SpecEmbedError,
+    SpecRefused,
+)
 from fused_memory.middleware.task_curator import TaskCurator
 
 pytestmark = pytest.mark.medium
@@ -460,3 +478,155 @@ class TestReembedResolution:
             SCENE_GRAPH, ENTITY_NAME.name, 2, 1,
         )
         assert SCENE_GRAPH in str(failed) and ENTITY_NAME.name in str(failed)
+
+
+# --- RESTORE: the target is the embedder the backup was taken with ---------------------------------
+
+
+async def _forward(scene: BackupScene, out: Path) -> None:
+    """Back the scene up, then re-embed it at (TARGET_MODEL, W2) from a cache of every text."""
+    await _backup(scene, out)
+    async with _rig(scene, out) as rig:
+        await rig.apply()
+
+
+async def _restore(scene: BackupScene, out: Path, base_url: str) -> ApplyReport:
+    spec = EmbedderSpec(model=SCENE_MODEL, base_url=base_url, dims=SCENE_WIDTH)
+    with BackupStore.open_existing(out) as backup:
+        async with SpecClient(spec, api_key=API_KEY, sleep=RecordingSleep(), attempts=1) as client:
+            return await run_apply(
+                scene.config, scene.registry, scene.stores,
+                target=spec, backup=backup, source=BackupSource(backup), client=client,
+            )
+
+
+def _backed_up_vectors(out: Path, prop: str) -> dict[str, bytes]:
+    with BackupStore.open_existing(out) as backup:
+        return {
+            record.uuid: pack_vector(record.vector)
+            for chunk in backup.iter_graph_records(SCENE_GRAPH, prop) for record in chunk
+        }
+
+
+def _packed(vector: Sequence[float] | None) -> bytes | None:
+    return None if vector is None else pack_vector(vector)
+
+
+class TestApplyMode:
+    def test_the_mode_is_restore_exactly_when_the_target_is_the_backups_embedder(self):
+        identity = BackupIdentity(SCENE_MODEL, SCENE_WIDTH)
+
+        def spec(model: str, dims: int) -> EmbedderSpec:
+            return EmbedderSpec(model=model, base_url='http://127.0.0.1:9/v1', dims=dims)
+
+        assert apply_mode(identity, spec(SCENE_MODEL, SCENE_WIDTH)) is ApplyMode.RESTORE
+        assert apply_mode(identity, spec(TARGET_MODEL, SCENE_WIDTH)) is ApplyMode.REEMBED
+        assert apply_mode(identity, spec(SCENE_MODEL, W2)) is ApplyMode.REEMBED
+
+
+class TestRestoreQdrant:
+    @pytest.mark.asyncio
+    async def test_every_backup_collection_comes_back_at_the_backup_width_verbatim(self, scene, out):
+        await _forward(scene, out)
+        report = await _restore(scene, out, closed_port_url())
+
+        for collection in (SCENE_MEM0, SCENE_CURATOR, SCENE_UNROOTED):
+            backed_up = _backed_up_points(out, collection)
+            live = await _live_points(scene.qdrant, collection)
+            assert set(live) == set(backed_up), collection
+            for point_id, point in live.items():
+                assert point.payload == backed_up[point_id].payload
+                assert point.vector == pytest.approx(list(backed_up[point_id].vector), abs=QDRANT_TOLERANCE)
+            vectors = (await scene.qdrant.get_collection(collection)).config.params.vectors
+            assert isinstance(vectors, VectorParams)
+            assert (vectors.size, vectors.distance) == (SCENE_WIDTH, Distance.COSINE)
+        assert TaskCurator._point_id(SCENE_PROJECT, SCENE_STALE_TASK_ID) in await _live_points(scene.qdrant, SCENE_CURATOR)
+        assert report.mode is ApplyMode.RESTORE
+        assert report.dropped == ()
+
+    @pytest.mark.asyncio
+    async def test_restore_reads_no_live_scope_and_leaves_an_unbacked_collection_alone(self, scene, out):
+        await _forward(scene, out)
+        late = f'{SCENE_PREFIX}_late'
+        await scene.qdrant.create_collection(late, vectors_config=VectorParams(size=W2, distance=Distance.COSINE))
+        await scene.qdrant.upsert(late, points=[PointStruct(id=1, vector=_unit(1), payload={'data': 'late'})])
+        late_before = (await qdrant_snapshot(scene.qdrant))[late]
+
+        await _restore(scene, out, closed_port_url())
+
+        assert (await qdrant_snapshot(scene.qdrant))[late] == late_before
+
+
+class TestRestoreGraphs:
+    @pytest.mark.asyncio
+    async def test_every_graph_vector_returns_to_the_backups_and_the_null_stays_null(self, scene, out):
+        null_edges = [edge.uuid for edge in scene.graph.edges if edge.vector is None]
+        await _forward(scene, out)
+
+        await _restore(scene, out, closed_port_url())
+
+        assert {node.uuid: _packed(node.vector) for node in scene.graph.nodes} == _backed_up_vectors(out, ENTITY_NAME.name)
+        assert {
+            edge.uuid: _packed(edge.vector) for edge in scene.graph.edges if edge.uuid not in null_edges
+        } == _backed_up_vectors(out, RELATES_TO_FACT.name)
+        assert [edge.uuid for edge in scene.graph.edges if edge.vector is None] == null_edges
+
+    @pytest.mark.asyncio
+    async def test_a_textless_node_is_restored_from_its_backed_up_vector(self, tmp_path, mock_config, out):
+        scene = await backup_scene(tmp_path / 'roots', mock_config)
+        textless = next(node for node in scene.graph.nodes if node.name is None)
+        await _backup(scene, out)
+
+        await _restore(scene, out, closed_port_url())
+
+        written = {row['uuid']: row['v'] for call in scene.graph.writes for row in _rows(call)}
+        assert textless.vector is not None
+        assert pack_vector(written[textless.uuid]) == pack_vector(textless.vector)
+
+
+class TestRestoreSpec:
+    @pytest.mark.asyncio
+    async def test_a_complete_backup_restores_with_no_embedder_request(self, scene, out):
+        await _forward(scene, out)
+        with mock_openai_server() as server:
+            report = await _restore(scene, out, server.base_url)
+
+        assert server.requests == []
+        assert report.embedded == 0
+
+    @pytest.mark.asyncio
+    async def test_a_text_changed_since_the_backup_is_embedded_through_the_spec_after_one_validation(
+        self, scene, out,
+    ):
+        changed = 'a fact rewritten after the backup'
+        await _forward(scene, out)
+        edge = next(edge for edge in scene.graph.edges if edge.vector is not None)
+        scene.graph.replace_edge(edge.uuid, fact=changed)
+        with mock_openai_server() as server:
+            server.served_models = [SCENE_MODEL]
+            server.embedding_len = SCENE_WIDTH
+            report = await _restore(scene, out, server.base_url)
+
+        requests = server.requests
+        assert [request['path'].rsplit('/', 1)[-1] for request in requests] == ['models', 'embeddings', 'embeddings']
+        assert requests[-1]['json_body']['input'] == [changed]
+        live = {edge.uuid: _packed(edge.vector) for edge in scene.graph.edges if edge.vector is not None}
+        assert live.pop(edge.uuid) == pack_vector([0.01] * SCENE_WIDTH)
+        backed_up = _backed_up_vectors(out, RELATES_TO_FACT.name)
+        assert live == {uuid: vector for uuid, vector in backed_up.items() if uuid != edge.uuid}
+        assert {node.uuid: _packed(node.vector) for node in scene.graph.nodes} == _backed_up_vectors(out, ENTITY_NAME.name)
+        assert report.embedded == 1
+
+    @pytest.mark.asyncio
+    async def test_a_changed_text_with_no_embedder_reachable_is_refused_before_any_store_write(self, scene, out):
+        await _forward(scene, out)
+        edge = next(edge for edge in scene.graph.edges if edge.vector is not None)
+        scene.graph.replace_edge(edge.uuid, fact='a fact rewritten after the backup')
+        before = await qdrant_snapshot(scene.qdrant)
+        writes_before = len(scene.graph.writes)
+
+        with pytest.raises((SpecRefused, SpecEmbedError)):
+            await _restore(scene, out, closed_port_url())
+
+        assert len(scene.graph.writes) == writes_before
+        assert await qdrant_snapshot(scene.qdrant) == before

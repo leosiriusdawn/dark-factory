@@ -14,6 +14,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import re
+import socket
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -287,6 +288,10 @@ class ScriptedGraph:
     def edges(self) -> tuple[GraphEdge, ...]:
         return tuple(self._edges.values())
 
+    def replace_edge(self, uuid: str, **changes: Any) -> None:
+        """Change a stored edge in place, as a live writer would between two engine runs."""
+        self._edges[uuid] = dataclasses.replace(self._edges[uuid], **changes)
+
     @property
     def writes(self) -> list[GraphCall]:
         return [call for call in self.calls if call.method != 'ro_query']
@@ -496,7 +501,16 @@ async def backup_scene(
     )
 
 
-# --- The SPEC client's injected sleep -------------------------------------------------------------
+# --- The SPEC client's endpoint and injected sleep ---------------------------------------------
+
+
+def closed_port_url() -> str:
+    """An embedder base URL nothing listens on, so every request to it is refused at connect."""
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        port = sock.getsockname()[1]
+    return f'http://127.0.0.1:{port}/v1'
+
 
 
 class RecordingSleep:
