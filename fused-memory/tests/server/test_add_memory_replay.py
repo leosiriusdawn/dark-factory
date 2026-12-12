@@ -1,25 +1,24 @@
-"""server/add_memory_replay.py: an identical add_memory never writes twice within its window."""
+"""server/add_memory_replay.py: an identical add_memory does not write twice within its window."""
 
 import asyncio
-import math
 from datetime import UTC, datetime, timedelta
+from unittest.mock import MagicMock
 
 import pytest
 import pytest_asyncio
 from shared.testing_virtual_clock import virtual_clock_test
 
 from fused_memory.config.schema import ServerConfig, WriteJournalConfig
+from fused_memory.models.enums import SourceStore
+from fused_memory.models.memory import AddMemoryResponse
 from fused_memory.server.add_memory_replay import (
     AddMemoryReplay,
     ReplaySource,
+    WriteAttempt,
     WriteOutcome,
     write_key,
 )
-from fused_memory.services.write_journal import WriteJournal
-
-ONE_HOUR = timedelta(hours=1)
-# The deadline is not the behaviour under test: a joined or recorded call waits for its flight.
-NO_DEADLINE = math.inf
+from server.add_memory_replay_harness import NO_DEADLINE, ONE_HOUR, open_journal, patient_replay
 
 LANDED_ACK = {
     'memory_ids': ['m-1'],
@@ -37,45 +36,54 @@ KEY_FIELDS = {
     'agent_id': 'claude-task-1',
     'category': 'observations_and_summaries',
     'dual_write': False,
-    'content': 'the replay never writes twice',
+    'content': 'the replay does not write twice',
     'metadata': {'topic': 'replay', 'source': 'test'},
     'entities': [{'kind': 'task', 'id': 1}],
 }
 
 
+REJECTION = {'error': 'refused', 'error_type': 'ProceduralKnowledgeNearDuplicateWriteRejected'}
+
+
 @pytest_asyncio.fixture
 async def journal(tmp_path):
-    j = WriteJournal(tmp_path / 'replay_wj')
-    await j.initialize()
-    yield j
-    await j.close()
+    async with open_journal(tmp_path / 'replay_wj') as j:
+        yield j
 
 
 class FakeWrite:
-    """An add_memory body: counts its calls and, when gated, waits on ``gate`` after setting ``entered``."""
+    """An add_memory body: counts its calls and, when gated, waits on ``gate`` after setting ``entered``.
 
-    def __init__(self, ack=None, *, gated: bool = False, raises: BaseException | None = None):
+    ``finished`` is set as the body returns, so a waiter wakes before the replay
+    has seen the write end.
+    """
+
+    def __init__(
+        self,
+        ack=None,
+        *,
+        reached_a_store: bool = True,
+        gated: bool = False,
+        raises: BaseException | None = None,
+    ):
         self.ack = LANDED_ACK if ack is None else ack
+        self.reached_a_store = reached_a_store
         self.calls = 0
         self.entered = asyncio.Event()
         self.gate = asyncio.Event()
+        self.finished = asyncio.Event()
         if not gated:
             self.gate.set()
         self.raises = raises
 
-    async def __call__(self) -> dict:
+    async def __call__(self) -> WriteAttempt:
         self.calls += 1
         self.entered.set()
         await self.gate.wait()
         if self.raises is not None:
             raise self.raises
-        return dict(self.ack)
-
-
-async def drain_flights() -> None:
-    """Let every write the replay is still flying run to completion."""
-    pending = asyncio.all_tasks() - {asyncio.current_task()}
-    await asyncio.gather(*pending, return_exceptions=True)
+        self.finished.set()
+        return WriteAttempt(dict(self.ack), reached_a_store=self.reached_a_store)
 
 
 def a_key(**overrides) -> str:
@@ -89,7 +97,7 @@ class TestWriteKey:
     @pytest.mark.parametrize(
         ('field', 'value'),
         [
-            ('content', 'the replay never writes twice!'),
+            ('content', 'the replay does not write twice!'),
             ('agent_id', 'claude-task-2'),
             ('project_id', 'reify'),
             ('category', 'procedural_knowledge'),
@@ -110,10 +118,27 @@ class TestWriteKey:
         assert first == second == a_key()
 
 
+class TestWriteAttempt:
+    @pytest.mark.parametrize(
+        ('response', 'reached'),
+        [
+            (AddMemoryResponse(memory_ids=['m-1'], stores_written=[SourceStore.mem0]), True),
+            (AddMemoryResponse(store_errors={SourceStore.mem0: 'boom'}), False),
+            (MagicMock(), False),
+        ],
+        ids=['a-store-written', 'only-store-errors', 'not-a-response'],
+    )
+    def test_a_written_attempt_reached_a_store_as_its_response_reports(self, response, reached):
+        assert WriteAttempt.written({}, response).reached_a_store is reached
+
+    def test_a_refused_attempt_reached_no_store(self):
+        assert WriteAttempt.refused(REJECTION).reached_a_store is False
+
+
 class TestAFreshWrite:
     @pytest.mark.asyncio
     async def test_the_first_call_writes_once_and_returns_its_ack_unchanged(self, journal):
-        replay = AddMemoryReplay(journal, window=ONE_HOUR, deadline_seconds=NO_DEADLINE)
+        replay = patient_replay(journal)
         write = FakeWrite()
 
         ack = await replay.run(a_key(), write)
@@ -126,7 +151,7 @@ class TestAFreshWrite:
 class TestSingleFlight:
     @pytest.mark.asyncio
     async def test_a_concurrent_identical_call_joins_the_write_in_flight(self, journal):
-        replay = AddMemoryReplay(journal, window=ONE_HOUR, deadline_seconds=NO_DEADLINE)
+        replay = patient_replay(journal)
         write = FakeWrite(gated=True)
         key = a_key()
 
@@ -144,7 +169,7 @@ class TestSingleFlight:
 
     @pytest.mark.asyncio
     async def test_a_caller_giving_up_does_not_abort_the_write(self, journal):
-        replay = AddMemoryReplay(journal, window=ONE_HOUR, deadline_seconds=NO_DEADLINE)
+        replay = patient_replay(journal)
         write = FakeWrite(gated=True)
         key = a_key()
 
@@ -152,7 +177,7 @@ class TestSingleFlight:
         await write.entered.wait()
         caller.cancel()
         write.gate.set()
-        await drain_flights()
+        await replay.wait_idle()
 
         retry = await replay.run(key, write)
 
@@ -162,19 +187,52 @@ class TestSingleFlight:
         assert retry['replay_source'] == ReplaySource.RECORDED
         assert retry['memory_ids'] == ['m-1']
 
+    @pytest.mark.asyncio
+    async def test_a_call_joining_a_rejected_write_shares_the_rejection_unmarked(self, journal):
+        replay = patient_replay(journal)
+        write = FakeWrite(REJECTION, reached_a_store=False, gated=True)
+        key = a_key()
+
+        first = asyncio.create_task(replay.run(key, write))
+        await write.entered.wait()
+        second = asyncio.create_task(replay.run(key, write))
+        write.gate.set()
+        first_ack, second_ack = await asyncio.gather(first, second)
+
+        assert write.calls == 1
+        assert first_ack == second_ack == REJECTION
+        assert first_ack is not second_ack
+
+    @pytest.mark.asyncio
+    async def test_a_call_after_the_write_finished_does_not_join_it(self, journal):
+        """A call arriving before the replay has cleared a finished write runs the gates again."""
+        replay = patient_replay(journal)
+        write = FakeWrite(REJECTION, reached_a_store=False, gated=True)
+        key = a_key()
+
+        async def as_the_write_returns():
+            await write.finished.wait()
+            return await replay.run(key, write)
+
+        first = asyncio.create_task(replay.run(key, write))
+        await write.entered.wait()
+        second = asyncio.create_task(as_the_write_returns())
+        write.gate.set()
+        await asyncio.gather(first, second)
+
+        assert write.calls == 2
+
 
 class TestTheRecord:
     @pytest.mark.asyncio
     async def test_a_restarted_server_replays_the_recorded_ack(self, journal):
         key = a_key()
-        await AddMemoryReplay(journal, window=ONE_HOUR, deadline_seconds=NO_DEADLINE).run(
+        await patient_replay(journal).run(
             key, FakeWrite()
         )
         restarted_write = FakeWrite()
 
-        ack = await AddMemoryReplay(
-            journal, window=ONE_HOUR, deadline_seconds=NO_DEADLINE
-        ).run(key, restarted_write)
+        ack = await patient_replay(journal).run(key, restarted_write)
 
         assert restarted_write.calls == 0
         assert ack['memory_ids'] == ['m-1']
@@ -184,7 +242,7 @@ class TestTheRecord:
     @pytest.mark.asyncio
     async def test_a_record_older_than_the_window_is_not_replayed(self, journal):
         key = a_key()
-        await AddMemoryReplay(journal, window=ONE_HOUR, deadline_seconds=NO_DEADLINE).run(
+        await patient_replay(journal).run(
             key, FakeWrite()
         )
         later = AddMemoryReplay(
@@ -204,7 +262,7 @@ class TestTheRecord:
     async def test_a_write_after_the_window_renews_the_record(self, journal):
         key = a_key()
         write = FakeWrite()
-        await AddMemoryReplay(journal, window=ONE_HOUR, deadline_seconds=NO_DEADLINE).run(
+        await patient_replay(journal).run(
             key, write
         )
         later = AddMemoryReplay(
@@ -238,9 +296,7 @@ class TestTheRecord:
         )
         await earlier.run(key, write)
 
-        ack = await AddMemoryReplay(
-            journal, window=ONE_HOUR, deadline_seconds=NO_DEADLINE
-        ).run(key, write)
+        ack = await patient_replay(journal).run(key, write)
 
         assert write.calls == 2
         assert 'write_outcome' not in ack
@@ -249,17 +305,15 @@ class TestTheRecord:
 class TestWhatIsNotRecorded:
     @pytest.mark.parametrize(
         'ack',
-        [
-            {'error': 'refused', 'error_type': 'ProceduralKnowledgeNearDuplicateWriteRejected'},
-            {**LANDED_ACK, 'memory_ids': [], 'stores_written': []},
-            {**LANDED_ACK, 'memory_ids': [], 'stores_written': [], 'store_errors': {'mem0': 'boom'}},
-        ],
-        ids=['a-gate-rejection', 'no-store-reached', 'only-store-errors'],
+        [REJECTION, {**LANDED_ACK, 'memory_ids': [], 'stores_written': []}],
+        ids=['a-gate-rejection', 'no-store-reached'],
     )
     @pytest.mark.asyncio
-    async def test_an_ack_that_reached_no_store_is_returned_and_not_replayed(self, journal, ack):
-        replay = AddMemoryReplay(journal, window=ONE_HOUR, deadline_seconds=NO_DEADLINE)
-        write = FakeWrite(ack)
+    async def test_an_attempt_that_reached_no_store_is_returned_and_not_replayed(
+        self, journal, ack
+    ):
+        replay = patient_replay(journal)
+        write = FakeWrite(ack, reached_a_store=False)
         key = a_key()
 
         first = await replay.run(key, write)
@@ -270,13 +324,12 @@ class TestWhatIsNotRecorded:
 
     @pytest.mark.asyncio
     async def test_a_failed_write_propagates_and_is_retried_afresh(self, journal):
-        replay = AddMemoryReplay(journal, window=ONE_HOUR, deadline_seconds=NO_DEADLINE)
+        replay = patient_replay(journal)
         failing = FakeWrite(raises=RuntimeError('mem0 down'))
         key = a_key()
 
         with pytest.raises(RuntimeError, match='mem0 down'):
             await replay.run(key, failing)
-        await drain_flights()
         retried = FakeWrite()
         ack = await replay.run(key, retried)
 
@@ -290,11 +343,10 @@ class TestALoopFatalEscape:
         self, journal
     ):
         """The server's tool wrapper contains a SystemExit only if it surfaces in the caller."""
-        replay = AddMemoryReplay(journal, window=ONE_HOUR, deadline_seconds=NO_DEADLINE)
+        replay = patient_replay(journal)
 
         with pytest.raises(SystemExit, match='escaped the write'):
             await replay.run(a_key(), FakeWrite(raises=SystemExit('escaped the write')))
-        await drain_flights()
 
 
 class TestUnresolved:
@@ -309,12 +361,10 @@ class TestUnresolved:
         unresolved = await replay.run(key, write)
         await write.entered.wait()
         write.gate.set()
-        await drain_flights()
+        await replay.wait_idle()
         # A zero deadline expires before any journal read can answer, so the
         # follow-up is served by a server whose deadline the record beats.
-        retry = await AddMemoryReplay(
-            journal, window=ONE_HOUR, deadline_seconds=NO_DEADLINE
-        ).run(key, write)
+        retry = await patient_replay(journal).run(key, write)
 
         assert unresolved['write_outcome'] == WriteOutcome.UNRESOLVED
         assert unresolved['write_key'] == key
@@ -329,7 +379,7 @@ class TestFromConfig:
     @pytest.mark.asyncio
     async def test_the_window_comes_from_the_write_journal_config(self, journal):
         key = a_key()
-        await AddMemoryReplay(journal, window=ONE_HOUR, deadline_seconds=NO_DEADLINE).run(
+        await patient_replay(journal).run(
             key, FakeWrite()
         )
         replay = AddMemoryReplay.from_config(
@@ -361,7 +411,7 @@ class TestFromConfig:
         assert ack['write_outcome'] == WriteOutcome.UNRESOLVED
         assert loop.time() - started == 5.0
         write.gate.set()
-        await drain_flights()
+        await replay.wait_idle()
 
     @pytest.mark.asyncio
     async def test_without_a_journal_concurrent_identical_calls_still_write_once(self):

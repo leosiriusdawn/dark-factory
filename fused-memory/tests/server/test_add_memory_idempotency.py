@@ -1,4 +1,4 @@
-"""The add_memory tool never writes twice for an identical retry (task 4872).
+"""The add_memory tool does not write twice for an identical retry (task 4872).
 
 A client that times out gets no reply while the server keeps writing, so its
 retry used to meet its own landed copy: the near-duplicate guard rejected it
@@ -10,7 +10,6 @@ on ``tmp_path``.
 from __future__ import annotations
 
 import asyncio
-import math
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -19,14 +18,13 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 
-from fused_memory.models.enums import SourceStore
+from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import AddMemoryResponse
 from fused_memory.server.add_memory_replay import AddMemoryReplay
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.write_journal import WriteJournal
+from server.add_memory_replay_harness import ONE_HOUR, open_journal, patient_replay
 from server.write_triage_harness import (
     T_HIGH,
-    configure_pass_through_add_memory,
     configure_reject_guard_config,
     configure_triage_config,
     search_candidate,
@@ -39,20 +37,18 @@ _PROCEDURE = (
     'Re-issue a timed-out add_memory with identical arguments: the server answers '
     'it from the first write instead of storing a second copy.'
 )
-_LANDED_DUMP = {
-    'memory_ids': ['m-1'],
-    'stores_written': ['mem0'],
-    'category': 'procedural_knowledge',
-    'message': "Memory written to ['mem0']",
-}
+
+
+def _landed(category: MemoryCategory = MemoryCategory.procedural_knowledge) -> AddMemoryResponse:
+    return AddMemoryResponse(
+        memory_ids=['m-1'], stores_written=[SourceStore.mem0], category=category,
+    )
 
 
 @pytest_asyncio.fixture
 async def journal(tmp_path):
-    j = WriteJournal(tmp_path / 'idempotency_wj')
-    await j.initialize()
-    yield j
-    await j.close()
+    async with open_journal(tmp_path / 'idempotency_wj') as j:
+        yield j
 
 
 class GatedMem0:
@@ -89,12 +85,6 @@ class GatedMem0:
         return rows[:limit]
 
 
-async def drain_flights() -> None:
-    """Let every write the tool is still flying run to completion."""
-    pending = asyncio.all_tasks() - {asyncio.current_task()}
-    await asyncio.gather(*pending, return_exceptions=True)
-
-
 async def _add_memory(server, content: str, category: str, *, agent_id: str = _AGENT_ID) -> dict:
     return await server._tool_manager.call_tool(
         'add_memory',
@@ -116,23 +106,31 @@ async def _stored_observations(server) -> list[dict]:
     return result['memories']
 
 
+def _server(service, journal):
+    return create_mcp_server(
+        service, write_journal=journal, add_memory_replay=patient_replay(journal),
+    )
+
+
 @pytest.fixture
 def real_service_server(mock_config, build_memory_service, journal):
     mem0 = GatedMem0()
     service = build_memory_service(mock_config, mem0=mem0, write_journal=journal)
-    return create_mcp_server(service, write_journal=journal), mem0
+    replay = patient_replay(journal)
+    server = create_mcp_server(service, write_journal=journal, add_memory_replay=replay)
+    return server, mem0, replay
 
 
 class TestTheCallerGivesUpMidWrite:
     @pytest.mark.asyncio
     async def test_the_retry_returns_the_one_stored_record(self, real_service_server):
-        server, mem0 = real_service_server
+        server, mem0, replay = real_service_server
 
         first = asyncio.create_task(_add_memory(server, _OBSERVATION, 'observations_and_summaries'))
         await mem0.entered.wait()
         first.cancel()
         mem0.gate.set()
-        await drain_flights()
+        await replay.wait_idle()
         retry = await _add_memory(server, _OBSERVATION, 'observations_and_summaries')
 
         stored = await _stored_observations(server)
@@ -144,7 +142,7 @@ class TestTheCallerGivesUpMidWrite:
 
     @pytest.mark.asyncio
     async def test_a_retry_while_the_write_is_in_flight_joins_it(self, real_service_server):
-        server, mem0 = real_service_server
+        server, mem0, _replay = real_service_server
 
         first = asyncio.create_task(_add_memory(server, _OBSERVATION, 'observations_and_summaries'))
         await mem0.entered.wait()
@@ -161,7 +159,7 @@ class TestTheCallerGivesUpMidWrite:
 
 def _guarded_service(search_results: list) -> AsyncMock:
     service = AsyncMock()
-    configure_pass_through_add_memory(service, dump=_LANDED_DUMP)
+    service.add_memory.return_value = _landed()
     configure_reject_guard_config(service, near_dup_guard_enabled=True, near_dup_threshold=0.90)
     service.search.side_effect = search_results
     return service
@@ -172,7 +170,7 @@ class TestTheRetryNeverMeetsItsOwnCopy:
     async def test_the_near_duplicate_guard_does_not_reject_the_retry(self, journal):
         started = datetime.now(UTC) - timedelta(seconds=1)
         service = _guarded_service([[], [search_candidate(id_='m-1', score=0.99, content=_PROCEDURE)]])
-        server = create_mcp_server(service, write_journal=journal)
+        server = _server(service, journal)
 
         await _add_memory(server, _PROCEDURE, 'procedural_knowledge')
         retry = await _add_memory(server, _PROCEDURE, 'procedural_knowledge')
@@ -187,13 +185,13 @@ class TestTheRetryNeverMeetsItsOwnCopy:
     @pytest.mark.asyncio
     async def test_write_triage_does_not_store_the_retry_as_a_sighting(self, journal):
         service = AsyncMock()
-        configure_pass_through_add_memory(service, dump=_LANDED_DUMP)
+        service.add_memory.return_value = _landed()
         configure_triage_config(service, enabled=True)
         service.search.side_effect = [
             [],
             [search_candidate(id_='m-1', score=T_HIGH + 0.05, content=_PROCEDURE)],
         ]
-        server = create_mcp_server(service, write_journal=journal)
+        server = _server(service, journal)
 
         await _add_memory(server, _PROCEDURE, 'procedural_knowledge')
         retry = await _add_memory(server, _PROCEDURE, 'procedural_knowledge')
@@ -209,7 +207,7 @@ class TestWhatIsWrittenAgain:
         started = datetime.now(UTC) - timedelta(seconds=1)
         duplicate = search_candidate(id_='m-0', score=0.99, content=_PROCEDURE)
         service = _guarded_service([[duplicate], [duplicate]])
-        server = create_mcp_server(service, write_journal=journal)
+        server = _server(service, journal)
 
         first = await _add_memory(server, _PROCEDURE, 'procedural_knowledge')
         second = await _add_memory(server, _PROCEDURE, 'procedural_knowledge')
@@ -224,11 +222,9 @@ class TestWhatIsWrittenAgain:
     @pytest.mark.asyncio
     async def test_another_agent_writing_the_same_content_writes_again(self, journal):
         service = AsyncMock()
-        configure_pass_through_add_memory(
-            service, dump={**_LANDED_DUMP, 'category': 'observations_and_summaries'}
-        )
+        service.add_memory.return_value = _landed(MemoryCategory.observations_and_summaries)
         configure_reject_guard_config(service, near_dup_guard_enabled=False, near_dup_threshold=0.90)
-        server = create_mcp_server(service, write_journal=journal)
+        server = _server(service, journal)
 
         first = await _add_memory(server, _OBSERVATION, 'observations_and_summaries')
         second = await _add_memory(
@@ -237,6 +233,23 @@ class TestWhatIsWrittenAgain:
 
         assert service.add_memory.await_count == 2
         assert 'write_outcome' not in first
+        assert 'write_outcome' not in second
+
+    @pytest.mark.asyncio
+    async def test_a_write_that_reached_no_store_is_written_again(self, journal):
+        service = AsyncMock()
+        service.add_memory.return_value = AddMemoryResponse(
+            category=MemoryCategory.observations_and_summaries,
+            store_errors={SourceStore.mem0: 'qdrant unreachable'},
+        )
+        configure_reject_guard_config(service, near_dup_guard_enabled=False, near_dup_threshold=0.90)
+        server = _server(service, journal)
+
+        first = await _add_memory(server, _OBSERVATION, 'observations_and_summaries')
+        second = await _add_memory(server, _OBSERVATION, 'observations_and_summaries')
+
+        assert service.add_memory.await_count == 2
+        assert first['memory_ids'] == second['memory_ids'] == []
         assert 'write_outcome' not in second
 
 
@@ -253,25 +266,18 @@ class TestAnUnresolvedWrite:
         service = AsyncMock()
         configure_reject_guard_config(service, near_dup_guard_enabled=False, near_dup_threshold=0.90)
         service.add_memory.side_effect = slow_write
+        impatient_replay = AddMemoryReplay(journal, window=ONE_HOUR, deadline_seconds=0)
         impatient = create_mcp_server(
-            service,
-            write_journal=journal,
-            add_memory_replay=AddMemoryReplay(journal, window=timedelta(hours=1), deadline_seconds=0),
+            service, write_journal=journal, add_memory_replay=impatient_replay,
         )
 
         unresolved = await _add_memory(impatient, _OBSERVATION, 'observations_and_summaries')
         await entered.wait()
         gate.set()
-        await drain_flights()
+        await impatient_replay.wait_idle()
         # A zero deadline expires before any journal read can answer, so the
         # retry reaches a server over the same journal whose deadline it beats.
-        patient = create_mcp_server(
-            service,
-            write_journal=journal,
-            add_memory_replay=AddMemoryReplay(
-                journal, window=timedelta(hours=1), deadline_seconds=math.inf,
-            ),
-        )
+        patient = _server(service, journal)
         retry = await _add_memory(patient, _OBSERVATION, 'observations_and_summaries')
 
         assert unresolved['write_outcome'] == 'unresolved'

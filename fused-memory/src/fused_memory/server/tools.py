@@ -174,7 +174,7 @@ from fused_memory.reconciliation.recon_prose_grammar import (
     is_proposed_resolution_framing,
 )
 from fused_memory.reconciliation.task_filter import ACTIVE_TASK_STATUSES
-from fused_memory.server.add_memory_replay import AddMemoryReplay, write_key
+from fused_memory.server.add_memory_replay import AddMemoryReplay, WriteAttempt, write_key
 from fused_memory.server.consolidation import (
     ProposalLimits,
     build_consolidation_result,
@@ -698,9 +698,10 @@ Conventions:
   timeout, call get_wal_status (no I/O); if it answers, the server is up: retry a READ once. A
   timed-out WRITE may still land: check (search, get_task) before retrying, unless it carried a
   client_op_id (set_task_status, update_task, add_dependency, remove_dependency): repeat it with
-  the same client_op_id. Repeat a timed-out add_memory unchanged: it never writes twice, and
-  answers write_outcome='replayed' with the first ids, or 'unresolved' (server deadline) while
-  it runs. Stop at a second bare timeout and report it; do not vary the arguments.
+  the same client_op_id. Repeat a timed-out add_memory unchanged: it won't write twice
+  (barring a restart mid-write); it answers write_outcome='replayed' (first ids) or
+  'unresolved' (server deadline) while running. Stop at a second bare timeout and report it;
+  do not vary the arguments.
 - "Unable to connect" means this server is unreachable, not that your arguments are wrong: every
   fused-memory call fails alike, so do not retry with other ids, tickets or tools. Report the
   outage once, carry on with work that does not need it, and later probe get_wal_status before
@@ -3797,11 +3798,17 @@ def create_mcp_server(
         is still running and may land), re-issue the IDENTICAL call: same
         project_id, agent_id, category, dual_write, content, metadata and
         entities. Within write_journal.add_memory_replay_window_seconds
-        (default 1 h) it never writes twice: it returns the original write's
-        ack plus write_outcome='replayed', write_key and replay_source
-        ('in_flight' or 'recorded'). An identical call made deliberately within
-        the window is answered the same way. A write that was rejected or
-        reached no store is not replayed, so its retry is a fresh attempt.
+        (default 1 h) it does not write twice, barring the residuals listed in
+        :mod:`fused_memory.server.add_memory_replay` (chiefly a server restart
+        mid-write): it returns the original write's ack plus
+        write_outcome='replayed', write_key and replay_source ('in_flight' or
+        'recorded'). An identical call made deliberately within the window is
+        answered the same way, even after a delete_memory of the written
+        memory: it then names the deleted ids and stores nothing, so change
+        the call to store it again. A call that joins an identical write still
+        running shares its outcome; a rejection or an ack that reached no store
+        comes back unmarked. Such an outcome is not recorded, so a retry after
+        the write finishes is a fresh attempt.
 
         Args:
             content: The memory itself (a fact, preference, procedure, etc.)
@@ -3889,18 +3896,18 @@ def create_mcp_server(
         metadata: dict | None,
         dual_write: bool,
         entities: Any,
-    ) -> dict[str, Any]:
+    ) -> WriteAttempt:
         """add_memory's write past identity and project validation; run under its replay key."""
         if err := await _backlog_gate(project_id):
-            return err
+            return WriteAttempt.refused(err)
         if category is not None and category not in _VALID_CATEGORIES:
-            return {
+            return WriteAttempt.refused({
                 'error': (
                     f'Invalid category {category!r}. '
                     f'Must be one of {sorted(_VALID_CATEGORIES)} or None.'
                 ),
                 'error_type': 'ValidationError',
-            }
+            })
         # task 3669 / PRD leaf delta: reject a declaration the content itself
         # contradicts. Grouped with the structural argument validations above
         # and deliberately ahead of EVERY I/O-bearing gate below — write
@@ -3929,7 +3936,7 @@ def create_mcp_server(
             agent_id=agent_id,
             declaration_recorded=declaration_recorded,
         ):
-            return err
+            return WriteAttempt.refused(err)
         submitted = SubmittedWrite(
             content=content,
             category=category,
@@ -3958,7 +3965,7 @@ def create_mcp_server(
             and agent_id.startswith('recon-stage-')
             and is_mixed_temporal_framing(content)
         ):
-            return await record_rejected_write(
+            return WriteAttempt.refused(await record_rejected_write(
                 write_journal,
                 submitted,
                 RejectingGate.RECON_MIXED_TEMPORAL_FRAMING,
@@ -3968,11 +3975,11 @@ def create_mcp_server(
                     'agent_id': agent_id,
                     **excerpt_fields(content_excerpt=content),
                 },
-            )
+            ))
         if (block := _flag_kind_refusal_block(agent_id, content, metadata)) is not None:
-            return await record_rejected_write(
+            return WriteAttempt.refused(await record_rejected_write(
                 write_journal, submitted, RejectingGate.FLAG_MARKER, block
-            )
+            ))
         allow_near_duplicate = (
             isinstance(metadata, dict) and metadata.get('allow_near_duplicate') is True
         )
@@ -4101,7 +4108,7 @@ def create_mcp_server(
                 if topic_match is not None:
                     matched_cluster, matched_phrases = topic_match
                     live_gate = await _live_topic_gate(matched_cluster)
-                    return await record_rejected_write(
+                    return WriteAttempt.refused(await record_rejected_write(
                         write_journal,
                         submitted,
                         RejectingGate.TOPIC_CLUSTER,
@@ -4112,7 +4119,7 @@ def create_mcp_server(
                             ),
                             'category': category,
                         },
-                    )
+                    ))
         # Cosine near-duplicate search — kept procedural_knowledge-only. Unlike
         # the topic pre-check above (task 3430 widened that one to also cover
         # preferences_and_norms), this path stays scoped to procedural_knowledge:
@@ -4176,7 +4183,7 @@ def create_mcp_server(
                 near_dup_results = []
             near_dup_match = find_near_duplicate_memory(near_dup_results, near_dup_threshold)
             if near_dup_match is not None:
-                return await record_rejected_write(
+                return WriteAttempt.refused(await record_rejected_write(
                     write_journal,
                     submitted,
                     RejectingGate.NEAR_DUPLICATE,
@@ -4185,7 +4192,7 @@ def create_mcp_server(
                     ),
                     matched_memory_id=near_dup_match.id,
                     similarity=cosine_of(near_dup_match),
-                )
+                ))
         # task 4715: checked after every tool-level reject guard above, so a
         # write they reject pays no authority I/O; for every writer, like
         # add_episode's. Reported only once the service has accepted the write
@@ -4473,7 +4480,7 @@ def create_mcp_server(
         )
         if task_facts is not None:
             ack['task_facts'] = task_facts
-        return ack
+        return WriteAttempt.written(ack, result)
 
     @mcp.tool()
     @mcp_tool_errors()

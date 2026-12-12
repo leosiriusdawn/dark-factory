@@ -1,4 +1,4 @@
-"""Answer an identical add_memory from its first write's outcome, so a retry never writes twice.
+"""Answer an identical add_memory from its first write's outcome, so a retry does not write twice.
 
 A client that times out gets no reply while the server keeps writing, so its retry
 may duplicate a write that already landed. :class:`AddMemoryReplay` keys each call by
@@ -6,13 +6,25 @@ everything that decides what gets stored (:func:`write_key`) and runs each key's
 at most once per replay window:
 
 * single flight: the write runs in its own task, registered under its key before any
-  await, so a caller that gives up cannot abort it and a same-key call joins it;
+  await, so a caller that gives up cannot abort it. A same-key call joins a write
+  still running and shares its outcome, whatever it is; a finished write is never
+  joined;
 * durable record: a write that reached a store records its ack in the write journal's
   ``idempotent_ops`` table, so a later identical call is answered from it; a write
   after the window replaces the expired record, so the next window's retries are
-  answered from it;
+  answered from it. A rejected write, or one that reached no store, is not recorded,
+  so a retry after it finishes is a fresh attempt;
 * response deadline: a write still running at the deadline is answered with
   ``write_outcome='unresolved'`` while it continues, before the client's own deadline.
+
+Residuals, in each of which an identical retry writes a second copy:
+
+* the server restarts after the write lands but before its record commits;
+* :meth:`WriteJournal.get_idempotent_result` fails open on a journal read error;
+* :meth:`WriteJournal.record_idempotent_result` only logs a journal write error.
+
+Deleting the written memory does not clear its record: an identical call inside the
+window after a delete_memory is answered with the deleted ids, and stores nothing.
 """
 from __future__ import annotations
 
@@ -27,8 +39,6 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
 
-from pydantic import ValidationError
-
 from fused_memory.config.schema import ServerConfig, WriteJournalConfig
 from fused_memory.models.memory import AddMemoryResponse
 from fused_memory.services.write_journal import WriteJournal
@@ -42,7 +52,32 @@ JOURNAL_OPERATION = 'add_memory'
 
 _CAUSATION_ID_KEY = '_causation_id'
 
-AddMemoryWrite = Callable[[], Awaitable[dict[str, Any]]]
+
+@dataclass(frozen=True)
+class WriteAttempt:
+    """What one run of the add_memory body answered, and whether a store now holds its write."""
+
+    ack: dict[str, Any]
+    reached_a_store: bool
+
+    @classmethod
+    def refused(cls, ack: dict[str, Any]) -> WriteAttempt:
+        """A refusal before any store write, so an identical retry runs the gates again."""
+        return cls(ack, reached_a_store=False)
+
+    @classmethod
+    def written(cls, ack: dict[str, Any], response: AddMemoryResponse) -> WriteAttempt:
+        """The ack of a store write, reached as ``response`` reports.
+
+        Only a real AddMemoryResponse can report a store reached: an unspecced test
+        double's attributes are all truthy Mocks, and reading one as reached would
+        replay writes its test meant to repeat.
+        """
+        reached = isinstance(response, AddMemoryResponse) and response.reached_a_store
+        return cls(ack, reached_a_store=reached)
+
+
+AddMemoryWrite = Callable[[], Awaitable[WriteAttempt]]
 
 
 class WriteOutcome(StrEnum):
@@ -101,7 +136,7 @@ def _now() -> datetime:
 
 @dataclass(frozen=True)
 class _FlightOutcome:
-    ack: dict[str, Any]
+    attempt: WriteAttempt
     recorded: bool
 
 
@@ -152,17 +187,18 @@ class AddMemoryReplay:
         )
 
     async def run(self, key: str, write: AddMemoryWrite) -> dict[str, Any]:
-        """Run ``write`` under ``key`` unless an identical write is in flight or recorded.
+        """Run ``write`` under ``key`` unless an identical write is running or recorded.
 
-        The caller that starts a fresh write gets its ack unchanged; any other caller
-        gets a copy marked replayed. A write that raises re-raises here.
+        The caller that starts a fresh write gets its ack unchanged. A recorded ack is
+        marked replayed. A caller that joins a running write gets a copy of its ack,
+        marked replayed only if that write reached a store. A write that raises
+        re-raises here.
         """
-        flight = self._in_flight.get(key)
-        joined = flight is not None
-        if flight is None:
-            flight = asyncio.create_task(self._fly(key, write))
-            self._in_flight[key] = flight
-            flight.add_done_callback(lambda done: self._land(key, done))
+        running = self._in_flight.get(key)
+        if running is not None and not running.done():
+            flight, joined = running, True
+        else:
+            flight, joined = self._launch(key, write), False
         done, _ = await asyncio.wait({flight}, timeout=self._deadline_seconds)
         if not done:
             return self._unresolved_ack(key)
@@ -170,11 +206,24 @@ class AddMemoryReplay:
             outcome = flight.result()
         except _LoopFatalEscape as carrier:
             raise carrier.escaped from None
+        ack = outcome.attempt.ack
         if outcome.recorded:
-            return _replayed(outcome.ack, key, ReplaySource.RECORDED)
-        if joined:
-            return _replayed(outcome.ack, key, ReplaySource.IN_FLIGHT)
-        return outcome.ack
+            return _replayed(ack, key, ReplaySource.RECORDED)
+        if not joined:
+            return ack
+        if outcome.attempt.reached_a_store:
+            return _replayed(ack, key, ReplaySource.IN_FLIGHT)
+        return copy.deepcopy(ack)
+
+    async def wait_idle(self) -> None:
+        """Wait until every write in flight now has finished, however it ended."""
+        await asyncio.gather(*self._in_flight.values(), return_exceptions=True)
+
+    def _launch(self, key: str, write: AddMemoryWrite) -> asyncio.Task[_FlightOutcome]:
+        flight = asyncio.create_task(self._fly(key, write))
+        self._in_flight[key] = flight
+        flight.add_done_callback(lambda done: self._land(key, done))
+        return flight
 
     async def _fly(self, key: str, write: AddMemoryWrite) -> _FlightOutcome:
         op_id = f'{JOURNAL_OPERATION}:{key}'
@@ -184,20 +233,22 @@ class AddMemoryReplay:
                 op_id, recorded_since=window_start,
             )
             if recorded is not None:
-                return _FlightOutcome(ack=recorded, recorded=True)
+                return _FlightOutcome(
+                    attempt=WriteAttempt(recorded, reached_a_store=True), recorded=True,
+                )
         try:
-            ack = await write()
+            attempt = await write()
         except (KeyboardInterrupt, SystemExit) as escaped:
             raise _LoopFatalEscape(escaped) from escaped
-        if self._journal is not None and _reached_a_store(ack):
+        if self._journal is not None and attempt.reached_a_store:
             await self._journal.record_idempotent_result(
                 op_id,
                 JOURNAL_OPERATION,
-                ack,
+                attempt.ack,
                 recorded_at=self._clock(),
                 replace_recorded_before=window_start,
             )
-        return _FlightOutcome(ack=ack, recorded=False)
+        return _FlightOutcome(attempt=attempt, recorded=False)
 
     def _land(self, key: str, flight: asyncio.Task[_FlightOutcome]) -> None:
         if self._in_flight.get(key) is flight:
@@ -224,16 +275,9 @@ class AddMemoryReplay:
         ack['hint'] = (
             'Re-issue the IDENTICAL call (same project_id, agent_id, category, '
             'dual_write, content, metadata and entities) to get this write\'s outcome; '
-            'it will not write twice.'
+            'it does not write twice (barring a server restart mid-write).'
         )
         return ack
-
-
-def _reached_a_store(ack: dict[str, Any]) -> bool:
-    try:
-        return AddMemoryResponse.model_validate(ack).reached_a_store
-    except ValidationError:
-        return False
 
 
 def _replayed(ack: dict[str, Any], key: str, source: ReplaySource) -> dict[str, Any]:
