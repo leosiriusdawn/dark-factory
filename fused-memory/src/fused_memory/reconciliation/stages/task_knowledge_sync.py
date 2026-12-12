@@ -957,6 +957,8 @@ async def _resolve_terminal_task_ids(
 
     try:
         statuses = await taskmaster.get_statuses(scope.project_root)
+        if not isinstance(statuses, dict):
+            raise TypeError(f'get_statuses returned {type(statuses).__name__}, not dict')
         return sorted(str(tid) for tid, status in statuses.items() if status in TERMINAL_STATUSES)
     except Exception:
         logger.warning(

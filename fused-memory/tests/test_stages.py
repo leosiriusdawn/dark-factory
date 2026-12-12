@@ -16445,8 +16445,8 @@ class TestResolveTerminalTaskIds:
 
         taskmaster = AsyncMock()
         # Deliberately left unconfigured: taskmaster.get_statuses(...) resolves
-        # to a plain AsyncMock, not a dict, so .items() is itself async-mocked
-        # and calling it raises TypeError rather than returning an iterable.
+        # to a plain AsyncMock, not a dict, which is rejected before any method
+        # is called on it.
 
         result = await _resolve_terminal_task_ids(
             taskmaster, _scope('reify', '/home/leo/src/reify'), 'r1',
