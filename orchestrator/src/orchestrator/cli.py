@@ -611,6 +611,48 @@ def verify_cache_observed_pass_check_cmd():
     sys.exit(run_check(store_of(Path.cwd())))
 
 
+@verify_cache_group.command('report')
+@pass_config(help=f'{CONFIG_OPTION_HELP_PREFIX} Its project_root is the observed tree.')
+@click.option('--file-every-hours', type=click.FloatRange(min=0, min_open=True), default=None,
+              help='At most ten defect tasks are filed per this many hours; the report\'s own window (24) when omitted.')
+def verify_cache_report_cmd(config: OrchestratorConfig, file_every_hours: float | None):
+    """Print the stage-1 report's four defect tables from the observation store, filing the first and the third.
+
+    plans/verify-result-cache-prd-a7-per-test.md A7.4. Every line is a '# ' comment naming no test.
+    Exits 1 only when it could not read what the observed passes wrote, and then files nothing (I19);
+    an unreachable task server or a filing already in progress is printed and exits 0.
+    """
+    from datetime import UTC, datetime
+
+    from shared.project_layout import CheckoutRootError, main_checkout_of
+
+    from orchestrator.verify_cache.observation_store import store_of
+    from orchestrator.verify_cache.observed_pass import say
+    from orchestrator.verify_cache.stage1_report import (
+        EXIT_COULD_NOT_READ,
+        FILE_EVERY_HOURS_DEFAULT,
+        ReportInputs,
+        run_report,
+    )
+
+    tree = Path(config.project_root)
+    try:
+        main_checkout = main_checkout_of(tree)
+    except CheckoutRootError as exc:
+        say(f'could not read what the passes wrote: no main checkout for {tree}: {exc}')
+        sys.exit(EXIT_COULD_NOT_READ)
+    inputs = ReportInputs(
+        tree=tree,
+        store=store_of(tree),
+        main_checkout=main_checkout,
+        base_url=config.fused_memory.url,
+        file_every_hours=FILE_EVERY_HOURS_DEFAULT if file_every_hours is None else file_every_hours,
+        now=datetime.now(UTC),
+        home=Path.home(),
+    )
+    sys.exit(asyncio.run(run_report(inputs)))
+
+
 @verify_cache_group.command('record-run')
 @pass_config(help=f'{CONFIG_OPTION_HELP_PREFIX} Its project_root is the tree recorded.')
 @click.option('--log-dir', type=click.Path(path_type=Path), default=None,
