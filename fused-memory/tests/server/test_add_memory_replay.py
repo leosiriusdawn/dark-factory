@@ -200,6 +200,51 @@ class TestTheRecord:
         assert write.calls == 1
         assert 'write_outcome' not in ack
 
+    @pytest.mark.asyncio
+    async def test_a_write_after_the_window_renews_the_record(self, journal):
+        key = a_key()
+        write = FakeWrite()
+        await AddMemoryReplay(journal, window=ONE_HOUR, deadline_seconds=NO_DEADLINE).run(
+            key, write
+        )
+        later = AddMemoryReplay(
+            journal,
+            window=ONE_HOUR,
+            deadline_seconds=NO_DEADLINE,
+            clock=lambda: datetime.now(UTC) + timedelta(hours=2),
+        )
+
+        fresh = await later.run(key, write)
+
+        assert write.calls == 2
+        assert 'write_outcome' not in fresh
+
+        retry = await later.run(key, write)
+
+        assert write.calls == 2
+        assert retry['write_outcome'] == WriteOutcome.REPLAYED
+        assert retry['replay_source'] == ReplaySource.RECORDED
+        assert retry['memory_ids'] == ['m-1']
+
+    @pytest.mark.asyncio
+    async def test_the_record_is_stamped_by_the_replays_own_clock(self, journal):
+        key = a_key()
+        write = FakeWrite()
+        earlier = AddMemoryReplay(
+            journal,
+            window=ONE_HOUR,
+            deadline_seconds=NO_DEADLINE,
+            clock=lambda: datetime.now(UTC) - timedelta(hours=2),
+        )
+        await earlier.run(key, write)
+
+        ack = await AddMemoryReplay(
+            journal, window=ONE_HOUR, deadline_seconds=NO_DEADLINE
+        ).run(key, write)
+
+        assert write.calls == 2
+        assert 'write_outcome' not in ack
+
 
 class TestWhatIsNotRecorded:
     @pytest.mark.parametrize(
