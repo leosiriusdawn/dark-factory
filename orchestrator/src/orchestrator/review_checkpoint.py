@@ -432,6 +432,9 @@ class ReviewCheckpoint:
                     capped=capped_reason is not None,
                     capped_reason=capped_reason,
                     model_id=result.model_id,
+                    resumed=result.resumed,
+                    session_id=result.session_id or None,
+                    sysprompt_sha=result.sysprompt_sha,
                     started_at=started_at,
                     completed_at=completed_at,
                 )
