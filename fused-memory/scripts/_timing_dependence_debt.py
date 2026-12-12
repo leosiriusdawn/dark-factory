@@ -331,7 +331,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'fused-memory/tests/test_planned_episode_registry.py': 1,
     'fused-memory/tests/test_pre_done_hook.py': 1,
     'fused-memory/tests/test_project_scope.py': 1,
-    'fused-memory/tests/test_reindex.py': 1,
     'fused-memory/tests/test_resolve_ticket_vocabulary.py': 1,
     'fused-memory/tests/test_run_write_triage_population_arms.py': 1,
     'fused-memory/tests/test_scheduler_state_tools.py': 1,
