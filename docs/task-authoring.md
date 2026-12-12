@@ -748,9 +748,10 @@ with two deliberately different contracts:
   blocking, so it cannot reject. A declared-filename `filename_shaped` reject
   carries the `kind: "path"`, `expect: "present"` descriptor it prescribes;
   the stamper **substitutes** that descriptor when it passes the lint, reports
-  it under `manifest_stamping.substitutions` with an action line asking for
-  the sidecar descriptor to be resynced, and otherwise **refuses to copy** the
-  offending check and names it in `manifest_stamping.errors`. Dropping
+  it under `manifest_stamping.sidecars[].substitutions` with an action line
+  asking for the sidecar descriptor to be resynced, and otherwise **refuses to
+  copy** the offending check and names it in
+  `manifest_stamping.sidecars[].errors`. Dropping
   degrades toward the safe direction (a dependent dispatched ungated, the
   pre-gate status quo) rather than the wedge (a dependent blocked forever).
 
@@ -774,8 +775,11 @@ successful write, so a refused or failed write never carries it:
 | Key | On | Carries |
 |---|---|---|
 | `delivered_check_warnings` | the result of `commit_planning`, `update_task`, `submit_task` and `set_task_status` | every `warn`- and `errored`-severity finding — the latter coded `unevaluable` — as `{task_id, name, code, severity, message}`; `task_id` is null for a submission |
-| `polarity_warnings` | the `manifest_stamping` report | warn-tier findings for checks that were still copied |
-| `substitutions` | the `manifest_stamping` report | `{task_id, label, name, code, replaced, substitute}` for each declared-filename grep copied as the `kind: "path"` check it prescribes |
+| `polarity_warnings` | each per-sidecar report under `manifest_stamping.sidecars` | warn-tier findings for checks that were still copied |
+| `substitutions` | each per-sidecar report under `manifest_stamping.sidecars` | `{task_id, label, name, code, replaced, substitute}` for each declared-filename grep copied as the `kind: "path"` check it prescribes |
+
+The full `manifest_stamping` report shape is stated once, in
+`skills/prd/references/decompose-mode.md` Step 5.5.
 
 **Auditing the existing population.** `scripts/audit_delivered_checks.py` is a
 read-only, status-aware sweep over the descriptors already committed, which the
