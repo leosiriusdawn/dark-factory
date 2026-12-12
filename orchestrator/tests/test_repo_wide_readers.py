@@ -11,6 +11,8 @@ from _tests_only_repo import commit_all, init_repo
 
 from orchestrator.repo_wide_readers import REPO_WIDE_SIGNATURE, repo_wide_readers
 
+pytestmark = pytest.mark.medium
+
 _PLAIN_TEST = 'def test_plain():\n    assert 1 + 1 == 2\n'
 
 _SIGNATURE_SAMPLES = {
