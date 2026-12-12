@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import shlex
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
@@ -14,7 +15,7 @@ from _tests_only_repo import init_repo
 from orchestrator.config import ModuleConfig
 from orchestrator.verify_plan import FALLBACK_PREFIX, PytestSlotRewrite
 from orchestrator.verify_selection import SelectionReason, SelectorMode
-from orchestrator.verify_tests_only_selection import apply_tests_only_selection
+from orchestrator.verify_tests_only_selection import DeclineCause, apply_tests_only_selection
 
 pytestmark = pytest.mark.medium
 
@@ -189,3 +190,149 @@ class TestLogMode:
         assert '1 repo-wide reader(s)' in rewrite.reason
         assert 'tests/test_a.py' in rewrite.reason
         assert 'tests/test_reader.py' in rewrite.reason
+
+
+SLOW_ONLY_TEST = 'import pytest\n\npytestmark = pytest.mark.slow\n\n\ndef test_slow():\n    pass\n'
+
+
+def _assert_declined(
+    result: tuple[ModuleConfig, PytestSlotRewrite | None], cause: DeclineCause, *, test_command: str = SCP_CMD,
+) -> str:
+    executed, rewrite = result
+    assert executed == _fallback(test_command)
+    assert rewrite is not None
+    assert rewrite.scoped_targets == ()
+    assert rewrite.kept_by == ()
+    assert rewrite.reason.startswith('pytest:')
+    assert f'tests-only selection declined ({cause.value}: ' in rewrite.reason
+    return rewrite.reason
+
+
+class TestDeclines:
+    @pytest.mark.parametrize('blanket', [
+        'tests/pytest.ini', 'tests/sub/pyproject.toml', 'tests/uv.lock', 'tests/setup.cfg',
+        'tests/tox.ini', 'tests/.python-version',
+    ])
+    def test_a_blanket_name_declines(self, repo: Path, blanket: str):
+        _assert_declined(_select(repo, ['tests/test_a.py', blanket]), DeclineCause.BLANKET_TRIGGER)
+
+    def test_a_conftest_declines(self, repo: Path):
+        _assert_declined(_select(repo, ['tests/test_a.py', 'tests/sub/conftest.py']), DeclineCause.CONFTEST)
+
+    def test_a_test_helper_declines(self, repo: Path):
+        _assert_declined(_select(repo, ['tests/helpers.py']), DeclineCause.TEST_HELPER)
+
+    def test_a_non_python_test_tree_file_declines(self, repo: Path):
+        _assert_declined(_select(repo, ['tests/data/x.json']), DeclineCause.NON_PYTHON_TEST_FILE)
+
+    @pytest.mark.parametrize('test_command', [
+        'cd sub && uv run pytest',
+        'uv run pytest && echo x',
+        'npm test',
+        'uv run pytest tests/unit',
+        'uv run pytest -c other.ini',
+    ])
+    def test_an_unscopable_command_declines(self, repo: Path, test_command: str):
+        result = _select(repo, ['tests/test_a.py'], test_command=test_command)
+
+        _assert_declined(result, DeclineCause.UNSCOPABLE_COMMAND, test_command=test_command)
+
+    @pytest.mark.parametrize('files', [
+        {'pyproject.toml': '[project]\nname = "x"\n', 'pytest.ini': '[pytest]\ntestpaths = tests\n'},
+        {'pyproject.toml': PYPROJECT.replace('testpaths = ["tests"]', 'testpaths = ["."]')},
+        {'pyproject.toml': PYPROJECT.replace('testpaths = ["tests"]', 'testpaths = ["tests/*"]')},
+    ], ids=['pytest-ini', 'dot-testpath', 'glob-testpath'])
+    def test_an_unmodelled_pytest_config_declines(self, tmp_path: Path, files: dict[str, str]):
+        root = init_repo(tmp_path / 'repo', {**LAYOUT, **files})
+
+        _assert_declined(_select(root, ['tests/test_a.py']), DeclineCause.UNMODELLED_PYTEST_CONFIG)
+
+    @pytest.mark.parametrize('target', ['tests/test_a b.py', 'tests/test_[x].py', 'tests/test_a?.py'])
+    def test_an_unlistable_target_declines(self, tmp_path: Path, target: str):
+        root = init_repo(tmp_path / 'repo', {**LAYOUT, target: PLAIN_TEST})
+
+        _assert_declined(_select(root, [target]), DeclineCause.UNLISTABLE_PATH)
+
+    def test_unavailable_readers_decline(self, repo: Path):
+        shutil.rmtree(repo / '.git')
+
+        _assert_declined(_select(repo, ['tests/test_a.py']), DeclineCause.READERS_UNAVAILABLE)
+
+    def test_nothing_collectable_declines(self, tmp_path: Path):
+        root = init_repo(
+            tmp_path / 'repo', {**LAYOUT, 'tests/test_reader.py': PLAIN_TEST, 'tests/foo_test.py': PLAIN_TEST},
+        )
+
+        _assert_declined(_select(root, ['tests/foo_test.py']), DeclineCause.NOTHING_COLLECTED)
+
+    def test_every_target_deselected_declines(self, tmp_path: Path):
+        root = init_repo(
+            tmp_path / 'repo', {**LAYOUT, 'tests/test_reader.py': PLAIN_TEST, 'tests/test_a.py': SLOW_ONLY_TEST},
+        )
+
+        _assert_declined(_select(root, ['tests/test_a.py']), DeclineCause.ALL_DESELECTED)
+
+    def test_log_mode_declines_with_the_same_reason(self, repo: Path):
+        on = _assert_declined(_select(repo, ['tests/sub/conftest.py']), DeclineCause.CONFTEST)
+        log = _assert_declined(
+            _select(repo, ['tests/sub/conftest.py'], mode=SelectorMode.LOG), DeclineCause.CONFTEST,
+        )
+
+        assert log == on
+
+
+E2E_READER = 'tests/e2e/test_e2e_reader.py'
+
+
+class TestCollectionFilters:
+    def test_a_reader_under_a_literal_collect_ignore_is_dropped(self, tmp_path: Path):
+        root = init_repo(
+            tmp_path / 'repo', {**LAYOUT, E2E_READER: READER_TEST, 'tests/conftest.py': 'collect_ignore = ["e2e"]\n'},
+        )
+
+        _executed, rewrite = _select(root, ['tests/test_a.py'])
+
+        assert rewrite is not None
+        assert rewrite.scoped_targets == ('tests/test_a.py', 'tests/test_reader.py')
+
+    def test_a_reader_matched_by_collect_ignore_glob_is_dropped(self, tmp_path: Path):
+        root = init_repo(
+            tmp_path / 'repo',
+            {**LAYOUT, E2E_READER: READER_TEST, 'tests/conftest.py': 'collect_ignore_glob = ["e2e/*"]\n'},
+        )
+
+        _executed, rewrite = _select(root, ['tests/test_a.py'])
+
+        assert rewrite is not None
+        assert rewrite.scoped_targets == ('tests/test_a.py', 'tests/test_reader.py')
+
+    def test_a_touched_file_under_a_command_ignore_is_dropped(self, tmp_path: Path):
+        root = init_repo(tmp_path / 'repo', {**LAYOUT, 'tests/e2e/test_e.py': PLAIN_TEST})
+        test_command = "uv run --locked --extra dev pytest -m 'not slow' --ignore=tests/e2e -n auto"
+
+        executed, rewrite = _select(root, ['tests/test_a.py', 'tests/e2e/test_e.py'], test_command=test_command)
+
+        assert rewrite is not None
+        assert rewrite.scoped_targets == ('tests/test_a.py', 'tests/test_reader.py')
+        assert _python_files_value(executed.test_command) == ['tests/test_a.py', 'tests/test_reader.py']
+
+    @pytest.mark.parametrize('addopts', ['--ignore=tests/e2e', '--ignore tests/e2e', '--ignore-glob=tests/e2e/*'])
+    def test_a_touched_file_under_an_addopts_ignore_is_dropped(self, tmp_path: Path, addopts: str):
+        pyproject = PYPROJECT + f'addopts = "{addopts}"\n'
+        root = init_repo(
+            tmp_path / 'repo', {**LAYOUT, 'pyproject.toml': pyproject, 'tests/e2e/test_e.py': PLAIN_TEST},
+        )
+
+        _executed, rewrite = _select(root, ['tests/test_a.py', 'tests/e2e/test_e.py'])
+
+        assert rewrite is not None
+        assert rewrite.scoped_targets == ('tests/test_a.py', 'tests/test_reader.py')
+
+    def test_a_computed_collect_ignore_drops_nothing(self, tmp_path: Path):
+        conftest = 'import sys\n\ncollect_ignore = ["e2e"] if sys.platform else []\n'
+        root = init_repo(tmp_path / 'repo', {**LAYOUT, E2E_READER: READER_TEST, 'tests/conftest.py': conftest})
+
+        _executed, rewrite = _select(root, ['tests/test_a.py'])
+
+        assert rewrite is not None
+        assert rewrite.scoped_targets == ('tests/test_a.py', E2E_READER, 'tests/test_reader.py')
