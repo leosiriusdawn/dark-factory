@@ -54,7 +54,7 @@ async def journal(tmp_path):
 class FakeWrite:
     """An add_memory body: counts its calls and, when gated, waits on ``gate`` after setting ``entered``."""
 
-    def __init__(self, ack=None, *, gated: bool = False, raises: Exception | None = None):
+    def __init__(self, ack=None, *, gated: bool = False, raises: BaseException | None = None):
         self.ack = LANDED_ACK if ack is None else ack
         self.calls = 0
         self.entered = asyncio.Event()
@@ -237,6 +237,19 @@ class TestWhatIsNotRecorded:
 
         assert retried.calls == 1
         assert ack == LANDED_ACK
+
+
+class TestALoopFatalEscape:
+    @pytest.mark.asyncio
+    async def test_a_system_exit_in_the_write_reaches_its_caller_not_the_event_loop(
+        self, journal
+    ):
+        """The server's tool wrapper contains a SystemExit only if it surfaces in the caller."""
+        replay = AddMemoryReplay(journal, window=ONE_HOUR, deadline_seconds=NO_DEADLINE)
+
+        with pytest.raises(SystemExit, match='escaped the write'):
+            await replay.run(a_key(), FakeWrite(raises=SystemExit('escaped the write')))
+        await drain_flights()
 
 
 class TestUnresolved:

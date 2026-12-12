@@ -103,6 +103,19 @@ class _FlightOutcome:
     recorded: bool
 
 
+class _LoopFatalEscape(Exception):
+    """Carries a write's SystemExit or KeyboardInterrupt out of its flight task.
+
+    The event loop re-raises either one out of a task and stops, so uncarried it
+    would bypass the server's tool wrapper, which contains every escape a tool
+    body raises (server/main.py::_install_safe_tool_wrapper).
+    """
+
+    def __init__(self, escaped: BaseException) -> None:
+        super().__init__(repr(escaped))
+        self.escaped = escaped
+
+
 class AddMemoryReplay:
     """Runs each add_memory write key at most once per window and reports a slow write's fate."""
 
@@ -151,7 +164,10 @@ class AddMemoryReplay:
         done, _ = await asyncio.wait({flight}, timeout=self._deadline_seconds)
         if not done:
             return self._unresolved_ack(key)
-        outcome = flight.result()
+        try:
+            outcome = flight.result()
+        except _LoopFatalEscape as carrier:
+            raise carrier.escaped from None
         if outcome.recorded:
             return _replayed(outcome.ack, key, ReplaySource.RECORDED)
         if joined:
@@ -166,7 +182,10 @@ class AddMemoryReplay:
             )
             if recorded is not None:
                 return _FlightOutcome(ack=recorded, recorded=True)
-        ack = await write()
+        try:
+            ack = await write()
+        except (KeyboardInterrupt, SystemExit) as escaped:
+            raise _LoopFatalEscape(escaped) from escaped
         if self._journal is not None and _reached_a_store(ack):
             await self._journal.record_idempotent_result(op_id, JOURNAL_OPERATION, ack)
         return _FlightOutcome(ack=ack, recorded=False)

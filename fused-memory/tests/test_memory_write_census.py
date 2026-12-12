@@ -111,8 +111,8 @@ CENSUS: dict[CensusKey, CensusRow] = {
     ('server/tools.py', 'create_mcp_server.add_episode', 'add_episode'): CensusRow(
         1, Disposition.RELAY, "the MCP tool body; the caller authors the text",
     ),
-    ('server/tools.py', 'create_mcp_server.add_memory', 'add_memory'): CensusRow(
-        2, Disposition.RELAY, "the MCP tool body; the caller authors the text",
+    ('server/tools.py', 'create_mcp_server._add_memory_unkeyed', 'add_memory'): CensusRow(
+        2, Disposition.RELAY, "the MCP tool body under its replay key; the caller authors the text",
     ),
     ('server/tools.py', 'create_mcp_server.add_system_record', 'add_system_record'): CensusRow(
         1, Disposition.RELAY, "the MCP tool body; the caller authors the text",

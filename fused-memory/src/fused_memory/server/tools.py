@@ -58,6 +58,7 @@ from fused_memory.config.schema import (
     FusedMemoryConfig,
     ProceduralTopicCluster,
     ServerConfig,
+    WriteJournalConfig,
 )
 from fused_memory.embedder.endpoint_probe import EmbedderEndpointProbe
 from fused_memory.embedder.status import embedder_identity_status
@@ -173,6 +174,7 @@ from fused_memory.reconciliation.recon_prose_grammar import (
     is_proposed_resolution_framing,
 )
 from fused_memory.reconciliation.task_filter import ACTIVE_TASK_STATUSES
+from fused_memory.server.add_memory_replay import AddMemoryReplay, write_key
 from fused_memory.server.consolidation import (
     ProposalLimits,
     build_consolidation_result,
@@ -696,7 +698,9 @@ Conventions:
   timeout, call get_wal_status (no I/O); if it answers, the server is up: retry a READ once. A
   timed-out WRITE may still land: check (search, get_task) before retrying, unless it carried a
   client_op_id (set_task_status, update_task, add_dependency, remove_dependency): repeat it with
-  the same client_op_id. Stop at a second bare timeout and report it; do not vary the arguments.
+  the same client_op_id. Repeat a timed-out add_memory unchanged: it never writes twice, and
+  answers write_outcome='replayed' with the first ids, or 'unresolved' (server deadline) while
+  it runs. Stop at a second bare timeout and report it; do not vary the arguments.
 - "Unable to connect" means this server is unreachable, not that your arguments are wrong: every
   fused-memory call fails alike, so do not retry with other ids, tickets or tools. Report the
   outage once, carry on with work that does not need it, and later probe get_wal_status before
@@ -1524,12 +1528,17 @@ def create_mcp_server(
     embedder_probe: EmbedderEndpointProbe | None = None,
     width_sweep: WidthSweep | None = None,
     read_deadline: ReadDeadline | None = None,
+    add_memory_replay: AddMemoryReplay | None = None,
 ) -> FastMCP:
     """Create and configure the FastMCP server with all tools."""
 
     mcp = FastMCP('Fused Memory', instructions=FUSED_MEMORY_INSTRUCTIONS)
     _read_deadline = (
         read_deadline if read_deadline is not None else ReadDeadline.from_config(ServerConfig())
+    )
+    _add_memory_replay = (
+        add_memory_replay if add_memory_replay is not None
+        else AddMemoryReplay.from_config(WriteJournalConfig(), ServerConfig(), journal=write_journal)
     )
 
     _resolver = per_use_id_resolver(memory_service, id_resolver)
@@ -3778,9 +3787,21 @@ def create_mcp_server(
         memory_ids is empty, the message says mem0_pending_retry, and the
         server retries the write for as long as its failures stay transient. A
         later non-transient failure dead-letters it (status 'dead' in the
-        write journal's mem0_intents, logged at ERROR). Do NOT re-submit the
-        same content (that would duplicate it). The Mem0 leg has landed only
+        write journal's mem0_intents, logged at ERROR). Re-issuing the
+        identical call does not duplicate it: it is answered from this write
+        (see TIMEOUTS AND RETRIES). The Mem0 leg has landed only
         when the ack lists mem0 in stores_written and memory_ids is non-empty.
+
+        TIMEOUTS AND RETRIES. If a call times out client-side or returns
+        write_outcome='unresolved' (the server's own deadline reply; the write
+        is still running and may land), re-issue the IDENTICAL call: same
+        project_id, agent_id, category, dual_write, content, metadata and
+        entities. Within write_journal.add_memory_replay_window_seconds
+        (default 1 h) it never writes twice: it returns the original write's
+        ack plus write_outcome='replayed', write_key and replay_source
+        ('in_flight' or 'recorded'). An identical call made deliberately within
+        the window is answered the same way. A write that was rejected or
+        reached no store is not replayed, so its retry is a fresh attempt.
 
         Args:
             content: The memory itself (a fact, preference, procedure, etc.)
@@ -3835,6 +3856,41 @@ def create_mcp_server(
             return err
         if err := _known_project_gate(project_id):
             return err
+        key = write_key(
+            project_id=project_id,
+            agent_id=agent_id,
+            category=category,
+            dual_write=dual_write,
+            content=content,
+            metadata=metadata,
+            entities=entities,
+        )
+        return await _add_memory_replay.run(
+            key,
+            lambda: _add_memory_unkeyed(
+                content=content,
+                project_id=project_id,
+                category=category,
+                agent_id=agent_id,
+                session_id=session_id,
+                metadata=metadata,
+                dual_write=dual_write,
+                entities=entities,
+            ),
+        )
+
+    async def _add_memory_unkeyed(
+        *,
+        content: str,
+        project_id: str,
+        category: str | None,
+        agent_id: str | None,
+        session_id: str | None,
+        metadata: dict | None,
+        dual_write: bool,
+        entities: Any,
+    ) -> dict[str, Any]:
+        """add_memory's write past identity and project validation; run under its replay key."""
         if err := await _backlog_gate(project_id):
             return err
         if category is not None and category not in _VALID_CATEGORIES:

@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 
+from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import AddMemoryResponse
 from fused_memory.server.add_memory_replay import AddMemoryReplay
 from fused_memory.server.tools import create_mcp_server
@@ -247,7 +248,7 @@ class TestAnUnresolvedWrite:
         async def slow_write(**_kwargs: Any) -> AddMemoryResponse:
             entered.set()
             await gate.wait()
-            return AddMemoryResponse(memory_ids=['m-slow'], stores_written=['mem0'])
+            return AddMemoryResponse(memory_ids=['m-slow'], stores_written=[SourceStore.mem0])
 
         service = AsyncMock()
         configure_reject_guard_config(service, near_dup_guard_enabled=False, near_dup_threshold=0.90)
