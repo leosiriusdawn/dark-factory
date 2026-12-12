@@ -548,3 +548,73 @@ class TestInvokeBillingMode:
         assert save_kw['billing_mode'] is None
         assert 'billing_mode' in data
         assert data['billing_mode'] is None
+
+
+@pytest.mark.asyncio
+class TestInvocationRecordsResumeProvenance:
+    """``_invoke`` records whether the returned attempt resumed, its session, its
+    system-prompt digest and its denied tools, and emits ``cap_hit_resume`` for
+    each invocation whose cap-retry loop dispatched a resume of its own (task 3986)."""
+
+    async def _drive(
+        self, tmp_path: Path, result: AgentResult,
+    ) -> tuple[_RecordingEventStore, MagicMock]:
+        rec = _RecordingEventStore()
+        cost_store = _recording_cost_store()
+        wf = _make_workflow(event_store=rec, cost_store=cost_store)
+        with (
+            patch('orchestrator.workflow.invoke_with_cap_retry', new=AsyncMock(return_value=result)),
+            patch.object(wf, '_build_agent_env', return_value=None),
+        ):
+            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('p'), cwd=tmp_path)
+        return rec, cost_store
+
+    @staticmethod
+    def _entries(rec: _RecordingEventStore, event_type: EventType) -> list[dict]:
+        return [entry for (etype, entry) in rec.events if etype == event_type]
+
+    @staticmethod
+    def _resumed_result() -> AgentResult:
+        return AgentResult(
+            success=True,
+            output='',
+            session_id='s-9',
+            resumed=True,
+            sysprompt_sha='cd' * 32,
+            permission_denied_tools=('Write',),
+            cap_hit_resume_session_ids=('s-9',),
+        )
+
+    async def test_invocation_end_carries_the_provenance(self, tmp_path: Path) -> None:
+        rec, _ = await self._drive(tmp_path, self._resumed_result())
+
+        [entry] = self._entries(rec, EventType.invocation_end)
+        assert entry['data']['resumed'] is True
+        assert entry['data']['session_id'] == 's-9'
+        assert entry['data']['sysprompt_sha'] == 'cd' * 32
+        assert entry['data']['permission_denials'] == {'Write': 1}
+
+    async def test_cost_row_carries_the_provenance(self, tmp_path: Path) -> None:
+        _, cost_store = await self._drive(tmp_path, self._resumed_result())
+
+        save_kw = cost_store.save_invocation.call_args.kwargs
+        assert save_kw['resumed'] is True
+        assert save_kw['session_id'] == 's-9'
+        assert save_kw['sysprompt_sha'] == 'cd' * 32
+
+    async def test_dispatched_cap_hit_resume_emits_one_event(self, tmp_path: Path) -> None:
+        rec, _ = await self._drive(tmp_path, self._resumed_result())
+
+        [entry] = self._entries(rec, EventType.cap_hit_resume)
+        assert entry['task_id'] == '2360'
+        assert entry['data'] == {'role': 'implementer', 'session_ids': ['s-9'], 'count': 1}
+
+    async def test_fresh_run_emits_no_cap_hit_resume_and_records_empty_provenance(
+        self, tmp_path: Path,
+    ) -> None:
+        rec, _ = await self._drive(tmp_path, AgentResult(success=True, output='ok'))
+
+        assert self._entries(rec, EventType.cap_hit_resume) == []
+        [entry] = self._entries(rec, EventType.invocation_end)
+        assert entry['data']['resumed'] is False
+        assert entry['data']['permission_denials'] == {}
