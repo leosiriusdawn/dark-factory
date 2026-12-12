@@ -10,6 +10,7 @@ dispatch applies it through :func:`dispatch_anchor`.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 from collections.abc import Container, Sequence
 
@@ -34,11 +35,23 @@ def entry_commit(entry: InflightEntry) -> str | None:
 
 def entry_successor_base(entry: InflightEntry) -> str | None:
     """What a successor of *entry* stacks on: the chain tip when *entry*'s
-    dispatch chained links (task 7720), else *entry*'s own merge commit."""
+    dispatch chained links (task 7720), else *entry*'s own merge commit.
+
+    The answer is provisional while :func:`pending_successor_base` is set:
+    the own commit then stands in for a chain tip not yet built (task 12569).
+    """
     chain = entry.chain
     if chain is not None and chain.links:
         return chain.tip.strip() or None
     return entry_commit(entry)
+
+
+def pending_successor_base(entry: InflightEntry) -> asyncio.Future[None] | None:
+    """*entry*'s undone build decision while its planned chain is still
+    building, else None (task 12569).  The one definition of the window in
+    which :func:`entry_successor_base` answers provisionally."""
+    decided = entry.successor_base_decided
+    return decided if decided is not None and not decided.done() else None
 
 
 def entry_bases(entry: InflightEntry) -> frozenset[str]:
@@ -223,10 +236,16 @@ def claim_remerge_base(
 @dataclasses.dataclass(frozen=True)
 class DispatchAnchor:
     """The base policy's anchor for an item at dispatch, and whether the
-    item's tree lacks it, so the item is re-merged onto it first."""
+    item's tree lacks it, so the item is re-merged onto it first.
+
+    *tip_pending* is True while the anchor's owner is still building its
+    planned chain: ``anchor.tip`` is provisional, so the dispatch waits for
+    the build to decide (task 12569).
+    """
 
     anchor: RemergeBase
     restack: bool
+    tip_pending: bool = False
 
     def __post_init__(self) -> None:
         if self.restack and not self.anchor.speculative:
@@ -234,6 +253,20 @@ class DispatchAnchor:
                 'DispatchAnchor restacks only onto a speculative anchor; got '
                 f'reason={self.anchor.reason.value!r} tip={self.anchor.tip!r}',
             )
+        if self.tip_pending and not self.anchor.speculative:
+            raise ValueError(
+                'DispatchAnchor is pending only on a speculative anchor; got '
+                f'reason={self.anchor.reason.value!r} tip={self.anchor.tip!r}',
+            )
+
+
+def _owner_pending(anchor: RemergeBase, frontier: Sequence[InflightEntry]) -> bool:
+    """Whether the entry *anchor* stacks on is still deciding its successor base."""
+    return anchor.speculative and any(
+        pending_successor_base(entry) is not None
+        for entry in frontier
+        if entry_successor_base(entry) == anchor.tip
+    )
 
 
 def dispatch_anchor(
@@ -244,14 +277,17 @@ def dispatch_anchor(
     frontier: Sequence[InflightEntry],
     ledger: PermitLedger[SpecPermit],
 ) -> DispatchAnchor:
-    """Where *item* should be built at dispatch, and whether it must restack.
+    """Where *item* should be built at dispatch, whether it must restack, and
+    whether that anchor is still provisional.
 
     A permit counts as available when *item* still holds one or the ledger
-    has a free slot.  Pure: it never acquires.
+    has a free slot.  Refusals and the permit rule are applied before
+    pending is asked, so an item that cannot stack never waits.  Pure: it
+    never acquires.
     """
     permit_available = _live_permit(item.permit) is not None or ledger.slot_available > 0
     anchor = choose_remerge_base(
         main_sha, dead_bases, frontier, permit_available=permit_available,
     )
     restack = anchor.tip is not None and not tree_contains(item.base_sha, anchor.tip, frontier)
-    return DispatchAnchor(anchor, restack)
+    return DispatchAnchor(anchor, restack, tip_pending=_owner_pending(anchor, frontier))

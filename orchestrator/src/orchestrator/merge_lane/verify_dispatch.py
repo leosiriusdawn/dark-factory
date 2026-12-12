@@ -162,6 +162,17 @@ def _link_members(chain: ChainResult | None) -> tuple[TreeMember, ...]:
     )
 
 
+def _build_decision(plan: ChainPlan | None) -> asyncio.Future[None] | None:
+    """The undone decision a planned build resolves (task 12569); None with no plan."""
+    return None if plan is None else asyncio.get_running_loop().create_future()
+
+
+def _decide(decided: asyncio.Future[None] | None) -> None:
+    """Mark a planned build decided, once; a no-op with no plan or once done."""
+    if decided is not None and not decided.done():
+        decided.set_result(None)
+
+
 def _passthrough(
     item: DecidedItem, was_speculative: bool, started_at: float | None = None,
 ) -> InflightEntry:
@@ -730,13 +741,17 @@ class VerifyDispatcher:
         the deep-verify discriminator). The entry's ``merge_wt`` is the item's
         own ephemeral even on the chain arm, where the verify disposes of it.
         The tested tree's base is resolved here, at dispatch; a planned chain's
-        tree is published by its verify task when the build returns.
+        tree is published by its verify task when the build returns. A planned
+        entry's successor base stays undecided until then, or until the verify
+        task ends first (task 12569).
         """
         verify_wt = VerifyWorktreeHandle(merge_wt=item.merge_wt, spec_warm=False)
         entry_slot = InflightEntrySlot()
         base_tree = self._resolve_base_tree(item, placement.base_on_main)
+        decided = _build_decision(placement.plan)
         planned_build = None if placement.plan is None else PlannedChainBuild(
-            placement.plan, functools.partial(self._publish_build, entry_slot, base_tree),
+            placement.plan,
+            functools.partial(self._publish_build, entry_slot, base_tree, decided),
         )
         verify_task = asyncio.ensure_future(
             self._custody.release_at_verdict(
@@ -749,6 +764,7 @@ class VerifyDispatcher:
                 entry_slot,
             ),
         )
+        verify_task.add_done_callback(lambda _task: _decide(decided))
         entry = InflightEntry(
             item=item,
             lease=lease,
@@ -761,6 +777,7 @@ class VerifyDispatcher:
             verify_base_divergence=placement.divergence,
             chain_plan=placement.plan,
             rule_plan=placement.rule_plan,
+            successor_base_decided=decided,
         )
         entry_slot.entry = entry
         if placement.plan is None:
@@ -769,17 +786,23 @@ class VerifyDispatcher:
 
     def _publish_build(
         self, entry_slot: InflightEntrySlot, base_tree: TestedTree | None,
-        chain: ChainResult | None,
+        decided: asyncio.Future[None] | None, chain: ChainResult | None,
     ) -> None:
-        """Publish what a planned build produced, then decide the merger's hold on it.
+        """Publish what a planned build produced, decide the merger's hold on
+        it, then mark the build *decided*.
 
         The chain, then the tree, go on the entry first, so a successor the
         merger stacks on the chain tip finds that tree among the live trees.
+        *decided* is set last, in a ``finally``, so a dispatch it wakes finds
+        both on the entry, and a raising decision still wakes it (task 12569).
         """
-        if chain is not None:
-            self._publish_chain(entry_slot, chain)
-        self._publish_tree(entry_slot, base_tree, chain)
-        self._chain_planning.decide_successor_base(entry_slot)
+        try:
+            if chain is not None:
+                self._publish_chain(entry_slot, chain)
+            self._publish_tree(entry_slot, base_tree, chain)
+            self._chain_planning.decide_successor_base(entry_slot)
+        finally:
+            _decide(decided)
 
     def _publish_chain(self, entry_slot: InflightEntrySlot, chain: ChainResult) -> None:
         """Publish *chain* on the entry, once; never raises, as :meth:`_publish_tree`

@@ -2295,6 +2295,12 @@ class InflightEntry:
     rule_plan      : the batch rule's shadow plan for this dispatch, recorded
                      on its ``merge_observation`` row; ``None`` when the deep
                      policy was not asked (task 11053).
+    successor_base_decided: done once this dispatch's planned chain build
+                     returned, built or degraded, or once its verify task
+                     ended first (task 12569); ``None`` when the dispatch
+                     planned no chain, so it exists iff :attr:`chain_plan`
+                     does.  Until it is done the successor base is provisional
+                     (remerge_base.py::pending_successor_base).
     """
 
     item: SpeculativeItem
@@ -2319,6 +2325,7 @@ class InflightEntry:
     verdict_facts: VerdictFacts | None = None
     chain_plan: ChainPlan | None = None
     rule_plan: RulePlan | None = None
+    successor_base_decided: asyncio.Future[None] | None = None
 
     @property
     def lands_on_vouch(self) -> bool:
@@ -2384,13 +2391,21 @@ class InflightEntry:
 
         A passthrough entry (immediate-outcome delivery, no real verify) must
         wrap a DECIDED item — i.e. passthrough_outcome is set only when the
-        wrapped item is a :class:`DecidedItem` (task ο).
+        wrapped item is a :class:`DecidedItem` (task ο).  A planned chain and
+        its build decision exist together (task 12569).
         """
         if self.passthrough_outcome is not None and not isinstance(self.item, DecidedItem):
             raise ValueError(
                 'InflightEntry.passthrough_outcome requires item to be a DecidedItem; got '
                 f'passthrough_outcome={self.passthrough_outcome!r} on an item of type '
                 f'{type(self.item).__name__}',
+            )
+        if (self.chain_plan is None) != (self.successor_base_decided is None):
+            plan = None if self.chain_plan is None else f'base {self.chain_plan.base!r}'
+            raise ValueError(
+                'InflightEntry.successor_base_decided exists iff chain_plan does; got '
+                f'task={self.item.request.task_id!r} chain_plan={plan} '
+                f'successor_base_decided={self.successor_base_decided!r}',
             )
 
 
