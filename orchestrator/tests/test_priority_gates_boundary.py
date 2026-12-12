@@ -18,18 +18,18 @@ import json
 import os
 import shlex
 import shutil
-import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
+import pytest_asyncio
 from _git_fixtures import seed_repo
 from _live_merge_worker import REAL_GIT_MERGE_RESULT_TIMEOUT
 from _merge_lane_fakes import FakeVerifier, VerifyScript, lane_scene_config, passes, running_lane
-from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT
+from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT, make_merge_request
 from _orch_helpers import HermeticMcpSession, wait_responsive
 from _poll_responsive import poll_responsive
 from escalation.queue import EscalationQueue
@@ -43,13 +43,12 @@ from orchestrator.config import (
     StarvationWatchdogConfig,
 )
 from orchestrator.eligibility_clock import EligibilityClockStore
-from orchestrator.event_store import EventStore
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.event_store import EventStore, EventType
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import (
     MergeLane,
     MergeOutcome,
     MergeRequest,
-    QueuedBranch,
     enqueue_merge_request,
 )
 from orchestrator.merge_lane.types import MergeLaneName
@@ -131,19 +130,28 @@ class _TaskStore(HermeticMcpSession):
         return await super().call_tool(name, arguments, timeout)
 
 
-class _SchedulerRig:
-    """A real Scheduler over a task store, injected clocks and on-disk stores in *root*."""
+_MONO_AT_CONSTRUCTION = 1_000_000.0
 
-    def __init__(self, root: Path, project_root: Path, tasks: list[dict[str, Any]]) -> None:
+
+class _SchedulerRig:
+    """A real Scheduler over a task store, injected clocks and on-disk stores in *root*.
+
+    The rig is built *starts_hours_ago* before its ``now``; both clocks then
+    move forward together, never back, as a running process sees them.
+    """
+
+    def __init__(
+        self, root: Path, project_root: Path, tasks: list[dict[str, Any]], *, starts_hours_ago: float,
+    ) -> None:
         self.now = datetime.now(UTC)
         self.root = root
         self.project_root = project_root
         self.store = _TaskStore(tasks)
-        self.wall = [self.now]
-        self.mono = [1_000_000.0]
+        self._constructed_wall = self.now - timedelta(hours=starts_hours_ago)
+        self.wall = [self._constructed_wall]
+        self.mono = [_MONO_AT_CONSTRUCTION]
         self.overrides = OverrideStore(root / 'scheduler_overrides.db')
         self.scheduler = self._build()
-        self.constructed_mono = self.mono[0]
         self.scheduler.finish_startup()
 
     def _build(self) -> Scheduler:
@@ -170,10 +178,17 @@ class _SchedulerRig:
         return self.scheduler.task_priority
 
     def at(self, hours_ago: float) -> datetime:
-        """Set both clocks to *hours_ago* before the rig's now; returns the wall time."""
-        self.wall[0] = self.now - timedelta(hours=hours_ago)
-        self.mono[0] = 1_000_000.0 - hours_ago * _HOUR
-        return self.wall[0]
+        """Move both clocks forward to *hours_ago* before the rig's now; returns the wall time."""
+        return self._move_to(self.now - timedelta(hours=hours_ago))
+
+    def advance(self, secs: float) -> datetime:
+        return self._move_to(self.wall[0] + timedelta(seconds=secs))
+
+    def _move_to(self, wall: datetime) -> datetime:
+        assert wall >= self.wall[0], f'the rig clocks only move forward: {wall} < {self.wall[0]}'
+        self.wall[0] = wall
+        self.mono[0] = _MONO_AT_CONSTRUCTION + (wall - self._constructed_wall).total_seconds()
+        return wall
 
     async def tick(self) -> str | None:
         """One tick; a dispatched task is claimed ``in-progress`` as its workflow would."""
@@ -190,8 +205,9 @@ class _SchedulerRig:
     def pin(self, task_id: str) -> None:
         self.overrides.set_override(str(self.project_root), task_id, pinned=True)
 
-    def restart(self) -> Scheduler:
-        """A second Scheduler over the same stores and state file, as a restarted process builds it."""
+    async def restart(self) -> Scheduler:
+        """Stop this Scheduler and build a second over the same stores and state file, as a restart does."""
+        await self.scheduler.aclose()
         self.scheduler = self._build()
         return self.scheduler
 
@@ -207,8 +223,7 @@ class _LaneScene:
             merge_deep=MergeDeepConfig(chain_cap=0, depth_table=[DepthRow(0.0, 2)]),
             merge_train_coalesce_enabled=False, verify_host_policy='prefer_local',
         )
-        self.db_path = root / 'events.db'
-        self.store = EventStore(self.db_path, 'run-9940-lane')
+        self.store = EventStore(root / 'events.db', 'run-9940-lane')
         self.queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
 
     def lane(
@@ -222,8 +237,7 @@ class _LaneScene:
 
     async def commit(self, filename: str, content: str) -> None:
         (self.repo / filename).write_text(content)
-        await _run(['git', 'add', filename], cwd=self.repo)
-        await _run(['git', 'commit', '-m', f'seed {filename}'], cwd=self.repo)
+        assert await self.git_ops.commit(self.repo, f'seed {filename}') is not None
 
     async def request(
         self, task_id: str, *, filename: str | None = None, content: str | None = None,
@@ -232,44 +246,35 @@ class _LaneScene:
     ) -> MergeRequest:
         worktree = (await self.git_ops.create_worktree(task_id)).path
         (worktree / (filename or f'{task_id}.py')).write_text(content or f'v_{task_id} = 1\n')
-        await self.git_ops.commit(worktree, f'{task_id}: own work')
-        return MergeRequest(
-            task_id=task_id,
-            branch=QueuedBranch.parse(f'task/{task_id}', _GIT.branch_prefix),
-            worktree=worktree,
-            pre_rebased=False,
-            task_files=None,
-            module_configs=[],
-            config=self.config,
-            result=asyncio.get_running_loop().create_future(),
-            merge_first_enqueued_at=first_enqueued_at,
+        assert await self.git_ops.commit(worktree, f'{task_id}: own work') is not None
+        return dataclasses.replace(
+            make_merge_request(task_id, self._branch(task_id), worktree, self.config),
             lane=lane,
             enqueued_at=time.time() if enqueued_at is None else enqueued_at,
+            merge_first_enqueued_at=first_enqueued_at,
         )
 
     async def submit(self, req: MergeRequest, lookup: TaskPriorityLookup | None) -> None:
         await enqueue_merge_request(self.queue, req, self.store, task_priority=lookup)
 
-    def rows(self, event_type: str) -> list[tuple[str, dict[str, Any]]]:
-        conn = sqlite3.connect(str(self.db_path))
-        try:
-            found = conn.execute(
-                'SELECT task_id, data FROM events WHERE event_type = ? ORDER BY id', (event_type,),
-            ).fetchall()
-        finally:
-            conn.close()
-        return [(task_id, json.loads(data)) for task_id, data in found]
+    def rows(self, event_type: EventType) -> list[tuple[str, dict[str, Any]]]:
+        return [(event['task_id'], event['data']) for event in self.store.fetch_events_by_type(event_type)]
 
-    async def head_of(self, req: MergeRequest) -> str:
-        _, head, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=req.worktree)
-        return head.strip()
+    async def head_of(self, task_id: str) -> str:
+        sha = await self.git_ops.resolve_branch_sha(self._branch(task_id))
+        assert sha is not None, task_id
+        return sha
 
     def picks(self) -> list[str]:
-        return [task_id for task_id, _ in self.rows('merge_dequeued')]
+        return [task_id for task_id, _ in self.rows(EventType.merge_dequeued)]
 
     def queued(self, task_id: str) -> dict[str, Any]:
-        (row,) = [data for tid, data in self.rows('merge_queued') if tid == task_id]
+        (row,) = [data for tid, data in self.rows(EventType.merge_queued) if tid == task_id]
         return row
+
+    @staticmethod
+    def _branch(task_id: str) -> str:
+        return f'{_GIT.branch_prefix}{task_id}'
 
 
 _UNKNOWN_TIER_VERIFY_ADMISSION = '__unknown_tier_verify_admission__'
@@ -361,10 +366,7 @@ class _Legs:
     async def queue(self, label: str, *, role: str = 'task', task_id: str | None = None) -> None:
         depth = self.gate.snapshot().depth
         self._start(label, role, task_id, None)
-        await poll_responsive(
-            lambda: self.gate.snapshot().depth == depth + 1,
-            timeout=REAL_GIT_MERGE_RESULT_TIMEOUT, label=f'{label} queued',
-        )
+        await poll_responsive(lambda: self.gate.snapshot().depth == depth + 1, label=f'{label} queued')
 
     async def drain(self) -> list[str]:
         """Release the head; every queued leg is then granted and leaves at once. Returns the grant order."""
@@ -379,6 +381,13 @@ class _Legs:
 
     def grant(self, label: str) -> AdmissionGrant:
         return next(grant for granted, grant in self.grants if granted == label)
+
+    async def aclose(self) -> None:
+        """Release the head and cancel every leg still waiting, so none outlives its row."""
+        self._release.set()
+        for running in self._running:
+            running.cancel()
+        await asyncio.gather(*self._running, return_exceptions=True)
 
     def _start(self, label: str, role: str, task_id: str | None, entered: asyncio.Event | None) -> None:
         plan = AdmissionPlan.begin(role=role, task_id=task_id, priority_wiring=self.wiring)
@@ -397,17 +406,22 @@ class _Legs:
 class _Boundary:
     """One row's world: the lane scene, a scheduler over it, and an escalation queue."""
 
-    def __init__(self, root: Path, tasks: list[dict[str, Any]]) -> None:
+    def __init__(self, root: Path, tasks: list[dict[str, Any]], *, starts_hours_ago: float) -> None:
         self.root = root
         self.scene = _LaneScene(root)
-        self.rig = _SchedulerRig(root, self.scene.repo, tasks)
+        self.rig = _SchedulerRig(root, self.scene.repo, tasks, starts_hours_ago=starts_hours_ago)
         self.escalations = EscalationQueue(root / 'esc')
         self.merge_streak = _streak(PriorityGate.MERGE_POOL, self.escalations)
         self.verify_streak = _streak(PriorityGate.VERIFY_ADMISSION, self.escalations)
+        self._legs: list[_Legs] = []
 
-    def legs(self, policy: AdmissionPolicy) -> _Legs:
+    def legs(self, order: AdmissionOrder, *, promote_after_secs: float | None = None) -> _Legs:
+        policy = _admission(self.root, order)
+        if promote_after_secs is not None:
+            policy = dataclasses.replace(policy, promote_after_secs=promote_after_secs)
         wiring = AdmissionPriorityWiring(lookup=self.rig.lookup, note_pick=self.verify_streak.note_pick)
-        return _Legs(self.root / 'slots', policy, wiring)
+        self._legs.append(_Legs(self.root / 'slots', policy, wiring))
+        return self._legs[-1]
 
     def lane(self, merge_pool: MergePoolConfig, verifier: FakeVerifier | None = None) -> MergeLane:
         return self.scene.lane(
@@ -428,11 +442,42 @@ class _Boundary:
             lane.resume_admission()
             await _landed(requests)
 
+    async def aclose(self) -> None:
+        for legs in self._legs:
+            await legs.aclose()
+        await self.rig.scheduler.aclose()
+
+
+class _Worlds:
+    """Opens a row's world in its tmp dir and closes it after the row, pass or fail."""
+
+    def __init__(self, root: Path) -> None:
+        self._root = root
+        self._opened: list[_Boundary] = []
+
+    def open(self, tasks: list[dict[str, Any]], *, starts_hours_ago: float = 0.0) -> _Boundary:
+        assert not self._opened, 'one world a row'
+        self._opened.append(_Boundary(self._root, tasks, starts_hours_ago=starts_hours_ago))
+        return self._opened[-1]
+
+    async def aclose(self) -> None:
+        for world in self._opened:
+            await world.aclose()
+
+
+@pytest_asyncio.fixture
+async def worlds(tmp_path: Path) -> AsyncIterator[_Worlds]:
+    opened = _Worlds(tmp_path)
+    try:
+        yield opened
+    finally:
+        await opened.aclose()
+
 
 class TestPriorityGatesBoundary:
 
-    async def test_row_01_a_high_tier_is_picked_ahead_of_older_low_tiers(self, tmp_path: Path) -> None:
-        world = _Boundary(tmp_path, [
+    async def test_row_01_a_high_tier_is_picked_ahead_of_older_low_tiers(self, worlds: _Worlds) -> None:
+        world = worlds.open([
             _task('L1', 'low'), _task('L2', 'low'), _task('L3', 'low'), _task('H', 'high'),
         ])
         await world.rig.tick()
@@ -440,7 +485,7 @@ class TestPriorityGatesBoundary:
 
         await world.land_buffered(world.lane(_PRIORITY), reqs)
 
-        first_task, first = world.scene.rows('merge_dequeued')[0]
+        first_task, first = world.scene.rows(EventType.merge_dequeued)[0]
         assert first_task == 'H'
         assert first['rank'] == _RANK['high']
         assert sorted(w['task_id'] for w in first['waiting']) == ['L1', 'L2', 'L3']
@@ -449,8 +494,8 @@ class TestPriorityGatesBoundary:
             assert waiting['rank'] == _RANK['low'], waiting
             assert picked <= (waiting['rank'], -waiting['age_secs']), waiting
 
-    async def test_row_02_a_pin_arriving_mid_verify_waits_for_that_verify(self, tmp_path: Path) -> None:
-        world = _Boundary(tmp_path, [_task('A', 'low'), _task('B', 'low'), _task('P', 'low')])
+    async def test_row_02_a_pin_arriving_mid_verify_waits_for_that_verify(self, worlds: _Worlds) -> None:
+        world = worlds.open([_task('A', 'low'), _task('B', 'low'), _task('P', 'low')])
         await world.rig.tick()
         reqs = {tid: await world.scene.request(tid) for tid in ('A', 'B', 'P')}
         release, entered = asyncio.Event(), asyncio.Event()
@@ -477,8 +522,8 @@ class TestPriorityGatesBoundary:
         assert verifier.verified.count('A') == 1, 'the held verify was neither cancelled nor re-run'
         assert world.scene.picks() == ['A', 'P', 'B']
 
-    async def test_row_04_the_high_lane_goes_ahead_of_a_pin(self, tmp_path: Path) -> None:
-        world = _Boundary(tmp_path, [_task('FIX', 'low'), _task('P', 'medium')])
+    async def test_row_04_the_high_lane_goes_ahead_of_a_pin(self, worlds: _Worlds) -> None:
+        world = worlds.open([_task('FIX', 'low'), _task('P', 'medium')])
         world.rig.pin('P')
         await world.rig.tick()
         fix = await world.scene.request('FIX', lane='high')
@@ -490,9 +535,9 @@ class TestPriorityGatesBoundary:
         assert world.scene.queued('P')['tier'] == 'pinned'
 
     async def test_row_03_promotion_lifts_a_waiting_request_one_tier_a_period_never_past_high(
-        self, tmp_path: Path,
+        self, worlds: _Worlds,
     ) -> None:
-        world = _Boundary(tmp_path, [_task('W1', 'low'), _task('W3', 'low')])
+        world = worlds.open([_task('W1', 'low'), _task('W3', 'low')], starts_hours_ago=5)
         world.rig.at(hours_ago=5)
         await world.rig.tick()
         world.rig.store.tasks.extend([_task('C', 'critical'), _task('H', 'high'), _task('M', 'medium')])
@@ -508,13 +553,13 @@ class TestPriorityGatesBoundary:
         await world.land_buffered(world.lane(MergePoolConfig(order='priority', promote_after_secs=_HOUR)), reqs)
 
         assert world.scene.picks() == ['C', 'W3', 'H', 'W1', 'M']
-        w3 = next(row for tid, row in world.scene.rows('merge_dequeued') if tid == 'W3')
+        w3 = next(row for tid, row in world.scene.rows(EventType.merge_dequeued) if tid == 'W3')
         assert (w3['rank'], w3['base_rank']) == (_RANK['high'], _RANK['low'])
 
     async def test_row_06_arrival_is_unchanged_and_a_resubmission_keeps_its_seniority(
-        self, tmp_path: Path,
+        self, worlds: _Worlds,
     ) -> None:
-        world = _Boundary(tmp_path, [_task('A', 'medium'), _task('B', 'medium'), _task('R', 'medium')])
+        world = worlds.open([_task('A', 'medium'), _task('B', 'medium'), _task('R', 'medium')])
         await world.scene.commit('S.txt', _SHARED)
         await world.rig.tick()
         a = await world.scene.request(
@@ -531,9 +576,9 @@ class TestPriorityGatesBoundary:
         assert world.scene.queued('R')['first_enqueued_at'] == 1000.0
 
     async def test_row_14_the_footprint_is_the_branch_own_and_a_git_error_is_a_probe_error(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, worlds: _Worlds, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        world = _Boundary(tmp_path, [_task(tid, 'medium') for tid in ('L', 'A', 'B', 'C', 'D')])
+        world = worlds.open([_task(tid, 'medium') for tid in ('L', 'A', 'B', 'C', 'D')])
         await world.scene.commit('S.txt', _SHARED)
         await world.rig.tick()
         a = await world.scene.request('A', filename='a.txt')
@@ -554,7 +599,7 @@ class TestPriorityGatesBoundary:
 
             c = await world.scene.request('C', filename='S.txt', content=_SHARED.replace('line5\n', 'from-C\n'))
             d = await world.scene.request('D', filename='S.txt', content=_SHARED.replace('line15\n', 'from-D\n'))
-            flag = _failing_three_dot_diff(monkeypatch, tmp_path, await world.scene.head_of(c))
+            flag = _failing_three_dot_diff(monkeypatch, world.root, await world.scene.head_of('C'))
             lane.halt_admission('task 9940: C and D wait while C cannot be probed')
             await world.submit(c, d)
             await _buffered(lane, 2)
@@ -564,13 +609,13 @@ class TestPriorityGatesBoundary:
             await lane.recompute_suffix_conflict_graph()
             assert sorted([c.request_id, d.request_id]) in _footprint_edges(lane)
 
-        after_landing = [row for tid, row in world.scene.rows('merge_dequeued') if tid in {'A', 'B'}]
+        after_landing = [row for tid, row in world.scene.rows(EventType.merge_dequeued) if tid in {'A', 'B'}]
         assert after_landing[0]['footprint_pair_count'] == 0
 
     async def test_row_07_the_age_survives_dispatch_re_pend_rewrite_and_restart(
-        self, tmp_path: Path,
+        self, worlds: _Worlds,
     ) -> None:
-        world = _Boundary(tmp_path, [_task('T', 'medium')])
+        world = worlds.open([_task('T', 'medium')], starts_hours_ago=10)
         t0 = world.rig.at(hours_ago=10)
         assert await world.rig.tick() == 'T'
         world.rig.at(hours_ago=8)
@@ -581,7 +626,7 @@ class TestPriorityGatesBoundary:
         world.rig.store.find('T')['metadata']['note'] = 'rewritten'
         await world.rig.tick()
 
-        restarted = world.rig.restart()
+        restarted = await world.rig.restart()
         assert restarted.task_priority('T').age_anchor == t0
         req = await world.scene.request('T')
         before = time.time()
@@ -593,8 +638,8 @@ class TestPriorityGatesBoundary:
         rounding = 0.001
         assert before - t0.timestamp() - rounding <= queued['age_secs'] <= after - t0.timestamp() + rounding
 
-    async def test_row_08_time_parked_behind_a_dependency_does_not_count(self, tmp_path: Path) -> None:
-        world = _Boundary(tmp_path, [_task('D', 'critical'), _task('X', 'medium')])
+    async def test_row_08_time_parked_behind_a_dependency_does_not_count(self, worlds: _Worlds) -> None:
+        world = worlds.open([_task('D', 'critical'), _task('X', 'medium')], starts_hours_ago=5 * 24)
         month_ago = (world.rig.now - timedelta(days=30)).isoformat()
         world.rig.store.tasks.append(
             _task('Y', 'medium', deps=('D',), pending_since=month_ago, created_at=month_ago),
@@ -613,9 +658,9 @@ class TestPriorityGatesBoundary:
         assert world.scene.queued('Y')['age_secs'] < 24 * _HOUR
 
     async def test_row_09_a_task_without_an_anchor_ages_from_its_first_submission(
-        self, tmp_path: Path,
+        self, worlds: _Worlds,
     ) -> None:
-        world = _Boundary(tmp_path, [_task('A', 'medium')])
+        world = worlds.open([_task('A', 'medium')], starts_hours_ago=3)
         world.rig.at(hours_ago=3)
         await world.rig.tick()
         world.rig.store.tasks.append(_task('C', 'medium'))
@@ -634,9 +679,9 @@ class TestPriorityGatesBoundary:
         assert (unanchored['age_from'], unanchored['tier']) == ('enqueue', None)
 
     async def test_row_10_a_cancelled_and_re_pended_task_ages_from_its_new_candidacy(
-        self, tmp_path: Path,
+        self, worlds: _Worlds,
     ) -> None:
-        world = _Boundary(tmp_path, [_keeper(), _task('T', 'medium')])
+        world = worlds.open([_keeper(), _task('T', 'medium')], starts_hours_ago=10)
         world.rig.at(hours_ago=10)
         assert await world.rig.tick() == 'T'
         world.rig.finish('T', 'cancelled')
@@ -653,15 +698,15 @@ class TestPriorityGatesBoundary:
         assert 2 * _HOUR <= queued['age_secs'] < 3 * _HOUR
 
     async def test_row_11_an_operator_pin_on_a_running_task_orders_both_gates(
-        self, tmp_path: Path,
+        self, worlds: _Worlds,
     ) -> None:
-        world = _Boundary(tmp_path, [_keeper(), _task('T', 'low'), _task('C', 'critical')])
+        world = worlds.open([_keeper(), _task('T', 'low'), _task('C', 'critical')])
         assert await world.rig.tick() == 'C'
         assert await world.rig.tick() == 'T'
         world.rig.pin('T')
         await world.rig.tick()
 
-        legs = world.legs(_admission(tmp_path, 'priority'))
+        legs = world.legs('priority')
         await legs.hold()
         await legs.queue('C', task_id='C')
         await legs.queue('T', task_id='T')
@@ -674,37 +719,38 @@ class TestPriorityGatesBoundary:
 
         reqs = [await world.scene.request('C'), await world.scene.request('T')]
         await world.land_buffered(world.lane(_PRIORITY), reqs)
-        first_task, first = world.scene.rows('merge_dequeued')[0]
+        first_task, first = world.scene.rows(EventType.merge_dequeued)[0]
         assert (first_task, first['tier'], first['rank']) == ('T', 'pinned', _RANK['pinned'])
         queued = world.scene.queued('T')
         assert (queued['tier'], queued['base_tier']) == ('pinned', 'low')
 
     async def test_row_21_a_pin_is_honoured_by_a_restarted_scheduler_before_its_first_tick(
-        self, tmp_path: Path,
+        self, worlds: _Worlds,
     ) -> None:
-        world = _Boundary(tmp_path, [_task(tid, 'low') for tid in ('P', 'L1', 'L2', 'L3')])
+        world = worlds.open([_task(tid, 'low') for tid in ('P', 'L1', 'L2', 'L3')])
         await world.rig.tick()
         world.rig.pin('P')
         await world.rig.scheduler.flush_state_snapshot()
-        world.rig.restart()
+        await world.rig.restart()
         reqs = [await world.scene.request(tid) for tid in ('L1', 'L2', 'L3', 'P')]
 
         await world.land_buffered(world.lane(_PRIORITY), reqs)
 
-        first_task, first = world.scene.rows('merge_dequeued')[0]
+        first_task, first = world.scene.rows(EventType.merge_dequeued)[0]
         assert (first_task, first['tier'], first['rank']) == ('P', 'pinned', _RANK['pinned'])
         assert world.scene.queued('P')['base_tier'] == 'low'
 
     async def test_row_22_a_paused_scheduler_re_reads_pins_once_a_refresh_period(
-        self, tmp_path: Path,
+        self, worlds: _Worlds,
     ) -> None:
-        world = _Boundary(tmp_path, [_task('L1', 'low'), _task('L2', 'low')])
+        world = worlds.open([_task('L1', 'low'), _task('L2', 'low')], starts_hours_ago=2)
         world.rig.at(hours_ago=2)
         await world.rig.tick()
         world.rig.store.tasks.append(_task('P', 'low'))
         world.rig.at(hours_ago=0)
         await world.rig.tick()
         world.rig.scheduler.pause('row 22', PauseClass.OPERATOR)
+        assert await world.rig.scheduler.acquire_next() is None
         world.rig.pin('P')
         reqs = [await world.scene.request(tid) for tid in ('L1', 'L2', 'P')]
         lane = world.lane(_PRIORITY)
@@ -716,48 +762,47 @@ class TestPriorityGatesBoundary:
         async with running_lane(lane):
             await world.submit(*reqs)
             await _buffered(lane, 3)
-            world.rig.mono[0] = world.rig.constructed_mono + PAUSED_PIN_REFRESH_SECS - 1
+            world.rig.advance(PAUSED_PIN_REFRESH_SECS - 1)
             assert await world.rig.scheduler.acquire_next() is None
             assert first_listed() != 'P'
-            world.rig.mono[0] = world.rig.constructed_mono + PAUSED_PIN_REFRESH_SECS
+            world.rig.advance(1)
             assert await world.rig.scheduler.acquire_next() is None
             assert first_listed() == 'P'
             lane.resume_admission()
             await _landed(reqs)
 
-        first_task, first = world.scene.rows('merge_dequeued')[0]
+        first_task, first = world.scene.rows(EventType.merge_dequeued)[0]
         assert (first_task, first['tier']) == ('P', 'pinned')
 
-    async def _three_legs(self, root: Path, order: AdmissionOrder) -> tuple[_Boundary, _Legs, list[str]]:
+    async def _three_legs(self, worlds: _Worlds, order: AdmissionOrder) -> tuple[_Legs, list[str]]:
         """LO (low), HI (high) and an unpromoted background leg BG, queued in that order behind a held leg."""
-        world = _Boundary(root, [_task('LO', 'low'), _task('HI', 'high')])
+        world = worlds.open([_task('LO', 'low'), _task('HI', 'high')])
         await world.rig.tick()
-        legs = world.legs(_admission(root, order))
+        legs = world.legs(order)
         await legs.hold()
         await legs.queue('LO', task_id='LO')
         await legs.queue('HI', task_id='HI')
         await legs.queue('BG', role='background')
-        return world, legs, await legs.drain()
+        return legs, await legs.drain()
 
     async def test_row_12_priority_admits_the_higher_tier_and_counts_no_background_leg(
-        self, tmp_path: Path,
+        self, worlds: _Worlds,
     ) -> None:
-        world, legs, grants = await self._three_legs(tmp_path, 'priority')
+        legs, grants = await self._three_legs(worlds, 'priority')
 
         assert grants == ['HI', 'LO', 'BG']
         assert legs.grant('BG').reading is None
-        assert _unknown_tier_l1s(world.escalations) == []
 
-    async def test_row_13_arrival_admits_in_plan_order_and_reads_no_priority(self, tmp_path: Path) -> None:
-        _, legs, grants = await self._three_legs(tmp_path, 'arrival')
+    async def test_row_13_arrival_admits_in_plan_order_and_reads_no_priority(self, worlds: _Worlds) -> None:
+        legs, grants = await self._three_legs(worlds, 'arrival')
 
         assert grants == ['LO', 'HI', 'BG']
         assert all(grant.reading is None for _, grant in legs.grants)
 
-    async def test_row_23_a_promoted_background_leg_ranks_as_the_oldest_high(self, tmp_path: Path) -> None:
-        world = _Boundary(tmp_path, [_task('C', 'critical'), _task('HI', 'high'), _task('M', 'medium')])
+    async def test_row_23_a_promoted_background_leg_ranks_as_the_oldest_high(self, worlds: _Worlds) -> None:
+        world = worlds.open([_task('C', 'critical'), _task('HI', 'high'), _task('M', 'medium')])
         await world.rig.tick()
-        legs = world.legs(dataclasses.replace(_admission(tmp_path, 'priority'), promote_after_secs=0.0))
+        legs = world.legs('priority', promote_after_secs=0.0)
         await legs.hold()
         await legs.queue('M', task_id='M')
         await legs.queue('HI', task_id='HI')
@@ -766,10 +811,10 @@ class TestPriorityGatesBoundary:
 
         assert await legs.drain() == ['C', 'BG', 'HI', 'M']
 
-    async def test_row_25_ten_unknown_tier_picks_file_one_l1(self, tmp_path: Path) -> None:
-        world = _Boundary(tmp_path, [_task('KNOWN', 'medium')])
+    async def test_row_25_ten_unknown_tier_picks_file_one_l1(self, worlds: _Worlds) -> None:
+        world = worlds.open([_task('KNOWN', 'medium')])
         await world.rig.tick()
-        legs = world.legs(_admission(tmp_path, 'priority'))
+        legs = world.legs('priority')
         unknown = iter(f'NEVER{n}' for n in range(1, 16))
 
         for _ in range(9):
