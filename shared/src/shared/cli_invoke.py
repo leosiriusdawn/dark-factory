@@ -37,6 +37,7 @@ from shared.secret_env import (
     is_secret_env_name,
 )
 from shared.spawn_temp_files import MCP_CONFIG_TEMP_NAME, SYSPROMPT_TEMP_NAME
+from shared.sysprompt_digest import SYSPROMPT_ENCODING
 from shared.transcript_fields import (
     SYNTHETIC_MODEL_SENTINEL,
     is_list,
@@ -3819,7 +3820,7 @@ def build_claude_argv(
         # recon-verify is tool-list templated.
         fd, sysprompt_path = SYSPROMPT_TEMP_NAME.mkstemp()
         temp_files.append(sysprompt_path)
-        with open(fd, 'w') as f:
+        with open(fd, 'w', encoding=SYSPROMPT_ENCODING) as f:
             f.write(system_prompt)
         cmd.extend(['--system-prompt-file', sysprompt_path])
 
