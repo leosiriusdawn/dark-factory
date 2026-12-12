@@ -1370,11 +1370,17 @@ def _make_late_arrival_lane(
 ) -> tuple[MergeLane, asyncio.Queue[MergeRequest]]:
     """Build a K=2 MergeLane wired for late-arrival integration tests.
 
-    K=2 (speculation_depth=2) allows A and B to verify concurrently — A on
-    the remote gated runner and B on the local slot once it attaches to
-    A's pending spec-base.  The event_store is wired so speculative_merge /
-    speculative_discard events are captured for DONE-WHEN 1/2/4 assertions,
-    and *verifier* decides every LOCAL verify.
+    K=2 (speculation_depth=2) lets B, attached to A's pending spec-base,
+    verify while A is still in flight.  *verifier* decides every LOCAL
+    verify, and A, dispatched first, takes the local slot.  Under the
+    default prefer_local policy
+    (orchestrator/src/orchestrator/verify_runner.py::HostAllocator.acquire)
+    the injected remote takes a verify only while local is busy, so B lands
+    on the remote only when it is dispatched while A still holds local.  A
+    test that asserts B's host must order that dispatch by an event (await
+    B's remote entry before releasing A), never by timing.  The event_store
+    is wired so speculative_merge / speculative_discard events are captured
+    for DONE-WHEN 1/2/4 assertions.
 
     Returns ``(lane, queue)`` — the caller OWNS the queue it submits on, and
     must inject a two-host HostAllocator via
