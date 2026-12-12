@@ -70,7 +70,10 @@ CREATE TABLE IF NOT EXISTS invocations (
     -- Added columns stay LAST and nullable: see _ADDED_INVOCATION_COLUMNS.
     model_id            TEXT,
     capped_reason       TEXT,
-    billing_mode        TEXT
+    billing_mode        TEXT,
+    resumed             INTEGER,
+    session_id          TEXT,
+    sysprompt_sha       TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_inv_project
@@ -121,6 +124,9 @@ _ADDED_INVOCATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ('model_id', 'TEXT'),
     ('capped_reason', 'TEXT'),
     ('billing_mode', 'TEXT'),
+    ('resumed', 'INTEGER'),
+    ('session_id', 'TEXT'),
+    ('sysprompt_sha', 'TEXT'),
 )
 
 
@@ -283,6 +289,9 @@ class CostStore(AsyncSqliteBase):
         model_id: str | None = None,
         capped_reason: CapReason | None = None,
         billing_mode: BillingMode | None = None,
+        resumed: bool | None = None,
+        session_id: str | None = None,
+        sysprompt_sha: str | None = None,
     ) -> None:
         """Insert one row into the invocations table.
 
@@ -303,6 +312,16 @@ class CostStore(AsyncSqliteBase):
         key-carrying env under a declared pool is recorded pool; None when the
         writer did not record it.  A value outside the vocabulary raises
         ValueError.
+
+        ``resumed`` is whether the attempt was dispatched with ``--resume``;
+        None when the writer did not record it.
+
+        ``session_id`` is the session the CLI reported for the attempt; None
+        (an empty id included) when none was reported or it was not recorded.
+
+        ``sysprompt_sha`` is
+        ``shared/src/shared/sysprompt_digest.py::sysprompt_sha`` of the system
+        prompt the attempt was dispatched with; None when not recorded.
         """
         reason = _checked_cap_reason(capped=capped, capped_reason=capped_reason)
         billing = None if billing_mode is None else BillingMode(billing_mode)
@@ -311,8 +330,8 @@ class CostStore(AsyncSqliteBase):
             '(run_id, task_id, project_id, account_name, model, role, '
             ' cost_usd, input_tokens, output_tokens, cache_read_tokens, '
             ' cache_create_tokens, duration_ms, capped, started_at, completed_at, '
-            ' model_id, capped_reason, billing_mode) '
-            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            ' model_id, capped_reason, billing_mode, resumed, session_id, sysprompt_sha) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             (
                 run_id,
                 task_id,
@@ -332,6 +351,9 @@ class CostStore(AsyncSqliteBase):
                 model_id,
                 reason,
                 billing,
+                None if resumed is None else int(resumed),
+                session_id or None,
+                sysprompt_sha,
             ),
         )
 
