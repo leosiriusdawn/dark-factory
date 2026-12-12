@@ -14,6 +14,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import re
+import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,10 +28,12 @@ from qdrant_client.models import CollectionsResponse, Distance, PointStruct, Vec
 from redis.exceptions import ResponseError
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
-from fused_memory.config.schema import TaskmasterConfig
+from fused_memory.config.embedder_scope import EmbedderScopeConfig, ExcludedContainerPattern
+from fused_memory.config.schema import FusedMemoryConfig, TaskmasterConfig
 from fused_memory.embedder.scope import ProjectRegistry
 from fused_memory.maintenance.reembed.context import EngineStores
 from fused_memory.maintenance.reembed.profiles import ResolvedRegistry
+from fused_memory.middleware.task_curator import TaskCurator
 from fused_memory.models.scope import ORCHESTRATOR_CONFIG_NAME
 
 # --- Qdrant -----------------------------------------------------------------------------------
@@ -38,7 +41,7 @@ from fused_memory.models.scope import ORCHESTRATOR_CONFIG_NAME
 
 @dataclass(frozen=True)
 class SeededPoint:
-    id: int
+    id: int | str
     vector: tuple[float, ...]
     payload: Mapping[str, Any] = field(default_factory=dict)
 
@@ -381,6 +384,96 @@ def relates_to_edges(
 
 def engine_stores(graphs: Mapping[str, ScriptedGraph], qdrant: AsyncQdrantClient) -> EngineStores:
     return EngineStores(graph_access=scripted_graph_access(graphs), qdrant=qdrant)
+
+
+# --- The backup and apply scene ------------------------------------------------------------------
+
+SCENE_MODEL = 'source-model'
+SCENE_WIDTH = 4
+SCENE_PREFIX = '_test_reembed'
+SCENE_MEM0 = f'{SCENE_PREFIX}_alpha'
+SCENE_CURATOR = 'task_curator_alpha'
+SCENE_UNROOTED = 'task_curator_ghost'
+SCENE_EXCLUDED = 'evalmem_frozen'
+SCENE_GRAPH = '_test_reembed_graph'
+SCENE_PROJECT = 'alpha'
+SCENE_MEM0_PAYLOADS = ({'data': 'one\ntwo', 'user_id': 'u1'}, {'data': 'three', 'user_id': 'u2'}, {'user_id': 'u3'})
+SCENE_TASKS = {
+    'master': (TaskSeed('Fix the parser', 'it drops quotes', ('a.py',)), TaskSeed('   '), TaskSeed('Add a cache')),
+    'feature': (TaskSeed('Fix the parser', 'it drops quotes', ('a.py',)),),
+}
+SCENE_STALE_TASK_ID = '999'
+SCENE_NAMES = ('alice', 'bob', None)
+SCENE_FACTS = ('f1', 'f2 has\na newline', 'f3', 'f4')
+
+
+@dataclass(frozen=True)
+class BackupScene:
+    """Step-7's stores: a mem0, a rooted curator, an unrooted curator and an excluded collection, and one graph.
+
+    The rooted curator holds a ``TaskCurator._corpus_point`` per titled task plus one stale point;
+    the graph holds a textless node and one edge whose ``fact_embedding`` is NULL. Every stored
+    vector is ``SCENE_WIDTH`` wide and the config's embedder is (``SCENE_MODEL``, ``SCENE_WIDTH``).
+    """
+
+    config: FusedMemoryConfig
+    registry: ResolvedRegistry
+    stores: EngineStores
+    graph: ScriptedGraph
+    alpha: Path
+    task_ids: Mapping[str, Sequence[str]]
+
+    @property
+    def qdrant(self) -> AsyncQdrantClient:
+        return self.stores.qdrant
+
+
+def _curator_points(task_ids: Iterable[str], *, width: int) -> tuple[SeededPoint, ...]:
+    points = []
+    for offset, task_id in enumerate(task_ids):
+        point = TaskCurator._corpus_point(
+            SCENE_PROJECT, task_id, title=f'task {task_id}', description='', files=None, priority=None,
+            vector=[0.2 * (offset + 1)] * width,
+        )
+        points.append(SeededPoint(str(point.id), tuple(point.vector), dict(point.payload or {})))
+    return tuple(points)
+
+
+async def backup_scene(
+    parent: Path,
+    base_config: FusedMemoryConfig,
+    *,
+    extra_nodes: Iterable[GraphNode] = (),
+    census_extra: Mapping[str, int] | None = None,
+) -> BackupScene:
+    width = SCENE_WIDTH
+    alpha = project_root(parent, SCENE_PROJECT)
+    task_ids = await write_task_store(alpha, SCENE_TASKS)
+    titled = sorted({task_ids['master'][0], task_ids['master'][2]})
+    qdrant = await seeded_qdrant([
+        SeededCollection(SCENE_MEM0, width, points_of_width(width, SCENE_MEM0_PAYLOADS)),
+        SeededCollection(SCENE_CURATOR, width, _curator_points([*titled, SCENE_STALE_TASK_ID], width=width)),
+        SeededCollection(SCENE_UNROOTED, width, (
+            SeededPoint(str(uuid.UUID(int=1)), (0.3,) * width, {'task_id': '1', 'project_id': 'ghost'}),
+            SeededPoint(str(uuid.UUID(int=2)), (0.4,) * width, {'task_id': '2', 'project_id': 'ghost'}),
+        )),
+        SeededCollection(SCENE_EXCLUDED, width, points_of_width(width, [{'data': 'frozen'}])),
+    ])
+    nodes = entity_nodes(SCENE_NAMES, width=width)
+    edges = relates_to_edges(SCENE_FACTS, width=width, nodes=nodes)
+    edges = (*edges[:-1], dataclasses.replace(edges[-1], vector=None))
+    graph = ScriptedGraph(nodes=(*nodes, *extra_nodes), edges=edges, census_extra=census_extra)
+    config = base_config.model_copy(deep=True)
+    config.embedder.model = SCENE_MODEL
+    config.embedder.dimensions = width
+    config.mem0.collection_prefix = SCENE_PREFIX
+    config.embedder_scope = EmbedderScopeConfig(
+        extra_projects=[SCENE_GRAPH],
+        excluded=[ExcludedContainerPattern(pattern='evalmem_*', reason='frozen eval reference')],
+    )
+    return BackupScene(
+        config, resolved_registry(alpha), engine_stores({SCENE_GRAPH: graph}, qdrant), graph, alpha, task_ids,
+    )
 
 
 # --- The SPEC client's injected sleep -------------------------------------------------------------
