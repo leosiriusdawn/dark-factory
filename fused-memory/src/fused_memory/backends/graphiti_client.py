@@ -129,8 +129,10 @@ from fused_memory.backends.sdk_client_lifecycle import close_wrapped_sdk_clients
 from fused_memory.backends.sdk_request_timeout import bounded_openai_embedder
 from fused_memory.backends.timeout_budget import await_within
 from fused_memory.config.env_precedence import warn_if_ambient_base_url_is_overridden
+from fused_memory.config.falkordb_endpoints import FalkorEndpoint
 from fused_memory.config.schema import (
     ExtractionRouteConfig,
+    FalkorDBProviderConfig,
     FusedMemoryConfig,
     OpenAIProviderConfig,
 )
@@ -1203,6 +1205,26 @@ class _MultiTenantFalkorDriver(FalkorDriver):
             return self
         cloned = _MultiTenantFalkorDriver(falkor_db=self.client, database=database)
         return cloned
+
+
+@contextlib.asynccontextmanager
+async def open_falkor_graph_access(
+    falkordb: FalkorDBProviderConfig, *, read_budget_s: float, write_budget_s: float,
+) -> AsyncIterator[GraphAccess]:
+    """Budgeted graph access over one FalkorDB connection whose driver provisions no index, for tools that need no GraphitiBackend; the connection is closed on exit."""
+    endpoint = FalkorEndpoint.from_uri(falkordb.uri)
+    driver = _MultiTenantFalkorDriver(
+        host=endpoint.host,
+        port=endpoint.port,
+        password=falkordb.password or None,
+        socket_timeout=falkordb.socket_timeout_seconds,
+    )
+    try:
+        yield FalkorGraphAccess(
+            driver, read_budget_s=read_budget_s, write_budget_s=write_budget_s,
+        )
+    finally:
+        await driver.client.aclose()
 
 
 # The one copy of the ``uuid=`` contract that ``GraphitiBackend.add_episode``
