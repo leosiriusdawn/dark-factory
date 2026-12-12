@@ -20,8 +20,8 @@ import click
 import df_verify_cache_plugin as plugin
 import pytest
 import yaml
-from _dark_factory_config import DARK_FACTORY_CONFIG, load_dark_factory_config
 from _git_checkouts import main_checkout_with_lane
+from _shipped_config import REPO_ROOT, shipped_config
 from click.testing import CliRunner
 
 from orchestrator.cli import main, verify_cache_observe_run_cmd
@@ -908,9 +908,6 @@ class TestCheck:
         assert any('no main checkout for /x' in line for line in lines)
 
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-
-
 @pytest.mark.medium
 class TestBuildShim:
     def test_a_tree_without_the_build_script_builds_no_shim_and_names_it(self, tmp_path: Path) -> None:
@@ -924,7 +921,7 @@ class TestBuildShim:
         empty = tmp_path / 'empty-bin'
         empty.mkdir()
         monkeypatch.setenv('PATH', str(empty))
-        built = observed_pass.build_shim_in(_REPO_ROOT, tmp_path / 'shim')
+        built = observed_pass.build_shim_in(REPO_ROOT, tmp_path / 'shim')
         assert isinstance(built, ShimNotBuilt)
         assert 'C compiler' in built.reason
 
@@ -979,7 +976,7 @@ _UV_LAUNCHER = ('uv', 'run', '--project', 'orchestrator', 'orchestrator')
 
 
 def _committed_observe_entries(monkeypatch: pytest.MonkeyPatch) -> list[LaneCommand]:
-    config = load_dark_factory_config(monkeypatch)
+    config = shipped_config(monkeypatch)
     return [
         entry for entry in config.git.offline_lane_commands
         if entry.name == 'verify-cache-observe' and entry.enabled
@@ -1007,6 +1004,7 @@ def _parsed_without_running(argv: list[str]) -> click.Context:
     return command.make_context(name, rest, parent=parent)
 
 
+@pytest.mark.medium
 class TestCommittedLaneEntry:
     def test_one_enabled_entry_runs_the_observed_pass_once_a_day_with_no_confirm_or_probe(
         self, monkeypatch: pytest.MonkeyPatch,
@@ -1024,7 +1022,7 @@ class TestCommittedLaneEntry:
         self, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         [entry] = _committed_observe_entries(monkeypatch)
-        monkeypatch.chdir(DARK_FACTORY_CONFIG.parent / entry.cwd)
+        monkeypatch.chdir(REPO_ROOT / entry.cwd)
 
         parsed = _parsed_without_running(_program_argv(entry.command))
 
