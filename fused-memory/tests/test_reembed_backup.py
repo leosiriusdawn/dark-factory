@@ -310,6 +310,62 @@ class TestBackupStore:
         assert record_chunks == [2, 1]
         assert counts == (5, 0, 3, 0)
 
+    def test_points_by_id_finds_each_held_point_by_its_typed_id_and_no_other(self, tmp_path):
+        uuid_id = str(uuid.UUID(int=11))
+        written = [
+            BackupPoint(1, {'data': 'one', 'n': 1, 'nested': {'k': [1, 2]}}, _vector(1), SHA_A),
+            BackupPoint(2, {'data': 'two'}, _vector(2), SHA_B),
+            BackupPoint(uuid_id, {'data': 'uuid point'}, _vector(11), None),
+        ]
+
+        with BackupStore.open_existing(_complete_backup(tmp_path / 'b.sqlite', points=written)) as backup:
+            found = backup.points_by_id(MEM0, [1, uuid_id, 7, '2'])
+
+        assert set(found) == {1, uuid_id}
+        assert '2' not in found and 2 not in found
+        for original in (written[0], written[2]):
+            point = found[original.id]
+            assert type(point.id) is type(original.id)
+            assert point.id == original.id
+            assert point.payload == original.payload
+            assert point.text_sha256 == original.text_sha256
+            assert pack_vector(point.vector) == pack_vector(original.vector)
+
+    def test_points_by_id_reads_only_the_named_collection(self, tmp_path):
+        out = tmp_path / 'b.sqlite'
+        with _writer(out) as writer:
+            writer.write_points(MEM0, [BackupPoint(1, {'data': 'mem0 one'}, _vector(1), SHA_A)])
+            writer.write_points(CURATOR, [BackupPoint(1, {'task_id': '1'}, _vector(9), SHA_B)])
+            writer.mark_complete()
+
+        with BackupStore.open_existing(out) as backup:
+            from_mem0 = backup.points_by_id(MEM0, [1])
+            from_curator = backup.points_by_id(CURATOR, [1])
+            from_unrooted = backup.points_by_id(UNROOTED, [1])
+
+        assert (from_mem0[1].payload, from_mem0[1].text_sha256) == ({'data': 'mem0 one'}, SHA_A)
+        assert pack_vector(from_mem0[1].vector) == pack_vector(_vector(1))
+        assert (from_curator[1].payload, from_curator[1].text_sha256) == ({'task_id': '1'}, SHA_B)
+        assert pack_vector(from_curator[1].vector) == pack_vector(_vector(9))
+        assert from_unrooted == {}
+
+    def test_points_by_id_answers_a_repeated_id_once(self, tmp_path):
+        written = [BackupPoint(1, {'data': 'one'}, _vector(1), SHA_A)]
+
+        with BackupStore.open_existing(_complete_backup(tmp_path / 'b.sqlite', points=written)) as backup:
+            found = backup.points_by_id(MEM0, [1, 1, 1])
+
+        assert list(found) == [1]
+
+    def test_points_by_id_answers_a_request_of_any_length(self, tmp_path):
+        written = [BackupPoint(index, {'data': f'p{index}'}, _vector(index), None) for index in range(1200)]
+
+        with BackupStore.open_existing(_complete_backup(tmp_path / 'b.sqlite', points=written)) as backup:
+            found = backup.points_by_id(MEM0, [point.id for point in written])
+
+        assert set(found) == set(range(1200))
+        assert all(pack_vector(found[point.id].vector) == pack_vector(point.vector) for point in written)
+
 
 # --- Taking a backup of the scene's stores -------------------------------------------------------
 
