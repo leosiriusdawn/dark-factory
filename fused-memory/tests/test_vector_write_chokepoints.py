@@ -36,7 +36,10 @@ ASSERTED_SITES = {
     ('src/fused_memory/maintenance/cross_graph_move.py', '_embedding_set_clause'),
     ('src/fused_memory/arm_harness/graph_copy.py', 'WRITE_NAME_EMBEDDINGS_CYPHER'),
     ('src/fused_memory/arm_harness/graph_copy.py', 'WRITE_FACT_EMBEDDINGS_CYPHER'),
+    ('src/fused_memory/maintenance/reembed/graph_vectors.py', 'ENTITY_NAME'),
+    ('src/fused_memory/maintenance/reembed/graph_vectors.py', 'RELATES_TO_FACT'),
 }
+REEMBED_PACKAGE = FUSED_MEMORY_ROOT / 'src/fused_memory/maintenance/reembed'
 
 # Copy an existing in-graph vector, which cannot introduce a new width into a width-uniform graph.
 EXEMPT_WIDTH_PRESERVING_COPIES = ('reassign_edge', 'redirect_node_edges')
@@ -136,6 +139,18 @@ class TestConformance:
         }
 
         assert issuers == {'_write_vectors'}
+
+    def test_the_reembed_write_statements_are_issued_only_by_write_graph_vectors(self):
+        issuers = {
+            (path.name, function.name)
+            for path in sorted(REEMBED_PACKAGE.glob('*.py'))
+            for function in ast.walk(ast.parse(path.read_text()))
+            if isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef)
+            for node in ast.walk(function)
+            if isinstance(node, ast.Attribute) and node.attr == 'write'
+        }
+
+        assert issuers == {('graph_writes.py', 'write_graph_vectors')}
 
     @pytest.mark.parametrize('method', EXEMPT_WIDTH_PRESERVING_COPIES)
     def test_every_exempt_copy_site_still_exists(self, method):

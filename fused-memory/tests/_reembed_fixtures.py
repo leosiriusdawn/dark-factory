@@ -33,7 +33,7 @@ from fused_memory.config.schema import FusedMemoryConfig, TaskmasterConfig
 from fused_memory.embedder.scope import ProjectRegistry
 from fused_memory.maintenance.reembed.context import EngineStores
 from fused_memory.maintenance.reembed.profiles import ResolvedRegistry
-from fused_memory.middleware.task_curator import TaskCurator
+from fused_memory.middleware.task_curator import TaskCurator, flatten_task_tree
 from fused_memory.models.scope import ORCHESTRATOR_CONFIG_NAME
 
 # --- Qdrant -----------------------------------------------------------------------------------
@@ -166,6 +166,20 @@ async def write_task_store(root: Path, tasks_by_tag: Mapping[str, Sequence[TaskS
     finally:
         await backend.close()
     return created
+
+
+async def stored_tasks(root: Path) -> list[dict]:
+    """Every task under every tag of the root's store, as the curator reads them."""
+    backend = SqliteTaskBackend(TaskmasterConfig(project_root=str(root)))
+    await backend.start()
+    try:
+        return [
+            task
+            for tag in await backend.list_tags(str(root))
+            for task in flatten_task_tree(await backend.get_tasks(str(root), tag=tag))
+        ]
+    finally:
+        await backend.close()
 
 
 def resolved_registry(primary_root: Path | str, *extra_roots: Path | str, source: str = 'test registry') -> ResolvedRegistry:
@@ -445,13 +459,19 @@ async def backup_scene(
     *,
     extra_nodes: Iterable[GraphNode] = (),
     census_extra: Mapping[str, int] | None = None,
+    textless: bool = True,
+    feature_tasks: Sequence[TaskSeed] = SCENE_TASKS['feature'],
 ) -> BackupScene:
+    """Step-7's scene. ``textless=False`` leaves out the textless mem0 point and node, so a cache of
+    every text resolves every record; ``feature_tasks`` replaces the 'feature' tag's tasks."""
     width = SCENE_WIDTH
     alpha = project_root(parent, SCENE_PROJECT)
-    task_ids = await write_task_store(alpha, SCENE_TASKS)
+    task_ids = await write_task_store(alpha, {**SCENE_TASKS, 'feature': tuple(feature_tasks)})
+    mem0_payloads = SCENE_MEM0_PAYLOADS if textless else tuple(p for p in SCENE_MEM0_PAYLOADS if p.get('data'))
+    names = SCENE_NAMES if textless else tuple(name for name in SCENE_NAMES if name is not None)
     titled = sorted({task_ids['master'][0], task_ids['master'][2]})
     qdrant = await seeded_qdrant([
-        SeededCollection(SCENE_MEM0, width, points_of_width(width, SCENE_MEM0_PAYLOADS)),
+        SeededCollection(SCENE_MEM0, width, points_of_width(width, mem0_payloads)),
         SeededCollection(SCENE_CURATOR, width, _curator_points([*titled, SCENE_STALE_TASK_ID], width=width)),
         SeededCollection(SCENE_UNROOTED, width, (
             SeededPoint(str(uuid.UUID(int=1)), (0.3,) * width, {'task_id': '1', 'project_id': 'ghost'}),
@@ -459,7 +479,7 @@ async def backup_scene(
         )),
         SeededCollection(SCENE_EXCLUDED, width, points_of_width(width, [{'data': 'frozen'}])),
     ])
-    nodes = entity_nodes(SCENE_NAMES, width=width)
+    nodes = entity_nodes(names, width=width)
     edges = relates_to_edges(SCENE_FACTS, width=width, nodes=nodes)
     edges = (*edges[:-1], dataclasses.replace(edges[-1], vector=None))
     graph = ScriptedGraph(nodes=(*nodes, *extra_nodes), edges=edges, census_extra=census_extra)

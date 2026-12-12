@@ -26,6 +26,7 @@ from _reembed_fixtures import (
     BackupScene,
     GraphNode,
     backup_scene,
+    stored_tasks,
 )
 from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import (
@@ -40,8 +41,7 @@ from qdrant_client.models import (
 )
 
 from fused_memory.backends.graphiti_client import IncompleteEnumerationError
-from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
-from fused_memory.config.schema import FusedMemoryConfig, TaskmasterConfig
+from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.embedder.width import ContainerFamily, EmbedderWidthMismatch
 from fused_memory.maintenance.reembed.backup import (
     BackupReport,
@@ -78,7 +78,7 @@ from fused_memory.maintenance.reembed.graph_vectors import (
     SERVER_TIMEOUT_MS,
     GraphPaging,
 )
-from fused_memory.middleware.task_curator import TaskCurator, flatten_task_tree
+from fused_memory.middleware.task_curator import TaskCurator
 
 pytestmark = pytest.mark.medium
 
@@ -336,19 +336,6 @@ def _backed_up_records(backup: BackupStore, graph: str, prop: str) -> dict[str, 
     return {record.uuid: record for chunk in backup.iter_graph_records(graph, prop) for record in chunk}
 
 
-async def _stored_tasks(root: Path) -> list[dict]:
-    backend = SqliteTaskBackend(TaskmasterConfig(project_root=str(root)))
-    await backend.start()
-    try:
-        return [
-            task
-            for tag in await backend.list_tags(str(root))
-            for task in flatten_task_tree(await backend.get_tasks(str(root), tag=tag))
-        ]
-    finally:
-        await backend.close()
-
-
 def _no_backup_at(out: Path) -> bool:
     return not out.exists() and not partial_path_for(out).exists()
 
@@ -455,7 +442,7 @@ class TestRunBackup:
 
         task_texts = {
             TaskCurator._point_id(SCENE_PROJECT, str(task['id'])): curator_text(task)
-            for task in await _stored_tasks(scene.alpha)
+            for task in await stored_tasks(scene.alpha)
         }
         stale = TaskCurator._point_id(SCENE_PROJECT, SCENE_STALE_TASK_ID)
         assert {point_id: point.text_sha256 for point_id, point in rooted.items()} == {

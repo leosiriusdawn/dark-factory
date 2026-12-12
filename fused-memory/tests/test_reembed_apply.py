@@ -1,0 +1,462 @@
+"""Apply: one path that rewrites every in-scope vector from a backup's records and a vector source (task 6803)."""
+
+from __future__ import annotations
+
+import contextlib
+import math
+import sqlite3
+from collections.abc import AsyncIterator, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pytest
+import pytest_asyncio
+from _mock_openai_server import MockOpenAIServer, mock_openai_server
+from _reembed_fixtures import (
+    SCENE_CURATOR,
+    SCENE_EXCLUDED,
+    SCENE_GRAPH,
+    SCENE_MEM0,
+    SCENE_PREFIX,
+    SCENE_PROJECT,
+    SCENE_STALE_TASK_ID,
+    SCENE_UNROOTED,
+    SCENE_WIDTH,
+    BackupScene,
+    GraphCall,
+    RecordingSleep,
+    TaskSeed,
+    backup_scene,
+    qdrant_snapshot,
+    stored_tasks,
+)
+from qdrant_client import AsyncQdrantClient
+from qdrant_client.models import Distance, PointStruct, VectorParams
+
+from fused_memory.config.schema import FusedMemoryConfig
+from fused_memory.embedder.width import ContainerFamily, EmbedderWidthMismatch
+from fused_memory.maintenance.reembed.apply import (
+    ApplyMode,
+    ApplyReport,
+    BackupDoesNotCover,
+    CuratorTaskIdAmbiguous,
+    SourceIdentityMismatch,
+    UnresolvableRecords,
+    run_apply,
+)
+from fused_memory.maintenance.reembed.backup import run_backup
+from fused_memory.maintenance.reembed.backup_store import BackupIncomplete, BackupPoint, BackupStore
+from fused_memory.maintenance.reembed.cache import CacheKey, EmbeddingCache, pack_vector
+from fused_memory.maintenance.reembed.derivation import (
+    curator_text,
+    graph_record_text,
+    mem0_payload_text,
+)
+from fused_memory.maintenance.reembed.graph_vectors import (
+    ENTITY_NAME,
+    RELATES_TO_FACT,
+    SERVER_TIMEOUT_MS,
+)
+from fused_memory.maintenance.reembed.graph_writes import GraphWriteShort
+from fused_memory.maintenance.reembed.readers import RecordText
+from fused_memory.maintenance.reembed.sources import CacheSource, SourceIdentity, VectorSource
+from fused_memory.maintenance.reembed.spec import EmbedderSpec, SpecClient
+from fused_memory.middleware.task_curator import TaskCurator
+
+pytestmark = pytest.mark.medium
+
+TARGET_MODEL = 'granite-test'
+W2 = 3
+API_KEY = 'test-key'
+QDRANT_TOLERANCE = 1e-6
+
+NODE_WRITE = 'UNWIND $rows AS row MATCH (n:Entity {uuid: row.uuid}) SET n.name_embedding = vecf32(row.v) RETURN count(n)'
+EDGE_WRITE = (
+    'UNWIND $rows AS row MATCH ()-[e:RELATES_TO {uuid: row.uuid}]->() '
+    'SET e.fact_embedding = vecf32(row.v) RETURN count(e)'
+)
+
+
+def _unit(seed: int) -> list[float]:
+    """A unit vector, so a Cosine collection stores it unchanged within float32 rounding."""
+    raw = [1.0, float(seed + 1), 0.5 * seed]
+    norm = math.sqrt(sum(component * component for component in raw))
+    return [component / norm for component in raw]
+
+
+async def _live_points(qdrant: AsyncQdrantClient, collection: str) -> dict[Any, Any]:
+    points, offset = await qdrant.scroll(collection, limit=10_000, with_payload=True, with_vectors=True)
+    assert offset is None
+    return {point.id: point for point in points}
+
+
+def _backed_up_points(out: Path, collection: str) -> dict[Any, BackupPoint]:
+    with BackupStore.open_existing(out) as backup:
+        return {point.id: point for chunk in backup.iter_points(collection) for point in chunk}
+
+
+async def _scene_texts(scene: BackupScene) -> list[tuple[ContainerFamily, str]]:
+    """Every distinct (family, derived text) the scene's in-scope records carry."""
+    derived = [
+        *((ContainerFamily.QDRANT_MEM0, mem0_payload_text(point.payload))
+          for point in (await _live_points(scene.qdrant, SCENE_MEM0)).values()),
+        *((ContainerFamily.QDRANT_CURATOR, curator_text(task)) for task in await stored_tasks(scene.alpha)),
+        *((ContainerFamily.GRAPH, graph_record_text(node.name)) for node in scene.graph.nodes),
+        *((ContainerFamily.GRAPH, graph_record_text(edge.fact)) for edge in scene.graph.edges if edge.vector is not None),
+    ]
+    return sorted({(family, text) for family, text in derived if text is not None})
+
+
+def _rows(call: GraphCall) -> list[Mapping[str, Any]]:
+    assert call.params is not None
+    return list(call.params['rows'])
+
+
+@dataclass
+class Rig:
+    """A complete backup of the scene, a cache at (TARGET_MODEL, W2), and a SPEC client on a mock endpoint."""
+
+    scene: BackupScene
+    backup: BackupStore
+    cache: EmbeddingCache
+    server: MockOpenAIServer
+    client: SpecClient
+    vectors: Mapping[tuple[ContainerFamily, str], list[float]]
+
+    async def apply(self, source: VectorSource | None = None) -> ApplyReport:
+        return await run_apply(
+            self.scene.config, self.scene.registry, self.scene.stores,
+            target=self.client.spec,
+            backup=self.backup,
+            source=CacheSource(self.cache) if source is None else source,
+            client=self.client,
+        )
+
+    def vector(self, family: ContainerFamily, text: str) -> list[float]:
+        """The cache's vector for *text*, as the cache returns it (float32-exact)."""
+        return self.vectors[family, text]
+
+
+@contextlib.asynccontextmanager
+async def _rig(
+    scene: BackupScene,
+    out: Path,
+    *,
+    uncached: frozenset[tuple[ContainerFamily, str]] = frozenset(),
+    target_model: str = TARGET_MODEL,
+    target_dims: int = W2,
+) -> AsyncIterator[Rig]:
+    keys = {
+        (family, text): CacheKey.of(TARGET_MODEL, family, text)
+        for family, text in await _scene_texts(scene)
+        if (family, text) not in uncached
+    }
+    with (
+        EmbeddingCache.open(out.parent / 'cache.sqlite', model=TARGET_MODEL, dims=W2) as cache,
+        BackupStore.open_existing(out) as backup,
+        mock_openai_server() as server,
+    ):
+        cache.put_many({key: _unit(index) for index, key in enumerate(keys.values())})
+        stored = cache.get_many(keys.values())
+        server.served_models = [TARGET_MODEL]
+        server.embedding_len = W2
+        spec = EmbedderSpec(model=target_model, base_url=server.base_url, dims=target_dims)
+        async with SpecClient(spec, api_key=API_KEY, sleep=RecordingSleep()) as client:
+            yield Rig(scene, backup, cache, server, client, {pair: stored[key] for pair, key in keys.items()})
+
+
+async def _backup(scene: BackupScene, out: Path) -> None:
+    await run_backup(scene.config, scene.registry, scene.stores, out=out)
+
+
+async def _nothing_written(scene: BackupScene, before: Mapping[str, Any]) -> bool:
+    return scene.graph.writes == [] and await qdrant_snapshot(scene.qdrant) == before
+
+
+class _OneShortVector:
+    """Wraps a source so one record's vector comes back a component short."""
+
+    def __init__(self, inner: VectorSource, record_id: str) -> None:
+        self._inner = inner
+        self._record_id = record_id
+
+    @property
+    def identity(self) -> SourceIdentity:
+        return self._inner.identity
+
+    def lookup(
+        self, family: ContainerFamily, container: str, prop_name: str | None, records: Sequence[RecordText],
+    ) -> dict[str, list[float]]:
+        found = self._inner.lookup(family, container, prop_name, records)
+        if self._record_id in found:
+            found[self._record_id] = found[self._record_id][:-1]
+        return found
+
+
+@pytest_asyncio.fixture
+async def scene(tmp_path: Path, mock_config: FusedMemoryConfig) -> BackupScene:
+    return await backup_scene(tmp_path / 'roots', mock_config, textless=False)
+
+
+@pytest.fixture
+def out(tmp_path: Path) -> Path:
+    return tmp_path / 'artifacts' / 'b.sqlite'
+
+
+class TestReembedQdrant:
+    @pytest.mark.asyncio
+    async def test_the_mem0_collection_is_recreated_at_the_target_width_with_the_backup_distance(self, scene, out):
+        await _backup(scene, out)
+        async with _rig(scene, out) as rig:
+            await rig.apply()
+
+        vectors = (await scene.qdrant.get_collection(SCENE_MEM0)).config.params.vectors
+        assert isinstance(vectors, VectorParams)
+        assert (vectors.size, vectors.distance) == (W2, Distance.COSINE)
+
+    @pytest.mark.asyncio
+    async def test_mem0_keeps_the_backup_ids_and_payloads_with_each_payload_texts_cache_vector(self, scene, out):
+        await _backup(scene, out)
+        async with _rig(scene, out) as rig:
+            await rig.apply()
+
+        backed_up = _backed_up_points(out, SCENE_MEM0)
+        live = await _live_points(scene.qdrant, SCENE_MEM0)
+        assert set(live) == set(backed_up)
+        for point_id, point in live.items():
+            assert point.payload == backed_up[point_id].payload
+            text = mem0_payload_text(point.payload)
+            assert text is not None
+            assert point.vector == pytest.approx(rig.vector(ContainerFamily.QDRANT_MEM0, text), abs=QDRANT_TOLERANCE)
+
+    @pytest.mark.asyncio
+    async def test_the_rooted_curator_is_rebuilt_from_the_task_store_one_point_per_titled_task(self, scene, out):
+        await _backup(scene, out)
+        async with _rig(scene, out) as rig:
+            await rig.apply()
+
+        titled = {
+            TaskCurator._point_id(SCENE_PROJECT, str(task['id'])): task
+            for task in await stored_tasks(scene.alpha)
+            if curator_text(task) is not None
+        }
+        payload_keys = set(TaskCurator._corpus_point(
+            SCENE_PROJECT, '1', title='t', description='', files=None, priority=None, vector=[0.0],
+        ).payload or {})
+        live = await _live_points(scene.qdrant, SCENE_CURATOR)
+        assert set(live) == set(titled)
+        assert TaskCurator._point_id(SCENE_PROJECT, SCENE_STALE_TASK_ID) not in live
+        for point_id, point in live.items():
+            task = titled[point_id]
+            payload = point.payload or {}
+            assert set(payload) == payload_keys
+            assert (payload['task_id'], payload['title'], payload['project_id']) == (
+                str(task['id']), task['title'], SCENE_PROJECT,
+            )
+            text = curator_text(task)
+            assert text is not None
+            assert point.vector == pytest.approx(rig.vector(ContainerFamily.QDRANT_CURATOR, text), abs=QDRANT_TOLERANCE)
+        vectors = (await scene.qdrant.get_collection(SCENE_CURATOR)).config.params.vectors
+        assert isinstance(vectors, VectorParams) and vectors.size == W2
+
+    @pytest.mark.asyncio
+    async def test_the_unrooted_curator_is_dropped_and_an_excluded_collection_untouched(self, scene, out):
+        excluded_before = (await qdrant_snapshot(scene.qdrant))[SCENE_EXCLUDED]
+        await _backup(scene, out)
+        async with _rig(scene, out) as rig:
+            await rig.apply()
+
+        snapshot = await qdrant_snapshot(scene.qdrant)
+        assert SCENE_UNROOTED not in snapshot
+        assert snapshot[SCENE_EXCLUDED] == excluded_before
+
+
+class TestReembedGraphs:
+    @pytest.mark.asyncio
+    async def test_every_non_null_vector_becomes_its_texts_cache_vector_and_the_null_stays_null(self, scene, out):
+        null_edges = [edge.uuid for edge in scene.graph.edges if edge.vector is None]
+        assert len(null_edges) == 1
+        await _backup(scene, out)
+        async with _rig(scene, out) as rig:
+            await rig.apply()
+
+        for record, text in (
+            *((node, node.name) for node in scene.graph.nodes),
+            *((edge, edge.fact) for edge in scene.graph.edges if edge.uuid not in null_edges),
+        ):
+            assert record.vector is not None
+            assert pack_vector(record.vector) == pack_vector(rig.vector(ContainerFamily.GRAPH, text)), record.uuid
+        assert [edge.uuid for edge in scene.graph.edges if edge.vector is None] == null_edges
+
+    @pytest.mark.asyncio
+    async def test_each_property_is_one_unwind_batch_with_the_server_timeout_and_a_directed_edge_pattern(
+        self, scene, out,
+    ):
+        await _backup(scene, out)
+        async with _rig(scene, out) as rig:
+            await rig.apply()
+
+        writes = scene.graph.writes
+        assert (ENTITY_NAME.write, RELATES_TO_FACT.write) == (NODE_WRITE, EDGE_WRITE)
+        assert sorted((call.cypher, len(_rows(call))) for call in writes) == sorted([(NODE_WRITE, 2), (EDGE_WRITE, 3)])
+        assert {(call.method, call.server_timeout_ms) for call in writes} == {('query', SERVER_TIMEOUT_MS)}
+
+
+class TestReembedReport:
+    @pytest.mark.asyncio
+    async def test_the_report_counts_written_records_per_container(self, scene, out):
+        await _backup(scene, out)
+        async with _rig(scene, out) as rig:
+            report = await rig.apply()
+
+        written = {(row.container, row.vector_property): row.records for row in report.rows}
+        assert {key: written.get(key) for key in (
+            (SCENE_MEM0, None), (SCENE_CURATOR, None),
+            (SCENE_GRAPH, ENTITY_NAME.name), (SCENE_GRAPH, RELATES_TO_FACT.name),
+        )} == {
+            (SCENE_MEM0, None): 2, (SCENE_CURATOR, None): 2,
+            (SCENE_GRAPH, ENTITY_NAME.name): 2, (SCENE_GRAPH, RELATES_TO_FACT.name): 3,
+        }
+        assert report.mode is ApplyMode.REEMBED
+        assert report.dropped == (SCENE_UNROOTED,)
+        assert report.embedded == 0
+        assert report.render_text().splitlines()[0] == scene.registry.header()
+
+
+class TestReembedRefusals:
+    @pytest.mark.asyncio
+    async def test_a_backup_whose_complete_marker_is_gone_is_refused(self, scene, out):
+        await _backup(scene, out)
+        before = await qdrant_snapshot(scene.qdrant)
+        async with _rig(scene, out) as rig:
+            with contextlib.closing(sqlite3.connect(out)) as conn, conn:
+                conn.execute('UPDATE manifest SET complete = 0')
+            with pytest.raises(BackupIncomplete):
+                await rig.apply()
+
+        assert await _nothing_written(scene, before)
+
+    @pytest.mark.asyncio
+    async def test_a_live_in_scope_or_unrooted_container_absent_from_the_backup_is_refused_naming_it(
+        self, scene, out,
+    ):
+        await _backup(scene, out)
+        late_mem0, late_ghost = f'{SCENE_PREFIX}_late', 'task_curator_late_ghost'
+        for name in (late_mem0, late_ghost):
+            await scene.qdrant.create_collection(name, vectors_config=VectorParams(size=SCENE_WIDTH, distance=Distance.COSINE))
+            await scene.qdrant.upsert(name, points=[PointStruct(id=1, vector=[0.5] * SCENE_WIDTH, payload={'data': 'x'})])
+        before = await qdrant_snapshot(scene.qdrant)
+        async with _rig(scene, out) as rig:
+            with pytest.raises(BackupDoesNotCover) as refused:
+                await rig.apply()
+
+        assert set(refused.value.missing) == {
+            (ContainerFamily.QDRANT_MEM0, late_mem0), (ContainerFamily.QDRANT_CURATOR, late_ghost),
+        }
+        assert late_mem0 in str(refused.value) and late_ghost in str(refused.value)
+        assert await _nothing_written(scene, before)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('model', 'dims'), [('another-model', W2), (TARGET_MODEL, W2 + 2)])
+    async def test_a_source_identity_other_than_the_target_is_refused(self, scene, out, model, dims):
+        await _backup(scene, out)
+        before = await qdrant_snapshot(scene.qdrant)
+        async with _rig(scene, out, target_model=model, target_dims=dims) as rig:
+            with pytest.raises(SourceIdentityMismatch) as refused:
+                await rig.apply()
+
+        assert (refused.value.source, refused.value.target) == ((TARGET_MODEL, W2), (model, dims))
+        assert await _nothing_written(scene, before)
+
+    @pytest.mark.asyncio
+    async def test_textless_records_with_no_source_vector_are_refused_listing_them(self, tmp_path, mock_config, out):
+        scene = await backup_scene(tmp_path / 'roots', mock_config)
+        await _backup(scene, out)
+        before = await qdrant_snapshot(scene.qdrant)
+        textless_node = next(node.uuid for node in scene.graph.nodes if node.name is None)
+        textless_point = next(
+            str(point_id) for point_id, point in (await _live_points(scene.qdrant, SCENE_MEM0)).items()
+            if mem0_payload_text(point.payload) is None
+        )
+        async with _rig(scene, out) as rig:
+            with pytest.raises(UnresolvableRecords) as refused:
+                await rig.apply()
+
+        assert {
+            (record.family, record.container, record.vector_property, record.record_id)
+            for record in refused.value.records
+        } == {
+            (ContainerFamily.QDRANT_MEM0, SCENE_MEM0, None, textless_point),
+            (ContainerFamily.GRAPH, SCENE_GRAPH, ENTITY_NAME.name, textless_node),
+        }
+        assert textless_node in str(refused.value) and SCENE_MEM0 in str(refused.value)
+        assert await _nothing_written(scene, before)
+
+    @pytest.mark.asyncio
+    async def test_a_task_id_under_two_tags_with_different_texts_is_refused(self, tmp_path, mock_config, out):
+        scene = await backup_scene(
+            tmp_path / 'roots', mock_config, textless=False, feature_tasks=[TaskSeed('Rename the parser')],
+        )
+        assert scene.task_ids['feature'][0] == scene.task_ids['master'][0]
+        await _backup(scene, out)
+        before = await qdrant_snapshot(scene.qdrant)
+        async with _rig(scene, out) as rig:
+            with pytest.raises(CuratorTaskIdAmbiguous) as refused:
+                await rig.apply()
+
+        assert (refused.value.collection, refused.value.task_ids) == (SCENE_CURATOR, (scene.task_ids['feature'][0],))
+        assert await _nothing_written(scene, before)
+
+
+class TestReembedResolution:
+    @pytest.mark.asyncio
+    async def test_a_full_cache_needs_no_embedder_request(self, scene, out):
+        await _backup(scene, out)
+        async with _rig(scene, out) as rig:
+            await rig.apply()
+
+        assert rig.server.requests == []
+
+    @pytest.mark.asyncio
+    async def test_a_cache_miss_is_embedded_once_through_the_spec_after_one_validation(self, scene, out):
+        missing = next(edge.fact for edge in scene.graph.edges if edge.vector is not None and '\n' in edge.fact)
+        await _backup(scene, out)
+        async with _rig(scene, out, uncached=frozenset({(ContainerFamily.GRAPH, missing)})) as rig:
+            report = await rig.apply()
+
+        requests = rig.server.requests
+        assert [request['path'].rsplit('/', 1)[-1] for request in requests] == ['models', 'embeddings', 'embeddings']
+        assert requests[-1]['json_body']['input'] == [missing]
+        assert sum(missing in request['json_body']['input'] for request in requests[1:]) == 1
+        [edge] = [edge for edge in scene.graph.edges if edge.fact == missing]
+        assert edge.vector is not None
+        assert pack_vector(edge.vector) == pack_vector([0.01] * W2)
+        assert report.embedded == 1
+
+    @pytest.mark.asyncio
+    async def test_a_source_vector_of_another_width_is_refused_before_its_batch_reaches_the_graph(self, scene, out):
+        node = scene.graph.nodes[0].uuid
+        await _backup(scene, out)
+        async with _rig(scene, out) as rig:
+            with pytest.raises(EmbedderWidthMismatch) as refused:
+                await rig.apply(_OneShortVector(CacheSource(rig.cache), node))
+
+        assert (refused.value.family, refused.value.container, refused.value.configured, refused.value.live) == (
+            ContainerFamily.GRAPH, SCENE_GRAPH, W2, W2 - 1,
+        )
+        assert not any(row['uuid'] == node for call in scene.graph.writes for row in _rows(call))
+
+    @pytest.mark.asyncio
+    async def test_a_short_graph_write_is_refused_naming_the_graph_property_and_counts(self, scene, out):
+        await _backup(scene, out)
+        scene.graph.short_write = True
+        async with _rig(scene, out) as rig:
+            with pytest.raises(GraphWriteShort) as refused:
+                await rig.apply()
+
+        failed = refused.value
+        assert (failed.graph, failed.vector_property, failed.expected, failed.matched) == (
+            SCENE_GRAPH, ENTITY_NAME.name, 2, 1,
+        )
+        assert SCENE_GRAPH in str(failed) and ENTITY_NAME.name in str(failed)
