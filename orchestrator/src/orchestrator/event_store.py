@@ -799,6 +799,12 @@ class EventType(StrEnum):
     # "of the resumes we decided to make, how many did not survive to the
     # agent?".
     session_resume_failed = 'session_resume_failed'
+    # cap_hit_resume (task 3986): one row per invocation whose cap-retry loop
+    # dispatched at least one --resume of its own capped session; producers
+    # TaskWorkflow._invoke and the steward; data shape:
+    # invocation_provenance.py::cap_hit_resume_data.  Per invocation, outside
+    # the session_resume ratio denominator; the cap itself is in account_events.
+    cap_hit_resume = 'cap_hit_resume'
 
     # Boot reap of a zombie agent_session.json (plans/session-resume-eligibility-seam-prd.md
     # γ/D7), producer harness.py::Harness._reap_zombie_sidecars. One row per
