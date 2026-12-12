@@ -6,8 +6,8 @@ import fcntl
 import json
 import subprocess
 from collections.abc import Iterator
-from dataclasses import dataclass, replace
-from datetime import timedelta
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -114,21 +114,22 @@ def server_url(fake: FakeTaskServer) -> Iterator[str]:
         yield server.url
 
 
-def _inputs(layout: Layout, url: str, **changes: object) -> ReportInputs:
-    inputs = ReportInputs(
+def _inputs(layout: Layout, url: str, *, now: datetime = NOW) -> ReportInputs:
+    return ReportInputs(
         tree=layout.lane,
         store=layout.store,
         main_checkout=layout.checkout,
         base_url=url,
         file_every_hours=24.0,
-        now=NOW,
+        now=now,
         home=layout.home,
     )
-    return replace(inputs, **changes)  # type: ignore[arg-type]
 
 
-async def _report(layout: Layout, url: str, capsys: pytest.CaptureFixture[str], **changes: object) -> tuple[int, list[str]]:
-    status = await run_report(_inputs(layout, url, **changes))
+async def _report(
+    layout: Layout, url: str, capsys: pytest.CaptureFixture[str], *, now: datetime = NOW,
+) -> tuple[int, list[str]]:
+    status = await run_report(_inputs(layout, url, now=now))
     return status, capsys.readouterr().out.splitlines()
 
 

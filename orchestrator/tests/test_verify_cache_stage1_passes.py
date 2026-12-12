@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from datetime import timedelta
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -21,7 +22,7 @@ from _stage1_report_fixtures import (
     path_access,
     write_observations,
 )
-from df_access_classes import Row
+from df_access_classes import PathAccess, Row
 from df_observation_file import (
     FixtureObservation,
     FixtureWork,
@@ -29,6 +30,7 @@ from df_observation_file import (
     ModuleOwner,
     PackageOwner,
     Phase,
+    Record,
 )
 
 from orchestrator.verify_cache.observation_store import (
@@ -52,6 +54,7 @@ from orchestrator.verify_cache.stage1.passes import (
 HELPER = FunctionId('alpha/src/alpha/helper.py', 'read_it', 3)
 TEST_A = FunctionId('alpha/tests/test_a.py', 'test_one', 1)
 TEST_B = FunctionId('alpha/tests/test_b.py', 'test_two', 1)
+NO_FLAGS = Flags()
 HOME_READ = path_access('/home/u/.config/x', Row.UNLISTED_OUTSIDE_PATH, HELPER)
 
 
@@ -66,9 +69,17 @@ def _read(store: ObservationStore) -> ReadPasses:
     return read
 
 
-def _one_test_pass(**changes: object) -> PassSpec:
-    observations = {'alpha': (observed_test('tests/test_a.py::test_one'),), 'beta': ()}
-    return PassSpec(**{'observations': observations, **changes})  # type: ignore[arg-type]
+def _one_test_pass(
+    *,
+    started_at: datetime = STARTED,
+    incomplete: frozenset[str] = frozenset(),
+    observations: Mapping[str, Sequence[Record]] | None = None,
+    silent: frozenset[str] = frozenset(),
+    flags: Flags = NO_FLAGS,
+) -> PassSpec:
+    if observations is None:
+        observations = {'alpha': (observed_test('tests/test_a.py::test_one'),), 'beta': ()}
+    return PassSpec(started_at=started_at, observations=observations, incomplete=incomplete, silent=silent, flags=flags)
 
 
 def _alpha_file(run_dir: Path) -> Path:
@@ -179,7 +190,11 @@ def _module(store: ObservationStore, records: tuple, module: str = 'alpha') -> M
 
 def _charged(work: tuple[ChargedWork, ...]) -> dict[str, frozenset[TestRef]]:
     """Each charged piece of work by the first access's path, to the tests it was charged to."""
-    return {str(item.accesses[0].access.path): item.tests for item in work if item.accesses}  # type: ignore[union-attr]
+    return {
+        str(item.accesses[0].access.path): item.tests
+        for item in work
+        if item.accesses and isinstance(item.accesses[0].access, PathAccess)
+    }
 
 
 class TestCharging:
