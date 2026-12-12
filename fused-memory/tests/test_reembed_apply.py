@@ -68,7 +68,7 @@ from fused_memory.maintenance.reembed.graph_vectors import (
     SERVER_TIMEOUT_MS,
 )
 from fused_memory.maintenance.reembed.graph_writes import GraphWriteShort
-from fused_memory.maintenance.reembed.readers import RecordText
+from fused_memory.maintenance.reembed.readers import RecordId, RecordText
 from fused_memory.maintenance.reembed.sources import (
     BackupSource,
     CacheSource,
@@ -196,7 +196,7 @@ async def _nothing_written(scene: BackupScene, before: Mapping[str, Any]) -> boo
 class _OneShortVector:
     """Wraps a source so one record's vector comes back a component short."""
 
-    def __init__(self, inner: VectorSource, record_id: str) -> None:
+    def __init__(self, inner: VectorSource, record_id: RecordId) -> None:
         self._inner = inner
         self._record_id = record_id
 
@@ -206,7 +206,7 @@ class _OneShortVector:
 
     def lookup(
         self, family: ContainerFamily, container: str, prop_name: str | None, records: Sequence[RecordText],
-    ) -> dict[str, list[float]]:
+    ) -> dict[RecordId, list[float]]:
         found = self._inner.lookup(family, container, prop_name, records)
         if self._record_id in found:
             found[self._record_id] = found[self._record_id][:-1]
@@ -721,11 +721,11 @@ class TestReembedFromAnOlderBackup:
     @pytest.mark.asyncio
     async def test_it_is_a_reembed_that_embeds_only_the_three_changed_texts_after_one_validation(self, rollback):
         paths = [request['path'].rsplit('/', 1)[-1] for request in rollback.requests]
-        inputs = [text for request in rollback.requests[1:] for text in request['json_body']['input']]
+        inputs = [text for request in rollback.requests[2:] for text in request['json_body']['input']]
 
         assert rollback.report.mode is ApplyMode.REEMBED
-        assert paths[0] == 'models'
-        assert set(paths[1:]) == {'embeddings'}
+        assert paths[:2] == ['models', 'embeddings'], 'one validation: the model list, then its probe embedding'
+        assert set(paths[2:]) == {'embeddings'}
         assert sorted(inputs) == sorted([rollback.changed_text, rollback.added_text, rollback.changed_fact])
         assert rollback.report.embedded == 3
 

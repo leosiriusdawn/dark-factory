@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, TypeGuard
 
 from qdrant_client import AsyncQdrantClient
-from qdrant_client.models import ExtendedPointId, Record, VectorParams
+from qdrant_client.models import Record, VectorParams
 
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.embedder.width import ContainerFamily
@@ -27,7 +27,6 @@ from fused_memory.maintenance.reembed.backup_store import (
     BackupRole,
     BackupStore,
     BackupWriter,
-    PointId,
 )
 from fused_memory.maintenance.reembed.cache import text_sha256
 from fused_memory.maintenance.reembed.census import Census, CensusRow, CollectionShapeUnsupported
@@ -39,7 +38,11 @@ from fused_memory.maintenance.reembed.graph_vectors import (
     GraphPaging,
 )
 from fused_memory.maintenance.reembed.profiles import ResolvedRegistry
-from fused_memory.maintenance.reembed.readers import read_curator_tasks, read_graph_records
+from fused_memory.maintenance.reembed.readers import (
+    qdrant_record_id,
+    read_curator_tasks,
+    read_graph_records,
+)
 from fused_memory.middleware.task_curator import TaskCurator
 
 _SCROLL_PAGE = 512
@@ -167,7 +170,7 @@ async def _back_up_collection(
             name, limit=_SCROLL_PAGE, offset=offset, with_payload=True, with_vectors=True,
         )
         writer.write_points(name, [
-            BackupPoint(_stored_id(point.id), point.payload or {}, _dense_vector(name, point), text_hash(point))
+            BackupPoint(qdrant_record_id(point.id), point.payload or {}, _dense_vector(name, point), text_hash(point))
             for point in points
         ])
         written += len(points)
@@ -178,10 +181,6 @@ async def _back_up_collection(
             CoverageGap(GapKind.COUNT, role.family, name, None, census=expected, backup=written),
         ])
     return BackupReportRow(role.family, name, None, written)
-
-
-def _stored_id(point_id: ExtendedPointId) -> PointId:
-    return point_id if isinstance(point_id, int | str) else str(point_id)
 
 
 def _is_dense(vector: object) -> TypeGuard[list[float]]:

@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 
 from qdrant_client import AsyncQdrantClient
-from qdrant_client.models import Record
+from qdrant_client.models import ExtendedPointId, Record
 from shared.project_layout import tasks_db
 
 from fused_memory.backends.graph_access import GraphAccess, paged_ro_query
@@ -36,9 +36,13 @@ _GRAPH_OP = 'reembed.read_texts'
 _RECORDS_OP = 'reembed.read_records'
 
 
+RecordId = int | str
+"""A record's own id: a Qdrant point id unchanged (an int stays an int, a uuid a str), or a graph uuid."""
+
+
 @dataclass(frozen=True)
 class RecordText:
-    record_id: str
+    record_id: RecordId
     text: str | None
 
 
@@ -55,6 +59,18 @@ class GraphTexts:
     completeness: ReadCompleteness
 
 
+def qdrant_record_id(point_id: ExtendedPointId) -> RecordId:
+    """A Qdrant point id as a record id: an int stays an int, a uuid is its canonical str as Qdrant returns it."""
+    return point_id if isinstance(point_id, int | str) else str(point_id)
+
+
+def graph_uuid(record_id: RecordId) -> str:
+    """The graph uuid a record id names at a graph seam; any id that is not a str is a caller's bug."""
+    if isinstance(record_id, str):
+        return record_id
+    raise TypeError(f'record id {record_id!r} is not a graph uuid: graph records are keyed by str uuids')
+
+
 class TaskStoreAbsent(RuntimeError):
     def __init__(self, project_root: str) -> None:
         self.project_root = project_root
@@ -63,7 +79,7 @@ class TaskStoreAbsent(RuntimeError):
 
 async def read_mem0_texts(qdrant: AsyncQdrantClient, collection: str) -> list[RecordText]:
     return [
-        RecordText(str(point.id), mem0_payload_text(point.payload))
+        RecordText(qdrant_record_id(point.id), mem0_payload_text(point.payload))
         async for page in _mem0_pages(qdrant, collection)
         for point in page
     ]

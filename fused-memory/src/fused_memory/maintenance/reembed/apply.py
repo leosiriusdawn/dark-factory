@@ -42,7 +42,9 @@ from fused_memory.maintenance.reembed.qdrant_recreate import (
     upsert_points,
 )
 from fused_memory.maintenance.reembed.readers import (
+    RecordId,
     RecordText,
+    graph_uuid,
     read_curator_tasks,
     read_graph_texts,
 )
@@ -101,7 +103,7 @@ class RecordRef:
     family: ContainerFamily
     container: str
     vector_property: str | None
-    record_id: str
+    record_id: RecordId
 
     def render_text(self) -> str:
         suffix = '' if self.vector_property is None else f'.{self.vector_property}'
@@ -225,7 +227,7 @@ class _Resolver:
 
         return [vector(record) for record in chunk]
 
-    def _lookup(self, records: _Records, chunk: Sequence[RecordText]) -> dict[str, list[float]]:
+    def _lookup(self, records: _Records, chunk: Sequence[RecordText]) -> dict[RecordId, list[float]]:
         return self._source.lookup(records.family, records.container, records.vector_property, chunk)
 
 
@@ -248,7 +250,7 @@ class _Unit(Protocol):
 
 
 def _mem0_records(chunk: Sequence[BackupPoint]) -> list[RecordText]:
-    return [RecordText(str(point.id), mem0_payload_text(point.payload)) for point in chunk]
+    return [RecordText(point.id, mem0_payload_text(point.payload)) for point in chunk]
 
 
 @dataclass(frozen=True)
@@ -392,7 +394,9 @@ class _GraphRewrite:
         for start in range(0, len(self.records.records), _CHUNK):
             chunk = self.records.records[start:start + _CHUNK]
             vectors = ctx.resolver.vectors(self.records, chunk)
-            rows = [VectorRow(record.record_id, vector) for record, vector in zip(chunk, vectors, strict=True)]
+            rows = [
+                VectorRow(graph_uuid(record.record_id), vector) for record, vector in zip(chunk, vectors, strict=True)
+            ]
             written += await write_graph_vectors(graph, self.prop, rows, width=ctx.dims)
         return ApplyReportRow(ContainerFamily.GRAPH, self.records.container, self.prop.name, written)
 
