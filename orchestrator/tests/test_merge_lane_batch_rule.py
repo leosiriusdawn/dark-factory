@@ -129,6 +129,10 @@ def _assert_same_going(got: GoingCosts, expected: GoingCosts) -> None:
     assert got.cleared == pytest.approx(expected.cleared, rel=1e-12)
 
 
+def _flip(n: int, p: float, costs: GoingCosts) -> float:
+    return n * (3.0 if costs.new < 1 else 0.1)
+
+
 class TestGoingCosts:
     @pytest.mark.parametrize('scan', [True, False])
     @pytest.mark.parametrize('q', [0.03, 0.05, 0.08, 0.11, 0.14, 0.17, 0.20])
@@ -152,11 +156,8 @@ class TestGoingCosts:
         _assert_same_going(got, _ref_going(ref, q, r, u, scan))
 
     def test_a_rule_that_does_not_settle_raises_naming_the_rates(self) -> None:
-        def flip(n: int, p: float, costs: GoingCosts) -> float:
-            return n * (3.0 if costs.new < 1 else 0.1)
-
         with pytest.raises(RuleDidNotConverge) as raised:
-            going_costs(_rates(0.5), caps=_CAPS, scanning=False, fallback=flip)
+            going_costs(_rates(0.5), caps=_CAPS, scanning=False, fallback=_flip)
         assert isinstance(raised.value, BatchRuleViolation)
         assert '0.5' in str(raised.value)
 
@@ -330,15 +331,7 @@ class TestPlanBatchSpecialCases:
         assert plan.cost == pytest.approx(batch_cost(plan.new, plan.cleared, rates, costs, scanning=scan), rel=1e-12)
 
 
-def _flip(n: int, p: float, costs: GoingCosts) -> float:
-    return n * (3.0 if costs.new < 1 else 0.1)
-
-
 class TestPlanBatchWhenTheRuleDoesNotSettle:
-    def test_going_costs_raise(self) -> None:
-        with pytest.raises(RuleDidNotConverge):
-            going_costs(_rates(0.5), caps=_CAPS, scanning=False, fallback=_flip)
-
     def test_a_new_front_goes_alone(self) -> None:
         plan = plan_batch(_NEW, _kinds((_NEW, 10), (_CLEARED, 4)), _rates(0.5), caps=_CAPS, scanning=False, fallback=_flip)
         assert (plan.new, plan.cleared, plan.converged) == (1, 0, False)

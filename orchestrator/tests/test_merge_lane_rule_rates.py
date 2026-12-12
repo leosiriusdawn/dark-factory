@@ -327,6 +327,14 @@ class _FailingStore:
         return self.store.fetch_events_after(event_types, after_id, limit)
 
 
+def _undecodable_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [
+        r for r in caplog.records
+        if r.name == 'orchestrator.merge_lane' and r.levelno == logging.WARNING
+        and 'could not be decoded' in r.getMessage()
+    ]
+
+
 @pytest.mark.medium
 class TestRateWindow:
     def test_rows_written_before_the_window_count_after_its_first_refresh(self, tmp_path: Path) -> None:
@@ -363,14 +371,14 @@ class TestRateWindow:
         with caplog.at_level(logging.WARNING):
             window.refresh()
         assert window.rates.n.defect_rate == 2
-        assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
+        assert len(_undecodable_warnings(caplog)) == 1
         caplog.clear()
         rows.store.emit_checked(EventType.merge_observation, data={'observation_id': 'o', 'facts': {}})
         rows.landed(1, prefix='later')
         with caplog.at_level(logging.WARNING):
             window.refresh()
         assert window.rates.n.defect_rate == 3
-        assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
+        assert len(_undecodable_warnings(caplog)) == 1
 
     def test_the_window_holds_the_newest_outcomes(self) -> None:
         store = _MemoryEvents()
