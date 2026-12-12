@@ -937,6 +937,7 @@ class LocalRunner:
         verify_cache: CacheAccess | None = None,
         narrow_gate: NarrowGateDecision | None = None,
         chain_task_ids: tuple[str, ...] | None = None,
+        dispatch_reason: str | None = None,
     ) -> None:
         """Initialise LocalRunner.
 
@@ -968,6 +969,8 @@ class LocalRunner:
         *narrow_gate* is this verify's merge gate decision, handed to ``run_scoped`` (docs/narrow-merge-gate.md).
 
         *chain_task_ids* are the merge chain's task ids, handed to ``run_scoped`` so the verify outcome store records them on the run.
+
+        *dispatch_reason* is why this verify runs locally, handed to ``run_scoped`` for the outcome store's run row.
         """
         self._merge_wt = merge_wt
         self._config = config
@@ -981,6 +984,7 @@ class LocalRunner:
         self._verify_cache = verify_cache
         self._narrow_gate = narrow_gate
         self._chain_task_ids = chain_task_ids
+        self._dispatch_reason = dispatch_reason
 
     async def health(self) -> bool:
         return True
@@ -1008,6 +1012,8 @@ class LocalRunner:
         options_when_set: dict[str, Any] = {} if self._narrow_gate is None else {'narrow_gate': self._narrow_gate}
         if self._chain_task_ids is not None:
             options_when_set['chain_task_ids'] = self._chain_task_ids
+        if self._dispatch_reason is not None:
+            options_when_set['dispatch_reason'] = self._dispatch_reason
         scoped = await self._run_scoped(
             self._merge_wt,
             self._config,

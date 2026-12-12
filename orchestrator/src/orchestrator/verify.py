@@ -10812,6 +10812,7 @@ async def run_scoped_verification(
     only_modules: frozenset[str] | None = None,
     only_units: frozenset[str] | None = None,
     chain_task_ids: tuple[str, ...] | None = None,
+    dispatch_reason: str | None = None,
 ) -> VerifyResult:
     """Run verification scoped to specific subprojects and optionally to task files.
 
@@ -10821,7 +10822,8 @@ async def run_scoped_verification(
     verify outcome store (verify_outcome_store.py) under a fresh run key, which
     the result carries as ``run_key`` and the archived plan as ``'run_key'``.
     *chain_task_ids* (role ``'merge'`` only) names the merge chain the run
-    verifies. Any other verify records nothing and returns ``run_key`` None.
+    verifies. *dispatch_reason* records why its dispatcher ran it here.
+    Any other verify records nothing and returns ``run_key`` None.
 
     *only_modules* (role ``'task'`` only) makes the module-config branch run only the
     executed modules it names, each exactly as the full plan scopes it, and run them
@@ -10903,6 +10905,7 @@ async def run_scoped_verification(
             worktree, config,
             run_key=verify_outcome_store.new_run_key(),
             role=role, task_id=task_id, attempt_id=attempt_id, chain_task_ids=chain_task_ids,
+            dispatch_reason=dispatch_reason,
         )
     scoped_verify = _run_scoped_verification_body(
         worktree, config, module_configs, task_files,
@@ -10934,6 +10937,7 @@ async def _outcome_run(
     task_id: str,
     attempt_id: int | None,
     chain_task_ids: tuple[str, ...] | None,
+    dispatch_reason: str | None,
 ) -> verify_outcome_store.RunIdentity | None:
     """The identity a recorded verify's rows carry; None, recording nothing, when it cannot be built.
 
@@ -10957,6 +10961,7 @@ async def _outcome_run(
             sha=sha,
             base_sha=base_sha,
             chain_task_ids=chain_task_ids,
+            dispatch_reason=dispatch_reason,
         )
     except (TypeError, ValueError):  # observability may not fail a verify
         logger.warning('_outcome_run: verify run %s records nothing', run_key, exc_info=True)
