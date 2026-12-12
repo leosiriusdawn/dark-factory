@@ -24,6 +24,7 @@ from orchestrator.task_verify_spec import (
     task_spec_from_json,
     task_spec_to_json,
 )
+from orchestrator.verify_selection import SelectorMode
 from orchestrator.verify_spec_shared import VerifyCommand
 
 _TIP = 'a' * 40
@@ -75,7 +76,11 @@ class TestShape:
             'task_id',
             'tip_sha',
             'verify_cache',
+            'tests_only_selection',
         }
+
+    def test_tests_only_selection_defaults_to_off(self):
+        assert _spec().tests_only_selection is SelectorMode.OFF
 
     def test_is_frozen(self):
         spec = _spec()
@@ -147,6 +152,19 @@ class TestCodec:
         with pytest.raises(TypeError, match='scope_cargo'):
             spec_from_dict(document)
 
+    def test_round_trip_preserves_the_tests_only_selection_mode(self):
+        spec = _spec(tests_only_selection=SelectorMode.LOG)
+
+        assert spec_to_dict(spec)['tests_only_selection'] == 'log'
+        assert task_spec_from_json(task_spec_to_json(spec)) == spec
+
+    def test_a_document_missing_tests_only_selection_is_rejected(self):
+        document = spec_to_dict(_spec())
+        del document['tests_only_selection']
+
+        with pytest.raises(TypeError, match='tests_only_selection'):
+            spec_from_dict(document)
+
     def test_extra_key_in_a_verify_command_is_rejected(self):
         document = spec_to_dict(_spec())
         document['verify_commands'][0]['timeout_secs'] = 5
@@ -167,6 +185,9 @@ class TestCodec:
         ('attempt_id', '3'),
         ('task_id', 6667),
         ('tip_sha', None),
+        ('tests_only_selection', 'maybe'),
+        ('tests_only_selection', True),
+        ('tests_only_selection', None),
     ])
     def test_mistyped_field_is_rejected_naming_it(self, field: str, wire_value: object):
         document = {**spec_to_dict(_spec()), field: wire_value}
@@ -198,6 +219,16 @@ class TestBuild:
         assert dict(spec.verify_env) == config.effective_verify_env
         assert spec.scope_cargo is False
         assert spec.verify_cold_preprovision_command == 'prep'
+
+    def test_copies_the_tests_only_selection_mode(self, tmp_path: Path):
+        config = _host_config(tmp_path, verify_task_tests_only_selection='log')
+
+        spec = build_task_verify_spec(
+            config, self._modules(), ['f.py'],
+            force_workspace=False, attempt_id=3, task_id='6667', tip_sha='b' * 40,
+        )
+
+        assert spec.tests_only_selection is SelectorMode.LOG
         assert (spec.force_workspace, spec.attempt_id, spec.task_id, spec.tip_sha) == (
             False, 3, '6667', 'b' * 40,
         )
@@ -272,6 +303,14 @@ class TestApply:
         applied, _ = apply_task_verify_spec(_host_config(tmp_path, scope_cargo=True), _spec(scope_cargo=False))
 
         assert applied.scope_cargo is False
+
+    def test_tests_only_selection_comes_from_the_spec(self, tmp_path: Path):
+        applied, _ = apply_task_verify_spec(
+            _host_config(tmp_path, verify_task_tests_only_selection='on'),
+            _spec(tests_only_selection=SelectorMode.OFF),
+        )
+
+        assert applied.verify_task_tests_only_selection is SelectorMode.OFF
 
     def test_global_command_is_applied_when_set(self, tmp_path: Path):
         spec = _spec(
