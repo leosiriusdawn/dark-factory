@@ -88,6 +88,28 @@ class BackupDoesNotCover(RuntimeError):
         )
 
 
+@dataclass(frozen=True, slots=True)
+class RoleDrift:
+    """A live container the backup holds under another role: a re-embed would drop or rebuild it by the stale one."""
+
+    container: str
+    backed_up: BackupRole
+    live: BackupRole
+
+    def render_text(self) -> str:
+        return f'{self.container} (backed up as {self.backed_up}, live as {self.live})'
+
+
+class BackupRoleDrift(RuntimeError):
+    def __init__(self, path: Path, drifts: Sequence[RoleDrift]) -> None:
+        self.path = path
+        self.drifts = tuple(drifts)
+        super().__init__(
+            f'backup {path} holds these live containers under another role, so a re-embed would drop or '
+            'rebuild them by the role they had then: ' + ', '.join(drift.render_text() for drift in self.drifts)
+        )
+
+
 class CuratorTaskIdAmbiguous(RuntimeError):
     def __init__(self, collection: str, task_ids: Sequence[str]) -> None:
         self.collection = collection
@@ -412,7 +434,7 @@ async def _plan(
     """The backup's containers as units of work. Only a re-embed reads the live scope: a restore never depends on it."""
     containers = backup.containers()
     if mode is ApplyMode.REEMBED:
-        await _require_covers(config, registry, stores, backup, containers)
+        await _require_matches_live_scope(config, registry, stores, backup, containers)
     units: list[_Unit] = []
     for container in containers:
         if container.role is BackupRole.GRAPH:
@@ -438,25 +460,36 @@ async def _reembed_collection(container: BackupContainer, backup: BackupStore) -
             raise ValueError(f'{container.role} container {container.name!r} is not a Qdrant collection')
 
 
-async def _require_covers(
+async def _require_matches_live_scope(
     config: FusedMemoryConfig,
     registry: ResolvedRegistry,
     stores: EngineStores,
     backup: BackupStore,
     containers: Sequence[BackupContainer],
 ) -> None:
-    """Every live in-scope and unrooted container must be in the backup, or apply would leave it at the old width."""
+    """Every live in-scope and unrooted container must be in the backup under its live role.
+
+    One the backup lacks would stay at the old width. One held under another role would be dropped,
+    or rebuilt from a stale project root.
+    """
     scope = await read_scope(config, registry, stores)
-    held = {(container.family, container.name) for container in containers}
+    held = {(container.family, container.name): container.role for container in containers}
     live = [
-        *((ContainerFamily.QDRANT_MEM0, name) for name in scope.qdrant_mem0),
-        *((ContainerFamily.QDRANT_CURATOR, curator.collection) for curator in scope.qdrant_curator),
-        *((ContainerFamily.QDRANT_CURATOR, name) for name in scope.unrooted_curator),
-        *((ContainerFamily.GRAPH, name) for name in scope.graphs),
+        *((BackupRole.MEM0, name) for name in scope.qdrant_mem0),
+        *((BackupRole.CURATOR, curator.collection) for curator in scope.qdrant_curator),
+        *((BackupRole.UNROOTED_CURATOR, name) for name in scope.unrooted_curator),
+        *((BackupRole.GRAPH, name) for name in scope.graphs),
     ]
-    missing = [container for container in live if container not in held]
+    missing = [(role.family, name) for role, name in live if (role.family, name) not in held]
     if missing:
         raise BackupDoesNotCover(backup.path, missing)
+    drifts = [
+        RoleDrift(name, backed_up=held[role.family, name], live=role)
+        for role, name in live
+        if held[role.family, name] is not role
+    ]
+    if drifts:
+        raise BackupRoleDrift(backup.path, drifts)
 
 
 async def run_apply(

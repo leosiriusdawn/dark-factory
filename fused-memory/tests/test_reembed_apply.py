@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import math
 import sqlite3
 from collections import Counter
@@ -31,7 +32,9 @@ from _reembed_fixtures import (
     TaskSeed,
     backup_scene,
     closed_port_url,
+    project_root,
     qdrant_snapshot,
+    resolved_registry,
     stored_tasks,
     write_task_store,
 )
@@ -44,7 +47,9 @@ from fused_memory.maintenance.reembed.apply import (
     ApplyMode,
     ApplyReport,
     BackupDoesNotCover,
+    BackupRoleDrift,
     CuratorTaskIdAmbiguous,
+    RoleDrift,
     SourceIdentityMismatch,
     UnresolvableRecords,
     apply_mode,
@@ -55,6 +60,7 @@ from fused_memory.maintenance.reembed.backup_store import (
     BackupIdentity,
     BackupIncomplete,
     BackupPoint,
+    BackupRole,
     BackupStore,
 )
 from fused_memory.maintenance.reembed.cache import CacheKey, EmbeddingCache, pack_vector
@@ -403,6 +409,38 @@ class TestReembedRefusals:
             (ContainerFamily.QDRANT_MEM0, late_mem0), (ContainerFamily.QDRANT_CURATOR, late_ghost),
         }
         assert late_mem0 in str(refused.value) and late_ghost in str(refused.value)
+        assert await _nothing_written(scene, before)
+
+    @pytest.mark.asyncio
+    async def test_an_unrooted_curator_whose_project_was_registered_since_the_backup_is_refused(self, scene, out):
+        await _backup(scene, out)
+        ghost = project_root(scene.alpha.parent, 'ghost')
+        registered = dataclasses.replace(scene, registry=resolved_registry(scene.alpha, ghost))
+        before = await qdrant_snapshot(scene.qdrant)
+        async with _rig(registered, out) as rig:
+            with pytest.raises(BackupRoleDrift) as refused:
+                await rig.apply()
+
+        assert refused.value.drifts == (
+            RoleDrift(SCENE_UNROOTED, backed_up=BackupRole.UNROOTED_CURATOR, live=BackupRole.CURATOR),
+        )
+        message = str(refused.value)
+        assert SCENE_UNROOTED in message
+        assert f'backed up as {BackupRole.UNROOTED_CURATOR}' in message and f'live as {BackupRole.CURATOR}' in message
+        assert await _nothing_written(scene, before)
+
+    @pytest.mark.asyncio
+    async def test_a_rooted_curator_whose_project_left_the_registry_since_the_backup_is_refused(self, scene, out):
+        await _backup(scene, out)
+        unrooted = dataclasses.replace(scene, registry=resolved_registry(project_root(scene.alpha.parent, 'beta')))
+        before = await qdrant_snapshot(scene.qdrant)
+        async with _rig(unrooted, out) as rig:
+            with pytest.raises(BackupRoleDrift) as refused:
+                await rig.apply()
+
+        assert refused.value.drifts == (
+            RoleDrift(SCENE_CURATOR, backed_up=BackupRole.CURATOR, live=BackupRole.UNROOTED_CURATOR),
+        )
         assert await _nothing_written(scene, before)
 
     @pytest.mark.asyncio
