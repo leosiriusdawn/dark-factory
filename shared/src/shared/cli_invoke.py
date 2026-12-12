@@ -585,10 +585,10 @@ class AgentResult:
     it was rejected as implausible, so ``cost_usd`` fell back."""
     bridge_settings: BridgeSettings | None = None
     resumed: bool = False
-    """True when the returned attempt was dispatched with ``--resume``.
-    ``invoke_with_cap_retry`` stamps it at its single exit and is its only
-    writer; ``parse_claude_output``'s own ``resumed`` kwarg is an input to cost
-    derivation and does not set it."""
+    """True when the returned attempt was dispatched with ``--resume``.  A
+    backend stamps it from the argv it spawned, via ``parse_claude_output``;
+    ``invoke_with_cap_retry`` re-stamps it at its single exit from the
+    dispatched attempt's own ``resume_session_id``, which is authoritative."""
     sysprompt_sha: str | None = None
     """``shared.sysprompt_digest.sysprompt_sha`` of the system-prompt bytes the
     returned attempt sent; None when it carried none.  A backend stamps it from
@@ -4199,7 +4199,8 @@ def parse_claude_output(
     *resumed* and *prior_total_cost_usd* must come from the argv the caller
     actually spawned: a resumed process reports its session's running total,
     and ``shared.process_cost.derive_process_cost`` turns that into this
-    process's cost.  Both call sites (``_invoke_claude`` and the orchestrator's
+    process's cost.  *resumed* is also stamped on the result on every return
+    path.  Both call sites (``_invoke_claude`` and the orchestrator's
     sandboxed sub-path) pass them.
     """
     if not result.stdout.strip():
@@ -4238,6 +4239,7 @@ def parse_claude_output(
             ended_awaiting_background=result.ended_awaiting_background,
             model_id=result.model_id,
             agentic_turns=result.agentic_turns,
+            resumed=resumed,
         )
 
     try:
@@ -4256,6 +4258,7 @@ def parse_claude_output(
             ended_awaiting_background=result.ended_awaiting_background,
             model_id=result.model_id,
             agentic_turns=result.agentic_turns,
+            resumed=resumed,
         )
 
     process_cost = derive_process_cost(
@@ -4350,6 +4353,7 @@ def parse_claude_output(
         transcript_turns=result.transcript_turns,
         model_id=result.model_id,
         agentic_turns=result.agentic_turns,
+        resumed=resumed,
         cost_basis=process_cost.basis,
         reported_total_cost_usd=process_cost.reported_total_usd,
         cost_delta_clamped=process_cost.delta_clamped,
