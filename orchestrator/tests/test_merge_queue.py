@@ -38,7 +38,7 @@ from _merge_lane_fakes import (
 )
 from _merge_pool_fixtures import drain_picks
 from _merge_queue_harness import drive_verify_and_advance
-from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT
+from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT, stop_merge_worker
 from _orch_helpers import (
     MERGE_GATE_BARRIER_TIMEOUT,
     MERGE_RESULT_TIMEOUT,
@@ -7980,15 +7980,13 @@ class TestPushHook:
         worker_task = asyncio.create_task(worker.run())
 
         push_mock = AsyncMock(return_value='pushed')
-        with patch.object(git_ops, 'push_main', push_mock):
-            req = _make_request('spec-push', 'spec-push', worktree, config)
-            await queue.put(req)
-            result = await wait_responsive(req.result, label='spec-push: MergeOutcome')
-
-        await worker.stop()
-        worker_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await worker_task
+        try:
+            with patch.object(git_ops, 'push_main', push_mock):
+                req = _make_request('spec-push', 'spec-push', worktree, config)
+                await queue.put(req)
+                result = await LaneRun(worker_task).outcome(req, timeout=None)
+        finally:
+            await stop_merge_worker(worker, worker_task)
 
         assert result.status == 'done'
         assert result.push_status == 'pushed'
