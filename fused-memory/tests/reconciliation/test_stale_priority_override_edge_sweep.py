@@ -223,7 +223,8 @@ _OVERRIDE_ABSENCE_FACTS = (
     'Task 4880 is not pinned; its priority override is absent.',
 )
 
-# Live reify specimen (edge 0d3eb1e7, cited in scripts/cleanup_pin_queue_edges.py).
+# Live reify specimen: edge 0d3eb1e7, from episode 'Cleared all priority
+# override(s) for task 4880'; the over-match was filed as task 4074.
 _REIFY_CLEARED_SPECIMEN = 'All priority overrides for task 4880 have been cleared.'
 
 _OVERRIDE_STATE_FACTS = (
@@ -240,7 +241,7 @@ class TestAssertsOverrideAbsence:
     retire a correct record if it were ever a candidate.
     """
 
-    @pytest.mark.parametrize('fact', _OVERRIDE_ABSENCE_FACTS)
+    @pytest.mark.parametrize('fact', (*_OVERRIDE_ABSENCE_FACTS, _REIFY_CLEARED_SPECIMEN))
     def test_clear_and_absence_phrasings_are_recognised(self, fact):
         assert asserts_override_absence(fact) is True
 
