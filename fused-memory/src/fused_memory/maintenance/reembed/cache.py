@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 import struct
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -141,20 +141,20 @@ class EmbeddingCache:
 
     def missing(self, keys: Iterable[CacheKey]) -> list[CacheKey]:
         wanted = list(dict.fromkeys(keys))
-        for key in wanted:
-            self._require_model(key)
-        stored: set[CacheKey] = set()
-        for family in {key.family for key in wanted}:
-            digests = [key.text_sha256 for key in wanted if key.family is family]
-            for start in range(0, len(digests), _LOOKUP_CHUNK):
-                chunk = digests[start:start + _LOOKUP_CHUNK]
-                rows = self._conn.execute(
-                    'SELECT text_sha256 FROM vectors WHERE model = ? AND family = ? '
-                    f"AND text_sha256 IN ({','.join('?' * len(chunk))})",
-                    (self.identity.model, family.value, *chunk),
-                )
-                stored.update(CacheKey(self.identity.model, family, digest) for (digest,) in rows)
+        stored = {
+            CacheKey(self.identity.model, family, digest)
+            for family, digests in self._family_chunks(wanted)
+            for (digest,) in self._select_in('text_sha256', family, digests)
+        }
         return [key for key in wanted if key not in stored]
+
+    def get_many(self, keys: Iterable[CacheKey]) -> dict[CacheKey, list[float]]:
+        """The vector of every stored key; an unstored key is absent."""
+        return {
+            CacheKey(self.identity.model, family, digest): unpack_vector(blob)
+            for family, digests in self._family_chunks(list(dict.fromkeys(keys)))
+            for digest, blob in self._select_in('text_sha256, vector', family, digests)
+        }
 
     def put_many(self, vectors: Mapping[CacheKey, Sequence[float]]) -> None:
         """Store every vector in one transaction, after checking every key and width."""
@@ -171,6 +171,21 @@ class EmbeddingCache:
                     for key, vector in vectors.items()
                 ],
             )
+
+    def _family_chunks(self, wanted: Sequence[CacheKey]) -> Iterator[tuple[ContainerFamily, list[str]]]:
+        for key in wanted:
+            self._require_model(key)
+        for family in {key.family for key in wanted}:
+            digests = [key.text_sha256 for key in wanted if key.family is family]
+            for start in range(0, len(digests), _LOOKUP_CHUNK):
+                yield family, digests[start:start + _LOOKUP_CHUNK]
+
+    def _select_in(self, columns: str, family: ContainerFamily, digests: Sequence[str]) -> sqlite3.Cursor:
+        return self._conn.execute(
+            f'SELECT {columns} FROM vectors WHERE model = ? AND family = ? '
+            f"AND text_sha256 IN ({','.join('?' * len(digests))})",
+            (self.identity.model, family.value, *digests),
+        )
 
     def _require_model(self, key: CacheKey) -> None:
         if key.model != self.identity.model:

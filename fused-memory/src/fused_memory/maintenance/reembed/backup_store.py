@@ -27,6 +27,7 @@ from fused_memory.maintenance.reembed.cache import pack_vector, unpack_vector
 
 FORMAT_VERSION = 1
 DEFAULT_READ_CHUNK = 1000
+_LOOKUP_CHUNK = 500
 _PARTIAL_SUFFIX = '.partial'
 _PAYLOAD_SCHEMA = TypeAdapter(dict[str, PayloadIndexInfo])
 
@@ -333,6 +334,22 @@ class BackupStore:
                 BackupPoint(json.loads(point_id), json.loads(payload), unpack_vector(vector), text_sha256)
                 for point_id, payload, vector, text_sha256 in rows
             ]
+
+    def graph_records(self, graph: str, prop: str, uuids: Sequence[str]) -> dict[str, BackupGraphRecord]:
+        """The backed-up record of every uuid the backup holds for (*graph*, *prop*); others are absent."""
+        wanted = list(dict.fromkeys(uuids))
+        found: dict[str, BackupGraphRecord] = {}
+        for start in range(0, len(wanted), _LOOKUP_CHUNK):
+            chunk = wanted[start:start + _LOOKUP_CHUNK]
+            rows = self._conn.execute(
+                'SELECT uuid, vector, text_sha256 FROM graph_vectors WHERE graph = ? AND property = ? '
+                f"AND uuid IN ({','.join('?' * len(chunk))})",
+                (graph, prop, *chunk),
+            )
+            found.update(
+                (uuid, BackupGraphRecord(uuid, unpack_vector(vector), text_sha256)) for uuid, vector, text_sha256 in rows
+            )
+        return found
 
     def iter_graph_records(
         self, graph: str, prop: str, *, chunk_size: int = DEFAULT_READ_CHUNK,
