@@ -306,7 +306,9 @@ class ScanQueue:
     def note_verdict(self, verdict: EntryVerdict) -> bool:
         """Settle *verdict* in the batch state; True when it began a scan, which the drain then runs."""
         observation_id = verdict.observation_id or uuid.uuid4().hex
-        scanning = self._scanning_noted()
+        rates = self._rates()
+        scanning = self._scanning_at(rates)
+        self._alarm_if_auto_off(rates, scanning=scanning)
         began = self._batch_state.note_verdict(
             verdict.members, passed=verdict.passed, facts=verdict.facts, observation_id=observation_id,
             scan=scan_candidate(verdict, observation_id) if scanning else None,
@@ -319,13 +321,10 @@ class ScanQueue:
             self._ready.set()
         return began
 
-    def _scanning_noted(self) -> bool:
-        """``scanning``, filing the auto-off L1 when ``auto`` is off by the tree cost."""
-        rates = self._rates()
-        scanning = self._scanning_at(rates)
+    def _alarm_if_auto_off(self, rates: Rates, *, scanning: bool) -> None:
+        """File the auto-off L1 when a runner exists and ``auto`` is off by the tree cost."""
         if self._runner is not None and self._settings.scan == 'auto' and not scanning:
             self._file_auto_off(rates)
-        return scanning
 
     def _file_auto_off(self, rates: Rates) -> None:
         """One L1 while ``auto`` is off by the tree cost, unless one is open; a failure is logged, never raised."""
@@ -345,8 +344,9 @@ class ScanQueue:
                 ),
                 detail=(
                     'Red batches now take the fallback: their members verify alone instead of being scanned '
-                    'for their culprit. No tree is scanned while scanning is off, so the fitted tree cost '
-                    'stays where it is and auto stays off.'
+                    'for their culprit. No tree is scanned while scanning is off, so the numerator of the tree cost '
+                    '(mean scanned-tree seconds) stops moving; only its denominator (mean passed-verify seconds) '
+                    'still moves, so auto will rarely turn back on by itself.'
                 ),
                 suggested_action=(
                     'Decide whether scanning pays in this project: set merge_evidence.scan to on (scan whatever '
