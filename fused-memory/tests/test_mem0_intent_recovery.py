@@ -289,8 +289,8 @@ class _IntentDroppingJournal(WriteJournal):
 _DEFERRED_CONTENT = 'always pin dependencies exactly, the full untruncated text ' * 5
 
 
-async def _mem0_behind_an_unverified_width(config) -> Mem0Backend:
-    """A real Mem0Backend whose guard holds an unknown verdict that never falls due, so it never dials Qdrant."""
+async def _mem0_behind_an_unverified_width(config, project_id: str) -> Mem0Backend:
+    """A real Mem0Backend whose guard holds, for *project_id*'s collection, an unknown verdict that never falls due."""
     guard = EmbedderWidthGuard(
         ScopeRules.from_config(config, ProjectRegistry(primary_root='')),
         configured_width=config.embedder.dimensions,
@@ -302,7 +302,7 @@ async def _mem0_behind_an_unverified_width(config) -> Mem0Backend:
 
     await guard.check(
         ContainerFamily.QDRANT_MEM0,
-        Scope(project_id='dark_factory').mem0_collection_name(config.mem0.collection_prefix),
+        Scope(project_id=project_id).mem0_collection_name(config.mem0.collection_prefix),
         unknown_probe,
     )
     return Mem0Backend(config, width_guard=guard)
@@ -392,7 +392,8 @@ class TestAddMemoryTransientDeferral:
     async def test_an_unverified_embedder_width_is_queued_for_retry(
         self, mock_config, build_memory_service, recovery_journal
     ):
-        mem0 = await _mem0_behind_an_unverified_width(mock_config)
+        project_id = 'dark_factory'
+        mem0 = await _mem0_behind_an_unverified_width(mock_config, project_id)
         svc = await _start_with_mocked_backends(build_memory_service(
             mock_config,
             write_journal=recovery_journal,
@@ -402,7 +403,7 @@ class TestAddMemoryTransientDeferral:
             result = await svc.add_memory(
                 content=_DEFERRED_CONTENT,
                 category='procedural_knowledge',
-                project_id='dark_factory',
+                project_id=project_id,
             )
 
             assert result.stores_pending_retry == [SourceStore.mem0]
