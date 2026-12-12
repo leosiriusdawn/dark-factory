@@ -4123,7 +4123,9 @@ routing:
   spend ceiling. Empty by default (no ceiling check, no extra cost-store
   read). When a ceiling'd model's trailing-24h spend cannot be read (the
   cost store is unreadable or not wired), that model is refused as
-  `model-ceiling-unevaluated` rather than treated as $0 spent.
+  `model-ceiling-unevaluated` rather than treated as $0 spent. Eval and
+  shadow cells carry no ceilings: they read and record no spend, and
+  production's trailing-24h spend does not gate them.
 - **`rules`** — the ordered policy-rule table, first match wins. Empty in
   the base schema; any shipped default rule lives in the orchestrator's
   own defaults file so it can be retuned without a code change.

@@ -95,7 +95,9 @@ async def ceiling_spend_by_model(
     layer (task 5366), so an unreadable ceiling fails closed without
     blocking the dispatch. Empty ``{}`` at stock config (no ceilings
     configured), so zero cost_store reads fire and byte-equivalence
-    (invariant 3) holds.
+    (invariant 3) holds. An eval cell reaches this with no cost_store but
+    with no ceilings either (see ``evals/runner.py::_cell_routing``), so it
+    gets ``{}``, which is the pre-ceiling route.
     """
     ceilings = config.routing.per_model_daily_ceiling_usd
     if not ceilings:

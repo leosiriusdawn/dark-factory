@@ -203,10 +203,15 @@ def _cell_routing(
     does not name, and a non-claude backend would receive the rule's literal
     unvalidated. See
     ``orchestrator/tests/test_eval_driver.py::TestCellRoutingPinsEveryRoleModel``.
+    The cell carries no per-model daily ceiling: it is built with no
+    cost_store (``evals/hermeticity.py``), so a ceiling could never be
+    evaluated and would refuse every ceiling'd candidate (task 5366), and
+    production's trailing-24h spend must not gate an eval cell.
     """
     return routing.model_copy(update={
         'allowed_models': _admitted_claude_role_models(routing.allowed_models, models, backends),
         'rules': _without_rule_models(routing.rules),
+        'per_model_daily_ceiling_usd': {},
     })
 
 

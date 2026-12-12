@@ -325,8 +325,9 @@ class RouteInputs:
 
     * a float -- the measured trailing-24h USD spend;
     * ``None`` -- the spend could not be read (a cost_store query failed, or
-      no store is wired), so that model's ceiling is unevaluated and the
-      model is refused (``'model-ceiling-unevaluated'``, task 5366);
+      the dispatch's store failed to construct), so that model's ceiling is
+      unevaluated and the model is refused (``'model-ceiling-unevaluated'``,
+      task 5366);
     * absent -- the model is not checked against its ceiling. That is the
       pre-ceiling route ``shadow_wiring.py::_steward_route`` and the evals
       replay resolve deliberately.
@@ -334,7 +335,10 @@ class RouteInputs:
     The dispatch-path producer, ``routing_dispatch.py::ceiling_spend_by_model``,
     maps every ceiling'd model, so a real dispatch never takes the absent
     route. It is empty ``{}`` at stock config (no ceilings configured -> no
-    cost_store read fires).
+    cost_store read fires). A deliberately unmetered dispatch (an eval or
+    shadow cell, built with no cost_store) carries no ceilings instead:
+    ``evals/runner.py::_cell_routing`` clears them, so the producer returns
+    ``{}`` for it.
 
     ``scope_capacity`` is the resolve-time advisory per-scoped-model headroom
     snapshot (task δ / invariant S7-S8) -- the gate's
