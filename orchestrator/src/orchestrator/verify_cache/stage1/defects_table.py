@@ -37,6 +37,18 @@ class LibraryPackage:
 
 
 @dataclass(frozen=True)
+class UnanchorableChildRead:
+    """A file a child reads whose site F1 cannot write as an anchor, with F1's refusal."""
+
+    program: str
+    path: str
+    refusal: str
+
+
+TableSite = DefectSite | LibraryPackage | UnanchorableChildRead
+
+
+@dataclass(frozen=True)
 class DefectAccess:
     """One access of class DEFECT and the row of A7.3 it was classified under."""
 
@@ -58,7 +70,7 @@ class DefectsTableRow:
     """One site, the tests whose work reached it, their summed seconds, its defect accesses, and whether
     every one of them was a path under the user's home."""
 
-    site: DefectSite | LibraryPackage
+    site: TableSite
     tests: frozenset[TestRef]
     seconds: float
     accesses: tuple[DefectAccess, ...]
@@ -66,17 +78,34 @@ class DefectsTableRow:
 
     @property
     def unfileable_reason(self) -> str | None:
-        if isinstance(self.site, LibraryPackage):
-            return f'library package {self.site.name} has no repository anchor to file at (contract §13)'
-        return None
+        match self.site:
+            case LibraryPackage(name=name):
+                return f'library package {name} has no repository anchor to file at (contract §13)'
+            case UnanchorableChildRead(refusal=refusal):
+                return f'F1 cannot write this child read as a site: {refusal}'
+            case _ if not self.tests:
+                return "no test was charged with this site's work (a collection-time load no test ran a function of)"
+            case _:
+                return None
+
+    @property
+    def site_text(self) -> str:
+        match self.site:
+            case LibraryPackage(name=name):
+                return f'library package {name}'
+            case UnanchorableChildRead(program=program, path=path):
+                return f'child {program} reading {path}'
+            case CodeSite() | ChildReadSite():
+                return self.site.anchor
 
     @property
     def fileable(self) -> bool:
         return self.unfileable_reason is None
 
     def to_defect_row(self, hold: str | None) -> DefectRow:
-        if isinstance(self.site, LibraryPackage):
-            raise ValueError(f'a row at {self.site} is not fileable: {self.unfileable_reason}')
+        reason = self.unfileable_reason
+        if reason is not None or not isinstance(self.site, CodeSite | ChildReadSite):
+            raise ValueError(f'a row at {self.site_text} is not fileable: {reason}')
         return DefectRow(
             site=self.site,
             table=DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT,
@@ -118,8 +147,8 @@ class _Paths:
 def defects_table(read: ReadPasses, *, tree: Path, home: Path) -> tuple[DefectsTableRow, ...]:
     """Table 1 of *read*'s tables pass: one row per site, largest summed seconds first."""
     paths = _Paths(PurePosixPath(tree), PurePosixPath(home))
-    tests: defaultdict[DefectSite | LibraryPackage, set[TestRef]] = defaultdict(set)
-    accesses: defaultdict[DefectSite | LibraryPackage, dict[DefectAccess, None]] = defaultdict(dict)
+    tests: defaultdict[TableSite, set[TestRef]] = defaultdict(set)
+    accesses: defaultdict[TableSite, dict[DefectAccess, None]] = defaultdict(dict)
     seconds: dict[TestRef, float] = {}
     for module in read.modules:
         seconds.update(seconds_by_test(module))
@@ -128,11 +157,11 @@ def defects_table(read: ReadPasses, *, tree: Path, home: Path) -> tuple[DefectsT
                 tests[site].update(work.tests)
                 accesses[site][access] = None
     rows = (_row(site, frozenset(tests[site]), tuple(found), seconds, paths.home) for site, found in accesses.items())
-    return tuple(sorted(rows, key=lambda row: (-row.seconds, _sort_name(row.site))))
+    return tuple(sorted(rows, key=lambda row: (-row.seconds, row.site_text)))
 
 
 def _row(
-    site: DefectSite | LibraryPackage,
+    site: TableSite,
     tests: frozenset[TestRef],
     found: tuple[DefectAccess, ...],
     seconds: Mapping[TestRef, float],
@@ -142,11 +171,7 @@ def _row(
     return DefectsTableRow(site, tests, sum(seconds.get(test, 0.0) for test in tests), found, home_only)
 
 
-def _sort_name(site: DefectSite | LibraryPackage) -> str:
-    return f'package:{site.name}' if isinstance(site, LibraryPackage) else site.anchor
-
-
-def _sited_defects(work: ChargedWork, paths: _Paths) -> Iterator[tuple[DefectSite | LibraryPackage, DefectAccess]]:
+def _sited_defects(work: ChargedWork, paths: _Paths) -> Iterator[tuple[TableSite, DefectAccess]]:
     for observed in work.accesses:
         if _is_defect(observed.row) and observed.site is not None:
             assert observed.row is not None
@@ -158,10 +183,17 @@ def _sited_defects(work: ChargedWork, paths: _Paths) -> Iterator[tuple[DefectSit
             assert child_access.row is not None
             access = child_access.access
             if isinstance(access, PathAccess):
-                site = ChildReadSite(paths.program(child_access.program, child), paths.read_path(access.path))
+                site = _child_read_site(paths.program(child_access.program, child), paths.read_path(access.path))
                 yield site, DefectAccess(access, child_access.row)
             elif child.site is not None:
                 yield _anchor(child.site), DefectAccess(access, child_access.row)
+
+
+def _child_read_site(program: str, path: str) -> ChildReadSite | UnanchorableChildRead:
+    try:
+        return ChildReadSite(program, path)
+    except ValueError as exc:
+        return UnanchorableChildRead(program, path, str(exc))
 
 
 def _is_defect(row: Row | None) -> bool:

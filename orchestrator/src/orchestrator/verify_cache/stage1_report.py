@@ -40,7 +40,6 @@ from orchestrator.verify_cache.observation_store import (
 from orchestrator.verify_cache.observed_pass import say
 from orchestrator.verify_cache.stage1.defects_table import (
     DefectsTableRow,
-    LibraryPackage,
     defects_table,
 )
 from orchestrator.verify_cache.stage1.flags_table import (
@@ -246,10 +245,9 @@ def _counted(tests: int, seconds: float) -> str:
 
 
 def _defects_line(row: DefectsTableRow) -> str:
-    site = f'library package {row.site.name}' if isinstance(row.site, LibraryPackage) else row.site.anchor
     home = '; home only' if row.home_only else ''
     unfiled = f'; not filed: {row.unfileable_reason}' if row.unfileable_reason else ''
-    return f'  {site}: {_counted(len(row.tests), row.seconds)}{home}{unfiled}'
+    return f'  {row.site_text}: {_counted(len(row.tests), row.seconds)}{home}{unfiled}'
 
 
 def _gaps_line(row: GapsTableRow) -> str:
