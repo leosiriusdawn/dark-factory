@@ -14,9 +14,10 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -73,6 +74,7 @@ from orchestrator.routing import (
     RoutingDecision,
     resolve_route,
 )
+from orchestrator.routing_dispatch import ceiling_spend_by_model
 from orchestrator.verify import VerifyInfraError, VerifyResult, run_scoped_verification
 from orchestrator.workflow import InvocationUsage, WorkflowMetrics, WorkflowOutcome
 
@@ -251,7 +253,15 @@ def _base_with_effort_experiment(tmp_path: Path) -> OrchestratorConfig:
     ]})})
 
 
-def _resolve(config: OrchestratorConfig, role_name: str) -> RoutingDecision:
+_NO_SPEND: Mapping[str, float | None] = MappingProxyType({})
+
+
+def _resolve(
+    config: OrchestratorConfig,
+    role_name: str,
+    *,
+    spend_by_model: Mapping[str, float | None] = _NO_SPEND,
+) -> RoutingDecision:
     return resolve_route(
         RouteInputs(
             role_name=role_name,
@@ -261,6 +271,7 @@ def _resolve(config: OrchestratorConfig, role_name: str) -> RoutingDecision:
             routing_tier=0,
             dispatch_count=0,
             role_defaults=RoleDefaults('sonnet', 'high', 5.0, 50),
+            spend_by_model=spend_by_model,
         ),
         config,
     )
@@ -324,6 +335,32 @@ def test_the_reviewer_runs_productions_resolved_route(
     assert (decision.model, decision.effort, decision.budget_usd) == (
         production.model, production.effort, production.budget_usd,
     )
+
+
+def _production_base_with_ceilinged_reviewer(tmp_path: Path) -> OrchestratorConfig:
+    base = _production_shaped_base(tmp_path)
+    return base.model_copy(update={
+        'models': base.models.model_copy(update={'reviewer': 'claude-fable-5-2'}),
+        'routing': base.routing.model_copy(update={
+            'allowed_models': [*base.routing.allowed_models, 'claude-fable-5-2'],
+            'per_model_daily_ceiling_usd': {'claude-fable-5-2': 150.0},
+        }),
+    })
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('code_default_config')
+async def test_a_shadow_cell_on_a_ceilinged_production_reviewer_seat_is_not_refused(
+    tmp_path: Path,
+) -> None:
+    base = _production_base_with_ceilinged_reviewer(tmp_path)
+    shadow = build_shadow_orch_config(_IMPL, _shadow_fixture(tmp_path), base)
+    spend = await ceiling_spend_by_model(shadow, None)
+
+    decision = _resolve(shadow, _REVIEWER_ROLE, spend_by_model=spend)
+
+    assert decision.model == 'claude-fable-5-2'
+    assert decision.rejected == ()
 
 
 @pytest.mark.usefixtures('code_default_config')
