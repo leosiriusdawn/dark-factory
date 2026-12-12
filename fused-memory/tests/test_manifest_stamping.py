@@ -181,6 +181,15 @@ _MISSING_LABEL_AND_MANUAL_SIDECAR_YAML = _mechanical_sidecar_yaml(
 )
 
 
+def _sole_sidecar(report):
+    """The one per-sidecar report of a batch whose envelope holds nothing else."""
+    assert report is not None, 'stamper returned the no-op None for a live sidecar'
+    assert set(report) == {'sidecars', 'errors'}, report
+    assert report['errors'] == []
+    (sidecar_report,) = report['sidecars']
+    return sidecar_report
+
+
 @pytest.mark.asyncio
 async def test_no_prd_metadata_returns_none(tmp_path):
     """A batch with no prd_path/prd_task_label metadata is a complete no-op."""
@@ -231,9 +240,14 @@ async def test_happy_path_stamps_file_and_copies_mechanical_checks(tmp_path):
     )
 
     assert report == {
-        'path': 'plans/foo-prd.capability-manifest.yaml',
-        'stamped': ['alpha'],
-        'missing_labels': [],
+        'sidecars': [
+            {
+                'path': 'plans/foo-prd.capability-manifest.yaml',
+                'stamped': ['alpha'],
+                'missing_labels': [],
+                'errors': [],
+            },
+        ],
         'errors': [],
     }
 
@@ -316,9 +330,14 @@ async def test_round_trip_preserves_task_level_note_and_open_verdict(tmp_path):
     )
 
     assert report == {
-        'path': 'plans/note-prd.capability-manifest.yaml',
-        'stamped': ['gamma'],
-        'missing_labels': [],
+        'sidecars': [
+            {
+                'path': 'plans/note-prd.capability-manifest.yaml',
+                'stamped': ['gamma'],
+                'missing_labels': [],
+                'errors': [],
+            },
+        ],
         'errors': [],
     }
 
@@ -388,9 +407,14 @@ async def test_stamp_preserves_sidecar_header_comment(tmp_path):
     )
 
     assert report == {
-        'path': 'plans/eval-framework-revival-prd.capability-manifest.yaml',
-        'stamped': ['π'],
-        'missing_labels': [],
+        'sidecars': [
+            {
+                'path': 'plans/eval-framework-revival-prd.capability-manifest.yaml',
+                'stamped': ['π'],
+                'missing_labels': [],
+                'errors': [],
+            },
+        ],
         'errors': [],
     }
     expected = original.replace(
@@ -423,9 +447,14 @@ async def test_stamp_keeps_signal_leaves_byte_for_byte(tmp_path):
     )
 
     assert report == {
-        'path': sidecar_relpath,
-        'stamped': ['α', 'ζ'],
-        'missing_labels': [],
+        'sidecars': [
+            {
+                'path': sidecar_relpath,
+                'stamped': ['α', 'ζ'],
+                'missing_labels': [],
+                'errors': [],
+            },
+        ],
         'errors': [],
     }
     expected = original.replace(
@@ -466,13 +495,18 @@ async def test_external_producer_label_is_reported_and_its_siblings_still_stamp(
     )
 
     assert report == {
-        'path': 'plans/ext-prd.capability-manifest.yaml',
-        'stamped': ['near'],
-        'missing_labels': [],
-        'errors': [],
-        'external_labels': [
-            {'task_id': '601', 'label': 'far', 'external_task_id': 'reify:5613'},
+        'sidecars': [
+            {
+                'path': 'plans/ext-prd.capability-manifest.yaml',
+                'stamped': ['near'],
+                'missing_labels': [],
+                'errors': [],
+                'external_labels': [
+                    {'task_id': '601', 'label': 'far', 'external_task_id': 'reify:5613'},
+                ],
+            },
         ],
+        'errors': [],
     }
     expected = original.replace(
         '  - label: near\n    task_id: null\n', '  - label: near\n    task_id: 602\n'
@@ -508,9 +542,7 @@ async def test_sidecar_missing_on_disk_is_reported_not_found(tmp_path):
     )
 
     assert result == {
-        'path': None,
-        'stamped': [],
-        'missing_labels': [],
+        'sidecars': [],
         'errors': [],
         'sidecar_not_found': {
             'root': str(tmp_path.resolve()),
@@ -547,11 +579,11 @@ async def test_malformed_sidecar_is_fail_soft(tmp_path):
         task_interceptor=task_interceptor,
     )
 
-    assert report is not None
-    assert report['path'] == 'plans/bad-prd.capability-manifest.yaml'
-    assert report['stamped'] == []
-    assert len(report['errors']) == 1
-    assert 'expect' in report['errors'][0]
+    sidecar_report = _sole_sidecar(report)
+    assert sidecar_report['path'] == 'plans/bad-prd.capability-manifest.yaml'
+    assert sidecar_report['stamped'] == []
+    assert len(sidecar_report['errors']) == 1
+    assert 'expect' in sidecar_report['errors'][0]
 
     # The sidecar on disk is byte-identical — no partial task_id stamp.
     assert sidecar_path.read_text(encoding='utf-8') == _MALFORMED_SIDECAR_YAML
@@ -593,9 +625,14 @@ async def test_missing_label_and_manual_only(tmp_path):
     )
 
     assert report == {
-        'path': 'plans/bar-prd.capability-manifest.yaml',
-        'stamped': ['alpha', 'beta'],
-        'missing_labels': ['zeta'],
+        'sidecars': [
+            {
+                'path': 'plans/bar-prd.capability-manifest.yaml',
+                'stamped': ['alpha', 'beta'],
+                'missing_labels': ['zeta'],
+                'errors': [],
+            },
+        ],
         'errors': [],
     }
 
@@ -648,10 +685,10 @@ async def test_write_failure_mid_stamp_leaves_original_sidecar_intact(tmp_path):
     finally:
         plans_dir.chmod(0o755)
 
-    assert report is not None
-    assert report['stamped'] == []
-    assert len(report['errors']) == 1
-    assert 'failed to stamp/write' in report['errors'][0]
+    sidecar_report = _sole_sidecar(report)
+    assert sidecar_report['stamped'] == []
+    assert len(sidecar_report['errors']) == 1
+    assert 'failed to stamp/write' in sidecar_report['errors'][0]
 
     # Original sidecar is untouched and still parseable.
     assert sidecar_path.read_text(encoding='utf-8') == _HAPPY_PATH_SIDECAR_YAML
@@ -725,12 +762,10 @@ async def test_concurrent_stamps_of_one_sidecar_both_land(tmp_path, monkeypatch)
     )
 
     assert sidecar_reads == 2
-    assert report_alpha is not None
-    assert report_alpha['stamped'] == ['alpha']
-    assert report_alpha['errors'] == []
-    assert report_beta is not None
-    assert report_beta['stamped'] == ['beta']
-    assert report_beta['errors'] == []
+    assert _sole_sidecar(report_alpha)['stamped'] == ['alpha']
+    assert _sole_sidecar(report_alpha)['errors'] == []
+    assert _sole_sidecar(report_beta)['stamped'] == ['beta']
+    assert _sole_sidecar(report_beta)['errors'] == []
 
     reloaded = yaml.safe_load(real_read_bytes(sidecar_path))
     by_label = {t['label']: t['task_id'] for t in reloaded['tasks']}
@@ -800,13 +835,12 @@ async def test_containment_refuses_traversal_prd_path(tmp_path, caplog, traversa
 
 @pytest.mark.asyncio
 async def test_containment_refusal_is_reported_when_a_safe_sidecar_also_exists(tmp_path):
-    """The *other* half of the containment guard (the errors-entry exit in
-    `_stamp_capability_manifests_impl` step 2): when at least one in-root
+    """The *other* half of the containment guard: when at least one in-root
     sidecar survives, there IS a report to attach the refusal to, so it
-    surfaces as a report['errors'] entry instead of only a log line.
-    Neither this test nor test_containment_refuses_traversal_prd_path
-    substitutes for the other — they exercise the guard's two structurally
-    distinct exits."""
+    surfaces as an entry in the envelope's batch-level errors instead of only
+    a log line, while the safe sidecar's own report stays clean. Neither this
+    test nor test_containment_refuses_traversal_prd_path substitutes for the
+    other — they exercise the guard's two structurally distinct exits."""
     project_root = tmp_path / 'proj'
     (project_root / 'plans').mkdir(parents=True)
     outside_dir = tmp_path / 'outside'
@@ -840,12 +874,17 @@ async def test_containment_refusal_is_reported_when_a_safe_sidecar_also_exists(t
     )
 
     assert report is not None
-    assert report['path'] == 'plans/good-prd.capability-manifest.yaml'
-    assert report['stamped'] == ['beta']
-    assert report['missing_labels'] == []
+    assert report['sidecars'] == [
+        {
+            'path': 'plans/good-prd.capability-manifest.yaml',
+            'stamped': ['beta'],
+            'missing_labels': [],
+            'errors': [],
+        },
+    ]
+    assert 'sidecar_not_found' not in report
 
-    assert len(report['errors']) == 1
-    error_entry = report['errors'][0]
+    (error_entry,) = report['errors']
     assert f'resolved outside the sidecar root {project_root.resolve()}, refused' in error_entry
     assert '../outside/evil-prd.capability-manifest.yaml' in error_entry
 
@@ -862,14 +901,13 @@ async def test_containment_refusal_is_reported_when_a_safe_sidecar_also_exists(t
 
 
 @pytest.mark.asyncio
-async def test_multiple_sidecars_processes_lexicographically_first(tmp_path):
-    """An unexpected second distinct sidecar in the same batch (the
-    multi-sidecar tie-break in `_stamp_capability_manifests_impl` step 2)
-    is processed deterministically: the lexicographically-first rel path
-    wins, not the batch-first one. The batch here deliberately lists the
-    lexicographically-LAST sidecar first — if it listed them in
-    lexicographic order, the test would pass on insertion order alone and
-    would not pin existing_rel_paths.sort() at all."""
+async def test_batch_spanning_two_prds_stamps_both_sidecars(tmp_path):
+    """A batch whose tasks derive two distinct sidecars stamps BOTH, copies
+    each label's checks to its own producer, and reports one per-sidecar
+    report per sidecar in rel-path order, not batch order. The batch here
+    deliberately lists the lexicographically-LAST sidecar first — if it
+    listed them in lexicographic order, the test would pass on insertion
+    order alone and would not pin the report order at all."""
     plans_dir = tmp_path / 'plans'
     plans_dir.mkdir()
     alpha_path = plans_dir / 'alpha-prd.capability-manifest.yaml'
@@ -901,24 +939,44 @@ async def test_multiple_sidecars_processes_lexicographically_first(tmp_path):
         task_interceptor=task_interceptor,
     )
 
-    assert report is not None
-    assert report['path'] == 'plans/alpha-prd.capability-manifest.yaml'
-    assert report['stamped'] == ['alabel']
-    assert report['missing_labels'] == []
+    assert report == {
+        'sidecars': [
+            {
+                'path': 'plans/alpha-prd.capability-manifest.yaml',
+                'stamped': ['alabel'],
+                'missing_labels': [],
+                'errors': [],
+            },
+            {
+                'path': 'plans/zeta-prd.capability-manifest.yaml',
+                'stamped': ['zlabel'],
+                'missing_labels': [],
+                'errors': [],
+            },
+        ],
+        'errors': [],
+    }
+    assert 'multiple capability-manifest sidecars' not in json.dumps(report)
 
-    assert len(report['errors']) == 1
-    error_entry = report['errors'][0]
-    assert 'multiple capability-manifest sidecars matched this batch' in error_entry
-    assert 'plans/zeta-prd.capability-manifest.yaml' in error_entry
+    for path, text, label, task_id in (
+        (alpha_path, alpha_text, 'alabel', 8),
+        (zeta_path, zeta_text, 'zlabel', 9),
+    ):
+        expected = text.replace(
+            f'  - label: {label}\n    task_id: null\n',
+            f'  - label: {label}\n    task_id: {task_id}\n',
+        )
+        assert expected != text
+        assert path.read_bytes() == expected.encode('utf-8')
 
-    reloaded = yaml.safe_load(alpha_path.read_text(encoding='utf-8'))
-    assert reloaded['tasks'][0]['task_id'] == 8
-
-    # The ignored sidecar is never mutated.
-    assert zeta_path.read_text(encoding='utf-8') == zeta_text
-
-    task_interceptor.update_task.assert_called_once()
-    assert task_interceptor.update_task.call_args.args[0] == '8'
+    assert task_interceptor.update_task.call_count == 2
+    copied_names = {
+        call.args[0]: [
+            check['name'] for check in json.loads(call.kwargs['metadata'])['delivered_checks']
+        ]
+        for call in task_interceptor.update_task.call_args_list
+    }
+    assert copied_names == {'8': ['grep_check_alabel'], '9': ['grep_check_zlabel']}
 
 
 @pytest.mark.asyncio
@@ -969,19 +1027,19 @@ async def test_rejected_update_task_write_is_recorded_not_silently_dropped(
             task_interceptor=task_interceptor,
         )
 
-    assert report is not None
-    assert report['path'] == 'plans/good-prd.capability-manifest.yaml'
+    sidecar_report = _sole_sidecar(report)
+    assert sidecar_report['path'] == 'plans/good-prd.capability-manifest.yaml'
     # The rejection must NOT retroactively empty stamped.
-    assert report['stamped'] == ['beta']
-    assert report['missing_labels'] == []
+    assert sidecar_report['stamped'] == ['beta']
+    assert sidecar_report['missing_labels'] == []
 
     # A rejected metadata write does NOT roll back the already-committed
     # sidecar stamp.
     reloaded = yaml.safe_load(sidecar_path.read_text(encoding='utf-8'))
     assert reloaded['tasks'][0]['task_id'] == 2
 
-    assert len(report['errors']) == 1
-    error_entry = report['errors'][0]
+    assert len(sidecar_report['errors']) == 1
+    error_entry = sidecar_report['errors'][0]
     assert 'update_task rejected delivered_checks write' in error_entry
     assert "'beta'" in error_entry
     assert 'task 2' in error_entry
@@ -1042,18 +1100,18 @@ async def test_rejected_write_does_not_block_sibling_labels(tmp_path):
         c.args[0] for c in task_interceptor.update_task.call_args_list
     ] == ['11', '12']
 
-    assert report is not None
-    assert report['stamped'] == ['first', 'second']
-    assert report['missing_labels'] == []
+    sidecar_report = _sole_sidecar(report)
+    assert sidecar_report['stamped'] == ['first', 'second']
+    assert sidecar_report['missing_labels'] == []
 
     reloaded = yaml.safe_load(sidecar_path.read_text(encoding='utf-8'))
     by_label = {t['label']: t['task_id'] for t in reloaded['tasks']}
     assert by_label == {'first': 11, 'second': 12}
 
     # The successful sibling must not be tarred by its neighbour's failure.
-    assert len(report['errors']) == 1
-    assert 'first' in report['errors'][0]
-    assert 'second' not in report['errors'][0]
+    assert len(sidecar_report['errors']) == 1
+    assert 'first' in sidecar_report['errors'][0]
+    assert 'second' not in sidecar_report['errors'][0]
 
 
 # ---------------------------------------------------------------------------
@@ -1150,7 +1208,8 @@ def _polarity_sidecar_yaml(prd_stem, label, checks):
 
 
 async def _stamp_polarity(root, sidecar_yaml, *, prd_stem, label, files, task_id='401'):
-    """Write the sidecar, run the stamper against *root*, return (report, interceptor)."""
+    """Write the sidecar, run the stamper against *root*, and return
+    (the sole sidecar report, interceptor, sidecar path)."""
     plans_dir = root / 'plans'
     plans_dir.mkdir(parents=True, exist_ok=True)
     sidecar_path = plans_dir / f'{prd_stem}-prd.capability-manifest.yaml'
@@ -1173,12 +1232,11 @@ async def _stamp_polarity(root, sidecar_yaml, *, prd_stem, label, files, task_id
         ],
         task_interceptor=task_interceptor,
     )
-    # The sidecar exists and carries the label, so the stamper always returns a
-    # report here. Pinning it once keeps every caller's subscript legible, and
-    # turns a regression to the None no-op path into a named failure rather
-    # than a TypeError at the first subscript.
-    assert report is not None, 'stamper returned the no-op None for a live sidecar'
-    return report, task_interceptor, sidecar_path
+    # The sidecar exists and carries the label, so the stamper always returns
+    # an envelope holding exactly this sidecar's report. Unwrapping it once
+    # keeps every caller's subscript legible, and turns a regression to the
+    # None no-op path into a named failure rather than a TypeError.
+    return _sole_sidecar(report), task_interceptor, sidecar_path
 
 
 def _copied_checks(task_interceptor):
@@ -1431,7 +1489,8 @@ async def test_stamper_substitutes_the_path_check_a_declared_filename_reject_pre
         }
     ]
     assert report['errors'] == []
-    [line] = [line for line in stamping_action_required(report) if 'strand_cap' in line]
+    envelope = {'sidecars': [report], 'errors': []}
+    [line] = [line for line in stamping_action_required(envelope) if 'strand_cap' in line]
     assert 'plans/subst-prd.capability-manifest.yaml' in line
     assert "kind='path'" in line
     assert _POL_STRAND_REL in line
@@ -1557,11 +1616,16 @@ async def test_unlabeled_task_is_reported_not_silently_skipped(tmp_path):
     )
 
     assert report == {
-        'path': 'plans/gx-prd.capability-manifest.yaml',
-        'stamped': [],
-        'missing_labels': [],
+        'sidecars': [
+            {
+                'path': 'plans/gx-prd.capability-manifest.yaml',
+                'stamped': [],
+                'missing_labels': [],
+                'errors': [],
+                'unlabeled_tasks': ['6700'],
+            },
+        ],
         'errors': [],
-        'unlabeled_tasks': ['6700'],
     }
     assert sidecar_path.read_bytes() == original
     task_interceptor.update_task.assert_not_called()
@@ -1577,13 +1641,18 @@ async def test_near_miss_key_is_reported(tmp_path, key):
     )
 
     assert report == {
-        'path': 'plans/gx-prd.capability-manifest.yaml',
-        'stamped': [],
-        'missing_labels': [],
-        'errors': [],
-        'near_miss_keys': [
-            {'task_id': '6708', 'key': key, 'value': 'gamma', 'sidecar_label': 'γ'},
+        'sidecars': [
+            {
+                'path': 'plans/gx-prd.capability-manifest.yaml',
+                'stamped': [],
+                'missing_labels': [],
+                'errors': [],
+                'near_miss_keys': [
+                    {'task_id': '6708', 'key': key, 'value': 'gamma', 'sidecar_label': 'γ'},
+                ],
+            },
         ],
+        'errors': [],
     }
     task_interceptor.update_task.assert_not_called()
 
@@ -1596,8 +1665,7 @@ async def test_near_miss_key_whose_value_matches_no_label_names_none(tmp_path):
         tmp_path, [('6708', {'prd_path': 'plans/gx-prd.md', 'prd_label': 'omega-prime'})],
     )
 
-    assert report is not None
-    assert report['near_miss_keys'] == [
+    assert _sole_sidecar(report)['near_miss_keys'] == [
         {'task_id': '6708', 'key': 'prd_label', 'value': 'omega-prime', 'sidecar_label': None},
     ]
 
@@ -1613,11 +1681,16 @@ async def test_near_miss_label_is_reported_not_missing(tmp_path, label):
     )
 
     assert report == {
-        'path': 'plans/gx-prd.capability-manifest.yaml',
-        'stamped': [],
-        'missing_labels': [],
+        'sidecars': [
+            {
+                'path': 'plans/gx-prd.capability-manifest.yaml',
+                'stamped': [],
+                'missing_labels': [],
+                'errors': [],
+                'near_miss_labels': [{'task_id': '6709', 'label': label, 'sidecar_label': 'γ'}],
+            },
+        ],
         'errors': [],
-        'near_miss_labels': [{'task_id': '6709', 'label': label, 'sidecar_label': 'γ'}],
     }
     assert sidecar_path.read_bytes() == original
     task_interceptor.update_task.assert_not_called()
@@ -1645,28 +1718,36 @@ async def test_every_prd_bound_task_lands_in_exactly_one_bucket(tmp_path):
     )
 
     assert report == {
-        'path': 'plans/mix-prd.capability-manifest.yaml',
-        'stamped': ['α'],
-        'missing_labels': ['ζ'],
+        'sidecars': [
+            {
+                'path': 'plans/mix-prd.capability-manifest.yaml',
+                'stamped': ['α'],
+                'missing_labels': ['ζ'],
+                'errors': [],
+                'external_labels': [
+                    {'task_id': '7007', 'label': 'δ', 'external_task_id': 'reify:5613'},
+                ],
+                'near_miss_labels': [
+                    {'task_id': '7003', 'label': 'beta', 'sidecar_label': 'β'},
+                ],
+                'near_miss_keys': [
+                    {'task_id': '7004', 'key': 'prd_label', 'value': 'gamma', 'sidecar_label': 'γ'},
+                ],
+                'unlabeled_tasks': ['7005'],
+            },
+        ],
         'errors': [],
-        'external_labels': [
-            {'task_id': '7007', 'label': 'δ', 'external_task_id': 'reify:5613'},
-        ],
-        'near_miss_labels': [{'task_id': '7003', 'label': 'beta', 'sidecar_label': 'β'}],
-        'near_miss_keys': [
-            {'task_id': '7004', 'key': 'prd_label', 'value': 'gamma', 'sidecar_label': 'γ'},
-        ],
-        'unlabeled_tasks': ['7005'],
     }
     assert '7006' not in json.dumps(report)
 
 
 @pytest.mark.asyncio
-async def test_labeled_sidecar_is_preferred_over_unlabeled_only_sidecar(tmp_path):
-    _write_sidecar(tmp_path, 'zz', ['alpha'])
-    _write_sidecar(tmp_path, 'aa', ['beta'])
+async def test_unlabeled_only_follow_up_sidecar_never_displaces_a_labeled_stamp(tmp_path):
+    zz_path = _write_sidecar(tmp_path, 'zz', ['alpha'])
+    aa_path = _write_sidecar(tmp_path, 'aa', ['beta'])
+    aa_original = aa_path.read_bytes()
 
-    report, _ = await _stamp_batch(
+    report, task_interceptor = await _stamp_batch(
         tmp_path,
         [
             ('7101', {'prd_path': 'plans/zz-prd.md', 'prd_task_label': 'alpha'}),
@@ -1675,23 +1756,91 @@ async def test_labeled_sidecar_is_preferred_over_unlabeled_only_sidecar(tmp_path
     )
 
     assert report == {
-        'path': 'plans/zz-prd.capability-manifest.yaml',
-        'stamped': ['alpha'],
-        'missing_labels': [],
-        'errors': [
-            "multiple capability-manifest sidecars matched this batch; processing "
-            "'plans/zz-prd.capability-manifest.yaml', ignoring: "
-            'plans/aa-prd.capability-manifest.yaml'
+        'sidecars': [
+            {
+                'path': 'plans/aa-prd.capability-manifest.yaml',
+                'stamped': [],
+                'missing_labels': [],
+                'errors': [],
+                'unlabeled_tasks': ['7102'],
+            },
+            {
+                'path': 'plans/zz-prd.capability-manifest.yaml',
+                'stamped': ['alpha'],
+                'missing_labels': [],
+                'errors': [],
+            },
         ],
+        'errors': [],
     }
+    assert aa_path.read_bytes() == aa_original
+    assert load_capability_manifest(zz_path).tasks[0].task_id == 7101
+    task_interceptor.update_task.assert_called_once()
+    call = task_interceptor.update_task.call_args
+    assert call.args[0] == '7101'
+    copied = json.loads(call.kwargs['metadata'])['delivered_checks']
+    assert [check['name'] for check in copied] == ['grep_check_alpha']
 
 
-_CLEAN_REPORT = {
+@pytest.mark.asyncio
+async def test_two_sidecars_each_report_their_own_buckets(tmp_path):
+    """Each PRD-bound task lands in exactly one bucket of its OWN sidecar's
+    report; a task whose sidecar is absent appears only under the envelope's
+    sidecar_not_found. The absent-sidecar task names label α too, so a label
+    binding computed across the whole batch would stamp the wrong task id
+    onto sa's α block."""
+    sa_path = _write_sidecar(tmp_path, 'sa', ['α', 'β'])
+    sb_path = _write_sidecar(tmp_path, 'sb', ['γ'])
+
+    report, task_interceptor = await _stamp_batch(
+        tmp_path,
+        [
+            ('7203', {'prd_path': 'plans/sb-prd.md', 'prd_task_label': 'γ'}),
+            ('7201', {'prd_path': 'plans/sa-prd.md', 'prd_task_label': 'α'}),
+            ('7205', {'prd_path': 'plans/gone-prd.md', 'prd_task_label': 'α'}),
+            ('7204', {'prd_path': 'plans/sb-prd.md', 'prd_task_label': 'ζ'}),
+            ('7202', {'prd_path': 'plans/sa-prd.md'}),
+        ],
+    )
+
+    assert report == {
+        'sidecars': [
+            {
+                'path': 'plans/sa-prd.capability-manifest.yaml',
+                'stamped': ['α'],
+                'missing_labels': [],
+                'errors': [],
+                'unlabeled_tasks': ['7202'],
+            },
+            {
+                'path': 'plans/sb-prd.capability-manifest.yaml',
+                'stamped': ['γ'],
+                'missing_labels': ['ζ'],
+                'errors': [],
+            },
+        ],
+        'errors': [],
+        'sidecar_not_found': {
+            'root': str(tmp_path.resolve()),
+            'paths': ['plans/gone-prd.capability-manifest.yaml'],
+        },
+    }
+    assert {t.label: t.task_id for t in load_capability_manifest(sa_path).tasks} == {
+        'α': 7201, 'β': None,
+    }
+    assert {t.label: t.task_id for t in load_capability_manifest(sb_path).tasks} == {'γ': 7203}
+    assert sorted(call.args[0] for call in task_interceptor.update_task.call_args_list) == [
+        '7201', '7203',
+    ]
+
+
+_CLEAN_SIDECAR_REPORT = {
     'path': 'plans/x-prd.capability-manifest.yaml',
     'stamped': ['α'],
     'missing_labels': [],
     'errors': [],
 }
+_CLEAN_REPORT = {'sidecars': [_CLEAN_SIDECAR_REPORT], 'errors': []}
 
 
 @pytest.mark.parametrize(
@@ -1700,13 +1849,19 @@ _CLEAN_REPORT = {
         pytest.param(_CLEAN_REPORT, id='clean'),
         pytest.param(
             {
-                **_CLEAN_REPORT,
-                'polarity_warnings': [
+                'sidecars': [
                     {
-                        'task_id': '1', 'label': 'α', 'name': 'n', 'code': 'absent_overbroad',
-                        'severity': 'warn', 'message': 'advisory',
+                        **_CLEAN_SIDECAR_REPORT,
+                        'polarity_warnings': [
+                            {
+                                'task_id': '1', 'label': 'α', 'name': 'n',
+                                'code': 'absent_overbroad', 'severity': 'warn',
+                                'message': 'advisory',
+                            },
+                        ],
                     },
                 ],
+                'errors': [],
             },
             id='polarity-warnings-only',
         ),
@@ -1717,16 +1872,32 @@ def test_clean_report_needs_no_action(report):
 
 
 def test_action_required_has_one_line_per_non_clean_entry():
+    x_rel = 'plans/x-prd.capability-manifest.yaml'
+    y_rel = 'plans/y-prd.capability-manifest.yaml'
     report = {
-        **_CLEAN_REPORT,
-        'missing_labels': ['ζ', 'η'],
-        'errors': ['plans/x-prd.capability-manifest.yaml: something broke'],
-        'near_miss_labels': [{'task_id': '7003', 'label': 'beta', 'sidecar_label': 'β'}],
-        'near_miss_keys': [
-            {'task_id': '7004', 'key': 'prd_label', 'value': 'gamma', 'sidecar_label': 'γ'},
+        'sidecars': [
+            {
+                **_CLEAN_SIDECAR_REPORT,
+                'missing_labels': ['ζ', 'η'],
+                'errors': [f'{x_rel}: something broke'],
+                'near_miss_labels': [{'task_id': '7003', 'label': 'beta', 'sidecar_label': 'β'}],
+                'near_miss_keys': [
+                    {'task_id': '7004', 'key': 'prd_label', 'value': 'gamma', 'sidecar_label': 'γ'},
+                ],
+                'unlabeled_tasks': ['7005'],
+                'external_labels': [
+                    {'task_id': '7007', 'label': 'δ', 'external_task_id': 'reify:5613'},
+                ],
+            },
+            {
+                'path': y_rel,
+                'stamped': [],
+                'missing_labels': [],
+                'errors': [],
+                'unlabeled_tasks': ['7105'],
+            },
         ],
-        'unlabeled_tasks': ['7005'],
-        'external_labels': [{'task_id': '7007', 'label': 'δ', 'external_task_id': 'reify:5613'}],
+        'errors': ['sidecar path(s) resolved outside the sidecar root /r, refused: ../evil'],
     }
 
     lines = stamping_action_required(report)
@@ -1734,13 +1905,17 @@ def test_action_required_has_one_line_per_non_clean_entry():
     def naming(needle):
         return [line for line in lines if needle in line]
 
-    assert len(lines) == 7
+    assert len(lines) == 9
     assert len(naming('ζ')) == 1
     assert len(naming('η')) == 1
     assert len(naming('something broke')) == 1
-    for task_id in ('7003', '7004', '7005', '7007'):
+    for task_id in ('7003', '7004', '7005', '7007', '7105'):
         (line,) = naming(task_id)
         assert 'prd_task_label' in line
+    assert all(line.startswith(f'{x_rel}: ') for line in lines[:7])
+    assert lines[7].startswith(f'{y_rel}: ')
+    (batch_line,) = naming('refused: ../evil')
+    assert batch_line == lines[8]
 
 
 @pytest.mark.asyncio
@@ -1759,6 +1934,29 @@ async def test_report_needing_action_logs_one_warning_naming_the_sidecar(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_batch_with_two_sidecars_needing_action_logs_one_warning_naming_both(
+    tmp_path, caplog,
+):
+    _write_sidecar(tmp_path, 'gx', ['γ'])
+    _write_sidecar(tmp_path, 'hx', ['η'])
+
+    with caplog.at_level(logging.WARNING, logger='fused_memory.server.manifest_stamping'):
+        await _stamp_batch(
+            tmp_path,
+            [('6700', {'prd_path': 'plans/gx-prd.md'}), ('6701', {'prd_path': 'plans/hx-prd.md'})],
+        )
+
+    warnings = [
+        r for r in caplog.records
+        if r.name == 'fused_memory.server.manifest_stamping' and r.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert 'plans/gx-prd.capability-manifest.yaml' in message
+    assert 'plans/hx-prd.capability-manifest.yaml' in message
+
+
+@pytest.mark.asyncio
 async def test_clean_stamp_logs_no_warning(tmp_path, caplog):
     plans_dir = tmp_path / 'plans'
     plans_dir.mkdir()
@@ -1771,8 +1969,7 @@ async def test_clean_stamp_logs_no_warning(tmp_path, caplog):
             tmp_path, [('6800', {'prd_path': 'plans/cl-prd.md', 'prd_task_label': 'alpha'})],
         )
 
-    assert report is not None
-    assert report['stamped'] == ['alpha']
+    assert _sole_sidecar(report)['stamped'] == ['alpha']
     assert [
         r for r in caplog.records
         if r.name == 'fused_memory.server.manifest_stamping' and r.levelno == logging.WARNING
