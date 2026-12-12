@@ -54,10 +54,22 @@ from orchestrator.merge_lane import (
 from orchestrator.merge_lane.types import MergeLaneName
 from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.overrides import OverrideStore
+from orchestrator.pause_policy import PauseClass
 from orchestrator.scheduler import Scheduler
+from orchestrator.scheduler_priority_lookup import PAUSED_PIN_REFRESH_SECS
 from orchestrator.sentinel_l1 import file_sentinel_l1, resolve_sentinel_l1
 from orchestrator.task_priority import TaskPriority, TaskPriorityLookup
 from orchestrator.unknown_tier_streak import PriorityGate, UnknownTierStreak
+from orchestrator.verify import admission_policy
+from orchestrator.verify_admission_gate import (
+    AdmissionGrant,
+    AdmissionOrder,
+    AdmissionPlan,
+    AdmissionPolicy,
+    AdmissionPriorityWiring,
+    gate_for,
+    report_pick,
+)
 
 pytestmark = [
     pytest.mark.asyncio,
@@ -314,14 +326,76 @@ async def _landed(requests: list[MergeRequest]) -> dict[str, MergeOutcome]:
     return outcomes
 
 
+def _admission(root: Path, order: AdmissionOrder, *, promote_after_secs: float = 7 * 24 * _HOUR) -> AdmissionPolicy:
+    """The admission policy one slot and *order* state, read as verify reads it."""
+    return admission_policy(OrchestratorConfig(
+        project_root=root, verify_admission_task_slots=1, verify_admission_order=order,
+        verify_admission_background_promote_secs=promote_after_secs,
+    ))
+
+
+class _Legs:
+    """Verify test legs at one gate's entry; each granted body reports its pick as verify does."""
+
+    def __init__(self, slots_dir: Path, policy: AdmissionPolicy, wiring: AdmissionPriorityWiring) -> None:
+        self.gate = gate_for(slots_dir)
+        self.policy = policy
+        self.wiring = wiring
+        self.grants: list[tuple[str, AdmissionGrant]] = []
+        self._release = asyncio.Event()
+        self._held = asyncio.Event()
+        self._running: list[asyncio.Task[None]] = []
+
+    async def hold(self) -> None:
+        """Grant a background leg its turn and keep it, so every later leg queues."""
+        self._start('head', 'background', None, self._held)
+        await wait_responsive(self._held.wait(), label='the head leg granted')
+
+    async def queue(self, label: str, *, role: str = 'task', task_id: str | None = None) -> None:
+        depth = self.gate.snapshot().depth
+        self._start(label, role, task_id, None)
+        await poll_responsive(
+            lambda: self.gate.snapshot().depth == depth + 1,
+            timeout=REAL_GIT_MERGE_RESULT_TIMEOUT, label=f'{label} queued',
+        )
+
+    async def drain(self) -> list[str]:
+        """Release the head; every queued leg is then granted and leaves at once. Returns the grant order."""
+        self._release.set()
+        await wait_responsive(asyncio.gather(*self._running), label='every leg granted')
+        return [label for label, _ in self.grants if label != 'head']
+
+    def grant(self, label: str) -> AdmissionGrant:
+        return next(grant for granted, grant in self.grants if granted == label)
+
+    def _start(self, label: str, role: str, task_id: str | None, entered: asyncio.Event | None) -> None:
+        plan = AdmissionPlan.begin(role=role, task_id=task_id, priority_wiring=self.wiring)
+
+        async def leg() -> None:
+            async with self.gate.admit(plan.request(module=label, scope_kind=None), lambda: self.policy) as grant:
+                self.grants.append((label, grant))
+                report_pick(grant)
+                if entered is not None:
+                    entered.set()
+                    await self._release.wait()
+
+        self._running.append(asyncio.create_task(leg()))
+
+
 class _Boundary:
     """One row's world: the lane scene, a scheduler over it, and an escalation queue."""
 
     def __init__(self, root: Path, tasks: list[dict[str, Any]]) -> None:
+        self.root = root
         self.scene = _LaneScene(root)
         self.rig = _SchedulerRig(root, self.scene.repo, tasks)
         self.escalations = EscalationQueue(root / 'esc')
         self.merge_streak = _streak(PriorityGate.MERGE_POOL, self.escalations)
+        self.verify_streak = _streak(PriorityGate.VERIFY_ADMISSION, self.escalations)
+
+    def legs(self, policy: AdmissionPolicy) -> _Legs:
+        wiring = AdmissionPriorityWiring(lookup=self.rig.lookup, note_pick=self.verify_streak.note_pick)
+        return _Legs(self.root / 'slots', policy, wiring)
 
     def lane(self, merge_pool: MergePoolConfig, verifier: FakeVerifier | None = None) -> MergeLane:
         return self.scene.lane(
@@ -565,3 +639,79 @@ class TestPriorityGatesBoundary:
         queued = world.scene.queued('T')
         assert queued['age_from'] == 'anchor'
         assert 2 * _HOUR <= queued['age_secs'] < 3 * _HOUR
+
+    async def test_row_11_an_operator_pin_on_a_running_task_orders_both_gates(
+        self, tmp_path: Path,
+    ) -> None:
+        world = _Boundary(tmp_path, [_keeper(), _task('T', 'low'), _task('C', 'critical')])
+        assert await world.rig.tick() == 'C'
+        assert await world.rig.tick() == 'T'
+        world.rig.pin('T')
+        await world.rig.tick()
+
+        legs = world.legs(_admission(tmp_path, 'priority'))
+        await legs.hold()
+        await legs.queue('C', task_id='C')
+        await legs.queue('T', task_id='T')
+        assert await legs.drain() == ['T', 'C']
+        reading = legs.grant('T').reading
+        assert reading is not None
+        assert (reading.priority.tier, reading.priority.pinned, reading.priority.base_tier) == (
+            'pinned', True, 'low',
+        )
+
+        reqs = [await world.scene.request('C'), await world.scene.request('T')]
+        await world.land_buffered(world.lane(_PRIORITY), reqs)
+        first_task, first = world.scene.rows('merge_dequeued')[0]
+        assert (first_task, first['tier'], first['rank']) == ('T', 'pinned', _RANK['pinned'])
+        queued = world.scene.queued('T')
+        assert (queued['tier'], queued['base_tier']) == ('pinned', 'low')
+
+    async def test_row_21_a_pin_is_honoured_by_a_restarted_scheduler_before_its_first_tick(
+        self, tmp_path: Path,
+    ) -> None:
+        world = _Boundary(tmp_path, [_task(tid, 'low') for tid in ('P', 'L1', 'L2', 'L3')])
+        await world.rig.tick()
+        world.rig.pin('P')
+        await world.rig.scheduler.flush_state_snapshot()
+        world.rig.restart()
+        reqs = [await world.scene.request(tid) for tid in ('L1', 'L2', 'L3', 'P')]
+
+        await world.land_buffered(world.lane(_PRIORITY), reqs)
+
+        first_task, first = world.scene.rows('merge_dequeued')[0]
+        assert (first_task, first['tier'], first['rank']) == ('P', 'pinned', _RANK['pinned'])
+        assert world.scene.queued('P')['base_tier'] == 'low'
+
+    async def test_row_22_a_paused_scheduler_re_reads_pins_once_a_refresh_period(
+        self, tmp_path: Path,
+    ) -> None:
+        world = _Boundary(tmp_path, [_task('L1', 'low'), _task('L2', 'low')])
+        world.rig.at(hours_ago=2)
+        await world.rig.tick()
+        world.rig.store.tasks.append(_task('P', 'low'))
+        world.rig.at(hours_ago=0)
+        await world.rig.tick()
+        world.rig.scheduler.pause('row 22', PauseClass.OPERATOR)
+        world.rig.pin('P')
+        reqs = [await world.scene.request(tid) for tid in ('L1', 'L2', 'P')]
+        lane = world.lane(_PRIORITY)
+        lane.halt_admission('task 9940: hold the pool while the scheduler is paused')
+
+        def first_listed() -> str:
+            return lane.snapshot()['entries'][0]['task_id']
+
+        async with running_lane(lane):
+            await world.submit(*reqs)
+            await _buffered(lane, 3)
+            world.rig.mono[0] = world.rig.constructed_mono + PAUSED_PIN_REFRESH_SECS - 1
+            assert await world.rig.scheduler.acquire_next() is None
+            assert first_listed() != 'P'
+            world.rig.mono[0] = world.rig.constructed_mono + PAUSED_PIN_REFRESH_SECS
+            assert await world.rig.scheduler.acquire_next() is None
+            assert first_listed() == 'P'
+            lane.resume_admission()
+            await _landed(reqs)
+
+        first_task, first = world.scene.rows('merge_dequeued')[0]
+        assert (first_task, first['tier']) == ('P', 'pinned')
