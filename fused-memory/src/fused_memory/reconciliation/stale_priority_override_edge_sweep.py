@@ -136,7 +136,8 @@ def extract_priority_override_task_id(fact: str) -> int | None:
     Algorithm:
       1. Gate on ``_PRIORITY_OVERRIDE_GATE_RE`` against the raw fact text;
          short-circuit to None when absent.
-      2. Collect ``TASK_REF_RE`` subject ids ('task N' / 'df N' / '#N' /
+      2. Short-circuit to None when ``asserts_override_absence(fact)``.
+      3. Collect ``TASK_REF_RE`` subject ids ('task N' / 'df N' / '#N' /
          'task/N' — the shared task-reference grammar recon_prose_grammar
          owns, so this stays in sync if that grammar changes; the
          slash form was admitted by task 3403). Return the id iff
@@ -457,8 +458,9 @@ async def sweep_stale_priority_override_edges(
 
     Returns:
         dict with int counts: ``scanned`` (edges enumerated after dedup),
-        ``candidate_edges`` (edges that passed the priority-override lexical
-        gate — the pre-selection candidate pool), ``stale_selected`` (that
+        ``candidate_edges`` (edges for which
+        ``extract_priority_override_task_id`` yields a subject — the
+        pre-selection candidate pool), ``stale_selected`` (that
         subset ``select_stale_priority_override_edges`` judged stale),
         ``invalidated`` (successful update_edge calls), ``errors`` (caught
         failures). The scanned -> candidate_edges -> stale_selected ->
@@ -559,7 +561,7 @@ async def sweep_stale_priority_override_edges(
     ]
     # True pre-selection candidate-pool size — set on EVERY exit path (incl.
     # the no-candidates short-circuit and a subsequent read_live failure), so
-    # the stat always describes "priority-override edges seen", never the
+    # the stat always describes "edges with an extractable subject", never the
     # narrower selected-as-stale count (that is `stale_selected`, below).
     stats['candidate_edges'] = len(candidate_edges)
 
