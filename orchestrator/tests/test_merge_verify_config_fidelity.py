@@ -152,6 +152,11 @@ MERGE_PATH_CONFIG_READS: Mapping[str, Classified] = MappingProxyType({
     ),
     # MERGE_NEUTRAL
     'concurrent_verify': Classified(Fidelity.MERGE_NEUTRAL, 'Leg order only: every leg still runs.'),
+    'verify_task_tests_only_selection': Classified(
+        Fidelity.MERGE_NEUTRAL,
+        'Task role only: apply_tests_only_selection returns the fallback unchanged for role merge, '
+        'so no host value changes a merge verify.',
+    ),
     'sequential_lint_first': Classified(
         Fidelity.MERGE_NEUTRAL, 'Lint-first skips test and type check only after lint is already red.'
     ),

@@ -306,6 +306,36 @@ class PlannedRun:
         return replace(self, scope_kind=ScopeKind.FULL_SUITE, reason=reason, scoped_targets=(), kept_by=())
 
 
+_PYTEST_REASON_PREFIX = 'pytest:'
+
+
+@dataclass(frozen=True)
+class PytestSlotRewrite:
+    """How the execution layer rewrote a pytest slot after the decision: to its
+    full suite when it names no targets, else FILE_SCOPED to exactly them."""
+
+    reason: str
+    scoped_targets: tuple[str, ...] = ()
+    kept_by: tuple[tuple[str, SelectionReason], ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.reason.startswith(_PYTEST_REASON_PREFIX):
+            raise ValueError(
+                f'a pytest-slot rewrite reason must start with {_PYTEST_REASON_PREFIX!r}: reason={self.reason!r}',
+            )
+        stray = sorted({target for target, _ in self.kept_by} - set(self.scoped_targets))
+        if stray:
+            raise ValueError(f'every kept_by key must be a scoped target: stray={stray!r}')
+
+    def applied_to(self, run: PlannedRun) -> PlannedRun:
+        if not self.scoped_targets:
+            return run.widened_to_full_suite(self.reason)
+        return replace(
+            run, scope_kind=ScopeKind.FILE_SCOPED, reason=self.reason,
+            scoped_targets=self.scoped_targets, kept_by=self.kept_by,
+        )
+
+
 @dataclass(frozen=True)
 class ScreenNote:
     """A task-role merge screen check that could not run: a note, never a failure.
@@ -538,7 +568,7 @@ def scope_prefix_to_keyword(raw: str, keyword: str, files: list[str]) -> VerifyC
     return VerifyCmd(tool=scoped.tool, raw=f'{render(scoped)} {tail}')
 
 
-def _names_a_config_file(flag: str) -> bool:
+def names_a_config_file(flag: str) -> bool:
     """True for an explicit ``-c``/``--config-file`` in any spelling, which overrides pytest's walk."""
     if flag == '--config-file' or flag.startswith('--config-file='):
         return True
@@ -608,7 +638,7 @@ def pytest_config_path_for_command(
     """
     if cmd.tool is not ToolKind.PYTEST or cmd.raw is not None:
         return None
-    if any(_names_a_config_file(flag) for flag in cmd.base_flags):
+    if any(names_a_config_file(flag) for flag in cmd.base_flags):
         return None
     cwd = posixpath.normpath(cmd.cwd_rel or '.')
     paths = _resolved_target_paths(cmd)
@@ -1454,7 +1484,7 @@ def _derive_fallback_runs(
     over-fire above is structurally impossible. It rewrites the ``ModuleConfig``
     that is about to run (this branch executes the config, not the plan — see
     the paragraph below), and ``verify._executed_fallback_plan``'s
-    ``pytest_reason`` keyword reconciles the record to match, so what a
+    ``pytest_rewrite`` keyword reconciles the record to match, so what a
     consumer of ``VerifyResult.plan`` sees is FULL_SUITE even though this
     function decided FILE_SCOPED.
 
@@ -2251,7 +2281,7 @@ def executed_module_prefixes(plan: VerifyPlan) -> frozenset[str]:
 _LEG_BY_REASON_PREFIX: tuple[tuple[str, Leg], ...] = (
     ('lint:', Leg.LINT),
     ('pyright:', Leg.TYPE),
-    ('pytest:', Leg.TEST),
+    (_PYTEST_REASON_PREFIX, Leg.TEST),
 )
 
 
