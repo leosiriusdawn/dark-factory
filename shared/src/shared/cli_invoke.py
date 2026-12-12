@@ -590,9 +590,11 @@ class AgentResult:
     writer; ``parse_claude_output``'s own ``resumed`` kwarg is an input to cost
     derivation and does not set it."""
     sysprompt_sha: str | None = None
-    """``shared.sysprompt_digest.sysprompt_sha`` of the system prompt the
-    returned attempt was dispatched with; None when it carried none.  Stamped
-    only by ``invoke_with_cap_retry``, at its single exit."""
+    """``shared.sysprompt_digest.sysprompt_sha`` of the system-prompt bytes the
+    returned attempt sent; None when it carried none.  A backend stamps it from
+    the prompt it hands ``build_claude_argv``, after any composition such as
+    ``claude_md_in_system_prompt``; ``invoke_with_cap_retry`` carries it to its
+    single exit, digesting the caller's prompt only when no backend stamped."""
     permission_denied_tools: tuple[str, ...] = ()
     """The ``tool_name`` of each CLI ``permission_denials`` entry, in CLI order,
     on every dict-JSON result whatever its verdict: an agent reaching for tools
@@ -2905,8 +2907,13 @@ async def invoke_with_cap_retry(
     # or not, passes through.
     row_owed = False
 
-    def _record_dispatch(started_at: str) -> _DispatchedAttempt:
-        """The attempt dispatched at *started_at*; its row is owed from now."""
+    def _record_dispatch(started_at: str, dispatched: AgentResult) -> _DispatchedAttempt:
+        """The attempt dispatched at *started_at*; its row is owed from now.
+
+        The backend's own ``sysprompt_sha`` names the bytes it wrote, after any
+        composition such as ``claude_md_in_system_prompt``; the caller's
+        prompt is digested only for a backend that does not stamp one.
+        """
         nonlocal row_owed
         row_owed = True
         return _DispatchedAttempt(
@@ -2916,7 +2923,7 @@ async def invoke_with_cap_retry(
             budget_usd=invoke_kwargs.get('max_budget_usd'),
             max_turns=invoke_kwargs.get('max_turns'),
             resumed=bool(invoke_kwargs.get('resume_session_id')),
-            sysprompt_sha=(
+            sysprompt_sha=dispatched.sysprompt_sha or (
                 sysprompt_sha(sp) if isinstance(sp := invoke_kwargs.get('system_prompt'), str)
                 else None
             ),
@@ -3002,7 +3009,7 @@ async def invoke_with_cap_retry(
                     config_dir=config_dir.path if config_dir else None,
                 )
                 dispatches += 1
-                attempt = _record_dispatch(started_at)
+                attempt = _record_dispatch(started_at, result)
                 if not _should_retry_cli_input_rejected(result, cli_input_rejected_retries):
                     break
                 cli_input_rejected_retries += 1
@@ -3095,7 +3102,7 @@ async def invoke_with_cap_retry(
                         config_dir=config_dir.path if config_dir else None,
                     )
                     dispatches += 1
-                    attempt = _record_dispatch(started_at)
+                    attempt = _record_dispatch(started_at, result)
                     if (
                         attempt.resumed
                         and cap_rearmed_session_id is not None
@@ -4132,6 +4139,7 @@ async def _invoke_claude(
             resumed=bool(resume_session_id),
             prior_total_cost_usd=resume_prior_total_cost_usd,
         )
+        agent_result.sysprompt_sha = sysprompt_sha(system_prompt)
         if bridge is not None:
             return replace(agent_result, bridge_settings=bridge.settings)
         return agent_result

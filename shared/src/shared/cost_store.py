@@ -320,8 +320,9 @@ class CostStore(AsyncSqliteBase):
         (an empty id included) when none was reported or it was not recorded.
 
         ``sysprompt_sha`` is
-        ``shared/src/shared/sysprompt_digest.py::sysprompt_sha`` of the system
-        prompt the attempt was dispatched with; None when not recorded.
+        ``shared/src/shared/sysprompt_digest.py::sysprompt_sha`` of the
+        system-prompt bytes the attempt sent, after any backend composition
+        such as ``claude_md_in_system_prompt``; None when not recorded.
         """
         reason = _checked_cap_reason(capped=capped, capped_reason=capped_reason)
         billing = None if billing_mode is None else BillingMode(billing_mode)

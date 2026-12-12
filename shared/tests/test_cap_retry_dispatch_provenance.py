@@ -68,6 +68,19 @@ async def test_fresh_success_records_a_fresh_attempt_and_its_digest():
     )
 
 
+async def test_backend_stamped_digest_of_the_composed_prompt_outranks_the_callers():
+    composed = AgentResult(
+        success=True, output='done', session_id='sess-ok',
+        sysprompt_sha=sysprompt_sha('SP\n\ncomposed CLAUDE.md'),
+    )
+
+    result, cost_store, _ = await _run(composed)
+
+    assert result.sysprompt_sha == sysprompt_sha('SP\n\ncomposed CLAUDE.md')
+    [row] = _rows(cost_store)
+    assert row['sysprompt_sha'] == sysprompt_sha('SP\n\ncomposed CLAUDE.md')
+
+
 async def test_empty_reported_session_id_is_recorded_as_none():
     _, cost_store, _ = await _run(_succeeded(''))
 
