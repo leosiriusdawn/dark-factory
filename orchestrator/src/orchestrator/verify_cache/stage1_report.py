@@ -131,7 +131,7 @@ async def run_report(inputs: ReportInputs) -> int:
     else:
         tables = await asyncio.to_thread(_tables, read, inputs)
         home_hold = await _home_hold(read, tables, inputs.tree)
-        report = Report(read, tables, await _file(inputs, _filed_rows(tables, home_hold)))
+        report = Report(read, tables, await _file(inputs, tables, home_hold))
     _print(report)
     record = ReportRunRecord.of(report, inputs)
     try:
@@ -174,11 +174,16 @@ def _filed_rows(tables: Tables, home_hold: str | None) -> list[DefectRow]:
     return [*defects, *flags]
 
 
-async def _file(inputs: ReportInputs, rows: list[DefectRow]) -> FilingOutcome:
+async def _file(inputs: ReportInputs, tables: Tables, home_hold: str | None) -> FilingOutcome:
+    """File tables 1 and 3. F1 refuses a row or a row set with ValueError before its lock and before any
+    call, so that refusal is a filing not attempted, never a crash (I19)."""
     area_rule = await asyncio.to_thread(load_area_map, inputs.tree)
     run = FilingRun(inputs.main_checkout, Instrument.REPORT, _run_id(inputs.now), inputs.now, area_rule)
     try:
+        rows = _filed_rows(tables, home_hold)
         return FilingAttempted(await file_rows(inputs.base_url, rows, FILING_CAP, inputs.file_every_hours, run))
+    except ValueError as exc:
+        return FilingNotAttempted(f'F1 refused the rows: {exc}')
     except FilingInProgress as exc:
         return FilingNotAttempted(f'another filing attempt is in progress: {exc}')
     except RunRecordUnreadable as exc:
