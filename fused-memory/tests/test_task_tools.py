@@ -3230,9 +3230,14 @@ async def test_commit_planning_stamps_manifest_and_copies_delivered_checks(
     )
 
     assert result['manifest_stamping'] == {
-        'path': 'plans/foo-prd.capability-manifest.yaml',
-        'stamped': ['alpha', 'beta'],
-        'missing_labels': [],
+        'sidecars': [
+            {
+                'path': 'plans/foo-prd.capability-manifest.yaml',
+                'stamped': ['alpha', 'beta'],
+                'missing_labels': [],
+                'errors': [],
+            },
+        ],
         'errors': [],
     }
     assert 'manifest_stamping_action_required' not in result
@@ -3332,7 +3337,8 @@ async def test_commit_planning_surfaces_unlabeled_task_without_blocking_flip(
         'get_task', {'id': task_id, 'project_root': root},
     )
     assert task['status'] == 'pending'
-    assert result['manifest_stamping']['near_miss_keys'] == [
+    (sidecar_report,) = result['manifest_stamping']['sidecars']
+    assert sidecar_report['near_miss_keys'] == [
         {'task_id': task_id, 'key': 'prd_label', 'value': 'alpha', 'sidecar_label': 'alpha'},
     ]
     action = result['manifest_stamping_action_required']
@@ -3347,7 +3353,8 @@ async def test_commit_planning_surfaces_unlabeled_task_without_blocking_flip(
         'commit_planning', {'project_root': root, 'task_ids': task_id},
     )
 
-    assert rerun['manifest_stamping']['stamped'] == ['alpha']
+    (rerun_sidecar_report,) = rerun['manifest_stamping']['sidecars']
+    assert rerun_sidecar_report['stamped'] == ['alpha']
     assert 'manifest_stamping_action_required' not in rerun
     reloaded = yaml.safe_load(sidecar_path.read_text(encoding='utf-8'))
     by_label = {t['label']: t['task_id'] for t in reloaded['tasks']}
@@ -3386,7 +3393,7 @@ async def test_commit_planning_malformed_sidecar_flip_proceeds_fail_soft(
     """Boundary row 9: a malformed capability-manifest sidecar (fails the
     shared α-loader's validation — here a grep check missing `expect`)
     never strands the commit_planning status flip. The flip PROCEEDS to
-    pending, the manifest_stamping report carries a non-empty errors list,
+    pending, the sidecar's manifest_stamping report carries a non-empty errors list,
     and no metadata.delivered_checks is written."""
     plans_dir = tmp_path / 'plans'
     plans_dir.mkdir()
@@ -3434,9 +3441,11 @@ tasks:
         {'project_root': root, 'task_ids': gamma_id},
     )
 
-    assert result['manifest_stamping']['path'] == 'plans/bad-prd.capability-manifest.yaml'
-    assert result['manifest_stamping']['stamped'] == []
-    assert len(result['manifest_stamping']['errors']) == 1
+    (sidecar_report,) = result['manifest_stamping']['sidecars']
+    assert sidecar_report['path'] == 'plans/bad-prd.capability-manifest.yaml'
+    assert sidecar_report['stamped'] == []
+    assert len(sidecar_report['errors']) == 1
+    assert result['manifest_stamping']['errors'] == []
 
     gamma_task = await server._tool_manager.call_tool(
         'get_task', {'id': gamma_id, 'project_root': root},
