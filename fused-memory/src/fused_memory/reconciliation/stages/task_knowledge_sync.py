@@ -957,11 +957,14 @@ async def _resolve_terminal_task_ids(
 
     try:
         statuses = await taskmaster.get_statuses(scope.project_root)
+        if not isinstance(statuses, dict):
+            raise TypeError(f'get_statuses returned {type(statuses).__name__}, not dict')
         return sorted(str(tid) for tid, status in statuses.items() if status in TERMINAL_STATUSES)
-    except Exception:
+    except Exception as exc:
         logger.warning(
-            'reconciliation._resolve_terminal_task_ids: get_statuses failed for project_id=%s',
+            'reconciliation._resolve_terminal_task_ids: get_statuses failed for project_id=%s: %s',
             scope.project_id,
+            exc,
             extra={'project_id': scope.project_id, 'run_id': run_id},
         )
         return []

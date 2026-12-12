@@ -39,6 +39,8 @@ Design decisions (captured in plan.json):
   any live override never selects — conservative under-invalidation
   (self-heals next cycle) is the correct bias for an irreversible
   invalidation: an edge is retired only on a positive staleness answer.
+  A fact reporting that an override was cleared or is absent
+  (``asserts_override_absence``) is never a candidate at all.
 - Subject task_id is extracted lexically from LLM-generated edge fact text:
   gate on the "priority override" phrase, then a SINGLE ``TASK_REF_RE``
   subject id; multi-subject and no-subject facts are never candidates,
@@ -127,12 +129,15 @@ def extract_priority_override_task_id(fact: str) -> int | None:
       ``TASK_REF_RE`` ids, or two-or-more distinct ids (a multi-subject event
       record). Requiring exactly one distinct subject excludes multi-id
       records from candidacy: one subject's state cannot decide a fact
-      that names several.
+      that names several; or
+    - *fact* reports that the override ended or is absent
+      (``asserts_override_absence``): it asserts no override for any task.
 
     Algorithm:
       1. Gate on ``_PRIORITY_OVERRIDE_GATE_RE`` against the raw fact text;
          short-circuit to None when absent.
-      2. Collect ``TASK_REF_RE`` subject ids ('task N' / 'df N' / '#N' /
+      2. Short-circuit to None when ``asserts_override_absence(fact)``.
+      3. Collect ``TASK_REF_RE`` subject ids ('task N' / 'df N' / '#N' /
          'task/N' — the shared task-reference grammar recon_prose_grammar
          owns, so this stays in sync if that grammar changes; the
          slash form was admitted by task 3403). Return the id iff
@@ -144,6 +149,8 @@ def extract_priority_override_task_id(fact: str) -> int | None:
     """
     fact = fact or ''
     if not _PRIORITY_OVERRIDE_GATE_RE.search(fact):
+        return None
+    if asserts_override_absence(fact):
         return None
 
     ids = {int(m.group(1)) for m in TASK_REF_RE.finditer(fact)}
@@ -184,6 +191,30 @@ def is_ttl_override_fact(fact: str) -> bool:
     Pure: no I/O, no side effects.
     """
     return bool(fact) and _TTL_OVERRIDE_FACT_RE.search(fact) is not None
+
+
+# --------------------------------------------------------------------------- #
+# asserts_override_absence — pure classifier
+# --------------------------------------------------------------------------- #
+
+_OVERRIDE_ABSENCE_RE: re.Pattern[str] = re.compile(
+    r'\b(?:cleared|clearing|removed|deleted|expired|consumed|revoked|unpinned|'
+    r'absence|absent|no longer|not (?:in|present|pinned))\b',
+    re.IGNORECASE,
+)
+
+
+def asserts_override_absence(fact: str) -> bool:
+    """Return True iff *fact* reports that an override ended or is absent.
+
+    Such a fact stays true once its task leaves ``scheduler_overrides.db``,
+    so the "task absent => stale" arm would invert on it and retire a correct
+    record. Matching an extra word only ever under-invalidates, which is this
+    module's chosen bias.
+
+    Pure: no I/O, no side effects.
+    """
+    return bool(fact) and _OVERRIDE_ABSENCE_RE.search(fact) is not None
 
 
 # --------------------------------------------------------------------------- #
@@ -427,8 +458,9 @@ async def sweep_stale_priority_override_edges(
 
     Returns:
         dict with int counts: ``scanned`` (edges enumerated after dedup),
-        ``candidate_edges`` (edges that passed the priority-override lexical
-        gate — the pre-selection candidate pool), ``stale_selected`` (that
+        ``candidate_edges`` (edges for which
+        ``extract_priority_override_task_id`` yields a subject — the
+        pre-selection candidate pool), ``stale_selected`` (that
         subset ``select_stale_priority_override_edges`` judged stale),
         ``invalidated`` (successful update_edge calls), ``errors`` (caught
         failures). The scanned -> candidate_edges -> stale_selected ->
@@ -529,7 +561,7 @@ async def sweep_stale_priority_override_edges(
     ]
     # True pre-selection candidate-pool size — set on EVERY exit path (incl.
     # the no-candidates short-circuit and a subsequent read_live failure), so
-    # the stat always describes "priority-override edges seen", never the
+    # the stat always describes "edges with an extractable subject", never the
     # narrower selected-as-stale count (that is `stale_selected`, below).
     stats['candidate_edges'] = len(candidate_edges)
 
