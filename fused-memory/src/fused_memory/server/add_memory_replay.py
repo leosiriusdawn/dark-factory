@@ -1,0 +1,216 @@
+"""Answer an identical add_memory from its first write's outcome, so a retry never writes twice.
+
+A client that times out gets no reply while the server keeps writing, so its retry
+may duplicate a write that already landed. :class:`AddMemoryReplay` keys each call by
+everything that decides what gets stored (:func:`write_key`) and runs each key's write
+at most once per replay window:
+
+* single flight: the write runs in its own task, registered under its key before any
+  await, so a caller that gives up cannot abort it and a same-key call joins it;
+* durable record: a write that reached a store records its ack in the write journal's
+  ``idempotent_ops`` table, so a later identical call is answered from it;
+* response deadline: a write still running at the deadline is answered with
+  ``write_outcome='unresolved'`` while it continues, before the client's own deadline.
+"""
+from __future__ import annotations
+
+import asyncio
+import copy
+import hashlib
+import json
+import logging
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from enum import StrEnum
+from typing import Any
+
+from pydantic import ValidationError
+
+from fused_memory.config.schema import ServerConfig, WriteJournalConfig
+from fused_memory.models.memory import AddMemoryResponse
+from fused_memory.services.write_journal import WriteJournal
+
+logger = logging.getLogger(__name__)
+
+WRITE_OUTCOME_KEY = 'write_outcome'
+WRITE_KEY_KEY = 'write_key'
+REPLAY_SOURCE_KEY = 'replay_source'
+JOURNAL_OPERATION = 'add_memory'
+
+_CAUSATION_ID_KEY = '_causation_id'
+
+AddMemoryWrite = Callable[[], Awaitable[dict[str, Any]]]
+
+
+class WriteOutcome(StrEnum):
+    """How a non-fresh add_memory ack relates to the write it reports."""
+
+    UNRESOLVED = 'unresolved'
+    REPLAYED = 'replayed'
+
+
+class ReplaySource(StrEnum):
+    """Where a replayed ack came from."""
+
+    IN_FLIGHT = 'in_flight'
+    RECORDED = 'recorded'
+
+
+def write_key(
+    *,
+    project_id: str,
+    agent_id: str | None,
+    category: str | None,
+    dual_write: bool,
+    content: str,
+    metadata: dict[str, Any] | None,
+    entities: Any,
+) -> str:
+    """The sha256 identity of an add_memory call: every argument that changes what is stored.
+
+    ``_causation_id`` is popped before storage and some callers mint one per call, so it
+    is left out. session_id is not an input: a client reconnecting after a timeout gets
+    a new one, and that is the very retry this key recognises.
+    """
+    stored_metadata = (
+        None if metadata is None
+        else {k: v for k, v in metadata.items() if k != _CAUSATION_ID_KEY}
+    )
+    canonical = json.dumps(
+        {
+            'project_id': project_id,
+            'agent_id': agent_id,
+            'category': category,
+            'dual_write': dual_write,
+            'content': content,
+            'metadata': stored_metadata,
+            'entities': entities,
+        },
+        sort_keys=True,
+        default=str,
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+@dataclass(frozen=True)
+class _FlightOutcome:
+    ack: dict[str, Any]
+    recorded: bool
+
+
+class AddMemoryReplay:
+    """Runs each add_memory write key at most once per window and reports a slow write's fate."""
+
+    def __init__(
+        self,
+        journal: WriteJournal | None,
+        *,
+        window: timedelta,
+        deadline_seconds: float,
+        clock: Callable[[], datetime] = _now,
+    ) -> None:
+        self._journal = journal
+        self._window = window
+        self._deadline_seconds = deadline_seconds
+        self._clock = clock
+        self._in_flight: dict[str, asyncio.Task[_FlightOutcome]] = {}
+
+    @classmethod
+    def from_config(
+        cls,
+        write_journal: WriteJournalConfig,
+        server: ServerConfig,
+        *,
+        journal: WriteJournal | None,
+        clock: Callable[[], datetime] = _now,
+    ) -> AddMemoryReplay:
+        return cls(
+            journal,
+            window=timedelta(seconds=write_journal.add_memory_replay_window_seconds),
+            deadline_seconds=server.add_memory_response_deadline_seconds,
+            clock=clock,
+        )
+
+    async def run(self, key: str, write: AddMemoryWrite) -> dict[str, Any]:
+        """Run ``write`` under ``key`` unless an identical write is in flight or recorded.
+
+        The caller that starts a fresh write gets its ack unchanged; any other caller
+        gets a copy marked replayed. A write that raises re-raises here.
+        """
+        flight = self._in_flight.get(key)
+        joined = flight is not None
+        if flight is None:
+            flight = asyncio.create_task(self._fly(key, write))
+            self._in_flight[key] = flight
+            flight.add_done_callback(lambda done: self._land(key, done))
+        done, _ = await asyncio.wait({flight}, timeout=self._deadline_seconds)
+        if not done:
+            return self._unresolved_ack(key)
+        outcome = flight.result()
+        if outcome.recorded:
+            return _replayed(outcome.ack, key, ReplaySource.RECORDED)
+        if joined:
+            return _replayed(outcome.ack, key, ReplaySource.IN_FLIGHT)
+        return outcome.ack
+
+    async def _fly(self, key: str, write: AddMemoryWrite) -> _FlightOutcome:
+        op_id = f'{JOURNAL_OPERATION}:{key}'
+        if self._journal is not None:
+            recorded = await self._journal.get_idempotent_result(
+                op_id, recorded_since=self._clock() - self._window,
+            )
+            if recorded is not None:
+                return _FlightOutcome(ack=recorded, recorded=True)
+        ack = await write()
+        if self._journal is not None and _reached_a_store(ack):
+            await self._journal.record_idempotent_result(op_id, JOURNAL_OPERATION, ack)
+        return _FlightOutcome(ack=ack, recorded=False)
+
+    def _land(self, key: str, flight: asyncio.Task[_FlightOutcome]) -> None:
+        if self._in_flight.get(key) is flight:
+            del self._in_flight[key]
+        if flight.cancelled():
+            return
+        error = flight.exception()
+        if error is not None:
+            logger.warning(
+                'add_memory write %s failed; an identical retry writes afresh',
+                key,
+                exc_info=error,
+            )
+
+    def _unresolved_ack(self, key: str) -> dict[str, Any]:
+        ack = AddMemoryResponse(
+            message=(
+                f'add_memory did not finish within {self._deadline_seconds:g}s; '
+                'the write is still running and may land'
+            ),
+        ).model_dump()
+        ack[WRITE_OUTCOME_KEY] = WriteOutcome.UNRESOLVED
+        ack[WRITE_KEY_KEY] = key
+        ack['hint'] = (
+            'Re-issue the IDENTICAL call (same project_id, agent_id, category, '
+            'dual_write, content, metadata and entities) to get this write\'s outcome; '
+            'it will not write twice.'
+        )
+        return ack
+
+
+def _reached_a_store(ack: dict[str, Any]) -> bool:
+    try:
+        return AddMemoryResponse.model_validate(ack).reached_a_store
+    except ValidationError:
+        return False
+
+
+def _replayed(ack: dict[str, Any], key: str, source: ReplaySource) -> dict[str, Any]:
+    replay = copy.deepcopy(ack)
+    replay[WRITE_OUTCOME_KEY] = WriteOutcome.REPLAYED
+    replay[WRITE_KEY_KEY] = key
+    replay[REPLAY_SOURCE_KEY] = source
+    return replay
