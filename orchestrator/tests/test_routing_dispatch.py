@@ -34,7 +34,11 @@ from orchestrator.agents.roles import STEWARD
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.routing import PlanShape, RoleDefaults, RouteInputs, RoutingDecision
-from orchestrator.routing_dispatch import resolve_and_record_route, route_inputs_for
+from orchestrator.routing_dispatch import (
+    ceiling_spend_by_model,
+    resolve_and_record_route,
+    route_inputs_for,
+)
 from orchestrator.workflow_types import WorkflowState
 
 _HELPER = 'orchestrator.routing_dispatch'
@@ -508,26 +512,11 @@ class TestCeilingSpendQuery:
         # The gathered spend flows into RouteInputs.spend_by_model.
         assert mock_resolve.call_args.args[0].spend_by_model == {'opus': 0.0}
 
-    async def test_no_cost_store_fires_zero_queries(self) -> None:
+    async def test_no_cost_store_leaves_every_ceiling_unevaluated(self) -> None:
         cfg = _mk_cfg(ceilings={'opus': 50.0})
-        fake = _fake_decision()
-        with patch(f'{_HELPER}.resolve_route', return_value=fake) as mock_resolve:
-            await resolve_and_record_route(
-                role_name='steward',
-                system_prompt=_SYSTEM_PROMPT,
-                role_defaults=_STEWARD_DEFAULTS,
-                config=cfg,
-                task_id='2537',
-                task_metadata={},
-                cost_store=None,
-            )
-        # With no store wired every ceiling'd model is unevaluated, not $0.
-        assert mock_resolve.call_args.args[0].spend_by_model == {'opus': None}
+        assert await ceiling_spend_by_model(cfg, None) == {'opus': None}
 
-    async def test_a_failed_spend_read_is_handed_on_as_unevaluated(self) -> None:
-        cfg = _mk_cfg(ceilings={'opus': 50.0, 'sonnet': 50.0})
-        fake = _fake_decision()
-
+    async def test_a_failed_spend_read_is_unevaluated(self) -> None:
         async def _spend(model: str, *_args) -> float:
             if model == 'sonnet':
                 raise RuntimeError('cost store down')
@@ -535,17 +524,8 @@ class TestCeilingSpendQuery:
 
         cost_store = MagicMock()
         cost_store.model_cost_in_window = AsyncMock(side_effect=_spend)
-        with patch(f'{_HELPER}.resolve_route', return_value=fake) as mock_resolve:
-            await resolve_and_record_route(
-                role_name='steward',
-                system_prompt=_SYSTEM_PROMPT,
-                role_defaults=_STEWARD_DEFAULTS,
-                config=cfg,
-                task_id='2537',
-                task_metadata={},
-                cost_store=cost_store,
-            )
-        assert mock_resolve.call_args.args[0].spend_by_model == {'opus': 3.0, 'sonnet': None}
+        cfg = _mk_cfg(ceilings={'opus': 50.0, 'sonnet': 50.0})
+        assert await ceiling_spend_by_model(cfg, cost_store) == {'opus': 3.0, 'sonnet': None}
 
     async def test_an_unreadable_ceiling_refuses_the_model_on_the_event(self) -> None:
         cfg = _mk_cfg(ceilings={'sonnet': 50.0})
