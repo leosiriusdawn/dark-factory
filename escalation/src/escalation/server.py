@@ -5477,22 +5477,20 @@ def create_server(
         return worker.snapshot()
 
     @mcp.tool()
-    async def resume_scheduler(reason: str) -> dict[str, Any]:
-        """Resume a paused orchestrator scheduler in-process (no restart).
+    async def resume_scheduler(reason: str, pause_class: str = 'operator') -> dict[str, Any]:
+        """Release ONE pause class's hold on the orchestrator scheduler in-process.
 
-        The scheduler park-stops (or cost-ceiling / EWA-trips) by setting an
-        in-memory pause that ALSO persists to runs.db, so the pause survives
-        restarts.  This clears both: dispatch resumes on the next idle tick
-        (~15s), no restart needed.
+        Each hold persists to runs.db and survives restarts; this clears
+        *pause_class*'s hold in memory and on disk.  Dispatch resumes (on the
+        next idle tick, ~15s, no restart) only when no hold of any class
+        remains.  The default is the operator class that halt_scheduler sets;
+        name an automatic hold by its class (cost_ceiling, no_landings,
+        watcher_guard).  Resolving the scheduler-pause L1 releases the automatic
+        holds but never an operator hold.  ``reason`` is required for audit.
 
-        Normally you resolve the scheduler-pause L1 instead — that now
-        auto-resumes the scheduler.  Use this tool for the orphan case: the
-        pause has no open escalation (it was dismissed, or filing failed), or
-        you need to force a resume directly.  Idempotent; ``reason`` is
-        required for audit.
-
-        Returns ``{resumed, was_paused, prior_reason, reason}`` (or an
-        ``error`` when the server is running standalone with no harness wired).
+        Returns ``{resumed, cleared, was_paused, pause_class, prior_reason,
+        active_holds, reason}``, or an ``error`` (unknown class, or the server
+        running standalone with no harness wired).
         """
         if harness is None:
             return {
@@ -5501,7 +5499,9 @@ def create_server(
             }
         if not reason or not reason.strip():
             return {'resumed': False, 'error': 'reason is required for audit'}
-        return await harness.force_resume_scheduler(reason.strip())
+        return await harness.force_resume_scheduler(
+            reason.strip(), pause_class=pause_class.strip(),
+        )
 
     @mcp.tool()
     async def halt_scheduler(reason: str) -> dict[str, Any]:
