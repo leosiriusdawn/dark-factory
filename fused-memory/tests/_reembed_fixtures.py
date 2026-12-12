@@ -431,11 +431,11 @@ class BackupScene:
 def _curator_points(task_ids: Iterable[str], *, width: int) -> tuple[SeededPoint, ...]:
     points = []
     for offset, task_id in enumerate(task_ids):
+        vector = [0.2 * (offset + 1)] * width
         point = TaskCurator._corpus_point(
-            SCENE_PROJECT, task_id, title=f'task {task_id}', description='', files=None, priority=None,
-            vector=[0.2 * (offset + 1)] * width,
+            SCENE_PROJECT, task_id, title=f'task {task_id}', description='', files=None, priority=None, vector=vector,
         )
-        points.append(SeededPoint(str(point.id), tuple(point.vector), dict(point.payload or {})))
+        points.append(SeededPoint(str(point.id), tuple(vector), dict(point.payload or {})))
     return tuple(points)
 
 

@@ -42,6 +42,9 @@ class GraphVectorProperty:
     def vector_read(self) -> PagedQuery:
         return PagedQuery(self.match, self.row, (f'{self.row}.uuid', self.vector_expr))
 
+    def backup_read(self) -> PagedQuery:
+        return PagedQuery(self.match, self.row, (f'{self.row}.uuid', self.text_expr, self.vector_expr))
+
     @property
     def sample_cypher(self) -> str:
         return f'{self.match} RETURN {self.vector_expr} LIMIT 1'

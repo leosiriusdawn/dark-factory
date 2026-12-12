@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
-from typing import Self
+from typing import Self, overload
 
 from fused_memory.embedder.width import ContainerFamily, require_vector_width
 
@@ -40,7 +40,7 @@ class CacheKey:
 
     @classmethod
     def of(cls, model: str, family: ContainerFamily, derived_text: str) -> CacheKey:
-        return cls(model, family, hashlib.sha256(derived_text.encode('utf-8')).hexdigest())
+        return cls(model, family, text_sha256(derived_text))
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,6 +198,15 @@ def _read_identity(conn: sqlite3.Connection, path: Path) -> CacheIdentity:
     if row is None:
         raise NotACache(path, 'its identity row is missing')
     return CacheIdentity(model=row[0], dims=row[1])
+
+
+@overload
+def text_sha256(derived_text: str) -> str: ...
+@overload
+def text_sha256(derived_text: None) -> None: ...
+def text_sha256(derived_text: str | None) -> str | None:
+    """The one digest of a derived text, keying the cache and recording each backup record's text; None stays None."""
+    return None if derived_text is None else hashlib.sha256(derived_text.encode('utf-8')).hexdigest()
 
 
 def pack_vector(vector: Sequence[float]) -> bytes:
