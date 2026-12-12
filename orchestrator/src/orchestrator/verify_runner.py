@@ -63,7 +63,7 @@ from typing import (
 
 from shared.git_async import run_git
 
-from orchestrator import flake_ledger, verify
+from orchestrator import flake_ledger, verify, verify_outcome_store
 from orchestrator.config import EnvProbeConfig, ModuleConfig, VerifyCacheConfig, VerifyHostPolicy
 from orchestrator.deployed_sha import DeployedSha, resolve_code_checkout
 from orchestrator.drift_conclusion import (
@@ -78,7 +78,7 @@ from orchestrator.drift_conclusion import (
     divergence_escalation,
 )
 from orchestrator.event_store import EventType
-from orchestrator.leg_outcomes import leg_outcomes_from_wire
+from orchestrator.leg_outcomes import leg_outcomes_from_wire, record_remote_leg_outcomes
 from orchestrator.leg_timings import LegCaseTimings, case_timings_from_wire, case_timings_of
 from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts, RunnerReason
 from orchestrator.narrow_gate_plan import NarrowGateDecision
@@ -1563,6 +1563,7 @@ def _no_verdict_record_payload(
         'duration_ms': outcome.duration_ms,
         'failing_test_ids': result.failing_test_ids,
         'skipped_test_ids': result.skipped_test_ids,
+        'run_key': result.run_key,
     }
 
 
@@ -1659,6 +1660,7 @@ class RemoteRunner:
         heartbeat_interval: float | None = None,
         id_factory: Callable[[], str] | None = None,
         watchdog_heartbeat_timeout_secs: float | None = None,
+        outcomes_db: Path | None = None,
     ) -> None:
         if not posixpath.isabs(gate_checkouts_path):
             raise ValueError(
@@ -1669,6 +1671,8 @@ class RemoteRunner:
             check_watchdog_heartbeat_timeout(f'RemoteRunner {name!r}', watchdog_heartbeat_timeout_secs)
         self.name = _undotted(name, 'runner name')
         self._watchdog_heartbeat_timeout_secs = watchdog_heartbeat_timeout_secs
+        # The per-test outcome store this runner's verdicts are recorded into (task 12335).
+        self._outcomes_db = outcomes_db
         self._ssh_host = ssh_host
         self._git_remote = git_remote
         self._cwd = cwd
@@ -2046,6 +2050,8 @@ class RemoteRunner:
         archive_root: Path | None = None,
         event_store: Any = None,
         verify_cache: RemoteCache | None = None,
+        chain_task_ids: tuple[str, ...] | None = None,
+        dispatch_reason: str | None = None,
     ) -> VerifyResult:
         """Run the combined merge-verify bundle on the remote host.
 
@@ -2067,7 +2073,9 @@ class RemoteRunner:
         either colour, also archives its test legs' timings tables as
         ``attempt-1.remote-<name><infix>[.<segment>].timings-<utc_ts>.json``.
         Any archival error is swallowed so the VerifyResult is always returned
-        unchanged (PRD §A Invariant 5).
+        unchanged (PRD §A Invariant 5).  Given both, the verdict's per-test
+        outcomes are recorded too, with *chain_task_ids* and *dispatch_reason*,
+        under the ``run_key`` the result carries (:meth:`_dispatch`).
 
         Raises RunnerUnavailable when the host produced no usable verdict.  A
         ``no_verdict`` first archives, given both *task_id* and *archive_root*,
@@ -2095,6 +2103,9 @@ class RemoteRunner:
         outcome = await self._dispatch(
             merge_sha, 'verify-merge', spec_to_json(spec), request_id=request_id,
             archive=archive, event_store=event_store, task_id=task_id,
+            outcome_run=self._outcome_run(
+                archive, merge_sha, base_sha=None, chain_task_ids=chain_task_ids, dispatch_reason=dispatch_reason,
+            ),
         )
         result = outcome.result
         if archive is not None:
@@ -2118,6 +2129,8 @@ class RemoteRunner:
         archive_root: Path | None,
         event_store: Any = None,
         verify_cache: RemoteCache | None = None,
+        base_sha: str | None = None,
+        dispatch_reason: str | None = None,
     ) -> VerifyResult:
         """Run a task-role verify of ``spec.tip_sha`` on the remote host (PRD §5.2).
 
@@ -2131,6 +2144,8 @@ class RemoteRunner:
         record, not a log.  The result's archive_log_paths name exactly those
         log and summary workstation files and worktree_log_paths is emptied, since
         laptop paths mean nothing here.  *task_id* must equal ``spec.task_id``.
+        With *archive_root*, the verdict's per-test outcomes are recorded too, with
+        *base_sha* and *dispatch_reason*, under the result's ``run_key`` (:meth:`_dispatch`).
 
         Raises RunnerUnavailable when the host produced no usable verdict.  A
         ``no_verdict`` first archives, with *archive_root*, what a red would
@@ -2161,6 +2176,9 @@ class RemoteRunner:
             spec.tip_sha, 'verify-task', task_spec_to_json(spec),
             request_id=request_id, archive=archive,
             event_store=event_store, task_id=task_id,
+            outcome_run=self._outcome_run(
+                archive, spec.tip_sha, base_sha=base_sha, chain_task_ids=None, dispatch_reason=dispatch_reason,
+            ),
         )
         archived: list[Path] = []
         if archive is not None:
@@ -2314,6 +2332,7 @@ class RemoteRunner:
         archive: _RemoteArchiveTarget | None,
         event_store: Any = None,
         task_id: str | None = None,
+        outcome_run: verify_outcome_store.RunIdentity | None = None,
     ) -> _DispatchOutcome:
         """Ensure the gate, mirror the project's tags, push *sha* to ``refs/merge-verify/<request_id>``, run *subcommand* over ssh, parse the verdict.
 
@@ -2333,7 +2352,9 @@ class RemoteRunner:
 
         Every parsed verdict, of any colour, first archives its test legs'
         timings tables to *archive* (when given), before the callers stamp
-        their pass-summary or no-verdict record.
+        their pass-summary or no-verdict record.  It then records its per-test
+        outcomes under *outcome_run* (when given) and is returned carrying that
+        run's key and never its outcomes (:meth:`_recorded`).
 
         Otherwise raises RunnerUnavailable, whose ``kind`` says why, whenever
         the host produced no usable verdict — a parseable no-verdict result
@@ -2355,6 +2376,7 @@ class RemoteRunner:
                 outcome = await self._run_gate_verify(sha, subcommand, spec_json, request_id)
                 if archive is not None:
                     self._archive_case_timings(archive, outcome.result)
+                outcome = await self._recorded(outcome, outcome_run)
                 if verify.is_no_verdict_summary(outcome.result.summary):
                     if self._cancelled_by_this_dispatcher(request_id):
                         raise VerifyCancelledByDispatcher(
@@ -2396,10 +2418,60 @@ class RemoteRunner:
         if ssh_rc != 0:
             raise self._failed_verify_exit(ssh_rc, ssh_stderr, request_id)
         return _DispatchOutcome(
-            result=self._parse_wire_result(ssh_stdout),
+            # Off the event loop: a result carrying leg_outcomes runs to megabytes per leg.
+            result=await asyncio.to_thread(self._parse_wire_result, ssh_stdout),
             ssh_stderr=ssh_stderr,
             duration_ms=duration_ms,
         )
+
+    def _outcome_run(
+        self,
+        archive: _RemoteArchiveTarget | None,
+        sha: str,
+        *,
+        base_sha: str | None,
+        chain_task_ids: tuple[str, ...] | None,
+        dispatch_reason: str | None,
+    ) -> verify_outcome_store.RunIdentity | None:
+        """The run a verdict of *sha* records under; None, recording nothing, without an archive or a store.
+
+        A local verify likewise records iff it archives (verify.run_scoped_verification).
+        """
+        if archive is None or self._outcomes_db is None:
+            return None
+        try:
+            return verify_outcome_store.RunIdentity(
+                run_key=verify_outcome_store.new_run_key(),
+                stage=verify_outcome_store.Stage(archive.role),
+                runner=self.name,
+                task_id=archive.task_id,
+                attempt=archive.attempt_id,
+                sha=sha,
+                base_sha=base_sha,
+                chain_task_ids=chain_task_ids,
+                dispatch_reason=dispatch_reason,
+            )
+        except (TypeError, ValueError):  # observability may not fail a verify
+            logger.warning('RemoteRunner %r: a verdict of %s records nothing', self.name, sha, exc_info=True)
+            return None
+
+    async def _recorded(
+        self, outcome: _DispatchOutcome, run: verify_outcome_store.RunIdentity | None,
+    ) -> _DispatchOutcome:
+        """*outcome* once its per-test outcomes are recorded under *run*: carrying the run's key, never the outcomes.
+
+        The outcomes run to megabytes per leg, so no dispatcher-side consumer of
+        the result (drift_state, events, a workflow) ever holds them.
+        """
+        if run is not None and self._outcomes_db is not None:
+            await asyncio.to_thread(
+                record_remote_leg_outcomes, self._outcomes_db, run, outcome.result.leg_outcomes,
+                recorded_at=datetime.now(UTC),
+            )
+        stamped = dataclasses.replace(
+            outcome.result, run_key=None if run is None else run.run_key, leg_outcomes=None,
+        )
+        return dataclasses.replace(outcome, result=stamped)
 
     def _cancelled_by_this_dispatcher(self, request_id: str) -> bool:
         """Whether :meth:`cancel_verify` signalled *request_id*, so its verify dies by this dispatcher's hand."""
