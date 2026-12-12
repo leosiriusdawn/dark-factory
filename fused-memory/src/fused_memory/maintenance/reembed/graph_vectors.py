@@ -30,7 +30,9 @@ class GraphVectorProperty:
 
     ``match`` must yield one row per binding of ``row`` (see ``PagedQuery``). ``write`` takes
     ``$rows`` of ``{uuid, v}`` and returns how many records it matched; it is a literal so
-    tests/test_vector_write_chokepoints.py sees it as a vector write site.
+    tests/test_vector_write_chokepoints.py sees it as a vector write site. It finds each row through
+    the uuid range index every live graph carries; on a graph without one, every row scans its
+    whole population.
     """
 
     name: str
