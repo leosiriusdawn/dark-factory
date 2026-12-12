@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import time
+import uuid
 from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -45,7 +46,7 @@ from shared.cli_invoke import (
     invoke_with_cap_retry,
     transcript_exists,
 )
-from shared.config_dir import CONFIG_DIR_PREFIX
+from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
 from shared.cost_store import CostStore
 from shared.eval_lane import eval_lane_provenance
 from shared.loop_stall import LoopStallMonitor
@@ -15904,7 +15905,9 @@ class Harness:
         own rotation instructions is force-killed (classified as unclean, feeds
         the crashloop guard).  An exhausted cap-retry bound raises
         AllAccountsCappedException, which the supervisor treats as an unclean
-        exit.
+        exit.  The rotation's session lives in a durable config dir under the
+        orchestrator data dir, so its transcript stays addressable by the
+        cost row's session_id.
         """
 
         cfg = self.config
@@ -16041,6 +16044,12 @@ class Harness:
             # --strict-mcp-config scopes the invocation to only `mcp_config`'s
             # servers, which are complete for this read-only RCA/triage job.
             strict_mcp_config=True,
+            # Same config_dir + session_id pairing as dry_run_unblock.py: run_cli_subprocess
+            # reads the transcript (model_id, turns, background-wait, startup wedge) only when both are set.
+            config_dir=TaskConfigDir(
+                'escalation-watcher-auto', base_dir=orchestrator_data_dir(cfg.project_root),
+            ),
+            session_id=str(uuid.uuid4()),
         )
 
     def _watcher_has_actionable_l1(
