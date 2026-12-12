@@ -37,7 +37,7 @@ from shared.secret_env import (
     is_secret_env_name,
 )
 from shared.spawn_temp_files import MCP_CONFIG_TEMP_NAME, SYSPROMPT_TEMP_NAME
-from shared.sysprompt_digest import SYSPROMPT_ENCODING
+from shared.sysprompt_digest import SYSPROMPT_ENCODING, sysprompt_sha
 from shared.transcript_fields import (
     SYNTHETIC_MODEL_SENTINEL,
     is_list,
@@ -584,6 +584,21 @@ class AgentResult:
     """True when a prior total was supplied for this resume and the delta over
     it was rejected as implausible, so ``cost_usd`` fell back."""
     bridge_settings: BridgeSettings | None = None
+    resumed: bool = False
+    """True when the returned attempt was dispatched with ``--resume``.
+    ``invoke_with_cap_retry`` stamps it at its single exit and is its only
+    writer; ``parse_claude_output``'s own ``resumed`` kwarg is an input to cost
+    derivation and does not set it."""
+    sysprompt_sha: str | None = None
+    """``shared.sysprompt_digest.sysprompt_sha`` of the system prompt the
+    returned attempt was dispatched with; None when it carried none.  Stamped
+    only by ``invoke_with_cap_retry``, at its single exit."""
+    cap_hit_resume_session_ids: tuple[str, ...] = ()
+    """One entry per DISPATCHED ``--resume`` that ``invoke_with_cap_retry``
+    itself armed after a cap hit, oldest first; a re-armed resume the loop
+    never dispatched is absent.  ``shared`` has no event store, so this is the
+    carrier the orchestrator reads to emit ``cap_hit_resume``.  Stamped only
+    by ``invoke_with_cap_retry``, at its single exit."""
 
 
 # The ``AgentResult.subtype`` the Claude CLI stamps when its own
@@ -2506,6 +2521,8 @@ class _DispatchedAttempt:
     budget_usd: float | None
     max_turns: int | None
     account_capped: bool = False
+    resumed: bool = False
+    sysprompt_sha: str | None = None
 
 
 async def _save_attempt_row(
@@ -2549,6 +2566,9 @@ async def _save_attempt_row(
             model_id=result.model_id,
             started_at=attempt.started_at,
             completed_at=attempt.completed_at,
+            resumed=attempt.resumed,
+            session_id=result.session_id or None,
+            sysprompt_sha=attempt.sysprompt_sha,
         )
     except Exception:
         logger.warning('Failed to save invocation cost', exc_info=True)
@@ -2867,6 +2887,12 @@ async def invoke_with_cap_retry(
     # pre-allocated session_id, so the lost id is unrecoverable from the
     # returned result.
     resume_fallback_session_ids: list[str] = []
+    # The session the cap branch last re-armed a resume of, until that resume
+    # is dispatched; and the dispatched ones, in order.  Same lifetime and
+    # reasoning as the fallback ids above.  Appended at dispatch, not at
+    # re-arm, so a re-arm the prompt builder aborts is never recorded.
+    cap_rearmed_session_id: str | None = None
+    cap_hit_resume_session_ids: list[str] = []
     # Re-dispatches consult the caller's builder; the first dispatch does not.
     dispatches = 0
     retry_aborted = False
@@ -2885,6 +2911,11 @@ async def invoke_with_cap_retry(
             account_name=account_name,
             budget_usd=invoke_kwargs.get('max_budget_usd'),
             max_turns=invoke_kwargs.get('max_turns'),
+            resumed=bool(invoke_kwargs.get('resume_session_id')),
+            sysprompt_sha=(
+                sysprompt_sha(sp) if isinstance(sp := invoke_kwargs.get('system_prompt'), str)
+                else None
+            ),
         )
 
     async def _write_owed_row() -> None:
@@ -3061,6 +3092,13 @@ async def invoke_with_cap_retry(
                     )
                     dispatches += 1
                     attempt = _record_dispatch(started_at)
+                    if (
+                        attempt.resumed
+                        and cap_rearmed_session_id is not None
+                        and invoke_kwargs.get('resume_session_id') == cap_rearmed_session_id
+                    ):
+                        cap_hit_resume_session_ids.append(cap_rearmed_session_id)
+                        cap_rearmed_session_id = None
 
                     # Lazy (function-local) import: invocation_outcome.py imports
                     # shared.cli_invoke at module top (for is_zero_output_timeout),
@@ -3431,6 +3469,7 @@ async def invoke_with_cap_retry(
                             else:
                                 invoke_kwargs['resume_prior_total_cost_usd'] = prior
                             invoke_kwargs['resume_session_id'] = result.session_id
+                            cap_rearmed_session_id = result.session_id
                             invoke_kwargs['prompt'] = CAP_HIT_RESUME_PROMPT
                             # Distinguish a VERIFIED resume from an unverified one:
                             # with no config_dir the transcript was never checked,
@@ -3680,6 +3719,9 @@ async def invoke_with_cap_retry(
     result.account_name = account_name
     result.resume_fallbacks = resume_fallbacks
     result.resume_fallback_session_ids = tuple(resume_fallback_session_ids)
+    result.resumed = attempt.resumed
+    result.sysprompt_sha = attempt.sysprompt_sha
+    result.cap_hit_resume_session_ids = tuple(cap_hit_resume_session_ids)
     return result
 
 
