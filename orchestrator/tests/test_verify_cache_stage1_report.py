@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import fcntl
+import json
+import subprocess
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 from _fake_task_server import FakeTaskServer
@@ -14,14 +18,27 @@ from _stage1_report_fixtures import (
     STARTED,
     Flags,
     PassSpec,
+    child,
+    observed_load,
     observed_pass,
     observed_test,
     path_access,
 )
 from df_access_classes import Row
-from df_observation_file import FunctionId
+from df_observation_file import ChildTrace, FunctionId, PackageOwner, Record
+from shared.finding_area import load_area_map
 from shared.project_layout import main_checkout_of
+from shared.testing_sockets import refused_port
 
+from orchestrator.verify_cache.defect_filing import (
+    CodeSite,
+    DefectRow,
+    DefectTable,
+    Instrument,
+    row_key,
+    run_record_path,
+)
+from orchestrator.verify_cache.keys import RecordedInputs, UnitKey
 from orchestrator.verify_cache.observation_store import (
     ObservationStore,
     PassRun,
@@ -29,12 +46,18 @@ from orchestrator.verify_cache.observation_store import (
     observation_dir,
     store_of,
 )
+from orchestrator.verify_cache.observed_pass import NO_LONGER_OBSERVED_AFTER
+from orchestrator.verify_cache.registry import Registry, TestRecording, registry_db_path
+from orchestrator.verify_cache.stage1.home_switch import HOME_SWITCH_GUARD
 from orchestrator.verify_cache.stage1_report import (
     EXIT_COULD_NOT_READ,
+    FILING_CAP,
     NO_PRODUCER_TEXT,
     ReportInputs,
+    report_record_path,
     run_report,
 )
+from orchestrator.verify_evidence import UnitTier
 
 pytestmark = pytest.mark.medium
 
@@ -216,3 +239,256 @@ class TestRows:
         assert lines.index(listed[0]) > table_3
         assert any(MODULE in line and 'tests/test_x.py:test_t' in line and 'test_t2' not in line for line in listed[1:])
 
+
+
+# --- filing, holds, the run record and row 48 ---------------------------------------------------
+
+
+def _git(repo: Path, *args: str) -> str:
+    done = subprocess.run(
+        ['git', '-c', 'user.email=t@t', '-c', 'user.name=t', *args],
+        cwd=repo, check=True, capture_output=True, text=True,
+    )
+    return done.stdout.strip()
+
+
+def _heads(layout: Layout) -> tuple[str, str]:
+    """The lane's head without the home switch's guard, then a commit adding it."""
+    without = _git(layout.lane, 'rev-parse', 'HEAD')
+    guard = layout.lane / HOME_SWITCH_GUARD
+    guard.parent.mkdir(parents=True)
+    guard.write_text('def test_masked():\n    pass\n')
+    _git(layout.lane, 'add', HOME_SWITCH_GUARD)
+    _git(layout.lane, 'commit', '-m', 'the home switch')
+    return without, _git(layout.lane, 'rev-parse', 'HEAD')
+
+
+def _site_key(anchor: str, table: DefectTable, layout: Layout) -> str:
+    row = DefectRow(site=CodeSite(anchor), table=table, tests=('t',), seconds=0.0, statement='s')
+    return row_key(row, load_area_map(layout.lane))
+
+
+def _read_at(path: str, site: FunctionId, seconds: float, test: str = T) -> Record:
+    return observed_test(test, seconds=seconds, accesses=(path_access(path, Row.UNLISTED_OUTSIDE_PATH, site),))
+
+
+def _write_test_file(layout: Layout) -> None:
+    test_file = layout.lane / MODULE / 'tests' / 'test_x.py'
+    test_file.parent.mkdir(parents=True, exist_ok=True)
+    test_file.write_text('')
+
+
+def _last_run(layout: Layout) -> dict[str, Any]:
+    return json.loads(report_record_path(layout.checkout).read_text())
+
+
+THING_ANCHOR = 'orchestrator/src/orchestrator/x.py::Thing.read'
+OTHER_ANCHOR = 'orchestrator/src/orchestrator/y.py::Other.read'
+FLAGGED_ANCHOR = 'orchestrator/tests/test_x.py::test_t2'
+
+
+@pytest.mark.asyncio
+class TestFiling:
+    async def test_table_1_rows_and_fileable_table_3_rows_are_submitted_and_table_2_files_nothing(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _write_test_file(layout)
+        flags = Flags(failed_only_observed=frozenset({TestRef(MODULE, T2)}))
+        records = (
+            _read_at('/srv/large', THING_READ, 9.0),
+            _read_at('/srv/small', OTHER_READ, 1.0, T2),
+            observed_test('tests/test_x.py::test_gap', children=(child(OTHER_READ, trace=ChildTrace.NOT_FINAL),)),
+        )
+        for day in range(NO_LONGER_OBSERVED_AFTER):
+            spec = PassSpec(started_at=STARTED + timedelta(hours=day), observations={MODULE: records}, flags=flags)
+            observed_pass(layout.store, spec)
+        status, _ = await _report(layout, server_url, capsys)
+        assert status == 0
+        submitted = fake.submitted_keys()
+        assert set(submitted) == {
+            _site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),
+            _site_key(OTHER_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),
+            _site_key(FLAGGED_ANCHOR, DefectTable.FAILS_ONLY_UNDER_OBSERVATION, layout),
+        }
+        assert submitted[0] == _site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout)
+
+    async def test_a_table_3_row_not_yet_three_passes_running_is_held(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _write_test_file(layout)
+        flags = Flags(failed_only_observed=frozenset({TestRef(MODULE, T2)}))
+        observed_pass(layout.store, PassSpec(observations={MODULE: (observed_test(T2),)}, flags=flags))
+        await _report(layout, server_url, capsys)
+        assert fake.submitted_keys() == ()
+        assert _last_run(layout)['filing']['counts']['held'] == 1
+
+    async def test_a_home_only_row_waits_for_a_pass_taken_with_the_home_switch_in(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        without, _ = _heads(layout)
+        records = (_read_at(f'{layout.home}/.netrc', THING_READ, 2.0), _read_at('/srv/data', OTHER_READ, 1.0))
+        observed_pass(layout.store, PassSpec(head=without, observations={MODULE: records}))
+        status, lines = await _report(layout, server_url, capsys)
+        assert status == 0
+        assert fake.submitted_keys() == (_site_key(OTHER_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),)
+        assert any(HOME_SWITCH_GUARD in line and 'x.py:Thing.read' in line for line in lines)
+
+    async def test_a_home_only_row_is_filed_once_the_pass_holds_the_home_switch(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _, with_guard = _heads(layout)
+        records = (_read_at(f'{layout.home}/.netrc', THING_READ, 2.0),)
+        observed_pass(layout.store, PassSpec(head=with_guard, observations={MODULE: records}))
+        await _report(layout, server_url, capsys)
+        assert fake.submitted_keys() == (_site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),)
+
+    async def test_rows_seen_only_in_an_older_pass_are_never_submitted(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        without, with_guard = _heads(layout)
+        old = (_read_at(f'{layout.home}/.netrc', OTHER_READ, 2.0),)
+        observed_pass(layout.store, PassSpec(head=without, observations={MODULE: old}))
+        new = (_read_at('/srv/data', THING_READ, 1.0),)
+        observed_pass(layout.store, PassSpec(started_at=STARTED + timedelta(hours=1), head=with_guard, observations={MODULE: new}))
+        await _report(layout, server_url, capsys)
+        assert fake.submitted_keys() == (_site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),)
+
+    async def test_an_unreadable_head_holds_the_home_row_with_why_and_exits_0(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        records = (_read_at(f'{layout.home}/.netrc', THING_READ, 2.0),)
+        observed_pass(layout.store, PassSpec(head='f' * 40, observations={MODULE: records}))
+        status, lines = await _report(layout, server_url, capsys)
+        assert status == 0
+        assert fake.submitted_keys() == ()
+        assert any('could not read' in line and 'x.py:Thing.read' in line for line in lines)
+
+    async def test_a_library_package_row_is_printed_and_not_submitted(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        owner = PackageOwner('yaml')
+        records = (
+            observed_test(T),
+            observed_load(owner, T, accesses=(path_access('/srv/yaml.conf', Row.UNLISTED_OUTSIDE_PATH, owner),)),
+        )
+        observed_pass(layout.store, PassSpec(observations={MODULE: records}))
+        _, lines = await _report(layout, server_url, capsys)
+        assert fake.submitted_keys() == ()
+        assert any('library package yaml' in line for line in lines)
+
+    async def test_at_most_ten_are_submitted_and_a_second_run_in_the_window_submits_none(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        records = tuple(
+            _read_at(f'/srv/data/{index}', FunctionId(f'orchestrator/src/orchestrator/m{index:02d}.py', 'f', 1), 1.0 + index,
+                     f'tests/test_x.py::test_{index}')
+            for index in range(12)
+        )
+        observed_pass(layout.store, PassSpec(observations={MODULE: records}))
+        await _report(layout, server_url, capsys)
+        assert len(fake.submitted_keys()) == FILING_CAP == 10
+        _, lines = await _report(layout, server_url, capsys, now=NOW + timedelta(hours=1))
+        assert len(fake.submitted_keys()) == FILING_CAP
+        assert any('not yet filed' in line for line in lines)
+
+    async def test_a_filing_in_progress_is_printed_and_recorded_with_exit_0(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        record = run_record_path(layout.checkout, Instrument.REPORT)
+        lock = record.with_name(f'{record.name}.lock')
+        lock.parent.mkdir(parents=True)
+        with lock.open('ab') as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            status, lines = await _report(layout, server_url, capsys)
+        assert status == 0
+        assert any('in progress' in line for line in lines)
+        filing = _last_run(layout)['filing']
+        assert filing['attempted'] is False
+        assert 'in progress' in filing['why_not']
+
+    async def test_an_unreachable_server_is_printed_and_recorded_with_exit_0(
+        self, layout: Layout, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        with refused_port() as port:
+            status, lines = await _report(layout, f'http://127.0.0.1:{port}', capsys)
+        assert status == 0
+        assert any('did not answer' in line for line in lines)
+        filing = _last_run(layout)['filing']
+        assert filing['attempted'] is True
+        assert filing['server_answered'] is False
+        assert filing['lookup_failure']
+
+
+@pytest.mark.asyncio
+class TestRunRecord:
+    async def test_the_run_record_holds_what_was_read_each_section_and_the_filing(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        unusable = observed_pass(
+            layout.store,
+            PassSpec(started_at=STARTED + timedelta(hours=1), observations={MODULE: ()}, incomplete=frozenset({MODULE})),
+        )
+        usable = observed_pass(layout.store, PassSpec(observations={MODULE: (_read_at('/srv/data', THING_READ, 2.0),)}))
+        await _report(layout, server_url, capsys)
+        record = _last_run(layout)
+        assert record['format'] == 1
+        assert record['at'] == NOW.isoformat()
+        assert record['run_id']
+        passes = record['read']['passes']
+        assert [entry['directory'] for entry in passes] == [str(usable), str(unusable)]
+        assert [entry['usable'] for entry in passes] == [True, False]
+        assert passes[0]['head'] == 'a' * 40
+        assert passes[0]['started_at'] == STARTED.isoformat()
+        assert record['read']['tables_pass'] == str(usable)
+        table_1 = record['sections']['table_1']
+        assert table_1 == {'state': 'measured', 'rows': 1, 'tests': 1, 'seconds': 2.0}
+        assert record['sections']['table_4']['state'] == NO_PRODUCER_TEXT
+        filing = record['filing']
+        assert filing['attempted'] is True
+        assert filing['server_answered'] is True
+        assert filing['lookup_failure'] is None
+        assert filing['submitted'] == 1
+        assert filing['counts']['filed'] + filing['counts']['awaiting ticket'] == 1
+        f1_record = Path(record['filing_run_record'])
+        assert f1_record == run_record_path(layout.checkout, Instrument.REPORT)
+        assert json.loads(f1_record.read_text())['last_filing_at'] is not None
+
+
+def _data_files(checkout: Path) -> dict[Path, tuple[int, int]]:
+    return {path: (path.stat().st_mtime_ns, path.stat().st_size) for path in (checkout / 'data').rglob('*') if path.is_file()}
+
+
+@pytest.mark.asyncio
+async def test_row_48_the_report_changes_no_registry_entry_and_writes_only_its_run_records(
+    layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+) -> None:
+    store_registry = Registry(registry_db_path(layout.checkout))
+    key = UnitKey.of('module:alpha:test', UnitTier.MODULE, 'spec-1', (('spec', 'spec-1'), ('tree:alpha', 'a' * 40)))
+    await store_registry.record_green(key, evidence_event_id=7, run_id='r0', sha='s0')
+    recording = TestRecording(
+        module='alpha',
+        nodeid='alpha/tests/test_alpha.py::test_a',
+        inputs=RecordedInputs(
+            test_file=('alpha/tests/test_alpha.py', 'f' * 40), conftest_chain=(), reads=('alpha/src/a.py',), import_time=(),
+        ),
+        interpreter='/usr/bin/python3.13',
+        uv_lock_blob='l' * 40,
+        sha='s' * 40,
+        recorded_at=STARTED,
+    )
+    await store_registry.replace_module_recordings('alpha', [recording])
+    observed_pass(layout.store, PassSpec(observations={MODULE: (_read_at('/srv/data', THING_READ, 2.0),)}))
+    summary_before = await store_registry.summary()
+    recordings_before = await store_registry.test_recordings('alpha')
+    files_before = _data_files(layout.checkout)
+
+    await _report(layout, server_url, capsys)
+
+    assert await store_registry.summary() == summary_before
+    assert await store_registry.test_recordings('alpha') == recordings_before
+    f1_record = run_record_path(layout.checkout, Instrument.REPORT)
+    allowed = {report_record_path(layout.checkout), f1_record, f1_record.with_name(f'{f1_record.name}.lock')}
+    files_after = _data_files(layout.checkout)
+    changed = {path for path in files_before.keys() | files_after.keys() if files_before.get(path) != files_after.get(path)}
+    assert changed <= allowed
+    assert report_record_path(layout.checkout) in changed
