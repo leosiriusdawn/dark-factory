@@ -12,7 +12,11 @@ from pathlib import Path
 import pytest
 from shared.project_layout import verify_outcomes_db
 
-from orchestrator.leg_outcomes import LegOutcomes, leg_outcomes_from_wire, record_remote_leg_outcomes
+from orchestrator.leg_outcomes import (
+    LegOutcomes,
+    leg_outcomes_from_wire,
+    record_remote_leg_outcomes,
+)
 from orchestrator.verify_outcome_store import (
     NodeExecution,
     NodeTotals,
