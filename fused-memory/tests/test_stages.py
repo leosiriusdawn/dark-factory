@@ -5743,12 +5743,16 @@ class TestBriefingKnownGapsRefresh:
         mock_proc = MagicMock()
         mock_proc.communicate = AsyncMock(return_value=(b'', b''))
 
+        def time_out_cancelling_inner(awaitable, timeout):
+            awaitable.close()
+            raise TimeoutError
+
         with patch(
             'asyncio.create_subprocess_exec',
             return_value=mock_proc,
         ), patch(
             'asyncio.wait_for',
-            side_effect=TimeoutError,
+            side_effect=time_out_cancelling_inner,
         ), caplog.at_level(
             logging.WARNING,
             logger=_BRIEFING_LOGGER,
