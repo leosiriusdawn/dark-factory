@@ -16436,13 +16436,13 @@ class TestResolveTerminalTaskIds:
         assert result == []
 
     @pytest.mark.asyncio
-    async def test_non_mapping_statuses_result_is_fail_safe_empty(self):
+    async def test_non_mapping_statuses_result_is_fail_safe_empty(self, caplog):
         """A get_statuses whose return value is not dict-like — e.g. an
         unconfigured AsyncMock, as many pre-existing mock_deps fixtures across
         this file use for taskmaster without stubbing get_statuses — must not
         propagate out of run(). Degrades to [] exactly like an outright raise,
         since this function's contract is to never propagate regardless of
-        the failure's shape."""
+        the failure's shape. The warning names the rejected type."""
         from fused_memory.reconciliation.stages.task_knowledge_sync import (
             _resolve_terminal_task_ids,
         )
@@ -16452,11 +16452,13 @@ class TestResolveTerminalTaskIds:
         # to a plain AsyncMock, not a dict, which is rejected before any method
         # is called on it.
 
-        result = await _resolve_terminal_task_ids(
-            taskmaster, _scope('reify', '/home/leo/src/reify'), 'r1',
-        )
+        with caplog.at_level(logging.WARNING, logger=_TKS_LOGGER):
+            result = await _resolve_terminal_task_ids(
+                taskmaster, _scope('reify', '/home/leo/src/reify'), 'r1',
+            )
 
         assert result == []
+        assert 'get_statuses returned AsyncMock, not dict' in caplog.text
 
 
 class TestGcReconMarkers:
