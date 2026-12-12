@@ -693,6 +693,13 @@ def test_the_observation_subcheck_passes_its_value_as_one_literal_argument():
     assert args[1] == OBSERVE_EXPECTED
 
 
+def test_the_observation_subcheck_expects_the_committed_entry_s_command():
+    lanes = yaml.safe_load(ROOT_CONFIG.read_text())["git"]["offline_lane_commands"]
+    [command] = [lane["command"] for lane in lanes if lane["name"] == "verify-cache-observe"]
+
+    assert command == OBSERVE_COMMAND
+
+
 @pytest.mark.parametrize(
     ("subcheck", "key"),
     [

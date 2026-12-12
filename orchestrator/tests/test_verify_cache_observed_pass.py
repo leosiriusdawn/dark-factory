@@ -16,15 +16,16 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import click
 import df_verify_cache_plugin as plugin
 import pytest
 import yaml
-from _dark_factory_config import load_dark_factory_config
+from _dark_factory_config import DARK_FACTORY_CONFIG, load_dark_factory_config
 from _git_checkouts import main_checkout_with_lane
 from click.testing import CliRunner
 
-from orchestrator.cli import main
-from orchestrator.config import ModuleConfig, OrchestratorConfig, load_config
+from orchestrator.cli import main, verify_cache_observe_run_cmd
+from orchestrator.config import LaneCommand, ModuleConfig, OrchestratorConfig, load_config
 from orchestrator.offline_lane_records import EndedBy
 from orchestrator.predicate_output import PREDICATE_NOTE_MAX_PAYLOAD_CHARS
 from orchestrator.verify import FailureKind, PytestFailure, parse_pytest_failures
@@ -974,17 +975,43 @@ OBSERVE_LANE_COMMAND = (
     'verify-cache observe-run --every-hours 24 --config dark-factory-orchestrator.yaml'
 )
 
+_UV_LAUNCHER = ('uv', 'run', '--project', 'orchestrator', 'orchestrator')
+
+
+def _committed_observe_entries(monkeypatch: pytest.MonkeyPatch) -> list[LaneCommand]:
+    config = load_dark_factory_config(monkeypatch)
+    return [
+        entry for entry in config.git.offline_lane_commands
+        if entry.name == 'verify-cache-observe' and entry.enabled
+    ]
+
+
+def _program_argv(lane_command: str) -> list[str]:
+    """What *lane_command* hands the `orchestrator` program, after its env assignments and the uv launcher."""
+    argv = shlex.split(lane_command)
+    launcher_at = argv.index('uv')
+    launcher_end = launcher_at + len(_UV_LAUNCHER)
+    assert tuple(argv[launcher_at:launcher_end]) == _UV_LAUNCHER, argv
+    return argv[launcher_end:]
+
+
+def _parsed_without_running(argv: list[str]) -> click.Context:
+    """The context of the command *argv* names under `orchestrator`, its options parsed and checked; nothing runs."""
+    command: click.Command = main
+    name, parent, rest = 'orchestrator', None, argv
+    while isinstance(command, click.Group):
+        context = click.Context(command, info_name=name, parent=parent)
+        resolved_name, resolved, rest = command.resolve_command(context, rest)
+        assert resolved_name is not None and resolved is not None, argv
+        name, command, parent = resolved_name, resolved, context
+    return command.make_context(name, rest, parent=parent)
+
 
 class TestCommittedLaneEntry:
     def test_one_enabled_entry_runs_the_observed_pass_once_a_day_with_no_confirm_or_probe(
         self, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        config = load_dark_factory_config(monkeypatch)
-
-        entries = [
-            entry for entry in config.git.offline_lane_commands
-            if entry.name == 'verify-cache-observe' and entry.enabled
-        ]
+        entries = _committed_observe_entries(monkeypatch)
 
         assert len(entries) == 1, entries
         [entry] = entries
@@ -992,3 +1019,14 @@ class TestCommittedLaneEntry:
         assert entry.cwd == '.'
         assert entry.confirm_appends_ids is False
         assert entry.outage_probe is None
+
+    def test_the_committed_line_parses_as_observe_run_from_the_entry_s_cwd_without_running_it(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        [entry] = _committed_observe_entries(monkeypatch)
+        monkeypatch.chdir(DARK_FACTORY_CONFIG.parent / entry.cwd)
+
+        parsed = _parsed_without_running(_program_argv(entry.command))
+
+        assert parsed.command is verify_cache_observe_run_cmd
+        assert parsed.params['every_hours'] == 24
