@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 import pytest_asyncio
+from shared.testing_virtual_clock import virtual_clock_test
 
 from fused_memory.config.schema import ServerConfig, WriteJournalConfig
 from fused_memory.server.add_memory_replay import (
@@ -15,7 +16,6 @@ from fused_memory.server.add_memory_replay import (
     write_key,
 )
 from fused_memory.services.write_journal import WriteJournal
-from shared.testing_virtual_clock import virtual_clock_test
 
 ONE_HOUR = timedelta(hours=1)
 # The deadline is not the behaviour under test: a joined or recorded call waits for its flight.
