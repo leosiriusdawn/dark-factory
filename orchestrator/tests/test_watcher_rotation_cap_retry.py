@@ -1,5 +1,6 @@
 """The escalation-watcher-auto rotation's dispatch through invoke_with_cap_retry:
-its cap-hit policy (task 4837) and its cost capture (task 4001).
+its cap-hit policy (task 4837), its cost capture (task 4001) and its
+transcript scope (task 3986).
 
 A rotation is a stateless triage loop over a queue it re-reads every cycle,
 so a capped rotation must retry FRESH: its own prompt and charter, never a
@@ -13,6 +14,7 @@ reaches the cost total the watcher daily ceiling reads.  Driven through
 
 from __future__ import annotations
 
+import uuid
 from collections import deque
 from contextlib import nullcontext
 from datetime import UTC, datetime
@@ -22,7 +24,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _orch_helpers import _init_harness_state_for_test
 from shared.cli_invoke import AgentResult, AllAccountsCappedException
+from shared.config_dir import CONFIG_DIR_PREFIX
 from shared.cost_store import CostStore
+from shared.project_layout import orchestrator_data_dir
 from shared.testing import make_gate_mock
 
 from orchestrator.config import OrchestratorConfig
@@ -155,3 +159,71 @@ class TestWatcherRotationCostCapture:
         )
 
         assert watcher == pytest.approx(0.5 * _WATCHER_MAX_CAP_RETRIES)
+
+
+class TestWatcherRotationTranscriptScope:
+    """A rotation runs with a durable config_dir and a pre-allocated session_id,
+    so its transcript is read and stays addressable by the row's session_id."""
+
+    @pytest.mark.asyncio
+    async def test_rotation_dispatches_with_durable_config_dir_and_session_id(
+        self, tmp_path: Path,
+    ) -> None:
+        gate = make_gate_mock(
+            account_count=2, detect_cap_hit=MagicMock(return_value=False),
+        )
+        h = _rotation_harness(tmp_path, gate)
+        digest = AgentResult(success=True, output='digest', cost_usd=0.5)
+
+        with (
+            patch(_INVOKE_PATCH, new_callable=AsyncMock, return_value=digest) as invoke_agent,
+            patch(_SLEEP_PATCH, new_callable=AsyncMock),
+        ):
+            await h._run_watcher_rotation()
+
+        kw = invoke_agent.call_args.kwargs
+        assert kw['config_dir'] == (
+            orchestrator_data_dir(tmp_path) / f'{CONFIG_DIR_PREFIX}escalation-watcher-auto'
+        )
+        uuid.UUID(kw['session_id'])
+
+    @pytest.mark.asyncio
+    async def test_fresh_retry_gets_a_new_session_id(self, tmp_path: Path) -> None:
+        gate = make_gate_mock(
+            account_count=2,
+            detect_cap_hit=MagicMock(side_effect=[True, False]),
+        )
+        h = _rotation_harness(tmp_path, gate)
+        digest = AgentResult(success=True, output='digest', cost_usd=0.5)
+
+        with (
+            patch(_INVOKE_PATCH, new_callable=AsyncMock,
+                  side_effect=[_capped('sess-w'), digest]) as invoke_agent,
+            patch(_SLEEP_PATCH, new_callable=AsyncMock),
+        ):
+            await h._run_watcher_rotation()
+
+        first, retry = (c.kwargs for c in invoke_agent.call_args_list)
+        assert 'resume_session_id' not in retry
+        assert uuid.UUID(retry['session_id']) != uuid.UUID(first['session_id'])
+
+    @pytest.mark.asyncio
+    async def test_each_row_records_its_own_attempts_session(self, tmp_path: Path) -> None:
+        gate = make_gate_mock(
+            account_count=2,
+            detect_cap_hit=MagicMock(side_effect=[True, False]),
+        )
+        h = _rotation_harness(tmp_path, gate)
+        digest = AgentResult(
+            success=True, output='digest', cost_usd=0.5, session_id='sess-done',
+        )
+
+        with (
+            patch(_INVOKE_PATCH, new_callable=AsyncMock,
+                  side_effect=[_capped('sess-w'), digest]),
+            patch(_SLEEP_PATCH, new_callable=AsyncMock),
+        ):
+            await h._run_watcher_rotation()
+
+        rows = [c.kwargs['session_id'] for c in h.cost_store.save_invocation.call_args_list]
+        assert rows == ['sess-w', 'sess-done']
