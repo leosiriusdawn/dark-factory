@@ -593,6 +593,10 @@ class AgentResult:
     """``shared.sysprompt_digest.sysprompt_sha`` of the system prompt the
     returned attempt was dispatched with; None when it carried none.  Stamped
     only by ``invoke_with_cap_retry``, at its single exit."""
+    permission_denied_tools: tuple[str, ...] = ()
+    """The ``tool_name`` of each CLI ``permission_denials`` entry, in CLI order,
+    on every dict-JSON result whatever its verdict: an agent reaching for tools
+    its envelope forbids is the direct signature of a missing charter."""
     cap_hit_resume_session_ids: tuple[str, ...] = ()
     """One entry per DISPATCHED ``--resume`` that ``invoke_with_cap_retry``
     itself armed after a cap hit, oldest first; a re-armed resume the loop
@@ -4164,6 +4168,15 @@ def _assistant_message_text(messages: object) -> str:
     return '\n'.join(parts)
 
 
+def _denied_tool_names(raw: object) -> tuple[str, ...]:
+    """The str ``tool_name`` of each dict entry of a ``permission_denials`` list."""
+    if not isinstance(raw, list):
+        return ()
+    return tuple(
+        name for d in raw if isinstance(d, dict) and isinstance(name := d.get('tool_name'), str)
+    )
+
+
 def parse_claude_output(
     result: SubprocessResult,
     *,
@@ -4299,13 +4312,10 @@ def parse_claude_output(
     # stays False and ``schema_tool_denied`` is flagged so callers raise a loud,
     # un-suppressed escalation to get build_claude_argv's tool scoping fixed.  Priority is
     # "get it fixed"; silent recovery is exactly the trap that hid the outage.
-    schema_tool_denied = False
-    if not is_success and not isinstance(structured, dict):
-        denials = data.get('permission_denials')
-        if isinstance(denials, list) and any(
-            isinstance(d, dict) and d.get('tool_name') == _SCHEMA_OUTPUT_TOOL for d in denials
-        ):
-            schema_tool_denied = True
+    denied = _denied_tool_names(data.get('permission_denials'))
+    schema_tool_denied = (
+        not is_success and not isinstance(structured, dict) and _SCHEMA_OUTPUT_TOOL in denied
+    )
 
     return AgentResult(
         success=is_success,
@@ -4324,6 +4334,7 @@ def parse_claude_output(
         timed_out=result.timed_out,
         schema_salvaged=schema_salvaged,
         schema_tool_denied=schema_tool_denied,
+        permission_denied_tools=denied,
         ended_awaiting_background=result.ended_awaiting_background,
         api_error_status=api_error_status,
         stop_reason=stop_reason,
