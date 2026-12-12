@@ -221,6 +221,16 @@ class AddMemoryResponse(BaseModel):
             return Mem0WriteState.PENDING_RETRY
         return Mem0WriteState.NOT_LANDED
 
+    @property
+    def reached_a_store(self) -> bool:
+        """Whether any store holds or durably owns this write, so re-running it would duplicate it."""
+        return bool(
+            self.memory_ids
+            or self.stores_written
+            or self.stores_queued
+            or self.stores_pending_retry
+        )
+
 
 _NO_STORE_ERRORS: Mapping[SourceStore, str] = MappingProxyType({})
 
