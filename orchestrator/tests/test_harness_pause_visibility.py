@@ -372,8 +372,7 @@ async def _pause_and_repend_in_first_process(
 def _relabel_as_a_legacy_ewa_rate_hold(rig: _DigestRig) -> None:
     run_store = RunStore(_runs_db(rig.tmp_path))
     project_id = rig.harness.config.fused_memory.project_id
-    row = run_store.load_scheduler_pause(project_id)
-    assert row is not None
+    [row] = run_store.load_scheduler_pauses(project_id)
     run_store.save_scheduler_pause(
         project_id,
         reason=row['reason'],

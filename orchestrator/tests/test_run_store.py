@@ -348,6 +348,21 @@ _PRE_4686_SCHEDULER_STATE_DDL = (
     ')'
 )
 
+# The scheduler_state DDL as deployed after task 4686, before task 4691 keyed it
+# on (project_id, pause_class).
+_PRE_4691_SCHEDULER_STATE_DDL = (
+    'CREATE TABLE IF NOT EXISTS scheduler_state ('
+    '    project_id     TEXT PRIMARY KEY,'
+    '    pause_reason   TEXT NOT NULL,'
+    '    pause_at       TEXT NOT NULL,'
+    '    set_by_run_id  TEXT NOT NULL,'
+    '    ewa_value      REAL,'
+    '    pause_class    TEXT,'
+    '    hold_owner     TEXT,'
+    '    expires_at     TEXT'
+    ')'
+)
+
 _SCHEDULER_STATE_HOLD_COLUMNS = ('pause_class', 'hold_owner', 'expires_at')
 
 
@@ -376,6 +391,26 @@ def _scheduler_state_columns(db_path) -> list[str]:
         conn.close()
 
 
+def _scheduler_state_primary_key(db_path) -> list[str]:
+    """Return scheduler_state's primary-key columns in key order."""
+    conn = sqlite3.connect(str(db_path))
+    try:
+        rows = conn.execute('PRAGMA table_info(scheduler_state)').fetchall()
+    finally:
+        conn.close()
+    return [name for _, name, *_rest, pk in sorted(rows, key=lambda r: r[5]) if pk]
+
+
+def _save_hold(store: RunStore, pause_class: PauseClass, reason: str, pause_at: str) -> None:
+    store.save_scheduler_pause(
+        project_id='proj-a',
+        reason=reason,
+        pause_at_iso=pause_at,
+        set_by_run_id='run-1',
+        pause_class=pause_class,
+    )
+
+
 class TestSchedulerStatePersistence:
     """Tests for save/load/clear_scheduler_pause on RunStore."""
 
@@ -383,11 +418,11 @@ class TestSchedulerStatePersistence:
         """Fresh RunStore has no scheduler pause record."""
         store = RunStore(tmp_path / 'runs.db')
         store.start_run('run-1', 'proj-a', '2026-05-14T10:00:00+00:00')
-        result = store.load_scheduler_pause('proj-a')
-        assert result is None, f'Expected None for unset pause, got {result!r}'
+        result = store.load_scheduler_pauses('proj-a')
+        assert result == [], f'Expected no rows for unset pause, got {result!r}'
 
     def test_save_then_load_round_trip(self, tmp_path):
-        """save_scheduler_pause → load_scheduler_pause returns matching dict."""
+        """save_scheduler_pause → load_scheduler_pauses returns the matching row."""
         store = RunStore(tmp_path / 'runs.db')
         store.start_run('run-x', 'proj-a', '2026-05-14T10:00:00+00:00')
         store.save_scheduler_pause(
@@ -397,8 +432,7 @@ class TestSchedulerStatePersistence:
             set_by_run_id='run-x',
             pause_class=PauseClass.PARK_STOP,
         )
-        result = store.load_scheduler_pause('proj-a')
-        assert result is not None, 'Expected a dict after save'
+        [result] = store.load_scheduler_pauses('proj-a')
         assert result['reason'] == 'park-stop: 5 blocked'
         assert result['pause_at'] == '2026-05-14T10:05:00+00:00'
         assert result['set_by_run_id'] == 'run-x'
@@ -419,8 +453,7 @@ class TestSchedulerStatePersistence:
             ewa_value=73.59,
             pause_class=PauseClass.EWA_RATE,
         )
-        result = store.load_scheduler_pause('proj-a')
-        assert result is not None, 'Expected a dict after save'
+        [result] = store.load_scheduler_pauses('proj-a')
         assert result['ewa_value'] == pytest.approx(73.59), (
             f'Expected ewa_value 73.59; got {result.get("ewa_value")!r}'
         )
@@ -445,8 +478,7 @@ class TestSchedulerStatePersistence:
             set_by_run_id='run-1',
             pause_class=PauseClass.PARK_STOP,
         )
-        result = store.load_scheduler_pause('proj-a')
-        assert result is not None
+        [result] = store.load_scheduler_pauses('proj-a')
         assert result['ewa_value'] is None, (
             f'Expected None when the kwarg is omitted; got {result["ewa_value"]!r}'
         )
@@ -464,8 +496,7 @@ class TestSchedulerStatePersistence:
         _build_legacy_scheduler_state_db(db_path, _PRE_4559_SCHEDULER_STATE_DDL)
 
         store = RunStore(db_path)
-        result = store.load_scheduler_pause('proj-a')
-        assert result is not None, 'Expected the pre-migration row to survive'
+        [result] = store.load_scheduler_pauses('proj-a')
         assert result['reason'] == 'ewa_trip_73.5900'
         assert result['ewa_value'] is None, (
             f'Expected NULL for a pre-4559 row; got {result["ewa_value"]!r}'
@@ -479,9 +510,10 @@ class TestSchedulerStatePersistence:
             ewa_value=50.0,
             pause_class=PauseClass.EWA_RATE,
         )
-        reloaded = store.load_scheduler_pause('proj-a')
-        assert reloaded is not None
-        assert reloaded['ewa_value'] == pytest.approx(50.0)
+        reloaded = {
+            row['pause_class']: row for row in store.load_scheduler_pauses('proj-a')
+        }
+        assert reloaded[PauseClass.EWA_RATE]['ewa_value'] == pytest.approx(50.0)
 
     def test_migration_is_idempotent(self, tmp_path):
         """Constructing RunStore twice over the same path does not raise."""
@@ -507,8 +539,7 @@ class TestSchedulerStatePersistence:
             set_by_run_id='run-1',
             pause_class=PauseClass.OPERATOR,
         )
-        result = store.load_scheduler_pause('proj-a')
-        assert result is not None
+        [result] = store.load_scheduler_pauses('proj-a')
         assert result['reason'] == 'second reason', (
             f'Expected most-recent reason; got {result["reason"]!r}'
         )
@@ -524,10 +555,10 @@ class TestSchedulerStatePersistence:
             set_by_run_id='run-1',
             pause_class=PauseClass.OPERATOR,
         )
-        store.clear_scheduler_pause('proj-a')
-        result = store.load_scheduler_pause('proj-a')
-        assert result is None, (
-            f'Expected None after clear, got {result!r}'
+        store.clear_scheduler_pause('proj-a', PauseClass.OPERATOR)
+        result = store.load_scheduler_pauses('proj-a')
+        assert result == [], (
+            f'Expected no rows after clear, got {result!r}'
         )
 
 
@@ -542,8 +573,7 @@ class TestSchedulerStatePauseClass:
         store = RunStore(db_path)
 
         assert set(_SCHEDULER_STATE_HOLD_COLUMNS) <= set(_scheduler_state_columns(db_path))
-        result = store.load_scheduler_pause('proj-a')
-        assert result is not None
+        [result] = store.load_scheduler_pauses('proj-a')
         assert result['pause_class'] is PauseClass.OPERATOR
         assert result['hold_owner'] is None
         assert result['expires_at'] is None
@@ -558,8 +588,7 @@ class TestSchedulerStatePauseClass:
 
         columns = set(_scheduler_state_columns(db_path))
         assert {'ewa_value', *_SCHEDULER_STATE_HOLD_COLUMNS} <= columns
-        result = store.load_scheduler_pause('proj-a')
-        assert result is not None
+        [result] = store.load_scheduler_pauses('proj-a')
         assert result['pause_class'] is PauseClass.OPERATOR
         assert result['ewa_value'] is None
 
@@ -598,9 +627,7 @@ class TestSchedulerStatePauseClass:
             expires_at=expires_at,
         )
 
-        result = store.load_scheduler_pause('proj-a')
-
-        assert result is not None
+        [result] = store.load_scheduler_pauses('proj-a')
         assert result['pause_class'] is PauseClass.COST_CEILING
         assert result['hold_owner'] == 'leo'
         assert result['expires_at'] == expires_at
@@ -615,9 +642,7 @@ class TestSchedulerStatePauseClass:
             pause_class=PauseClass.OPERATOR,
         )
 
-        result = store.load_scheduler_pause('proj-a')
-
-        assert result is not None
+        [result] = store.load_scheduler_pauses('proj-a')
         assert result['pause_class'] is PauseClass.OPERATOR
         assert result['hold_owner'] is None
         assert result['expires_at'] is None
@@ -636,7 +661,120 @@ class TestSchedulerStatePauseClass:
                 expires_at=naive,
             )
 
-        assert store.load_scheduler_pause('proj-a') is None
+        assert store.load_scheduler_pauses('proj-a') == []
+
+
+class TestSchedulerStateClassKeyed:
+    """scheduler_state holds one row per (project_id, pause_class) (task 4691)."""
+
+    _ROW_KEYS = {
+        'reason', 'pause_at', 'set_by_run_id', 'ewa_value',
+        'pause_class', 'hold_owner', 'expires_at',
+    }
+
+    def test_two_classes_keep_two_rows_oldest_first(self, tmp_path):
+        store = RunStore(tmp_path / 'runs.db')
+        _save_hold(store, PauseClass.OPERATOR, 'quiesce', '2026-11-27T11:00:00+00:00')
+        _save_hold(store, PauseClass.COST_CEILING, 'over budget', '2026-11-27T10:00:00+00:00')
+
+        rows = store.load_scheduler_pauses('proj-a')
+
+        assert [set(row) for row in rows] == [self._ROW_KEYS, self._ROW_KEYS]
+        assert [(row['pause_class'], row['reason'], row['pause_at']) for row in rows] == [
+            (PauseClass.COST_CEILING, 'over budget', '2026-11-27T10:00:00+00:00'),
+            (PauseClass.OPERATOR, 'quiesce', '2026-11-27T11:00:00+00:00'),
+        ]
+
+    def test_resaving_a_class_replaces_only_that_class_row(self, tmp_path):
+        store = RunStore(tmp_path / 'runs.db')
+        _save_hold(store, PauseClass.COST_CEILING, 'over budget', '2026-11-27T10:00:00+00:00')
+        _save_hold(store, PauseClass.OPERATOR, 'quiesce', '2026-11-27T11:00:00+00:00')
+        _save_hold(store, PauseClass.OPERATOR, 'quiesce again', '2026-11-27T12:00:00+00:00')
+
+        rows = store.load_scheduler_pauses('proj-a')
+
+        assert [(row['pause_class'], row['reason'], row['pause_at']) for row in rows] == [
+            (PauseClass.COST_CEILING, 'over budget', '2026-11-27T10:00:00+00:00'),
+            (PauseClass.OPERATOR, 'quiesce again', '2026-11-27T12:00:00+00:00'),
+        ]
+
+    def test_clear_deletes_only_the_named_class(self, tmp_path):
+        store = RunStore(tmp_path / 'runs.db')
+        _save_hold(store, PauseClass.COST_CEILING, 'over budget', '2026-11-27T10:00:00+00:00')
+        _save_hold(store, PauseClass.OPERATOR, 'quiesce', '2026-11-27T11:00:00+00:00')
+
+        store.clear_scheduler_pause('proj-a', PauseClass.OPERATOR)
+
+        [row] = store.load_scheduler_pauses('proj-a')
+        assert row['pause_class'] is PauseClass.COST_CEILING
+
+    def test_unknown_project_loads_no_rows(self, tmp_path):
+        store = RunStore(tmp_path / 'runs.db')
+        _save_hold(store, PauseClass.OPERATOR, 'quiesce', '2026-11-27T11:00:00+00:00')
+
+        assert store.load_scheduler_pauses('proj-unknown') == []
+
+    def test_fresh_db_is_keyed_on_project_and_class(self, tmp_path):
+        db_path = tmp_path / 'runs.db'
+        RunStore(db_path)
+
+        assert _scheduler_state_primary_key(db_path) == ['project_id', 'pause_class']
+
+    @pytest.mark.parametrize(
+        'ddl',
+        [_PRE_4691_SCHEDULER_STATE_DDL, _PRE_4559_SCHEDULER_STATE_DDL],
+        ids=['pre-4691', 'pre-4559'],
+    )
+    def test_legacy_db_is_rekeyed_keeping_its_row(self, tmp_path, ddl):
+        db_path = tmp_path / 'runs.db'
+        _build_legacy_scheduler_state_db(db_path, ddl)
+
+        store = RunStore(db_path)
+
+        assert _scheduler_state_primary_key(db_path) == ['project_id', 'pause_class']
+        [legacy] = store.load_scheduler_pauses('proj-a')
+        assert legacy['pause_class'] is PauseClass.OPERATOR
+        assert legacy['reason'] == 'ewa_trip_73.5900'
+        assert legacy['pause_at'] == '2026-05-14T10:05:00+00:00'
+        assert legacy['set_by_run_id'] == 'run-old'
+        conn = sqlite3.connect(str(db_path))
+        try:
+            stored = conn.execute('SELECT pause_class FROM scheduler_state').fetchall()
+        finally:
+            conn.close()
+        assert stored == [('operator',)]
+
+        _save_hold(store, PauseClass.COST_CEILING, 'over budget', '2026-11-27T10:00:00+00:00')
+        rows = store.load_scheduler_pauses('proj-a')
+        assert [row['pause_class'] for row in rows] == [
+            PauseClass.OPERATOR, PauseClass.COST_CEILING,
+        ]
+
+        RunStore(db_path)
+
+        assert RunStore(db_path).load_scheduler_pauses('proj-a') == rows
+        assert _scheduler_state_primary_key(db_path) == ['project_id', 'pause_class']
+
+    def test_unknown_legacy_class_normalises_to_operator(self, tmp_path):
+        db_path = tmp_path / 'runs.db'
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute(_PRE_4691_SCHEDULER_STATE_DDL)
+            conn.execute(
+                'INSERT INTO scheduler_state '
+                '(project_id, pause_reason, pause_at, set_by_run_id, pause_class) '
+                'VALUES (?, ?, ?, ?, ?)',
+                ('proj-a', 'mystery', '2026-05-14T10:05:00+00:00', 'run-old', 'retired_class'),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        store = RunStore(db_path)
+
+        [row] = store.load_scheduler_pauses('proj-a')
+        assert row['pause_class'] is PauseClass.OPERATOR
+        assert row['reason'] == 'mystery'
 
 
 class TestMainSweepColdVerdictLedger:

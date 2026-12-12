@@ -90,8 +90,7 @@ class TestHarnessPauseScheduler:
 
         await harness.pause_scheduler('x', PauseClass.COST_CEILING)
 
-        record = run_store.load_scheduler_pause(harness.config.fused_memory.project_id)
-        assert record is not None
+        [record] = run_store.load_scheduler_pauses(harness.config.fused_memory.project_id)
         assert record['pause_class'] is PauseClass.COST_CEILING
 
     @pytest.mark.asyncio
@@ -291,7 +290,7 @@ class TestHarnessRestartPersistence:
         await harness._load_persisted_scheduler_pause()
 
         assert harness.scheduler.is_paused is False
-        assert seeder.load_scheduler_pause('dark_factory') is None
+        assert seeder.load_scheduler_pauses('dark_factory') == []
         assert harness._restored_pause_reason is None
         assert harness.event_store is not None, 'The helper wires a real EventStore'
         [restored] = _query_events(harness.event_store, 'scheduler_pause_restored')
@@ -385,7 +384,7 @@ class TestHarnessRestartPersistence:
         await harness._load_persisted_scheduler_pause()
 
         assert harness.scheduler.is_paused is False
-        assert seeder.load_scheduler_pause('dark_factory') is None, (
+        assert seeder.load_scheduler_pauses('dark_factory') == [], (
             'The row of a class that may no longer halt must be cleared'
         )
         assert harness._restored_pause_reason is None, (
@@ -440,8 +439,7 @@ class TestHarnessRestartPersistence:
         # disk and check every field still matches the seed values.  This is
         # the load-bearing assertion — a stale spy on save_scheduler_pause
         # would pass vacuously because the load path never invokes save.
-        reloaded = RunStore(db_path).load_scheduler_pause('dark_factory')
-        assert reloaded is not None, 'Seed row must still exist after load'
+        [reloaded] = RunStore(db_path).load_scheduler_pauses('dark_factory')
         assert reloaded == {
             'reason': 'pre-restart watcher guard',
             'pause_at': '2026-05-13T22:00:00+00:00',
@@ -524,7 +522,7 @@ class TestHarnessRestartPersistence:
         assert harness.scheduler.pause_class is PauseClass.OPERATOR
         assert harness._ewa_value == pytest.approx(0.0)
         assert harness._restored_pause_reason == 'ewa_trip_73.5900'
-        assert seeder.load_scheduler_pause('dark_factory') is not None
+        assert seeder.load_scheduler_pauses('dark_factory') != []
         assert harness.event_store is not None
         [row] = _query_events(harness.event_store, 'scheduler_pause_restored')
         data = json.loads(row['data'])
@@ -558,7 +556,7 @@ class TestHarnessRestartPersistence:
         assert harness.scheduler.is_paused is True
         assert harness.scheduler.pause_class is pause_class
         assert harness._ewa_value == pytest.approx(0.0)
-        assert seeder.load_scheduler_pause('dark_factory') is not None
+        assert seeder.load_scheduler_pauses('dark_factory') != []
 
 
 class TestSchedulerPauseEscalation:
