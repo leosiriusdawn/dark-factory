@@ -12,12 +12,12 @@ import logging
 import os
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Protocol, TypeVar
 
 from shared.asyncio_tasks import abandon_task
-from shared.task_claimant import compose_claimant_run_id
+from shared.task_claimant import CLAIMANT_LIVENESS, compose_claimant_run_id
 from shared.task_statuses import TERMINAL
 
 from orchestrator.background_service import BackgroundService, BackoffPolicy
@@ -107,8 +107,14 @@ class ClaimantLease:
     UNSETTLED: each reconcile retries it while the task is held and no earlier
     stamp of it is still in flight. Only WORKFLOW and PROCESS rows are beaten.
 
-    A task no longer held is cleared, and cleared again once a stamp of it that
-    was still in flight has finished, so a late stamp cannot outlive the hold.
+    A task no longer held is cleared. A clear that does not land (rejected,
+    raised, timed out, or cut short by a cancelled reconcile) is retried by
+    each later reconcile until it lands, the task is held again, or
+    ``liveness_ttl_secs`` has passed since the task was released, which is
+    logged at ERROR: every heartbeat on its row was computed before that
+    release, so by then the claim already reads as dead. The task is cleared
+    again once a stamp of it that was still in flight has finished, so a late
+    stamp cannot outlive the hold.
     A lease stamp that finishes after the task's workflow was built may have
     landed on top of the identity that workflow stamped, so the next reconcile
     re-asserts the workflow's identity (OVERRIDDEN, then WORKFLOW once it
@@ -135,6 +141,7 @@ class ClaimantLease:
         workflow_identity: Callable[[str], str | None],
         interval_secs: float,
         call_timeout_secs: float = ROW_CALL_BOUND_SECS,
+        liveness_ttl_secs: float = CLAIMANT_LIVENESS.dispatch_ttl.total_seconds(),
         now: Callable[[], datetime] = _utc_now,
     ) -> None:
         self._rows = rows
@@ -143,9 +150,11 @@ class ClaimantLease:
         self._workflow_identity = workflow_identity
         self._interval_secs = interval_secs
         self._call_timeout_secs = call_timeout_secs
+        self._liveness_ttl = timedelta(seconds=liveness_ttl_secs)
         self._now = now
         self._claims: dict[str, _Claim] = {}
         self._stamps_in_flight: dict[str, _StampInFlight] = {}
+        self._clears_pending_since: dict[str, datetime] = {}
         self._lock = asyncio.Lock()
         self._stopped = False
         self._abandoned: set[asyncio.Task] = set()
@@ -180,7 +189,8 @@ class ClaimantLease:
                 del self._claims[task_id]
             finished = self._forget_finished_stamps()
             self._record_workflow_claims(ownership.by_workflow, finished)
-            await self._for_each(sorted(released | (finished.keys() - ownership.held)), self._clear)
+            self._record_pending_clears(released | (finished.keys() - ownership.held), ownership.held)
+            await self._for_each(sorted(self._clears_pending_since), self._clear)
             overridden = sorted(
                 task_id for task_id in ownership.by_workflow
                 if self._claims.get(task_id) is _Claim.OVERRIDDEN and task_id not in self._stamps_in_flight
@@ -198,6 +208,13 @@ class ClaimantLease:
                 self._claims[task_id] = _Claim.OVERRIDDEN
             elif self._claims.get(task_id) is not _Claim.OVERRIDDEN:
                 self._claims[task_id] = _Claim.WORKFLOW
+
+    def _record_pending_clears(self, unheld: Iterable[str], held: frozenset[str]) -> None:
+        now = self._now()
+        for task_id in unheld:
+            self._clears_pending_since.setdefault(task_id, now)
+        for task_id in held & self._clears_pending_since.keys():
+            del self._clears_pending_since[task_id]
 
     def _overrides_its_workflow(self, task_id: str, stamped_identity: str) -> bool:
         workflow = self._workflow_identity(task_id)
@@ -217,9 +234,21 @@ class ClaimantLease:
     async def _clear(self, task_id: str) -> None:
         if self._stopped:
             return
+        landed = False
         with contextlib.suppress(_RowCallFailed):
-            await self._bounded(
+            landed = await self._bounded(
                 task_id, asyncio.create_task(self._rows.set_task_claimant(task_id, claimant_run_id=None, heartbeat_at=None)),
+            )
+        pending_since = self._clears_pending_since[task_id]
+        if landed:
+            del self._clears_pending_since[task_id]
+        elif self._now() - pending_since >= self._liveness_ttl:
+            del self._clears_pending_since[task_id]
+            logger.error(
+                'claimant lease gave up clearing task %s, unlanded since %s; its row keeps this '
+                "process's claimant, whose heartbeat has aged past the liveness TTL, until the "
+                'stranded sweeps reclaim it (INV-6 status-matches-liveness)',
+                task_id, pending_since.isoformat(),
             )
 
     async def _stamp_with_lease_identity(self, task_id: str) -> None:
