@@ -40,11 +40,11 @@ REPO_WIDE_SIGNATURE: tuple[str, ...] = (
 
 
 def repo_wide_readers(worktree: Path, roots: tuple[str, ...]) -> frozenset[str] | None:
-    """The repo-relative files under *roots* in HEAD's tree that carry a signature; None when git cannot say."""
+    """The repo-relative files under *roots* (``'.'`` is the whole tree) in HEAD's tree that carry a signature; None when git cannot say."""
     try:
         common_dir, tree_sha = _tree_identity(worktree)
         return _readers_of_tree(common_dir, tree_sha, roots)
-    except (subprocess.SubprocessError, OSError, RuntimeError) as exc:
+    except (subprocess.SubprocessError, OSError, RuntimeError, ValueError) as exc:
         logger.warning('repo-wide readers unavailable in %s: %s', worktree, exc)
         return None
 
@@ -54,7 +54,7 @@ def _tree_identity(worktree: Path) -> tuple[str, str]:
         ['git', '-C', str(worktree), 'rev-parse', '--path-format=absolute', '--git-common-dir', 'HEAD^{tree}'],
         capture_output=True, text=True, check=True, timeout=GIT_TIMEOUT_SECS, env=contained_git_env(worktree),
     )
-    common_dir, tree_sha = proc.stdout.split()
+    common_dir, tree_sha = proc.stdout.splitlines()
     return common_dir, tree_sha
 
 
