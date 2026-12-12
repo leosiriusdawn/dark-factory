@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import dataclasses
 import json
 import os
 import shlex
@@ -272,6 +273,13 @@ class _LaneScene:
         return row
 
 
+_UNKNOWN_TIER_VERIFY_ADMISSION = '__unknown_tier_verify_admission__'
+
+
+def _unknown_tier_l1s(queue: EscalationQueue) -> list[str]:
+    return [esc.task_id for esc in queue.get_pending() if esc.task_id == _UNKNOWN_TIER_VERIFY_ADMISSION]
+
+
 def _streak(gate: PriorityGate, queue: EscalationQueue) -> UnknownTierStreak:
     """The unknown-tier streak as harness.py::Harness._unknown_tier_streak builds it."""
     return UnknownTierStreak(
@@ -364,6 +372,11 @@ class _Legs:
         self._release.set()
         await wait_responsive(asyncio.gather(*self._running), label='every leg granted')
         return [label for label, _ in self.grants if label != 'head']
+
+    async def pass_through(self, label: str, *, role: str = 'task', task_id: str | None = None) -> None:
+        """One leg through a free slot: granted at once, its pick reported, then gone."""
+        self._start(label, role, task_id, None)
+        await wait_responsive(self._running[-1], label=f'{label} granted')
 
     def grant(self, label: str) -> AdmissionGrant:
         return next(grant for granted, grant in self.grants if granted == label)
@@ -715,3 +728,61 @@ class TestPriorityGatesBoundary:
 
         first_task, first = world.scene.rows('merge_dequeued')[0]
         assert (first_task, first['tier']) == ('P', 'pinned')
+
+    async def _three_legs(self, root: Path, order: AdmissionOrder) -> tuple[_Boundary, _Legs, list[str]]:
+        """LO (low), HI (high) and an unpromoted background leg BG, queued in that order behind a held leg."""
+        world = _Boundary(root, [_task('LO', 'low'), _task('HI', 'high')])
+        await world.rig.tick()
+        legs = world.legs(_admission(root, order))
+        await legs.hold()
+        await legs.queue('LO', task_id='LO')
+        await legs.queue('HI', task_id='HI')
+        await legs.queue('BG', role='background')
+        return world, legs, await legs.drain()
+
+    async def test_row_12_priority_admits_the_higher_tier_and_counts_no_background_leg(
+        self, tmp_path: Path,
+    ) -> None:
+        world, legs, grants = await self._three_legs(tmp_path, 'priority')
+
+        assert grants == ['HI', 'LO', 'BG']
+        assert legs.grant('BG').reading is None
+        assert _unknown_tier_l1s(world.escalations) == []
+
+    async def test_row_13_arrival_admits_in_plan_order_and_reads_no_priority(self, tmp_path: Path) -> None:
+        _, legs, grants = await self._three_legs(tmp_path, 'arrival')
+
+        assert grants == ['LO', 'HI', 'BG']
+        assert all(grant.reading is None for _, grant in legs.grants)
+
+    async def test_row_23_a_promoted_background_leg_ranks_as_the_oldest_high(self, tmp_path: Path) -> None:
+        world = _Boundary(tmp_path, [_task('C', 'critical'), _task('HI', 'high'), _task('M', 'medium')])
+        await world.rig.tick()
+        legs = world.legs(dataclasses.replace(_admission(tmp_path, 'priority'), promote_after_secs=0.0))
+        await legs.hold()
+        await legs.queue('M', task_id='M')
+        await legs.queue('HI', task_id='HI')
+        await legs.queue('BG', role='background')
+        await legs.queue('C', task_id='C')
+
+        assert await legs.drain() == ['C', 'BG', 'HI', 'M']
+
+    async def test_row_25_ten_unknown_tier_picks_file_one_l1(self, tmp_path: Path) -> None:
+        world = _Boundary(tmp_path, [_task('KNOWN', 'medium')])
+        await world.rig.tick()
+        legs = world.legs(_admission(tmp_path, 'priority'))
+        unknown = iter(f'NEVER{n}' for n in range(1, 16))
+
+        for _ in range(9):
+            tid = next(unknown)
+            await legs.pass_through(tid, task_id=tid)
+        await legs.pass_through('BG', role='background')
+        assert _unknown_tier_l1s(world.escalations) == []
+
+        tenth = next(unknown)
+        await legs.pass_through(tenth, task_id=tenth)
+        assert _unknown_tier_l1s(world.escalations) == [_UNKNOWN_TIER_VERIFY_ADMISSION]
+
+        for tid in unknown:
+            await legs.pass_through(tid, task_id=tid)
+        assert _unknown_tier_l1s(world.escalations) == [_UNKNOWN_TIER_VERIFY_ADMISSION]
