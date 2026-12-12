@@ -568,7 +568,7 @@ def scope_prefix_to_keyword(raw: str, keyword: str, files: list[str]) -> VerifyC
     return VerifyCmd(tool=scoped.tool, raw=f'{render(scoped)} {tail}')
 
 
-def _names_a_config_file(flag: str) -> bool:
+def names_a_config_file(flag: str) -> bool:
     """True for an explicit ``-c``/``--config-file`` in any spelling, which overrides pytest's walk."""
     if flag == '--config-file' or flag.startswith('--config-file='):
         return True
@@ -638,7 +638,7 @@ def pytest_config_path_for_command(
     """
     if cmd.tool is not ToolKind.PYTEST or cmd.raw is not None:
         return None
-    if any(_names_a_config_file(flag) for flag in cmd.base_flags):
+    if any(names_a_config_file(flag) for flag in cmd.base_flags):
         return None
     cwd = posixpath.normpath(cmd.cwd_rel or '.')
     paths = _resolved_target_paths(cmd)

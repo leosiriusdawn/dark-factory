@@ -6,6 +6,7 @@ import dataclasses
 import shlex
 from collections.abc import Callable
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from _tests_only_repo import init_repo
@@ -63,7 +64,7 @@ def _select(
     task_files: list[str],
     *,
     mode: SelectorMode = SelectorMode.ON,
-    role: str = 'task',
+    role: Literal['merge', 'task'] = 'task',
     test_command: str = SCP_CMD,
     fallback: ModuleConfig | None = None,
 ) -> tuple[ModuleConfig, PytestSlotRewrite | None]:
@@ -73,7 +74,7 @@ def _select(
         task_files,
         existing,
         test_command=test_command,
-        role=role,  # type: ignore[arg-type]
+        role=role,
         mode=mode,
         worktree=root,
         reader=_reader(root),
@@ -89,7 +90,8 @@ def _value_of(tokens: list[str], flag: str) -> str:
     return tokens[tokens.index(flag) + 1]
 
 
-def _python_files_value(test_command: str) -> list[str]:
+def _python_files_value(test_command: str | None) -> list[str]:
+    assert test_command is not None
     tokens = shlex.split(test_command)
     assert tokens.count('-o') == 1
     value = tokens[tokens.index('-o') + 1]
@@ -99,7 +101,9 @@ def _python_files_value(test_command: str) -> list[str]:
 
 class TestGates:
     @pytest.mark.parametrize(('mode', 'role'), [(SelectorMode.OFF, 'task'), (SelectorMode.ON, 'merge')])
-    def test_off_or_merge_role_leaves_the_run_alone(self, repo: Path, mode: SelectorMode, role: str):
+    def test_off_or_merge_role_leaves_the_run_alone(
+        self, repo: Path, mode: SelectorMode, role: Literal['merge', 'task'],
+    ):
         fallback = _fallback()
 
         assert _select(repo, ['tests/test_a.py'], mode=mode, role=role, fallback=fallback) == (fallback, None)
