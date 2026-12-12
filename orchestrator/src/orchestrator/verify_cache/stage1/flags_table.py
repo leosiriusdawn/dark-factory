@@ -154,6 +154,16 @@ def _anchor(ref: TestRef, tree: Path) -> tuple[CodeSite | None, str | None]:
     for nodeid in candidates:
         path, _, member = nodeid.partition(_NODE_SEPARATOR)
         if (tree / path).is_file():
-            return CodeSite(f'{path}{_NODE_SEPARATOR}{member.replace(_NODE_SEPARATOR, ".")}'), None
+            return _code_site(path, member.replace(_NODE_SEPARATOR, '.'))
     files = ' or '.join(nodeid.partition(_NODE_SEPARATOR)[0] for nodeid in candidates)
     return None, f'the tree holds no test file {files}'
+
+
+def _code_site(path: str, member: str) -> tuple[CodeSite | None, str | None]:
+    """The test function's frame, or the module for a node with no member (a collection error);
+    an anchor F1 refuses is a reason the row is not fileable, never an exception out of the table."""
+    anchor = f'{path}{_NODE_SEPARATOR}{member}' if member else path
+    try:
+        return CodeSite(anchor), None
+    except ValueError as exc:
+        return None, str(exc)

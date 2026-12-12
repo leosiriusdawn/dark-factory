@@ -331,6 +331,21 @@ class TestFiling:
         }
         assert submitted[0] == _site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout)
 
+    async def test_a_flagged_file_node_is_filed_at_its_module_and_the_exit_stays_0(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _write_test_file(layout)
+        flags = Flags(failed_only_observed=frozenset({TestRef(MODULE, 'tests/test_x.py')}))
+        for day in range(NO_LONGER_OBSERVED_AFTER):
+            spec = PassSpec(started_at=STARTED + timedelta(hours=day), observations={MODULE: (observed_test(T),)}, flags=flags)
+            observed_pass(layout.store, spec)
+        status, _ = await _report(layout, server_url, capsys)
+        assert status == 0
+        assert fake.submitted_keys() == (
+            _site_key('orchestrator/tests/test_x.py', DefectTable.FAILS_ONLY_UNDER_OBSERVATION, layout),
+        )
+        assert _last_run(layout)['filing']['attempted'] is True
+
     async def test_a_table_3_row_not_yet_three_passes_running_is_held(
         self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
     ) -> None:
