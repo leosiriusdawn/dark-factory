@@ -7,9 +7,11 @@ from typing import Any
 
 import pytest
 
+from fused_memory.config.checkout_anchor import holds_fused_memory_checkout
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.embedder.scope import ProjectRegistry
 from fused_memory.maintenance.reembed.profiles import (
+    DEFAULT_ARTIFACTS_DIR,
     PROFILES_DIR,
     InlineRegistry,
     LiveStatusRegistry,
@@ -127,6 +129,34 @@ class TestOtherProfiles:
         assert 'live' in tracked
         for name in tracked:
             assert name in str(raised.value)
+
+
+class TestTheArtifactsDir:
+    def test_the_default_is_the_checkouts_untracked_data_embedding_cutover(self):
+        assert DEFAULT_ARTIFACTS_DIR.is_absolute()
+        assert DEFAULT_ARTIFACTS_DIR.parts[-2:] == ('data', 'embedding-cutover')
+        assert holds_fused_memory_checkout(DEFAULT_ARTIFACTS_DIR.parents[1])
+
+    def test_the_tracked_live_profile_takes_the_default(self):
+        assert load_profile('live').artifacts_dir == DEFAULT_ARTIFACTS_DIR
+
+    def test_a_profile_without_one_takes_the_default(self, tmp_path):
+        path = _write_profile(tmp_path / 'scratch.yaml', _INLINE_PROFILE.format(primary='/p', extra='/e'))
+
+        assert load_profile(str(path)).artifacts_dir == DEFAULT_ARTIFACTS_DIR
+
+    def test_a_relative_value_resolves_against_the_profile_files_own_dir(self, tmp_path):
+        (tmp_path / 'profiles').mkdir()
+        body = _INLINE_PROFILE.format(primary='/p', extra='/e') + 'artifacts_dir: ../artifacts\n'
+        path = _write_profile(tmp_path / 'profiles' / 'scratch.yaml', body)
+
+        assert load_profile(str(path)).artifacts_dir == (tmp_path / 'artifacts').resolve()
+
+    def test_an_absolute_value_is_kept(self, tmp_path):
+        body = _INLINE_PROFILE.format(primary='/p', extra='/e') + f'artifacts_dir: {tmp_path / "cutover"}\n'
+        path = _write_profile(tmp_path / 'scratch.yaml', body)
+
+        assert load_profile(str(path)).artifacts_dir == tmp_path / 'cutover'
 
 
 class TestResolveRegistry:
