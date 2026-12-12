@@ -79,6 +79,7 @@ from orchestrator.verify_admission_gate import AdmissionOrder
 from orchestrator.verify_cache.modes import CacheMode, VerifyRole, forced_off, most_conservative
 from orchestrator.verify_cancel import check_watchdog_heartbeat_timeout
 from orchestrator.verify_host_roster_file import RosterFileError, load_roster, roster_file_path
+from orchestrator.verify_selection import SelectorMode
 
 logger = logging.getLogger(__name__)
 
@@ -6448,6 +6449,8 @@ class OrchestratorConfig(BaseSettings):
     # When a no-module-config fallback verify's test slot runs nothing, True lets it
     # pass and False fails it as no_tests_ran; see docs/fallback-test-floor.md.
     verify_allow_no_tests_ran: bool = Field(default=False)
+    # Task-role pytest narrowing for tests-only diffs; see docs/tests-only-task-selection.md.
+    verify_task_tests_only_selection: SelectorMode = Field(default=SelectorMode.OFF)
 
     # Fused memory
     fused_memory: FusedMemoryConfig = Field(default_factory=FusedMemoryConfig)
@@ -8103,6 +8106,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         'verify_cold_preprovision_command',
         # Read fresh off the config at each fallback verify; decides one verdict only.
         'verify_allow_no_tests_ran',
+        # Read fresh at each fallback task verify; decides that verify's pytest scope only.
+        'verify_task_tests_only_selection',
         # Per-land remote-green cross-check gate (task 2822, fix b) — green-tier
         # unlike its restart-only merge_verify_workspace/merge_verify_breadth
         # siblings: it only ever ADDS a second-opinion local verify, so flipping

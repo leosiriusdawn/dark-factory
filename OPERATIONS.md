@@ -3583,6 +3583,12 @@ write it.
   `pytest` default, task role, no test touched): the verify then fails as
   `no_tests_ran` unless this is true. Green-tier because it is read fresh per
   verify. Rationale: `docs/fallback-test-floor.md`.
+- `verify_task_tests_only_selection` (default off; off|log|on). Task role
+  only, on projects with no module configs: a diff whose declared files all
+  sit under the test roots runs the touched tests plus the repo-wide readers
+  instead of the configured suite (on), or records that selection while still
+  running the suite (log). Green-tier because it is read fresh per verify.
+  Rationale: `docs/tests-only-task-selection.md`.
 - `verify_cgroup_cpu_weight_merge` / `_task` / `_background` (the per-role
   cgroup `CPUWeight` a verify scope is spawned with when
   `verify_use_cgroup_scope` is on; read at each scope spawn, so a reload
