@@ -14,9 +14,8 @@ from typing import Protocol
 
 from qdrant_client import AsyncQdrantClient
 
-from fused_memory.backends.graph_access import FalkorGraphAccess, GraphAccess
-from fused_memory.backends.graphiti_client import _MultiTenantFalkorDriver
-from fused_memory.config.falkordb_endpoints import FalkorEndpoint
+from fused_memory.backends.graph_access import GraphAccess
+from fused_memory.backends.graphiti_client import open_falkor_graph_access
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.embedder.scope import EmbedderScope, ScopeRules, in_scope
 from fused_memory.embedder.width_probes import FalkorQdrantInventory
@@ -41,25 +40,16 @@ async def open_engine_stores(
     falkordb_uri: str, qdrant_url: str, *, config: FusedMemoryConfig,
 ) -> AsyncIterator[EngineStores]:
     """FalkorDB through budgeted graph access over a driver that provisions no index, and a raw Qdrant client."""
-    endpoint = FalkorEndpoint.from_uri(falkordb_uri)
-    falkordb = config.graphiti.falkordb
-    driver = _MultiTenantFalkorDriver(
-        host=endpoint.host, port=endpoint.port, password=falkordb.password or None,
-        socket_timeout=falkordb.socket_timeout_seconds,
-    )
-    qdrant = AsyncQdrantClient(url=qdrant_url, timeout=30)
-    try:
-        yield EngineStores(
-            graph_access=FalkorGraphAccess(
-                driver,
-                read_budget_s=config.queue.backend_read_timeout_seconds,
-                write_budget_s=config.queue.backend_write_timeout_seconds,
-            ),
-            qdrant=qdrant,
-        )
-    finally:
-        await qdrant.close()
-        await driver.client.aclose()
+    async with open_falkor_graph_access(
+        config.graphiti.falkordb.model_copy(update={'uri': falkordb_uri}),
+        read_budget_s=config.queue.backend_read_timeout_seconds,
+        write_budget_s=config.queue.backend_write_timeout_seconds,
+    ) as graph_access:
+        qdrant = AsyncQdrantClient(url=qdrant_url, timeout=30)
+        try:
+            yield EngineStores(graph_access=graph_access, qdrant=qdrant)
+        finally:
+            await qdrant.close()
 
 
 class OpenStores(Protocol):
