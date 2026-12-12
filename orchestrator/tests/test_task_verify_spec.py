@@ -219,6 +219,9 @@ class TestBuild:
         assert dict(spec.verify_env) == config.effective_verify_env
         assert spec.scope_cargo is False
         assert spec.verify_cold_preprovision_command == 'prep'
+        assert (spec.force_workspace, spec.attempt_id, spec.task_id, spec.tip_sha) == (
+            False, 3, '6667', 'b' * 40,
+        )
 
     def test_copies_the_tests_only_selection_mode(self, tmp_path: Path):
         config = _host_config(tmp_path, verify_task_tests_only_selection='log')
@@ -229,9 +232,6 @@ class TestBuild:
         )
 
         assert spec.tests_only_selection is SelectorMode.LOG
-        assert (spec.force_workspace, spec.attempt_id, spec.task_id, spec.tip_sha) == (
-            False, 3, '6667', 'b' * 40,
-        )
 
     def test_zero_modules_ship_the_global_command(self, tmp_path: Path):
         spec = build_task_verify_spec(
