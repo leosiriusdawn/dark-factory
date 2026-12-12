@@ -88,7 +88,7 @@ class TestForceResumeScheduler:
             'reason': 'collision burst cleared',
         }
         # Persisted pause cleared so a restart won't resurrect it.
-        mock_run_store.clear_scheduler_pause.assert_called_once()
+        assert {c.args[1] for c in mock_run_store.clear_scheduler_pause.call_args_list} == set(PauseClass)
 
     @pytest.mark.asyncio
     async def test_resume_when_not_paused_is_idempotent(self, tmp_path: Path) -> None:
@@ -104,7 +104,7 @@ class TestForceResumeScheduler:
         assert result['prior_pause_class'] is None
         # Disk-heal: clear is called unconditionally so a divergent runs.db row
         # (memory says running, disk says paused) cannot re-pause on restart.
-        mock_run_store.clear_scheduler_pause.assert_called_once()
+        assert {c.args[1] for c in mock_run_store.clear_scheduler_pause.call_args_list} == set(PauseClass)
 
 
 class TestAutoResumeOnEscalationResolve:

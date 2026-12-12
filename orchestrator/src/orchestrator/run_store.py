@@ -634,6 +634,31 @@ def task_results_completed_between(
     return tuple(_task_result_from_row(row) for row in rows)
 
 
+_SCHEDULER_STATE_BODY = """(
+    project_id     TEXT NOT NULL,
+    pause_reason   TEXT NOT NULL,
+    pause_at       TEXT NOT NULL,
+    set_by_run_id  TEXT NOT NULL,
+    -- Task 4559: the live EWA value at pause time, recorded for EVERY pause
+    -- class as operator evidence.  Nullable on purpose: NULL means "row
+    -- predates task 4559".  Evidence only: nothing restores or re-tests it
+    -- (task 4687).
+    ewa_value      REAL,
+    -- Task 4686: the hold's pause_policy.PauseClass value, its owner and its
+    -- ISO expiry.  Declared last because ALTER can only append (migrated by
+    -- _migrate_scheduler_state_hold_columns).  Task 4691: one row per held
+    -- class, so the key is (project_id, pause_class); the rekey migration
+    -- normalised every legacy NULL or unknown class to operator.
+    pause_class    TEXT NOT NULL,
+    hold_owner     TEXT,
+    expires_at     TEXT,
+    PRIMARY KEY (project_id, pause_class)
+)"""
+
+_SCHEDULER_STATE_REKEYED_DDL = (
+    'CREATE TABLE scheduler_state_rekeyed ' + _SCHEDULER_STATE_BODY
+)
+
 _SCHEMA = """\
 CREATE TABLE IF NOT EXISTS runs (
     run_id         TEXT PRIMARY KEY,
@@ -708,24 +733,7 @@ CREATE TABLE IF NOT EXISTS task_results (
 CREATE INDEX IF NOT EXISTS idx_task_results_project
     ON task_results(project_id, completed_at);
 
-CREATE TABLE IF NOT EXISTS scheduler_state (
-    project_id     TEXT PRIMARY KEY,
-    pause_reason   TEXT NOT NULL,
-    pause_at       TEXT NOT NULL,
-    set_by_run_id  TEXT NOT NULL,
-    -- Task 4559: the live EWA value at pause time, recorded for EVERY pause
-    -- class as operator evidence.  Nullable on purpose: NULL means "row
-    -- predates task 4559".  Evidence only: nothing restores or re-tests it
-    -- (task 4687).
-    ewa_value      REAL,
-    -- Task 4686: the hold's pause_policy.PauseClass value, its owner and its
-    -- ISO expiry.  Declared last because ALTER can only append (migrated by
-    -- _migrate_scheduler_state_hold_columns); a NULL pause_class reads as
-    -- operator.
-    pause_class    TEXT,
-    hold_owner     TEXT,
-    expires_at     TEXT
-);
+CREATE TABLE IF NOT EXISTS scheduler_state """ + _SCHEDULER_STATE_BODY + """;
 
 -- Task 5812: the last COLD main-tip sweep that reached a verdict.
 CREATE TABLE IF NOT EXISTS main_sweep_cold_control (
@@ -783,6 +791,7 @@ class RunStore:
             self._migrate_task_results_charter_class(conn)
             self._migrate_scheduler_state_ewa_value(conn)
             self._migrate_scheduler_state_hold_columns(conn)
+            self._migrate_scheduler_state_class_key(conn)
             self._migrate_runs_code_sha(conn)
             self._migrate_runs_startup_outcome(conn)
             self._migrate_shadow_cells_run_ended_at(conn)
@@ -890,6 +899,59 @@ class RunStore:
             logger.info(
                 'RunStore: migrated scheduler_state — added %s', ', '.join(added)
             )
+
+    def _migrate_scheduler_state_class_key(self, conn: sqlite3.Connection) -> None:
+        """Re-key a pre-4691 ``scheduler_state`` on ``(project_id, pause_class)``.
+
+        SQLite cannot alter a primary key, so this rebuilds the table, the
+        ``*_new`` RENAME shape of
+        ``fused-memory/src/fused_memory/backends/sqlite_task_backend.py``.  It is
+        feature-detected (no ``user_version`` ladder) and the detection repeats
+        inside the transaction, so a concurrent constructor that already rebuilt
+        makes this a no-op.  Each copied class goes through
+        ``pause_policy.stored_pause_class``, so a NULL or unknown one lands as
+        operator, the class it already read as.
+        """
+        if self._scheduler_state_is_class_keyed(conn):
+            return
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            if self._scheduler_state_is_class_keyed(conn):
+                conn.rollback()
+                return
+            conn.execute(_SCHEDULER_STATE_REKEYED_DDL)
+            rows = conn.execute(
+                'SELECT project_id, pause_reason, pause_at, set_by_run_id, ewa_value, '
+                '       pause_class, hold_owner, expires_at FROM scheduler_state'
+            ).fetchall()
+            conn.executemany(
+                'INSERT INTO scheduler_state_rekeyed '
+                '(project_id, pause_reason, pause_at, set_by_run_id, ewa_value, '
+                ' pause_class, hold_owner, expires_at) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                [
+                    (*row[:5], stored_pause_class(row[5]).value, *row[6:])
+                    for row in rows
+                ],
+            )
+            conn.execute('DROP TABLE scheduler_state')
+            conn.execute('ALTER TABLE scheduler_state_rekeyed RENAME TO scheduler_state')
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        logger.info(
+            'RunStore: migrated scheduler_state — keyed on (project_id, pause_class), '
+            '%d row(s) copied', len(rows),
+        )
+
+    @staticmethod
+    def _scheduler_state_is_class_keyed(conn: sqlite3.Connection) -> bool:
+        return any(
+            name == 'pause_class' and pk
+            for _cid, name, _type, _notnull, _default, pk
+            in conn.execute('PRAGMA table_info(scheduler_state)')
+        )
 
     def _migrate_runs_code_sha(self, conn: sqlite3.Connection) -> None:
         """Add ``code_sha`` to a pre-6565 ``runs``.
@@ -1218,10 +1280,11 @@ class RunStore:
         hold_owner: str | None = None,
         expires_at: datetime | None = None,
     ) -> None:
-        """Persist (or replace) the scheduler pause state for *project_id*.
+        """Persist (or replace) *pause_class*'s hold row for *project_id*.
 
-        Uses INSERT OR REPLACE so repeated saves are idempotent — the most
-        recent call wins, matching UPSERT semantics.
+        INSERT OR REPLACE on the ``(project_id, pause_class)`` key: a repeat
+        save of one class replaces only that class's row, and every other held
+        class's row is untouched.
 
         *pause_class* is required: every persisted hold carries its class
         (PRD §6 invariant 4).  *ewa_value* (task 4559) is the live EWA at pause
@@ -1254,10 +1317,10 @@ class RunStore:
         finally:
             conn.close()
 
-    def load_scheduler_pause(self, project_id: str) -> dict | None:
-        """Return the persisted pause record for *project_id*, or ``None``.
+    def load_scheduler_pauses(self, project_id: str) -> list[dict]:
+        """Return every persisted hold row for *project_id*, oldest ``pause_at`` first.
 
-        Returns a dict with keys ``reason``, ``pause_at``, ``set_by_run_id``,
+        Empty when nothing is held.  Each row is a dict with keys ``reason``, ``pause_at``, ``set_by_run_id``,
         ``ewa_value`` (task 4559; ``None`` for a row written before that
         migration), ``pause_class`` (a :class:`PauseClass`; a NULL or
         unrecognised stored value reads as operator), ``hold_owner`` and
@@ -1266,16 +1329,18 @@ class RunStore:
         conn = self._connect()
         try:
             conn.row_factory = sqlite3.Row
-            row = conn.execute(
+            rows = conn.execute(
                 'SELECT pause_reason, pause_at, set_by_run_id, ewa_value, '
                 '       pause_class, hold_owner, expires_at '
-                'FROM scheduler_state WHERE project_id = ?',
+                'FROM scheduler_state WHERE project_id = ? ORDER BY pause_at',
                 (project_id,),
-            ).fetchone()
+            ).fetchall()
         finally:
             conn.close()
-        if row is None:
-            return None
+        return [self._pause_row_dict(row) for row in rows]
+
+    @staticmethod
+    def _pause_row_dict(row: sqlite3.Row) -> dict:
         return {
             'reason': row['pause_reason'],
             'pause_at': row['pause_at'],
@@ -1289,13 +1354,13 @@ class RunStore:
             ),
         }
 
-    def clear_scheduler_pause(self, project_id: str) -> None:
-        """Remove any persisted pause state for *project_id*."""
+    def clear_scheduler_pause(self, project_id: str, pause_class: PauseClass) -> None:
+        """Remove *pause_class*'s persisted hold row for *project_id*, if any."""
         conn = self._connect()
         try:
             conn.execute(
-                'DELETE FROM scheduler_state WHERE project_id = ?',
-                (project_id,),
+                'DELETE FROM scheduler_state WHERE project_id = ? AND pause_class = ?',
+                (project_id, pause_class.value),
             )
             conn.commit()
         finally:

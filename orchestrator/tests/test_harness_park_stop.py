@@ -51,6 +51,16 @@ def _refusing_every_halt(pause_class: PauseClass) -> PausePolicy:
     return dataclasses.replace(policy_for(pause_class), may_halt=False)
 
 
+# scheduler_state as deployed before task 4691 keyed it on (project_id, pause_class).
+_PRE_4691_SCHEDULER_STATE_DDL = (
+    'CREATE TABLE scheduler_state ('
+    '    project_id TEXT PRIMARY KEY, pause_reason TEXT NOT NULL,'
+    '    pause_at TEXT NOT NULL, set_by_run_id TEXT NOT NULL, ewa_value REAL,'
+    '    pause_class TEXT, hold_owner TEXT, expires_at TEXT'
+    ')'
+)
+
+
 class TestHarnessPauseScheduler:
     """Tests for Harness.pause_scheduler and resume_scheduler."""
 
@@ -167,7 +177,7 @@ class TestHarnessPauseScheduler:
 
         assert harness.scheduler.is_paused is False
         assert harness.scheduler.pause_reason is None
-        mock_run_store.clear_scheduler_pause.assert_called_once()
+        assert {c.args[1] for c in mock_run_store.clear_scheduler_pause.call_args_list} == set(PauseClass)
         rows = _query_events(event_store, 'scheduler_resumed')
         assert len(rows) == 1, f'Expected 1 scheduler_resumed event; got {len(rows)}'
 
@@ -255,10 +265,19 @@ class TestHarnessRestartPersistence:
         stored_class: str | None,
         threshold: float = 24.6,
     ) -> tuple[Harness, RunStore]:
-        """Seed a row whose stored pause_class bypasses the typed writer (NULL or unknown)."""
-        seeder, db_path = cls._seeder(tmp_path)
+        """Seed a row whose stored pause_class bypasses the typed writer (NULL or unknown).
+
+        A NULL class survives only in a pre-4691 table, so that seed goes into
+        one and the RunStore built over it runs the rekey migration.
+        """
+        db_path = tmp_path / 'data' / 'orchestrator' / 'runs.db'
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        if stored_class is not None:
+            cls._seeder(tmp_path)
         conn = sqlite3.connect(str(db_path))
         try:
+            if stored_class is None:
+                conn.execute(_PRE_4691_SCHEDULER_STATE_DDL)
             conn.execute(
                 'INSERT INTO scheduler_state '
                 '(project_id, pause_reason, pause_at, set_by_run_id, ewa_value, pause_class) '
@@ -271,6 +290,7 @@ class TestHarnessRestartPersistence:
             conn.commit()
         finally:
             conn.close()
+        seeder, _ = cls._seeder(tmp_path)
         return cls._harness_over(tmp_path, seeder, threshold), seeder
 
     @pytest.mark.asyncio
@@ -2412,7 +2432,7 @@ class TestForceHaltScheduler:
         assert resume['resumed'] is True
         assert resume['prior_pause_class'] == 'operator'
         assert harness.scheduler.is_paused is False
-        mock_run_store.clear_scheduler_pause.assert_called_once()
+        assert {c.args[1] for c in mock_run_store.clear_scheduler_pause.call_args_list} == set(PauseClass)
 
     @pytest.mark.asyncio
     async def test_force_halt_defaults_to_the_operator_class(self, tmp_path: Path) -> None:

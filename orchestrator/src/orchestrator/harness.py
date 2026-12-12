@@ -19634,9 +19634,10 @@ class Harness:
 
         if self._run_store:
             try:
-                self._run_store.clear_scheduler_pause(
-                    self.config.fused_memory.project_id,
-                )
+                for held_class in PauseClass:
+                    self._run_store.clear_scheduler_pause(
+                        self.config.fused_memory.project_id, held_class,
+                    )
             except Exception:
                 logger.warning('resume_scheduler: failed to clear persisted pause', exc_info=True)
 
@@ -19683,10 +19684,10 @@ class Harness:
         if not self._run_store:
             return
         try:
-            record = self._run_store.load_scheduler_pause(
+            records = self._run_store.load_scheduler_pauses(
                 self.config.fused_memory.project_id,
             )
-            if record:
+            for record in records:
                 reason = record.get('reason', '<unknown reason>')
                 pause_at = record.get('pause_at', '<unknown time>')
                 restored_from_run_id = record.get('set_by_run_id', '<unknown>')
@@ -19718,7 +19719,7 @@ class Harness:
                     self._declined_pause_class = pause_class
                     try:
                         self._run_store.clear_scheduler_pause(
-                            self.config.fused_memory.project_id,
+                            self.config.fused_memory.project_id, pause_class,
                         )
                     except Exception:
                         # A clear failure must not break startup; the row simply

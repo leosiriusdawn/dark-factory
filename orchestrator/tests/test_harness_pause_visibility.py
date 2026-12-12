@@ -373,6 +373,7 @@ def _relabel_as_a_legacy_ewa_rate_hold(rig: _DigestRig) -> None:
     run_store = RunStore(_runs_db(rig.tmp_path))
     project_id = rig.harness.config.fused_memory.project_id
     [row] = run_store.load_scheduler_pauses(project_id)
+    run_store.clear_scheduler_pause(project_id, row['pause_class'])
     run_store.save_scheduler_pause(
         project_id,
         reason=row['reason'],
