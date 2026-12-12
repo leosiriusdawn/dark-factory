@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from collections.abc import Iterable
-from datetime import UTC, datetime
+from collections.abc import Callable, Iterable
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from _cancel_immune import ignore_cancels_until
@@ -18,7 +18,6 @@ from shared.testing_virtual_clock import virtual_clock_test
 from orchestrator.background_service import LifecycleService
 from orchestrator.claimant_lease import (
     CLAIMANT_LEASE_SESSION_ID,
-    CLEAR_ATTEMPTS,
     ClaimantLease,
     Ownership,
     lease_claimant_run_id,
@@ -52,6 +51,17 @@ class _Identity:
         self.value = value
 
 
+class _Clock:
+    def __init__(self) -> None:
+        self.now = _NOW
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, delta: timedelta) -> None:
+        self.now += delta
+
+
 def _lease(
     rows: FakeClaimantRows,
     owned: _Owned,
@@ -59,6 +69,7 @@ def _lease(
     identity: _Identity | None = None,
     call_timeout_secs: float = 20.0,
     interval_secs: float = 60.0,
+    now: Callable[[], datetime] = lambda: _NOW,
 ) -> ClaimantLease:
     who = identity if identity is not None else _Identity()
     return ClaimantLease(
@@ -68,7 +79,7 @@ def _lease(
         workflow_identity=owned.workflows.get,
         interval_secs=interval_secs,
         call_timeout_secs=call_timeout_secs,
-        now=lambda: _NOW,
+        now=now,
     )
 
 
@@ -403,9 +414,11 @@ class TestAClearThatDidNotLand:
     """Task 5366: a release clear that did not land is retried, never silently forgotten (INV-6)."""
 
     @staticmethod
-    async def _held_and_stamped() -> tuple[FakeClaimantRows, _Owned, ClaimantLease]:
+    async def _held_and_stamped(
+        now: Callable[[], datetime] = lambda: _NOW,
+    ) -> tuple[FakeClaimantRows, _Owned, ClaimantLease]:
         rows, owned = FakeClaimantRows(), _Owned()
-        lease = _lease(rows, owned)
+        lease = _lease(rows, owned, now=now)
         owned.set(held={'t'})
         await lease.reconcile()
         assert rows.rows['t'] == _STAMP
@@ -449,16 +462,37 @@ class TestAClearThatDidNotLand:
         assert rows.rows['t'] == _STAMP
 
     @pytest.mark.asyncio
-    async def test_a_clear_that_never_lands_is_given_up_loudly_after_its_attempts(self, caplog):
-        rows, owned, lease = await self._held_and_stamped()
+    async def test_a_burst_of_reconciles_does_not_exhaust_a_clear_inside_the_liveness_ttl(self, caplog):
+        clock = _Clock()
+        rows, owned, lease = await self._held_and_stamped(now=clock)
         rows.fail_writes = {'t': 1000}
         owned.set()
 
         with caplog.at_level(logging.ERROR, logger='orchestrator.claimant_lease'):
-            for _ in range(CLEAR_ATTEMPTS + 3):
+            for _ in range(20):
+                await lease.reconcile()
+            clock.advance(CLAIMANT_LIVENESS.dispatch_ttl - timedelta(seconds=1))
+            await lease.reconcile()
+
+        assert rows.writes_for('t') == [_CLEAR] * 21
+        assert not [record for record in caplog.records if record.levelno == logging.ERROR]
+
+    @pytest.mark.asyncio
+    async def test_a_clear_that_never_lands_is_given_up_loudly_once_the_claim_has_aged_past_the_liveness_ttl(
+        self, caplog,
+    ):
+        clock = _Clock()
+        rows, owned, lease = await self._held_and_stamped(now=clock)
+        rows.fail_writes = {'t': 1000}
+        owned.set()
+
+        with caplog.at_level(logging.ERROR, logger='orchestrator.claimant_lease'):
+            await lease.reconcile()
+            clock.advance(CLAIMANT_LIVENESS.dispatch_ttl)
+            for _ in range(3):
                 await lease.reconcile()
 
-        assert [fields for fields in rows.writes_for('t') if fields == _CLEAR] == [_CLEAR] * CLEAR_ATTEMPTS
+        assert rows.writes_for('t') == [_CLEAR] * 2
         errors = [record for record in caplog.records if record.levelno == logging.ERROR]
         assert len(errors) == 1
         assert 't' in errors[0].getMessage()
