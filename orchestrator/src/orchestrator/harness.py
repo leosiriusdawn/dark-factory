@@ -8768,8 +8768,10 @@ class Harness:
                     f'Reason: {reason}\n\n'
                     'The process stays alive and idles; the escalation MCP server '
                     'remains reachable. Investigate why work was parked, then '
-                    'resolve this escalation / call resume_scheduler() to resume '
-                    'dispatch in-process (no restart needed).'
+                    'resolve this escalation to release the automatic holds '
+                    '(cost_ceiling, no_landings, watcher_guard) in-process (no '
+                    'restart needed). An operator hold is released only by '
+                    "resume_scheduler with pause_class='operator'."
                 ),
                 suggested_action='investigate_and_resume_scheduler',
                 level=1,
@@ -10307,8 +10309,8 @@ class Harness:
         """Dismiss the pause L1 a declined hold left announcing a halt that is not held.
 
         Left open, it would swallow the next real halt's L1 through the
-        uncategorised ``has_open_l1`` dedup, and resolving it would resume
-        that unrelated halt.  Dismissing resumes nothing.  When a halt is held
+        uncategorised ``has_open_l1`` dedup, and resolving it would release
+        the automatic holds held by then.  Dismissing resumes nothing.  When a halt is held
         again by now, its filing already deduped against this L1, so the L1
         stays.  Best-effort, like every other pause filing.
         """
@@ -17528,27 +17530,24 @@ class Harness:
                 'Merge queue un-halted: halt owner %s resolved', escalation.id,
             )
 
-        # Auto-resume a paused scheduler when its pause L1 resolves.  This is
-        # the documented resume path — the L1's own detail text says "resolve
-        # this escalation / call resume_scheduler()" — but it was never wired,
-        # so resolving the L1 cleared the marker while the scheduler stayed
-        # parked and kept logging "Scheduler paused — idling" (2026-05-29 reify
-        # incident).  Gated on is_paused so a resolution arriving after a manual
-        # resume_scheduler() (or for a stale already-resolved sentinel) is a
-        # no-op.  Scheduled threadsafe because this callback may run off-loop
-        # (sync MCP resolve_issue on a FastMCP worker).  Resume only on
-        # 'resolved' — 'dismissed' means the operator abandoned the pause.
+        # Resolving the pause L1 releases the automatic holds its policy row
+        # names; an operator hold is never released by an L1 resolution (PRD
+        # decision 5).  Threadsafe: this callback may run off-loop.
+        released = tuple(
+            cls for cls in self.scheduler.active_holds.classes()
+            if policy_for(cls).released_by_pause_escalation
+        )
         if (
             escalation.task_id == self._SCHEDULER_PAUSE_SENTINEL
             and escalation.status == 'resolved'
-            and self.scheduler.is_paused
+            and released
         ):
             logger.info(
-                'scheduler-pause escalation %s resolved — auto-resuming '
-                'scheduler dispatch', escalation.id,
+                'scheduler-pause escalation %s resolved — releasing holds %s',
+                escalation.id, [cls.value for cls in released],
             )
             self._schedule_coro_threadsafe(
-                self._release_holds(self.scheduler.active_holds.classes()),
+                self._release_holds(released),
                 label=f'auto-resume-scheduler (via {escalation.id})',
             )
 

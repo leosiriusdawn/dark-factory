@@ -3,7 +3,7 @@
 Each hold on the scheduler carries a ``PauseClass``; ``PAUSE_POLICY`` records,
 per class, whether it may halt, whether its predicate stays measurable while
 held, whether it persists, how it rehydrates on restart, how it recovers live,
-and what bounds it. Contract: ``plans/scheduler-pause-halt-retirement-prd.md`` §6.
+what bounds it, and whether resolving the scheduler-pause L1 releases it. Contract: ``plans/scheduler-pause-halt-retirement-prd.md`` §6.
 """
 from __future__ import annotations
 
@@ -61,6 +61,7 @@ class PausePolicy:
     rehydration: Rehydration
     live_recovery: LiveRecovery
     bound: Bound
+    released_by_pause_escalation: bool
 
     def require_may_halt(self) -> None:
         if not self.may_halt:
@@ -78,6 +79,7 @@ _EWA_RATE = PausePolicy(
     rehydration=Rehydration.NOT_APPLICABLE,
     live_recovery=LiveRecovery.NOT_APPLICABLE,
     bound=Bound.NOT_APPLICABLE,
+    released_by_pause_escalation=False,
 )
 _PARK_STOP = PausePolicy(
     pause_class=PauseClass.PARK_STOP,
@@ -87,6 +89,7 @@ _PARK_STOP = PausePolicy(
     rehydration=Rehydration.NOT_APPLICABLE,
     live_recovery=LiveRecovery.NOT_APPLICABLE,
     bound=Bound.NOT_APPLICABLE,
+    released_by_pause_escalation=False,
 )
 _COST_CEILING = PausePolicy(
     pause_class=PauseClass.COST_CEILING,
@@ -96,6 +99,7 @@ _COST_CEILING = PausePolicy(
     rehydration=Rehydration.REASSERT,
     live_recovery=LiveRecovery.NEVER,
     bound=Bound.UNBOUNDED,
+    released_by_pause_escalation=True,
 )
 _NO_LANDINGS = PausePolicy(
     pause_class=PauseClass.NO_LANDINGS,
@@ -105,6 +109,7 @@ _NO_LANDINGS = PausePolicy(
     rehydration=Rehydration.REASSERT,
     live_recovery=LiveRecovery.OWN_EVIDENCE,
     bound=Bound.UNBOUNDED,
+    released_by_pause_escalation=True,
 )
 _WATCHER_GUARD = PausePolicy(
     pause_class=PauseClass.WATCHER_GUARD,
@@ -114,6 +119,7 @@ _WATCHER_GUARD = PausePolicy(
     rehydration=Rehydration.REASSERT,
     live_recovery=LiveRecovery.NEVER,
     bound=Bound.UNBOUNDED,
+    released_by_pause_escalation=True,
 )
 _OPERATOR = PausePolicy(
     pause_class=PauseClass.OPERATOR,
@@ -123,6 +129,7 @@ _OPERATOR = PausePolicy(
     rehydration=Rehydration.REASSERT,
     live_recovery=LiveRecovery.NEVER,
     bound=Bound.UNBOUNDED,
+    released_by_pause_escalation=False,
 )
 
 PAUSE_POLICY: Mapping[PauseClass, PausePolicy] = MappingProxyType({
