@@ -80,6 +80,7 @@ from escalation.dedupe import DedupeConfig
 from escalation.dedupe import submit_or_dedupe_off_loop as _dedupe_submit_or_dedupe_off_loop
 from escalation.grant_delivery import GrantDelivery, grant_delivery_for, shortfall_reason
 from escalation.guard_storm_alarm import GuardStormAlarm, file_storm_once
+from escalation.level_forbidden_audit import LevelForbiddenAudit
 from escalation.merge_lane_resolution import (
     InvalidMergeLane,
     QueueAssignedLane,
@@ -1765,6 +1766,13 @@ def create_server(
     # counter in this closure is what preserves that property.
     _amendment_truncation_storm = StormCounter()
 
+    # --- level_forbidden observation (task 3986) ---
+
+    # Same PROCESS-LOCAL, per-instance-BY-CONSTRUCTION reasoning as the
+    # StormCounter above: server.py holds zero module-level mutable state.
+    # Every level_forbidden-capable return passes through it.
+    _level_forbidden_audit = LevelForbiddenAudit()
+
     # --- promote_to_l2 find -> write serialisation (task 5648) ---
 
     # Same PROCESS-LOCAL, per-instance-BY-CONSTRUCTION reasoning as the
@@ -2970,19 +2978,24 @@ def create_server(
             )
             is None
         ):
-            return {
-                'error': (
-                    f'connection not permitted to change level-{rec.level} '
-                    'escalations'
-                ),
-                'code': 'level_forbidden',
-            }
+            return _level_forbidden_audit.observe(
+                {
+                    'error': (
+                        f'connection not permitted to change level-{rec.level} '
+                        'escalations'
+                    ),
+                    'code': 'level_forbidden',
+                },
+                tool='resolve_issue', identity=identity, escalation_id=escalation_id,
+            )
         if (refusal := identity_resolve_refusal(
             identity, rec, action=action, resolution=resolution,
             resolution_class=resolution_class, ruled_by_human=ruled_by_human,
             queue_dir=queue.queue_dir, queue_kind=queue_kind, now=datetime.now(UTC),
         )) is not None:
-            return refusal
+            return _level_forbidden_audit.observe(
+                refusal, tool='resolve_issue', identity=identity, escalation_id=escalation_id,
+            )
         if identity is not None:
             # Server-attributed identity overrides the tool arg for both the
             # park stamp (below) and the resolve call further down — a caller
@@ -3585,14 +3598,18 @@ def create_server(
         ``cancel_children_residue_requires_late_disposition``, as
         ``resolve_issue`` refuses its close (task 12940).
         """
-        return perform_claim(
-            queue,
-            identity=get_http_headers().get(_IDENTITY_HEADER),
-            escalation_id=escalation_id,
-            policy_class=policy_class,
-            clean=clean,
-            queue_kind=queue_kind,
-            now=datetime.now(UTC),
+        identity = get_http_headers().get(_IDENTITY_HEADER)
+        return _level_forbidden_audit.observe(
+            perform_claim(
+                queue,
+                identity=identity,
+                escalation_id=escalation_id,
+                policy_class=policy_class,
+                clean=clean,
+                queue_kind=queue_kind,
+                now=datetime.now(UTC),
+            ),
+            tool='claim_policy_class', identity=identity, escalation_id=escalation_id,
         )
 
     @mcp.tool()
@@ -4074,10 +4091,13 @@ def create_server(
         # allowed, unchanged.
         identity = get_http_headers().get(_IDENTITY_HEADER)
         if identity is not None and identity not in PROMOTE_ALLOWED:
-            return {
-                'error': f'identity {identity!r} is not permitted to mint L2 escalations',
-                'code': 'level_forbidden',
-            }
+            return _level_forbidden_audit.observe(
+                {
+                    'error': f'identity {identity!r} is not permitted to mint L2 escalations',
+                    'code': 'level_forbidden',
+                },
+                tool='promote_to_l2', identity=identity, escalation_id=None,
+            )
 
         # The caller's task_id is judged here, before any read; each member's
         # own record is judged right after the member read below.
