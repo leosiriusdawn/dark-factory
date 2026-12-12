@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import sqlite3
 from collections.abc import Collection
 from pathlib import Path
@@ -100,6 +101,11 @@ class TestFitRates:
         )
         rows = RateRows(scans=(_trees(40),), observations=observations)
         assert _fit(rows).scan_tree_cost == _START.scan_tree_cost
+
+    def test_a_passed_verify_without_finite_seconds_does_not_divide_the_tree_cost(self) -> None:
+        observations = (_passed(0, 600.0), _passed(1, math.inf), _passed(2, math.nan))
+        rows = RateRows(scans=(_trees(20, 60.0),), observations=observations)
+        assert _fit(rows).scan_tree_cost == pytest.approx(60 / 600)
 
     def test_only_passed_verifies_divide_the_tree_cost(self) -> None:
         observations = (
@@ -379,6 +385,16 @@ class TestRateWindow:
             window.refresh()
         assert window.rates.n.defect_rate == 3
         assert len(_undecodable_warnings(caplog)) == 1
+
+    def test_a_scan_row_whose_tree_seconds_are_not_finite_is_skipped(self, tmp_path: Path) -> None:
+        rows = _Rows(tmp_path)
+        rows.a_mix()
+        rows.scan('nan-scan', trees=20, secs=math.nan)
+        assert len(rows.store.fetch_recent_events_by_type(EventType.merge_scan, limit=10)) == 2
+        window = RateWindow(store=rows.store, settings=_SETTINGS)
+        window.refresh()
+        assert window.rates.n.scan_tree_cost == 20
+        assert window.rates.scan_tree_cost == pytest.approx(30 / 1800)
 
     def test_the_window_holds_the_newest_outcomes(self) -> None:
         store = _MemoryEvents()

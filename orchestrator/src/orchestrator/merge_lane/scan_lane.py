@@ -30,9 +30,14 @@ from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, WorktreeKind
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
-from orchestrator.merge_lane import batch_rule
+from orchestrator.merge_lane import batch_rule, wire
 from orchestrator.merge_lane.batch_rule import Rates
-from orchestrator.merge_lane.batch_state import BatchState, MemberTip, scan_verdict_to_wire
+from orchestrator.merge_lane.batch_state import (
+    BatchState,
+    MemberTip,
+    scan_verdict_from_wire,
+    scan_verdict_to_wire,
+)
 from orchestrator.merge_lane.culprit_scan import (
     CheckStatus,
     FailureEvidence,
@@ -59,12 +64,14 @@ __all__ = [
     'CulpritScanRunner',
     'ESCALATION_TASK_ID',
     'EntryVerdict',
+    'MergeScanRecord',
     'ScanEnd',
     'ScanProbe',
     'ScanQueue',
     'ScanRunner',
     'UNSETTLED_STREAK',
     'merge_scan_data',
+    'read_merge_scan',
     'scan_candidate',
 ]
 
@@ -218,6 +225,31 @@ def merge_scan_data(
         'waited_secs': waited_secs,
         'probe': probe,
     }
+
+
+@dataclasses.dataclass(frozen=True)
+class MergeScanRecord:
+    """A ``merge_scan`` row read back: the scan it records, how it ended, its verdict and each tree's seconds."""
+
+    observation_id: str
+    outcome: ScanEnd
+    verdict: ScanVerdict | None
+    tree_secs: tuple[float, ...]
+
+
+def read_merge_scan(data: object) -> MergeScanRecord:
+    """The row ``merge_scan_data`` wrote, each tree read for its seconds; ``MergeEvidenceDecodeError`` names a bad field."""
+    row = wire.mapping(data, '')
+    verdict = wire.field(row, '', 'verdict', dict, optional=True)
+    trees = wire.field(row, '', 'trees', list)
+    return MergeScanRecord(
+        observation_id=wire.field(row, '', 'observation_id', str),
+        outcome=wire.member(ScanEnd, row, '', 'outcome'),
+        verdict=None if verdict is None else scan_verdict_from_wire(verdict, 'verdict'),
+        tree_secs=tuple(
+            wire.seconds(wire.mapping(tree, f'trees[{i}]'), f'trees[{i}]', 'secs') for i, tree in enumerate(trees)
+        ),
+    )
 
 
 def _evidenced(verdict: ScanVerdict, runs: Sequence[TreeRun]) -> tuple[ScanVerdict, dict[str, FailureEvidence]]:

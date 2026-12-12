@@ -25,6 +25,7 @@ from shared.merge_evidence import (
     CheckKind,
     Evidence,
     FailingChecks,
+    MergeEvidenceDecodeError,
     NoEvidence,
     ScanBlocker,
     VerdictFacts,
@@ -36,7 +37,13 @@ from orchestrator.git_ops import GitOps
 from orchestrator.merge_evidence_config import MergeEvidenceConfig, ScanMode
 from orchestrator.merge_lane.batch_rule import Kind, Rates
 from orchestrator.merge_lane.batch_state import Alone, AloneReason, BatchState, MemberTip
-from orchestrator.merge_lane.culprit_scan import CheckStatus, ScanInput, ScanMember, TreeProblem
+from orchestrator.merge_lane.culprit_scan import (
+    CheckStatus,
+    MemberVerdict,
+    ScanInput,
+    ScanMember,
+    TreeProblem,
+)
 from orchestrator.merge_lane.ports import escalation_port
 from orchestrator.merge_lane.rule_rates import start_rates
 from orchestrator.merge_lane.scan_lane import (
@@ -44,8 +51,10 @@ from orchestrator.merge_lane.scan_lane import (
     ESCALATION_TASK_ID,
     CulpritScanRunner,
     EntryVerdict,
+    ScanEnd,
     ScanProbe,
     ScanQueue,
+    read_merge_scan,
 )
 from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember
 from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
@@ -533,6 +542,24 @@ class TestTheMergeScanRow:
         assert row['waited_secs'] == 0.0
         assert row['probe'] is False
         assert scene.wakes == 1
+
+    async def test_the_row_reads_back_as_the_scan_it_records(self, make_scene: Callable[..., Scene]) -> None:
+        scene = make_scene({'tip': {T: FAIL}, 'B2': {T: FAIL}})
+
+        await scene.scanned(entry_verdict())
+
+        [row] = scene.scan_rows()
+        record = read_merge_scan(row)
+        assert (record.observation_id, record.outcome, record.tree_secs) == ('obs1', ScanEnd.APPLIED, (1.0,) * 6)
+        assert record.verdict is not None
+        assert record.verdict.members['B2'] is MemberVerdict.CULPRIT
+
+    @pytest.mark.parametrize('secs', [float('nan'), float('inf'), -1.0, None, True])
+    async def test_a_tree_without_finite_seconds_is_refused_naming_its_field(self, secs: object) -> None:
+        row = {'observation_id': 'o', 'outcome': 'abandoned', 'verdict': None, 'trees': [{'secs': 1.0}, {'secs': secs}]}
+        with pytest.raises(MergeEvidenceDecodeError) as raised:
+            read_merge_scan(row)
+        assert raised.value.field == 'trees[1].secs'
 
 
 class TestTheQueue:

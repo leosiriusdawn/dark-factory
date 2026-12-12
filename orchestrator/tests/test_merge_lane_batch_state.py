@@ -17,6 +17,7 @@ from shared.merge_evidence import (
     CheckKind,
     Evidence,
     FailingChecks,
+    MergeEvidenceDecodeError,
     NoEvidence,
     VerdictFacts,
 )
@@ -30,10 +31,13 @@ from orchestrator.merge_lane.batch_state import (
     AloneReason,
     BatchState,
     BatchStateViolation,
+    ChangeRow,
     Conviction,
     LapseReason,
     MemberTip,
     RebuildFailure,
+    RowChange,
+    read_change_row,
 )
 from orchestrator.merge_lane.culprit_scan import (
     FailureEvidence,
@@ -415,6 +419,28 @@ class TestRowsPerChange:
         scene.state.forget('c')
 
         assert scene.changes() == ['alone', 'uncleared', 'cleared', 'blocked', 'landed', 'forgotten']
+
+    def test_each_row_reads_back_as_its_change_row(self, scene: Scene) -> None:
+        scene.state.verify_alone(['a'], red_set='o', reason=AloneReason.UNSCANNABLE, scanning=True)
+        scene.state.unclear(['b'], red_set='o', scanning=False)
+        scene.state.clear('c', 'tc')
+        scene.state.note_blocked('a')
+        scene.state.note_outcome('c', landed=True)
+        scene.state.forget('c')
+
+        assert [read_change_row(row) for row in scene.rows()] == [
+            ChangeRow(RowChange.ALONE, kind=None, red_set='o', scanning=True),
+            ChangeRow(RowChange.UNCLEARED, kind=None, red_set='o', scanning=False),
+            ChangeRow(RowChange.CLEARED, kind=Kind.NEW, red_set=None, scanning=None),
+            ChangeRow(RowChange.BLOCKED, kind=Kind.NEW, red_set='o', scanning=None),
+            ChangeRow(RowChange.LANDED, kind=Kind.NEW, red_set=None, scanning=None),
+            ChangeRow(RowChange.FORGOTTEN, kind=None, red_set=None, scanning=None),
+        ]
+
+    def test_a_malformed_row_is_refused_naming_its_field(self) -> None:
+        with pytest.raises(MergeEvidenceDecodeError) as raised:
+            read_change_row({'change': 'landed', 'request_id': 'x'})
+        assert raised.value.field == 'kind'
 
 
 # ---------------------------------------------------------------------------

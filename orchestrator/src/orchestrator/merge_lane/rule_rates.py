@@ -11,19 +11,21 @@ its start toward the rows as trials accumulate.
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from statistics import fmean
 from typing import Any, Protocol, TypeVar
 
-from shared.merge_evidence import Evidence, MergeEvidenceDecodeError, VerdictFacts
+from shared.merge_evidence import Evidence, VerdictFacts
 
 from orchestrator.event_store import EventType
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_lane import wire
 from orchestrator.merge_lane.batch_rule import Kind, RateCounts, Rates
-from orchestrator.merge_lane.batch_state import RowChange
+from orchestrator.merge_lane.batch_state import RowChange, read_change_row
 from orchestrator.merge_lane.culprit_scan import MemberVerdict
-from orchestrator.merge_lane.scan_lane import ScanEnd
+from orchestrator.merge_lane.scan_lane import ScanEnd, read_merge_scan
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
@@ -147,7 +149,10 @@ def _fell_back(rows: RateRows) -> tuple[bool, ...]:
 
 def _tree_cost(trees: Sequence[float], observations: Sequence[ObservationRow], start: float) -> float:
     """Mean scanned-tree seconds over mean passed-verify seconds, once MIN_TREES trees and a passed verify exist."""
-    passed = [row.duration_secs for row in observations if row.evidence is Evidence.PASS and row.duration_secs > 0]
+    passed = [
+        row.duration_secs for row in observations
+        if row.evidence is Evidence.PASS and 0 < row.duration_secs < math.inf
+    ]
     if len(trees) < MIN_TREES or not passed:
         return start
     return fmean(trees) / fmean(passed)
@@ -198,77 +203,40 @@ _DEFECTIVE: Mapping[RowChange, bool] = {
     RowChange.BLOCKED: True,
     RowChange.CONVICTED: True,
 }
-_SENT_BACK = (RowChange.ALONE, RowChange.UNCLEARED)
 
 
-def _mapping(value: object, at: str) -> Mapping[str, Any]:
-    if not isinstance(value, Mapping):
-        raise MergeEvidenceDecodeError(at, value, 'expected a mapping')
-    return value
-
-
-def _field(row: Mapping[str, Any], key: str, kind: type, *, at: str = 'data', optional: bool = False) -> Any:
-    value = row.get(key)
-    if value is None and optional:
-        return None
-    if type(value) is not kind:
-        raise MergeEvidenceDecodeError(f'{at}.{key}', value, f'expected {kind.__name__}')
-    return value
-
-
-def _member(enum: Callable[[str], Any], row: Mapping[str, Any], key: str, *, at: str = 'data') -> Any:
-    raw = _field(row, key, str, at=at)
-    try:
-        return enum(raw)
-    except ValueError:
-        raise MergeEvidenceDecodeError(f'{at}.{key}', raw, 'not a known value') from None
-
-
-def _batch_state_row(data: Mapping[str, Any]) -> RateRow | None:
-    change: RowChange = _member(RowChange, data, 'change')
-    if change in _DEFECTIVE:
-        return OutcomeRow(kind=_member(Kind, data, 'kind'), defective=_DEFECTIVE[change])
-    if change is RowChange.CLEARED:
-        kind: Kind = _member(Kind, data, 'kind')
-        return OutcomeRow(kind=Kind.NEW, defective=False) if kind is Kind.NEW else None
-    if change in _SENT_BACK:
-        red_set = _field(data, 'red_set', str, optional=True)
-        return None if red_set is None else FallbackRow(red_set, _field(data, 'scanning', bool))
+def _batch_state_row(data: object) -> RateRow | None:
+    row = read_change_row(data)
+    if row.change is RowChange.CLEARED:
+        return OutcomeRow(kind=Kind.NEW, defective=False) if row.kind is Kind.NEW else None
+    if row.change in _DEFECTIVE and row.kind is not None:
+        return OutcomeRow(kind=row.kind, defective=_DEFECTIVE[row.change])
+    if row.red_set is not None and row.scanning is not None:
+        return FallbackRow(row.red_set, row.scanning)
     return None
 
 
-def _tree_secs(data: Mapping[str, Any]) -> tuple[float, ...]:
-    secs: list[float] = []
-    for i, tree in enumerate(_field(data, 'trees', list)):
-        value = _mapping(tree, f'data.trees[{i}]').get('secs')
-        if not isinstance(value, int | float) or isinstance(value, bool) or value < 0:
-            raise MergeEvidenceDecodeError(f'data.trees[{i}].secs', value, 'expected seconds')
-        secs.append(float(value))
-    return tuple(secs)
-
-
-def _scan_row(data: Mapping[str, Any]) -> ScanRow:
-    outcome: ScanEnd = _member(ScanEnd, data, 'outcome')
-    verdict = _field(data, 'verdict', dict, optional=True)
-    members = {} if verdict is None else _field(verdict, 'members', dict, at='data.verdict')
-    verdicts = [_member(MemberVerdict, members, rid, at='data.verdict.members') for rid in members]
+def _scan_row(data: object) -> ScanRow:
+    record = read_merge_scan(data)
+    verdicts = () if record.verdict is None else tuple(record.verdict.members.values())
     return ScanRow(
-        observation_id=_field(data, 'observation_id', str),
-        fell_back=outcome is ScanEnd.ABANDONED or MemberVerdict.FALLBACK in verdicts,
-        tree_secs=_tree_secs(data),
+        observation_id=record.observation_id,
+        fell_back=record.outcome is ScanEnd.ABANDONED or MemberVerdict.FALLBACK in verdicts,
+        tree_secs=record.tree_secs,
     )
 
 
-def _observation_row(data: Mapping[str, Any]) -> ObservationRow:
-    facts = VerdictFacts.from_event_data(data.get('facts'))
+def _observation_row(data: object) -> ObservationRow:
+    row = wire.mapping(data, '')
+    facts = VerdictFacts.from_event_data(wire.field(row, '', 'facts', dict))
     return ObservationRow(
-        observation_id=_field(data, 'observation_id', str),
+        observation_id=wire.field(row, '', 'observation_id', str),
         evidence=facts.evidence,
         duration_secs=facts.duration_secs,
     )
 
 
-_DECODERS: Mapping[str, Callable[[Mapping[str, Any]], RateRow | None]] = {
+_DECODERS: Mapping[str, Callable[[object], RateRow | None]] = {
     EventType.merge_batch_state.value: _batch_state_row,
     EventType.merge_scan.value: _scan_row,
     EventType.merge_observation.value: _observation_row,
@@ -286,7 +254,7 @@ def rate_row(event: Mapping[str, Any]) -> RateRow | None:
     decode = _DECODERS.get(event.get('event_type', ''))
     if decode is None:
         return None
-    return decode(_mapping(event.get('data'), 'data'))
+    return decode(event.get('data'))
 
 
 # ---------------------------------------------------------------------------
