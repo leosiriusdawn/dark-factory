@@ -32,6 +32,7 @@ from _reembed_fixtures import (
     closed_port_url,
     qdrant_snapshot,
     stored_tasks,
+    write_task_store,
 )
 from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import Distance, PointStruct, VectorParams
@@ -394,7 +395,7 @@ class TestReembedRefusals:
         before = await qdrant_snapshot(scene.qdrant)
         textless_node = next(node.uuid for node in scene.graph.nodes if node.name is None)
         textless_point = next(
-            str(point_id) for point_id, point in (await _live_points(scene.qdrant, SCENE_MEM0)).items()
+            point_id for point_id, point in (await _live_points(scene.qdrant, SCENE_MEM0)).items()
             if mem0_payload_text(point.payload) is None
         )
         async with _rig(scene, out) as rig:
@@ -630,3 +631,162 @@ class TestRestoreSpec:
 
         assert len(scene.graph.writes) == writes_before
         assert await qdrant_snapshot(scene.qdrant) == before
+
+
+# --- RE-EMBED from an older backup's vectors: delta's post-P6 rollback (PRD I4) -------------------
+
+SPEC_VECTOR = [0.01] * SCENE_WIDTH
+"""The mock endpoint's embedding of every text at SCENE_WIDTH."""
+
+
+def _normalised(vector: Sequence[float]) -> list[float]:
+    norm = math.sqrt(sum(component * component for component in vector))
+    return [component / norm for component in vector]
+
+
+async def _give_each_point_its_own_vector(qdrant: AsyncQdrantClient, collection: str, *, first_seed: int) -> None:
+    """The scene seeds parallel vectors, which a Cosine collection stores identically to the SPEC's
+    constant embedding; a distinct unit vector per point tells an older backup's vector from the SPEC's."""
+    points = sorted((await _live_points(qdrant, collection)).items(), key=lambda item: str(item[0]))
+    await qdrant.upsert(collection, points=[
+        PointStruct(id=point_id, vector=_normalised([1.0, float(seed + 2), 0.5 * seed, -0.25]), payload=point.payload)
+        for seed, (point_id, point) in enumerate(points, start=first_seed)
+    ])
+
+
+@dataclass(frozen=True)
+class Rollback:
+    """The scene backed up to B, re-embedded forward, changed, backed up again to B', and re-embedded
+    back at the scene's embedder from B' with B as the vector source."""
+
+    scene: BackupScene
+    older: Path
+    fresh: Path
+    report: ApplyReport
+    requests: list[dict[str, Any]]
+    changed_point: int | str
+    changed_text: str
+    changed_edge: str
+    changed_fact: str
+    added_point: str
+    added_text: str
+    null_edges: tuple[str, ...]
+
+
+@pytest_asyncio.fixture
+async def rollback(scene: BackupScene, out: Path) -> Rollback:
+    await _give_each_point_its_own_vector(scene.qdrant, SCENE_MEM0, first_seed=0)
+    await _give_each_point_its_own_vector(scene.qdrant, SCENE_CURATOR, first_seed=10)
+    null_edges = tuple(edge.uuid for edge in scene.graph.edges if edge.vector is None)
+    await _forward(scene, out)
+
+    changed_point = min(_backed_up_points(out, SCENE_MEM0), key=str)
+    changed_payload = {'data': 'one rewritten after the cutover'}
+    await scene.qdrant.set_payload(SCENE_MEM0, payload=changed_payload, points=[changed_point])
+    edge = next(edge for edge in scene.graph.edges if edge.vector is not None)
+    changed_fact = 'a fact rewritten after the cutover'
+    scene.graph.replace_edge(edge.uuid, fact=changed_fact)
+    created = await write_task_store(scene.alpha, {'master': [TaskSeed('Write the docs', 'after the cutover')]})
+    [added_id] = created['master']
+    [added_task] = [task for task in await stored_tasks(scene.alpha) if str(task['id']) == added_id]
+
+    fresh = out.parent / 'b-prime.sqlite'
+    cut_over = scene.config.model_copy(deep=True)
+    cut_over.embedder.model = TARGET_MODEL
+    cut_over.embedder.dimensions = W2
+    await run_backup(cut_over, scene.registry, scene.stores, out=fresh)
+
+    changed_text = mem0_payload_text(changed_payload)
+    added_text = curator_text(added_task)
+    assert changed_text is not None and added_text is not None
+    with mock_openai_server() as server:
+        server.served_models = [SCENE_MODEL]
+        server.embedding_len = SCENE_WIDTH
+        spec = EmbedderSpec(model=SCENE_MODEL, base_url=server.base_url, dims=SCENE_WIDTH)
+        with BackupStore.open_existing(out) as older, BackupStore.open_existing(fresh) as backup:
+            async with SpecClient(spec, api_key=API_KEY, sleep=RecordingSleep()) as client:
+                report = await run_apply(
+                    scene.config, scene.registry, scene.stores,
+                    target=spec, backup=backup, source=BackupSource(older), client=client,
+                )
+        requests = server.requests
+    return Rollback(
+        scene, out, fresh, report, requests,
+        changed_point, changed_text, edge.uuid, changed_fact,
+        TaskCurator._point_id(SCENE_PROJECT, added_id), added_text, null_edges,
+    )
+
+
+class TestReembedFromAnOlderBackup:
+    @pytest.mark.asyncio
+    async def test_it_is_a_reembed_that_embeds_only_the_three_changed_texts_after_one_validation(self, rollback):
+        paths = [request['path'].rsplit('/', 1)[-1] for request in rollback.requests]
+        inputs = [text for request in rollback.requests[1:] for text in request['json_body']['input']]
+
+        assert rollback.report.mode is ApplyMode.REEMBED
+        assert paths[0] == 'models'
+        assert set(paths[1:]) == {'embeddings'}
+        assert sorted(inputs) == sorted([rollback.changed_text, rollback.added_text, rollback.changed_fact])
+        assert rollback.report.embedded == 3
+
+    @pytest.mark.asyncio
+    async def test_mem0_holds_the_fresh_backups_records_with_the_older_backups_vectors_where_texts_are_unchanged(
+        self, rollback,
+    ):
+        qdrant = rollback.scene.qdrant
+        fresh = _backed_up_points(rollback.fresh, SCENE_MEM0)
+        older = _backed_up_points(rollback.older, SCENE_MEM0)
+        live = await _live_points(qdrant, SCENE_MEM0)
+        changed = rollback.changed_point
+
+        vectors = (await qdrant.get_collection(SCENE_MEM0)).config.params.vectors
+        assert isinstance(vectors, VectorParams) and vectors.size == SCENE_WIDTH
+        assert set(live) == set(fresh)
+        assert {point_id: point.payload for point_id, point in live.items()} == {
+            point_id: point.payload for point_id, point in fresh.items()
+        }
+        assert mem0_payload_text(live[changed].payload) == rollback.changed_text
+        for point_id, point in live.items():
+            if point_id != changed:
+                assert point.vector == pytest.approx(list(older[point_id].vector), abs=QDRANT_TOLERANCE), point_id
+        assert live[changed].vector == pytest.approx(_normalised(SPEC_VECTOR), abs=QDRANT_TOLERANCE)
+        assert list(older[changed].vector) != pytest.approx(_normalised(SPEC_VECTOR), abs=QDRANT_TOLERANCE)
+
+    @pytest.mark.asyncio
+    async def test_the_rooted_curator_has_a_point_per_titled_task_with_the_older_vectors_for_unchanged_tasks(
+        self, rollback,
+    ):
+        titled = {
+            TaskCurator._point_id(SCENE_PROJECT, str(task['id']))
+            for task in await stored_tasks(rollback.scene.alpha)
+            if curator_text(task) is not None
+        }
+        older = _backed_up_points(rollback.older, SCENE_CURATOR)
+        live = await _live_points(rollback.scene.qdrant, SCENE_CURATOR)
+
+        assert set(live) == titled
+        assert rollback.added_point in live and rollback.added_point not in older
+        for point_id, point in live.items():
+            if point_id != rollback.added_point:
+                assert point.vector == pytest.approx(list(older[point_id].vector), abs=QDRANT_TOLERANCE), point_id
+        assert live[rollback.added_point].vector == pytest.approx(_normalised(SPEC_VECTOR), abs=QDRANT_TOLERANCE)
+
+    @pytest.mark.asyncio
+    async def test_graph_vectors_return_to_the_older_backups_but_the_changed_edge_takes_the_specs(self, rollback):
+        graph = rollback.scene.graph
+        older_facts = _backed_up_vectors(rollback.older, RELATES_TO_FACT.name)
+        live_facts = {edge.uuid: _packed(edge.vector) for edge in graph.edges if edge.uuid not in rollback.null_edges}
+
+        assert {node.uuid: _packed(node.vector) for node in graph.nodes} == _backed_up_vectors(
+            rollback.older, ENTITY_NAME.name,
+        )
+        assert live_facts.pop(rollback.changed_edge) == pack_vector(SPEC_VECTOR)
+        assert live_facts == {uuid: vector for uuid, vector in older_facts.items() if uuid != rollback.changed_edge}
+        assert tuple(edge.uuid for edge in graph.edges if edge.vector is None) == rollback.null_edges
+
+    @pytest.mark.asyncio
+    async def test_the_unrooted_curator_the_forward_pass_dropped_stays_absent(self, rollback):
+        live = {collection.name for collection in (await rollback.scene.qdrant.get_collections()).collections}
+
+        assert SCENE_UNROOTED not in live
+        assert rollback.report.dropped == ()

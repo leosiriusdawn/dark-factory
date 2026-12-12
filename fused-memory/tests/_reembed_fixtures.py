@@ -11,6 +11,7 @@ Qdrant client a live test reaches Qdrant through: it sees and writes only its ow
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 import re
@@ -25,7 +26,13 @@ from typing import Any
 import yaml
 from _graph_access_fake import FakeGraphAccess
 from qdrant_client import AsyncQdrantClient
-from qdrant_client.models import CollectionsResponse, Distance, PointStruct, VectorParams
+from qdrant_client.models import (
+    CollectionConfig,
+    CollectionsResponse,
+    Distance,
+    PointStruct,
+    VectorParams,
+)
 from redis.exceptions import ResponseError
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
@@ -73,6 +80,18 @@ async def seeded_qdrant(collections: Iterable[SeededCollection]) -> AsyncQdrantC
                 for point in collection.points
             ])
     return client
+
+
+def collection_config(width: int) -> CollectionConfig:
+    """The config Qdrant reports for a fresh Cosine collection of *width*, for building backup containers."""
+    async def read() -> CollectionConfig:
+        client = AsyncQdrantClient(location=':memory:')
+        await client.create_collection('probe', vectors_config=VectorParams(size=width, distance=Distance.COSINE))
+        config = (await client.get_collection('probe')).config
+        await client.close()
+        return config
+
+    return asyncio.run(read())
 
 
 async def qdrant_snapshot(client: AsyncQdrantClient) -> dict[str, list[tuple[Any, Any, Any]]]:

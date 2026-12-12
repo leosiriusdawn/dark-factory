@@ -2,22 +2,27 @@
 
 from __future__ import annotations
 
+import uuid
 from pathlib import Path
 
 import pytest
+from _reembed_fixtures import collection_config
 
 from fused_memory.embedder.width import ContainerFamily
 from fused_memory.maintenance.reembed.backup_store import (
     BackupContainer,
     BackupGraphRecord,
     BackupIdentity,
+    BackupPoint,
     BackupRole,
     BackupStore,
     BackupWriter,
 )
 from fused_memory.maintenance.reembed.cache import CacheKey, EmbeddingCache, text_sha256
+from fused_memory.maintenance.reembed.derivation import curator_text
 from fused_memory.maintenance.reembed.readers import RecordText
 from fused_memory.maintenance.reembed.sources import BackupSource, CacheSource, VectorSource
+from fused_memory.middleware.task_curator import TaskCurator
 
 pytestmark = pytest.mark.medium
 
@@ -27,6 +32,12 @@ GRAPH = '_test_reembed_sources_graph'
 OTHER_GRAPH = '_test_reembed_sources_other'
 NAMES = 'name_embedding'
 FACTS = 'fact_embedding'
+MEM0 = '_test_reembed_sources_mem0'
+OTHER_MEM0 = '_test_reembed_sources_mem0_other'
+CURATOR = 'task_curator_alpha'
+UUID_ID = str(uuid.UUID(int=3))
+CURATOR_POINT = TaskCurator._point_id('alpha', '1')
+CURATOR_TEXT = curator_text({'id': '1', 'title': 'Fix the parser', 'description': 'it drops quotes'})
 
 
 def _vector(seed: int) -> list[float]:
@@ -47,9 +58,24 @@ def cache(tmp_path: Path):
 @pytest.fixture
 def backup(tmp_path: Path):
     out = tmp_path / 'b.sqlite'
+    config = collection_config(W)
     with BackupWriter.create(out, identity=BackupIdentity('source-model', W), registry_status={}) as writer:
         writer.add_container(BackupContainer(BackupRole.GRAPH, GRAPH))
         writer.add_container(BackupContainer(BackupRole.GRAPH, OTHER_GRAPH))
+        writer.add_container(BackupContainer(BackupRole.MEM0, MEM0, config=config))
+        writer.add_container(BackupContainer(BackupRole.MEM0, OTHER_MEM0, config=config))
+        writer.add_container(BackupContainer(
+            BackupRole.CURATOR, CURATOR, project_id='alpha', project_root='/roots/alpha', config=config,
+        ))
+        writer.write_points(MEM0, [
+            BackupPoint(1, {'data': 'one'}, _vector(6), text_sha256('one')),
+            BackupPoint(2, {'user_id': 'u2'}, _vector(7), None),
+            BackupPoint(UUID_ID, {'data': 'three'}, _vector(8), text_sha256('three')),
+        ])
+        writer.write_points(OTHER_MEM0, [BackupPoint(1, {'data': 'one'}, _vector(9), text_sha256('one'))])
+        writer.write_points(CURATOR, [
+            BackupPoint(CURATOR_POINT, {'task_id': '1', 'project_id': 'alpha'}, _vector(10), text_sha256(CURATOR_TEXT)),
+        ])
         writer.write_graph_records(GRAPH, NAMES, [
             BackupGraphRecord('n1', _vector(1), text_sha256('alice')),
             BackupGraphRecord('n2', _vector(2), text_sha256('alice')),
@@ -121,6 +147,40 @@ class TestBackupSource:
             'm1': _vector(5),
         }
 
-    def test_a_qdrant_lookup_is_refused_because_collections_restore_verbatim(self, backup):
-        with pytest.raises(ValueError, match='verbatim'):
-            BackupSource(backup).lookup(ContainerFamily.QDRANT_MEM0, 'mem0', None, [RecordText('1', 'one')])
+    def test_a_mem0_lookup_returns_each_points_own_vector_by_its_typed_id_while_its_text_matches(self, backup):
+        found = BackupSource(backup).lookup(ContainerFamily.QDRANT_MEM0, MEM0, None, [
+            RecordText(1, 'one'),
+            RecordText(2, None),
+            RecordText(UUID_ID, 'three'),
+        ])
+
+        assert found == {1: _vector(6), 2: _vector(7), UUID_ID: _vector(8)}
+        assert [type(record_id) for record_id in found] == [int, int, str]
+
+    def test_a_mem0_lookup_omits_a_changed_text_a_new_text_an_unheld_id_and_an_id_of_another_type(self, backup):
+        found = BackupSource(backup).lookup(ContainerFamily.QDRANT_MEM0, MEM0, None, [
+            RecordText(1, 'uno'),
+            RecordText(2, 'two'),
+            RecordText(9, 'one'),
+            RecordText('1', 'one'),
+        ])
+
+        assert found == {}
+
+    def test_a_mem0_lookup_never_takes_another_collections_same_id_point(self, backup):
+        source = BackupSource(backup)
+
+        assert source.lookup(ContainerFamily.QDRANT_MEM0, MEM0, None, [RecordText(1, 'one')]) == {1: _vector(6)}
+        assert source.lookup(ContainerFamily.QDRANT_MEM0, OTHER_MEM0, None, [RecordText(1, 'one')]) == {
+            1: _vector(9),
+        }
+
+    def test_a_curator_lookup_by_point_id_returns_the_vector_while_the_task_text_matches(self, backup):
+        source = BackupSource(backup)
+
+        assert source.lookup(ContainerFamily.QDRANT_CURATOR, CURATOR, None, [
+            RecordText(CURATOR_POINT, CURATOR_TEXT),
+        ]) == {CURATOR_POINT: _vector(10)}
+        assert source.lookup(ContainerFamily.QDRANT_CURATOR, CURATOR, None, [
+            RecordText(CURATOR_POINT, 'Fix the parser and the lexer'),
+        ]) == {}

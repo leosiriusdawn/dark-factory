@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import dataclasses
 import hashlib
 import shutil
@@ -26,11 +25,11 @@ from _reembed_fixtures import (
     BackupScene,
     GraphNode,
     backup_scene,
+    collection_config,
     stored_tasks,
 )
 from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import (
-    CollectionConfig,
     Distance,
     IntegerIndexParams,
     IntegerIndexType,
@@ -93,17 +92,6 @@ SHA_A = 'a' * 64
 SHA_B = 'b' * 64
 
 
-def _collection_config(width: int = W) -> CollectionConfig:
-    async def read() -> CollectionConfig:
-        client = AsyncQdrantClient(location=':memory:')
-        await client.create_collection('probe', vectors_config=VectorParams(size=width, distance=Distance.COSINE))
-        config = (await client.get_collection('probe')).config
-        await client.close()
-        return config
-
-    return asyncio.run(read())
-
-
 PAYLOAD_SCHEMA = {
     'user_id': PayloadIndexInfo(data_type=PayloadSchemaType.KEYWORD, points=0),
     'n': PayloadIndexInfo(
@@ -115,7 +103,7 @@ PAYLOAD_SCHEMA = {
 
 
 def _containers() -> tuple[BackupContainer, ...]:
-    config = _collection_config()
+    config = collection_config(W)
     return (
         BackupContainer(BackupRole.MEM0, MEM0, config=config, payload_schema=PAYLOAD_SCHEMA),
         BackupContainer(
