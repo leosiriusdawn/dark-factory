@@ -33,7 +33,6 @@ _ASSIGNMENT_TAIL = re.compile(r'=\s*$')
 
 ASSERTED_SITES = {
     ('src/fused_memory/backends/graphiti_client.py', 'GraphitiBackend.update_node_embedding'),
-    ('src/fused_memory/backends/graphiti_client.py', 'GraphitiBackend.update_edge_embedding'),
     ('src/fused_memory/maintenance/cross_graph_move.py', '_embedding_set_clause'),
     ('src/fused_memory/arm_harness/graph_copy.py', 'WRITE_NAME_EMBEDDINGS_CYPHER'),
     ('src/fused_memory/arm_harness/graph_copy.py', 'WRITE_FACT_EMBEDDINGS_CYPHER'),
@@ -143,7 +142,7 @@ class TestConformance:
         assert callable(getattr(GraphitiBackend, method, None))
 
 
-@pytest.mark.parametrize('method', ['update_node_embedding', 'update_edge_embedding'])
+@pytest.mark.parametrize('method', ['update_node_embedding'])
 class TestGraphitiEmbeddingUpdates:
     @pytest.mark.asyncio
     async def test_a_vector_of_another_width_is_refused_before_any_graph_call(

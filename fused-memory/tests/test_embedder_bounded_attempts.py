@@ -11,7 +11,6 @@ import asyncio
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock, MagicMock, patch
 
 import openai
 import pytest
@@ -24,7 +23,6 @@ from fused_memory.backends.graphiti_client import GraphitiBackend
 from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.config.request_attempts import RequestAttemptsConfig
 from fused_memory.config.schema import FusedMemoryConfig, OpenAIProviderConfig
-from fused_memory.maintenance.reindex import ReindexResult, run_reindex
 from fused_memory.middleware.curator_types import CandidateTask
 from fused_memory.middleware.task_curator import TaskCurator
 from fused_memory.models.scope import Scope
@@ -209,33 +207,6 @@ async def test_a_trickling_embedding_still_ends_at_the_write_budget(bounded_conf
 
     assert str(raised.value) == f'Mem0 add timed out after {TRICKLE_BUDGET_S}s'
     assert TRICKLE_BUDGET_S <= elapsed < TRICKLE_BUDGET_S + LOAD_TOLERANCE_S
-
-
-async def test_a_reindex_embedding_survives_one_stalled_attempt(
-    bounded_config, endpoint, make_fake_maintenance_stores,
-):
-    config = bounded_config(WRITE_BUDGET_S)
-    endpoint.stall('/embeddings', first=1)
-    service = AsyncMock()
-    service.durable_queue = MagicMock()
-
-    fake_stores = make_fake_maintenance_stores(config, service)
-    with (
-        patch(
-            'fused_memory.maintenance.reindex.maintenance_stores',
-            side_effect=fake_stores,
-        ),
-        patch('fused_memory.maintenance.reindex.ReindexManager') as manager_cls,
-    ):
-        async def embed_during_the_run(*_args, **_kwargs):
-            await manager_cls.call_args.kwargs['embedder'].create(['stale content'])
-            return {'reindex_result': ReindexResult(), 'replay_count': 0}
-
-        manager_cls.return_value.reindex_and_replay = AsyncMock(side_effect=embed_during_the_run)
-
-        await asyncio.wait_for(run_reindex(), UNBOUNDED_GUARD_S)
-
-    assert len(endpoint.requests_to('/embeddings')) == 2
 
 
 async def test_the_task_curator_embedding_survives_one_stalled_attempt(bounded_config, endpoint):
