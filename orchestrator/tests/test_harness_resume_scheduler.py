@@ -29,7 +29,7 @@ from shared.scheduler_state import read_scheduler_state_checked
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
-from orchestrator.pause_policy import PauseClass
+from orchestrator.pause_policy import PauseClass, policy_for
 from orchestrator.run_store import RunStore
 
 SENTINEL = Harness._SCHEDULER_PAUSE_SENTINEL
@@ -274,6 +274,57 @@ class TestAutoResumeOnEscalationResolve:
         assert harness.scheduler.is_paused is False, (
             'Resolving the scheduler-pause L1 must auto-resume dispatch'
         )
+
+    @pytest.mark.asyncio
+    async def test_resolve_sentinel_releases_the_automatic_hold_but_not_the_operator_one(
+        self, tmp_path: Path,
+    ) -> None:
+        harness, _ = _make_harness(tmp_path)
+        await harness.pause_scheduler('watcher_crashloop: burst', PauseClass.WATCHER_GUARD)
+        await harness.force_halt_scheduler('operator quiesce')
+
+        harness._on_escalation_resolved(_sentinel_esc())
+        await asyncio.gather(*list(harness._background_tasks))
+
+        assert harness.scheduler.active_holds.classes() == (PauseClass.OPERATOR,)
+        assert harness.scheduler.is_paused is True
+        assert harness.event_store is not None
+        cleared = [
+            json.loads(row['data'])
+            for row in query_events(harness.event_store, 'scheduler_hold_cleared')
+        ]
+        assert [event['pause_class'] for event in cleared] == ['watcher_guard']
+        assert query_events(harness.event_store, 'scheduler_resumed') == []
+
+    @pytest.mark.asyncio
+    async def test_resolve_sentinel_over_only_an_operator_hold_schedules_nothing(
+        self, tmp_path: Path,
+    ) -> None:
+        harness, _ = _make_harness(tmp_path)
+        await harness.force_halt_scheduler('operator quiesce')
+
+        harness._on_escalation_resolved(_sentinel_esc())
+
+        assert harness._background_tasks == set()
+        assert harness.scheduler.is_paused is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'pause_class', [c for c in PauseClass if policy_for(c).may_halt], ids=str,
+    )
+    async def test_resolve_sentinel_releases_exactly_the_automatic_classes(
+        self, tmp_path: Path, pause_class: PauseClass,
+    ) -> None:
+        harness, _ = _make_harness(tmp_path)
+        await harness.pause_scheduler('held', pause_class, file_escalation=False)
+
+        harness._on_escalation_resolved(_sentinel_esc())
+        await asyncio.gather(*list(harness._background_tasks))
+
+        released = pause_class not in harness.scheduler.active_holds
+        assert released is (pause_class in {
+            PauseClass.COST_CEILING, PauseClass.NO_LANDINGS, PauseClass.WATCHER_GUARD,
+        })
 
     @pytest.mark.asyncio
     async def test_resolve_sentinel_when_not_paused_is_noop(self, tmp_path: Path) -> None:
