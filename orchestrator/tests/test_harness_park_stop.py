@@ -346,7 +346,7 @@ class TestHarnessRestartPersistence:
         assert harness.scheduler.is_paused is True, (
             'A watcher-guard halt must still be restored blind'
         )
-        assert harness._restored_pause_reason == 'watcher_crashloop: 5 restarts'
+        assert harness._restored_pause_reason == 'watcher_guard: watcher_crashloop: 5 restarts'
         # ...and the forensics survive where the operator actually reads them.
         assert harness.event_store is not None, 'The helper wires a real EventStore'
         events = _query_events(harness.event_store, 'scheduler_pause_restored')
@@ -543,7 +543,7 @@ class TestHarnessRestartPersistence:
         assert harness.scheduler.is_paused is True
         assert harness.scheduler.pause_class is PauseClass.OPERATOR
         assert harness._ewa_value == pytest.approx(0.0)
-        assert harness._restored_pause_reason == 'ewa_trip_73.5900'
+        assert harness._restored_pause_reason == 'operator: ewa_trip_73.5900'
         assert seeder.load_scheduler_pauses('dark_factory') != []
         assert harness.event_store is not None
         [row] = _query_events(harness.event_store, 'scheduler_pause_restored')

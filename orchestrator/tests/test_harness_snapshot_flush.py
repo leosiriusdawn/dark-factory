@@ -191,7 +191,10 @@ class TestRunFlushOrder:
 
         await h.run(dry_run=True)
 
-        h.scheduler.pause.assert_called_once_with(_COST_REASON, PauseClass.COST_CEILING)
+        h.scheduler.pause.assert_called_once_with(
+            _COST_REASON, PauseClass.COST_CEILING,
+            held_since=datetime.fromisoformat(_PRIOR_PAUSE_AT),
+        )
         restored = order.index('pause')
         assert 'flush' in order[restored:order.index('finish_startup')], (
             f'the restore must flush before startup finishes; got {order}'

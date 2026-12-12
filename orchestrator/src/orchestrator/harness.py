@@ -2177,9 +2177,9 @@ class Harness:
         # Reason captured by _load_persisted_scheduler_pause() at run() startup,
         # filed as a (deduped) L1 escalation once the escalation queue exists.
         self._restored_pause_reason: str | None = None
-        # Class of a persisted hold that startup declined, whose prior run's
+        # Classes of persisted holds that startup declined, whose prior run's
         # pause L1 is dismissed once the escalation queue exists.
-        self._declined_pause_class: PauseClass | None = None
+        self._declined_pause_classes: tuple[PauseClass, ...] = ()
 
         # Digest + EWA trip counters (task 1327 AFK hardening).
         # Delegated to _init_digest_state() so test helpers can call the same
@@ -10290,13 +10290,13 @@ class Harness:
         exists, so it only captures ``_restored_pause_reason``; this helper is
         called once the queue is up.  ``has_open_l1`` makes it a no-op when the
         prior run's L1 survived the restart, so the operator sees a single
-        persistent L1 across the Restart=on-failure loop.  A hold startup
-        declined instead has its prior run's L1 dismissed
-        (``_dismiss_declined_pause_escalations``).
+        persistent L1 across the Restart=on-failure loop.  When startup
+        declined a hold, the prior run's L1 is first dismissed
+        (``_dismiss_declined_pause_escalations``, a no-op while any hold is
+        held), then any re-asserted holds are announced.
         """
-        if self._declined_pause_class is not None:
-            self._dismiss_declined_pause_escalations(self._declined_pause_class)
-            return
+        if self._declined_pause_classes:
+            self._dismiss_declined_pause_escalations(self._declined_pause_classes[0])
         if self._restored_pause_reason is None:
             return
         self._file_scheduler_pause_escalation(
@@ -19682,101 +19682,116 @@ class Harness:
             logger.warning('failed to flush the scheduler state snapshot', exc_info=True)
 
     async def _load_persisted_scheduler_pause(self) -> None:
-        """Restore scheduler pause state from runs.db on restart.
+        """Restore every persisted hold from runs.db on restart.
 
         Called once from ``Harness.run()`` after the RunStore is initialised.
-        If a pause record exists, the scheduler is paused in-memory using
-        ``scheduler.pause()`` directly — NOT ``pause_scheduler()`` — so that
-        no duplicate persistence write or event emission occurs (the row is
-        already on disk from the prior run that set it).
-
-        Logs a WARNING with the persisted reason and pause_at so the operator
-        is alerted on startup.  Any failure is caught and logged but never
-        blocks startup.
+        Each row is re-asserted through ``scheduler.pause()`` directly — NOT
+        ``pause_scheduler()`` — so nothing is re-persisted or re-announced, and
+        its ``pause_at`` becomes the hold's ``held_since``.  Each row is
+        isolated: one that fails to restore is logged and skipped, never
+        failing the whole restore open.
 
         Each class's policy decides through ``_reassert_restored_pause``: a
         class that may no longer halt, such as a legacy ewa_rate or park_stop
         row, is declined and its row cleared (its prior run's L1 is dismissed
-        once the queue exists, ``_file_restored_pause_escalation``), and a NULL
-        or unrecognised stored class reads as operator and re-asserts (PRD open
-        question 3).  The stored ``ewa_value`` is evidence only, reported on the
-        event, never seeded.
+        once the queue exists, ``_file_restored_pause_escalation``).  A NULL or
+        unrecognised stored class reads as operator and re-asserts (PRD open
+        question 3).  One ``scheduler_pause_restored`` event per row, declined
+        rows first, because readers take ``reasserted=false`` as the pause
+        ending.  The stored ``ewa_value`` is evidence only, never seeded.
         """
-        if not self._run_store:
+        run_store = self._run_store
+        if not run_store:
             return
         try:
-            records = self._run_store.load_scheduler_pauses(
+            records = run_store.load_scheduler_pauses(
                 self.config.fused_memory.project_id,
             )
-            for record in records:
-                reason = record.get('reason', '<unknown reason>')
-                pause_at = record.get('pause_at', '<unknown time>')
-                restored_from_run_id = record.get('set_by_run_id', '<unknown>')
-                pause_class = record['pause_class']
-                logger.warning(
-                    'Scheduler pause persisted from prior run — restoring. '
-                    'reason=%r  pause_class=%s  pause_at=%r  set_by_run_id=%r  '
-                    '(call Harness.resume_scheduler() to clear)',
-                    reason,
-                    pause_class,
-                    pause_at,
-                    restored_from_run_id,
-                )
-                ewa_value = record.get('ewa_value')
-                threshold = self.config.digest_ewa_threshold
-                reassert, disposition = self._reassert_restored_pause(
-                    reason, pause_class,
-                )
-
-                if reassert:
-                    # Stash the reason so run() can file the L1 escalation once
-                    # the escalation queue exists (this runs at line ~492, before
-                    # _start_escalation_server creates _escalation_queue).  See
-                    # _file_restored_pause_escalation.
-                    self._restored_pause_reason = reason
-                else:
-                    # Do NOT set _restored_pause_reason — no L1 may be filed for
-                    # a halt that is not being re-asserted.
-                    self._declined_pause_class = pause_class
-                    try:
-                        self._run_store.clear_scheduler_pause(
-                            self.config.fused_memory.project_id, pause_class,
-                        )
-                    except Exception:
-                        # A clear failure must not break startup; the row simply
-                        # survives to be re-evaluated on the next restart.
-                        logger.warning(
-                            '_load_persisted_scheduler_pause: failed to clear the '
-                            'stale pause row', exc_info=True,
-                        )
-
-                # Emit a distinct event so the timeline self-documents
-                # cross-run continuity.  Operators querying the event log
-                # for a run that starts with dispatch halted can see WHY
-                # without having to cross-reference the previous run_id.
-                if self.event_store:
-                    self.event_store.emit(
-                        EventType.scheduler_pause_restored,
-                        data={
-                            'reason': reason,
-                            'pause_class': pause_class.value,
-                            'pause_at': pause_at,
-                            'restored_from_run_id': restored_from_run_id,
-                            'reasserted': reassert,
-                            'ewa_value': ewa_value,
-                            'ewa_threshold': threshold,
-                            'disposition': disposition,
-                        },
-                    )
         except Exception:
             logger.warning(
                 '_load_persisted_scheduler_pause: failed to read pause state',
                 exc_info=True,
             )
+            records = []
+        declined_events: list[dict[str, Any]] = []
+        reasserted_events: list[dict[str, Any]] = []
+        for record in records:
+            try:
+                event = self._restore_persisted_hold(run_store, record)
+            except Exception:
+                logger.warning(
+                    '_load_persisted_scheduler_pause: failed to restore row %r',
+                    record, exc_info=True,
+                )
+                continue
+            (reasserted_events if event['reasserted'] else declined_events).append(event)
+        self._declined_pause_classes = tuple(
+            PauseClass(event['pause_class']) for event in declined_events
+        )
+        if reasserted_events:
+            self._restored_pause_reason = '; '.join(
+                f"{event['pause_class']}: {event['reason']}" for event in reasserted_events
+            )
+        if self.event_store:
+            for event in (*declined_events, *reasserted_events):
+                self.event_store.emit(EventType.scheduler_pause_restored, data=event)
         await self._flush_scheduler_snapshot()
 
+    def _restore_persisted_hold(
+        self, run_store: RunStore, record: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Re-assert or decline one persisted row; return its restore-event payload.
+
+        An unparseable ``pause_at`` holds from now instead, failing safe toward
+        keeping the halt (PRD §6 invariant 3).
+        """
+        reason = record['reason']
+        pause_at = record['pause_at']
+        pause_class: PauseClass = record['pause_class']
+        restored_from_run_id = record['set_by_run_id']
+        logger.warning(
+            'Scheduler pause persisted from prior run — restoring. '
+            'reason=%r  pause_class=%s  pause_at=%r  set_by_run_id=%r  '
+            '(call Harness.resume_scheduler(pause_class) to clear)',
+            reason, pause_class, pause_at, restored_from_run_id,
+        )
+        try:
+            held_since = datetime.fromisoformat(pause_at)
+            if held_since.tzinfo is None:
+                raise ValueError(f'naive pause_at {pause_at!r}')
+        except (TypeError, ValueError):
+            logger.warning(
+                'Persisted %s hold has an unreadable pause_at %r; holding it from now',
+                pause_class, pause_at,
+            )
+            held_since = datetime.now(UTC)
+        reassert, disposition = self._reassert_restored_pause(
+            reason, pause_class, held_since,
+        )
+        if not reassert:
+            try:
+                run_store.clear_scheduler_pause(
+                    self.config.fused_memory.project_id, pause_class,
+                )
+            except Exception:
+                # The row survives to be re-evaluated on the next restart.
+                logger.warning(
+                    '_load_persisted_scheduler_pause: failed to clear the '
+                    'stale %s pause row', pause_class, exc_info=True,
+                )
+        return {
+            'reason': reason,
+            'pause_class': pause_class.value,
+            'pause_at': pause_at,
+            'restored_from_run_id': restored_from_run_id,
+            'reasserted': reassert,
+            'ewa_value': record.get('ewa_value'),
+            'ewa_threshold': self.config.digest_ewa_threshold,
+            'disposition': disposition,
+        }
+
     def _reassert_restored_pause(
-        self, reason: str, pause_class: PauseClass,
+        self, reason: str, pause_class: PauseClass, held_since: datetime,
     ) -> tuple[bool, str]:
         """Re-assert a persisted hold, declining one whose class may no longer halt.
 
@@ -19785,7 +19800,7 @@ class Harness:
         class stopped halting is retired instead of failing the whole restore.
         """
         try:
-            self.scheduler.pause(reason, pause_class)
+            self.scheduler.pause(reason, pause_class, held_since=held_since)
         except HaltNotPermittedError:
             logger.warning(
                 'Scheduler pause NOT re-asserted: pause class %s may not halt '
