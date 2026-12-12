@@ -10319,7 +10319,7 @@ def _executed_fallback_plan(
     plan: verify_plan.VerifyPlan,
     fallback: ModuleConfig,
     *,
-    pytest_reason: str | None = None,
+    pytest_rewrite: verify_plan.PytestSlotRewrite | None = None,
 ) -> verify_plan.VerifyPlan:
     """Rebuild *plan* (``derive_verify_plan``'s fallback-branch DECISION record)
     into the EXECUTED plan, using *fallback* — the ``ModuleConfig``
@@ -10356,17 +10356,14 @@ def _executed_fallback_plan(
     over from the decision unchanged: they answer WHY a tool slot was scoped
     a given way, not WHERE/HOW it actually ran.
 
-    *pytest_reason* is the ONE exception: it carries an execution-layer
+    *pytest_rewrite* is the ONE exception: it carries an execution-layer
     rewrite of the pytest slot (marker widening, task 3513; fallback test
-    floor, task 8714), where the fallback branch's WHY genuinely changed. When
-    ``verify_plan.widen_fallback_for_marker_deselection`` proves the decision's
-    file-scoped pytest run would collect zero items, the call site drops the
-    file targets from the ModuleConfig that is about to EXECUTE; passing that
-    function's reason here rebuilds the pytest slot through
-    ``PlannedRun.widened_to_full_suite``, so both of ``PlannedRun``'s
-    invariants hold and the record matches. Without it the plan would still read FILE_SCOPED to files
-    the executed command no longer names — the very intent-vs-execution gap
-    this reconciliation exists to close.
+    floor, task 8714; tests-only selection, task 8400), where the fallback
+    branch's WHY genuinely changed. The pytest slot is rebuilt through
+    ``PytestSlotRewrite.applied_to``, so ``PlannedRun``'s invariants hold and
+    the record names what the executed command runs. Without it the plan would
+    still read the decision's scope — the very intent-vs-execution gap this
+    reconciliation exists to close.
 
     It is an explicit keyword rather than re-derived from *fallback* because
     after widening a ``test_command == 'pytest'`` is byte-identical to an
@@ -10400,9 +10397,9 @@ def _executed_fallback_plan(
             if executed_cmd_str is not None
             else None
         )
-        if pytest_reason is not None and attr == 'test_command':
+        if pytest_rewrite is not None and attr == 'test_command':
             executed_runs.append(replace(
-                run.widened_to_full_suite(pytest_reason), module_prefix=fallback.prefix, cmd=cmd,
+                pytest_rewrite.applied_to(run), module_prefix=fallback.prefix, cmd=cmd,
             ))
             continue
         executed_runs.append(replace(run, module_prefix=fallback.prefix, cmd=cmd))
@@ -10417,7 +10414,7 @@ def _safe_derive_executed_fallback_plan(
     *,
     role: Literal['merge', 'task'],
     executed_fallback: ModuleConfig | None = None,
-    fallback_pytest_reason: str | None = None,
+    fallback_pytest_rewrite: verify_plan.PytestSlotRewrite | None = None,
 ) -> verify_plan.VerifyPlan | None:
     """Best-effort executed plan for ``VerifyResult.plan`` and the fallback leg's scope kind.
 
@@ -10432,11 +10429,10 @@ def _safe_derive_executed_fallback_plan(
     through :func:`_executed_fallback_plan` first, so the returned plan
     records what actually ran (module_prefix + rendered command) rather than
     the idealized flat ``'__fallback__'`` decision alone.
-    *fallback_pytest_reason* rides along on that same path (and only that
+    *fallback_pytest_rewrite* rides along on that same path (and only that
     path — it is meaningless without an *executed_fallback* to reconcile
-    against): it is ``widen_fallback_for_marker_deselection``'s or the fallback
-    test floor's reason, which :func:`_executed_fallback_plan` needs in order to
-    record a pytest-slot rewrite the executed config already applied. With an
+    against): it is the pytest-slot rewrite the executed config already
+    applied, which :func:`_executed_fallback_plan` records. With an
     *executed_fallback* the decision is derived before its test floor, so the
     executed record takes its floor from the execution layer alone; without one
     the floored decision is returned. A bug in the
@@ -10453,7 +10449,7 @@ def _safe_derive_executed_fallback_plan(
         )
         if executed_fallback is not None:
             plan = _executed_fallback_plan(
-                plan, executed_fallback, pytest_reason=fallback_pytest_reason,
+                plan, executed_fallback, pytest_rewrite=fallback_pytest_rewrite,
             )
         return plan
     except Exception as exc:  # best-effort; must never fail the verify gate
@@ -11574,6 +11570,10 @@ async def _run_scoped_verification_body(
                         fallback.test_command, widen_reason,
                     )
                 fallback_pytest_reason = widen_reason if widen_reason is not None else floor_reason
+                fallback_pytest_rewrite = (
+                    verify_plan.PytestSlotRewrite(fallback_pytest_reason)
+                    if fallback_pytest_reason is not None else None
+                )
                 logger.info('Verification mode: fallback-scoped (%d files)', len(existing_files))
                 # Plan-authoritative execution (task κ,
                 # verify-scope-inversion-prd.md): derive_verify_plan's
@@ -11597,7 +11597,7 @@ async def _run_scoped_verification_body(
                 fallback_plan = _safe_derive_executed_fallback_plan(
                     existing_files, module_configs, config, fallback_reader, role=role,
                     executed_fallback=fallback,
-                    fallback_pytest_reason=fallback_pytest_reason,
+                    fallback_pytest_rewrite=fallback_pytest_rewrite,
                 )
                 plan_dict = fallback_plan.to_dict() if fallback_plan is not None else None
                 if plan_dict is not None:

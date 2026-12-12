@@ -59,7 +59,7 @@ its own layer:
   floors on `_build_fallback_config`'s rescoped output. Its reason reaches
   `VerifyResult.plan` only through
   `orchestrator/src/orchestrator/verify.py::_executed_fallback_plan`'s
-  `pytest_reason`, because
+  `pytest_rewrite`, because
   `orchestrator/src/orchestrator/verify.py::_safe_derive_executed_fallback_plan`
   reconciles the decision derived without its floor.
 
