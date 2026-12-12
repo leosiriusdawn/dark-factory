@@ -8,6 +8,7 @@ the run.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Awaitable
 from pathlib import Path
 from typing import TypeVar
@@ -15,7 +16,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fm_falkor_live import FALKOR_HOST, FALKOR_PORT, falkor_skipif
-from _graph_access_fake import HangingRawGraph, wait_forever, with_backend_budgets
+from _graph_access_fake import (
+    HangingRawGraph,
+    fake_falkordb,
+    wait_forever,
+    with_backend_budgets,
+)
 from _import_closure import SRC, modules_loaded_by_importing
 from pydantic import ValidationError
 
@@ -560,6 +566,87 @@ class TestTheConnectionHasASocketTimeout:
             assert driver.client.connection.get_connection_kwargs()['socket_timeout'] == 12.5
         finally:
             await driver.client.aclose()
+
+
+class TestOpenFalkorGraphAccess:
+    """Budgeted graph access over one FalkorDB connection, for tools without a GraphitiBackend."""
+
+    @staticmethod
+    def _connect(monkeypatch, connection: MagicMock) -> MagicMock:
+        connect = MagicMock(return_value=connection)
+        monkeypatch.setattr(graphiti_client, 'FalkorDB', connect)
+        return connect
+
+    @staticmethod
+    def _opened(falkordb: FalkorDBProviderConfig | None = None):
+        return graphiti_client.open_falkor_graph_access(
+            falkordb or FalkorDBProviderConfig(),
+            read_budget_s=_READ_S,
+            write_budget_s=_WRITE_S,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('password', 'expected'), [('p', 'p'), ('', None), (None, None)],
+    )
+    async def test_it_connects_to_the_uris_address_with_the_configured_password_and_socket_timeout(
+        self, monkeypatch, password, expected,
+    ):
+        connect = self._connect(monkeypatch, fake_falkordb())
+        falkordb = FalkorDBProviderConfig(
+            uri='redis://falkor-host:6390', password=password, socket_timeout_seconds=12.5,
+        )
+
+        async with self._opened(falkordb):
+            pass
+
+        connect.assert_called_once_with(
+            host='falkor-host', port=6390, password=expected, socket_timeout=12.5,
+        )
+
+    @pytest.mark.asyncio
+    async def test_opening_provisions_no_index(self, monkeypatch):
+        connection = fake_falkordb({'g': HangingRawGraph()})
+        self._connect(monkeypatch, connection)
+
+        async with self._opened():
+            await asyncio.sleep(0)
+
+            assert connection.method_calls == []
+
+    @pytest.mark.asyncio
+    async def test_reads_run_on_the_read_budget_and_writes_on_the_write_budget(
+        self, monkeypatch,
+    ):
+        self._connect(monkeypatch, fake_falkordb({'g': HangingRawGraph()}))
+
+        async with self._opened() as access:
+            with pytest.raises(TimeoutError) as read:
+                await _guarded(access.graph('g').ro_query('MATCH (n) RETURN n', op='probe'))
+            with pytest.raises(TimeoutError) as write:
+                await _guarded(access.graph('g').query('CREATE (n)', op='probe'))
+
+        assert str(read.value) == f'Graphiti probe timed out after {_READ_S}s'
+        assert str(write.value) == f'Graphiti probe timed out after {_WRITE_S}s'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('body_raises', [False, True], ids=['clean-exit', 'body-raises'])
+    async def test_the_connection_is_closed_on_exit_and_when_the_body_raises(
+        self, monkeypatch, body_raises,
+    ):
+        connection = fake_falkordb()
+        self._connect(monkeypatch, connection)
+
+        expectation = (
+            pytest.raises(RuntimeError, match='body failed')
+            if body_raises else contextlib.nullcontext()
+        )
+        with expectation:
+            async with self._opened():
+                if body_raises:
+                    raise RuntimeError('body failed')
+
+        connection.aclose.assert_awaited_once()
 
 
 def test_the_egress_module_loads_no_graphiti_and_no_falkordb():
