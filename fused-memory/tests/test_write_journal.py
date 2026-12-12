@@ -1261,6 +1261,55 @@ async def test_no_window_returns_the_row_whenever_recorded(journal):
 
 
 @pytest.mark.asyncio
+async def test_recorded_at_stamps_the_row(journal):
+    now = datetime.now(UTC)
+    await journal.record_idempotent_result(
+        'op-s', 'add_memory', {'ok': True}, recorded_at=now - timedelta(hours=2)
+    )
+    assert (
+        await journal.get_idempotent_result(
+            'op-s', recorded_since=now - timedelta(hours=1)
+        )
+        is None
+    )
+    assert await journal.get_idempotent_result(
+        'op-s', recorded_since=now - timedelta(hours=3)
+    ) == {'ok': True}
+
+
+@pytest.mark.asyncio
+async def test_a_row_recorded_before_the_replace_bound_is_replaced(journal):
+    now = datetime.now(UTC)
+    await journal.record_idempotent_result(
+        'op-r', 'add_memory', {'v': 'stale'}, recorded_at=now - timedelta(hours=2)
+    )
+    await journal.record_idempotent_result(
+        'op-r',
+        'add_memory',
+        {'v': 'fresh'},
+        recorded_at=now,
+        replace_recorded_before=now - timedelta(hours=1),
+    )
+    assert await journal.get_idempotent_result(
+        'op-r', recorded_since=now - timedelta(hours=1)
+    ) == {'v': 'fresh'}
+
+
+@pytest.mark.asyncio
+async def test_a_row_inside_the_replace_bound_is_left_alone(journal):
+    now = datetime.now(UTC)
+    await journal.record_idempotent_result('op-k', 'add_memory', {'v': 'first'})
+    await journal.record_idempotent_result(
+        'op-k',
+        'add_memory',
+        {'v': 'second'},
+        recorded_at=now,
+        replace_recorded_before=now - timedelta(hours=1),
+    )
+    assert await journal.get_idempotent_result('op-k') == {'v': 'first'}
+
+
+@pytest.mark.asyncio
 async def test_get_idempotent_result_never_raises(journal):
     """A read hiccup fails open (None), never raises — journal never-block style."""
     await journal.close()
