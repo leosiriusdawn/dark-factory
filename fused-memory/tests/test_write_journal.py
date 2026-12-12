@@ -1235,6 +1235,32 @@ async def test_record_idempotent_result_first_write_wins(journal):
 
 
 @pytest.mark.asyncio
+async def test_a_row_recorded_inside_the_window_is_returned(journal):
+    await journal.record_idempotent_result('op-w', 'add_memory', {'ok': True})
+    got = await journal.get_idempotent_result(
+        'op-w', recorded_since=datetime.now(UTC) - timedelta(hours=1)
+    )
+    assert got == {'ok': True}
+
+
+@pytest.mark.asyncio
+async def test_a_row_recorded_before_the_window_is_not_returned(journal):
+    await journal.record_idempotent_result('op-w', 'add_memory', {'ok': True})
+    got = await journal.get_idempotent_result(
+        'op-w', recorded_since=datetime.now(UTC) + timedelta(hours=1)
+    )
+    assert got is None
+
+
+@pytest.mark.asyncio
+async def test_no_window_returns_the_row_whenever_recorded(journal):
+    await journal.record_idempotent_result('op-w', 'add_memory', {'ok': True})
+    assert await journal.get_idempotent_result('op-w', recorded_since=None) == {
+        'ok': True
+    }
+
+
+@pytest.mark.asyncio
 async def test_get_idempotent_result_never_raises(journal):
     """A read hiccup fails open (None), never raises — journal never-block style."""
     await journal.close()
