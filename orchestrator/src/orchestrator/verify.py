@@ -4066,22 +4066,49 @@ def _record_leg_outcomes(
     writing one leaves no row behind.
     """
     try:
-        results = _junit_testcase_results(report)
-        if results is None:
+        executions = _report_executions(report, worktree=worktree, module_prefix=module_prefix)
+        if executions is None:
             return
         verify_outcome_store.record_leg(
             db_path, run,
-            leg=module_prefix or verify_evidence.GLOBAL_MODULE,
+            leg=_outcome_leg(module_prefix),
             segment=segment_label,
-            executions=junit_executions.leg_executions(
-                results, worktree=worktree, module_prefix=module_prefix,
-            ),
+            executions=executions,
             recorded_at=datetime.now(UTC),
         )
     except Exception:  # observability may not fail a verify
         logger.warning(
             '_record_leg_outcomes: could not record %s into %s', report, db_path, exc_info=True,
         )
+
+
+def leg_outcomes_of(reports: Iterable[JunitReportRef], *, worktree: Path) -> tuple[LegOutcomes, ...] | None:
+    """Each of *reports* that parsed, as the per-test outcomes a runner host ships; None when none parsed.
+
+    Never raises: a report that cannot be converted warns and contributes nothing.
+    """
+    legs: list[LegOutcomes] = []
+    for report in reports:
+        try:
+            executions = _report_executions(report.path, worktree=worktree, module_prefix=report.module_prefix)
+            if executions is not None:
+                legs.append(LegOutcomes.of(_outcome_leg(report.module_prefix), report.segment_label, executions))
+        except Exception:  # observability may not fail a verify
+            logger.warning('leg_outcomes_of: could not read the junit report %s', report.path, exc_info=True)
+    return tuple(legs) or None
+
+
+def _report_executions(
+    report: Path, *, worktree: Path, module_prefix: str | None,
+) -> list[verify_outcome_store.NodeExecution] | None:
+    results = _junit_testcase_results(report)
+    if results is None:
+        return None
+    return junit_executions.leg_executions(results, worktree=worktree, module_prefix=module_prefix)
+
+
+def _outcome_leg(module_prefix: str | None) -> str:
+    return module_prefix or verify_evidence.GLOBAL_MODULE
 
 
 def _write_json_artifact(path: Path, payload: dict, caller: str) -> 'Path | None':

@@ -111,6 +111,7 @@ from orchestrator.verify import (
     VerifyResult,
     _target_subprocess_env,
     archive_verify_logs,
+    leg_outcomes_of,
 )
 from orchestrator.verify_cache.modes import VerifyRole
 from orchestrator.verify_cache.recorder import (
@@ -774,7 +775,11 @@ async def run_merge_verify_on_worktree(
     )
     result = with_cache_report(await runner.run_merge_verify(merge_sha, spec))
     # The reports live in merge_wt, which the CLI reaps after this returns.
-    return dataclasses.replace(result, case_timings=await asyncio.to_thread(case_timings_of, result.junit_reports))
+    return dataclasses.replace(
+        result,
+        case_timings=await asyncio.to_thread(case_timings_of, result.junit_reports),
+        leg_outcomes=await asyncio.to_thread(leg_outcomes_of, result.junit_reports, worktree=merge_wt),
+    )
 
 
 def _spec_field_overrides(spec: MergeVerifySpec, config: OrchestratorConfig) -> dict[str, Any]:
