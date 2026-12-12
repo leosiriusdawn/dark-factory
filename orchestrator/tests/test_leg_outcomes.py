@@ -17,6 +17,7 @@ from orchestrator.leg_outcomes import (
     leg_outcomes_from_wire,
     record_remote_leg_outcomes,
 )
+from orchestrator.verify import VerifyResult
 from orchestrator.verify_outcome_store import (
     NodeExecution,
     NodeTotals,
@@ -28,6 +29,7 @@ from orchestrator.verify_outcome_store import (
     non_passing,
     run_identity,
 )
+from orchestrator.verify_runner import result_from_json, result_to_json
 
 pytestmark = pytest.mark.medium
 
@@ -168,3 +170,33 @@ class TestRecordRemoteLegOutcomes:
         db.mkdir(parents=True)
 
         record_remote_leg_outcomes(db, _remote_run(), outcomes, recorded_at=_AT)
+
+
+def _verdict(**fields: object) -> VerifyResult:
+    return VerifyResult(passed=False, test_output='', lint_output='', type_output='', summary='red', **fields)
+
+
+class TestOnTheVerifyResultWire:
+    def test_leg_outcomes_cross_typed_and_equal(self) -> None:
+        legs = (_leg('mod', 'seg-1'),)
+
+        parsed = result_from_json(result_to_json(_verdict(leg_outcomes=legs)))
+
+        assert parsed.leg_outcomes == legs
+        assert all(isinstance(leg, LegOutcomes) for leg in parsed.leg_outcomes or ())
+
+    def test_a_malformed_payload_costs_only_the_outcomes(self, caplog: pytest.LogCaptureFixture) -> None:
+        wire = json.loads(result_to_json(_verdict()))
+        wire['leg_outcomes'] = [{'leg': 'mod'}]
+
+        with caplog.at_level(logging.WARNING, logger=_LOGGER):
+            parsed = result_from_json(json.dumps(wire))
+
+        assert (parsed.passed, parsed.summary, parsed.leg_outcomes) == (False, 'red', None)
+        assert [r.levelno for r in caplog.records if r.name == _LOGGER] == [logging.WARNING]
+
+    def test_a_payload_without_the_key_parses_with_none(self) -> None:
+        wire = json.loads(result_to_json(_verdict()))
+        wire.pop('leg_outcomes', None)
+
+        assert result_from_json(json.dumps(wire)).leg_outcomes is None
