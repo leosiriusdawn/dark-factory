@@ -119,6 +119,15 @@ class TestGates:
 
         assert _select(repo, ['src/pkg/mod.py', 'tests/test_a.py'], fallback=fallback) == (fallback, None)
 
+    def test_without_testpaths_a_collectable_test_outside_tests_is_left_alone(self, tmp_path: Path):
+        root = init_repo(
+            tmp_path / 'repo',
+            {**LAYOUT, 'pyproject.toml': PYPROJECT_WITHOUT_TESTPATHS, 'scripts/test_layout.py': READER_TEST},
+        )
+        fallback = _fallback()
+
+        assert _select(root, ['scripts/test_layout.py'], fallback=fallback) == (fallback, None)
+
 
 class TestNarrowing:
     def test_runs_the_touched_tests_and_the_repo_wide_readers(self, repo: Path):
@@ -168,6 +177,26 @@ class TestNarrowing:
         assert _python_files_value(executed.test_command) == ['tests/test_a.py', 'tests/test_reader.py']
         assert rewrite is not None
         assert rewrite.scoped_targets == ('tests/test_a.py', 'tests/test_reader.py')
+
+    @pytest.mark.parametrize('pyproject', [PYPROJECT_WITHOUT_TESTPATHS, None], ids=['no-testpaths', 'no-pytest-config'])
+    def test_without_testpaths_readers_are_found_across_the_tree(self, tmp_path: Path, pyproject: str | None):
+        layout = {path: text for path, text in LAYOUT.items() if path != 'pyproject.toml'}
+        if pyproject is not None:
+            layout['pyproject.toml'] = pyproject
+        root = init_repo(
+            tmp_path / 'repo', {**layout, 'scripts/test_layout.py': READER_TEST, 'src/pkg/walker.py': READER_TEST},
+        )
+
+        executed, rewrite = _select(root, ['tests/test_a.py'])
+
+        targets = ('tests/test_a.py', 'scripts/test_layout.py', 'tests/test_reader.py')
+        assert _python_files_value(executed.test_command) == list(targets)
+        assert rewrite is not None
+        assert rewrite.scoped_targets == targets
+        assert rewrite.kept_by[1:] == (
+            ('scripts/test_layout.py', SelectionReason.REPO_WIDE_KEPT),
+            ('tests/test_reader.py', SelectionReason.REPO_WIDE_KEPT),
+        )
 
     def test_a_plain_structured_command_narrows_too(self, repo: Path):
         executed, rewrite = _select(repo, ['tests/test_a.py'], test_command='uv run pytest')
@@ -241,7 +270,8 @@ class TestDeclines:
         {'pyproject.toml': '[project]\nname = "x"\n', 'pytest.ini': '[pytest]\ntestpaths = tests\n'},
         {'pyproject.toml': PYPROJECT.replace('testpaths = ["tests"]', 'testpaths = ["."]')},
         {'pyproject.toml': PYPROJECT.replace('testpaths = ["tests"]', 'testpaths = ["tests/*"]')},
-    ], ids=['pytest-ini', 'dot-testpath', 'glob-testpath'])
+        {'pyproject.toml': PYPROJECT.replace('python_files = ["test_*.py"]', 'python_files = []')},
+    ], ids=['pytest-ini', 'dot-testpath', 'glob-testpath', 'empty-python-files'])
     def test_an_unmodelled_pytest_config_declines(self, tmp_path: Path, files: dict[str, str]):
         root = init_repo(tmp_path / 'repo', {**LAYOUT, **files})
 

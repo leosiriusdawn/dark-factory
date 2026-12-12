@@ -13,7 +13,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Literal, TypeVar
+from typing import Literal
 
 from orchestrator.config import ModuleConfig
 from orchestrator.pytest_markers import ini_options
@@ -35,6 +35,7 @@ from orchestrator.verify_selection import SelectionReason, SelectorMode
 Reader = Callable[[str], str | None]
 
 _DEFAULT_ROOTS = ('tests',)
+_WHOLE_TREE = ('.',)
 _DEFAULT_PYTHON_FILES = ('test_*.py', '*_test.py')
 _GLOB_CHARACTERS = frozenset('*?[]')
 _BLANKET_NAMES = frozenset({'pyproject.toml', 'uv.lock', 'setup.cfg', 'pytest.ini', 'tox.ini', '.python-version'})
@@ -63,15 +64,6 @@ class _Declined(Exception):
         self.detail = detail
 
 
-_Admitted = TypeVar('_Admitted')
-
-
-def _admitted(value: _Admitted | _Declined) -> _Admitted:
-    if isinstance(value, _Declined):
-        raise value
-    return value
-
-
 @dataclass(frozen=True)
 class _ScopableCommand:
     """A configured test command that is one structured pytest run from the worktree root."""
@@ -85,15 +77,20 @@ class _ScopableCommand:
         return self.peeled.restore(render(dataclasses.replace(self.core, base_flags=flags)))
 
 
+def _under_roots(path: str, roots: tuple[str, ...]) -> bool:
+    return any(path.startswith(f'{root}/') for root in roots)
+
+
 @dataclass(frozen=True)
 class _SuiteShape:
-    """Where the configured suite collects from, and which file names it collects."""
+    """Which paths are test files, where the configured suite collects from, and which file names it collects."""
 
-    roots: tuple[str, ...]
+    test_roots: tuple[str, ...]
+    collection_roots: tuple[str, ...]
     python_files: tuple[str, ...]
 
     def holds(self, path: str) -> bool:
-        return any(path.startswith(f'{root}/') for root in self.roots)
+        return _under_roots(path, self.test_roots)
 
     def collects_name_of(self, path: str) -> bool:
         """pytest's ``fnmatch_ex`` over *path*: a basename match for a pattern with no '/', else a path-suffix match."""
@@ -161,20 +158,31 @@ def apply_tests_only_selection(
 def _decide(
     task_files: Sequence[str], existing_files: Sequence[str], test_command: str, worktree: Path, reader: Reader,
 ) -> tuple[_ScopableCommand, _Selection] | None:
-    """The narrowed selection, None when the diff is not tests-only, or raises :class:`_Declined`."""
-    command = _scopable_command(test_command)
-    shape = _suite_shape(command.core, reader) if isinstance(command, _ScopableCommand) else command
+    """The narrowed selection, None when the diff is not tests-only, or raises :class:`_Declined`.
+
+    Declines in precedence order: a declared file's kind, the command, the
+    pytest config, the reader listing, then a selection that cannot run.
+    """
     declared = [posixpath.normpath(path) for path in task_files]
-    if not _is_tests_only(declared, shape.roots if isinstance(shape, _SuiteShape) else _DEFAULT_ROOTS):
+    if not _is_tests_only(declared, _test_roots(test_command, reader)):
         return None
     _decline_on_declared_kinds(declared)
-    command, shape = _admitted(command), _admitted(shape)
+    command = _scopable_command(test_command)
+    shape = _suite_shape(command.core, reader)
     selection = _filtered(_candidates(existing_files, shape, worktree), command, reader)
     _decline_on_unrunnable(selection, command, reader)
     return command, selection
 
 
-def _scopable_command(test_command: str) -> _ScopableCommand | _Declined:
+def _test_roots(test_command: str, reader: Reader) -> tuple[str, ...]:
+    """The roots the tests-only predicate reads: the suite's test roots, or the default when its command or config declines."""
+    try:
+        return _suite_shape(_scopable_command(test_command).core, reader).test_roots
+    except _Declined:
+        return _DEFAULT_ROOTS
+
+
+def _scopable_command(test_command: str) -> _ScopableCommand:
     peeled = peel_uv_run_sync_flags(test_command)
     core = parse_config_command(peeled.core)
     admitted = (
@@ -185,26 +193,30 @@ def _scopable_command(test_command: str) -> _ScopableCommand | _Declined:
         and not any(names_a_config_file(flag) for flag in core.base_flags)
     )
     if not admitted:
-        return _Declined(DeclineCause.UNSCOPABLE_COMMAND, f'{test_command!r} is not one root pytest run')
+        raise _Declined(DeclineCause.UNSCOPABLE_COMMAND, f'{test_command!r} is not one root pytest run')
     return _ScopableCommand(peeled, core)
 
 
-def _suite_shape(core: VerifyCmd, reader: Reader) -> _SuiteShape | _Declined:
+def _suite_shape(core: VerifyCmd, reader: Reader) -> _SuiteShape:
+    """The configured suite's shape, or raises :class:`_Declined` for a pytest config this module cannot model."""
     config_path = pytest_config_path_for_command(core, reader)
     if config_path is None:
-        return _SuiteShape(_DEFAULT_ROOTS, _DEFAULT_PYTHON_FILES)
+        return _shape_of(None, None)
     if posixpath.basename(config_path) != 'pyproject.toml':
-        return _unmodelled(f'{config_path} governs the suite')
+        raise _unmodelled(f'{config_path} governs the suite')
     options = ini_options(reader(config_path))
     if options is None:
-        return _unmodelled(f'{config_path} has no [tool.pytest.ini_options] table')
-    roots = _roots(options.get('testpaths'))
-    python_files = _python_files(options.get('python_files'))
+        raise _unmodelled(f'{config_path} has no [tool.pytest.ini_options] table')
+    return _shape_of(options.get('testpaths'), options.get('python_files'))
+
+
+def _shape_of(testpaths: object, python_files: object) -> _SuiteShape:
+    """The shape these ini values give. With no ``testpaths`` pytest collects the whole tree, yet test files still mean tests/."""
+    roots = None if testpaths is None else _declared_roots(testpaths)
+    patterns = _python_files(python_files)
     if roots is None:
-        return _unmodelled(f'testpaths {options.get("testpaths")!r}')
-    if python_files is None:
-        return _unmodelled(f'python_files {options.get("python_files")!r}')
-    return _SuiteShape(roots, python_files)
+        return _SuiteShape(_DEFAULT_ROOTS, _WHOLE_TREE, patterns)
+    return _SuiteShape(roots, roots, patterns)
 
 
 def _unmodelled(detail: str) -> _Declined:
@@ -220,27 +232,26 @@ def _string_list(node: object) -> list[str] | None:
     return None
 
 
-def _roots(testpaths: object) -> tuple[str, ...] | None:
-    if testpaths is None:
-        return _DEFAULT_ROOTS
-    values = _string_list(testpaths)
-    if not values:
-        return None
-    roots = tuple(posixpath.normpath(value) for value in values)
-    if any(root == '.' or escapes_reader_root(root) or _GLOB_CHARACTERS & set(root) for root in roots):
-        return None
+def _declared_roots(testpaths: object) -> tuple[str, ...]:
+    """Declared ``testpaths`` as roots, or raises :class:`_Declined` for one that is empty, '.', a glob or outside the worktree."""
+    roots = tuple(posixpath.normpath(value) for value in _string_list(testpaths) or ())
+    if not roots or any(root == '.' or escapes_reader_root(root) or _GLOB_CHARACTERS & set(root) for root in roots):
+        raise _unmodelled(f'testpaths {testpaths!r}')
     return roots
 
 
-def _python_files(node: object) -> tuple[str, ...] | None:
+def _python_files(node: object) -> tuple[str, ...]:
+    """The ``python_files`` patterns, pytest's default when unset, or raises :class:`_Declined` for an unreadable value."""
     if node is None:
         return _DEFAULT_PYTHON_FILES
     values = _string_list(node)
-    return tuple(values) if values else None
+    if not values:
+        raise _unmodelled(f'python_files {node!r}')
+    return tuple(values)
 
 
 def _is_tests_only(declared: Sequence[str], roots: tuple[str, ...]) -> bool:
-    return bool(declared) and all(any(path.startswith(f'{root}/') for root in roots) for path in declared)
+    return bool(declared) and all(_under_roots(path, roots) for path in declared)
 
 
 def _is_test_helper(path: str) -> bool:
@@ -264,7 +275,7 @@ def _decline_on_declared_kinds(declared: Sequence[str]) -> None:
 
 
 def _candidates(existing_files: Sequence[str], shape: _SuiteShape, worktree: Path) -> _Selection:
-    found = repo_wide_readers(worktree, shape.roots)
+    found = repo_wide_readers(worktree, shape.collection_roots)
     if found is None:
         raise _Declined(DeclineCause.READERS_UNAVAILABLE, 'git could not list them')
     touched = sorted({
