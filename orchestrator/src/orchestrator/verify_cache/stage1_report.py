@@ -9,6 +9,7 @@ report could not read what the passes wrote; it then files nothing.
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -16,16 +17,26 @@ from enum import StrEnum
 from pathlib import Path
 
 from shared.finding_area import load_area_map
+from shared.safe_io import atomic_write_text
 
 from orchestrator.verify_cache.defect_filing import (
     DefectRow,
     Filed,
+    FilingInProgress,
     FilingRun,
     FilingState,
     Instrument,
+    RunRecordUnreadable,
     file_rows,
+    run_record_path,
 )
-from orchestrator.verify_cache.observation_store import ObservationStore, StoreMissing, TestRef
+from orchestrator.verify_cache.observation_store import (
+    ObservationStore,
+    StoreMissing,
+    TestRef,
+    Usable,
+    usability,
+)
 from orchestrator.verify_cache.observed_pass import say
 from orchestrator.verify_cache.stage1.defects_table import (
     DefectsTableRow,
@@ -41,6 +52,7 @@ from orchestrator.verify_cache.stage1.gaps_table import (
     GapsTableRow,
     gaps_table,
 )
+from orchestrator.verify_cache.stage1.home_switch import HOME_SWITCH_GUARD, holds_home_switch
 from orchestrator.verify_cache.stage1.passes import (
     NoProducer,
     ReadFailure,
@@ -48,12 +60,19 @@ from orchestrator.verify_cache.stage1.passes import (
     StoreRead,
     read_store,
 )
+from orchestrator.verify_cache.tree_objects import TreeReadError
 
 FILING_CAP = 10
 FILE_EVERY_HOURS_DEFAULT = 24.0
 EXIT_COULD_NOT_READ = 1
 NO_PRODUCER_TEXT = 'no producer has written here'
+REPORT_RECORD_FORMAT = 1
 _DETAILS_SHOWN = 3
+
+
+def report_record_path(main_checkout: Path) -> Path:
+    """Where the report's own run record lives; F1's run record holds the filing cap's stamp."""
+    return main_checkout / 'data' / 'verify_cache' / 'report' / 'last-run.json'
 
 
 class SectionState(StrEnum):
@@ -86,21 +105,41 @@ class Tables:
 
 
 @dataclass(frozen=True)
+class FilingAttempted:
+    filed: Filed
+
+
+@dataclass(frozen=True)
+class FilingNotAttempted:
+    why: str
+
+
+FilingOutcome = FilingAttempted | FilingNotAttempted
+
+
+@dataclass(frozen=True)
 class Report:
     read: StoreRead
     tables: Tables
-    filed: Filed | None
+    filing: FilingOutcome
 
 
 async def run_report(inputs: ReportInputs) -> int:
+    """Read the store, build the tables, file tables 1 and 3, print, and write the run record (I19)."""
     read = await asyncio.to_thread(read_store, inputs.store)
     if isinstance(read, ReadFailure):
-        _print(Report(read, Tables(), None))
-        return EXIT_COULD_NOT_READ
-    tables = await asyncio.to_thread(_tables, read, inputs)
-    filed = await _file(inputs, _fileable_rows(tables))
-    _print(Report(read, tables, filed))
-    return 0
+        report = Report(read, Tables(), FilingNotAttempted(SectionState.COULD_NOT_READ.value))
+    else:
+        tables = await asyncio.to_thread(_tables, read, inputs)
+        home_hold = await _home_hold(read, tables, inputs.tree)
+        report = Report(read, tables, await _file(inputs, _filed_rows(tables, home_hold)))
+    _print(report)
+    record = ReportRunRecord.of(report, inputs)
+    try:
+        await asyncio.to_thread(record.write, report_record_path(inputs.main_checkout))
+    except OSError as exc:
+        say(f'the run record was not written: {type(exc).__name__}: {exc}')
+    return EXIT_COULD_NOT_READ if isinstance(read, ReadFailure) else 0
 
 
 def _tables(read: StoreRead, inputs: ReportInputs) -> Tables:
@@ -114,16 +153,37 @@ def _tables(read: StoreRead, inputs: ReportInputs) -> Tables:
     )
 
 
-def _fileable_rows(tables: Tables) -> list[DefectRow]:
-    defects = [row.to_defect_row(hold=None) for row in tables.defects if row.fileable]
+async def _home_hold(read: StoreRead, tables: Tables, tree: Path) -> str | None:
+    """Why a home-only Table 1 row waits, or None once the tables' pass was taken with the home switch in."""
+    if not isinstance(read, ReadPasses) or read.tables_pass is None:
+        return None
+    if not any(row.home_only and row.fileable for row in tables.defects):
+        return None
+    head = read.tables_pass.record.head
+    try:
+        if await holds_home_switch(tree, head):
+            return None
+    except TreeReadError as exc:
+        return f'could not read head {head} to see whether it holds {HOME_SWITCH_GUARD}: {exc}'
+    return f'waits for an observed pass taken at a head holding the home switch {HOME_SWITCH_GUARD}'
+
+
+def _filed_rows(tables: Tables, home_hold: str | None) -> list[DefectRow]:
+    """Every fileable row of tables 1 and 3, with its hold; unfileable rows are printed only."""
+    defects = [row.to_defect_row(hold=home_hold if row.home_only else None) for row in tables.defects if row.fileable]
     flags = [row.to_defect_row() for row in tables.flags if row.site is not None]
     return [*defects, *flags]
 
 
-async def _file(inputs: ReportInputs, rows: list[DefectRow]) -> Filed:
+async def _file(inputs: ReportInputs, rows: list[DefectRow]) -> FilingOutcome:
     area_rule = await asyncio.to_thread(load_area_map, inputs.tree)
     run = FilingRun(inputs.main_checkout, Instrument.REPORT, _run_id(inputs.now), inputs.now, area_rule)
-    return await file_rows(inputs.base_url, rows, FILING_CAP, inputs.file_every_hours, run)
+    try:
+        return FilingAttempted(await file_rows(inputs.base_url, rows, FILING_CAP, inputs.file_every_hours, run))
+    except FilingInProgress as exc:
+        return FilingNotAttempted(f'another filing attempt is in progress: {exc}')
+    except RunRecordUnreadable as exc:
+        return FilingNotAttempted(f'the filing run record is unreadable: {exc}')
 
 
 def _run_id(now: datetime) -> str:
@@ -152,8 +212,7 @@ def render(report: Report) -> Iterator[str]:
     yield from (f'  {ref.module}: {ref.test}' for ref in report.tables.unobserved_too)
     yield 'Table 4: On the widest key'
     yield f'  {NO_PRODUCER_TEXT}'
-    if report.filed is not None:
-        yield from _filing_lines(report.filed)
+    yield from _filing_lines(report.filing)
 
 
 def _tables_state(read: NoProducer | ReadPasses) -> SectionState:
@@ -215,8 +274,125 @@ def _days(first: object, last: object) -> str:
     return '' if first is None else f', the same days {first} to {last}'
 
 
-def _filing_lines(filed: Filed) -> Iterator[str]:
+def _filing_lines(filing: FilingOutcome) -> Iterator[str]:
+    if isinstance(filing, FilingNotAttempted):
+        yield f'Filing: not attempted: {filing.why}'
+        return
+    filed = filing.filed
     answered = 'answered' if filed.server_answered else f'did not answer: {filed.lookup_failure}'
     yield f'Filing: the task server {answered}; submitted {filed.submitted}'
     counts = filed.counts()
     yield '  ' + ', '.join(f'{state.value} {counts[state]}' for state in FilingState)
+    for outcome in filed.outcomes:
+        reason = f': {outcome.reason}' if outcome.reason else ''
+        yield f'  {outcome.state.value}: {outcome.row.site.anchor}{reason}'
+
+
+# --- the run record ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SectionRecord:
+    state: SectionState
+    rows: int
+    tests: int
+    seconds: float
+
+    def to_json(self) -> dict[str, object]:
+        return {'state': self.state.value, 'rows': self.rows, 'tests': self.tests, 'seconds': self.seconds}
+
+
+@dataclass(frozen=True)
+class ReportRunRecord:
+    """What one run read, each section's state and counts, and the filing outcome. The filing cap's
+    stamp lives in F1's run record, which this names and does not copy."""
+
+    at: datetime
+    run_id: str
+    read: dict[str, object]
+    sections: dict[str, SectionRecord]
+    filing: dict[str, object]
+    filing_run_record: Path
+
+    @classmethod
+    def of(cls, report: Report, inputs: ReportInputs) -> ReportRunRecord:
+        return cls(
+            at=inputs.now,
+            run_id=_run_id(inputs.now),
+            read=_read_json(report.read),
+            sections=_sections(report),
+            filing=_filing_json(report.filing),
+            filing_run_record=run_record_path(inputs.main_checkout, Instrument.REPORT),
+        )
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            'format': REPORT_RECORD_FORMAT,
+            'at': self.at.isoformat(),
+            'run_id': self.run_id,
+            'read': self.read,
+            'sections': {name: section.to_json() for name, section in self.sections.items()},
+            'filing': self.filing,
+            'filing_run_record': str(self.filing_run_record),
+        }
+
+    def write(self, path: Path) -> None:
+        atomic_write_text(path, json.dumps(self.to_json(), indent=2) + '\n', mkdir=True)
+
+
+def _read_json(read: StoreRead) -> dict[str, object]:
+    if isinstance(read, ReadFailure):
+        return {'passes': [], 'tables_pass': None, 'failure': list(read.reasons)}
+    if isinstance(read, NoProducer):
+        return {'passes': [], 'tables_pass': None, 'failure': None}
+    passes = [
+        {
+            'directory': str(stored.directory),
+            'head': stored.record.head,
+            'started_at': stored.record.started_at.isoformat(),
+            'usable': isinstance(usability(stored.record), Usable),
+        }
+        for stored in read.observed
+    ]
+    tables_pass = None if read.tables_pass is None else str(read.tables_pass.directory)
+    return {'passes': passes, 'tables_pass': tables_pass, 'failure': None}
+
+
+def _sections(report: Report) -> dict[str, SectionRecord]:
+    read, tables = report.read, report.tables
+    if isinstance(read, ReadFailure):
+        failed = SectionRecord(SectionState.COULD_NOT_READ, 0, 0, 0.0)
+        return dict.fromkeys(('table_1', 'table_2', 'table_3', 'failed_unobserved_too', 'table_4'), failed)
+    flagged = [test for row in tables.flags for test in row.tests]
+    return {
+        'table_1': _counts(_tables_state(read), tables.defects, {test for row in tables.defects for test in row.tests}),
+        'table_2': _counts(_tables_state(read), tables.gaps, {test for row in tables.gaps for test in row.tests}),
+        'table_3': SectionRecord(_flags_state(read), len(tables.flags), len(flagged), sum(row.seconds for row in tables.flags)),
+        'failed_unobserved_too': SectionRecord(
+            _flags_state(read), len(tables.unobserved_too), len(tables.unobserved_too), 0.0,
+        ),
+        'table_4': SectionRecord(SectionState.NO_PRODUCER, 0, 0, 0.0),
+    }
+
+
+def _counts(
+    state: SectionState, rows: tuple[DefectsTableRow, ...] | tuple[GapsTableRow, ...], tests: set[TestRef],
+) -> SectionRecord:
+    return SectionRecord(state, len(rows), len(tests), sum(row.seconds for row in rows))
+
+
+def _filing_json(filing: FilingOutcome) -> dict[str, object]:
+    if isinstance(filing, FilingNotAttempted):
+        return {
+            'attempted': False, 'why_not': filing.why, 'server_answered': None, 'lookup_failure': None,
+            'submitted': 0, 'counts': {},
+        }
+    filed = filing.filed
+    return {
+        'attempted': True,
+        'why_not': None,
+        'server_answered': filed.server_answered,
+        'lookup_failure': filed.lookup_failure,
+        'submitted': filed.submitted,
+        'counts': {state.value: count for state, count in filed.counts().items()},
+    }

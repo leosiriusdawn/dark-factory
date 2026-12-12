@@ -30,6 +30,7 @@ from shared.finding_area import load_area_map
 from shared.project_layout import main_checkout_of
 from shared.testing_sockets import refused_port
 
+from orchestrator.verify_cache import registry
 from orchestrator.verify_cache.defect_filing import (
     CodeSite,
     DefectRow,
@@ -47,7 +48,7 @@ from orchestrator.verify_cache.observation_store import (
     store_of,
 )
 from orchestrator.verify_cache.observed_pass import NO_LONGER_OBSERVED_AFTER
-from orchestrator.verify_cache.registry import Registry, TestRecording, registry_db_path
+from orchestrator.verify_cache.registry import Registry, registry_db_path
 from orchestrator.verify_cache.stage1.home_switch import HOME_SWITCH_GUARD
 from orchestrator.verify_cache.stage1_report import (
     EXIT_COULD_NOT_READ,
@@ -465,7 +466,7 @@ async def test_row_48_the_report_changes_no_registry_entry_and_writes_only_its_r
     store_registry = Registry(registry_db_path(layout.checkout))
     key = UnitKey.of('module:alpha:test', UnitTier.MODULE, 'spec-1', (('spec', 'spec-1'), ('tree:alpha', 'a' * 40)))
     await store_registry.record_green(key, evidence_event_id=7, run_id='r0', sha='s0')
-    recording = TestRecording(
+    recording = registry.TestRecording(
         module='alpha',
         nodeid='alpha/tests/test_alpha.py::test_a',
         inputs=RecordedInputs(
