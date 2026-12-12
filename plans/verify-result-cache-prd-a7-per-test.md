@@ -736,5 +736,32 @@ above, and the rotating schedule's comparison of a subset replay's time with "th
 audit pass" (plans/rotating-merge-test-schedule-prd.md, leaf A4, and the fourth pass mark of its turn-on
 check). That mark cannot be met until Leo has ruled how it gets a baseline; tasks 12428, 12430 and 12450
 carry a note. Whether anything like the audit returns is a stage-2 question; section 8 of the design
-record states it.
+record states it. Ruled on 2026-12-12: see A7.22.
 
+### A7.22 Amendment 2026-12-12 (Leo): one pass in seven runs plain
+
+A7.21 left one question open. With the audit off, the lane has no plain full-suite run, and two
+measurements used the audit's as their baseline. Leo ruled on 2026-12-12: "One daily observed pass in seven
+runs plain".
+
+- *The rule.* Every seventh pass of `orchestrator verify-cache observe-run` runs the same test legs without
+  the observer: a pass that falls due is plain when the six newest usable passes of the command were all
+  observed (`--plain-every`, default 7; task 13736). It takes the place of that day's observed pass, so it
+  costs no extra CPU. Its record is marked not observed, says which command wrote it, and carries each
+  module's wall seconds and CPU. A plain pass is usable when more than half of the modules completed their
+  session.
+- *A plain pass that fails does not stop observation.* A plain attempt that left no usable record is tried
+  again as plain; after two such attempts in a row the next pass is observed, and the lane shows the
+  command red meanwhile.
+- *What uses it.* The cost of observing (A7.6; leaf R3, task 13333) compares observed passes with these
+  plain ones, and with nothing else. The rotating schedule's subset replay
+  (plans/rotating-merge-test-schedule-prd.md, leaf A4, task 12428) takes its baseline from the usable plain
+  pass nearest in time on the same host, and the fourth pass mark of that plan's turn-on check is judged
+  against it, never against an observed pass. The replay runs its modules one after another, as the plain
+  pass does, so that the two times are like for like.
+- *What it costs stage 1.* One day in seven has no observations. The capstone's rule is unchanged: ten
+  usable observed passes and fourteen days since the anchor. Fourteen days still hold about twelve observed
+  passes, so the capstone comes later only if passes fail. The first plain pass comes after the first six
+  usable observed ones; until then the cost of observing reads "no producer has written here".
+- *The anchor.* Observation went live on 2026-12-12: the lane entry `verify-cache-observe` landed that day
+  (task 13326) and was applied to the running orchestrator the same evening (task 13329).
