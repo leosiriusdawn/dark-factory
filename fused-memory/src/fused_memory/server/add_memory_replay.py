@@ -8,7 +8,9 @@ at most once per replay window:
 * single flight: the write runs in its own task, registered under its key before any
   await, so a caller that gives up cannot abort it and a same-key call joins it;
 * durable record: a write that reached a store records its ack in the write journal's
-  ``idempotent_ops`` table, so a later identical call is answered from it;
+  ``idempotent_ops`` table, so a later identical call is answered from it; a write
+  after the window replaces the expired record, so the next window's retries are
+  answered from it;
 * response deadline: a write still running at the deadline is answered with
   ``write_outcome='unresolved'`` while it continues, before the client's own deadline.
 """
@@ -176,9 +178,10 @@ class AddMemoryReplay:
 
     async def _fly(self, key: str, write: AddMemoryWrite) -> _FlightOutcome:
         op_id = f'{JOURNAL_OPERATION}:{key}'
+        window_start = self._clock() - self._window
         if self._journal is not None:
             recorded = await self._journal.get_idempotent_result(
-                op_id, recorded_since=self._clock() - self._window,
+                op_id, recorded_since=window_start,
             )
             if recorded is not None:
                 return _FlightOutcome(ack=recorded, recorded=True)
@@ -187,7 +190,13 @@ class AddMemoryReplay:
         except (KeyboardInterrupt, SystemExit) as escaped:
             raise _LoopFatalEscape(escaped) from escaped
         if self._journal is not None and _reached_a_store(ack):
-            await self._journal.record_idempotent_result(op_id, JOURNAL_OPERATION, ack)
+            await self._journal.record_idempotent_result(
+                op_id,
+                JOURNAL_OPERATION,
+                ack,
+                recorded_at=self._clock(),
+                replace_recorded_before=window_start,
+            )
         return _FlightOutcome(ack=ack, recorded=False)
 
     def _land(self, key: str, flight: asyncio.Task[_FlightOutcome]) -> None:
