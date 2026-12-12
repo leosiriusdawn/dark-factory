@@ -278,9 +278,11 @@ CREATE INDEX IF NOT EXISTS idx_mi_write_op ON mem0_intents(write_op_id);
 -- and add_memory replay acks keyed 'add_memory:<write key>'
 -- (server/add_memory_replay.py, task 4872). client_op_id PRIMARY KEY IS the
 -- required unique index, so a retry with the same key records once (INSERT OR
--- IGNORE, first-write-wins) and replays the recorded outcome. CREATE TABLE IF
--- NOT EXISTS runs on every initialize(), so existing DBs gain the table with
--- no ALTER migration.
+-- IGNORE, first-write-wins; add_memory replay replaces a row older than its
+-- window, because rows are only pruned at startup after
+-- idempotent_ops_retention_days) and replays the recorded outcome. CREATE
+-- TABLE IF NOT EXISTS runs on every initialize(), so existing DBs gain the
+-- table with no ALTER migration.
 CREATE TABLE IF NOT EXISTS idempotent_ops (
     client_op_id TEXT PRIMARY KEY,
     operation TEXT NOT NULL,
@@ -1075,28 +1077,48 @@ class WriteJournal:
             return None
 
     async def record_idempotent_result(
-        self, client_op_id: str, operation: str, result: dict
+        self,
+        client_op_id: str,
+        operation: str,
+        result: dict,
+        *,
+        recorded_at: datetime | None = None,
+        replace_recorded_before: datetime | None = None,
     ) -> None:
         """Record the outcome of a mutating write under ``client_op_id``.
 
-        ``INSERT OR IGNORE`` on the ``client_op_id`` PRIMARY KEY makes the
-        first write win: a duplicate key (a rare concurrent double) is a no-op,
-        never a corruption or an overwrite. Fire-and-forget — logs on failure
-        but never raises (mirrors ``log_write_op``).
+        The row's ``created_at`` is ``recorded_at`` (default: now, UTC). The
+        first write wins on the ``client_op_id`` PRIMARY KEY: a duplicate key
+        (a rare concurrent double) is a no-op, never a corruption or an
+        overwrite — except that a row recorded before
+        ``replace_recorded_before`` is replaced. That expired row is an
+        add_memory replay record whose window has passed
+        (server/add_memory_replay.py). Fire-and-forget — logs on failure but
+        never raises (mirrors ``log_write_op``).
         """
         try:
+            stamp = (recorded_at or datetime.now(UTC)).isoformat()
+            row = (client_op_id, operation, json.dumps(result, default=str), stamp)
             async with self._require_access().write() as db:
-                await db.execute(
-                    """INSERT OR IGNORE INTO idempotent_ops
+                if replace_recorded_before is None:
+                    await db.execute(
+                        """INSERT OR IGNORE INTO idempotent_ops
                        (client_op_id, operation, result, created_at)
                        VALUES (?, ?, ?, ?)""",
-                    (
-                        client_op_id,
-                        operation,
-                        json.dumps(result, default=str),
-                        datetime.now(UTC).isoformat(),
-                    ),
-                )
+                        row,
+                    )
+                else:
+                    await db.execute(
+                        """INSERT INTO idempotent_ops
+                           (client_op_id, operation, result, created_at)
+                           VALUES (?, ?, ?, ?)
+                           ON CONFLICT(client_op_id) DO UPDATE SET
+                               operation = excluded.operation,
+                               result = excluded.result,
+                               created_at = excluded.created_at
+                           WHERE idempotent_ops.created_at < ?""",
+                        (*row, replace_recorded_before.isoformat()),
+                    )
         except Exception as e:
             logger.warning(
                 f'Failed to record idempotent_ops for {client_op_id}: {e}'
