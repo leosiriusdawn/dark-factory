@@ -46,7 +46,6 @@ _UNGUARDED_TEARDOWN_DEBT: frozenset[str] = frozenset({
     'test_merge_queue.py::TestMergeFailureDiagnostic::test_merger_loop_unknown_branch_intercepted_before_diagnostic',
     'test_merge_queue.py::TestMergeVerifyColdTimeout::test_speculative_worker_passes_is_merge_verify_true',
     'test_merge_queue.py::TestPreVerifyDiskGuardWiring::test_speculative_worker_short_circuits_on_persistent_low_disk',
-    'test_merge_queue.py::TestPushHook::test_speculative_worker_invokes_push_main_on_success',
     'test_merge_queue.py::TestSoftCancelMidVerify::test_normal_sole_waiter_no_cancel_advances_done',
     'test_merge_queue.py::TestSpeculationPermitLeakOnMergerError::test_abandoned_speculative_releases_speculation_permit',
     'test_merge_queue.py::TestSpeculationPermitLeakOnMergerError::test_merger_exception_releases_speculation_permit',
