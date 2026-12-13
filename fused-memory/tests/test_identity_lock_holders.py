@@ -26,6 +26,7 @@ from _fm_helpers import (
     identity_lock_held_by_another_task,
     install_identity_mocks,
 )
+from _injected_backends import injected_backends
 from _queued_write_fixtures import queued
 from shared.testing_virtual_clock import virtual_clock_test
 
@@ -75,13 +76,13 @@ _HOLDERS = [
 @pytest.fixture
 def service(build_memory_service, mock_config):
     svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
-    install_identity_mocks(svc.graphiti)
-    svc.graphiti.merge_entities = AsyncMock(return_value={'merged': True})
-    svc.graphiti.rename_entity_node = AsyncMock(return_value={'renamed': True})
-    svc.graphiti.delete_entity = AsyncMock(return_value={'deleted_uuid': 'n1'})
-    svc.graphiti.reassign_edge = AsyncMock(return_value={'moved': False})
-    svc.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
-    svc.graphiti._mint_entity_node = AsyncMock(return_value='uuid-new')
+    install_identity_mocks(injected_backends(svc).graphiti)
+    injected_backends(svc).graphiti.merge_entities = AsyncMock(return_value={'merged': True})
+    injected_backends(svc).graphiti.rename_entity_node = AsyncMock(return_value={'renamed': True})
+    injected_backends(svc).graphiti.delete_entity = AsyncMock(return_value={'deleted_uuid': 'n1'})
+    injected_backends(svc).graphiti.reassign_edge = AsyncMock(return_value={'moved': False})
+    injected_backends(svc).graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
+    injected_backends(svc).graphiti._mint_entity_node = AsyncMock(return_value='uuid-new')
     return svc
 
 
@@ -96,11 +97,11 @@ class TestEveryMcpMutatorHoldsTheIdentityLock:
     @virtual_clock_test
     async def test_the_backend_mutation_runs_under_the_hold(self, service, holder):
         held_during: list[bool] = []
-        mutation = getattr(service.graphiti, holder.backend_mutation)
+        mutation = getattr(injected_backends(service).graphiti, holder.backend_mutation)
         answer = mutation.return_value
 
         async def record(*_args, **_kwargs):
-            held_during.append(service.graphiti.identity_lock_held(_P))
+            held_during.append(injected_backends(service).graphiti.identity_lock_held(_P))
             return answer
 
         mutation.side_effect = record
@@ -109,16 +110,16 @@ class TestEveryMcpMutatorHoldsTheIdentityLock:
             await holder.call(service)
 
         assert held_during == [True]
-        assert service.graphiti.identity_lock_held(_P) is False
+        assert injected_backends(service).graphiti.identity_lock_held(_P) is False
 
     @virtual_clock_test
     async def test_a_busy_lock_refuses_within_the_live_bound(self, service, holder):
         service.config.identity_lock.acquire_timeout_seconds = 0.01
-        mutation = getattr(service.graphiti, holder.backend_mutation)
+        mutation = getattr(injected_backends(service).graphiti, holder.backend_mutation)
         loop = asyncio.get_running_loop()
 
         async with asyncio.timeout(_HANG_GUARD_S):
-            async with identity_lock_held_by_another_task(service.graphiti, _P):
+            async with identity_lock_held_by_another_task(injected_backends(service).graphiti, _P):
                 started = loop.time()
                 with pytest.raises(IdentityLockBusy) as exc_info:
                     await holder.call(service)
@@ -133,10 +134,10 @@ class TestEveryMcpMutatorHoldsTheIdentityLock:
 
     @virtual_clock_test
     async def test_re_entry_under_the_hold_raises_instead_of_deadlocking(self, service, holder):
-        mutation = getattr(service.graphiti, holder.backend_mutation)
+        mutation = getattr(injected_backends(service).graphiti, holder.backend_mutation)
 
         async with asyncio.timeout(_HANG_GUARD_S):
-            async with service.graphiti.identity_lock(_P, timeout=None):
+            async with injected_backends(service).graphiti.identity_lock(_P, timeout=None):
                 with pytest.raises(IdentityLockReentry) as exc_info:
                     await holder.call(service)
 
@@ -173,8 +174,8 @@ class TestTheQueueWriteIsTheOneUnboundedHolder:
             order.append('merge-end')
             return {'merged': True}
 
-        service.graphiti.add_episode = AsyncMock(side_effect=add_episode)
-        service.graphiti.merge_entities = AsyncMock(side_effect=merge)
+        injected_backends(service).graphiti.add_episode = AsyncMock(side_effect=add_episode)
+        injected_backends(service).graphiti.merge_entities = AsyncMock(side_effect=merge)
 
         async with asyncio.timeout(_HANG_GUARD_S):
             write = asyncio.create_task(
@@ -185,7 +186,7 @@ class TestTheQueueWriteIsTheOneUnboundedHolder:
 
             assert order == ['write-start']
             with pytest.raises(IdentityLockBusy):
-                async with service.graphiti.identity_lock(_P, timeout=0.01):
+                async with injected_backends(service).graphiti.identity_lock(_P, timeout=0.01):
                     pass
 
             gate.set()
@@ -196,17 +197,17 @@ class TestTheQueueWriteIsTheOneUnboundedHolder:
     @virtual_clock_test
     async def test_the_queue_write_ignores_the_configured_bound(self, service):
         service.config.identity_lock.acquire_timeout_seconds = 0.01
-        service.graphiti.add_episode = AsyncMock(return_value=MockAddEpisodeResult())
+        injected_backends(service).graphiti.add_episode = AsyncMock(return_value=MockAddEpisodeResult())
 
         async with asyncio.timeout(_HANG_GUARD_S):
-            async with identity_lock_held_by_another_task(service.graphiti, _P):
+            async with identity_lock_held_by_another_task(injected_backends(service).graphiti, _P):
                 write = asyncio.create_task(
                     service._execute_graphiti_write(queued('add_episode', _add_episode_payload())),
                 )
                 await _yield_to_the_loop()
                 with pytest.raises(IdentityLockBusy):
-                    async with service.graphiti.identity_lock(_P, timeout=0.05):
+                    async with injected_backends(service).graphiti.identity_lock(_P, timeout=0.05):
                         pass
             await write
 
-        service.graphiti.add_episode.assert_awaited_once()
+        injected_backends(service).graphiti.add_episode.assert_awaited_once()

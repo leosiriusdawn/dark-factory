@@ -867,16 +867,15 @@ class TestConfigDirLifecycle:
         d.cleanup()
         assert not path.exists()
 
-    def test_symlinks_created_for_settings(self, tmp_path):
+    def test_symlinks_created_for_settings(self, tmp_path, monkeypatch):
         """Symlinks created for settings.json if source exists."""
-        # Create a mock ~/.claude/settings.json
-        fake_home_claude = tmp_path / 'home_claude'
-        fake_home_claude.mkdir()
-        settings = fake_home_claude / 'settings.json'
+        home = tmp_path / 'home'
+        (home / '.claude').mkdir(parents=True)
+        settings = home / '.claude' / 'settings.json'
         settings.write_text('{}')
+        monkeypatch.setenv('HOME', str(home))
 
-        with patch('shared.config_dir._HOME_CLAUDE', fake_home_claude):
-            d = TaskConfigDir('symlink-test', base_dir=tmp_path)
+        d = TaskConfigDir('symlink-test', base_dir=tmp_path)
 
         link = d.path / 'settings.json'
         assert link.exists()
@@ -889,10 +888,10 @@ class TestRecreateIfMissing:
     def test_a_removed_dir_comes_back_with_its_settings_link_and_a_warning(
         self, tmp_path, monkeypatch, caplog,
     ):
-        home_claude = tmp_path / 'home-claude'
-        home_claude.mkdir()
-        (home_claude / 'settings.json').write_text('{}')
-        monkeypatch.setattr(config_dir_module, '_HOME_CLAUDE', home_claude)
+        home = tmp_path / 'home'
+        (home / '.claude').mkdir(parents=True)
+        (home / '.claude' / 'settings.json').write_text('{}')
+        monkeypatch.setenv('HOME', str(home))
         config_dir = TaskConfigDir('reaped', base_dir=tmp_path / 'base')
         shutil.rmtree(tmp_path / 'base')
 
@@ -900,7 +899,7 @@ class TestRecreateIfMissing:
             config_dir.recreate_if_missing()
 
         assert config_dir.path.is_dir()
-        assert (config_dir.path / 'settings.json').resolve() == home_claude / 'settings.json'
+        assert (config_dir.path / 'settings.json').resolve() == home / '.claude' / 'settings.json'
         assert [r.getMessage() for r in caplog.records] == [
             f'Config dir {config_dir.path} was deleted — recreating',
         ]
@@ -922,8 +921,12 @@ class TestAmbientConfigDir:
     def test_returns_the_inherited_claude_config_dir(self):
         assert ambient_config_dir({'CLAUDE_CONFIG_DIR': '/x/cfg'}) == Path('/x/cfg')
 
-    def test_falls_back_to_home_claude_when_unset(self):
-        assert ambient_config_dir({}) == Path.home() / '.claude'
+    def test_falls_back_to_home_claude_when_unset(self, tmp_path):
+        assert ambient_config_dir({'HOME': str(tmp_path)}) == tmp_path / '.claude'
 
-    def test_treats_an_empty_value_as_unset(self):
-        assert ambient_config_dir({'CLAUDE_CONFIG_DIR': ''}) == Path.home() / '.claude'
+    def test_treats_an_empty_value_as_unset(self, tmp_path):
+        assert ambient_config_dir({'CLAUDE_CONFIG_DIR': '', 'HOME': str(tmp_path)}) == tmp_path / '.claude'
+
+    def test_a_mapping_without_home_falls_back_to_the_process_home(self, tmp_path, monkeypatch):
+        monkeypatch.setenv('HOME', str(tmp_path))
+        assert ambient_config_dir({}) == tmp_path / '.claude'

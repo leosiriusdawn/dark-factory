@@ -36,6 +36,7 @@ from _orch_helpers import (
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.deploy_state import DeployPhase
+from shared.task_claimant import compose_claimant_run_id
 from shared.task_statuses import TaskStatus
 
 from orchestrator.config import RecoveryEmissionConfig
@@ -54,7 +55,6 @@ from orchestrator.task_ground_truth import (
     BranchState,
     BranchStateKind,
     Claimant,
-    ClaimantSource,
     EscalationRef,
     RecoveryAction,
     TruthReport,
@@ -169,8 +169,7 @@ def _pinned_hold(
 
 def _live_claimant() -> Claimant:
     return Claimant(
-        run_id='run-live', heartbeat_at=_iso(secs_ago=5.0),
-        source=ClaimantSource.IN_MEMORY,
+        run_id=compose_claimant_run_id('run-live', 'sess', 1), heartbeat_at=_iso(secs_ago=5.0),
     )
 
 

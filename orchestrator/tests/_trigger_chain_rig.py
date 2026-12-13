@@ -35,10 +35,10 @@ from fused_memory.config.schema import FusedMemoryConfig as FusedMemoryServerCon
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.middleware.ticket_store import TicketStore
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.server.tools import create_mcp_server
 from shared.mcp_envelope import parse_tool_result
-from shared.task_statuses import TERMINAL
+from shared.task_statuses import TERMINAL, TaskStatus
 
 from orchestrator.config import (
     PREDICATE_RECHECK_STALL_CAP,
@@ -243,7 +243,7 @@ class StatusWriteFailing:
         if status == self._status:
             self.refused.append((task_id, status))
             raise RuntimeError('connection severed')
-        await self._scheduler.set_task_status(task_id, status, **kwargs)
+        await self._scheduler.set_task_status(task_id, TaskStatus(status), **kwargs)
 
 
 @dataclass(frozen=True)
@@ -381,7 +381,7 @@ class TriggerChainRig:
             resolution_class='actionable',
         )
         if effect.target_status is not None:
-            await self.scheduler.set_task_status(escalation.task_id, effect.target_status)
+            await self.scheduler.set_task_status(escalation.task_id, TaskStatus(effect.target_status))
 
     async def set_status(self, task_id: str, status: str) -> None:
         await self.call_ok('set_task_status', id=task_id, status=status, project_root=str(self.root))
@@ -486,7 +486,7 @@ def _scheduler(root: Path, url: str, clock: FakeClock, state_dir: Path) -> Sched
 
 @contextlib.asynccontextmanager
 async def open_rig(tmp_path: Path, factory_root: Path) -> AsyncIterator[TriggerChainRig]:
-    root = seed_repo(tmp_path / 'project').resolve()
+    root = seed_repo(tmp_path / PROJECT_ID).resolve()
     state_dir = tmp_path / 'fused-memory-state'
     state_dir.mkdir()
     server = LiveFusedMemory(root, state_dir)

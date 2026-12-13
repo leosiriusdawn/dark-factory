@@ -847,12 +847,13 @@ def _refused_debugger() -> FailedInvocation:
     return FailedInvocation(
         'debugger', 'claude',
         AgentResult(success=False, output='API Error: Request rejected (429)', api_error_status=429),
+        invocation_index=0,
     )
 
 
 def _content_failure() -> FailedInvocation:
     return FailedInvocation(
-        'debugger', 'claude', AgentResult(success=False, output='tests still failing'),
+        'debugger', 'claude', AgentResult(success=False, output='tests still failing'), invocation_index=0,
     )
 
 

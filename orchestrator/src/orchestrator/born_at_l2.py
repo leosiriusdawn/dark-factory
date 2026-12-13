@@ -10,11 +10,12 @@ dedup policy, and a filing failure never reaches the caller.
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from escalation.categories import EscalationCategory, require_registered_category
-from escalation.models import HARNESS_SENTINEL_ROLE_PREFIXES, Escalation
+from escalation.models import HARNESS_SENTINEL_ROLE_PREFIXES, Escalation, EvidenceEntry
 
 from orchestrator.event_store import EventType
 
@@ -58,8 +59,13 @@ def file_deduped_born_at_l2(
     detail: str,
     event_store: EventStore | None,
     filing_claimant_run_id: str | None,
+    evidence: Sequence[EvidenceEntry] = (),
+    cancel_children: list[dict] | None = None,
 ) -> Escalation | None:
     """File *alarm* unless an L2 with its root cause is already pending.
+
+    *evidence* and *cancel_children* (child rows a human must decide) ride on
+    the filed record as given.
 
     Returns the filed escalation, or ``None`` when there is no queue, one was
     already pending, or filing failed. A failure is logged, never raised.
@@ -69,7 +75,10 @@ def file_deduped_born_at_l2(
     try:
         if queue.find_pending_l2_by_root_cause(alarm.root_cause) is not None:
             return None
-        escalation = _escalation(queue, alarm, summary, detail, filing_claimant_run_id)
+        escalation = _escalation(
+            queue, alarm, summary, detail, filing_claimant_run_id,
+            evidence=evidence, cancel_children=cancel_children,
+        )
         queue.submit(escalation)
     except Exception:
         logger.warning('%s: failed to file the born-at-L2', alarm.root_cause, exc_info=True)
@@ -87,6 +96,9 @@ def _escalation(
     summary: str,
     detail: str,
     filing_claimant_run_id: str | None,
+    *,
+    evidence: Sequence[EvidenceEntry],
+    cancel_children: list[dict] | None,
 ) -> Escalation:
     return Escalation(
         id=queue.make_id(alarm.task_id),
@@ -100,6 +112,8 @@ def _escalation(
         detail=detail,
         suggested_action=alarm.suggested_action,
         filing_claimant_run_id=filing_claimant_run_id,
+        evidence=list(evidence),
+        cancel_children=cancel_children,
     )
 
 

@@ -75,6 +75,11 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fused_memory.models.reconciliation import StageReport
+from fused_memory.recon_state.journal import (
+    CITATION_REPAIRS_KEY,
+    REPAIRABLE_RUN_STATUS_VALUES,
+    flagged_findings_by_id,
+)
 
 # Imported, not re-declared. The one shape GATE for a memory id is
 # ``utils.validation.is_full_uuid`` (task 3132, INV-5), which
@@ -92,11 +97,6 @@ from fused_memory.models.reconciliation import StageReport
 # candidate it extracts back through the gate, so the shape authority stays
 # single-sourced.
 from fused_memory.reconciliation.citation_verifier import is_concrete_memory_id
-from fused_memory.reconciliation.journal import (
-    CITATION_REPAIRS_KEY,
-    REPAIRABLE_RUN_STATUS_VALUES,
-    flagged_findings_by_id,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -259,11 +259,11 @@ _ERR_CONCURRENT_MODIFICATION: dict[str, str] = {
 # find THIS repair in the durable blob. The terminal-status allowlist cannot see
 # a writer that lands after this call, because the row already reads terminal.
 # The run owner's trailing rewrite is no longer one — it carries persisted repairs
-# forward (``fused-memory/src/fused_memory/reconciliation/journal.py::ReconciliationJournal.update_run_stage_reports``)
+# forward (``fused-memory/src/fused_memory/recon_state/journal.py::ReconciliationJournal.update_run_stage_reports``)
 # — so this verdict is the backstop for a writer that bypasses that path.
 # Returning ``repaired`` for a repair that was overwritten is the precise "worse
 # than a clean refusal" outcome the allowlist's own comment
-# (``fused-memory/src/fused_memory/reconciliation/journal.py::REPAIRABLE_RUN_STATUSES``)
+# (``fused-memory/src/fused_memory/recon_state/journal.py::REPAIRABLE_RUN_STATUSES``)
 # exists to prevent.
 #
 # DIVISION OF LABOUR with ``_ERR_CONCURRENT_MODIFICATION``: the compare-and-set
@@ -456,7 +456,7 @@ def _repair_is_persisted(
 
     A BACKSTOP, not the guarantee. The run owner's trailing rewrite carries
     persisted repairs forward
-    (``fused-memory/src/fused_memory/reconciliation/journal.py::ReconciliationJournal.update_run_stage_reports``),
+    (``fused-memory/src/fused_memory/recon_state/journal.py::ReconciliationJournal.update_run_stage_reports``),
     so the harness no longer clobbers a repair; this check catches a writer that
     bypasses that path. For such a writer it is a detector only: the sequence
     is write → re-read → compare, so a clobber landing AFTER the re-read still

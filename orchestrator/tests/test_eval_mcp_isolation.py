@@ -31,7 +31,7 @@ from _workflow_helpers import FakeBriefing, FakeScheduler, fixed_prompt
 from shared.cli_invoke import AgentResult, build_claude_argv
 
 from orchestrator.agents.roles import ARCHITECT, AgentRole
-from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, OrchestratorConfig, SandboxConfig
 from orchestrator.evals import runner
 from orchestrator.evals.architect_eval import ArchitectEvalDeps
 from orchestrator.evals.compare import Synthesis, _assess_task, compare_models
@@ -117,9 +117,13 @@ async def _drive_architect_eval(tmp_path: Path) -> dict:
 
     cfg = EvalConfig(name='architect-probe', backend='claude', model='opus',
                      effort='high', role=RoleUnderTest.ARCHITECT)
+    # The worktree is a plain directory, not a linked worktree, so the sandbox
+    # write set cannot be derived; this probe is about MCP scope, not the sandbox.
     await runner.run_architect_eval(
         _write_fixture(tmp_path), cfg,
-        base_config=OrchestratorConfig(project_root=tmp_path / 'proj'),
+        base_config=OrchestratorConfig(
+            project_root=tmp_path / 'proj', sandbox=SandboxConfig(enabled=False),
+        ),
         usage_gate=None,
         deps=deps,
     )

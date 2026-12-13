@@ -119,7 +119,7 @@ async def _backend(
 
 
 @pytest.mark.asyncio
-async def test_a_v5_store_migrates_to_v6_and_the_open_invents_no_value(tmp_path):
+async def test_a_v5_store_gains_both_columns_and_the_open_invents_no_value(tmp_path):
     project_root = tmp_path / 'proj'
     db_path = tasks_db(project_root)
     store_without_created_at(db_path, user_version=5, rows=[_row(1)])
@@ -127,7 +127,7 @@ async def test_a_v5_store_migrates_to_v6_and_the_open_invents_no_value(tmp_path)
     async with _backend(tmp_path) as backend:
         await backend.get_tasks(project_root=str(project_root))
 
-    assert _user_version(db_path) == 6
+    assert _user_version(db_path) == 7
     assert _created_at_column_shapes(db_path) == {
         'created_at': ('TEXT', 0),
         'created_at_source': ('TEXT', 0),
@@ -156,13 +156,13 @@ async def test_a_store_held_at_v3_by_the_candidate_key_self_gate_still_gains_bot
 
 
 @pytest.mark.asyncio
-async def test_a_fresh_store_opened_by_the_backend_lands_at_v6(tmp_path):
+async def test_a_fresh_store_opened_by_the_backend_lands_at_v7(tmp_path):
     project_root = tmp_path / 'proj'
 
     async with _backend(tmp_path) as backend:
         await backend.get_tasks(project_root=str(project_root))
 
-    assert _user_version(tasks_db(project_root)) == 6
+    assert _user_version(tasks_db(project_root)) == 7
 
 
 @pytest.mark.asyncio

@@ -42,6 +42,7 @@ from _verify_artifact_fixtures import (
 )
 from _verify_cache_fixtures import TEST_CODE
 from _verify_cache_units import record_entry, unit_key
+from shared.project_layout import verify_outcomes_db
 
 from orchestrator import task_verify_dispatch
 from orchestrator.cold_fallback import ColdFallbackSite, ShortfallReason
@@ -55,6 +56,7 @@ from orchestrator.config import (
 )
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
+from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.task_priority import UNKNOWN_PRIORITY, TaskPriority
 from orchestrator.task_verify_dispatch import (
     CrossCheck,
@@ -80,6 +82,7 @@ from orchestrator.verify_cache.registry import Registry
 from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
 from orchestrator.verify_hosts import HostPool
+from orchestrator.verify_outcome_store import NodeExecution, Outcome, run_identity
 from orchestrator.verify_plan import (
     ScopeKind,
     derive_verify_plan,
@@ -92,6 +95,7 @@ from orchestrator.verify_runner import (
     RemoteRunner,
     RunnerUnavailable,
     UnscopedTypecheckSpec,
+    VerifyCancelledByDispatcher,
     result_to_json,
 )
 from orchestrator.verify_spec_shared import VerifyCommand
@@ -455,11 +459,15 @@ class _Hooks:
         return [(name, exc.kind) for name, exc in self.unavailable]
 
 
+_NOT_HANDED = object()
+"""What ``_LocalRun.reasons`` holds for a call handed no ``dispatch_reason``."""
+
+
 class _LocalRun:
     """A recording stand-in for run_scoped_verification; *body*, when set, is
     awaited with the call's admission plan before the verdict. Each call's
-    ``verify_cache`` and ``admission_plan`` are kept apart in *caches* and
-    *plans*, so *calls* compares as before."""
+    ``verify_cache``, ``admission_plan`` and ``dispatch_reason`` are kept apart
+    in *caches*, *plans* and *reasons*, so *calls* compares as before."""
 
     def __init__(self, observe: Callable[[], object]) -> None:
         self.result = _result(True, summary='local verdict')
@@ -469,10 +477,12 @@ class _LocalRun:
         self.calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
         self.caches: list[CacheAccess | None] = []
         self.plans: list[AdmissionPlan | None] = []
+        self.reasons: list[object] = []
         self.observed: list[object] = []
 
     async def __call__(self, *args: Any, **kwargs: Any) -> VerifyResult:
         self.caches.append(kwargs.pop('verify_cache', None))
+        self.reasons.append(kwargs.pop('dispatch_reason', _NOT_HANDED))
         plan = kwargs.pop('admission_plan', None)
         self.plans.append(plan)
         self.calls.append((args, kwargs))
@@ -663,6 +673,7 @@ class TestLocalArmsJoinTheTaskCache:
         await h.call()
 
         assert h.only_sidecar()['reason'] == reason
+        assert h.local.reasons == [reason]
         [cache] = h.local.caches
         assert cache is access
 
@@ -684,6 +695,7 @@ class TestLocalArmsJoinTheTaskCache:
         await h.call()
 
         assert h.only_sidecar()['reason'] == reason
+        assert h.local.reasons == [reason]
         assert h.local.caches == [None]
 
     async def test_a_dispatcher_given_no_access_verifies_outside_the_cache(self, tmp_path: Path) -> None:
@@ -973,6 +985,21 @@ class TestRemoteLeg:
         assert spec.attempt_id == 1
         assert spec.tip_sha == h.tip
 
+    async def test_a_remote_run_records_the_scopes_base_and_the_remote_reason(self, tmp_path: Path) -> None:
+        db = verify_outcomes_db(tmp_path)
+        passing = NodeExecution('orchestrator/tests/test_a.py::test_passes', Outcome.PASS, 0.25)
+        verdict = dataclasses.replace(_result(True), leg_outcomes=(LegOutcomes.of('orchestrator', None, [passing]),))
+        h = _harness(
+            tmp_path, _ORCH_ONLY, transport=_Transport(verify=_answers(verdict)), runner_kwargs={'outcomes_db': db},
+        )
+
+        result = await h.call()
+
+        assert result.run_key is not None
+        run = run_identity(db, result.run_key)
+        assert run is not None
+        assert (run.runner, run.sha, run.base_sha, run.dispatch_reason) == ('laptop', h.tip, h.base, 'remote')
+
     async def test_each_turn_runs_on_a_fresh_runner(self, tmp_path: Path) -> None:
         h = _harness(tmp_path, _ORCH_ONLY, transport=_Transport(verify=_answers(_result(True))))
 
@@ -1045,6 +1072,7 @@ class TestRemoteLeg:
         assert result is h.local.result
         h.only_local_call_with_a_plan()
         assert h.only_sidecar()['reason'] == 'runner_unavailable'
+        assert h.local.reasons == ['runner_unavailable']
         assert h.hooks.unavailable_kinds() == [('laptop', 'transport')]
         assert h.transport.log.count('verify_task') == 1
         _assert_turn_left(h)
@@ -1372,7 +1400,7 @@ class TestHostSymmetry:
 
         assert await merge_runner.cancel_verify() == 0
         merge_release.set()
-        with pytest.raises(RunnerUnavailable):
+        with pytest.raises(VerifyCancelledByDispatcher):
             await merging
         await allocator.release(lease)
         assert not call.done()
@@ -2062,6 +2090,7 @@ class TestStaleDecisionAfterRollback:
 
         assert result is h.local.result
         assert h.local.calls == [h.expected_call(), h.expected_call()]
+        assert h.local.reasons == ['no_host', _NOT_HANDED]
         assert len(h.sidecars()) == 1
         assert h.dispatcher.decision_for('7', 1) is None
 

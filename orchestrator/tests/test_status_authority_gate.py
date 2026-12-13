@@ -124,11 +124,8 @@ def harness(tmp_path: Path, mock_orch_config) -> Harness:
 def _liveness_row(task_id: str, status: str, *, live: bool) -> dict:
     """A task row carrying the claimant columns the task-3540 resume fork reads.
 
-    ``harness.py::Harness._resume_repend_liveness`` folds
-    ``scheduler.is_actively_held`` (wired real by
-    ``wire_scheduler_liveness_mock`` above, so False unless a test dispatches
-    or locks the id) with ``shared.task_claimant.has_live_claimant`` over these
-    columns.
+    ``harness.py::Harness._resume_repend_liveness`` reads only
+    ``shared.task_claimant.has_live_claimant`` over these columns.
 
     A thin ``live``-flavoured adapter over ``_orch_helpers.claimant_row`` — the
     SHARED builder this suite, ``test_cascade_unblock.py`` and

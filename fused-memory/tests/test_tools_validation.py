@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 import fused_memory.server.tools as tools_module
+from fused_memory.models.memory import AddMemoryResponse
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.utils.validation import validate_project_id, validate_project_root
 
@@ -226,6 +227,9 @@ class TestKnownProjectRegistryGate:
     async def test_add_memory_passes_for_known_project_id(self):
         """add_memory passes the gate and reaches the service for a known project_id."""
         mock_service = AsyncMock()
+        mock_service.add_memory = AsyncMock(
+            return_value=AddMemoryResponse(memory_ids=['mem-1']),
+        )
         server = create_mcp_server(
             mock_service,
             known_projects={'dark_factory': '/home/leo/src/dark-factory'},
@@ -242,6 +246,9 @@ class TestKnownProjectRegistryGate:
     async def test_add_memory_permissive_without_known_projects(self):
         """add_memory is permissive when no known_projects registry is provided."""
         mock_service = AsyncMock()
+        mock_service.add_memory = AsyncMock(
+            return_value=AddMemoryResponse(memory_ids=['mem-1']),
+        )
         server = create_mcp_server(mock_service)  # no known_projects
 
         await server._tool_manager.call_tool(

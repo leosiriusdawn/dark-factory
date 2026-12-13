@@ -20,7 +20,7 @@ from unittest.mock import AsyncMock
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.server.tools import create_mcp_server
 
 _LOOP_TIMEOUT_SECS = 60

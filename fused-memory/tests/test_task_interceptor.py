@@ -55,11 +55,11 @@ from fused_memory.middleware.task_interceptor import (
     TicketStoreNotConfiguredError,
 )
 from fused_memory.models.scope import resolve_project_id
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.reconciliation.consolidation_gate import (
     GATE_METADATA_KEY,
     build_consolidation_gate_task,
 )
-from fused_memory.reconciliation.event_buffer import EventBuffer
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -510,7 +510,7 @@ async def test_add_task_with_queue_persists_to_real_sqlite(taskmaster, tmp_path)
     unit tests with AsyncMock(EventBuffer) would miss.
     """
     from fused_memory.middleware.ticket_store import TicketStore
-    from fused_memory.reconciliation.event_queue import EventQueue
+    from fused_memory.recon_state.event_queue import EventQueue
 
     buf = EventBuffer(db_path=tmp_path / 'wpb_smoke.db', buffer_size_threshold=100)
     await buf.initialize()
@@ -567,7 +567,7 @@ async def test_add_task_hot_path_immunity_with_queue(taskmaster, tmp_path):
     import aiosqlite
 
     from fused_memory.middleware.ticket_store import TicketStore
-    from fused_memory.reconciliation.event_queue import EventQueue
+    from fused_memory.recon_state.event_queue import EventQueue
 
     # Buffer whose push always raises — simulates the 2026-04-17 lock state.
     buf = AsyncMock()
@@ -6250,9 +6250,10 @@ async def test_update_task_replace_retires_a_key_on_a_done_task(event_buffer, tm
     refused with the canonical rejection dict rather than raising.
 
     Drives a live backend because a bare AsyncMock cannot enforce the floor.
-    The wait-anchor keys are machine-authored and stripped from any
-    caller-supplied payload (sqlite_task_backend.py::strip_machine_authored_metadata),
-    so under replace they do not survive the round trip either.
+    The wait-anchor keys are machine-authored: a caller's copy is stripped and
+    the stored one carried
+    (sqlite_task_backend.py::carry_machine_authored_metadata), so the
+    passthrough blob round-trips whole.
     """
     from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
     from fused_memory.backends.task_backend_errors import done_provenance_via_update_task_error
@@ -6298,11 +6299,7 @@ async def test_update_task_replace_retires_a_key_on_a_done_task(event_buffer, tm
 
         task = await backend.get_task('1', project_root=project_root)
         assert task['status'] == 'done'
-        wait_anchor_keys = {'pending_since', 'pending_since_backfilled'}
-        assert task['metadata'] == {
-            key: value for key, value in passthrough.items()
-            if key not in wait_anchor_keys
-        }
+        assert task['metadata'] == passthrough
         assert 'stale_key' not in task['metadata']
         assert task['metadata']['done_provenance'] == stamped['done_provenance']
     finally:
@@ -7640,7 +7637,7 @@ def bulk_reset_guard():
     integration tests (done→pending and in-progress→pending) both trip the
     guard with a 4-task CSV, matching the original single-threshold=3 behaviour.
     """
-    from fused_memory.reconciliation.bulk_reset_guard import BulkResetGuard
+    from fused_memory.recon_state.bulk_reset_guard import BulkResetGuard
 
     return BulkResetGuard(
         done_threshold=3,

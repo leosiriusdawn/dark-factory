@@ -28,7 +28,7 @@ file is looked for.  The fallback arm needs one extra layer: that branch hands
 ``run_verification`` the ModuleConfig rather than the plan, so the widening is
 applied to the ALREADY-EXECUTED config
 (``verify_plan.widen_fallback_for_marker_deselection``) and the plan record is
-reconciled to match (``verify._executed_fallback_plan``'s ``pytest_reason``).
+reconciled to match (``verify._executed_fallback_plan``'s ``pytest_rewrite``).
 Taking the executed config is also what makes the over-fire task 3494's
 docstring feared structurally impossible: by then any subproject rescoping has
 already happened, so the command's own shape decides.
@@ -87,6 +87,7 @@ from orchestrator.pytest_markers import (
 from orchestrator.verify import run_scoped_verification
 from orchestrator.verify_cmd import parse_config_command
 from orchestrator.verify_plan import (
+    PytestSlotRewrite,
     ScopeKind,
     VerifyPlan,
     derive_verify_plan,
@@ -2061,7 +2062,7 @@ class TestDeriveModuleRunsWidensOnFullDeselection:
     def test_arm_3_task_role_production_floor_is_unchanged(self):
         """CONTROL: the task-3294 floor keeps its own reason, not the new one.
 
-        Derived with no ``list_pkg_tests``, so this pins the floor's fallback
+        Derived with no ``list_py_under``, so this pins the floor's fallback
         leg (task 7253): no guard family to narrow to, hence the full suite."""
         plan = derive_verify_plan(
             SOURCE_ONLY_DIFF, [_mc('orchestrator')], None, _synthetic_reader, role='task',
@@ -2822,7 +2823,7 @@ class TestBothArmsAgreeOnClassLevelMarkers:
 
 @pytest.mark.usefixtures('code_default_config')
 class TestExecutedFallbackPlanRecordsTheWidening:
-    """``verify._executed_fallback_plan(plan, fallback, pytest_reason=...)``.
+    """``verify._executed_fallback_plan(plan, fallback, pytest_rewrite=...)``.
 
     In the fallback branch the plan is a RECORD, not the execution driver:
     ``run_scoped_verification`` hands ``run_verification`` the ModuleConfig, not
@@ -2874,7 +2875,7 @@ class TestExecutedFallbackPlanRecordsTheWidening:
         assert decided.scope_kind is ScopeKind.FILE_SCOPED
 
         executed = verify._executed_fallback_plan(
-            plan, self._widened_fallback(), pytest_reason=self._WIDENED_REASON,
+            plan, self._widened_fallback(), pytest_rewrite=PytestSlotRewrite(self._WIDENED_REASON),
         )
         run = _run_for(executed, '__fallback__', 'pytest:')
         assert run is not None
@@ -2882,6 +2883,7 @@ class TestExecutedFallbackPlanRecordsTheWidening:
         assert run.reason == self._WIDENED_REASON
         # PlannedRun's invariant: scoped_targets is non-empty iff FILE_SCOPED.
         assert run.scoped_targets == ()
+        assert run.kept_by == ()
         # cmd is still the raw-wrapped EXECUTED command the reconciliation builds.
         assert run.cmd is not None
         assert run.cmd.raw == 'pytest'
@@ -2890,7 +2892,7 @@ class TestExecutedFallbackPlanRecordsTheWidening:
         """Task 3219's scoped_targets propagation must not regress on lint/pyright."""
         plan = self._decision_plan(['tests/test_smoke.py'], tmp_path)
         executed = verify._executed_fallback_plan(
-            plan, self._widened_fallback(), pytest_reason=self._WIDENED_REASON,
+            plan, self._widened_fallback(), pytest_rewrite=PytestSlotRewrite(self._WIDENED_REASON),
         )
         for tool_word in ('lint:', 'pyright:'):
             before = _run_for(plan, '__fallback__', tool_word)
@@ -2906,7 +2908,7 @@ class TestExecutedFallbackPlanRecordsTheWidening:
         fallback = self._widened_fallback()
         assert (
             verify._executed_fallback_plan(plan, fallback).to_dict()
-            == verify._executed_fallback_plan(plan, fallback, pytest_reason=None).to_dict()
+            == verify._executed_fallback_plan(plan, fallback, pytest_rewrite=None).to_dict()
         )
 
     def test_a_skipped_pytest_slot_does_not_crash(self, tmp_path):
@@ -2919,7 +2921,7 @@ class TestExecutedFallbackPlanRecordsTheWidening:
         executed = verify._executed_fallback_plan(
             plan,
             ModuleConfig(prefix='__fallback__', lint_command='ruff check src/mod.py'),
-            pytest_reason=self._WIDENED_REASON,
+            pytest_rewrite=PytestSlotRewrite(self._WIDENED_REASON),
         )
         lint = _run_for(executed, '__fallback__', 'lint:')
         assert lint is not None
@@ -2934,7 +2936,7 @@ class TestExecutedFallbackPlanRecordsTheWidening:
         executed = verify._executed_fallback_plan(
             plan,
             ModuleConfig(prefix='__fallback__', test_command='pytest'),
-            pytest_reason=self._WIDENED_REASON,
+            pytest_rewrite=PytestSlotRewrite(self._WIDENED_REASON),
         )
         assert executed.runs == plan.runs
 
@@ -3026,6 +3028,19 @@ class TestRunScopedVerificationWidensTheFallback:
         assert 'NOT executed' in run['reason']
 
     @pytest.mark.asyncio
+    async def test_the_widened_run_keeps_no_targets(self, tmp_path: Path):
+        """A FULL_SUITE run names no targets, so it cannot say why it kept one."""
+        _, result = await self._run(
+            tmp_path,
+            {'tests/test_smoke.py': _SMOKE_MARKED_SOURCE},
+            _SMOKE_DESELECTING_PYPROJECT,
+        )
+        assert self._plan_pytest_run(result)['kept_by'] == []
+        assert result.plan is not None
+        for run in result.plan['runs']:
+            assert {target for target, _ in run['kept_by']} <= set(run['scoped_targets'])
+
+    @pytest.mark.asyncio
     async def test_an_unmarked_target_still_runs_file_scoped(self, tmp_path: Path):
         """CONTROL: a target that genuinely vanishes must still rc=5 RED.
 
@@ -3041,6 +3056,7 @@ class TestRunScopedVerificationWidensTheFallback:
         run = self._plan_pytest_run(result)
         assert run['scope_kind'] == str(ScopeKind.FILE_SCOPED)
         assert run['scoped_targets'] == ['tests/test_plain.py']
+        assert run['kept_by'] == [['tests/test_plain.py', 'touched_kept']]
 
     @pytest.mark.asyncio
     async def test_a_marked_target_without_addopts_does_not_widen(self, tmp_path: Path):

@@ -3622,14 +3622,17 @@ def _fake_config(recon_dir):
 
 
 class _FakeMemoryService:
-    """Enough service for the driver to initialise, seed and tear down."""
+    """Enough service for the driver to initialise, seed and tear down.
+
+    Like the real service it exposes no backend: the driver reaches the Mem0
+    backend through the stores ``maintenance_stores`` yields.
+    """
 
     initialize_raises = False
 
     def __init__(self, config, *, write_journal, **_collaborators):
         self.config = config
         self.write_journal = write_journal
-        self.mem0 = object()
         self.closed = False
 
     async def initialize(self):
@@ -3679,6 +3682,10 @@ class TestFetchProductionRankingsHoldsALease:
         monkeypatch.setattr(_FakeMemoryService, 'initialize_raises', initialize_raises)
         monkeypatch.setattr(schema_mod, 'FusedMemoryConfig', lambda: _fake_config(tmp_path / 'recon'))
         monkeypatch.setattr(service_mod, 'MemoryService', _FakeMemoryService)
+        # maintenance_stores builds the backends it injects; the fake config
+        # carries no queue budgets, and the fake service ignores them anyway.
+        monkeypatch.setattr('fused_memory.maintenance._utils.GraphitiBackend', lambda _config: types.SimpleNamespace())
+        monkeypatch.setattr('fused_memory.maintenance._utils.Mem0Backend', lambda _config: types.SimpleNamespace())
         monkeypatch.setattr(bake, 'drop_collections', _drop_and_look)
         monkeypatch.setattr(bake, 'seed_arm', _seed)
         monkeypatch.setattr(bake, 'fetch_arm', _fetch)
@@ -3693,6 +3700,34 @@ class TestFetchProductionRankingsHoldsALease:
         assert at_drop, 'the observation seam never fired'
         assert len(at_drop[0]) == 1, at_drop[0]
         assert mod.__name__ in at_drop[0][0]['owner'], at_drop[0][0]['owner']
+
+    async def test_it_seeds_and_fetches_through_the_stores_mem0(self, monkeypatch, tmp_path):
+        """The pass holds the backend ``maintenance_stores`` yielded; it never
+        reaches through the service, which exposes none."""
+        mod = _mod()
+        bake = _bake_off()
+        self._install_doubles(monkeypatch, tmp_path)
+        built = types.SimpleNamespace()
+        handed: list[tuple[str, object]] = []
+
+        async def _seed(backend, *args, **kwargs):
+            handed.append(('seed_arm', backend))
+
+        async def _fetch(backend, *args, **kwargs):
+            handed.append(('fetch_arm', backend))
+            return {'queries': {}}
+
+        monkeypatch.setattr('fused_memory.maintenance._utils.Mem0Backend', lambda _config: built)
+        monkeypatch.setattr(bake, 'seed_arm', _seed)
+        monkeypatch.setattr(bake, 'fetch_arm', _fetch)
+
+        await mod.fetch_production_rankings([], project_suffix='utest')
+
+        assert len(handed) == 2
+        assert handed[0][0] == 'seed_arm'
+        assert handed[0][1] is built
+        assert handed[1][0] == 'fetch_arm'
+        assert handed[1][1] is built
 
     async def test_the_lease_is_released_once_the_call_returns(self, monkeypatch, tmp_path):
         mod = _mod()

@@ -23,7 +23,8 @@ from _run_loop_board import fleet_dir_env, run_ready_callbacks, until
 from _workflow_helpers import _build_harness
 
 from orchestrator.config import OrchestratorConfig
-from orchestrator.harness import Harness, TaskReport
+from orchestrator.harness import Harness
+from orchestrator.run_reports import TaskReport
 from orchestrator.run_slots import DispatchScope, RunSlots
 from orchestrator.scheduler import Scheduler, TaskAssignment
 from orchestrator.slot_lease import SlotLease
@@ -108,7 +109,7 @@ class _WedgedWorkflow:
 
     async def run(self) -> None:
         scope = CancellationScope(
-            asyncio.Event(), [('stop_claimant_heartbeat', self._cleanup)], cancel_grace_secs=CLEANUP_GRACE,
+            asyncio.Event(), [('terminal_cleanup', self._cleanup)], cancel_grace_secs=CLEANUP_GRACE,
         )
         with contextlib.suppress(WorkflowCancelled):
             await scope.supervise(_ignore_cancels_until(self._release))

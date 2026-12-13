@@ -15,8 +15,9 @@ import pytest
 from _run_loop_board import build_board_harness, fleet_dir_env, plain, run_driven
 from _run_slot_driver import build_slot_harness, launch_slot, run_slot
 
-from orchestrator.harness import Harness, TaskReport
+from orchestrator.harness import Harness
 from orchestrator.review_checkpoint import ReviewCheckpoint
+from orchestrator.run_reports import TaskReport
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.slot_lease import SlotLease
 from orchestrator.workflow import TerminalReport, WorkflowOutcome, WorkflowState

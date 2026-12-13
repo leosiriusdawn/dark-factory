@@ -1,8 +1,12 @@
 """Async utility helpers for asyncio patterns used across fused-memory.
 
-This module contains synchronous helpers that support asyncio callsites — the
-helpers themselves do not await anything, but they are designed for use alongside
-asyncio.gather() and related constructs.
+It serves two purposes:
+
+* The two-tier convention for ``asyncio.gather(return_exceptions=True)``
+  callsites, described below.
+* :func:`run_to_completion_in_thread`, which runs blocking work off the event
+  loop and, unlike ``asyncio.to_thread``, holds a cancellation of its awaiter
+  until that work has finished.
 
 Convention: two-tier check for asyncio.gather(return_exceptions=True) callsites
 =================================================================================
@@ -34,11 +38,17 @@ The standard two-tier guard pattern separates these concerns:
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import functools
 import logging
-from collections.abc import Awaitable, Iterable, Sequence
-from typing import Any
+import threading
+from collections.abc import Awaitable, Callable, Iterable, Sequence
+from typing import Any, ParamSpec, TypeVar
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar('_T')
+_P = ParamSpec('_P')
 
 
 def propagate_cancellations(results: Sequence[Any]) -> None:  # Sequence, not list: callers may wrap/slice gather's return value
@@ -149,3 +159,74 @@ async def gather_or_raise(
                 logger.warning('%s: %s: %s', label, type(r).__name__, r)
         raise first_exc
     return results
+
+
+class ThreadStartError(RuntimeError):
+    """:func:`run_to_completion_in_thread` could not start a thread, so *fn* never ran."""
+
+
+async def run_to_completion_in_thread(
+    fn: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs,
+) -> _T:
+    """Run blocking *fn* on its own thread, and wait for it even when cancelled.
+
+    As with ``asyncio.to_thread``, *fn* runs in a copy of the awaiter's
+    context. Unlike it, a cancellation of the awaiter is held until *fn*
+    finishes, then re-raised; an exception *fn* raised meanwhile is logged.
+    ``asyncio.to_thread``'s cancelled awaiter abandons the work, and drops it
+    entirely if it has not started. ``asyncio.run``'s shutdown cancels and
+    then gathers every task, so it too waits for *fn*. Only a hard process
+    exit stops *fn*: ``os._exit`` (``server/main.py::main`` after
+    ``asyncio.run``, and its force-exit watchdog) or SIGKILL.
+
+    A held cancellation therefore delays, by as long as *fn* still runs, its
+    awaiter, any ``asyncio.timeout`` enclosing it, and at shutdown the process
+    until that watchdog fires. The recon cycle deadline is one such timeout:
+    ``reconciliation/harness.py::ReconciliationHarness._run_bounded_full_cycle``
+    wraps ``run_full_cycle``, whose failure filing and config-dir GC run here.
+    *fn*'s own duration is the only bound, so a caller states what it is.
+
+    Raises :class:`ThreadStartError`, without running *fn*, when no thread
+    can be started.
+    """
+    loop = asyncio.get_running_loop()
+    done: asyncio.Future[_T] = loop.create_future()
+    name = getattr(fn, '__qualname__', repr(fn))
+    context = contextvars.copy_context()
+
+    def _run() -> None:
+        error: BaseException | None = None
+        settle: Callable[[], None]
+        try:
+            result = context.run(fn, *args, **kwargs)
+        except BaseException as exc:
+            error = exc
+            settle = functools.partial(done.set_exception, exc)
+        else:
+            settle = functools.partial(done.set_result, result)
+        try:
+            loop.call_soon_threadsafe(settle)
+        except RuntimeError:
+            _log_unreturned_error(name, error, 'its event loop has closed')
+
+    worker = threading.Thread(target=_run, name=f'run-to-completion:{name}', daemon=False)
+    try:
+        worker.start()
+    except RuntimeError as exc:
+        raise ThreadStartError(f'could not start a thread to run {name}') from exc
+    held: asyncio.CancelledError | None = None
+    while not done.done():
+        try:
+            await asyncio.wait((done,))
+        except asyncio.CancelledError as cancellation:
+            if held is None:
+                held = cancellation
+    if held is not None:
+        _log_unreturned_error(name, done.exception(), 'a cancellation of its awaiter takes precedence')
+        raise held
+    return done.result()
+
+
+def _log_unreturned_error(name: str, error: BaseException | None, why: str) -> None:
+    if error is not None:
+        logger.error('%s raised, but %s', name, why, exc_info=error)

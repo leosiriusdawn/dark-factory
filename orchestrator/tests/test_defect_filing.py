@@ -215,7 +215,7 @@ class TestSiteFilings:
         [
             pytest.param('architect', FOLLOWUP_DEFECT_FILING, 1, id='architect-followup'),
             pytest.param('implementer', FOLLOWUP_DEFECT_FILING, 1, id='implementer-followup'),
-            pytest.param('steward', STEWARD_DEFECT_FILING, 3, id='steward'),
+            pytest.param('steward', STEWARD_DEFECT_FILING, 2, id='steward'),
             pytest.param('deep_reviewer', DEEP_REVIEW_DEFECT_FILING, 1, id='deep-reviewer'),
         ],
     )

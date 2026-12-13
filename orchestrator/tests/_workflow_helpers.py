@@ -30,6 +30,7 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.cli_invoke import PromptBuilder
 from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
+from shared.defects import PlanCheck
 from shared.locking import normalize_lock
 from shared.task_submit import SubmitFailed, SubmitOutcome
 from shared.testing import make_gate_mock
@@ -71,9 +72,12 @@ if TYPE_CHECKING:
 class FakeMcp:
     """Minimal McpLifecycle stand-in."""
 
+    def __init__(self, url: str = 'http://localhost:9999') -> None:
+        self._url = url
+
     @property
     def url(self) -> str:
-        return 'http://localhost:9999'
+        return self._url
 
     def mcp_config_json(self, escalation_url: str | None = None) -> dict:
         return {'mcpServers': {}}
@@ -230,6 +234,18 @@ class FakeScheduler:
         self, task_id: str, metadata: str | dict, *, append: bool = False,
     ) -> bool:
         self.update_task_calls.append((task_id, metadata))
+        return True
+
+    async def amend_task_text(
+        self,
+        task_id: str,
+        /,
+        *,
+        description: str,
+        title: str | None,
+        metadata: dict,
+        expected_text_fp: str,
+    ) -> bool:
         return True
 
     async def dispatch_tool(
@@ -649,6 +665,11 @@ class FakeBriefing:
     ) -> str:
         return f'Repair plan schema: {task.get("title", "")}'
 
+    async def build_defect_plan_repair_prompt(
+        self, task: dict, check: PlanCheck, context: str | None = None,
+    ) -> str:
+        return f'Repair the plan for declared defects ({check.outcome}): {task.get("title", "")}'
+
     async def build_replan_prompt(
         self, task: dict, review_feedback: str, context: str | None = None,
         *, rulings: Sequence[Ruling] = (),
@@ -660,6 +681,47 @@ class FakeBriefing:
         *, rulings: Sequence[Ruling] = (),
     ) -> str:
         return f'Simple task: {task.get("title", "")}'
+
+
+def lib_task_assignment(task_id: str) -> TaskAssignment:
+    """A pending assignment for *task_id* that declares and locks only ``lib``."""
+    return TaskAssignment(
+        task_id=task_id,
+        task={
+            'id': task_id,
+            'title': 'X',
+            'description': 'Y',
+            'status': 'pending',
+            'metadata': {'files': ['lib']},
+            'dependencies': [],
+        },
+        modules=['lib'],
+    )
+
+
+def submit_blocking_l0(
+    queue: EscalationQueue,
+    task_id: str,
+    *,
+    agent_role: str,
+    category: str,
+    summary: str,
+    detail: str = '',
+    dedupe_fingerprint: str | None = None,
+) -> Escalation:
+    """Submit a pending blocking level-0 escalation for *task_id* and return it."""
+    esc = Escalation(
+        id=queue.make_id(task_id),
+        task_id=task_id,
+        agent_role=agent_role,
+        severity='blocking',
+        category=category,
+        summary=summary,
+        detail=detail,
+        dedupe_fingerprint=dedupe_fingerprint,
+    )
+    queue.submit(esc)
+    return esc
 
 
 def _make_resolving_steward(queue: EscalationQueue, task_id: str) -> type:
@@ -1113,6 +1175,7 @@ class AgentStub:
         absolute_cap_secs: float | None = None,
         prices: dict[str, Any] | None = None,
         strict_mcp_config: bool = False,
+        claude_md_in_system_prompt: bool = False,
     ) -> AgentResult:
         """Determine role from system_prompt content, perform side effects."""
         role = self._detect_role(system_prompt)
@@ -1358,9 +1421,10 @@ def _build_workflow_with_escalation(
     """Wire up a TaskWorkflow with an EscalationQueue attached.
 
     When ``spawn_merge_worker=False``, skips the MergeLane/asyncio.create_task
-    setup — use for tests that exercise _mark_blocked directly and never enqueue
-    merge work; omitting create_task avoids the 'Task was destroyed but it is
-    pending!' warning in pytest teardown.  ``queue`` lets a caller submit
+    setup: nothing consumes ``merge_queue``, so either the test never enqueues
+    merge work (e.g. it exercises _mark_blocked directly) or it answers each
+    request itself; omitting create_task avoids the 'Task was destroyed but it
+    is pending!' warning in pytest teardown.  ``queue`` lets a caller submit
     records, and build a steward that closes over the queue, before the
     workflow exists; ``steward_factory`` and ``stack_target`` go to the public
     constructor arguments of the same names.

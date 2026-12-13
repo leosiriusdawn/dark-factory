@@ -37,11 +37,11 @@ from shared.project_layout import default_project_root, tasks_db
 from shared.tasks_db_readonly import TaskDbProblem, TaskDbUnreadable
 
 from fused_memory.middleware.task_interceptor import TaskInterceptor
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.reconciliation.consolidation_gate import (
     GATE_METADATA_KEY,
     closure_exists_probe,
 )
-from fused_memory.reconciliation.event_buffer import EventBuffer
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 

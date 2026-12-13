@@ -157,6 +157,18 @@ class _RecordingEventStore:
     ) -> None:
         self.events.append((event_type, task_id, dict(data or {})))
 
+    def emit_checked(self, event_type: Any, *, data: dict[str, Any] | None = None, **kw: Any) -> bool:
+        self.emit(event_type, data=data, **kw)
+        return True
+
+    def fetch_newest(self, event_type: EventType) -> dict[str, Any] | None:
+        return None
+
+    def fetch_events_after(
+        self, event_types: Collection[EventType], after_id: int, limit: int,
+    ) -> list[dict[str, Any]]:
+        return []
+
     def events_of(self, event_type: Any) -> list[tuple[Any, str | None, dict[str, Any]]]:
         """Return all recorded events matching *event_type*."""
         return [e for e in self.events if e[0] == event_type]
@@ -1344,10 +1356,10 @@ class _ShortSleepClock:
     def monotonic(self) -> float:
         return time.monotonic()
 
-    def newest_content_mtime(self, root: Path) -> float | None:
+    async def newest_content_mtime(self, root: Path) -> float | None:
         return None
 
-    def verify_cpu_ticks(self, root: Path) -> int | None:
+    async def verify_cpu_ticks(self, root: Path) -> int | None:
         return None
 
     async def sleep(self, secs: float) -> None:
@@ -1362,6 +1374,9 @@ class _ShortSleepClock:
         # this one method wants production semantics exactly, and delegates
         # rather than restating them.
         return await PRODUCTION_CLOCK.wait_for_any(aws, timeout)
+
+    def deadline(self, secs: float) -> asyncio.Timeout:
+        return PRODUCTION_CLOCK.deadline(secs)
 
 
 _SHORT_SLEEP_CLOCK_IS_A_CLOCK_PORT: ClockPort = _ShortSleepClock()

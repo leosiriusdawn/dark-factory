@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import sqlite3
 from collections import Counter
 from collections.abc import Callable
@@ -1797,6 +1798,20 @@ def _misbehave_for(bad_root, misbehaviour):
     return patch('dashboard.data.burndown.acquire_snapshot', new=acquire)
 
 
+def _result_without_yielding(coro):
+    """*coro*'s result, provided it completes in one step without yielding to the loop."""
+    try:
+        coro.send(None)
+    except StopIteration as finished:
+        return finished.value
+    coro.close()
+    pytest.fail(
+        'a warm acquire_snapshot yielded to the event loop: the healthy root must '
+        'finish in the task step that arms its per-root backstop timer, or the '
+        'shrunken backstop can pre-empt it under host load'
+    )
+
+
 def _burndown_warnings_naming(caplog, root) -> list[logging.LogRecord]:
     """The collector's own WARNING records whose message names *root*."""
     return [
@@ -1917,7 +1932,10 @@ class TestCollectSnapshotWritesGapRows:
         """One root hanging forever costs that root a gap row, not the cycle.
 
         The hang has NO duration (``asyncio.Event().wait()``, the task 4788
-        idiom), so no choice of budget can make an unbounded collector pass.
+        idiom), so it always reaches the backstop; a collector without one never
+        returns and is failed by pytest-timeout. The healthy root is served warm,
+        so its acquisition completes in the step that arms its own timer: neither
+        verdict depends on host speed.
         """
         hung = Path('/fake/project/hung')
 
@@ -1925,6 +1943,8 @@ class TestCollectSnapshotWritesGapRows:
             await asyncio.Event().wait()
 
         monkeypatch.setattr(burndown_module, '_SNAPSHOT_PER_ROOT_BUDGET', 0.05)
+        monkeypatch.setattr(task_snapshot, 'SNAPSHOT_TTL_SECONDS', math.inf)
+        now = datetime.now(UTC)
         async with burndown_conn_with_config(known_project_roots=[hung]) as (_db, config, conn):
             store = _CannedStore({config.project_root: [_raw_task(1, 'pending')]})
             with (
@@ -1933,16 +1953,17 @@ class TestCollectSnapshotWritesGapRows:
                 patch('dashboard.data.burndown.find_running_orchestrators', return_value=[]),
                 caplog.at_level(logging.WARNING, logger='dashboard.data.burndown'),
             ):
-                try:
-                    await asyncio.wait_for(
-                        collect_snapshot(conn, config, client=dummy_client), timeout=10,
-                    )
-                except TimeoutError:
-                    pytest.fail(
-                        'collect_snapshot did not return within 10s against a root '
-                        'whose acquisition hangs forever — the per-root backstop '
-                        '(_SNAPSHOT_PER_ROOT_BUDGET) is missing.'
-                    )
+                unit = await task_snapshot.acquire_snapshot(
+                    dummy_client, config, config.project_root, now=now,
+                )
+                assert (unit.census.state, unit.rows.state) == ('fresh', 'fresh'), (
+                    'precondition: the healthy root is warmed with both halves fresh'
+                )
+                assert _result_without_yielding(task_snapshot.acquire_snapshot(
+                    dummy_client, config, config.project_root, now=now,
+                )) is unit
+
+                await collect_snapshot(conn, config, client=dummy_client, now=now)
             by_project = await _rows_by_project(conn)
 
         _assert_one_gap(by_project, hung, '0.05')

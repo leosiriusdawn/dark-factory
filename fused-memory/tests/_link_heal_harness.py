@@ -64,7 +64,8 @@ from fused_memory.server.grouped_read import (
     PARENT_ID_KEY,
 )
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import MemoryService, SearchResults
+from fused_memory.services.memory_reads import SearchResults
+from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.write_journal import WriteJournal
 
 ALL_LINK_HEAL_PREFIXES = ['recon-stage-', 'curator-', 'link-heal-']

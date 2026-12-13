@@ -372,8 +372,11 @@ def test_the_autouse_pin_hides_a_roster_at_the_default_path(tmp_path, monkeypatc
         '      p:\n'
         '        git_remote: verify-box-p\n'
     )
+    project_root = tmp_path / 'p'
+    project_root.mkdir()
+    monkeypatch.setenv('ORCH_PROJECT_ROOT', str(project_root))
     yaml_path = tmp_path / 'orch.yaml'
-    yaml_path.write_text('fused_memory: {project_id: p}\n')
+    yaml_path.write_text('{}\n')
 
     assert load_config(yaml_path).verify_runners == []
     assert roster_file_path(os.environ) != default_roster
@@ -389,7 +392,7 @@ def test_a_load_that_strips_the_pin_fails_rather_than_reading_the_operators_rost
     """A test that rebuilds its environment without ORCH_VERIFY_HOSTS_FILE is refused."""
     monkeypatch.delenv('ORCH_VERIFY_HOSTS_FILE')
     yaml_path = tmp_path / 'orch.yaml'
-    yaml_path.write_text('fused_memory: {project_id: p}\n')
+    yaml_path.write_text('{}\n')
 
     with pytest.raises(AssertionError, match="operator's roster file"):
         load_config(yaml_path)
@@ -420,7 +423,7 @@ class TestMakeStewardFixture:
 
     - the default worktree is fixture-owned, created, and distinct per call, so
       repeated default builds cannot share ``.task/``, the ``.task-meta`` sibling
-      that holds ``verdicts/triage.json``, or the derived escalation ``queue_dir``;
+      that holds ``verdicts/``, or the derived escalation ``queue_dir``;
     - a caller-supplied worktree is rejected unless it is strictly below
       ``tmp_path``, checked *before* any ``mkdir``;
     - ``config_overrides`` is applied last (the row-9 ``steward_max_attempts=1``
@@ -496,7 +499,7 @@ class TestMakeStewardFixture:
         """``config_overrides`` wins over the defaults, and does not leak between builds.
 
         This is the row-9 boundary variant's only real divergence from the
-        triage variant (``steward_max_attempts`` 1 vs 3), so it is the
+        default variant (``steward_max_attempts`` 1 vs 3), so it is the
         regression pin for the override channel that lets one factory serve
         both.  A sibling default-built steward must still report 3.
         """
@@ -591,9 +594,8 @@ class TestMakeStewardFixture:
         Sharing one directory would be exactly the shared mutable state the
         fixture otherwise defends against: both stewards would write the same
         ``.task/`` and, via the ``<worktree.parent>/.task-meta/<worktree.name>``
-        sibling, the same ``verdicts/triage.json`` — whose staleness semantics
-        ``test_pre_triage_clears_stale_verdict_before_spawn``
-        (test_suggestion_triage.py) depends on.  No call site builds two default
+        sibling, the same ``verdicts/`` directory, whose stale-verdict clearing
+        is per worktree.  No call site builds two default
         stewards today; this pins isolation before one does.
         """
         first, second = make_steward(), make_steward()

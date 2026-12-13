@@ -44,7 +44,7 @@ Routing policy (keyed off orchestrator liveness):
   orchestrator is running; otherwise logged, never raised.
 
 Liveness is read by
-``fused_memory/services/orchestrator_detector.py::is_orchestrator_lock_held``;
+``fused_memory/utils/orchestrator_detector.py::is_orchestrator_lock_held``;
 a missing lock file means no orchestrator.
 
 Per-project burst policy: escalate the first 3 failures within a rolling
@@ -80,7 +80,7 @@ from fused_memory.middleware.curator_zot_duplicate_sweep import (
     DUPLICATE_METADATA_KEY,
     DuplicateFinding,
 )
-from fused_memory.services.orchestrator_detector import is_orchestrator_lock_held
+from fused_memory.utils.orchestrator_detector import is_orchestrator_lock_held
 
 if TYPE_CHECKING:
     from collections.abc import Callable

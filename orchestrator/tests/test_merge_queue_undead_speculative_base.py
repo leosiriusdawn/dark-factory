@@ -30,6 +30,7 @@ from _merge_deep_scene import _external_main_bump
 from _merge_lane_fakes import (
     FakeRemoteRunner,
     FakeVerifier,
+    LaneRun,
     RecordingEscalations,
     VerifyScript,
     hangs_until,
@@ -40,7 +41,7 @@ from _merge_lane_fakes import (
     raises,
     running_lane,
 )
-from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, MERGE_RESULT_TIMEOUT, wait_responsive
+from _orch_helpers import MERGE_RESULT_TIMEOUT, wait_responsive
 
 from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
@@ -230,10 +231,12 @@ async def _until(
 
 @dataclasses.dataclass
 class _Run:
-    """A running lane: H's verify on 'head-host' is held until ``release_h``."""
+    """A running lane: H's verify on 'head-host' is held until ``release_h``;
+    ``lane_run`` is the lane's run() task the gate barriers wait on."""
 
     scene: _Scene
     lane: MergeLane
+    lane_run: LaneRun
     queue: asyncio.Queue[Any]
     reqs: dict[str, MergeRequest]
     changes: Mapping[str, Tree]
@@ -308,12 +311,11 @@ async def _running(
         speculation_depth=speculation_depth, remote_runners=[head_host],
         event_store=scene.events, escalation_queue=scene.escalations,
     )
-    async with running_lane(lane):
-        run = _Run(scene, lane, queue, reqs, changes, local, head_host, release_h)
+    async with running_lane(lane) as lane_run:
+        run = _Run(scene, lane, lane_run, queue, reqs, changes, local, head_host, release_h)
         run.put('H')
-        await wait_responsive(
-            h_entered.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT,
-            label='H verifying on head-host',
+        await lane_run.reaches(
+            h_entered, label='H verifying on head-host', unresolved=(reqs['H'],),
         )
         yield run
 
@@ -325,9 +327,9 @@ async def _stage_behind_a_local_verify(
     speculatively behind it and waiting for a host, T last and on S; returns
     S's original merge commit, read off T's speculative merge."""
     run.put(verifying)
-    await wait_responsive(
-        entered.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT,
-        label=f'{verifying} verifying on local',
+    await run.lane_run.reaches(
+        entered, label=f'{verifying} verifying on local',
+        unresolved=(run.reqs['H'], run.reqs[verifying]),
     )
     run.put(*stacked)
     await run.awaiting_dispatch(*stacked)
@@ -419,13 +421,21 @@ class TestAnAbandonedPredecessorsCommitIsDead:
         wait for a host. S's waiter goes away, then H lands and frees
         'head-host' while X still verifies. S is abandoned at its dispatch,
         and T, dispatched on 'head-host', must be re-merged before it
-        verifies."""
+        verifies. T's verdict is held until X has been read verifying: a
+        green T contains X and would land it on that verdict (task 10995)."""
         scene = _scene(tmp_path)
         x_entered, release_x = asyncio.Event(), asyncio.Event()
         x_holds = hangs_until(release_x, entered=x_entered)
+        release_t = asyncio.Event()
+
+        async def _hold_t_verdict(verify: _RemoteVerify) -> None:
+            if 'T.txt' in verify.change:
+                await release_t.wait()
+
         async with _running(
             scene, ('H', 'X', 'S', 'T'), local_scripts={'X': [x_holds]}, speculation_depth=3,
         ) as run:
+            run.head_host.before_verdict = _hold_t_verdict
             s_commit = await _stage_behind_a_local_verify(run, 'X', x_entered, ('S', 'T'))
 
             run.reqs['S'].result.cancel()
@@ -447,8 +457,9 @@ class TestAnAbandonedPredecessorsCommitIsDead:
             assert run.divergence_alarms() == []
 
             release_x.set()
-            statuses = {name: await run.outcome_status(name) for name in ('X', 'T')}
-            assert statuses == dict.fromkeys(('X', 'T'), 'done'), statuses
+            assert await run.outcome_status('X') == 'done'
+            release_t.set()
+            assert await run.outcome_status('T') == 'done'
             assert await _tree_of(scene.repo, 'main') == {'H.txt', 'X.txt', 'T.txt'}
             assert run.divergence_alarms() == []
 

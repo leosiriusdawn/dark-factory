@@ -18,6 +18,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _injected_backends import injected_backends
 
 from fused_memory.backends.graphiti_client import GraphitiBackend, NodeNotFoundError
 
@@ -145,7 +146,7 @@ class TestMemoryServiceRenameEntity:
     def service(self, mock_config, build_memory_service):
         """MemoryService with mocked backends (no real DB needed)."""
         svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
-        svc.graphiti.rename_entity_node = AsyncMock(
+        injected_backends(svc).graphiti.rename_entity_node = AsyncMock(
             return_value={
                 'uuid': 'node-1',
                 'old_name': 'task 132',
@@ -165,7 +166,7 @@ class TestMemoryServiceRenameEntity:
             new_name='Task 132',
             project_id='dark_factory',
         )
-        service.graphiti.rename_entity_node.assert_awaited_once_with(
+        injected_backends(service).graphiti.rename_entity_node.assert_awaited_once_with(
             'node-1', 'Task 132', group_id='dark_factory'
         )
         assert result == {
@@ -178,16 +179,16 @@ class TestMemoryServiceRenameEntity:
     async def test_resolves_entity_name_to_uuid(self, service):
         """(a) entity_name resolves via resolve_entity_by_name, then delegates with the
         resolved uuid."""
-        service.graphiti.resolve_entity_by_name = AsyncMock(return_value='node-1')
+        injected_backends(service).graphiti.resolve_entity_by_name = AsyncMock(return_value='node-1')
         result = await service.rename_entity(
             entity_name='task 132',
             new_name='Task 132',
             project_id='dark_factory',
         )
-        service.graphiti.resolve_entity_by_name.assert_awaited_once_with(
+        injected_backends(service).graphiti.resolve_entity_by_name.assert_awaited_once_with(
             'task 132', group_id='dark_factory'
         )
-        service.graphiti.rename_entity_node.assert_awaited_once_with(
+        injected_backends(service).graphiti.rename_entity_node.assert_awaited_once_with(
             'node-1', 'Task 132', group_id='dark_factory'
         )
         assert result['uuid'] == 'node-1'
@@ -195,15 +196,15 @@ class TestMemoryServiceRenameEntity:
     @pytest.mark.asyncio
     async def test_prefers_uuid_when_both_provided(self, service):
         """(b) entity_uuid takes precedence when both are supplied — resolve is never awaited."""
-        service.graphiti.resolve_entity_by_name = AsyncMock(return_value='other-node')
+        injected_backends(service).graphiti.resolve_entity_by_name = AsyncMock(return_value='other-node')
         await service.rename_entity(
             entity_uuid='node-1',
             entity_name='task 132',
             new_name='Task 132',
             project_id='dark_factory',
         )
-        service.graphiti.resolve_entity_by_name.assert_not_awaited()
-        service.graphiti.rename_entity_node.assert_awaited_once_with(
+        injected_backends(service).graphiti.resolve_entity_by_name.assert_not_awaited()
+        injected_backends(service).graphiti.rename_entity_node.assert_awaited_once_with(
             'node-1', 'Task 132', group_id='dark_factory'
         )
 
@@ -243,7 +244,7 @@ class TestMemoryServiceRenameEntity:
     @pytest.mark.asyncio
     async def test_journal_logs_entity_name_param_when_resolved(self, service):
         """(e) params include entity_name when the name-resolution path is used."""
-        service.graphiti.resolve_entity_by_name = AsyncMock(return_value='node-1')
+        injected_backends(service).graphiti.resolve_entity_by_name = AsyncMock(return_value='node-1')
         mock_journal = service.write_journal
         await service.rename_entity(
             entity_name='task 132',
@@ -258,7 +259,7 @@ class TestMemoryServiceRenameEntity:
         """(f) A backend exception still journals success=False with the error text, and
         the exception still propagates to the caller."""
         mock_journal = service.write_journal
-        service.graphiti.rename_entity_node = AsyncMock(side_effect=ValueError('FalkorDB timeout'))
+        injected_backends(service).graphiti.rename_entity_node = AsyncMock(side_effect=ValueError('FalkorDB timeout'))
 
         with pytest.raises(ValueError, match='FalkorDB timeout'):
             await service.rename_entity(

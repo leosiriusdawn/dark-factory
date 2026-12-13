@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import shutil
@@ -650,7 +651,7 @@ def recon_config_base_dir(data_dir: Path) -> Path:
     ``CLAUDE_CONFIG_DIR`` is absolute whatever the caller passes.
 
     THIS DOCSTRING IS THE CANONICAL STATEMENT of that deployment story. The other
-    sites that depend on it — ``journal.py::ReconciliationJournal.__init__``,
+    sites that depend on it — ``recon_state/journal.py::ReconciliationJournal.__init__``,
     ``config/schema.py``'s ``sandbox_recon_writable_extras`` comment,
     ``sandbox_guard.py``'s module docstring, and the two test modules — state
     only their LOCAL invariant and cite back here, so a change to the deployment
@@ -850,9 +851,12 @@ def gc_run_config_dir(
     DISABLED branch (``recon_archive_root`` returned None) and keeps the plain
     rmtree. The keyword is required so every caller states which it means.
 
-    SYNCHRONOUS by contract and never raises: callers must not wrap it in
-    ``asyncio.to_thread``, since an ``await`` is a cancellation point and a
-    SIGTERM-driven teardown is exactly what would then skip it.
+    Synchronous and never raises. A coroutine reaches it only through
+    ``fused_memory.utils.async_utils.run_to_completion_in_thread``, which
+    holds a cancellation until it finishes; a bare ``asyncio.to_thread``
+    would abandon or drop it, and a SIGTERM-driven teardown is exactly what
+    cancels it. It touches only this run's config dir, so its duration grows
+    with that run's transcripts.
     """
     config_dir = run_config_dir_path(data_dir, run_id)
     if archive_root is None:
@@ -972,7 +976,8 @@ async def run_stage_via_cli(
                 'or set reconciliation.sandbox_recon_agents=false.',
             )
         try:
-            sandbox_wrap = resolve_recon_sandbox_wrap(
+            sandbox_wrap = await asyncio.to_thread(
+                resolve_recon_sandbox_wrap,
                 effective_cwd,
                 writable_extras,
                 # Hand the dir back to the guard so the grant above is VERIFIED,

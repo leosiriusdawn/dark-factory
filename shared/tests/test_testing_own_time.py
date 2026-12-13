@@ -8,14 +8,17 @@ wait only at its wall-clock limit. A wait that sees the child exit leaves the
 exit status for the child's Popen to collect. A command run to its exit under
 such a wait gives back its exit status and everything it wrote, and is killed
 if the wait fails. A clock on a child reads its own time since the clock was
-made. The wait's and the clock's contracts run on a scripted host, so no verdict
-depends on how busy the real one is; real processes check only what the real
-host provides, and what a run gives back.
+made. A tree clock on a child reads the own time of the child and of every
+descendant it starts, so time a descendant spends queued for a CPU while the
+child waits on it is not the child's own. The waits' and the clocks' contracts
+run on scripted hosts, so no verdict depends on how busy the real one is; real
+processes check only what the real host provides, and what a run gives back.
 """
 
 from __future__ import annotations
 
 import contextlib
+import itertools
 import math
 import re
 import shlex
@@ -23,7 +26,7 @@ import signal
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import pytest
@@ -33,6 +36,7 @@ from shared.testing_own_time import (
     ChildSnapshot,
     OwnTimeClock,
     OwnTimeExceeded,
+    ProcessTreeOwnTimeClock,
     Reading,
     WallLimitExceeded,
     exited_unreaped,
@@ -113,6 +117,24 @@ _SLEEPS_FOR_AN_HOUR = "import time\ntime.sleep(3600)\n"
 _WALL_LIMIT_S = 1.0
 _BUDGET_FAR_PAST_THE_WALL_LIMIT_S = 600.0
 
+_STARTS_A_SLEEPING_CHILD_THAT_DIES_WITH_IT_THEN_PRINTS_READY_AND_ITS_PID = (
+    "import ctypes, signal, subprocess, sys, time\n"
+    "PR_SET_PDEATHSIG = 1\n"
+    "prctl = ctypes.CDLL(None).prctl\n"
+    "def die_with_parent():\n"
+    "    if prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0) != 0:\n"
+    "        raise SystemExit('prctl(PR_SET_PDEATHSIG) failed')\n"
+    "child = subprocess.Popen(\n"
+    f"    [sys.executable, '-I', '-c', {_SLEEPS_FOR_AN_HOUR!r}], preexec_fn=die_with_parent\n"
+    ")\n"
+    "print('ready', flush=True)\n"
+    "print(child.pid, flush=True)\n"
+    "time.sleep(3600)\n"
+)
+
+_ROOT_PID = 100
+_CHILD_PIDS = (101, 102, 103)
+
 
 def _children_of_this_process() -> set[int]:
     """The pids of this process's children, an exited child unreaped included."""
@@ -190,6 +212,107 @@ def _wait(
         poll_interval=_POLL_INTERVAL_S,
         host=host,
     )
+
+
+@dataclass(frozen=True)
+class _Segment:
+    """A stretch of a scripted process's life, from fake time *since* until its
+    next segment: the process is in *state*, spends *on_cpu_rate* of the time on
+    a CPU and is credited *run_delay_rate* of it as run delay, after a lump of
+    *credited* seconds of run delay at *since*, as the kernel credits a queue
+    stint when it ends. A runnable segment with both rates 0 is a queue stint
+    the kernel has not credited yet."""
+
+    since: float
+    state: str
+    on_cpu_rate: float = 0.0
+    run_delay_rate: float = 0.0
+    credited: float = 0.0
+
+
+@dataclass(frozen=True)
+class _ScriptedProcess:
+    """A scripted process: the child of *parent*, or the root if None, born at
+    its first segment's *since* and gone from *exits_at*. Listed among its
+    parent's children while alive, it raises *gone_when_read* when read, if set,
+    as a process that exits between those two reads does."""
+
+    parent: int | None
+    segments: tuple[_Segment, ...]
+    exits_at: float = math.inf
+    gone_when_read: type[OSError] | None = None
+
+    def alive_at(self, now: float) -> bool:
+        return self.segments[0].since <= now < self.exits_at
+
+    def snapshot_at(self, now: float) -> ChildSnapshot:
+        on_cpu = run_delay = 0.0
+        state = self.segments[0].state
+        ends = [segment.since for segment in self.segments[1:]] + [math.inf]
+        for segment, end in zip(self.segments, ends, strict=True):
+            if segment.since > now:
+                break
+            lasted = min(now, end) - segment.since
+            on_cpu += segment.on_cpu_rate * lasted
+            run_delay += segment.credited + segment.run_delay_rate * lasted
+            state = segment.state
+        return ChildSnapshot(on_cpu=on_cpu, run_delay=run_delay, state=state)
+
+
+@dataclass
+class _ScriptedTree:
+    """A scripted host, structurally a ``shared.testing_own_time.ProcessTreeHost``:
+    the scripted *processes* by pid. Fake time starts at 0 and moves only when
+    the reader sleeps."""
+
+    processes: dict[int, _ScriptedProcess]
+    now: float = 0.0
+
+    def wall(self) -> float:
+        return self.now
+
+    def child(self, pid: int) -> ChildSnapshot:
+        process = self.processes[pid]
+        if process.gone_when_read is not None:
+            raise process.gone_when_read(f"/proc/{pid}/stat")
+        if not process.alive_at(self.now):
+            raise FileNotFoundError(f"/proc/{pid}/stat")
+        return process.snapshot_at(self.now)
+
+    def children(self, pid: int) -> list[int]:
+        return [
+            child_pid
+            for child_pid, process in self.processes.items()
+            if process.parent == pid and process.alive_at(self.now)
+        ]
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+        if self.now > _ENDLESS_WAIT_S:
+            pytest.fail(f"the reader outlasted {_ENDLESS_WAIT_S:g} s of scripted time")
+
+
+def _tree(*children: _ScriptedProcess, root_state: str = "S") -> _ScriptedTree:
+    """A scripted tree whose root, in *root_state* throughout, has spent none of
+    its time queued for a CPU, with *children* under the pids _CHILD_PIDS."""
+    root = _ScriptedProcess(parent=None, segments=(_Segment(0.0, root_state),))
+    return _ScriptedTree({_ROOT_PID: root, **dict(zip(_CHILD_PIDS, children, strict=False))})
+
+
+def _child(*segments: _Segment, exits_at: float = math.inf) -> _ScriptedProcess:
+    return _ScriptedProcess(parent=_ROOT_PID, segments=segments, exits_at=exits_at)
+
+
+def _read_every_poll_interval(
+    host: _ScriptedTree, clock: Callable[[], float], *, until: float
+) -> list[tuple[float, float]]:
+    """Each fake time and *clock*'s reading then, read every _POLL_INTERVAL_S of
+    fake time up to *until*."""
+    readings = []
+    while host.now < until:
+        host.sleep(_POLL_INTERVAL_S)
+        readings.append((host.now, clock()))
+    return readings
 
 
 @contextlib.contextmanager
@@ -487,6 +610,151 @@ def test_a_clock_counts_only_from_when_it_was_made() -> None:
     assert clock() == pytest.approx(1.0)
 
 
+def test_a_tree_clock_leaves_out_a_descendants_queue_stint_while_the_root_waits_on_it() -> None:
+    """The root waits, not runnable, throughout. Its child is born at 1 s and
+    queued for a CPU in one stint until 4 s, when the kernel credits it; it
+    exits at 5 s. Of the 6 s, the 3 s of that stint are not the tree's own, yet
+    a clock on the root alone, which is not itself queued, counts them all."""
+    host = _tree(
+        _child(_Segment(1.0, "R"), _Segment(4.0, "S", credited=3.0), exits_at=5.0),
+    )
+    tree_clock = ProcessTreeOwnTimeClock(_ROOT_PID, host=host)
+    root_clock = OwnTimeClock(_ROOT_PID, host=host)
+
+    readings = _read_every_poll_interval(host, tree_clock, until=6.0)
+
+    assert readings[-1] == pytest.approx((6.0, 3.0), abs=_POLL_INTERVAL_S)
+    assert root_clock() == pytest.approx(6.0)
+
+
+def test_a_tree_clock_leaves_out_the_queue_stint_of_a_descendant_of_a_descendant() -> None:
+    """The root and its child both wait, not runnable, throughout. The
+    child's own child is born at 1 s and queued for a CPU in one stint until
+    4 s, when the kernel credits it; it exits at 5 s. As with a child, the 3 s
+    of that stint are not the tree's own."""
+    host = _tree(
+        _child(_Segment(0.5, "S")),
+        _ScriptedProcess(
+            parent=_CHILD_PIDS[0],
+            segments=(_Segment(1.0, "R"), _Segment(4.0, "S", credited=3.0)),
+            exits_at=5.0,
+        ),
+    )
+    clock = ProcessTreeOwnTimeClock(_ROOT_PID, host=host)
+
+    readings = _read_every_poll_interval(host, clock, until=6.0)
+
+    assert readings[-1] == pytest.approx((6.0, 3.0), abs=_POLL_INTERVAL_S)
+
+
+def test_a_tree_clock_keeps_deducting_the_queue_time_of_a_descendant_that_has_exited() -> None:
+    """The child, not runnable, is credited 2 s of run delay between 1 s and
+    3 s and exits at 4 s; once it is gone, its run delay still leaves 2 s of
+    the time out."""
+    host = _tree(
+        _child(_Segment(1.0, "S", run_delay_rate=1.0), _Segment(3.0, "S"), exits_at=4.0),
+    )
+    clock = ProcessTreeOwnTimeClock(_ROOT_PID, host=host)
+
+    readings = _read_every_poll_interval(host, clock, until=6.0)
+
+    after_exit = [(now, own) for now, own in readings if now >= 4.0]
+    assert after_exit
+    assert after_exit == [(now, pytest.approx(now - 2.0)) for now, _ in after_exit]
+
+
+@pytest.mark.parametrize("state", ["S", "D"])
+def test_a_tree_clock_counts_all_the_time_a_descendant_spends_blocked_on_its_own(
+    state: str,
+) -> None:
+    """A blocked descendant is in no queue stint, so a tree that hangs in one,
+    time blocked in the kernel (state D) included, spends its own time."""
+    host = _tree(_child(_Segment(0.5, state)))
+    clock = ProcessTreeOwnTimeClock(_ROOT_PID, host=host)
+
+    readings = _read_every_poll_interval(host, clock, until=3.0)
+
+    assert readings == [(now, pytest.approx(now)) for now, _ in readings]
+
+
+@pytest.mark.parametrize(
+    "children",
+    [
+        pytest.param(
+            (_child(_Segment(1.0, "R", run_delay_rate=1.0), _Segment(3.0, "S"), exits_at=4.0),) * 3,
+            id="three-queued-together",
+        ),
+        pytest.param(
+            (_child(_Segment(1.0, "R"), _Segment(3.0, "S", credited=1.0), exits_at=4.0),),
+            id="credited-less-than-its-uncredited-bound",
+        ),
+    ],
+)
+def test_a_tree_clock_never_runs_backwards_nor_faster_than_the_wall_clock(
+    children: tuple[_ScriptedProcess, ...],
+) -> None:
+    """Its own time can stand still but never fall, and never gain more than
+    the time that passed: not when three children are queued for a CPU at once
+    between 1 s and 3 s, so the tree is credited three times the run delay that
+    passes; nor when a child runnable with its times still from 1 s to 3 s,
+    which may all be one queue stint, is then credited only 1 s of it, so the
+    time the tree may have spent queued falls."""
+    host = _tree(*children)
+    clock = ProcessTreeOwnTimeClock(_ROOT_PID, host=host)
+
+    readings = _read_every_poll_interval(host, clock, until=5.0)
+
+    gains = [
+        (later_own - own, later_now - now)
+        for (now, own), (later_now, later_own) in itertools.pairwise(readings)
+    ]
+    assert [(gain, interval) for gain, interval in gains if not 0.0 <= gain <= interval] == []
+
+
+@pytest.mark.parametrize(
+    "seen_first",
+    [
+        pytest.param(_Segment(0.5, "S", run_delay_rate=1 / 2), id="not-runnable"),
+        pytest.param(
+            _Segment(0.5, "R", on_cpu_rate=1 / 2, run_delay_rate=1 / 2), id="runnable-progressing"
+        ),
+    ],
+)
+def test_a_tree_clock_deducts_the_run_delay_a_descendant_was_credited_before_it_was_first_seen(
+    seen_first: _Segment,
+) -> None:
+    """The child is born at 0.5 s, after the clock was made, and credited half
+    its time as run delay: 0.75 s by 2 s, when the clock is first read. All of
+    that is inside the reading, so it is all left out, and nothing more: a
+    first sighting holds no queue stint the kernel has not credited."""
+    host = _tree(_child(seen_first))
+    clock = ProcessTreeOwnTimeClock(_ROOT_PID, host=host)
+
+    host.sleep(2.0)
+
+    assert clock() == pytest.approx(2.0 - 0.75)
+
+
+@pytest.mark.parametrize("gone_when_read", [FileNotFoundError, ProcessLookupError])
+def test_a_tree_clock_reads_on_when_a_listed_descendant_is_gone_before_it_is_read(
+    gone_when_read: type[OSError],
+) -> None:
+    """The child is listed, but gone once read, so neither it nor the child
+    still listed under it leaves any time out."""
+    queued_throughout = (_Segment(0.0, "R", run_delay_rate=1.0),)
+    host = _tree(
+        _ScriptedProcess(
+            parent=_ROOT_PID, segments=queued_throughout, gone_when_read=gone_when_read
+        ),
+        _ScriptedProcess(parent=_CHILD_PIDS[0], segments=queued_throughout),
+    )
+    clock = ProcessTreeOwnTimeClock(_ROOT_PID, host=host)
+
+    readings = _read_every_poll_interval(host, clock, until=1.0)
+
+    assert readings == [(now, pytest.approx(now)) for now, _ in readings]
+
+
 def test_a_reading_never_reports_a_negative_own_time() -> None:
     """The bound on an uncredited stint can overlap run delay already credited,
     but own time cannot go below 0."""
@@ -521,6 +789,48 @@ def test_the_host_reads_the_state_of_a_child_named_with_a_space_and_a_parenthesi
         wait_on_own_time(proc.pid, lambda: exited_unreaped(proc.pid), budget=5.0)
 
         assert LINUX_HOST.child(proc.pid).state == "Z"
+
+
+@_on_the_host
+def test_the_host_lists_the_children_of_a_process() -> None:
+    """The child starts one sleeping child of its own before it prints its
+    ready line. That grandchild dies with the child, so however this test
+    ends, it outlives the test by no more than the child does."""
+    with _started(_STARTS_A_SLEEPING_CHILD_THAT_DIES_WITH_IT_THEN_PRINTS_READY_AND_ITS_PID) as proc:
+        assert proc.stdout is not None
+        grandchild_pid = int(proc.stdout.readline())
+
+        assert LINUX_HOST.children(proc.pid) == [grandchild_pid]
+        assert LINUX_HOST.children(grandchild_pid) == []
+
+
+def test_the_host_fails_loudly_where_the_kernel_does_not_list_a_threads_children(
+    tmp_path: Path,
+) -> None:
+    """On a kernel built without CONFIG_PROC_CHILDREN a live thread has no
+    children file. Read as no children, a tree clock would meter its root
+    alone, so the host raises instead."""
+    (tmp_path / "123" / "task" / "123").mkdir(parents=True)
+    host = replace(LINUX_HOST, proc=tmp_path)
+
+    with pytest.raises(FileNotFoundError):
+        host.children(123)
+
+
+def test_the_host_skips_a_thread_gone_before_its_children_are_read(tmp_path: Path) -> None:
+    """One thread is listed but gone by the time its children are read, which
+    a dangling link stands in for; the children of the other are listed."""
+    threads = tmp_path / "123" / "task"
+    (threads / "123").mkdir(parents=True)
+    (threads / "123" / "children").write_text("201 202 ")
+    (threads / "124").symlink_to(tmp_path / "gone")
+    host = replace(LINUX_HOST, proc=tmp_path)
+
+    assert host.children(123) == [201, 202]
+
+
+def test_the_host_lists_no_children_of_a_process_that_is_gone(tmp_path: Path) -> None:
+    assert replace(LINUX_HOST, proc=tmp_path).children(123) == []
 
 
 @_on_the_host

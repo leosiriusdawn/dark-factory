@@ -13,6 +13,7 @@ that minted this pool (β1 / task 3631).
 | `CURATION.md` | **Generated** human-readable curation table — never hand-edit |
 | `_meta/curation.json` | Machine-readable single source of truth (census + candidates + ceilings + continuity) |
 | `README.md` | This file |
+| *(this directory, status 2026-12-09)* | **This pool is retired as capability evidence** — superseded by the live paired shadow eval (`plans/live-shadow-eval-prd.md`, decision 1). `../tasks/` is retained only as the instrument regression corpus for the runner's own tests. |
 
 `CURATION.md` is rendered from `_meta/curation.json` by
 `scripts/mint_hard_v2_fixtures.py`'s pure `render_curation_md()`, and a test

@@ -343,11 +343,24 @@ class AsyncSqliteBase(abc.ABC):
     subclass that needs WAL-only semantics (e.g. an ephemeral or test store)
     must override ``open()`` and bypass ``apply_full_durability_pragmas``; no
     class-level opt-out toggle exists.
+
+    **Transaction mode**: ``autocommit=True`` opens the connection with
+    ``isolation_level=None``, so every statement is its own transaction,
+    committed inside the worker-thread hop that runs it.  It suits stores
+    whose writes are single statements and whose file other connections write
+    from the event-loop thread: no write lock then waits on the loop for a
+    separate commit hop.  See
+    ``shared/tests/test_cost_store.py::TestNoWriteTransactionOutlivesItsStatement``
+    for the self-deadlock it prevents.  The default keeps Python's legacy
+    deferred-transaction mode.
     """
 
-    def __init__(self, db_path: Path, *, busy_timeout_ms: int = 5000) -> None:
+    def __init__(
+        self, db_path: Path, *, busy_timeout_ms: int = 5000, autocommit: bool = False
+    ) -> None:
         self.db_path = db_path
         self.busy_timeout_ms = busy_timeout_ms
+        self.autocommit = autocommit
         self._conn: aiosqlite.Connection | None = None
         # Serializes open() and close(); subclasses must not bypass for lifecycle mutations.
         self._lifecycle_lock = asyncio.Lock()
@@ -363,7 +376,10 @@ class AsyncSqliteBase(abc.ABC):
             if self._conn is not None:
                 raise RuntimeError(f'{type(self).__name__} already opened')
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            conn = await connect_daemon(str(self.db_path))
+            if self.autocommit:
+                conn = await connect_daemon(str(self.db_path), isolation_level=None)
+            else:
+                conn = await connect_daemon(str(self.db_path))
             try:
                 await apply_full_durability_pragmas(conn, busy_timeout_ms=self.busy_timeout_ms)
                 await conn.executescript(self._schema)

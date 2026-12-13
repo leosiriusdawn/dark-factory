@@ -1,0 +1,18 @@
+{
+  "task_id": "10684",
+  "reason": "Net-additive bug fix: _InFlightEntry gains has_workflow_waiter so RecoveredMergeOwner can read whether a workflow attached after the slot is released (task 10684); the registry method now delegates to it.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py",
+      "baseline": 119,
+      "current": 120
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5816,
+      "current": 5817
+    }
+  ]
+}

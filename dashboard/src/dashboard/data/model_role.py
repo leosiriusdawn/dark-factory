@@ -4,8 +4,8 @@ Dashboard-side mirror of :func:`orchestrator.digest.model_role_rollup` —
 the SAME GROUP-BY-(model, role) semantics (invocations LEFT JOIN
 task_results on (run_id, task_id) for done/blocked rates, cap-hit rate,
 $/done) plus per-role turn-cap saturation from the events table
-(routing_decision max_turns vs invocation_end turns), reimplemented here in
-async aiosqlite. Digest and dashboard run in different processes with
+(routing_decision max_turns vs invocation_end agentic_turns), reimplemented
+here in async aiosqlite. Digest and dashboard run in different processes with
 different DB drivers, so the query is written twice rather than shared — see
 plan.json's design_decisions for task 2534.
 
@@ -75,8 +75,8 @@ _MAX_TURNS_BY_ROLE_SQL = (
     ' GROUP BY role'
 )
 
-_INVOCATION_END_TURNS_SQL = (
-    "SELECT role, json_extract(data, '$.turns') AS turns "
+_INVOCATION_END_AGENTIC_TURNS_SQL = (
+    "SELECT role, json_extract(data, '$.agentic_turns') AS agentic_turns "
     f'  FROM {_EVENTS_TABLE} '
     " WHERE event_type = 'invocation_end' "
     '   AND timestamp BETWEEN ? AND ? '
@@ -149,9 +149,11 @@ async def _compute_turn_cap_saturation_raw(
 
     Mirrors ``orchestrator.digest._compute_turn_cap_saturation``: max_turns
     is role-constant config recovered via MAX(routing_decision.max_turns)
-    over the window; a role with invocation_end rows but no routing_decision
-    max_turns gets ``has_max_turns=False`` so the caller can report
-    saturation=None (fail-open) rather than a misleading 0.0.
+    over the window and compared with invocation_end ``agentic_turns`` (the
+    quantity --max-turns bounds); a row without it is not counted. A role
+    with invocation_end rows but no routing_decision max_turns gets
+    ``has_max_turns=False`` so the caller can report saturation=None
+    (fail-open) rather than a misleading 0.0.
     """
     max_turns_rows = await db.execute_fetchall(
         _MAX_TURNS_BY_ROLE_SQL, (window_start_iso, window_end_iso),
@@ -161,14 +163,14 @@ async def _compute_turn_cap_saturation_raw(
         if row['max_turns'] is not None
     }
 
-    turns_rows = await db.execute_fetchall(
-        _INVOCATION_END_TURNS_SQL, (window_start_iso, window_end_iso),
+    agentic_turns_rows = await db.execute_fetchall(
+        _INVOCATION_END_AGENTIC_TURNS_SQL, (window_start_iso, window_end_iso),
     )
 
     raw: dict[str, dict] = {}
-    for row in turns_rows:
-        turns = row['turns']
-        if turns is None:
+    for row in agentic_turns_rows:
+        agentic_turns = row['agentic_turns']
+        if agentic_turns is None:
             continue
         role = row['role']
         entry = raw.setdefault(
@@ -176,7 +178,7 @@ async def _compute_turn_cap_saturation_raw(
         )
         entry['total'] += 1
         max_turns = max_turns_by_role.get(role)
-        if max_turns is not None and turns >= max_turns:
+        if max_turns is not None and agentic_turns >= max_turns:
             entry['hits'] += 1
     return raw
 

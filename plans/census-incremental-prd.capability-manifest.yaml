@@ -230,7 +230,7 @@ tasks:
     delivered_check:
       kind: path
       paths:
-      - scripts/legibility/finding_area.py
+      - shared/src/shared/finding_area.py
       expect: present
   - name: codebook-accepted-status
     binding: producer:L3 — C1 adds accepted to codebook.py::STATUSES

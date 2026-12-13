@@ -52,7 +52,7 @@ When `recompute_suffix_conflict_graph()` detects a textual conflict between two 
 1. Attempt a speculative rebase of the younger item onto the frozen-prefix tip.
 2. **Clean rebase** → item is re-queued; `merge_first_enqueued_at` is unchanged (aging priority preserved); no agent dispatched.
 3. **Real conflict** → item is escalated with `NEEDS_REBASE_REASON_PREFIX` in the reason string.
-4. **Bounce cap exceeded** (`MERGE_BOUNCE_CAP = 3`) → the 1688 thrash-backstop triggers: item is blocked without further rebase attempts.
+4. **Bounce cap exceeded** (`merge_pool.bounce_cap`, default 20, read at each bounce so a reload retunes it) → the 1688 thrash-backstop triggers: item is blocked without further rebase attempts.
 
 Constant: `NEEDS_REBASE_REASON_PREFIX = 'Suffix item needs rebase onto frozen-prefix tip'`
 
@@ -62,13 +62,15 @@ Constant: `NEEDS_REBASE_REASON_PREFIX = 'Suffix item needs rebase onto frozen-pr
 
 ## 4. Conflict-clique aging order and disjoint throughput bypass (ζ=1891)
 
+The pick order follows `merge_pool.order`. This section describes `arrival`, the default. Under `priority` each lane is sorted by `task_priority.order_key` (ties on `request_id`), the first pickable request is taken, and the same-files rule below does not apply (task 9935, `merge_lane/pool_order.py::pick_next`).
+
 Within a footprint conflict clique, items are ordered by **age of first submission**:
 
 ```python
-_aging_key(req) = (merge_first_enqueued_at or enqueued_at, request_id)
+aging_key(req) = (merge_first_enqueued_at or enqueued_at, request_id)
 ```
 
-The item with the smallest `_aging_key` (oldest first submission) has priority.  This preserves the most expensive work — the branch that has been waiting longest gets the cleanest landing shot.
+The item with the smallest `aging_key` (oldest first submission) has priority.  This preserves the most expensive work — the branch that has been waiting longest gets the cleanest landing shot.
 
 `merge_first_enqueued_at` (α=1886) is persisted **write-once** in task metadata at the per-task merge-submit chokepoint (`workflow.py`).  It survives orchestrator restarts.  Legacy entries without this field fall back to `enqueued_at`.
 
@@ -113,7 +115,10 @@ parity, operator-cleared only); **untracked PARK** (`slot_state == 'parked'`
 with `quarantine_class == null` — a cancel failed and its probe gave up;
 auto-recovers via `HostAllocator.reprobe_parked_slots` once the host probes
 clean); **leaked slot** (`slot_state == 'busy'` with no matching
-`occupancy.inflight_by_host` occupant); and **free and never asked for**
+`occupancy.inflight_by_host` occupant — but not while a `merging` entry lands
+outside its inline verify: a docs-lane landing holds `local` from its merge
+through its settle, post-advance gates included, and a coalesce train holds its
+slot through its CAS advance); and **free and never asked for**
 (`slot_state == 'free'`, `quarantined == false`). `unavailable_since`
 / `unavailable_secs` / `streak` / `reason` are populated whenever the host is
 RU-tracked, independent of quarantine, so a host accumulating failures below the
@@ -133,7 +138,10 @@ in the steady state.
 The `occupancy` block: `hosts_busy` is the count of **distinct busy hosts**, NOT
 the number of verifies in flight — read `inflight_total` for that.
 `inflight_by_host` is the authoritative lossless `{host: [task_id, ...]}` view
-(finalize head first, then `_inflight` order); `by_host` is the
+(finalize head first, then `_inflight` order, then any verify the merger runs
+inline, such as a coalesce train or a docs-lane landing, as one `verifying` row on
+the host it runs on; task 5245). `verify_in_progress` falls back to that inline
+verify when no in-flight entry is verifying. `by_host` is the
 retained-for-compatibility lossy `{host: task_id}` map, which keeps only the last
 occupant when two entries share a host. All four are **lease** occupancy, and a
 lease is never evidence that its host is reachable: a finished verify holds its
@@ -166,12 +174,12 @@ can hang on an ssh connect) or after it returned (a cross-check or gate re-verif
 | Symbol | Location | Description |
 |--------|----------|-------------|
 | `NEEDS_REBASE_REASON_PREFIX` | merge_lane/worker.py | Prefix of the `needs_rebase` bounce reason string |
-| `MERGE_BOUNCE_CAP` | merge_lane/worker.py | Max bounce count before thrash-backstop triggers (= 3) |
-| `_aging_key(req)` | merge_lane/intake_buffers.py | Sort key: `(merge_first_enqueued_at or enqueued_at, request_id)` |
+| `merge_pool.bounce_cap` | merge_pool_config.py | Max bounce count before thrash-backstop triggers (default 20; replaced `MERGE_BOUNCE_CAP = 3`, task 9935) |
+| `aging_key(req)` | merge_lane/pool_order.py | Sort key under `arrival`: `(merge_first_enqueued_at or enqueued_at, request_id)` |
 | `merge_first_enqueued_at` | merge_lane/types.py | Write-once field: epoch of first submission to the merge queue |
 | `SuffixConflictGraph` | suffix_graph.py | In-memory conflict graph over the unfrozen suffix |
 | `NoLandingsCircuitBreaker` | merge_lane/worker.py | No-landings circuit-breaker decision object (θ=1893) |
-| `MergeIntake.pop_next_pickable()` | merge_lane/intake_buffers.py | Select next item using clique-scoped aging (ζ=1891) |
+| `MergeIntake.pop_next_pickable()` | merge_lane/intake_buffers.py | Select next item in `merge_pool.order`: clique-scoped aging under `arrival` (ζ=1891), task priority under `priority` (task 9935) |
 | `frozen_prefix()` | merge_lane/worker.py | Return ordered `request_id`s in the frozen prefix |
 | `frozen_prefix_tip()` | merge_lane/worker.py | Return the base SHA for next verify dispatch |
 | `check_frozen_prefix_invariant()` | merge_lane/worker.py | Frozen-prefix violations: INV-3 dead links (via `_chain_dead_link`), successor chain links, frozen∩suffix disjointness |
@@ -323,21 +331,22 @@ The module imports the verify-pool cluster (`build_merge_verify_spec` / `VerifyR
 
 The Lever-C drift-check runner and its land-hook cadence gate live in
 `orchestrator/src/orchestrator/merge_lane/drift.py` (task γ; moved from `merge_drift.py` by task
-5036), together with the module-level `_build_remote_runners` legacy-pool builder (formerly in the
-worker).
+5036; reshaped around `DriftCheck` by task 11001), and the owed check's persisted record in
+`orchestrator/src/orchestrator/merge_lane/drift_state.py`.
 
 **Correction to the step-3 plan prose:** despite both being off-serial-lane detective controls
-spawned from the same `'done'`-land hook, `_run_drift_check` does **not** call
+spawned from the same `'done'`-land hook, the drift check does **not** call
 `_run_cold_shadow_verify` / `_run_shadow_compare` — drift-check and shadow-compare are
 independent sibling detectives, not caller/callee. Both modules import the verify-pool cluster
 (`build_merge_verify_spec` / `VerifyRunnerPool` / `LocalRunner`, from `orchestrator/verify_runner.py`)
-directly; the worker is imported only under `TYPE_CHECKING`.
+directly. `shadow.py` imports the worker only under `TYPE_CHECKING`; `drift.py` imports no worker
+at all and reaches the lane only through `DriftCheckPorts`.
 
 | Symbol | Location | Description |
 |--------|----------|--------------|
-| `_run_drift_check()` | merge_lane/drift.py | Drift detective: `DriftDetector.check` in a throwaway worktree against a 2-host (local + remote) pool |
-| `_maybe_run_drift_check()` | merge_lane/drift.py | Cadence gate + off-serial-lane spawn, called immediately after `_maybe_schedule_shadow_compare` |
-| `_build_remote_runners()` | merge_lane/drift.py | Builds the remote-only `RemoteRunner` list from operator config (Lever C); moved out of the worker, task 5036 |
+| `DriftCheck.note_landing()` | merge_lane/drift.py | Cadence gate (owes one check every Nth counted landing) and sampler (the next landing resting on a remote host's merge verify whose commit is on main); called after `_maybe_schedule_shadow_compare` and for each landed chain link (task 11001) |
+| `DriftCheck.resume()` | merge_lane/drift.py | Runs the legs a persisted sample still owes, at startup; each leg claims its host's next free slot and runs `DriftDetector.check` (task 11001) |
+| `DriftStateStore` | merge_lane/drift_state.py | Persists `DriftCheckState` (landing count, whether a check is owed, its `DriftSample` and each leg's recorded result), so a restart resumes the same commit (task 11001) |
 
 ### 7.5 merge_lane/liveness.py — startup liveness margin, verify-host alarms, persistent-worktree guards (MQ-refactor task γ)
 
@@ -404,11 +413,12 @@ tracker's state as read-only properties (`suffix_conflict_graph`, `suffix_confli
 `recompute_suffix_conflict_graph()` and `bounce_conflicting_suffix_items()`.
 
 **Reach-back convention:** `MERGE_LANES` is a module-top import from `merge_lane/intake.py`, which
-loads neither the worker nor `suffix_graph.py`. The two tracker methods resolve the two
-worker-resident constants they read, `MERGE_BOUNCE_CAP` and `NEEDS_REBASE_REASON_PREFIX` (both in
-`merge_lane/worker.py`), through a function-local deferred import (`_worker_constants()`). This keeps
-`suffix_graph.py` free of any top-level import of the worker, which would be a cycle, since the
-worker imports this module.
+loads neither the worker nor `suffix_graph.py`. The tracker's escalation path resolves the one
+worker-resident constant it reads, `NEEDS_REBASE_REASON_PREFIX` (in `merge_lane/worker.py`), through
+a function-local deferred import (`_needs_rebase_reason_prefix()`). This keeps `suffix_graph.py`
+free of any top-level import of the worker, which would be a cycle, since the worker imports this
+module. The bounce cap is not a constant: it is `merge_pool.bounce_cap` on the `MergePoolConfig` the
+tracker holds, read at each bounce (task 9935).
 
 | Symbol | Location | Description |
 |--------|----------|--------------|
@@ -472,7 +482,7 @@ API as one-statement delegators.
 | `IntakeLifecycle` | merge_lane/intake_buffers.py | Frozen port of the five lifecycle-registry operations the intake drives |
 | `MergeIntake.buffer_owned_request()` | merge_lane/intake_buffers.py | Register at QUEUED, advance to LANE_BUFFERED, buffer a fresh request and re-admit it to the journal (idempotent); coalesces a re-entrant drain |
 | `MergeIntake.drain_into_lanes()` | merge_lane/intake_buffers.py | Non-blocking queue drain; returns whether it consumed the shutdown sentinel |
-| `MergeIntake.pop_next_pickable()` / `_aging_key()` | merge_lane/intake_buffers.py | The one pick from the lane buffers: lane priority, then the clique-minimal item by aging key |
+| `MergeIntake.pop_next_pickable()` / `MergeIntake.pool_order()` | merge_lane/intake_buffers.py | The one pick from the lane buffers, in `merge_pool.order` (`merge_lane/pool_order.py`): lane priority, then the clique-minimal item by aging key under `arrival`, or the first pickable by task priority under `priority` |
 | `MergeIntake.take_buffered()` / `restore_buffered()` | merge_lane/intake_buffers.py | δ chain-link walk: take a buffered link by task id, put it back at its exact slot |
 | `MergeIntake.request_redispatch()` / `next_redispatch()` | merge_lane/intake_buffers.py | Park an item for re-dispatch (back, or front with `front=True`) and pop the next one |
 | `MERGE_WORKER_SHUTDOWN_REASON` | merge_lane/queue_store.py | Shutdown reason whose `blocked` outcome keeps a request in the durable journal |
@@ -524,7 +534,7 @@ Former worker symbols and their homes:
 | δ | 1889 | `SuffixConflictGraph` — in-memory conflict graph over the unfrozen suffix |
 | ε | 1890 | Frozen-prefix / verify-frontier partition (`frozen_prefix()`, `frozen_prefix_tip()`, `check_frozen_prefix_invariant()`) |
 | ζ | 1891 | Clique-scoped aging comparator (`_aging_key`, `_pop_next_pickable`) |
-| η | 1892 | `needs_rebase` graph-time bounce (`_bounce_conflicting_suffix_items`, `NEEDS_REBASE_REASON_PREFIX`, `MERGE_BOUNCE_CAP`) |
+| η | 1892 | `needs_rebase` graph-time bounce (`_bounce_conflicting_suffix_items`, `NEEDS_REBASE_REASON_PREFIX`, the bounce cap, since task 9935 `merge_pool.bounce_cap`) |
 | θ | 1893 | `NoLandingsCircuitBreaker` — no-landings auto-halt + L2-info escalation + auto-resume |
 | ι | 1894 | Operator metrics (`retries_per_landing`, `drift_at_detection`, `landings_total`) |
 | λ | 1895 | Integration gate + `two_layer_invariants()` — §5.3 invariant health surface |

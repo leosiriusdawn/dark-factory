@@ -46,11 +46,15 @@ Derived from leaf α's census
 * accepts **254 of 352** distinct live ``topic`` values (355 of 491
   records); the longest conforming live value is 69 chars, so the
   100-char cap bounds the key while rejecting nothing observed;
-* the 98 non-conforming live values are all snake_case.  Under the
-  warn-mode default (``memory_metadata.enforce = False``) these emit a
-  census line and the write proceeds — leaf θ's bounded retro-stamping
-  sweep is the intended normalizer.  This is why the warn default is
-  load-bearing rather than merely cautious.
+* the 98 non-conforming live values are all snake_case.  A write that
+  asserts one is now folded to its slug at the write seam (3626 ruling E,
+  PRD §9 leaf ε amendment) and censused as ``topic_slug_folded``.
+
+The runtime fold caller is
+``services/memory_metadata_policy.py::fold_fixable_topic``, used by every
+Mem0 write seam and by ``consolidate_memories``.  The fold is a REPAIR step
+that runs before validation; validity is still decided only by
+:func:`is_valid_topic_slug`.
 """
 
 from __future__ import annotations
@@ -61,6 +65,7 @@ __all__ = [
     'TOPIC_SLUG_MAX_LEN',
     'TOPIC_SLUG_RE',
     'derive_topic_slug',
+    'fold_topic_text',
     'is_valid_topic_slug',
 ]
 
@@ -95,11 +100,14 @@ def is_valid_topic_slug(value: object) -> bool:
       shape check;
     * ``config.schema.ProceduralTopicCluster._validate_topic_id_slug`` —
       the config-side ``topic_id`` check;
-    * ``services.memory_service._check_canonical_uniqueness`` guard 2 —
-      refuses to build a store query on a malformed key.
+    * ``services.memory_metadata_policy.check_canonical_uniqueness`` guard 2 —
+      refuses to build a store query on a malformed key;
+    * ``services.memory_metadata_policy.fold_fixable_topic`` — skips a value
+      that is already a slug (and, through :func:`derive_topic_slug`, judges
+      the fold).
 
     Add a step to this predicate (a normalization pass, a reserved-prefix
-    rule) and all three move together; inline the rule at any of them and
+    rule) and all of them move together; inline the rule at any of them and
     they silently diverge.
 
     Takes ``object`` and never raises: both call sites hand it untrusted
@@ -127,6 +135,11 @@ def is_valid_topic_slug(value: object) -> bool:
 _NON_SLUG_RUN_RE = re.compile(r'[^a-z0-9]+')
 
 
+def fold_topic_text(value: str) -> str:
+    """Return the raw fold of *value* (no verdict); :func:`derive_topic_slug` judges it."""
+    return _NON_SLUG_RUN_RE.sub('-', value.strip().lower()).strip('-')
+
+
 def derive_topic_slug(value: object) -> str | None:
     """Fold *value* into this module's topic-slug shape, or ``None``.
 
@@ -147,11 +160,13 @@ def derive_topic_slug(value: object) -> str | None:
     for its own job (naming derivation candidates for human review) and wrong
     for this one (writing a validated vocabulary key to the corpus).
 
-    Lives here rather than in a script because it has two consumers and INV-5
-    gives a shared rule one home (task 4878): ``scripts/retro_stamp_topics.py``
-    (the bounded, id-addressed stamping sweep, which defined it first) and
+    Lives here rather than in a script because it has several consumers and
+    INV-5 gives a shared rule one home (task 4878): ``scripts/retro_stamp_topics.py``
+    (the bounded, id-addressed stamping sweep, which defined it first),
     ``scripts/normalize_topic_slugs.py`` (the corpus-wide normalization
-    migration).  Both import it; neither re-expresses it.
+    migration) and, at runtime,
+    ``services/memory_metadata_policy.py::fold_fixable_topic`` (the write-seam
+    fold, 3626 ruling E).  All import it; none re-expresses it.
 
     Args:
         value: Any object.  A non-``str`` is a ``None`` verdict, matching
@@ -163,5 +178,5 @@ def derive_topic_slug(value: object) -> str | None:
     """
     if not isinstance(value, str):
         return None
-    folded = _NON_SLUG_RUN_RE.sub('-', value.strip().lower()).strip('-')
+    folded = fold_topic_text(value)
     return folded if is_valid_topic_slug(folded) else None

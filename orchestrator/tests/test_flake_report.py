@@ -42,12 +42,16 @@ from orchestrator.flake_report import (
     LEDGER_NO_TABLES,
     LEDGER_OK,
     LEDGER_UNREADABLE,
+    BackstopAnchor,
+    BackstopSince,
     DebtReportRow,
     FlakeLedgerReport,
     GateBlindCounter,
     NonConvergenceCounter,
     SystemicCounter,
     _parse_stamp,
+    backstop_age,
+    backstop_since,
     build_chains,
     build_configured_report,
     build_report,
@@ -113,6 +117,7 @@ def _debt(
     prior_resolved_at: str | None = None,
     prior_resolving_commit: str | None = None,
     last_occurrence_at: str = '2026-08-09T12:00:00+00:00',
+    owner_assigned_at: str | None = None,
 ) -> DebtRow:
     """A hand-built debt row — the pure counter tests need no DB at all."""
     return DebtRow(
@@ -125,6 +130,7 @@ def _debt(
         prior_resolved_at=prior_resolved_at,
         prior_resolving_commit=prior_resolving_commit,
         last_occurrence_at=last_occurrence_at,
+        owner_assigned_at=owner_assigned_at,
     )
 
 
@@ -327,6 +333,85 @@ class TestNonConvergenceCounter:
     def test_oldest_age_is_none_when_nothing_parses(self):
         rows = [_debt(test_id='bad', opened_at='not-a-date')]
         assert compute_non_convergence(rows, _NOW).oldest_age is None
+
+
+def _ago(days: float) -> str:
+    return (_NOW - timedelta(days=days)).isoformat()
+
+
+class TestBackstopAgeIsTheOwnersTenure:
+    """Task 13188: the class-2 backstop measures how long the CURRENT owner has held the
+    row, from the ledger's ``owner_assigned_at``, and falls back to the cycle's
+    ``opened_at`` for a row with no recorded assignment."""
+
+    def test_a_young_owner_in_an_old_cycle_is_not_over_age(self):
+        counter = compute_non_convergence(
+            [_debt(opened_at=_ago(10), owner_assigned_at=_ago(1))], _NOW,
+        )
+        assert counter.over_age_tests == 0
+        assert counter.oldest_age == timedelta(days=1)
+
+    def test_an_owner_held_past_the_backstop_is_over_age(self):
+        counter = compute_non_convergence(
+            [_debt(opened_at=_ago(10), owner_assigned_at=_ago(4))], _NOW,
+        )
+        assert counter.over_age_tests == 1
+
+    def test_a_row_with_no_recorded_assignment_ages_from_its_cycle(self):
+        counter = compute_non_convergence([_debt(opened_at=_ago(4))], _NOW)
+        assert counter.over_age_tests == 1
+        assert counter.oldest_age == timedelta(days=4)
+
+    def test_the_anchor_is_the_assignment_then_the_opening(self):
+        assert backstop_since(
+            _debt(opened_at=_ago(10), owner_assigned_at=_ago(1)),
+        ) == BackstopSince(BackstopAnchor.OWNER_ASSIGNED_AT, _ago(1))
+        assert backstop_since(_debt(opened_at=_ago(10))) == BackstopSince(
+            BackstopAnchor.OPENED_AT, _ago(10),
+        )
+
+    def test_the_helper_picks_the_assignment_then_the_opening(self):
+        assert backstop_age(
+            _debt(opened_at=_ago(10), owner_assigned_at=_ago(1)), _NOW,
+        ) == timedelta(days=1)
+        assert backstop_age(_debt(opened_at=_ago(10)), _NOW) == timedelta(days=10)
+        assert backstop_age(
+            _debt(opened_at=_ago(10), owner_assigned_at='not-a-date'), _NOW,
+        ) is None
+        assert backstop_age(_debt(opened_at='not-a-date'), _NOW) is None
+
+    def test_a_bad_assignment_stamp_is_warned_about_as_the_age_stamp(self):
+        nc = compute_non_convergence(
+            [_debt(test_id='unreadable', opened_at=_ago(1), owner_assigned_at='not-a-date'),
+             _debt(test_id='skewed', opened_at=_ago(1), owner_assigned_at=_ago(-1))],
+            _NOW,
+        )
+        rendered = render_report(_report(non_convergence=nc))
+        warnings = [
+            ln for ln in rendered.splitlines()
+            if 'WARNING' in ln and ('unreadable' in ln or 'FUTURE-DATED' in ln)
+        ]
+        assert len(warnings) == 2, rendered
+        assert all('owner_assigned_at' in ln for ln in warnings), warnings
+
+    def test_the_report_row_and_its_marker_read_the_owners_tenure(self, tmp_path):
+        db_path = tmp_path / 'runs.db'
+        ensure_schema(db_path)
+        seed_debt(
+            db_path, test_id='tests/test_a.py::test_one', opened_at=_ago(10),
+            owner_task_id='4000', owner_assigned_at=_ago(1),
+        )
+
+        report = build_report(db_path, now=_NOW)
+
+        (row,) = report.open_debt
+        assert row.age == timedelta(days=1)
+        (line,) = [
+            ln for ln in render_report(report).splitlines()
+            if ln.startswith('  tests/test_a.py::test_one  age=')
+        ]
+        assert 'OVER-AGE' not in line, line
+        assert report.non_convergence.over_age_tests == 0
 
 
 class TestSystemicCounter:

@@ -22,7 +22,7 @@ from shared.task_tags import DEFAULT_TAG
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import FusedMemoryConfig, ReconciliationConfig, TaskmasterConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.utils.target_store_preflight import TargetStoreUnpopulated
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]

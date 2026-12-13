@@ -356,11 +356,12 @@ class TestB8NonClaudeBackendBypass:
     """B8: a non-claude backend bypasses scope derivation/state entirely,
     even when the invoked model string is a configured scoped-cap model --
     no scope_caps entry is ever written anywhere (decision 7). A codex cap is
-    the ChatGPT window, not a Claude account's, so the loop waits it out on
-    the same account and never caps it. The T1 reconnect contract shapes
-    (backend/prompt/oauth_token forwarded to invoke_fn) are preserved."""
+    the ChatGPT window, not a Claude account's, so the loop waits it out
+    holding no pool account and never caps one. The T1 reconnect contract
+    shapes (backend/prompt/oauth_token forwarded to invoke_fn) are preserved;
+    the token forwarded is None."""
 
-    async def test_b8_codex_cap_waits_on_the_same_account_without_scope(self):
+    async def test_b8_codex_cap_waits_without_a_pool_account_or_scope(self):
         gate = make_gate(['a', 'b'])
         invoke_fn = scripted_invoke(
             AgentResult(success=False, output='Error: usage limit reached'), ok_result(),
@@ -376,14 +377,14 @@ class TestB8NonClaudeBackendBypass:
         # No scope state written anywhere -- backend != 'claude' derives
         # scope None even though the model IS a scoped-cap model.
         assert gate.scope_status() == {}
-        # The codex cap was waited out and retried on A, which stays uncapped.
+        # The codex cap was waited out and retried; no pool account is capped or charged.
         assert mock_sleep.await_count == 1
         assert gate.capped_account_names == ()
         assert gate.active_account_name == 'a'
-        assert got.account_name == 'a'
+        assert got.account_name not in gate.account_names
 
         # T1 reconnect contract shapes preserved (mirrors TestInvokeFnParameter).
         first_call = invoke_fn.calls[0]
         assert first_call['backend'] == 'codex'
         assert first_call['prompt'] == 'hi'
-        assert first_call['oauth_token'] == 'fake-token-a'
+        assert first_call['oauth_token'] is None

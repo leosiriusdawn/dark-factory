@@ -65,9 +65,10 @@ fetches them for the selected task from
                                      # cells. Collapsing them is what made the 2026-07-30 event get
                                      # misdiagnosed as an orchestrator outage. runtime_offline is
                                      # UNCHANGED: True for every non-'ok' member.
-        'deps': [{'id': 'dark_factory/T-15', 'title': '...', 'done': True}, ...],
-        'meta_files': ['src/...py', ...],  # taskmaster metadata.files; retained on API for
-                                           # debugging/tooling — no frontend UI reads it directly
+        'deps': [{'id': 'dark_factory/T-15', 'done': True}, ...],  # titled client-side from
+                                                                 # the dep's own row
+        'meta_files': ['src/...py', ...],  # taskmaster metadata.files; in-process only (the
+                                           # scheduler's lock set) — wire_rows strips it
         'train': {'id': 'demo', 'order': 0},  # present when metadata.train is set; None otherwise
         'deferral': {...},  # ONLY on a deferred row: dashboard.data.deferral_summary's summary,
                             # or None when the row carries no record
@@ -401,6 +402,22 @@ def _minutes_since(iso: str | None, *, now: datetime | None = None) -> int | Non
     return max(minutes, 0)
 
 
+IN_PROCESS_ROW_FIELDS: frozenset[str] = frozenset({'meta_files'})
+"""The row fields only in-process consumers read; never served.
+
+``scheduler.py::_compose_rows`` derives each task's lock set from
+``meta_files``. :func:`wire_rows` strips these before a row crosses the wire.
+"""
+
+
+def wire_rows(rows: list[dict]) -> list[dict]:
+    """*rows* as served: new dicts without the :data:`IN_PROCESS_ROW_FIELDS`."""
+    return [
+        {key: value for key, value in row.items() if key not in IN_PROCESS_ROW_FIELDS}
+        for row in rows
+    ]
+
+
 def _build_task_row(
     project: str,
     task: dict,
@@ -585,65 +602,33 @@ def _resolve_deps(
     *,
     statuses: Mapping[int, str] | None = None,
 ) -> list[dict]:
-    """Resolve *task*'s ``dependencies`` ids into ``{id, title, done}`` dicts.
+    """Resolve *task*'s ``dependencies`` ids into ``{id, done}`` dicts.
 
-    *by_id* is the lookup over the rows this render actually fetched.  It used
-    to span the whole tree; the rows are now narrowed to
-    ``shared.task_statuses.ACTIVE`` server-side, so a DONE dependency is never
-    among them and would drop out of ``by_id`` and lose its chip entirely.
+    No title is shipped. The only title this function ever had was the dep's
+    own row in *by_id*, which is this project's fetched rows, i.e. a row in
+    the same payload; the client titles each dep from that row
+    (``static/redux/task_row_cells.js::titledDeps``).
 
-    Resolution order, most to least informative:
-
-    1. a full row in *by_id* — real title, real status;
-    2. otherwise, an id present in *statuses* — an honest PARTIAL entry:
-       the ``done`` flag is authoritative, the title degrades to ``''``.
-       BRANCH (2) IS THE COMMON CASE, not a rare fallback: it fires for EVERY
-       terminal dependency, since none of them is in the narrowed rows, so
-       most of an active task's done dependencies resolve titleless.
-       ``tab_tasks.jsx`` therefore renders the id ALONE for these — the
-       `` · `` separator is emitted only when a title exists, or the chips
-       would read as ``3502 ·`` with nothing after it;
-
-    3. otherwise dropped, unchanged.  The id exists nowhere the dashboard can
-       see, and fabricating a chip for it would be worse than omitting it.
-
-    *statuses* is the unit's referenced read
-    (``task_snapshot.TaskSnapshot.referenced_statuses``): one ids-filtered
-    ``get_statuses`` naming exactly the dependencies outside the rows, so it
-    is bounded by what the rows reference rather than by the tree.
-
-    Why the title degrades rather than being fetched: ``get_tasks`` exposes no
-    ``ids`` filter, so resolving one missing title costs an entire extra tree
-    read — precisely the unbounded fetch this design removed. ``get_statuses``
-    does take ids, and the ``done`` flag is the load-bearing half of the chip
-    (it drives the strike-through), so a titleless-but-correct chip beats a
-    missing one.  ``''`` is already what this function emits for a row with
-    no title, so no consumer needs a new guard.
+    A dep in *by_id* takes its ``done`` flag from its row. A dep outside the
+    rows (every terminal one, since the rows are ``ACTIVE``-only) is resolved
+    from *statuses*, the unit's ids-filtered referenced read
+    (``task_snapshot.TaskSnapshot.referenced_statuses``), for its ``done``
+    flag. A dep found in neither is dropped: fabricating a chip is worse than
+    omitting it.
     """
     deps: list[dict] = []
     for dep_id in task.get('dependencies') or []:
         dep_task = by_id.get(dep_id)
-        if dep_task is not None:
-            deps.append({
-                'id': task_uid(project, dep_id),
-                'title': dep_task.get('title') or '',
-                'done': dep_task.get('status') == 'done',
-            })
+        dep_status = dep_task.get('status') if dep_task is not None else (statuses or {}).get(dep_id)
+        if dep_task is None and dep_status is None:
             continue
-        dep_status = (statuses or {}).get(dep_id)
-        if dep_status is None:
-            continue
-        deps.append({
-            'id': task_uid(project, dep_id),
-            'title': '',
-            'done': dep_status == 'done',
-        })
+        deps.append({'id': task_uid(project, dep_id), 'done': dep_status == 'done'})
     return deps
 
 
 @dataclass(frozen=True, slots=True)
 class UnitRow:
-    """One active row's unit-derived wire fields, held by :class:`UnitRowMemo`.
+    """One active row's unit-derived row fields, held by :class:`UnitRowMemo`.
 
     Never handed to a consumer: every render copies it (:func:`_with_render_facts`).
     """
@@ -662,7 +647,7 @@ def _unit_rows(
     :func:`_with_render_facts` overlays a render's own.
     """
     tasks = snapshot.rows.value or []
-    # Lookup table for dep title/status resolution within the same project.
+    # Lookup table for dep status resolution within the same project.
     by_id: dict[int, dict] = {t['id']: t for t in tasks if isinstance(t.get('id'), int)}
     hold_reads = HoldReads(
         carrier_statuses=known_statuses_if_referenced_read(snapshot),
@@ -686,7 +671,9 @@ def _unit_rows(
 
 
 def _with_render_facts(unit_row: UnitRow, rt: dict) -> dict:
-    """A new wire row: *unit_row*'s fields under one render's runtime fields *rt*.
+    """A new in-process row: *unit_row*'s fields under one render's runtime fields *rt*.
+
+    It still carries ``meta_files``; :func:`wire_rows` makes it a wire row.
 
     Every key of *rt* is already on the row, so each keeps its wire position.
     Every container on the row is copied too, so a render owns its row as

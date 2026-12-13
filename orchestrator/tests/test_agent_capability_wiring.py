@@ -31,6 +31,8 @@ from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.agents.roles import (
+    ARCHITECT,
+    IMPLEMENTER,
     MERGER,
     REVIEWER_COMPREHENSIVE,
     ROLES,
@@ -38,7 +40,6 @@ from orchestrator.agents.roles import (
     AgentRole,
     reviewers_for,
 )
-from orchestrator.agents.triage import TRIAGE
 from orchestrator.agents.write_set import compute_write_set
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -168,13 +169,13 @@ class TestShippedRoleCapabilityDeclarations:
 
     # role_name -> (mcp_families, sandboxed)
     EXPECTED = {
-        'architect': (frozenset({'orchestrator', 'plan_tools'}), False),
+        'architect': (frozenset({'orchestrator', 'plan_tools'}), True),
         'implementer': (frozenset({'orchestrator', 'plan_tools'}), True),
         'debugger': (frozenset({'orchestrator', 'plan_tools'}), True),
         'merger': (frozenset({'orchestrator', 'verdict_tools'}), False),
-        'judge': (frozenset({'verdict_tools'}), False),
+        'judge': (frozenset({'verdict_tools'}), True),
         'simple_task': (frozenset({'orchestrator', 'plan_tools'}), True),
-        'reviewer_comprehensive': (frozenset({'verdict_tools'}), False),
+        'reviewer_comprehensive': (frozenset({'verdict_tools'}), True),
         'steward': (frozenset({'orchestrator'}), False),
         'deep_reviewer': (frozenset({'orchestrator'}), False),
     }
@@ -207,10 +208,27 @@ class TestShippedRoleCapabilityDeclarations:
 
         assert SIMPLE_TASK.mcp_families == frozenset({'orchestrator', 'plan_tools'})
 
-    def test_implementer_debugger_and_simple_task_are_sandboxed(self):
+    def test_sandboxed_role_set_is_exact(self):
+        # Exact-set equality, never a superset check: each sandbox-enabled
+        # project mirrors this set in its role_env_overrides tool-cache
+        # redirect, so adding a sandboxed role must be a visible edit here.
         sandboxed_names = {name for name, role in ROLES.items() if role.sandboxed}
 
-        assert sandboxed_names == {'implementer', 'debugger', 'simple_task'}
+        assert sandboxed_names == {
+            'implementer', 'debugger', 'simple_task',
+            'architect', 'reviewer_comprehensive', 'judge',
+        }
+
+    @pytest.mark.parametrize('briefing', list(ReviewBriefing))
+    def test_every_reviewer_in_every_roster_is_sandboxed(self, briefing):
+        # Confinement is a property of the reviewer role, so the review-briefing
+        # generation a project picks must not decide whether its reviewer can
+        # write outside the worktree.
+        unsandboxed = [role.name for role in reviewers_for(briefing) if not role.sandboxed]
+
+        assert unsandboxed == [], (
+            f'{briefing}: reviewer role(s) {unsandboxed} are not sandboxed.'
+        )
 
     @pytest.mark.parametrize(
         'role_name', ['reviewer_comprehensive', 'judge', 'merger'],
@@ -320,8 +338,8 @@ class TestEveryRoleDeniesTheUncalledBuiltins:
 
     @pytest.mark.parametrize(
         'role',
-        [*ROLES.values(), TRIAGE, RESETTLED_ADJUDICATOR],
-        ids=[*ROLES, TRIAGE.name, RESETTLED_ADJUDICATOR.name],
+        [*ROLES.values(), RESETTLED_ADJUDICATOR],
+        ids=[*ROLES, RESETTLED_ADJUDICATOR.name],
     )
     def test_every_shipped_role_denies_all_six(self, role):
         missing = sorted(UNCALLED_BUILTINS - set(role.disallowed_tools))
@@ -479,11 +497,14 @@ class TestInvokeDerivesGatingFromRole:
             f"(the full contract set), but got {call_kwargs.get('sandbox_extras')!r}."
         )
 
-    @pytest.mark.parametrize('role_name', ['implementer', 'debugger', 'simple_task'])
+    @pytest.mark.parametrize(
+        'role_name',
+        ['implementer', 'debugger', 'simple_task', 'architect', 'reviewer_comprehensive', 'judge'],
+    )
     async def test_shipped_sandboxed_roles_wire_full_contract_write_set(
         self, role_name, config, git_ops, task_assignment,
     ):
-        """Each shipped sandboxed role (implementer/debugger/simple_task) drives
+        """Each shipped sandboxed role drives
         _invoke's sandbox block to the whole-worktree wiring: sandbox_modules=[]
         (the sandbox-on gate) and sandbox_extras == the FULL contract write set
         (worktree root + carve-outs) from compute_write_set(cwd, task_id=...) — the single
@@ -814,3 +835,29 @@ class TestInvokeArgvDeniesTheUncalledBuiltins:
         call_kwargs, _workflow, _cwd = await _invoke_probe(role, config, git_ops, task_assignment)
 
         assert_uncalled_builtins_denied(claude_argv(call_kwargs), role.name)
+
+
+@pytest.mark.asyncio
+class TestInvokeForwardsClaudeMdSwitch:
+    """TaskWorkflow._invoke forwards each role's claude_md_in_system_prompt decision (task 10454)."""
+
+    @pytest.mark.parametrize('role', _roles_invoke_dispatches())
+    async def test_the_default_config_switches_no_role_on(
+        self, role, config, git_ops, task_assignment,
+    ):
+        call_kwargs, _workflow, _cwd = await _invoke_probe(role, config, git_ops, task_assignment)
+
+        assert call_kwargs['claude_md_in_system_prompt'] is False
+
+    @pytest.mark.parametrize(
+        ('role', 'expected'), [(IMPLEMENTER, True), (ARCHITECT, False)],
+        ids=['implementer', 'architect'],
+    )
+    async def test_only_a_listed_role_is_switched_on(
+        self, role, expected, config, git_ops, task_assignment,
+    ):
+        config.claude_md_in_system_prompt = ['implementer']
+
+        call_kwargs, _workflow, _cwd = await _invoke_probe(role, config, git_ops, task_assignment)
+
+        assert call_kwargs['claude_md_in_system_prompt'] is expected

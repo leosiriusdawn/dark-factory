@@ -16,6 +16,7 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+from _dependency_landing_scene import DEP_FILES, DEP_TASK, build_dependency_scene
 from _orch_helpers import pydantic_spec
 from _rewritten_landing_scene import CAPABILITY_FILE, RewrittenLandingScene
 from _rewritten_landing_scene import scene as scene
@@ -1127,6 +1128,182 @@ class TestHandleAlreadyDoneReportReviewParent:
         esc = _assert_held_behind_one_provenance_l1(f, queue, outcome)
         assert 'no_attribution' in esc.summary
         find_marker.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# TestHandleAlreadyDoneReportThroughADoneDependency (task 10470)
+#
+# A flake-ledger debt task declares neither files nor checks, so its
+# architect's report of the commit a dependency landed used to be held
+# behind a provenance_unattributed L1.  The workflow now offers each done
+# dependency's landing, read live, to attribute it; only a task the ledger
+# owns is offered any.  The real-git rule is pinned in
+# test_landing_evidence_dependency.py.
+# ---------------------------------------------------------------------------
+
+_DEP_LANDING = 'd3b10ad1e5' + '2' * 30
+_LEDGER_DEBT_METADATA = {
+    'spawn_context': 'flake_ledger_debt', 'flake_debt_test': 'tests/test_x.py::test_y',
+}
+
+
+def _done_dependency(dep_id: str, *, files: list[str], landing: str) -> dict:
+    return {
+        'id': dep_id, 'status': 'done',
+        'metadata': {'files': files, 'done_provenance': {'kind': 'merged', 'commit': landing}},
+    }
+
+
+@pytest.mark.asyncio
+class TestHandleAlreadyDoneReportThroughADoneDependency:
+
+    def _arrange(
+        self, tmp_path: Path, *,
+        metadata: dict | None = None,
+        dependency: dict | None = None,
+        commit_files: tuple[str, ...] = ('pkg/fix.py',),
+    ) -> tuple[_Fixture, EscalationQueue, AsyncMock]:
+        f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj')
+        f.wf.task['metadata'] = dict(_LEDGER_DEBT_METADATA if metadata is None else metadata)
+        records: dict[str, dict | None] = {
+            '50': {'id': '50', 'dependencies': [48], 'metadata': dict(f.wf.task['metadata'])},
+            '48': (
+                _done_dependency('48', files=['pkg/fix.py'], landing=_DEP_LANDING)
+                if dependency is None else dependency
+            ),
+        }
+        get_task = AsyncMock(side_effect=records.get)
+        f.wf.scheduler.get_task = get_task
+        answers = {
+            (_AD_COMMIT, _AD_MAIN_SHA): True,
+            (_AD_COMMIT, 'main'): True,
+            (_AD_COMMIT, _DEP_LANDING): True,
+        }
+
+        async def _is_ancestor(ancestor: str, descendant: str) -> bool:
+            return answers[(ancestor, descendant)]
+
+        f.wf.git_ops.is_ancestor_checked = AsyncMock(side_effect=_is_ancestor)
+        f.wf.git_ops.get_merge_commit_diff_files = AsyncMock(
+            return_value=(list(commit_files), None),
+        )
+        queue = _arm_queue(f, tmp_path)
+        f.artifacts.write_already_done(
+            commit=_AD_COMMIT, evidence='the fixture fix landed with task 48',
+        )
+        return f, queue, get_task
+
+    async def test_a_dependency_fixed_flake_task_stamps_done_naming_the_dependency(
+        self, tmp_path: Path,
+    ):
+        """THE task-10470 case, in real git: the architect reports the
+        dependency's work commit, which its own amend mostly rewrote."""
+        dep = build_dependency_scene(tmp_path / 'repo')
+        f = _make(worktree=tmp_path / 'wt', project_root=dep.root)
+        f.wf.git_ops = _make_git_ops(dep.root)
+        f.wf.config.project_root = dep.root
+        f.wf.task['metadata'] = dict(_LEDGER_DEBT_METADATA)
+        records = {
+            '50': {'id': '50', 'dependencies': [int(DEP_TASK)], 'metadata': dict(_LEDGER_DEBT_METADATA)},
+            DEP_TASK: _done_dependency(DEP_TASK, files=list(DEP_FILES), landing=dep.dep_landing),
+        }
+        f.wf.scheduler.get_task = AsyncMock(side_effect=records.get)
+        queue = _arm_queue(f, tmp_path)
+        f.artifacts.write_already_done(
+            commit=dep.dep_work, evidence='the fixture fix landed with task 10348',
+        )
+
+        outcome = await f.wf._handle_already_done_report()
+
+        assert outcome == WorkflowOutcome.DONE
+        mark_done = cast(AsyncMock, f.wf.scheduler.mark_done)
+        mark_done.assert_awaited_once()
+        assert mark_done.await_args is not None
+        kwargs = mark_done.await_args.kwargs
+        assert kwargs['kind'] == 'found_on_main'
+        assert kwargs['sha'] == dep.dep_work
+        assert kwargs['note'].startswith('architect-reported task already on main')
+        assert DEP_TASK in kwargs['note']
+        assert dep.dep_landing[:12] in kwargs['note']
+        assert queue.get_by_task('50') == []
+        assert ('50', 'blocked') not in _status_writes(f)
+
+    async def test_a_task_the_ledger_does_not_own_is_offered_no_dependency(
+        self, tmp_path: Path,
+    ):
+        f, queue, get_task = self._arrange(
+            tmp_path, metadata={'spawn_context': 'agent_followup'},
+        )
+
+        outcome = await f.wf._handle_already_done_report()
+
+        _assert_held_behind_one_provenance_l1(f, queue, outcome)
+        get_task.assert_not_awaited()
+
+    async def test_a_task_record_that_reads_back_unreadable_is_offered_no_dependency(
+        self, tmp_path: Path,
+    ):
+        f, queue, get_task = self._arrange(tmp_path)
+        get_task.side_effect = {'50': None}.get
+
+        outcome = await f.wf._handle_already_done_report()
+
+        _assert_held_behind_one_provenance_l1(f, queue, outcome)
+        assert call('48') not in get_task.await_args_list
+
+    async def test_a_dependency_that_is_not_done_attributes_nothing_and_says_so(
+        self, tmp_path: Path,
+    ):
+        cancelled = {
+            **_done_dependency('48', files=['pkg/fix.py'], landing=_DEP_LANDING),
+            'status': 'cancelled',
+        }
+        f, queue, _ = self._arrange(tmp_path, dependency=cancelled)
+
+        outcome = await f.wf._handle_already_done_report()
+
+        esc = _assert_held_behind_one_provenance_l1(f, queue, outcome)
+        assert "'dependency_skips': [{'task_id': '48', 'reason': " in esc.detail
+        assert 'not_done' in esc.detail
+        assert "'status': 'cancelled'" in esc.detail
+
+    async def test_a_commit_touching_none_of_the_dependencys_files_holds_and_says_why(
+        self, tmp_path: Path,
+    ):
+        f, queue, _ = self._arrange(tmp_path, commit_files=('other/y.py',))
+
+        outcome = await f.wf._handle_already_done_report()
+
+        esc = _assert_held_behind_one_provenance_l1(f, queue, outcome)
+        assert 'dependency_attribution' in esc.detail
+
+    @pytest.mark.parametrize(('dependency', 'skip_reason'), [
+        pytest.param(None, 'unreadable', id='unreadable'),
+        pytest.param(
+            {'id': '48', 'status': 'done', 'metadata': {'files': ['pkg/fix.py']}},
+            'no_landing_sha',
+            id='no-done-provenance',
+        ),
+        pytest.param(
+            _done_dependency('48', files=['pkg/fix.py'], landing='abc'), 'no_landing_sha',
+            id='malformed-landing',
+        ),
+    ])
+    async def test_a_dependency_with_no_usable_landing_attributes_nothing_and_says_why(
+        self, tmp_path: Path, dependency: dict | None, skip_reason: str,
+    ):
+        f, queue, get_task = self._arrange(tmp_path)
+        records = {
+            '50': {'id': '50', 'dependencies': [48], 'metadata': dict(_LEDGER_DEBT_METADATA)},
+            '48': dependency,
+        }
+        get_task.side_effect = records.get
+
+        outcome = await f.wf._handle_already_done_report()
+
+        esc = _assert_held_behind_one_provenance_l1(f, queue, outcome)
+        assert 'dependency_skips' in esc.detail
+        assert skip_reason in esc.detail
 
 
 @pytest.mark.asyncio

@@ -313,15 +313,14 @@ class TestRoutingClientsClose:
 
 
 @pytest.fixture
-def reindex_manager_cls(mock_config, make_fake_maintenance_service):
-    """``run_reindex`` over a fake service and manager; its OpenAIEmbedder stays real."""
+def reindex_manager_cls(mock_config, make_fake_maintenance_stores):
+    """``run_reindex`` over fake stores and manager; its OpenAIEmbedder stays real."""
     service = AsyncMock()
     service.durable_queue = MagicMock()
-    service.graphiti = MagicMock()
     with (
         patch(
-            'fused_memory.maintenance.reindex.maintenance_service',
-            side_effect=make_fake_maintenance_service(mock_config, service),
+            'fused_memory.maintenance.reindex.maintenance_stores',
+            side_effect=make_fake_maintenance_stores(mock_config, service),
         ),
         patch('fused_memory.maintenance.reindex.ReindexManager') as manager_cls,
     ):

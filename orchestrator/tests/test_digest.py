@@ -1520,7 +1520,8 @@ class TestModelRoleRollupCore:
         )
         _insert_event(
             db_path, run_id=run_id, task_id='t1', event_type='invocation_end',
-            role='implementer', data={'turns': 30}, timestamp='2026-05-10T08:00:00+00:00',
+            role='implementer', data={'turns': 30, 'agentic_turns': 30},
+            timestamp='2026-05-10T08:00:00+00:00',
         )
 
         conn = sqlite3.connect(db_path)
@@ -1568,49 +1569,54 @@ class TestModelRoleRollupTurnCapSaturation:
     """Tests for digest.model_role_rollup(...).turn_cap_saturation (step-3/4)."""
 
     def test_saturation_per_role(self, tmp_path: Path) -> None:
-        """Per-role saturation = fraction of invocation_end turns >= that
-        role's MAX(routing_decision.max_turns) in the window; roles with no
-        routing_decision max_turns report None (fail-open, not 0/1)."""
+        """Per-role saturation = fraction of invocation_end agentic_turns >=
+        that role's MAX(routing_decision.max_turns) in the window; roles with
+        no routing_decision max_turns report None (fail-open, not 0/1)."""
         db_path = tmp_path / 'runs.db'
         _seed_rollup_runs_db(db_path)
         run_id = 'run-test'
         window_start = '2026-05-10T00:00:00+00:00'
         window_end = '2026-05-10T23:59:59+00:00'
 
-        # simple_task: max_turns=30, invocation_end turns=30 and turns=12 -> 1/2 = 0.5
+        # simple_task: max_turns=30, invocation_end agentic_turns=30 and 12 -> 1/2 = 0.5
         _insert_event(
             db_path, run_id=run_id, task_id='t1', event_type='routing_decision',
             role='simple_task', data={'max_turns': 30}, timestamp='2026-05-10T08:00:00+00:00',
         )
         _insert_event(
             db_path, run_id=run_id, task_id='t1', event_type='invocation_end',
-            role='simple_task', data={'turns': 30}, timestamp='2026-05-10T08:01:00+00:00',
+            role='simple_task', data={'turns': 30, 'agentic_turns': 30},
+            timestamp='2026-05-10T08:01:00+00:00',
         )
         _insert_event(
             db_path, run_id=run_id, task_id='t2', event_type='invocation_end',
-            role='simple_task', data={'turns': 12}, timestamp='2026-05-10T08:02:00+00:00',
+            role='simple_task', data={'turns': 12, 'agentic_turns': 12},
+            timestamp='2026-05-10T08:02:00+00:00',
         )
 
-        # architect: max_turns=60, invocation_end turns=20 -> 0/1 = 0.0
+        # architect: max_turns=60, invocation_end agentic_turns=20 -> 0/1 = 0.0
         _insert_event(
             db_path, run_id=run_id, task_id='t3', event_type='routing_decision',
             role='architect', data={'max_turns': 60}, timestamp='2026-05-10T09:00:00+00:00',
         )
         _insert_event(
             db_path, run_id=run_id, task_id='t3', event_type='invocation_end',
-            role='architect', data={'turns': 20}, timestamp='2026-05-10T09:01:00+00:00',
+            role='architect', data={'turns': 20, 'agentic_turns': 20},
+            timestamp='2026-05-10T09:01:00+00:00',
         )
 
         # no_max_turns_role: invocation_end rows but no routing_decision -> None
         _insert_event(
             db_path, run_id=run_id, task_id='t4', event_type='invocation_end',
-            role='no_max_turns_role', data={'turns': 5}, timestamp='2026-05-10T10:00:00+00:00',
+            role='no_max_turns_role', data={'turns': 5, 'agentic_turns': 5},
+            timestamp='2026-05-10T10:00:00+00:00',
         )
 
         # Out-of-window invocation_end — must be excluded.
         _insert_event(
             db_path, run_id=run_id, task_id='t5', event_type='invocation_end',
-            role='simple_task', data={'turns': 999}, timestamp='2026-05-09T00:00:00+00:00',
+            role='simple_task', data={'turns': 999, 'agentic_turns': 999},
+            timestamp='2026-05-09T00:00:00+00:00',
         )
 
         rollup = digest.model_role_rollup(db_path, window_start, window_end)
@@ -1618,6 +1624,45 @@ class TestModelRoleRollupTurnCapSaturation:
         assert rollup.turn_cap_saturation['simple_task'] == pytest.approx(0.5)
         assert rollup.turn_cap_saturation['architect'] == pytest.approx(0.0)
         assert rollup.turn_cap_saturation['no_max_turns_role'] is None
+
+    def test_saturation_compares_agentic_turns_not_the_cli_num_turns(
+        self, tmp_path: Path,
+    ) -> None:
+        """The CLI's num_turns counts tool results, so a run that stayed under
+        the cap can report turns above it; only agentic_turns, the round-trips
+        --max-turns bounds, is compared. A legacy row without agentic_turns is
+        not comparable and counts in neither numerator nor denominator."""
+        db_path = tmp_path / 'runs.db'
+        _seed_rollup_runs_db(db_path)
+        run_id = 'run-test'
+        _insert_event(
+            db_path, run_id=run_id, task_id='t1', event_type='routing_decision',
+            role='implementer', data={'max_turns': 120}, timestamp='2026-05-10T08:00:00+00:00',
+        )
+        for task_id, data, minute in (
+            ('t1', {'turns': 134, 'agentic_turns': 113}, '01'),
+            ('t2', {'turns': 121, 'agentic_turns': 120}, '02'),
+            ('t3', {'turns': 999}, '03'),
+        ):
+            _insert_event(
+                db_path, run_id=run_id, task_id=task_id, event_type='invocation_end',
+                role='implementer', data=data, timestamp=f'2026-05-10T08:{minute}:00+00:00',
+            )
+        _insert_event(
+            db_path, run_id=run_id, task_id='t4', event_type='routing_decision',
+            role='legacy_only_role', data={'max_turns': 10}, timestamp='2026-05-10T09:00:00+00:00',
+        )
+        _insert_event(
+            db_path, run_id=run_id, task_id='t4', event_type='invocation_end',
+            role='legacy_only_role', data={'turns': 50}, timestamp='2026-05-10T09:01:00+00:00',
+        )
+
+        rollup = digest.model_role_rollup(
+            db_path, '2026-05-10T00:00:00+00:00', '2026-05-10T23:59:59+00:00',
+        )
+
+        assert rollup.turn_cap_saturation['implementer'] == pytest.approx(0.5)
+        assert 'legacy_only_role' not in rollup.turn_cap_saturation
 
 
 def _make_model_role_rollup() -> digest.ModelRoleRollup:

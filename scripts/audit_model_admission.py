@@ -57,7 +57,7 @@ def default_runs_db() -> Path:
 _WINDOW_RE = re.compile(r'^([1-9]\d*)([hd])$')
 
 # orchestrator/src/orchestrator/routing.py::_model_rejection_reason returns
-# exactly these three; resolve_route namespaces each as "<layer>:<reason>"
+# exactly these four; resolve_route namespaces each as "<layer>:<reason>"
 # before appending it to the decision's `rejected` list.  Kept here as the one
 # place the vocabulary is written down.
 #
@@ -68,6 +68,7 @@ _WINDOW_RE = re.compile(r'^([1-9]\d*)([hd])$')
 MODEL_REJECTION_REASONS = frozenset({
     'model-not-in-allowlist',
     'model-ceiling-exhausted',
+    'model-ceiling-unevaluated',
     'model-capacity-exhausted',
 })
 
@@ -274,7 +275,7 @@ MERGER_ROLE = 'merger'
 # which records the decision AFTER the run's invocation_end. So a run's own
 # decision sits on a different side of the run depending on its role.
 PRE_DISPATCH_DECISION_ROLES = frozenset({
-    'steward', 'triage', 'deep_reviewer', 'unblock_auto', 'module_tagger',
+    'steward', 'deep_reviewer', 'unblock_auto',
 })
 
 

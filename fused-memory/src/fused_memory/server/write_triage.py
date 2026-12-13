@@ -99,7 +99,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
     from fused_memory.models.memory import MemoryResult
-    from fused_memory.services.memory_service import SearchResults
+    from fused_memory.services.memory_reads import SearchResults
 
 logger = logging.getLogger(__name__)
 

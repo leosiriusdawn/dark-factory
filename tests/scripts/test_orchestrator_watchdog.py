@@ -25,6 +25,7 @@ import types
 import _watchdog_crash_loop as crash_loop
 import pytest
 from fake_uv import argv_flag, recorded_argvs, write_fake_uv
+from shared.testing_script_virtual_clock import install_virtual_clock
 
 # Importable by name only because tests/scripts/conftest.py puts this
 # directory on sys.path, which pytest's --import-mode=importlib deliberately
@@ -6331,10 +6332,13 @@ def test_drain_grace_reprobe_delayed_fresh_unit_verifies_and_stamps_clock(
     2-6 above cover fresh-on-first-check (test_boundary2) and never-fresh
     (test_boundary3) under --drain, but none exercise a unit that is still
     stale when VERIFY_TIMEOUT expires and only turns fresh during the grace
-    re-probe window while --drain is active. This closes that gap, mirroring
-    the non-drain reference test's timing (verify_timeout=1/grace=5/
-    fresh_after=2) against the boundary suite's REAL script + fake
-    multi-unit systemctl harness.
+    re-probe window while --drain is active. This closes that gap against
+    the boundary suite's REAL script + fake multi-unit systemctl harness.
+
+    The run is on the script's virtual clock
+    (shared.testing_script_virtual_clock), so the initial window holds
+    exactly one probe and the flip lands on the third probe inside the grace
+    whatever the host load (task 13575).
 
     The unit's heartbeat is fresh+idle so drain_gate is transparent (returns
     immediately with zero extra `show` calls), keeping the post-restart
@@ -6347,6 +6351,7 @@ def test_drain_grace_reprobe_delayed_fresh_unit_verifies_and_stamps_clock(
         running_units=[unit_r],
         units={unit_r: {"scenario": "delayed-fresh", "fresh_after": 2}},
     )
+    vclock = install_virtual_clock(bin_dir, tmp_path / "virtual-clock")
     _boundary_write_heartbeat(fleet_dir, unit_r, merge_idle=True, ts_epoch=time.time())
 
     clock_file = tmp_path / "clock.json"
@@ -6354,7 +6359,7 @@ def test_drain_grace_reprobe_delayed_fresh_unit_verifies_and_stamps_clock(
 
     result = _boundary_run_drain_script(
         bin_dir, state_path, fleet_dir, clock_file,
-        env={"RESTART_VERIFY_TIMEOUT": "1", "RESTART_VERIFY_GRACE_SECS": "5"},
+        env={"RESTART_VERIFY_TIMEOUT": "1", "RESTART_VERIFY_GRACE_SECS": "5", **vclock.env},
     )
 
     assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
@@ -6371,6 +6376,10 @@ def test_drain_grace_reprobe_delayed_fresh_unit_verifies_and_stamps_clock(
     assert clock_file.exists(), "a verified-fresh drain-aware restart must stamp the clock"
     stamped = json.loads(clock_file.read_text())
     assert isinstance(stamped["ts"], (int, float)), f"ts must be numeric; got {stamped!r}"
+    assert state["units"][unit_r]["post_restart_shows"] == 3, (
+        "with fresh_after=2 the script must stop probing exactly at the third "
+        f"post-restart show; got state={state['units'][unit_r]!r}"
+    )
 
 
 # ---------------------------------------------------------------------------

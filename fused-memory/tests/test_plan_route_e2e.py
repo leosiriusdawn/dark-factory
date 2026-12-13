@@ -23,6 +23,7 @@ import openai
 import pytest
 from _fm_helpers import mock_memory_backends
 from _fm_polling import poll_until
+from _injected_backends import injected_backends
 from _mock_openai_server import (
     MockOpenAIServer,
     chat_completion_body,
@@ -345,16 +346,16 @@ async def _routed_service(
         **mock_memory_backends(),
     )
     graphiti_initialize = AsyncMock()
-    svc.graphiti.initialize = graphiti_initialize
-    svc.graphiti.list_graphs = AsyncMock(return_value=[])
-    svc.graphiti.read_server_settings = AsyncMock(return_value=FalkorServerSettings(
+    injected_backends(svc).graphiti.initialize = graphiti_initialize
+    injected_backends(svc).graphiti.list_graphs = AsyncMock(return_value=[])
+    injected_backends(svc).graphiti.read_server_settings = AsyncMock(return_value=FalkorServerSettings(
         expected_graph_timeout_ms=30000, graph_timeout_ms=30000, appendonly='yes',
     ))
 
     async def add_episode(*_args: Any, **_kwargs: Any) -> None:
         await graphiti_stand_in(svc)
 
-    svc.graphiti.add_episode = add_episode
+    injected_backends(svc).graphiti.add_episode = add_episode
     await svc.initialize()
     await svc.start()
     try:

@@ -20,9 +20,12 @@ Test coverage:
 """
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import os
 import subprocess
+import time
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -37,10 +40,12 @@ from orchestrator.agents.write_set import (
     WriteSet,
     compute_write_set,
     ensure_sandbox_dirs,
+    sandbox_tool_env,
     write_set_of,
 )
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.mcp import markup_journal, markup_sink
+from orchestrator.task_meta_gc import sweep_task_roots
 
 pytestmark = pytest.mark.medium
 
@@ -555,6 +560,95 @@ class TestEnsureSandboxDirs:
         assert not markup_guard_journal.exists()
         assert ws.claude_fleet.is_dir()
         assert ws.tree_sitter_cache.is_dir()
+
+
+# ---------------------------------------------------------------------------
+# task 4840: sandbox_tool_env() — pure-cache env redirects into granted rows
+# ---------------------------------------------------------------------------
+
+
+_PROJECT_OWNED_TOOL_HOMES = frozenset({
+    'CARGO_HOME', 'RUSTUP_HOME', 'GRADLE_USER_HOME',
+    'CODE_INDEX_PATH', 'UV_TOOL_DIR', 'XDG_CACHE_HOME',
+})
+_ANY_GRACE_SECS = 60.0
+
+
+class TestSandboxToolEnv:
+    """Pins ``sandbox_tool_env(write_set) -> dict[str, str]``: the env vars the
+    harness redirects for a sandboxed role so a tool's cache lands in a row the
+    write set already grants, instead of a home-directory cache it does not."""
+
+    def test_npm_cache_redirects_under_the_task_root(self, tmp_path: Path):
+        ws = make_write_set(tmp_path)
+
+        assert sandbox_tool_env(ws)['npm_config_cache'] == str(ws.task_root / 'npm-cache')
+
+    def test_every_redirect_lies_inside_the_task_root(self, tmp_path: Path):
+        ws = make_write_set(tmp_path)
+
+        for var, value in sandbox_tool_env(ws).items():
+            target = Path(value)
+            assert target != ws.task_root and target.is_relative_to(ws.task_root), (
+                f'{var}={value} is not strictly inside the task root {ws.task_root}: '
+                'task_meta_gc.py::TaskMetaGc reclaims only task roots, and a cold '
+                "worktree's lane root is never reaped; see "
+                'docs/sandbox-fleet-status.md §Tool caches'
+            )
+
+    def test_redirect_is_reclaimed_with_its_terminal_task_root(self, tmp_path: Path):
+        ws = make_write_set(tmp_path)
+        redirects = [Path(v) for v in sandbox_tool_env(ws).values()]
+        for target in redirects:
+            target.mkdir(parents=True)
+            (target / 'cached-entry').write_text('cache')
+        written_before_grace = time.time() - 2 * _ANY_GRACE_SECS
+        for dirpath, dirnames, filenames in os.walk(ws.task_root):
+            for name in (*dirnames, *filenames):
+                os.utime(Path(dirpath) / name, (written_before_grace, written_before_grace))
+        os.utime(ws.task_root, (written_before_grace, written_before_grace))
+
+        async def all_done(ids: list[str]) -> tuple[Mapping[str, str], Exception | None]:
+            return {task_id: 'done' for task_id in ids}, None
+
+        result = asyncio.run(sweep_task_roots(
+            ws.worktree.parent, read_statuses=all_done,
+            grace_secs=_ANY_GRACE_SECS, now=time.time(),
+        ))
+
+        assert result.failures == ()
+        assert not any(target.exists() for target in redirects)
+
+    def test_every_redirect_lies_inside_a_non_tmp_writable_row(self, tmp_path: Path):
+        ws = make_write_set(tmp_path)
+        rows = [p for p in ws.writable_paths() if p not in (ws.tmp, ws.dev)]
+
+        for var, value in sandbox_tool_env(ws).items():
+            target = Path(value)
+            assert any(target != p and target.is_relative_to(p) for p in rows), (
+                f'{var}={value} is not strictly inside a writable row other than '
+                f'/tmp or /dev: {rows}'
+            )
+
+    def test_is_pure_no_filesystem_side_effect(self, tmp_path: Path):
+        ws = make_write_set(tmp_path)
+
+        redirects = sandbox_tool_env(ws)
+
+        assert redirects
+        assert not any(Path(v).exists() for v in redirects.values())
+
+    def test_project_owned_tool_homes_are_never_redirected(self, tmp_path: Path):
+        ws = make_write_set(tmp_path)
+
+        overlap = _PROJECT_OWNED_TOOL_HOMES & set(sandbox_tool_env(ws))
+
+        assert not overlap, (
+            f'{sorted(overlap)} are project-owned tool homes, not pure caches; '
+            'see docs/sandbox-fleet-status.md §Tool caches (a harness CARGO_HOME '
+            "split from verify's dirties every registry dep in a shared target/, "
+            'and these vars carry config or data)'
+        )
 
 
 # ---------------------------------------------------------------------------

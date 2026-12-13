@@ -448,7 +448,7 @@ async def _build_stack(tmp_path, memory_service: AsyncMock | None = None):
     from fused_memory.config.schema import FusedMemoryConfig, TaskmasterConfig
     from fused_memory.middleware.task_interceptor import TaskInterceptor
     from fused_memory.middleware.ticket_store import TicketStore
-    from fused_memory.reconciliation.event_buffer import EventBuffer
+    from fused_memory.recon_state.event_buffer import EventBuffer
 
     backend = SqliteTaskBackend(TaskmasterConfig(project_root=str(tmp_path)))
     await backend.start()

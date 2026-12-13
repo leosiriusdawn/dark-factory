@@ -21,7 +21,7 @@ today and every `expect: absent` pattern is PRESENT today, so each check gates s
 | γ | string-prefix recursion guard retired | grep `_PARENT_CANCELLED_REOPEN_PREFIX` absent in `fused-memory/src/fused_memory/` | PASS |
 | δ | typed `CancelChildrenRejection` | grep in `orchestrator/src/orchestrator/` | PASS |
 | δ | abandon pre-flight probe | grep `def cancel_children_blocker` in `orchestrator/src/orchestrator/` | PASS |
-| δ | terminal-head refusal | rejection-mechanism; grep `cancel_children_parent_terminal`; §6 row 33 | PASS |
+| δ | terminal-head refusal | rejection-mechanism; grep `CancelChildrenRefusalCode\.PARENT_TERMINAL` over `escalation/src/` (the refusal's use site; esc-8145-2); §6 row 33 | PASS |
 | ε | skill exists | new file `skills/cancel-with-children/SKILL.md` | PASS |
 | ε | blanket "repoint every dependent" rule retired | grep `[Rr]epoint every` absent in `skills/escalation-watcher/SKILL.md` | PASS |
 | ε | Stage 2 consumes the read tool | grep `get_cancel_children` in `reconciliation/prompts/` | PASS |

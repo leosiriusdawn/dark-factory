@@ -15,7 +15,7 @@ This skill is about driving the **orchestrator** — not about implementing task
 
 ## Critical: identify the target project FIRST
 
-The orchestrator binary lives in `/home/leo/src/dark-factory/orchestrator` and is **always** invoked from there (because `uv run --project orchestrator` resolves the package path). But the **target project** — the codebase whose tasks the orchestrator operates on — is determined entirely by the **config file**, which sets `project_root` and `fused_memory.project_id`.
+The orchestrator binary lives in `/home/leo/src/dark-factory/orchestrator` and is **always** invoked from there (because `uv run --project orchestrator` resolves the package path). But the **target project** — the codebase whose tasks the orchestrator operates on — is determined entirely by the **config file**, which sets `project_root` (the `project_id` derives from it).
 
 When the user invokes /orchestrate, they expect it to operate on the project they are currently in — *not* on dark-factory by default. The orchestrator binary now refuses to start without an explicit target (`--config` flag or `ORCH_CONFIG_PATH` env var) — there is no auto-discovery and no default. Identify the target project before any other action.
 
@@ -59,9 +59,14 @@ the legacy names win over the canonical path when both exist.
 Verify the file actually points at the target:
 
 ```bash
-grep -E '^project_root|project_id' "$TARGET_CONFIG"
+grep -E '^project_root' "$TARGET_CONFIG"
 # Expect: project_root: "/home/leo/src/<target>"
-#         project_id: "<target>"
+```
+
+The target's `project_id` is never declared in the config: it is the basename rule `factory-init` Stage 3 states (`skills/factory-init/SKILL.md`), computed by `shared.project_id.project_id_for_root`:
+
+```bash
+/home/leo/src/dark-factory/.venv/bin/python -c 'import sys; from shared.project_id import project_id_for_root; print(project_id_for_root(sys.argv[1]))' "$TARGET_PROJECT"
 ```
 
 If no config exists for the target, **stop and ask the user** — the project may need an orchestrator config created before it can be run. See `references/project-setup.md` for the schema.
@@ -75,7 +80,7 @@ Once you've identified `TARGET_PROJECT` and `TARGET_CONFIG`, every command and M
 | Launch / status command | `cd /home/leo/src/dark-factory` (binary lives there) **and** `--config "$TARGET_CONFIG"` |
 | `project_root="..."` in fused-memory MCP calls (`get_tasks`, `submit_task`, `resolve_ticket`, `set_task_status`, `add_dependency`, `update_task`, etc.) | `"$TARGET_PROJECT"` |
 | Worktree inspection paths | `"$TARGET_PROJECT"/.worktrees/<task-id>` |
-| `project_id` in `add_memory` writes | the `project_id` from `TARGET_CONFIG` (e.g. `"reify"`, `"dark_factory"`, `"autopilot_video"`) |
+| `project_id` in `add_memory` writes | the target's `project_id` from Step 2 (e.g. `"reify"`, `"dark_factory"`, `"autopilot_video"`) |
 | Manual git merge target | `"$TARGET_PROJECT"` (the target's `main` branch, not dark-factory's) |
 
 There are no exceptions — even when the target *is* dark-factory, `--config` (or `ORCH_CONFIG_PATH`) must be set. See `references/project-setup.md` for `.envrc`/direnv ergonomics.
@@ -104,7 +109,7 @@ This is the critical step. You decompose the PRD into tasks interactively, using
 
 Read the PRD file. Then explore the codebase to understand:
 - What already exists (don't create tasks for things already implemented)
-- Module boundaries and directory structure (for accurate module tagging)
+- Module boundaries and directory structure (for accurate `metadata.files` declarations)
 - Test infrastructure (what test frameworks, patterns, fixtures exist)
 - Import graphs and dependencies between modules (for accurate task dependencies)
 
@@ -162,7 +167,7 @@ ticket = submit_result["ticket"]
 
 # Phase 2: block until the curator decides
 # "combined" is a normal outcome when PRD decomposition re-covers ground already in the task tree
-resolve = resolve_ticket(ticket=ticket, project_root="$TARGET_PROJECT", timeout_seconds=<see _shared/ticket-failure-handling.md>)
+resolve = resolve_ticket(ticket=ticket, project_root="$TARGET_PROJECT")
 
 if resolve["status"] == "created":
     task_id = resolve["task_id"]           # new task
@@ -241,7 +246,7 @@ ORCH_CONFIG_PATH="$TARGET_CONFIG" uv run --project orchestrator orchestrator run
 If you omit both `--config` and `ORCH_CONFIG_PATH`, the orchestrator exits 1 with an educational error message pointing at `references/project-setup.md`. There is no silent fallback — this is the hard guard against the cross-project execution incident that lost work.
 
 **Options:**
-- `--config <path>` — **required** unless `ORCH_CONFIG_PATH` is set. Selects the target project (sets `project_root` and `fused_memory.project_id`). When both are set, `--config` wins.
+- `--config <path>` — **required** unless `ORCH_CONFIG_PATH` is set. Selects the target project (sets `project_root`, from which the `project_id` derives). When both are set, `--config` wins.
 - `--prd <path>` — path to PRD markdown file. If omitted, skips PRD parsing and runs existing pending tasks.
 - `--dry-run` — verify task tree and module tags, but don't execute workflows. Useful for confirming you're pointed at the right project before committing to a real run.
 - `--verbose` — debug-level logging.
@@ -257,12 +262,11 @@ The orchestrator will:
 2. Check usage cap status (multi-account failover if cap hit at startup)
 3. Recover crashed tasks from surviving worktrees — if a prior run crashed mid-task, it resumes from the last completed plan step rather than starting over
 4. Call `parse_prd` (no-op if tasks already exist in Taskmaster)
-5. Tag tasks with code modules via a classifier agent (if not already tagged)
-6. Execute tasks concurrently (default 24, configurable via `max_concurrent_tasks`), each following:
+5. Execute tasks concurrently (default 24, configurable via `max_concurrent_tasks`), each following:
    **PLAN** (architect) → **EXECUTE** (implementer, TDD) → **VERIFY** (pytest/ruff/pyright) → if verify fails: **DEBUG** (up to 5 cycles) → **REVIEW** (one comprehensive reviewer; a separate deep-review checkpoint runs across recently-merged modules every ~40 merges) → **MERGE** (to main, with post-merge verification)
-7. If an agent encounters a problem outside its scope, it **escalates** rather than retrying.
+6. If an agent encounters a problem outside its scope, it **escalates** rather than retrying.
    Escalations are handled in a **separate session** — do not attempt to handle them here.
-8. Print a summary report with per-task outcomes and costs
+7. Print a summary report with per-task outcomes and costs
 
 Each task gets its own git worktree and branch (`task/<id>`). Merges use `--no-ff` to preserve history.
 
@@ -330,7 +334,7 @@ Some config edits don't need a restart. `mcp__escalation__reload_config` hot-app
 
 ### Why this exists
 
-A full restart is expensive: graceful stop (SIGTERM, up to 90s before SIGKILL) cancels in-flight agent tasks and cargo verify suites, then cold start pays a warm-lane reseed, a module-tagger pass, and up to 280s waiting on fused-memory. For a pure tuning-knob change (bump a model, loosen a timeout), that cost buys nothing.
+A full restart is expensive: graceful stop (SIGTERM, up to 90s before SIGKILL) cancels in-flight agent tasks and cargo verify suites, then cold start pays a warm-lane reseed and up to 280s waiting on fused-memory. For a pure tuning-knob change (bump a model, loosen a timeout), that cost buys nothing.
 
 ### How to invoke
 
@@ -556,13 +560,13 @@ All paths below operate on the **target** project (`$TARGET_PROJECT`), not dark-
 
 ### Writing context to help future runs
 
-If the block was caused by missing architectural context, write it to memory so the orchestrator's agents can find it next time. Use the **target project's** `project_id` (read it from `$TARGET_CONFIG` under `fused_memory.project_id` — e.g. `"reify"`, `"dark_factory"`), not a hardcoded value:
+If the block was caused by missing architectural context, write it to memory so the orchestrator's agents can find it next time. Use the **target project's** `project_id` (derive it from `$TARGET_PROJECT` as in Step 2 — e.g. `"reify"`, `"dark_factory"`), not a hardcoded value:
 
 ```
 add_memory(
   content="Task 3127 was blocked on <the decision or convention that was missing>",
   category="decisions_and_rationale",  # or "preferences_and_norms" for conventions
-  project_id="<target project_id from TARGET_CONFIG>",
+  project_id="<target project_id from Step 2>",
   agent_id="claude-interactive",
   entities=[{'kind': 'task', 'id': 3127}]  # replace 3127 with the blocked task id here and in content; [] if none
 )

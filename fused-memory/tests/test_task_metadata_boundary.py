@@ -788,6 +788,9 @@ class TestCuratorGateContradictionAtWriteBoundary:
         project_root = str(tmp_path / 'legacy')
         task_id = await self._land_a_contradictory_row(make_backend, project_root)
         enforce_backend = await make_backend(enforce=True)
+        anchor = (await enforce_backend.get_task(task_id, project_root=project_root))[
+            'metadata'
+        ]['pending_since']
 
         await enforce_backend.update_task(
             task_id, project_root=project_root,
@@ -796,7 +799,7 @@ class TestCuratorGateContradictionAtWriteBoundary:
         )
 
         task = await enforce_backend.get_task(task_id, project_root=project_root)
-        assert task['metadata'] == self._VALID_DEPLOY
+        assert task['metadata'] == {**self._VALID_DEPLOY, 'pending_since': anchor}
 
 
 class TestSliceCardinalityAtWriteBoundary:

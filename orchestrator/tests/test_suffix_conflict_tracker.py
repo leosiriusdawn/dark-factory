@@ -19,6 +19,9 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import os
+import shlex
+import shutil
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal
@@ -35,17 +38,18 @@ from orchestrator.merge_lane.intake import MERGE_LANES
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence, MergeBlockCategory
 from orchestrator.merge_lane.types import MergeBounceRegistry, QueuedBranch
 from orchestrator.merge_lane.worker import (
-    MERGE_BOUNCE_CAP,
     NEEDS_REBASE_REASON_PREFIX,
     GroupMergeRequest,
     MergeOutcome,
     MergeRequest,
     SpeculativeMergeWorker,
 )
+from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.suffix_graph import (
     EMPTY_SUFFIX_CONFLICT_GRAPH,
     SuffixConflictGraph,
     SuffixConflictTracker,
+    SuffixSignature,
 )
 
 pytestmark = pytest.mark.medium
@@ -124,6 +128,8 @@ def _make_tracker(
     frozen_prefix_tip=None,
     retire_item=None,
     is_reserved=None,
+    waiting=None,
+    settings=None,
 ) -> SuffixConflictTracker:
     """Build a bare SuffixConflictTracker with trivial default callables.
 
@@ -134,9 +140,16 @@ def _make_tracker(
     ``lambda: git_ops`` — rather than a direct GitOps reference, so the
     tracker never needs a worker reference and always observes the
     caller's live GitOps object).
+
+    *waiting* defaults to every buffer in ``MERGE_LANES`` order (the arrival
+    pool order) and *settings* to a fresh ``MergePoolConfig()``.
     """
     if lane_buffers is None:
         lane_buffers = _lane_buffers
+    if waiting is None:
+        def _default_waiting(buffers=lane_buffers):
+            return [req for lane in MERGE_LANES for req in buffers()[lane]]
+        waiting = _default_waiting
     if frozen_requests is None:
         def _default_frozen_requests():
             return ()
@@ -160,6 +173,8 @@ def _make_tracker(
         frozen_prefix_tip=frozen_prefix_tip,
         retire_item=retire_item,
         is_reserved=is_reserved,
+        waiting=waiting,
+        settings=MergePoolConfig() if settings is None else settings,
     )
 
 
@@ -178,6 +193,149 @@ async def _create_branch_editing(
     _, sha, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=repo)
     await _run(['git', 'checkout', base_branch], cwd=repo)
     return sha.strip()
+
+
+# ── task 9935: the tracker reads the pool order and merge_pool ────────────────
+
+
+class _GitCalls:
+    """Counts the tracker's per-branch git probes by wrapping GitOps' public methods."""
+
+    _PROBES = ('get_changed_files', 'get_branch_changed_files', 'merge_tree_conflicts')
+
+    def __init__(self, git_ops: GitOps) -> None:
+        self.count = 0
+        for name in self._PROBES:
+            setattr(git_ops, name, self._counting(getattr(git_ops, name)))
+
+    def _counting(self, probe):
+        async def counted(*args, **kwargs):
+            self.count += 1
+            return await probe(*args, **kwargs)
+        return counted
+
+
+def _fail_three_dot_diff_of(monkeypatch: pytest.MonkeyPatch, where: Path, head: str) -> None:
+    """Put a ``git`` shim first on PATH that fails only ``diff --name-only main...<head>``."""
+    real_git = shutil.which('git')
+    assert real_git is not None
+    bin_dir = where / 'failing-git-bin'
+    bin_dir.mkdir(parents=True)
+    shim = bin_dir / 'git'
+    shim.write_text(
+        '#!/bin/sh\n'
+        'for arg in "$@"; do\n'
+        f'  if [ "$arg" = {shlex.quote(f"main...{head}")} ]; then echo "injected failure" >&2; exit 1; fi\n'
+        'done\n'
+        f'exec {shlex.quote(real_git)} "$@"\n'
+    )
+    shim.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
+
+
+@pytest.mark.asyncio
+class TestTheTrackerReadsThePool:
+
+    async def test_nodes_follow_the_waiting_port_without_frozen_requests(
+        self, git_ops, config, git_repo,
+    ):
+        req_a, req_b, req_c = (_make_req(f'task-{x}', f'node-{x}', config, git_repo) for x in 'abc')
+        buffers = _lane_buffers([req_a, req_b, req_c])
+        tracker = _make_tracker(
+            git_ops, lane_buffers=lambda: buffers,
+            waiting=lambda: [req_c, req_a, req_b], frozen_requests=lambda: (req_b,),
+        )
+
+        await tracker.recompute()
+
+        assert tracker.graph.nodes == (req_c.request_id, req_a.request_id)
+
+    async def test_the_debounce_keys_on_the_waiting_set_and_the_order(
+        self, git_ops, config, git_repo,
+    ):
+        await _create_branch_editing(git_repo, 'task/deb-a', 'shared.txt', 'a\nline2\nline3\n')
+        await _create_branch_editing(git_repo, 'task/deb-b', 'shared.txt', 'b\nline2\nline3\n')
+        req_a = _make_req('task-a', 'deb-a', config, git_repo)
+        req_b = _make_req('task-b', 'deb-b', config, git_repo)
+        buffers = _lane_buffers([req_a, req_b])
+        waiting = [req_a, req_b]
+        settings = MergePoolConfig()
+        tracker = _make_tracker(
+            git_ops, lane_buffers=lambda: buffers, waiting=lambda: list(waiting), settings=settings,
+        )
+        calls = _GitCalls(git_ops)
+        _, main_sha, _ = await _run(['git', 'rev-parse', 'main'], cwd=git_repo)
+
+        await tracker.recompute()
+        probed = calls.count
+        waiting.reverse()
+        await tracker.recompute()
+
+        assert probed > 0
+        assert calls.count == probed, 'a reorder of the same waiting ids must not re-probe'
+        assert tracker.signature == SuffixSignature(
+            frozenset({req_a.request_id, req_b.request_id}), main_sha.strip(), 'arrival',
+        )
+
+        settings.order = 'priority'
+        await tracker.recompute()
+
+        assert calls.count > probed, 'flipping merge_pool.order must re-probe'
+        assert tracker.signature is not None
+        assert (tracker.signature.main_sha, tracker.signature.order) == (main_sha.strip(), 'priority')
+
+    @staticmethod
+    async def _cut_then_main_moves(git_repo: Path, config: OrchestratorConfig) -> tuple[MergeRequest, MergeRequest]:
+        """Boundary row 14: two branches cut, then main changes F (shared.txt);
+        branch 1 changes A and branch 2 changes B."""
+        await _create_branch_editing(git_repo, 'task/row14-a', 'a.txt', 'A\n')
+        await _create_branch_editing(git_repo, 'task/row14-b', 'b.txt', 'B\n')
+        (git_repo / 'shared.txt').write_text('main moved\nline2\nline3\n')
+        await _run(['git', 'add', 'shared.txt'], cwd=git_repo)
+        await _run(['git', 'commit', '-m', 'main changes F'], cwd=git_repo)
+        return (
+            _make_req('task-a', 'row14-a', config, git_repo),
+            _make_req('task-b', 'row14-b', config, git_repo),
+        )
+
+    @pytest.mark.parametrize(('order', 'linked'), [('priority', False), ('arrival', True)])
+    async def test_the_footprint_under_priority_is_what_the_branch_changed(
+        self, git_ops, config, git_repo, order, linked,
+    ):
+        req_a, req_b = await self._cut_then_main_moves(git_repo, config)
+        buffers = _lane_buffers([req_a, req_b])
+        tracker = _make_tracker(
+            git_ops, lane_buffers=lambda: buffers, settings=MergePoolConfig(order=order),
+        )
+
+        await tracker.recompute()
+
+        pair = frozenset({req_a.request_id, req_b.request_id})
+        assert (pair in tracker.graph.footprint_edges) is linked
+
+    async def test_a_failed_three_dot_diff_is_a_probe_error(
+        self, git_ops, config, git_repo, tmp_path, monkeypatch,
+    ):
+        sha_a = await _create_branch_editing(git_repo, 'task/fail-a', 'shared.txt', 'a\nline2\nline3\n')
+        await _create_branch_editing(git_repo, 'task/fail-b', 'shared.txt', 'b\nline2\nline3\n')
+        req_a = _make_req('task-a', 'fail-a', config, git_repo)
+        req_b = _make_req('task-b', 'fail-b', config, git_repo)
+        buffers = _lane_buffers([req_a, req_b])
+        tracker = _make_tracker(
+            git_ops, lane_buffers=lambda: buffers, settings=MergePoolConfig(order='priority'),
+        )
+        _fail_three_dot_diff_of(monkeypatch, tmp_path, sha_a)
+        calls = _GitCalls(git_ops)
+
+        await tracker.recompute()
+        probed = calls.count
+
+        assert not any(req_a.request_id in edge for edge in tracker.graph.footprint_edges)
+        assert tracker.signature is None
+
+        await tracker.recompute()
+
+        assert calls.count > probed, 'an uncached signature must re-probe'
 
 
 # ── step-1: module surface ─────────────────────────────────────────────────────
@@ -314,7 +472,7 @@ class TestTrackerRecomputeWithoutWorker:
     async def test_recompute_sets_signature_and_debounces(
         self, git_ops, config, git_repo,
     ):
-        """signature == (ordered_rids, main_sha); a second call with an
+        """signature == (waiting ids, main_sha, order); a second call with an
         unchanged suffix short-circuits (same graph object returned)."""
         await _create_branch_editing(git_repo, 'task/branch-deb', 'README.md', 'debounce\n')
         req = _make_req('task-deb', 'branch-deb', config, git_repo)
@@ -323,9 +481,9 @@ class TestTrackerRecomputeWithoutWorker:
 
         await tracker.recompute()
         assert tracker.signature is not None
-        ordered_rids, main_sha = tracker.signature
-        assert ordered_rids == (req.request_id,)
-        assert isinstance(main_sha, str) and main_sha
+        assert tracker.signature.waiting == frozenset({req.request_id})
+        assert isinstance(tracker.signature.main_sha, str) and tracker.signature.main_sha
+        assert tracker.signature.order == 'arrival'
 
         first_graph = tracker.graph
         await tracker.recompute()
@@ -428,7 +586,7 @@ class TestTrackerBounceWithoutWorker:
             footprint_edges=frozenset(),
             conflicts_with_main=frozenset({req.request_id}),
         )
-        tracker.signature = ((req.request_id,), main_sha)
+        tracker.signature = SuffixSignature(frozenset({req.request_id}), main_sha, 'arrival')
 
         git_ops.rebase_onto_main = AsyncMock(return_value=True)
 
@@ -465,7 +623,7 @@ class TestTrackerBounceWithoutWorker:
             footprint_edges=frozenset(),
             conflicts_with_main=frozenset({req.request_id}),
         )
-        tracker.signature = ((req.request_id,), 'deadbeef0000')
+        tracker.signature = SuffixSignature(frozenset({req.request_id}), 'deadbeef0000', 'arrival')
 
         git_ops.rebase_onto_main = AsyncMock(return_value=False)
 
@@ -490,9 +648,10 @@ class TestTrackerBounceWithoutWorker:
         """Bounce cap already exceeded -> escalate WITHOUT calling rebase_onto_main."""
         req = _make_req('591', '591', config, git_repo)
         buffers = _lane_buffers([req])
+        settings = MergePoolConfig(bounce_cap=3)
         tracker = _make_tracker(
             git_ops, lane_buffers=lambda: buffers,
-            frozen_prefix_tip=lambda s: 'FROZENTIP',
+            frozen_prefix_tip=lambda s: 'FROZENTIP', settings=settings,
         )
         tracker.graph = SuffixConflictGraph(
             nodes=(req.request_id,),
@@ -500,12 +659,12 @@ class TestTrackerBounceWithoutWorker:
             footprint_edges=frozenset(),
             conflicts_with_main=frozenset({req.request_id}),
         )
-        tracker.signature = ((req.request_id,), 'deadbeef0000')
+        tracker.signature = SuffixSignature(frozenset({req.request_id}), 'deadbeef0000', 'arrival')
 
-        # Pre-bump the registry to MERGE_BOUNCE_CAP so the NEXT record_bounce exceeds it.
-        for _ in range(MERGE_BOUNCE_CAP):
+        # Pre-bump the registry to the cap so the NEXT record_bounce exceeds it.
+        for _ in range(settings.bounce_cap):
             tracker.bounce_registry.record_bounce('591')
-        assert tracker.bounce_registry.count('591') == MERGE_BOUNCE_CAP
+        assert tracker.bounce_registry.count('591') == settings.bounce_cap
 
         rebase_spy = AsyncMock(return_value=True)
         git_ops.rebase_onto_main = rebase_spy
@@ -545,7 +704,7 @@ class TestTrackerBounceWithoutWorker:
             footprint_edges=frozenset(),
             conflicts_with_main=frozenset({req.request_id}),
         )
-        tracker.signature = ((req.request_id,), main_sha)
+        tracker.signature = SuffixSignature(frozenset({req.request_id}), main_sha, 'arrival')
 
         git_ops.rebase_onto_main = AsyncMock(return_value=True)
         get_main_sha_spy = AsyncMock(return_value='SHOULD-NOT-BE-USED')
@@ -574,7 +733,7 @@ class TestTrackerBounceWithoutWorker:
             footprint_edges=frozenset(),
             conflicts_with_main=frozenset({grp_req.request_id}),
         )
-        tracker.signature = ((grp_req.request_id,), 'deadbeef0000')
+        tracker.signature = SuffixSignature(frozenset({grp_req.request_id}), 'deadbeef0000', 'arrival')
 
         await tracker.bounce_conflicting_suffix_items()
 
@@ -608,7 +767,9 @@ class TestTrackerBounceWithoutWorker:
             footprint_edges=frozenset(),
             conflicts_with_main=frozenset({reserved.request_id, peer.request_id}),
         )
-        tracker.signature = ((reserved.request_id, peer.request_id), 'deadbeef0000')
+        tracker.signature = SuffixSignature(
+            frozenset({reserved.request_id, peer.request_id}), 'deadbeef0000', 'arrival',
+        )
         git_ops.rebase_onto_main = AsyncMock(return_value=False)
 
         await tracker.bounce_conflicting_suffix_items()
@@ -624,7 +785,7 @@ class TestTrackerBounceWithoutWorker:
     async def test_empty_conflicts_with_main_is_a_noop(self, git_ops, config, git_repo):
         """Empty conflicts_with_main -> return immediately; signature untouched."""
         tracker = _make_tracker(git_ops, frozen_prefix_tip=lambda s: 'FROZENTIP')
-        sentinel_sig = (('rid-a',), 'abc123')
+        sentinel_sig = SuffixSignature(frozenset({'rid-a'}), 'abc123', 'arrival')
         tracker.signature = sentinel_sig
         tracker.graph = SuffixConflictGraph(
             nodes=(),
@@ -739,14 +900,15 @@ class TestBounceRecordsItsConflict:
         frozen_req = _make_req('frozen-task', 'frozen', config, git_repo)
         suffix_req = _make_req('suffix-task', 'suffix', config, git_repo)
         buffers = _lane_buffers([suffix_req])
+        settings = MergePoolConfig(bounce_cap=3)
         tracker = _make_tracker(
             git_ops, lane_buffers=lambda: buffers,
             frozen_requests=lambda: (frozen_req,),
-            frozen_prefix_tip=lambda _s: frozen_sha,
+            frozen_prefix_tip=lambda _s: frozen_sha, settings=settings,
         )
         await tracker.recompute()
         if arm == 'cap_exceeded':
-            for _ in range(MERGE_BOUNCE_CAP):
+            for _ in range(settings.bounce_cap):
                 tracker.bounce_registry.record_bounce('suffix')
         git_ops.rebase_onto_main = AsyncMock(return_value=False)
 

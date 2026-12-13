@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any
 
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.models.reconciliation import StageId, StageReport
+from fused_memory.recon_state.recon_ledger import ReconLedgerRecord
 from fused_memory.reconciliation.consolidation_adjudicator import (
     Adjudication,
     AdjudicationFailure,
@@ -121,7 +122,6 @@ from fused_memory.reconciliation.consolidation_proposal import (
 from fused_memory.reconciliation.curator_gate_resolution_sweep import (
     extract_open_gate_task_ids,
 )
-from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord
 from fused_memory.server.consolidation import (
     ProposalLimits,
     claim_problems,

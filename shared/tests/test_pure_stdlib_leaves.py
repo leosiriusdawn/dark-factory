@@ -62,6 +62,7 @@ _SRC = Path(__file__).resolve().parent.parent / 'src'
 #: See the module docstring: this list is a contract, not a snapshot.
 PURE_STDLIB_LEAVES = (
     'agent_result',
+    'agentic_turns',
     'asyncio_tasks',
     'backends',
     'branch_names',
@@ -128,6 +129,7 @@ PURE_STDLIB_LEAVES = (
     'testing_code_writer_contract',
     'testing_fake_claude',
     'testing_fake_clock',
+    'testing_held_loop_clock',
     'testing_mcp_stub',
     'testing_own_time',
     'testing_repo_wide_tests',
@@ -139,8 +141,10 @@ PURE_STDLIB_LEAVES = (
     'testing_virtual_clock',
     'timestamps',
     'transcript_archive',
+    'transcript_fields',
     'verify_admission',
     'verify_scope_tag',
+    'wait_ledger',
     'watchdog_bounds',
     'whole_tree_guard_family',
     'write_queue_statuses',

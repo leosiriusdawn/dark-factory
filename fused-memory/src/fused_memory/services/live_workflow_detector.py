@@ -198,6 +198,7 @@ Injectable ``now`` for deterministic tests.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -218,7 +219,7 @@ from shared.task_statuses import ACTIVE, TaskStatus
 
 from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
 from fused_memory.mcp_tools.scheduler_state import read_scheduler_state_strict
-from fused_memory.services.orchestrator_detector import (
+from fused_memory.utils.orchestrator_detector import (
     is_orchestrator_live_for,
     orchestrator_started_at,
 )
@@ -578,7 +579,7 @@ async def detect_live_workflow(
         orchestrator_live = (
             _orchestrator_live
             if _orchestrator_live is not None
-            else is_orchestrator_live_for(project_root)
+            else await asyncio.to_thread(is_orchestrator_live_for, project_root)
         )
 
     # Per-task corroboration gate (task 2963). Composes with — and runs after —

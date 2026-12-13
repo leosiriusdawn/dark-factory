@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _id_resolver_fakes import FakeGraphiti, FakeMem0, make_resolver
+from _injected_backends import injected_backends
 
 from fused_memory.backends.graphiti_client import NodeNotFoundError
 
@@ -29,7 +30,7 @@ def _parse_tool_result(result):
 def service(mock_config, build_memory_service):
     """MemoryService with a mocked graphiti backend (no real DB needed)."""
     svc = build_memory_service(mock_config, graphiti=MagicMock())
-    svc.graphiti.get_node_text = AsyncMock(return_value=('NodeName', 'a summary'))
+    injected_backends(svc).graphiti.get_node_text = AsyncMock(return_value=('NodeName', 'a summary'))
     return svc
 
 
@@ -40,17 +41,17 @@ class TestGetEntityByUuidService:
     async def test_hit_returns_uuid_name_summary(self, service):
         result = await service.get_entity_by_uuid('node-uuid-1', project_id='test')
         assert result == {'uuid': 'node-uuid-1', 'name': 'NodeName', 'summary': 'a summary'}
-        service.graphiti.get_node_text.assert_awaited_once_with('node-uuid-1', group_id='test')
+        injected_backends(service).graphiti.get_node_text.assert_awaited_once_with('node-uuid-1', group_id='test')
 
     @pytest.mark.asyncio
     async def test_empty_summary_is_passed_through(self, service):
-        service.graphiti.get_node_text = AsyncMock(return_value=('N', ''))
+        injected_backends(service).graphiti.get_node_text = AsyncMock(return_value=('N', ''))
         result = await service.get_entity_by_uuid('node-uuid-2', project_id='test')
         assert result['summary'] == ''
 
     @pytest.mark.asyncio
     async def test_miss_raises_node_not_found_error(self, service):
-        service.graphiti.get_node_text = AsyncMock(side_effect=NodeNotFoundError('missing'))
+        injected_backends(service).graphiti.get_node_text = AsyncMock(side_effect=NodeNotFoundError('missing'))
         with pytest.raises(NodeNotFoundError):
             await service.get_entity_by_uuid('node-uuid-missing', project_id='test')
 
@@ -62,9 +63,9 @@ class TestGetEntityByUuidService:
         must query that project's group_id, not a default/fallback one —
         otherwise this diagnostic could silently leak nodes across projects.
         """
-        service.graphiti.get_node_text = AsyncMock(return_value=('Other', 'other summary'))
+        injected_backends(service).graphiti.get_node_text = AsyncMock(return_value=('Other', 'other summary'))
         result = await service.get_entity_by_uuid('node-uuid-3', project_id='other_project')
-        service.graphiti.get_node_text.assert_awaited_once_with(
+        injected_backends(service).graphiti.get_node_text.assert_awaited_once_with(
             'node-uuid-3', group_id='other_project'
         )
         assert result == {'uuid': 'node-uuid-3', 'name': 'Other', 'summary': 'other summary'}

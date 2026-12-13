@@ -5,7 +5,7 @@ unapplied. ``AppliedWritesTaskStoreSession`` applies ``set_task_status`` and a
 merge or replace ``update_task`` to that table, so a real ``Scheduler`` sees on
 its next tick what the previous one wrote. A ``done`` write for a task named in
 ``refuse_done_for`` is answered with fused-memory's phantom-done refusal, the
-payload ``scheduler.extract_structured_rejection`` parses into a
+payload ``tool_rejection.parse_rejection`` parses into a
 ``DoneGateRejection``; the row is left unchanged.
 """
 

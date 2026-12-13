@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 import yaml
+from _manifest_stamping_envelope import sole_sidecar_report
 from reconciliation.harness_fixtures import open_harness
 from shared.filing_origin import FILED_FROM_PROJECT_KEY
 
@@ -78,7 +79,7 @@ async def real_task_stack(tmp_path):
     from fused_memory.config.schema import TaskmasterConfig
     from fused_memory.middleware.task_interceptor import TaskInterceptor
     from fused_memory.middleware.ticket_store import TicketStore
-    from fused_memory.reconciliation.event_buffer import EventBuffer
+    from fused_memory.recon_state.event_buffer import EventBuffer
 
     backend = SqliteTaskBackend(TaskmasterConfig(project_root=str(tmp_path)))
     await backend.start()
@@ -2925,6 +2926,86 @@ async def test_submit_task_non_simple_without_files_is_not_rejected_by_simple_ta
 
 
 # ---------------------------------------------------------------------------
+# delivered_checks guard (task 4700): a malformed descriptor, premise included,
+# is a synchronous ValidationError at submit_task and update_task.
+# ---------------------------------------------------------------------------
+
+
+def _premise_check(as_of: str) -> dict:
+    return {
+        'name': 'c', 'kind': 'path', 'expect': 'absent', 'paths': ['a.py'],
+        'premise': {'stated': 's', 'as_of': as_of},
+    }
+
+
+@_ENCODINGS
+@_CREATION_PATHS
+@pytest.mark.asyncio
+async def test_submit_task_malformed_delivered_check_premise_is_validation_error(
+    planning_mode, encode, real_task_stack, tmp_path,
+):
+    server, interceptor = real_task_stack
+    root = str(tmp_path)
+    metadata = {'delivered_checks': [_premise_check('last week')]}
+
+    result = await _submit_simple_shaped(server, root, planning_mode, encode(metadata))
+
+    assert result.get('error_type') == 'ValidationError', f'got {result!r}'
+    assert 'premise' in result['error']
+    assert 'ticket' not in result
+    assert 'task_id' not in result
+    assert await interceptor.get_statuses(root) == {}
+
+
+@_ENCODINGS
+@_CREATION_PATHS
+@pytest.mark.asyncio
+async def test_submit_task_well_formed_premise_is_accepted(
+    planning_mode, encode, real_task_stack, tmp_path,
+):
+    server, _ = real_task_stack
+    root = str(tmp_path)
+    metadata = {'delivered_checks': [_premise_check('2026-08-24')]}
+
+    result = await _submit_simple_shaped(server, root, planning_mode, encode(metadata))
+
+    assert 'error' not in result, f'got {result!r}'
+    if planning_mode:
+        assert result['task_id'], f'got {result!r}'
+    else:
+        assert result['ticket'].startswith('tkt_'), f'got {result!r}'
+
+
+@_ENCODINGS
+@pytest.mark.asyncio
+async def test_update_task_malformed_premise_is_validation_error_and_leaves_row_unchanged(
+    encode, real_task_stack, tmp_path,
+):
+    server, interceptor = real_task_stack
+    root = str(tmp_path)
+    filed = await _submit_simple_shaped(
+        server, root, True, {'delivered_checks': [_premise_check('2026-08-24')]},
+    )
+    task_id = filed['task_id']
+    before = (await interceptor.get_task(task_id, root))['metadata']['delivered_checks']
+
+    result = await server._tool_manager.call_tool(
+        'update_task',
+        {
+            'id': task_id,
+            'project_root': root,
+            'metadata_mode': 'merge',
+            'metadata': encode({'delivered_checks': [_premise_check('2026-8-24')]}),
+        },
+    )
+
+    assert result.get('error_type') == 'ValidationError', f'got {result!r}'
+    after = (await interceptor.get_task(task_id, root))['metadata']['delivered_checks']
+    assert after == before
+    assert after[0]['premise'] == {'stated': 's', 'as_of': '2026-08-24'}
+
+
+# ---------------------------------------------------------------------------
 # Lock-charter guard γ — commit_planning wiring tests (step-7 RED / step-8 GREEN)
 # ---------------------------------------------------------------------------
 
@@ -3150,9 +3231,14 @@ async def test_commit_planning_stamps_manifest_and_copies_delivered_checks(
     )
 
     assert result['manifest_stamping'] == {
-        'path': 'plans/foo-prd.capability-manifest.yaml',
-        'stamped': ['alpha', 'beta'],
-        'missing_labels': [],
+        'sidecars': [
+            {
+                'path': 'plans/foo-prd.capability-manifest.yaml',
+                'stamped': ['alpha', 'beta'],
+                'missing_labels': [],
+                'errors': [],
+            },
+        ],
         'errors': [],
     }
     assert 'manifest_stamping_action_required' not in result
@@ -3252,7 +3338,8 @@ async def test_commit_planning_surfaces_unlabeled_task_without_blocking_flip(
         'get_task', {'id': task_id, 'project_root': root},
     )
     assert task['status'] == 'pending'
-    assert result['manifest_stamping']['near_miss_keys'] == [
+    sidecar_report = sole_sidecar_report(result['manifest_stamping'])
+    assert sidecar_report['near_miss_keys'] == [
         {'task_id': task_id, 'key': 'prd_label', 'value': 'alpha', 'sidecar_label': 'alpha'},
     ]
     action = result['manifest_stamping_action_required']
@@ -3267,7 +3354,8 @@ async def test_commit_planning_surfaces_unlabeled_task_without_blocking_flip(
         'commit_planning', {'project_root': root, 'task_ids': task_id},
     )
 
-    assert rerun['manifest_stamping']['stamped'] == ['alpha']
+    rerun_sidecar_report = sole_sidecar_report(rerun['manifest_stamping'])
+    assert rerun_sidecar_report['stamped'] == ['alpha']
     assert 'manifest_stamping_action_required' not in rerun
     reloaded = yaml.safe_load(sidecar_path.read_text(encoding='utf-8'))
     by_label = {t['label']: t['task_id'] for t in reloaded['tasks']}
@@ -3306,7 +3394,7 @@ async def test_commit_planning_malformed_sidecar_flip_proceeds_fail_soft(
     """Boundary row 9: a malformed capability-manifest sidecar (fails the
     shared α-loader's validation — here a grep check missing `expect`)
     never strands the commit_planning status flip. The flip PROCEEDS to
-    pending, the manifest_stamping report carries a non-empty errors list,
+    pending, the sidecar's manifest_stamping report carries a non-empty errors list,
     and no metadata.delivered_checks is written."""
     plans_dir = tmp_path / 'plans'
     plans_dir.mkdir()
@@ -3354,9 +3442,10 @@ tasks:
         {'project_root': root, 'task_ids': gamma_id},
     )
 
-    assert result['manifest_stamping']['path'] == 'plans/bad-prd.capability-manifest.yaml'
-    assert result['manifest_stamping']['stamped'] == []
-    assert len(result['manifest_stamping']['errors']) == 1
+    sidecar_report = sole_sidecar_report(result['manifest_stamping'])
+    assert sidecar_report['path'] == 'plans/bad-prd.capability-manifest.yaml'
+    assert sidecar_report['stamped'] == []
+    assert len(sidecar_report['errors']) == 1
 
     gamma_task = await server._tool_manager.call_tool(
         'get_task', {'id': gamma_id, 'project_root': root},

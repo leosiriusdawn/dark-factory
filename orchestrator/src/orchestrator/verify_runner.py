@@ -63,7 +63,7 @@ from typing import (
 
 from shared.git_async import run_git
 
-from orchestrator import flake_ledger, verify
+from orchestrator import flake_ledger, verify, verify_outcome_store
 from orchestrator.config import EnvProbeConfig, ModuleConfig, VerifyCacheConfig, VerifyHostPolicy
 from orchestrator.deployed_sha import DeployedSha, resolve_code_checkout
 from orchestrator.drift_conclusion import (
@@ -78,6 +78,7 @@ from orchestrator.drift_conclusion import (
     divergence_escalation,
 )
 from orchestrator.event_store import EventType
+from orchestrator.leg_outcomes import leg_outcomes_from_wire, record_remote_leg_outcomes
 from orchestrator.leg_timings import LegCaseTimings, case_timings_from_wire, case_timings_of
 from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts, RunnerReason
 from orchestrator.narrow_gate_plan import NarrowGateDecision
@@ -110,6 +111,7 @@ from orchestrator.verify import (
     VerifyResult,
     _target_subprocess_env,
     archive_verify_logs,
+    leg_outcomes_of,
 )
 from orchestrator.verify_cache.modes import VerifyRole
 from orchestrator.verify_cache.recorder import (
@@ -133,6 +135,9 @@ from orchestrator.verify_cancel import (
     HEARTBEAT_INTERVAL_SECS,
     SSH_SERVER_ALIVE_COUNT_MAX,
     SSH_SERVER_ALIVE_INTERVAL,
+    WATCHDOG_HEARTBEAT_TIMEOUT_ENV,
+    check_watchdog_heartbeat_timeout,
+    elide_middle,
     start_stdin_heartbeat,
 )
 from orchestrator.verify_categories import (
@@ -176,6 +181,7 @@ __all__ = [
     "RunnerUnavailable",
     "RunnerUnavailableKind",
     "ConcurrentDispatchError",
+    "VerifyCancelledByDispatcher",
     "VerifyRunnerPool",
     "RunnerUnavailableSink",
     "REMOTE_TOOL_PATH_PRELUDE",
@@ -537,7 +543,7 @@ def result_from_dict(d: dict) -> VerifyResult:
     """Reconstruct a VerifyResult from a dict (as produced by result_to_dict).
 
     Generic ``VerifyResult(**d)`` for every field but the nested wire fields
-    ``flake_suppression``, ``cache_report`` and ``case_timings``, each rebuilt typed by
+    ``flake_suppression``, ``cache_report``, ``case_timings`` and ``leg_outcomes``, each rebuilt typed by
     its own ``*_from_wire``.  ``flake_suppression`` (task
     3789 ε) is a nested dataclass, so ``asdict``/JSON hands it back as a plain dict with
     ``verdict``/``call_site`` as strings and ``test_ids`` as a list — passing that
@@ -548,7 +554,7 @@ def result_from_dict(d: dict) -> VerifyResult:
     its optional nested ``global_verify_command`` — this file's established idiom for a
     newly-added optional field.
 
-    None of the three rebuilds raises: a malformed sub-payload degrades to
+    None of the four rebuilds raises: a malformed sub-payload degrades to
     ``None`` with a loud warning, because anything raising out of here becomes a
     ``RunnerUnavailable`` in
     ``orchestrator/src/orchestrator/verify_runner.py::RemoteRunner.run_merge_verify`` and
@@ -575,6 +581,9 @@ def result_from_dict(d: dict) -> VerifyResult:
         raw_timings = d.get('case_timings')
         if raw_timings is not None:
             d = {**d, 'case_timings': case_timings_from_wire(raw_timings)}
+        raw_outcomes = d.get('leg_outcomes')
+        if raw_outcomes is not None:
+            d = {**d, 'leg_outcomes': leg_outcomes_from_wire(raw_outcomes)}
     return VerifyResult(**d)
 
 
@@ -766,7 +775,11 @@ async def run_merge_verify_on_worktree(
     )
     result = with_cache_report(await runner.run_merge_verify(merge_sha, spec))
     # The reports live in merge_wt, which the CLI reaps after this returns.
-    return dataclasses.replace(result, case_timings=await asyncio.to_thread(case_timings_of, result.junit_reports))
+    return dataclasses.replace(
+        result,
+        case_timings=await asyncio.to_thread(case_timings_of, result.junit_reports),
+        leg_outcomes=await asyncio.to_thread(leg_outcomes_of, result.junit_reports, worktree=merge_wt),
+    )
 
 
 def _spec_field_overrides(spec: MergeVerifySpec, config: OrchestratorConfig) -> dict[str, Any]:
@@ -845,6 +858,29 @@ class ConcurrentDispatchError(RuntimeError):
     """
 
 
+class VerifyCancelledByDispatcher(asyncio.CancelledError):
+    """The end of a remote verify that this dispatcher's own ``cancel_verify`` signalled.
+
+    The cancel kills the remote verify, so its exit says nothing about the host
+    (task 13291). Like ConcurrentDispatchError, it is deliberately not a
+    RunnerUnavailable, so no caller benches the host or re-runs the verify on
+    another one; it propagates as the cancellation it is.
+
+    ``request_id`` names the cancelled dispatch and ``host`` the runner it ran
+    on, as the lane's ``merge_verify_cancelled`` row names it.  ``exit_code``
+    is the verify ssh's exit: None when the verify never started, 0 when it
+    answered a no-verdict summary.
+    """
+
+    def __init__(
+        self, *args: object, request_id: str, host: str, exit_code: int | None,
+    ) -> None:
+        super().__init__(*args)
+        self.request_id = request_id
+        self.host = host
+        self.exit_code = exit_code
+
+
 # ---------------------------------------------------------------------------
 # VerifyRunner protocol
 # ---------------------------------------------------------------------------
@@ -909,6 +945,8 @@ class LocalRunner:
         event_store: EventStore | None = None,
         verify_cache: CacheAccess | None = None,
         narrow_gate: NarrowGateDecision | None = None,
+        chain_task_ids: tuple[str, ...] | None = None,
+        dispatch_reason: str | None = None,
     ) -> None:
         """Initialise LocalRunner.
 
@@ -938,6 +976,10 @@ class LocalRunner:
         (``run_scoped_verification``'s parameter); None leaves it outside.
 
         *narrow_gate* is this verify's merge gate decision, handed to ``run_scoped`` (docs/narrow-merge-gate.md).
+
+        *chain_task_ids* are the merge chain's task ids, handed to ``run_scoped`` so the verify outcome store records them on the run.
+
+        *dispatch_reason* is why this verify runs locally, handed to ``run_scoped`` for the outcome store's run row.
         """
         self._merge_wt = merge_wt
         self._config = config
@@ -950,6 +992,8 @@ class LocalRunner:
         self._event_store = event_store
         self._verify_cache = verify_cache
         self._narrow_gate = narrow_gate
+        self._chain_task_ids = chain_task_ids
+        self._dispatch_reason = dispatch_reason
 
     async def health(self) -> bool:
         return True
@@ -974,7 +1018,11 @@ class LocalRunner:
         the spec via ``spec_to_json(spec)`` and ships it as the ``--spec``
         argument to ``orchestrator verify-merge`` over ssh.
         """
-        narrowing = {} if self._narrow_gate is None else {'narrow_gate': self._narrow_gate}
+        options_when_set: dict[str, Any] = {} if self._narrow_gate is None else {'narrow_gate': self._narrow_gate}
+        if self._chain_task_ids is not None:
+            options_when_set['chain_task_ids'] = self._chain_task_ids
+        if self._dispatch_reason is not None:
+            options_when_set['dispatch_reason'] = self._dispatch_reason
         scoped = await self._run_scoped(
             self._merge_wt,
             self._config,
@@ -994,7 +1042,7 @@ class LocalRunner:
             # None-safe by construction, mirroring merge-flake suppression.
             event_store=self._event_store,
             verify_cache=self._verify_cache,
-            **narrowing,
+            **options_when_set,
         )
         if not scoped.passed:
             # PRD task α: single flake-retry gate. Re-run the named failing tests
@@ -1064,6 +1112,7 @@ class LocalRunner:
                 cache_record=scoped.cache_record,
                 cache_mode=scoped.cache_mode,
                 junit_reports=scoped.junit_reports,
+                run_key=scoped.run_key,
             )
         checked_tree = getattr(gate, 'checked_tree', None)
         if isinstance(checked_tree, str):
@@ -1514,6 +1563,7 @@ def _no_verdict_record_payload(
         'duration_ms': outcome.duration_ms,
         'failing_test_ids': result.failing_test_ids,
         'skipped_test_ids': result.skipped_test_ids,
+        'run_key': result.run_key,
     }
 
 
@@ -1609,13 +1659,20 @@ class RemoteRunner:
         ssh_run: Callable[..., Awaitable[tuple[int, str, str]]] | None = None,
         heartbeat_interval: float | None = None,
         id_factory: Callable[[], str] | None = None,
+        watchdog_heartbeat_timeout_secs: float | None = None,
+        outcomes_db: Path | None = None,
     ) -> None:
         if not posixpath.isabs(gate_checkouts_path):
             raise ValueError(
                 f'RemoteRunner {name!r}: gate_checkouts_path must be absolute, '
                 f'got {gate_checkouts_path!r}'
             )
+        if watchdog_heartbeat_timeout_secs is not None:
+            check_watchdog_heartbeat_timeout(f'RemoteRunner {name!r}', watchdog_heartbeat_timeout_secs)
         self.name = _undotted(name, 'runner name')
+        self._watchdog_heartbeat_timeout_secs = watchdog_heartbeat_timeout_secs
+        # The per-test outcome store this runner's verdicts are recorded into (task 12335).
+        self._outcomes_db = outcomes_db
         self._ssh_host = ssh_host
         self._git_remote = git_remote
         self._cwd = cwd
@@ -1676,6 +1733,11 @@ class RemoteRunner:
         self._cancelled_request_id: str | None = None
         # The request whose verify ssh has started: the only one with a remote process to kill.
         self._verify_started_request_id: str | None = None
+
+    @property
+    def watchdog_heartbeat_timeout_secs(self) -> float | None:
+        """The remote watchdog window every verify on this runner sends; None sends none."""
+        return self._watchdog_heartbeat_timeout_secs
 
     async def health(self) -> bool:
         """Best-effort health probe: ``ssh <host> true``.
@@ -1892,14 +1954,16 @@ class RemoteRunner:
             'from_head': from_head, 'to_head': to_head, 'forced': forced,
         })
 
-    def _gate_command(self, args: Sequence[str]) -> str:
-        """The remote command running ``orchestrator <args>`` through this runner's gate binary.
+    def _gate_command(self, args: Sequence[str], assignments: Mapping[str, str] | None = None) -> str:
+        """The remote command running ``orchestrator <args>`` through this runner's gate binary,
+        with ``ORCH_GATE_BIN`` and then each of *assignments* set in its environment.
 
-        The explicit ``env`` word keeps ``ORCH_GATE_BIN=...`` an assignment even
-        when shlex has to quote it; the host shim keeps its PATH, its watchdog
-        timeout and its invocation log (design D3).
+        The explicit ``env`` word keeps every ``NAME=value`` an assignment even
+        when shlex has to quote it.  The host shim keeps its PATH and its
+        invocation log (design D3).
         """
-        argv = ['env', f'ORCH_GATE_BIN={self._gate_bin}', 'orchestrator', *args]
+        environment = {'ORCH_GATE_BIN': self._gate_bin, **(assignments or {})}
+        argv = ['env', *(f'{name}={value}' for name, value in environment.items()), 'orchestrator', *args]
         return ' '.join(shlex.quote(a) for a in argv)
 
     def _config_args(self) -> list[str]:
@@ -1908,10 +1972,16 @@ class RemoteRunner:
     def _verify_command(
         self, subcommand: RemoteVerifySubcommand, sha: str, request_id: str, spec_json: str,
     ) -> str:
-        """The remote command running verify *subcommand* of *sha* under *request_id* with *spec_json*."""
-        return self._gate_command([
-            subcommand, '--sha', sha, '--request-id', request_id, '--spec', spec_json, *self._config_args(),
-        ])
+        """The remote command running verify *subcommand* of *sha* under *request_id* with *spec_json*.
+
+        It also carries this runner's watchdog window when the runner sets one,
+        which wins over the host shim's ``:-`` default.
+        """
+        window = self._watchdog_heartbeat_timeout_secs
+        return self._gate_command(
+            [subcommand, '--sha', sha, '--request-id', request_id, '--spec', spec_json, *self._config_args()],
+            None if window is None else {WATCHDOG_HEARTBEAT_TIMEOUT_ENV: repr(float(window))},
+        )
 
     async def _shipped_view(
         self,
@@ -1980,6 +2050,8 @@ class RemoteRunner:
         archive_root: Path | None = None,
         event_store: Any = None,
         verify_cache: RemoteCache | None = None,
+        chain_task_ids: tuple[str, ...] | None = None,
+        dispatch_reason: str | None = None,
     ) -> VerifyResult:
         """Run the combined merge-verify bundle on the remote host.
 
@@ -2001,7 +2073,9 @@ class RemoteRunner:
         either colour, also archives its test legs' timings tables as
         ``attempt-1.remote-<name><infix>[.<segment>].timings-<utc_ts>.json``.
         Any archival error is swallowed so the VerifyResult is always returned
-        unchanged (PRD §A Invariant 5).
+        unchanged (PRD §A Invariant 5).  Given both, and an outcomes store, the
+        verdict's per-test outcomes are recorded too, with *chain_task_ids* and
+        *dispatch_reason*, under the ``run_key`` the result carries (:meth:`_dispatch`).
 
         Raises RunnerUnavailable when the host produced no usable verdict.  A
         ``no_verdict`` first archives, given both *task_id* and *archive_root*,
@@ -2029,6 +2103,9 @@ class RemoteRunner:
         outcome = await self._dispatch(
             merge_sha, 'verify-merge', spec_to_json(spec), request_id=request_id,
             archive=archive, event_store=event_store, task_id=task_id,
+            outcome_run=self._outcome_run(
+                archive, merge_sha, base_sha=None, chain_task_ids=chain_task_ids, dispatch_reason=dispatch_reason,
+            ),
         )
         result = outcome.result
         if archive is not None:
@@ -2052,6 +2129,8 @@ class RemoteRunner:
         archive_root: Path | None,
         event_store: Any = None,
         verify_cache: RemoteCache | None = None,
+        base_sha: str | None = None,
+        dispatch_reason: str | None = None,
     ) -> VerifyResult:
         """Run a task-role verify of ``spec.tip_sha`` on the remote host (PRD §5.2).
 
@@ -2065,6 +2144,9 @@ class RemoteRunner:
         record, not a log.  The result's archive_log_paths name exactly those
         log and summary workstation files and worktree_log_paths is emptied, since
         laptop paths mean nothing here.  *task_id* must equal ``spec.task_id``.
+        With *archive_root* and an outcomes store, the verdict's per-test outcomes are
+        recorded too, with *base_sha* and *dispatch_reason*, under the result's
+        ``run_key`` (:meth:`_dispatch`).
 
         Raises RunnerUnavailable when the host produced no usable verdict.  A
         ``no_verdict`` first archives, with *archive_root*, what a red would
@@ -2095,6 +2177,9 @@ class RemoteRunner:
             spec.tip_sha, 'verify-task', task_spec_to_json(spec),
             request_id=request_id, archive=archive,
             event_store=event_store, task_id=task_id,
+            outcome_run=self._outcome_run(
+                archive, spec.tip_sha, base_sha=base_sha, chain_task_ids=None, dispatch_reason=dispatch_reason,
+            ),
         )
         archived: list[Path] = []
         if archive is not None:
@@ -2248,6 +2333,7 @@ class RemoteRunner:
         archive: _RemoteArchiveTarget | None,
         event_store: Any = None,
         task_id: str | None = None,
+        outcome_run: verify_outcome_store.RunIdentity | None = None,
     ) -> _DispatchOutcome:
         """Ensure the gate, mirror the project's tags, push *sha* to ``refs/merge-verify/<request_id>``, run *subcommand* over ssh, parse the verdict.
 
@@ -2258,17 +2344,23 @@ class RemoteRunner:
         the live claim untouched.  :meth:`ensure_gate` runs on every call, so
         every verify runs the deployed sha's gate, and :meth:`_mirror_tags`
         then gives the remote the project's tag set.  After a successful push the
-        ref is deleted best-effort on every exit.  A :meth:`cancel_verify`
-        before the verify ssh starts makes it raise RunnerUnavailable
-        ('transport') instead of starting the verify.
+        ref is deleted best-effort on every exit.
+
+        A request :meth:`cancel_verify` signalled raises
+        VerifyCancelledByDispatcher on every exit that carries no usable
+        verdict: before its verify ssh starts, on a failed verify ssh, and on a
+        no-verdict summary.  A verdict that still arrives is returned.
 
         Every parsed verdict, of any colour, first archives its test legs'
         timings tables to *archive* (when given), before the callers stamp
-        their pass-summary or no-verdict record.
+        their pass-summary or no-verdict record.  It then records its per-test
+        outcomes under *outcome_run* (when given) and is returned carrying that
+        run's key and never its outcomes (:meth:`_recorded`).
 
-        Raises RunnerUnavailable, whose ``kind`` says why, whenever the host
-        produced no usable verdict — a parseable no-verdict result included,
-        whose output is first archived best-effort to *archive* (when given).
+        Otherwise raises RunnerUnavailable, whose ``kind`` says why, whenever
+        the host produced no usable verdict — a parseable no-verdict result
+        included, whose output is first archived best-effort to *archive* (when
+        given).
         """
         if self._inflight_request_id is not None:
             raise ConcurrentDispatchError(
@@ -2285,7 +2377,14 @@ class RemoteRunner:
                 outcome = await self._run_gate_verify(sha, subcommand, spec_json, request_id)
                 if archive is not None:
                     self._archive_case_timings(archive, outcome.result)
+                outcome = await self._recorded(outcome, outcome_run)
                 if verify.is_no_verdict_summary(outcome.result.summary):
+                    if self._cancelled_by_this_dispatcher(request_id):
+                        raise VerifyCancelledByDispatcher(
+                            f'{self.name!r} returned no verdict after this dispatcher '
+                            f'cancelled request {request_id!r}: {outcome.result.summary}',
+                            request_id=request_id, host=self.name, exit_code=0,
+                        )
                     raise self._no_verdict_unavailable(outcome, sha, archive)
                 return outcome
             finally:
@@ -2300,11 +2399,11 @@ class RemoteRunner:
         self, sha: str, subcommand: RemoteVerifySubcommand, spec_json: str, request_id: str,
     ) -> _DispatchOutcome:
         remote_cmd = self._verify_command(subcommand, sha, request_id, spec_json)
-        if request_id == self._cancelled_request_id:
-            raise RunnerUnavailable(
+        if self._cancelled_by_this_dispatcher(request_id):
+            raise VerifyCancelledByDispatcher(
                 f'request {request_id!r} was cancelled before its verify ssh to '
                 f'{self._ssh_host!r} started',
-                kind='transport',
+                request_id=request_id, host=self.name, exit_code=None,
             )
         self._verify_started_request_id = request_id
         ssh_t0 = time.monotonic()
@@ -2318,29 +2417,82 @@ class RemoteRunner:
             ) from exc
         duration_ms = round((time.monotonic() - ssh_t0) * 1000)
         if ssh_rc != 0:
-            raise self._verify_exit_unavailable(ssh_rc, ssh_stderr, request_id)
+            raise self._failed_verify_exit(ssh_rc, ssh_stderr, request_id)
         return _DispatchOutcome(
-            result=self._parse_wire_result(ssh_stdout),
+            # Off the event loop: a result carrying leg_outcomes runs to megabytes per leg.
+            result=await asyncio.to_thread(self._parse_wire_result, ssh_stdout),
             ssh_stderr=ssh_stderr,
             duration_ms=duration_ms,
         )
 
-    def _verify_exit_unavailable(
+    def _outcome_run(
+        self,
+        archive: _RemoteArchiveTarget | None,
+        sha: str,
+        *,
+        base_sha: str | None,
+        chain_task_ids: tuple[str, ...] | None,
+        dispatch_reason: str | None,
+    ) -> verify_outcome_store.RunIdentity | None:
+        """The run a verdict of *sha* records under; None, recording nothing, without an archive or a store.
+
+        A local verify likewise records iff it archives (verify.run_scoped_verification).
+        """
+        if archive is None or self._outcomes_db is None:
+            return None
+        try:
+            return verify_outcome_store.RunIdentity(
+                run_key=verify_outcome_store.new_run_key(),
+                stage=verify_outcome_store.Stage(archive.role),
+                runner=self.name,
+                task_id=archive.task_id,
+                attempt=archive.attempt_id,
+                sha=sha,
+                base_sha=base_sha,
+                chain_task_ids=chain_task_ids,
+                dispatch_reason=dispatch_reason,
+            )
+        except (TypeError, ValueError):  # observability may not fail a verify
+            logger.warning('RemoteRunner %r: a verdict of %s records nothing', self.name, sha, exc_info=True)
+            return None
+
+    async def _recorded(
+        self, outcome: _DispatchOutcome, run: verify_outcome_store.RunIdentity | None,
+    ) -> _DispatchOutcome:
+        """*outcome* once its per-test outcomes are recorded under *run*: carrying the run's key, never the outcomes.
+
+        The outcomes run to megabytes per leg, so no dispatcher-side consumer of
+        the result (drift_state, events, a workflow) ever holds them.
+        """
+        if run is not None and self._outcomes_db is not None:
+            await asyncio.to_thread(
+                record_remote_leg_outcomes, self._outcomes_db, run, outcome.result.leg_outcomes,
+                recorded_at=datetime.now(UTC),
+            )
+        stamped = dataclasses.replace(
+            outcome.result, run_key=None if run is None else run.run_key, leg_outcomes=None,
+        )
+        return dataclasses.replace(outcome, result=stamped)
+
+    def _cancelled_by_this_dispatcher(self, request_id: str) -> bool:
+        """Whether :meth:`cancel_verify` signalled *request_id*, so its verify dies by this dispatcher's hand."""
+        return request_id == self._cancelled_request_id
+
+    def _failed_verify_exit(
         self, rc: int, stderr: str, request_id: str,
-    ) -> RunnerUnavailable:
-        """The RunnerUnavailable for a verify ssh that exited *rc*.
+    ) -> VerifyCancelledByDispatcher | RunnerUnavailable:
+        """What a verify ssh that exited *rc* raises.
 
         A verify this dispatcher cancelled dies by its hand (the host shim
         reports the SIGKILL as 137), which says nothing about the host or its
-        gate, so it is 'transport' — benched and re-admitted on reachability,
-        never counted toward a sticky skew bench.  Any other exit is classed by
-        ``classify_remote_exit``.
+        gate, so it is VerifyCancelledByDispatcher.  Any other exit is a
+        RunnerUnavailable classed by ``classify_remote_exit``.
         """
-        if request_id == self._cancelled_request_id:
-            return RunnerUnavailable(
+        if self._cancelled_by_this_dispatcher(request_id):
+            return VerifyCancelledByDispatcher(
                 f'ssh {self._ssh_host} exited {rc} after this dispatcher cancelled '
-                f'request {request_id!r}: {stderr}',
-                kind='transport',
+                f'request {request_id!r}: {elide_middle(stderr)}',
+                request_id=request_id, host=self.name, exit_code=rc,
             )
         return RunnerUnavailable(
             f'ssh {self._ssh_host} exited {rc}: {stderr}', kind=classify_remote_exit(rc),
@@ -2589,6 +2741,9 @@ class RemoteRunner:
         verify still starting up can outlive it, and the caller must still
         cancel its local dispatch.  An OSError (host unreachable) returns a
         non-zero sentinel so the caller treats it as a cancel failure.
+
+        Either way, the cancelled dispatch then ends as :meth:`_dispatch` says
+        for a request this method signalled.
         """
         request_id = self._inflight_request_id
         if request_id is None:
@@ -2992,7 +3147,9 @@ class VerifyRunnerPool:
         ``base_relation``; both keys are always present, None when the caller
         reported no allocation decision.  A RunnerUnavailable fallback to
         local reports ``remote_quarantined``.  Vocabulary:
-        ``orchestrator/merge_verify_facts.py``.
+        ``orchestrator/merge_verify_facts.py``.  A remote runner records its
+        verdict's per-test outcomes with the facts' chain task ids and runner
+        reason, under the ``run_key`` the event then carries.
 
         Fail-safe (PRD §A Invariant 2 / D5): if the selected runner raises
         RunnerUnavailable, dispatch reports it to the pool's *on_unavailable*
@@ -3023,6 +3180,11 @@ class VerifyRunnerPool:
                     archive_root=self._archive_root,
                     event_store=self._event_store,
                     verify_cache=self._remote_cache,
+                    chain_task_ids=(
+                        dispatch_facts.members.task_ids
+                        if dispatch_facts is not None and dispatch_facts.members is not None else None
+                    ),
+                    dispatch_reason=None if dispatch_facts is None else dispatch_facts.runner_reason,
                 )
             else:
                 result = await selected.run_merge_verify(merge_sha, spec)
@@ -3386,17 +3548,15 @@ _PROBE_NOT_FOUND_RC = 127
 # reads as parity rather than as drift.
 _PROBE_TIMEOUT_RC = 124
 
-# Wall-clock ceiling on ONE probe, LOCAL side.  check_env runs inside
-# _run_drift_check's `async with git_ops.merge_verify_lease(lane_dir=wt)` block
-# and AFTER allocator.acquire_local()/acquire_remote() have taken both verify
-# host slots, and _maybe_run_drift_check fires the coroutine with
-# asyncio.create_task and applies no timeout of its own — so nothing above this
-# would ever reclaim those resources from a hung probe.  The local seam
+# Wall-clock ceiling on ONE probe, LOCAL side.  check_env runs in a background
+# task merge_lane/drift.py::DriftCheck spawns at the tick that owes a drift
+# check, holding no host slot, and applies no timeout of its own — so nothing
+# above this would ever end a hung probe.  The local seam
 # (env_probe_local_run, and capture's own _default_subprocess_run fallback) is
 # a bare create_subprocess_exec + communicate()
 # with no bound at all, and the committed probe set includes
 # `npx pyright --version`, which on a cold npm cache reaches the npm registry.
-# 30s is generous for a --version query and short against the lease.
+# 30s is generous for a --version query.
 _PROBE_TIMEOUT_SECS = 30.0
 
 # Same ceiling for a probe dispatched over ssh, deliberately SHORTER than
@@ -3927,15 +4087,12 @@ class DriftDetector:
         spec: MergeVerifySpec,
         *,
         probe: DivergenceProbe,
-        on_leg_done: Callable[[VerifyRunner], Awaitable[None]] | None = None,
     ) -> DriftCheckResult:
         """Run *merge_sha* on both runners at once, conclude, and record the outcome.
 
         *probe* re-runs a failing leg on its own host (drift_conclusion.conclude).
-        *on_leg_done* is awaited once per first leg, with that leg's runner, as
-        soon as the leg ends (pass, fail or raise), so a caller can free that
-        host while the other leg still runs.  A remote RunnerUnavailable is
-        reported before its leg's *on_leg_done*.  A leg is never cancelled
+        Each runner holds its own host for as long as its leg runs (task 11001's
+        drift legs claim and release their own slots).  A leg is never cancelled
         because its sibling failed; an unexpected leg exception is raised once
         both legs have ended.
 
@@ -3952,7 +4109,7 @@ class DriftDetector:
         if local is None or remote is None:
             return self._report(_no_result(merge_sha, NoResultReason.NO_ELIGIBLE_REMOTE))
 
-        results = await self._run_legs(local, remote, merge_sha, spec, on_leg_done)
+        results = await self._run_legs(local, remote, merge_sha, spec)
         if results is None:
             # No verdict ≠ divergence (Invariant 5): a closed/flaky host must
             # never raise a false drift alarm.
@@ -3992,7 +4149,6 @@ class DriftDetector:
         remote: VerifyRunner,
         merge_sha: str,
         spec: MergeVerifySpec,
-        on_leg_done: Callable[[VerifyRunner], Awaitable[None]] | None,
     ) -> tuple[VerifyResult, VerifyResult] | None:
         """Both legs' results, or None when either leg's runner was unavailable."""
 
@@ -4001,13 +4157,8 @@ class DriftDetector:
                 return await runner.run_merge_verify(merge_sha, spec)
             except RunnerUnavailable as exc:
                 if runner is remote:
-                    # Benched BEFORE on_leg_done frees its slot, so nothing is
-                    # dispatched onto a host that just failed.
                     self._pool.report_unavailable(runner.name, exc)
                 raise
-            finally:
-                if on_leg_done is not None:
-                    await on_leg_done(runner)
 
         local_outcome, remote_outcome = await asyncio.gather(
             _leg(local), _leg(remote), return_exceptions=True,
@@ -4623,8 +4774,9 @@ def _with_reason(lease: HostLease | None, reason: RunnerReason) -> HostLease | N
 
 @dataclass(eq=False)
 class _SlotClaim:
-    """A claimant parked in :meth:`HostAllocator.acquire_local_when_free`."""
+    """A claimant parked for *host*'s next free slot; *local_factory* builds a local lease's runner."""
 
+    host: str
     local_factory: Any
     lease: asyncio.Future[HostLease]
 
@@ -4637,7 +4789,9 @@ class HostAllocator:
     intentionally leaseless and is NEVER routed through this allocator — it
     never calls ``acquire_local``/``acquire_remote``, so its classification
     work never occupies a slot here and a host's occupancy in this allocator
-    never reflects a main-health probe running.
+    never reflects a main-health probe running.  The drift check's env probes
+    are leaseless the same way: :meth:`unleased_remote` names their remote
+    without touching its slot (task 11001).
 
     Selection policy: chosen by ``OrchestratorConfig.verify_host_policy`` and
     supplied to :meth:`acquire` per call (task 5097 / PRD task C′).
@@ -4788,7 +4942,26 @@ class HostAllocator:
         lease = _with_reason(self.acquire_local(local_factory), RunnerReason.LOCAL_ONLY_RULE)
         if lease is not None:
             return lease
-        claim = _SlotClaim(local_factory, asyncio.get_running_loop().create_future())
+        return await self._handed_over_when_free(self._local_name, local_factory)
+
+    async def acquire_remote_when_free(self, name: str) -> HostLease:
+        """Acquire remote *name*'s slot, waiting for it to be released when it is held.
+
+        The remote counterpart of :meth:`acquire_local_when_free`, for work that
+        must run on that one host (task 11001's drift leg).  A slot released,
+        re-admitted or un-quarantined is handed to the longest-waiting claimant
+        for that host before any :meth:`acquire` can take it; a quarantined
+        slot is never handed over.  Cancelling the wait withdraws the claim.
+        """
+        if name not in self._remote_runners:
+            raise ValueError(f'acquire_remote_when_free: {name!r} is not a remote host of this allocator')
+        lease = self.acquire_remote(name=name)
+        if lease is not None:
+            return lease
+        return await self._handed_over_when_free(name, None)
+
+    async def _handed_over_when_free(self, host: str, local_factory: Any) -> HostLease:
+        claim = _SlotClaim(host, local_factory, asyncio.get_running_loop().create_future())
         self._claimants.append(claim)
         try:
             return await claim.lease
@@ -4805,21 +4978,30 @@ class HostAllocator:
                 self._free(lease.name)
 
     def _offer(self, name: str) -> None:
-        """Hand slot *name*, when it is the free local slot, to the longest-waiting live claimant."""
-        while name == self._local_name and self._claimants and self._is_acquirable(name):
-            claim = self._claimants.popleft()
+        """Hand slot *name*, while acquirable, to the longest-waiting live claimant for that host."""
+        while name in self._slots and self._is_acquirable(name):
+            claim = next((waiting for waiting in self._claimants if waiting.host == name), None)
+            if claim is None:
+                return
+            self._claimants.remove(claim)
             if claim.lease.done():
                 continue
             try:
-                lease = HostLease(
-                    name=name, runner=claim.local_factory(), is_local=True, reason=RunnerReason.LOCAL_ONLY_RULE,
-                )
+                lease = self._claimed_lease(claim)
             except Exception as exc:
                 claim.lease.set_exception(exc)
                 continue
             self._slots[name] = _SLOT_BUSY
             self._handed_over[name] = lease
             claim.lease.set_result(lease)
+
+    def _claimed_lease(self, claim: _SlotClaim) -> HostLease:
+        if claim.host == self._local_name:
+            return HostLease(
+                name=claim.host, runner=claim.local_factory(), is_local=True,
+                reason=RunnerReason.LOCAL_ONLY_RULE,
+            )
+        return HostLease(name=claim.host, runner=self._remote_runners[claim.host], is_local=False)
 
     def _admits(self, lease: HostLease) -> bool:
         """False for a superseded lease on a slot since handed to a claimant.
@@ -4885,9 +5067,11 @@ class HostAllocator:
         host eligible for :meth:`acquire_remote` again — no restart required.
 
         Clearing a name that is not in the quarantine (including names that
-        were never quarantined) is a safe no-op.
+        were never quarantined) is a safe no-op.  A FREE slot it makes
+        acquirable goes to a waiting claimant first (task 11001).
         """
         self._quarantine.discard(name)
+        self._offer(name)
 
     def readmit(self, name: str, *, expect_epoch: int | None = None) -> bool:
         """Fully re-engage host *name* in the pool: un-quarantine AND un-PARK.
@@ -5080,6 +5264,20 @@ class HostAllocator:
         logger.info('HostAllocator: host %r slot un-PARKED (source=%s)', name, source)
         self._free(name)
         return True
+
+    def unleased_remote(self) -> Any | None:
+        """The first non-quarantined remote runner, leasing nothing; None when there is none.
+
+        For leaseless work against a remote's environment (the drift check's
+        env probes, task 11001), like the main-health probe in the class
+        docstring, and for naming the eligible remote a drift leg moves to
+        before claiming it by name (task 7316): slot state is neither read nor
+        changed, so a busy remote is still named and stays with its holder.
+        """
+        return next(
+            (runner for name, runner in self._remote_runners.items() if name not in self._quarantine),
+            None,
+        )
 
     def remote_runner(self, name: str) -> Any | None:
         """Return the runner object declared for remote host *name*, else None.

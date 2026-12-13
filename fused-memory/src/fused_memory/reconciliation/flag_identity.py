@@ -23,7 +23,8 @@ Invariants: every function is pure.  The readers of a flag dict's values or
 of a task-id value (the signatures, :func:`parse_flag_subject`,
 :func:`extract_flag_uuids` and :class:`FlagTypeFamily`'s methods) are total
 over whatever an LLM put there: a malformed value yields an empty subject, a
-``None`` signature or no match, never an exception.  Every other function
+``None`` signature or no match, and a batch element that is not a mapping is
+skipped, never an exception.  Every other function
 takes a ``str``, as annotated, and may raise on anything else: the
 description functions, :func:`canonical_flag_type_family`, and the
 marker-key predicates, which take the key a signature emitted.  A caller
@@ -35,8 +36,9 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from enum import StrEnum
 from functools import cached_property
 from typing import Any, Final
 
@@ -434,26 +436,42 @@ def canonical_flag_type_family(flag_type: str) -> str:
     return '_'.join(sorted({t for t in tokens if t}))
 
 
+class FamilyMatch(StrEnum):
+    """How :meth:`FlagTypeFamily.matches` reads a family's ``spellings``."""
+
+    CANONICAL = 'canonical'
+    EXACT = 'exact'
+    STEMS = 'stems'
+
+
 @dataclass(frozen=True)
 class FlagTypeFamily:
     """The ``flag_type`` spellings of one Stage-1 finding that a filter acts on.
 
     ``flag_type`` is LLM-authored with no committed schema entry, so a filter
     keyed on it goes silently inert whenever Stage 1 coins a new spelling.
-    :meth:`matches` tolerates what :func:`canonical_flag_type_family`
-    collapses, and :meth:`log_drift` makes the rest observable.
+    :meth:`log_drift` makes that observable: a ``flag_type`` whose casefolded
+    text contains any one of the ``drift_tokens`` is probably meant for this
+    family, and is logged under ``name`` when it does not match.
 
-    ``name`` labels the family in the drift log; ``spellings`` are the
-    measured ones; a ``flag_type`` whose casefolded text contains any one of
-    the ``drift_tokens`` is probably meant for this family.  A non-empty
-    ``unseen_spelling_tokens`` also admits a never-observed spelling whose
-    tokens include all of them.
+    ``match`` declares how ``spellings`` are read:
+
+    - ``CANONICAL`` (default): any spelling :func:`canonical_flag_type_family`
+      collapses onto a listed one.  A non-empty ``unseen_spelling_tokens``
+      also admits a never-observed spelling whose tokens include all of them.
+    - ``EXACT``: the listed spellings verbatim.  It protects a filter where a
+      MATCH triggers the irreversible outcome, so that outcome never widens
+      past the measured spellings.  For a fail-closed gate, where a non-match
+      bypasses the check, it weakens protection instead.
+    - ``STEMS``: ``spellings`` are casefolded stems, and a ``flag_type``
+      matches when its casefolded text contains any one of them.
     """
 
     name: str
     spellings: frozenset[str]
     drift_tokens: frozenset[str]
     unseen_spelling_tokens: frozenset[str] = frozenset()
+    match: FamilyMatch = FamilyMatch.CANONICAL
 
     def __post_init__(self) -> None:
         tokens = self.drift_tokens
@@ -466,6 +484,33 @@ class FlagTypeFamily:
                 f'FlagTypeFamily {self.name!r}: drift_tokens must be a non-empty frozenset '
                 f'of non-empty casefolded substrings, got {tokens!r}'
             )
+        if not isinstance(self.match, FamilyMatch):
+            raise ValueError(
+                f'FlagTypeFamily {self.name!r}: match must be a FamilyMatch, got {self.match!r}'
+            )
+        where = f'FlagTypeFamily {self.name!r} (match={self.match})'
+        spellings = self.spellings
+        if (
+            not isinstance(spellings, frozenset)
+            or not spellings
+            or any(not isinstance(s, str) or not s for s in spellings)
+        ):
+            raise ValueError(
+                f'{where}: spellings must be a non-empty frozenset of non-empty str, '
+                f'got {spellings!r}'
+            )
+        if self.match is not FamilyMatch.CANONICAL and self.unseen_spelling_tokens:
+            raise ValueError(
+                f'{where}: unseen_spelling_tokens admit unseen spellings, which only '
+                f'canonical mode allows, got {self.unseen_spelling_tokens!r}'
+            )
+        if self.match is FamilyMatch.STEMS:
+            uncased = sorted(s for s in spellings if s != s.casefold())
+            if uncased:
+                raise ValueError(
+                    f'{where}: stems are matched against casefolded text, so each must '
+                    f'be casefolded, got {uncased!r}'
+                )
 
     @cached_property
     def _canonical_spellings(self) -> frozenset[str]:
@@ -475,6 +520,11 @@ class FlagTypeFamily:
         """True iff *flag_type* is a spelling of this family; ``False`` for any non-``str``."""
         if not isinstance(flag_type, str) or not flag_type:
             return False
+        if self.match is FamilyMatch.EXACT:
+            return flag_type in self.spellings
+        if self.match is FamilyMatch.STEMS:
+            folded = flag_type.casefold()
+            return any(stem in folded for stem in self.spellings)
         if canonical_flag_type_family(flag_type) in self._canonical_spellings:
             return True
         tokens = {t for t in _FLAG_TYPE_TOKEN_SPLIT_RE.split(flag_type.casefold()) if t}
@@ -484,21 +534,27 @@ class FlagTypeFamily:
         folded = flag_type.casefold()
         return any(token in folded for token in self.drift_tokens)
 
-    def log_drift(self, flags: list[dict[str, Any]], *, log_event: str) -> None:
-        """Log as *log_event* each ``flag_type`` carrying a drift token that does not match."""
+    def log_drift(self, flags: Iterable[object], *, log_event: str) -> None:
+        """Log as *log_event* each ``flag_type`` carrying a drift token that does not match.
+
+        An element of *flags* that is not a mapping is skipped.
+        """
         unmatched = [
             ft
             for flag in flags
-            if isinstance(ft := flag.get('flag_type'), str)
+            if isinstance(flag, Mapping)
+            and isinstance(ft := flag.get('flag_type'), str)
             and self._probably_meant_for_family(ft)
             and not self.matches(ft)
         ]
         if unmatched:
             logger.info(
-                '%s family=%s unmatched_flag_types=%s known_types=%s '
-                '— add the spelling to that FlagTypeFamily if drift confirmed',
+                '%s family=%s match=%s unmatched_flag_types=%s spellings=%s '
+                "— if drift confirmed, add the spelling or stem where the family's "
+                'spellings are defined',
                 log_event,
                 self.name,
+                self.match,
                 unmatched,
                 sorted(self.spellings),
             )

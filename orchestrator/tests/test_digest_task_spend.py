@@ -10,7 +10,7 @@ from _task_result_rows import result_row
 from shared.task_statuses import TaskStatus
 
 import orchestrator.digest as digest
-from orchestrator.harness import TaskReport
+from orchestrator.run_reports import TaskReport
 from orchestrator.run_store import RunStore
 from orchestrator.task_spend import SpendClass, TaskSpend, classify_task_spend
 from orchestrator.workflow import WorkflowOutcome

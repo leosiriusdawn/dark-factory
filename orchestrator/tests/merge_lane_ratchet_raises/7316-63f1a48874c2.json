@@ -1,0 +1,30 @@
+{
+  "task_id": "7316",
+  "reason": "Net-additive drift-check starvation fix (task 7316). drift.py file total: new small functions for the starvation WARN, the overdue-claim watcher and the remote-leg move (_report_if_starved, _starved_waits_on, _host_line/_hosts_line, _report_when_overdue, _claimed, _unclaimable_because, _owed_remote_leg_unclaimable_because, _claimable_remote_leg, _record_move), each under the new-function ceiling; _claim_remote and _counted were held at their old measures by extraction. drift_state.py: the owed_landings and remote_moved_to fields, their invariants and wire back-compat; DriftCheckState.__post_init__ rises 1->2 for the boolean in the new invariant 'only an owed check counts owed landings' (self.owed or self.owed_landings == 0), which no extraction removes without hiding the invariant.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/drift.py",
+      "baseline": 55,
+      "current": 69
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/drift_state.py",
+      "baseline": 25,
+      "current": 29
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/drift_state.py::DriftCheckState::__post_init__",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6062,
+      "current": 6080
+    }
+  ]
+}

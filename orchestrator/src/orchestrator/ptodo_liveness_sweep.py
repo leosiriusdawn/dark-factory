@@ -73,7 +73,7 @@ def _fold_whitespace(text: str) -> str:
 
 
 def fingerprint(path: str, summary: str) -> str:
-    """A copy of reify crates/reify-audit/src/ptodo.rs::fingerprint, the rule's home."""
+    """A copy of reify crates/reify-audit/src/model.rs::Finding::fingerprint, the rule's home."""
     kind, separator, after_kind = summary.partition(':')
     if not separator:
         return f'{path} :: {summary} :: '
@@ -95,7 +95,7 @@ class Severity(StrEnum):
 
 @dataclass(frozen=True)
 class PtodoFinding:
-    """One task-DB-dependent PTodo finding; ``path`` is reify's ``task_id`` (a file, or a task id)."""
+    """One task-DB-dependent PTodo finding; ``path`` is reify's ``subject_key`` (a file, or a task id)."""
 
     path: str
     severity: Severity
@@ -126,46 +126,87 @@ def _first_json_array(stderr: str) -> list | None:
     return None
 
 
-def _is_located_in_tree(path: str, evidence: list) -> bool:
-    return any(
-        isinstance(item, dict) and isinstance(item.get('File'), dict) and item['File'].get('path') == path
-        for item in evidence
-    )
+@dataclass(frozen=True)
+class PtodoUnexamined:
+    """PTODO's run-level finding: its lanes examined nothing this run, so no finding set from it is clean."""
+
+    summary: str
 
 
-def _read_entry(entry: object) -> tuple[str, PtodoFinding] | None:
-    """One findings-array entry as (pattern, finding), or None when it lacks reify's ``model.rs::Finding`` shape."""
+class _Subject(StrEnum):
+    """reify crates/reify-audit/src/model.rs::Subject: what a finding is about."""
+
+    PATH = 'path'
+    TASK = 'task'
+    RUN = 'run'
+
+
+@dataclass(frozen=True)
+class _WireFinding:
+    """The fields of reify's ``model.rs::FindingWire`` the sweep reads."""
+
+    pattern: str
+    subject: _Subject
+    subject_key: str
+    severity: Severity
+    summary: str
+
+
+def _read_subject(subject: object, subject_key: str) -> _Subject | None:
+    """*subject* as serde writes reify's Subject, or None when it is no such form or *subject_key* is not its key."""
+    if subject == {_Subject.PATH.value: subject_key}:
+        return _Subject.PATH
+    if subject == {_Subject.TASK.value: subject_key}:
+        return _Subject.TASK
+    if subject == _Subject.RUN.value and subject_key == '':
+        return _Subject.RUN
+    return None
+
+
+def _read_entry(entry: object) -> _WireFinding | None:
+    """One findings-array entry, or None when it lacks reify's ``model.rs::FindingWire`` shape."""
     if not isinstance(entry, dict):
         return None
-    pattern, path, severity, summary = (entry.get(key) for key in ('pattern', 'task_id', 'severity', 'summary'))
-    evidence = entry.get('evidence', [])
+    pattern, subject_key, severity, summary = (
+        entry.get(key) for key in ('pattern', 'subject_key', 'severity', 'summary')
+    )
     if not (
-        isinstance(pattern, str) and isinstance(path, str) and isinstance(summary, str)
-        and isinstance(severity, str) and severity in Severity and isinstance(evidence, list)
+        isinstance(pattern, str) and isinstance(subject_key, str) and isinstance(summary, str)
+        and isinstance(severity, str) and severity in Severity
     ):
         return None
-    return pattern, PtodoFinding(
-        path=path, severity=Severity(severity), summary=summary,
-        located_in_tree=_is_located_in_tree(path, evidence),
+    subject = _read_subject(entry.get('subject'), subject_key)
+    if subject is None:
+        return None
+    return _WireFinding(
+        pattern=pattern, subject=subject, subject_key=subject_key, severity=Severity(severity), summary=summary,
     )
 
 
-def _db_dependent(entries: list) -> tuple[PtodoFinding, ...] | None:
-    """The array's DB-dependent PTodo findings, or None when any entry is unreadable."""
+def _ptodo_findings(entries: list) -> tuple[PtodoFinding, ...] | PtodoUnexamined | None:
+    """The array's DB-dependent PTodo findings; PTODO's run-level finding when it has one; None when any is unreadable."""
     read = [_read_entry(entry) for entry in entries]
-    readable = [pair for pair in read if pair is not None]
+    readable = [entry for entry in read if entry is not None]
     if len(readable) < len(read):
         return None
-    return tuple(
-        finding for pattern, finding in readable
-        if pattern == _PTODO_PATTERN and finding.kind not in STRUCTURAL_KINDS
+    ptodo = [entry for entry in readable if entry.pattern == _PTODO_PATTERN]
+    run_level = next((entry for entry in ptodo if entry.subject is _Subject.RUN), None)
+    if run_level is not None:
+        return PtodoUnexamined(summary=run_level.summary)
+    findings = (
+        PtodoFinding(
+            path=entry.subject_key, severity=entry.severity, summary=entry.summary,
+            located_in_tree=entry.subject is _Subject.PATH,
+        )
+        for entry in ptodo
     )
+    return tuple(finding for finding in findings if finding.kind not in STRUCTURAL_KINDS)
 
 
-def parse_audit_findings(stderr: str) -> tuple[PtodoFinding, ...] | None:
-    """The DB-dependent PTodo findings on reify-audit's stderr, or None when it carries no readable findings array."""
+def parse_audit_findings(stderr: str) -> tuple[PtodoFinding, ...] | PtodoUnexamined | None:
+    """What reify-audit's stderr says of the PTODO task-DB lanes; None when it carries no readable findings array."""
     entries = _first_json_array(stderr)
-    return None if entries is None else _db_dependent(entries)
+    return None if entries is None else _ptodo_findings(entries)
 
 
 class HealingTaskStore(Protocol):
@@ -320,13 +361,14 @@ def _classify(exited: _Exited, command: str, timeout_secs: float) -> AuditOutcom
         return AuditFailed(
             command=command, exit_code=exited.exit_code, reason=f'exit {exited.exit_code}', stderr=exited.stderr,
         )
-    findings = _db_dependent(entries)
-    if findings is None:
-        return AuditFailed(
-            command=command, exit_code=exited.exit_code,
-            reason=f'exit {exited.exit_code} with an unreadable findings array', stderr=exited.stderr,
-        )
-    return Completed(exit_code=exited.exit_code, total_findings=len(entries), findings=findings)
+    match _ptodo_findings(entries):
+        case None:
+            reason = f'exit {exited.exit_code} with an unreadable findings array'
+        case PtodoUnexamined():
+            reason = f'exit {exited.exit_code}: PTODO examined nothing this run'
+        case findings:
+            return Completed(exit_code=exited.exit_code, total_findings=len(entries), findings=findings)
+    return AuditFailed(command=command, exit_code=exited.exit_code, reason=reason, stderr=exited.stderr)
 
 
 async def _audit(project_root: Path, *, audit_timeout_secs: float, build_timeout_secs: float) -> AuditOutcome:
@@ -493,7 +535,8 @@ def _failure_detail(failure: VacuousOutcome, project_root: Path) -> str:
 
 _VACUOUS_ACTION = (
     "See OPERATIONS.md 'The PTODO liveness sweep (reify)'. Exit 255: the quoted stderr names the task DB path "
-    'reify-audit could not use. Any other exit, or an unreadable findings array: read the quoted stderr. '
+    'reify-audit could not use. Any other exit, an unreadable findings array, or PTODO examining nothing: '
+    'read the quoted stderr. '
     'A build failure: fix the reify-audit release build on main. The next completed run resolves this record by itself.'
 )
 

@@ -1,0 +1,18 @@
+{
+  "task_id": "4589",
+  "reason": "Net-additive tests for the new merge-phase strand edge: test_workflow.py's merge-entry stamp test reuses the existing test_run_merge_phase_stamps_note_on_entry stub recipe (wf._recover_before_merge, _enter_phase, _check_escalations, _maybe_defer_as_train_member, _submit_to_merge_queue are the seams that recipe stubs), and test_harness_merge_phase_strand_wiring.py reaches the harness's slot registries, escalation queue, shared merge registry and stranded-reconcile pass each through one named helper.",
+  "measures": [
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_workflow.py",
+      "baseline": 142,
+      "current": 148
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6071,
+      "current": 6082
+    }
+  ]
+}

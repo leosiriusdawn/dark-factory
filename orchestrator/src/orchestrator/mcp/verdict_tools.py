@@ -1,7 +1,7 @@
 """Verdict-tools MCP server -- stdio tool server for verdict-artifact writes.
 
 Spawned per-agent invocation by the orchestrator (mirrors plan_tools.py).
-A role-specific agent (reviewer/judge/triage/merger) submits its structured
+A role-specific agent (reviewer/judge/merger) submits its structured
 verdict via the single tool registered for its ``--verdict-role``. The tool
 writes a schema-versioned envelope to ``verdicts/<role>.json`` under the
 task's ``TaskArtifacts`` root — the role-derived filename is authoritative
@@ -40,11 +40,18 @@ from shared.mcp_markup_middleware import (
     HostAttribution,
     MarkupGuardMiddleware,
     RepairPolicy,
+    ResiduePreservation,
 )
 from shared.mcp_missing_arguments import MissingArgumentMiddleware
 
-from orchestrator.artifacts import TaskArtifacts, _validate_verdict_role
+from orchestrator.artifacts import MARKUP_OUTBOX, TaskArtifacts, _validate_verdict_role
 from orchestrator.mcp import markup_journal, markup_sink
+from orchestrator.mcp.markup_outbox import (
+    MarkupOutbox,
+    OutboxDelivery,
+    deliver_outbox,
+    outbox_escalation_sink,
+)
 from orchestrator.review_issue_contract import (
     REQUIRED_ISSUE_FIELDS,
     REVIEW_ISSUE_OFF_CONTRACT_FACT,
@@ -87,7 +94,7 @@ def _envelope(role: str, session_id: str, payload: dict) -> dict:
 # reviewer==role identity check, the verdict enum, the note_dispositions
 # and defect_rulings shapes below, and each issue's severity, kind and other fields checked
 # against the contract in orchestrator/review_issue_contract.py) — the
-# other three payloads (completion/triage/merge) have no enum-like fields
+# other two payloads (completion/merge) have no enum-like fields
 # today, so they write whatever they receive. Booleans and lists are still
 # type-checked at the pydantic MCP tool boundary in create_server(). Add
 # parallel validation here if any of those payloads gain a constrained
@@ -100,7 +107,7 @@ def _write_and_ack(
 ) -> dict[str, Any]:
     """Envelope *payload*, write it to ``verdicts/<role>.json``, and return
     the ``{'status': 'ok', 'role': role}`` acknowledgement shared by all
-    four ``_submit_*`` functions below.
+    three ``_submit_*`` functions below.
     """
     artifacts.write_verdict(role, _envelope(role, session_id, payload))
     return {'status': 'ok', 'role': role}
@@ -221,22 +228,6 @@ def _submit_completion_verdict(
     return _write_and_ack(artifacts, role, session_id, payload)
 
 
-def _submit_triage(
-    artifacts: TaskArtifacts,
-    role: str,
-    session_id: str,
-    accepted: list[dict],
-    skipped: list[dict],
-    proposed_task_groups: list[dict],
-) -> dict[str, Any]:
-    payload = {
-        'accepted': accepted,
-        'skipped': skipped,
-        'proposed_task_groups': proposed_task_groups,
-    }
-    return _write_and_ack(artifacts, role, session_id, payload)
-
-
 def _submit_merge_disposition(
     artifacts: TaskArtifacts,
     role: str,
@@ -259,7 +250,7 @@ def _submit_merge_disposition(
 # treated as a reviewer-panel member's name (defined in roles.py, task β) —
 # verdict_tools stays decoupled from that list and falls back to
 # submit_review_verdict for it.
-_SINGLETON_ROLE_TOOLS = frozenset({'judge', 'triage', 'merger'})
+_SINGLETON_ROLE_TOOLS = frozenset({'judge', 'merger'})
 
 
 _MARKUP_OUTCOMES_AS_JQ = ', '.join(f'"{outcome}"' for outcome in MARKUP_OUTCOMES)
@@ -369,6 +360,46 @@ def _markup_fact_journal(
     )
 
 
+def _markup_outbox(artifacts: TaskArtifacts) -> MarkupOutbox:
+    """verdict-tools' outbox under the task root, filed under this server's spec."""
+    return MarkupOutbox(
+        root=artifacts.artifact_path(MARKUP_OUTBOX), spec=MARKUP_SINK_SPEC,
+    )
+
+
+def _markup_outbox_sink(
+    artifacts: TaskArtifacts,
+    loss_sink: Callable[[dict[str, Any]], Awaitable[object]],
+) -> Callable[[dict[str, Any]], Awaitable[ResiduePreservation]]:
+    """Build verdict-tools' emitter for a launch that cannot write the queue: it spools."""
+    return outbox_escalation_sink(
+        _markup_outbox(artifacts),
+        worktree=artifacts.worktree,
+        subject_task_id=lambda: _markup_subject_task_id(artifacts),
+        loss_sink=loss_sink,
+    )
+
+
+def deliver_markup_outbox(
+    artifacts: TaskArtifacts,
+    *,
+    resolve_project_root: Callable[[Path], Path | None] = (
+        markup_sink.resolve_project_root
+    ),
+) -> OutboxDelivery:
+    """File what a sandboxed verdict-tools spooled for *artifacts* into the queue.
+
+    Resolved through the same seams the direct sink files through, so a relayed
+    record is the record the direct path would have filed.
+    """
+    return deliver_outbox(
+        _markup_outbox(artifacts),
+        worktree=artifacts.worktree,
+        resolve_root=resolve_project_root,
+        open_channel=markup_sink.open_escalation_channel,
+    )
+
+
 def create_server(
     artifacts: TaskArtifacts,
     role: str,
@@ -377,6 +408,7 @@ def create_server(
     resolve_project_root: Callable[[Path], Path | None] = (
         markup_sink.resolve_project_root
     ),
+    markup_outbox: bool = False,
 ) -> FastMCP:
     """Create the verdict-tools MCP server with EXACTLY ONE tool registered,
     selected by *role*.
@@ -384,13 +416,17 @@ def create_server(
     *resolve_project_root* maps the worktree to the checkout whose escalation
     queue and markup journal both channels file into; it runs lazily, on the
     first markup event, never at construction.
+
+    *markup_outbox* spools the guard's escalation records under the task root
+    instead of filing them, for a sandboxed launch that cannot write the queue
+    (task 3262). The fact journal stays direct either way.
     """
     mcp = FastMCP('verdict-tools')
 
     # --- Leaked tool-call envelope markup (task 3690, PRD section 4 C2) ---
     #
     # Registered HERE, BEFORE the `if role == ...` chain below, so ONE
-    # registration covers all four branches and a fifth branch added later
+    # registration covers all three branches and a fourth branch added later
     # cannot be born unguarded. A per-branch registration would be exactly the
     # silent gap this task exists to close.
     #
@@ -496,12 +532,15 @@ def create_server(
         policy=RepairPolicy.FORWARD_REPAIR,
         exempt_tools=frozenset(),
         fact_sink=fact_journal,
-        escalation_sink=markup_sink.make_escalation_sink(
-            worktree=artifacts.worktree,
-            spec=MARKUP_SINK_SPEC,
-            subject_task_id=lambda: _markup_subject_task_id(artifacts),
-            loss_sink=fact_journal,
-            resolve_root=resolve_project_root,
+        escalation_sink=(
+            _markup_outbox_sink(artifacts, fact_journal) if markup_outbox
+            else markup_sink.make_escalation_sink(
+                worktree=artifacts.worktree,
+                spec=MARKUP_SINK_SPEC,
+                subject_task_id=lambda: _markup_subject_task_id(artifacts),
+                loss_sink=fact_journal,
+                resolve_root=resolve_project_root,
+            )
         ),
         host_attribution=lambda: HostAttribution(agent_role=role),
     ))
@@ -527,25 +566,6 @@ def create_server(
             return _submit_completion_verdict(
                 artifacts, role, session_id,
                 complete, reasoning, uncovered_plan_steps, substantive_work,
-            )
-    elif role == 'triage':
-        @mcp.tool()
-        @accepts_markup_override
-        def submit_triage(
-            accepted: list[dict],
-            skipped: list[dict],
-            proposed_task_groups: list[dict],
-        ) -> dict[str, Any]:
-            """Submit the triage verdict for this task.
-
-            Args:
-                accepted: Suggestions accepted for follow-up tasks.
-                skipped: Suggestions skipped, with reasons.
-                proposed_task_groups: Proposed grouping of accepted suggestions.
-            """
-            return _submit_triage(
-                artifacts, role, session_id,
-                accepted, skipped, proposed_task_groups,
             )
     elif role == 'merger':
         @mcp.tool()
@@ -642,6 +662,17 @@ def _artifacts_from_args(
     startup with a clear message, instead of surfacing as an opaque
     ValueError on every subsequent tool call.
     """
+    return _launch_from_namespace(_cli_parser().parse_args(argv))
+
+
+def server_from_argv(argv: list[str] | None = None) -> FastMCP:
+    """The server a stdio launch with *argv* serves, over its artifacts."""
+    args = _cli_parser().parse_args(argv)
+    artifacts, role, session_id = _launch_from_namespace(args)
+    return create_server(artifacts, role, session_id, markup_outbox=args.markup_outbox)
+
+
+def _cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description='Verdict-tools MCP server (stdio)')
     parser.add_argument(
         '--worktree', type=Path, required=True,
@@ -664,7 +695,7 @@ def _artifacts_from_args(
     )
     parser.add_argument(
         '--verdict-role', type=str, required=True,
-        help='The role submitting a verdict (judge/triage/merger, or a '
+        help='The role submitting a verdict (judge/merger, or a '
              'reviewer-panel name) — selects the one registered tool and '
              'the authoritative verdicts/<role>.json filename.',
     )
@@ -672,8 +703,19 @@ def _artifacts_from_args(
         '--session-id', type=str, default='',
         help='Optional session id recorded in the verdict envelope.',
     )
-    args = parser.parse_args(argv)
+    parser.add_argument(
+        '--markup-outbox', action='store_true',
+        help=(
+            "Spool the markup guard's escalation records under the task root "
+            'instead of filing them. The orchestrator passes it for sandboxed '
+            "invocations, whose server cannot write the main checkout's "
+            'escalation queue, and delivers the outbox afterwards.'
+        ),
+    )
+    return parser
 
+
+def _launch_from_namespace(args: argparse.Namespace) -> tuple[TaskArtifacts, str, str]:
     try:
         _validate_verdict_role(args.verdict_role)
     except ValueError as exc:
@@ -694,8 +736,7 @@ def _artifacts_from_args(
 
 def main() -> None:
     """Parse CLI args and run the stdio MCP server."""
-    artifacts, role, session_id = _artifacts_from_args()
-    server = create_server(artifacts, role, session_id)
+    server = server_from_argv()
     # show_banner=False suppresses FastMCP's decorative startup banner and its
     # synchronous PyPI update-check (check_for_newer_version -> httpx.get). That
     # check runs on the stdio startup path BEFORE the MCP initialize handshake;

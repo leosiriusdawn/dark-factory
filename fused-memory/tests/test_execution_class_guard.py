@@ -13,7 +13,7 @@ import pytest
 from _census_helpers import census_lines
 
 from fused_memory.middleware.execution_class_guard import execution_class_error
-from fused_memory.reconciliation.recon_self_model import EXECUTION_CLASSES
+from fused_memory.recon_state.recon_self_model import EXECUTION_CLASSES
 
 # ---------------------------------------------------------------------------
 # Step-1: invariant matrix tests

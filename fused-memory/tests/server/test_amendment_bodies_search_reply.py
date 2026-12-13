@@ -27,7 +27,7 @@ from fused_memory.server.grouped_read import (
     DEFAULT_AMENDMENT_TEXT_CHARS,
 )
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import SearchResults
+from fused_memory.services.memory_reads import SearchResults
 
 pytestmark = [pytest.mark.whole_tree_guard]
 

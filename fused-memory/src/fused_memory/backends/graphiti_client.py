@@ -16,7 +16,6 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, TypedDict, TypeVar
-from urllib.parse import urlparse
 
 import httpx
 from falkordb.asyncio import FalkorDB
@@ -37,6 +36,7 @@ from graphiti_core.llm_client.config import LLMConfig as GraphitiLLMConfig
 from graphiti_core.nodes import EpisodeType, EpisodicNode
 from openai import AsyncOpenAI
 
+from fused_memory.backends.edge_detail import EdgeDetail, read_edge_detail
 from fused_memory.backends.episode_toolcall_leak_scan import (
     EpisodeToolcallLeakScan,
     read_episode_toolcall_leaks,
@@ -118,15 +118,29 @@ from fused_memory.backends.paged_read import (
     census_count as _census_count,  # noqa: F401 - re-export; home is paged_read  # debt: task 9363
 )
 from fused_memory.backends.recent_episodes import read_recent_group_episodes
-from fused_memory.backends.relates_to_schema import ACTIVE_EDGE_PREDICATE, active_edge_filter
+from fused_memory.backends.relates_to_schema import (
+    ACTIVE_EDGE_PREDICATE,
+    active_edge_filter,
+    relocation_set_clause,
+    reminted_uuid_overrides,
+)
 from fused_memory.backends.sdk_client_lifecycle import close_wrapped_sdk_clients
 from fused_memory.backends.sdk_request_timeout import bounded_openai_embedder
 from fused_memory.backends.timeout_budget import await_within
 from fused_memory.config.env_precedence import warn_if_ambient_base_url_is_overridden
+from fused_memory.config.falkordb_endpoints import FalkorEndpoint
 from fused_memory.config.schema import (
     ExtractionRouteConfig,
+    FalkorDBProviderConfig,
     FusedMemoryConfig,
     OpenAIProviderConfig,
+)
+from fused_memory.embedder.width import ContainerFamily, require_vector_width
+from fused_memory.embedder.width_guard import Access, EmbedderWidthGuard
+from fused_memory.embedder.width_probes import (
+    PROBE_SERVER_TIMEOUT_MS,
+    WidthProbeResult,
+    probe_graph_width,
 )
 from fused_memory.models.enums import MemoryCategory
 from fused_memory.models.scope import configured_known_projects_map
@@ -1192,6 +1206,31 @@ class _MultiTenantFalkorDriver(FalkorDriver):
         return cloned
 
 
+def _driver_connected_to(falkordb: FalkorDBProviderConfig) -> _MultiTenantFalkorDriver:
+    """A driver on the server *falkordb*'s URI addresses, with its password (empty means none) and socket timeout."""
+    endpoint = FalkorEndpoint.from_uri(falkordb.uri)
+    return _MultiTenantFalkorDriver(
+        host=endpoint.host,
+        port=endpoint.port,
+        password=falkordb.password or None,
+        socket_timeout=falkordb.socket_timeout_seconds,
+    )
+
+
+@contextlib.asynccontextmanager
+async def open_falkor_graph_access(
+    falkordb: FalkorDBProviderConfig, *, read_budget_s: float, write_budget_s: float,
+) -> AsyncIterator[GraphAccess]:
+    """Budgeted graph access over one FalkorDB connection whose driver provisions no index, for tools that need no GraphitiBackend; the connection is closed on exit."""
+    driver = _driver_connected_to(falkordb)
+    try:
+        yield FalkorGraphAccess(
+            driver, read_budget_s=read_budget_s, write_budget_s=write_budget_s,
+        )
+    finally:
+        await driver.client.aclose()
+
+
 # The one copy of the ``uuid=`` contract that ``GraphitiBackend.add_episode``
 # carries to its caller — interpolated into BOTH failure messages that seam
 # emits (the content-discard warning and the translated not-found), and pointed
@@ -1347,8 +1386,10 @@ class GraphitiBackend:
         config: FusedMemoryConfig,
         *,
         registered_graph_ids: Iterable[str] | None = None,
+        width_guard: EmbedderWidthGuard | None = None,
     ):
         self.config = config
+        self._width_guard = EmbedderWidthGuard.for_config(config) if width_guard is None else width_guard
         self._registered_graph_ids: frozenset[str] = (
             _derive_registered_graph_ids(config)
             if registered_graph_ids is None
@@ -1359,6 +1400,7 @@ class GraphitiBackend:
         self._graph_access: GraphAccess | None = None
         self._read_timeout: float = config.queue.backend_read_timeout_seconds
         self._write_timeout: float = config.queue.backend_write_timeout_seconds
+        self._episode_timeout: float = config.queue.write_timeout_max_seconds
         # First-write provisioning runs INSIDE the triggering write's own budget
         # (the durable queue's whole-write wait_for), so it gets the read budget:
         # spending the write budget there would let a hung index read time out
@@ -1389,6 +1431,7 @@ class GraphitiBackend:
         embedder: EmbedderClient | None = None,
         cross_encoder: CrossEncoderClient | None = None,
         graph_access: GraphAccess | None = None,
+        width_guard: EmbedderWidthGuard | None = None,
     ) -> 'GraphitiBackend':
         """A backend over *driver* and the given sub-clients, wired without ``initialize()``.
 
@@ -1400,7 +1443,7 @@ class GraphitiBackend:
         An injected *graph_access* serves every raw Cypher call until ``close()``;
         graphiti_core calls still run over *driver*.
         """
-        backend = cls(config, registered_graph_ids=registered_graph_ids)
+        backend = cls(config, registered_graph_ids=registered_graph_ids, width_guard=width_guard)
         backend._attach(
             driver,
             llm_client=llm_client,
@@ -1460,10 +1503,26 @@ class GraphitiBackend:
             awaitable, store=STORE, op=op, budget_s=self._read_timeout,
         )
 
+    async def _require_width(self, group_id: str, access: Access) -> None:
+        """Pass the embedder width guard (``embedder/width_guard.py``) for *group_id*, probing over this backend's graph access."""
+        async def probe() -> WidthProbeResult:
+            return await probe_graph_width(
+                self.graph_access, group_id,
+                width=self._width_guard.configured_width, server_timeout_ms=PROBE_SERVER_TIMEOUT_MS,
+            )
+
+        await self._width_guard.require(ContainerFamily.GRAPH, group_id, access, probe)
+
     async def _timed_write(self, awaitable: Awaitable[_T], op: str) -> _T:
         """``await_within`` under this backend's WRITE budget."""
         return await await_within(
             awaitable, store=STORE, op=op, budget_s=self._write_timeout,
+        )
+
+    async def _timed_episode_write(self, awaitable: Awaitable[_T], op: str) -> _T:
+        """``await_within`` under the longest a queued attempt may run."""
+        return await await_within(
+            awaitable, store=STORE, op=op, budget_s=self._episode_timeout,
         )
 
     # --- Per-request driver routing ---
@@ -1762,16 +1821,7 @@ class GraphitiBackend:
                 'derived from group_id at request time',
                 falkor_cfg.database,
             )
-        parsed = urlparse(falkor_cfg.uri)
-        host = parsed.hostname or 'localhost'
-        port = parsed.port or 6379
-
-        driver = _MultiTenantFalkorDriver(
-            host=host,
-            port=port,
-            password=falkor_cfg.password,
-            socket_timeout=falkor_cfg.socket_timeout_seconds,
-        )
+        driver = _driver_connected_to(falkor_cfg)
 
         # --- Cross-encoder (reranker) ---
         # Shared across the base client and every per-group client (see
@@ -1833,7 +1883,8 @@ class GraphitiBackend:
             except Exception:
                 logger.warning('Startup identity-integrity scan failed', exc_info=True)
 
-        logger.info(f'GraphitiBackend initialized (FalkorDB {host}:{port})')
+        endpoint = FalkorEndpoint.from_uri(falkor_cfg.uri)
+        logger.info(f'GraphitiBackend initialized (FalkorDB {endpoint.host}:{endpoint.port})')
 
     def _require_client(self) -> Graphiti:
         if self.client is None:
@@ -1861,6 +1912,10 @@ class GraphitiBackend:
         ``extraction_category`` selects the extraction route of the backend's
         LLM client (llm_clients.py::CategoryRoutedLLMClient).
 
+        The whole LLM pipeline runs under ``queue.write_timeout_max_seconds``,
+        the longest a queued attempt may run, so the queue's escalated attempt
+        budget is never undercut by a shorter inner one.
+
         ``unverified_claim`` (task 3142) prefixes ``source_description`` with
         ``'[unverified_claim] '``, exactly as ``temporal_context`` prefixes it
         with ``'[temporal:X] '``. It is applied OUTERMOST so the caveat is the
@@ -1883,6 +1938,7 @@ class GraphitiBackend:
                 does not resolve. Chained from graphiti_core's own, whose
                 message names only the caller's own input.
         """
+        await self._require_width(group_id, Access.WRITE)
         await self._ensure_indices(group_id)
         client = self._client_for(group_id)
         ref_time = reference_time or datetime.now(UTC)
@@ -1898,7 +1954,7 @@ class GraphitiBackend:
             source_description = f'[unverified_claim] {source_description}'
         try:
             with extraction_category_scope(extraction_category):
-                return await self._timed_write(
+                return await self._timed_episode_write(
                     client.add_episode(
                         name=name,
                         episode_body=content,
@@ -1935,6 +1991,8 @@ class GraphitiBackend:
         """Search for active entity edges (facts) only, so a retired edge never takes a leg or fused slot."""
         client = self._require_client()
         gids = group_ids or []
+        for gid in gids:
+            await self._require_width(gid, Access.SEARCH)
         driver = self._driver_for(gids[0]) if gids else None
         return await self._timed_read(
             client.search(
@@ -1960,6 +2018,8 @@ class GraphitiBackend:
         from graphiti_core.search.search_config_recipes import NODE_HYBRID_SEARCH_RRF
 
         gids = group_ids or []
+        for gid in gids:
+            await self._require_width(gid, Access.SEARCH)
         driver = self._driver_for(gids[0]) if gids else None
         results = await self._timed_read(
             client.search_(
@@ -2176,7 +2236,8 @@ class GraphitiBackend:
         be provided; each dimension has its own write:
 
         - ``fact`` replaces the fact text through graphiti's full-map
-          ``edge.save`` with a regenerated embedding.
+          ``edge.save`` with a regenerated embedding; the fact write is
+          width-gated like every Graphiti vector write.
         - ``invalid_at`` / ``clear_invalid_at`` is one targeted
           ``SET e.invalid_at`` write that touches no other property;
           ``clear_invalid_at`` wins when both are given.
@@ -2198,6 +2259,7 @@ class GraphitiBackend:
         driver = self._driver_for(group_id)
         edge = await EntityEdge.get_by_uuid(driver, edge_uuid)
         if fact is not None:
+            await self._require_width(group_id, Access.WRITE)
             edge.fact = fact
             await edge.generate_embedding(self._require_client().embedder)
             await self._timed_write(edge.save(driver), 'update_edge.save')
@@ -2259,16 +2321,13 @@ class GraphitiBackend:
         stored endpoint uuids (so mutating one and saving would create a SECOND
         edge sharing the uuid rather than move the first).
 
-        Losslessly PRESERVED (copied by direct ``old.<prop>`` reference, which
-        also preserves the vecf32 ``fact_embedding`` type): the edge ``uuid``,
-        ``name``, ``fact``, ``fact_embedding``, ``valid_at``, ``invalid_at``,
-        ``expired_at``, ``created_at``, ``group_id``, ``episodes``, and
-        ``superseded_edge_uuid`` (a merge-lineage stamp, carried unchanged and
-        never minted here). The UNCHANGED endpoint is pinned from the matched
-        TOPOLOGY node (never the unreliable ``old.<end>_node_uuid`` property,
-        which ``redirect_node_edges`` can leave absent).
-        ``new.reassigned_from_node_uuid`` records the endpoint this move left and
-        is overwritten on each move, as ``redirect_node_edges`` does.
+        Losslessly PRESERVED: every stored property is carried by the schema's
+        relocation rule (``relates_to_schema.py::relocation_set_clause``), the
+        endpoint ids are re-asserted from the new edge's own endpoints, and the
+        edge ``uuid`` and any ``superseded_edge_uuid`` merge stamp are kept (a
+        stamp is never minted here). ``new.reassigned_from_node_uuid`` records
+        the endpoint this move left and is overwritten on each move, as
+        ``redirect_node_edges`` does.
 
         A no-op guard returns ``moved=False`` without issuing any write when
         ``new_endpoint_uuid`` already equals the endpoint being moved (making
@@ -2304,10 +2363,10 @@ class GraphitiBackend:
             )
         graph = self.graph_access.graph(group_id)
         # Read the edge's TRUE endpoints from TOPOLOGY, not the
-        # e.source_node_uuid/e.target_node_uuid PROPERTIES: redirect_node_edges
-        # sets only the moved side's property and leaves the other absent/NULL,
-        # and graphiti_core itself derives endpoints from topology (project
-        # memory 41edcf81). startNode/endNode fix source vs target; binding
+        # e.source_node_uuid/e.target_node_uuid PROPERTIES: edges relocated
+        # before the schema's relocation rule carry only the moved side's
+        # property, and graphiti_core itself derives endpoints from topology
+        # (project memory 41edcf81). startNode/endNode fix source vs target; binding
         # them rather than anchoring on labelled endpoints lets FalkorDB seek
         # the edge index, see
         # fused_memory/backends/falkor_entity_edges.py::bind_entity_endpoints.
@@ -2370,55 +2429,24 @@ class GraphitiBackend:
             )
         if moved:
             # Atomic, uuid-PRESERVING CREATE-new-relationship + DELETE-old.
-            # Properties are copied by direct old.<prop> reference (NOT
-            # ``SET new = properties(old)``) to preserve the vecf32
-            # fact_embedding type, exactly as redirect_node_edges does. The
-            # UNCHANGED endpoint property is set from the matched TOPOLOGY node;
-            # the moved endpoint from the new-endpoint param.
             if which_end == 'source':
-                cypher = (
+                relocation = (
                     'MATCH (old_src)-[old:RELATES_TO {uuid: $edge_uuid}]->(target) '
                     'MATCH (new_src:Entity {uuid: $new_endpoint_uuid}) '
                     'CREATE (new_src)-[new:RELATES_TO]->(target) '
-                    'SET new.uuid = old.uuid, '
-                    '    new.superseded_edge_uuid = old.superseded_edge_uuid, '
-                    '    new.name = old.name, '
-                    '    new.fact = old.fact, '
-                    '    new.fact_embedding = old.fact_embedding, '
-                    '    new.valid_at = old.valid_at, '
-                    '    new.invalid_at = old.invalid_at, '
-                    '    new.expired_at = old.expired_at, '
-                    '    new.created_at = old.created_at, '
-                    '    new.group_id = old.group_id, '
-                    '    new.episodes = old.episodes, '
-                    '    new.reassigned_from_node_uuid = $old_endpoint_uuid, '
-                    '    new.source_node_uuid = $new_endpoint_uuid, '
-                    '    new.target_node_uuid = target.uuid '
-                    'DELETE old'
                 )
             else:
-                cypher = (
+                relocation = (
                     'MATCH (source)-[old:RELATES_TO {uuid: $edge_uuid}]->(old_tgt) '
                     'MATCH (new_tgt:Entity {uuid: $new_endpoint_uuid}) '
                     'CREATE (source)-[new:RELATES_TO]->(new_tgt) '
-                    'SET new.uuid = old.uuid, '
-                    '    new.superseded_edge_uuid = old.superseded_edge_uuid, '
-                    '    new.name = old.name, '
-                    '    new.fact = old.fact, '
-                    '    new.fact_embedding = old.fact_embedding, '
-                    '    new.valid_at = old.valid_at, '
-                    '    new.invalid_at = old.invalid_at, '
-                    '    new.expired_at = old.expired_at, '
-                    '    new.created_at = old.created_at, '
-                    '    new.group_id = old.group_id, '
-                    '    new.episodes = old.episodes, '
-                    '    new.reassigned_from_node_uuid = $old_endpoint_uuid, '
-                    '    new.target_node_uuid = $new_endpoint_uuid, '
-                    '    new.source_node_uuid = source.uuid '
-                    'DELETE old'
                 )
+            set_clause = relocation_set_clause(
+                new='new', old='old',
+                overrides={'reassigned_from_node_uuid': '$old_endpoint_uuid'},
+            )
             await graph.query(
-                cypher,
+                f'{relocation}{set_clause} DELETE old',
                 {
                     'edge_uuid': edge_uuid,
                     'new_endpoint_uuid': new_endpoint_uuid,
@@ -2765,7 +2793,7 @@ class GraphitiBackend:
         ``ACTIVE_EDGE_PREDICATE``.  This one answers a different question:
         "would deleting this node DESTROY ANYTHING?"  It is therefore
         deliberately UNTYPED and UNFILTERED, because
-        :meth:`delete_entity_node` issues a bare
+        ``_detach_delete_entity_node`` issues a bare
         ``MATCH (n:Entity {uuid: $uuid}) DETACH DELETE n`` that removes EVERY
         relationship — invalidated ``RELATES_TO`` temporal history and
         Episodic ``MENTIONS`` included.  A guard authorising a destructive
@@ -3168,12 +3196,11 @@ class GraphitiBackend:
             element ID(old) — not old.uuid, which may already be duplicated by
             a prior buggy merge — then redirect one edge per query:
             deprecated→target becomes surviving→target, minting a FRESH uuid4
-            for the new edge and recording the original as
-            new.superseded_edge_uuid for audit (all other properties copied
-            individually to preserve vecf32 embedding type).
+            for the new edge and stamping new.superseded_edge_uuid for audit
+            (every stored property carried by the relocation rule).
         (3) Symmetrically, enumerate incoming edges (source→deprecated) by
             ID(old) and redirect one edge per query: source→deprecated becomes
-            source→surviving, likewise minting a fresh uuid4 and recording
+            source→surviving, likewise minting a fresh uuid4 and stamping
             new.superseded_edge_uuid.
 
         Redirecting per-edge and keying on the internal ID(old) — rather than
@@ -3182,27 +3209,24 @@ class GraphitiBackend:
         old.uuid would silently coalesce any pre-existing dup-uuid edges
         instead of redirecting each one individually (task 2207 W6-δ).
 
-        Losslessly PRESERVED on a redirected edge (copied by direct
-        ``old.<prop>`` reference, which also preserves the vecf32
-        ``fact_embedding`` type): ``name``, ``fact``, ``fact_embedding``,
-        ``valid_at``, ``invalid_at``, ``expired_at``, ``created_at``,
-        ``group_id`` and ``episodes`` — a set ``reassign_edge``, this method's
-        single-edge sibling, also preserves, which is the reason that set is
-        stated here rather than left to be diffed. The edge ``uuid`` is the ONE
-        exception, and deliberately so: it is re-minted fresh per redirect for
-        the dup-uuid reason above, with the original recorded as
-        ``superseded_edge_uuid``, overwriting any stamp the edge already
-        carried. ``reassign_edge`` keeps the uuid, so it carries that stamp
-        unchanged instead.
+        Losslessly PRESERVED on a redirected edge: every stored property, carried
+        by the same relocation rule ``reassign_edge``, this method's single-edge
+        sibling, uses (``relates_to_schema.py::relocation_set_clause``). The
+        endpoint ids are re-asserted from the new edge's own endpoints. The edge
+        ``uuid`` is the ONE carried property replaced, and deliberately so: it
+        is re-minted fresh (uuid4) per redirect for the dup-uuid reason above.
+        ``superseded_edge_uuid`` then keeps the ORIGINAL stamp when the edge
+        already carries one, else names the replaced uuid
+        (``relates_to_schema.py::reminted_uuid_overrides``). ``reassign_edge``
+        keeps the uuid, so it carries any stamp unchanged.
 
-        ``expired_at`` is load-bearing and its loss was silent (task 4986):
-        ``expired_at`` SET with ``invalid_at`` NULL is the restore hooks'
-        deliberately-restored signature — the hooks clear ``invalid_at`` and
-        never ``expired_at`` — so dropping it re-exposes a restored edge to
-        false supersession. It is written adjacent to ``invalid_at`` in both
-        SET lists, matching ``reassign_edge``, because that adjacency is what
-        makes the next omission visible by inspection; the omission this
-        closes was exactly ``expired_at`` reaching one list and not its twin.
+        ``expired_at`` is carried like every other property. With ``invalid_at``
+        NULL it marks a restored, active edge: ``update_edge(clear_invalid_at=
+        True)`` clears ``invalid_at`` only. No fused-memory code reads that
+        shape; its only reader is graphiti_core's self-expiry guard in
+        ``graphiti_core/utils/maintenance/edge_operations.py::resolve_extracted_edge``,
+        which applies only when the edge is re-resolved as an LLM duplicate of
+        a new fact (see ``relates_to_schema.py``).
 
         ``new.reassigned_from_node_uuid`` records WHICH node the endpoint
         left, the endpoint-relocation audit stamp alongside
@@ -3212,8 +3236,8 @@ class GraphitiBackend:
         against that spelling. A merge relocation also mints a fresh uuid and
         stamps ``superseded_edge_uuid``; a uuid-preserving ``reassign_edge``
         never mints a stamp, but carries an existing one. So an unstamped edge
-        was never re-minted by a merge, while a stamp names the merge that last
-        re-minted the edge's uuid, not necessarily the edge's last relocation.
+        was never re-minted by a merge, while a stamp names the uuid the edge
+        carried before its FIRST merge re-mint, not its last relocation.
 
         This trades a single bulk statement per direction for one query per
         edge (N+1 round-trips) — the deliberate cost of the ID(old) keying
@@ -3242,6 +3266,13 @@ class GraphitiBackend:
             reflect edges actually redirected rather than merely enumerated.
         """
         graph = self.graph_access.graph(group_id)
+        redirect_set_clause = relocation_set_clause(
+            new='new', old='old',
+            overrides={
+                **reminted_uuid_overrides(old='old', new_uuid='$new_uuid'),
+                'reassigned_from_node_uuid': '$dep_uuid',
+            },
+        )
 
         # Phase 1: Delete inter-node edges (edges between the two merging nodes)
         count_inter = await graph.query(
@@ -3263,8 +3294,7 @@ class GraphitiBackend:
         # Phase 2: Redirect outgoing edges (deprecated → target). Enumerate
         # the redirect set by stable internal element ID(old) — NOT old.uuid,
         # which may already be duplicated by a prior buggy merge — then
-        # redirect one edge per query, minting a fresh uuid4 per edge and
-        # recording the original uuid as new.superseded_edge_uuid for audit.
+        # redirect one edge per query, minting a fresh uuid4 per edge.
         out_enum = await graph.query(
             'MATCH (dep:Entity {uuid: $dep_uuid})-[old:RELATES_TO]->() '
             'RETURN ID(old) AS eid',
@@ -3280,20 +3310,7 @@ class GraphitiBackend:
                 'WHERE ID(old) = $eid '
                 'MATCH (sur:Entity {uuid: $sur_uuid}) '
                 'CREATE (sur)-[new:RELATES_TO]->(target) '
-                'SET new.uuid = $new_uuid, '
-                '    new.superseded_edge_uuid = old.uuid, '
-                '    new.name = old.name, '
-                '    new.fact = old.fact, '
-                '    new.fact_embedding = old.fact_embedding, '
-                '    new.valid_at = old.valid_at, '
-                '    new.invalid_at = old.invalid_at, '
-                '    new.expired_at = old.expired_at, '
-                '    new.created_at = old.created_at, '
-                '    new.group_id = old.group_id, '
-                '    new.episodes = old.episodes, '
-                '    new.reassigned_from_node_uuid = $dep_uuid, '
-                '    new.source_node_uuid = $sur_uuid '
-                'DELETE old',
+                f'{redirect_set_clause} DELETE old',
                 {
                     'dep_uuid': deprecated_uuid,
                     'sur_uuid': surviving_uuid,
@@ -3307,8 +3324,7 @@ class GraphitiBackend:
         # Phase 3: Redirect incoming edges (source → deprecated). Enumerate
         # the redirect set by stable internal element ID(old) — NOT old.uuid,
         # which may already be duplicated by a prior buggy merge — then
-        # redirect one edge per query, minting a fresh uuid4 per edge and
-        # recording the original uuid as new.superseded_edge_uuid for audit.
+        # redirect one edge per query, minting a fresh uuid4 per edge.
         in_enum = await graph.query(
             'MATCH (source)-[old:RELATES_TO]->(dep:Entity {uuid: $dep_uuid}) '
             'RETURN ID(old) AS eid',
@@ -3324,20 +3340,7 @@ class GraphitiBackend:
                 'WHERE ID(old) = $eid '
                 'MATCH (sur:Entity {uuid: $sur_uuid}) '
                 'CREATE (source)-[new:RELATES_TO]->(sur) '
-                'SET new.uuid = $new_uuid, '
-                '    new.superseded_edge_uuid = old.uuid, '
-                '    new.name = old.name, '
-                '    new.fact = old.fact, '
-                '    new.fact_embedding = old.fact_embedding, '
-                '    new.valid_at = old.valid_at, '
-                '    new.invalid_at = old.invalid_at, '
-                '    new.expired_at = old.expired_at, '
-                '    new.created_at = old.created_at, '
-                '    new.group_id = old.group_id, '
-                '    new.episodes = old.episodes, '
-                '    new.reassigned_from_node_uuid = $dep_uuid, '
-                '    new.target_node_uuid = $sur_uuid '
-                'DELETE old',
+                f'{redirect_set_clause} DELETE old',
                 {
                     'dep_uuid': deprecated_uuid,
                     'sur_uuid': surviving_uuid,
@@ -3367,7 +3370,7 @@ class GraphitiBackend:
 
         The MENTIONS sibling of :meth:`redirect_node_edges`: same merge-time
         endpoint move, different relationship type. That one is RELATES_TO-typed
-        in all three of its phases, and :meth:`delete_entity_node` then issues a
+        in all three of its phases, and ``_detach_delete_entity_node`` then issues a
         bare DETACH DELETE that destroys EVERY remaining link — so without this
         method a merge silently destroyed the loser's episode provenance
         (task 4986 loss mode 1).
@@ -3583,7 +3586,7 @@ class GraphitiBackend:
            redirect_node_mentions.
         4. Census what the delete is about to destroy that step 2/3 did not
            relocate, via count_foreign_relationships (best-effort).
-        5. Delete the deprecated node via delete_entity_node.
+        5. Delete the deprecated node via _detach_delete_entity_node.
         6. Collapse any parallel duplicate edges left on the surviving node via
            dedup_valid_edges_for_node (task 2118 — redirect_node_edges mints a
            fresh uuid per redirected edge, but the survivor may already hold
@@ -3592,7 +3595,7 @@ class GraphitiBackend:
            duplicates).
         7. Rebuild the surviving node's summary via refresh_entity_summary.
 
-        STEP 3 MUST PRECEDE STEP 5. ``delete_entity_node`` issues a bare
+        STEP 3 MUST PRECEDE STEP 5. ``_detach_delete_entity_node`` issues a bare
         ``MATCH (n:Entity {uuid: $uuid}) DETACH DELETE n``, which destroys EVERY
         remaining relationship — so a MENTIONS relocation ordered after it has
         nothing left to move, and the loser's episode provenance is simply gone
@@ -3656,7 +3659,7 @@ class GraphitiBackend:
         )
 
         # Relocate Episodic MENTIONS provenance. MUST precede the delete:
-        # delete_entity_node's DETACH DELETE destroys every remaining link, so
+        # _detach_delete_entity_node's DETACH DELETE destroys every remaining link, so
         # a relocation ordered after it would have nothing left to move.
         mentions_redirected = await self.redirect_node_mentions(
             deprecated_uuid, surviving_uuid, group_id=group_id,
@@ -3685,7 +3688,7 @@ class GraphitiBackend:
             residual = None
 
         # Delete the deprecated node
-        await self.delete_entity_node(deprecated_uuid, group_id=group_id)
+        await self._detach_delete_entity_node(deprecated_uuid, group_id=group_id)
 
         # Collapse parallel duplicates left on the survivor by the redirect above
         duplicate_edges_removed = await self.dedup_valid_edges_for_node(
@@ -3729,7 +3732,7 @@ class GraphitiBackend:
         2. Guard: if the node has any valid active edges and force=False, raises
            ActiveEdgesError with the edge count.
         3. Collect valid-edge neighbours BEFORE deletion (edges vanish after DETACH DELETE).
-        4. Delete the node via delete_entity_node.
+        4. Delete the node via _detach_delete_entity_node.
         5. Refresh each neighbour's summary via refresh_entity_summary.
 
         Args:
@@ -3764,7 +3767,7 @@ class GraphitiBackend:
         neighbours = await self.get_connected_entity_uuids(uuid, group_id=group_id)
 
         # 4. Delete the node
-        await self.delete_entity_node(uuid, group_id=group_id)
+        await self._detach_delete_entity_node(uuid, group_id=group_id)
 
         # 5. Refresh each neighbour's summary — best-effort.
         # The node is already deleted (irreversible), so a refresh failure must not
@@ -3799,12 +3802,17 @@ class GraphitiBackend:
         }
 
     @_canonicalize_group_args
-    async def delete_entity_node(self, uuid: str, *, group_id: str) -> None:
+    async def _detach_delete_entity_node(self, uuid: str, *, group_id: str) -> None:
         """Delete an Entity node and all remaining relationships.
 
         Validates that the node exists first, then issues DETACH DELETE.
         Pre-check uses ro_query since it performs no writes; the DETACH DELETE
         itself uses graph.query.
+
+        Private: only merge_entities and delete_entity call it, after their
+        guards and neighbour collection. Its INFO line keeps the text
+        ``delete_entity_node: deleted node=`` because the OPERATIONS.md
+        ``kept_graph_shrank`` recipe counts merges and deletes by that string.
 
         Args:
             uuid: UUID of the Entity node to delete.
@@ -3819,14 +3827,14 @@ class GraphitiBackend:
         check_result = await graph.ro_query(
             'MATCH (n:Entity {uuid: $uuid}) RETURN n.name, n.summary',
             {'uuid': uuid},
-            op='delete_entity_node',
+            op='_detach_delete_entity_node',
         )
         if not check_result.result_set:
             raise NodeNotFoundError(f'Entity node not found: {uuid}')
         await graph.query(
             'MATCH (n:Entity {uuid: $uuid}) DETACH DELETE n',
             {'uuid': uuid},
-            op='delete_entity_node',
+            op='_detach_delete_entity_node',
         )
         logger.info('delete_entity_node: deleted node=%s', uuid)
 
@@ -3979,8 +3987,9 @@ class GraphitiBackend:
 
         ``edge_count`` DELIBERATELY KEEPS ITS PRE-4986 MEANING — valid
         RELATES_TO only — because two consumers read it for something other
-        than ranking. ``reconciliation/degenerate_task_node_sweep.py`` deletes
-        a placeholder node on ``int(match['edge_count']) == 0``, so folding
+        than ranking. ``reconciliation/degenerate_task_node_sweep.py`` asks
+        ``MemoryService.delete_entity`` to delete a placeholder node on
+        ``int(match['edge_count']) == 0``, so folding
         MENTIONS in would silently change WHICH nodes that sweep destroys;
         ``maintenance/task_family_census.py`` reports it per variant in an
         operator-facing line that would silently start counting episodes.
@@ -4419,7 +4428,7 @@ class GraphitiBackend:
                 (the referent repair pass, which catches the refusal and books
                 the finding ``'unrepairable'`` rather than ``'failed'`` — the
                 backend did not fail, it declined).
-                ``MemoryService.ensure_entity_node`` does not call this method;
+                ``services/graph_mutations.py::GraphMutations.ensure_entity_node`` does not call this method;
                 it mints through :meth:`_mint_entity_node` after its own
                 pre-read.
 
@@ -4463,7 +4472,7 @@ class GraphitiBackend:
         duplicate-name pair the identity gate exists to prevent. Its two
         callers establish it differently:
         ``GraphitiBackend.ensure_entity_node`` after its resolver returns None,
-        and ``services/memory_service.py::MemoryService.ensure_entity_node``
+        and ``services/graph_mutations.py::GraphMutations.ensure_entity_node``
         after its guard-2 pre-read returns ``[]``.
 
         Provisions indices first (PRD D6, ``docs/prds/falkordb-index-provisioning.md``):
@@ -5257,6 +5266,13 @@ class GraphitiBackend:
         return (row[0] or '', row[1] or '')
 
     @_canonicalize_group_args
+    async def get_edge_detail(self, edge_uuid: str, *, group_id: str) -> EdgeDetail:
+        """The edge *edge_uuid*, active or retired: see edge_detail.py::read_edge_detail."""
+        return await read_edge_detail(
+            OpBoundReader(self.graph_access.graph(group_id), op='get_edge_detail'), edge_uuid,
+        )
+
+    @_canonicalize_group_args
     async def get_edges_by_uuids(
         self, uuids: Sequence[str], *, group_id: str,
     ) -> list[EdgeWithEndpoints]:
@@ -5317,6 +5333,11 @@ class GraphitiBackend:
             'MATCH (n:Entity {uuid: $uuid}) '
             'SET n.name_embedding = vecf32($embedding)'
         )
+        require_vector_width(
+            len(embedding), expected=self.config.embedder.dimensions,
+            family=ContainerFamily.GRAPH, container=group_id,
+        )
+        await self._require_width(group_id, Access.WRITE)
         await graph.query(cypher, {'uuid': uuid, 'embedding': embedding}, op='update_node_embedding')
 
     @_canonicalize_group_args
@@ -5327,6 +5348,11 @@ class GraphitiBackend:
             'MATCH ()-[e:RELATES_TO {uuid: $uuid}]->() '
             'SET e.fact_embedding = vecf32($embedding)'
         )
+        require_vector_width(
+            len(embedding), expected=self.config.embedder.dimensions,
+            family=ContainerFamily.GRAPH, container=group_id,
+        )
+        await self._require_width(group_id, Access.WRITE)
         await graph.query(cypher, {'uuid': uuid, 'embedding': embedding}, op='update_edge_embedding')
 
     @_canonicalize_group_args

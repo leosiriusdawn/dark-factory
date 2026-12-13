@@ -36,6 +36,8 @@ from legibility_carrier_fixtures import (
     CENSUS_QUOTE_OF_THE_ESCALATION_PAYLOAD,
     CLIENT_RENDERED_IDS,
     CLIENT_RENDERED_TURNS,
+    GUARD_TRIP_PATTERN,
+    GUARD_TRIP_TEXT,
     HUMAN_TURNS_NAMING_AN_INJECTED_PROMPT,
     NON_HUMAN_ORIGIN_IDS,
     NON_HUMAN_ORIGIN_TURNS,
@@ -902,9 +904,9 @@ def _trickle_coder_session_records():
     block. Every signal literal in it is re-ingested."""
     prompt = (
         f'{TRICKLE_CODER_PREAMBLE}\n\n=== SESSION DIGEST ===\n'
-        '## Guard Trips\n- (turn 21) blocked:\n'
+        f'## Guard Trips\n- (turn 21) {GUARD_TRIP_TEXT}\n'
     )
-    answer = coder_judgment(note="that's wrong: its turn 21 reads blocked: twice")
+    answer = coder_judgment(note=f"that's wrong: its turn 21 reads {GUARD_TRIP_TEXT} twice")
     return [
         _with_session_meta(_user_text(prompt)),
         _with_session_meta(_assistant(_text(answer))),
@@ -913,22 +915,22 @@ def _trickle_coder_session_records():
 
 class TestReingestedContentIsBucketAgnostic:
     def test_df_guard_ignores_the_digest_a_coder_prompt_embeds(self):
-        records = [_user_text(f'{TRICKLE_CODER_PREAMBLE}\n\n- (turn 21) blocked:')]
+        records = [_user_text(f'{TRICKLE_CODER_PREAMBLE}\n\n- (turn 21) {GUARD_TRIP_TEXT}')]
 
         assert mod.iter_df_guards(records) == []
 
     def test_df_guard_ignores_a_coder_judgment_quoting_a_trip(self):
-        records = [_assistant(_text(coder_judgment(note='its turn 21 reads blocked:')))]
+        records = [_assistant(_text(coder_judgment(note=f'its turn 21 reads {GUARD_TRIP_TEXT}')))]
 
         assert mod.iter_df_guards(records) == []
 
     @pytest.mark.parametrize(
         'record',
-        [_user_text('the merge got BLOCKED: again, why?'), _tool_result('tu-1', 'BLOCKED: real block')],
+        [_user_text(f'the merge got this again, why?\n{GUARD_TRIP_TEXT}'), _tool_result('tu-1', GUARD_TRIP_TEXT)],
         ids=['user_turn', 'tool_result'],
     )
     def test_df_guard_still_hits_the_same_literal_in_dialogue(self, record):
-        assert [h['pattern'] for h in mod.iter_df_guards([record])] == ['blocked:']
+        assert [h['pattern'] for h in mod.iter_df_guards([record])] == [GUARD_TRIP_PATTERN]
 
     def test_not_found_ignores_foreign_material_carrying_a_harness_prompt(self):
         # The measured Read-of-source / transcript-dump shape: a tool_result
@@ -1425,6 +1427,122 @@ class TestRetryLoopDesignedOutcomeJoin:
         assert loop['indices'] == [0, 1, 2]
 
 
+_TOPIC_READ = {
+    'project_id': 'reify',
+    'filters': {'topic': 'harness-kloc-cap-split-remedy'},
+}
+_TOPIC_READ_TOOL = 'mcp__fused-memory__get_memories_by_metadata'
+
+
+def _verify_after_write_records(read_input=_TOPIC_READ):
+    """The task-5968 sighting shape: three identical topic reads, each a
+    read-back after a write to the same cluster, whose results GROW. The
+    interleaved update_memory calls carry distinct inputs, so they never
+    form a group of their own."""
+    members = ['43166cc3', 'a1b2c3d4', 'e5f6a7b8']
+    records = []
+    for i in range(3):
+        records.append(_assistant(_tool_use(_TOPIC_READ_TOOL, read_input, id=f'tu-v{i}')))
+        records.append(_tool_result(f'tu-v{i}', json.dumps({'members': members[:i + 1]})))
+        if i < 2:
+            records.append(_assistant(_tool_use(
+                'mcp__fused-memory__update_memory',
+                {'memory_id': members[i], 'content': f'edit {i}'},
+                id=f'tu-w{i}',
+            )))
+            records.append(_tool_result(f'tu-w{i}', 'ok'))
+    return records
+
+
+def _results_records(contents):
+    """Identical Bash calls, the i-th answered by ``contents[i]``."""
+    records = []
+    for i, content in enumerate(contents):
+        records.append(_assistant(_tool_use('Bash', {'command': 'pytest'}, id=f'tu-s{i}')))
+        records.append(_tool_result(f'tu-s{i}', content))
+    return records
+
+
+def _unchanged_retry_records():
+    """A genuine unchanged retry storm: every call got the SAME answer."""
+    return _results_records(['1 failed, 2 passed'] * 3)
+
+
+def _partial_change_records():
+    return _results_records(['A', 'A', 'B'])
+
+
+def _idless_orphan_result_records():
+    """_idless_rotation_records with a NON-designed orphan result, so only
+    the distinct-result join could possibly pick it up."""
+    records = _idless_rotation_records()
+    records[-1] = _tool_result('unused', 'some ordinary output')
+    del records[-1]['message']['content'][0]['tool_use_id']
+    return records
+
+
+class TestRetryLoopResultChangeJoin:
+    def test_sighting_group_reports_three_distinct_results(self):
+        loops = mod.find_retry_loops(_verify_after_write_records())
+
+        assert len(loops) == 1
+        assert loops[0]['tool'] == _TOPIC_READ_TOOL
+        assert loops[0]['count'] == 3
+        assert loops[0]['distinct_result_count'] == 3
+
+    def test_unchanged_storm_reports_one_distinct_result(self):
+        loops = mod.find_retry_loops(_unchanged_retry_records())
+
+        assert loops[0]['count'] == 3
+        assert loops[0]['distinct_result_count'] == 1
+
+    def test_partial_change_counts_distinct_contents(self):
+        loops = mod.find_retry_loops(_partial_change_records())
+
+        assert loops[0]['distinct_result_count'] == 2
+
+    def test_identical_block_lists_count_as_one_result(self):
+        # Each result is a FRESH list object; the comparison is on
+        # canonical content, not identity.
+        records = _results_records(
+            [[{'type': 'text', 'text': 'same'}] for _ in range(3)]
+        )
+
+        loops = mod.find_retry_loops(records)
+
+        assert loops[0]['distinct_result_count'] == 1
+
+    def test_group_without_results_reports_zero(self):
+        records = [
+            _assistant(_tool_use('Bash', {'command': 'pytest'}, id=f'tu-{i}'))
+            for i in range(3)
+        ]
+
+        loops = mod.find_retry_loops(records)
+
+        assert loops[0]['distinct_result_count'] == 0
+
+    def test_idless_blocks_never_join_an_idless_result(self):
+        loops = mod.find_retry_loops(_idless_orphan_result_records())
+
+        assert len(loops) == 1
+        assert loops[0]['distinct_result_count'] == 0
+
+    def test_distinct_count_reads_records_not_the_error_scan(self):
+        # A fixture whose results ARE errors, handed an EMPTY scan: the
+        # designed join loses everything, the distinct-result join must not.
+        records = _two_rule_rotation_records()
+
+        blind = mod.find_retry_loops(records, neighborhoods=[])[0]
+
+        assert blind['designed_outcome_count'] == 0
+        assert blind['distinct_result_count'] == 2
+        assert (
+            blind['distinct_result_count']
+            == mod.find_retry_loops(records)[0]['distinct_result_count']
+        )
+
+
 # ---------------------------------------------------------------------------
 # Decoy-FAIL suppression contract (PRD Sec 13.2, owned by alpha) -- a
 # dedicated test locking the tactical decision explicitly, distinct from the
@@ -1491,7 +1609,7 @@ class TestDecoyFailSuppressionContract:
     def test_decoy_marker_suppresses_same_line_df_guard_match(self):
         records = [_tool_result(
             'tu-1',
-            'BLOCKED: fixture-only value, ignore me  # decoy-fail\n'
+            f'{GUARD_TRIP_TEXT}  # decoy-fail\n'
             'error: done_gate_missing_files -- cannot mark done',
             is_error=True,
         )]
@@ -1555,7 +1673,7 @@ class TestSignalCountsAndScore:
             _tool_result('tu-1', 'Exit code 1', is_error=True),
             _assistant(_text('My mistake, let me redo this.')),
             _tool_result('tu-2', 'command not found', is_error=False),
-            _tool_result('tu-3', 'BLOCKED: real block', is_error=False),
+            _tool_result('tu-3', GUARD_TRIP_TEXT, is_error=False),
             _user_text('[Request interrupted by user for tool use]'),
         ]
 
@@ -1665,7 +1783,7 @@ def _one_record_per_text_class():
     return [
         _assistant(_text('My mistake, let me redo this.')),
         _tool_result('tu-2', 'command not found', is_error=False),
-        _tool_result('tu-3', 'BLOCKED: real block', is_error=False),
+        _tool_result('tu-3', GUARD_TRIP_TEXT, is_error=False),
         _user_text('[Request interrupted by user for tool use]'),
         _assistant(_tool_use('Bash', {'command': 'false'}, id='tu-1')),
         _tool_result('tu-1', 'Exit code 1', is_error=True),
@@ -2081,20 +2199,18 @@ def _resume_and_context_block_records():
     ]
 
 
-_BLOCKED_LITERAL = 'BLOCKED: merge gate refused the branch'
-
 INJECTED_PROSE_PROMPTS = (
     pytest.param(
-        prior_round_adjudicator_prompt(description=_BLOCKED_LITERAL),
+        prior_round_adjudicator_prompt(description=GUARD_TRIP_TEXT),
         id='prior_round_adjudicator',
     ),
-    pytest.param(pre_5356_replan_prompt(_BLOCKED_LITERAL), id='pre_5356_replan'),
+    pytest.param(pre_5356_replan_prompt(GUARD_TRIP_TEXT), id='pre_5356_replan'),
     pytest.param(WATCHER_ROTATION_PROMPT, id='watcher_rotation'),
     pytest.param(
-        census_verifier_prompt(_BLOCKED_LITERAL, 'cat: x: No such file or directory'),
+        census_verifier_prompt(GUARD_TRIP_TEXT, 'cat: x: No such file or directory'),
         id='census_verifier',
     ),
-    pytest.param(census_synthesis_prompt(_BLOCKED_LITERAL), id='census_synthesis'),
+    pytest.param(census_synthesis_prompt(GUARD_TRIP_TEXT), id='census_synthesis'),
 )
 """Harness prose prompts that open a session. All but the watcher rotation
 embed free text quoting signal literals, review text or another session's
@@ -2327,11 +2443,11 @@ class TestHarnessInjectedTurnFilter:
         assert [t['text'] for t in turns] == [CENSUS_QUOTE_OF_THE_ESCALATION_PAYLOAD]
 
     def test_render_digest_steward_continuation_session_has_no_gold_section(self, tmp_path):
-        # The escalation summary's 'BLOCKED:' is a df_guard literal inside a
+        # The escalation summary's guard trip is a df_guard literal inside a
         # harness prompt, so it must not count: a continuation prompt in reify
         # session 8312381d (record 281) fired df_guard this way.
         prompt = steward_continuation_prompt(
-            tmp_path, summary='BLOCKED: merge gate refused the branch',
+            tmp_path, summary=GUARD_TRIP_TEXT,
         )
         records = [_with_session_meta(sdk_prompt(prompt, entrypoint=None)) for _ in range(2)]
 
@@ -2540,7 +2656,7 @@ _TASK_NOTIFICATION_WITH_SIGNAL_LITERALS = (
     '<task-id>b2bc921b279ccc464</task-id>\n'
     '<status>completed</status>\n'
     '<summary>Background command "merge the branch" completed (exit code 1)</summary>\n'
-    '<result>BLOCKED: merge gate refused the branch\n'
+    f'<result>{GUARD_TRIP_TEXT}\n'
     '[Request interrupted by user for tool use]</result>\n'
     '</task-notification>'
 )
@@ -2648,7 +2764,7 @@ class TestNonHumanOriginFilter:
     def test_non_human_origin_drops_the_records_tool_result_carrier_too(self):
         # Provenance is a property of the RECORD, so it filters every carrier
         # the record holds -- not only its user text.
-        content = 'BLOCKED: gate refused\nls: cannot access x: No such file or directory'
+        content = f'{GUARD_TRIP_TEXT}\nls: cannot access x: No such file or directory'
         stamped = [with_origin(_tool_result('tool-1', content), 'task-notification')]
         unstamped = [_tool_result('tool-1', content)]
 
@@ -2697,7 +2813,7 @@ class TestHeadlessSdkPromptFilter:
 
     def test_render_digest_headless_prompt_session_has_no_gold_section(self):
         records = [
-            _with_session_meta(sdk_prompt(f'{text}\nBLOCKED: merge gate refused the branch'))
+            _with_session_meta(sdk_prompt(f'{text}\n{GUARD_TRIP_TEXT}'))
             for text in UNMARKED_HEADLESS_SDK_PROMPT_TEXTS.values()
         ]
 
@@ -3032,40 +3148,44 @@ class TestScalarSignalExcerpts:
     """A not-found, guard-trip or interrupt item shows the text around its match, not only the pattern (task 12665)."""
 
     def test_guard_trip_line_states_the_refusal_reason(self):
-        content = 'PreToolUse:Bash hook error: blocked: src/other_task/x.py is outside the task worktree'
-        records = [_with_session_meta(_tool_result('tu-g', content))]
+        records = [_with_session_meta(_tool_result('tu-g', GUARD_TRIP_TEXT))]
 
         _, body = _split_frontmatter(mod.render_digest(records, agent_class='interactive'))
 
-        assert f'- (record 0) [blocked:] {content}' in body.splitlines()
+        excerpt = GUARD_TRIP_TEXT[:len(GUARD_TRIP_PATTERN) + mod.SIGNAL_EXCERPT_TAIL_CHARS]
+        assert f'- (record 0) [{GUARD_TRIP_PATTERN}] {excerpt}...' in body.splitlines()
 
     def test_trip_deep_in_a_long_line_is_excerpted_around_the_match(self):
-        content = 'x' * 5000 + ' blocked: the stated reason ' + 'y' * 5000
-        col = content.lower().find('blocked:')
+        content = 'x' * 5000 + ' <tool_use_error>Blocked: the stated reason ' + 'y' * 5000
+        col = content.lower().find(GUARD_TRIP_PATTERN)
         records = [_with_session_meta(_tool_result('tu-g', content))]
 
         frontmatter_yaml, body = _split_frontmatter(mod.render_digest(records, agent_class='interactive'))
 
-        excerpt = content[col - mod.SIGNAL_EXCERPT_LEAD_CHARS:col + len('blocked:') + mod.SIGNAL_EXCERPT_TAIL_CHARS]
-        assert f'- (record 0) [blocked:] ...{excerpt}...' in body.splitlines()
+        end = col + len(GUARD_TRIP_PATTERN) + mod.SIGNAL_EXCERPT_TAIL_CHARS
+        excerpt = content[col - mod.SIGNAL_EXCERPT_LEAD_CHARS:end]
+        assert f'- (record 0) [{GUARD_TRIP_PATTERN}] ...{excerpt}...' in body.splitlines()
         assert yaml.safe_load(frontmatter_yaml)['truncated_items'] == 0
 
     def test_trip_opening_a_long_line_is_clipped_only_at_the_end(self):
-        content = 'Blocked: the stated reason ' + 'y' * 5000
+        content = '<tool_use_error>Blocked: the stated reason ' + 'y' * 5000
         records = [_with_session_meta(_tool_result('tu-g', content))]
 
         _, body = _split_frontmatter(mod.render_digest(records, agent_class='interactive'))
 
-        excerpt = content[:len('blocked:') + mod.SIGNAL_EXCERPT_TAIL_CHARS]
-        assert f'- (record 0) [blocked:] {excerpt}...' in body.splitlines()
+        excerpt = content[:len(GUARD_TRIP_PATTERN) + mod.SIGNAL_EXCERPT_TAIL_CHARS]
+        assert f'- (record 0) [{GUARD_TRIP_PATTERN}] {excerpt}...' in body.splitlines()
 
     def test_trip_ending_a_window_wide_tail_is_clipped_only_at_the_start(self):
-        content = 'x' * (mod.SIGNAL_EXCERPT_LEAD_CHARS + 1) + 'blocked:' + 'y' * mod.SIGNAL_EXCERPT_TAIL_CHARS
+        content = (
+            'x' * (mod.SIGNAL_EXCERPT_LEAD_CHARS + 1) + '<tool_use_error>Blocked:'
+            + 'y' * mod.SIGNAL_EXCERPT_TAIL_CHARS
+        )
         records = [_with_session_meta(_tool_result('tu-g', content))]
 
         _, body = _split_frontmatter(mod.render_digest(records, agent_class='interactive'))
 
-        assert f'- (record 0) [blocked:] ...{content[1:]}' in body.splitlines()
+        assert f'- (record 0) [{GUARD_TRIP_PATTERN}] ...{content[1:]}' in body.splitlines()
 
     def test_not_found_line_names_what_was_missing(self):
         content = 'cat: /x/missing.md: No such file or directory'
@@ -3074,6 +3194,23 @@ class TestScalarSignalExcerpts:
         _, body = _split_frontmatter(mod.render_digest(records, agent_class='interactive'))
 
         assert f'- (record 0) [no such file or directory] {content}' in body.splitlines()
+
+
+class TestSourceTextIsNoGuardTrip:
+    """The census sighting at render level (task 13520): a diff line naming
+    'mark_blocked: AsyncMock' rendered as a Guard Trip."""
+
+    def test_a_session_whose_only_blocked_text_is_a_diff_renders_no_guard_trip(self):
+        diff = (
+            'diff --git a/orchestrator/tests/test_x.py b/orchestrator/tests/test_x.py\n'
+            '+def _reasons(mark_blocked: AsyncMock) -> list[str]:'
+        )
+        records = [_with_session_meta(_tool_result('tu-d', diff))]
+
+        frontmatter_yaml, body = _split_frontmatter(mod.render_digest(records, agent_class='interactive'))
+
+        assert yaml.safe_load(frontmatter_yaml)['signal_counts']['df_guard'] == 0
+        assert f"## {mod.SECTION_HEADINGS['df_guard']}" not in body.splitlines()
 
 
 # ---------------------------------------------------------------------------
@@ -3572,11 +3709,15 @@ class TestDesignedOutcomesSection:
 # Retry Loops designed-outcome annotation, RENDERED -- census 2026-08-26 R1
 # (task 4751). The annotation must report the designed count against the
 # group's TOTAL (never replacing it), and a group with zero designed results
-# must render byte-identically to the pre-4751 format so a genuine retry
-# storm's rendering is provably untouched.
+# and fewer than two distinct results (task 5968) must render byte-identically
+# to the pre-4751 format so a genuine unchanged retry storm's rendering is
+# provably untouched.
 # ---------------------------------------------------------------------------
 
-def _retry_item(count, designed_outcome_count=0, designed_outcomes=(), tool='Bash'):
+def _retry_item(
+    count, designed_outcome_count=0, designed_outcomes=(), tool='Bash',
+    distinct_result_count=1,
+):
     """One find_retry_loops group, shaped for _render_retry_loops."""
     return {
         'tool': tool,
@@ -3585,6 +3726,7 @@ def _retry_item(count, designed_outcome_count=0, designed_outcomes=(), tool='Bas
         'indices': list(range(count)),
         'designed_outcome_count': designed_outcome_count,
         'designed_outcomes': list(designed_outcomes),
+        'distinct_result_count': distinct_result_count,
     }
 
 
@@ -3680,19 +3822,78 @@ class TestRetryLoopAnnotationRendering:
         assert '[exit 124]' in line
 
 
-class TestRetryLoopAnnotationEndToEnd:
-    def _retry_block(self, records):
-        digest = mod.render_digest(records, agent_class='interactive')
-        frontmatter_yaml, body = _split_frontmatter(digest)
-        assert '## Retry Loops' in body
-        block = body.split('## Retry Loops', 1)[1].split('\n##', 1)[0]
-        return yaml.safe_load(frontmatter_yaml), block
+def _retry_loops_block(records):
+    """Render *records* through the public seam; return (frontmatter, the
+    '## Retry Loops' section body)."""
+    digest = mod.render_digest(records, agent_class='interactive')
+    frontmatter_yaml, body = _split_frontmatter(digest)
+    assert '## Retry Loops' in body
+    block = body.split('## Retry Loops', 1)[1].split('\n##', 1)[0]
+    return yaml.safe_load(frontmatter_yaml), block
 
+
+class TestRetryLoopResultChangeRendering:
+    _CLAUSE = '(3 distinct results)'
+
+    def test_sighting_line_carries_the_clause_left_of_the_signature(self):
+        loops = mod.find_retry_loops(_verify_after_write_records())
+
+        line = mod._render_retry_loops(loops)[0]
+
+        assert 'x3' in line
+        assert self._CLAUSE in line
+        assert line.index(self._CLAUSE) < line.index(f': {loops[0]["signature"]}')
+
+    def test_unchanged_storm_renders_the_preexisting_format_exactly(self):
+        # REGRESSION GUARD against the literal pre-4751 f-string: a genuine
+        # unchanged retry storm's line is untouched byte for byte.
+        item = mod.find_retry_loops(_unchanged_retry_records())[0]
+
+        line = mod._render_retry_loops([item])[0]
+
+        assert line == f"- {item['tool']} x{item['count']}: {item['signature']}"
+
+    def test_designed_and_distinct_annotations_render_together(self):
+        loops = mod.find_retry_loops(_two_rule_rotation_records())
+
+        line = mod._render_retry_loops(loops)[0]
+
+        assert (
+            '(3 designed-outcome results: '
+            '[exit 124] [watcher-rearm-declared], '
+            '[exit 124] [bounded-wait-ceiling])'
+        ) in line
+        assert '(2 distinct results)' in line
+
+    def test_clause_survives_the_per_item_byte_cap(self):
+        # The cap truncates from the RIGHT, so an input longer than any
+        # item may be has its signature eaten while the clause remains.
+        long_read = {**_TOPIC_READ, 'note': 'x' * (2 * mod.MAX_ITEM_BYTES)}
+        records = _verify_after_write_records(read_input=long_read)
+
+        _, block = _retry_loops_block(records)
+        line = next(ln for ln in block.splitlines() if _TOPIC_READ_TOOL in ln)
+
+        assert mod.ITEM_TRUNCATION_MARKER in line
+        assert 'x3' in line
+        assert self._CLAUSE in line
+
+    def test_rendered_digest_carries_the_clause(self):
+        records = _verify_after_write_records()
+        meta, block = _retry_loops_block(records)
+        line = next(ln for ln in block.splitlines() if 'get_memories_by_metadata' in ln)
+
+        assert self._CLAUSE in line
+        assert meta['signal_counts'] == mod.signal_counts(records)
+        assert meta['instrument_version'] == mod.DIGEST_INSTRUMENT_VERSION
+
+
+class TestRetryLoopAnnotationEndToEnd:
     def test_rearm_line_is_annotated_and_the_date_line_is_not(self):
         # The whole point of the census finding: one healthy rotation, two
         # groups, and only the one whose results were classified designed
         # says so. The date-check group's calls never errored at all.
-        _, block = self._retry_block(_watcher_rotation_records())
+        _, block = _retry_loops_block(_watcher_rotation_records())
 
         rearm_line = next(ln for ln in block.splitlines() if 'watcher-rearm' in ln)
         date_line = next(ln for ln in block.splitlines() if 'date -u' in ln)
@@ -3719,13 +3920,13 @@ class TestRetryLoopAnnotationEndToEnd:
         # wrong decision record. What this test does pin is that a bump would
         # PROPAGATE: the rendered frontmatter reports the live constant, not
         # a literal that could go stale behind it.
-        meta, _ = self._retry_block(_watcher_rotation_records())
+        meta, _ = _retry_loops_block(_watcher_rotation_records())
 
         assert meta['instrument_version'] == mod.DIGEST_INSTRUMENT_VERSION
 
     def test_signal_counts_are_unchanged_by_the_annotation(self):
         records = _watcher_rotation_records()
-        meta, _ = self._retry_block(records)
+        meta, _ = _retry_loops_block(records)
 
         assert meta['signal_counts'] == mod.signal_counts(records)
         assert meta['signal_counts']['tool_error'] == 0

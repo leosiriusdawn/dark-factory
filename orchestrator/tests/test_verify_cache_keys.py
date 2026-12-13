@@ -54,7 +54,8 @@ class TestRunSpecHash:
 
     def test_plan_hash_keeps_its_alpha_definition(self):
         run = _full_suite_test_run().to_dict()
-        execution_spec = {key: value for key, value in run.items() if key != 'reason'}
+        provenance = {'reason', 'kept_by'}
+        execution_spec = {key: value for key, value in run.items() if key not in provenance}
 
         assert verify_evidence.plan_hash({'runs': [run]}) == (
             hashlib.sha256(canonical_json([execution_spec]).encode()).hexdigest()

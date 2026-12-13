@@ -57,6 +57,11 @@ class _Scheduler:
         self.update_calls.append({'task_id': task_id, 'metadata': metadata, 'append': append})
         return True
 
+    async def amend_task_text(
+        self, task_id, /, *, description, title, metadata, expected_text_fp,
+    ):
+        return True
+
     async def get_task(self, tid):
         return None
 

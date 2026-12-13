@@ -9,8 +9,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from fused_memory.reconciliation.event_buffer import DrainedRun, EventBuffer
-    from fused_memory.reconciliation.journal import ReconciliationJournal
+    from fused_memory.recon_state.event_buffer import DrainedRun, EventBuffer
+    from fused_memory.recon_state.journal import ReconciliationJournal
 
 logger = logging.getLogger(__name__)
 

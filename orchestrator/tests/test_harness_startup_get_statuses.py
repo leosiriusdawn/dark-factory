@@ -21,7 +21,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 
-from orchestrator.harness import Harness, HarnessReport
+from orchestrator.harness import Harness
+from orchestrator.run_reports import HarnessReport
 
 pytestmark = [pytest.mark.medium, pytest.mark.usefixtures('no_leftover_verify_scopes')]
 
@@ -54,7 +55,6 @@ def startup_harness(tmp_path: Path, mock_orch_config) -> Harness:
     h._start_escalation_server = AsyncMock()
     h._start_merge_worker = AsyncMock()
     h._dismiss_stale_escalations = AsyncMock()
-    h._tag_task_modules = AsyncMock()
     h._recover_crashed_tasks = AsyncMock()
     h._reconcile_lane_checkouts = AsyncMock()
     h._reconcile_stranded_in_progress = AsyncMock()

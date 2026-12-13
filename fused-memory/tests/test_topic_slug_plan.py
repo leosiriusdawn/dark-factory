@@ -228,7 +228,7 @@ class TestSlugCollision:
     changing cluster membership for records this migration never examined.
 
     Worse, ``topic`` is what SCOPES canonical uniqueness
-    (``memory_service._check_canonical_uniqueness`` probes
+    (``memory_metadata_policy.check_canonical_uniqueness`` probes
     ``{'topic': T, 'canonical': True}``), so merging two clusters that each
     hold a canonical manufactures exactly the second canonical that invariant
     exists to prevent.  Under the shipped ``memory_metadata.enforce = false``
@@ -343,7 +343,7 @@ class TestCanonicalCollision:
     Distinct from ``slug_collision`` because the consequence is different in
     kind.  A plain namespace merge changes cluster membership; a merge across
     two clusters that EACH hold a ``canonical: true`` record violates the
-    uniqueness invariant ``_check_canonical_uniqueness`` exists to hold — and
+    uniqueness invariant ``memory_metadata_policy.py::check_canonical_uniqueness`` exists to hold — and
     does so through a seam that warn-fails OPEN under the shipped
     ``enforce = false``, so nothing downstream would object.
 

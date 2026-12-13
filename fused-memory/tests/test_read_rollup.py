@@ -135,6 +135,7 @@ class TestKeepsReadRow:
         [
             ('search', True, True),
             ('search', False, True),
+            ('search_tasks', True, True),
             ('get_task', True, False),
             ('get_task', False, True),
             ('get_entity', False, True),
@@ -165,7 +166,7 @@ class TestCountOnlyPredicateAgreesWithKeepsReadRow:
     def test_sql_predicate_selects_exactly_the_reads_python_would_count(self):
         conn = sqlite3.connect(':memory:')
         conn.executescript(WRITE_OPS_SCHEMA_SQL)
-        operations = ['search', 'get_task', 'get_statuses', 'get_entity', None]
+        operations = ['search', 'search_tasks', 'get_task', 'get_statuses', 'get_entity', None]
         expected_count_only: set[str] = set()
         for operation, success in itertools.product(operations, (1, 0)):
             read_id = _insert_write_op(conn, kind='read', operation=operation, success=success)

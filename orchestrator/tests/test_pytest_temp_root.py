@@ -10,6 +10,7 @@ import os
 import secrets
 import stat
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -20,9 +21,11 @@ from _orch_helpers import wait_responsive
 
 from orchestrator.pytest_temp_root import (
     STALE_ROOT_AGE_SECS,
+    STALE_ROOT_REAP_THREAD_NAME,
     PytestTempRoot,
     private_pytest_temp_root,
     private_roots_dir,
+    reap_stale_roots,
 )
 
 pytestmark = pytest.mark.asyncio
@@ -308,36 +311,72 @@ def _age(path: Path, by_secs: float) -> None:
     os.utime(path, (then, then), follow_symlinks=False)
 
 
-async def test_a_leg_ending_reaps_roots_older_than_a_day_and_keeps_younger_ones(temp_dir: Path) -> None:
-    private_roots_dir().mkdir(mode=0o700)
+def _stale_empty_root() -> Path:
+    private_roots_dir().mkdir(mode=0o700, exist_ok=True)
     stale = private_roots_dir() / 'stale'
     stale.mkdir()
-    build_pytest_shaped_tree(stale)
     _age(stale, 2 * STALE_ROOT_AGE_SECS)
+    return stale
+
+
+def _private_roots_dir_as_a_leg_leaves_it() -> Path:
+    private_roots_dir().mkdir(mode=0o700, exist_ok=True)
+    return private_roots_dir()
+
+
+@pytest.mark.real_stale_root_reap
+async def test_a_leg_ending_reaps_roots_older_than_a_day_and_keeps_younger_ones(temp_dir: Path) -> None:
+    _stale_empty_root()
     young = private_roots_dir() / 'young'
     young.mkdir()
     _age(young, 0.5 * STALE_ROOT_AGE_SECS)
+    own_roots: list[Path] = []
 
-    async with private_pytest_temp_root():
-        pass
+    async def leg() -> None:
+        async with private_pytest_temp_root() as root:
+            assert root.path is not None
+            own_roots.append(root.path)
+
+    with held_under_private_roots(os, 'rmdir', unless=lambda path: path in own_roots) as hold:
+        task = asyncio.create_task(leg())
+        await hold.entered()
+        hold.release()
+        await hold.finished()
+        await wait_responsive(task, timeout=LEG_STEP_TIMEOUT_SECS, label='the leg to end')
 
     assert [entry.name for entry in private_roots_dir().iterdir()] == ['young']
+
+
+async def test_a_leg_in_an_unmarked_test_starts_no_stale_root_reap(temp_dir: Path) -> None:
+    _stale_empty_root()
+    own_roots: list[Path] = []
+    threads_before = set(threading.enumerate())
+
+    with held_under_private_roots(os, 'rmdir', unless=lambda path: path in own_roots):
+        async with private_pytest_temp_root() as root:
+            assert root.path is not None
+            own_roots.append(root.path)
+        started = [
+            thread for thread in set(threading.enumerate()) - threads_before
+            if thread.name == STALE_ROOT_REAP_THREAD_NAME
+        ]
+
+    assert started == []
+    assert [entry.name for entry in private_roots_dir().iterdir()] == ['stale']
 
 
 async def test_reaping_never_follows_a_symlink_in_the_roots_dir(tmp_path: Path, temp_dir: Path) -> None:
     outside = tmp_path / 'outside'
     outside.mkdir()
     (outside / 'kept').write_text('x')
-    private_roots_dir().mkdir(mode=0o700)
-    link = private_roots_dir() / 'link'
+    link = _private_roots_dir_as_a_leg_leaves_it() / 'link'
     link.symlink_to(outside)
     outside.chmod(0o500)
     try:
         _age(link, 2 * STALE_ROOT_AGE_SECS)
         _age(outside, 2 * STALE_ROOT_AGE_SECS)
 
-        async with private_pytest_temp_root():
-            pass
+        reap_stale_roots(private_roots_dir())
 
         assert link.is_symlink()
         assert outside.stat().st_mode & 0o777 == 0o500
@@ -360,53 +399,35 @@ async def test_a_refused_roots_dir_is_never_reaped(
     assert aged.is_dir()
 
 
-def _stale_empty_root() -> Path:
-    private_roots_dir().mkdir(mode=0o700, exist_ok=True)
-    stale = private_roots_dir() / 'stale'
-    stale.mkdir()
-    _age(stale, 2 * STALE_ROOT_AGE_SECS)
-    return stale
-
-
-async def test_a_stale_root_one_leg_is_reaping_is_left_to_that_leg(
+async def test_a_stale_root_one_reap_has_claimed_is_left_to_that_reap(
     temp_dir: Path, caplog: pytest.LogCaptureFixture,
 ) -> None:
     _stale_empty_root()
-    own_roots: list[Path] = []
 
-    async def leg(in_body: asyncio.Event, leave: asyncio.Event) -> None:
-        async with private_pytest_temp_root() as root:
-            assert root.path is not None
-            own_roots.append(root.path)
-            in_body.set()
-            await leave.wait()
+    def warnings() -> list[str]:
+        return [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
 
-    first_in_body, first_leaves, second_in_body, second_leaves = (asyncio.Event() for _ in range(4))
     with (
         caplog.at_level(logging.WARNING, logger='orchestrator.pytest_temp_root'),
-        held_under_private_roots(os, 'rmdir', unless=lambda path: path in own_roots) as hold,
+        held_under_private_roots(os, 'rmdir') as hold,
     ):
-        first = asyncio.create_task(leg(first_in_body, first_leaves))
-        second = asyncio.create_task(leg(second_in_body, second_leaves))
-        await wait_responsive(first_in_body.wait(), timeout=LEG_STEP_TIMEOUT_SECS, label='the first leg to reach its body')
-        await wait_responsive(second_in_body.wait(), timeout=LEG_STEP_TIMEOUT_SECS, label='the second leg to reach its body')
-        first_leaves.set()
+        first = asyncio.create_task(asyncio.to_thread(reap_stale_roots, private_roots_dir()))
         await hold.entered()
 
-        second_leaves.set()
-        await wait_responsive(
-            asyncio.wait([second]), timeout=LEG_STEP_TIMEOUT_SECS, label='the second leg to end while the first still reaps the stale root',
-        )
-        second.result()
+        reap_stale_roots(private_roots_dir())
+
+        [claimed] = private_roots_dir().iterdir()
+        assert claimed.name.startswith('.reaping-')
+        assert warnings() == []
         hold.release()
-        await wait_responsive(asyncio.wait([first]), timeout=LEG_STEP_TIMEOUT_SECS, label='the first leg to end once it has reaped the stale root')
-        first.result()
+        await wait_responsive(first, timeout=LEG_STEP_TIMEOUT_SECS, label='the first reap to finish once released')
 
     assert list(private_roots_dir().iterdir()) == []
-    assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == []
+    assert warnings() == []
 
 
-async def test_a_leg_cancelled_while_it_reaps_a_stale_root_ends_without_waiting_and_the_reap_still_finishes(
+@pytest.mark.real_stale_root_reap
+async def test_a_leg_ending_does_not_wait_for_a_stale_roots_removal_and_the_removal_still_finishes(
     temp_dir: Path,
 ) -> None:
     _stale_empty_root()
@@ -420,9 +441,11 @@ async def test_a_leg_cancelled_while_it_reaps_a_stale_root_ends_without_waiting_
     with held_under_private_roots(os, 'rmdir', unless=lambda path: path in own_roots) as hold:
         task = asyncio.create_task(leg())
         await hold.entered()
-        task.cancel()
-        await wait_responsive(asyncio.wait([task]), timeout=LEG_STEP_TIMEOUT_SECS, label='the leg cancelled mid-reap to end')
-        assert task.cancelled()
+        await wait_responsive(
+            asyncio.wait([task]), timeout=LEG_STEP_TIMEOUT_SECS,
+            label='the leg to end while its reap of a stale root is still held',
+        )
+        task.result()
         assert list(private_roots_dir().iterdir()), 'the reap finished before it was released'
         hold.release()
         await hold.finished()
@@ -430,18 +453,40 @@ async def test_a_leg_cancelled_while_it_reaps_a_stale_root_ends_without_waiting_
     assert list(private_roots_dir().iterdir()) == []
 
 
-async def test_a_roots_dir_opened_to_other_users_during_a_leg_is_not_reaped_and_is_named_in_a_warning(
+@pytest.mark.real_stale_root_reap
+async def test_a_leg_whose_reap_cannot_start_a_thread_still_ends_and_names_the_roots_dir_in_a_warning(
+    temp_dir: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stale = _stale_empty_root()
+    real_start = threading.Thread.start
+
+    def start(thread: threading.Thread) -> None:
+        if thread.name == STALE_ROOT_REAP_THREAD_NAME:
+            raise RuntimeError("can't start new thread")
+        real_start(thread)
+
+    monkeypatch.setattr(threading.Thread, 'start', start)
+    with caplog.at_level(logging.WARNING, logger='orchestrator.pytest_temp_root'):
+        async with private_pytest_temp_root():
+            pass
+
+    assert stale.is_dir()
+    assert any(
+        record.levelno == logging.WARNING and str(private_roots_dir()) in record.getMessage()
+        for record in caplog.records
+    )
+
+
+async def test_a_roots_dir_opened_to_other_users_is_not_reaped_and_is_named_in_a_warning(
     temp_dir: Path, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    private_roots_dir().mkdir(mode=0o700)
-    aged = private_roots_dir() / 'aged'
+    aged = _private_roots_dir_as_a_leg_leaves_it() / 'aged'
     aged.mkdir()
     _age(aged, 2 * STALE_ROOT_AGE_SECS)
+    private_roots_dir().chmod(0o755)
 
     with caplog.at_level(logging.WARNING, logger='orchestrator.pytest_temp_root'):
-        async with private_pytest_temp_root() as root:
-            assert root.path is not None
-            private_roots_dir().chmod(0o755)
+        reap_stale_roots(private_roots_dir())
 
     assert [entry.name for entry in private_roots_dir().iterdir()] == ['aged']
     assert any(
@@ -481,7 +526,7 @@ def _aged_root_in(parent: Path, name: str, *, by_secs: float) -> Path:
     return root
 
 
-async def test_a_leg_ending_reaps_stale_roots_in_the_legacy_roots_dir_and_keeps_younger_ones(
+async def test_a_reap_removes_stale_roots_in_the_legacy_roots_dir_and_keeps_younger_ones(
     temp_dir: Path,
 ) -> None:
     legacy = _legacy_roots_dir(temp_dir)
@@ -489,8 +534,7 @@ async def test_a_leg_ending_reaps_stale_roots_in_the_legacy_roots_dir_and_keeps_
     _aged_root_in(legacy, 'stale', by_secs=2 * STALE_ROOT_AGE_SECS)
     _aged_root_in(legacy, 'young', by_secs=0.5 * STALE_ROOT_AGE_SECS)
 
-    async with private_pytest_temp_root():
-        pass
+    reap_stale_roots(_private_roots_dir_as_a_leg_leaves_it())
 
     assert [entry.name for entry in legacy.iterdir()] == ['young']
 
@@ -500,8 +544,7 @@ async def test_the_legacy_roots_dir_is_removed_once_its_last_root_is_reaped(temp
     legacy.mkdir(mode=0o700)
     _aged_root_in(legacy, 'stale', by_secs=2 * STALE_ROOT_AGE_SECS)
 
-    async with private_pytest_temp_root():
-        pass
+    reap_stale_roots(_private_roots_dir_as_a_leg_leaves_it())
 
     assert not os.path.lexists(legacy)
     assert private_roots_dir().is_dir()
@@ -511,8 +554,7 @@ async def test_a_host_without_a_legacy_roots_dir_reaps_without_a_warning(
     temp_dir: Path, caplog: pytest.LogCaptureFixture,
 ) -> None:
     with caplog.at_level(logging.WARNING, logger='orchestrator.pytest_temp_root'):
-        async with private_pytest_temp_root():
-            pass
+        reap_stale_roots(_private_roots_dir_as_a_leg_leaves_it())
 
     assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == []
     assert not os.path.lexists(_legacy_roots_dir(temp_dir))
@@ -532,13 +574,13 @@ async def test_a_legacy_roots_dir_another_user_could_control_is_neither_reaped_n
     aged.mkdir()
     _age(aged, 2 * STALE_ROOT_AGE_SECS)
 
-    async with private_pytest_temp_root() as root:
-        assert root.path is not None
+    reap_stale_roots(_private_roots_dir_as_a_leg_leaves_it())
 
     assert aged.is_dir()
     assert is_still_the_same_kind(legacy.lstat().st_mode)
 
 
+@pytest.mark.real_stale_root_reap
 async def test_the_legacy_roots_dir_retired_is_the_one_beside_the_legs_own_roots_dir(
     tmp_path: Path, temp_dir: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -551,9 +593,17 @@ async def test_the_legacy_roots_dir_retired_is_the_one_beside_the_legs_own_roots
     another_legacy.mkdir(mode=0o700)
     _aged_root_in(another_legacy, 'stale', by_secs=2 * STALE_ROOT_AGE_SECS)
 
-    async with private_pytest_temp_root() as root:
-        assert root.path is not None
-        monkeypatch.setattr(tempfile, 'tempdir', str(another_temp_dir))
+    async def leg() -> None:
+        async with private_pytest_temp_root() as root:
+            assert root.path is not None
+            monkeypatch.setattr(tempfile, 'tempdir', str(another_temp_dir))
+
+    with held_under_private_roots(os, 'rmdir', under=temp_dir) as hold:
+        task = asyncio.create_task(leg())
+        await hold.entered()
+        hold.release()
+        await hold.finished()
+        await wait_responsive(task, timeout=LEG_STEP_TIMEOUT_SECS, label='the leg to end')
 
     assert not os.path.lexists(legacy)
     assert [entry.name for entry in another_legacy.iterdir()] == ['stale']

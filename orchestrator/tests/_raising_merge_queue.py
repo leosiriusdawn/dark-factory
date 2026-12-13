@@ -18,6 +18,7 @@ from typing import Protocol
 
 class QueuedRequest(Protocol):
     task_id: str
+    task_files: list[str] | None
 
 
 class Enqueued(Exception):

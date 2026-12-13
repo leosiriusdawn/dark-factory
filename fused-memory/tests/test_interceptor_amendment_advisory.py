@@ -285,7 +285,7 @@ class AmendmentJournalOutage:
     def __init__(self) -> None:
         self.events: list[ReconciliationEvent] = []
 
-    def enqueue(self, event: ReconciliationEvent) -> bool:
+    async def enqueue(self, event: ReconciliationEvent) -> bool:
         self.events.append(event)
         if event.type == 'task_text_amended':
             raise RuntimeError('event queue unavailable')

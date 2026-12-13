@@ -157,8 +157,10 @@ from fused_memory.models.scope import resolve_project_id_for_root  # noqa: E402
 from shared.capability_manifest import (  # noqa: E402
     MECHANICAL_CHECK_KINDS,
     CapabilityManifestDoc,
+    DeliveredCheck,
     DeliveredCheckMeta,
     load_capability_manifest,
+    metadata_check_entry,
 )
 from shared.task_metadata import ExternalDep  # noqa: E402
 from shared.task_statuses import TERMINAL  # noqa: E402
@@ -420,13 +422,14 @@ class DescriptorDrift(NamedTuple):
     task_check: dict
 
 
-def _expected_meta(capability_name: str, check: object) -> dict:
+def _expected_meta(capability_name: str, check: DeliveredCheck) -> dict:
     """The normalized descriptor a re-decompose WOULD stamp for this capability.
 
-    Constructed field-for-field the way manifest_stamping.py step 5 constructs
-    it, so the comparison is against exactly what the stamper would write —
-    not against an approximation of it. Normalizing through
-    :class:`DeliveredCheckMeta` on this side and the task side both is what
+    Built by ``shared.capability_manifest::metadata_check_entry``, the one copy
+    rule manifest_stamping.py step 5 also calls, so the comparison is against
+    exactly what the stamper would write — not against an approximation of it.
+    Normalizing through :class:`DeliveredCheckMeta` on this side and the task
+    side both is what
     makes an ABBREVIATED task entry (one omitting the defaulted ``script`` /
     ``args`` / ``timeout_secs`` keys) compare equal to a full one, which is the
     difference between the 8 real drift rows and 22 absent-vs-default artifacts.
@@ -444,16 +447,7 @@ def _expected_meta(capability_name: str, check: object) -> dict:
     ``git_discovery_failed`` handling was written to avoid, so this degrades to
     a coverage row instead.
     """
-    return DeliveredCheckMeta(
-        name=capability_name,
-        kind=check.kind,  # type: ignore[union-attr]
-        pattern=check.pattern,  # type: ignore[union-attr]
-        expect=check.expect,  # type: ignore[union-attr]
-        paths=check.paths,  # type: ignore[union-attr]
-        script=check.script,  # type: ignore[union-attr]
-        args=check.args,  # type: ignore[union-attr]
-        timeout_secs=check.timeout_secs,  # type: ignore[union-attr]
-    ).model_dump()
+    return metadata_check_entry(capability_name, check)
 
 
 class AuditCoverage(NamedTuple):
@@ -1028,7 +1022,10 @@ def audit_project(project_root: str, manifest_root: str | None = None) -> Projec
                 if expected == actual:
                     continue
 
-                differing = tuple(sorted(k for k in expected if expected[k] != actual[k]))
+                differing = tuple(sorted(
+                    k for k in expected.keys() | actual.keys()
+                    if expected.get(k) != actual.get(k)
+                ))
                 findings.append(DescriptorDrift(
                     manifest=relpath,
                     task_id=task_id,

@@ -19,8 +19,8 @@ that computation to the sole closer — the port-8103 watcher session, or an
 operator running ``scripts/derive_orphaned_recon_escalations.py --apply``.
 
 Covers here (steps 1/3/5 of the plan):
-- REAPABLE_STALE_CATEGORIES / TERMINAL_TASK_STATUSES: the single-owner
-  constants naming the reapable population and the terminal statuses.
+- REAPABLE_STALE_CATEGORIES: the single-owner constant naming the reapable
+  population.
 - escalation_project_id: the single owner of the ``project_id:`` detail-line
   parse (a deliberate INV-2 exception — ``Escalation`` has no such field).
 - select_reapable_escalations: pure category/status/level filter.
@@ -37,6 +37,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.task_statuses import TaskStatus
 
 from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
 from fused_memory.config.schema import ReconciliationConfig
@@ -47,7 +48,6 @@ from fused_memory.reconciliation.orphaned_recon_escalation_sweep import (
     ORPHANED_ESCALATION_FLAG_CATEGORY,
     ORPHANED_ESCALATION_FLAG_TYPE,
     REAPABLE_STALE_CATEGORIES,
-    TERMINAL_TASK_STATUSES,
     build_orphaned_escalation_flag,
     classify_orphan,
     escalation_project_id,
@@ -58,6 +58,7 @@ from fused_memory.reconciliation.orphaned_recon_escalation_sweep import (
 )
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
+from reconciliation.stage_builders import build_stage, run_stage
 
 GATE_BACKLOG = 'reconciliation_stale_gate_backlog'
 HUMAN_OPERATOR = 'reconciliation_stale_human_operator'
@@ -129,18 +130,6 @@ class TestSingleOwnerConstants:
         assert frozenset({GATE_BACKLOG, HUMAN_OPERATOR}) == REAPABLE_STALE_CATEGORIES, (
             'reapable category set must name exactly the two recon stale '
             f'families; got {sorted(REAPABLE_STALE_CATEGORIES)!r}'
-        )
-
-    def test_terminal_statuses_are_done_and_cancelled(self):
-        """Only ``done``/``cancelled`` are terminal — ``deferred``/``blocked`` are not.
-
-        ``deferred`` is deliberately excluded: a deferred task can return to
-        ``blocked`` and re-qualify for selection, so reaping its record would
-        re-arm the filing rule and reproduce the measured re-file churn.
-        """
-        assert frozenset({'done', 'cancelled'}) == TERMINAL_TASK_STATUSES, (
-            'terminal statuses must be exactly done/cancelled; got '
-            f'{sorted(TERMINAL_TASK_STATUSES)!r}'
         )
 
 
@@ -351,26 +340,19 @@ class TestClassifyOrphan:
     make the two disagree about which records are safe to close.
     """
 
-    @pytest.mark.parametrize('status', ['done', 'cancelled'])
-    def test_terminal_statuses_classify_terminal(self, status):
-        """A ``done``/``cancelled`` subject can never re-qualify for selection."""
-        esc = make_escalation(task_id='650')
-
-        assert classify_orphan(esc, {'650': status}) == 'terminal'
-
-    @pytest.mark.parametrize(
-        'status', ['blocked', 'pending', 'in-progress', 'review', 'deferred'],
-    )
-    def test_non_terminal_statuses_classify_live(self, status):
-        """Anything else is LIVE and must never be handed to the closer.
+    @pytest.mark.parametrize('status', list(TaskStatus), ids=lambda s: s.value)
+    def test_every_task_status_member_classifies_terminal_or_live(self, status):
+        """A ``done``/``cancelled`` subject can never re-qualify for selection;
+        anything else is LIVE and must never be handed to the closer.
 
         ``blocked`` is the load-bearing case: it is exactly the state that
         re-qualifies the subject for re-selection, so resolving its record
         re-arms the filing rule (measured churn esc-650-1 -> esc-650-2 in ~4h).
         """
         esc = make_escalation(task_id='650')
+        expected = 'terminal' if status in (TaskStatus.DONE, TaskStatus.CANCELLED) else 'live'
 
-        assert classify_orphan(esc, {'650': status}) == 'live'
+        assert classify_orphan(esc, {'650': status.value}) == expected
 
     def test_absent_id_classifies_missing(self):
         """No row in the census (in any tag) is 'missing'."""
@@ -1499,27 +1481,26 @@ _STAT_KEYS = (
 )
 
 
-def _make_consolidator(*, escalation_queue, taskmaster):
+def _make_consolidator(*, escalation_queue, taskmaster, **inputs):
     """Build a ``MemoryConsolidator`` wired for the sweep (mirrors test_stage1.py)."""
     memory_mock = AsyncMock()
     memory_mock.get_episodes = AsyncMock(return_value=[])
-    memory_mock.mem0 = AsyncMock()
-    memory_mock.mem0.get_all = AsyncMock(return_value={'results': []})
+    memory_mock.list_memories = AsyncMock(return_value={'results': []})
     memory_mock.get_status = AsyncMock(return_value={})
 
-    stage = MemoryConsolidator(
-        StageId.memory_consolidator,
-        memory_mock,
-        taskmaster,
-        AsyncMock(),  # journal
-        ReconciliationConfig(),
+    return build_stage(
+        MemoryConsolidator,
+        memory_service=memory_mock,
+        taskmaster=taskmaster,
+        journal=AsyncMock(),
+        config=ReconciliationConfig(),
         scope=ProjectScope(ProjectId('dark_factory'), ProjectRoot(DARK_ROOT)),
         known_projects=dict(KNOWN_PROJECTS),
+        episode_limit=5,
+        memory_limit=10,
+        escalation_queue=escalation_queue,
+        **inputs,
     )
-    stage.episode_limit = 5
-    stage.memory_limit = 10
-    stage._escalation_queue = escalation_queue
-    return stage
 
 
 async def _run_stage(stage, *, base_flags=None, dedup_mock=None):
@@ -1540,7 +1521,8 @@ async def _run_stage(stage, *, base_flags=None, dedup_mock=None):
             new=dedup_mock,
         ),
     ):
-        report = await stage.run(
+        report = await run_stage(
+            stage,
             events=[],
             watermark=Watermark(project_id='dark_factory'),
             prior_reports=[],
@@ -1654,8 +1636,11 @@ class TestMemoryConsolidatorOrphanedEscalationWiring:
         """
         queue = make_queue([make_escalation(task_id='650')])
         taskmaster = make_taskmaster({DARK_ROOT: {'master': {'650': 'done'}}})
-        stage = _make_consolidator(escalation_queue=queue, taskmaster=taskmaster)
-        stage.remediation_findings = [{'description': 'fix something'}]
+        stage = _make_consolidator(
+            escalation_queue=queue,
+            taskmaster=taskmaster,
+            remediation_findings=[{'description': 'fix something'}],
+        )
 
         report, _ = await _run_stage(stage)
 

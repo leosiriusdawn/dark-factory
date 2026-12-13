@@ -735,14 +735,24 @@ def test_a_deferred_home_is_raised_again_saying_it_is_deferred_never_closed(proj
     assert "'deferred'" in raised_again and 'closed' not in raised_again
 
 
+_ABSENT = object()
+
+
 @pytest.mark.parametrize(
-    ('tool', 'field'),
-    [('get_pending_escalations', 'task_id'), ('get_task_escalations', 'id')],
+    ('tool', 'field', 'value'),
+    [
+        pytest.param('get_pending_escalations', 'task_id', _ABSENT, id='pending-without-task_id'),
+        pytest.param('get_task_escalations', 'id', _ABSENT, id='history-without-id'),
+        pytest.param('get_pending_escalations', 'task_id', 13390, id='pending-int-task_id'),
+        pytest.param('get_task_escalations', 'id', None, id='history-null-id'),
+    ],
 )
-def test_an_escalation_record_without_its_field_is_an_escalation_failure(project_root, seed, tool, field):
+def test_an_escalation_record_without_a_usable_field_is_an_escalation_failure(project_root, seed, tool, field, value):
     stub = StubMcp(seed([{'id': 2733, 'status': 'done'}]))
     record = {'id': 'esc-x-1', 'task_id': DEAD_2733.escalation_task_id(), 'status': 'dismissed', 'level': 0}
-    reshaped = {name: value for name, value in record.items() if name != field}
+    reshaped = {name: held for name, held in record.items() if name != field}
+    if value is not _ABSENT:
+        reshaped[field] = value
 
     def escalation(called: str, args: Mapping[str, object]) -> Mapping[str, object]:
         return {'result': [reshaped]} if called == tool else stub.escalation(called, args)
@@ -1062,6 +1072,29 @@ T0 = NOW - datetime.timedelta(hours=20)
 
 ONE_DEAD = register_document(debt=(_site('m.py', 1, TaskRef(2733)),))
 
+# Filed by fused-memory/src/fused_memory/reconciliation/backlog_policy.py::BacklogPolicy; task 9322 keeps its task_id null.
+NULL_TASK_BACKLOG_ROW: Mapping[str, object] = {
+    'id': 'esc-reconciliation-backlog-dark_factory-2026-12-08T234642_1829870000',
+    'task_id': None,
+    'category': 'infra_issue',
+    'severity': 'blocking',
+    'level': 1,
+    'status': 'pending',
+    'summary': 'Reconciliation backlog exceeded for dark_factory: 900/500',
+    'suggested_action': 'drain_reconciliation',
+    'timestamp': '2026-12-08T23:46:42.182987+00:00',
+    'triaged_at': None,
+    'triaged_by': None,
+    'triage_note': '',
+    'updated_at': '2026-12-09T05:22:38.299288+00:00',
+    'root_cause': '',
+    'member_ids': [],
+    'pin_declared_by': [],
+    'policy_class': None,
+    'claimed_at': None,
+    'claimed_by': None,
+}
+
 
 def stamp_path(project_root: Path) -> Path:
     return project_root / exception_register.SWEEP_STATE_PATH
@@ -1254,6 +1287,31 @@ def test_a_dependency_that_stays_down_is_reported_once_not_every_run(project_roo
     assert second.failure.stage is FailureStage.STORE
     assert 'still pending' in second.failure.detail
     assert (stamped(project_root)['ok'], stamped(project_root)['last_run']) == (False, T0.isoformat())
+
+
+def test_a_pending_escalation_about_no_task_holds_no_finding_slot(project_root, seed):
+    stub = StubMcp(seed([{'id': 2733, 'status': 'done'}]), foreign_pending=(NULL_TASK_BACKLOG_ROW,))
+
+    result = run_once(project_root, stub, ONE_DEAD)
+
+    assert result.ok
+    assert result.failure is None
+    assert result.filed == 1
+    assert len(stub.tool_calls('submit_task')) == 1
+
+
+def test_a_failure_report_pending_beside_a_no_task_escalation_is_not_sent_again(project_root):
+    write_prior_stamp(project_root)
+    stub = StubMcp(tasks_db_path(project_root), foreign_pending=(NULL_TASK_BACKLOG_ROW,))
+
+    run_once(project_root, stub, ONE_DEAD)
+    second = run_once(project_root, stub, ONE_DEAD)
+
+    (escalated,) = stub.tool_calls('escalate_info')
+    assert escalated['task_id'] == FAILURE_TASK_ID
+    assert second.failure is not None
+    assert second.failure.stage is FailureStage.STORE
+    assert 'still pending' in second.failure.detail
 
 
 def test_a_failure_is_still_reported_when_the_pending_queue_is_unreadable(project_root, seed):

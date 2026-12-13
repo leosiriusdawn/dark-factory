@@ -33,12 +33,12 @@ from collections.abc import Iterable
 from typing import Any
 
 from fused_memory.models.reconciliation import EventType, ReconciliationEvent
-from fused_memory.reconciliation.flag_identity import FlagTypeFamily, extract_flag_uuids
-from fused_memory.reconciliation.mem0_tombstone import is_protected_mirror_record
-from fused_memory.reconciliation.recon_self_model import (
+from fused_memory.recon_state.recon_self_model import (
     MCP_DELETE_MEMORY_DELETER,
     MEM0_TOMBSTONE_DELETERS,
 )
+from fused_memory.reconciliation.flag_identity import FlagTypeFamily, extract_flag_uuids
+from fused_memory.reconciliation.mem0_tombstone import is_protected_mirror_record
 
 logger = logging.getLogger(__name__)
 
@@ -123,7 +123,7 @@ async def filter_benign_sweep_deletion_flags(
     citation verification, so it appears only in the description, next to run
     ids and present records that are neither tombstoned nor deleted.  A swept
     id is ``benign`` when its tombstone's ``deleter`` is in
-    :data:`~fused_memory.reconciliation.recon_self_model.MEM0_TOMBSTONE_DELETERS`,
+    :data:`~fused_memory.recon_state.recon_self_model.MEM0_TOMBSTONE_DELETERS`,
     ``undocumented_deleter`` when it names any other deleter, and
     ``untombstoned`` otherwise.  An ``mcp_delete_memory`` tombstone whose victim
     is a protected cycle_summary mirror is ``agent_deleted_protected_record``:

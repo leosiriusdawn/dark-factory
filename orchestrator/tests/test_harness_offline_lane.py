@@ -136,6 +136,7 @@ class TestOfflineLaneWiring:
         submit_task = AsyncMock(return_value=SubmittedTask('7001', 'deferred'))
         harness.scheduler.submit_task = submit_task
         harness.scheduler.dispatch_tool = AsyncMock(side_effect=_no_open_lane_tasks)
+        harness.config.verify_cold_preprovision_command = ''
         git = harness.config.git
         git.offline_lane_enabled = True
         git.persistent_offline_deep_worktree = True

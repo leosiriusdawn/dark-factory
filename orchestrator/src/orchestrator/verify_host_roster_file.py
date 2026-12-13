@@ -59,6 +59,7 @@ class RosterHost(_Frozen):
     df_checkout_path: str
     gate_checkouts_path: str | None = None
     enabled: bool = True
+    watchdog_heartbeat_timeout_secs: float | None = None
     wrapper_env: dict[str, str] = {}
     waived: dict[str, str] = {}
     projects: dict[str, RosterProject]
@@ -96,6 +97,7 @@ class RosterRunner:
     enabled: bool
     task_slots: int | None
     trust: Trust
+    watchdog_heartbeat_timeout_secs: float | None = None
 
 
 class Roster(_Frozen):
@@ -138,6 +140,7 @@ def _runner(name: str, host: RosterHost, project: RosterProject) -> RosterRunner
         enabled=host.enabled,
         task_slots=project.task_slots,
         trust=project.trust,
+        watchdog_heartbeat_timeout_secs=host.watchdog_heartbeat_timeout_secs,
     )
 
 

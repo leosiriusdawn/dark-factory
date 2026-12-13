@@ -2306,6 +2306,18 @@ def with_pytest_timeout(cmd: VerifyCmd, secs: int) -> VerifyCmd:
     return _append_value_flag(cmd, '--timeout', str(secs))
 
 
+
+def with_collect_only(cmd: VerifyCmd) -> VerifyCmd:
+    """Return *cmd* with ``--collect-only`` appended to ``base_flags``: a collection probe.
+
+    Shaped as ``with_pytest_timeout``: a no-op (returns *cmd* itself) unless
+    ``cmd.tool is ToolKind.PYTEST and cmd.raw is None``, and when the flag is
+    already there. A boolean flag, so not through ``_append_value_flag``.
+    """
+    if cmd.tool is not ToolKind.PYTEST or cmd.raw is not None or '--collect-only' in cmd.base_flags:
+        return cmd
+    return replace(cmd, base_flags=(*cmd.base_flags, '--collect-only'))
+
 def govern_cpu(cmd: VerifyCmd, exec_path: str | None) -> VerifyCmd:
     """Return *cmd* with a cpu-governed-exec wrapper appended to ``wrappers``.
 

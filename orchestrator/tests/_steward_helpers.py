@@ -18,7 +18,7 @@ from orchestrator.event_store import EventType
 def _make_result(
     cost=1.0, turns=5, session_id='sess-abc', success=True,
     duration_ms=5000, stderr='', timed_out=False, subtype='',
-    ended_awaiting_background=False,
+    ended_awaiting_background=False, agentic_turns=None,
 ) -> AgentResult:
     return AgentResult(
         success=success,
@@ -31,6 +31,7 @@ def _make_result(
         timed_out=timed_out,
         subtype=subtype,
         ended_awaiting_background=ended_awaiting_background,
+        agentic_turns=agentic_turns,
     )
 
 

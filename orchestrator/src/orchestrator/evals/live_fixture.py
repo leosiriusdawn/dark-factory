@@ -34,6 +34,7 @@ Emitted                      Value
 ``verify_commands``          the caller's gates (a copy)
 ``modules``                  ``task.metadata.modules`` (a copy)
 ``plan``                     the caller's plan (a deep copy)
+``max_architect_turns``      the caller's ceiling; architect shape only
 ===========================  ===============================================
 
 Every other key ``runner.load_task``'s consumers read is omitted, so the
@@ -47,12 +48,16 @@ behind it, and deliberately restates none of the default VALUES —
   emitting them here).
 - *Not the fixture's to decide* — ``timeout_minutes`` (every run path takes a
   ``timeout_override``, so wall clock is the coordinator's call-site concern)
-  and the four runner knobs ``max_execute_iterations`` /
-  ``max_review_cycles`` / ``judge_after_each_iteration`` /
-  ``max_architect_turns``. No live task determines any of them, and the runner
-  defaults are the standard the INCUMBENT is also measured under — pinning
-  them here would silently fork shadow cells from the corpus baseline the
-  whole comparison depends on.
+  and the three runner knobs ``max_execute_iterations`` /
+  ``max_review_cycles`` / ``judge_after_each_iteration``. No live task
+  determines any of them, and the runner defaults are the standard the
+  INCUMBENT is also measured under — pinning them here would silently fork
+  shadow cells from the corpus baseline the whole comparison depends on.
+  ``max_architect_turns`` is the exception, and is emitted for the architect
+  shape only: a live architect cell is paired against PRODUCTION's architect,
+  which runs at production's ``max_turns.architect``, so the runner passes
+  that value in rather than letting the corpus default stand. The builder
+  stays argument-pure.
 - *Parity with the corpus* — ``setup_commands`` is omitted, as the ζ-minted
   corpus records also omit it; ``uv run`` self-syncs, so emitting a guessed
   sync command would be new behaviour rather than parity.
@@ -87,6 +92,10 @@ __all__ = [
     'live_verify_commands',
 ]
 
+# The shapes whose runner reads ``max_architect_turns`` off the fixture
+# (``run_architect_eval`` → ``architect_eval.py::architect_invocation``).
+_ARCHITECT_TURNS_SHAPES = frozenset({ShadowShape.ARCHITECT})
+
 # The gates every cell must carry explicitly. A cell missing one silently
 # inherits the BASE config's command from
 # ``runner.py::build_eval_orch_config`` — a different gate than the corpus
@@ -108,6 +117,39 @@ def _resolved_shape(shape: str) -> ShadowShape:
         raise ValueError(
             f'build_live_fixture: unknown shape {shape!r} (expected one of {valid})'
         ) from None
+
+
+def _resolved_architect_turns(shape: ShadowShape, max_architect_turns: object) -> dict:
+    """The ``max_architect_turns`` entry *shape*'s fixture carries, refusing a misfit.
+
+    Required, as a positive int, exactly for the shapes whose runner reads the
+    key, and refused for every other shape, where it would be silently ignored.
+    """
+    if shape not in _ARCHITECT_TURNS_SHAPES:
+        if max_architect_turns is not None:
+            raise ValueError(
+                f'build_live_fixture: shape {shape.value!r} forbids '
+                f'max_architect_turns (got {max_architect_turns!r}); its runner '
+                f'never reads the key, so it would be silently ignored'
+            )
+        return {}
+    if max_architect_turns is None:
+        raise ValueError(
+            f'build_live_fixture: shape {shape.value!r} requires '
+            f'max_architect_turns; without it '
+            f'architect_eval.py::architect_invocation falls back to 50 turns, '
+            f"not production's max_turns.architect the cell is paired against"
+        )
+    if (
+        not isinstance(max_architect_turns, int)
+        or isinstance(max_architect_turns, bool)
+        or max_architect_turns <= 0
+    ):
+        raise ValueError(
+            f'build_live_fixture: max_architect_turns must be a positive int '
+            f'(got {max_architect_turns!r})'
+        )
+    return {'max_architect_turns': max_architect_turns}
 
 
 def _resolved_project_root(project_root: Path | str) -> str:
@@ -204,12 +246,14 @@ def build_live_fixture(
     verify_commands: dict[str, str],
     shape: str,
     cell_id: str,
+    max_architect_turns: int | None = None,
 ) -> dict:
     """Render the LIVE *task* as an eval fixture pinned at *base_sha*.
 
     Returns a dict accepted unchanged by ``runner.load_task``'s consumers.
-    The eight emitted keys and every deliberate omission are tabled in the
-    module docstring; the builder reads nothing but these arguments.
+    The eight emitted keys (nine for the architect shape) and every deliberate
+    omission are tabled in the module docstring; the builder reads nothing but
+    these arguments.
 
     *base_sha* is the task's ``metadata.branch_base_sha`` — the commit the
     production worktree was cut from, and the commit the shadow cell's own
@@ -220,8 +264,13 @@ def build_live_fixture(
     take ``None``. *cell_id* is the ``shadow_cells`` row's ulid, which makes
     the fixture id unique across the cells opened for one task.
 
+    *max_architect_turns* is production's architect turn ceiling, required for
+    the ``architect`` shape and refused for every other.
+
     Raises ``ValueError`` — never logs and continues — on an unrecognised
     *shape*, a *plan* that disagrees with the shape's ``requires_plan``, a
+    *max_architect_turns* missing, non-positive or not an int for the
+    architect shape, or given for any other shape, a
     *base_sha* that is not a 40-hex sha, an empty *cell_id*, a record with no
     task id, a relative or empty *project_root*, a *verify_commands* missing
     any of the three gates, or a malformed ``metadata.modules``. Every one of
@@ -243,6 +292,7 @@ def build_live_fixture(
             f'plan (got a plan); its runner plans live and never reads one, '
             f'so a plan here would be silently ignored'
         )
+    architect_turns = _resolved_architect_turns(resolved_shape, max_architect_turns)
     if not is_valid_sha_40(base_sha):
         raise ValueError(
             f'build_live_fixture: base_sha must be a 40-char lowercase hex '
@@ -282,6 +332,7 @@ def build_live_fixture(
         # through to the live task's plan. The fixture stays `==` to the
         # caller's plan, which is all C3's "plan as given" asks.
         'plan': copy.deepcopy(plan),
+        **architect_turns,
     }
 
 

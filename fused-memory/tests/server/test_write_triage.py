@@ -63,7 +63,7 @@ from fused_memory.server.write_triage import (
     retrieve_candidates,
     triage_write,
 )
-from fused_memory.services.memory_service import RRF_K, SearchResults
+from fused_memory.services.memory_reads import RRF_K, SearchResults
 from fused_memory.utils.clip_disclosure import TruncationFact
 
 # The real post-RRF relevance_score for a rank-1 hit, from production rather

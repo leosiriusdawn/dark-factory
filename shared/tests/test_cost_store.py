@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import sqlite3
 from pathlib import Path
@@ -236,10 +237,10 @@ class TestConnectionReuse:
         real_connect = aiosqlite.connect
         connect_call_count = 0
 
-        async def counting_connect(path):
+        async def counting_connect(path, **kwargs):
             nonlocal connect_call_count
             connect_call_count += 1
-            return await real_connect(path)
+            return await real_connect(path, **kwargs)
 
         with patch('shared.async_sqlite_base.aiosqlite.connect', side_effect=counting_connect):
             async with CostStore(db_path) as store:
@@ -440,9 +441,9 @@ class TestCostStoreOpenClose:
         real_connect = aiosqlite.connect
         close_called = False
 
-        async def fake_connect(path):
+        async def fake_connect(path, **kwargs):
             nonlocal close_called
-            conn = await real_connect(path)
+            conn = await real_connect(path, **kwargs)
             original_close = conn.close
 
             async def tracking_close():
@@ -481,10 +482,10 @@ class TestCostStoreOpenClose:
         real_connect = aiosqlite.connect
         connect_call_count = 0
 
-        async def counting_connect(path):
+        async def counting_connect(path, **kwargs):
             nonlocal connect_call_count
             connect_call_count += 1
-            return await real_connect(path)
+            return await real_connect(path, **kwargs)
 
         with patch('shared.async_sqlite_base.aiosqlite.connect', side_effect=counting_connect):
             results = await asyncio.gather(
@@ -1394,9 +1395,8 @@ class TestInvocationsSchemaColumns:
         ``ALTER TABLE ... ADD COLUMN`` can only append, so a migrated runs.db
         necessarily carries them at the end.  Declaring them anywhere else in
         ``_SCHEMA`` would give a freshly-created DB a different physical column
-        ORDER — and ``orchestrator/tests/test_harness_module_tagger_cost.py``'s
-        ``SELECT * FROM invocations`` is a positional consumer that would then
-        disagree between a fresh and a migrated store.
+        ORDER, and any positional ``SELECT * FROM invocations`` reader would
+        then disagree between a fresh and a migrated store.
         """
         db = tmp_path / 'fresh.db'
         async with CostStore(db):
@@ -1846,3 +1846,46 @@ class TestCostByTaskInWindow:
         store = CostStore(tmp_path / 'costs.db')
         with pytest.raises(RuntimeError, match='CostStore not opened'):
             await store.cost_by_task_in_window(BillingMode.API, _WINDOW_START, _WINDOW_END)
+
+
+async def _drain_worker_queue(store: CostStore) -> None:
+    """Return once aiosqlite's FIFO worker has run every call queued before this read, cancelled ones included."""
+    await store.account_events_in_window(
+        '2000-01-01T00:00:00+00:00', '2100-01-01T00:00:00+00:00'
+    )
+
+
+@pytest.mark.asyncio
+class TestNoWriteTransactionOutlivesItsStatement:
+    async def test_a_write_whose_coroutine_never_resumes_leaves_the_file_writable(
+        self, tmp_path: Path
+    ) -> None:
+        """Reproduces the runs.db 'database is locked' self-deadlock (esc-7976-3, the test_startup_crash_loop_breaker.py flake).
+
+        Cancelling after one loop step leaves the coroutine stuck past its INSERT,
+        as a loop blocked by a synchronous runs.db writer would.
+        """
+        db = tmp_path / 'runs.db'
+        async with CostStore(db) as store:
+            write = asyncio.create_task(
+                store.save_account_event(
+                    account_name='max-d',
+                    event_type='reserve_config',
+                    project_id='p',
+                    run_id='r',
+                    details='{}',
+                    created_at='2026-12-09T00:00:00+00:00',
+                )
+            )
+            await asyncio.sleep(0)
+            write.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await write
+            await _drain_worker_queue(store)
+            with contextlib.closing(sqlite3.connect(db, timeout=0)) as other:
+                other.execute(
+                    'INSERT INTO account_events (account_name, event_type, created_at) '
+                    "VALUES ('max-e', 'switch', '2026-12-09T00:00:01+00:00')"
+                )
+                other.commit()
+                assert other.execute('SELECT COUNT(*) FROM account_events').fetchone() == (2,)

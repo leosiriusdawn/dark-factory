@@ -23,11 +23,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import enum
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal, TypeVar
+from pathlib import Path
+from types import MappingProxyType
+from typing import Literal, Protocol, TypeVar
 
 from shared.asyncio_tasks import cancel_bounded
 from shared.quality_series.rows import CharterClass
@@ -39,6 +42,7 @@ from shared.task_transitions import (
 )
 
 from orchestrator.requeue_cause import RequeueCause
+from orchestrator.steward_session_mode import StewardSessionMode
 from orchestrator.unblock_types import BlockClass
 from orchestrator.verify_categories import FailureCategory
 
@@ -51,13 +55,17 @@ __all__ = [
     "IllegalTransition",
     "PublishedStewardOutcome",
     "RequeueKind",
+    "ShadowPhaseSink",
     "StewardBudgetExhausted",
     "classify_failure",
     "StewardInterrupted",
+    "StewardL0",
     "StewardOutcome",
     "StewardReescalatedL1",
     "StewardResolved",
+    "StewardShadowSink",
     "StewardTerminalDecision",
+    "StewardWait",
     "TerminalReport",
     "WorkflowCancelled",
     "WorkflowOutcome",
@@ -164,8 +172,15 @@ class TerminalReport:
     # transient_api_error_status``.
     # PRODUCERS — the phases that SET this on a REQUEUED report — are γ
     # (execute), ι (debugfix), η (review) and θ (planning and simple_task,
-    # task 3322). Every other construction site leaves it ``None``.
+    # task 3322). One BLOCKED report carries it too: an exhausted EXECUTE
+    # states its last failed implementer's status (task 5388), which no 4xx
+    # can turn into a requeue route. Every other construction site leaves it
+    # ``None``.
     api_error_status: int | None = None
+    # True only on the block that spent the cap-wait sanity bound
+    # (``AllAccountsCappedException``): the run waited out the account pool,
+    # so the block says nothing about the work (task 5388).
+    cap_patience_spent: bool = False
     # Task 6771: the structured cause of a REQUEUED exit, threaded
     # ``TerminalReport -> TaskReport -> Scheduler.record_requeue ->
     # RequeueRecord`` and onto the retry_cap_exhausted escalation's
@@ -342,6 +357,7 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
         WorktreeMissing,
     )
     from orchestrator.lane_branch_holder import BranchCheckedOutElsewhere
+    from orchestrator.rebase_recovery import WedgedWorktreeError
     from orchestrator.recut_ruling import RecutRulingUnreadable, RecutRulingViolation
     from orchestrator.verify import VerifyInfraError
 
@@ -629,6 +645,19 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
             requeue_kind=RequeueKind.BLOCK,
             counts_against_requeue_cap=True,
             reason_prefix='Branch reset: rebase wiped committed task work',
+            block_class=BlockClass.AGENT_FAILURE,
+        ),
+        # WedgedWorktreeError (task 5697): a rebase whose guarded abort failed
+        # and left it in progress.  The workflow sites (_rebase_before_enqueue,
+        # _handle_blocking_dep_report, _inter_iteration_rebase,
+        # _resolve_and_resubmit and the resume paths) have no local handler,
+        # so run()'s generic fallback routes the error through this row.
+        WedgedWorktreeError: BlockDisposition(
+            category=FailureCategory.NONE,
+            escalate_to_human=True,
+            requeue_kind=RequeueKind.BLOCK,
+            counts_against_requeue_cap=True,
+            reason_prefix='Wedged worktree: rebase abort failed and left the rebase in progress',
             block_class=BlockClass.AGENT_FAILURE,
         ),
         # Re-cut rulings (task 3154): a human ruled "re-cut fresh off main",
@@ -1044,6 +1073,16 @@ StewardOutcome = (
 )
 
 
+class StewardWait(enum.Enum):
+    """The contract of one ``TaskWorkflow._await_steward_completion`` call."""
+
+    ADJUDICATION = 'adjudication'
+    """``_mark_blocked`` waiting for the steward to adjudicate the record it just filed."""
+
+    DRAIN_GRACE = 'drain_grace'
+    """The post-merge success tail giving queued steward work a chance to finish."""
+
+
 @dataclass(frozen=True)
 class PublishedStewardOutcome:
     """A StewardOutcome as published by TaskSteward about the level-0
@@ -1055,6 +1094,72 @@ class PublishedStewardOutcome:
 
 class IllegalTransition(Exception):
     """Raised by :meth:`WorkflowStateMachine.transition` on an illegal move."""
+
+
+class ShadowPhaseSink(Protocol):
+    """Who hears every completed workflow machine move (task 5388).
+
+    The workflow reports each raw ``prev -> new`` move, self-moves included,
+    and applies no shadow policy: which moves are phase edges is the
+    listener's decision (``orchestrator/shadow_eval.py::phase_edges``).
+    """
+
+    def notify_transition(self, task_id: str, prev: WorkflowState, new: WorkflowState) -> None: ...
+
+
+@dataclass(frozen=True)
+class StewardL0:
+    """One L0 production's steward is about to hand its agent, as the steward shadow hears it.
+
+    ``lineage_id`` names the ``TaskSteward`` instance (one per instance), so
+    the shadow can carry a session across that instance's L0s. ``task`` and
+    ``escalation`` are read-only copies taken at the handling, so a later
+    mutation of either record never reaches the shadow.
+    ``pending_escalations`` is every pending escalation of the task as
+    production read it at the handling, the handled L0 included. Production
+    briefs its first dispatch from it, and the shadow arm every dispatch; a
+    production cap-retry rebuild re-reads the live queue instead.
+    """
+
+    lineage_id: str
+    task_id: str
+    task: Mapping
+    escalation: Mapping
+    escalation_id: str
+    worktree: Path
+    production_mode: StewardSessionMode
+    pending_escalations: tuple[Mapping, ...]
+
+    def __post_init__(self) -> None:
+        for name in ('lineage_id', 'task_id', 'escalation_id'):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f'StewardL0: {name} must be non-blank (got {value!r})')
+        object.__setattr__(self, 'task', MappingProxyType(copy.deepcopy(dict(self.task))))
+        object.__setattr__(
+            self, 'escalation', MappingProxyType(copy.deepcopy(dict(self.escalation))),
+        )
+        object.__setattr__(self, 'pending_escalations', tuple(
+            MappingProxyType(copy.deepcopy(dict(record)))
+            for record in self.pending_escalations
+        ))
+
+
+class StewardShadowSink(Protocol):
+    """Who hears production's steward work, for the steward shadow shape (task 5820).
+
+    Every method returns at once and never raises: the steward calls them on
+    its own handling path, and the shadow must never change what production
+    does.
+    """
+
+    def notify_steward_l0(self, l0: StewardL0) -> None: ...
+
+    def notify_steward_concluded(
+        self, lineage_id: str, escalation_id: str, outcome: StewardOutcome,
+    ) -> None: ...
+
+    def notify_steward_ended(self, lineage_id: str) -> None: ...
 
 
 # WorkflowState -> TaskStatus projection consumed by WorkflowStateMachine.transition.
@@ -1334,9 +1439,8 @@ class CancellationScope:
         this method and mask the in-flight ``WorkflowCancelled`` that
         ``supervise``'s ``finally`` is already unwinding (which would
         otherwise surface to ``run()`` as an arbitrary exception and have
-        the harness report BLOCKED instead of CANCELLED). This generalizes
-        ``_stop_claimant_heartbeat``'s own bespoke catch-and-log into one
-        uniform per-entry policy, keyed on the entry name — a genuine
+        the harness report BLOCKED instead of CANCELLED). It is one uniform
+        per-entry catch-and-log policy, keyed on the entry name — a genuine
         ``CancelledError`` raised by an entry itself is deliberately NOT
         caught: it stops the remaining entries and propagates.
         """

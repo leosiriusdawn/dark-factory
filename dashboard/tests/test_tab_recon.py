@@ -1,7 +1,7 @@
 """Wiring tests for the Recon tab and its rail badge (task 5320).
 
 THE DEFECT. `runs.status` is written by exactly one place —
-fused-memory/src/fused_memory/reconciliation/journal.py::ReconciliationJournal
+fused-memory/src/fused_memory/recon_state/journal.py::ReconciliationJournal
 — which defaults the column to 'running' and completes a run as 'completed'
 or 'failed'. The dashboard tested for two spellings the store has never
 written: the rail badge counted `'failed' || 'partial'` (a dead disjunct,

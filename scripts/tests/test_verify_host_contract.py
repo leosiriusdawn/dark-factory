@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import textwrap
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ from cli_subprocess_timeout import cli_timeout_from_env
 from orchestrator.config import GitConfig, OrchestratorConfig, VerifyCgroupMemoryConfig
 from orchestrator.verify_host_roster_file import load_roster
 from orchestrator.verify_runner import GIT_PUSH_SSH_CONFIG, REMOTE_TOOL_PATH_PRELUDE
+from stand_in_daemon import fake_tool, reaped_pid, stand_in_daemon
 from verify_host_roster_waived import with_waived
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
@@ -24,6 +26,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEPLOY = REPO_ROOT / 'scripts' / 'deploy'
 CONTRACT = DEPLOY / 'verify_host_contract.py'
 CLI_TIMEOUT = cli_timeout_from_env('VERIFY_HOST_CONTRACT_TEST_TIMEOUT')
+DAEMON_PID_ENV = 'VERIFY_HOST_DAEMON_PID'
 
 TABLE_IDS = [
     'network', 'os_and_user', 'time_zone_and_locale', 'toolchain', 'systemd', 'kernel',
@@ -33,6 +36,7 @@ TABLE_IDS = [
 PORTABLE_ARTIFACTS = [
     DEPLOY / 'verify_host_observe.py',
     DEPLOY / 'verify_host_contract.py',
+    DEPLOY / 'verify_host_reference.py',
     DEPLOY / 'check_verify_host.py',
     DEPLOY / 'provision_verify_host.sh',
     DEPLOY / 'verify-host-wrapper.template.sh',
@@ -52,6 +56,13 @@ def _load(name: str, path: Path) -> Any:
 @functools.cache
 def _contract() -> Any:
     return _load('verify_host_contract', CONTRACT)
+
+
+@pytest.fixture(scope='module', autouse=True)
+def _render_under_a_stand_in_daemon() -> Iterator[None]:
+    with stand_in_daemon(os.environ) as pid, pytest.MonkeyPatch.context() as patch:
+        patch.setenv(DAEMON_PID_ENV, str(pid))
+        yield
 
 
 def _run(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -98,8 +109,10 @@ hosts:
     return path
 
 
-def _render(tmp_path: Path, roster: Path, host: str = 'box', out: str = 'out') -> subprocess.CompletedProcess[str]:
-    return _run('render', host, '--roster', str(roster), '--out', str(tmp_path / out))
+def _render(
+    tmp_path: Path, roster: Path, host: str = 'box', out: str = 'out', env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return _run('render', host, '--roster', str(roster), '--out', str(tmp_path / out), env=env)
 
 
 def _rendered(tmp_path: Path, roster: Path, out: str = 'out') -> Path:
@@ -174,6 +187,27 @@ class TestRender:
 
     def test_the_wrapper_is_written(self, tmp_path: Path) -> None:
         assert (_rendered(tmp_path, _roster(tmp_path)) / 'wrapper.sh').is_file()
+
+    def test_the_reference_node_is_the_daemons_not_the_calling_shells(self, tmp_path: Path) -> None:
+        shell_bin = fake_tool(tmp_path / 'shell-bin', 'node', 'v26.14.0').parent
+        daemon_bin = fake_tool(tmp_path / 'daemon-bin', 'node', 'v22.23.4').parent
+        with stand_in_daemon({**os.environ, 'PATH': f'{daemon_bin}:{os.environ["PATH"]}'}) as daemon_pid:
+            env = {**os.environ, 'PATH': f'{shell_bin}:{os.environ["PATH"]}', DAEMON_PID_ENV: str(daemon_pid)}
+            proc = _render(tmp_path, _roster(tmp_path), env=env)
+        assert proc.returncode == 0, proc.stderr
+        assert _sourced(tmp_path / 'out' / 'host.env', 'REF_NODE_VERSION') == ['v22.23.4']
+        assert 'v22.23.4' in proc.stderr
+        assert 'v26.14.0' in proc.stderr
+
+    def test_without_the_reference_no_daemon_is_read_and_host_env_holds_no_ref_values(self, tmp_path: Path) -> None:
+        env = {**os.environ, DAEMON_PID_ENV: str(reaped_pid())}
+        proc = _run('render', 'box', '--roster', str(_roster(tmp_path)), '--out', str(tmp_path / 'out'),
+                    '--without-reference', env=env)
+        assert proc.returncode == 0, proc.stderr
+        host_env = tmp_path / 'out' / 'host.env'
+        assert 'REF_' not in host_env.read_text()
+        assert _sourced(host_env, 'PROJECT_IDS') == ['p', 'q']
+        assert (tmp_path / 'out' / 'p.yaml').is_file()
 
 
 class TestTheRenderedWrapper:
@@ -277,6 +311,14 @@ class TestRenderRefuses:
     def test_a_waiver_naming_no_requirement(self, tmp_path: Path) -> None:
         message = self._refused(tmp_path, _roster(tmp_path, waived={'memry': 'typo'}))
         assert all(word in message for word in ('box', 'memry'))
+
+    def test_an_unreadable_daemon_environment(self, tmp_path: Path) -> None:
+        proc = _render(tmp_path, _roster(tmp_path), env={**os.environ, DAEMON_PID_ENV: str(reaped_pid())})
+        assert proc.returncode == 1, (proc.stdout, proc.stderr)
+        assert DAEMON_PID_ENV in proc.stderr
+        assert 'Traceback' not in proc.stderr
+        out = tmp_path / 'out'
+        assert not out.exists() or not any(out.iterdir())
 
 
 def test_the_tracked_example_builds_a_host_spec_for_every_host() -> None:

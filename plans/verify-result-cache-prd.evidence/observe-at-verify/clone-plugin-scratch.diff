@@ -1,0 +1,213 @@
+diff --git a/df_verify_cache_plugin.py b/df_verify_cache_plugin.py
+index 9b551895de..a83cee29ab 100644
+--- a/df_verify_cache_plugin.py
++++ b/df_verify_cache_plugin.py
+@@ -45,6 +45,8 @@ if TYPE_CHECKING:
+     import coverage
+ 
+ RECORD_ENV = 'DF_VERIFY_CACHE_RECORD'
++_STRACE_DIR = os.environ.get('DF_STRACE_DIR')  # SCRATCH-ONLY (<scratch-name>): wrap attributed children in strace
++_STRACE_SEQ = __import__('itertools').count()
+ RECORD_DIR_ENV = 'DF_VERIFY_CACHE_RECORD_DIR'
+ ENFORCE_ENV = 'DF_VERIFY_CACHE_ENFORCE_REPO_STATE'
+ ROLE_ENV = 'DF_VERIFY_ROLE'
+@@ -317,6 +319,76 @@ class _VerifyCachePlugin:
+         self._observation: _ItemObservation | None = None
+         self._collection = _ItemObservation()
+         self._recorder = None if modes.record_dir is None else _Recorder(modes.record_dir, self._environment_roots)
++        # SCRATCH-ONLY TRACE (<scratch-name>): every pended access with its phase and stack.
++        self._trace_dir = os.environ.get('DF_TRACE_DIR')
++        self._trace: list[tuple[Classify, tuple[str, str, str], tuple[tuple[str, int, str], ...]]] = []
++        self._spawn_log: list[tuple[tuple[str, str, str], tuple[str, ...], bool, str]] = []
++        self._strace_log: list[dict[str, Any]] = []
++
++    def _trace_phase(self) -> tuple[str, str, str]:
++        observation, recorder = self._observation, self._recorder
++        if observation is self._collection:
++            return ('collection', '', '')
++        item = recorder._item_context if recorder is not None else ''
++        when = ('setup', 'call', 'teardown')[min(len(observation.accesses), 2)] if observation is not None else '?'
++        bucket = recorder._active[-1] if recorder is not None and recorder._active else None
++        return (when, item, '' if bucket is None else f'{getattr(bucket, "argname", "?")}@{bucket.base or "<root>"}')
++
++    @pytest.hookimpl(trylast=True)
++    def pytest_collection_modifyitems(self, session: pytest.Session, config: pytest.Config, items: list[pytest.Item]) -> None:
++        only = os.environ.get('DF_TRACE_ONLY')
++        if not only:
++            return
++        with io.open(only, encoding='utf-8') as stream:
++            wanted = {line.strip() for line in stream if line.strip()}
++        every = int(os.environ.get('DF_TRACE_EVERY', '0'))
++        kept, dropped = [], []
++        for index, item in enumerate(items):
++            chosen = repo_nodeid(item).replace('::', ':') in wanted or (every and index % every == 0)
++            (kept if chosen else dropped).append(item)
++        if dropped:
++            config.hook.pytest_deselected(items=dropped)
++            items[:] = kept
++
++    def _trace_dump(self) -> None:
++        scope = self._scope
++        if not self._trace_dir or scope is None:
++            return
++        grouped: dict[tuple[Any, ...], dict[str, Any]] = {}
++        classes: dict[str, int] = {}
++        for classify, phase, stack in self._trace:
++            access = classify(scope)
++            label = f'{phase[0] if not phase[2] else "fixture"}:{access.read_class}'
++            classes[label] = classes.get(label, 0) + 1
++            watched = access.repo_path is not None and access.repo_path in os.environ.get('DF_TRACE_WATCH', '').split(':')
++            if access.read_class is not ReadClass.UNKEYABLE and not watched:
++                continue
++            when, item, bucket = phase
++            key = (access.describe(), when, bucket, stack)
++            entry = grouped.setdefault(key, {
++                'reason': access.describe(), 'when': when, 'bucket': bucket, 'stack': [list(frame) for frame in stack],
++                'count': 0, 'items': [],
++            })
++            entry['count'] += 1
++            if item and item not in entry['items'] and len(entry['items']) < 5:
++                entry['items'].append(item)
++        worker = os.environ.get('PYTEST_XDIST_WORKER', 'main')
++        spawns: dict[tuple[Any, ...], int] = {}
++        for (when, item, bucket), argv, cwd_explicit, child_cwd in self._spawn_log:
++            place = _place(child_cwd, scope).name
++            names_repo = any(_place(_absolute(arg, child_cwd), scope) is _Place.REPO for arg in _argument_paths(argv))
++            key = (item, when, bucket, argv, cwd_explicit, place, names_repo)
++            spawns[key] = spawns.get(key, 0) + 1
++        _write_atomically(
++            Path(self._trace_dir) / f'trace-{worker}-{os.getpid()}.json',
++            {'repo_root': os.fspath(REPO_ROOT), 'classes': classes, 'unkeyable': list(grouped.values()),
++             'strace': self._strace_log,
++             'spawns': [
++                 {'item': k[0], 'when': k[1], 'bucket': k[2], 'argv': list(k[3]), 'cwd_explicit': k[4],
++                  'cwd_place': k[5], 'names_repo': k[6], 'count': n}
++                 for k, n in spawns.items()
++             ]},
++        )
+ 
+     def pytest_sessionstart(self, session: pytest.Session) -> None:
+         """Read the tracked paths before any test, so a git failure ends the
+@@ -405,6 +477,7 @@ class _VerifyCachePlugin:
+         return report
+ 
+     def pytest_sessionfinish(self, session: pytest.Session) -> None:
++        self._trace_dump()
+         if self._recorder is not None:
+             self._recorder.finish(session.config, self._scope, self._collection)
+ 
+@@ -438,6 +511,8 @@ class _VerifyCachePlugin:
+         except _BOOKKEEPING_FAILURES as exc:
+             self._pend(functools.partial(_unplaced, AccessKind.SUBPROCESS, repr(cwd), _failure(exc)))
+             return
++        if self._trace_dir:
++            self._spawn_log.append((self._trace_phase(), tuple(spawn.argv[:8]), cwd is not None, child_cwd))
+         self._pend(functools.partial(classify_subprocess, child_cwd, process_cwd=Path(child_cwd), spawn=spawn))
+ 
+     def note_listing(self, frame: FrameType | None, path: Any) -> None:
+@@ -477,6 +552,13 @@ class _VerifyCachePlugin:
+             observation.pending.append(classify)
+             if self._recorder is not None:
+                 self._recorder.pend(classify)
++            if self._trace_dir:
++                frames = []
++                frame: FrameType | None = sys._getframe(1)
++                while frame is not None and len(frames) < int(os.environ.get('DF_TRACE_DEPTH', '60')):  # SCRATCH: depth switch (observe pilot)
++                    frames.append((frame.f_code.co_filename, frame.f_lineno, frame.f_code.co_name))
++                    frame = frame.f_back
++                self._trace.append((classify, self._trace_phase(), tuple(frames)))
+ 
+     def _enforced(self, item: pytest.Item, report: pytest.TestReport) -> bool:
+         return self._modes.enforce and report.passed and item.get_closest_marker(REPO_STATE_MARKER) is None
+@@ -584,6 +666,7 @@ class _Recorder:
+         bucket = self._buckets.get((base, argname))
+         if bucket is None:
+             bucket = self._buckets[base, argname] = _FixtureBucket(base, f'fixture {len(self._buckets)}')
++            bucket.argname = argname  # type: ignore[attr-defined]  # scratch-only trace
+         self._active.append(bucket)
+         self._coverage.switch_context(bucket.context)
+ 
+@@ -853,6 +936,8 @@ def _outcome(outcomes: Mapping[str, str]) -> str:
+ def _startup_coverage() -> coverage.Coverage:
+     """The coverage COVERAGE_ENV started at interpreter startup, on the C tracer,
+     which supports per-test dynamic contexts; a usage error otherwise."""
++    if os.environ.get('DF_SCRATCH_NO_COVERAGE') == '1':  # SCRATCH-ONLY (observe pilot arm D): observer without coverage
++        return _ScratchNoCoverage()  # type: ignore[return-value]
+     try:
+         import coverage
+     except ImportError:
+@@ -870,6 +955,23 @@ def _startup_coverage() -> coverage.Coverage:
+     return measured
+ 
+ 
++class _ScratchNoCoverage:
++    """SCRATCH-ONLY (observe pilot arm D): stands in for coverage so the access
++    observer runs as built with no line tracer; it measures no file."""
++
++    def switch_context(self, context: str) -> None:
++        pass
++
++    def stop(self) -> None:
++        pass
++
++    def get_data(self) -> _ScratchNoCoverage:
++        return self
++
++    def measured_files(self) -> list[str]:
++        return []
++
++
+ @dataclass(frozen=True)
+ class _CoverageSplit:
+     """The repository files each non-empty context ran a line of, and the lines
+@@ -1109,14 +1211,49 @@ def _observed_popen_init(original: Callable[..., Any], plugin: _VerifyCachePlugi
+     @functools.wraps(original)
+     def observed_popen_init(self: subprocess.Popen[Any], *args: Any, **kwargs: Any) -> None:
+         try:
+-            arguments = signature.bind(self, *args, **kwargs).arguments
++            bound = signature.bind(self, *args, **kwargs)
+         except TypeError:
+             return original(self, *args, **kwargs)
++        arguments = bound.arguments
+         plugin.note_spawn(sys._getframe(1), arguments)
++        if _STRACE_DIR and plugin._watching(sys._getframe(1)) and arguments.get('executable') is None:
++            wrapped = _strace_wrapped(plugin, arguments)
++            if wrapped is not None:
++                arguments['args'] = wrapped
++                arguments['shell'] = False
++                return original(*bound.args, **bound.kwargs)
+         return original(self, *args, **kwargs)
+     return observed_popen_init
+ 
+ 
++def _strace_wrapped(plugin: Any, arguments: Mapping[str, Any]) -> list[Any] | None:
++    """SCRATCH-ONLY: the child's argv behind a detached strace that follows its descendants."""
++    spawned = arguments.get('args')
++    if arguments.get('shell'):
++        argv = ['/bin/sh', '-c', spawned] if isinstance(spawned, str | bytes) else ['/bin/sh', '-c', *spawned]
++    elif isinstance(spawned, str | bytes | os.PathLike):
++        argv = [spawned]
++    else:
++        try:
++            argv = list(spawned)
++        except TypeError:
++            return None
++    if not argv:
++        return None
++    out = os.path.join(_STRACE_DIR, f'{os.getpid()}-{next(_STRACE_SEQ)}.st')
++    when, item, bucket = plugin._trace_phase()
++    cwd = arguments.get('cwd')
++    try:
++        child_cwd = os.getcwd() if cwd is None else os.fsdecode(cwd)
++    except OSError:
++        child_cwd = '?'
++    plugin._strace_log.append({
++        'item': item, 'when': when, 'bucket': bucket, 'out': out, 'cwd': child_cwd,
++        'argv': [os.fsdecode(a) for a in argv[:5] if isinstance(a, str | bytes | os.PathLike)],
++    })
++    return ['strace', '-DDD', '-f', '--seccomp-bpf', '-y', '-qq', '-o', out, '-e', 'trace=%file,chdir', '--', *argv]
++
++
+ def _observed_listing(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
+     @functools.wraps(original)
+     def observed_listing(path: Any = None, *args: Any, **kwargs: Any) -> Any:

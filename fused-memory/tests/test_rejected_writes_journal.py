@@ -96,16 +96,16 @@ async def test_the_submitted_metadata_is_a_snapshot_of_the_callers_dict(journal)
 @pytest.mark.asyncio
 async def test_rejections_are_counted_per_gate_inside_the_window(journal):
     topic_block = {'error_type': 'ProceduralKnowledgeKnownTopicClusterWriteRejected'}
-    snapshot_block = {'error_type': 'ReconSnapshotWriteRejected'}
+    framing_block = {'error_type': 'ReconMixedFramingWriteRejected'}
     await journal.log_rejected_write(_submitted().rejected(RejectingGate.TOPIC_CLUSTER, topic_block))
     await journal.log_rejected_write(_submitted().rejected(RejectingGate.TOPIC_CLUSTER, topic_block))
     await journal.log_rejected_write(
-        _submitted(category='temporal_facts').rejected(RejectingGate.RECON_COUNT_SNAPSHOT, snapshot_block),
+        _submitted(category='temporal_facts').rejected(RejectingGate.RECON_MIXED_TEMPORAL_FRAMING, framing_block),
     )
     now = datetime.now(UTC)
 
     assert await journal.count_rejected_writes_by_gate(since=_past()) == {
-        'recon_count_snapshot': 1,
+        'recon_mixed_temporal_framing': 1,
         'topic_cluster': 2,
     }
     assert await journal.count_rejected_writes_by_gate(since=now + timedelta(days=1)) == {}

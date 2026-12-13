@@ -24,10 +24,14 @@ UNSPECIFIED = 'unspecified'
 class ReviewRoundCounts:
     blocking: int
     suggestions: int
+    tree: str | None = None
+    """The tree the round reviewed; None when its lookup failed."""
 
     @classmethod
-    def of(cls, reviews: ReviewAggregation) -> ReviewRoundCounts:
-        return cls(blocking=len(reviews.blocking_issues), suggestions=len(reviews.suggestions))
+    def of(cls, reviews: ReviewAggregation, tree: str | None = None) -> ReviewRoundCounts:
+        return cls(
+            blocking=len(reviews.blocking_issues), suggestions=len(reviews.suggestions), tree=tree,
+        )
 
 
 def review_completed_payload(cycle: int, reviews: ReviewAggregation) -> dict[str, object]:

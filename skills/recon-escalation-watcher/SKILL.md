@@ -526,8 +526,7 @@ JSON with `description`/`affected_ids`/`actionable`), and `dedupe_count`.
                  "suggestion_hash": suggestion_hash,   # (escalation_id, suggestion_hash) = R4 idempotency key
                  "spawn_context": "steward-triage"},
    )
-   res = mcp__fused-memory__resolve_ticket(ticket=sub["ticket"], project_root="<project_root>",
-                                           timeout_seconds=<see _shared/ticket-failure-handling.md>)
+   res = mcp__fused-memory__resolve_ticket(ticket=sub["ticket"], project_root="<project_root>")
    if res["status"] in ("created", "combined"):
        task_id = res.get("task_id")    # `combined` can also omit task_id — see below
        if task_id:

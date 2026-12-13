@@ -174,7 +174,7 @@ class ReferentFinding:
     #:
     #: REQUIRED, and repeated per-finding rather than deduped onto the enclosing
     #: :class:`ReferentStats`, for exactly the reason
-    #: :func:`_store_failure_diagnostics`' ``project_id`` Args note gives for the
+    #: :func:`~fused_memory.services.store_records.store_failure_diagnostics`' ``project_id`` Args note gives for the
     #: identical choice in this same module: an entry must be independently
     #: self-describing, so a consumer reading ONE finding off a log payload or a
     #: durable row never has to join back against the enclosing call to learn

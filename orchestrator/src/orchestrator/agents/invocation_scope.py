@@ -20,6 +20,7 @@ __all__ = ['InvocationScope', 'invocation_scope']
 class InvocationScope:
     strict_mcp_config: bool
     sandboxed: bool
+    claude_md_in_system_prompt: bool
 
     @property
     def sandbox_modules(self) -> list[str] | None:
@@ -31,4 +32,5 @@ def invocation_scope(config: OrchestratorConfig, role: AgentRole) -> InvocationS
     return InvocationScope(
         strict_mcp_config=config.strict_mcp_config or role.strict_mcp_scope,
         sandboxed=config.sandbox.enabled and role.sandboxed,
+        claude_md_in_system_prompt=role.name in config.claude_md_in_system_prompt,
     )

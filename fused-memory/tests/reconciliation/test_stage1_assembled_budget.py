@@ -23,7 +23,8 @@ from fused_memory.models.reconciliation import (
     Watermark,
 )
 from fused_memory.reconciliation.stages.base import BaseStage
-from reconciliation.consolidator_fixtures import make_consolidator, make_scope
+from reconciliation.consolidator_fixtures import make_consolidator
+from reconciliation.stage_builders import run_stage
 
 
 def _buffered_event(n: int) -> ReconciliationEvent:
@@ -54,9 +55,7 @@ def test_budget_report_states_spend_breadth_and_deferral():
 
 
 async def _run_with_assembled_payload(assembled_payload: AssembledPayload | None) -> StageReport:
-    stage = make_consolidator()
-    stage.scope = make_scope('test_project', stage.scope.project_root)
-    stage.assembled_payload = assembled_payload
+    stage = make_consolidator(project_id='test_project', assembled_payload=assembled_payload)
     base_report = StageReport(
         stage=StageId.memory_consolidator,
         started_at=datetime.now(UTC),
@@ -65,7 +64,8 @@ async def _run_with_assembled_payload(assembled_payload: AssembledPayload | None
         stats={},
     )
     with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-        return await stage.run(
+        return await run_stage(
+            stage,
             events=[],
             watermark=Watermark(project_id='test_project'),
             prior_reports=[],

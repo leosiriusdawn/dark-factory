@@ -79,8 +79,9 @@ from _orch_helpers import (
 )
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.project_id import project_id_for_root
 
-from orchestrator.config import FusedMemoryConfig, GitConfig, LaneCommand, OrchestratorConfig
+from orchestrator.config import GitConfig, LaneCommand, OrchestratorConfig
 from orchestrator.flake_ledger import (
     FlakeCallSite,
     FlakeVerdict,
@@ -275,10 +276,6 @@ def harness(git_config: GitConfig, git_ops: GitOps, mock_orch_config) -> Harness
     return h
 
 
-# The project id a red pass's flake-ledger rows are written under.
-_PROJECT_ID = 'offline_lane_integration'
-
-
 def _build_worker(
     git_ops: GitOps,
     tmp_path: Path,
@@ -296,13 +293,12 @@ def _build_worker(
     Every seam left ``None`` is the worker's own default: B1-B3 pass only a
     numeric ``suite_runner``; a red-path row (:func:`_red_lane`) passes the
     fake task store, a real escalation queue and the clock it spaces passes
-    with, and leaves every run seam at its default. The config is real, with a
-    declared project id, so a red pass's flake-ledger write succeeds.
+    with, and leaves every run seam at its default. The config is real, so its
+    project id derives from the repo root and a red pass's flake-ledger write succeeds.
     """
     config = OrchestratorConfig(
         project_root=git_ops.project_root,
         git=GitConfig(**(git_overrides or {})),
-        fused_memory=FusedMemoryConfig(project_id=_PROJECT_ID),
     )
     return OfflineLaneWorker(
         git_ops,
@@ -1241,6 +1237,7 @@ def test_lane_bounds_clear_the_measured_floor_and_the_global_ceiling(pytestconfi
     )
 
 
+@pytest.mark.large
 @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)  # task 4203 review remediation: its whole
 # bounded term is _assert_never_a_gate's _NOTE_OFFLINE_LANE_BOUND_SECS +
 # _NOTE_MERGE_ALL_BOUND_SECS = 15.5s; its two red-path passes are awaited unbounded. Out-of-bound
@@ -1480,6 +1477,7 @@ async def test_a_pass_that_raises_fails_its_drive_with_its_own_exception(harness
 
 # One red-path pass, awaited unbounded: 6 + 2 + (4 + 6) = 18 spawns x 4.71s = 84.78s,
 # enforced by this test's rows in test_every_composing_caller_carries_a_timeout_override.
+@pytest.mark.large
 @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
 @pytest.mark.usefixtures('pytest_on_path')
 @pytest.mark.asyncio
@@ -1607,6 +1605,7 @@ async def test_b3_never_a_gate(harness, git_ops, repo, tmp_path):
 
 # Two red-path passes, awaited unbounded: 6 + 2 + 2 x (4 + 6) = 28 spawns x 4.71s = 131.88s,
 # enforced by this test's rows in test_every_composing_caller_carries_a_timeout_override.
+@pytest.mark.large
 @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
 @pytest.mark.usefixtures('pytest_on_path')
 @pytest.mark.asyncio
@@ -1623,7 +1622,7 @@ async def test_b4_a_confirmed_red_is_held_then_a_spaced_reproduction_files_one_t
 
     first = await _drive_lane_pass(lane, 'red')
 
-    reproduction = (_TARGET, FlakeVerdict.fails_in_isolation, FlakeCallSite.offline_lane, _PROJECT_ID)
+    reproduction = (_TARGET, FlakeVerdict.fails_in_isolation, FlakeCallSite.offline_lane, project_id_for_root(git_ops.project_root))
     assert first.outcome == _confirmed(reproduced=[_TARGET])
     assert first.effect['tasks_filed'] == []
     assert lane.client.submitted == []
@@ -1658,6 +1657,7 @@ async def test_b4_a_confirmed_red_is_held_then_a_spaced_reproduction_files_one_t
 # Six red-path passes, awaited unbounded: 6 + 2 + 6 x (4 + 6) = 68 spawns x 4.71s = 320.28s,
 # so 360 (the next multiple of the 60s grid), enforced by this test's rows in
 # test_every_composing_caller_carries_a_timeout_override.
+@pytest.mark.large
 @pytest.mark.timeout(360)
 @pytest.mark.usefixtures('pytest_on_path')
 @pytest.mark.asyncio
@@ -1706,6 +1706,7 @@ async def test_b5_a_persistent_red_under_an_open_task_files_once_and_escalates_o
 
 
 # Two red-path passes; the same 131.88s requirement as B4.
+@pytest.mark.large
 @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
 @pytest.mark.usefixtures('pytest_on_path')
 @pytest.mark.asyncio
@@ -1735,6 +1736,7 @@ async def test_b6_a_red_the_narrowed_confirm_clears_ends_its_episode_and_files_n
 
 
 # Six red-path passes; the same 320.28s requirement as B5.
+@pytest.mark.large
 @pytest.mark.timeout(360)
 @pytest.mark.usefixtures('pytest_on_path')
 @pytest.mark.asyncio

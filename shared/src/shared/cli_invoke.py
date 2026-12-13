@@ -14,11 +14,12 @@ import tempfile
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any, Protocol, TypeGuard, TypeVar
+from typing import IO, TYPE_CHECKING, Any, Protocol, TypeGuard
 
+from shared.agentic_turns import count_agentic_turns, describe_uncountable_record
 from shared.claude_endpoint import ClaudeEndpoint
 from shared.claude_executable import ClaudeLaunchSurface, claude_executable, override_var
 from shared.cost_store import CapReason
@@ -36,7 +37,14 @@ from shared.secret_env import (
     is_secret_env_name,
 )
 from shared.spawn_temp_files import MCP_CONFIG_TEMP_NAME, SYSPROMPT_TEMP_NAME
+from shared.transcript_fields import (
+    SYNTHETIC_MODEL_SENTINEL,
+    is_list,
+    is_non_empty_str,
+    record_field,
+)
 from shared.vllm_bridge_route import BridgeSettings, bridge_upstream
+from shared.wait_ledger import SpanKind, waiting
 from shared.watchdog_bounds import (
     KillRegime,
     WatchdogKill,
@@ -56,6 +64,7 @@ if TYPE_CHECKING:
     from shared.account_reserve import WorkClassSource
     from shared.config_dir import TaskConfigDir
     from shared.cost_store import CostStore
+    from shared.invocation_outcome import InvocationOutcome
     from shared.usage_gate import PoolFrozen, UsageGate
     from shared.vllm_bridge import VllmBridge
 else:
@@ -94,6 +103,44 @@ def _spends_leased_account(backend: str, invoke_kwargs: Mapping[str, Any]) -> bo
     return invoke_kwargs.get('endpoint') is None and AGENT_ENDPOINT_VARS.isdisjoint(
         invoke_kwargs.get('env_overrides') or {},
     )
+
+
+@dataclass
+class _UnleasedSlot:
+    """The slot an invocation that spends no pool account runs in.
+
+    It leases nothing and presents no token, so the pool has nothing to learn
+    from it: no verdict settles a pool account, and no failure is a pool
+    account's cap. Its account name is empty, as on the ungated path: no pool
+    account was spent, and the invocation's backend says whose credential was.
+    Its spend is still the run's, so entering checks the gate's session budget
+    and ``confirm`` adds its cost to the gate's tally. Like ``InvokeSlot`` it
+    carries one verdict: once ``confirm`` or ``report`` has run, a later
+    ``confirm`` adds nothing, so a completion arm may confirm unconditionally.
+    """
+
+    gate: UsageGate = field(repr=False)
+    account_name: str = ''
+    token: None = None
+    lease: None = None
+    _settled: bool = field(default=False, init=False, repr=False)
+
+    @classmethod
+    def within_session_budget(cls, gate: UsageGate) -> contextlib.nullcontext[_UnleasedSlot]:
+        gate.check_session_budget()
+        return contextlib.nullcontext(cls(gate))
+
+    def confirm(self, cost_usd: float = 0.0) -> None:
+        if self._settled:
+            return
+        self._settled = True
+        self.gate.on_agent_complete(cost_usd)
+
+    def report(self, outcome: InvocationOutcome) -> None:
+        self._settled = True
+
+    def detect_cap_hit(self, stderr: str, output: str, backend: str = 'claude') -> bool:
+        return False
 
 
 # Bounded retry budget for a pre-turn CLI rejection (task 3143 / esc-3118-1):
@@ -152,7 +199,7 @@ _WATCHDOG_WORKING_POLL_SECS = 60.0
 # the working-regime poll is 60s, so a poll-relative yardstick would mask a 5s
 # read that already indicates a badly saturated executor.
 _WATCHDOG_SLOW_READ_WARN_SECS = 1.0
-_DEFAULT_CAP_WAIT_SANITY_SECS = 14 * 86400  # 14 days: outer sanity bound for patient cap waits
+DEFAULT_CAP_WAIT_SANITY_SECS = 14 * 86400  # 14 days: outer sanity bound for patient cap waits
 _CAP_WAIT_LOG_INTERVAL_SECS = 600.0  # emit at most one cap_wait log per ~10 min
 
 CAP_HIT_RESUME_PROMPT = (
@@ -385,7 +432,8 @@ class AgentResult:
       ``shared.process_cost.derive_process_cost`` and is never the session's
       running total; ``cost_basis`` says how it was obtained
     - ``duration_ms``: wall-clock time in milliseconds
-    - ``turns``: number of agentic turns (0 if not tracked)
+    - ``turns``: the CLI's ``num_turns``, not the ``--max-turns`` quantity; see
+      ``agentic_turns`` (0 if not tracked)
     - ``session_id``: provider session identifier for resumption
     - ``structured_output``: parsed JSON output if an output schema was requested
     - ``subtype``: provider-specific result subtype (e.g. ``"success"``, ``"error"``)
@@ -520,6 +568,10 @@ class AgentResult:
     distinct from the caller-supplied lineage alias (``opus``/``sonnet``) that
     callers record as ``model`` — that alias names the routing choice, this
     names the version that answered."""
+    agentic_turns: int | None = None
+    """The model round-trips this process made, the quantity ``--max-turns``
+    bounds; None when unknown. Definition:
+    ``shared/src/shared/agentic_turns.py::count_agentic_turns``."""
     cost_basis: ProcessCostBasis = ProcessCostBasis.REPORTED
     """How ``cost_usd`` was obtained: the CLI's own figure, the delta over the
     resumed session's prior total, or the priced usage block."""
@@ -637,6 +689,24 @@ def count_transcript_turns(
 def _assistant_turn_count(records: list[dict]) -> int:
     """The number of assistant turns in parsed *records*."""
     return sum(1 for r in records if _is_assistant_turn(r))
+
+
+def _agentic_turns_or_warn(
+    records: list[dict], *, since: datetime, session_id: str | None
+) -> int | None:
+    """``count_agentic_turns`` over *records*, logging a WARNING when it is unknown.
+
+    Every consumer drops an unknown count silently (the cap-kill turn fallback
+    and turn-cap saturation both skip it), so a CLI record-format change that
+    leaves every count unknown is loud only here.
+    """
+    agentic_turns = count_agentic_turns(records, since=since)
+    if agentic_turns is None:
+        logger.warning(
+            f'agentic_turns unknown for session {session_id}: '
+            f'{describe_uncountable_record(records)}'
+        )
+    return agentic_turns
 
 
 def note_unreadable_transcript(
@@ -774,9 +844,9 @@ _BACKGROUND_REAP_TOOLS = frozenset(
     {'BashOutput', 'KillShell', 'KillBash', 'TaskOutput', 'TaskStop'}
 )
 
-# The four tools of the ``mcp__verdict-tools__`` server
-# (``orchestrator/src/orchestrator/mcp/verdict_tools.py:175-233``; prefix
-# registered at ``orchestrator/src/orchestrator/agents/roles.py:23``).  Calling
+# The three tools of the ``mcp__verdict-tools__`` server
+# (``orchestrator/src/orchestrator/mcp/verdict_tools.py::create_server``; prefix
+# registered at ``orchestrator/src/orchestrator/agents/roles.py::_FAMILY_TOOL_PREFIXES``).  Calling
 # one writes the role's whole deliverable to ``verdicts/<role>.json``, so the
 # session is by construction not waiting on anything (task 3639).  The set is
 # explicit rather than a ``submit_*`` prefix rule: ``submit_task`` is called
@@ -785,7 +855,7 @@ _BACKGROUND_REAP_TOOLS = frozenset(
 # ``confirm_plan`` is excluded on the same reasoning.
 _TERMINAL_SUBMISSION_TOOLS = frozenset({
     'submit_review_verdict', 'submit_completion_verdict',
-    'submit_triage', 'submit_merge_disposition',
+    'submit_merge_disposition',
 })
 
 
@@ -832,48 +902,12 @@ def _is_usable_token(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and len(value) >= _MIN_BG_TOKEN_LEN
 
 
-_FieldT = TypeVar('_FieldT')
-
-
-def _record_field(
-    record: object,
-    key: str,
-    accepts: Callable[[object], TypeGuard[_FieldT]],
-) -> _FieldT | None:
-    """Return *record*'s *key* field, tolerating both transcript nestings.
-
-    The real CLI shape nests fields under ``record['message'][key]``; a flat
-    ``record[key]`` is also accepted (older records and the ``nested=False``
-    half of the detectors' parametrized fixtures).  The nested value wins when
-    *accepts* it, else the flat one; anything else — a non-dict record, a
-    missing key, a value *accepts* rejects — yields None rather than raising.
-
-    SOLE expression of that tolerance rule (task 3639): ``_content_blocks`` and
-    ``detect_transcript_model_id`` both route through here, so a future CLI
-    nesting change is a one-line fix in one place.
-    """
-    if not isinstance(record, dict):
-        return None
-    message = record.get('message')
-    if isinstance(message, dict) and accepts(nested := message.get(key)):
-        return nested
-    flat = record.get(key)
-    return flat if accepts(flat) else None
-
-
-def _is_list(value: object) -> TypeGuard[list]:
-    return isinstance(value, list)
-
-
-def _is_non_empty_str(value: object) -> TypeGuard[str]:
-    return isinstance(value, str) and bool(value)
-
-
 def _content_blocks(record: object) -> list:
-    """Return *record*'s content blocks (via ``_record_field``), or an empty
-    list when it carries none.  Shared by ``_iter_result_texts`` and
+    """Return *record*'s content blocks (via
+    ``shared.transcript_fields.record_field``), or an empty list when it
+    carries none.  Shared by ``_iter_result_texts`` and
     ``detect_ended_awaiting_background``'s event walk."""
-    return _record_field(record, 'content', _is_list) or []
+    return record_field(record, 'content', is_list) or []
 
 
 def _iter_result_texts(record: dict):
@@ -1028,7 +1062,7 @@ def _delivered_notification_texts(record: dict) -> list[str] | None:
         origin = record.get('origin')
         if not (isinstance(origin, dict) and origin.get('kind') == _TASK_NOTIFICATION):
             return None
-        text = _record_field(record, 'content', _is_non_empty_str)
+        text = record_field(record, 'content', is_non_empty_str)
         if text is not None:
             return [text]
         return [
@@ -1248,17 +1282,13 @@ def detect_ended_awaiting_background(records: list[dict]) -> bool:
     return final_event is _BackgroundEvent.LAUNCH
 
 
-# The CLI writes this in place of a model name on records it synthesised
-# itself rather than received from a model.
-_SYNTHETIC_MODEL_SENTINEL = '<synthetic>'
-
-
 def detect_transcript_model_id(records: list[dict]) -> str | None:
     """Return the exact model id the CLI actually served, from *records*.
 
-    Reads the non-empty string ``model`` field (via ``_record_field``) of each
-    ``type == 'assistant'`` record, skipping malformed records rather than
-    raising, and discards :data:`_SYNTHETIC_MODEL_SENTINEL` as absent.
+    Reads the non-empty string ``model`` field (via
+    ``shared.transcript_fields.record_field``) of each ``type == 'assistant'``
+    record, skipping malformed records rather than raising, and discards
+    :data:`shared.transcript_fields.SYNTHETIC_MODEL_SENTINEL` as absent.
 
     Returns the LAST surviving id, or None when no record carries one.  Last
     over first because a run that fails over or is downgraded mid-flight ends
@@ -1271,8 +1301,8 @@ def detect_transcript_model_id(records: list[dict]) -> str | None:
     for record in records:
         if not isinstance(record, dict) or record.get('type') != 'assistant':
             continue
-        model = _record_field(record, 'model', _is_non_empty_str)
-        if model is not None and model != _SYNTHETIC_MODEL_SENTINEL:
+        model = record_field(record, 'model', is_non_empty_str)
+        if model is not None and model != SYNTHETIC_MODEL_SENTINEL:
             found = model
     return found
 
@@ -2257,11 +2287,13 @@ def classify_cap_kill(
 
     The CLI subtype is authoritative and is checked first, ungated on
     ``success`` (a schema-salvaged run is reported successful yet was still
-    ended at the turn ceiling).  The numeric comparison against *budget_usd* /
-    *max_turns* is only a fallback for a FAILED run whose subtype is
-    inconclusive: a healthy run that spends its whole budget or uses its last
-    turn finished on its own terms.  When both fallbacks fire, budget is
-    reported.  A None ceiling disables its fallback, and so does any
+    ended at the turn ceiling).  The numeric comparison of ``cost_usd`` with
+    *budget_usd* and of ``agentic_turns`` (the quantity ``--max-turns``
+    bounds, never the CLI's ``turns``) with *max_turns* is only a fallback for
+    a FAILED run whose subtype is inconclusive: a healthy run that spends its
+    whole budget or uses its last turn finished on its own terms.  When both
+    fallbacks fire, budget is reported.  A None ceiling or an unknown
+    ``agentic_turns`` disables its fallback, and so does any
     *backend* other than ``'claude'``: the others enforce neither ceiling
     natively (see ``orchestrator/src/orchestrator/agents/invoke.py``), so no
     ceiling can have ended their runs.  Total — never raises.
@@ -2273,7 +2305,11 @@ def classify_cap_kill(
         return None
     if budget_usd is not None and result.cost_usd >= budget_usd:
         return CapReason.BUDGET
-    if max_turns is not None and result.turns >= max_turns:
+    if (
+        max_turns is not None
+        and result.agentic_turns is not None
+        and result.agentic_turns >= max_turns
+    ):
         return CapReason.TURNS
     return None
 
@@ -2405,6 +2441,10 @@ class SubprocessResult:
     normal-exit and timeout paths, or None when unavailable; carried verbatim
     into ``AgentResult.model_id``.  Distinct from the caller's lineage alias
     passed in as ``run_cli_subprocess``'s ``model``."""
+    agentic_turns: int | None = None
+    """The model round-trips this process made, the quantity ``--max-turns``
+    bounds; None when unknown. Definition:
+    ``shared/src/shared/agentic_turns.py::count_agentic_turns``."""
 
 
 ArgvWrapper = Callable[[list[str]], list[str]]
@@ -2523,7 +2563,7 @@ async def invoke_with_cap_retry(
     task_id: str = '',
     project_id: str = '',
     role: str = '',
-    cap_wait_sanity_secs: float | None = _DEFAULT_CAP_WAIT_SANITY_SECS,
+    cap_wait_sanity_secs: float | None = DEFAULT_CAP_WAIT_SANITY_SECS,
     max_cap_retries: int | None = None,
     rebuild_prompt: PromptBuilder | None = None,
     resume_delivers_prompt: bool = False,
@@ -2574,7 +2614,7 @@ async def invoke_with_cap_retry(
     measured from call start.  It bounds the cap-retry loop and, through the
     time left on it, the gate's park on a pool with no admissible account.
     Once it is spent ``AllAccountsCappedException`` is raised so the caller
-    can escalate.  Defaults to 14 days (``_DEFAULT_CAP_WAIT_SANITY_SECS``).
+    can escalate.  Defaults to 14 days (``DEFAULT_CAP_WAIT_SANITY_SECS``).
     Pass ``None`` to wait indefinitely.  A caller that must not wait that
     long passes its own bound, and names and justifies it beside the call.
     A caller-side ``asyncio.wait_for`` is no substitute, because it cannot
@@ -2597,6 +2637,14 @@ async def invoke_with_cap_retry(
     to park and lets ``PoolFrozen`` propagate unconverted, for a caller that
     must defer rather than wait and must tell a cap from rejected
     credentials, which will not clear at a reset (task 6042).
+
+    An invocation that spends no pool account (``_spends_leased_account``)
+    takes no pool slot: it never parks on, leases from or waits behind the
+    pool, and is dispatched with ``oauth_token=None``. Its own backend's cap
+    window is still waited out within *cap_wait_sanity_secs*. It still counts
+    toward and is stopped by ``usage_cap.session_budget_usd``: the gate's
+    budget check runs before each of its dispatches, and its confirmed cost
+    joins the gate's tally.
 
     *work_class* is the caller's class for the allowance reserve
     (plans/allowance-reserve-by-account-prd.md §6.1): a ``WorkClass`` or a
@@ -2665,8 +2713,8 @@ async def invoke_with_cap_retry(
     attempt that carries no session id.  An exception from it propagates, and
     that attempt is not dispatched.
 
-    *label* identifies the caller in log messages (e.g. "Module tagging",
-    "Task 7 [implementer]").
+    *label* identifies the caller in log messages (e.g. "Review checkpoint
+    [<review_id>]", "Task 7 [implementer]").
 
     When *cost_store* is provided, every dispatched attempt, including a
     superseded one and one followed by a raise, is recorded as its own row via
@@ -2858,9 +2906,10 @@ async def invoke_with_cap_retry(
             )
 
     async def _cool_down(secs: float) -> None:
-        """Wait out a cap with the capped attempt's spend already in the store."""
+        """Wait out a cap, a limit wait, with the capped attempt's spend already in the store."""
         await _write_owed_row()
-        await asyncio.sleep(secs)
+        with waiting(SpanKind.LIMIT_WAIT):
+            await asyncio.sleep(secs)
 
     # Default to Claude-specific invocation when no invoke_fn was provided
     invoke: Callable[..., Awaitable[AgentResult]] = invoke_fn or invoke_claude_agent
@@ -2962,7 +3011,9 @@ async def invoke_with_cap_retry(
                                 park=park_on_frozen_pool,
                                 max_wait_secs=park_allowance,
                                 **slot_kwargs,
-                            ),
+                            )
+                            if spends_leased_account
+                            else _UnleasedSlot.within_session_budget(usage_gate),
                         )
                     except PoolFrozen as frozen:
                         if not park_on_frozen_pool:
@@ -4078,8 +4129,8 @@ def parse_claude_output(
 ) -> AgentResult:
     """Parse Claude Code JSON output into AgentResult.
 
-    timed_out, transcript_turns and model_id are propagated directly from
-    result on every return path.
+    timed_out, transcript_turns, model_id and agentic_turns are propagated
+    directly from result on every return path.
 
     *resumed* and *prior_total_cost_usd* must come from the argv the caller
     actually spawned: a resumed process reports its session's running total,
@@ -4122,6 +4173,7 @@ def parse_claude_output(
             transcript_turns=result.transcript_turns,
             ended_awaiting_background=result.ended_awaiting_background,
             model_id=result.model_id,
+            agentic_turns=result.agentic_turns,
         )
 
     try:
@@ -4139,6 +4191,7 @@ def parse_claude_output(
             transcript_turns=result.transcript_turns,
             ended_awaiting_background=result.ended_awaiting_background,
             model_id=result.model_id,
+            agentic_turns=result.agentic_turns,
         )
 
     process_cost = derive_process_cost(
@@ -4234,6 +4287,7 @@ def parse_claude_output(
         proc_tree=result.proc_tree,
         transcript_turns=result.transcript_turns,
         model_id=result.model_id,
+        agentic_turns=result.agentic_turns,
         cost_basis=process_cost.basis,
         reported_total_cost_usd=process_cost.reported_total_usd,
         cost_delta_clamped=process_cost.delta_clamped,
@@ -4548,6 +4602,7 @@ async def run_cli_subprocess(
     # _materialize_stdin's docstring for the confirmed failure mode.
     # stdin_data is None must still yield stdin=None (inherited).
     stdin_file = _materialize_stdin(stdin_data) if stdin_data is not None else None
+    spawned_at = datetime.now(UTC)
     try:
         proc = await spawn_group_leader(
             *spawn_cmd,
@@ -4963,7 +5018,7 @@ async def run_cli_subprocess(
             # `except asyncio.CancelledError:` below, which cancels comm_task and
             # reaps the process group — the same treatment a cancel landing
             # anywhere else in the outer try receives.  No new leak path.
-            # ONE read feeds both stamped signals, as on the normal-exit path.
+            # ONE read feeds every stamped signal, as on the normal-exit path.
             killed_records = (
                 await asyncio.to_thread(read_transcript_records, config_dir, session_id)
                 if (config_dir and session_id)
@@ -4981,6 +5036,13 @@ async def run_cli_subprocess(
                 ),
                 model_id=(
                     None if killed_records is None else detect_transcript_model_id(killed_records)
+                ),
+                agentic_turns=(
+                    None
+                    if killed_records is None
+                    else _agentic_turns_or_warn(
+                        killed_records, since=spawned_at, session_id=session_id
+                    )
                 ),
             )
     except asyncio.CancelledError:
@@ -5016,8 +5078,8 @@ async def run_cli_subprocess(
         )
 
     # Re-read the on-disk transcript ONCE on the normal-exit path and derive
-    # ALL THREE signals from the same parsed records — no double file I/O (task
-    # 2761 amendment):
+    # every signal below from the same parsed records — no double file I/O
+    # (task 2761 amendment):
     #   • transcript_turns — the assistant-turn count surfaced in
     #     classify_agent_failure's diagnostic_detail.  Previously stamped only on
     #     the timeout path, so a normal-exit ENDED_AWAITING_BACKGROUND
@@ -5031,8 +5093,11 @@ async def run_cli_subprocess(
     #     success→failure downgrade.
     #   • model_id — the exact CLI-served model id, which the caller's alias
     #     cannot tell apart across versions.
+    #   • agentic_turns — the round-trips this process made, the quantity
+    #     --max-turns bounds (see shared.agentic_turns).
     # All fail safe when the transcript can't be located (records None →
-    # transcript_turns None, ended_awaiting_background False, model_id None).
+    # transcript_turns None, ended_awaiting_background False, model_id None,
+    # agentic_turns None).
     # OFF-LOOP — see the task-3925 INVARIANT block above the poll loop.  This is
     # the largest of the four reads: it parses the FULL record list, and every
     # successful run pays it.
@@ -5042,8 +5107,8 @@ async def run_cli_subprocess(
     # That is safe and needs no asyncio.shield: comm_task has already completed
     # (proc.communicate() returned), so the child has exited and been reaped —
     # there is no process group left to orphan.  The only loss is the
-    # transcript_turns / ended_awaiting_background / model_id enrichment on a
-    # run that is being torn down anyway.
+    # transcript-derived enrichment above on a run that is being torn down
+    # anyway.
     transcript_records = (
         await asyncio.to_thread(read_transcript_records, config_dir, session_id)
         if (config_dir and session_id)
@@ -5053,10 +5118,14 @@ async def run_cli_subprocess(
         transcript_turns = None
         ended_awaiting_background = False
         model_id = None
+        agentic_turns = None
     else:
         transcript_turns = _assistant_turn_count(transcript_records)
         ended_awaiting_background = detect_ended_awaiting_background(transcript_records)
         model_id = detect_transcript_model_id(transcript_records)
+        agentic_turns = _agentic_turns_or_warn(
+            transcript_records, since=spawned_at, session_id=session_id
+        )
 
     return SubprocessResult(
         stdout=stdout.decode(),
@@ -5066,6 +5135,7 @@ async def run_cli_subprocess(
         transcript_turns=transcript_turns,
         ended_awaiting_background=ended_awaiting_background,
         model_id=model_id,
+        agentic_turns=agentic_turns,
     )
 
 

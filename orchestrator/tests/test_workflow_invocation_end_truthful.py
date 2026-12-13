@@ -219,6 +219,28 @@ class TestInvocationEndTruthfulTelemetry:
             f'expected ended_awaiting_background=False; got {data["ended_awaiting_background"]!r}'
         )
 
+    async def test_invocation_end_data_records_agentic_turns_beside_turns(
+        self, tmp_path: Path,
+    ) -> None:
+        """The CLI's num_turns and the round-trips --max-turns bounds are
+        distinct quantities, and the row carries both."""
+        stub_result = AgentResult(
+            success=True, output='ok', subtype='success', turns=134, agentic_turns=120,
+        )
+        data = await self._invocation_end_data(tmp_path, stub_result)
+        assert data.get('turns') == 134, f'got {data!r}'
+        assert data.get('agentic_turns') == 120, f'got {data!r}'
+
+    async def test_invocation_end_data_agentic_turns_is_present_when_unknown(
+        self, tmp_path: Path,
+    ) -> None:
+        stub_result = AgentResult(
+            success=True, output='ok', subtype='success', turns=3, agentic_turns=None,
+        )
+        data = await self._invocation_end_data(tmp_path, stub_result)
+        assert 'agentic_turns' in data, f'expected agentic_turns key PRESENT; got {data!r}'
+        assert data['agentic_turns'] is None
+
 
 @pytest.mark.asyncio
 class TestInvocationRecordsModelIdAndCeilingKills:

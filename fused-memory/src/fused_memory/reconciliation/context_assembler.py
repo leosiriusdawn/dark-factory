@@ -25,6 +25,7 @@ from fused_memory.models.reconciliation import (
     EventType,
     ReconciliationEvent,
 )
+from fused_memory.recon_state.audit_trail_rotation import HINT_QUERIES_EXECUTED
 from fused_memory.reconciliation.child_memory_link import render_parent_link
 from fused_memory.services.read_telemetry import (
     summarize_search_query,
@@ -48,10 +49,6 @@ logger = logging.getLogger(__name__)
 #: that disagrees with the real one would misreport what the search could have
 #: returned (SPOT).
 _HINT_SEARCH_LIMIT = 3
-
-#: How many leading memory_hints queries a reconciliation run executes.
-#: audit_trail_rotation.py never sheds this prefix.
-HINT_QUERIES_EXECUTED = 3
 
 #: `write_ops.source` for a memory_hints execution. A distinct value from the
 #: MCP boundary's 'mcp_tool' so a consumer can tell a reconciliation-originated

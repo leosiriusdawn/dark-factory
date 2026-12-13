@@ -324,7 +324,6 @@ def _fail_verification_once(wf: TaskWorkflow) -> None:
             summary='1 test failed', category='test_failure', cause_hint='boom',
         ),
     )
-    wf._maybe_file_chronic_flakes = AsyncMock()  # type: ignore[method-assign]
     wf._get_head_commit = AsyncMock(return_value='head0000')  # type: ignore[method-assign]
 
 

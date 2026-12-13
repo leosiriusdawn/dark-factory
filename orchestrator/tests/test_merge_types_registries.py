@@ -10,7 +10,11 @@ from collections.abc import Iterator
 
 import pytest
 
-from orchestrator.merge_lane.types import InFlightMergeRegistry, MergeBounceRegistry
+from orchestrator.merge_lane.types import (
+    InFlightMergeRegistry,
+    MergeBounceRegistry,
+    WaiterRecord,
+)
 
 
 @pytest.fixture
@@ -132,6 +136,81 @@ class TestDetachLastWaiter:
         gc.collect()
         assert primary_ref() is None, 'something still holds the failed primary, so asyncio cannot report it'
         assert messages == ['Future exception was never retrieved']
+
+
+class TestWorkflowWaiterOutlivesTheSlot:
+    """The entry captured at acquire still answers whether a workflow attached once the slot is gone."""
+
+    @staticmethod
+    def _recovery_slot(
+        loop: asyncio.AbstractEventLoop,
+    ) -> tuple[InFlightMergeRegistry, asyncio.Future]:
+        registry = InFlightMergeRegistry()
+        primary = loop.create_future()
+        registry.acquire('591', 'T-591', primary, request_id='mr-recovered', source='recovery')
+        return registry, primary
+
+    def test_an_attached_workflow_is_still_visible_after_the_slot_is_released(
+        self, event_loop_for_futures: asyncio.AbstractEventLoop,
+    ) -> None:
+        loop = event_loop_for_futures
+        registry, primary = self._recovery_slot(loop)
+        entry = registry.primary_entry('591', primary)
+        assert entry is not None
+        registry.attach('591', WaiterRecord(
+            request_id='mr-wf', future=loop.create_future(), source='workflow',
+        ))
+
+        primary.set_result('outcome')
+        loop.run_until_complete(asyncio.sleep(0))
+
+        assert registry.entry('591') is None, 'the slot was not released'
+        assert entry.has_workflow_waiter()
+
+    def test_a_workflow_that_detached_is_not_counted(
+        self, event_loop_for_futures: asyncio.AbstractEventLoop,
+    ) -> None:
+        loop = event_loop_for_futures
+        registry, primary = self._recovery_slot(loop)
+        entry = registry.primary_entry('591', primary)
+        assert entry is not None
+        registry.attach('591', WaiterRecord(
+            request_id='mr-wf', future=loop.create_future(), source='workflow',
+        ))
+        registry.detach('591', 'mr-wf')
+
+        primary.set_result('outcome')
+        loop.run_until_complete(asyncio.sleep(0))
+
+        assert not entry.has_workflow_waiter()
+
+    def test_recovery_and_mcp_waiters_are_not_workflows(
+        self, event_loop_for_futures: asyncio.AbstractEventLoop,
+    ) -> None:
+        loop = event_loop_for_futures
+        registry, primary = self._recovery_slot(loop)
+        entry = registry.primary_entry('591', primary)
+        assert entry is not None
+        registry.attach('591', WaiterRecord(
+            request_id='mr-mcp', future=loop.create_future(), source='mcp',
+        ))
+
+        assert not entry.has_workflow_waiter()
+
+    @pytest.mark.parametrize('source', ['workflow', 'mcp'])
+    def test_the_registry_agrees_with_the_entry_while_the_slot_is_live(
+        self, event_loop_for_futures: asyncio.AbstractEventLoop, source: str,
+    ) -> None:
+        loop = event_loop_for_futures
+        registry, primary = self._recovery_slot(loop)
+        entry = registry.primary_entry('591', primary)
+        assert entry is not None
+        registry.attach('591', WaiterRecord(
+            request_id='mr-peer', future=loop.create_future(), source=source,
+        ))
+
+        assert registry.has_workflow_waiter('591', 'mr-recovered') is entry.has_workflow_waiter()
+        assert entry.has_workflow_waiter() is (source == 'workflow')
 
 
 class TestMergeBounceRegistryClear:

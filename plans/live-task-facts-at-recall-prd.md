@@ -437,7 +437,7 @@ interactions* (both functions are pure over their arguments and one read).
 | B2 | Graph hit whose endpoint is a task node | an edge on node "Task N" | N is `structural`; `entities` on the hit names the node |
 | B3 | Completion record | a completion note written by the real completion path for task N | N is `structural` through the registered marker |
 | B4 | Prose-qualified foreign mention | a note "Reify task N was cancelled", `reify` registered | ref is `reify:N`, looked up in reify's store; no local N |
-| B5 | Unregistered project and missing id | notes naming `nowhere:5` and a local id that does not exist | `could_not_check` with reason; `no_such_task` |
+| B5 | Unregistered project and missing id | results naming `nowhere:5` (through a graph endpoint: a text qualifier naming an unregistered project binds nothing, by γ's design) and a local id that does not exist | `could_not_check` with reason; `no_such_task` |
 | B6 | Task store detached | server built without a task backend | read replies carry `{"unavailable": …}`; the briefing prints the one-line form |
 | B7 | Many tasks | results naming 60 tasks | 40 returned, `omitted_tasks: 20`, structural first |
 | B8 | Unfinished task with unfinished dependency | task N pending, depends on M pending | `waits_on` has M with its status |
@@ -450,6 +450,8 @@ interactions* (both functions are pure over their arguments and one read).
 | B15 | Retired gates | a reconciliation-stage write "Task N is currently in-progress" | stored, with echo; no `ReconLiveTaskStatusWriteRejected` |
 | B16 | Retired snapshot | a full reconciliation cycle on a project where it was on | no snapshot record written; none remains after the script |
 | B17 | The two renderers agree | one C3 fixture | fused-memory's and the orchestrator's renderings list the same tasks, statuses and groups |
+
+Row-to-test index and the record of ω's run: `plans/live-task-facts-at-recall-prd.evidence/OMEGA-2026-12-09.md`.
 
 ## Out of scope
 

@@ -19,6 +19,7 @@ idiom keeps exercising the real (now-shared) helper logic.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import subprocess
 from collections.abc import Callable
@@ -41,6 +42,7 @@ from orchestrator.delivered_checks import DeliveredCheckResult
 from orchestrator.git_ops import CommitEffectProbe, GitOps
 from orchestrator.merge_lane.landing_evidence import (
     LANDING_TALLY,
+    DependencyLanding,
     EvidenceSource,
     LandingEvidenceVerdict,
     LandingMethod,
@@ -2665,6 +2667,27 @@ class TestSuppressionFailsOpen:
         queue.submit.assert_not_called()
 
 
+class TestDependencyLandingConstruction:
+    """A :class:`DependencyLanding` refuses, at construction, a value no landing could have."""
+
+    LANDING = 'd' * 40
+
+    def test_a_landing_commit_that_is_no_full_sha_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="landing_commit.*'abc'"):
+            DependencyLanding('48', 'abc', ('pkg/fix.py',), ())
+
+    def test_an_empty_task_id_is_refused(self) -> None:
+        with pytest.raises(ValueError, match='task_id'):
+            DependencyLanding('', self.LANDING, ('pkg/fix.py',), ())
+
+    @pytest.mark.parametrize('field_name', [f.name for f in dataclasses.fields(DependencyLanding)])
+    def test_a_valid_landing_is_frozen(self, field_name: str) -> None:
+        landing = DependencyLanding('48', self.LANDING, ('pkg/fix.py',), ())
+
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(landing, field_name, 'other')
+
+
 # ---------------------------------------------------------------------------
 # The REPORTED-claim mode (task 4704)
 # ---------------------------------------------------------------------------
@@ -2715,6 +2738,7 @@ class TestValidateReportedLanding:
             delivered_checks=delivered_checks,
             delivered_checks_enabled=delivered_checks_enabled,
             review_parent_branch=None,
+            dependency_landings=(),
         )
 
     def _made_true_by_the_commit(self):
@@ -3031,6 +3055,7 @@ class TestReportedClaimEscalation:
             '42', 'task/42',
             reported_sha=self.SHA, declared_files=[], delivered_checks=[],
             delivered_checks_enabled=True, review_parent_branch=None,
+            dependency_landings=(),
         )
 
     def _queue(self, tmp_path):
@@ -3809,6 +3834,7 @@ async def _report_the_capability(git_ops: GitOps, reported_sha: str) -> LandingV
         delivered_checks=[],
         delivered_checks_enabled=True,
         review_parent_branch=None,
+        dependency_landings=(),
     )
 
 

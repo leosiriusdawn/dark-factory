@@ -13,6 +13,7 @@ import asyncio
 import dataclasses
 import json
 import logging
+import os
 import shlex
 import shutil
 import subprocess
@@ -26,6 +27,7 @@ from _gate_fixtures import (
     TEST_CODE_CHECKOUT,
     TEST_DEPLOYED_SHA,
     TEST_DF_REMOTE,
+    TEST_GATE_BIN,
     TEST_GATE_ROOT,
     RecordingEvents,
     Run,
@@ -40,6 +42,7 @@ from _gate_fixtures import (
 )
 from _xdist_crash_fixtures import XDIST_IN_FLIGHT_NODEID, XDIST_SESSION_ABORTED_OUTPUT
 from shared.junit_cases import CaseOutcome, CaseTimingTable, JunitCase
+from shared.testing_own_time import run_on_own_time
 
 from orchestrator import verify
 from orchestrator.config import OrchestratorConfig
@@ -60,6 +63,7 @@ from orchestrator.verify_runner import (
     RunnerUnavailable,
     RunnerUnavailableKind,
     UnscopedTypecheckSpec,
+    VerifyCancelledByDispatcher,
     remote_verify_process_pattern,
     result_from_json,
     result_to_json,
@@ -198,6 +202,7 @@ def _remote_runner(
     id_factory: Callable[[], str] | None = None,
     main_branch: str | None = None,
     config_path: str | None = None,
+    watchdog_heartbeat_timeout_secs: float | None = None,
 ) -> RemoteRunner:
     return gated_remote_runner(
         name='laptop',
@@ -208,6 +213,7 @@ def _remote_runner(
         main_branch=main_branch,
         run=transport.run,
         id_factory=id_factory or (lambda: 'fixed-id'),
+        watchdog_heartbeat_timeout_secs=watchdog_heartbeat_timeout_secs,
     )
 
 
@@ -875,6 +881,78 @@ def test_a_runner_name_holding_a_dot_is_refused_at_construction():
         gated_remote_runner(name='leo-laptop.lan', ssh_host='laptop.local', git_remote='origin', cwd='/repo')
 
 
+_WATCHDOG_VARIABLE = 'ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS'
+
+_VERIFY_DISPATCHES: dict[str, Callable[[RemoteRunner], Awaitable[VerifyResult]]] = {
+    'verify-merge': lambda runner: runner.run_merge_verify('abc123', _merge_spec()),
+    'verify-task': lambda runner: runner.run_task_verify(_task_spec(), task_id='6667', archive_root=None),
+}
+
+
+async def _dispatched_verify_command(subcommand: str, watchdog_heartbeat_timeout_secs: float | None) -> str:
+    """The remote command one verify *subcommand* sends over ssh from a runner with that window."""
+    transport = _FakeTransport(ssh_stdout=result_to_json(_green()))
+    runner = _remote_runner(transport, watchdog_heartbeat_timeout_secs=watchdog_heartbeat_timeout_secs)
+    await _VERIFY_DISPATCHES[subcommand](runner)
+    [ssh_argv] = transport.ssh_calls()
+    return ssh_argv[-1]
+
+
+def _window_seen_by_the_hosts_orchestrator(remote_cmd: str, tmp_path: Path) -> str:
+    """What the process a host resolves as ``orchestrator`` reads as the watchdog window."""
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    stub = bin_dir / 'orchestrator'
+    stub.write_text(f'#!/bin/sh\nprintf %s "${{{_WATCHDOG_VARIABLE}-unset}}"\n')
+    stub.chmod(0o755)
+    completed = run_on_own_time(
+        ['bash', '-c', remote_cmd],
+        budget=30,
+        env={'PATH': f'{bin_dir}:' + os.environ['PATH']},
+    )
+    assert completed.returncode == 0, completed.stderr
+    return completed.stdout
+
+
+class TestWatchdogHeartbeatTimeoutDispatch:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('subcommand', sorted(_VERIFY_DISPATCHES))
+    async def test_a_runner_window_rides_the_env_prefix_of_every_verify(self, subcommand):
+        words = shlex.split(await _dispatched_verify_command(subcommand, 90.0))
+
+        assert words[:5] == [
+            'env', f'ORCH_GATE_BIN={TEST_GATE_BIN}', f'{_WATCHDOG_VARIABLE}=90.0', 'orchestrator', subcommand,
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('subcommand', sorted(_VERIFY_DISPATCHES))
+    async def test_a_runner_without_a_window_sends_none(self, subcommand):
+        remote_cmd = await _dispatched_verify_command(subcommand, None)
+
+        assert gate_argv(remote_cmd)[0] == subcommand
+        assert not any(word.startswith(f'{_WATCHDOG_VARIABLE}=') for word in shlex.split(remote_cmd))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('window', 'seen'), [(90.0, '90.0'), (None, 'unset')])
+    async def test_the_window_reaches_the_process_the_host_runs_as_orchestrator(self, window, seen, tmp_path):
+        remote_cmd = await _dispatched_verify_command('verify-merge', window)
+
+        assert _window_seen_by_the_hosts_orchestrator(remote_cmd, tmp_path) == seen
+
+    def test_a_window_narrower_than_two_beats_is_refused_at_construction(self):
+        with pytest.raises(ValueError, match="RemoteRunner 'laptop'"):
+            gated_remote_runner(
+                name='laptop', ssh_host='laptop.local', git_remote='origin', cwd='/repo',
+                watchdog_heartbeat_timeout_secs=5.0,
+            )
+
+    @pytest.mark.parametrize('window', [90.0, None])
+    def test_the_runner_exposes_its_window(self, window):
+        runner = _remote_runner(_FakeTransport(), watchdog_heartbeat_timeout_secs=window)
+
+        assert runner.watchdog_heartbeat_timeout_secs == window
+
+
 class TestExclusiveDispatchAcrossPaths:
     @pytest.mark.asyncio
     async def test_task_dispatch_is_refused_while_a_merge_is_in_flight(self):
@@ -942,7 +1020,7 @@ async def _cancelled_runner(transport: _FakeTransport, request_id: str) -> Remot
     await asyncio.sleep(0)
     transport.ssh_release.set()
     await cancel
-    with pytest.raises(RunnerUnavailable):
+    with pytest.raises(VerifyCancelledByDispatcher):
         await dispatch
     assert dispatch.done() and runner.dispatch_in_flight is False
     transport.hold_ssh = False
@@ -1067,7 +1145,7 @@ class TestParkedMergeSlotProbesItsOwnRequest:
 
     @staticmethod
     async def _unwind(dispatch: asyncio.Task) -> None:
-        with pytest.raises(RunnerUnavailable):
+        with pytest.raises(VerifyCancelledByDispatcher):
             await dispatch
 
     async def test_a_parked_slot_clears_while_other_requests_still_run(self):

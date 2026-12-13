@@ -1001,6 +1001,7 @@ def _confirm_record(store: RunRecordStore, command: str) -> RunRecord:
 class TestRealPytestGenericLeg:
     """PRD §6 scenarios 6–11 against real nested pytest sessions in a tmp project."""
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_6_failing_detection_then_passing_the_narrowed_confirm_clears(
         self, tmp_path: Path, store: RunRecordStore,
@@ -1014,6 +1015,7 @@ class TestRealPytestGenericLeg:
         assert evidence.junit_path == str(require_current_pass(store, LANE.name).junit_path(Phase.CONFIRM))
         assert evidence.outcomes == {node_id('test_flaky'): 'passed'}
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_an_xdist_loadgroup_detection_is_confirmed_by_its_plain_node_id(
         self, tmp_path: Path, store: RunRecordStore,
@@ -1028,6 +1030,7 @@ class TestRealPytestGenericLeg:
         assert outcome == Confirmed(ConfirmMode.NARROWED, (), (node_id('test_grouped_flaky'),), ())
         assert _confirm_record(store, LANE.name).outcomes == {node_id('test_grouped_flaky'): 'passed'}
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_a_pooled_detection_of_a_flaky_worker_id_test_is_cleared_by_the_narrowed_confirm(
         self, tmp_path: Path, store: RunRecordStore,
@@ -1042,6 +1045,7 @@ class TestRealPytestGenericLeg:
         assert outcome == Confirmed(ConfirmMode.NARROWED, (), (node_id('test_flaky_uses_worker_id'),), ())
         assert _confirm_record(store, LANE.name).outcomes == {node_id('test_flaky_uses_worker_id'): 'passed'}
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_a_pooled_detection_leaves_the_hosts_default_pytest_temp_root_untouched(
         self, tmp_path: Path, store: RunRecordStore, monkeypatch: pytest.MonkeyPatch,
@@ -1077,6 +1081,7 @@ class TestRealPytestGenericLeg:
             f'before: {before}\nafter:  {after}'
         )
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_7_an_opaque_confirm_red_only_on_another_test_reproduces_only_the_detected_one(
         self, tmp_path: Path, store: RunRecordStore,
@@ -1089,6 +1094,7 @@ class TestRealPytestGenericLeg:
         assert outcome == Confirmed(ConfirmMode.INTERSECTED, (node_id('test_steady_fail'),), (), ())
         assert node_id('test_red_on_rerun') in {f.node for f in _confirm_record(store, OPAQUE.name).failures}
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_8_a_confirm_exiting_nonzero_naming_no_test_is_unconfirmable_on_each_spaced_pass(
         self, tmp_path: Path, store: RunRecordStore,
@@ -1108,6 +1114,7 @@ class TestRealPytestGenericLeg:
         assert outcomes == [Unconfirmable(UnconfirmableReason.CONFIRM_EXITED_NONZERO_NAMING_NO_TEST, crashed)] * 2
         assert pass_starts[1] - pass_starts[0] >= SPACING
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_9_failed_in_detection_and_errored_at_setup_in_the_confirm_is_inconclusive(
         self, tmp_path: Path, store: RunRecordStore,
@@ -1118,6 +1125,7 @@ class TestRealPytestGenericLeg:
 
         assert outcome == Confirmed(ConfirmMode.NARROWED, (), (), (node_id('test_uses_worker_id'),))
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_10_a_held_test_skipped_in_the_confirm_is_inconclusive_and_a_passing_one_cleared(
         self, tmp_path: Path, store: RunRecordStore,
@@ -1130,6 +1138,7 @@ class TestRealPytestGenericLeg:
             ConfirmMode.NARROWED, (), (node_id('test_flaky'),), (node_id('test_skips_on_rerun'),),
         )
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_11_an_id_containing_whitespace_fails_the_round_trip_and_runs_no_confirm(
         self, tmp_path: Path, store: RunRecordStore,
@@ -1141,6 +1150,7 @@ class TestRealPytestGenericLeg:
         assert outcome == Unconfirmable(UnconfirmableReason.ID_FAILED_ROUND_TRIP, node_id('test_param[x'))
         assert store.last_record(LANE.name, Phase.CONFIRM) is None
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_11_an_id_truncated_inside_balanced_brackets_fails_the_junit_cross_check(
         self, tmp_path: Path, store: RunRecordStore,
@@ -1205,6 +1215,7 @@ class TestRealPytestSignalEnded:
         assert outcome == Unconfirmable(UnconfirmableReason.DETECT_SIGNAL_ENDED, str(detect.returncode))
         assert store.last_record(KILLED.name, Phase.CONFIRM) is None
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_2_a_confirm_killed_after_its_first_test_is_unconfirmable_carrying_its_returncode(
         self, tmp_path: Path, store: RunRecordStore,

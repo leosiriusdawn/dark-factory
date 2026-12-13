@@ -206,6 +206,7 @@ async def test_a_rejected_write_is_never_aged_out(journal):
         referent_findings_retention_days=shortest,
         mem0_intents_retention_days=shortest,
         idempotent_ops_retention_days=shortest,
+        add_memory_replay_window_seconds=shortest * 86400,
     ))
 
     assert _row_count(journal, 'rejected_writes') == 1

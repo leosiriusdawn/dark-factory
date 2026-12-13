@@ -10,6 +10,12 @@ one fails. A unit the world does not define gets a path whose LoadState is
 real manager does. Optional world keys make every call fail instead:
 ``bus_error`` (printed to stderr, exit 1), ``hang_secs`` (sleep first) and
 ``garbage_stdout`` (printed instead of a reply, exit 0).
+
+There are two entry points, sharing the world file and one reply function: the
+executable that :func:`install` writes, and :func:`run_in_process`, a
+``BusctlRunner`` as scripts/systemd_unit_environment.py::BusctlRunner defines
+it, which answers without starting a process. Only the executable honours
+``hang_secs``; :func:`run_in_process` refuses a world that sets it.
 """
 
 from __future__ import annotations
@@ -17,9 +23,10 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import subprocess
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -105,26 +112,63 @@ def _answer(world: _World, args: list[str]) -> str:
     raise _UnexpectedArgv
 
 
-def main(argv: Sequence[str]) -> int:
-    args = list(argv)
+def _unexpected_argv(args: list[str]) -> tuple[int, str, str]:
+    return EXIT_UNEXPECTED_ARGV, '', f'unexpected argv: {args!r}\n'
+
+
+def _respond(
+    args: list[str], world_path: Path, before_reply: Callable[[_World], None]
+) -> tuple[int, str, str]:
+    """Answer *args* from the world at *world_path*: (exit status, stdout, stderr).
+
+    *before_reply* sees the loaded world after the argv prefix is checked and
+    before any reply is chosen; it is where each entry point handles hang_secs.
+    """
     try:
         if args[: len(_PREFIX)] != _PREFIX:
             raise _UnexpectedArgv
-        world = _World.load(Path(os.environ[WORLD_ENV]))
-        time.sleep(world.hang_secs)
+        world = _World.load(world_path)
+        before_reply(world)
         if world.bus_error is not None:
-            print(world.bus_error, file=sys.stderr)
-            return 1
+            return 1, '', f'{world.bus_error}\n'
         reply = (
             world.garbage_stdout
             if world.garbage_stdout is not None
             else _answer(world, args[len(_PREFIX):])
         )
     except _UnexpectedArgv:
-        print(f'unexpected argv: {args!r}', file=sys.stderr)
-        return EXIT_UNEXPECTED_ARGV
-    print(reply)
-    return 0
+        return _unexpected_argv(args)
+    return 0, f'{reply}\n', ''
+
+
+def _hang(world: _World) -> None:
+    time.sleep(world.hang_secs)
+
+
+def _refuse_hang(world: _World) -> None:
+    if world.hang_secs > 0:
+        raise ValueError(
+            f'hang_secs={world.hang_secs!r}: an in-process reply cannot hang, so a world'
+            ' that sets hang_secs needs the installed executable (fake_busctl.install)'
+        )
+
+
+def main(argv: Sequence[str]) -> int:
+    status, stdout, stderr = _respond(list(argv), Path(os.environ[WORLD_ENV]), _hang)
+    sys.stdout.write(stdout)
+    sys.stderr.write(stderr)
+    return status
+
+
+def run_in_process(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    """Answer one busctl call as the executable would, without starting a process."""
+    name, args = list(argv[:1]), list(argv[1:])
+    status, stdout, stderr = (
+        _respond(args, Path(os.environ[WORLD_ENV]), _refuse_hang)
+        if name == ['busctl']
+        else _unexpected_argv(args)
+    )
+    return subprocess.CompletedProcess(list(argv), status, stdout, stderr)
 
 
 def install(bin_dir: Path) -> Path:

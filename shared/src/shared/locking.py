@@ -11,7 +11,7 @@ Directory/file path classifier (α/γ shared predicate)
 ``strip_directory_locks`` live here so the orchestrator scheduler (α
 enforcement point) can import them without a ``fused_memory`` dependency
 (the orchestrator must not import fused_memory; see
-``agents/triage.py:78-95``).
+``orchestrator/src/orchestrator/review_suggestions/dedup.py::sha256_16``).
 
 ``lock_charter_guard.py`` keeps **verbatim duplicate definitions** of these
 names so it remains self-contained in the fused-memory virtual environment

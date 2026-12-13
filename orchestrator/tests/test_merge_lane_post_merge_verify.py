@@ -42,6 +42,7 @@ from orchestrator.merge_lane.post_merge_verify import (
 from orchestrator.merge_lane.reverify_gate_decision import DecidedGate
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
 from orchestrator.merge_lane.verify_failure_outcome import TRANSIENT_INFRA_REASON_PREFIX
+from orchestrator.merge_verify_facts import ChainMembers, MergeVerifyDispatchFacts, RunnerReason
 from orchestrator.narrow_gate_class import MergeGateResolution, MissReason
 from orchestrator.narrow_gate_plan import NarrowGateDecision
 from orchestrator.verify import (
@@ -483,7 +484,7 @@ class _NarrowLane:
         self.recorder = NarrowGateRecorder()
         self.results: list[VerifyResult] = []
 
-    def config(self, *, enabled: bool, workspace: bool = False) -> OrchestratorConfig:
+    def config(self, *, enabled: bool) -> OrchestratorConfig:
         path = self.tmp_path / 'dark-factory-orchestrator.yaml'
         path.write_text(yaml.safe_dump({
             'project_root': str(self.repo),
@@ -492,17 +493,16 @@ class _NarrowLane:
             }),
             'escalate_preexisting_main_break': False,
             'verify_cross_check_remote_green': True,
-            'merge_verify_workspace': workspace,
             'narrow_merge_gate': {'enabled': enabled, 'docs_paths': ['docs/**']},
         }))
         return load_config(path)
 
     async def merge(
-        self, files: dict[str, str], *, enabled: bool = True, workspace: bool = False,
+        self, files: dict[str, str], *, enabled: bool = True,
     ) -> tuple[_Scene, str]:
         """The merged scene and the main sha it was built on."""
         base = await GitOps(_git_config(), self.repo).get_main_sha()
-        return await _merged_scene(self.repo, self.config(enabled=enabled, workspace=workspace), files), base
+        return await _merged_scene(self.repo, self.config(enabled=enabled), files), base
 
     async def verify(self, scene: _Scene, **options: Any) -> MergeOutcome | None:
         return await scene.verify(
@@ -568,8 +568,11 @@ class TestNarrowMergeGate:
         }
         assert isinstance(event['duration_ms'], int) and event['duration_ms'] >= 0
 
-    async def test_a_workspace_forced_verify_records_the_full_gate_it_ran(self, lane: _NarrowLane) -> None:
-        scene, base = await lane.merge(_DOCS, workspace=True)
+    async def test_a_verify_that_did_not_run_the_decided_plan_records_the_full_gate_it_ran(
+        self, lane: _NarrowLane,
+    ) -> None:
+        lane.recorder = NarrowGateRecorder(runs_narrow=False)
+        scene, base = await lane.merge(_DOCS)
 
         await lane.verify(scene, narrow_gate_base=base)
 
@@ -671,6 +674,91 @@ class TestDecidedGate:
 
         assert 'decided_gate' in str(refused.value) and other in str(refused.value)
         assert lane.recorder.decisions == []
+
+
+class _ChainRecorder:
+    """A passing scoped verify that records whether, and which, chain task ids it was handed."""
+
+    def __init__(self) -> None:
+        self.chains: list[tuple[str, ...] | None] = []
+        self.handed_a_chain: list[bool] = []
+
+    async def __call__(self, *_args: Any, **options: Any) -> VerifyResult:
+        self.handed_a_chain.append('chain_task_ids' in options)
+        self.chains.append(options.get('chain_task_ids'))
+        return passes().result
+
+
+_CHAIN = ChainMembers(request_ids=('req-7', 'req-8'), task_ids=('7', '8'))
+
+
+@pytest.mark.asyncio
+class TestTheChainReachesEveryLocalVerify:
+    """Task 12332: the verify outcome store records a merge run's chain from the dispatch facts."""
+
+    @pytest.mark.parametrize('remote', [False, True], ids=['local_gate', 'cross_check_anchor'])
+    async def test_the_dispatch_facts_chain_reaches_run_scoped(self, scene: _Scene, remote: bool) -> None:
+        recorder = _ChainRecorder()
+        options: dict[str, Any] = {'runner': FakeRemoteRunner('laptop')} if remote else {}
+
+        outcome = await scene.verify(
+            FakeVerifier(delegates_to(recorder)),
+            dispatch_facts=MergeVerifyDispatchFacts(members=_CHAIN), **options,
+        )
+
+        assert outcome is None
+        assert recorder.chains and set(recorder.chains) == {('7', '8')}
+
+    @pytest.mark.parametrize(
+        'facts', [None, MergeVerifyDispatchFacts()], ids=['no_facts', 'facts_without_members'],
+    )
+    async def test_without_a_known_chain_run_scoped_gets_no_chain_keyword(
+        self, scene: _Scene, facts: MergeVerifyDispatchFacts | None,
+    ) -> None:
+        recorder = _ChainRecorder()
+
+        outcome = await scene.verify(FakeVerifier(delegates_to(recorder)), dispatch_facts=facts)
+
+        assert outcome is None
+        assert recorder.handed_a_chain and not any(recorder.handed_a_chain)
+
+
+class _ReasonRecorder:
+    """A passing scoped verify that records whether, and which, dispatch reason it was handed."""
+
+    def __init__(self) -> None:
+        self.reasons: list[str | None] = []
+        self.handed_a_reason: list[bool] = []
+
+    async def __call__(self, *_args: Any, **options: Any) -> VerifyResult:
+        self.handed_a_reason.append('dispatch_reason' in options)
+        self.reasons.append(options.get('dispatch_reason'))
+        return passes().result
+
+
+@pytest.mark.asyncio
+class TestTheTrustAnchorIsRecordedAsACrossCheck:
+    """Task 12335: the per-test outcome store tells the land-time trust anchor from a primary run."""
+
+    async def test_the_trust_anchor_hands_run_scoped_the_cross_check_reason(self, scene: _Scene) -> None:
+        recorder = _ReasonRecorder()
+
+        outcome = await scene.verify(
+            FakeVerifier(delegates_to(recorder)), runner=FakeRemoteRunner('laptop'),
+        )
+
+        assert outcome is None
+        assert recorder.handed_a_reason == [True]
+        assert recorder.reasons == [RunnerReason.CROSS_CHECK]
+        assert RunnerReason.CROSS_CHECK == 'cross_check'
+
+    async def test_the_primary_local_gate_hands_run_scoped_no_reason(self, scene: _Scene) -> None:
+        recorder = _ReasonRecorder()
+
+        outcome = await scene.verify(FakeVerifier(delegates_to(recorder)))
+
+        assert outcome is None
+        assert recorder.handed_a_reason and not any(recorder.handed_a_reason)
 
 
 _HOMES = {

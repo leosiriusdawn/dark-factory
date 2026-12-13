@@ -55,7 +55,7 @@ from fused_memory.middleware.task_curator import TaskCurator
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.middleware.ticket_janitor import TicketJanitor, curation_backlog_anchor
 from fused_memory.middleware.ticket_store import TicketStatus, TicketStore
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.server.main import _build_ticket_janitor
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]

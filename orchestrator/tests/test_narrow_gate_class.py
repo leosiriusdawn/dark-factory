@@ -14,6 +14,7 @@ from orchestrator.narrow_gate_class import (
     MissReason,
     classify_change,
     classify_docs_change,
+    has_comment_predicate,
     matches_path_glob,
     python_comments_only,
 )
@@ -233,6 +234,9 @@ class TestPythonCommentsOnly:
 
 _COMMENT_ONLY_PY = ("x = 1\n", "x = 1  # explained\n")
 _CODE_CHANGED_PY = ("x = 1\n", "x = 2\n")
+_COMMENT_ONLY_RS = ("pub fn f() -> u8 { 1 }\n", "pub fn f() -> u8 { 1 } // explained\n")
+_CODE_CHANGED_RS = ("pub fn f() -> u8 { 1 }\n", "pub fn f() -> u8 { 2 }\n")
+_RS = 'crates/a/src/lib.rs'
 
 
 def _reader(blobs: dict[str, tuple[str | None, str | None]]) -> Callable[[str], tuple[str | None, str | None]]:
@@ -267,7 +271,7 @@ class TestClassifyChange:
 
         assert classification == _full(MissReason.CODE_CHANGED, 'pkg/mod.py')
 
-    @pytest.mark.parametrize('path', ['crates/a/src/lib.rs', 'dashboard/src/app.ts'])
+    @pytest.mark.parametrize('path', ['dashboard/src/app.ts', 'crates/a/Cargo.toml'])
     def test_a_language_with_no_comment_predicate_takes_the_full_gate(self, path: str) -> None:
         classification = classify_change([_modified(path)], DOCS_PATHS, _reader({path: ('// a\n', '// b\n')}))
 
@@ -313,3 +317,42 @@ class TestClassifyChange:
         classification = classify_change(changes, DOCS_PATHS, _reader({'pkg/mod.py': _COMMENT_ONLY_PY}))
 
         assert classification.resolution is MergeGateResolution.COMMENTS
+
+    def test_a_comment_only_rs_takes_the_comments_gate(self) -> None:
+        classification = classify_change([_modified(_RS)], DOCS_PATHS, _reader({_RS: _COMMENT_ONLY_RS}))
+
+        assert classification == GateClassification(MergeGateResolution.COMMENTS)
+
+    def test_docs_plus_a_comment_only_rs_take_the_comments_gate(self) -> None:
+        changes = [_modified('README.md'), _modified(_RS)]
+
+        classification = classify_change(changes, DOCS_PATHS, _reader({_RS: _COMMENT_ONLY_RS}))
+
+        assert classification == GateClassification(MergeGateResolution.COMMENTS)
+
+    def test_an_rs_whose_code_changed_takes_the_full_gate_naming_it(self) -> None:
+        classification = classify_change([_modified(_RS)], DOCS_PATHS, _reader({_RS: _CODE_CHANGED_RS}))
+
+        assert classification == _full(MissReason.CODE_CHANGED, _RS)
+
+    def test_a_newly_added_rs_takes_the_full_gate(self) -> None:
+        classification = classify_change([_added(_RS)], DOCS_PATHS, _reader({_RS: (None, '// only a comment\n')}))
+
+        assert classification == _full(MissReason.CODE_CHANGED, _RS)
+
+    def test_an_rs_with_an_unreadable_side_takes_the_full_gate(self) -> None:
+        classification = classify_change([_modified(_RS)], DOCS_PATHS, _reader({_RS: (None, _COMMENT_ONLY_RS[1])}))
+
+        assert classification == _full(MissReason.UNDECODABLE, _RS)
+
+
+class TestHasCommentPredicate:
+
+    @pytest.mark.parametrize(('path', 'expected'), [
+        ('pkg/mod.py', True),
+        ('crates/a/src/lib.rs', True),
+        ('dashboard/src/app.ts', False),
+        ('crates/a/Cargo.toml', False),
+    ])
+    def test_suffixes(self, path: str, expected: bool) -> None:
+        assert has_comment_predicate(path) is expected

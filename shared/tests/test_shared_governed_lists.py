@@ -118,7 +118,7 @@ BLESSED_TASK_METADATA_KEYS = governed_exceptions(
     'accepts without an unknown-key warning.',
     sorted(_BLESSED_METADATA_KEYS),
     default=Policy('inv12-task-metadata-blessed-keys'),
-    default_covers=56,
+    default_covers=55,
     dispositions={
         'cancel_dispositions': Policy('inv12-task-metadata-blessed-keys'),
         'filed_from_project': Policy('inv12-task-metadata-blessed-keys'),
@@ -127,6 +127,7 @@ BLESSED_TASK_METADATA_KEYS = governed_exceptions(
         'merge_phase_liveness': Policy('inv12-task-metadata-blessed-keys'),
         'predicate_recheck': Policy('inv12-task-metadata-blessed-keys'),
         'predicate_verdict': Policy('inv12-task-metadata-blessed-keys'),
+        'premise_correction': Policy('inv12-task-metadata-blessed-keys'),
         'ptodo_fingerprints': Policy('inv12-task-metadata-blessed-keys'),
         'pure_gate_from': Policy('inv12-task-metadata-blessed-keys'),
         'review_suggestions_not_filed': Policy('inv12-task-metadata-blessed-keys'),

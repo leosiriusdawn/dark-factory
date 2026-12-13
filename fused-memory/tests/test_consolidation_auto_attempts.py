@@ -10,6 +10,7 @@ import pytest
 import pytest_asyncio
 from _auto_consolidation_fakes import NOW, PROJECT_ID
 
+from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 from fused_memory.reconciliation.consolidation_auto import FlowReasonCode
 from fused_memory.reconciliation.consolidation_auto_attempts import (
     ATTEMPT_LIMIT,
@@ -19,7 +20,6 @@ from fused_memory.reconciliation.consolidation_auto_attempts import (
     read_attempts,
 )
 from fused_memory.reconciliation.consolidation_proposal import adjudication_attempt_key
-from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
 
 MEMBERS_KEY = 'mk-1'
 FAILED = FlowReasonCode.adjudicator_failed

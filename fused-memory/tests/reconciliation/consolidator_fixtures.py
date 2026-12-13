@@ -25,8 +25,7 @@ avoids for shared helpers (see ``tests/_ast_guard.py``'s note on the
 ``sys.modules['conftest']`` collision under root-level multi-subproject
 collection).
 
-Follows the ``reconciliation/plural_enum_shapes.py`` precedent exactly: a plain
-non-test module inside this package, imported as ``from
+A plain non-test module inside this package, imported as ``from
 reconciliation.consolidator_fixtures import make_consolidator``. ``tests/``
 carries no ``__init__.py`` while ``tests/reconciliation/`` does, so pytest puts
 ``tests/`` on ``sys.path`` for modules in BOTH directories and the package
@@ -40,14 +39,15 @@ rather than something callers reach past.
 
 from __future__ import annotations
 
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 from _fm_helpers import complete_paged_read
 
 from fused_memory.config.schema import ReconciliationConfig
-from fused_memory.models.reconciliation import StageId
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
+from reconciliation.stage_builders import build_stage
 
 
 def make_scope(project_id: str, project_root: str) -> ProjectScope:
@@ -59,12 +59,16 @@ def make_consolidator(
     project_root: str = '/tmp/test',
     recon_report_port: int | None = None,
     project_id: str = 'test_project',
+    **stage_kwargs: Any,
 ) -> MemoryConsolidator:
-    """Build a MemoryConsolidator with mocked deps — mirrors test_stages.py ~L1418.
+    """Build a MemoryConsolidator with mocked deps through ``stage_builders.build_stage``.
 
     ``recon_report_port`` is forwarded to the constructor only when given, so
     ``BaseStage``'s own default stays the single point of truth for the port.
-    ``project_id`` names the stage's scope project.
+    ``project_id`` names the stage's scope project. ``stage_kwargs`` are
+    forwarded to ``build_stage``: constructor kwargs, harness-set inputs
+    (overriding the ``episode_limit=5`` / ``memory_limit=10`` defaults), and
+    ``escalation_url`` / ``escalation_queue``.
 
     NOTE: callers must pass a non-empty absolute ``project_root``. Passing
     ``project_root=''`` (the pre-task-2146 "unset root" sentinel) raises
@@ -74,23 +78,22 @@ def make_consolidator(
 
     ``filtered_task_tree`` is left at its class default of ``None``, which
     several callers rely on as the "no section applies" state — set it
-    explicitly when a section must render.
+    it (a ``filtered_task_tree=`` kwarg) when a section must render.
     """
     config = ReconciliationConfig()
     memory_mock = AsyncMock()
     memory_mock.get_episodes = AsyncMock(return_value=[])
-    memory_mock.mem0 = AsyncMock()
-    memory_mock.mem0.get_all = AsyncMock(return_value={'results': []})
+    memory_mock.list_memories = AsyncMock(return_value={'results': []})
     memory_mock.get_status = AsyncMock(return_value={})
     # EXPLICIT, not auto-mocked. `memory_mock` is a bare AsyncMock, so
-    # `graphiti.enumerate_all_valid_edges` would otherwise be an auto-created
+    # `enumerate_valid_edges` would otherwise be an auto-created
     # child whose return value unpacks as `grouped, paged = <AsyncMock>` and
     # raises ValueError — which both sweeps silently tally as errors += 1.
     # That would change behaviour for EVERY test reaching the sweeps without
     # an explicit stub, in the direction hardest to notice. Stubbing an empty,
     # proven-complete read reproduces the pre-task-4386 outcome (0 scanned, no
     # error) deterministically instead of depending on auto-mock semantics.
-    memory_mock.graphiti.enumerate_all_valid_edges = AsyncMock(
+    memory_mock.enumerate_valid_edges = AsyncMock(
         return_value=({}, complete_paged_read()),
     )
     # EXPLICIT for the same reason: a sync read that a bare AsyncMock would
@@ -98,15 +101,13 @@ def make_consolidator(
     memory_mock.earliest_unfinished_graphiti_write_start = MagicMock(return_value=None)
 
     port_kwargs = {} if recon_report_port is None else {'recon_report_port': recon_report_port}
-    stage = MemoryConsolidator(
-        StageId.memory_consolidator,
-        memory_mock,
-        AsyncMock(),  # taskmaster
-        AsyncMock(),  # journal
-        config,
+    return build_stage(
+        MemoryConsolidator,
+        memory_service=memory_mock,
+        taskmaster=AsyncMock(),
+        journal=AsyncMock(),
+        config=config,
         scope=make_scope(project_id, project_root),
         **port_kwargs,
+        **{'episode_limit': 5, 'memory_limit': 10, **stage_kwargs},
     )
-    stage.episode_limit = 5
-    stage.memory_limit = 10
-    return stage

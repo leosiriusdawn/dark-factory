@@ -153,8 +153,8 @@ def pack_lock_keys(files: Iterable[str], *, lock_depth: int) -> tuple[str, ...]:
 
 
 def _sha256_16(material: str) -> str:
-    # The 16-char shape of orchestrator/src/orchestrator/agents/triage.py::sha256_16, mirrored as
-    # candidate_key.py mirrors it.
+    # The 16-char shape of orchestrator/src/orchestrator/review_suggestions/dedup.py::sha256_16,
+    # mirrored as candidate_key.py mirrors it.
     return hashlib.sha256(material.encode()).hexdigest()[:16]
 
 

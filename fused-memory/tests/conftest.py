@@ -52,6 +52,7 @@ from df_pytest_isolation import (
     arm_usage_gate_sweep_confinement,
     reject_unsafe_basetemp,
 )
+from df_test_environment import arm_test_environment
 from df_verify_cache_plugin import arm_verify_cache_plugin
 
 # Make this file's directory importable by test modules so
@@ -91,6 +92,9 @@ from _fm_helpers import (  # noqa: E402
     resolve_xdist_worker_id,
 )
 from _graphiti_fake import FakeGraphitiClient  # noqa: E402
+from _width_guards import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
+    empty_registry_guard,
+)
 from shared.pytest_fake_clock import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
     fake_clock as fake_clock,
 )
@@ -130,6 +134,7 @@ def pytest_configure(config):
     arm_test_root_isolation(config)
     arm_cost_class_enforcement(config)
     arm_verify_cache_plugin(config)
+    arm_test_environment(config)
     arm_leaked_drain_process_guard(config)
     from _fm_httpx_leaks import track_async_httpx_clients
     from shared import usage_gate
@@ -628,6 +633,7 @@ def make_backend():
     ``graph_access=`` injects the provider every raw Cypher call resolves its
     graph through; ``_graph_access_fake.FakeGraphAccess`` is the test one.
     For a real driver and spec'd sub-clients, use make_wired_backend.
+    Its width guard (``_width_guards.empty_registry_guard``) probes no unregistered graph.
     """
     def _factory(
         config, *, registered_graph_ids=(), driver=None, graph_access=None,
@@ -637,6 +643,7 @@ def make_backend():
             MagicMock() if driver is None else driver,
             registered_graph_ids=registered_graph_ids,
             graph_access=graph_access,
+            width_guard=empty_registry_guard(config),
         )
         backend.client = MagicMock()
         return backend
@@ -658,7 +665,12 @@ def build_memory_service(make_backend):
     ``queue_clock``.  It never calls ``initialize()``.  A test that asserts
     journaling passes a real ``WriteJournal`` over ``tmp_path``, as
     ``tests/test_journaling_integration.py``'s ``write_journal`` fixture does.
+    The service's backends are private: the factory records the two it
+    injected, so ``_injected_backends.injected_backends(service)`` returns them.
     """
+    from _injected_backends import InjectedBackends, record_injected
+
+    from fused_memory.backends.mem0_client import Mem0Backend
     from fused_memory.services.memory_service import MemoryService
     from fused_memory.services.write_journal import WriteJournal
 
@@ -673,16 +685,22 @@ def build_memory_service(make_backend):
         planned_registry=None,
         **optional,
     ) -> MemoryService:
-        return MemoryService(
+        backends = InjectedBackends(
+            graphiti=make_backend(config) if graphiti is None else graphiti,
+            mem0=Mem0Backend(config) if mem0 is None else mem0,
+        )
+        service = MemoryService(
             config,
             write_journal=AsyncMock(spec=WriteJournal) if write_journal is None else write_journal,
             known_projects={} if known_projects is None else known_projects,
-            graphiti=make_backend(config) if graphiti is None else graphiti,
-            mem0=mem0,
+            graphiti=backends.graphiti,
+            mem0=backends.mem0,
             taskmaster=taskmaster,
             planned_registry=planned_registry,
             **optional,
         )
+        record_injected(service, backends)
+        return service
 
     return _factory
 
@@ -721,14 +739,16 @@ class WiredBackend(NamedTuple):
 
 @pytest.fixture
 def make_wired_backend(make_graph_driver):
-    """Factory fixture: returns a callable(config, driver=None) -> WiredBackend.
+    """Factory fixture: returns a callable(config, driver=None, *, graph_access=None) -> WiredBackend.
 
     The backend is GraphitiBackend.with_driver over *driver* and fresh spec'd
     sub-client doubles, returned beside it so a test can assert identity.  The
     default driver is ``make_graph_driver({})``, which wires no graph.  Unlike
     make_backend, it assigns no base ``client``.  The registry is empty.
+    An injected ``graph_access`` serves every raw Cypher call, as in make_backend.
+    Its width guard (``_width_guards.empty_registry_guard``) probes no unregistered graph.
     """
-    def _factory(config, driver=None) -> WiredBackend:
+    def _factory(config, driver=None, *, graph_access=None) -> WiredBackend:
         sub_clients = SubClients(
             llm_client=MagicMock(spec=LLMClient),
             embedder=MagicMock(spec=EmbedderClient),
@@ -738,6 +758,8 @@ def make_wired_backend(make_graph_driver):
             config,
             make_graph_driver({}) if driver is None else driver,
             registered_graph_ids=(),
+            graph_access=graph_access,
+            width_guard=empty_registry_guard(config),
             **sub_clients._asdict(),
         )
         return WiredBackend(backend, sub_clients)
@@ -759,11 +781,14 @@ def make_backend_over_fake_graphiti():
     driver and the fake ignores ``client.search(driver=...)``.
     ``install_identity_mocks`` keeps the post-write reconcile off the
     nonexistent driver.
+    Its width guard (``_width_guards.empty_registry_guard``) probes no unregistered graph.
     """
     def _factory(
         config, fake: FakeGraphitiClient, *, registered_graph_ids=(),
     ) -> GraphitiBackend:
-        backend = GraphitiBackend(config, registered_graph_ids=registered_graph_ids)
+        backend = GraphitiBackend(
+            config, registered_graph_ids=registered_graph_ids, width_guard=empty_registry_guard(config),
+        )
         backend.client = fake  # type: ignore[assignment]
         backend._client_for = MagicMock(return_value=fake)  # type: ignore[method-assign]  # debt: task 12925
         backend._driver_for = MagicMock(return_value=None)  # type: ignore[method-assign]  # debt: task 12925
@@ -884,6 +909,37 @@ def make_fake_maintenance_service():
         return fake
 
     return _factory
+
+
+@pytest.fixture
+def stub_maintenance_backends(monkeypatch):
+    """Replace the backend classes maintenance_stores builds with MagicMock classes.
+
+    For a test that replaces the MemoryService class on its home module and
+    hands the factory a stub config the real backends could not be built
+    from. Returns the (GraphitiBackend, Mem0Backend) class doubles.
+    """
+    graphiti_cls, mem0_cls = MagicMock(name='GraphitiBackend'), MagicMock(name='Mem0Backend')
+    monkeypatch.setattr('fused_memory.maintenance._utils.GraphitiBackend', graphiti_cls)
+    monkeypatch.setattr('fused_memory.maintenance._utils.Mem0Backend', mem0_cls)
+    return graphiti_cls, mem0_cls
+
+
+@pytest.fixture
+def make_fake_maintenance_stores():
+    """Factory fixture: callable(mock_cfg, mock_service, *, graphiti=None, mem0=None,
+    write_journal=None) -> a ``FakeMaintenanceStores`` stand-in for ``maintenance_stores``.
+
+    The sibling of make_fake_maintenance_service, and the one stand-in for the
+    store factory (``_maintenance_stores_over.fake_maintenance_stores``). It
+    yields one ``MaintenanceStores`` whatever it is entered with, exposed as
+    ``.stores``; ``.opened_as`` records each entry's ``open_as`` and
+    ``.closes`` counts the exits. Unnamed handles default to MagicMock
+    backends and an ``AsyncMock(spec=WriteJournal)``.
+    """
+    from _maintenance_stores_over import fake_maintenance_stores
+
+    return fake_maintenance_stores
 
 
 @pytest.fixture

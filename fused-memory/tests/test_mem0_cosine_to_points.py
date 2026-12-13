@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
+from _injected_backends import injected_backends
 from _qdrant_responses import missing_collection_404
 from qdrant_client import AsyncQdrantClient
 from qdrant_client import models as qmodels
@@ -46,6 +47,12 @@ class _RecordingEmbedder:
     def embed(self, text: str, memory_action: str | None = None) -> list[float]:
         self.texts.append(text)
         return list(QUERY_VECTOR)
+
+
+@pytest.fixture(autouse=True)
+def _config_width_matches_the_collection(mock_config):
+    """The configured embedder width is the in-memory collection's, as the width guard requires."""
+    mock_config.embedder.dimensions = len(QUERY_VECTOR)
 
 
 def _collection(config) -> str:
@@ -159,7 +166,7 @@ class TestCosineToMemories:
         self, mock_config, qdrant, embedder, build_memory_service,
     ):
         service = build_memory_service(mock_config)
-        qdrant_patch, instance_patch = _bind(service.mem0, qdrant, embedder)
+        qdrant_patch, instance_patch = _bind(injected_backends(service).mem0, qdrant, embedder)
         with qdrant_patch, instance_patch:
             scores = await service.cosine_to_memories(
                 query='the write', memory_ids=[IDS['B']], project_id=PROJECT,

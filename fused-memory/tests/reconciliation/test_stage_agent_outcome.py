@@ -11,12 +11,13 @@ import json
 from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
 from shared.cli_invoke import AgentResult
 
+from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.reconciliation import (
     StageAgentOutcome,
@@ -25,12 +26,13 @@ from fused_memory.models.reconciliation import (
     Watermark,
 )
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
+from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation.cli_stage_runner import StageResult
-from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation.sandbox_guard import RemediationSandboxUnavailable
-from fused_memory.reconciliation.stages.task_knowledge_sync import IntegrityCheck
+from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.summary_pool import write_cycle_summary
 from fused_memory.services.memory_service import MemoryService
+from reconciliation.stage_builders import assemble, build_stage
 from reconciliation.stubbed_stage_cli import (
     INVOKE_WITH_CAP_RETRY,
     run_stage,
@@ -230,6 +232,13 @@ class TestCycleSummaryRecordsAgentOutcome:
         assert 'Agent outcome: unrecorded' in mirror['content']
 
 
+def _offline_mem0() -> MagicMock:
+    """A Mem0 backend that never reaches Qdrant; the summary-pool trim's residue count reads a clean pool."""
+    mem0 = MagicMock(spec=Mem0Backend)
+    mem0.count_by_metadata = AsyncMock(return_value=0)
+    return mem0
+
+
 class TestPresenceReportsAgentOutcome:
     _PROJECT_ID = 'dark_factory'
     _STAGE = 'task_knowledge_sync'
@@ -238,7 +247,7 @@ class TestPresenceReportsAgentOutcome:
     async def service(self, mock_config, tmp_path, build_memory_service):
         store = ReconLedgerStore(tmp_path / 'reconciliation.db')
         await store.initialize()
-        service = build_memory_service(mock_config, recon_ledger=store)
+        service = build_memory_service(mock_config, mem0=_offline_mem0(), recon_ledger=store)
         service.add_system_record = AsyncMock(return_value=SimpleNamespace(memory_ids=['m1']))
         service.get_memories_by_metadata = AsyncMock(return_value=[])
         yield service
@@ -334,8 +343,8 @@ def _payload_section(payload: str, header: str) -> str:
 class TestStage3PayloadNamesAgentOutcome:
     @staticmethod
     def _integrity_check() -> IntegrityCheck:
-        return IntegrityCheck(
-            StageId.integrity_check,
+        return build_stage(
+            IntegrityCheck,
             memory_service=AsyncMock(),
             taskmaster=AsyncMock(),
             journal=AsyncMock(),
@@ -344,8 +353,8 @@ class TestStage3PayloadNamesAgentOutcome:
         )
 
     async def _payload(self, prior_reports: list[StageReport]) -> str:
-        return await self._integrity_check().assemble_payload(
-            [], Watermark(project_id='test_project'), prior_reports=prior_reports,
+        return await assemble(
+            self._integrity_check(), [], Watermark(project_id='test_project'), prior_reports=prior_reports,
         )
 
     @pytest.mark.asyncio

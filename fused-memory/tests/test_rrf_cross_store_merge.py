@@ -44,13 +44,14 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _fm_helpers import MockEdge, load_script_module
 from _fm_qdrant_live import QDRANT_URL, qdrant_skipif
+from _injected_backends import injected_backends
 from qdrant_client import QdrantClient
 
 from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.models.enums import QueryType, SourceStore
 from fused_memory.models.memory import ReadRouteResult
 from fused_memory.models.scope import Scope
-from fused_memory.services.memory_service import RRF_K
+from fused_memory.services.memory_reads import RRF_K
 
 pytestmark = [
     qdrant_skipif(),
@@ -121,7 +122,7 @@ def _service(
 ):
     """A MemoryService over the real Mem0 backend and a stubbed Graphiti."""
     svc = build_memory_service(config, graphiti=MagicMock(), mem0=mem0_backend)
-    svc.graphiti.search = AsyncMock(return_value=[
+    injected_backends(svc).graphiti.search = AsyncMock(return_value=[
         MockEdge(fact=f'Graphiti edge {n} about unrelated fleet redeploy', uuid=f'g-{n}')
         for n in range(1, graphiti_edges + 1)
     ])

@@ -29,12 +29,16 @@ _Recorder = TypeVar('_Recorder', bound=FakeBriefing)
 
 
 class WorkflowRun(Generic[_Recorder]):
-    """A real ``TaskWorkflow.run()`` of *assignment* in a fresh repo: *stub* answers every agent, *recorder* every briefing."""
+    """A real ``TaskWorkflow.run()`` of *assignment* in a fresh repo: *stub* answers every agent, *recorder* every briefing.
+
+    With ``spawn_merge_worker=False`` no MergeLane consumes ``workflow.merge_queue``,
+    so the test answers each merge request itself.
+    """
 
     def __init__(
         self, tmp_path: Path, monkeypatch, stub: AgentStub, recorder: _Recorder,
         assignment: TaskAssignment, *, briefing: ReviewBriefing, router_enabled: bool,
-        steward_factory: type | None = None,
+        steward_factory: type | None = None, spawn_merge_worker: bool = True,
     ) -> None:
         repo = tmp_path / 'repo'
         repo.mkdir()
@@ -42,7 +46,7 @@ class WorkflowRun(Generic[_Recorder]):
         config = run_config(repo, briefing=briefing, router_enabled=router_enabled)
         self.workflow, self.scheduler, self.queue = _build_workflow_with_escalation(
             config, _make_git_ops(config.project_root), assignment, stub, tmp_path,
-            steward_factory=steward_factory,
+            spawn_merge_worker=spawn_merge_worker, steward_factory=steward_factory,
         )
         self.briefing = recorder
         self.workflow.briefing = recorder

@@ -29,10 +29,12 @@ from _store_mutation_preflight_contract import (
 )
 
 from fused_memory.backends.graph_access import GraphHandle
+from fused_memory.backends.graphiti_client import GraphitiBackend
 from fused_memory.maintenance.cross_graph_move import (
     CreateResult,
     SubgraphEdgeResult,
 )
+from fused_memory.services.memory_service import MemoryService
 from fused_memory.utils.store_mutation_preflight import StoreMutationUnavailable
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'migrate_cross_graph_leak.py'
@@ -114,19 +116,15 @@ def _handle(raw: MagicMock) -> GraphHandle:
 
 
 @pytest.fixture
-def make_memory_service(make_backend, mock_config):
-    """Factory fixture: (graphs) -> AsyncMock memory_service over a real backend.
+def make_graphiti(make_backend, mock_config):
+    """Factory fixture: (graphs) -> a real GraphitiBackend, the one run() drives.
 
     *graphs* maps graph name -> raw graph double (as returned by
     _make_graph_mock), wired through FakeGraphAccess, so a read of an unwired
-    name raises and memory_service.graphiti.list_graphs() lists sorted(graphs).
+    name raises and the backend's list_graphs() lists sorted(graphs).
     """
-    def _factory(graphs: dict[str, MagicMock] | None = None) -> AsyncMock:
-        memory_service = AsyncMock()
-        memory_service.graphiti = make_backend(
-            mock_config, graph_access=FakeGraphAccess(graphs or {}),
-        )
-        return memory_service
+    def _factory(graphs: dict[str, MagicMock] | None = None) -> GraphitiBackend:
+        return make_backend(mock_config, graph_access=FakeGraphAccess(graphs or {}))
 
     return _factory
 
@@ -787,11 +785,11 @@ class TestRekeyNodeInPlace:
 # ===========================================================================
 
 class TestRunDryRun:
-    """Tests for async run(args, memory_service) -- dry-run branch (args.apply=False)."""
+    """Tests for async run(args, graphiti) -- dry-run branch (args.apply=False)."""
 
     @pytest.mark.asyncio
     async def test_dry_run_enumerates_censuses_classifies_and_builds_manifest(
-        self, make_memory_service, monkeypatch,
+        self, make_graphiti, monkeypatch,
     ):
         """The backend's graph listing is enumerated; census_foreign_nodes runs per populated
         graph; each foreign node found is classified; the result is a
@@ -826,12 +824,12 @@ class TestRunDryRun:
 
         dark_factory_graph = _make_graph_mock(ro_side_effect=_dark_factory_side_effect)
 
-        memory_service = make_memory_service({
+        graphiti = make_graphiti({
             'reify': reify_graph, 'dark_factory': dark_factory_graph,
         })
         args = _args(apply=False, page_size=1000)
 
-        manifest = await _mod.run(args, memory_service)
+        manifest = await _mod.run(args, graphiti)
 
         assert manifest['dry_run'] is True
         assert manifest['census'] == {'reify': 1, 'dark_factory': 0}
@@ -850,15 +848,15 @@ class TestRunDryRun:
         delete_mock.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_dry_run_with_no_foreign_nodes_returns_empty_manifest(self, make_memory_service):
+    async def test_dry_run_with_no_foreign_nodes_returns_empty_manifest(self, make_graphiti):
         """No foreign nodes anywhere -> an empty-but-well-shaped manifest."""
-        memory_service = make_memory_service({
+        graphiti = make_graphiti({
             'reify': _make_graph_mock(ro_pages=[[]]),
             'dark_factory': _make_graph_mock(ro_pages=[[]]),
         })
         args = _args(apply=False)
 
-        manifest = await _mod.run(args, memory_service)
+        manifest = await _mod.run(args, graphiti)
 
         assert manifest['nodes'] == []
         assert manifest['census'] == {'reify': 0, 'dark_factory': 0}
@@ -887,7 +885,7 @@ class TestLoadReviewedManifest:
 
     @pytest.mark.asyncio
     async def test_apply_without_manifest_refuses_with_no_mutations(
-        self, make_memory_service, monkeypatch,
+        self, make_graphiti, monkeypatch,
     ):
         """--apply with no --manifest refuses: zero phase-primitive calls, no
         census recompute (no wired graph is even read), non-zero
@@ -899,10 +897,10 @@ class TestLoadReviewedManifest:
         monkeypatch.setattr(_mod, 'recreate_subgraph_relationships', recreate_mock)
         monkeypatch.setattr(_mod, 'delete_source_node', delete_mock)
         reify_graph = _make_graph_mock()
-        memory_service = make_memory_service({'reify': reify_graph})
+        graphiti = make_graphiti({'reify': reify_graph})
         args = _args(apply=True, manifest=None)
 
-        report = await _mod.run(args, memory_service)
+        report = await _mod.run(args, graphiti)
 
         create_mock.assert_not_awaited()
         recreate_mock.assert_not_awaited()
@@ -921,7 +919,7 @@ class TestRunApplyDispatch:
 
     @pytest.mark.asyncio
     async def test_dispatches_move_and_merge_skips_unresolved(
-        self, make_memory_service, tmp_path, monkeypatch,
+        self, make_graphiti, tmp_path, monkeypatch,
     ):
         """A MOVE node gets a Phase-A create_moved_node call (rewrite_group_id
         == its target_graph) and a Phase-C delete_source_node call for its
@@ -955,13 +953,13 @@ class TestRunApplyDispatch:
         monkeypatch.setattr(_mod, 'recreate_subgraph_relationships', recreate_mock)
         monkeypatch.setattr(_mod, 'delete_source_node', delete_mock)
 
-        memory_service = make_memory_service({})
+        graphiti = make_graphiti({})
         args = _args(apply=True, manifest=str(manifest_path))
 
-        report = await _mod.run(args, memory_service)
+        report = await _mod.run(args, graphiti)
 
         create_mock.assert_awaited_once_with(
-            memory_service.graphiti, 'u-move', 'reify', 'dark_factory',
+            graphiti, 'u-move', 'reify', 'dark_factory',
             rewrite_group_id='dark_factory',
         )
         recreate_mock.assert_awaited_once()
@@ -980,7 +978,7 @@ class TestRunApplyDispatch:
 
     @pytest.mark.asyncio
     async def test_move_dispatch_passes_rewrite_group_id_matching_target(
-        self, make_memory_service, tmp_path, monkeypatch,
+        self, make_graphiti, tmp_path, monkeypatch,
     ):
         """Regression guard (review-fix cycle 1, Bug 2): a MOVE dispatch's
         Phase-A create_moved_node call must pass rewrite_group_id == the
@@ -1007,10 +1005,10 @@ class TestRunApplyDispatch:
         )
         monkeypatch.setattr(_mod, 'delete_source_node', AsyncMock(return_value=None))
 
-        memory_service = make_memory_service({})
+        graphiti = make_graphiti({})
         args = _args(apply=True, manifest=str(manifest_path))
 
-        await _mod.run(args, memory_service)
+        await _mod.run(args, graphiti)
 
         assert create_mock.await_args is not None
         call_kwargs = create_mock.await_args.kwargs
@@ -1034,7 +1032,7 @@ class TestRunApplyEpisodicSkip:
 
     @pytest.mark.asyncio
     async def test_episodic_skip_node_never_dispatched(
-        self, make_memory_service, tmp_path, monkeypatch,
+        self, make_graphiti, tmp_path, monkeypatch,
     ):
         """An EPISODIC_SKIP node is never passed to create_moved_node,
         recreate_subgraph_relationships, or delete_source_node, and receives
@@ -1055,10 +1053,10 @@ class TestRunApplyEpisodicSkip:
         reify_graph = _make_graph_mock(
             ro_pages=[[_foreign_row('u-ep', 'dark_factory', labels=['Episodic'])]],
         )
-        memory_service = make_memory_service({'reify': reify_graph})
+        graphiti = make_graphiti({'reify': reify_graph})
         args = _args(apply=True, manifest=str(manifest_path))
 
-        report = await _mod.run(args, memory_service)
+        report = await _mod.run(args, graphiti)
 
         create_mock.assert_not_awaited()
         recreate_mock.assert_not_awaited()
@@ -1073,7 +1071,7 @@ class TestRunApplyEpisodicSkip:
 
     @pytest.mark.asyncio
     async def test_episodic_skip_residual_matches_but_still_blocks_exit(
-        self, make_memory_service, tmp_path,
+        self, make_graphiti, tmp_path,
     ):
         """EPISODIC_SKIP is counted in expected_residual (mirroring
         UNRESOLVED), so a graph still holding the un-actioned foreign
@@ -1092,7 +1090,7 @@ class TestRunApplyEpisodicSkip:
         # relationships/delete_source_node) are ever invoked -- nothing to
         # monkeypatch.
 
-        memory_service = make_memory_service({
+        graphiti = make_graphiti({
             'reify': _make_graph_mock(
                 ro_pages=[[_foreign_row('u-ep', 'dark_factory', labels=['Episodic'])]],
             ),
@@ -1100,7 +1098,7 @@ class TestRunApplyEpisodicSkip:
         })
         args = _args(apply=True, manifest=str(manifest_path))
 
-        report = await _mod.run(args, memory_service)
+        report = await _mod.run(args, graphiti)
 
         assert report['post_verify']['matched'] is True
         assert report['exit_code'] != 0
@@ -1125,7 +1123,7 @@ class TestRunApplyRekeyAndGuard:
 
     @pytest.mark.asyncio
     async def test_apply_rekey_node_in_place_no_epsilon_call(
-        self, make_memory_service, tmp_path, monkeypatch,
+        self, make_graphiti, tmp_path, monkeypatch,
     ):
         """A REKEY node (source_graph == target_graph) never dispatches to
         any of the three phase primitives -- all three are monkeypatched to
@@ -1147,10 +1145,10 @@ class TestRunApplyRekeyAndGuard:
         monkeypatch.setattr(_mod, 'delete_source_node', delete_mock)
 
         home_graph = _make_graph_mock(ro_pages=[[]])  # clean post-verify re-census
-        memory_service = make_memory_service({'know_live': home_graph})
+        graphiti = make_graphiti({'know_live': home_graph})
         args = _args(apply=True, manifest=str(manifest_path))
 
-        report = await _mod.run(args, memory_service)
+        report = await _mod.run(args, graphiti)
 
         create_mock.assert_not_awaited()
         recreate_mock.assert_not_awaited()
@@ -1170,7 +1168,7 @@ class TestRunApplyRekeyAndGuard:
 
     @pytest.mark.asyncio
     async def test_move_or_merge_with_source_equals_target_is_refused(
-        self, make_memory_service, tmp_path, monkeypatch,
+        self, make_graphiti, tmp_path, monkeypatch,
     ):
         """A malformed/hand-edited manifest carrying a MOVE or MERGE node
         whose source_graph == target_graph (never produced by a correctly-
@@ -1197,13 +1195,13 @@ class TestRunApplyRekeyAndGuard:
         monkeypatch.setattr(_mod, 'recreate_subgraph_relationships', recreate_mock)
         monkeypatch.setattr(_mod, 'delete_source_node', delete_mock)
 
-        memory_service = make_memory_service({
+        graphiti = make_graphiti({
             'know_live': _make_graph_mock(ro_pages=[[]]),
             'reify': _make_graph_mock(ro_pages=[[]]),
         })
         args = _args(apply=True, manifest=str(manifest_path))
 
-        report = await _mod.run(args, memory_service)
+        report = await _mod.run(args, graphiti)
 
         create_mock.assert_not_awaited()
         recreate_mock.assert_not_awaited()
@@ -1235,7 +1233,7 @@ class TestRunApplyExceptionIsolation:
 
     @pytest.mark.asyncio
     async def test_failed_dispatch_does_not_abort_remaining_nodes(
-        self, make_memory_service, tmp_path, monkeypatch,
+        self, make_graphiti, tmp_path, monkeypatch,
     ):
         """A MOVE node whose Phase-A create_moved_node call raises is
         recorded blocked with the error captured, and is excluded from the
@@ -1268,13 +1266,13 @@ class TestRunApplyExceptionIsolation:
         monkeypatch.setattr(_mod, 'recreate_subgraph_relationships', recreate_mock)
         monkeypatch.setattr(_mod, 'delete_source_node', delete_mock)
 
-        memory_service = make_memory_service({
+        graphiti = make_graphiti({
             'reify': _make_graph_mock(ro_pages=[[]]),
             'know_live': _make_graph_mock(ro_pages=[[]]),
         })
         args = _args(apply=True, manifest=str(manifest_path))
 
-        report = await _mod.run(args, memory_service)
+        report = await _mod.run(args, graphiti)
 
         move_result = [r for r in report['apply_results'] if r['uuid'] == 'u-move']
         assert len(move_result) == 1
@@ -1304,7 +1302,7 @@ class TestRunApplyExceptionIsolation:
 
     @pytest.mark.asyncio
     async def test_phase_b_failure_surfaces_partial_edge_tally_not_zero(
-        self, make_memory_service, tmp_path, monkeypatch,
+        self, make_graphiti, tmp_path, monkeypatch,
     ):
         """When recreate_subgraph_relationships (Phase B) raises partway
         through a batch, it has already mutated target graphs for whatever
@@ -1334,13 +1332,13 @@ class TestRunApplyExceptionIsolation:
         delete_mock = AsyncMock(return_value=None)
         monkeypatch.setattr(_mod, 'delete_source_node', delete_mock)
 
-        memory_service = make_memory_service({
+        graphiti = make_graphiti({
             'reify': _make_graph_mock(ro_pages=[[]]),
             'dark_factory': _make_graph_mock(ro_pages=[[]]),
         })
         args = _args(apply=True, manifest=str(manifest_path))
 
-        report = await _mod.run(args, memory_service)
+        report = await _mod.run(args, graphiti)
 
         # the real partial tally survives into the report -- not the
         # all-zero default a discarded exception would have left behind.
@@ -1376,7 +1374,7 @@ class TestRunPostVerify:
 
     @pytest.mark.asyncio
     async def test_clean_reconciliation_after_apply_is_exit_zero(
-        self, make_memory_service, tmp_path, monkeypatch,
+        self, make_graphiti, tmp_path, monkeypatch,
     ):
         """A clean post-apply re-census (the moved node is gone from both
         graphs, no UNRESOLVED nodes in the manifest) reconciles exactly with
@@ -1402,13 +1400,13 @@ class TestRunPostVerify:
         )
         monkeypatch.setattr(_mod, 'delete_source_node', AsyncMock(return_value=None))
 
-        memory_service = make_memory_service({
+        graphiti = make_graphiti({
             'reify': _make_graph_mock(ro_pages=[[]]),
             'dark_factory': _make_graph_mock(ro_pages=[[]]),
         })
         args = _args(apply=True, manifest=str(manifest_path))
 
-        report = await _mod.run(args, memory_service)
+        report = await _mod.run(args, graphiti)
 
         assert report['post_verify'] == {
             'matched': True,
@@ -1419,7 +1417,7 @@ class TestRunPostVerify:
 
     @pytest.mark.asyncio
     async def test_residual_foreign_node_after_apply_is_nonzero_exit(
-        self, make_memory_service, tmp_path, monkeypatch,
+        self, make_graphiti, tmp_path, monkeypatch,
     ):
         """If the post-apply re-census still finds a foreign node in a graph
         that should now be clean (e.g. a MOVE that silently failed to remove
@@ -1445,20 +1443,20 @@ class TestRunPostVerify:
         )
         monkeypatch.setattr(_mod, 'delete_source_node', AsyncMock(return_value=None))
 
-        memory_service = make_memory_service({
+        graphiti = make_graphiti({
             'reify': _make_graph_mock(ro_pages=[[_foreign_row('u-move', 'dark_factory')]]),
             'dark_factory': _make_graph_mock(ro_pages=[[]]),
         })
         args = _args(apply=True, manifest=str(manifest_path))
 
-        report = await _mod.run(args, memory_service)
+        report = await _mod.run(args, graphiti)
 
         assert report['post_verify']['matched'] is False
         assert report['exit_code'] != 0
 
     @pytest.mark.asyncio
     async def test_any_unresolved_node_forces_nonzero_exit_even_if_counts_reconcile(
-        self, make_memory_service, tmp_path,
+        self, make_graphiti, tmp_path,
     ):
         """An UNRESOLVED node blocks --apply's success regardless of whether
         the post-apply re-census otherwise reconciles: the residual foreign
@@ -1475,7 +1473,7 @@ class TestRunPostVerify:
         # No MOVE/MERGE node is present in this manifest, so none of the
         # three phase primitives are ever invoked -- nothing to monkeypatch.
 
-        memory_service = make_memory_service({
+        graphiti = make_graphiti({
             'reify': _make_graph_mock(
                 ro_pages=[[_foreign_row('u-unresolved', 'my_solar_challenge_typo')]],
             ),
@@ -1483,7 +1481,7 @@ class TestRunPostVerify:
         })
         args = _args(apply=True, manifest=str(manifest_path))
 
-        report = await _mod.run(args, memory_service)
+        report = await _mod.run(args, graphiti)
 
         assert report['post_verify']['matched'] is True
         assert report['exit_code'] != 0
@@ -1513,7 +1511,7 @@ class TestRunApplyPhaseBarrier:
 
     @pytest.mark.asyncio
     async def test_all_phase_a_creates_precede_phase_b_which_precedes_all_phase_c_deletes(
-        self, make_memory_service, tmp_path, monkeypatch,
+        self, make_graphiti, tmp_path, monkeypatch,
     ):
         """A manifest with two MOVE nodes and one MERGE node: every Phase-A
         create_moved_node call is logged before the single, batched Phase-B
@@ -1551,14 +1549,14 @@ class TestRunApplyPhaseBarrier:
         )
         monkeypatch.setattr(_mod, 'delete_source_node', AsyncMock(side_effect=_fake_delete))
 
-        memory_service = make_memory_service({
+        graphiti = make_graphiti({
             'reify': _make_graph_mock(ro_pages=[[]]),
             'dark_factory': _make_graph_mock(ro_pages=[[]]),
             'know_live': _make_graph_mock(ro_pages=[[]]),
         })
         args = _args(apply=True, manifest=str(manifest_path))
 
-        await _mod.run(args, memory_service)
+        await _mod.run(args, graphiti)
 
         kinds = [entry[0] for entry in call_log]
         create_positions = [i for i, kind in enumerate(kinds) if kind == 'create']
@@ -1608,7 +1606,7 @@ class TestRunApplyCoMovingPreserved:
 
     @pytest.mark.asyncio
     async def test_co_moving_pair_edge_recreated_count_folded_into_report(
-        self, make_memory_service, tmp_path, monkeypatch,
+        self, make_graphiti, tmp_path, monkeypatch,
     ):
         """Two MOVE nodes (u-A, u-B) sharing a RELATES_TO edge, both moving
         reify -> dark_factory: run() passes BOTH specs to a single
@@ -1635,13 +1633,13 @@ class TestRunApplyCoMovingPreserved:
         ))
         monkeypatch.setattr(_mod, 'recreate_subgraph_relationships', recreate_mock)
 
-        memory_service = make_memory_service({
+        graphiti = make_graphiti({
             'reify': _make_graph_mock(ro_pages=[[]]),
             'dark_factory': _make_graph_mock(ro_pages=[[]]),
         })
         args = _args(apply=True, manifest=str(manifest_path))
 
-        report = await _mod.run(args, memory_service)
+        report = await _mod.run(args, graphiti)
 
         recreate_mock.assert_awaited_once()
         assert recreate_mock.await_args is not None
@@ -1686,7 +1684,7 @@ class TestRunApplyMergeMentionsDroppedCensus:
         return manifest_path
 
     async def _run_with_edge_result(
-        self, tmp_path, monkeypatch, make_memory_service, edge_result,
+        self, tmp_path, monkeypatch, make_graphiti, edge_result,
     ):
         """Drive run() over one clean MOVE node with *edge_result* injected as
         Phase B's return -- the same SubgraphEdgeResult-injection harness the
@@ -1704,17 +1702,17 @@ class TestRunApplyMergeMentionsDroppedCensus:
             _mod, 'recreate_subgraph_relationships', AsyncMock(return_value=edge_result),
         )
 
-        memory_service = make_memory_service({
+        graphiti = make_graphiti({
             'reify': _make_graph_mock(ro_pages=[[]]),
             'dark_factory': _make_graph_mock(ro_pages=[[]]),
         })
         args = _args(apply=True, manifest=str(manifest_path))
 
-        return await _mod.run(args, memory_service)
+        return await _mod.run(args, graphiti)
 
     @pytest.mark.asyncio
     async def test_merge_mentions_dropped_surfaced_in_report_and_does_not_gate_exit_code(
-        self, make_memory_service, tmp_path, monkeypatch,
+        self, make_graphiti, tmp_path, monkeypatch,
     ):
         """A Phase-B result carrying merge_mentions_dropped=2 with two
         mentioning-episode uuids, everything else clean: both fields reach
@@ -1726,7 +1724,7 @@ class TestRunApplyMergeMentionsDroppedCensus:
         exit non-zero and train operators to ignore the signal.
         """
         report = await self._run_with_edge_result(
-            tmp_path, monkeypatch, make_memory_service,
+            tmp_path, monkeypatch, make_graphiti,
             SubgraphEdgeResult(
                 merge_mentions_dropped=2,
                 merge_mentions_dropped_uuids=['episode-1', 'episode-2'],
@@ -1745,14 +1743,14 @@ class TestRunApplyMergeMentionsDroppedCensus:
 
     @pytest.mark.asyncio
     async def test_zero_census_still_reports_both_keys(
-        self, make_memory_service, tmp_path, monkeypatch,
+        self, make_graphiti, tmp_path, monkeypatch,
     ):
         """A default (all-clean) Phase-B result still reports the keys as
         0/[] -- they are always present, never conditionally omitted, so an
         operator diffing two runs never has to distinguish "no dropped
         MENTIONS" from "this build didn't count them"."""
         report = await self._run_with_edge_result(
-            tmp_path, monkeypatch, make_memory_service, SubgraphEdgeResult(),
+            tmp_path, monkeypatch, make_graphiti, SubgraphEdgeResult(),
         )
 
         assert report['merge_mentions_dropped'] == 0
@@ -1781,7 +1779,7 @@ class TestRunApplyCrossTargetDropped:
 
     @pytest.mark.asyncio
     async def test_dropped_cross_target_edges_surfaced_and_forces_blocking_exit(
-        self, make_memory_service, tmp_path, monkeypatch,
+        self, make_graphiti, tmp_path, monkeypatch,
     ):
         """recreate_subgraph_relationships (monkeypatched) returns one
         dropped_cross_target record; run()'s report carries it verbatim
@@ -1815,13 +1813,13 @@ class TestRunApplyCrossTargetDropped:
             )),
         )
 
-        memory_service = make_memory_service({
+        graphiti = make_graphiti({
             'reify': _make_graph_mock(ro_pages=[[]]),
             'dark_factory': _make_graph_mock(ro_pages=[[]]),
         })
         args = _args(apply=True, manifest=str(manifest_path))
 
-        report = await _mod.run(args, memory_service)
+        report = await _mod.run(args, graphiti)
 
         assert report['dropped_cross_target_edges'] == [dropped_record]
         assert 'needs manual review' in report['dropped_cross_target_edges'][0]['reason']
@@ -1855,7 +1853,7 @@ class TestRunApplyPhaseBBlocked:
 
     @pytest.mark.asyncio
     async def test_blocked_edge_withholds_source_deletion_and_forces_blocking_exit(
-        self, make_memory_service, tmp_path, monkeypatch,
+        self, make_graphiti, tmp_path, monkeypatch,
     ):
         """recreate_subgraph_relationships (monkeypatched) returns one
         blocked edge record naming 'u-move' as an incident node: run() must
@@ -1895,13 +1893,13 @@ class TestRunApplyPhaseBBlocked:
             )),
         )
 
-        memory_service = make_memory_service({
+        graphiti = make_graphiti({
             'reify': _make_graph_mock(ro_pages=[[]]),
             'dark_factory': _make_graph_mock(ro_pages=[[]]),
         })
         args = _args(apply=True, manifest=str(manifest_path))
 
-        report = await _mod.run(args, memory_service)
+        report = await _mod.run(args, graphiti)
 
         # (i) source deletion withheld for u-move, but NOT for the unrelated
         # u-safe node -- selective, not batch-wide.
@@ -1927,7 +1925,7 @@ class TestRunApplyPhaseBBlocked:
 
     @pytest.mark.asyncio
     async def test_empty_blocked_list_still_deletes_source_and_exits_cleanly(
-        self, make_memory_service, tmp_path, monkeypatch,
+        self, make_graphiti, tmp_path, monkeypatch,
     ):
         """Regression guard: an empty SubgraphEdgeResult.blocked list (the
         common, unaffected case) withholds no source deletion and, with an
@@ -1949,13 +1947,13 @@ class TestRunApplyPhaseBBlocked:
             )),
         )
 
-        memory_service = make_memory_service({
+        graphiti = make_graphiti({
             'reify': _make_graph_mock(ro_pages=[[]]),
             'dark_factory': _make_graph_mock(ro_pages=[[]]),
         })
         args = _args(apply=True, manifest=str(manifest_path))
 
-        report = await _mod.run(args, memory_service)
+        report = await _mod.run(args, graphiti)
 
         delete_mock.assert_awaited_once()
         applied = {r['uuid']: r for r in report['apply_results']}
@@ -1990,7 +1988,7 @@ class TestRunApplyIdempotentReRun:
 
     @pytest.mark.asyncio
     async def test_reapplying_fully_migrated_manifest_is_a_safe_noop(
-        self, make_memory_service, tmp_path, monkeypatch,
+        self, make_graphiti, tmp_path, monkeypatch,
     ):
         """A MOVE node and a MERGE node whose migration already fully
         completed on a prior run: Phase-A create_moved_node reports
@@ -2025,14 +2023,14 @@ class TestRunApplyIdempotentReRun:
         monkeypatch.setattr(_mod, 'recreate_subgraph_relationships', recreate_mock)
         monkeypatch.setattr(_mod, 'delete_source_node', delete_mock)
 
-        memory_service = make_memory_service({
+        graphiti = make_graphiti({
             'reify': _make_graph_mock(ro_pages=[[]]),
             'dark_factory': _make_graph_mock(ro_pages=[[]]),
             'know_live': _make_graph_mock(ro_pages=[[]]),
         })
         args = _args(apply=True, manifest=str(manifest_path))
 
-        report = await _mod.run(args, memory_service)
+        report = await _mod.run(args, graphiti)
 
         create_mock.assert_awaited_once()
         recreate_mock.assert_awaited_once()
@@ -2093,11 +2091,13 @@ class TestBuildArgParser:
 
 
 # ===========================================================================
-# Tests: open_memory_service (step-23/24)
+# Tests: open_graphiti (step-23/24; task 9208)
 # ===========================================================================
 
-class TestOpenMemoryService:
-    """Tests for open_memory_service(args, config) -- task 2415 step-23/24.
+class TestOpenGraphiti:
+    """Tests for open_graphiti(args, config) -- task 2415 step-23/24, task 9208.
+
+    run() drives the GraphitiBackend itself, so the opener yields the backend.
 
     The dry-run/census path only needs a driver/client-wired
     GraphitiBackend for reads; building a full MemoryService -- whose
@@ -2105,11 +2105,12 @@ class TestOpenMemoryService:
     REPAIR, i.e. a write) and the index-build loop -- mutates on the
     default `python migrate_cross_graph_leak.py > manifest.json` invocation
     and contends with a running service. --apply legitimately mutates, so
-    it keeps the full MemoryService, unskipped.
+    it opens the full MemoryService, unskipped, through maintenance_stores,
+    and yields the graph backend that service was built over.
 
-    GraphitiBackend/MemoryService are lazily imported inside
-    open_memory_service (mirroring main()'s existing _run_live lazy-import
-    idiom), so the classes are monkeypatched at their ORIGIN modules
+    GraphitiBackend and maintenance_stores are lazily imported inside
+    open_graphiti (mirroring main()'s existing _run_live lazy-import
+    idiom), so they are monkeypatched at their ORIGIN modules
     (not on `_mod`, which never binds these names at module scope).
     """
 
@@ -2119,8 +2120,8 @@ class TestOpenMemoryService:
     ):
         """Dry-run (args.apply=False): construct a lean GraphitiBackend,
         await its initialize(skip_maintenance=True), and never construct a
-        full MemoryService. The yielded object exposes .graphiti (the
-        backend), which is closed when the block exits."""
+        full MemoryService. The backend itself is yielded, and closed when
+        the block exits."""
         backend_instance = AsyncMock()
         backend_cls = MagicMock(return_value=backend_instance)
         memory_service_cls = MagicMock()
@@ -2134,11 +2135,11 @@ class TestOpenMemoryService:
         args = _args(apply=False)
         config = mock_config
 
-        async with _mod.open_memory_service(args, config) as result:
+        async with _mod.open_graphiti(args, config) as result:
             backend_cls.assert_called_once_with(config)
             backend_instance.initialize.assert_awaited_once_with(skip_maintenance=True)
             memory_service_cls.assert_not_called()
-            assert result.graphiti is backend_instance
+            assert result is backend_instance
             assert backend_instance.close.await_count == 0
 
         backend_instance.close.assert_awaited_once()
@@ -2157,25 +2158,37 @@ class TestOpenMemoryService:
         )
 
         with pytest.raises(ConnectionError, match='falkordb went away'):
-            async with _mod.open_memory_service(_args(apply=False), mock_config):
+            async with _mod.open_graphiti(_args(apply=False), mock_config):
                 pytest.fail('the body must not run')
 
         backend_instance.close.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_apply_builds_full_memory_service_without_skip(
-        self, mock_config, monkeypatch,
+    async def test_apply_yields_the_graph_backend_the_stores_carry(
+        self, mock_config, monkeypatch, make_fake_maintenance_stores,
     ):
-        """--apply (args.apply=True): construct the full MemoryService and
-        await its initialize() with no skip_maintenance override (the real
-        MemoryService.initialize() takes no arguments at all), never
-        constructing a lean GraphitiBackend directly."""
+        """--apply: the opener yields the stores' own graph backend, never the
+        service, whose double here has no backend attribute to reach."""
+        graphiti = MagicMock(name='stores.graphiti')
+        fake = make_fake_maintenance_stores(
+            mock_config, MagicMock(spec=MemoryService), graphiti=graphiti,
+        )
+        monkeypatch.setattr('fused_memory.maintenance._utils.maintenance_stores', fake)
+
+        async with _mod.open_graphiti(_args(apply=True, manifest='m.json'), mock_config) as result:
+            assert result is graphiti
+
+    @pytest.mark.asyncio
+    async def test_apply_opens_the_full_memory_service_without_skip(
+        self, mock_config, monkeypatch, stub_maintenance_backends,
+    ):
+        """--apply (args.apply=True): the store factory constructs the full
+        MemoryService and awaits its initialize() with no skip_maintenance
+        override (the real MemoryService.initialize() takes no arguments at
+        all), and closes it on exit."""
+        graphiti_cls, _ = stub_maintenance_backends
         memory_instance = AsyncMock()
         memory_service_cls = MagicMock(return_value=memory_instance)
-        backend_cls = MagicMock()
-        monkeypatch.setattr(
-            'fused_memory.backends.graphiti_client.GraphitiBackend', backend_cls,
-        )
         monkeypatch.setattr(
             'fused_memory.services.memory_service.MemoryService', memory_service_cls,
         )
@@ -2183,13 +2196,13 @@ class TestOpenMemoryService:
         args = _args(apply=True, manifest='m.json')
         config = mock_config
 
-        async with _mod.open_memory_service(args, config) as result:
+        async with _mod.open_graphiti(args, config) as result:
             memory_service_cls.assert_called_once_with(
-                config, write_journal=ANY, known_projects=ANY, recon_ledger=None,
+                config, graphiti=graphiti_cls.return_value, mem0=ANY, write_journal=ANY,
+                known_projects=ANY, recon_ledger=None,
             )
             memory_instance.initialize.assert_awaited_once_with()
-            backend_cls.assert_not_called()
-            assert result is memory_instance
+            assert result is graphiti_cls.return_value
 
         memory_instance.close.assert_awaited_once()
 
@@ -2252,8 +2265,8 @@ class TestRunApplyStoreMutationPreflight:
         path.write_text(json.dumps(manifest))
         return path
 
-    def _scenario(self, monkeypatch, make_memory_service):
-        """Patch every mutation primitive and build the service ``run`` drives.
+    def _scenario(self, monkeypatch, make_graphiti):
+        """Patch every mutation primitive and build the graph backend ``run`` drives.
 
         The graph's ``ro_query`` is a callable side effect (not a page list) so
         the post-verify re-census can issue as many reads as it likes -- this
@@ -2273,12 +2286,12 @@ class TestRunApplyStoreMutationPreflight:
         monkeypatch.setattr(_mod, 'delete_source_node', mocks['delete'])
 
         graph = _make_graph_mock(ro_side_effect=lambda *_a, **_kw: _result([]))
-        memory_service = make_memory_service({'reify': graph})
-        return mocks, memory_service, graph
+        graphiti = make_graphiti({'reify': graph})
+        return mocks, graphiti, graph
 
     @pytest.mark.asyncio
     async def test_apply_performs_zero_mutations_when_the_store_is_unwritable(
-        self, make_memory_service, tmp_path, monkeypatch,
+        self, make_graphiti, tmp_path, monkeypatch,
     ):
         """The whole point: refuse to start rather than half-complete.
 
@@ -2290,14 +2303,14 @@ class TestRunApplyStoreMutationPreflight:
         copy with no edges, or a deleted source whose edges never landed).
         """
         deny(_mod, monkeypatch)
-        mocks, memory_service, _ = self._scenario(monkeypatch, make_memory_service)
+        mocks, graphiti, _ = self._scenario(monkeypatch, make_graphiti)
         manifest_path = self._manifest_path(tmp_path)
 
         with pytest.raises(
             StoreMutationUnavailable, match=SENTINEL
         ):
             await _mod.run(
-                _args(apply=True, manifest=str(manifest_path)), memory_service,
+                _args(apply=True, manifest=str(manifest_path)), graphiti,
             )
 
         mocks['rekey'].assert_not_awaited()
@@ -2307,13 +2320,13 @@ class TestRunApplyStoreMutationPreflight:
 
     @pytest.mark.asyncio
     async def test_the_guard_sits_before_the_manifest_is_even_read(
-        self, make_memory_service, tmp_path, monkeypatch,
+        self, make_graphiti, tmp_path, monkeypatch,
     ):
         """It aborts without reading the reviewed manifest off disk, so a run
         that was never going to be allowed to mutate pays for nothing -- and
         nothing reaches the graph or the REKEY dispatch either."""
         deny(_mod, monkeypatch)
-        mocks, memory_service, graph = self._scenario(monkeypatch, make_memory_service)
+        mocks, graphiti, graph = self._scenario(monkeypatch, make_graphiti)
         manifest_path = self._manifest_path(tmp_path)
 
         load_mock = MagicMock(side_effect=AssertionError('manifest was loaded'))
@@ -2321,7 +2334,7 @@ class TestRunApplyStoreMutationPreflight:
 
         with pytest.raises(StoreMutationUnavailable):
             await _mod.run(
-                _args(apply=True, manifest=str(manifest_path)), memory_service,
+                _args(apply=True, manifest=str(manifest_path)), graphiti,
             )
 
         load_mock.assert_not_called()
@@ -2331,7 +2344,7 @@ class TestRunApplyStoreMutationPreflight:
 
     @pytest.mark.asyncio
     async def test_a_dry_run_is_never_gated_on_write_capability(
-        self, make_memory_service, monkeypatch,
+        self, make_graphiti, monkeypatch,
     ):
         """A census/classify PREVIEW mutates nothing, so it must not require
         the ability to mutate -- the manifest stays obtainable from anywhere,
@@ -2342,9 +2355,9 @@ class TestRunApplyStoreMutationPreflight:
         monkeypatch.setattr(
             _mod, 'assert_store_mutation_allowed', lambda **kw: calls.append(kw)
         )
-        mocks, memory_service, _ = self._scenario(monkeypatch, make_memory_service)
+        mocks, graphiti, _ = self._scenario(monkeypatch, make_graphiti)
 
-        manifest = await _mod.run(_args(apply=False), memory_service)
+        manifest = await _mod.run(_args(apply=False), graphiti)
 
         assert manifest['dry_run'] is True
         assert manifest['exit_code'] == 0
@@ -2354,7 +2367,7 @@ class TestRunApplyStoreMutationPreflight:
 
     @pytest.mark.asyncio
     async def test_apply_without_a_manifest_is_never_gated_either(
-        self, make_memory_service, monkeypatch,
+        self, make_graphiti, monkeypatch,
     ):
         """``--apply`` with no ``--manifest`` refuses through the NORMAL return
         path (``exit_code`` 1, zero mutations, no census recompute) on grounds
@@ -2369,9 +2382,9 @@ class TestRunApplyStoreMutationPreflight:
         monkeypatch.setattr(
             _mod, 'assert_store_mutation_allowed', lambda **kw: calls.append(kw)
         )
-        mocks, memory_service, _ = self._scenario(monkeypatch, make_memory_service)
+        mocks, graphiti, _ = self._scenario(monkeypatch, make_graphiti)
 
-        report = await _mod.run(_args(apply=True, manifest=None), memory_service)
+        report = await _mod.run(_args(apply=True, manifest=None), graphiti)
 
         assert report['exit_code'] == 1
         assert 'requires an existing, human-reviewed manifest file' in report['error']
@@ -2380,15 +2393,15 @@ class TestRunApplyStoreMutationPreflight:
 
     @pytest.mark.asyncio
     async def test_apply_is_unchanged_when_the_preflight_passes(
-        self, make_memory_service, tmp_path, monkeypatch,
+        self, make_graphiti, tmp_path, monkeypatch,
     ):
         """Happy path: a writable environment migrates exactly as before,
         driving all three dispositions through their phases."""
-        mocks, memory_service, _ = self._scenario(monkeypatch, make_memory_service)
+        mocks, graphiti, _ = self._scenario(monkeypatch, make_graphiti)
         manifest_path = self._manifest_path(tmp_path)
 
         report = await _mod.run(
-            _args(apply=True, manifest=str(manifest_path)), memory_service,
+            _args(apply=True, manifest=str(manifest_path)), graphiti,
         )
 
         assert report['dry_run'] is False
@@ -2402,7 +2415,7 @@ class TestRunApplyStoreMutationPreflight:
 
     @pytest.mark.asyncio
     async def test_the_probe_names_the_operation_being_gated(
-        self, make_memory_service, tmp_path, monkeypatch,
+        self, make_graphiti, tmp_path, monkeypatch,
     ):
         """The refusal has to be attributable in a log, so the operation string
         identifies this script and its mutating mode -- and for a manifest that
@@ -2412,11 +2425,11 @@ class TestRunApplyStoreMutationPreflight:
         monkeypatch.setattr(
             _mod, 'assert_store_mutation_allowed', lambda **kw: calls.append(kw)
         )
-        mocks, memory_service, _ = self._scenario(monkeypatch, make_memory_service)
+        mocks, graphiti, _ = self._scenario(monkeypatch, make_graphiti)
         manifest_path = self._manifest_path(tmp_path)
 
         await _mod.run(
-            _args(apply=True, manifest=str(manifest_path)), memory_service,
+            _args(apply=True, manifest=str(manifest_path)), graphiti,
         )
 
         # Non-vacuity: the manifest really did reach more than one phase.
@@ -2427,7 +2440,7 @@ class TestRunApplyStoreMutationPreflight:
         assert '--apply' in calls[0]['operation']
 
     @pytest.mark.asyncio
-    async def test_the_refusal_is_loud(self, make_memory_service, tmp_path, monkeypatch, caplog):
+    async def test_the_refusal_is_loud(self, make_graphiti, tmp_path, monkeypatch, caplog):
         """The guard site logs its own fail-closed diagnosis before raising.
 
         Nothing downstream will: this script's ``main`` has no blanket handler,
@@ -2435,7 +2448,7 @@ class TestRunApplyStoreMutationPreflight:
         exception class and no remedy.
         """
         deny(_mod, monkeypatch)
-        _, memory_service, _ = self._scenario(monkeypatch, make_memory_service)
+        _, graphiti, _ = self._scenario(monkeypatch, make_graphiti)
         manifest_path = self._manifest_path(tmp_path)
 
         with (
@@ -2443,7 +2456,7 @@ class TestRunApplyStoreMutationPreflight:
             pytest.raises(StoreMutationUnavailable),
         ):
             await _mod.run(
-                _args(apply=True, manifest=str(manifest_path)), memory_service,
+                _args(apply=True, manifest=str(manifest_path)), graphiti,
             )
 
         (record,) = fail_closed_records(caplog, 'migrate_cross_graph_leak')

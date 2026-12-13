@@ -1,7 +1,7 @@
 """A verify leg whose systemd-run scope never started is host infra, not a branch fault.
 
 "Never started" is a structural fact: ``verify.py::_run_cmd`` returns
-``ScopeLaunchRefused`` when its launcher exited without exec'ing the command
+``LaunchRefused`` when its launcher exited without exec'ing the command
 (``scope_launch_handshake.py``), and ``verify.py::classify_leg`` reads it. The
 launcher's refusal TEXT is no evidence, since a command that did start can print
 it too. Pinned from the classifier, through the public ``run_verification`` spawn
@@ -28,7 +28,7 @@ from _merge_lane_fakes import FakeVerifier, VerifyScript
 from _real_project_slice import RealProjectSlice
 from _real_project_slice import real_project_slice as real_project_slice
 
-from orchestrator.config import FusedMemoryConfig, ModuleConfig, OrchestratorConfig
+from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 from orchestrator.merge_lane.verify_failure_outcome import (
     TRANSIENT_INFRA_REASON_PREFIX,
@@ -36,8 +36,8 @@ from orchestrator.merge_lane.verify_failure_outcome import (
 )
 from orchestrator.verify import (
     CheckRun,
+    LaunchRefused,
     LegSlot,
-    ScopeLaunchRefused,
     VerifyResult,
     _run_segmented,
     classify_leg,
@@ -77,7 +77,7 @@ class TestRefusedLaunchIsDecidedByStructure:
     @pytest.mark.parametrize('slot', list(LegSlot))
     @pytest.mark.parametrize('output', ['anything', 'FAILED tests/x.py::t - AssertionError\n'])
     def test_refused_leg_is_env_transient_whatever_it_printed(self, slot, output):
-        category = classify_leg(slot, 1, output, False, 'pytest tests/', scope_launch_refused=True)
+        category = classify_leg(slot, 1, output, False, 'pytest tests/', launch_refused=True)
         assert category == FailureCategory.ENV_TRANSIENT
 
     @pytest.mark.parametrize(
@@ -86,10 +86,10 @@ class TestRefusedLaunchIsDecidedByStructure:
         ids=['green', 'timed-out', 'no-command'],
     )
     def test_check_run_refuses_a_refusal_that_is_not_a_red_run(self, rc, timed_out, cmd):
-        with pytest.raises(ValueError, match='scope_launch_refused') as raised:
+        with pytest.raises(ValueError, match='launch_refused') as raised:
             CheckRun(
                 label=LegSlot.TEST, cmd=cmd, rc=rc, output='', timed_out=timed_out,
-                started_at=None, duration_secs=0.0, scope_launch_refused=True,
+                started_at=None, duration_secs=0.0, launch_refused=True,
             )
         message = str(raised.value)
         assert f'rc={rc}' in message
@@ -98,8 +98,8 @@ class TestRefusedLaunchIsDecidedByStructure:
 
     @pytest.mark.parametrize(('rc', 'timed_out'), [(0, False), (1, True)], ids=['green', 'timed-out'])
     def test_classify_leg_refuses_the_same_impossible_states(self, rc, timed_out):
-        with pytest.raises(ValueError, match='scope_launch_refused') as raised:
-            classify_leg(LegSlot.LINT, rc, '', timed_out, 'ruff check', scope_launch_refused=True)
+        with pytest.raises(ValueError, match='launch_refused') as raised:
+            classify_leg(LegSlot.LINT, rc, '', timed_out, 'ruff check', launch_refused=True)
         assert f'rc={rc}' in str(raised.value)
         assert f'timed_out={timed_out}' in str(raised.value)
 
@@ -190,17 +190,17 @@ class TestRefusalReasonDoesNotMatter:
 
 
 async def _verify_test_leg_only(
-    worktree: Path, test_command: str, *, project_id: str = '', **run_kwargs,
+    worktree: Path, test_command: str, *, project_root: Path | None = None, **run_kwargs,
 ) -> VerifyResult:
     """A scoped role='task' verify of module ``pkg`` with no lint or type leg;
-    *project_id*, when given, names the project slice its scope spawns under
-    (empty derives it from ``project_root``, as the config does)."""
+    *project_root*, when given, is the project whose slice its scope spawns under."""
+    config = (
+        OrchestratorConfig(verify_use_cgroup_scope=True) if project_root is None
+        else OrchestratorConfig(verify_use_cgroup_scope=True, project_root=project_root)
+    )
     return await run_verification(
         worktree,
-        OrchestratorConfig(
-            verify_use_cgroup_scope=True,
-            fused_memory=FusedMemoryConfig(project_id=project_id),
-        ),
+        config,
         module_config=ModuleConfig(
             prefix='pkg', test_command=test_command,
             lint_command=None, type_check_command=None,
@@ -233,7 +233,7 @@ class TestRunSegmentedRecordsEachRefusal:
     @pytest.mark.asyncio
     async def test_each_segment_dict_says_whether_its_launch_was_refused(self, tmp_path):
         outcomes: dict[str, tuple[int, str, bool]] = {
-            'refused': ScopeLaunchRefused(1, 'refused'),
+            'refused': LaunchRefused(1, 'refused'),
             'ran-red': (1, 'FAILED tests/x.py::t', False),
             'ran-green': (0, 'ok', False),
         }
@@ -253,7 +253,7 @@ class TestRunSegmentedRecordsEachRefusal:
         )
 
         assert {
-            entry['label']: (entry['status'], entry['scope_launch_refused'])
+            entry['label']: (entry['status'], entry['launch_refused'])
             for entry in segment_dicts
         } == {
             'refused': ('failed', True),
@@ -284,7 +284,7 @@ class TestSegmentedLegWithEveryLaunchRefused:
         summary_path = worktree / '.task' / 'verify' / 'attempt-1.pkg.summary.json'
         summary = json.loads(summary_path.read_text(encoding='utf-8'))
         test_entry = next(c for c in summary['commands'] if c['label'] == 'test')
-        assert [s['scope_launch_refused'] for s in test_entry['segments']] == [True, True]
+        assert [s['launch_refused'] for s in test_entry['segments']] == [True, True]
 
 
 @pytest.mark.usefixtures('code_default_config', 'selective_launcher')
@@ -332,7 +332,7 @@ class TestRealLauncher:
         self, worktree, real_project_slice: RealProjectSlice,
     ):
         result = await _verify_test_leg_only(
-            worktree, 'exit 3', project_id=real_project_slice.project_id,
+            worktree, 'exit 3', project_root=real_project_slice.project_root,
         )
         assert result.passed is False
         assert result.category != FailureCategory.ENV_TRANSIENT, result.summary
