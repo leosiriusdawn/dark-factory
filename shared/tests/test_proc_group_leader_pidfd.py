@@ -13,7 +13,7 @@ import logging
 import os
 import signal
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import cast
@@ -23,6 +23,7 @@ import pytest
 from _pidfd_kernel import needs_group_pidfd_signals
 from df_pytest_isolation import wait_pid_gone
 
+from shared.pidfd import pidfd_open
 from shared.proc_group import (
     LeaderPidfd,
     SigkillDispatch,
@@ -45,15 +46,13 @@ class _ChildView:
 
 
 @contextlib.asynccontextmanager
-async def _session_leader(
-    script: str, *, stderr: int = asyncio.subprocess.DEVNULL,
-) -> AsyncIterator[asyncio.subprocess.Process]:
+async def _session_leader(script: str) -> AsyncIterator[asyncio.subprocess.Process]:
     """``sh -c script`` leading a new session, its stdin and stdout piped; killed and reaped on exit."""
     proc = await asyncio.create_subprocess_exec(
         'sh', '-c', script,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
-        stderr=stderr,
+        stderr=asyncio.subprocess.DEVNULL,
         start_new_session=True,
     )
     try:
@@ -258,28 +257,47 @@ async def test_terminate_through_a_held_pidfd_on_an_emptied_group_signals_nothin
 
 @needs_group_pidfd_signals
 async def test_sigterm_through_a_held_pidfd_reaches_a_member_after_its_leader_exited() -> None:
-    """The member alone holds stderr, so its EOF proves the member exited; the leader alone holds stdout."""
+    """The leader alone holds stdout, so its EOF proves the leader exited."""
     member = None
     try:
-        async with _session_leader(
-            'sleep 600 >&2 & echo $!; read _', stderr=asyncio.subprocess.PIPE,
-        ) as proc:
-            assert proc.stdout is not None and proc.stdin is not None and proc.stderr is not None
+        async with _session_leader('sleep 600 >/dev/null 2>&1 & echo $!; read _') as proc:
+            assert proc.stdout is not None and proc.stdin is not None
             pgid = proc.pid
             with open_leader_pidfd(proc) as fd:
                 assert fd is not None
                 member = int(await proc.stdout.readline())
-                proc.stdin.write(b'go\n')
-                await proc.stdout.read()
-                assert pid_running(member), 'the member died on its own; nothing left to prove'
+                with _member_pidfd(member) as member_fd:
+                    proc.stdin.write(b'go\n')
+                    await proc.stdout.read()
+                    assert pid_running(member), 'the member died on its own; nothing left to prove'
 
-                sigterm_process_group(proc, pgid, leader_pidfd=fd)
+                    sigterm_process_group(proc, pgid, leader_pidfd=fd)
 
-                await proc.stderr.read()
+                    await _exited(member_fd)
             assert not pid_running(member)
             assert await proc.wait() == 0, 'the leader was signalled, so the TERM need not have gone through the group'
     finally:
         _kill_if_running(member)
+
+
+@contextlib.contextmanager
+def _member_pidfd(pid: int) -> Iterator[int]:
+    fd = pidfd_open(pid)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+async def _exited(pidfd: int) -> None:
+    """Return once the process *pidfd* names has exited: a pidfd polls readable from its exit on."""
+    loop = asyncio.get_running_loop()
+    readable: asyncio.Future[None] = loop.create_future()
+    loop.add_reader(pidfd, lambda: readable.done() or readable.set_result(None))
+    try:
+        await readable
+    finally:
+        loop.remove_reader(pidfd)
 
 
 async def test_sigterm_without_a_pidfd_terminates_the_leader_alone() -> None:
