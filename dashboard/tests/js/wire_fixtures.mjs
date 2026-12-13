@@ -296,8 +296,9 @@ export function mergeRecentRow({ taskId = '1', outcome = 'done' } = {}) {
   return { task_id: taskId, run_id: `run-${taskId}`, outcome, duration_ms: 1200, timestamp: WIRE_AS_OF, title: wireDatum(`task ${taskId}`) };
 }
 
-// The SCHEDULER payload, as /scheduler serves it: the keys data.js seeds it
-// with, every project in `offlineProjects` listed offline, nothing paused.
+// SCHEDULER as DF_DATA holds it once data.js has expanded /scheduler's compact
+// wire: the keys data.js seeds it with, every project in `offlineProjects`
+// listed offline, nothing paused.
 export function schedulerSnapshot({ offlineProjects = [], rows = [], modules = [] } = {}) {
   return {
     rows,

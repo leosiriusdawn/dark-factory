@@ -28,6 +28,11 @@ const {
   CHROME_ENDPOINTS: POLL_CHROME_ENDPOINTS,
 } = window.DF_POLL_SCOPE;
 
+// scheduler_wire.js's inverse of the compact /scheduler wire. Module scope, no
+// fallback, RENAMED, like the destructures above: scheduler_wire.js owns the
+// bare name.
+const { expandSchedulerWire: expandSchedulerPayload } = window.DF_SCHEDULER_WIRE;
+
 // How the wire delivers a key: 'plain' is a bare value, 'datum' is the
 // five-key envelope data/datum.py::Datum.to_wire() emits. Two shared frozen
 // objects rather than a fresh literal per row — a spec is a declaration, not
@@ -42,6 +47,9 @@ const {
 // done-count pips at their seed, which looks exactly like a wedged endpoint.
 // Consumers of those nested Datums stamp them with the /tasks receipt
 // (withReceipt). This registry is the ONE place a later leaf flips a row.
+//
+// A spec may also carry `decode`, which applyKey runs over the value before
+// storing it; a throw refuses the whole response and keeps the prior value.
 const PLAIN = Object.freeze({ kind: 'plain' });
 const DATUM = Object.freeze({ kind: 'datum' });
 
@@ -50,6 +58,11 @@ const DATUM = Object.freeze({ kind: 'datum' });
 // but whose value depends on the request's param (ON_DEMAND_KEYS.quality).
 function fromBody(bodyKey, spec) {
   return Object.freeze({ ...spec, bodyKey });
+}
+
+// A keySpec whose wire value is decoded into the shape DF_DATA holds.
+function decodedBy(decode, spec = PLAIN) {
+  return Object.freeze({ ...spec, decode });
 }
 
 // Endpoint → {DF_DATA key: spec} map, parameterised on the active window chip.
@@ -80,7 +93,7 @@ function endpointsFor(win) {
     [`/api/v2/dashboard/performance?window=${w}`]:    { 'PERFORMANCE': PLAIN, 'PERFORMANCE_LISTING': PLAIN },
     [`/api/v2/dashboard/burndown?window=${w}`]:       { 'BURNDOWN': PLAIN, 'BURNDOWN_BY_PROJECT': PLAIN },
     '/api/v2/dashboard/curator':                      { 'CURATOR_STATE': PLAIN },
-    '/api/v2/dashboard/scheduler':                    { 'SCHEDULER': PLAIN },
+    '/api/v2/dashboard/scheduler':                    { 'SCHEDULER': decodedBy(expandSchedulerPayload) },
     '/api/v2/dashboard/escalations':                  { 'ESCALATIONS': PLAIN },
     '/api/v2/dashboard/escalation-analytics':         { 'ESCALATION_ANALYTICS': PLAIN },
     '/api/v2/dashboard/memory-evals':                 { 'MEMORY_EVALS': PLAIN },
@@ -486,6 +499,7 @@ function applyKey(key, value, spec, receipt) {
     }
     applied = stampWithReceipt(value, receipt);
   }
+  if (spec && spec.decode) applied = spec.decode(applied);
   if (STABLE_ARRAY_KEYS.has(key) && Array.isArray(window.DF_DATA[key]) && Array.isArray(applied)) {
     window.DF_DATA[key].length = 0;
     window.DF_DATA[key].push(...applied);
