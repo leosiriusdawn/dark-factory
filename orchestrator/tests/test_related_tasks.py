@@ -8,7 +8,11 @@ from pathlib import Path
 import pytest
 from _related_tasks_helpers import (
     as_text,
+    degraded_search_reply,
     fact_entry,
+    no_stored_vector_reply,
+    similar_hit,
+    similar_tasks_reply,
     task_facts_reply,
     tool_error_reply,
 )
@@ -16,6 +20,7 @@ from _related_tasks_helpers import (
 from orchestrator.agents.live_task_status import TITLE_LIMIT
 from orchestrator.agents.memory_recall import MemoryFailure
 from orchestrator.agents.related_tasks import (
+    SIMILAR_TASKS_LIMIT,
     Caller,
     RelatedTaskReads,
     dependency_refs,
@@ -151,3 +156,75 @@ class TestDependencyLine:
 
     def test_no_refs_render_nothing(self):
         assert render_dependency_line((), None, PROJECT) == ''
+
+
+SIMILAR_HEADER = (
+    '**Most similar other tasks** (by task text; status read from the task store at 15:04Z)'
+)
+
+
+async def _similar_section(reply: str | MemoryFailure, tmp_path: Path) -> str:
+    call_tool = FakeCallTool({'search_tasks': reply})
+    return await _reads(call_tool, tmp_path).related_section('9000', (), CALLER)
+
+
+class TestSimilarTasks:
+    @pytest.mark.asyncio
+    async def test_one_search_tasks_call_by_similar_to(self, tmp_path):
+        call_tool = FakeCallTool({'search_tasks': as_text(similar_tasks_reply())})
+        await _reads(call_tool, tmp_path).related_section('9000', (), CALLER)
+        assert [name for name, _, _ in call_tool.calls] == ['search_tasks']
+        assert call_tool.calls_to('search_tasks') == [{
+            'project_root': str(tmp_path),
+            'similar_to': '9000',
+            'limit': SIMILAR_TASKS_LIMIT,
+            'caller_agent_id': 'claude-task-9000-architect',
+            'caller_task_id': '9000',
+        }]
+        assert SIMILAR_TASKS_LIMIT == 5
+
+    @pytest.mark.asyncio
+    async def test_hits_render_in_server_order_with_titles_and_status(self, tmp_path):
+        reply = similar_tasks_reply(
+            similar_hit(7701, 'Per-lane fault guard', 'cancelled', score=0.9),
+            similar_hit(3894, 'Extend the write-set helper', 'pending', score=0.7),
+            similar_hit(1200, 'Gone task', None, score=0.6),
+        )
+        assert await _similar_section(as_text(reply), tmp_path) == '\n'.join([
+            '# Related tasks',
+            '',
+            SIMILAR_HEADER,
+            '- 7701 "Per-lane fault guard" (cancelled)',
+            '- 3894 "Extend the write-set helper" (pending)',
+            '- 1200 "Gone task" (no such task)',
+        ])
+
+    @pytest.mark.asyncio
+    async def test_long_hit_title_is_fitted(self, tmp_path):
+        reply = similar_tasks_reply(similar_hit(7701, 'y' * (TITLE_LIMIT + 5), 'done'))
+        section = await _similar_section(as_text(reply), tmp_path)
+        assert section.endswith(f'- 7701 "{"y" * (TITLE_LIMIT - 1)}…" (done)')
+
+    @pytest.mark.asyncio
+    async def test_healthy_empty_read_says_none_found(self, tmp_path):
+        section = await _similar_section(as_text(similar_tasks_reply()), tmp_path)
+        assert section == '# Related tasks\n\n**Most similar other tasks**: none found'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('reply', 'reason'), [
+        (as_text(no_stored_vector_reply(9000)), 'NoStoredVector: task 9000 has no stored vector'),
+        (as_text(degraded_search_reply('qdrant unreachable')), 'EmbedderUnavailable: qdrant unreachable'),
+        (MemoryFailure.TRANSPORT, 'transport'),
+        ('not json', 'malformed reply'),
+    ])
+    async def test_failed_read_is_one_line_naming_the_reason(self, tmp_path, reply, reason):
+        section = await _similar_section(reply, tmp_path)
+        heading, blank, block = section.split('\n')
+        assert (heading, blank) == ('# Related tasks', '')
+        assert block.startswith(f'**Most similar other tasks** could not be read: {reason}')
+
+    @pytest.mark.asyncio
+    async def test_no_task_makes_no_call(self, tmp_path):
+        call_tool = FakeCallTool()
+        assert await _reads(call_tool, tmp_path).related_section(None, (), CALLER) == ''
+        assert call_tool.calls == []
