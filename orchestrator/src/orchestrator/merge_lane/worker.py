@@ -16033,9 +16033,9 @@ class SpeculativeMergeWorker:
     async def _landing_worktree(
         self, entry: InflightEntry, vr: InflightVerifyResult | None, merge_commit: str,
     ) -> AsyncIterator[HeldWorktree]:
-        """The worktree *entry* lands from; a red verdict declined for a vouch
-        has what its verify handed back released and lands from a fresh one at
-        its verified commit, released here if the landing raises (task 13017).
+        """The worktree *entry* lands from.  For a red verdict declined for a vouch
+        this releases what its verify handed back and makes a fresh one at the
+        verified commit, released again here if the landing raises (task 13017).
 
         That red took its own worktree with it
         (``merge_lane/post_merge_verify.py::_PostMergeVerify``).
