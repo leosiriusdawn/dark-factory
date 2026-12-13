@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 from pathlib import Path
@@ -35,6 +36,24 @@ def test_a_production_bind_is_aborted_and_recorded() -> None:
     holder = find_holder(name)
     assert holder is None or holder.pid != os.getpid()
     assert record == [name]
+
+
+def _open_sockets() -> int:
+    """Sockets among this process's fds; the listing's own fd is gone by the time it is read."""
+    targets = []
+    for fd in os.listdir('/proc/self/fd'):
+        with contextlib.suppress(FileNotFoundError):
+            targets.append(os.readlink(f'/proc/self/fd/{fd}'))
+    return sum(1 for target in targets if target.startswith('socket:'))
+
+
+def test_an_aborted_production_bind_leaves_no_socket_open() -> None:
+    before = _open_sockets()
+    with guarding_production_holds(), pytest.raises(ProductionIdentityHoldBound) as caught:
+        try_hold(hold_name(PRODUCTION_NAMESPACE, 'g'))
+
+    assert _open_sockets() == before
+    assert caught.value.address == hold_name(PRODUCTION_NAMESPACE, 'g')
 
 
 def test_a_test_namespace_bind_succeeds_and_records_nothing() -> None:

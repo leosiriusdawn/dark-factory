@@ -2,14 +2,15 @@
 
 One process-wide ``sys.addaudithook`` serves every guard; an audit hook cannot be
 removed, so it does nothing while no guard is armed and ignores every event but
-``socket.bind``. A guarded production bind raises ProductionIdentityHoldBound
-into the binding call and is recorded on the innermost armed guard only, so the
+``socket.bind``. A guarded production bind closes the binding socket, raises
+ProductionIdentityHoldBound into the binding call and is recorded on the innermost armed guard only, so the
 record survives code under test that swallows the exception.
 """
 
 from __future__ import annotations
 
 import contextlib
+import socket
 import sys
 import threading
 from collections.abc import Iterator
@@ -51,6 +52,8 @@ def _hook(event: str, args: tuple[Any, ...]) -> None:
         if not _armed:
             return
         _armed[-1].append(name)
+    if isinstance(args[0], socket.socket):
+        args[0].close()
     raise ProductionIdentityHoldBound(name)
 
 
