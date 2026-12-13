@@ -1814,6 +1814,62 @@ def test_gate_still_names_fix_for_plain_directive_drift(tmp_path: pathlib.Path):
     assert "--fix" in result.stdout, result.stdout
 
 
+# The uv the gate tests render with: deliberately not on any PATH, so only a
+# checker handed $UV_PATH can render the same ExecStart= the installer wrote.
+_GATE_UV_PATH = "/srv/fake/uv"
+
+
+def test_gate_hands_the_checker_the_repo_root_and_uv_section_4_rendered_with(
+    tmp_path: pathlib.Path,
+):
+    """END-TO-END: what section 4 installs, section 11 reports at parity."""
+    repo = _section_4_repo(tmp_path)
+    unit_dir = _gate_unit_dir(tmp_path)
+    rendered = run_section(
+        tmp_path,
+        slice_section(_RENDER_START, _RENDER_END, end_after=_RENDER_END_AFTER),
+        repo_root=repo,
+        unit_dir=unit_dir,
+        env_extra={"UV_PATH": _GATE_UV_PATH},
+    )
+    assert rendered.returncode == 0, rendered.stderr
+    write_checker(repo, CHECKER_PATH.name, siblings=("systemd_unit_parity.py", "render_systemd_unit.py"))
+
+    result = run_section(
+        tmp_path,
+        slice_section(_GATE_START, _GATE_END),
+        repo_root=repo,
+        unit_dir=unit_dir,
+        env_extra={"UV_PATH": _GATE_UV_PATH},
+    )
+
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+    assert "OK " in result.stdout, result.stdout
+    assert "parity with template" in result.stdout, result.stdout
+
+
+def test_gate_reports_a_render_difference_as_beyond_fix(tmp_path: pathlib.Path):
+    repo = _gate_repo(tmp_path)
+    rendered = _render_fused_unit(str(repo), _GATE_UV_PATH)
+    embedder_line = _RENDERED_EMBEDDER_UP_LINE.replace(_FM_REPO_ROOT, str(repo))
+    unit_dir = _gate_unit_dir(tmp_path, content=_without_line(rendered, embedder_line))
+
+    result = run_section(
+        tmp_path,
+        slice_section(_GATE_START, _GATE_END),
+        repo_root=repo,
+        unit_dir=unit_dir,
+        env_extra={"UV_PATH": _GATE_UV_PATH},
+    )
+
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+    assert "[render-missing]" in result.stdout, result.stdout
+    assert embedder_line.partition("=")[2] in result.stdout, result.stdout
+    warn_lines = [line for line in result.stdout.splitlines() if line.startswith("WARN ")]
+    assert any("render difference" in line and "--fix CANNOT" in line for line in warn_lines), warn_lines
+    assert "OK " not in result.stdout, result.stdout
+
+
 # ---------------------------------------------------------------------------
 # ACCEPTANCE 3 — the checker, INCLUDING --fix, cannot undo the preservation
 # (step-7)
@@ -1866,14 +1922,14 @@ _FM_REPO_ROOT = "/home/leo/src/dark-factory"
 _FM_UV_PATH = "/home/leo/.local/bin/uv"
 
 
-def _render_fused_unit(repo_root: str = _FM_REPO_ROOT) -> str:
+def _render_fused_unit(repo_root: str = _FM_REPO_ROOT, uv_path: str = _FM_UV_PATH) -> str:
     """The committed template rendered — through the REAL renderer's substitution."""
     import render_systemd_unit
 
     return render_systemd_unit.render_template(
         TEMPLATE_PATH.read_text(encoding="utf-8"),
         repo_root=repo_root,
-        uv_path=_FM_UV_PATH,
+        uv_path=uv_path,
     )
 
 
@@ -2018,6 +2074,261 @@ def test_a_render_the_renderer_refuses_raises_naming_the_preserved_variable():
 
     with pytest.raises(ValueError, match=_PRESERVED_NAME):
         _render_drift(_multi_root_unit(), template_text=template_without_roots)
+
+
+# ---------------------------------------------------------------------------
+# main(): the render comparison's report, verdict and --fix boundary
+# ---------------------------------------------------------------------------
+
+_RENDER_BLOCKS = ("[render-missing]", "[render-extra]", "[render-unverified]")
+
+
+def _render_argv(installed: pathlib.Path, *extra: str, template: pathlib.Path = TEMPLATE_PATH) -> list[str]:
+    return [
+        "--installed", str(installed),
+        "--template", str(template),
+        "--repo-root", _FM_REPO_ROOT,
+        "--uv-path", _FM_UV_PATH,
+        *extra,
+    ]
+
+
+def _block_entries(out: str, tag: str) -> list[str]:
+    """The `  [Section] Key=Value` entries under *tag*'s header in untagged *out*."""
+    lines = out.splitlines()
+    headers = [index for index, line in enumerate(lines) if line.startswith(f"{tag} ")]
+    if not headers:
+        return []
+    entries: list[str] = []
+    for line in lines[headers[0] + 1:]:
+        if not line.startswith("  ["):
+            break
+        entries.append(line.strip())
+    return entries
+
+
+def _entry(directive: "systemd_unit_parity.UnitDirective") -> str:
+    return f"[{directive.section}] {directive.key}={directive.value}"
+
+
+def _logical_directive_lines(text: str) -> list[tuple["systemd_unit_parity.UnitDirective", range]]:
+    """Each directive of *text* with the physical line indices it spans, continuations included."""
+    lines = text.splitlines(keepends=True)
+    found = []
+    section = None
+    start = 0
+    while start < len(lines):
+        end = start
+        while lines[end].rstrip().endswith("\\") and end + 1 < len(lines):
+            end += 1
+        head = lines[start].strip()
+        if head.startswith("[") and head.endswith("]"):
+            section = head[1:-1]
+        elif section is not None:
+            group = "".join(lines[start:end + 1])
+            parsed = systemd_unit_parity.parse_unit_directives(f"[{section}]\n{group}")
+            for key, values in parsed.get(section, {}).items():
+                for value in values:
+                    found.append((systemd_unit_parity.UnitDirective(section, key, value), range(start, end + 1)))
+        start = end + 1
+    return found
+
+
+def _without_directive(text: str, directive: "systemd_unit_parity.UnitDirective") -> str:
+    spans = [span for found, span in _logical_directive_lines(text) if found == directive]
+    assert len(spans) == 1, f"{directive} spans {spans}"
+    lines = text.splitlines(keepends=True)
+    return "".join(line for index, line in enumerate(lines) if index not in spans[0])
+
+
+_RENDERED_DIRECTIVES = [
+    systemd_unit_parity.UnitDirective(section, key, value)
+    for section, keys in systemd_unit_parity.parse_unit_directives(_render_fused_unit()).items()
+    for key, values in keys.items()
+    for value in values
+]
+
+
+def test_every_rendered_directive_is_found_on_its_own_lines():
+    assert [found for found, _ in _logical_directive_lines(_render_fused_unit())] == _RENDERED_DIRECTIVES
+
+
+@pytest.mark.parametrize(
+    "directive", _RENDERED_DIRECTIVES, ids=lambda d: f"{d.section}-{d.key}-{d.value[:40]}"
+)
+def test_a_unit_missing_any_rendered_directive_is_reported_render_missing(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture, directive
+):
+    """The user-observable signal: no directive of the template can go missing unseen."""
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _without_directive(_render_fused_unit(), directive))
+
+    rc = mod.main(_render_argv(installed))
+
+    out = _main_output(capsys)
+    assert rc == 1, out
+    assert _entry(directive) in _block_entries(out, "[render-missing]"), out
+
+
+def test_a_freshly_rendered_unit_is_parity_with_no_render_block(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _render_fused_unit())
+
+    rc = mod.main(_render_argv(installed))
+
+    out = _main_output(capsys)
+    assert rc == 0, out
+    assert "[ok]" in out
+    assert "[render-" not in out
+
+
+def test_a_host_only_line_in_the_unit_file_is_render_extra_not_drift(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _with_service_line(_render_fused_unit(), "Environment=FUSED_MEMORY_PREDONE_HOOK_REIFY=/x"))
+
+    rc = mod.main(_render_argv(installed))
+
+    out = _main_output(capsys)
+    assert rc == 1, out
+    assert "[Service] Environment=FUSED_MEMORY_PREDONE_HOOK_REIFY=/x" in _block_entries(out, "[render-extra]"), out
+    assert "[drift]" not in out
+
+
+def test_fix_never_applies_a_render_difference(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _without_line(_render_fused_unit(), _RENDERED_EMBEDDER_UP_LINE))
+    before = installed.read_bytes()
+
+    rc = mod.main(_render_argv(installed, "--fix"))
+
+    out = _main_output(capsys)
+    assert installed.read_bytes() == before, "--fix wrote a render difference into the unit"
+    assert systemctl_calls(tmp_path) == []
+    assert rc == 1, out
+    assert f"[Service] {_RENDERED_EMBEDDER_UP_LINE}" in _block_entries(out, "[render-missing]"), out
+
+
+def test_the_comparison_runs_on_the_text_fix_wrote(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _without_line(_render_fused_unit(), "Environment=MEM0_TELEMETRY=false"))
+
+    rc = mod.main(_render_argv(installed, "--fix"))
+
+    out = _main_output(capsys)
+    assert "Environment=MEM0_TELEMETRY=false" in installed.read_text(encoding="utf-8")
+    assert rc == 0, out
+    assert "[render-" not in out
+
+
+def test_a_missing_template_is_render_unverified_naming_its_path(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _render_fused_unit())
+    template = tmp_path / "no-such.template"
+
+    rc = mod.main(_render_argv(installed, template=template))
+
+    out = _main_output(capsys)
+    assert rc == 1, out
+    [unverified] = [line for line in out.splitlines() if line.startswith("[render-unverified]")]
+    assert str(template) in unverified
+    assert "[ok]" not in out
+
+
+def test_no_uv_on_path_and_no_uv_path_is_render_unverified_naming_the_flag(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture, monkeypatch: pytest.MonkeyPatch
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _render_fused_unit())
+    monkeypatch.setenv("PATH", str(install_recording_systemctl(tmp_path)))
+
+    rc = mod.main(
+        ["--installed", str(installed), "--template", str(TEMPLATE_PATH), "--repo-root", _FM_REPO_ROOT]
+    )
+
+    out = _main_output(capsys)
+    assert rc == 1, out
+    [unverified] = [line for line in out.splitlines() if line.startswith("[render-unverified]")]
+    assert "--uv-path" in unverified
+
+
+def test_a_render_the_renderer_refuses_is_render_unverified_with_its_reason(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _multi_root_unit())
+    template = tmp_path / "fused-memory.service.template"
+    template.write_text(
+        _without_line(TEMPLATE_PATH.read_text(encoding="utf-8"), f"Environment={_PRESERVED_NAME}=__REPO_ROOT__"),
+        encoding="utf-8",
+    )
+
+    rc = mod.main(_render_argv(installed, template=template))
+
+    out = _main_output(capsys)
+    assert rc == 1, out
+    unverified = "\n".join(line for line in out.splitlines() if line.startswith("[render-unverified]"))
+    assert _PRESERVED_NAME in unverified, out
+
+
+def test_the_cutover_hold_dropin_is_still_an_override_and_no_render_difference(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _render_fused_unit())
+    hold = _plant_fm_dropin(
+        installed,
+        "fused-memory-cutover-hold.conf",
+        (REPO_ROOT / "scripts" / "fused-memory-cutover-hold.conf").read_text(encoding="utf-8"),
+    )
+
+    rc = mod.main(_render_argv(installed))
+
+    out = _main_output(capsys)
+    assert rc == 1, out
+    assert "[override]" in out
+    assert f"  {hold}" in out.splitlines()
+    assert "[render-" not in out
+
+
+def test_a_project_hook_dropin_over_a_rendered_unit_is_parity(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _render_fused_unit())
+    _plant_fm_dropin(installed, _HOOK_DROPIN, _HOOK_TEXT)
+
+    rc = mod.main(_render_argv(installed))
+
+    out = _main_output(capsys)
+    assert rc == 0, out
+    assert "[known-dropin]" in out
+    assert "[render-" not in out
+
+
+def test_every_line_of_a_report_with_both_render_blocks_is_tagged(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    unit = _without_line(_render_fused_unit(), _RENDERED_EMBEDDER_UP_LINE)
+    installed = _write_unit(tmp_path, _with_service_line(unit, _REIFY_HOOK_LINE))
+
+    rc = mod.main(_render_argv(installed))
+
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "[render-missing]" in captured.out and "[render-extra]" in captured.out, captured.out
+    for line in (captured.out + captured.err).splitlines():
+        assert line.startswith(f"[{LOG_TAG}]"), line
 
 
 def test_required_environment_directives_are_the_policy_projection():
