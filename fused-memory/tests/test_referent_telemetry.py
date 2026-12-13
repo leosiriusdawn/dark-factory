@@ -17,6 +17,7 @@ from _fm_helpers import install_identity_mocks
 from _injected_backends import injected_backends
 from _queued_write_fixtures import queued
 
+from fused_memory.backends.llm_token_usage import measure_llm_tokens
 from fused_memory.services.queued_writes import DecodedReferents
 from fused_memory.services.referent_telemetry import read_referent_source_window
 from fused_memory.services.write_journal import WriteJournal
@@ -216,6 +217,7 @@ class TestRoundTripFromTheWriter:
         graphiti = injected_backends(svc).graphiti
         graphiti.add_episode = AsyncMock(return_value=None)
         graphiti._require_client = MagicMock()
+        graphiti.token_probe = lambda: measure_llm_tokens(None)
         install_identity_mocks(graphiti)
         base = {
             'name': 'episode_test',
@@ -228,8 +230,8 @@ class TestRoundTripFromTheWriter:
             source='derived', referents=(Referent(number='3127'),), ambiguous=(),
         )).to_wire()
 
-        await svc._execute_graphiti_write(queued('add_episode', {**base, 'uuid': 'u1', 'referents': derived}))
-        await svc._execute_graphiti_write(queued('add_episode', {**base, 'uuid': 'u2'}))
+        await svc._execute_graphiti_write(queued('add_episode', {**base, 'referents': derived}))
+        await svc._execute_graphiti_write(queued('add_episode', base))
 
         p1 = _by_project(await _window(journal))['p1']
         assert p1.writes['derived'] == 1
