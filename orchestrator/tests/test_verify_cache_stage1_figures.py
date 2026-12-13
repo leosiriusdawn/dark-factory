@@ -5,12 +5,16 @@ pairs, newest pass's head first, stores them in the pass's record, and leaves th
 
 Part 2: the figures as pure functions over KeyedPass and landing records built in memory, and the state each
 figure takes when there is nothing to measure.
+
+Part 3: end to end through measure_figures and figure_lines, on fixture stores and fixture repositories: rows 42
+and 44, the state each section prints, and the keying and Limits blocks.
 """
 
 from __future__ import annotations
 
 import gc
 import json
+import re
 import shutil
 import weakref
 from collections.abc import Sequence
@@ -60,6 +64,7 @@ from orchestrator.verify_cache.observation_store import (
     StoredPass,
     TestRef,
 )
+from orchestrator.verify_cache.observed_pass import say
 from orchestrator.verify_cache.source_model import RULE_VERSION, FallbackReason, Place
 from orchestrator.verify_cache.stage1 import keying_run
 from orchestrator.verify_cache.stage1.keying_run import (
@@ -71,6 +76,10 @@ from orchestrator.verify_cache.stage1.keying_run import (
 )
 from orchestrator.verify_cache.stage1.passes import NoProducer, ReadPasses, read_store
 from orchestrator.verify_cache.stage1_figures import (
+    KEY_HELD_HEADING,
+    KEYING_HEADING,
+    LIMITS,
+    LIMITS_HEADING,
     PLACE_MARK_SHARE,
     AddedPlace,
     BlockedAtLoadFigure,
@@ -93,12 +102,14 @@ from orchestrator.verify_cache.stage1_figures import (
     WidestKeyTable,
     blocked_at_load,
     differing_load_records,
+    figure_lines,
     key_held,
     measure_figures,
     places_per_landing,
     same_key_different_inputs,
     widest_key_table,
 )
+from orchestrator.verify_cache.stage1_states import STATE_TEXT, SectionState
 
 T0 = datetime(2026, 12, 9, 3, 0, tzinfo=UTC)
 DAY = timedelta(days=1)
@@ -823,3 +834,223 @@ class TestFigureStates:
         assert (held.passes, held.merge_verifies) == (2, 3)
         assert isinstance(held.held, ModuleShares)
         assert isinstance(figures.landings, LandingsFigure)
+
+
+# Part 3: end to end through measure_figures and figure_lines, on fixture stores and fixture repositories.
+
+_DYNAMIC_M = 'def f(x=None, name="real"):\n    return getattr(x, name)\n\n\ndef g():\n    return 2\n'
+_PLACE_F = Place('pkg/m.py', 'f', FallbackReason.COMPUTED_GETATTR)
+_FILING = re.compile(r'\bfil(ed|ing)\b', re.IGNORECASE)
+_NOT_FIGURES = (KEYING_HEADING, LIMITS_HEADING)
+
+
+def _figures(scene: Scene, limits: KeyingLimits | None = None) -> Figures:
+    read = read_store(scene.store, lambda module: None)
+    assert isinstance(read, ReadPasses), read
+    return measure_figures(_inputs(scene, limits or _limits()), read)
+
+
+def _sections(lines: Sequence[str]) -> dict[str, list[str]]:
+    """Each heading (an unindented line) with the indented lines under it."""
+    sections: dict[str, list[str]] = {}
+    body: list[str] = []
+    for line in lines:
+        if line.startswith(' '):
+            body.append(line)
+        else:
+            assert line not in sections, f'heading printed twice: {line}'
+            body = sections.setdefault(line, [])
+    return sections
+
+
+def _figure_sections(figures: Figures) -> dict[str, list[str]]:
+    sections = _sections(list(figure_lines(figures)))
+    found = {heading: body for heading, body in sections.items() if heading not in _NOT_FIGURES}
+    assert len(found) == len(_every_figure(figures)), list(found)
+    return found
+
+
+def _carries(body: Sequence[str], text: str) -> bool:
+    return any(text in line for line in body)
+
+
+def _row_42(tmp_path: Path) -> tuple[Scene, str]:
+    scene = Scene.create(tmp_path)
+    h0 = scene.repo.commit_on_main(_SEED, 'seed')
+    l1 = scene.repo.commit_on_main({'pkg/m.py': _DYNAMIC_M}, 'L1: f looks a computed name up')
+    observed_pass_at(scene.store, _spec(TEST_T, F), h0, T0)
+    write_merge_verifies(scene.runs_db, [MergeVerifyRow(T0 + HOUR, l1)])
+    return scene, l1
+
+
+@pytest.mark.medium
+class TestRow42:
+    def test_the_landing_lists_the_one_place_it_added_with_the_seconds_reaching_it(self, tmp_path: Path) -> None:
+        scene, l1 = _row_42(tmp_path)
+
+        landings = _measured(_figures(scene).landings, LandingsFigure)
+
+        (row,) = landings.rows
+        assert isinstance(row.landing, LandingPlaces)
+        assert (row.landing.commit, row.landing.added, row.landing.removed) == (l1, (_PLACE_F,), ())
+        assert row.added == (AddedPlace(_PLACE_F, 2.0),)
+
+    @pytest.mark.parametrize('variant', [KeyVariant.WIDEST_WORKER, KeyVariant.WIDEST_IMPORTS])
+    def test_the_merge_verify_counts_the_test_on_the_widest_key(self, tmp_path: Path, variant: KeyVariant) -> None:
+        scene, _ = _row_42(tmp_path)
+
+        held = _measured(_figures(scene).key_held[variant], KeyHeldFigure)
+
+        assert held.merge_verifies == 1
+        assert _tally(held.on_widest.modules[MODULE]) == (1, 1, 2.0, 2.0)
+
+    def test_no_line_of_the_figures_names_a_filing(self, tmp_path: Path) -> None:
+        scene, _ = _row_42(tmp_path)
+
+        lines = list(figure_lines(_figures(scene)))
+
+        assert lines
+        assert not [line for line in lines if _FILING.search(line)]
+
+
+@pytest.mark.medium
+class TestRow44:
+    def test_a_test_whose_key_held_to_the_next_pass_is_counted_under_the_field_that_differed(
+        self, tmp_path: Path,
+    ) -> None:
+        two = _two_passes(tmp_path)
+
+        figures = _figures(two.scene)
+
+        for variant in KeyVariant:
+            same = _measured(figures.same_key[variant, SampleKind.CONSECUTIVE_PASSES], SameKeyFigure)
+            assert _tally(same.by_field['executed'].modules[MODULE]) == (1, 1, 2.0, 2.0)
+        assert not [line for line in figure_lines(figures) if _FILING.search(line)]
+
+
+def _with_second_run(tmp_path: Path) -> Scene:
+    """Two observed passes as _two_passes, the newest with a second run, and no runs.db."""
+    scene = Scene.create(tmp_path)
+    h0 = scene.repo.commit_on_main(_SEED, 'seed')
+    h1 = scene.commit('h1')
+    scene.commit('c')
+    observed_pass_at(scene.store, _spec(TEST_T, F), h0, T0)
+    observed_pass_at(
+        scene.store, _spec(TEST_T, F, G, loads=[_defect_load()]), h1, T0 + DAY,
+        second={MODULE: [observed_test(NODE_T, seconds=2.0, functions=[TEST_T])]},
+    )
+    return scene
+
+
+@pytest.mark.medium
+class TestStateLines:
+    def test_with_no_observed_pass_every_figure_prints_no_producer(self, tmp_path: Path) -> None:
+        figures = measure_figures(_inputs(Scene.create(tmp_path), _limits()), NoProducer())
+
+        for heading, body in _figure_sections(figures).items():
+            assert _carries(body, STATE_TEXT[SectionState.NO_PRODUCER]), heading
+
+    def test_without_a_runs_db_only_the_merge_verify_figures_print_no_producer(self, tmp_path: Path) -> None:
+        figures = _figures(_with_second_run(tmp_path))
+
+        carrying = {
+            heading for heading, body in _figure_sections(figures).items()
+            if _carries(body, STATE_TEXT[SectionState.NO_PRODUCER])
+        }
+        assert carrying
+        assert all(heading.startswith(KEY_HELD_HEADING) for heading in carrying), carrying
+        assert len(carrying) == len(KeyVariant)
+
+    def test_with_only_an_unusable_observed_pass_every_figure_prints_its_reasons(self, tmp_path: Path) -> None:
+        scene = Scene.create(tmp_path)
+        h0 = scene.repo.commit_on_main(_SEED, 'seed')
+        observed_pass_at(scene.store, _spec(TEST_T, F, incomplete=True), h0, T0)
+        figures = _figures(scene)
+        reasons = _measured(figures.blocked, NoUsablePass).reasons
+        assert reasons
+
+        for heading, body in _figure_sections(figures).items():
+            assert _carries(body, STATE_TEXT[SectionState.NO_USABLE_PASS]), heading
+            assert all(_carries(body, reason) for reason in reasons), heading
+
+    def test_a_figure_whose_work_remains_prints_not_yet_keyed(self, tmp_path: Path) -> None:
+        two = _two_passes(tmp_path)
+
+        figures = _figures(two.scene, _limits(pairs=1))
+
+        assert isinstance(figures.key_held[KeyVariant.NARROW], NotYetKeyed)
+        body = _figure_sections(figures)[f'{KEY_HELD_HEADING}, {KeyVariant.NARROW} key']
+        assert _carries(body, STATE_TEXT[SectionState.NOT_YET_KEYED])
+
+    def test_an_unreadable_runs_db_prints_input_unreadable_naming_it(self, tmp_path: Path) -> None:
+        two = _two_passes(tmp_path)
+        two.scene.runs_db.write_bytes(b'this is not a database' * 100)
+
+        sections = _figure_sections(_figures(two.scene))
+
+        body = sections[f'{KEY_HELD_HEADING}, {KeyVariant.NARROW} key']
+        assert _carries(body, STATE_TEXT[SectionState.INPUT_UNREADABLE])
+        assert _carries(body, str(two.scene.runs_db))
+
+
+@pytest.mark.medium
+class TestFigureLines:
+    def test_a_measured_figure_prints_by_test_time_and_by_count_per_module_and_pooled(self, tmp_path: Path) -> None:
+        two = _two_passes(tmp_path)
+        figures = _figures(two.scene)
+        held = _measured(figures.key_held[KeyVariant.NARROW], KeyHeldFigure)
+
+        body = _figure_sections(figures)[f'{KEY_HELD_HEADING}, {KeyVariant.NARROW} key']
+
+        for text in ('by test time', 'by count', MODULE, 'pooled', f'rule version {RULE_VERSION}'):
+            assert _carries(body, text), (text, body)
+        assert _carries(body, f'{held.passes} observed passes')
+        assert _carries(body, f'{held.merge_verifies} merge verifies')
+
+    def test_every_measured_figure_names_its_rule_version(self, tmp_path: Path) -> None:
+        figures = _figures(_with_second_run(tmp_path))
+
+        for heading, body in _figure_sections(figures).items():
+            if not _carries(body, STATE_TEXT[SectionState.NO_PRODUCER]):
+                assert _carries(body, f'rule version {RULE_VERSION}'), heading
+
+    def test_the_keying_block_prints_the_sample_the_pairs_the_landings_and_the_unreadable_trees(
+        self, tmp_path: Path,
+    ) -> None:
+        two = _two_passes(tmp_path, extra_verifies=[MergeVerifyRow(T0 + 3 * HOUR, NOT_IN_REPO)])
+        figures = _figures(two.scene, _limits(pairs=7, landings=1))
+        progress = figures.progress
+        assert isinstance(progress, KeyingProgress)
+        assert progress.landings_remaining > 0
+
+        body = _sections(list(figure_lines(figures)))[KEYING_HEADING]
+
+        assert _carries(body, f'every test of {FILES_PER_MODULE} files per module')
+        assert _carries(body, f'pairs keyed this run: {progress.pairs_keyed}')
+        assert _carries(body, f'pairs remaining: {progress.pairs_remaining}')
+        assert _carries(body, f'landings remaining: {progress.landings_remaining}')
+        assert _carries(body, 'could not be read')
+        assert _carries(body, NOT_IN_REPO)
+
+    def test_the_limits_block_states_each_limit(self, tmp_path: Path) -> None:
+        figures = _figures(_two_passes(tmp_path).scene)
+
+        body = _sections(list(figure_lines(figures)))[LIMITS_HEADING]
+
+        assert all(_carries(body, sentence) for sentence in LIMITS)
+        for idea in ('previous merge verify', "observed pass's run", 'moves back', 'plain'):
+            assert any(idea in sentence for sentence in LIMITS), idea
+
+    def test_every_line_is_lane_inert(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        scene, _ = _row_42(tmp_path)
+        figures = _figures(scene)
+        capsys.readouterr()
+
+        for line in figure_lines(figures):
+            say(line)
+
+        printed = capsys.readouterr().out.splitlines()
+        assert printed
+        for line in printed:
+            assert line.startswith('# ')
+            assert '::' not in line
