@@ -32,11 +32,13 @@ _SIX_HOURS = 6 * 3600.0
 
 @dataclass
 class _Statuses:
-    """The task store's status read, as the pass sees it."""
+    """The task store's status and row reads, as the pass sees them."""
 
     statuses: dict[str, str] = field(default_factory=lambda: {_TID: 'pending'})
     error: Exception | None = None
     raises: Exception | None = None
+    rows: dict[str, dict] = field(default_factory=lambda: {_TID: {'id': _TID, 'status': 'pending'}})
+    row_raises: Exception | None = None
 
     async def get_statuses(
         self, ids: list[str] | None = None,
@@ -44,6 +46,11 @@ class _Statuses:
         if self.raises is not None:
             raise self.raises
         return {tid: s for tid, s in self.statuses.items() if ids is None or tid in ids}, self.error
+
+    async def get_task(self, task_id: str, /) -> dict | None:
+        if self.row_raises is not None:
+            raise self.row_raises
+        return self.rows.get(task_id)
 
 
 @dataclass
@@ -200,3 +207,46 @@ async def test_an_unread_status_files_nothing_and_releases_nothing(
 
     assert scene.filed() == []
     assert scene.held() == scene.keys
+
+
+_ROW_FACTS_DEFECT = 'review:10216:3c908316d848'
+_BEAT = '2026-12-09T05:00:00+00:00'
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect(_ROW_FACTS_DEFECT)
+class TestTheL1StatesTheLiveRow:
+    async def test_a_blocked_claimed_row_is_stated_as_it_is(self, scene: _Scene) -> None:
+        scene.statuses.statuses = {_TID: 'blocked'}
+        scene.statuses.rows = {_TID: {
+            'id': _TID, 'status': 'blocked', 'claimant_run_id': 'run-x:lease:1', 'heartbeat_at': _BEAT,
+        }}
+
+        await scene.wait_pass().run_pass()
+
+        [esc] = scene.filed()
+        assert 'status: blocked' in esc.detail
+        assert f'claimant: run-x:lease:1 (heartbeat {_BEAT})' in esc.detail
+        assert 'pending' not in esc.detail
+        assert 'no dispatch' not in esc.detail
+
+    async def test_a_pending_unclaimed_row_is_stated_as_it_is(self, scene: _Scene) -> None:
+        await scene.wait_pass().run_pass()
+
+        [esc] = scene.filed()
+        assert 'status: pending' in esc.detail
+        assert 'claimant: none' in esc.detail
+
+    @pytest.mark.parametrize('unread', [
+        pytest.param({'row_raises': RuntimeError('store down')}, id='read_raised'),
+        pytest.param({'rows': {}}, id='row_missing'),
+    ])
+    async def test_an_unread_row_is_said_to_be_unread(self, scene: _Scene, unread: dict) -> None:
+        for name, value in unread.items():
+            setattr(scene.statuses, name, value)
+
+        await scene.wait_pass().run_pass()
+
+        [esc] = scene.filed()
+        assert 'row unread' in esc.detail
+        assert 'status:' not in esc.detail
