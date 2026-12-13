@@ -13,6 +13,7 @@ nothing; cross-process contention is in test_identity_lock_cross_process.py.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import json
 import logging
@@ -25,6 +26,7 @@ from _identity_hold_children import holding
 from _width_guards import empty_registry_guard
 from shared.testing_virtual_clock import virtual_clock_test
 
+from fused_memory.backends import identity_lock
 from fused_memory.backends.graphiti_client import GraphitiBackend, IdentityCaller
 from fused_memory.backends.identity_holds import (
     default_namespace,
@@ -736,3 +738,56 @@ class TestForeignWaitLog:
                     pass
 
         assert _foreign_wait_records(caplog) == []
+
+
+_HANDOFF_ROUNDS = 50
+
+
+def _host_wide_only(group: str) -> contextlib.AbstractAsyncContextManager[None]:
+    """hold_groups as another process meets it: a private in-process lock per call."""
+    return identity_lock.hold_groups(
+        default_namespace(), [group], lock_for=lambda _group: asyncio.Lock(), timeout=None,
+    )
+
+
+class TestHandoffGap:
+    """identity_lock.HANDOFF_GAP_S: how long a releaser that takes the same groups
+    again stays out, so a waiter polling the host-wide holds gets in."""
+
+    @virtual_clock_test
+    async def test_a_releaser_that_stays_out_the_handoff_gap_lets_a_host_wide_waiter_in(self):
+        loop = asyncio.get_running_loop()
+        events: list[tuple[str, int]] = []
+        released_at: dict[int, float] = {}
+        entered_at: dict[int, float] = {}
+
+        async def wait_then_enter(round_: int) -> None:
+            async with _host_wide_only('g'):
+                entered_at[round_] = loop.time()
+                events.append(('waiter entered', round_))
+
+        async def hold_release_and_stay_out() -> list[asyncio.Task[None]]:
+            waiters = []
+            for round_ in range(_HANDOFF_ROUNDS):
+                async with _host_wide_only('g'):
+                    events.append(('holder held', round_))
+                    waiters.append(asyncio.create_task(
+                        wait_then_enter(round_), context=contextvars.Context(),
+                    ))
+                    await asyncio.sleep(0.0031 * (1 + round_ % 10))
+                released_at[round_] = loop.time()
+                await asyncio.sleep(identity_lock.HANDOFF_GAP_S)
+            return waiters
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            await asyncio.gather(*await hold_release_and_stay_out())
+
+        assert events == [
+            event
+            for round_ in range(_HANDOFF_ROUNDS)
+            for event in (('holder held', round_), ('waiter entered', round_))
+        ]
+        assert all(
+            released_at[r] < entered_at[r] < released_at[r] + identity_lock.HANDOFF_GAP_S
+            for r in range(_HANDOFF_ROUNDS)
+        )

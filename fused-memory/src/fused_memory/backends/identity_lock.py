@@ -25,6 +25,13 @@ from fused_memory.backends.identity_holds import Hold, find_holder, hold_name, t
 logger = logging.getLogger(__name__)
 
 _POLL_S: Final = 0.005
+_POLL_JITTER: Final = (0.5, 1.5)
+
+#: How long a releaser that will take the same groups again stays out, so that
+#: every waiter polling the host-wide holds polls at least once while they are
+#: free: twice the longest poll pause, the second covering the probe's bind and
+#: loop latency.
+HANDOFF_GAP_S: Final = 2 * _POLL_S * _POLL_JITTER[1]
 
 _HELD: ContextVar[frozenset[tuple[str, str]]] = ContextVar(
     'held_identity_groups', default=frozenset(),
@@ -219,7 +226,7 @@ async def _hold_all_host_wide(
             raise IdentityLockBusy(
                 refused, deadline.waited(), holder_pid=None if holder is None else holder.pid,
             )
-        pause = _POLL_S * random.uniform(0.5, 1.5)
+        pause = _POLL_S * random.uniform(*_POLL_JITTER)
         await asyncio.sleep(pause if remaining is None else min(pause, remaining))
 
 

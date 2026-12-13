@@ -16,6 +16,7 @@ the module docstring and ``plans/cross-graph-entity-leak-prd.md`` decision 5.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from unittest.mock import AsyncMock, MagicMock
 
@@ -25,18 +26,22 @@ from _graph_access_fake import FakeGraphAccess, HangingRawGraph, with_backend_bu
 from _relates_to_doubles import EdgeFixture, answer_edge_read, written_edge_properties
 from shared.testing_virtual_clock import virtual_clock_test
 
+from fused_memory.backends import identity_lock
 from fused_memory.backends.graph_access import GraphHandle
-from fused_memory.backends.graphiti_client import NodeNotFoundError
+from fused_memory.backends.graphiti_client import IdentityCaller, NodeNotFoundError
+from fused_memory.backends.identity_holds import default_namespace
 from fused_memory.backends.identity_lock import IdentityLockBusy, IdentityLockReentry
 from fused_memory.backends.relates_to_schema import CROSS_GRAPH_REASSERTED_PROPERTIES
 from fused_memory.embedder.width import ContainerFamily, EmbedderWidthMismatch
 from fused_memory.maintenance import cross_graph_move
 from fused_memory.maintenance.cross_graph_move import (
+    UUIDLESS_RELATIONSHIP,
     CreateResult,
     EpisodeCreateResult,
     ForeignDuplicateSuspectedError,
     MergeResult,
     MoveResult,
+    SourceRelationshipsAppeared,
     SubgraphEdgeResult,
     classify_unique_wrong_edges,
     create_moved_episode,
@@ -49,6 +54,7 @@ from fused_memory.maintenance.cross_graph_move import (
     move_entity_across_graphs,
     parse_compact_vector_reply,
     recreate_subgraph_relationships,
+    rekey_node_in_place,
 )
 
 # ---------------------------------------------------------------------------
@@ -1693,7 +1699,9 @@ class TestDeleteSourceNode:
         source_mock = make_graph_mock()
         backend = _backend_over(make_backend, mock_config, {SOURCE_GRAPH_FIXTURE: source_mock})
 
-        await delete_source_node(backend, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE)
+        await delete_source_node(
+            backend, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, relationships_seen=frozenset(),
+        )
 
         assert source_mock.query.await_count == 1
         cypher = extract_cypher(source_mock.query.call_args)
@@ -1716,11 +1724,236 @@ class TestDeleteSourceNode:
         backend = _backend_over(make_backend, mock_config, {SOURCE_GRAPH_FIXTURE: source_mock})
 
         # Must not raise.
-        await delete_source_node(backend, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE)
+        await delete_source_node(
+            backend, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, relationships_seen=frozenset(),
+        )
 
         assert source_mock.query.await_count == 1
         cypher = extract_cypher(source_mock.query.call_args)
         assert 'DETACH DELETE' in cypher
+
+
+# ---------------------------------------------------------------------------
+# Phase C re-check (PRD boundary row 14): a relationship that appeared on the
+# source copy after Phase B recorded its relationships refuses the delete.
+# ---------------------------------------------------------------------------
+
+class _OneNodeSourceGraph:
+    """A raw source graph holding one Entity and its incident relationships (uuid -> type).
+
+    It answers Phase B's incident RELATES_TO and MENTIONS reads, and the
+    incident-relationship count, page and ``$seen`` difference reads, from
+    that state. A DETACH DELETE removes the node with every relationship.
+    The key None stands for a relationship with no uuid property; as in
+    Cypher, ``NOT r.uuid IN $seen`` is null for it, so only an explicit
+    ``r.uuid IS NULL`` lets it through.
+    """
+
+    def __init__(self, node_uuid: str, relationships: dict[str | None, str]) -> None:
+        self.node_uuid = node_uuid
+        self.node_present = True
+        self.relationships = dict(relationships)
+        self.query = AsyncMock(side_effect=self._query)
+        self.ro_query = AsyncMock(side_effect=self._ro_query)
+
+    def _incident(self, kind: str | None = None) -> list[str | None]:
+        if not self.node_present:
+            return []
+        found = [u for u, t in self.relationships.items() if kind in (None, t)]
+        return sorted(found, key=lambda u: (u is None, u or ''))
+
+    @staticmethod
+    def _outside_seen(cypher: str, uuid: str | None, seen: list[str]) -> bool:
+        if uuid is None:
+            return 'r.uuid IS NULL' in cypher
+        return uuid not in seen
+
+    async def _query(self, cypher: str, params: dict | None = None) -> MagicMock:
+        if 'DETACH DELETE' in cypher:
+            self.node_present = False
+            self.relationships.clear()
+        return MagicMock(result_set=[])
+
+    async def _ro_query(self, cypher: str, params: dict | None = None) -> MagicMock:
+        params = params or {}
+        if 'seen' in params:
+            rows = [[u] for u in self._incident() if self._outside_seen(cypher, u, params['seen'])]
+        elif '-[r]-' in cypher and 'count(' in cypher:
+            rows = [[len(self._incident())]]
+        elif '-[r]-' in cypher:
+            rows = [[u] for u in self._incident()]
+        elif 'properties(e)' in cypher:
+            rows = [
+                [{'uuid': u, 'group_id': SOURCE_GRAPH_FIXTURE}, self.node_uuid, OTHER_NODE_UUID_FIXTURE]
+                for u in self._incident('RELATES_TO')
+            ]
+        elif 'MENTIONS' in cypher:
+            rows = [
+                [u, SOURCE_GRAPH_FIXTURE, '2026-01-01T00:00:00+00:00', EPISODE_UUID_FIXTURE]
+                for u in self._incident('MENTIONS')
+            ]
+        else:
+            rows = []
+        return MagicMock(result_set=rows)
+
+
+def _detach_deletes(raw: _OneNodeSourceGraph) -> list[str]:
+    return [c for c in map(extract_cypher, raw.query.call_args_list) if 'DETACH DELETE' in c]
+
+
+class TestPhaseCRefusesARelationshipThatAppearedAfterPhaseB:
+    """delete_source_node deletes the source copy only if no relationship
+    appeared on it since Phase B recorded them, so a relationship a worker
+    adds between the phases is never destroyed with it."""
+
+    async def _phase_b(self, backend, spec: dict) -> SubgraphEdgeResult:
+        return await recreate_subgraph_relationships(backend, [spec])
+
+    @pytest.mark.asyncio
+    async def test_a_relationship_added_after_phase_b_refuses_and_survives(
+        self, mock_config, make_backend, make_graph_mock,
+    ):
+        source = _OneNodeSourceGraph(NODE_UUID_FIXTURE, {'e1': 'RELATES_TO', 'm1': 'MENTIONS'})
+        backend = _backend_over(make_backend, mock_config, {
+            SOURCE_GRAPH_FIXTURE: source, TARGET_GRAPH_FIXTURE: make_graph_mock(),
+        })
+        result = await self._phase_b(
+            backend, _move_spec(NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, TARGET_GRAPH_FIXTURE),
+        )
+        assert result.seen_relationships(NODE_UUID_FIXTURE) == frozenset({'e1', 'm1'})
+        source.relationships['e-new'] = 'RELATES_TO'
+
+        with pytest.raises(SourceRelationshipsAppeared) as raised:
+            await delete_source_node(
+                backend, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE,
+                relationships_seen=result.seen_relationships(NODE_UUID_FIXTURE),
+            )
+
+        refusal = raised.value
+        assert (refusal.uuid, refusal.source_graph, refusal.appeared) == (
+            NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, ('e-new',),
+        )
+        assert all(part in str(refusal) for part in (NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, 'e-new'))
+        assert _detach_deletes(source) == []
+        assert source.node_present and 'e-new' in source.relationships
+
+    @pytest.mark.asyncio
+    async def test_with_nothing_added_the_source_is_deleted(
+        self, mock_config, make_backend, make_graph_mock,
+    ):
+        source = _OneNodeSourceGraph(NODE_UUID_FIXTURE, {'e1': 'RELATES_TO', 'm1': 'MENTIONS'})
+        backend = _backend_over(make_backend, mock_config, {
+            SOURCE_GRAPH_FIXTURE: source, TARGET_GRAPH_FIXTURE: make_graph_mock(),
+        })
+        result = await self._phase_b(
+            backend, _move_spec(NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, TARGET_GRAPH_FIXTURE),
+        )
+
+        await delete_source_node(
+            backend, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE,
+            relationships_seen=result.seen_relationships(NODE_UUID_FIXTURE),
+        )
+
+        assert len(_detach_deletes(source)) == 1
+        assert not source.node_present
+
+    @pytest.mark.asyncio
+    async def test_phase_b_records_a_merge_specs_wrong_copy_relationships(
+        self, mock_config, make_backend, make_graph_mock,
+    ):
+        wrong = _OneNodeSourceGraph(NODE_UUID_FIXTURE, {'m1': 'MENTIONS'})
+        backend = _backend_over(make_backend, mock_config, {
+            WRONG_GRAPH_FIXTURE: wrong, HOME_GRAPH_FIXTURE: make_graph_mock(),
+        })
+
+        result = await self._phase_b(
+            backend, _merge_spec(NODE_UUID_FIXTURE, WRONG_GRAPH_FIXTURE, HOME_GRAPH_FIXTURE),
+        )
+
+        assert result.seen_relationships(NODE_UUID_FIXTURE) == frozenset({'m1'})
+
+    @pytest.mark.asyncio
+    async def test_an_unrecorded_node_refuses_whenever_it_has_a_relationship(
+        self, mock_config, make_backend,
+    ):
+        source = _OneNodeSourceGraph(NODE_UUID_FIXTURE, {'e1': 'RELATES_TO'})
+        backend = _backend_over(make_backend, mock_config, {SOURCE_GRAPH_FIXTURE: source})
+        unrecorded = SubgraphEdgeResult().seen_relationships(NODE_UUID_FIXTURE)
+        assert unrecorded == frozenset()
+
+        with pytest.raises(SourceRelationshipsAppeared) as raised:
+            await delete_source_node(
+                backend, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, relationships_seen=unrecorded,
+            )
+
+        assert raised.value.appeared == ('e1',)
+        assert _detach_deletes(source) == []
+        assert source.node_present
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('arrives', ['before_phase_b', 'after_phase_b'])
+    async def test_a_relationship_with_no_uuid_refuses_and_survives(
+        self, arrives, mock_config, make_backend, make_graph_mock,
+    ):
+        """A uuid-less relationship cannot be shown to be one Phase B recorded,
+        so it refuses wherever it came from: a damaged graph these scripts repair."""
+        source = _OneNodeSourceGraph(NODE_UUID_FIXTURE, {'e1': 'RELATES_TO'})
+        backend = _backend_over(make_backend, mock_config, {
+            SOURCE_GRAPH_FIXTURE: source, TARGET_GRAPH_FIXTURE: make_graph_mock(),
+        })
+        if arrives == 'before_phase_b':
+            source.relationships[None] = 'HAS_MEMBER'
+        result = await self._phase_b(
+            backend, _move_spec(NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, TARGET_GRAPH_FIXTURE),
+        )
+        assert result.seen_relationships(NODE_UUID_FIXTURE) == frozenset({'e1'})
+        source.relationships[None] = 'HAS_MEMBER'
+
+        with pytest.raises(SourceRelationshipsAppeared) as raised:
+            await delete_source_node(
+                backend, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE,
+                relationships_seen=result.seen_relationships(NODE_UUID_FIXTURE),
+            )
+
+        assert raised.value.appeared == (UUIDLESS_RELATIONSHIP,)
+        assert UUIDLESS_RELATIONSHIP in str(raised.value)
+        assert _detach_deletes(source) == []
+        assert source.node_present and None in source.relationships
+
+
+# ---------------------------------------------------------------------------
+# rekey_node_in_place -- the in-place group_id re-key (REKEY disposition)
+# ---------------------------------------------------------------------------
+
+REKEYED_GROUP_ID_FIXTURE = 'dark_factory'
+
+
+class TestRekeyNodeInPlace:
+    """rekey_node_in_place(graphiti, uuid, source_graph, new_group_id) only ever
+    SETs group_id, so no window opens in which the node's only copy is lost."""
+
+    @pytest.mark.asyncio
+    async def test_sets_group_id_on_the_node_its_edges_and_its_mentions_only(
+        self, mock_config, make_backend, make_graph_mock,
+    ):
+        source_mock = make_graph_mock()
+        backend = _backend_over(make_backend, mock_config, {SOURCE_GRAPH_FIXTURE: source_mock})
+
+        await rekey_node_in_place(
+            backend, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, REKEYED_GROUP_ID_FIXTURE,
+        )
+
+        source_mock.ro_query.assert_not_awaited()
+        cyphers = [extract_cypher(call) for call in source_mock.query.call_args_list]
+        assert len(cyphers) == 3
+        node_set, edge_set, mention_set = cyphers
+        assert node_set.startswith('MATCH (n:Entity {uuid: $uuid}) SET n.group_id')
+        assert 'RELATES_TO' in edge_set and 'SET e.group_id' in edge_set
+        assert 'MENTIONS' in mention_set and 'SET e.group_id' in mention_set
+        assert all('CREATE' not in c and 'DELETE' not in c for c in cyphers)
+        assert [extract_params(call) for call in source_mock.query.call_args_list] == [
+            {'uuid': NODE_UUID_FIXTURE, 'gid': REKEYED_GROUP_ID_FIXTURE},
+        ] * 3
 
 
 # ---------------------------------------------------------------------------
@@ -3122,14 +3355,22 @@ class TestCrossGraphMoveIsBudgeted:
                 'create_moved_episode', _READ_S, id='create_moved_episode',
             ),
             pytest.param(
-                lambda g: delete_source_node(g, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE),
-                'delete_source_node', _WRITE_S, id='delete_source_node',
+                lambda g: delete_source_node(
+                    g, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, relationships_seen=frozenset(),
+                ),
+                'delete_source_node', _READ_S, id='delete_source_node',
             ),
             pytest.param(
                 lambda g: delete_source_episode(
                     g, MOVED_EPISODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE,
                 ),
                 'delete_source_episode', _WRITE_S, id='delete_source_episode',
+            ),
+            pytest.param(
+                lambda g: rekey_node_in_place(
+                    g, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, REKEYED_GROUP_ID_FIXTURE,
+                ),
+                'rekey_node_in_place', _WRITE_S, id='rekey_node_in_place',
             ),
             pytest.param(
                 lambda g: merge_foreign_duplicate(
@@ -3196,7 +3437,9 @@ _LOCKED_MUTATORS = [
         (WRONG_GRAPH_FIXTURE, HOME_GRAPH_FIXTURE), id='merge_foreign_duplicate',
     ),
     pytest.param(
-        lambda g: delete_source_node(g, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE),
+        lambda g: delete_source_node(
+            g, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, relationships_seen=frozenset(),
+        ),
         (SOURCE_GRAPH_FIXTURE,), id='delete_source_node',
     ),
     pytest.param(
@@ -3206,6 +3449,12 @@ _LOCKED_MUTATORS = [
     pytest.param(
         lambda g: recreate_subgraph_relationships(g, _THREE_GRAPH_SPECS),
         ('g_a', 'g_b', 'g_c'), id='recreate_subgraph_relationships',
+    ),
+    pytest.param(
+        lambda g: rekey_node_in_place(
+            g, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, REKEYED_GROUP_ID_FIXTURE,
+        ),
+        (SOURCE_GRAPH_FIXTURE,), id='rekey_node_in_place',
     ),
 ]
 
@@ -3253,7 +3502,9 @@ _PATH_SHAPED_SOURCE_MUTATORS = [
 
 _PATH_SHAPED_SOURCE_DELETES = [
     pytest.param(
-        lambda g: delete_source_node(g, NODE_UUID_FIXTURE, _PATH_SHAPED_GRAPH),
+        lambda g: delete_source_node(
+            g, NODE_UUID_FIXTURE, _PATH_SHAPED_GRAPH, relationships_seen=frozenset(),
+        ),
         id='delete_source_node',
     ),
     pytest.param(
@@ -3418,6 +3669,256 @@ class TestEveryCrossGraphMutatorHoldsItsGraphsIdentityLocks:
 
         source.query.assert_awaited_once()
         assert 'DETACH DELETE' in extract_cypher(source.query.call_args)
+
+
+# ---------------------------------------------------------------------------
+# Phase B holds no acquisition past identity_lock.maintenance_max_hold_seconds:
+# it releases between specs, judged by the slowest spec seen so far.
+# ---------------------------------------------------------------------------
+
+SPEC_COST_S = 10.0
+_OVERRUN_PREFIX = 'identity_hold_overrun: '
+_CHUNK_CREATED_AT = '2026-01-01T00:00:00+00:00'
+
+
+def _overrun_records(caplog: pytest.LogCaptureFixture) -> list[dict]:
+    return [
+        json.loads(record.getMessage().removeprefix(_OVERRUN_PREFIX))
+        for record in caplog.records
+        if record.getMessage().startswith(_OVERRUN_PREFIX)
+    ]
+
+
+@pytest.mark.timing(
+    reason='the Phase B hold budget is the behaviour under test: each spec costs '
+    'SPEC_COST_S on the virtual loop clock',
+)
+class _CostlySourceGraph:
+    """A raw source graph of RELATES_TO edges and MENTIONS links by uuid.
+
+    Each spec's incident RELATES_TO read costs SPEC_COST_S on the loop clock,
+    or raises for the uuid named by *fail_on*.
+    """
+
+    def __init__(
+        self, edges: dict[str, tuple[str, str]], mentions: dict[str, str] | None = None,
+        *, fail_on: str | None = None,
+    ) -> None:
+        self.edges = edges
+        self.mentions = mentions or {}
+        self.fail_on = fail_on
+        self.ro_query = AsyncMock(side_effect=self._ro_query)
+        self.query = AsyncMock()
+
+    def _incident(self, uuid: str) -> list[str]:
+        return sorted(
+            [e for e, ends in self.edges.items() if uuid in ends]
+            + [m for m, entity in self.mentions.items() if entity == uuid]
+        )
+
+    async def _ro_query(self, cypher: str, params: dict | None = None) -> MagicMock:
+        uuid: str = (params or {}).get('uuid', '')
+        if '-[r]-' in cypher and 'count(' in cypher:
+            rows = [[len(self._incident(uuid))]]
+        elif '-[r]-' in cypher:
+            rows = [[u] for u in self._incident(uuid)]
+        elif 'properties(e)' in cypher:
+            if uuid == self.fail_on:
+                raise RuntimeError(f'incident read failed for {uuid}')
+            await asyncio.sleep(SPEC_COST_S)
+            rows = [
+                [{'uuid': e, 'group_id': 'g_src'}, src, dst]
+                for e, (src, dst) in sorted(self.edges.items()) if uuid in (src, dst)
+            ]
+        elif 'MENTIONS' in cypher:
+            rows = [
+                [m, 'g_src', _CHUNK_CREATED_AT, f'ep-{m}']
+                for m, entity in sorted(self.mentions.items()) if entity == uuid
+            ]
+        else:
+            rows = []
+        return MagicMock(result_set=rows)
+
+
+def _recording_target(name: str, writes: list[tuple[str, dict]]) -> MagicMock:
+    """A raw target graph whose presence probes find nothing and whose writes all land."""
+    raw = MagicMock()
+    raw.ro_query = AsyncMock(return_value=MagicMock(result_set=[]))
+
+    async def _write(cypher: str, params: dict | None = None) -> MagicMock:
+        writes.append((name, params or {}))
+        return MagicMock(relationships_created=1)
+
+    raw.query = AsyncMock(side_effect=_write)
+    return raw
+
+
+def _written_uuids(writes: list[tuple[str, dict]]) -> list[str]:
+    return [params.get('edge_uuid') or params['props']['uuid'] for _graph, params in writes]
+
+
+def _chain_specs(count: int) -> list[dict]:
+    return [_move_spec(f'n{i}', 'g_src', 'g_tgt') for i in range(1, count + 1)]
+
+
+def _chain_edges(count: int) -> dict[str, tuple[str, str]]:
+    return {f'e{i}{i + 1}': (f'n{i}', f'n{i + 1}') for i in range(1, count)}
+
+
+class TestPhaseBReleasesBetweenSpecsWithinTheMaintenanceHoldBudget:
+    """Within one acquisition, Phase B starts the next spec only while loop
+    elapsed plus the slowest spec so far fits maintenance_max_hold_seconds."""
+
+    @pytest.fixture(autouse=True)
+    def _no_embeddings(self, monkeypatch):
+        monkeypatch.setattr(cross_graph_move, '_read_compact_vector', AsyncMock(return_value=None))
+
+    def _backend(self, make_backend, mock_config, graphs: dict, *, max_hold_s: float):
+        backend = _backend_over(make_backend, mock_config, graphs)
+        backend.config.identity_lock.maintenance_max_hold_seconds = max_hold_s
+        return backend
+
+    @virtual_clock_test
+    async def test_a_batch_costlier_than_the_budget_completes_with_no_overrun(
+        self, mock_config, make_backend, caplog,
+    ):
+        writes: list[tuple[str, dict]] = []
+        source = _CostlySourceGraph(_chain_edges(4), {f'm{i}': f'n{i}' for i in range(1, 5)})
+        backend = self._backend(make_backend, mock_config, {
+            'g_src': source, 'g_tgt': _recording_target('g_tgt', writes),
+        }, max_hold_s=2.5 * SPEC_COST_S)
+
+        with caplog.at_level(logging.WARNING):
+            result = await recreate_subgraph_relationships(backend, _chain_specs(4))
+
+        assert (result.edges_recreated, result.mentions_recreated) == (3, 4)
+        assert sorted(_written_uuids(writes)) == ['e12', 'e23', 'e34', 'm1', 'm2', 'm3', 'm4']
+        assert _overrun_records(caplog) == []
+
+    @virtual_clock_test
+    async def test_a_same_process_waiter_enters_at_a_chunk_boundary(self, mock_config, make_backend):
+        """Its competitor shares identity_lock.in_process_lock, so this covers the FIFO asyncio.Lock handoff only."""
+        writes: list[tuple[str, dict]] = []
+        backend = self._backend(make_backend, mock_config, {
+            'g_src': _CostlySourceGraph(_chain_edges(4)),
+            'g_tgt': _recording_target('g_tgt', writes),
+        }, max_hold_s=2.5 * SPEC_COST_S)
+        backend.config.identity_lock.acquire_timeout_seconds = 100 * SPEC_COST_S
+        writes_when_entered: list[int] = []
+
+        async def compete() -> None:
+            async with backend.bounded_identity_locks(['g_tgt'], caller=IdentityCaller.INTERACTIVE):
+                writes_when_entered.append(len(writes))
+
+        phase_b = asyncio.create_task(recreate_subgraph_relationships(backend, _chain_specs(4)))
+        await asyncio.sleep(SPEC_COST_S / 2)
+        competitor = asyncio.create_task(compete())
+        result = await phase_b
+        await competitor
+
+        assert result.edges_recreated == 3
+        assert len(writes_when_entered) == 1
+        assert 0 < writes_when_entered[0] < len(writes)
+
+    @virtual_clock_test
+    @pytest.mark.defect('review:13037:9c327f4a35a8')
+    async def test_a_host_wide_waiter_enters_at_a_chunk_boundary(self, mock_config, make_backend):
+        writes: list[tuple[str, dict]] = []
+        backend = self._backend(make_backend, mock_config, {
+            'g_src': _CostlySourceGraph(_chain_edges(4)),
+            'g_tgt': _recording_target('g_tgt', writes),
+        }, max_hold_s=2.5 * SPEC_COST_S)
+        writes_when_entered: list[int] = []
+
+        async def compete_as_another_process() -> None:
+            async with identity_lock.hold_groups(
+                default_namespace(), ['g_tgt'],
+                lock_for=lambda _group: asyncio.Lock(), timeout=100 * SPEC_COST_S,
+            ):
+                writes_when_entered.append(len(writes))
+
+        phase_b = asyncio.create_task(recreate_subgraph_relationships(backend, _chain_specs(4)))
+        await asyncio.sleep(SPEC_COST_S / 2)
+        competitor = asyncio.create_task(compete_as_another_process())
+        result = await phase_b
+        await competitor
+
+        assert result.edges_recreated == 3
+        assert len(writes_when_entered) == 1
+        assert 0 < writes_when_entered[0] < len(writes)
+
+    @virtual_clock_test
+    @pytest.mark.parametrize(('max_hold_s', 'boundaries'), [
+        pytest.param(2.5 * SPEC_COST_S, 1, id='two-chunks'),
+        pytest.param(100 * SPEC_COST_S, 0, id='one-chunk'),
+    ])
+    async def test_phase_b_stays_out_one_handoff_gap_per_chunk_boundary(
+        self, mock_config, make_backend, max_hold_s, boundaries,
+    ):
+        backend = self._backend(make_backend, mock_config, {
+            'g_src': _CostlySourceGraph(_chain_edges(4)),
+            'g_tgt': _recording_target('g_tgt', []),
+        }, max_hold_s=max_hold_s)
+        loop = asyncio.get_running_loop()
+
+        started = loop.time()
+        await recreate_subgraph_relationships(backend, _chain_specs(4))
+        elapsed = loop.time() - started
+
+        assert elapsed == pytest.approx(4 * SPEC_COST_S + boundaries * identity_lock.HANDOFF_GAP_S)
+
+    @virtual_clock_test
+    async def test_a_shared_edge_split_across_chunks_is_recreated_once(
+        self, mock_config, make_backend,
+    ):
+        writes: list[tuple[str, dict]] = []
+        backend = self._backend(make_backend, mock_config, {
+            'g_src': _CostlySourceGraph(_chain_edges(2)),
+            'g_tgt': _recording_target('g_tgt', writes),
+        }, max_hold_s=1.5 * SPEC_COST_S)
+
+        result = await recreate_subgraph_relationships(backend, _chain_specs(2))
+
+        assert result.edges_recreated == 1
+        assert _written_uuids(writes) == ['e12']
+
+    @virtual_clock_test
+    async def test_merge_specs_run_after_every_move_spec(self, mock_config, make_backend):
+        writes: list[tuple[str, dict]] = []
+        source = _CostlySourceGraph({'e-move': ('n1', 'x'), 'e-merge': ('n2', 'y')}, {'m1': 'n1'})
+        backend = self._backend(make_backend, mock_config, {
+            'g_src': source,
+            'g_tgt': _recording_target('g_tgt', writes),
+            'g_home': _recording_target('g_home', writes),
+        }, max_hold_s=100 * SPEC_COST_S)
+
+        await recreate_subgraph_relationships(backend, [
+            _merge_spec('n2', 'g_src', 'g_home'),
+            _move_spec('n1', 'g_src', 'g_tgt'),
+        ])
+
+        assert [graph for graph, _params in writes] == ['g_tgt', 'g_home']
+        assert _written_uuids(writes) == ['m1', 'e-merge']
+
+    @virtual_clock_test
+    async def test_a_systemic_failure_in_a_later_chunk_carries_the_earlier_chunks(
+        self, mock_config, make_backend,
+    ):
+        writes: list[tuple[str, dict]] = []
+        backend = self._backend(make_backend, mock_config, {
+            'g_src': _CostlySourceGraph(_chain_edges(3), fail_on='n3'),
+            'g_tgt': _recording_target('g_tgt', writes),
+        }, max_hold_s=1.5 * SPEC_COST_S)
+
+        with pytest.raises(RuntimeError, match='incident read failed for n3') as raised:
+            await recreate_subgraph_relationships(backend, _chain_specs(3))
+
+        partial = getattr(raised.value, 'partial_result', None)
+        assert isinstance(partial, SubgraphEdgeResult)
+        assert partial.edges_recreated == 2
+        assert _written_uuids(writes) == ['e12', 'e23']
+        assert partial.seen_relationships('n1') == frozenset({'e12'})
+        assert partial.seen_relationships('n2') == frozenset({'e12', 'e23'})
 
 
 # ---------------------------------------------------------------------------

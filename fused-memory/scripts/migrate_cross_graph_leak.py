@@ -83,8 +83,8 @@ throwaway-graph rehearsal, not this task -- see ε's module docstring and PRD
 decision 5. Foreign non-``:Entity`` nodes (Episodic, Community, ...) are
 classified ``EPISODIC_SKIP`` -- listed in the manifest for visibility but
 NEVER dispatched to an ``:Entity``-scoped primitive (ε's
-``move_entity_across_graphs`` / ``merge_foreign_duplicate`` and this script's
-own ``rekey_node_in_place`` all require an ``:Entity`` match) -- their live
+``move_entity_across_graphs`` / ``merge_foreign_duplicate`` and
+``rekey_node_in_place`` all require an ``:Entity`` match) -- their live
 relocation remains η's concern.
 
 Usage
@@ -115,6 +115,7 @@ from fused_memory.maintenance.cross_graph_move import (
     create_moved_node,
     delete_source_node,
     recreate_subgraph_relationships,
+    rekey_node_in_place,
 )
 from fused_memory.utils.store_mutation_preflight import assert_store_mutation_allowed
 
@@ -146,16 +147,16 @@ UNRESOLVED: str = 'UNRESOLVED'
 # already physically lives in its home graph and only its group_id property
 # is a variant spelling (e.g. 'know-live' aliasing to the 'know_live' graph
 # it's already in). This is an in-place re-key, never a cross-graph MOVE/
-# MERGE -- see classify_node and rekey_node_in_place.
+# MERGE -- see classify_node and cross_graph_move.rekey_node_in_place.
 REKEY: str = 'REKEY'
 # A foreign node whose labels do NOT positively confirm :Entity (Episodic,
 # Community, or no labels at all). The epsilon primitives
-# (move_entity_across_graphs / merge_foreign_duplicate) and this script's own
-# rekey_node_in_place all MATCH (n:Entity {uuid}) -- dispatching a non-Entity
-# node to one would either raise NodeNotFoundError (aborting the whole apply)
-# or silently no-op (surfacing only as a post-verify count mismatch). Such a
-# node is listed in the manifest for visibility but never actioned here; see
-# classify_node.
+# (move_entity_across_graphs / merge_foreign_duplicate) and
+# cross_graph_move.rekey_node_in_place all MATCH (n:Entity {uuid}) --
+# dispatching a non-Entity node to one would either raise NodeNotFoundError
+# (aborting the whole apply) or silently no-op (surfacing only as a
+# post-verify count mismatch). Such a node is listed in the manifest for
+# visibility but never actioned here; see classify_node.
 EPISODIC_SKIP: str = 'EPISODIC_SKIP'
 
 DEFAULT_PAGE_SIZE: int = 1000
@@ -379,8 +380,9 @@ async def classify_node(
       would find the node ITSELF (present=True), misclassifying it as MERGE
       and sending it through merge_foreign_duplicate(wrong==home), which
       DETACH DELETEs the node's only copy (see the REKEY constant and
-      rekey_node_in_place). disposition_for is not consulted for this case:
-      the target==source decision is made here, not there.
+      cross_graph_move.rekey_node_in_place). disposition_for is not
+      consulted for this case: the target==source decision is made here,
+      not there.
     - Resolved target DIFFERS from source_graph: a presence probe against
       the target feeds disposition_for's MOVE/MERGE split, as before.
 
@@ -415,43 +417,6 @@ async def classify_node(
         'edge_count': counts['edges'],
         'episode_count': counts['episodes'],
     }
-
-
-# ---------------------------------------------------------------------------
-# Graphiti: in-place mutation (REKEY only)
-# ---------------------------------------------------------------------------
-
-async def rekey_node_in_place(graph: GraphHandle, uuid: str, new_group_id: str) -> None:
-    """In-place group_id re-key for a REKEY-dispositioned node.
-
-    Unlike MOVE (``move_entity_across_graphs``) and MERGE
-    (``merge_foreign_duplicate``), a REKEY node already physically lives in
-    its home graph -- only its ``group_id`` property is a variant spelling.
-    This rewrites ``group_id`` via ``SET``, uniformly across the node and
-    its incident RELATES_TO edges and Episodic MENTIONS links (mirroring
-    ``move_entity_across_graphs``' uniform ``new_group_id`` treatment across
-    a moved subgraph) -- and ONLY via ``SET``. It never issues ``CREATE`` or
-    ``DETACH DELETE``, so there is no crash window in which the node's only
-    copy could be lost (the data-loss trap this whole REKEY path exists to
-    avoid -- see the REKEY constant and classify_node).
-    """
-    await graph.query(
-        'MATCH (n:Entity {uuid: $uuid}) SET n.group_id = $gid',
-        {'uuid': uuid, 'gid': new_group_id},
-        op='rekey_node_in_place',
-    )
-    await graph.query(
-        'MATCH (n:Entity {uuid: $uuid})-[e:RELATES_TO]-(m:Entity) '
-        'SET e.group_id = $gid',
-        {'uuid': uuid, 'gid': new_group_id},
-        op='rekey_node_in_place',
-    )
-    await graph.query(
-        'MATCH (ep:Episodic)-[e:MENTIONS]->(n:Entity {uuid: $uuid}) '
-        'SET e.group_id = $gid',
-        {'uuid': uuid, 'gid': new_group_id},
-        op='rekey_node_in_place',
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -638,10 +603,11 @@ async def run(args: Any, graphiti: GraphitiBackend) -> dict:
             # an in-place group_id SET, never a create/delete, so it carries
             # none of the barrier-ordering constraints the MOVE/MERGE phases
             # below exist for. Applied immediately; isolated in its own
-            # try/except so one bad REKEY node cannot abort the batch.
+            # try/except so one bad REKEY node, or a busy graph
+            # (IdentityLockBusy names the holder), cannot abort the batch.
             try:
                 await rekey_node_in_place(
-                    graphiti.graph_access.graph(node['source_graph']), uuid, node['target_graph'],
+                    graphiti, uuid, node['source_graph'], node['target_graph'],
                 )
             except Exception as exc:
                 apply_results.append({
@@ -795,7 +761,10 @@ async def run(args: Any, graphiti: GraphitiBackend) -> dict:
             })
             continue
         try:
-            await delete_source_node(graphiti, uuid, spec['source_graph'])
+            await delete_source_node(
+                graphiti, uuid, spec['source_graph'],
+                relationships_seen=edge_result.seen_relationships(uuid),
+            )
         except Exception as exc:
             apply_results.append({
                 'uuid': uuid, 'disposition': MOVE, 'applied': False, 'blocked': True,
@@ -826,7 +795,10 @@ async def run(args: Any, graphiti: GraphitiBackend) -> dict:
             })
             continue
         try:
-            await delete_source_node(graphiti, uuid, spec['source_graph'])
+            await delete_source_node(
+                graphiti, uuid, spec['source_graph'],
+                relationships_seen=edge_result.seen_relationships(uuid),
+            )
         except Exception as exc:
             apply_results.append({
                 'uuid': uuid, 'disposition': MERGE, 'applied': False, 'blocked': True,
