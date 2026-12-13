@@ -102,6 +102,7 @@ from orchestrator.flake_ledger import (
     FlakeSuppression,
     FlakeVerdict,
 )
+from orchestrator.full_breadth_targets import drop_foreign_test_targets
 from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
 from orchestrator.main_tip_sweep_cadence import SweepSeedMode
@@ -10053,7 +10054,7 @@ async def run_full_verification(
                     project_root, config, mc, role=role, max_retries=max_retries,
                     admission_request=plan_request(admission_plan, mc.prefix),
                 )
-                for mc in module_configs.values()
+                for mc in drop_foreign_test_targets(list(module_configs.values()))
             )
         )
         return _aggregate_results(list(results))
@@ -11139,8 +11140,8 @@ async def _run_scoped_verification_body(
                 # value-preserving no-op, while every other caller (CLI,
                 # tests, the remote in-worktree path) still gets the real
                 # expansion here.
-                registered_modules = verify_plan.effective_merge_module_configs(
-                    config, module_configs,
+                registered_modules = drop_foreign_test_targets(
+                    verify_plan.effective_merge_module_configs(config, module_configs),
                 )
                 if registered_modules:
                     plan = verify_plan.VerifyPlan(runs=tuple(
@@ -11267,6 +11268,8 @@ async def _run_scoped_verification_body(
                 module_configs = verify_plan.effective_merge_module_configs(
                     config, module_configs,
                 )
+                if verify_plan.merge_breadth_is_full(config):
+                    module_configs = drop_foreign_test_targets(module_configs)
             # Apply file-level scoping within each subproject when task_files given
             if task_files:
                 # Plan-authoritative execution (task κ,

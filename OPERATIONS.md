@@ -6993,6 +6993,8 @@ claim the timer is armed; `scripts/user_timers.py check` answers that.
   applies the same floor. It also covers the repo-root fallback chain and the
   merge-history leg. The fallback chain is a recorded exception
   (`LEGS_SHORT_OF_THEIR_CEILING`, esc-9396-1).
+  The module-independent rules for sizing and raising a module's budget are
+  in `docs/module-verify-budgets.md`.
 - **Where findings go.** Each breach is one `escalate_info` (`risk_identified`,
   agent role `timeout-headroom-selfcheck`). Its opaque `task_id` slot is
   `timeout-headroom:<kind>:<subject>:<bound>`, where `<kind>` is
