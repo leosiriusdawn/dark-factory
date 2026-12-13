@@ -25,6 +25,7 @@ from _graph_access_fake import (
 from _import_closure import SRC, modules_loaded_by_importing
 from _offline_falkor_connects import record_offline_connects
 from pydantic import ValidationError
+from shared.testing_virtual_clock import virtual_clock_test
 
 from fused_memory.backends import graphiti_client, paged_read
 from fused_memory.backends.graph_access import (
@@ -609,7 +610,7 @@ class TestOpenFalkorGraphAccess:
 
             assert connection.method_calls == []
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_reads_run_on_the_read_budget_and_writes_on_the_write_budget(
         self, monkeypatch,
     ):

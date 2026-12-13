@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -11,6 +12,7 @@ from _graph_access_fake import HangingRawGraph, fake_falkordb, with_backend_budg
 from _offline_falkor_connects import record_offline_connects
 from _reembed_fixtures import scripted_graph_access
 from qdrant_client import AsyncQdrantClient
+from shared.testing_virtual_clock import virtual_clock_test
 
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.maintenance.reembed.context import (
@@ -91,7 +93,7 @@ async def test_without_a_profile_the_process_config_supplies_the_store_endpoints
     assert 'no profile was given' in context.registry.source
 
 
-@pytest.mark.asyncio
+@virtual_clock_test
 async def test_engine_stores_connect_to_the_given_falkordb_on_the_configured_budgets_and_close_it(
     mock_config, monkeypatch,
 ):
@@ -109,10 +111,11 @@ async def test_engine_stores_connect_to_the_given_falkordb_on_the_configured_bud
         connect.assert_called_once_with(
             host='scratch-host', port=6380, password='p', socket_timeout=12.5,
         )
+        graph = stores.graph_access.graph('g')
         with pytest.raises(TimeoutError) as read:
-            await stores.graph_access.graph('g').ro_query('MATCH (n) RETURN n', op='probe')
+            await asyncio.wait_for(graph.ro_query('MATCH (n) RETURN n', op='probe'), timeout=5)
         with pytest.raises(TimeoutError) as write:
-            await stores.graph_access.graph('g').query('CREATE (n)', op='probe')
+            await asyncio.wait_for(graph.query('CREATE (n)', op='probe'), timeout=5)
 
     assert str(read.value) == 'Graphiti probe timed out after 0.05s'
     assert str(write.value) == 'Graphiti probe timed out after 0.08s'
