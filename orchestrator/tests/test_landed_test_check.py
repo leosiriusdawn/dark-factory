@@ -53,6 +53,7 @@ from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.evals.landed_test_check import (
     LandedTask,
     LandedTestDeps,
+    ProductionTests,
     TaskOutcome,
     audit_records,
     audit_sampled,
@@ -166,8 +167,8 @@ def candidate_cell(rig: LandedRig) -> ShadowCell:
 
 
 async def _check(rig: LandedRig, cell: ShadowCell, deps: LandedTestDeps) -> ArmRecord:
-    landed = await landed_test_files(rig.root, rig.reference_sha)
-    return await check_arm(cell, landed, _config(rig.root), deps)
+    production = ProductionTests.of(await landed_test_files(rig.root, rig.reference_sha))
+    return await check_arm(cell, production, _config(rig.root), deps)
 
 
 def _by_id(record: ArmRecord) -> dict[str, TestRecord]:
@@ -434,6 +435,32 @@ class TestCheckTaskSanity:
         assert checked.arms == ()
         assert adapter.requests == []
         assert list(scratch.iterdir()) == []
+
+
+TS_TEST = 'pkg/tests/calc.test.ts'
+
+
+@pytest.mark.medium
+@pytest.mark.asyncio
+class TestCheckTaskWithoutPytestTests:
+    async def test_a_landed_change_with_only_unsupported_tests_builds_no_tree_and_records_them(self, tmp_path, scratch):
+        rig = build_landed_rig(tmp_path / RIG_DIR, production_tests={TS_TEST: "test('mul', () => {});\n"})
+        provisioned: list[Path] = []
+
+        async def provision(tree: Path, config: OrchestratorConfig) -> bool:
+            provisioned.append(tree)
+            return True
+
+        deps = _deps(scratch, ScriptedAdapter(), provision=provision)
+
+        checked = await check_task(_task(rig, control_cell(rig), candidate_cell(rig)), _config(rig.root), deps)
+
+        assert checked.outcome is TaskOutcome.CHECKED
+        assert [(arm.cell_id, arm.tests, arm.unsupported_files) for arm in checked.arms] == [
+            (CONTROL_CELL, (), (TS_TEST,)), (CANDIDATE_CELL, (), (TS_TEST,)),
+        ]
+        assert provisioned == []
+        assert not scratch.exists()
 
 
 def _seed_landed(project: SeededProject, cell_id: str, task_id: str, settled_hours: float, **overrides: Any) -> ShadowCell:

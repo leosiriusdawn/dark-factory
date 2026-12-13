@@ -93,8 +93,9 @@ class LandedTestDeps:
 
 @dataclass(frozen=True)
 class ProductionTests:
-    """Production's pytest files of one landed change: their text, their node ids, and those that would not parse."""
+    """Production's landed test files, with their pytest files' text, node ids, and those that would not parse."""
 
+    files: LandedTestFiles
     sources: Mapping[str, str]
     node_ids: tuple[tuple[str, str], ...]
     unparseable: tuple[str, ...]
@@ -104,10 +105,16 @@ class ProductionTests:
         sources = {path: landed.overlay[path].decode('utf-8') for path in landed.tests}
         parsed = {path: node_ids_in(path, source) for path, source in sources.items()}
         return cls(
+            files=landed,
             sources=sources,
             node_ids=tuple((node_id, path) for path, ids in parsed.items() for node_id in ids.ids),
             unparseable=tuple(path for path, ids in parsed.items() if ids.parse_error is not None),
         )
+
+    @property
+    def unsupported(self) -> tuple[str, ...]:
+        """The landed test files this check cannot run: other languages, and pytest files that would not parse."""
+        return (*self.files.unsupported, *self.unparseable)
 
 
 class SkipReason(StrEnum):
@@ -269,21 +276,26 @@ def _result_path(cell: ShadowCell) -> Path:
 
 
 async def check_task(task: LandedTask, config: OrchestratorConfig, deps: LandedTestDeps) -> TaskCheck:
-    """Each of *task*'s arms checked, with production's originals and each arm's adaptations run on the base (PRD step 7)."""
+    """Each of *task*'s arms checked, with production's originals and each arm's adaptations run on the base (PRD step 7).
+
+    A landed change with no pytest test to run builds no tree: each arm's
+    record holds only the landed test files this check cannot run.
+    """
     landed = await landed_test_files(config.project_root, task.reference_sha)
     if not landed.tests and not landed.unsupported:
         return TaskCheck(task.task_id, TaskOutcome.NO_LANDED_TESTS)
     production = ProductionTests.of(landed)
+    if not production.node_ids:
+        return TaskCheck(task.task_id, TaskOutcome.CHECKED, tuple(_arm_record(cell, production) for cell in task.cells))
     base_tree = await materialise_blinded_tree(config.project_root, task.base_sha, landed.overlay, deps.scratch_root)
     try:
-        return await _check_over_base(task, landed, production, base_tree, config, deps)
+        return await _check_over_base(task, production, base_tree, config, deps)
     finally:
         await release_blinded_tree(base_tree)
 
 
 async def _check_over_base(
-    task: LandedTask, landed: LandedTestFiles, production: ProductionTests, base_tree: Path,
-    config: OrchestratorConfig, deps: LandedTestDeps,
+    task: LandedTask, production: ProductionTests, base_tree: Path, config: OrchestratorConfig, deps: LandedTestDeps,
 ) -> TaskCheck:
     if not await deps.provision(base_tree, config):
         return TaskCheck(task.task_id, TaskOutcome.BASE_UNPROVISIONED)
@@ -292,7 +304,7 @@ async def _check_over_base(
     originals = await base.run([node_id for node_id, _ in production.node_ids])
     arms = []
     for cell in task.cells:
-        arm = await check_arm(cell, landed, config, deps)
+        arm = await check_arm(cell, production, config, deps)
         arms.append(await _sanity(arm, base, production.sources, originals))
     return TaskCheck(task.task_id, TaskOutcome.CHECKED, tuple(arms))
 
@@ -394,28 +406,27 @@ def _audit_marks(answer: Scored[AuditAnswer] | Unmeasured, items: Sequence[Audit
 
 
 async def check_arm(
-    cell: ShadowCell, landed: LandedTestFiles, config: OrchestratorConfig, deps: LandedTestDeps,
+    cell: ShadowCell, production: ProductionTests, config: OrchestratorConfig, deps: LandedTestDeps,
 ) -> ArmRecord:
     """*cell*'s record: production's tests run unmodified in its blinded tree, then adapted (PRD steps 2 to 4)."""
-    production = ProductionTests.of(landed)
-    tree = await materialise_blinded_tree(config.project_root, _tip_sha(cell), landed.overlay, deps.scratch_root)
+    overlay = production.files.overlay
+    tree = await materialise_blinded_tree(config.project_root, _tip_sha(cell), overlay, deps.scratch_root)
     try:
-        return await _check_tree(cell, landed, production, tree, config, deps)
+        return await _check_tree(cell, production, tree, config, deps)
     finally:
         await release_blinded_tree(tree)
 
 
 async def _check_tree(
-    cell: ShadowCell, landed: LandedTestFiles, production: ProductionTests, tree: Path,
-    config: OrchestratorConfig, deps: LandedTestDeps,
+    cell: ShadowCell, production: ProductionTests, tree: Path, config: OrchestratorConfig, deps: LandedTestDeps,
 ) -> ArmRecord:
     if not await deps.provision(tree, config):
-        return _arm_record(cell, landed, production, unmeasured=ArmUnmeasured.PROVISIONING_FAILED)
+        return _arm_record(cell, production, unmeasured=ArmUnmeasured.PROVISIONING_FAILED)
     modules = deps.resolve_modules(config, list(production.sources))
     arm = _ArmRun(_TreeRunner(tree, config, modules, deps.run_ids), deps.adapter, production.sources)
     await arm.run(production.node_ids)
     return _arm_record(
-        cell, landed, production,
+        cell, production,
         tests=arm.records(), adaptations=tuple(arm.adaptations), adapter_cost_usd=arm.adapter_cost_usd,
     )
 
@@ -434,7 +445,6 @@ def _reference_sha(cell: ShadowCell) -> str:
 
 def _arm_record(
     cell: ShadowCell,
-    landed: LandedTestFiles,
     production: ProductionTests,
     *,
     tests: tuple[TestRecord, ...] = (),
@@ -452,7 +462,7 @@ def _arm_record(
         tip_sha=_tip_sha(cell),
         tests=tests,
         adaptations=adaptations,
-        unsupported_files=(*landed.unsupported, *production.unparseable),
+        unsupported_files=production.unsupported,
         unmeasured=unmeasured,
         adapter_cost_usd=adapter_cost_usd,
     )

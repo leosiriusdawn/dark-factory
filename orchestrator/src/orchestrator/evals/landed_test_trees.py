@@ -98,18 +98,20 @@ def _added_or_modified(name_status_z: str) -> tuple[str, ...]:
     return tuple(path for status, path in zip(fields[::2], fields[1::2], strict=True) if status in _LANDED_STATUSES)
 
 
+def _in_test_directory(path: PurePosixPath) -> bool:
+    return any(part in _TEST_DIRECTORIES for part in path.parent.parts)
+
+
 def _is_test_support(path: str) -> bool:
     posix = PurePosixPath(path)
-    in_test_directory = any(part in _TEST_DIRECTORIES for part in posix.parent.parts)
-    return in_test_directory or posix.name == _CONFTEST or bool(_PYTEST_FILE.fullmatch(posix.name))
+    return _in_test_directory(posix) or posix.name == _CONFTEST or bool(_PYTEST_FILE.fullmatch(posix.name))
 
 
 def _is_other_language_test(path: str) -> bool:
     posix = PurePosixPath(path)
     if posix.suffix not in _OTHER_LANGUAGE_SUFFIXES:
         return False
-    in_test_directory = any(part in _TEST_DIRECTORIES for part in posix.parent.parts)
-    return in_test_directory or bool(_OTHER_LANGUAGE_TEST_STEM.fullmatch(posix.stem))
+    return _in_test_directory(posix) or bool(_OTHER_LANGUAGE_TEST_STEM.fullmatch(posix.stem))
 
 
 def node_ids_in(path: str, source: str) -> NodeIds:
