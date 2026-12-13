@@ -26,7 +26,7 @@ from _stage1_figures_fixtures import (
 )
 from _stage1_report_fixtures import PassSpec, observed_load, observed_test, path_access
 from df_access_classes import Row
-from df_observation_file import FunctionId, ModuleOwner, Record
+from df_observation_file import FunctionId, ModuleOwner, ObservationFile, Record
 
 from orchestrator.merge_test_schedule.git_reads import GitCli
 from orchestrator.verify_cache.keyed_pairs import (
@@ -42,7 +42,12 @@ from orchestrator.verify_cache.keyed_pairs import (
 )
 from orchestrator.verify_cache.landing_places import landings_path
 from orchestrator.verify_cache.merge_verified_trees import EventsUnreadable, MergeVerifies, NoEvents
-from orchestrator.verify_cache.observation_store import ObservationStore, StoredPass, TestRef
+from orchestrator.verify_cache.observation_store import (
+    ObservationStore,
+    PassRun,
+    StoredPass,
+    TestRef,
+)
 from orchestrator.verify_cache.source_model import RULE_VERSION
 from orchestrator.verify_cache.stage1 import keying_run
 from orchestrator.verify_cache.stage1.keying_run import (
@@ -311,7 +316,7 @@ class TestWhatAKeyedPassHolds:
 
         two.scene.progress(_limits())
 
-        assert two.scene.record(two.p1).next_pass_differs == {REF_T: ('executed',)}
+        assert two.scene.record(two.p1).next_pass_differs == {REF_T: ('executed', 'worker_loaded')}
         assert two.scene.record(two.p2).next_pass_differs is None
 
     def test_a_pass_with_a_second_run_stores_what_differs_from_it_at_one_unit_of_the_budget(
@@ -393,10 +398,10 @@ def test_one_module_is_resident_at_a_time(tmp_path: Path, monkeypatch: pytest.Mo
     live_when_read: list[int] = []
     real = keying_run.read_run
 
-    def watched(stored: StoredPass, run: object, module: str) -> object:
+    def watched(stored: StoredPass, run: PassRun, module: str) -> tuple[ObservationFile, ...] | str:
         gc.collect()
         live_when_read.append(sum(ref() is not None for ref in earlier))
-        files = real(stored, run, module)  # type: ignore[arg-type]
+        files = real(stored, run, module)
         if not isinstance(files, str):
             earlier.extend(weakref.ref(observed) for observed in files)
         return files

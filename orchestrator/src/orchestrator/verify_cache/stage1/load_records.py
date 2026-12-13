@@ -108,30 +108,46 @@ def differing_load_records(modules: Iterable[ModuleObservations]) -> LoadRecordS
     than once, how many of those differ, and how often each compared field differs. Fields are compared as
     multisets, so the order a load recorded them in is no difference. Loads without an object id and package
     loads are counted apart."""
-    groups: dict[tuple[str, str], list[LoadObservation]] = {}
-    without_object_id = 0
-    package_loads = 0
+    builder = LoadRecordsBuilder()
     for module in modules:
+        builder.add(module)
+    return builder.summary()
+
+
+class LoadRecordsBuilder:
+    """differing_load_records fed one module at a time, keeping each load's compared fields and not its module's files."""
+
+    def __init__(self) -> None:
+        self._groups: dict[tuple[str, str], list[tuple[frozenset[tuple[object, int]], ...]]] = {}
+        self._without_object_id = 0
+        self._package_loads = 0
+
+    def add(self, module: ModuleObservations) -> None:
         for observed in module.files:
             for load in observed.loads:
                 if isinstance(load.owner, PackageOwner):
-                    package_loads += 1
+                    self._package_loads += 1
                 elif load.owner.object_id is None:
-                    without_object_id += 1
+                    self._without_object_id += 1
                 else:
-                    groups.setdefault((load.owner.path, load.owner.object_id), []).append(load)
-    compared = 0
-    differing = 0
-    by_field: Counter[str] = Counter()
-    for loads in groups.values():
-        if len(loads) < 2:
-            continue
-        compared += 1
-        fields = [name for name in COMPARED_FIELDS if len({_comparable(load, name) for load in loads}) > 1]
-        if fields:
-            differing += 1
-            by_field.update(fields)
-    return LoadRecordSummary(compared, differing, dict(sorted(by_field.items())), without_object_id, package_loads)
+                    compared = tuple(_comparable(load, name) for name in COMPARED_FIELDS)
+                    self._groups.setdefault((load.owner.path, load.owner.object_id), []).append(compared)
+
+    def summary(self) -> LoadRecordSummary:
+        compared = 0
+        differing = 0
+        by_field: Counter[str] = Counter()
+        for loads in self._groups.values():
+            if len(loads) < 2:
+                continue
+            compared += 1
+            fields = [name for index, name in enumerate(COMPARED_FIELDS) if len({load[index] for load in loads}) > 1]
+            if fields:
+                differing += 1
+                by_field.update(fields)
+        return LoadRecordSummary(
+            compared, differing, dict(sorted(by_field.items())), self._without_object_id, self._package_loads,
+        )
 
 
 def _comparable(load: LoadObservation, name: str) -> frozenset[tuple[object, int]]:

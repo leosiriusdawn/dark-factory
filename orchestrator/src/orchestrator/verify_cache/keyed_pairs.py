@@ -139,14 +139,20 @@ class UnreadableTree:
 
 @dataclass(frozen=True)
 class GraphSource:
-    """How a tree's definition graph is built: git's reads, the part cache shared by every tree of a run, the time."""
+    """How a tree's definition graph is built: git's reads, the part cache shared by every tree of a run, the time.
+
+    The latest graph built is kept, so a tree asked for twice in a row is built once; no older graph is kept."""
 
     reader: TreeReader
     parts: PartCache
     now: datetime
+    _latest: dict[str, DefinitionGraph] = field(default_factory=dict, init=False, compare=False, repr=False)
 
     def graph(self, commit: str) -> DefinitionGraph:
-        return build_graph(commit, self.reader, self.parts, now=self.now)
+        if commit not in self._latest:
+            self._latest.clear()
+            self._latest[commit] = build_graph(commit, self.reader, self.parts, now=self.now)
+        return self._latest[commit]
 
 
 def key_tree(
