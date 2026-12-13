@@ -5,6 +5,7 @@ import dataclasses
 import json
 import os
 import sqlite3
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -22,7 +23,7 @@ from _gate_fixtures import (
     gated_remote_runner,
     gated_run,
 )
-from _git_fixtures import seed_repo
+from _git_fixtures import RepoSeed, seed_repo
 from _orch_helpers import pydantic_spec, wait_responsive
 from _poll_responsive import poll_responsive
 from _verify_cache_fixtures import (
@@ -59,6 +60,7 @@ from orchestrator.verify_runner import (
     VerifyCommand,
     VerifyRunner,
     VerifyRunnerPool,
+    build_merge_verify_spec,
     poll_until_clean,
     result_from_dict,
     result_from_json,
@@ -1357,6 +1359,29 @@ class TestLocalRunnerBundle:
             event_store=None,
             verify_cache=None,
         )
+
+    async def test_a_full_gate_scope_reaches_run_scoped_as_no_files_never_none(self):
+        """run_scoped reads None as 'derive the files from this host's main'.
+
+        A merge leg runs the scope its dispatcher decided, so the full gate
+        (task_files None) reaches run_scoped as no files at all (task 7466).
+        """
+        run_scoped = AsyncMock(return_value=_make_pass_result())
+        config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
+        config.merge_verify_workspace = False
+        runner = LocalRunner(
+            merge_wt=MagicMock(),
+            config=config,
+            module_configs=[MagicMock()],  # type: ignore[list-item]
+            task_files=None,
+            run_scoped=run_scoped,
+            run_unscoped=AsyncMock(return_value=MagicMock(broken=False)),
+        )
+
+        await runner.run_merge_verify('abc123', _make_spec())
+
+        assert run_scoped.await_args is not None
+        assert run_scoped.await_args.kwargs['task_files'] == ()
 
 
 @pytest.mark.asyncio
@@ -2848,6 +2873,34 @@ class TestModuleConfigFromCommand:
 # ---------------------------------------------------------------------------
 
 
+def _git_out(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ['git', *args], cwd=repo, check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def _repo_whose_main_lacks_the_verified_commit(dest: Path) -> Path:
+    """A repo of modules src/a and src/b, checked out one src/a commit ahead of main."""
+    repo = seed_repo(dest, RepoSeed(
+        files=(('src/a/x.py', 'x = 0\n'), ('src/b/y.py', 'y = 0\n')), message='initial',
+    ))
+    _git_out(repo, 'checkout', '-b', 'verified')
+    (repo / 'src' / 'a' / 'x.py').write_text('x = 1\n')
+    _git_out(repo, 'commit', '-am', 'edit src/a')
+    return repo
+
+
+def _recording_run_cmd() -> tuple[Any, list[str]]:
+    """A stand-in for verify's command runner: records each command, always succeeds."""
+    commands: list[str] = []
+
+    async def _spy(cmd, cwd, timeout, env=None, log_path=None, **kwargs):
+        commands.append(cmd)
+        return 0, '', False
+
+    return _spy, commands
+
+
 @pytest.mark.asyncio
 class TestRunMergeVerifyOnWorktree:
     """run_merge_verify_on_worktree reconstructs module_configs and delegates to LocalRunner."""
@@ -2952,6 +3005,43 @@ class TestRunMergeVerifyOnWorktree:
         assert call_kwargs['is_merge_verify'] is True
         assert call_kwargs['force_workspace'] is False
         assert call_kwargs['role'] == 'merge'
+
+    async def test_a_full_gate_spec_runs_every_module_on_a_host_whose_main_lacks_the_commit(
+        self, tmp_path,
+    ):
+        """A full-gate spec (task_files None) runs every module on the remote leg.
+
+        The host's main lacks the verified commit, so a diff against it would
+        touch src/a only; the leg must not narrow the dispatcher's full gate to
+        that diff (task 7466, the 2026-11-08 'fallback-scoped' drift legs).
+        """
+        from orchestrator.verify_runner import run_merge_verify_on_worktree
+
+        repo = _repo_whose_main_lacks_the_verified_commit(tmp_path / 'merge-wt')
+        modules = [
+            ModuleConfig(prefix='src/a', test_command='echo __a_gate__'),
+            ModuleConfig(prefix='src/b', test_command='echo __b_gate__'),
+        ]
+        pins: dict[str, Any] = dict(
+            merge_verify_workspace=False, merge_verify_breadth='scoped',
+            verify_cold_preprovision_command='',
+        )
+        dispatcher = OrchestratorConfig(**pins)
+        host = OrchestratorConfig(project_root=repo, **pins)
+        spec = spec_from_json(spec_to_json(build_merge_verify_spec(dispatcher, modules, None)))
+        spy, commands = _recording_run_cmd()
+
+        with patch('orchestrator.verify._run_cmd', side_effect=spy):
+            await run_merge_verify_on_worktree(
+                repo, host, spec,
+                merge_sha=_git_out(repo, 'rev-parse', 'HEAD'),
+                run_scoped=run_scoped_verification,
+                run_unscoped=AsyncMock(return_value=PostMergePyrightResult()),
+            )
+
+        ran = '\n'.join(commands)
+        assert '__a_gate__' in ran
+        assert '__b_gate__' in ran, f'the full gate skipped src/b; ran: {commands}'
 
     async def test_spec_profile_overrides_host_config(self):
         """Fix (a): the SPEC's merge-gate profile wins over the (remote) host

@@ -417,6 +417,31 @@ class TestRunPostMergeVerifyPoolWiring:
 
         assert verifier.scoped_calls[0]['task_files'] == ('src/x.py',)
 
+    async def test_an_empty_dispatcher_derivation_runs_the_full_gate(self, tmp_path):
+        """A derivation that finds no diff is the full gate, never a leg's own derivation.
+
+        HEAD is main, so the dispatcher derives nothing; the verify is handed
+        no files, which run_scoped runs as the full gate rather than deriving
+        a scope against its own host's main (task 7466).
+        """
+        from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
+
+        config = probe_free_orch_config(verify_runners=[_make_runner_cfg('laptop')])
+        req = merge_request_for_verify(config, task_files=None, worktree=tmp_path)
+        git_ops = git_ops_mock_for_verify()
+        merge_wt = seed_repo(tmp_path / 'merge-wt', _MERGE_WT_SEED)
+        verifier = _RecordingVerifier()
+
+        await run_post_merge_verify(
+            git_ops, req, merge_wt,
+            timeouts={}, enospc_retries={},
+            max_timeouts=2, max_enospc=1,
+            merge_sha='abc123',
+            verifier=verifier,
+        )
+
+        assert verifier.scoped_calls[0]['task_files'] == ()
+
 
 # ---------------------------------------------------------------------------
 # Task 2307 step-5 RED: run_post_merge_verify recognizes alpha's flock-
