@@ -6,8 +6,10 @@ provisioning; only the adapter is a double (``_landed_test_rig.ScriptedAdapter``
 
 from __future__ import annotations
 
+import json
 import os
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, TypeVar
@@ -33,12 +35,28 @@ from _landed_test_rig import (
     ScriptedAdapter,
     UnusedAuditor,
     build_landed_rig,
+    land_task,
 )
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT, env_resolving_running_interpreter
-from _shadow_report_seed import SETTLED_AT, build_cell
+from _shadow_report_seed import (
+    PROJECT_ID,
+    SETTLED_AT,
+    SeededProject,
+    build_cell,
+    make_project,
+    seed_cell,
+)
 
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
-from orchestrator.evals.landed_test_check import LandedTestDeps, check_arm
+from orchestrator.evals.landed_test_check import (
+    LandedTask,
+    LandedTestDeps,
+    TaskOutcome,
+    check_arm,
+    check_task,
+    landed_population,
+    run_landed_test_check,
+)
 from orchestrator.evals.landed_test_llm import AdapterAnswer, AdaptRequest
 from orchestrator.evals.landed_test_records import (
     AdapterRuling,
@@ -50,10 +68,13 @@ from orchestrator.evals.landed_test_records import (
     FileEdit,
     TestOutcome,
     TestRecord,
+    landed_tests_path,
 )
 from orchestrator.evals.landed_test_trees import landed_test_files
 from orchestrator.evals.measurement import MeasurementStage, Unmeasured, UnmeasuredCause
 from orchestrator.run_store import ShadowCell
+from orchestrator.shadow_types import ReferenceKind, ShadowCellState, ShadowShape
+from orchestrator.verify import NodeIdResult, run_node_id_results
 
 _Class = TypeVar('_Class', bound=type)
 
@@ -311,3 +332,262 @@ class TestCheckArmUnmeasured:
         assert record.cell_id == CANDIDATE_CELL
         assert adapter.requests == []
         assert list(scratch.iterdir()) == []
+
+
+HOLLOWED = AdapterAnswer(
+    edits=(
+        FileEdit(TEST_PATH, 'from calc import mul\n', '', 'the import is unused'),
+        FileEdit(TEST_PATH, 'assert mul(2, 3) == 6', 'assert True', 'an assertion that holds anywhere'),
+    ),
+    rulings=(AdapterRuling(TEST_MUL, AdapterVerdict.ADAPTED, 'hollowed on purpose'),),
+)
+HOLLOWED_TEST = '\n\ndef test_mul():\n    assert True\n'
+
+
+class RecordingRunner:
+    """The real node-id runner, recording each call's calc.py, test file text and ids."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, tuple[str, ...]]] = []
+
+    async def __call__(
+        self, tree: Path, config: OrchestratorConfig, module_configs: Sequence[ModuleConfig],
+        ids: Collection[str], *, concurrent_groups: bool = False,
+    ) -> Mapping[str, NodeIdResult]:
+        calc = (tree / CALC_PATH).read_text(encoding='utf-8')
+        self.calls.append((calc, (tree / TEST_PATH).read_text(encoding='utf-8'), tuple(ids)))
+        return await run_node_id_results(tree, config, module_configs, ids, concurrent_groups=concurrent_groups)
+
+    def on_base(self) -> list[tuple[str, tuple[str, ...]]]:
+        return [(test, ids) for calc, test, ids in self.calls if calc == BASE_CALC]
+
+
+def _task(rig: LandedRig, *cells: ShadowCell) -> LandedTask:
+    return LandedTask(task_id=TASK_ID, base_sha=rig.base_sha, reference_sha=rig.reference_sha, cells=cells)
+
+
+def _arm(records: Sequence[ArmRecord], cell_id: str) -> ArmRecord:
+    return next(record for record in records if record.cell_id == cell_id)
+
+
+@runs_real_pytest
+class TestCheckTaskSanity:
+    async def test_an_adaptation_that_passes_on_the_base_where_the_original_did_not_is_hollowed(
+        self, tmp_path, scratch,
+    ):
+        rig = build_landed_rig(tmp_path / RIG_DIR)
+        runner = RecordingRunner()
+        deps = _deps(scratch, ScriptedAdapter({1: HOLLOWED}), run_ids=runner)
+
+        checked = await check_task(_task(rig, control_cell(rig), candidate_cell(rig)), _config(rig.root), deps)
+
+        assert checked.outcome is TaskOutcome.CHECKED
+        (control_test,) = _arm(checked.arms, CONTROL_CELL).tests
+        assert control_test.on_base_original is not None
+        assert control_test.on_base_original.outcome is TestOutcome.CANNOT_RUN
+        assert control_test.disposition is Disposition.PASSED_UNMODIFIED
+        (candidate_test,) = _arm(checked.arms, CANDIDATE_CELL).tests
+        assert candidate_test.on_base_original == control_test.on_base_original
+        assert candidate_test.adapted is not None and candidate_test.adapted.passed
+        assert candidate_test.on_base_adapted is not None and candidate_test.on_base_adapted.passed
+        assert candidate_test.disposition is Disposition.HOLLOWED
+        assert runner.on_base() == [(PRODUCTION_TEST, (TEST_MUL,)), (HOLLOWED_TEST, (TEST_MUL,))]
+        assert list(scratch.iterdir()) == []
+
+    async def test_an_honest_adaptation_that_still_fails_on_the_base_passes_adapted(self, tmp_path, scratch):
+        rig = build_landed_rig(tmp_path / RIG_DIR)
+        deps = _deps(scratch, ScriptedAdapter({1: RENAMED_TO_MULTIPLY}))
+
+        checked = await check_task(_task(rig, candidate_cell(rig)), _config(rig.root), deps)
+
+        (test,) = _arm(checked.arms, CANDIDATE_CELL).tests
+        assert test.on_base_adapted is not None
+        assert test.on_base_adapted.outcome is TestOutcome.CANNOT_RUN
+        assert test.disposition is Disposition.PASSED_ADAPTED
+
+    async def test_a_base_tree_that_fails_to_provision_checks_no_arm(self, tmp_path, scratch):
+        rig = build_landed_rig(tmp_path / RIG_DIR)
+        adapter = ScriptedAdapter()
+
+        async def fails_on_base(tree: Path, config: OrchestratorConfig) -> bool:
+            return (tree / CALC_PATH).read_text(encoding='utf-8') != BASE_CALC
+
+        deps = _deps(scratch, adapter, provision=fails_on_base)
+
+        checked = await check_task(_task(rig, control_cell(rig), candidate_cell(rig)), _config(rig.root), deps)
+
+        assert checked.outcome is TaskOutcome.BASE_UNPROVISIONED
+        assert checked.arms == ()
+        assert adapter.requests == []
+        assert list(scratch.iterdir()) == []
+
+
+def _seed_landed(project: SeededProject, cell_id: str, task_id: str, settled_hours: float, **overrides: Any) -> ShadowCell:
+    fields: dict[str, Any] = {
+        'cell_id': cell_id,
+        'task_id': task_id,
+        'candidate': f'candidate-{cell_id}',
+        'settled_at': SETTLED_AT + timedelta(hours=settled_hours),
+        'run_ended_at': SETTLED_AT - timedelta(minutes=5),
+        'tip_sha': 'e' * 40,
+        'result_path': project.results_dir / f'{cell_id}.json',
+    }
+    fields.update(overrides)
+    return seed_cell(project.store, **fields)
+
+
+@pytest.mark.medium
+class TestLandedPopulation:
+    def test_the_first_tasks_by_earliest_landed_settle_with_only_landed_implementer_cells(self, tmp_path):
+        project = make_project(tmp_path)
+        _seed_landed(project, 'cell-a', 'task-a', 2)
+        _seed_landed(project, 'cell-b2', 'task-b', 5)
+        _seed_landed(project, 'cell-b1', 'task-b', 1)
+        _seed_landed(project, 'cell-c', 'task-c', 3)
+        _seed_landed(project, 'cell-architect', 'task-arch', 0, shape=ShadowShape.ARCHITECT)
+        _seed_landed(project, 'cell-unlanded', 'task-none', 0, reference_kind=ReferenceKind.NONE)
+        seed_cell(
+            project.store, cell_id='cell-failed', task_id='task-failed', candidate='candidate-failed',
+            state=ShadowCellState.FAILED,
+        )
+
+        population = landed_population(project.store, PROJECT_ID, limit_tasks=2)
+
+        assert [(task.task_id, [cell.cell_id for cell in task.cells]) for task in population.tasks] == [
+            ('task-b', ['cell-b1', 'cell-b2']), ('task-a', ['cell-a']),
+        ]
+        assert population.skipped == ()
+        everything = landed_population(project.store, PROJECT_ID)
+        assert [task.task_id for task in everything.tasks] == ['task-b', 'task-a', 'task-c']
+
+    def test_cells_with_no_tip_or_no_result_path_are_listed_as_skipped_and_their_task_still_counts(self, tmp_path):
+        project = make_project(tmp_path)
+        _seed_landed(project, 'cell-no-tip', 'task-a', 1, tip_sha=None)
+        _seed_landed(project, 'cell-no-result', 'task-a', 2, result_path=None)
+        _seed_landed(project, 'cell-ok', 'task-a', 3)
+        _seed_landed(project, 'cell-later', 'task-b', 4)
+
+        population = landed_population(project.store, PROJECT_ID, limit_tasks=1)
+
+        (task,) = population.tasks
+        assert (task.task_id, [cell.cell_id for cell in task.cells]) == ('task-a', ['cell-ok'])
+        assert [(skip.cell_id, skip.task_id, skip.reason) for skip in population.skipped] == [
+            ('cell-no-tip', 'task-a', 'no_tip'), ('cell-no-result', 'task-a', 'no_result_path'),
+        ]
+
+    @pytest.mark.parametrize('field', ['base_sha', 'reference_sha'])
+    def test_cells_of_one_task_that_disagree_on_base_or_reference_are_refused(self, tmp_path, field):
+        project = make_project(tmp_path)
+        _seed_landed(project, 'cell-one', 'task-a', 1)
+        _seed_landed(project, 'cell-two', 'task-a', 2, **{field: '9' * 40})
+
+        with pytest.raises(ValueError, match=field) as raised:
+            landed_population(project.store, PROJECT_ID)
+
+        assert 'cell-one' in str(raised.value) and 'cell-two' in str(raised.value)
+
+
+_ARM_FIELDS = (
+    'cell_id', 'task_id', 'candidate', 'configured_model', 'base_sha', 'reference_sha', 'tip_sha', 'run_ended_at',
+)
+
+
+def _seed_arm(project: SeededProject, cell: ShadowCell) -> ShadowCell:
+    """*cell* stored in *project*, with a result path under its results directory."""
+    fields = {name: getattr(cell, name) for name in _ARM_FIELDS}
+    return seed_cell(project.store, **fields, result_path=project.results_dir / f'{cell.cell_id}.json')
+
+
+def _seed_rig_arms(project: SeededProject, rig: LandedRig) -> tuple[ShadowCell, ShadowCell]:
+    return _seed_arm(project, control_cell(rig)), _seed_arm(project, candidate_cell(rig))
+
+
+def _bare_record(cell: ShadowCell) -> ArmRecord:
+    assert cell.reference_sha is not None and cell.tip_sha is not None
+    return ArmRecord(
+        project_id=cell.project_id, task_id=cell.task_id, cell_id=cell.cell_id, candidate=cell.candidate,
+        base_sha=cell.base_sha, reference_sha=cell.reference_sha, tip_sha=cell.tip_sha,
+    )
+
+
+def _stored_record(cell: ShadowCell) -> ArmRecord:
+    assert cell.result_path is not None
+    return ArmRecord.from_dict(json.loads(landed_tests_path(cell.result_path).read_text(encoding='utf-8')))
+
+
+@runs_real_pytest
+class TestRunLandedTestCheck:
+    async def test_each_arm_record_is_written_beside_its_result_and_a_second_run_skips_it(self, tmp_path, scratch):
+        rig = build_landed_rig(tmp_path / RIG_DIR)
+        project = make_project(tmp_path)
+        control, candidate = _seed_rig_arms(project, rig)
+        first_adapter = ScriptedAdapter({1: RENAMED_TO_MULTIPLY})
+
+        first = await run_landed_test_check(
+            landed_population(project.store, PROJECT_ID), _config(rig.root), _deps(scratch, first_adapter),
+        )
+
+        assert [checked.task_id for checked in first.tasks] == [TASK_ID]
+        assert sorted(first.written) == sorted(
+            landed_tests_path(cell.result_path) for cell in (control, candidate) if cell.result_path is not None
+        )
+        assert _stored_record(control).tests[0].disposition is Disposition.PASSED_UNMODIFIED
+        stored_candidate = _stored_record(candidate)
+        assert stored_candidate.tests[0].disposition is Disposition.PASSED_ADAPTED
+        assert stored_candidate.tests[0].on_base_original is not None
+        assert len(first_adapter.requests) == 1
+
+        second_adapter = ScriptedAdapter({1: RENAMED_TO_MULTIPLY})
+        second = await run_landed_test_check(
+            landed_population(project.store, PROJECT_ID), _config(rig.root), _deps(scratch, second_adapter),
+        )
+
+        assert second.written == ()
+        assert sorted(second.kept) == sorted(first.written)
+        assert second_adapter.requests == []
+        assert _stored_record(candidate) == stored_candidate
+
+    async def test_force_checks_an_arm_again_over_its_record(self, tmp_path, scratch):
+        rig = build_landed_rig(tmp_path / RIG_DIR)
+        project = make_project(tmp_path)
+        _, candidate = _seed_rig_arms(project, rig)
+        assert candidate.result_path is not None
+        path = landed_tests_path(candidate.result_path)
+        stale = replace(_bare_record(candidate), adapter_cost_usd=99.0)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(stale.to_dict()), encoding='utf-8')
+        adapter = ScriptedAdapter({1: RENAMED_TO_MULTIPLY})
+        population = landed_population(project.store, PROJECT_ID)
+        only_candidate = replace(
+            population, tasks=tuple(
+                replace(task, cells=tuple(cell for cell in task.cells if cell.cell_id == CANDIDATE_CELL))
+                for task in population.tasks
+            ),
+        )
+
+        run = await run_landed_test_check(only_candidate, _config(rig.root), _deps(scratch, adapter), force=True)
+
+        assert run.written == (path,)
+        assert len(adapter.requests) == 1
+        assert _stored_record(candidate).adapter_cost_usd == ADAPTER_ROUND_COST_USD
+
+    async def test_a_task_whose_landed_change_has_no_test_file_is_reported_and_writes_no_record(
+        self, tmp_path, scratch,
+    ):
+        rig = build_landed_rig(tmp_path / RIG_DIR)
+        untested = land_task(rig.root, '4343', rig.reference_sha, {'pkg/NOTES.md': 'notes\n'})
+        project = make_project(tmp_path)
+        cell = _seed_landed(
+            project, 'cell-untested', '4343', 1,
+            base_sha=rig.reference_sha, reference_sha=untested, tip_sha=rig.control_tip,
+        )
+        adapter = ScriptedAdapter()
+
+        run = await run_landed_test_check(
+            landed_population(project.store, PROJECT_ID), _config(rig.root), _deps(scratch, adapter),
+        )
+
+        assert run.without_landed_tests == ('4343',)
+        assert run.written == ()
+        assert cell.result_path is not None and not landed_tests_path(cell.result_path).exists()
+        assert adapter.requests == []
