@@ -209,8 +209,10 @@ async def test_terminate_through_a_held_pidfd_kills_a_term_ignoring_survivor_of_
                 assert proc.returncode == 0
                 assert pid_running(helper), 'the helper died on its own; nothing left to prove'
 
-                await terminate_process_group(proc, pgid, grace_secs=0.5, leader_pidfd=fd)
+                with _member_pidfd(helper) as helper_fd:
+                    await terminate_process_group(proc, pgid, grace_secs=0.5, leader_pidfd=fd)
 
+                    await _exited(helper_fd)
             assert not pid_running(helper), (
                 f'helper pid {helper} ignored TERM and outlived terminate_process_group '
                 'although the pidfd of its reaped leader was held'
@@ -231,8 +233,10 @@ async def test_terminate_through_a_held_pidfd_ends_a_survivor_of_a_reaped_leader
                 helper = int(out)
                 assert pid_running(helper), 'the helper died on its own; nothing left to prove'
 
-                await terminate_process_group(proc, pgid, grace_secs=0.5, leader_pidfd=fd)
+                with _member_pidfd(helper) as helper_fd:
+                    await terminate_process_group(proc, pgid, grace_secs=0.5, leader_pidfd=fd)
 
+                    await _exited(helper_fd)
             assert not pid_running(helper)
     finally:
         _kill_if_running(helper)
@@ -316,10 +320,17 @@ async def test_sigterm_without_a_pidfd_terminates_the_leader_alone() -> None:
 
 
 async def test_sigterm_with_a_refused_pgid_terminates_the_leader_alone() -> None:
-    async with _session_leader('read _') as proc:
-        with open_leader_pidfd(proc) as fd:
-            assert fd is not None
+    member = None
+    try:
+        async with _session_leader('sleep 600 >/dev/null 2>&1 & echo $!; read _') as proc:
+            assert proc.stdout is not None
+            with open_leader_pidfd(proc) as fd:
+                assert fd is not None
+                member = int(await proc.stdout.readline())
 
-            sigterm_process_group(proc, os.getpgrp(), leader_pidfd=fd)
+                sigterm_process_group(proc, os.getpgrp(), leader_pidfd=fd)
 
-        assert await proc.wait() == -signal.SIGTERM
+            assert await proc.wait() == -signal.SIGTERM
+            assert pid_running(member), 'the refused pgid still let the TERM reach the group'
+    finally:
+        _kill_if_running(member)

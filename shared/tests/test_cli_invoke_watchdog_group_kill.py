@@ -31,9 +31,11 @@ from shared.testing_own_time import OwnTimeExceeded, WallLimitExceeded, run_on_o
 
 pytestmark = [pytest.mark.skipif(sys.platform != 'linux', reason='pidfds are Linux-only'), pytest.mark.medium]
 
-#: Long enough for ``sh`` to have written the pid file and the transcript
-#: before the watchdog's first read, which happens at this grace.
+#: Only needs to be small: the startup kill fires on an explicit 0-turn read,
+#: so it cannot come before the transcript, which the member creates.
 _STARTUP_GRACE_SECS = 1.0
+#: Each would wrap the session in a ``systemd-run --user --scope``, a host-class spawn.
+_CPU_GOVERN_ENV = ('DF_AGENT_CPU_GOVERN', 'DF_AGENT_CPU_NICE')
 #: A backstop only: every case is killed by the startup grace.
 _CEILING_SECS = 600.0
 _BWRAP = '/usr/bin/bwrap'
@@ -99,7 +101,7 @@ async def _run(session: _Session, script: str, *, wrap_argv: ArgvWrapper | None 
     return await run_cli_subprocess(
         ['sh', '-c', script],
         session.tmp,
-        dict(os.environ),
+        {k: v for k, v in os.environ.items() if k not in _CPU_GOVERN_ENV},
         backend='claude',
         model='watchdog-group-kill-test',
         timeout_seconds=_CEILING_SECS,
@@ -153,6 +155,7 @@ async def test_a_term_ignoring_member_without_the_session_pipes_is_killed_after_
 
     member = session.member()
     assert result.timed_out
+    assert result.stderr.startswith('Process terminated after'), 'the pipes did not close inside the grace'
     assert not pid_running(member), f'member {member} survived a kill whose flush branch returned'
 
 
