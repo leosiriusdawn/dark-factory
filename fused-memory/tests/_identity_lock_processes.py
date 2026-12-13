@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
+from _fm_helpers import load_script_module
 from _graph_access_fake import FakeGraphAccess
 from _identity_hold_children import read_line, reap, spawn_python
 from _width_guards import empty_registry_guard
@@ -206,8 +207,21 @@ async def _move(ns: str, group: str, events_path: str, label: str, bound: str) -
 
 RawSite = Callable[[GraphitiBackend, str], Coroutine[Any, Any, object]]
 
+_SCRIPTS_DIR = _TESTS_DIR.parent / 'scripts'
+
+
+def _script(name: str) -> Any:
+    return load_script_module(_SCRIPTS_DIR / f'{name}.py', mod_name=name)
+
+
 _RAW_SITES: dict[str, RawSite] = {
     'rekey': lambda backend, group: cross_graph_move.rekey_node_in_place(backend, 'n1', group, group),
+    'junk_key': lambda backend, group: _script('consolidate_namespace_families').delete_junk_key(
+        backend, group, 0,
+    ),
+    'purge': lambda backend, group: _script('purge_knowlive_namespace').purge_graphiti_namespace(
+        backend, group,
+    ),
 }
 
 

@@ -34,6 +34,8 @@ Spawn = Callable[..., subprocess.Popen[str]]
 
 SITES = [
     pytest.param('rekey', ['M query'] * 3, id='rekey'),
+    pytest.param('junk_key', ['M delete'], id='junk_key'),
+    pytest.param('purge', ['M query'], id='purge'),
 ]
 
 
