@@ -33,6 +33,7 @@ from fused_memory.backends.graphiti_client import GraphitiBackend
 from fused_memory.backends.identity_lock import IdentityLockBusy
 from fused_memory.maintenance.cross_graph_move import (
     CreateResult,
+    SourceRelationshipsAppeared,
     SubgraphEdgeResult,
 )
 from fused_memory.services.memory_service import MemoryService
@@ -1583,6 +1584,79 @@ class TestRunApplyPhaseBarrier:
 # Tests: run() apply preserves a co-moving pair's shared edge
 # (task 2415, step-13/14)
 # ===========================================================================
+
+class TestRunApplyPhaseCRecheck:
+    """Phase C hands delete_source_node what Phase B saw on each source copy,
+    and a refusal blocks that node only."""
+
+    def _scenario(self, make_graphiti, tmp_path, monkeypatch, *, delete_mock, recreate_result):
+        nodes = [
+            _classified_node(
+                'u-move', source_graph='reify', target_graph='dark_factory', disposition=_mod.MOVE,
+            ),
+            _classified_node(
+                'u-merge', source_graph='reify', target_graph='know_live', disposition=_mod.MERGE,
+            ),
+        ]
+        manifest_path = tmp_path / 'manifest.json'
+        manifest_path.write_text(json.dumps(_mod.build_manifest(nodes, {'reify': 2}, dry_run=True)))
+        monkeypatch.setattr(_mod, 'create_moved_node', AsyncMock(return_value=CreateResult(
+            uuid='u-move', source_graph='reify', target_graph='dark_factory',
+        )))
+        monkeypatch.setattr(
+            _mod, 'recreate_subgraph_relationships', AsyncMock(return_value=recreate_result),
+        )
+        monkeypatch.setattr(_mod, 'delete_source_node', delete_mock)
+        graphiti = make_graphiti({
+            name: _make_graph_mock(ro_pages=[[]]) for name in ('reify', 'dark_factory', 'know_live')
+        })
+        return _args(apply=True, manifest=str(manifest_path)), graphiti
+
+    @pytest.mark.asyncio
+    async def test_each_delete_carries_its_specs_phase_b_snapshot(
+        self, make_graphiti, tmp_path, monkeypatch,
+    ):
+        delete_mock = AsyncMock(return_value=None)
+        snapshots = {'u-move': frozenset({'e1'}), 'u-merge': frozenset({'e2', 'm2'})}
+        args, graphiti = self._scenario(
+            make_graphiti, tmp_path, monkeypatch, delete_mock=delete_mock,
+            recreate_result=SubgraphEdgeResult(relationships_seen=snapshots),
+        )
+
+        await _mod.run(args, graphiti)
+
+        assert {c.args: c.kwargs for c in delete_mock.call_args_list} == {
+            (graphiti, 'u-move', 'reify'): {'relationships_seen': frozenset({'e1'})},
+            (graphiti, 'u-merge', 'reify'): {'relationships_seen': frozenset({'e2', 'm2'})},
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_refused_delete_blocks_that_node_naming_the_refusal(
+        self, make_graphiti, tmp_path, monkeypatch,
+    ):
+        refusal = SourceRelationshipsAppeared(
+            uuid='u-move', source_graph='reify', appeared=['e-new'],
+        )
+
+        async def _delete(_graphiti, uuid, _source_graph, *, relationships_seen):
+            if uuid == 'u-move':
+                raise refusal
+
+        args, graphiti = self._scenario(
+            make_graphiti, tmp_path, monkeypatch, delete_mock=AsyncMock(side_effect=_delete),
+            recreate_result=SubgraphEdgeResult(),
+        )
+
+        report = await _mod.run(args, graphiti)
+
+        by_uuid = {row['uuid']: row for row in report['apply_results']}
+        assert by_uuid['u-move'] == {
+            'uuid': 'u-move', 'disposition': _mod.MOVE, 'applied': False, 'blocked': True,
+            'error': str(refusal),
+        }
+        assert by_uuid['u-merge']['applied'] is True
+        assert report['exit_code'] == 1
+
 
 class TestRunApplyCoMovingPreserved:
     """Proves the three-phase barrier-ordered apply preserves a co-moving

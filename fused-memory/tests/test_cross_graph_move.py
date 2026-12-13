@@ -37,6 +37,7 @@ from fused_memory.maintenance.cross_graph_move import (
     ForeignDuplicateSuspectedError,
     MergeResult,
     MoveResult,
+    SourceRelationshipsAppeared,
     SubgraphEdgeResult,
     classify_unique_wrong_edges,
     create_moved_episode,
@@ -1694,7 +1695,9 @@ class TestDeleteSourceNode:
         source_mock = make_graph_mock()
         backend = _backend_over(make_backend, mock_config, {SOURCE_GRAPH_FIXTURE: source_mock})
 
-        await delete_source_node(backend, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE)
+        await delete_source_node(
+            backend, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, relationships_seen=frozenset(),
+        )
 
         assert source_mock.query.await_count == 1
         cypher = extract_cypher(source_mock.query.call_args)
@@ -1717,11 +1720,161 @@ class TestDeleteSourceNode:
         backend = _backend_over(make_backend, mock_config, {SOURCE_GRAPH_FIXTURE: source_mock})
 
         # Must not raise.
-        await delete_source_node(backend, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE)
+        await delete_source_node(
+            backend, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, relationships_seen=frozenset(),
+        )
 
         assert source_mock.query.await_count == 1
         cypher = extract_cypher(source_mock.query.call_args)
         assert 'DETACH DELETE' in cypher
+
+
+# ---------------------------------------------------------------------------
+# Phase C re-check (PRD boundary row 14): a relationship that appeared on the
+# source copy after Phase B recorded its relationships refuses the delete.
+# ---------------------------------------------------------------------------
+
+class _OneNodeSourceGraph:
+    """A raw source graph holding one Entity and its incident relationships (uuid -> type).
+
+    It answers Phase B's incident RELATES_TO and MENTIONS reads, and the
+    incident-relationship count, page and ``$seen`` difference reads, from
+    that state. A DETACH DELETE removes the node with every relationship.
+    """
+
+    def __init__(self, node_uuid: str, relationships: dict[str, str]) -> None:
+        self.node_uuid = node_uuid
+        self.node_present = True
+        self.relationships = dict(relationships)
+        self.query = AsyncMock(side_effect=self._query)
+        self.ro_query = AsyncMock(side_effect=self._ro_query)
+
+    def _incident(self, kind: str | None = None) -> list[str]:
+        if not self.node_present:
+            return []
+        return sorted(u for u, t in self.relationships.items() if kind in (None, t))
+
+    async def _query(self, cypher: str, params: dict | None = None) -> MagicMock:
+        if 'DETACH DELETE' in cypher:
+            self.node_present = False
+            self.relationships.clear()
+        return MagicMock(result_set=[])
+
+    async def _ro_query(self, cypher: str, params: dict | None = None) -> MagicMock:
+        params = params or {}
+        if 'seen' in params:
+            rows = [[u] for u in self._incident() if u not in params['seen']]
+        elif '-[r]-' in cypher and 'count(' in cypher:
+            rows = [[len(self._incident())]]
+        elif '-[r]-' in cypher:
+            rows = [[u] for u in self._incident()]
+        elif 'properties(e)' in cypher:
+            rows = [
+                [{'uuid': u, 'group_id': SOURCE_GRAPH_FIXTURE}, self.node_uuid, OTHER_NODE_UUID_FIXTURE]
+                for u in self._incident('RELATES_TO')
+            ]
+        elif 'MENTIONS' in cypher:
+            rows = [
+                [u, SOURCE_GRAPH_FIXTURE, '2026-01-01T00:00:00+00:00', EPISODE_UUID_FIXTURE]
+                for u in self._incident('MENTIONS')
+            ]
+        else:
+            rows = []
+        return MagicMock(result_set=rows)
+
+
+def _detach_deletes(raw: _OneNodeSourceGraph) -> list[str]:
+    return [c for c in map(extract_cypher, raw.query.call_args_list) if 'DETACH DELETE' in c]
+
+
+class TestPhaseCRefusesARelationshipThatAppearedAfterPhaseB:
+    """delete_source_node deletes the source copy only if no relationship
+    appeared on it since Phase B recorded them, so a relationship a worker
+    adds between the phases is never destroyed with it."""
+
+    async def _phase_b(self, backend, spec: dict) -> SubgraphEdgeResult:
+        return await recreate_subgraph_relationships(backend, [spec])
+
+    @pytest.mark.asyncio
+    async def test_a_relationship_added_after_phase_b_refuses_and_survives(
+        self, mock_config, make_backend, make_graph_mock,
+    ):
+        source = _OneNodeSourceGraph(NODE_UUID_FIXTURE, {'e1': 'RELATES_TO', 'm1': 'MENTIONS'})
+        backend = _backend_over(make_backend, mock_config, {
+            SOURCE_GRAPH_FIXTURE: source, TARGET_GRAPH_FIXTURE: make_graph_mock(),
+        })
+        result = await self._phase_b(
+            backend, _move_spec(NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, TARGET_GRAPH_FIXTURE),
+        )
+        assert result.seen_relationships(NODE_UUID_FIXTURE) == frozenset({'e1', 'm1'})
+        source.relationships['e-new'] = 'RELATES_TO'
+
+        with pytest.raises(SourceRelationshipsAppeared) as raised:
+            await delete_source_node(
+                backend, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE,
+                relationships_seen=result.seen_relationships(NODE_UUID_FIXTURE),
+            )
+
+        refusal = raised.value
+        assert (refusal.uuid, refusal.source_graph, refusal.appeared) == (
+            NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, ('e-new',),
+        )
+        assert all(part in str(refusal) for part in (NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, 'e-new'))
+        assert _detach_deletes(source) == []
+        assert source.node_present and 'e-new' in source.relationships
+
+    @pytest.mark.asyncio
+    async def test_with_nothing_added_the_source_is_deleted(
+        self, mock_config, make_backend, make_graph_mock,
+    ):
+        source = _OneNodeSourceGraph(NODE_UUID_FIXTURE, {'e1': 'RELATES_TO', 'm1': 'MENTIONS'})
+        backend = _backend_over(make_backend, mock_config, {
+            SOURCE_GRAPH_FIXTURE: source, TARGET_GRAPH_FIXTURE: make_graph_mock(),
+        })
+        result = await self._phase_b(
+            backend, _move_spec(NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, TARGET_GRAPH_FIXTURE),
+        )
+
+        await delete_source_node(
+            backend, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE,
+            relationships_seen=result.seen_relationships(NODE_UUID_FIXTURE),
+        )
+
+        assert len(_detach_deletes(source)) == 1
+        assert not source.node_present
+
+    @pytest.mark.asyncio
+    async def test_phase_b_records_a_merge_specs_wrong_copy_relationships(
+        self, mock_config, make_backend, make_graph_mock,
+    ):
+        wrong = _OneNodeSourceGraph(NODE_UUID_FIXTURE, {'m1': 'MENTIONS'})
+        backend = _backend_over(make_backend, mock_config, {
+            WRONG_GRAPH_FIXTURE: wrong, HOME_GRAPH_FIXTURE: make_graph_mock(),
+        })
+
+        result = await self._phase_b(
+            backend, _merge_spec(NODE_UUID_FIXTURE, WRONG_GRAPH_FIXTURE, HOME_GRAPH_FIXTURE),
+        )
+
+        assert result.seen_relationships(NODE_UUID_FIXTURE) == frozenset({'m1'})
+
+    @pytest.mark.asyncio
+    async def test_an_unrecorded_node_refuses_whenever_it_has_a_relationship(
+        self, mock_config, make_backend,
+    ):
+        source = _OneNodeSourceGraph(NODE_UUID_FIXTURE, {'e1': 'RELATES_TO'})
+        backend = _backend_over(make_backend, mock_config, {SOURCE_GRAPH_FIXTURE: source})
+        unrecorded = SubgraphEdgeResult().seen_relationships(NODE_UUID_FIXTURE)
+        assert unrecorded == frozenset()
+
+        with pytest.raises(SourceRelationshipsAppeared) as raised:
+            await delete_source_node(
+                backend, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, relationships_seen=unrecorded,
+            )
+
+        assert raised.value.appeared == ('e1',)
+        assert _detach_deletes(source) == []
+        assert source.node_present
 
 
 # ---------------------------------------------------------------------------
@@ -3158,8 +3311,10 @@ class TestCrossGraphMoveIsBudgeted:
                 'create_moved_episode', _READ_S, id='create_moved_episode',
             ),
             pytest.param(
-                lambda g: delete_source_node(g, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE),
-                'delete_source_node', _WRITE_S, id='delete_source_node',
+                lambda g: delete_source_node(
+                    g, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, relationships_seen=frozenset(),
+                ),
+                'delete_source_node', _READ_S, id='delete_source_node',
             ),
             pytest.param(
                 lambda g: delete_source_episode(
@@ -3238,7 +3393,9 @@ _LOCKED_MUTATORS = [
         (WRONG_GRAPH_FIXTURE, HOME_GRAPH_FIXTURE), id='merge_foreign_duplicate',
     ),
     pytest.param(
-        lambda g: delete_source_node(g, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE),
+        lambda g: delete_source_node(
+            g, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, relationships_seen=frozenset(),
+        ),
         (SOURCE_GRAPH_FIXTURE,), id='delete_source_node',
     ),
     pytest.param(
@@ -3301,7 +3458,9 @@ _PATH_SHAPED_SOURCE_MUTATORS = [
 
 _PATH_SHAPED_SOURCE_DELETES = [
     pytest.param(
-        lambda g: delete_source_node(g, NODE_UUID_FIXTURE, _PATH_SHAPED_GRAPH),
+        lambda g: delete_source_node(
+            g, NODE_UUID_FIXTURE, _PATH_SHAPED_GRAPH, relationships_seen=frozenset(),
+        ),
         id='delete_source_node',
     ),
     pytest.param(

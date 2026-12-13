@@ -30,7 +30,10 @@ from shared.testing_virtual_clock import virtual_clock_test
 from fused_memory.backends.graphiti_client import GraphitiBackend
 from fused_memory.backends.identity_lock import IdentityLockBusy
 from fused_memory.maintenance._utils import MaintenanceStores
-from fused_memory.maintenance.cross_graph_move import SubgraphEdgeResult
+from fused_memory.maintenance.cross_graph_move import (
+    SourceRelationshipsAppeared,
+    SubgraphEdgeResult,
+)
 from fused_memory.services.memory_service import MemoryService
 from fused_memory.utils.store_mutation_preflight import StoreMutationUnavailable
 
@@ -835,6 +838,43 @@ class TestMergeGraphFamily:
 
         assert summary['nodes_blocked'] == 1
         assert summary['nodes_moved'] == 1
+
+    @pytest.mark.asyncio
+    async def test_each_entity_delete_carries_its_phase_b_snapshot(self, monkeypatch):
+        mocks = self._patch_primitives(
+            monkeypatch,
+            recreate_result=SubgraphEdgeResult(relationships_seen={'entity-1': frozenset({'e1'})}),
+        )
+        entity_rows = [{'uuid': 'entity-1', 'name': 'Alice'}, {'uuid': 'entity-2', 'name': 'Bob'}]
+
+        await _mod.merge_graph_family(MagicMock(), 'know-live', 'know_live', entity_rows, [])
+
+        assert {c.args[1]: c.kwargs for c in mocks['delete_node'].call_args_list} == {
+            'entity-1': {'relationships_seen': frozenset({'e1'})},
+            'entity-2': {'relationships_seen': frozenset()},
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_refused_entity_delete_blocks_that_entity_and_the_family_goes_on(
+        self, monkeypatch,
+    ):
+        def _delete_node(_graphiti, uuid, source_graph, **_kwargs):
+            if uuid == 'entity-1':
+                raise SourceRelationshipsAppeared(
+                    uuid=uuid, source_graph=source_graph, appeared=['e-new'],
+                )
+
+        mocks = self._patch_primitives(monkeypatch, delete_node_side_effect=_delete_node)
+        entity_rows = [{'uuid': 'entity-1', 'name': 'Alice'}, {'uuid': 'entity-2', 'name': 'Bob'}]
+
+        summary = await _mod.merge_graph_family(
+            MagicMock(), 'know-live', 'know_live', entity_rows, [{'uuid': 'episode-1'}],
+        )
+
+        assert (summary['nodes_moved'], summary['nodes_blocked']) == (1, 1)
+        assert [c.args[1] for c in mocks['delete_node'].call_args_list] == ['entity-1', 'entity-2']
+        mocks['delete_episode'].assert_awaited_once()
+        assert summary['episodes_moved'] == 1
 
     @pytest.mark.asyncio
     async def test_withholds_deletion_for_phase_b_blocked_uuid(self, monkeypatch):
