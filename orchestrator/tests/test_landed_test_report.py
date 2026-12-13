@@ -248,6 +248,24 @@ class TestCompleteness:
         assert report.without_landed_tests == ('t5',)
         assert report.complete
 
+    @pytest.mark.defect('review:11772:b63c72e43f2e')
+    def test_a_task_whose_base_failed_to_provision_is_listed_and_makes_the_report_incomplete(self):
+        run = LandedTestRun(
+            tasks=(TaskCheck('t6', TaskOutcome.BASE_UNPROVISIONED), TaskCheck('t1', TaskOutcome.CHECKED)),
+            skipped=(), written=(), kept=(), audited=(),
+        )
+        assert run.base_unprovisioned == ('t6',)
+
+        report = build_landed_test_report(_records(), control=CONTROL, run=run)
+
+        assert report.base_unprovisioned == ('t6',)
+        assert not report.unmeasured
+        assert report.complete is False
+        data = json.loads(json.dumps(report.to_dict()))
+        assert (data['base_unprovisioned'], data['complete']) == (['t6'], False)
+        preamble = render_text(report).split('\n\n', 1)[0]
+        assert [line for line in preamble.splitlines() if line.startswith('Incomplete:') and 't6' in line]
+
 
 class TestRendering:
     def test_to_dict_is_json_with_the_report_fields(self):

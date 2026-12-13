@@ -97,8 +97,9 @@ _ids = itertools.count(1)
 class SeededProject:
     """A project root laid out as the orchestrator lays one out, with an open run store.
 
-    The root is ``tmp_path / PROJECT_ID``, so the basename rule gives
-    ``PROJECT_ID``. conftest's autouse ``_isolate_orch_config`` pins
+    ``make_project``'s root is ``tmp_path / PROJECT_ID``, so the basename rule
+    gives ``PROJECT_ID``; ``project_at`` opens one on a root already built,
+    such as a landed-test rig named ``PROJECT_ID``. conftest's autouse ``_isolate_orch_config`` pins
     ``ORCH_PROJECT_ROOT`` to ``tmp_path``, which outranks a YAML
     ``project_root``, so a test loading a config over this project points that
     variable at ``project_root``.
@@ -113,8 +114,13 @@ class SeededProject:
 def make_project(tmp_path: Path) -> SeededProject:
     project_root = tmp_path / PROJECT_ID
     project_root.mkdir()
+    return project_at(project_root, tmp_path / 'results')
+
+
+def project_at(project_root: Path, results_dir: Path) -> SeededProject:
+    """A run store opened on the existing *project_root*, its results written under *results_dir*."""
     db_path = runs_db(project_root)
-    return SeededProject(project_root, db_path, tmp_path / 'results', RunStore(db_path))
+    return SeededProject(project_root, db_path, results_dir, RunStore(db_path))
 
 
 def build_cell(**overrides: Any) -> ShadowCell:
@@ -263,11 +269,13 @@ async def seed_production_cost(
         )
 
 
-def write_config(tmp_path: Path, project_root: Path, n_min: int) -> Path:
+def write_config(tmp_path: Path, project_root: Path, n_min: int, **top_level: Any) -> Path:
+    """The orchestrator config for *project_root*, with *top_level* keys merged into it."""
     path = tmp_path / 'dark-factory-orchestrator.yaml'
     path.write_text(yaml.safe_dump({
         'project_root': str(project_root),
         'shadow_eval': {'n_min': n_min},
+        **top_level,
     }))
     return path
 

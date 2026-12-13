@@ -6,6 +6,7 @@ import asyncio
 import json
 from datetime import timedelta
 
+import _landed_test_rig as landed_rig
 import pytest
 from _shadow_report_seed import (
     CANDIDATE,
@@ -19,6 +20,7 @@ from _shadow_report_seed import (
     landed_table_rows,
     make_project,
     passing_landed_test,
+    project_at,
     seed_cell,
     seed_production_cost,
     seed_production_steward_handling,
@@ -36,7 +38,7 @@ from shared.project_layout import runs_db
 
 from orchestrator.cli import main
 from orchestrator.config import ShadowEvalConfig
-from orchestrator.evals.landed_test_records import ArmRecord, ArmUnmeasured
+from orchestrator.evals.landed_test_records import ArmRecord, ArmUnmeasured, landed_tests_path
 from orchestrator.evals.landed_test_report import build_landed_test_report
 from orchestrator.evals.shadow_report import UnsupportedShapeError
 from orchestrator.shadow_types import ReferenceKind
@@ -317,6 +319,32 @@ def test_landed_tests_refuses_a_zero_task_limit_as_a_usage_error(project, tmp_pa
 
     assert result.exit_code == 2
     assert 'Invalid value' in result.output
+
+
+@pytest.mark.medium
+@pytest.mark.defect('review:11772:b63c72e43f2e')
+def test_landed_tests_a_task_whose_base_fails_to_provision_is_listed_and_exits_1(tmp_path, monkeypatch):
+    rig = landed_rig.build_landed_rig(tmp_path / 'rigs' / PROJECT_ID)
+    project = project_at(rig.root, tmp_path / 'results')
+    cells = [
+        seed_tipped_cell(
+            project, candidate=candidate, task_id=landed_rig.TASK_ID,
+            base_sha=rig.base_sha, reference_sha=rig.reference_sha, tip_sha=tip,
+        )
+        for candidate, tip in ((landed_rig.CONTROL, rig.control_tip), (landed_rig.CANDIDATE, rig.candidate_tip))
+    ]
+    config = write_config(tmp_path, rig.root, 3, usage_cap={'enabled': False})
+    monkeypatch.setenv('ORCH_PROJECT_ROOT', str(rig.root))
+    monkeypatch.setenv('ORCH_VERIFY_COLD_PREPROVISION_COMMAND', 'false')
+
+    result = _landed('--config', str(config), '--json')
+
+    assert result.exit_code == 1, result.output
+    data = json.loads(result.stdout)
+    assert (data['base_unprovisioned'], data['complete']) == ([landed_rig.TASK_ID], False)
+    for cell in cells:
+        assert cell.result_path is not None
+        assert not landed_tests_path(cell.result_path).exists()
 
 
 def test_landed_tests_refuses_a_project_with_no_runs_db_and_leaves_it_without_one(tmp_path):
