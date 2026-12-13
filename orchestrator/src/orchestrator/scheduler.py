@@ -1121,6 +1121,7 @@ class SchedulerFacade(Protocol):
     async def get_task(self, task_id: str, /) -> dict | None: ...
     async def update_task(
         self, task_id: str, metadata: str | dict, *, append: bool = ...,
+        metadata_mode: str | None = ...,
     ) -> bool: ...
     async def amend_task_text(
         self,

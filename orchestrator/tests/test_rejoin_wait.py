@@ -90,14 +90,14 @@ def _stamp() -> RejoinStamp:
 
 
 @pytest_asyncio.fixture
-async def scene(tmp_path: Path) -> _Scene:
+async def scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
     config = OrchestratorConfig(project_root=tmp_path)
     config.psi_admission = PsiAdmissionConfig(enabled=False)
     store = EventStore(tmp_path / 'runs.db', 'run-test')
     scheduler = Scheduler(config, event_store=store, mcp_session=HermeticMcpSession())
-    scheduler.get_statuses = AsyncMock(  # type: ignore[method-assign]
+    monkeypatch.setattr(scheduler, 'get_statuses', AsyncMock(
         side_effect=lambda ids=None: ({tid: 'pending' for tid in ids or []}, None),
-    )
+    ))
     holds = RecoveredMergeHolds(scheduler, lock_depth=config.lock_depth, event_store=store)
     await holds.restore_from_stamps([(_TID, _stamp())])
     keys = tuple(sorted(derive_modules(_FILES, config.lock_depth, task_id=_TID)))

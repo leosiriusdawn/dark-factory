@@ -68,7 +68,7 @@ def _stamp(tip: str | None) -> RejoinStamp:
 
 
 class _Scene:
-    def __init__(self, tmp_path: Path) -> None:
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         self.worktree = tmp_path / 'wt'
         _init_git_repo(self.worktree)
         self.f: _Fixture = _make(
@@ -80,7 +80,7 @@ class _Scene:
         wf.git_ops.create_worktree = AsyncMock(return_value=SimpleNamespace(
             path=self.worktree, reify_debug_port=None, base_commit=self.head,
         ))
-        wf._sync_worktree_venvs = AsyncMock()  # type: ignore[method-assign]
+        monkeypatch.setattr(wf, '_sync_worktree_venvs', AsyncMock())
         self.artifacts = TaskArtifacts.for_task(self.worktree, wf.task_id)
         self.artifacts.init(wf.task_id, 'T', 'd', base_commit=self.head)
         wf.escalation_queue = self.escalations = EscalationQueue(tmp_path / 'escalations')
@@ -92,8 +92,9 @@ class _Scene:
         wf.config.timeouts.steward = 0.1
         wf.config.steward_completion_timeout = 0.1
         wf.scheduler.get_task = AsyncMock(side_effect=self._live_row)
-        wf._recover_if_already_merged = AsyncMock(return_value=None)  # type: ignore[method-assign]
-        wf._plan = self.plan = AsyncMock(return_value=WorkflowOutcome.DONE)  # type: ignore[method-assign]
+        monkeypatch.setattr(wf, '_recover_if_already_merged', AsyncMock(return_value=None))
+        self.plan = AsyncMock(return_value=WorkflowOutcome.DONE)
+        monkeypatch.setattr(wf, '_plan', self.plan)
         wf.git_ops.is_ancestor = AsyncMock(side_effect=self._is_ancestor)
         wf.git_ops.merge_tree_conflicts = AsyncMock(
             return_value=SimpleNamespace(clean=True, conflicted_paths=[]),
@@ -178,8 +179,8 @@ def _consumed_count_one() -> dict:
 
 
 @pytest.fixture
-def scene(tmp_path: Path) -> _Scene:
-    return _Scene(tmp_path)
+def scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
+    return _Scene(tmp_path, monkeypatch)
 
 
 @pytest.mark.asyncio
@@ -263,16 +264,17 @@ class TestAStampWithoutItsWorkFallsThroughToTheFullPipeline:
 
 
 @pytest.mark.asyncio
-async def test_a_stamped_train_member_parks_instead_of_submitting(scene: _Scene):
+async def test_a_stamped_train_member_parks_instead_of_submitting(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch,
+):
     scene.stamped(train={'id': 'train-1', 'order': 0, 'members': [scene.wf.task_id, '51']})
-    scene.wf._enter_merge_deferred = AsyncMock(  # type: ignore[method-assign]
-        return_value=WorkflowOutcome.MERGE_DEFERRED,
-    )
+    enter_merge_deferred = AsyncMock(return_value=WorkflowOutcome.MERGE_DEFERRED)
+    monkeypatch.setattr(scene.wf, '_enter_merge_deferred', enter_merge_deferred)
 
     outcome = await scene.run()
 
     assert outcome == WorkflowOutcome.MERGE_DEFERRED
-    scene.wf._enter_merge_deferred.assert_awaited_once()
+    enter_merge_deferred.assert_awaited_once()
     scene.plan.assert_not_called()
     assert scene.requests == []
 

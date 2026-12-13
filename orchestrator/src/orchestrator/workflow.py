@@ -4588,7 +4588,7 @@ class TaskWorkflow:
         try:
             written = await self.scheduler.update_task(
                 self.task_id, {MERGE_REJOIN_METADATA_KEY: consumed},
-                metadata_mode='merge',  # type: ignore[reportCallIssue]
+                metadata_mode='merge',
             )
         except Exception:
             logger.warning(
@@ -7256,7 +7256,7 @@ class TaskWorkflow:
             await self.scheduler.update_task(
                 self.task_id,
                 {'optimistic_path': kind},
-                metadata_mode='merge',  # type: ignore[reportCallIssue]
+                metadata_mode='merge',
             )
         except Exception as exc:  # best-effort
             logger.warning(
@@ -7303,7 +7303,7 @@ class TaskWorkflow:
                 await self.scheduler.update_task(
                     self.task_id,
                     {'routing': new_state.model_dump()},
-                    metadata_mode='merge',  # type: ignore[reportCallIssue]
+                    metadata_mode='merge',
                 )
             except Exception:
                 logger.warning(
@@ -16703,12 +16703,7 @@ class TaskWorkflow:
                 await self.scheduler.update_task(
                     self.task_id,
                     {'routing': new_state.model_dump()},
-                    # SchedulerFacade's Protocol (scheduler.py) predates
-                    # metadata_mode and only declares `append`; the concrete
-                    # Scheduler.update_task (and the harness reblock_guard
-                    # call site) already support it. Out of task 2533's scope
-                    # to widen the Protocol itself — see escalate_info.
-                    metadata_mode='merge',  # type: ignore[reportCallIssue]
+                    metadata_mode='merge',
                 )
             except Exception:
                 logger.warning(

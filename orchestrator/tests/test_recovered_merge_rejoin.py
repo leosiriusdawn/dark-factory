@@ -147,7 +147,9 @@ class TestRow20AFixableFailureRejoinsTheWorkflow:
         assert _held(scene) == restored | _keys(scene, _DECLARED)
         assert _events(scene, 'lock_released') == []
 
-    async def test_the_dispatched_workflow_enters_the_merge_phase(self, tmp_path: Path) -> None:
+    async def test_the_dispatched_workflow_enters_the_merge_phase(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         scene, request = await _stamped(tmp_path)
         project_root = scene.harness.git_ops.project_root
         f = _make(worktree=request.worktree, project_root=project_root, task_id=_TID)
@@ -155,13 +157,15 @@ class TestRow20AFixableFailureRejoinsTheWorkflow:
         wf.task['metadata'] = dict(scene.session.row(_TID)['metadata'])
         wf.git_ops.is_ancestor = scene.harness.git_ops.is_ancestor
         f.artifacts.write_plan({'task_id': _TID, 'title': 'T', 'files': _DECLARED, 'steps': []})
-        wf._plan = AsyncMock(side_effect=AssertionError('a rejoin must not plan'))  # type: ignore[method-assign]
-        wf._merge_and_finalise = AsyncMock(return_value=WorkflowOutcome.DONE)  # type: ignore[method-assign]
+        plan = AsyncMock(side_effect=AssertionError('a rejoin must not plan'))
+        merge_and_finalise = AsyncMock(return_value=WorkflowOutcome.DONE)
+        monkeypatch.setattr(wf, '_plan', plan)
+        monkeypatch.setattr(wf, '_merge_and_finalise', merge_and_finalise)
 
         assert await wf._resume_rejoin_if_stamped(_TID) == WorkflowOutcome.DONE
 
-        wf._merge_and_finalise.assert_awaited_once_with(_TID)
-        wf._plan.assert_not_called()
+        merge_and_finalise.assert_awaited_once_with(_TID)
+        plan.assert_not_called()
 
 
 @pytest.mark.asyncio
