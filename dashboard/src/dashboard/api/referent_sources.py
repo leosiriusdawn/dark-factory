@@ -8,6 +8,7 @@ unknown Datum rather than holding the request.
 from __future__ import annotations
 
 import asyncio
+import logging
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
@@ -19,9 +20,11 @@ from dashboard.data import redux_api
 from dashboard.data.datum import Datum, unknown_datum
 from dashboard.data.mcp_fanout import describe_exc
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter()
 
-_REFERENT_SOURCES_TIMEOUT_SECONDS = 5.0
+REFERENT_SOURCES_TIMEOUT_SECONDS = 5.0
 _WINDOW_HOURS = 168
 
 
@@ -36,16 +39,18 @@ async def api_referent_sources(request: Request) -> JSONResponse:
     try:
         raw = await asyncio.wait_for(
             memory_data.get_referent_source_counts(
-                http_client, config, timeout=_REFERENT_SOURCES_TIMEOUT_SECONDS, hours=_WINDOW_HOURS,
+                http_client, config, timeout=REFERENT_SOURCES_TIMEOUT_SECONDS, hours=_WINDOW_HOURS,
             ),
-            timeout=memory_data.enclosing_deadline(_REFERENT_SOURCES_TIMEOUT_SECONDS),
+            timeout=memory_data.enclosing_deadline(REFERENT_SOURCES_TIMEOUT_SECONDS),
         )
-        datum = memory_data.referent_source_datum(raw, measured_at=render_at)
     except Exception as exc:
+        logger.warning('get_referent_source_counts leg failed; serving unknown', exc_info=True)
         datum = unknown_datum(
             f'get_referent_source_counts failed: {describe_exc(exc)}',
             memory_data.REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
         )
+    else:
+        datum = memory_data.referent_source_datum(raw, measured_at=render_at)
     return JSONResponse(
         redux_api.shape_referent_source_counts(datum, served_at=clock()),
     )
