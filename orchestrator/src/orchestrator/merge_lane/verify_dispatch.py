@@ -193,16 +193,6 @@ def _anchor_reason(item: RealMergeItem, remerged: bool, stacking: DispatchAnchor
     return stacking.anchor.reason
 
 
-def _parked_for_the_build(item: RealMergeItem, stacking: DispatchAnchor) -> AnchorPending:
-    """*item* waits for its anchor's owner to decide its successor base (task 12569)."""
-    logger.info(
-        'Task %s: live tip %s is provisional while its owner builds its chain; '
-        'parked until the build decides',
-        item.request.task_id, stacking.anchor.tip,
-    )
-    return AnchorPending(item)
-
-
 def _predispatch(item: SpeculativeItem, status: InflightStatus) -> InflightEntry:
     return InflightEntry(
         item=item, lease=None, verify_task=None, merge_wt=None,
@@ -307,6 +297,7 @@ class VerifyDispatcher:
         self._merger = merger
         self._worktrees = worktrees
         self._chain_invalidated = False
+        self._announced_parks: dict[str, str | None] = {}
         self._counters = InflightVerifyCounters()
         self._inflight_lane = InflightVerifyLane(
             git_ops=git_ops,
@@ -423,6 +414,7 @@ class VerifyDispatcher:
         """
         item = self._release_cap_permit(item)
         req = item.request
+        announced_tip = self._announced_parks.pop(req.request_id, None)
         if self._custody.request_abandoned(req):
             return await self._abandon_predispatch(item)
         halted = self._halt.is_operator_halted or self._custody.admission_halted()
@@ -434,7 +426,7 @@ class VerifyDispatcher:
         allocator = self._host_allocator(req.config)
         if allocator.free_host_count() == 0:
             return NoHost(item)
-        return await self._dispatch_on_free_host(item, allocator)
+        return await self._dispatch_on_free_host(item, allocator, announced_tip)
 
     def _release_cap_permit(self, item: SpeculativeItem) -> SpeculativeItem:
         """Mechanism 1: hand the merger-ahead cap back on drain, before any branching."""
@@ -463,7 +455,7 @@ class VerifyDispatcher:
         return _predispatch(item, InflightStatus.REQUEUED_PREDISPATCH)
 
     async def _dispatch_on_free_host(
-        self, item: RealMergeItem, allocator: HostAllocator,
+        self, item: RealMergeItem, allocator: HostAllocator, announced_tip: str | None,
     ) -> InflightEntry | ParkedDispatch:
         """Re-merge a stale or dead-based item first, then verify what is current.
 
@@ -478,7 +470,7 @@ class VerifyDispatcher:
         main_sha = await self._dispatch_main_sha(item, in_verify)
         stacking = self._remerge.dispatch_anchor(item, main_sha)
         if stacking.tip_pending:
-            return _parked_for_the_build(item, stacking)
+            return self._park_for_the_build(item, stacking.anchor.tip, announced_tip)
         cause = self._remerge_cause(item, main_sha, in_verify, stacking)
         if cause is not None:
             replacement = await self._remerge_stale(item, main_sha, cause)
@@ -494,6 +486,22 @@ class VerifyDispatcher:
             if cause is not None:
                 await self._discard_unlaunched_replacement(item)
             raise
+
+    def _park_for_the_build(
+        self, item: RealMergeItem, tip: str | None, announced_tip: str | None,
+    ) -> AnchorPending:
+        """*item* waits for its anchor's owner to decide its successor base
+        (task 12569).  The park is logged at INFO once per request and
+        provisional *tip*; the poll's repeat parks behind the tip
+        *announced_tip* already named log at DEBUG."""
+        self._announced_parks[item.request.request_id] = tip
+        logger.log(
+            logging.DEBUG if tip == announced_tip else logging.INFO,
+            'Task %s: live tip %s is provisional while its owner builds its chain; '
+            'parked until the build decides',
+            item.request.task_id, tip,
+        )
+        return AnchorPending(item)
 
     async def _dispatch_main_sha(self, item: RealMergeItem, in_verify: bool) -> str:
         """Main, read only when a consumer needs it; '' fails the checks open.
@@ -568,12 +576,10 @@ class VerifyDispatcher:
         The registry holds the request at MERGING for the re-merge window.
         The replacement's base can die, or its anchor move, while the
         re-merge runs, so it is re-checked once against INV-3 and the
-        stacking rule before the window closes (task 12567). That includes an
-        older entry's build still undecided when a newer anchor's verify dies;
-        a head's planned chain no longer publishes under it, since a dispatch
-        beside an undecided build parks first (task 12569).  A merger holding
-        *item*'s commit (D2) is re-pointed only at the final replacement, so
-        it never stacks on an intermediate one that the re-check discards.
+        stacking rule before the window closes (task 12567).  A merger
+        holding *item*'s commit (D2) is re-pointed only at the final
+        replacement, so it never stacks on an intermediate one that the
+        re-check discards.
         """
         req = item.request
         self._custody.note_transition(
@@ -787,7 +793,8 @@ class VerifyDispatcher:
                 entry_slot,
             ),
         )
-        verify_task.add_done_callback(lambda _task: _decide(decided))
+        if decided is not None:
+            verify_task.add_done_callback(lambda _task: _decide(decided))
         entry = InflightEntry(
             item=item,
             lease=lease,

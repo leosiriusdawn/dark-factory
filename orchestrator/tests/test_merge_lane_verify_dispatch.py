@@ -1486,6 +1486,21 @@ class TestADispatchBesideAnUndecidedChainIsParked:
         assert successor.permit in building.policy.ledger.live
         await building.finish()
 
+    async def test_only_the_first_park_behind_a_build_logs_at_info(
+        self, scene: _Scene, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        building = await _building(scene, chained=True)
+        successor = await _successor(scene, building, 'contained')
+        park_args = (successor.request.task_id, building.head_commit)
+
+        with caplog.at_level(logging.DEBUG, logger='orchestrator.merge_lane'):
+            for _ in range(3):
+                assert isinstance(await building.dispatcher.dispatch(successor), AnchorPending)
+
+        levels = [record.levelno for record in caplog.records if record.args == park_args]
+        assert levels == [logging.INFO, logging.DEBUG, logging.DEBUG]
+        await building.finish()
+
     @pytest.mark.parametrize('shape', _SHAPES)
     async def test_once_the_build_decides_the_parked_item_verifies_on_the_chain_tip(
         self, scene: _Scene, shape: str,
