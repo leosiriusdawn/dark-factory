@@ -363,45 +363,21 @@ class TestRunPostMergeVerifyPoolWiring:
         # and the pool would have PREFERRED it if it were.
         assert es.field('runner') == ['local']
 
-    async def test_dispatching_host_derives_task_files_when_enabled_runners(self, tmp_path):
-        """With enabled runner + task_files=None, derivation runs on dispatching host."""
-        from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
+    @pytest.mark.parametrize('verify_runners', [
+        pytest.param([], id='lever_c_off'),
+        pytest.param([_make_runner_cfg('laptop')], id='lever_c_on'),
+    ])
+    async def test_the_dispatching_host_derives_the_scope(self, tmp_path, verify_runners):
+        """The dispatching host decides the merge's scope, whatever the runners.
 
-        config = probe_free_orch_config(verify_runners=[_make_runner_cfg('laptop')])
-        req = merge_request_for_verify(config, task_files=None, worktree=tmp_path)
-        git_ops = git_ops_mock_for_verify()
-        # A real merge worktree, one commit of src/x.py ahead of main: the
-        # REAL derivation runs `git diff main...HEAD` here and finds it.
-        merge_wt = await _init_merge_wt_with_change(tmp_path / 'merge-wt')
-
-        # The derived scope is observed where it LANDS -- the scope the verify
-        # was actually asked to run -- rather than on the spec builder that
-        # computes it.
-        verifier = _RecordingVerifier()
-
-        await run_post_merge_verify(
-            git_ops, req, merge_wt,
-            timeouts={}, enospc_retries={},
-            max_timeouts=2, max_enospc=1,
-            merge_sha='abc123',
-            verifier=verifier,
-        )
-
-        assert len(verifier.scoped_calls) >= 1
-        # The tuple is what the spec carried, unchanged -- the assertion the
-        # builder spy used to make, now made where the scope is consumed.
-        assert verifier.scoped_calls[0]['task_files'] == ('src/x.py',)
-
-    async def test_the_dispatcher_derives_the_scope_with_lever_c_off(self, tmp_path):
-        """The dispatching host decides the merge's scope whether or not Lever C is on.
-
-        With no enabled runners and a request carrying no files, the scope is
-        still derived here, against this host's main, so no leg ever derives
-        one of its own (task 7466).
+        A request carrying no files has its scope derived here, against this
+        host's main, so no leg ever derives one of its own (task 7466). The
+        merge worktree is one commit of src/x.py ahead of main, and the scope
+        is observed where it lands: the files the verify was asked to run.
         """
         from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 
-        config = probe_free_orch_config(verify_runners=[])
+        config = probe_free_orch_config(verify_runners=verify_runners)
         req = merge_request_for_verify(config, task_files=None, worktree=tmp_path)
         git_ops = git_ops_mock_for_verify()
         merge_wt = await _init_merge_wt_with_change(tmp_path / 'merge-wt')
