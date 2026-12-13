@@ -27,6 +27,7 @@ from fused_memory.backends.mem0_client import (
 from fused_memory.config.schema import (
     FusedMemoryConfig,
 )
+from fused_memory.memory_metadata import stamp_declaration
 from fused_memory.middleware import dead_letter_escalator
 from fused_memory.models.enums import (
     CATEGORY_SOURCE_METADATA_KEY,
@@ -74,6 +75,10 @@ from fused_memory.services.classification_fallback_alarm import (
     journal_params,
 )
 from fused_memory.services.corroboration_commentary import is_corroboration_commentary
+from fused_memory.services.declared_link_registry import (
+    DeclaredLinkRegistry,
+    record_declared_links,
+)
 from fused_memory.services.durable_queue import (
     DeadLetterEvent,
     DurableWriteQueue,
@@ -146,6 +151,8 @@ from fused_memory.services.write_journal import (
     decode_mem0_intent_write_method,
 )
 from fused_memory.utils.referent_resolution import (
+    Declaration,
+    parse_declaration,
     resolve_referents,
 )
 from fused_memory.utils.validation import _safe_repr
@@ -180,6 +187,8 @@ _POOL_RELEASE_TIMEOUT = 0.5
 # A cut at this budget abandons only that compaction; the connection still shuts (shared/src/shared/async_sqlite_base.py::AtomicConnection.close).
 _SHADOW_CLOSE_TIMEOUT = 0.5
 
+_REGISTRY_CLOSE_TIMEOUT = 0.5
+
 # The durable-queue group_id prefix of a project's Mem0 writes; its Graphiti
 # writes use the bare project_id. Written by _dual_write_callback, read by
 # _project_id_from_queue_group_id.
@@ -207,6 +216,7 @@ class MemoryService:
         recon_journal: ReconciliationJournal | None = None,
         recon_ledger: ReconLedgerStore | None = None,
         planned_registry: PlannedEpisodeRegistry | None = None,
+        declared_link_registry: DeclaredLinkRegistry | None = None,
         mem0_retry_policy: Mem0RetryPolicy = DEFAULT_MEM0_RETRY_POLICY,
         queue_clock: Callable[[], float] = time.time,
     ):
@@ -264,6 +274,7 @@ class MemoryService:
         self._write_journal = write_journal
         self.taskmaster = taskmaster
         self.planned_episode_registry = planned_registry
+        self.declared_link_registry = declared_link_registry
         # Public: recon's O4 handoff reads flags through it (task 6137).
         self.overreach_shadow: OverreachShadow | None = None
         # Constructor-only: GraphMutations (merge invalidation) and MemoryReads
@@ -376,7 +387,7 @@ class MemoryService:
         )
 
     async def initialize(self) -> None:
-        """Open the backends, the planned registry, the overreach shadow, the billing alarm's restored state and the queue store's schema; start nothing."""
+        """Open the backends, the planned and declared-link registries, the overreach shadow, the billing alarm's restored state and the queue store's schema; start nothing."""
         await self._graphiti.initialize(
             llm_client=build_llm_client(
                 self.config,
@@ -392,6 +403,9 @@ class MemoryService:
                 data_dir=self.config.queue.data_dir,
             )
             await self.planned_episode_registry.initialize()
+        if self.declared_link_registry is None:
+            self.declared_link_registry = DeclaredLinkRegistry(data_dir=self.config.queue.data_dir)
+            await self.declared_link_registry.initialize()
 
         try:
             self.overreach_shadow = await open_overreach_shadow(
@@ -489,6 +503,8 @@ class MemoryService:
             ('write_journal', self._write_journal, _SUBCLOSE_TIMEOUT),
             ('event_buffer', self._events.buffer, _SUBCLOSE_TIMEOUT),
             ('planned_episode_registry', self.planned_episode_registry, _SUBCLOSE_TIMEOUT),
+            # Every record commits per call, so a cut abandons only the WAL checkpoint.
+            ('declared_link_registry', self.declared_link_registry, _REGISTRY_CLOSE_TIMEOUT),
             ('classifier', self.classifier, _POOL_RELEASE_TIMEOUT),
             ('router', self.router, _POOL_RELEASE_TIMEOUT),
         )
@@ -776,6 +792,11 @@ class MemoryService:
 
         # from_graphiti tolerates a None or malformed result.
         real_uuid = EpisodeWriteResult.from_graphiti(result).episode_uuid
+        await record_declared_links(
+            self.declared_link_registry, self._write_journal,
+            episode_uuid=real_uuid, project_id=envelope.project_id, links=value.declared_links,
+            write_op_id=envelope.write_op_id, causation_id=envelope.causation_id,
+        )
         # The only record tying the enqueue-time correlation id to the node
         # created. Memory writes carry no correlation id.
         if isinstance(value, QueuedEpisodeWrite):
@@ -1021,8 +1042,10 @@ class MemoryService:
         wire: ``None`` never considered (the derived scan runs), ``[]``
         considered and none apply (a declaration of the empty set), ``[...]``
         declared. The precedence is ``declared > derived > none``; there is no
-        metadata rung, as this method takes no metadata. A malformed list
-        raises ``InputValidationError`` from ``resolve_referents``; a
+        metadata rung, as this method takes no metadata. Its task links and
+        relation words ride the queued write into the declared link registry,
+        under the episode graphiti_core mints. A malformed list
+        raises ``InputValidationError`` before anything is enqueued; a
         contradicting declaration is refused at the tool boundary by
         ``server/entities_gate.py``, not here.
         """
@@ -1040,8 +1063,12 @@ class MemoryService:
 
         # Outside the journaled block, so an InputValidationError is not
         # absorbed as an enqueue failure.
+        declaration = (
+            Declaration() if declared_referents is None
+            else parse_declaration(declared_referents, group_id=scope.graphiti_group_id)
+        )
         resolution = resolve_referents(
-            declared=declared_referents,
+            declared=None if declared_referents is None else declaration,
             metadata=None,
             content=content,
             group_id=scope.graphiti_group_id,
@@ -1075,6 +1102,7 @@ class MemoryService:
                     unverified_claim=unverified_claim,
                     reference_time=reference_time,
                     referents=DecodedReferents.from_resolution(resolution),
+                    declared_links=declaration.task_links,
                 ),
                 callback=QueueCallback.DUAL_WRITE_EPISODE,
             )
@@ -1127,14 +1155,16 @@ class MemoryService:
         it when untagged.
 
         ``declared_referents`` is tri-state, as at ``add_episode``, with the
-        precedence ``declared > metadata['task_id'] > derived > none``. It is
-        resolved and recorded only on a write that reaches Graphiti
-        (:func:`~fused_memory.models.enums.routes_to_graphiti`, which
-        ``server/entities_gate.py`` also reads); on a Mem0-only write it is
-        accepted and discarded, so the referent-declaration counters count
-        Graphiti writes, not add_memory calls. A malformed list raises
-        ``InputValidationError``; a contradicting declaration is refused at the
-        tool boundary, not here.
+        precedence ``declared > metadata['task_id'] > derived > none``. On a
+        write that reaches Graphiti it is resolved onto the queued write, so
+        the referent-declaration counters count Graphiti writes, not
+        add_memory calls. On every write its task links, relation words and
+        file links are stamped onto the note's metadata
+        (``memory_metadata.stamp_declaration``, which also discards any
+        caller-supplied value); a write that keeps no note reports its file
+        links under ``file_links_not_recorded``. A malformed list raises
+        ``InputValidationError`` before anything is written; a contradicting
+        declaration is refused at the tool boundary, not here.
 
         ``defer_transient_mem0_failure=False`` is for callers that need the Mem0
         id synchronously because they act on it in the same call: a transient
@@ -1167,6 +1197,11 @@ class MemoryService:
         meta['category'] = resolved_category.value
         meta[CATEGORY_SOURCE_METADATA_KEY] = category_source.value
         stamp_unverified_claim(meta, unverified_claim)
+        declaration = (
+            Declaration() if declared_referents is None
+            else parse_declaration(declared_referents, group_id=scope.graphiti_group_id)
+        )
+        stamp_declaration(meta, declaration, project_id=scope.project_id)
 
         normalize_task_id_metadata(meta)
         apply_cycle_summary_metadata_tagging(
@@ -1192,6 +1227,7 @@ class MemoryService:
         )
 
         write_graphiti = routes_to_graphiti(resolved_category, dual_write=dual_write)
+        file_links_not_recorded = [] if write_mem0 else list(declaration.file_paths)
 
         # Before the journaled block and outside the enqueue's try, so an
         # InputValidationError leaves no write_ops row and is never absorbed
@@ -1199,7 +1235,7 @@ class MemoryService:
         graphiti_referents = (
             DecodedReferents.from_resolution(
                 resolve_referents(
-                    declared=declared_referents,
+                    declared=None if declared_referents is None else declaration,
                     metadata=meta,
                     content=content,
                     group_id=scope.graphiti_group_id,
@@ -1243,6 +1279,7 @@ class MemoryService:
                             source_description=f'add_memory:{resolved_category.value}',
                             memory_category=resolved_category.value,
                             referents=graphiti_referents,
+                            declared_links=declaration.task_links,
                             unverified_claim=unverified_claim,
                         ),
                         callback=QueueCallback.REFRESH_ENTITY_SUMMARIES,
@@ -1325,8 +1362,10 @@ class MemoryService:
                 store_errors=store_errors,
                 mem0_pending_retry=_mem0_pending,
                 classification_fallback=classification_fallback,
+                file_links_not_recorded=file_links_not_recorded,
             ),
             classification_fallback=classification_fallback,
+            file_links_not_recorded=file_links_not_recorded,
         )
 
     async def _write_mem0_leg(
@@ -1682,6 +1721,8 @@ class MemoryService:
         meta[CATEGORY_SOURCE_METADATA_KEY] = CategorySource.explicit.value
         # No completion-claim gate runs on this path, so it never tags.
         stamp_unverified_claim(meta, False)
+        # A system record carries no declaration: a forged link key is dropped.
+        stamp_declaration(meta, None, project_id=project_id)
 
         # The same task_id, cycle_summary and vocabulary handling as add_memory.
         normalize_task_id_metadata(meta)

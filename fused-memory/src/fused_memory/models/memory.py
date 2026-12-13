@@ -193,6 +193,9 @@ class AddMemoryResponse(BaseModel):
     # Set when category was not supplied and the classifier returned a default
     # rather than a classification.
     classification_fallback: ClassificationFallback | None = None
+    # Declared file links the write could not keep: file links live only on a
+    # note, and this write was classified to a store that keeps none.
+    file_links_not_recorded: list[str] = Field(default_factory=list)
 
     @model_validator(mode='after')
     def _each_store_has_one_outcome(self) -> 'AddMemoryResponse':
@@ -243,6 +246,7 @@ def render_add_memory_message(
     store_errors: Mapping[SourceStore, str] = _NO_STORE_ERRORS,
     mem0_pending_retry: str | None = None,
     classification_fallback: ClassificationFallback | None = None,
+    file_links_not_recorded: Sequence[str] = (),
 ) -> str:
     """The one renderer of add_memory's ``message`` from the reply's fields, ``store_errors`` included; no code should parse its output."""
     outcomes = [
@@ -267,6 +271,11 @@ def render_add_memory_message(
         msg += f' [mem0_pending_retry: {mem0_pending_retry}]'
     if classification_fallback is not None:
         msg += f' [classification_fallback: {classification_fallback.value}]'
+    if file_links_not_recorded:
+        msg += (
+            f' [file links not recorded: {list(file_links_not_recorded)} — the write was '
+            'classified to a store that keeps no note; pass a notes category or dual_write=True]'
+        )
     return msg
 
 

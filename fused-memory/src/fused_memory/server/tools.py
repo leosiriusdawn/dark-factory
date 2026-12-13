@@ -148,7 +148,6 @@ from fused_memory.models.enums import (
     MEM0_PRIMARY,
     MemoryCategory,
     SourceStore,
-    routes_to_graphiti,
 )
 from fused_memory.models.scope import resolve_main_checkout, resolve_project_id
 from fused_memory.reconciliation.citation_verifier import (
@@ -190,7 +189,7 @@ from fused_memory.server.delete_tombstone import (
     read_record_before_delete,
     tombstone_confirmed_delete,
 )
-from fused_memory.server.entities_gate import entities_gate
+from fused_memory.server.entities_gate import NoteDestination, entities_gate
 from fused_memory.server.entity_mint_authz import (
     resolve_entity_mint_authorization,
     validate_mint_name,
@@ -3388,11 +3387,16 @@ def create_mcp_server(
                 episode is about. TRI-STATE: omit it (or None) to say you never
                 considered referents and let the content scan derive them; pass
                 [] to say you DID consider them and none apply; pass a list to
-                declare them. Each entry is
-                {'kind': 'task', 'id': <digits>, 'project_id': <optional>} —
-                'kind' and 'project_id' are optional and default to 'task' and
-                the local project; 'id' is the task number's digits (an int, or
-                a string of ASCII digits), never a label like "Task 3127". This
+                declare them. A task entry is
+                {'kind': 'task', 'id': <digits>, 'project_id': <optional>,
+                'relation': <optional>} — 'kind' and 'project_id' are optional
+                and default to 'task' and the local project; 'id' is the task
+                number's digits (an int, or a string of ASCII digits), never a
+                label like "Task 3127"; 'relation' is one of 'blocker',
+                'cause', 'fix', 'relevant', at most one per task. A FILE entry
+                ({'kind': 'file', 'path': ...}) is REJECTED here, naming
+                dual_write: an episode keeps no note, and file links are kept
+                only on notes — use add_memory with a notes category. This
                 is NOT "all entities": extraction legitimately derives entities
                 no caller could predict, and this parameter names only the
                 referents the episode is ABOUT. A declaration the content
@@ -3458,8 +3462,14 @@ def create_mcp_server(
         # through `canonicalize_project_id` — so the gate and `MemoryService`
         # classify local-vs-foreign referents identically. A raw id here would
         # let the two disagree about whether a qualifier names us.
+        # An episode keeps no note of its own (its extracted facts carry no
+        # declaration), so a file entry here could only be lost.
         if err := entities_gate(
-            entities, content=content, group_id=project_id, agent_id=agent_id,
+            entities,
+            content=content,
+            group_id=project_id,
+            agent_id=agent_id,
+            note_destination=NoteDestination.STORES_NONE,
         ):
             return err
         # task 2022: auto-upgrade the batch-queue / decompose-and-queue plan-episode
@@ -3742,14 +3752,21 @@ def create_mcp_server(
         conflict is ever rejected: an absent declaration, or [] (you
         considered referents and none applied), never is.
 
-        A declaration is RECORDED only on a write that reaches Graphiti — an
-        entities_and_relations, temporal_facts or decisions_and_rationale
-        category, or dual_write=True. On an explicit Mem0-primary category
-        (procedural_knowledge, preferences_and_norms,
-        observations_and_summaries) without dual_write, the referent set has
-        nowhere to live: your `entities` is shape-checked, then discarded, and
-        never conflict-rejected. With category omitted it IS conflict-checked,
-        because the destination is not known until the write is classified.
+        A declaration is RECORDED on every write, so every one is
+        conflict-checked. A task entry may carry a 'relation' word saying how
+        the memory leans on the task: 'blocker' when what the memory says holds
+        only until the task finishes; 'cause' when the task introduced what the
+        memory describes; 'fix' when the task is meant to remove the problem
+        the memory describes; 'relevant' when related only: nothing in the
+        memory leans on the task. A FILE entry,
+        {'kind': 'file', 'path': <repo-relative path>}, says "re-examine this
+        memory when the file changes"; file links are kept only on a note, so a
+        file entry on a graph-only write (an entities_and_relations,
+        temporal_facts or decisions_and_rationale category without dual_write)
+        is rejected as a ValidationError naming dual_write. With no category,
+        the server picks the store after this check: if it picks the graph
+        alone, the write still lands and the reply lists the paths it did not
+        keep under file_links_not_recorded.
 
         Content claiming that a named commit or ticket exists ("landed in commit
         <sha>", "re-filed as ticket tkt_...") is cross-checked against git /
@@ -3840,12 +3857,18 @@ def create_mcp_server(
                       memory is about. TRI-STATE: omit it (or None) to say you
                       never considered referents and let the content scan derive
                       them; pass [] to say you DID consider them and none apply;
-                      pass a list to declare them. Each entry is
-                      {'kind': 'task', 'id': <digits>, 'project_id': <optional>}
-                      — 'kind' and 'project_id' are optional and default to
-                      'task' and the local project; 'id' is the task number's
-                      digits (an int, or a string of ASCII digits), never a
-                      label like "Task 3127". This is NOT "all entities": the
+                      pass a list to declare them. A task entry is
+                      {'kind': 'task', 'id': <digits>, 'project_id': <optional>,
+                      'relation': <optional>} — 'kind' and 'project_id' are
+                      optional and default to 'task' and the local project;
+                      'id' is the task number's digits (an int, or a string of
+                      ASCII digits), never a label like "Task 3127"; 'relation'
+                      is one of 'blocker', 'cause', 'fix', 'relevant', at most
+                      one per task. A file entry is {'kind': 'file', 'path':
+                      <repo-relative path>}, at most ten distinct files,
+                      refused on a graph-only category and listed under
+                      file_links_not_recorded when an unclassified write lands
+                      on the graph alone. This is NOT "all entities": the
                       extraction pipeline legitimately derives entities no caller
                       could predict, and this parameter names only the referents
                       the memory is ABOUT. A declaration the content contradicts
@@ -3857,11 +3880,8 @@ def create_mcp_server(
                       a single un-wrapped dict, a bad entry inside the list — is
                       rejected as a ValidationError whose message carries the
                       accepted entry shape, so you never have to guess the
-                      remedy. Absence is never rejected. RECORDED only on a write that
-                      reaches Graphiti (a GRAPHITI_PRIMARY category, or
-                      dual_write=True); on an explicit Mem0-primary category
-                      without dual_write it is shape-checked, then discarded,
-                      and never conflict-rejected — see the scope note above.
+                      remedy. Absence is never rejected. Recorded on every
+                      write — see the note above.
         """
         agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
         project_id, err = _canonicalize_project_id_arg(project_id)
@@ -3931,18 +3951,17 @@ def create_mcp_server(
         # classify local-vs-foreign referents identically. A raw id here would
         # let the two disagree about whether a qualifier names us.
         #
-        # `category is None` counts as recorded: the classifier picks the
-        # destination below this boundary, and running it here too would be a
-        # second classification site (INV-5).
-        declaration_recorded = category is None or routes_to_graphiti(
-            MemoryCategory(category), dual_write=dual_write,
-        )
+        # `category is None` is UNDECIDED: the classifier picks the destination
+        # below this boundary, and running it here too would be a second
+        # classification site (INV-5).
         if err := entities_gate(
             entities,
             content=content,
             group_id=project_id,
             agent_id=agent_id,
-            declaration_recorded=declaration_recorded,
+            note_destination=NoteDestination.of(
+                None if category is None else MemoryCategory(category), dual_write=dual_write,
+            ),
         ):
             return WriteAttempt.refused(err)
         submitted = SubmittedWrite(
@@ -6925,6 +6944,7 @@ def create_mcp_server(
             topic=topic,
             canonical_content=canonical_content,
             retain_ids=retain_ids,
+            group_ids=[*supersedes_ids, *retain_ids],
             category=category,
             agent_id=agent_id,
             run_id=run_id,

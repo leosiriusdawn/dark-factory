@@ -119,19 +119,21 @@ _CLEANUP_STEP_TIMEOUT = 5.0
 # Per-step budget for the memory_service.close step specifically (task 2701).
 # MemoryService.close() runs its sub-closes sequentially, each individually
 # time-boxed, so this outer step budget must dominate their sum,
-# services/memory_service.py::MemoryService.close_budget_secs, with margin.
-# 20s does and fits inside _FORCE_EXIT_BUDGET's existing headroom (the
-# worst-case step sum below rises to 70s <= 75s) while leaving
+# services/memory_service.py::MemoryService.close_budget_secs, with margin:
+# strictly exceed it, so the last sub-close ends on its own budget rather
+# than on this one. 21s exceeds today's 20s sum and fits inside
+# _FORCE_EXIT_BUDGET's existing headroom (the worst-case step sum below
+# rises to 71s <= 75s) while leaving
 # graceful+force<systemd untouched —
 # so the schema.py _MIRROR_* mirror and the systemd-template parity test stay
 # valid. Guarded by TestShutdownBudgetArithmetic in tests/test_server_shutdown.py.
-_MEMORY_CLOSE_STEP_TIMEOUT = 20.0
+_MEMORY_CLOSE_STEP_TIMEOUT = 21.0
 
 # Total wall-clock budget between _graceful_shutdown starting and a hard
 # os._exit(1) firing from a background thread. Must exceed the sum of per-step
 # timeouts plus headroom so clean shutdowns never trip it.
 # Worst case (Fix A): drain(5)+close(5)+sqlite_watchdog(5)+event_queue(5)
-# +harness_cancel(25)+memory_close(20)+journal_close(5) = 70s; +5s headroom = 75.
+# +harness_cancel(25)+memory_close(21)+journal_close(5) = 71s; +4s headroom = 75.
 _FORCE_EXIT_BUDGET = 75.0
 
 # A repeat stop signal this soon after the first is the same stop delivered

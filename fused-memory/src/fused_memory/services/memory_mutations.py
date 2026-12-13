@@ -16,7 +16,7 @@ from fused_memory.backends.mem0_client import (
     _FUSED_MEMORY_OWNED_METADATA_KEYS,
     split_managed_metadata,
 )
-from fused_memory.memory_metadata import ParentHasChildrenError
+from fused_memory.memory_metadata import DECLARED_LINK_KEYS, ParentHasChildrenError
 from fused_memory.middleware.mem0_update_storm_escalator import Mem0UpdateStormEscalator
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.reconciliation import (
@@ -106,7 +106,10 @@ def apply_metadata_delta(
 
     ``metadata_mode='replace'`` replaces the custom subset with exactly what
     *metadata_patch* supplies, PLUS any ``_FUSED_MEMORY_OWNED_METADATA_KEYS``
-    carried over from *existing_custom* — never the whole Qdrant payload.
+    or ``memory_metadata.DECLARED_LINK_KEYS`` carried over from
+    *existing_custom* — never the whole Qdrant payload. A note's declared
+    links are written only by ``stamp_declaration``, so no re-tag may drop
+    them by omission.
     The carry-through is what stops a routine re-tag from silently evicting
     the record from every category-scoped search (``category`` is a Qdrant
     payload filter, so losing it has no symptom at all); a *metadata_patch*
@@ -120,7 +123,7 @@ def apply_metadata_delta(
         # not be destroyable by omission.
         new_custom = {
             k: v for k, v in existing_custom.items()
-            if k in _FUSED_MEMORY_OWNED_METADATA_KEYS
+            if k in _FUSED_MEMORY_OWNED_METADATA_KEYS | DECLARED_LINK_KEYS
         }
     else:
         new_custom = dict(existing_custom)
@@ -128,6 +131,24 @@ def apply_metadata_delta(
     for key in metadata_delete_keys or ():
         new_custom.pop(key, None)
     return new_custom
+
+
+def _without_declared_links(
+    metadata_patch: dict | None, metadata_delete_keys: list[str] | None,
+) -> tuple[dict | None, list[str] | None, list[str]]:
+    """The patch and delete keys minus every declared-link key, and the sorted keys removed."""
+    ignored = sorted(
+        DECLARED_LINK_KEYS & (set(metadata_patch or ()) | set(metadata_delete_keys or ()))
+    )
+    if not ignored:
+        return metadata_patch, metadata_delete_keys, []
+    patch = {k: v for k, v in (metadata_patch or {}).items() if k not in DECLARED_LINK_KEYS}
+    delete_keys = [k for k in metadata_delete_keys or () if k not in DECLARED_LINK_KEYS]
+    return patch or None, delete_keys or None, ignored
+
+
+def _with_ignored_keys(result: dict[str, Any], ignored_keys: list[str]) -> dict[str, Any]:
+    return {**result, 'ignored_metadata_keys': ignored_keys} if ignored_keys else result
 
 
 class MemoryMutations:
@@ -819,7 +840,18 @@ class MemoryMutations:
         in this ship, because no concrete consumer needs it yet and an
         unexercised knob on the event channel is one more thing to get wrong.
         A content amend always emits, flag or not.
+
+        DECLARED LINKS are never written here. ``task_links``,
+        ``task_link_relations`` and ``file_links`` have one writer,
+        ``memory_metadata.stamp_declaration`` at add time, so they are removed
+        from *metadata_patch* and *metadata_delete_keys* before anything else
+        reads them, and named under ``ignored_metadata_keys`` in the result. A
+        call left with nothing to write returns ``status='unchanged'`` without
+        a backend write.
         """
+        metadata_patch, metadata_delete_keys, ignored_keys = _without_declared_links(
+            metadata_patch, metadata_delete_keys,
+        )
         # Journal params: truncated copies for the audit row only. The full
         # values go to the backend — same convention as update_edge's fact.
         params: dict[str, Any] = {'memory_id': memory_id, 'metadata_mode': metadata_mode}
@@ -848,6 +880,14 @@ class MemoryMutations:
         existing = await get_memory_by_id(self._mem0, project_id=project_id, memory_id=memory_id)
         if existing is None:
             return memory_not_found('mem0', memory_id, project_id, nothing_was='updated')
+        if content is None and not metadata_patch and not metadata_delete_keys:
+            return _with_ignored_keys({
+                'status': 'unchanged',
+                'store': 'mem0',
+                'id': memory_id,
+                'content_amended': False,
+                'metadata_patched': False,
+            }, ignored_keys)
 
         # The FULL raw Qdrant payload — mem0-owned keys and custom provenance
         # keys alike. Copied so the arms below can compute a delta against it
@@ -1079,6 +1119,7 @@ class MemoryMutations:
                     'content_amended': False,
                     'metadata_patched': True,
                 }
+            result = _with_ignored_keys(result, ignored_keys)
             op.result_summary = result
 
         # Event on the content arm always; on a metadata-only route only when a

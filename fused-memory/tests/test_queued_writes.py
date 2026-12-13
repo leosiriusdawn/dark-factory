@@ -36,7 +36,7 @@ from fused_memory.services.queued_writes import (
     decode_queued_write,
 )
 from fused_memory.utils.canonical_labels import Referent
-from fused_memory.utils.referent_resolution import ReferentResolution
+from fused_memory.utils.referent_resolution import DeclaredLink, ReferentResolution, Relation
 
 pytestmark = [pytest.mark.whole_tree_guard]
 
@@ -57,6 +57,10 @@ REFERENTS = DecodedReferents(
     (Referent(number='3127'), Referent(number='2500', project_id='reify')),
     'derived',
     (Referent(number='6379', project_id='reify'),),
+)
+DECLARED_LINKS = (
+    DeclaredLink(Referent(number='3127'), Relation.BLOCKER),
+    DeclaredLink(Referent(number='2500', project_id='reify'), None),
 )
 
 
@@ -119,6 +123,10 @@ ALL_VALUES = [
             memory_category=None,
         ),
         id='graphiti-memory-replay',
+    ),
+    pytest.param(_episode(declared_links=DECLARED_LINKS), id='episode-declared-links'),
+    pytest.param(
+        _graphiti_memory(declared_links=DECLARED_LINKS), id='graphiti-memory-declared-links',
     ),
     pytest.param(_mem0_fact(), id='mem0-fact'),
     pytest.param(_mem0_add(), id='mem0-add'),
@@ -854,6 +862,98 @@ class TestReferentWireCodecDegradation:
         })
 
         assert decoded == NO_REFERENTS
+
+
+_GRAPHITI_VALUES = [
+    pytest.param(_episode, id='episode'),
+    pytest.param(_graphiti_memory, id='graphiti-memory'),
+]
+
+#: Present ``declared_links`` blobs no reader can use. Each degrades the whole
+#: field to ``()``: a partial list would drop a link silently.
+_UNREADABLE_LINK_BLOBS = [
+    pytest.param(None, id='null'),
+    pytest.param('blocker', id='string'),
+    pytest.param({'number': '3127'}, id='dict'),
+    pytest.param([7], id='non-dict-entry'),
+    pytest.param([{'kind': 'task', 'number': 3127}], id='int-number'),
+    pytest.param([{'kind': 'task', 'project_id': 7, 'number': '3127'}], id='int-project-id'),
+    pytest.param([{'kind': 'unregistered_kind', 'number': '3127'}], id='unregistered-kind'),
+    pytest.param(
+        [{'kind': 'task', 'project_id': '', 'number': '3127', 'relation': 'fixes'}],
+        id='relation-outside-the-vocabulary',
+    ),
+    pytest.param(
+        [{'kind': 'task', 'project_id': '', 'number': '3127', 'relation': 3}],
+        id='non-string-relation',
+    ),
+    pytest.param(
+        [
+            {'kind': 'task', 'project_id': '', 'number': '1', 'relation': 'cause'},
+            {'kind': 'task', 'project_id': '', 'number': '2', 'relation': 'nonsense'},
+        ],
+        id='good-link-beside-a-bad-one',
+    ),
+]
+
+
+class TestDeclaredLinksWireCodec:
+    """The declared task links a Graphiti write carries to its executor, under their own wire key."""
+
+    @pytest.mark.parametrize('make', _GRAPHITI_VALUES)
+    def test_an_unset_value_carries_no_links(self, make):
+        assert make().declared_links == ()
+
+    @pytest.mark.parametrize('make', _GRAPHITI_VALUES)
+    def test_the_links_ride_their_own_wire_key(self, make):
+        body = json.loads(make(declared_links=DECLARED_LINKS).to_json())
+
+        assert body['declared_links'] == [
+            {'kind': 'task', 'project_id': '', 'number': '3127', 'relation': 'blocker'},
+            {'kind': 'task', 'project_id': 'reify', 'number': '2500', 'relation': None},
+        ]
+        assert body['referents'] == REFERENTS.to_wire()
+
+    @pytest.mark.parametrize('make', _GRAPHITI_VALUES)
+    def test_the_links_round_trip_with_a_none_relation(self, make):
+        value = make(declared_links=DECLARED_LINKS)
+
+        decoded = type(value).from_json(value.to_json(), group_id='dark_factory')
+
+        assert decoded.declared_links == DECLARED_LINKS
+        assert decoded.declared_links[1].relation is None
+
+    @pytest.mark.parametrize('make', _GRAPHITI_VALUES)
+    def test_a_legacy_row_without_the_key_decodes_to_no_links(self, make, caplog):
+        body = json.loads(make(declared_links=DECLARED_LINKS).to_json())
+        del body['declared_links']
+
+        with caplog.at_level('WARNING'):
+            decoded = _decode(type(make()), body)
+
+        assert decoded.declared_links == ()
+        assert not caplog.records
+
+    @pytest.mark.parametrize('blob', _UNREADABLE_LINK_BLOBS)
+    @pytest.mark.parametrize('make', _GRAPHITI_VALUES)
+    def test_an_unreadable_blob_degrades_to_no_links_and_warns(self, make, blob, caplog):
+        body = json.loads(make().to_json()) | {'declared_links': blob}
+
+        with caplog.at_level('WARNING'):
+            decoded = _decode(type(make()), body)
+
+        assert decoded.declared_links == ()
+        assert decoded.content == make().content
+        assert any(
+            rec.levelname == 'WARNING' and 'declared_links' in rec.getMessage()
+            for rec in caplog.records
+        ), f'no WARNING naming the payload key; got {[r.getMessage() for r in caplog.records]}'
+
+    @pytest.mark.parametrize('blob', _UNREADABLE_LINK_BLOBS)
+    def test_an_unreadable_blob_never_disturbs_the_referents(self, blob):
+        body = json.loads(_episode().to_json()) | {'declared_links': blob}
+
+        assert _decode(QueuedEpisodeWrite, body).referents == REFERENTS
 
 
 ALLOWED_FIRST_PARTY = frozenset({

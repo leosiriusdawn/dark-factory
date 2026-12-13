@@ -3589,3 +3589,51 @@ class TestNearestPoints:
             pytest.raises(TimeoutError),
         ):
             await backend.nearest_points(Scope(project_id='dark_factory'), [0.1], limit=3)
+
+
+class TestScrollByMetadataMatchesAListMember:
+    """A filter value matches a point whose payload LISTS it (task 12464).
+
+    ``task_links`` and ``file_links`` are flat lists so the lookup tool finds
+    the notes that declare one task or file. Against a real in-memory Qdrant,
+    so the list-member semantics the service-level doubles copy is pinned.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_listed_ref_is_found(self, mock_config):
+        import uuid
+
+        from qdrant_client import AsyncQdrantClient
+        from qdrant_client import models as qmodels
+
+        scope = Scope(project_id='p')
+        collection = scope.mem0_collection_name(mock_config.mem0.collection_prefix)
+        listing = str(uuid.uuid5(uuid.NAMESPACE_URL, 'task-links/listing'))
+        other = str(uuid.uuid5(uuid.NAMESPACE_URL, 'task-links/other'))
+        client = AsyncQdrantClient(location=':memory:')
+        await client.create_collection(
+            collection,
+            vectors_config=qmodels.VectorParams(size=3, distance=qmodels.Distance.COSINE),
+        )
+        await client.upsert(collection, points=[
+            qmodels.PointStruct(id=listing, vector=[1.0, 0.0, 0.0], payload={
+                'user_id': 'p', 'created_at': '2026-12-13T00:00:00+00:00',
+                'task_links': ['dark_factory:3127', 'reify:132'],
+            }),
+            qmodels.PointStruct(id=other, vector=[0.0, 1.0, 0.0], payload={
+                'user_id': 'p', 'created_at': '2026-12-13T00:00:00+00:00',
+                'task_links': ['dark_factory:2500'],
+            }),
+        ])
+        backend = Mem0Backend(mock_config)
+        try:
+            with (
+                patch.object(backend, '_get_async_qdrant', AsyncMock(return_value=client)),
+                patch.object(backend, '_get_instance', AsyncMock()),
+            ):
+                rows = await backend.scroll_by_metadata(scope, {'task_links': 'reify:132'})
+        finally:
+            await client.close()
+
+        assert [row['id'] for row in rows] == [listing]
+        assert rows[0]['metadata']['task_links'] == ['dark_factory:3127', 'reify:132']

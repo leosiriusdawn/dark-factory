@@ -971,10 +971,11 @@ class TestShutdownBudgetArithmetic:
         assert main_mod._MEMORY_CLOSE_STEP_TIMEOUT > main_mod._CLEANUP_STEP_TIMEOUT
         # Dominates the worst-case bounded close: every sub-close's budget,
         # summed by MemoryService.close_budget_secs, runs sequentially inside
-        # the one step.
+        # the one step. Strictly, so the margin cannot silently reach zero and
+        # let the outer step cut the last sub-close short.
         assert (
             build_memory_service(mock_config).close_budget_secs()
-            <= main_mod._MEMORY_CLOSE_STEP_TIMEOUT
+            < main_mod._MEMORY_CLOSE_STEP_TIMEOUT
         )
 
         # Illustrative worst-case step sum with the resized memory-close budget

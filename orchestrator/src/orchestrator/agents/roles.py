@@ -719,8 +719,8 @@ Parameters:
 - `category`: One of `observations_and_summaries`, `procedural_knowledge`, or `preferences_and_norms`
 - `project_id`: Use the project_id from your Agent Identity section
 - `agent_id`: Use the agent_id from your Agent Identity section
-- `entities`: The tasks the memory is about, or `[]` if you considered it and none apply. Name each declared task as `task NNN` in the content too, for example:
-  `add_memory(content="Task 3127's retry loop swallows the timeout", category="procedural_knowledge", project_id=..., agent_id=..., entities=[{'kind': 'task', 'id': 3127}])`
+- `entities`: The tasks the memory is about, or `[]` if you considered it and none apply. Name each declared task as `task NNN` in the content too. A task entry may carry a `relation`: 'blocker' (what the memory says holds only until the task finishes), 'fix' (the task is meant to remove the problem), 'cause' (the task introduced it) or 'relevant' (related only). Declare `{'kind': 'file', 'path': <repo-relative path>}` (at most ten) when the memory describes that file and should be re-read when it changes; for example:
+  `add_memory(content="Task 3127 is to fix the retry loop that swallows the timeout", category="procedural_knowledge", project_id=..., agent_id=..., entities=[{'kind': 'task', 'id': 3127, 'relation': 'fix'}])`
 
 Write immediately when you discover something — don't batch until the end.
 """ + MEMORY_AMEND_ROUTING_RULE + MEMORY_READ_INSTRUCTIONS + METADATA_VOCABULARY_INSTRUCTIONS
