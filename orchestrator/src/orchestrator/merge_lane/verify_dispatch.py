@@ -54,6 +54,7 @@ from orchestrator.merge_lane.post_merge_verify import (
 from orchestrator.merge_lane.remerge_base import DispatchAnchor, RemergeClaim, entry_successor_base
 from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember, resolve_tested_tree
 from orchestrator.merge_lane.types import (
+    AnchorPending,
     ChainPlan,
     ChainResult,
     DecidedItem,
@@ -66,6 +67,7 @@ from orchestrator.merge_lane.types import (
     MergeOutcome,
     MergeRequest,
     NoHost,
+    ParkedDispatch,
     RealMergeItem,
     RemergeBase,
     SpeculativeItem,
@@ -160,6 +162,17 @@ def _link_members(chain: ChainResult | None) -> tuple[TreeMember, ...]:
             chain.link_request_ids, chain.links, chain.link_tips, strict=True,
         )
     )
+
+
+def _build_decision(plan: ChainPlan | None) -> asyncio.Future[None] | None:
+    """The undone decision a planned build resolves (task 12569); None with no plan."""
+    return None if plan is None else asyncio.get_running_loop().create_future()
+
+
+def _decide(decided: asyncio.Future[None] | None) -> None:
+    """Mark a planned build decided, once; a no-op with no plan or once done."""
+    if decided is not None and not decided.done():
+        decided.set_result(None)
 
 
 def _passthrough(
@@ -284,6 +297,7 @@ class VerifyDispatcher:
         self._merger = merger
         self._worktrees = worktrees
         self._chain_invalidated = False
+        self._announced_parks: dict[str, str | None] = {}
         self._counters = InflightVerifyCounters()
         self._inflight_lane = InflightVerifyLane(
             git_ops=git_ops,
@@ -386,17 +400,21 @@ class VerifyDispatcher:
             dispatch_facts=with_chain_members(GATE_INLINE_VERIFY_FACTS, req, None), **gate_kwargs,
         )
 
-    async def dispatch(self, item: SpeculativeItem) -> InflightEntry | NoHost:
+    async def dispatch(self, item: SpeculativeItem) -> InflightEntry | ParkedDispatch:
         """Dispatch *item* to a verify host.
 
         An :class:`InflightEntry` for the caller's frontier, which is a
         passthrough with no lease for an abandoned, halted or decided item, or
-        :class:`NoHost` when no slot is free, holding the item this dispatch
-        produced (a dispatch-time re-merge's replacement when there was one)
-        for the redispatch park. No return carries a cap permit.
+        a :class:`ParkedDispatch` for the redispatch park: :class:`NoHost`
+        when no slot is free, holding the item this dispatch produced (a
+        dispatch-time re-merge's replacement when there was one), or
+        :class:`AnchorPending` when its live anchor is still building its
+        chain, holding the item untouched (task 12569). No return carries a
+        cap permit.
         """
         item = self._release_cap_permit(item)
         req = item.request
+        announced_tip = self._announced_parks.pop(req.request_id, None)
         if self._custody.request_abandoned(req):
             return await self._abandon_predispatch(item)
         halted = self._halt.is_operator_halted or self._custody.admission_halted()
@@ -408,7 +426,7 @@ class VerifyDispatcher:
         allocator = self._host_allocator(req.config)
         if allocator.free_host_count() == 0:
             return NoHost(item)
-        return await self._dispatch_on_free_host(item, allocator)
+        return await self._dispatch_on_free_host(item, allocator, announced_tip)
 
     def _release_cap_permit(self, item: SpeculativeItem) -> SpeculativeItem:
         """Mechanism 1: hand the merger-ahead cap back on drain, before any branching."""
@@ -437,17 +455,22 @@ class VerifyDispatcher:
         return _predispatch(item, InflightStatus.REQUEUED_PREDISPATCH)
 
     async def _dispatch_on_free_host(
-        self, item: RealMergeItem, allocator: HostAllocator,
-    ) -> InflightEntry | NoHost:
+        self, item: RealMergeItem, allocator: HostAllocator, announced_tip: str | None,
+    ) -> InflightEntry | ParkedDispatch:
         """Re-merge a stale or dead-based item first, then verify what is current.
 
-        The entry keeps the ORIGINAL speculative flag; the permit follows the
-        item, so a replacement carries the permit its claim decided.
+        An item whose live anchor is still provisional parks before any
+        re-merge cause is weighed, so it takes no lease, discards nothing and
+        keeps its permit (task 12569). The entry keeps the ORIGINAL
+        speculative flag; the permit follows the item, so a replacement
+        carries the permit its claim decided.
         """
         was_speculative = item.speculative
         in_verify = self._frontier.has_inflight_verify()
         main_sha = await self._dispatch_main_sha(item, in_verify)
         stacking = self._remerge.dispatch_anchor(item, main_sha)
+        if stacking.tip_pending:
+            return self._park_for_the_build(item, stacking.anchor.tip, announced_tip)
         cause = self._remerge_cause(item, main_sha, in_verify, stacking)
         if cause is not None:
             replacement = await self._remerge_stale(item, main_sha, cause)
@@ -463,6 +486,22 @@ class VerifyDispatcher:
             if cause is not None:
                 await self._discard_unlaunched_replacement(item)
             raise
+
+    def _park_for_the_build(
+        self, item: RealMergeItem, tip: str | None, announced_tip: str | None,
+    ) -> AnchorPending:
+        """*item* waits for its anchor's owner to decide its successor base
+        (task 12569).  The park is logged at INFO once per request and
+        provisional *tip*; the poll's repeat parks behind the tip
+        *announced_tip* already named log at DEBUG."""
+        self._announced_parks[item.request.request_id] = tip
+        logger.log(
+            logging.DEBUG if tip == announced_tip else logging.INFO,
+            'Task %s: live tip %s is provisional while its owner builds its chain; '
+            'parked until the build decides',
+            item.request.task_id, tip,
+        )
+        return AnchorPending(item)
 
     async def _dispatch_main_sha(self, item: RealMergeItem, in_verify: bool) -> str:
         """Main, read only when a consumer needs it; '' fails the checks open.
@@ -535,11 +574,12 @@ class VerifyDispatcher:
         """Discard *item*'s build and re-merge it onto its claimed base.
 
         The registry holds the request at MERGING for the re-merge window.
-        A head's planned chain can publish while the re-merge runs, so the
-        replacement is re-checked once against INV-3 and the stacking rule
-        before the window closes (task 12567).  A merger holding *item*'s
-        commit (D2) is re-pointed only at the final replacement, so it never
-        stacks on an intermediate one that the re-check discards.
+        The replacement's base can die, or its anchor move, while the
+        re-merge runs, so it is re-checked once against INV-3 and the
+        stacking rule before the window closes (task 12567).  A merger
+        holding *item*'s commit (D2) is re-pointed only at the final
+        replacement, so it never stacks on an intermediate one that the
+        re-check discards.
         """
         req = item.request
         self._custody.note_transition(
@@ -730,13 +770,17 @@ class VerifyDispatcher:
         the deep-verify discriminator). The entry's ``merge_wt`` is the item's
         own ephemeral even on the chain arm, where the verify disposes of it.
         The tested tree's base is resolved here, at dispatch; a planned chain's
-        tree is published by its verify task when the build returns.
+        tree is published by its verify task when the build returns. A planned
+        entry's successor base stays undecided until then, or until the verify
+        task ends first (task 12569).
         """
         verify_wt = VerifyWorktreeHandle(merge_wt=item.merge_wt, spec_warm=False)
         entry_slot = InflightEntrySlot()
         base_tree = self._resolve_base_tree(item, placement.base_on_main)
+        decided = _build_decision(placement.plan)
         planned_build = None if placement.plan is None else PlannedChainBuild(
-            placement.plan, functools.partial(self._publish_build, entry_slot, base_tree),
+            placement.plan,
+            functools.partial(self._publish_build, entry_slot, base_tree, decided),
         )
         verify_task = asyncio.ensure_future(
             self._custody.release_at_verdict(
@@ -749,6 +793,8 @@ class VerifyDispatcher:
                 entry_slot,
             ),
         )
+        if decided is not None:
+            verify_task.add_done_callback(lambda _task: _decide(decided))
         entry = InflightEntry(
             item=item,
             lease=lease,
@@ -761,6 +807,7 @@ class VerifyDispatcher:
             verify_base_divergence=placement.divergence,
             chain_plan=placement.plan,
             rule_plan=placement.rule_plan,
+            successor_base_decided=decided,
         )
         entry_slot.entry = entry
         if placement.plan is None:
@@ -769,17 +816,23 @@ class VerifyDispatcher:
 
     def _publish_build(
         self, entry_slot: InflightEntrySlot, base_tree: TestedTree | None,
-        chain: ChainResult | None,
+        decided: asyncio.Future[None] | None, chain: ChainResult | None,
     ) -> None:
-        """Publish what a planned build produced, then decide the merger's hold on it.
+        """Publish what a planned build produced, decide the merger's hold on
+        it, then mark the build *decided*.
 
         The chain, then the tree, go on the entry first, so a successor the
         merger stacks on the chain tip finds that tree among the live trees.
+        *decided* is set last, in a ``finally``, so a dispatch it wakes finds
+        both on the entry, and a raising decision still wakes it (task 12569).
         """
-        if chain is not None:
-            self._publish_chain(entry_slot, chain)
-        self._publish_tree(entry_slot, base_tree, chain)
-        self._chain_planning.decide_successor_base(entry_slot)
+        try:
+            if chain is not None:
+                self._publish_chain(entry_slot, chain)
+            self._publish_tree(entry_slot, base_tree, chain)
+            self._chain_planning.decide_successor_base(entry_slot)
+        finally:
+            _decide(decided)
 
     def _publish_chain(self, entry_slot: InflightEntrySlot, chain: ChainResult) -> None:
         """Publish *chain* on the entry, once; never raises, as :meth:`_publish_tree`
