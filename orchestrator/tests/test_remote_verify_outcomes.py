@@ -5,17 +5,24 @@ Rows are read back only through orchestrator/src/orchestrator/verify_outcome_sto
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import logging
-from collections.abc import Awaitable, Callable
+import os
+import subprocess
+import sys
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _gate_fixtures import gated_remote_runner
+from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
 from _task_verify_fixtures import task_verify_spec
+from _task_verify_integration_rig import GREEN, LAPTOP, MODULE, Scene, Verdict, open_scene
 from shared.project_layout import verify_outcomes_db
 
 from orchestrator.config import OrchestratorConfig
@@ -26,6 +33,7 @@ from orchestrator.merge_verify_facts import ChainMembers, MergeVerifyDispatchFac
 from orchestrator.verify import VerifyResult, unconsumed_replay_result
 from orchestrator.verify_outcome_store import (
     NodeExecution,
+    NonPassingExecution,
     Outcome,
     RunIdentity,
     Stage,
@@ -268,3 +276,132 @@ class TestTheMergePoolNamesTheChainAndReason:
         assert (retried.chain_task_ids, retried.dispatch_reason) == (('7', '8'), 'retry_held_host')
         rows = events.fetch_events_by_type(EventType.merge_verify)
         assert [row['data']['run_key'] for row in rows] == [first.run_key, retry.run_key]
+
+
+_RIG_TEST_FILE = f'{MODULE}/test_x.py'
+_RIG_GREEN_TESTS = 'def test_passes() -> None:\n    pass\n'
+_RIG_RED_TESTS = (
+    'import pytest\n\n\n'
+    "@pytest.fixture\ndef broken():\n    raise RuntimeError('setup broke')\n\n\n"
+    'def test_passes() -> None:\n    pass\n\n\n'
+    "def test_fails() -> None:\n    assert 1 == 2, 'one is not two'\n\n\n"
+    'def test_setup_errors(broken) -> None:\n    pass\n'
+)
+_REMOTE_MINE = {'verify_task_host_policy': 'remote_modules', 'verify_task_remote_modules': [MODULE]}
+
+
+@contextlib.asynccontextmanager
+async def _real_pytest_scene(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tests: str, **overrides: Any,
+) -> AsyncIterator[Scene]:
+    """The rig's scene with *tests* committed as the task's test file, run by this interpreter's pytest.
+
+    The task worktree gets the ``.task/`` a live one has, where a local task verify writes its junit.
+    """
+    monkeypatch.delenv('PYTHONPATH', raising=False)
+    path = f'{Path(sys.executable).parent}{os.pathsep}{os.environ["PATH"]}'
+    async with open_scene(tmp_path, monkeypatch, verify_env={'PATH': path}, **_REMOTE_MINE, **overrides) as scene:
+        (scene.worktree / _RIG_TEST_FILE).write_text(tests, encoding='utf-8')
+        await scene.harness.git_ops.commit(scene.worktree, 'real pytest tests')
+        (scene.worktree / '.task').mkdir()
+        yield scene
+
+
+def _merge_base(worktree: Path) -> str:
+    return subprocess.run(
+        ['git', '-C', str(worktree), 'merge-base', 'main', 'HEAD'], check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def _non_passing_rows(db: Path) -> list[NonPassingExecution]:
+    now = datetime.now(UTC)
+    rows = non_passing(db, since=now - timedelta(hours=1), until=now + timedelta(hours=1))
+    assert rows is not None
+    return rows
+
+
+@pytest.mark.asyncio
+@pytest.mark.large
+@pytest.mark.usefixtures('code_default_config')
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+class TestThroughTheInProcessRemote:
+    """The real verify-task CLI behind RemoteRunner's ssh seam, under the harness's own dispatcher.
+
+    Large: each leg spawns a nested pytest, the remote one on the in-process CLI's thread.
+    """
+
+    async def test_a_green_remote_leg_is_recorded_under_the_laptop(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async with _real_pytest_scene(tmp_path, monkeypatch, _RIG_GREEN_TESTS) as scene:
+            db = verify_outcomes_db(scene.config.project_root)
+
+            result = await scene.call([scene.module(MODULE, test='pytest')])
+
+            assert result.passed, result.summary
+            assert result.run_key is not None
+            assert run_identity(db, result.run_key) == RunIdentity(
+                result.run_key, Stage.TASK, LAPTOP, scene.task_id, 1, scene.tip, _merge_base(scene.worktree), None,
+                dispatch_reason='remote',
+            )
+            since, until = _window()
+            totals = node_totals(db, f'{_RIG_TEST_FILE}::test_passes', since=since, until=until)
+            assert totals is not None
+            assert [(t.stage, t.runner, t.executions) for t in totals] == [(Stage.TASK, LAPTOP, 1)]
+
+    async def test_a_red_remote_legs_failure_and_setup_error_are_recorded_under_the_laptop(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async with _real_pytest_scene(tmp_path, monkeypatch, _RIG_RED_TESTS) as scene:
+            db = verify_outcomes_db(scene.config.project_root)
+
+            result = await scene.call([scene.module(MODULE, test='pytest')])
+
+            assert not result.passed, result.summary
+            assert result.run_key is not None
+            assert sorted(
+                (r.run_key, r.runner, r.dispatch_reason, r.node_id, r.outcome, r.exc_type, r.message)
+                for r in _non_passing_rows(db)
+            ) == [
+                (result.run_key, LAPTOP, 'remote', f'{_RIG_TEST_FILE}::test_fails', Outcome.FAIL,
+                 'AssertionError', 'AssertionError: one is not two'),
+                (result.run_key, LAPTOP, 'remote', f'{_RIG_TEST_FILE}::test_setup_errors', Outcome.ERROR,
+                 'RuntimeError', 'RuntimeError: setup broke'),
+            ]
+
+    async def test_an_older_host_without_outcomes_returns_its_green_and_warns_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        async with _real_pytest_scene(tmp_path, monkeypatch, _RIG_GREEN_TESTS) as scene:
+            db = verify_outcomes_db(scene.config.project_root)
+            scene.laptop.answers['verify-task'] = Verdict(GREEN)
+
+            with caplog.at_level(logging.WARNING):
+                result = await scene.call([scene.module(MODULE, test='pytest')])
+
+            assert result.passed, result.summary
+            assert result.run_key is not None
+            assert run_identity(db, result.run_key) is None
+            assert len([
+                r for r in caplog.records
+                if r.levelno == logging.WARNING and 'no per-test outcomes' in r.getMessage()
+            ]) == 1
+
+    async def test_a_cross_checked_remote_verdict_records_both_runs_at_one_sha(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async with _real_pytest_scene(
+            tmp_path, monkeypatch, _RIG_RED_TESTS, verify_task_remote_cross_check_every_n=1,
+        ) as scene:
+            db = verify_outcomes_db(scene.config.project_root)
+
+            result = await scene.call([scene.module(MODULE, test='pytest')])
+
+            assert not result.passed, result.summary
+            runs = {(r.run_key, r.runner, r.dispatch_reason, r.sha) for r in _non_passing_rows(db)}
+            assert sorted((runner, reason, sha) for _key, runner, reason, sha in runs) == [
+                (LAPTOP, 'remote', scene.tip), ('local', 'cross_check', scene.tip),
+            ]
+            [local_key] = [key for key, runner, _reason, _sha in runs if runner == 'local']
+            assert result.run_key == local_key
+            assert scene.sidecar()['reason'] == 'cross_check'
