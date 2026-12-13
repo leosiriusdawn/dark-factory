@@ -23,7 +23,6 @@ from _real_project_slice import real_project_slice as real_project_slice
 from shared.cgroup_slice import project_slice_name
 
 from orchestrator.config import (
-    FusedMemoryConfig,
     ModuleConfig,
     OrchestratorConfig,
     VerifyCgroupMemoryConfig,
@@ -198,7 +197,7 @@ class TestRealScopeMemoryLimits:
             verify_cgroup_memory=VerifyCgroupMemoryConfig(
                 high_gib=high, max_gib=cap, swap_max_gib=swap,
             ),
-            fused_memory=FusedMemoryConfig(project_id=real_project_slice.project_id),
+            project_root=real_project_slice.project_root,
         )
         module_config = ModuleConfig(
             prefix='pkg',

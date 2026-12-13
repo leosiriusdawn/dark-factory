@@ -11,7 +11,7 @@ Placeholders:
 
 ## dark-factory-orchestrator.yaml
 
-Modelled on the existing project configs (reify, dark-factory). Only `project_root`, `fused_memory.project_id`, the verify commands, `escalation.port`, and the `sandbox` block (both `enabled` and `backend`, never omitted or trimmed to `enabled` alone) are strictly required; the rest are sensible, explicit defaults worth writing so the file is self-documenting.
+Modelled on the existing project configs (reify, dark-factory). Only `project_root`, the verify commands, `escalation.port`, and the `sandbox` block (both `enabled` and `backend`, never omitted or trimmed to `enabled` alone) are strictly required; `fused_memory.project_id` derives from `project_root`. The rest are sensible, explicit defaults worth writing so the file is self-documenting.
 
 ```yaml
 # <PROJECT_ID> — dark-factory orchestrator configuration.
@@ -20,11 +20,10 @@ Modelled on the existing project configs (reify, dark-factory). Only `project_ro
 
 project_root: "<TARGET>"
 
-# Shared fused-memory HTTP server (one server, all projects). Only project_id
-# is per-project; the URL is always 8002.
+# Shared fused-memory HTTP server (one server, all projects); the URL is always
+# 8002. project_id is never declared: it derives from project_root's basename.
 fused_memory:
   url: "http://127.0.0.1:8002"
-  project_id: "<PROJECT_ID>"
   server_command: []
 
 # Escalation MCP — unique port per project; MUST match .mcp.json so interactive

@@ -155,7 +155,6 @@ def _root_yaml(
         'verify_cross_check_remote_green': False,
         'chronic_flake': {'enabled': chronic_markers},
         'flake_ledger': flake_ledger,
-        'fused_memory': {'project_id': PROJECT_ID},
     })
 
 
@@ -225,7 +224,7 @@ class FlakeBoundaryScene:
         cls, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *,
         breadth: Literal['scoped', 'full'] = 'full', chronic_markers: bool = False,
     ) -> FlakeBoundaryScene:
-        root = tmp_path / 'project'
+        root = tmp_path / PROJECT_ID
         config_path = root / ROOT_CONFIG
         root.mkdir(parents=True)
         config_path.write_text(_root_yaml(
