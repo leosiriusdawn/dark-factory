@@ -20,13 +20,10 @@ Modelled on the existing project configs (reify, dark-factory). Only `project_ro
 
 project_root: "<TARGET>"
 
-# Shared fused-memory HTTP server (one server, all projects). Only project_id
-# is per-project; the URL is always 8002.
+# Shared fused-memory HTTP server (one server, all projects); the URL is always
+# 8002. project_id is never declared: it derives from project_root's basename.
 fused_memory:
   url: "http://127.0.0.1:8002"
-  # Must equal project_root's basename rule (shared.project_id.project_id_for_root),
-  # or the loader refuses the config; omit it to derive.
-  project_id: "<PROJECT_ID>"
   server_command: []
 
 # Escalation MCP — unique port per project; MUST match .mcp.json so interactive
