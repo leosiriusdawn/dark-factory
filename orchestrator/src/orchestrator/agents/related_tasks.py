@@ -258,7 +258,7 @@ def _dependency_fact(value: object, where: str) -> DependencyFact:
 
 def _similar_tasks(payload: Mapping[str, Any], read_at: datetime, project: str) -> _SimilarTasks | ReadFailed:
     if payload.get('degraded'):
-        return ReadFailed(f'the task corpus could not be searched: {payload!r}')
+        return ReadFailed('the task corpus could not be searched (degraded reply)')
     return _SimilarTasks(
         read_at=read_at,
         hits=tuple(_similar_hit(hit, f'results[{i}]', project) for i, hit in enumerate(_list(payload, 'results'))),

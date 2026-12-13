@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Iterable, Mapping, Sequence
@@ -30,6 +31,7 @@ from orchestrator.agents.harness_guidance import WAIT_PATTERN_REMINDER
 from orchestrator.agents.landed_sha_searches import LandedShaSearches, already_merged_step
 from orchestrator.agents.memory_recall import MemoryRecall
 from orchestrator.agents.metadata_list_block import MetadataListBlock
+from orchestrator.agents.related_tasks import Caller, RelatedTaskReads
 from orchestrator.agents.review_briefing import (
     ReviewSubject,
     amendment_scope_section,
@@ -613,6 +615,9 @@ class BriefingAssembler:
         self.config = config
         self.project_id = config.fused_memory.project_id
         self._memory_recall = MemoryRecall(config.fused_memory.url, self.project_id)
+        self._related_tasks = RelatedTaskReads(
+            self._memory_recall.call_tool, self.project_id, config.project_root,
+        )
 
     def _agent_identity(self, task_id: str | None, role: str) -> str:
         agent_id = _caller_agent_id(task_id, role)
@@ -1187,7 +1192,7 @@ instead.
         """
         scope = _plan_scope(plan, task_id)
         if context is None:
-            context = await self._get_memory_context(scope, 'implementer')
+            context = await self._get_memory_context(scope, 'implementer', landed_paths=scope.files)
 
         identity = self._agent_identity(scope.task_id, 'implementer')
 
@@ -1337,7 +1342,7 @@ Before writing any new code, walk the pending steps in plan order:
         """
         scope = _plan_scope(plan, task_id)
         if context is None:
-            context = await self._get_memory_context(scope, 'implementer')
+            context = await self._get_memory_context(scope, 'implementer', landed_paths=scope.files)
 
         identity = self._agent_identity(scope.task_id, 'implementer')
 
@@ -1435,7 +1440,7 @@ This task holds locks for the following modules:
         """
         scope = _plan_scope(plan, task_id)
         if context is None:
-            context = await self._get_memory_context(scope, 'debugger')
+            context = await self._get_memory_context(scope, 'debugger', landed_paths=scope.files)
 
         identity = self._agent_identity(scope.task_id, 'debugger')
         verify_attempt = _format_verify_attempt(attempt_context) if attempt_context else ''
@@ -1589,7 +1594,7 @@ This task holds locks for the following modules:
         """Build prompt for the completion judge agent."""
         scope = _plan_scope(plan, task_id)
         if context is None:
-            context = await self._get_memory_context(scope, 'judge')
+            context = await self._get_memory_context(scope, 'judge', landed_paths=scope.files)
 
         identity = self._agent_identity(scope.task_id, 'judge')
 
@@ -1724,7 +1729,7 @@ where the previous agent left off.
         prompt claims nothing about the plan's progress.
         """
         scope = _plan_scope(plan, task_id)
-        context = await self._get_memory_context(scope, 'implementer')
+        context = await self._get_memory_context(scope, 'implementer', landed_paths=scope.files)
         identity = self._agent_identity(scope.task_id, 'implementer')
         return f"""\
 {context}
@@ -1837,9 +1842,20 @@ Handle this escalation, then call `resolve_issue` with a summary.
             lines.append(f'- **Suggested action:** {escalation["suggested_action"]}')
         return chr(10).join(lines)
 
-    async def _get_memory_context(self, scope: BriefingScope, role: str) -> str:
-        """The ``# Context`` block for a dispatch about *scope* by *role*."""
-        return await self._memory_recall.context_block(scope, _caller_agent_id(scope.task_id, role))
+    async def _get_memory_context(
+        self, scope: BriefingScope, role: str, *, landed_paths: Sequence[str] = (),
+    ) -> str:
+        """The ``# Context`` block for a dispatch about *scope* by *role*, then its ``# Related tasks`` section.
+
+        *landed_paths* are the files whose recent landings the section lists;
+        only the plan-briefed roles pass them.
+        """
+        caller = Caller(_caller_agent_id(scope.task_id, role), scope.task_id)
+        context, related = await asyncio.gather(
+            self._memory_recall.context_block(scope, caller.agent_id),
+            self._related_tasks.related_section(scope.task_id, landed_paths, caller),
+        )
+        return f'{context}\n\n{related}' if related else context
 
     def _format_prior_proposal(self, task: dict) -> str:
         """Format the most recent dry-run block-time proposal, if any.
