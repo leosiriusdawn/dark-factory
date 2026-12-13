@@ -49,6 +49,7 @@ from fused_memory.maintenance.cross_graph_move import (
     move_entity_across_graphs,
     parse_compact_vector_reply,
     recreate_subgraph_relationships,
+    rekey_node_in_place,
 )
 
 # ---------------------------------------------------------------------------
@@ -1724,6 +1725,41 @@ class TestDeleteSourceNode:
 
 
 # ---------------------------------------------------------------------------
+# rekey_node_in_place -- the in-place group_id re-key (REKEY disposition)
+# ---------------------------------------------------------------------------
+
+REKEYED_GROUP_ID_FIXTURE = 'dark_factory'
+
+
+class TestRekeyNodeInPlace:
+    """rekey_node_in_place(graphiti, uuid, source_graph, new_group_id) only ever
+    SETs group_id, so no window opens in which the node's only copy is lost."""
+
+    @pytest.mark.asyncio
+    async def test_sets_group_id_on_the_node_its_edges_and_its_mentions_only(
+        self, mock_config, make_backend, make_graph_mock,
+    ):
+        source_mock = make_graph_mock()
+        backend = _backend_over(make_backend, mock_config, {SOURCE_GRAPH_FIXTURE: source_mock})
+
+        await rekey_node_in_place(
+            backend, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, REKEYED_GROUP_ID_FIXTURE,
+        )
+
+        source_mock.ro_query.assert_not_awaited()
+        cyphers = [extract_cypher(call) for call in source_mock.query.call_args_list]
+        assert len(cyphers) == 3
+        node_set, edge_set, mention_set = cyphers
+        assert node_set.startswith('MATCH (n:Entity {uuid: $uuid}) SET n.group_id')
+        assert 'RELATES_TO' in edge_set and 'SET e.group_id' in edge_set
+        assert 'MENTIONS' in mention_set and 'SET e.group_id' in mention_set
+        assert all('CREATE' not in c and 'DELETE' not in c for c in cyphers)
+        assert [extract_params(call) for call in source_mock.query.call_args_list] == [
+            {'uuid': NODE_UUID_FIXTURE, 'gid': REKEYED_GROUP_ID_FIXTURE},
+        ] * 3
+
+
+# ---------------------------------------------------------------------------
 # step-1/2 (task 2502): create_moved_episode (Phase A, Episodic-scoped,
 # embedding-free episode relocation)
 # ---------------------------------------------------------------------------
@@ -3132,6 +3168,12 @@ class TestCrossGraphMoveIsBudgeted:
                 'delete_source_episode', _WRITE_S, id='delete_source_episode',
             ),
             pytest.param(
+                lambda g: rekey_node_in_place(
+                    g, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, REKEYED_GROUP_ID_FIXTURE,
+                ),
+                'rekey_node_in_place', _WRITE_S, id='rekey_node_in_place',
+            ),
+            pytest.param(
                 lambda g: merge_foreign_duplicate(
                     g, NODE_UUID_FIXTURE, WRONG_GRAPH_FIXTURE, HOME_GRAPH_FIXTURE,
                 ),
@@ -3206,6 +3248,12 @@ _LOCKED_MUTATORS = [
     pytest.param(
         lambda g: recreate_subgraph_relationships(g, _THREE_GRAPH_SPECS),
         ('g_a', 'g_b', 'g_c'), id='recreate_subgraph_relationships',
+    ),
+    pytest.param(
+        lambda g: rekey_node_in_place(
+            g, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, REKEYED_GROUP_ID_FIXTURE,
+        ),
+        (SOURCE_GRAPH_FIXTURE,), id='rekey_node_in_place',
     ),
 ]
 

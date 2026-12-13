@@ -750,37 +750,6 @@ class TestClassifyNode:
 
 
 # ===========================================================================
-# Tests: rekey_node_in_place (step-25/26 review-fix)
-# ===========================================================================
-
-class TestRekeyNodeInPlace:
-    """Tests for async rekey_node_in_place(graph, uuid, new_group_id).
-
-    Anti-data-loss invariant: an in-place re-key must NEVER open a
-    CREATE-then-DETACH-DELETE window -- it only ever SETs group_id.
-    """
-
-    @pytest.mark.asyncio
-    async def test_rewrites_group_id_in_place_no_create_no_delete(self):
-        """Rewrites group_id via graph.query (a mutation, not ro_query): at
-        least one call carries 'SET' + 'group_id' with new_group_id as a
-        param, and NO call ever carries 'CREATE' or 'DETACH DELETE'."""
-        graph = _make_graph_mock()
-
-        await _mod.rekey_node_in_place(_handle(graph), 'u0', 'know_live')
-
-        graph.query.assert_awaited()
-        graph.ro_query.assert_not_called()
-        cyphers = [extract_cypher(call) for call in graph.query.call_args_list]
-        params_list = [extract_params(call) for call in graph.query.call_args_list]
-        assert any('SET' in c and 'group_id' in c for c in cyphers)
-        assert all('CREATE' not in c for c in cyphers)
-        assert all('DETACH DELETE' not in c for c in cyphers)
-        assert any(p.get('gid') == 'know_live' for p in params_list)
-        assert all(p.get('uuid') == 'u0' for p in params_list)
-
-
-# ===========================================================================
 # Tests: run() dry-run (step-13/14)
 # ===========================================================================
 

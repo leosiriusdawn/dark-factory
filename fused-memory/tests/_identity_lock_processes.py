@@ -38,6 +38,7 @@ from fused_memory.backends.identity_lock import (
     IdentityLockReentry,
 )
 from fused_memory.config.schema import FusedMemoryConfig
+from fused_memory.maintenance import cross_graph_move
 from fused_memory.maintenance.cross_graph_move import delete_source_node
 
 __all__ = [
@@ -116,7 +117,10 @@ def append_event(path: str, label: str, op: str) -> None:
 
 
 class RecordingRawGraph:
-    """A raw falkordb-shaped graph that records each write as ``'<label> query'``."""
+    """A raw falkordb-shaped graph that records each write as ``'<label> query'`` or ``'<label> delete'``.
+
+    Reads record nothing and answer no rows.
+    """
 
     def __init__(self, events_path: str, label: str) -> None:
         self._events_path = events_path
@@ -125,6 +129,12 @@ class RecordingRawGraph:
     async def query(self, *_args: Any) -> MagicMock:
         append_event(self._events_path, self._label, 'query')
         return MagicMock(result_set=[])
+
+    async def ro_query(self, *_args: Any, **_kwargs: Any) -> MagicMock:
+        return MagicMock(result_set=[])
+
+    async def delete(self, *_args: Any) -> None:
+        append_event(self._events_path, self._label, 'delete')
 
 
 def _emit(payload: dict[str, Any]) -> None:
@@ -188,6 +198,27 @@ async def _move(ns: str, group: str, events_path: str, label: str, bound: str) -
     )
     try:
         await delete_source_node(backend, 'n1', group)
+    except IdentityLockBusy as busy:
+        _emit(_busy_outcome(busy))
+        return
+    _emit({'outcome': 'done'})
+
+
+RawSite = Callable[[GraphitiBackend, str], Coroutine[Any, Any, object]]
+
+_RAW_SITES: dict[str, RawSite] = {
+    'rekey': lambda backend, group: cross_graph_move.rekey_node_in_place(backend, 'n1', group, group),
+}
+
+
+async def _raw_site(ns: str, group: str, events_path: str, label: str, bound: str, site: str) -> None:
+    """argv: ns group events label bound site. One raw identity write site on *group* under a MAINTENANCE bound."""
+    _echo_foreign_waits()
+    backend = _backend(
+        ns, events_path, label, [group], maintenance_acquire_timeout_seconds=float(bound),
+    )
+    try:
+        await _RAW_SITES[site](backend, group)
     except IdentityLockBusy as busy:
         _emit(_busy_outcome(busy))
         return
@@ -285,6 +316,7 @@ async def _cancel(ns: str, group: str, events_path: str, wait_s: str) -> None:
 _ROLES: dict[str, Callable[..., Coroutine[Any, Any, None]]] = {
     'hold': _hold,
     'move': _move,
+    'raw_site': _raw_site,
     'request': _request,
     'two_backends': _two_backends,
     'order': _order,
