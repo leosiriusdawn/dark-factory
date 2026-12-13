@@ -1,11 +1,18 @@
 """The landed-test check's two blinded LLM readers: the Claude adapter and the codex auditor.
 
 Their rules and parameters are pre-registered in plans/live-shadow-eval-prd.md
-§"Production's landed tests (task 11772)". Blinding is structural: no request
-type has a field for the arm's candidate, model or cell, so no prompt can
-name it. The adapter reads a blinded tree with read-only tools and answers
-with edits and per-test rulings; the auditor sees only production's file
+§"Production's landed tests (task 11772)". What each reader is handed is
+blinded: no request type has a field for the arm's candidate, model or cell,
+so no prompt can name it, and the adapter's working directory is a blinded
+tree. The adapter reads that tree with read-only tools and answers with
+edits and per-test rulings; the auditor is shown only production's file
 texts and the adapted ones, in a fresh empty directory, on the ChatGPT login.
+
+The filesystem is not confined. Read, Glob and Grep accept absolute paths,
+the OS sandbox confines writes only, and codex loads the MCP servers in
+``~/.codex/config.toml`` (an empty ``mcp_config`` adds no override that
+removes them). A reader that went looking outside its directory could find
+artifacts that name candidates.
 """
 
 from __future__ import annotations

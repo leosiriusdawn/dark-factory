@@ -506,6 +506,14 @@ The parameters the task left open, fixed here:
   the landed change overlaid (`conftest.py`, helpers), and the adapter may edit any of them:
   "fixtures and setup" often live there. *(Amended 2026-12-13, before any result existed, on
   review: the first version offered the test files alone.)*
+- **Blinding.** What each reader is handed is blinded: no request carries the model, candidate
+  or cell, and the adapter's working directory is a blinded tree. The filesystem is not
+  confined. The adapter's read-only tools accept absolute paths, and the OS sandbox confines
+  writes only. Its tree sits under `<project_root>-eval-worktrees/landed-tests/`, beside that
+  root's `agent-transcripts/` and eval fixture worktrees, which can name candidates. codex loads
+  the MCP servers in `~/.codex/config.toml`.
+  Neither reader is told to look outside its directory. *(Stated 2026-12-13 on review, before
+  any result: the first version called the blinding structural, which overstated it.)*
 - **Sanity.** Every task's original production tests also run once on the base commit. Each
   adapted test runs on the base again with every file as it stood when the test was re-run in
   the arm. An adapted test that passes on the base where the original did not pass is hollowed:
