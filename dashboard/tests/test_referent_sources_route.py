@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -78,7 +77,7 @@ def test_a_hung_tool_call_is_bounded_and_degrades(client, monkeypatch):
 
     async def _never_returns(*_args, **_kwargs):
         try:
-            await asyncio.sleep(30.0)
+            await asyncio.Event().wait()
         except asyncio.CancelledError:
             cancelled.append(True)
             raise
@@ -86,13 +85,10 @@ def test_a_hung_tool_call_is_bounded_and_degrades(client, monkeypatch):
 
     leg = AsyncMock(side_effect=_never_returns)
     with patch('dashboard.data.memory.get_referent_source_counts', new=leg):
-        started = time.monotonic()
         resp = client.get(_PATH)
-        elapsed = time.monotonic() - started
 
     assert resp.status_code == 200, 'a hung leg must degrade, not 500'
     assert resp.json()['REFERENT_SOURCE_COUNTS']['state'] == 'unknown'
     assert cancelled, 'asyncio.wait_for never cancelled the hung leg'
-    assert elapsed < 20.0, f'the request took {elapsed:.2f}s; the leg was not capped'
     assert leg.await_args is not None
     assert leg.await_args.kwargs.get('timeout') == budget

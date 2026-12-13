@@ -1545,6 +1545,9 @@ _REFERENT_WINDOW = {
 }
 
 
+_REFERENT_BUDGET_S = 3.0
+
+
 class TestGetReferentSourceCounts:
     async def test_it_asks_the_tool_for_the_window_and_returns_its_answer(self):
         from dashboard.data.memory import get_referent_source_counts
@@ -1554,12 +1557,12 @@ class TestGetReferentSourceCounts:
             'dashboard.data.memory.mcp_tool_call', new=AsyncMock(return_value=_REFERENT_WINDOW),
         ) as mock_call:
             async with httpx.AsyncClient() as client:
-                result = await get_referent_source_counts(client, config, timeout=3.0, hours=168)
+                result = await get_referent_source_counts(client, config, timeout=_REFERENT_BUDGET_S, hours=168)
 
         assert result == _REFERENT_WINDOW
         [call] = mock_call.call_args_list
         assert call.args[2:] == ('get_referent_source_counts', {'hours': 168})
-        assert call.kwargs['timeout'] == 3.0
+        assert call.kwargs['timeout'] == _REFERENT_BUDGET_S
 
     async def test_every_url_failing_is_the_offline_shape(self):
         from dashboard.data.memory import get_referent_source_counts
@@ -1572,7 +1575,7 @@ class TestGetReferentSourceCounts:
             new=AsyncMock(side_effect=httpx.ConnectError('refused')),
         ) as mock_call:
             async with httpx.AsyncClient() as client:
-                result = await get_referent_source_counts(client, config, timeout=3.0, hours=168)
+                result = await get_referent_source_counts(client, config, timeout=_REFERENT_BUDGET_S, hours=168)
 
         assert result['offline'] is True
         assert 'refused' in result['error']
