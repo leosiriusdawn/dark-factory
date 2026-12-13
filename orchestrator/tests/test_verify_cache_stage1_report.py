@@ -65,12 +65,24 @@ from orchestrator.verify_cache.observation_store import (
 from orchestrator.verify_cache.observed_pass import NO_LONGER_OBSERVED_AFTER
 from orchestrator.verify_cache.registry import Registry, registry_db_path
 from orchestrator.verify_cache.stage1.home_switch import HOME_SWITCH_GUARD
-from orchestrator.verify_cache.stage1.passes import ModuleObservations, StoreRead, read_store
+from orchestrator.verify_cache.stage1.passes import (
+    ModuleObservations,
+    NoProducer,
+    ReadFailure,
+    StoreRead,
+    read_store,
+)
 from orchestrator.verify_cache.stage1_report import (
     EXIT_COULD_NOT_READ,
     STATE_TEXT,
+    FilingNotAttempted,
+    PassSummary,
+    ReadSummary,
+    Report,
     ReportInputs,
+    ReportRunRecord,
     SectionState,
+    Tables,
     report_record_path,
     run_report,
 )
@@ -799,6 +811,27 @@ class TestRunRecord:
         observed_pass(layout.store, PassSpec(observations={MODULE: (observed_test(T, seconds=2.0, accesses=reads),)}))
         await _report(layout, server_url, capsys)
         assert _last_run(layout)['sections']['table_1'] == {'state': 'measured', 'rows': 2, 'tests': 1, 'seconds': 2.0}
+
+    async def test_the_record_holds_the_read_and_the_filing_as_typed_values(self, layout: Layout) -> None:
+        usable = observed_pass(layout.store, PassSpec(observations={MODULE: (observed_test(T),)}))
+        unusable = observed_pass(
+            layout.store,
+            PassSpec(started_at=STARTED + timedelta(hours=1), observations={MODULE: ()}, incomplete=frozenset({MODULE})),
+        )
+        report = Report(read_store(layout.store, lambda module: None), Tables(), FilingNotAttempted('why'))
+        record = ReportRunRecord.of(report, _inputs(layout, 'http://127.0.0.1:1'))
+        assert record.filing is report.filing
+        assert record.read == ReadSummary(
+            passes=(
+                PassSummary(usable, HEAD, STARTED, True),
+                PassSummary(unusable, HEAD, STARTED + timedelta(hours=1), False),
+            ),
+            tables_pass=usable,
+        )
+
+    async def test_a_read_summary_of_no_producer_or_a_failed_read_holds_no_passes(self) -> None:
+        assert ReadSummary.of(NoProducer()) == ReadSummary()
+        assert ReadSummary.of(ReadFailure(('r',))) == ReadSummary(failure=('r',))
 
 
 def _data_files(checkout: Path) -> dict[Path, tuple[int, int]]:
