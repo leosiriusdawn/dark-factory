@@ -3646,6 +3646,10 @@ def _overrun_records(caplog: pytest.LogCaptureFixture) -> list[dict]:
     ]
 
 
+@pytest.mark.timing(
+    reason='the Phase B hold budget is the behaviour under test: each spec costs '
+    'SPEC_COST_S on the virtual loop clock',
+)
 class _CostlySourceGraph:
     """A raw source graph of RELATES_TO edges and MENTIONS links by uuid.
 
@@ -3670,7 +3674,7 @@ class _CostlySourceGraph:
         )
 
     async def _ro_query(self, cypher: str, params: dict | None = None) -> MagicMock:
-        uuid = (params or {}).get('uuid')
+        uuid: str = (params or {}).get('uuid', '')
         if '-[r]-' in cypher and 'count(' in cypher:
             rows = [[len(self._incident(uuid))]]
         elif '-[r]-' in cypher:
@@ -3818,7 +3822,8 @@ class TestPhaseBReleasesBetweenSpecsWithinTheMaintenanceHoldBudget:
         with pytest.raises(RuntimeError, match='incident read failed for n3') as raised:
             await recreate_subgraph_relationships(backend, _chain_specs(3))
 
-        partial = raised.value.partial_result
+        partial = getattr(raised.value, 'partial_result', None)
+        assert isinstance(partial, SubgraphEdgeResult)
         assert partial.edges_recreated == 2
         assert _written_uuids(writes) == ['e12', 'e23']
         assert partial.seen_relationships('n1') == frozenset({'e12'})
