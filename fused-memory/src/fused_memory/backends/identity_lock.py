@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
+import logging
 import os
 import random
 from collections.abc import AsyncIterator, Callable, Iterable
@@ -17,6 +19,8 @@ from contextvars import ContextVar
 from typing import Final
 
 from fused_memory.backends.identity_holds import Hold, find_holder, hold_name, try_hold
+
+logger = logging.getLogger(__name__)
 
 _POLL_S: Final = 0.005
 
@@ -168,11 +172,26 @@ def _try_hold_all(names: dict[str, str]) -> tuple[list[Hold], str | None]:
     return holds, None
 
 
-async def _hold_all_host_wide(names: dict[str, str], deadline: _Deadline) -> list[Hold]:
+def _log_foreign_wait(namespace: str, group: str, name: str) -> None:
+    logger.info('identity_hold_foreign_wait: %s', json.dumps({
+        'group': group,
+        'name': name,
+        'namespace': namespace,
+        'pid': os.getpid(),
+    }, sort_keys=True))
+
+
+async def _hold_all_host_wide(
+    namespace: str, names: dict[str, str], deadline: _Deadline,
+) -> list[Hold]:
+    waiting = False
     while True:
         holds, refused = _try_hold_all(names)
         if refused is None:
             return holds
+        if not waiting:
+            waiting = True
+            _log_foreign_wait(namespace, refused, names[refused])
         remaining = deadline.remaining()
         if remaining is not None and remaining <= 0:
             holder = await asyncio.to_thread(find_holder, names[refused])
@@ -201,6 +220,10 @@ async def hold_groups(
     :class:`IdentityLockReentry`, and a group sorting at or below one the task
     already holds raises :class:`IdentityLockOrder`.
 
+    The first time the host-wide half finds a name held, the acquisition logs
+    one ``identity_hold_foreign_wait`` record; the holder is named only on
+    refusal, so a wait reads no /proc.
+
     The empty group, which legacy durable-queue rows still carry, has no
     host-wide name (identity_holds.hold_name refuses it), so it is held
     in-process only.
@@ -216,7 +239,7 @@ async def hold_groups(
             lock = lock_for(group)
             await _acquire_in_process(lock, group, deadline)
             stack.callback(lock.release)
-        for hold in await _hold_all_host_wide(names, deadline):
+        for hold in await _hold_all_host_wide(namespace, names, deadline):
             stack.callback(hold.release)
         token = _HELD.set(held | {(namespace, group) for group in ordered})
         _names_held_by_this_process.update(names.values())
