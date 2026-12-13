@@ -1000,7 +1000,7 @@ class PendingRequest(Protocol):
 
 
 class LaneStoppedBeforeBarrier(AssertionError):
-    """The lane's ``run()`` ended before it reached the barrier named *label*."""
+    """The task driving the lane ended before it reached the barrier named *label*."""
 
     def __init__(self, label: str) -> None:
         super().__init__(f'{label}: the lane stopped before reaching the barrier')
@@ -1008,7 +1008,7 @@ class LaneStoppedBeforeBarrier(AssertionError):
 
 
 class LaneStoppedBeforeResolving(AssertionError):
-    """The lane's ``run()`` ended before it resolved request *task_id*."""
+    """The task driving the lane ended before it resolved request *task_id*."""
 
     def __init__(self, task_id: str) -> None:
         super().__init__(f'the lane stopped before resolving request {task_id!r}')
@@ -1041,19 +1041,23 @@ _CONDITION_RECHECK_SECS = 0.05
 
 @dataclasses.dataclass(frozen=True)
 class LaneRun:
-    """A lane's ``run()`` task, as ``running_lane`` yields it."""
+    """The task driving a lane: its ``run()`` as ``running_lane`` yields it, or a harness drive.
 
-    task: asyncio.Task[None]
+    A harness drive is lane work a test runs directly, such as
+    ``_merge_queue_harness.py::drive_verify_and_advance``.
+    """
+
+    task: asyncio.Task[object]
 
     async def outcome(
         self, request: PendingRequest, *, timeout: float | None = 120.0,
     ) -> MergeOutcome:
         """The outcome the lane resolves *request* with.
 
-        Watches the ``run()`` task while waiting, so a lane that stops first
-        fails at once instead of surfacing as a timeout. With ``timeout=None``
-        it reads no clock, and a lane that stays alive without resolving
-        *request* is a real hang, left to the per-test timeout.
+        Watches the task driving the lane while waiting, so a lane that stops
+        first fails at once instead of surfacing as a timeout. With
+        ``timeout=None`` it reads no clock, and a lane that stays alive without
+        resolving *request* is a real hang, left to the per-test timeout.
         """
         done, _ = await asyncio.wait(
             {self.task, request.result}, timeout=timeout,
@@ -1073,8 +1077,8 @@ class LaneRun:
     ) -> None:
         """Return once *barrier* is set, reading no clock.
 
-        Fails at once if the lane's ``run()`` ends first, or if a request in
-        *unresolved* is resolved first. A lane that stays alive without
+        Fails at once if the task driving the lane ends first, or if a request
+        in *unresolved* is resolved first. A lane that stays alive without
         reaching the barrier is a real hang, left to the per-test timeout.
         """
         watched = tuple(unresolved)
@@ -1100,8 +1104,8 @@ class LaneRun:
     ) -> None:
         """Return once *condition* holds, reading no deadline.
 
-        Re-checks every ``_CONDITION_RECHECK_SECS``, and at once when the
-        lane's ``run()`` ends or a request in *unresolved* is resolved; like
+        Re-checks every ``_CONDITION_RECHECK_SECS``, and at once when the task
+        driving the lane ends or a request in *unresolved* is resolved; like
         ``reaches``, it fails at once if either happens while the condition is
         false. It is for lane state no Event marks, a state the lane holds
         until the test moves it on. A lane that stays alive without the
@@ -1123,7 +1127,7 @@ class LaneRun:
             raise RequestResolvedBeforeBarrier(label, resolved.task_id, _resolution(resolved.result))
 
     def _raise_if_stopped(self, stopped: AssertionError) -> None:
-        """Once ``run()`` has ended, raise its own exception, or else *stopped*."""
+        """Once ``self.task`` has ended, raise its own exception, or else *stopped*."""
         if self.task.done():
             self.task.result()
             raise stopped
