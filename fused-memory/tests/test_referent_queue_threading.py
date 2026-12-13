@@ -331,11 +331,16 @@ class TestAddMemoryStampsDeclaredReferents:
 
 
 class TestADeclarationIsScopedToTheGraphitiLeg:
-    """A declaration is RECORDED only on a write that reaches Graphiti.
+    """A declaration's REFERENT RESOLUTION rides only a write that reaches Graphiti.
+
+    Since task 12464 the declaration itself is kept on every note
+    (``memory_metadata.stamp_declaration``; pinned in
+    tests/test_memory_service_declared_links.py).  What stays Graphiti-scoped
+    is the resolved referent set and its counter, which these rows pin.
 
     `resolve_referents` is called inside `if write_graphiti:`, so on a
-    MEM0_PRIMARY category without `dual_write` the caller's declaration is
-    accepted and then discarded: no resolution, no encoded set, no counter
+    MEM0_PRIMARY category without `dual_write` the caller's declaration
+    reaches no queue row: no resolution, no encoded set, no counter
     increment.  That is deliberate — the referent set is a field on the
     Graphiti queue payload, and a Mem0-primary write produces no queue row to
     carry it and no edges for leaf zeta to verify it against — but it was
@@ -347,12 +352,10 @@ class TestADeclarationIsScopedToTheGraphitiLeg:
     is "every Graphiti write", NOT "every add_memory call".  Mem0-primary
     traffic is outside the counter entirely rather than counted as undeclared.
 
-    The tool-boundary `entities_gate` reads the same routing rule
-    (`routes_to_graphiti`): on an explicit Mem0-primary category without
-    `dual_write` it shape-checks the declaration and never conflict-rejects it
-    — pinned separately in tests/server/test_entities_gate_ingestion.py.
-    Absence is never rejected, so an agent that omits `entities` cannot lose a
-    write here either way.
+    The tool-boundary `entities_gate` conflict-checks every declaration,
+    whatever the store — pinned separately in
+    tests/server/test_entities_gate_ingestion.py.  Absence is never rejected,
+    so an agent that omits `entities` cannot lose a write here either way.
     """
 
     @pytest.mark.asyncio
@@ -360,7 +363,7 @@ class TestADeclarationIsScopedToTheGraphitiLeg:
         'category',
         ['procedural_knowledge', 'preferences_and_norms', 'observations_and_summaries'],
     )
-    async def test_a_declaration_on_a_mem0_primary_write_is_discarded(
+    async def test_a_declaration_on_a_mem0_primary_write_reaches_no_queue_row(
         self, service, category
     ):
         before = service.identity.counts.referent_sources
@@ -379,13 +382,12 @@ class TestADeclarationIsScopedToTheGraphitiLeg:
         assert service.identity.counts.referent_sources == before
 
     @pytest.mark.asyncio
-    async def test_the_declaration_is_indistinguishable_from_its_absence_there(
+    async def test_the_graphiti_leg_cannot_tell_the_declaration_from_its_absence(
         self, service
     ):
-        """The precise shape of the loss: on a Mem0-primary write, declaring
-        and not declaring leave IDENTICAL observable state.  Nothing
-        downstream can tell the two apart — which is why the docstrings must
-        not promise that a declaration is honoured here."""
+        """On a Mem0-primary write, declaring and not declaring leave the queue
+        and the referent counters IDENTICAL: only the note's own metadata
+        carries the declaration there."""
         await service.add_memory(
             content='the fix for Task 3127 landed',
             category='procedural_knowledge',
@@ -407,7 +409,7 @@ class TestADeclarationIsScopedToTheGraphitiLeg:
         assert service.identity.counts.referent_sources == declared_counts
 
     @pytest.mark.asyncio
-    async def test_dual_write_is_the_documented_way_to_get_it_recorded(self, service):
+    async def test_dual_write_puts_it_on_the_graphiti_leg(self, service):
         """`dual_write=True` puts a Mem0-primary category back on the Graphiti
         leg, and the declaration is stamped exactly as it is for a
         GRAPHITI_PRIMARY one.  This is the escape hatch the corrected
