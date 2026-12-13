@@ -1,9 +1,10 @@
 """The amendment-delivery scene: one real task worktree, dispatched again and again.
 
 Its dispatch chains run ``plans/task-amendment-delivery-prd.md`` §10 rows 1–12
-in ``test_amendment_delivery_boundary.py`` (task 4037, η), and the
+in ``test_amendment_delivery_boundary.py`` (task 4037, η), the
 premise-correction write-back in ``test_workflow_premise_correction.py``
-(task 4560).
+(task 4560), and the merge-submission and recovered-plan task-text re-checks
+in ``test_plan_text_recheck.py`` (task 7119).
 
 The scene holds what outlives a dispatch: a real repo and task worktree, a real
 GitOps, the task's durable ``.task-meta`` roots, a real EventStore, a
@@ -22,6 +23,13 @@ then the lane symlinks. The rest of that setup is not run: the scene owns the
 worktree and its rebases, so there is no worktree creation, venv sync,
 iteration-log hygiene, lineage retirement or ``_base_commit`` (the merge
 submission's plan-files gate stays off, as in γ's own workflow test).
+
+``merge`` runs the real MERGE phase from merge-phase entry, through the
+scope invariant, the ghost-loop guards and a real pre-merge rebase, to the
+queue. It stubs only what ``submit`` stubs: the merge queue, which raises at
+the first put, the in-flight registry, the module configs and
+``rebind_branch_to_head``. The task-role re-verify after the rebase stays off,
+as ``pre_merge_reverify`` ships, so nothing verifies.
 
 Every reach into workflow internals lives in this module, so the test file
 reads as postconditions only.
@@ -62,6 +70,7 @@ from orchestrator.mcp.plan_tools import (
     _record_descoped_step,
     _record_premise_correction,
 )
+from orchestrator.requeue_cause import RequeueCause
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
@@ -201,6 +210,19 @@ class Submission:
     put_calls: int
     block_reason: str | None
     block_category: str | None
+
+
+@dataclass(frozen=True)
+class MergeEntry:
+    """A MERGE phase: exited with *outcome*, or observed reaching the queue with *enqueued*."""
+
+    outcome: WorkflowOutcome | None
+    enqueued: QueuedRequest | None
+    put_calls: int
+    requeue_cause: RequeueCause | None
+    reason: str | None
+    statuses: list[str]
+    """Every status the workflow wrote through ``set_task_status``, in order."""
 
 
 class AmendmentScene:
@@ -352,6 +374,13 @@ class AmendmentScene:
     def count(self, event_type: EventType, **data: object) -> int:
         return len(self.events(event_type, **data))
 
+    def event_phases(self, event_type: EventType, **data: object) -> list[str]:
+        """The phase of every *event_type* event whose data carries each of *data*."""
+        return [
+            event['phase'] for event in self.event_store.fetch_events_by_type(event_type)
+            if all(event['data'].get(key) == value for key, value in data.items())
+        ]
+
     def no_plan_failures(self) -> int:
         return self.metadata()['retry_ledger']['consecutive_no_plan_failures']
 
@@ -428,6 +457,48 @@ class AmendmentScene:
         return Submission(
             outcome, None, queue.put_calls,
             report.reason if report else None, report.block_category if report else None,
+        )
+
+    async def merge(
+        self,
+        description: str,
+        details: str | None = None,
+        *,
+        stored: tuple[str, str | None] | None = None,
+        live_unreadable: bool = False,
+    ) -> MergeEntry:
+        """A fresh dispatch at this task text runs its MERGE phase over the plan on disk.
+
+        *stored* then rewrites the task store's text alone, as an amendment
+        landing mid-run does: the store changes, the running workflow's task
+        does not. *live_unreadable* makes the live task read find nothing.
+        """
+        workflow = self._workflow(description, details)
+        if stored is not None:
+            self._text = {'description': stored[0], 'details': stored[1]}
+        scheduler = _scheduler_double(workflow)
+        if live_unreadable:
+            scheduler.get_task = AsyncMock(return_value=None)
+        workflow.plan = self.artifacts.read_plan()
+        queue = RaisingMergeQueue()
+        workflow.merge_queue = queue
+        workflow.merge_inflight_registry = None
+        workflow._module_configs = []
+        rebind = AsyncMock(return_value=True)
+
+        def statuses() -> list[str]:
+            return [str(call.args[1]) for call in scheduler.set_task_status.call_args_list]
+
+        try:
+            with patch.object(self.git_ops, 'rebind_branch_to_head', rebind):
+                outcome = await workflow._run_merge_phase(TASK_ID)
+        except Enqueued as enqueued:
+            return MergeEntry(None, enqueued.request, queue.put_calls, None, None, statuses())
+        report = workflow._terminal_report
+        return MergeEntry(
+            outcome, None, queue.put_calls,
+            report.requeue_cause if report else None, report.reason if report else None,
+            statuses(),
         )
 
     @contextmanager
@@ -521,3 +592,9 @@ class AmendmentScene:
         )
         artifacts.ensure_lane_symlinks()
         workflow.artifacts = artifacts
+
+
+def _scheduler_double(workflow: TaskWorkflow) -> MagicMock:
+    scheduler = workflow.scheduler
+    assert isinstance(scheduler, MagicMock)
+    return scheduler
