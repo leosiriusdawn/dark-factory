@@ -48,7 +48,9 @@ from orchestrator.verify_cache.defect_filing import (
     DefectTable,
     Filed,
     FilingRun,
+    FilingState,
     Instrument,
+    RowOutcome,
     file_rows,
     read_run_record,
     row_key,
@@ -65,12 +67,28 @@ from orchestrator.verify_cache.observation_store import (
 from orchestrator.verify_cache.observed_pass import NO_LONGER_OBSERVED_AFTER
 from orchestrator.verify_cache.registry import Registry, registry_db_path
 from orchestrator.verify_cache.stage1.home_switch import HOME_SWITCH_GUARD
-from orchestrator.verify_cache.stage1.passes import ModuleObservations, StoreRead, read_store
+from orchestrator.verify_cache.stage1.passes import (
+    ModuleObservations,
+    NoProducer,
+    ReadFailure,
+    StoreRead,
+    UnknownSeconds,
+    read_store,
+)
 from orchestrator.verify_cache.stage1_report import (
     EXIT_COULD_NOT_READ,
     STATE_TEXT,
+    FilingAttempted,
+    FilingInterrupted,
+    FilingNotAttempted,
+    FilingOutcome,
+    PassSummary,
+    ReadSummary,
+    Report,
     ReportInputs,
+    ReportRunRecord,
     SectionState,
+    Tables,
     report_record_path,
     run_report,
 )
@@ -228,8 +246,11 @@ class TestStates:
         assert record['read']['passes'] == []
         assert record['read']['tables_pass'] is None
         assert set(record['sections']) == {'table_1', 'table_2', 'table_3', 'failed_unobserved_too', 'table_4'}
-        for section in record['sections'].values():
-            assert section == {'state': 'could_not_read', 'rows': 0, 'tests': 0, 'seconds': 0.0}
+        for name in ('table_1', 'table_2', 'table_3', 'table_4'):
+            assert record['sections'][name] == {'state': 'could_not_read', 'rows': 0, 'tests': 0, 'seconds': 0.0}
+        assert record['sections']['failed_unobserved_too'] == {
+            'state': 'could_not_read', 'rows': 0, 'tests': 0, 'seconds': None,
+        }
         filing = record['filing']
         assert filing['attempted'] is False
         assert filing['why_not'] == 'could not read what the passes wrote'
@@ -724,6 +745,21 @@ def _a_malformed_pass(layout: Layout) -> str:
     return str(pass_json)
 
 
+_HELD_ROW = DefectRow(
+    site=CodeSite(THING_ANCHOR), table=DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, tests=(T,), seconds=2.0, statement='s',
+)
+_ONE_HELD = Filed(
+    outcomes=(RowOutcome(_HELD_ROW, 'key', FilingState.HELD, reason='waits'),),
+    server_answered=False,
+    lookup_failure='refused',
+    submitted=0,
+)
+_USABLE = PassSummary(Path('/passes/usable'), HEAD, STARTED, True)
+_UNUSABLE = PassSummary(Path('/passes/unusable'), HEAD, STARTED, False)
+_FAILURE = ('pass.json is malformed',)
+_UNKNOWN = UnknownSeconds(frozenset({TestRef(MODULE, T)}), 'its observation file was unreadable')
+
+
 @pytest.mark.asyncio
 class TestRunRecord:
     @pytest.mark.parametrize(
@@ -757,7 +793,7 @@ class TestRunRecord:
         usable = observed_pass(layout.store, PassSpec(observations={MODULE: (_read_at('/srv/data', THING_READ, 2.0),)}))
         await _report(layout, server_url, capsys)
         record = _last_run(layout)
-        assert record['format'] == 1
+        assert record['format'] == 2
         assert record['at'] == NOW.isoformat()
         assert record['run_id']
         passes = record['read']['passes']
@@ -799,6 +835,108 @@ class TestRunRecord:
         observed_pass(layout.store, PassSpec(observations={MODULE: (observed_test(T, seconds=2.0, accesses=reads),)}))
         await _report(layout, server_url, capsys)
         assert _last_run(layout)['sections']['table_1'] == {'state': 'measured', 'rows': 2, 'tests': 1, 'seconds': 2.0}
+
+    @pytest.mark.parametrize(
+        ('arrange', 'expected'),
+        [
+            (_measured_pass, {'state': 'measured', 'rows': 1, 'tests': 1, 'seconds': None}),
+            (_an_empty_store, {'state': 'no_producer', 'rows': 0, 'tests': 0, 'seconds': None}),
+        ],
+        ids=['measured', 'no-producer'],
+    )
+    async def test_the_failed_unobserved_too_list_records_its_seconds_as_not_measured(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+        arrange: Callable[[Layout], object], expected: dict[str, object],
+    ) -> None:
+        arrange(layout)
+        await _report(layout, server_url, capsys)
+        assert _last_run(layout)['sections']['failed_unobserved_too'] == expected
+
+    async def test_the_record_holds_the_read_and_the_filing_as_typed_values(self, layout: Layout) -> None:
+        usable = observed_pass(layout.store, PassSpec(observations={MODULE: (observed_test(T),)}))
+        unusable = observed_pass(
+            layout.store,
+            PassSpec(started_at=STARTED + timedelta(hours=1), observations={MODULE: ()}, incomplete=frozenset({MODULE})),
+        )
+        report = Report(read_store(layout.store, lambda module: None), Tables(), FilingNotAttempted('why'))
+        record = ReportRunRecord.of(report, _inputs(layout, 'http://127.0.0.1:1'))
+        assert record.filing is report.filing
+        assert record.read == ReadSummary(
+            passes=(
+                PassSummary(usable, HEAD, STARTED, True),
+                PassSummary(unusable, HEAD, STARTED + timedelta(hours=1), False),
+            ),
+            tables_pass=usable,
+        )
+
+    async def test_a_read_summary_of_no_producer_or_a_failed_read_holds_no_passes(self) -> None:
+        assert ReadSummary.of(NoProducer()) == ReadSummary()
+        assert ReadSummary.of(ReadFailure(('r',))) == ReadSummary(failure=('r',))
+
+    @pytest.mark.parametrize(
+        ('fields', 'named'),
+        [
+            ({'passes': (_USABLE,), 'failure': _FAILURE}, '/passes/usable'),
+            ({'tables_pass': _USABLE.directory, 'failure': _FAILURE}, '/passes/usable'),
+            ({'unknown_seconds': (_UNKNOWN,), 'failure': _FAILURE}, _UNKNOWN.reason),
+            ({'passes': (_USABLE,), 'tables_pass': Path('/passes/elsewhere')}, '/passes/elsewhere'),
+            ({'passes': (_USABLE, _UNUSABLE), 'tables_pass': _UNUSABLE.directory}, '/passes/unusable'),
+        ],
+        ids=['failure-with-passes', 'failure-with-tables-pass', 'failure-with-unknown-seconds',
+             'tables-pass-not-read', 'tables-pass-unusable'],
+    )
+    async def test_a_read_summary_no_read_could_give_is_refused_naming_what_does_not_fit(
+        self, fields: dict[str, Any], named: str,
+    ) -> None:
+        with pytest.raises(ValueError) as raised:
+            ReadSummary(**fields)
+        assert named in str(raised.value)
+
+    async def test_a_read_summary_of_passes_none_usable_names_no_tables_pass(self, layout: Layout) -> None:
+        incomplete = observed_pass(
+            layout.store, PassSpec(observations={MODULE: (observed_test(T),)}, incomplete=frozenset({MODULE})),
+        )
+        summary = ReadSummary.of(read_store(layout.store, lambda module: None))
+        assert summary.tables_pass is None
+        assert summary.to_json() == {
+            'passes': [{'directory': str(incomplete), 'head': HEAD, 'started_at': STARTED.isoformat(), 'usable': False}],
+            'tables_pass': None,
+            'failure': None,
+            'unknown_seconds': [],
+        }
+
+    @pytest.mark.parametrize(
+        ('filing', 'expected'),
+        [
+            (
+                FilingNotAttempted('w'),
+                {
+                    'attempted': False, 'why_not': 'w', 'interrupted': None, 'server_answered': None,
+                    'lookup_failure': None, 'submitted': 0, 'counts': {},
+                },
+            ),
+            (
+                FilingInterrupted('w'),
+                {
+                    'attempted': True, 'why_not': None, 'interrupted': 'w', 'server_answered': None,
+                    'lookup_failure': None, 'submitted': None, 'counts': {},
+                },
+            ),
+            (
+                FilingAttempted(_ONE_HELD),
+                {
+                    'attempted': True, 'why_not': None, 'interrupted': None, 'server_answered': False,
+                    'lookup_failure': 'refused', 'submitted': 0,
+                    'counts': {state.value: int(state is FilingState.HELD) for state in FilingState},
+                },
+            ),
+        ],
+        ids=['not-attempted', 'interrupted', 'attempted'],
+    )
+    async def test_each_filing_outcome_records_every_key_of_the_filing(
+        self, filing: FilingOutcome, expected: dict[str, object],
+    ) -> None:
+        assert filing.to_json() == expected
 
 
 def _data_files(checkout: Path) -> dict[Path, tuple[int, int]]:
