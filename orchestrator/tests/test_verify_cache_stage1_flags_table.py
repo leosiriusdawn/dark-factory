@@ -116,6 +116,27 @@ class TestFileability:
         assert f'{running} observed pass' in row.hold
         assert str(NO_LONGER_OBSERVED_AFTER) in row.hold
 
+    def test_a_test_not_flagged_in_the_newest_pass_is_held_saying_so_rather_than_zero_running(
+        self, store: ObservationStore, tree: Path,
+    ) -> None:
+        _pass(store, 0, only=[OTHER])
+        _pass(store, 1, only=[OTHER])
+        _pass(store, 2)
+        row = _only_row(store, tree)
+        assert row.hold is not None
+        assert '0 observed pass' not in row.hold
+        assert 'newest observed pass' in row.hold
+        assert str(NO_LONGER_OBSERVED_AFTER) in row.hold
+
+    def test_a_row_with_one_parametrisation_flagged_in_the_newest_pass_counts_its_streak(
+        self, store: ObservationStore, tree: Path,
+    ) -> None:
+        _pass(store, 0, only=[P1])
+        _pass(store, 1, only=[P2])
+        row = _only_row(store, tree)
+        assert row.hold is not None
+        assert '1 observed pass' in row.hold
+
     def test_a_test_the_newest_pass_carries_as_no_longer_observed_is_fileable(
         self, store: ObservationStore, tree: Path,
     ) -> None:

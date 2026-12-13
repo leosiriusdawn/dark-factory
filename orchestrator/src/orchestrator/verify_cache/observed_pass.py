@@ -210,14 +210,23 @@ def pass_order(modules: Sequence[ModuleConfig], previous: PassRecord | None) -> 
 
 def no_longer_observed(observed: Sequence[PassRecord]) -> frozenset[TestRef]:
     """The tests the next pass leaves out of its observed legs: those the newest of the *observed* records
-    left out, and those each of its NO_LONGER_OBSERVED_AFTER newest flagged as failing only under observation."""
-    newest = [record.observation for record in observed[-NO_LONGER_OBSERVED_AFTER:] if record.observation is not None]
-    if not newest:
-        return frozenset()
-    carried = newest[-1].no_longer_observed
-    if len(newest) < NO_LONGER_OBSERVED_AFTER:
-        return carried
-    return carried | frozenset.intersection(*(observation.failed_only_observed for observation in newest))
+    left out, and those whose only_observed_streak reached NO_LONGER_OBSERVED_AFTER."""
+    window = [record.observation for record in observed[-NO_LONGER_OBSERVED_AFTER:] if record.observation is not None]
+    carried = window[-1].no_longer_observed if window else frozenset()
+    newest = observed[-1].observation if observed else None
+    candidates = newest.failed_only_observed if newest is not None else frozenset()
+    return carried | frozenset(ref for ref in candidates if only_observed_streak(observed, ref) >= NO_LONGER_OBSERVED_AFTER)
+
+
+def only_observed_streak(observed: Sequence[PassRecord], ref: TestRef) -> int:
+    """How many of the newest *observed* records in a row flagged *ref* as failing only under observation;
+    a record with no observation breaks the run."""
+    streak = 0
+    for record in reversed(observed):
+        if record.observation is None or ref not in record.observation.failed_only_observed:
+            break
+        streak += 1
+    return streak
 
 
 def second_run_due(records: Sequence[PassRecord], now: datetime) -> bool:
