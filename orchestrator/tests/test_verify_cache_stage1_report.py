@@ -204,7 +204,7 @@ class TestStates:
         [newest] = [line for line in _section(lines, 'Failed unobserved too')[1:] if 'observed pass started' in line]
         assert newest_head in newest and HEAD not in newest, newest
 
-    async def test_a_malformed_pass_record_exits_1_names_it_and_files_nothing(
+    async def test_a_malformed_pass_record_exits_1_names_it_files_nothing_and_records_could_not_read(
         self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
     ) -> None:
         run_dir = observed_pass(layout.store, PassSpec(observations={MODULE: (observed_test(T),)}))
@@ -213,6 +213,18 @@ class TestStates:
         assert status == EXIT_COULD_NOT_READ == 1
         assert any(str(run_dir / 'pass.json') in line for line in lines)
         assert fake.calls() == ()
+        record = _last_run(layout)
+        assert any(str(run_dir / 'pass.json') in reason for reason in record['read']['failure'])
+        assert record['read']['passes'] == []
+        assert record['read']['tables_pass'] is None
+        assert set(record['sections']) == {'table_1', 'table_2', 'table_3', 'failed_unobserved_too', 'table_4'}
+        for section in record['sections'].values():
+            assert section == {'state': 'could_not_read', 'rows': 0, 'tests': 0, 'seconds': 0.0}
+        filing = record['filing']
+        assert filing['attempted'] is False
+        assert filing['why_not'] == 'could not read what the passes wrote'
+        assert filing['submitted'] == 0
+        assert filing['counts'] == {}
 
     async def test_an_observation_file_of_another_format_exits_1_names_it_and_files_nothing(
         self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
