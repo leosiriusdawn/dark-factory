@@ -27,6 +27,7 @@ from escalation.models import Escalation
 from escalation.note_to_file import file_note_to_file
 from escalation.queue import EscalationQueue
 from shared.cli_invoke import AgentResult
+from shared.task_text_fingerprint import task_text_fingerprint
 from test_plan_revalidation_skip import (
     _A,
     _beta_fixture,
@@ -39,7 +40,7 @@ from test_plan_revalidation_skip import (
 from test_workflow_prompt_builder import _PLAN_RENDERING_SITES, _TASK_ID, _render_calls
 
 from orchestrator.agents.review_briefing import ReviewBriefing, ReviewSubject
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import PLAN_TASK_TEXT_FP_KEY, TaskArtifacts
 from orchestrator.escalation_rulings import Ruling
 from orchestrator.event_store import EventType
 from orchestrator.review_lineage import RetiredReview
@@ -185,8 +186,10 @@ class _FullRun(_WorkflowRun[_RulingRecordingBriefing]):
         return self.event_store.fetch_events_by_type(EventType.escalation_rulings_briefed)
 
     def start_from_a_plan_confirmed_after_the_ruling(self) -> None:
+        task = self.workflow.task
         self.workflow.initial_plan = {
             **PLAN, 'task_id': TASK_ID, '_finalized_at': CONFIRMED_AFTER_THE_RULING,
+            PLAN_TASK_TEXT_FP_KEY: task_text_fingerprint(task.get('description'), task.get('details')),
         }
 
     def fail_every_resolved_read(self) -> None:

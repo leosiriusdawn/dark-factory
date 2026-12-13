@@ -32,9 +32,10 @@ from _workflow_run import WorkflowRun
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.cli_invoke import AgentResult
+from shared.task_text_fingerprint import task_text_fingerprint
 
 from orchestrator.agents.review_briefing import ReviewBriefing
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import PLAN_TASK_TEXT_FP_KEY, TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.escalation_rulings import Ruling
 from orchestrator.event_store import EventType
@@ -119,6 +120,7 @@ class _RecoveredRun:
             **copy.deepcopy(PLAN), 'task_id': TASK_ID, 'files': ['test_lib.py', 'lib.py'],
             'steps': [{'id': 'step-1', 'type': 'test', 'description': 'Write failing test for farewell()',
                        'status': 'done', 'commit': step_1_sha}],
+            PLAN_TASK_TEXT_FP_KEY: self._task_text_fp(),
         }
         self.run.workflow.initial_plan = copy.deepcopy(self.plan)
         return worktree
@@ -141,8 +143,14 @@ class _RecoveredRun:
                 {'id': _CENSUS_STEP, 'type': 'impl', 'description': 'Census lib.py; edit only if needed',
                  'status': 'done', 'commit': census_sha},
             ],
+            PLAN_TASK_TEXT_FP_KEY: self._task_text_fp(),
         }
         self.run.workflow.initial_plan = copy.deepcopy(self.plan)
+
+    def _task_text_fp(self) -> str:
+        """The fingerprint the prior dispatch's plan was authored against: this run's task text."""
+        task = self.run.workflow.task
+        return task_text_fingerprint(task.get('description'), task.get('details'))
 
     def main_file(self, name: str) -> str:
         return subprocess.run(

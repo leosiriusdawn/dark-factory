@@ -133,6 +133,9 @@ def config(git_repo: Path) -> OrchestratorConfig:
         # sandbox.enabled) has nothing valid to parse. They exercise gate
         # logic, not sandboxing — keep sandbox off for hermeticity.
         sandbox=SandboxConfig(enabled=False),
+        # The scheduler double does not track the task; the merge-entry task-text
+        # re-check (task 7119) has its own tests in test_plan_text_recheck.py.
+        plan_text_merge_gate_enabled=False,
     )
 
 

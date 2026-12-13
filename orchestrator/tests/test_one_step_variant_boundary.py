@@ -144,6 +144,10 @@ def _cell_config(repo: Path, candidate_name: str) -> OrchestratorConfig:
             worktree_dir='.worktrees',
         ),
         max_concurrent_tasks=1,
+        # A production eval cell runs on an external worktree, which neither
+        # task-text re-check applies to (tasks 4031, 7119); this one does not,
+        # so the gate that governs both is off.
+        plan_text_fp_gate_enabled=False,
     )
     task = {
         'id': TASK_ID,

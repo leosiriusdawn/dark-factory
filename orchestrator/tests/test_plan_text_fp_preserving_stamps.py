@@ -4,7 +4,10 @@ Only an authoring stamp may record fp(self.task): the per-implementer-iteration
 stamp, the post-review replan stamp and the recovered ``initial_plan`` stamp all
 run against a plan written before the current task text was read, so minting
 there would certify an old plan against amended text and the next dispatch's
-amendment check would pass silently.
+amendment check would pass silently. Since task 7119 a recovered plan that no
+longer matches the task text is revalidated rather than adopted while the gate
+is on (``test_plan_text_recheck.py``), so its adoption stamp is reached against
+amended text only with the gate off.
 
 The harnesses are borrowed from the files that own each seam, not copied.
 """
@@ -126,6 +129,7 @@ def _recovering_workflow(
     config.lock_depth = 2
     config.steward_completion_timeout = 300.0
     config.project_root = tmp_path / 'proj'
+    config.plan_text_fp_gate_enabled = False
     scheduler = MagicMock()
     scheduler.update_task = AsyncMock(return_value=True)
     scheduler.set_task_status = AsyncMock()

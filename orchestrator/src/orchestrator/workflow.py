@@ -3379,6 +3379,53 @@ class TaskWorkflow:
                 cwd=self.worktree,
             )
 
+    async def _establish_plan(self) -> WorkflowOutcome:
+        """Settle this dispatch's plan: the SIMPLE_TASK one, a provided one, or ``_plan()``'s; PLANNED means continue."""
+        assert self.artifacts is not None
+        if self.initial_plan:
+            plan_tid = self.initial_plan.get('task_id')
+            if plan_tid and plan_tid != self.task_id:
+                logger.error(
+                    f'Task {self.task_id}: initial_plan has mismatched '
+                    f'task_id {plan_tid} — discarding, will re-plan'
+                )
+                self.initial_plan = None
+        if self.initial_plan and self._recovered_plan_drifted(self.initial_plan):
+            # Keep it on disk so _plan() revalidates it rather than authoring afresh.
+            self.artifacts.write_plan(self.initial_plan)
+            self.initial_plan = None
+        if self.plan:
+            # SIMPLE_TASK already populated self.plan — skip the
+            # initial_plan / _plan() branch entirely.
+            return WorkflowOutcome.PLANNED
+        if self.initial_plan:
+            self.artifacts.write_plan(self.initial_plan)
+            self.artifacts.stamp_plan_provenance(self.session_id)
+            self.artifacts.lock_plan(self.session_id)
+            self.plan = self.artifacts.read_plan()
+            logger.info(
+                f'Task {self.task_id}: using provided plan '
+                f'({len(self.plan.get("steps", []))} steps)'
+            )
+            return WorkflowOutcome.PLANNED
+        self._enter_phase(WorkflowState.PLAN)
+        plan_outcome = await self._plan()
+        if plan_outcome == WorkflowOutcome.BLOCKED and self.event_store:
+            self.event_store.emit(
+                EventType.waste_detected,
+                task_id=self.task_id, phase='plan',
+                data={'waste_type': 'replan_after_failure'},
+            )
+        # Only PLANNED continues to execute/verify/review; any other
+        # outcome already settled this dispatch (tasks 2911, 6052).
+        return plan_outcome
+
+    def _recovered_plan_drifted(self, plan: Mapping[str, object]) -> bool:
+        """Whether a crash-recovered *plan* no longer certifies this dispatch's task text; never in eval mode, whose plan is a fixture."""
+        if self._worktree_external:
+            return False
+        return self._check_plan_text_drift(plan, site=PlanTextDriftSite.RECOVERED_PLAN) is not None
+
     async def _drive(  # pyright: ignore[reportGeneralTypeIssues]
         self,
     ) -> WorkflowOutcome:
@@ -3477,42 +3524,8 @@ class TaskWorkflow:
                     # this dispatch and ends it.
                     return simple_outcome
 
-            # PLAN (skip if initial_plan was provided — eval mode, or if
-            # the SIMPLE_TASK path above already populated self.plan)
-            if self.initial_plan:
-                plan_tid = self.initial_plan.get('task_id')
-                if plan_tid and plan_tid != self.task_id:
-                    logger.error(
-                        f'Task {self.task_id}: initial_plan has mismatched '
-                        f'task_id {plan_tid} — discarding, will re-plan'
-                    )
-                    self.initial_plan = None
-            if self.plan:
-                # SIMPLE_TASK already populated self.plan — skip the
-                # initial_plan / _plan() branch entirely.
-                pass
-            elif self.initial_plan:
-                self.artifacts.write_plan(self.initial_plan)
-                self.artifacts.stamp_plan_provenance(self.session_id)
-                self.artifacts.lock_plan(self.session_id)
-                self.plan = self.artifacts.read_plan()
-                logger.info(
-                    f'Task {self.task_id}: using provided plan '
-                    f'({len(self.plan.get("steps", []))} steps)'
-                )
-            else:
-                self._enter_phase(WorkflowState.PLAN)
-                plan_outcome = await self._plan()
-                if plan_outcome == WorkflowOutcome.BLOCKED and self.event_store:
-                    self.event_store.emit(
-                        EventType.waste_detected,
-                        task_id=self.task_id, phase='plan',
-                        data={'waste_type': 'replan_after_failure'},
-                    )
-                if plan_outcome != WorkflowOutcome.PLANNED:
-                    # Only PLANNED continues to execute/verify/review; any other
-                    # outcome already settled this dispatch (tasks 2911, 6052).
-                    return plan_outcome
+            if (planned := await self._establish_plan()) is not WorkflowOutcome.PLANNED:
+                return planned
 
             # ── Ghost-loop early exit (before EXECUTE) ───────────
             # Journal-first (PRD workflow-state-machine α, MP-1/MP-2): a
