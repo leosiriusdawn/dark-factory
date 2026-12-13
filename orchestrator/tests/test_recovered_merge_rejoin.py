@@ -20,6 +20,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from _orch_helpers import wait_responsive
 from _park_test_helpers import make_task
 from _startup_harness import (
     CONTENT_CONFLICT_OUTCOME,
@@ -350,7 +351,7 @@ class TestALeaseNeverStampsAHoldWaitingForStart:
 
         scene.session.before_reply['set_task_claimant'] = hold_back_the_lease_stamp
         stamping = asyncio.create_task(run_startup_steps(scene.harness, '1c0a1'))
-        await asyncio.wait_for(reached.wait(), timeout=10)
+        await wait_responsive(reached.wait(), label='the startup lease stamp to reach set_task_claimant')
         await _settle(scene, request, CONTENT_CONFLICT_OUTCOME)
         settled.set()
         await stamping

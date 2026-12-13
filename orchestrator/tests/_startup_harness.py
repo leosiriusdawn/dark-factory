@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Protocol
@@ -116,7 +117,7 @@ def merge_lane_harness_factory(
 
 
 async def harness_with_real_merge_worker(
-    make: HarnessMaker, scheduler: Scheduler,
+    make: Callable[[], Harness], scheduler: Scheduler,
 ) -> Harness:
     """A Harness over the factory's shared escalation dir, holding a real merge worker."""
     return await start_real_merge_worker(make(), scheduler)

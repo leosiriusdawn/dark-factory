@@ -198,7 +198,7 @@ class _Scene:
             metadata[MERGE_REJOIN_METADATA_KEY] for metadata, kwargs in payloads
             if isinstance(metadata, dict)
             and set(metadata) == {MERGE_REJOIN_METADATA_KEY}
-            and kwargs.get('metadata_mode') == 'merge'
+            and kwargs.get('metadata_mode', 'merge') == 'merge'
         ]
 
 
