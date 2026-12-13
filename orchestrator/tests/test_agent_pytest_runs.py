@@ -7,6 +7,11 @@ public readers.
 
 from __future__ import annotations
 
+import difflib
+import json
+import logging
+import os
+import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -21,6 +26,7 @@ from _agent_pytest_scene import (
     run_pytest,
     write,
 )
+from shared.agent_pytest_recording import RECORD_DIR_ENV, without_agent_pytest_recording
 from shared.project_layout import verify_outcomes_db
 
 from orchestrator.agent_pytest_runs import ingest_record_dir, open_record_dir
@@ -195,3 +201,153 @@ def test_a_session_in_another_repo_is_not_ingested(
     [record] = _sessions(db)
     assert record.session.args == ('-p', 'no:cacheprovider', '-q', TOP_TEST)
     assert _totals(db, f'{SUB_TEST}::test_sub_one') == []
+
+
+_NESTED_TEST = 'inner/test_inner.py::test_df_nested_distinctive_12334'
+
+
+def _write_nesting_suite(repo: Path) -> None:
+    write(repo, 'inner/test_inner.py', 'def test_df_nested_distinctive_12334():\n    assert True\n')
+    write(repo, 'tests/test_nest.py', (
+        'import os\nimport subprocess\nimport sys\n\n\n'
+        'def test_runs_a_nested_pytest():\n'
+        '    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))\n'
+        "    done = subprocess.run([sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider',\n"
+        "                           'inner/test_inner.py'], cwd=repo, env=dict(os.environ))\n"
+        '    assert done.returncode == 0\n'
+    ))
+
+
+@pytest.mark.large
+def test_a_pytest_nested_in_a_recorded_session_is_not_recorded(
+    repo: Path, db: Path, record_dir: Path, env: dict[str, str],
+) -> None:
+    _write_nesting_suite(repo)
+
+    assert run_pytest(repo, ['-q', 'tests/test_nest.py'], env).returncode == 0
+    _ingest(record_dir, repo, db)
+
+    assert len(_sessions(db)) == 1
+    assert _totals(db, _NESTED_TEST) == []
+
+
+@pytest.mark.large
+def test_a_pytest_nested_in_a_session_without_the_recorder_is_not_recorded(
+    repo: Path, db: Path, record_dir: Path, env: dict[str, str],
+) -> None:
+    _write_nesting_suite(repo)
+
+    args = ['-q', '-p', 'no:df_agent_pytest_recorder', 'tests/test_nest.py']
+    assert run_pytest(repo, args, env).returncode == 0
+    _ingest(record_dir, repo, db)
+
+    assert _sessions(db) == []
+    assert _totals(db, _NESTED_TEST) == []
+
+
+@pytest.mark.large
+def test_tests_see_the_environment_an_unrecorded_run_gives_them(
+    tmp_path: Path, repo: Path, env: dict[str, str],
+) -> None:
+    seen = tmp_path / 'seen.json'
+    write(repo, 'tests/test_env.py', (
+        'import json\nimport os\n\n\n'
+        'def test_writes_its_environment():\n'
+        f'    with open({str(seen)!r}, "w") as handle:\n'
+        "        json.dump({'pythonpath': os.environ.get('PYTHONPATH'),\n"
+        f"                   'record_env': {RECORD_DIR_ENV!r} in os.environ}}, handle)\n"
+    ))
+
+    assert run_pytest(repo, ['-q', 'tests/test_env.py'], without_agent_pytest_recording(env)).returncode == 0
+    unrecorded = json.loads(seen.read_text())
+    assert run_pytest(repo, ['-q', 'tests/test_env.py'], env).returncode == 0
+    assert json.loads(seen.read_text()) == unrecorded
+
+
+_MIXED = (
+    'import pytest\n\n\n'
+    'def test_passes():\n    assert True\n\n\n'
+    'def test_fails():\n    assert 1 == 2\n\n\n'
+    "def test_skips():\n    pytest.skip('not here')\n"
+)
+
+
+def _normalised(text: str) -> str:
+    return re.sub(r'in \d+\.\d+s', 'in N.NNs', text)
+
+
+@pytest.mark.large
+def test_exit_code_collection_and_output_are_those_of_an_unrecorded_run(
+    repo: Path, env: dict[str, str],
+) -> None:
+    write(repo, 'tests/test_mixed.py', _MIXED)
+    plain = without_agent_pytest_recording(env)
+
+    for args in (['--collect-only', '-q', 'tests/test_mixed.py'], ['-q', '-rA', 'tests/test_mixed.py']):
+        recorded, unrecorded = run_pytest(repo, args, env), run_pytest(repo, args, plain)
+        assert recorded.returncode == unrecorded.returncode
+        assert _normalised(recorded.stdout) == _normalised(unrecorded.stdout)
+        assert _normalised(recorded.stderr) == _normalised(unrecorded.stderr)
+
+    recorded, unrecorded = run_pytest(repo, ['tests/test_mixed.py'], env), run_pytest(repo, ['tests/test_mixed.py'], plain)
+    changed = [
+        line for line in difflib.ndiff(
+            _normalised(unrecorded.stdout).splitlines(), _normalised(recorded.stdout).splitlines(),
+        )
+        if line.startswith(('- ', '+ '))
+    ]
+    assert len(changed) == 2, changed
+    assert all(line[2:].startswith('plugins:') for line in changed), changed
+    assert 'df-agent-pytest-recorder' in changed[1]
+
+
+@pytest.mark.large
+@pytest.mark.skipif(os.geteuid() == 0, reason='root writes through a read-only mode')
+def test_a_write_failure_is_silent_to_the_agent_and_logged_for_the_orchestrator(
+    repo: Path, db: Path, record_dir: Path, env: dict[str, str], caplog: pytest.LogCaptureFixture,
+) -> None:
+    write(repo, 'tests/test_chmod.py', (
+        'import glob\nimport os\n\n\n'
+        'def test_first():\n    assert True\n\n\n'
+        'def test_second():\n'
+        f"    for path in glob.glob(os.path.join({str(record_dir)!r}, '*.jsonl')):\n"
+        '        os.chmod(path, 0o444)\n\n\n'
+        'def test_third():\n    assert True\n'
+    ))
+    args = ['-q', 'tests/test_chmod.py']
+    unrecorded = run_pytest(repo, args, without_agent_pytest_recording(env))
+
+    recorded = run_pytest(repo, args, env)
+    assert recorded.returncode == unrecorded.returncode == 0
+    assert _normalised(recorded.stdout) == _normalised(unrecorded.stdout)
+    assert recorded.stderr == unrecorded.stderr
+
+    caplog.set_level(logging.WARNING, logger='orchestrator.agent_pytest_runs')
+    _ingest(record_dir, repo, db)
+    [record] = _sessions(db)
+    assert [t.executions for t in _totals(db, 'tests/test_chmod.py::test_first')] == [1]
+    warnings = [
+        r.getMessage() for r in caplog.records
+        if r.name == 'orchestrator.agent_pytest_runs' and r.levelno == logging.WARNING
+    ]
+    assert any(record.run_key in message and 'Permission denied' in message for message in warnings), warnings
+
+
+@pytest.mark.large
+@pytest.mark.parametrize('way', ['replaced_pythonpath', 'isolated_python'])
+def test_an_agent_that_drops_the_recorder_runs_exactly_as_unrecorded(
+    way: str, repo: Path, db: Path, record_dir: Path, env: dict[str, str],
+) -> None:
+    write(repo, 'tests/test_mixed.py', _MIXED)
+    args = ['-q', 'tests/test_mixed.py']
+    if way == 'replaced_pythonpath':
+        dropped = run_pytest(repo, args, {**env, 'PYTHONPATH': '.'})
+        unrecorded = run_pytest(repo, args, {**without_agent_pytest_recording(env), 'PYTHONPATH': '.'})
+    else:
+        dropped = run_pytest(repo, args, env, python_flags=('-I',))
+        unrecorded = run_pytest(repo, args, without_agent_pytest_recording(env), python_flags=('-I',))
+
+    assert dropped.returncode == unrecorded.returncode
+    assert _normalised(dropped.stdout) == _normalised(unrecorded.stdout)
+    _ingest(record_dir, repo, db)
+    assert _sessions(db) == []

@@ -108,15 +108,17 @@ def agent_spawn_env(record_dir: Path | None, monkeypatch: pytest.MonkeyPatch, cw
     return captured[0]
 
 
-def run_pytest(repo: Path, args: list[str], env: dict[str, str], cwd: Path | None = None) -> PytestRun:
-    """``python -m pytest -p no:cacheprovider <args>`` in *cwd* (default *repo*), as the agent would run it."""
+def run_pytest(
+    repo: Path, args: list[str], env: dict[str, str], cwd: Path | None = None, *, python_flags: tuple[str, ...] = (),
+) -> PytestRun:
+    """``python <python_flags> -m pytest -p no:cacheprovider <args>`` in *cwd* (default *repo*), as the agent would run it."""
     log_dir = repo.parent / 'pytest-logs'
     log_dir.mkdir(exist_ok=True)
     stdout_path = log_dir / f'{len(list(log_dir.iterdir()))}.out'
     stderr_path = stdout_path.with_suffix('.err')
     with stdout_path.open('w') as stdout, stderr_path.open('w') as stderr:
         done = subprocess.run(
-            [sys.executable, '-m', 'pytest', '-p', 'no:cacheprovider', *args],
+            [sys.executable, *python_flags, '-m', 'pytest', '-p', 'no:cacheprovider', *args],
             cwd=cwd or repo, env=env, stdout=stdout, stderr=stderr, timeout=180, check=False,
         )
     return PytestRun(done.returncode, stdout_path.read_text(), stderr_path.read_text())
