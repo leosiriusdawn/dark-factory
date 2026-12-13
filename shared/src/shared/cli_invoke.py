@@ -24,6 +24,9 @@ from shared.claude_endpoint import ClaudeEndpoint
 from shared.claude_executable import ClaudeLaunchSurface, claude_executable, override_var
 from shared.cost_store import CapReason
 from shared.proc_group import (
+    LeaderPidfd,
+    open_leader_pidfd,
+    sigterm_process_group,
     snapshot_process_group,
     spawn_group_leader,
     terminate_process_group,
@@ -4514,8 +4517,9 @@ async def _kill_group_on_flat_timeout(
     pgid: int,
     kill: WatchdogKill,
     start_ms: int,
+    leader_pidfd: LeaderPidfd | None,
 ) -> SubprocessResult:
-    await terminate_process_group(proc, pgid)
+    await terminate_process_group(proc, pgid, leader_pidfd=leader_pidfd)
     return SubprocessResult(
         stdout='',
         stderr=render_kill_stderr(kill, sigkilled=True),
@@ -4528,9 +4532,13 @@ async def _kill_group_on_flat_timeout(
 _CANCEL_KILL_GRACE_SECS = 5.0
 
 
-async def _terminate_cancelled_group(proc: asyncio.subprocess.Process) -> None:
+async def _terminate_cancelled_group(
+    proc: asyncio.subprocess.Process, leader_pidfd: LeaderPidfd | None = None
+) -> None:
     logger.warning(f'Subprocess cancelled — terminating process group for pid {proc.pid}')
-    await terminate_process_group(proc, proc.pid, grace_secs=_CANCEL_KILL_GRACE_SECS)
+    await terminate_process_group(
+        proc, proc.pid, grace_secs=_CANCEL_KILL_GRACE_SECS, leader_pidfd=leader_pidfd
+    )
 
 
 async def run_cli_subprocess(
@@ -4622,6 +4630,10 @@ async def run_cli_subprocess(
     # Capture pgid at spawn (pgid == pid under start_new_session).  Never
     # refresh via os.getpgid() later — the PID may be reused post-reap.
     pgid = proc.pid
+    # Held until every kill below has finished: it names the group itself, so
+    # a kill still reaches the group after a wrapper leader (bwrap) is reaped.
+    leader_pidfd_scope = contextlib.ExitStack()
+    leader_pidfd = leader_pidfd_scope.enter_context(open_leader_pidfd(proc))
 
     comm_task: asyncio.Task[tuple[bytes, bytes]] | None = None
     watchdog_start = time.monotonic()
@@ -4974,29 +4986,30 @@ async def run_cli_subprocess(
                     KillRegime.ROLE_CEILING, timeout_seconds, time.monotonic() - watchdog_start
                 )
             if transcript is None:
-                return await _kill_group_on_flat_timeout(proc, pgid, kill, start_ms)
-            # Snapshot the process group FIRST — before terminate() — while the
+                return await _kill_group_on_flat_timeout(proc, pgid, kill, start_ms, leader_pidfd)
+            # Snapshot the process group FIRST — before the SIGTERM — while the
             # wedged children are still alive and their /proc entries readable.
             # This is the sole place where pgid is in scope and the group is
             # guaranteed live; after the kill the snapshot would be empty/stale.
             proc_tree = snapshot_process_group(pgid)
             # Graceful shutdown: SIGTERM first, then SIGKILL after grace period.
             # SIGTERM lets the Claude CLI flush its final JSON output to stdout
-            # (including session_id and token counts) before exiting.
+            # (including session_id and token counts) before exiting.  It goes
+            # to the whole group, so a wrapper leader that dies on TERM without
+            # forwarding it (bwrap) does not keep it from the CLI.
             _SIGTERM_GRACE_SECS = 5
-            # Try to capture final output — preserve existing stdout-capture
-            # optimisation before falling back to process-group kill.
-            with contextlib.suppress(ProcessLookupError, OSError):
-                proc.terminate()  # SIGTERM to direct child for output flush
+            sigterm_process_group(proc, pgid, leader_pidfd=leader_pidfd)
             try:
                 stdout, stderr = await asyncio.wait_for(
                     proc.communicate(),
                     timeout=_SIGTERM_GRACE_SECS,
                 )
             except TimeoutError:
-                # Still alive after grace period — kill entire process group
-                # (bash → cargo → rustc grandchildren included).
-                await terminate_process_group(proc, pgid, grace_secs=_SIGTERM_GRACE_SECS)
+                # The pipes are still held after the grace period — kill the
+                # entire process group (bash → cargo → rustc grandchildren included).
+                await terminate_process_group(
+                    proc, pgid, grace_secs=_SIGTERM_GRACE_SECS, leader_pidfd=leader_pidfd
+                )
                 stdout_text = ''
                 stderr_text = render_kill_stderr(kill, sigkilled=True)
                 logger.warning(
@@ -5011,6 +5024,11 @@ async def run_cli_subprocess(
                         f'(first 500): {stdout_text[:500]}'
                     )
                 stderr_text = render_kill_stderr(kill, sigkilled=False, cli_stderr=stderr_text)
+                # The pipes closed, but a member that ignored TERM without
+                # holding them may still run: finish it.
+                await terminate_process_group(
+                    proc, pgid, grace_secs=_SIGTERM_GRACE_SECS, leader_pidfd=leader_pidfd
+                )
             duration_ms = int(time.monotonic() * 1000) - start_ms
             # OFF-LOOP — see the task-3925 INVARIANT block above the poll loop.
             # Site-specific cancellation note: a CancelledError from this
@@ -5053,9 +5071,10 @@ async def run_cli_subprocess(
         # coroutine is not left dangling after the process group is killed.
         if comm_task is not None and not comm_task.done():
             await _cancel_and_reap(comm_task)
-        if proc.returncode is None:
-            await _terminate_cancelled_group(proc)
+        await _terminate_cancelled_group(proc, leader_pidfd=leader_pidfd)
         raise
+    finally:
+        leader_pidfd_scope.close()
 
     duration_ms = int(time.monotonic() * 1000) - start_ms
 
