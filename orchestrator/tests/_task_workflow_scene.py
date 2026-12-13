@@ -48,6 +48,10 @@ def task_scene_config(tmp_path: Path) -> OrchestratorConfig:
     )
 
 
+def scene_git_ops(config: OrchestratorConfig) -> GitOps:
+    return GitOps(config.git, config.project_root)
+
+
 async def task_workflow(
     config: OrchestratorConfig, git_ops: GitOps, store: EventStore, monkeypatch: pytest.MonkeyPatch,
     *, verify_cache: CacheAccess | None = None,

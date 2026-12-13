@@ -5,8 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from _task_workflow_scene import forked_task_workflow, scene_git, task_scene_config
-from _workflow_helpers import _make_git_ops
+from _task_workflow_scene import forked_task_workflow, scene_git, scene_git_ops, task_scene_config
 
 from orchestrator.event_store import EventStore
 
@@ -30,7 +29,7 @@ async def test_a_forked_scene_rebases_onto_main_with_no_git_configuration_outsid
 ) -> None:
     _mask_git_configuration_outside_the_repository(tmp_path, monkeypatch)
     config = task_scene_config(tmp_path)
-    git_ops = _make_git_ops(config.project_root)
+    git_ops = scene_git_ops(config)
     workflow = await forked_task_workflow(
         config, git_ops, EventStore(tmp_path / 'events.db', run_id='r'), monkeypatch,
     )
