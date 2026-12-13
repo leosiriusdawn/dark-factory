@@ -25,6 +25,7 @@ from _briefing_helpers import (
     _tool_text_envelope,
     memory_transport,
 )
+from _related_tasks_helpers import landed_files_reply, similar_tasks_reply, task_facts_reply
 from _task_facts_helpers import (
     LIVE_HEADER,
     LIVE_LABEL,
@@ -54,12 +55,11 @@ def _ref(briefing: BriefingAssembler, task_id: str) -> str:
 
 
 _TASK_STORE_REPLIES = {
-    'search_tasks': _tool_text_envelope({'results': []}, None),
-    'find_tasks_by_landed_files': _tool_text_envelope(
-        {'indexed_through': None, 'unindexed_merged_tasks': 0, 'tasks': [], 'omitted': 0}, None,
-    ),
+    'get_task_facts': _tool_text_envelope(task_facts_reply(), None),
+    'search_tasks': _tool_text_envelope(similar_tasks_reply(), None),
+    'find_tasks_by_landed_files': _tool_text_envelope(landed_files_reply(indexed_through=None), None),
 }
-"""Empty task-store replies, so the briefing's related-tasks reads never consume a search reply."""
+"""Empty task-store replies, so the briefing's task-store reads never consume a search reply."""
 
 
 def _answering(search_replies: list[dict], entity_reply: dict) -> AsyncMock:

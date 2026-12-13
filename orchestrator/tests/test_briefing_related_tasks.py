@@ -9,12 +9,11 @@ are tested directly in ``test_related_tasks.py``.
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import Awaitable, Callable
 from unittest.mock import AsyncMock
 
 import pytest
-from _briefing_helpers import _result, answering_by_tool, memory_transport
+from _briefing_helpers import _result, _tool_text_envelope, answering_by_tool, memory_transport
 from _related_tasks_helpers import (
     fact_entry,
     landed_files_reply,
@@ -227,7 +226,7 @@ class TestRelatedSectionInBriefings:
             for _ in range(3):
                 await asyncio.sleep(0)
             in_flight.remove(name)
-            return {'result': {'content': [{'type': 'text', 'text': json.dumps(replies[name])}]}}
+            return _tool_text_envelope(replies[name], None)
 
         await _prompt(briefing, LANDED_BUILDERS['implementer'][0], AsyncMock(side_effect=answer))
         assert any('search' in names and names & set(TASK_STORE_TOOLS) for names in overlaps)
