@@ -119,10 +119,12 @@ class TestKeys:
 
 @dataclass(frozen=True)
 class KeyedTree:
-    """A tree keyed for a pass's sampled tests; *unkeyed* holds each test the graph refused to key, with why."""
+    """A tree keyed for a pass's sampled tests; *unkeyed* holds each test the graph refused to key, with why, and
+    *places_in_tree* counts the tree's fall-back places, reached by a sampled test or not."""
 
     tests: Mapping[TestRef, TestKeys]
     unkeyed: Mapping[TestRef, str] = field(default_factory=dict)
+    places_in_tree: int = 0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'tests', MappingProxyType(dict(self.tests)))
@@ -181,7 +183,7 @@ def key_tree(
             )
     except (GraphBuildError, TreeReadError) as exc:
         return UnreadableTree(f'{commit}: {exc}')
-    return KeyedTree(tests, unkeyed)
+    return KeyedTree(tests, unkeyed, len(graph.fallback_places()))
 
 
 def _refuse_on_loop_thread() -> None:
@@ -394,6 +396,7 @@ def _record_json(record: KeyedPass) -> dict[str, object]:
                 for ref, keys in tree.tests.items()
             ],
             'unkeyed': [[test_index[ref], reason] for ref, reason in tree.unkeyed.items()],
+            'places_in_tree': tree.places_in_tree,
         }
 
     def by_test(value: Mapping[TestRef, Iterable[object]] | None, item: type) -> list[object] | None:
@@ -479,7 +482,7 @@ def _tree_from_json(
 ) -> KeyedTree | UnreadableTree:
     if isinstance(payload, dict) and set(payload) == {'unreadable'}:
         return UnreadableTree(typed_field(payload, 'unreadable', str, where))
-    fields = wire_fields(payload, frozenset({'tests', 'unkeyed'}), where)
+    fields = wire_fields(payload, frozenset({'tests', 'unkeyed', 'places_in_tree'}), where)
     keyed: dict[TestRef, TestKeys] = {}
     for item in typed_field(fields, 'tests', list, where):
         if not isinstance(item, list) or len(item) != 5:
@@ -494,7 +497,7 @@ def _tree_from_json(
         if not isinstance(item, list) or len(item) != 2:
             raise ValueError(f'{where}.unkeyed holds {item!r}, not [test, reason]')
         unkeyed[tests[_index(item[0], where)]] = _text(item[1], where)
-    return KeyedTree(keyed, unkeyed)
+    return KeyedTree(keyed, unkeyed, typed_field(fields, 'places_in_tree', int, where))
 
 
 def _by_test(fields: Mapping[str, object], name: str, tests: Sequence[TestRef], where: str) -> dict[TestRef, list[object]] | None:

@@ -197,7 +197,7 @@ def _due(found: Sequence[PassWindow], records: Mapping[str, KeyedPass], passes: 
     """The pairs still to key in remaining()'s order, then each pass's second-run comparison not yet made."""
     second_runs = [
         _SecondRun(window) for window in found
-        if _second_run_modules(passes[window.pass_directory.name])
+        if second_run_modules(passes[window.pass_directory.name])
         and _missing(records.get(window.pass_directory.name), 'second_run_differs')
     ]
     return [*remaining(found, records).pairs, *second_runs]
@@ -207,7 +207,8 @@ def _missing(record: KeyedPass | None, summary: str) -> bool:
     return record is None or getattr(record, summary) is None
 
 
-def _second_run_modules(stored: StoredPass) -> frozenset[str]:
+def second_run_modules(stored: StoredPass) -> frozenset[str]:
+    """The modules whose second run of *stored* left observations; empty when the pass has no second run."""
     observation = stored.record.observation
     if observation is None or observation.second is None:
         return frozenset()
@@ -260,7 +261,7 @@ class _Run:
         taken = self._sample(window)
         keyed = key_tree(taken.observations, commit, self.graphs, self.reader)
         if isinstance(keyed, KeyedTree):
-            keyed = KeyedTree(keyed.tests, {**taken.not_keyable, **keyed.unkeyed})
+            keyed = dataclasses.replace(keyed, unkeyed={**taken.not_keyable, **keyed.unkeyed})
         record = self._record(window, taken)
         assert commit is not None
         changes: dict[str, object] = {'trees': {**record.trees, commit: keyed}}
@@ -276,7 +277,7 @@ class _Run:
         stored = self.passes[window.pass_directory.name]
         known = self._known_files(window.head)
         second: dict[TestRef, KeyObservation] = {}
-        for module in sorted(_second_run_modules(stored)):
+        for module in sorted(second_run_modules(stored)):
             second.update(self._second_module(stored, module, known))
         record = self._record(window, taken)
         self._store(window, dataclasses.replace(record, second_run_differs=_differs(taken.observations, second)))

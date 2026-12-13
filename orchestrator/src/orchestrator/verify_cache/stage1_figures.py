@@ -1,18 +1,527 @@
 """The stage-1 report's key figures (plans/verify-result-cache-prd-a7-per-test.md, leaf R2).
 
 measure_figures runs the bounded keying run over the store as the report read it; the figures are read from the
-records that run keeps. Synchronous: the report calls it off its event loop (INV-8). Imports no df_* module.
+records that run keeps, never recomputed from a graph. Each figure is a pure function of those records and is
+either measured or a typed state saying why not: nothing produced its input, no observed pass is usable, its
+work is not yet keyed, or its input could not be read. A measured figure is never empty. Synchronous: the
+report calls it off its event loop (INV-8). Imports no df_* module.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from enum import StrEnum
 from pathlib import Path
+from types import MappingProxyType
 
 from orchestrator.merge_test_schedule.git_reads import GitCli
-from orchestrator.verify_cache.stage1.keying_run import KeyingLimits, KeyingRun, advance
+from orchestrator.verify_cache.keyed_pairs import (
+    KeyedPass,
+    KeyedTree,
+    LoadOwner,
+    LoadRecordSummary,
+    PassWindow,
+    RecordAbsentKind,
+    SampleSpec,
+    TestKeys,
+    TreeRef,
+    TreeRole,
+    UnreadableTree,
+    read_record,
+    windows,
+)
+from orchestrator.verify_cache.landing_places import (
+    LandingPlaces,
+    LandingsRecord,
+    UnreadableLanding,
+    read_landings,
+)
+from orchestrator.verify_cache.merge_verified_trees import EventsUnreadable, MergeVerifies, NoEvents
+from orchestrator.verify_cache.observation_store import (
+    StoredPass,
+    TestRef,
+    Unusable,
+    observed_usability,
+)
+from orchestrator.verify_cache.source_model import Place
+from orchestrator.verify_cache.stage1.keying_run import (
+    KeyingLimits,
+    KeyingProgress,
+    KeyingRun,
+    advance,
+    second_run_modules,
+)
 from orchestrator.verify_cache.stage1.passes import NoProducer, ReadPasses
+
+PLACE_MARK_SHARE = 0.10
+"""A place reaching this share of a module's test time or more is marked (Leo's threshold of 2026-12-08)."""
+
+
+@dataclass(frozen=True)
+class Unproduced:
+    """No producer has written what the figure reads; *source* names what is missing."""
+
+    source: str
+
+
+@dataclass(frozen=True)
+class NoUsablePass:
+    """Observed passes exist but none is usable; *reasons* are the newest observed pass's."""
+
+    reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class NotYetKeyed:
+    """The figure's work remains and none of it is done."""
+
+
+@dataclass(frozen=True)
+class InputUnreadable:
+    """The figure's input, named by *source*, could not be read."""
+
+    source: str
+    error: str
+
+
+FigureState = Unproduced | NoUsablePass | NotYetKeyed | InputUnreadable
+
+
+class Measure(StrEnum):
+    COUNT = 'count'
+    SECONDS = 'seconds'
+
+
+@dataclass(frozen=True)
+class Tally:
+    """Tests counted and their test seconds."""
+
+    tests: float
+    seconds: float
+
+    def of(self, measure: Measure) -> float:
+        return self.tests if measure is Measure.COUNT else self.seconds
+
+    def __add__(self, other: Tally) -> Tally:
+        return Tally(self.tests + other.tests, self.seconds + other.seconds)
+
+
+_NONE = Tally(0, 0.0)
+
+
+@dataclass(frozen=True)
+class Share:
+    """A part of a whole, by count and by seconds."""
+
+    part: Tally
+    whole: Tally
+
+    def ratio(self, measure: Measure) -> float | None:
+        whole = self.whole.of(measure)
+        return None if whole == 0 else self.part.of(measure) / whole
+
+
+@dataclass(frozen=True)
+class ModuleShares:
+    """A share per module, and pooled over the modules by their population (see :func:`pool`)."""
+
+    modules: Mapping[str, Share]
+    pooled: Share
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'modules', MappingProxyType(dict(self.modules)))
+
+
+def pool(modules: Mapping[str, Share], population: Mapping[str, Tally]) -> Share:
+    """Each module's ratio weighted by its population, per measure; the result is in population units, so its
+    part is the estimated tests or seconds of the whole population, not of the sample."""
+
+    def pooled(measure: Measure) -> tuple[float, float]:
+        weighted = [
+            (population[module].of(measure), ratio)
+            for module, share in modules.items()
+            if (ratio := share.ratio(measure)) is not None
+        ]
+        return sum(weight * ratio for weight, ratio in weighted), sum(weight for weight, _ in weighted)
+
+    (count_part, count_whole), (seconds_part, seconds_whole) = pooled(Measure.COUNT), pooled(Measure.SECONDS)
+    return Share(Tally(count_part, seconds_part), Tally(count_whole, seconds_whole))
+
+
+@dataclass(frozen=True)
+class _Counted:
+    """One sampled test counted in a figure's whole, and whether it is in the part."""
+
+    ref: TestRef
+    seconds: float
+    part: bool
+
+
+def _shares(counted: Iterable[_Counted], records: Iterable[KeyedPass]) -> ModuleShares:
+    parts: dict[str, Tally] = {}
+    wholes: dict[str, Tally] = {}
+    for one in counted:
+        tally = Tally(1, one.seconds)
+        wholes[one.ref.module] = wholes.get(one.ref.module, _NONE) + tally
+        if one.part:
+            parts[one.ref.module] = parts.get(one.ref.module, _NONE) + tally
+    modules = {module: Share(parts.get(module, _NONE), whole) for module, whole in sorted(wholes.items())}
+    return ModuleShares(modules, pool(modules, _population(records)))
+
+
+def _population(records: Iterable[KeyedPass]) -> dict[str, Tally]:
+    """Each module's population summed over *records*: the weights a pooled share is taken by."""
+    found: dict[str, Tally] = {}
+    for record in records:
+        for module, population in record.sample.population.items():
+            found[module] = found.get(module, _NONE) + Tally(population.tests, population.seconds)
+    return found
+
+
+class KeyVariant(StrEnum):
+    NARROW = 'narrow'
+    WIDEST_WORKER = 'widest_worker'
+    WIDEST_IMPORTS = 'widest_imports'
+
+    def of(self, keys: TestKeys) -> str:
+        match self:
+            case KeyVariant.NARROW:
+                return keys.narrow
+            case KeyVariant.WIDEST_WORKER:
+                return keys.worker
+            case KeyVariant.WIDEST_IMPORTS:
+                return keys.imports
+
+
+@dataclass(frozen=True)
+class KeyedWindow:
+    """A usable observed pass's window, its record (None before any of it is keyed), and whether the pass has a
+    second run to compare with its first."""
+
+    window: PassWindow
+    record: KeyedPass | None
+    second_run: bool = False
+
+    def tree(self, role: TreeRole) -> KeyedTree | UnreadableTree | None:
+        """The first tree of *role* in the window as the record holds it."""
+        ref = next((tree for tree in self.window.trees if tree.role is role), None)
+        return None if ref is None else _keyed(self.record, ref)
+
+
+@dataclass(frozen=True)
+class KeyHeldFigure:
+    """How often a sampled test's key held at a merge verify: equal to its key at the window's previous readable
+    tree. *on_widest* is the share of those compared that reach a fall-back place at the merge verify."""
+
+    variant: KeyVariant
+    held: ModuleShares
+    on_widest: ModuleShares
+    passes: int
+    merge_verifies: int
+    unreadable: tuple[str, ...]
+    rule_version: int
+
+
+def key_held(records: Sequence[KeyedWindow], variant: KeyVariant) -> KeyHeldFigure | FigureState:
+    held: list[_Counted] = []
+    widest: list[_Counted] = []
+    contributing: list[KeyedPass] = []
+    merge_verifies = 0
+    unreadable: dict[str, None] = {}
+    any_verify = due = False
+    for keyed in records:
+        previous: KeyedTree | None = None
+        compared_here = False
+        for ref in keyed.window.trees:
+            any_verify = any_verify or ref.role is TreeRole.MERGE_VERIFY
+            found = _keyed(keyed.record, ref)
+            if found is None:
+                due = True
+                continue
+            if isinstance(found, UnreadableTree):
+                unreadable[found.reason] = None
+                continue
+            if ref.role is TreeRole.MERGE_VERIFY and previous is not None:
+                assert keyed.record is not None
+                seconds = keyed.record.sample.tests
+                both = [test for test in found.tests if test in previous.tests]
+                held.extend(
+                    _Counted(test, seconds[test], variant.of(found.tests[test]) == variant.of(previous.tests[test]))
+                    for test in both
+                )
+                widest.extend(_Counted(test, seconds[test], bool(found.tests[test].places)) for test in both)
+                merge_verifies += bool(both)
+                compared_here = compared_here or bool(both)
+            previous = found
+        if compared_here:
+            assert keyed.record is not None
+            contributing.append(keyed.record)
+    if not any_verify:
+        return Unproduced('a merge verify in the window of a usable observed pass')
+    if not held:
+        return NotYetKeyed() if due else InputUnreadable('the merge-verified trees', _no_comparison(unreadable))
+    return KeyHeldFigure(
+        variant, _shares(held, contributing), _shares(widest, contributing), len(contributing), merge_verifies,
+        tuple(unreadable), contributing[0].rule_version,
+    )
+
+
+def _keyed(record: KeyedPass | None, ref: TreeRef) -> KeyedTree | UnreadableTree | None:
+    """What *record* holds for *ref*; None while not yet keyed."""
+    if record is None:
+        return None if ref.commit is not None else UnreadableTree('the merge verify recorded no merge_sha')
+    return record.keyed(ref)
+
+
+def _no_comparison(unreadable: Mapping[str, None]) -> str:
+    return '; '.join(unreadable) or 'no sampled test was keyed at both a merge verify and the tree before it'
+
+
+class SampleKind(StrEnum):
+    CONSECUTIVE_PASSES = 'consecutive_passes'
+    SECOND_RUN = 'second_run'
+
+
+@dataclass(frozen=True)
+class SameKeyFigure:
+    """Sampled tests whose key held while their observed inputs differed, by the field that differed: between a
+    pass and the next one at their two heads, or between a pass's first and second run. Nothing is marked or filed."""
+
+    variant: KeyVariant
+    kind: SampleKind
+    any_field: ModuleShares
+    by_field: Mapping[str, ModuleShares]
+    passes: int
+    rule_version: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'by_field', MappingProxyType(dict(self.by_field)))
+
+
+@dataclass(frozen=True)
+class _Compared:
+    """One sampled test compared across two observations: whether its key held, and the fields that differ."""
+
+    ref: TestRef
+    seconds: float
+    same_key: bool
+    fields: tuple[str, ...]
+
+
+_SAME_KEY_SOURCES = MappingProxyType({
+    SampleKind.CONSECUTIVE_PASSES: 'a next usable observed pass to compare with',
+    SampleKind.SECOND_RUN: 'a second run of a usable observed pass',
+})
+
+
+def same_key_different_inputs(
+    records: Sequence[KeyedWindow], variant: KeyVariant, kind: SampleKind,
+) -> SameKeyFigure | FigureState:
+    candidates = [keyed for keyed in records if _has_sample(keyed, kind)]
+    if not candidates:
+        return Unproduced(_SAME_KEY_SOURCES[kind])
+    compared: list[_Compared] = []
+    contributing: list[KeyedPass] = []
+    due = False
+    for keyed in candidates:
+        found = _compare(keyed, variant, kind)
+        if found is None:
+            due = True
+        elif found:
+            assert keyed.record is not None
+            compared.extend(found)
+            contributing.append(keyed.record)
+    if not compared:
+        return NotYetKeyed() if due else InputUnreadable('the keyed heads', 'no sampled test was keyed at both')
+    fields = sorted({name for one in compared if one.same_key for name in one.fields})
+    return SameKeyFigure(
+        variant,
+        kind,
+        _shares((_Counted(one.ref, one.seconds, one.same_key and bool(one.fields)) for one in compared), contributing),
+        {
+            name: _shares((_Counted(one.ref, one.seconds, one.same_key and name in one.fields) for one in compared), contributing)
+            for name in fields
+        },
+        len(contributing),
+        contributing[0].rule_version,
+    )
+
+
+def _has_sample(keyed: KeyedWindow, kind: SampleKind) -> bool:
+    if kind is SampleKind.SECOND_RUN:
+        return keyed.second_run
+    return keyed.window.trees[-1].role is TreeRole.NEXT_HEAD
+
+
+def _compare(keyed: KeyedWindow, variant: KeyVariant, kind: SampleKind) -> list[_Compared] | None:
+    """The window's tests compared for *kind*; None while the comparison is not yet keyed."""
+    record = keyed.record
+    head = keyed.tree(TreeRole.HEAD)
+    other = head if kind is SampleKind.SECOND_RUN else keyed.tree(TreeRole.NEXT_HEAD)
+    differs = None if record is None else (
+        record.second_run_differs if kind is SampleKind.SECOND_RUN else record.next_pass_differs
+    )
+    if record is None or differs is None or head is None or other is None:
+        return None
+    if not isinstance(head, KeyedTree) or not isinstance(other, KeyedTree):
+        return []
+    return [
+        _Compared(ref, record.sample.tests[ref], variant.of(head.tests[ref]) == variant.of(other.tests[ref]), fields)
+        for ref, fields in differs.items()
+        if ref in head.tests and ref in other.tests
+    ]
+
+
+@dataclass(frozen=True)
+class BlockedAtLoadFigure:
+    """The newest usable observed pass's sampled tests blocked at load, and the owners whose loads block them."""
+
+    blocked: ModuleShares
+    owners: tuple[LoadOwner, ...]
+
+
+def blocked_at_load(records: Sequence[KeyedWindow]) -> BlockedAtLoadFigure | FigureState:
+    newest = _newest_record(records)
+    if not isinstance(newest, KeyedPass):
+        return newest
+    if newest.blocked_at_load is None:
+        return NotYetKeyed()
+    if not newest.sample.tests:
+        return Unproduced('a sampled test in the newest usable observed pass')
+    blocked = newest.blocked_at_load
+    counted = (_Counted(ref, seconds, bool(blocked.get(ref))) for ref, seconds in newest.sample.tests.items())
+    owners = tuple(sorted({owner for found in blocked.values() for owner in found}))
+    return BlockedAtLoadFigure(_shares(counted, [newest]), owners)
+
+
+@dataclass(frozen=True)
+class LoadRecordsFigure:
+    """The newest usable observed pass's module contents recorded more than once, and how their records differ;
+    pass-wide counts of contents, not of tests, so by count only."""
+
+    summary: LoadRecordSummary
+
+
+def differing_load_records(records: Sequence[KeyedWindow]) -> LoadRecordsFigure | FigureState:
+    newest = _newest_record(records)
+    if not isinstance(newest, KeyedPass):
+        return newest
+    return NotYetKeyed() if newest.load_records is None else LoadRecordsFigure(newest.load_records)
+
+
+def _newest_record(records: Sequence[KeyedWindow]) -> KeyedPass | FigureState:
+    if not records:
+        return Unproduced('a usable observed pass')
+    record = records[-1].record
+    return NotYetKeyed() if record is None else record
+
+
+@dataclass(frozen=True)
+class PlaceRow:
+    """A fall-back place a module's sampled tests reach at the newest usable observed pass's head: the sampled
+    tests reaching it, the module's test seconds it reaches (scaled from the sample to the population), that
+    share of the module's test time, and whether the share reaches PLACE_MARK_SHARE."""
+
+    place: Place
+    module: str
+    tests: int
+    seconds: float
+    share: float
+    marked: bool
+
+
+@dataclass(frozen=True)
+class WidestKeyTable:
+    """Table 4: one row per (place, module), largest first, and how many of the tree's places no sampled test reaches."""
+
+    rows: tuple[PlaceRow, ...]
+    unreached: int
+    places_in_tree: int
+    rule_version: int
+
+
+def widest_key_table(records: Sequence[KeyedWindow]) -> WidestKeyTable | FigureState:
+    if not records:
+        return Unproduced('a usable observed pass')
+    newest = records[-1]
+    head = newest.tree(TreeRole.HEAD)
+    if head is None:
+        return NotYetKeyed()
+    if isinstance(head, UnreadableTree):
+        return InputUnreadable(newest.window.head, head.reason)
+    assert newest.record is not None
+    sample = newest.record.sample
+    sampled_seconds: dict[str, float] = {}
+    for ref, seconds in sample.tests.items():
+        sampled_seconds[ref.module] = sampled_seconds.get(ref.module, 0.0) + seconds
+    reaching: dict[tuple[Place, str], Tally] = {}
+    for ref, keys in head.tests.items():
+        for place in keys.places:
+            reaching[place, ref.module] = reaching.get((place, ref.module), _NONE) + Tally(1, sample.tests[ref])
+    rows = []
+    for (place, module), tally in reaching.items():
+        share = tally.seconds / sampled_seconds[module] if sampled_seconds[module] else 0.0
+        population = sample.population.get(module)
+        scaled = share * population.seconds if population is not None else tally.seconds
+        rows.append(PlaceRow(place, module, int(tally.tests), scaled, share, share >= PLACE_MARK_SHARE))
+    rows.sort(key=lambda row: (-row.seconds, row.place, row.module))
+    reached = {place for place, _ in reaching}
+    return WidestKeyTable(
+        tuple(rows), max(0, head.places_in_tree - len(reached)), head.places_in_tree, newest.record.rule_version,
+    )
+
+
+@dataclass(frozen=True)
+class AddedPlace:
+    """A place a landing added, and the sampled seconds reaching it at the landing's keyed tree, or not yet keyed."""
+
+    place: Place
+    seconds: float | NotYetKeyed
+
+
+@dataclass(frozen=True)
+class LandingRow:
+    landing: LandingPlaces | UnreadableLanding
+    added: tuple[AddedPlace, ...]
+
+
+@dataclass(frozen=True)
+class LandingsFigure:
+    """Each first-parent landing on main since the oldest usable observed pass's head, oldest first."""
+
+    rows: tuple[LandingRow, ...]
+
+
+def places_per_landing(
+    landings: Sequence[LandingPlaces | UnreadableLanding], records: Sequence[KeyedWindow],
+) -> LandingsFigure | FigureState:
+    if not landings:
+        return Unproduced("a landing on main since the oldest usable observed pass's head")
+    return LandingsFigure(tuple(_landing_row(landing, records) for landing in landings))
+
+
+def _landing_row(landing: LandingPlaces | UnreadableLanding, records: Sequence[KeyedWindow]) -> LandingRow:
+    if isinstance(landing, UnreadableLanding):
+        return LandingRow(landing, ())
+    tree = _newest_keyed_at(landing.commit, records)
+    return LandingRow(landing, tuple(
+        AddedPlace(place, NotYetKeyed() if tree is None else _reaching(place, *tree)) for place in landing.added
+    ))
+
+
+def _newest_keyed_at(commit: str, records: Sequence[KeyedWindow]) -> tuple[KeyedTree, KeyedPass] | None:
+    for keyed in reversed(records):
+        tree = None if keyed.record is None else keyed.record.trees.get(commit)
+        if isinstance(tree, KeyedTree):
+            assert keyed.record is not None
+            return tree, keyed.record
+    return None
+
+
+def _reaching(place: Place, tree: KeyedTree, record: KeyedPass) -> float:
+    return sum(record.sample.tests[ref] for ref, keys in tree.tests.items() if place in keys.places)
 
 
 @dataclass(frozen=True)
@@ -30,9 +539,20 @@ class FigureInputs:
 
 @dataclass(frozen=True)
 class Figures:
-    """This run's keying progress."""
+    """This run's keying progress, the sample spec, and every figure, each measured or in its state."""
 
     progress: KeyingRun
+    sample: SampleSpec
+    key_held: Mapping[KeyVariant, KeyHeldFigure | FigureState]
+    same_key: Mapping[tuple[KeyVariant, SampleKind], SameKeyFigure | FigureState]
+    blocked: BlockedAtLoadFigure | FigureState
+    load_records: LoadRecordsFigure | FigureState
+    widest_key_table: WidestKeyTable | FigureState
+    landings: LandingsFigure | FigureState
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'key_held', MappingProxyType(dict(self.key_held)))
+        object.__setattr__(self, 'same_key', MappingProxyType(dict(self.same_key)))
 
 
 def measure_figures(inputs: FigureInputs, read: ReadPasses | NoProducer) -> Figures:
@@ -42,4 +562,77 @@ def measure_figures(inputs: FigureInputs, read: ReadPasses | NoProducer) -> Figu
         observed, inputs.runs_db, inputs.tree, inputs.main_checkout, GitCli(inputs.main_checkout), inputs.keying,
         now=inputs.now, main_ref=inputs.main_ref,
     )
-    return Figures(progress)
+    spec = SampleSpec(inputs.keying.files_per_module)
+    if not observed:
+        return _every_figure(progress, spec, Unproduced('an observed pass'))
+    if not isinstance(progress, KeyingProgress):
+        return _every_figure(progress, spec, NoUsablePass(_unusable_reasons(observed[-1])))
+    records = _keyed_windows(observed, progress, inputs.main_checkout, spec)
+    return Figures(
+        progress=progress,
+        sample=spec,
+        key_held={variant: _merge_verify_figure(progress, inputs.runs_db, records, variant) for variant in KeyVariant},
+        same_key={
+            (variant, kind): same_key_different_inputs(records, variant, kind)
+            for variant in KeyVariant for kind in SampleKind
+        },
+        blocked=blocked_at_load(records),
+        load_records=differing_load_records(records),
+        widest_key_table=widest_key_table(records),
+        landings=_landings_figure(progress, inputs.main_checkout, records),
+    )
+
+
+def _every_figure(progress: KeyingRun, spec: SampleSpec, state: FigureState) -> Figures:
+    return Figures(
+        progress, spec, dict.fromkeys(KeyVariant, state),
+        {(variant, kind): state for variant in KeyVariant for kind in SampleKind},
+        state, state, state, state,
+    )
+
+
+def _unusable_reasons(stored: StoredPass) -> tuple[str, ...]:
+    usability = observed_usability(stored.record)
+    return usability.missing if isinstance(usability, Unusable) else ()
+
+
+def _keyed_windows(
+    observed: Sequence[StoredPass], progress: KeyingProgress, main_checkout: Path, spec: SampleSpec,
+) -> list[KeyedWindow]:
+    verifies = progress.events.verifies if isinstance(progress.events, MergeVerifies) else ()
+    by_directory = {stored.directory: stored for stored in observed}
+    found = []
+    for window in windows(observed, verifies):
+        record = read_record(main_checkout, window.pass_directory, spec)
+        found.append(KeyedWindow(
+            window,
+            record if isinstance(record, KeyedPass) else None,
+            bool(second_run_modules(by_directory[window.pass_directory])),
+        ))
+    return found
+
+
+def _merge_verify_figure(
+    progress: KeyingProgress, runs_db: Path, records: Sequence[KeyedWindow], variant: KeyVariant,
+) -> KeyHeldFigure | FigureState:
+    match progress.events:
+        case NoEvents():
+            return Unproduced(str(runs_db))
+        case EventsUnreadable(error=error):
+            return InputUnreadable(str(runs_db), error)
+        case MergeVerifies():
+            return key_held(records, variant)
+
+
+def _landings_figure(
+    progress: KeyingProgress, main_checkout: Path, records: Sequence[KeyedWindow],
+) -> LandingsFigure | FigureState:
+    if progress.landings_not_on_line is not None:
+        return InputUnreadable('the first-parent line of main', progress.landings_not_on_line)
+    stored = read_landings(main_checkout)
+    if isinstance(stored, LandingsRecord):
+        return places_per_landing(tuple(stored.landings.values()), records)
+    if stored.kind is RecordAbsentKind.MALFORMED:
+        return InputUnreadable(stored.reason, 'the landings record does not decode')
+    return NotYetKeyed() if progress.landings_remaining else places_per_landing((), records)
+
