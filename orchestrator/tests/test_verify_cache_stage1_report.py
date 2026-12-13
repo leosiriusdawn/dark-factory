@@ -48,7 +48,9 @@ from orchestrator.verify_cache.defect_filing import (
     DefectTable,
     Filed,
     FilingRun,
+    FilingState,
     Instrument,
+    RowOutcome,
     file_rows,
     read_run_record,
     row_key,
@@ -75,7 +77,10 @@ from orchestrator.verify_cache.stage1.passes import (
 from orchestrator.verify_cache.stage1_report import (
     EXIT_COULD_NOT_READ,
     STATE_TEXT,
+    FilingAttempted,
+    FilingInterrupted,
     FilingNotAttempted,
+    FilingOutcome,
     PassSummary,
     ReadSummary,
     Report,
@@ -739,6 +744,17 @@ def _a_malformed_pass(layout: Layout) -> str:
     return str(pass_json)
 
 
+_HELD_ROW = DefectRow(
+    site=CodeSite(THING_ANCHOR), table=DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, tests=(T,), seconds=2.0, statement='s',
+)
+_ONE_HELD = Filed(
+    outcomes=(RowOutcome(_HELD_ROW, 'key', FilingState.HELD, reason='waits'),),
+    server_answered=False,
+    lookup_failure='refused',
+    submitted=0,
+)
+
+
 @pytest.mark.asyncio
 class TestRunRecord:
     @pytest.mark.parametrize(
@@ -851,6 +867,52 @@ class TestRunRecord:
     async def test_a_read_summary_of_no_producer_or_a_failed_read_holds_no_passes(self) -> None:
         assert ReadSummary.of(NoProducer()) == ReadSummary()
         assert ReadSummary.of(ReadFailure(('r',))) == ReadSummary(failure=('r',))
+
+    async def test_a_read_summary_of_passes_none_usable_names_no_tables_pass(self, layout: Layout) -> None:
+        incomplete = observed_pass(
+            layout.store, PassSpec(observations={MODULE: (observed_test(T),)}, incomplete=frozenset({MODULE})),
+        )
+        summary = ReadSummary.of(read_store(layout.store, lambda module: None))
+        assert summary.tables_pass is None
+        assert summary.to_json() == {
+            'passes': [{'directory': str(incomplete), 'head': HEAD, 'started_at': STARTED.isoformat(), 'usable': False}],
+            'tables_pass': None,
+            'failure': None,
+            'unknown_seconds': [],
+        }
+
+    @pytest.mark.parametrize(
+        ('filing', 'expected'),
+        [
+            (
+                FilingNotAttempted('w'),
+                {
+                    'attempted': False, 'why_not': 'w', 'interrupted': None, 'server_answered': None,
+                    'lookup_failure': None, 'submitted': 0, 'counts': {},
+                },
+            ),
+            (
+                FilingInterrupted('w'),
+                {
+                    'attempted': True, 'why_not': None, 'interrupted': 'w', 'server_answered': None,
+                    'lookup_failure': None, 'submitted': None, 'counts': {},
+                },
+            ),
+            (
+                FilingAttempted(_ONE_HELD),
+                {
+                    'attempted': True, 'why_not': None, 'interrupted': None, 'server_answered': False,
+                    'lookup_failure': 'refused', 'submitted': 0,
+                    'counts': {state.value: int(state is FilingState.HELD) for state in FilingState},
+                },
+            ),
+        ],
+        ids=['not-attempted', 'interrupted', 'attempted'],
+    )
+    async def test_each_filing_outcome_records_every_key_of_the_filing(
+        self, filing: FilingOutcome, expected: dict[str, object],
+    ) -> None:
+        assert filing.to_json() == expected
 
 
 def _data_files(checkout: Path) -> dict[Path, tuple[int, int]]:
