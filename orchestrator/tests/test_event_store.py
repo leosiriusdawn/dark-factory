@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import sqlite3
@@ -1323,13 +1324,13 @@ class TestLatestTrainLanding:
     def test_a_train_landing_refuses_an_inconsistent_value(
         self, field: str, value: object, named: str,
     ) -> None:
-        fields: dict[str, object] = {
-            'task_id': '5387', 'train_id': 't', 'merge_sha': _SHA_U, 'members': ('5387',),
-            'landed_at': datetime(2026, 12, 1, tzinfo=UTC), 'run_id': 'run-A',
-        }
+        valid = TrainLanding(
+            task_id='5387', train_id='t', merge_sha=_SHA_U, members=('5387',),
+            landed_at=datetime(2026, 12, 1, tzinfo=UTC), run_id='run-A',
+        )
 
         with pytest.raises(ValueError, match=named):
-            TrainLanding(**{**fields, field: value})
+            dataclasses.replace(valid, **{field: value})
 
     @_CROSS_RUN
     def test_an_unreadable_store_reads_as_a_miss_by_default(
