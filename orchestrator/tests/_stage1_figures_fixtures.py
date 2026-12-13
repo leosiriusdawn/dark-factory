@@ -68,11 +68,12 @@ class FixtureRepo:
 
 @dataclass(frozen=True)
 class MergeVerifyRow:
-    """One merge_verify event as runs.db holds it: when, which merge commit, and whether it passed."""
+    """One merge_verify event as runs.db holds it: when, which merge commit, whether it passed, and its task."""
 
     at: datetime
     merge_sha: str | None
     passed: bool = True
+    task_id: str | None = None
 
 
 def write_merge_verifies(runs_db: Path, rows: Sequence[MergeVerifyRow]) -> None:
@@ -81,11 +82,12 @@ def write_merge_verifies(runs_db: Path, rows: Sequence[MergeVerifyRow]) -> None:
     connection = sqlite3.connect(str(runs_db))
     try:
         connection.executemany(
-            'INSERT INTO events (timestamp, run_id, event_type, data) VALUES (?, ?, ?, ?)',
+            'INSERT INTO events (timestamp, run_id, task_id, event_type, data) VALUES (?, ?, ?, ?, ?)',
             [
                 (
                     row.at.astimezone(UTC).isoformat(),
                     'fixture',
+                    row.task_id,
                     EventType.merge_verify.value,
                     json.dumps({'merge_sha': row.merge_sha, 'passed': row.passed}),
                 )
