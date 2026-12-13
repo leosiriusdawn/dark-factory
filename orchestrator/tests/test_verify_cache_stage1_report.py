@@ -78,7 +78,6 @@ from orchestrator.verify_cache.stage1.passes import (
 )
 from orchestrator.verify_cache.stage1_report import (
     EXIT_COULD_NOT_READ,
-    STATE_TEXT,
     FilingAttempted,
     FilingInterrupted,
     FilingNotAttempted,
@@ -88,12 +87,12 @@ from orchestrator.verify_cache.stage1_report import (
     Report,
     ReportInputs,
     ReportRunRecord,
-    SectionState,
     Tables,
     report_record_path,
     run_report,
 )
 from orchestrator.verify_cache.stage1_report_limits import FILING_CAP
+from orchestrator.verify_cache.stage1_states import STATE_TEXT, SectionState
 from orchestrator.verify_evidence import UnitTier
 
 pytestmark = pytest.mark.medium

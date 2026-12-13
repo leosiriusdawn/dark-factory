@@ -646,11 +646,10 @@ def verify_cache_report_cmd(config: OrchestratorConfig, file_every_hours: float)
     from orchestrator.verify_cache.observed_pass import say
     from orchestrator.verify_cache.stage1_report import (
         EXIT_COULD_NOT_READ,
-        STATE_TEXT,
         ReportInputs,
-        SectionState,
         run_report,
     )
+    from orchestrator.verify_cache.stage1_states import STATE_TEXT, SectionState
 
     tree = Path(config.project_root)
     try:

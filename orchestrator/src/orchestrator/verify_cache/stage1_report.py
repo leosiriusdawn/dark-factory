@@ -13,7 +13,6 @@ import json
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
 
@@ -64,6 +63,7 @@ from orchestrator.verify_cache.stage1.passes import (
     read_store,
 )
 from orchestrator.verify_cache.stage1_report_limits import FILING_CAP
+from orchestrator.verify_cache.stage1_states import STATE_TEXT, SectionState
 from orchestrator.verify_cache.tree_objects import TreeReadError
 
 EXIT_COULD_NOT_READ = 1
@@ -76,21 +76,6 @@ def report_record_path(main_checkout: Path) -> Path:
     return main_checkout / 'data' / 'verify_cache' / 'report' / 'last-run.json'
 
 
-class SectionState(StrEnum):
-    """A section's state as the run record holds it; STATE_TEXT is how the report prints it."""
-
-    NO_PRODUCER = 'no_producer'
-    NO_USABLE_PASS = 'no_usable_pass'
-    MEASURED = 'measured'
-    COULD_NOT_READ = 'could_not_read'
-
-
-STATE_TEXT: Mapping[SectionState, str] = MappingProxyType({
-    SectionState.NO_PRODUCER: 'no producer has written here',
-    SectionState.NO_USABLE_PASS: 'no observed pass is usable',
-    SectionState.MEASURED: 'measured',
-    SectionState.COULD_NOT_READ: 'could not read what the passes wrote',
-})
 _TABLE_4_STATE = SectionState.NO_PRODUCER
 
 

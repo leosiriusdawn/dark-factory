@@ -9,15 +9,17 @@ report calls it off its event loop (INV-8). Imports no df_* module.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
+from typing import TypeVar
 
 from orchestrator.merge_test_schedule.git_reads import GitCli
 from orchestrator.verify_cache.keyed_pairs import (
+    NO_MERGE_SHA,
     KeyedPass,
     KeyedTree,
     LoadOwner,
@@ -45,15 +47,17 @@ from orchestrator.verify_cache.observation_store import (
     Unusable,
     observed_usability,
 )
-from orchestrator.verify_cache.source_model import Place
+from orchestrator.verify_cache.source_model import RULE_VERSION, Place
 from orchestrator.verify_cache.stage1.keying_run import (
     KeyingLimits,
     KeyingProgress,
     KeyingRun,
+    NothingToKey,
     advance,
     second_run_modules,
 )
 from orchestrator.verify_cache.stage1.passes import NoProducer, ReadPasses
+from orchestrator.verify_cache.stage1_states import STATE_TEXT, SectionState
 
 PLACE_MARK_SHARE = 0.10
 """A place reaching this share of a module's test time or more is marked (Leo's threshold of 2026-12-08)."""
@@ -271,7 +275,7 @@ def key_held(records: Sequence[KeyedWindow], variant: KeyVariant) -> KeyHeldFigu
 def _keyed(record: KeyedPass | None, ref: TreeRef) -> KeyedTree | UnreadableTree | None:
     """What *record* holds for *ref*; None while not yet keyed."""
     if record is None:
-        return None if ref.commit is not None else UnreadableTree('the merge verify recorded no merge_sha')
+        return None if ref.commit is not None else UnreadableTree(NO_MERGE_SHA)
     return record.keyed(ref)
 
 
@@ -380,6 +384,7 @@ class BlockedAtLoadFigure:
 
     blocked: ModuleShares
     owners: tuple[LoadOwner, ...]
+    rule_version: int
 
 
 def blocked_at_load(records: Sequence[KeyedWindow]) -> BlockedAtLoadFigure | FigureState:
@@ -393,7 +398,7 @@ def blocked_at_load(records: Sequence[KeyedWindow]) -> BlockedAtLoadFigure | Fig
     blocked = newest.blocked_at_load
     counted = (_Counted(ref, seconds, bool(blocked.get(ref))) for ref, seconds in newest.sample.tests.items())
     owners = tuple(sorted({owner for found in blocked.values() for owner in found}))
-    return BlockedAtLoadFigure(_shares(counted, [newest]), owners)
+    return BlockedAtLoadFigure(_shares(counted, [newest]), owners, newest.rule_version)
 
 
 @dataclass(frozen=True)
@@ -402,13 +407,14 @@ class LoadRecordsFigure:
     pass-wide counts of contents, not of tests, so by count only."""
 
     summary: LoadRecordSummary
+    rule_version: int
 
 
 def differing_load_records(records: Sequence[KeyedWindow]) -> LoadRecordsFigure | FigureState:
     newest = _newest_record(records)
     if not isinstance(newest, KeyedPass):
         return newest
-    return NotYetKeyed() if newest.load_records is None else LoadRecordsFigure(newest.load_records)
+    return NotYetKeyed() if newest.load_records is None else LoadRecordsFigure(newest.load_records, newest.rule_version)
 
 
 def _newest_record(records: Sequence[KeyedWindow]) -> KeyedPass | FigureState:
@@ -489,9 +495,11 @@ class LandingRow:
 
 @dataclass(frozen=True)
 class LandingsFigure:
-    """Each first-parent landing on main since the oldest usable observed pass's head, oldest first."""
+    """Each first-parent landing on main since the oldest usable observed pass's head, oldest first; a landings
+    record is read only at the current rule version."""
 
     rows: tuple[LandingRow, ...]
+    rule_version: int = RULE_VERSION
 
 
 def places_per_landing(
@@ -539,7 +547,8 @@ class FigureInputs:
 
 @dataclass(frozen=True)
 class Figures:
-    """This run's keying progress, the sample spec, and every figure, each measured or in its state."""
+    """This run's keying progress, the sample spec, the trees the records hold as unreadable, and every figure,
+    each measured or in its state."""
 
     progress: KeyingRun
     sample: SampleSpec
@@ -549,6 +558,7 @@ class Figures:
     load_records: LoadRecordsFigure | FigureState
     widest_key_table: WidestKeyTable | FigureState
     landings: LandingsFigure | FigureState
+    unreadable_trees: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'key_held', MappingProxyType(dict(self.key_held)))
@@ -580,6 +590,7 @@ def measure_figures(inputs: FigureInputs, read: ReadPasses | NoProducer) -> Figu
         load_records=differing_load_records(records),
         widest_key_table=widest_key_table(records),
         landings=_landings_figure(progress, inputs.main_checkout, records),
+        unreadable_trees=_unreadable_trees(records),
     )
 
 
@@ -612,6 +623,15 @@ def _keyed_windows(
     return found
 
 
+def _unreadable_trees(records: Sequence[KeyedWindow]) -> tuple[str, ...]:
+    found = {
+        tree.reason: None
+        for keyed in records if keyed.record is not None
+        for tree in keyed.record.trees.values() if isinstance(tree, UnreadableTree)
+    }
+    return tuple(found)
+
+
 def _merge_verify_figure(
     progress: KeyingProgress, runs_db: Path, records: Sequence[KeyedWindow], variant: KeyVariant,
 ) -> KeyHeldFigure | FigureState:
@@ -636,3 +656,178 @@ def _landings_figure(
         return InputUnreadable(stored.reason, 'the landings record does not decode')
     return NotYetKeyed() if progress.landings_remaining else places_per_landing((), records)
 
+
+
+TABLE_4_HEADING = 'Table 4: On the widest key'
+KEY_HELD_HEADING = 'Key held at a merge verify'
+SAME_KEY_HEADING = 'Same key, different inputs'
+BLOCKED_HEADING = 'Sampled tests blocked at load, in the newest usable observed pass'
+LOAD_RECORDS_HEADING = 'Load records that differ, in the newest usable observed pass'
+LANDINGS_HEADING = 'Fall-back places added and removed per landing on main'
+KEYING_HEADING = 'Keying'
+LIMITS_HEADING = 'Limits'
+
+LIMITS = (
+    'The first figure assumes a pass earned at the previous merge verify; it is not a measured hit rate.',
+    "An observation is of the observed pass's run, not of a gate run: a gate run may execute and read otherwise.",
+    'One observed pass a day does not see a key that moves and moves back between two passes.',
+    'One pass in seven runs plain, so about once a week one observed pass covers two days of trees.',
+)
+"""Each limit of the figures as one sentence: A7.6's words, the reading of 2026-12-10, and A7.22's plain passes."""
+
+
+def section_state(figure: object) -> SectionState:
+    """The state a figure's section is in: one of FigureState's, or measured."""
+    match figure:
+        case Unproduced():
+            return SectionState.NO_PRODUCER
+        case NoUsablePass():
+            return SectionState.NO_USABLE_PASS
+        case NotYetKeyed():
+            return SectionState.NOT_YET_KEYED
+        case InputUnreadable():
+            return SectionState.INPUT_UNREADABLE
+        case _:
+            return SectionState.MEASURED
+
+
+def figure_lines(figures: Figures) -> Iterator[str]:
+    """Each figure's heading and its state or rows, then the keying block and the Limits; printing is the last
+    step, so every line here is built from the typed figures."""
+    yield TABLE_4_HEADING
+    yield from _figure_body(figures.widest_key_table, _table_4_lines)
+    for variant, held in figures.key_held.items():
+        yield f'{KEY_HELD_HEADING}, {variant} key'
+        yield from _figure_body(held, _key_held_lines)
+    for (variant, kind), same in figures.same_key.items():
+        yield f'{SAME_KEY_HEADING}, {variant} key, {kind}'
+        yield from _figure_body(same, _same_key_lines)
+    yield BLOCKED_HEADING
+    yield from _figure_body(figures.blocked, _blocked_lines)
+    yield LOAD_RECORDS_HEADING
+    yield from _figure_body(figures.load_records, _load_records_lines)
+    yield LANDINGS_HEADING
+    yield from _figure_body(figures.landings, _landings_lines)
+    yield KEYING_HEADING
+    yield from _keying_lines(figures)
+    yield LIMITS_HEADING
+    yield from (f'  {sentence}' for sentence in LIMITS)
+
+
+_F = TypeVar('_F')
+
+
+def _figure_body(figure: _F | FigureState, measured: Callable[[_F], Iterator[str]]) -> Iterator[str]:
+    match figure:
+        case Unproduced(source=source):
+            yield f'  {STATE_TEXT[SectionState.NO_PRODUCER]}: {source}'
+        case NoUsablePass(reasons=reasons):
+            yield f'  {STATE_TEXT[SectionState.NO_USABLE_PASS]}; the newest observed pass:'
+            yield from (f'    {reason}' for reason in reasons)
+        case NotYetKeyed():
+            yield f'  {STATE_TEXT[SectionState.NOT_YET_KEYED]}'
+        case InputUnreadable(source=source, error=error):
+            yield f'  {STATE_TEXT[SectionState.INPUT_UNREADABLE]}: {source}: {error}'
+        case _:
+            yield from measured(figure)
+
+
+_MEASURE_WORDS = MappingProxyType({Measure.SECONDS: ('by test time', 's'), Measure.COUNT: ('by count', 'tests')})
+
+
+def _share_lines(label: str, shares: ModuleShares) -> Iterator[str]:
+    """*label*'s share by test time and by count, pooled and then per module."""
+    for measure, (words, unit) in _MEASURE_WORDS.items():
+        parts = [f'pooled {_ratio(shares.pooled, measure, unit)}']
+        parts.extend(f'{module} {_ratio(share, measure, unit)}' for module, share in shares.modules.items())
+        yield f'  {label}, {words}: ' + '; '.join(parts)
+
+
+def _ratio(share: Share, measure: Measure, unit: str) -> str:
+    ratio = share.ratio(measure)
+    if ratio is None:
+        return 'none compared'
+    return f'{ratio:.1%} ({share.part.of(measure):.1f} of {share.whole.of(measure):.1f} {unit})'
+
+
+def _key_held_lines(figure: KeyHeldFigure) -> Iterator[str]:
+    yield (
+        f'  from {figure.passes} observed passes and {figure.merge_verifies} merge verifies, '
+        f'rule version {figure.rule_version}'
+    )
+    yield from _share_lines('held', figure.held)
+    yield from _share_lines('on the widest key', figure.on_widest)
+    if figure.unreadable:
+        yield f'  merge-verified trees that could not be read: {len(figure.unreadable)}'
+
+
+def _same_key_lines(figure: SameKeyFigure) -> Iterator[str]:
+    yield f'  from {figure.passes} observed passes, rule version {figure.rule_version}'
+    yield from _share_lines('same key, an input differed', figure.any_field)
+    for name, shares in figure.by_field.items():
+        yield from _share_lines(f'same key, {name} differed', shares)
+
+
+def _blocked_lines(figure: BlockedAtLoadFigure) -> Iterator[str]:
+    yield f'  rule version {figure.rule_version}'
+    yield from _share_lines('blocked at load', figure.blocked)
+    yield from (f'  blocked by the load of {owner.kind} {owner.name}' for owner in figure.owners)
+
+
+def _load_records_lines(figure: LoadRecordsFigure) -> Iterator[str]:
+    summary = figure.summary
+    yield f'  rule version {figure.rule_version}'
+    yield f'  module contents recorded more than once: {summary.compared}; their records differ: {summary.differing}'
+    yield from (f'    {name} differs: {count}' for name, count in summary.by_field.items())
+    yield f'  loads with no object id: {summary.without_object_id}; library package loads: {summary.package_loads}'
+
+
+def _table_4_lines(table: WidestKeyTable) -> Iterator[str]:
+    yield (
+        f'  rule version {table.rule_version}; {table.places_in_tree} fall-back places in the tree, '
+        f'{table.unreached} reached by no sampled test'
+    )
+    for row in table.rows:
+        mark = 'MARKED ' if row.marked else ''
+        yield (
+            f'  {mark}{_place_text(row.place)}: {row.module}, {row.tests} sampled tests, {row.seconds:.1f} s, '
+            f"{row.share:.1%} of the module's test time"
+        )
+
+
+def _landings_lines(figure: LandingsFigure) -> Iterator[str]:
+    yield f'  rule version {figure.rule_version}'
+    for row in figure.rows:
+        landing = row.landing
+        if isinstance(landing, UnreadableLanding):
+            yield f'  {landing.commit}: {STATE_TEXT[SectionState.INPUT_UNREADABLE]}: {landing.reason}'
+            continue
+        yield f'  {landing.commit}: {len(landing.added)} added, {len(landing.removed)} removed'
+        for added in row.added:
+            reaching = (
+                STATE_TEXT[SectionState.NOT_YET_KEYED] if isinstance(added.seconds, NotYetKeyed)
+                else f'{added.seconds:.1f} sampled s reach it'
+            )
+            yield f'    added {_place_text(added.place)}: {reaching}'
+        yield from (f'    removed {_place_text(place)}' for place in landing.removed)
+
+
+def _place_text(place: Place) -> str:
+    return f'{place.path} {place.qualname} ({place.reason})'
+
+
+def _keying_lines(figures: Figures) -> Iterator[str]:
+    yield f'  sample: every test of {figures.sample.files_per_module} files per module'
+    match figures.progress:
+        case NothingToKey():
+            yield f'  {STATE_TEXT[SectionState.NO_PRODUCER]}: a usable observed pass to key'
+        case KeyingProgress() as progress:
+            yield f'  pairs keyed this run: {progress.pairs_keyed}; pairs remaining: {progress.pairs_remaining}'
+            yield (
+                f'  landings computed this run: {progress.landings_computed}; '
+                f'landings remaining: {progress.landings_remaining}'
+            )
+            yield from (f'  record rebuilt: {reason}' for reason in progress.rebuilt)
+            yield from (f'  observations not read: {reason}' for reason in progress.unreadable_observations)
+    yield f'  trees that could not be read: {len(figures.unreadable_trees)}'
+    yield from (f'    {reason}' for reason in figures.unreadable_trees)
