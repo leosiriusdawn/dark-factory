@@ -16,7 +16,6 @@ if the scope is really stopped.
 from __future__ import annotations
 
 import contextlib
-import errno
 import logging
 import os
 import re
@@ -37,6 +36,7 @@ from _fake_systemd_scopes import (
     read_pidfile,
     read_ready_unit,
     sigkill_owner,
+    spawner_gate_release,
     start_scope_owner,
     wait_pid_gone,
 )
@@ -348,7 +348,7 @@ class _RealVerifyTask:
 
     def wait_for_leg_orphan(self) -> int:
         """The live leg orphan's pid, once it is outside the child's /proc walk, on the child's own time."""
-        if not wait_for_child(self.child, self._open_spawner_gate):
+        if not wait_for_child(self.child, spawner_gate_release(self._spawner_gate)):
             self._fail('never reached its spawner gate')
         if not wait_for_child(self.child, self._leg_orphan_escaped):
             orphan = _held_pid(self.orphan_pidfile)
@@ -361,17 +361,6 @@ class _RealVerifyTask:
         orphan = _held_pid(self.orphan_pidfile)
         assert orphan is not None
         return orphan
-
-    def _open_spawner_gate(self) -> bool:
-        """Release the spawner if it is blocked on its gate; False while it is not there yet."""
-        try:
-            fd = os.open(self._spawner_gate, os.O_WRONLY | os.O_NONBLOCK)
-        except OSError as exc:
-            if exc.errno != errno.ENXIO:
-                raise
-            return False
-        os.close(fd)
-        return True
 
     def _leg_orphan_escaped(self) -> bool:
         orphan = _held_pid(self.orphan_pidfile)

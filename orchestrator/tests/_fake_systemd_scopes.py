@@ -23,6 +23,7 @@ widens the merge-time verify to the whole owning-package suite.
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import select
 import shlex
@@ -163,6 +164,22 @@ def orphan_command(pidfile: Path, *, spawner_gate: Path | None = None) -> str:
     """
     gate = f'; : < {shlex.quote(str(spawner_gate))}' if spawner_gate is not None else ''
     return f'( sleep 300 >/dev/null 2>&1 & echo $! > {shlex.quote(str(pidfile))}{gate} )'
+
+
+def spawner_gate_release(gate: Path) -> Callable[[], bool]:
+    """Open *gate* for writing to release the spawner orphan_command's *spawner_gate* blocks."""
+
+    def release() -> bool:
+        try:
+            fd = os.open(gate, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as exc:
+            if exc.errno != errno.ENXIO:
+                raise
+            return False
+        os.close(fd)
+        return True
+
+    return release
 
 
 def launch_scope(unit: str, command: str) -> None:
