@@ -780,8 +780,8 @@ def eval_shadow_landed_tests_cmd(config, limit_tasks, control, force, report_onl
 
     The procedure is pre-registered in plans/live-shadow-eval-prd.md
     §"Production's landed tests (task 11772)". Exits 1 when an arm's record
-    is unmeasured, in either form, so a short table never reads as a
-    complete measurement.
+    is unmeasured or a task's base commit failed to provision, in either
+    form, so a short table never reads as a complete measurement.
     """
     from orchestrator.evals.landed_test_check import landed_population
     from orchestrator.evals.landed_test_report import (

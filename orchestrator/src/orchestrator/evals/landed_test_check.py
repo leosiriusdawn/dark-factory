@@ -218,7 +218,14 @@ class LandedTestRun:
 
     @property
     def without_landed_tests(self) -> tuple[str, ...]:
-        return tuple(task.task_id for task in self.tasks if task.outcome is TaskOutcome.NO_LANDED_TESTS)
+        return self._task_ids(TaskOutcome.NO_LANDED_TESTS)
+
+    @property
+    def base_unprovisioned(self) -> tuple[str, ...]:
+        return self._task_ids(TaskOutcome.BASE_UNPROVISIONED)
+
+    def _task_ids(self, outcome: TaskOutcome) -> tuple[str, ...]:
+        return tuple(task.task_id for task in self.tasks if task.outcome is outcome)
 
 
 async def run_landed_test_check(

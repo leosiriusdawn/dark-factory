@@ -4385,10 +4385,13 @@ procedure is pre-registered in `plans/live-shadow-eval-prd.md`
 The check spends usage through one campaign usage gate. Each arm's record
 sits beside its cell's result as `<result stem>.landed-tests.json`. A re-run
 skips an arm that has one unless `--force` is given, and `--report-only`
-reads the records without running anything. Blinded trees are made under
+reads the records without running anything. Because it reads stored records
+only, `--report-only` cannot show the gaps a run met: skipped cells, tasks
+without landed tests, and tasks whose base commit failed to provision.
+Blinded trees are made under
 `<project_root>-eval-worktrees/landed-tests/` and removed after each arm. The
-command exits 1 when an arm's record is unmeasured, and, like `report`, when
-the project has no `runs.db`. Each `report` line also shows its paired cells'
+command exits 1 when an arm's record is unmeasured or a task's base commit
+failed to provision, and, like `report`, when the project has no `runs.db`. Each `report` line also shows its paired cells'
 landed-test shares in the `landed unmod/adapt/np/fail` column.
 
 **Storm escape.** The coordinator pauses itself, and files one escalation,

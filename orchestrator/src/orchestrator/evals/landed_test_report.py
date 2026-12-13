@@ -208,11 +208,12 @@ class LandedTestReport:
     unmeasured: Mapping[str, int]
     skipped: tuple[SkippedCell, ...] = ()
     without_landed_tests: tuple[str, ...] = ()
+    base_unprovisioned: tuple[str, ...] = ()
 
     @property
     def complete(self) -> bool:
-        """No arm record is unmeasured."""
-        return not self.unmeasured
+        """No arm record is unmeasured, and no task's base commit failed to provision."""
+        return not self.unmeasured and not self.base_unprovisioned
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -231,6 +232,7 @@ class LandedTestReport:
                 for skip in self.skipped
             ],
             'without_landed_tests': list(self.without_landed_tests),
+            'base_unprovisioned': list(self.base_unprovisioned),
         }
 
 
@@ -258,6 +260,7 @@ def build_landed_test_report(
         unmeasured=MappingProxyType(dict(unmeasured)),
         skipped=() if run is None else run.skipped,
         without_landed_tests=() if run is None else run.without_landed_tests,
+        base_unprovisioned=() if run is None else run.base_unprovisioned,
     )
 
 
@@ -334,6 +337,8 @@ def _preamble(report: LandedTestReport) -> list[str]:
     if report.unmeasured:
         detail = ', '.join(f'{candidate} {count}' for candidate, count in sorted(report.unmeasured.items()))
         lines.append(f'Incomplete: unmeasured arm records: {detail}')
+    if report.base_unprovisioned:
+        lines.append(f'Incomplete: tasks whose base commit failed to provision: {", ".join(report.base_unprovisioned)}')
     if report.skipped:
         detail = ', '.join(f'{skip.cell_id} ({skip.candidate}, task {skip.task_id}): {skip.reason.value}'
                            for skip in report.skipped)

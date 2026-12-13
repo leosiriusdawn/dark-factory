@@ -472,7 +472,9 @@ The parameters the task left open, fixed here:
   `Merge task/<id> into main` commit. "First N landed tasks" means tasks ordered by their
   earliest landed cell's `settled_at`. The pilot is literally the first 10 such tasks; a task
   whose landed change carries no test file still counts as one of them and is reported as
-  such. Cells with no kept tip or no result path are counted, never dropped.
+  such. A task whose base commit fails to provision also counts: it is reported by id and
+  makes the report incomplete. It writes no record, so the next run checks it again. Cells
+  with no kept tip or no result path are counted, never dropped.
 - **Test files.** Files the landed change added or modified that sit under a `tests` or `test`
   directory, or are named `conftest.py`, `test_*.py` or `*_test.py`, are overlaid, replacing
   the arm's versions. Tests are the pytest functions in the `test_*.py` and `*_test.py` files:
