@@ -516,8 +516,7 @@ async def file_rows(
     An attempt begun while another by the same instrument runs raises
     FilingInProgress before any call.
     """
-    keyed = _keyed_rows(rows, run)
-    _check_limits(cap, since_last_filing_hours)
+    keyed = _checked(rows, cap, since_last_filing_hours, run)
     with _sole_attempt(run):
         record = read_run_record(run.project_root, run.instrument)
         window = _Window(record.last_filing_at, run.at, since_last_filing_hours, cap)
@@ -582,6 +581,19 @@ def _in_flight(
         key: entry for key, entry in tickets.items()
         if key not in found and (entry.ticket is not None or key in keyed)
     }
+
+
+def check_attempt(rows: Sequence[DefectRow], cap: int, since_last_filing_hours: float, run: FilingRun) -> None:
+    """Raise ValueError when file_rows would refuse these rows or limits; takes no lock and calls nothing."""
+    _checked(rows, cap, since_last_filing_hours, run)
+
+
+def _checked(
+    rows: Sequence[DefectRow], cap: int, since_last_filing_hours: float, run: FilingRun,
+) -> dict[str, DefectRow]:
+    keyed = _keyed_rows(rows, run)
+    _check_limits(cap, since_last_filing_hours)
+    return keyed
 
 
 def _keyed_rows(rows: Sequence[DefectRow], run: FilingRun) -> dict[str, DefectRow]:
