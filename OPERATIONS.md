@@ -3872,7 +3872,14 @@ a bind change is restart-only in both processes (the orchestrator's
   in-process and host-wide by `merge_entities`, `rename_entity`,
   `delete_entity`, `reassign_edge` and `ensure_entity_node`. On expiry an MCP
   tool returns an `IdentityLockBusy` refusal naming the group and the holder's
-  pid, and changes nothing.
+  pid, and changes nothing. Until γ of
+  `plans/fm-cross-process-identity-exclusion-prd.md` bounds the durable-queue
+  worker's host-wide wait, a refusal naming the server's own pid
+  `(this process)` while a maintenance script runs usually means the worker
+  holds the group in-process while it queues behind the script's host-wide
+  hold. The script is the real blocker:
+  `fused_memory.backends.identity_holds.held_names()` lists every host-wide
+  hold with its holder.
 - `identity_lock.maintenance_acquire_timeout_seconds` — the MAINTENANCE bound
   (default 300 s) on the same wait, for the cross-graph moves. Scripts call
   them in-process, and on expiry they raise `IdentityLockBusy`, naming the
