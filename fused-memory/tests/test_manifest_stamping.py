@@ -1844,6 +1844,7 @@ async def test_malformed_sidecar_beside_a_good_one_errs_alone(tmp_path):
         ],
     )
 
+    assert report is not None
     assert set(report) == {'sidecars', 'errors'}
     assert report['errors'] == []
     bad_report, good_report = report['sidecars']
@@ -1887,6 +1888,7 @@ async def test_unexpected_failure_in_one_sidecar_spares_its_siblings(tmp_path, c
             ],
         )
 
+    assert report is not None
     assert set(report) == {'sidecars', 'errors'}
     assert report['errors'] == []
     aa_report, mm_report, zz_report = report['sidecars']
@@ -1931,6 +1933,7 @@ async def test_refused_and_absent_sidecars_with_none_existing_still_report(tmp_p
         ],
     )
 
+    assert report is not None
     root = project_root.resolve()
     (refusal,) = report['errors']
     assert report == {
