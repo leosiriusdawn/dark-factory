@@ -33,7 +33,7 @@ from orchestrator.verify_cache import observed_pass
 from orchestrator.verify_cache.audit_run import ModuleRun
 from orchestrator.verify_cache.modes import VERIFY_CACHE_ENV, CacheMode
 from orchestrator.verify_cache.observation_store import (
-    OBSERVED_PASS_PREFIX,
+    OBSERVE_RUN_PASS_PREFIX,
     CpuTimes,
     ModuleNotRun,
     ModulePass,
@@ -245,7 +245,7 @@ class _Harness:
     def pass_dirs(self) -> list[Path]:
         if not self.root.is_dir():
             return []
-        return sorted(path for path in self.root.iterdir() if path.name.startswith(OBSERVED_PASS_PREFIX))
+        return sorted(path for path in self.root.iterdir() if path.name.startswith(OBSERVE_RUN_PASS_PREFIX))
 
     @property
     def first_calls(self) -> list[_LegCall]:
@@ -336,7 +336,7 @@ class TestDue:
 class TestRetryBound:
     def test_a_killed_pass_leaves_a_marker_and_the_next_call_runs(self, harness: _Harness) -> None:
         assert isinstance(harness.store, ObservationStore)
-        harness.store.start_observed_pass(_START - timedelta(hours=2))
+        harness.store.start_pass(_START - timedelta(hours=2), Observed.YES)
         assert harness.run() == 0
         assert harness.first_modules == list(_MODULES)
 
@@ -345,8 +345,8 @@ class TestRetryBound:
     ) -> None:
         assert isinstance(harness.store, ObservationStore)
         older = _START - timedelta(hours=5)
-        harness.store.start_observed_pass(older)
-        harness.store.start_observed_pass(_START - timedelta(hours=1))
+        harness.store.start_pass(older, Observed.YES)
+        harness.store.start_pass(_START - timedelta(hours=1), Observed.YES)
 
         assert harness.run() == EXIT_COULD_NOT_RUN
 
