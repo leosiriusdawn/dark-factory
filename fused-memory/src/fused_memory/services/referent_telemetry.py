@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -155,7 +156,8 @@ async def read_referent_source_window(
     }
     if project_id is not None:
         params['project'] = project_id
-    conn = await connect_daemon(f'{Path(db_path).resolve().as_uri()}?mode=ro', uri=True)
+    resolved = await asyncio.to_thread(Path(db_path).resolve)
+    conn = await connect_daemon(f'{resolved.as_uri()}?mode=ro', uri=True)
     try:
         rows = await conn.execute_fetchall(sql, params)
     finally:
