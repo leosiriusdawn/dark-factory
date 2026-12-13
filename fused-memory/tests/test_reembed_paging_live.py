@@ -42,6 +42,12 @@ W = 4
 MODEL = 'granite-test'
 _OP = 'test.reembed_paging'
 _BATCH = 2_000
+_UUID_DIGITS = 5
+assert NODES <= 10**_UUID_DIGITS
+
+
+def _node_uuid(ordinal: int) -> str:
+    return f'n{ordinal:0{_UUID_DIGITS}d}'
 
 
 async def _write_graph(stores: EngineStores, name: str) -> None:
@@ -50,7 +56,7 @@ async def _write_graph(stores: EngineStores, name: str) -> None:
         await graph.query(
             'UNWIND $rows AS row CREATE (:Entity {uuid: row.uuid, name: row.name, name_embedding: vecf32(row.v)})',
             {'rows': [
-                {'uuid': f'n{i:05d}', 'name': f'entity {i // TEXT_RUN}', 'v': [float(i % 7 + 1)] * W}
+                {'uuid': _node_uuid(i), 'name': f'entity {i // TEXT_RUN}', 'v': [float(i % 7 + 1)] * W}
                 for i in range(start, min(start + _BATCH, NODES))
             ]},
             op=_OP,
@@ -123,8 +129,12 @@ async def test_prepare_reads_every_record_and_caches_each_distinct_text(live, tm
         assert cache.get(CacheKey.of(MODEL, ContainerFamily.GRAPH, last_fact_text)) is not None
     rows = {row.vector_property: row for row in report.rows if row.container == name}
     entities, facts = rows[ENTITY_NAME], rows[RELATES_TO_FACT]
-    assert (entities.records, entities.distinct_keys, entities.complete) == (NODES, NODES // TEXT_RUN, True)
-    assert (facts.records, facts.distinct_keys, facts.complete) == (EDGES, EDGES // TEXT_RUN, True)
+    assert (entities.records, entities.textless, entities.distinct_keys, entities.complete) == (
+        NODES, 0, NODES // TEXT_RUN, True,
+    )
+    assert (facts.records, facts.textless, facts.distinct_keys, facts.complete) == (
+        EDGES, 0, EDGES // TEXT_RUN, True,
+    )
 
 
 @pytest.mark.asyncio
