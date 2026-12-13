@@ -1343,6 +1343,12 @@ _SECTION_HEADER_RE = re.compile(r'^_+ (.+?) _+$', re.MULTILINE)
 _SECTION_END_RE = re.compile(rf'^(?:_+ .+ _+|{_PYTEST_BARRED_HEADER})$', re.MULTILINE)
 _ERROR_SECTION_PREFIX_RE = re.compile(r'^ERROR (?:at (?:setup|teardown) of|collecting) ')
 _TRACEBACK_E_PREFIX = 'E   '
+_CHAIN_SEPARATOR_RE = re.compile(
+    r'^(?:The above exception was the direct cause of the following exception:'
+    r'|During handling of the above exception, another exception occurred:)$',
+    re.MULTILINE,
+)
+_CAPTURED_SUBHEADER_RE = re.compile(r'^-+ Captured .+ -+$', re.MULTILINE)
 
 
 def _summary_reason(test_output: str, match: re.Match[str]) -> str:
@@ -1395,10 +1401,23 @@ def _section_body_of(sections: _SectionBodies, node_id: str, kind: FailureKind) 
     return naming_path[0] if len(naming_path) == 1 else None
 
 
+def _outermost_exception_offset(body: str) -> int:
+    """Where *body*'s report of its outermost chained exception starts, ignoring captured output."""
+    captured = _CAPTURED_SUBHEADER_RE.search(body)
+    traceback = body[: captured.start()] if captured else body
+    separators = list(_CHAIN_SEPARATOR_RE.finditer(traceback))
+    return separators[-1].end() if separators else 0
+
+
 def _section_first_error_line(sections: _SectionBodies, node_id: str, kind: FailureKind) -> str:
-    """First ``E   `` line of the FAILURES/ERRORS section pytest printed for the test."""
+    """First ``E   `` line of the outermost exception in the section pytest printed for the test.
+
+    That is the reason pytest's own short-summary line carries when the terminal is wide enough.
+    """
     body = _section_body_of(sections, node_id, kind)
-    traceback_line = _PYTEST_TRACEBACK_E_RE.search(body) if body is not None else None
+    traceback_line = (
+        _PYTEST_TRACEBACK_E_RE.search(body, _outermost_exception_offset(body)) if body is not None else None
+    )
     if traceback_line:
         return traceback_line.group(0).removeprefix(_TRACEBACK_E_PREFIX).strip()
     return ''
@@ -1420,8 +1439,9 @@ def parse_pytest_failures(test_output: str) -> tuple[PytestFailure, ...]:
     Reads the five surfaces documented above ``_FAILED_LINE_NODEID_RE``, in
     first-seen (leftmost-match) order, de-duplicated on ``(node_id, kind)``: a
     node that is both FAILED and ERROR yields two entries.  ``first_line`` is the
-    reason on the short-summary line, else the first ``E   `` line of the test's
-    own FAILURES/ERRORS section, else ``''``; it is not length-capped.  Sections
+    reason on the short-summary line, else the first ``E   `` line of the
+    outermost chained exception in the test's own FAILURES/ERRORS section, else
+    ``''``; it is not length-capped.  Sections
     sharing a title are told apart by the ``path:line:`` lines naming the test's
     file; if that does not single one out, ``first_line`` is ``''``.  Returns
     ``()`` for falsy *test_output*.
