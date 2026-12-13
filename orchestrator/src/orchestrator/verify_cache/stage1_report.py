@@ -66,7 +66,6 @@ from orchestrator.verify_cache.stage1_report_limits import FILING_CAP
 from orchestrator.verify_cache.tree_objects import TreeReadError
 
 EXIT_COULD_NOT_READ = 1
-NO_PRODUCER_TEXT = 'no producer has written here'
 REPORT_RECORD_FORMAT = 1
 _DETAILS_SHOWN = 3
 
@@ -86,11 +85,12 @@ class SectionState(StrEnum):
 
 
 STATE_TEXT: Mapping[SectionState, str] = MappingProxyType({
-    SectionState.NO_PRODUCER: NO_PRODUCER_TEXT,
+    SectionState.NO_PRODUCER: 'no producer has written here',
     SectionState.NO_USABLE_PASS: 'no observed pass is usable',
     SectionState.MEASURED: 'measured',
     SectionState.COULD_NOT_READ: 'could not read what the passes wrote',
 })
+_TABLE_4_STATE = SectionState.NO_PRODUCER
 
 
 @dataclass(frozen=True)
@@ -241,7 +241,7 @@ def render(report: Report) -> Iterator[str]:
     )
     yield from (f'  {ref.module}: {ref.test}' for ref in report.tables.unobserved_too)
     yield 'Table 4: On the widest key'
-    yield f'  {NO_PRODUCER_TEXT}'
+    yield f'  {STATE_TEXT[_TABLE_4_STATE]}'
     yield from _filing_lines(report.filing)
 
 
@@ -427,7 +427,7 @@ def _sections(report: Report) -> dict[str, SectionRecord]:
         'failed_unobserved_too': SectionRecord(
             _flags_state(read), len(tables.unobserved_too), len(tables.unobserved_too), 0.0,
         ),
-        'table_4': SectionRecord(SectionState.NO_PRODUCER, 0, 0, 0.0),
+        'table_4': SectionRecord(_TABLE_4_STATE, 0, 0, 0.0),
     }
 
 
