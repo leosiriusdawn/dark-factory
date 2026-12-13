@@ -647,13 +647,15 @@ async def _make_merged_item(
     content: str,
     *,
     task_id: str | None = None,
-    task_files: list[str] | None = None,
 ):
     """Create a merged RealMergeItem on a fresh branch (real git, no mocks).
 
     *task_id* defaults to *branch* (existing call sites); pass it explicitly
     to drive multiple separate merged items against the SAME task_id (e.g.
     to accumulate a per-task counter across repeated dispatch attempts).
+
+    The request's scope is *filename*, the one file the branch commits, so
+    the dispatcher never derives it with git inside the abort-poll window.
 
     Duplicated from test_merge_queue_concurrent_verify.py's
     TestRunInflightVerifyAbortPoll._make_merged_item (per-file duplication
@@ -668,7 +670,7 @@ async def _make_merged_item(
         branch=QueuedBranch.parse(branch, config.git.branch_prefix),
         worktree=wt,
         pre_rebased=False,
-        task_files=task_files,
+        task_files=[filename],
         module_configs=[],
         config=config,
         result=loop.create_future(),
@@ -2314,7 +2316,7 @@ async def _strike_dead_verifies(
         verifier.then(hangs_until(asyncio.Event()))
         req, item = await _make_merged_item(
             git_ops, config, f'{task_id}-strike-{strike}', f'strike{strike}.py',
-            f's={strike}\n', task_id=task_id, task_files=[f'strike{strike}.py'],
+            f's={strike}\n', task_id=task_id,
         )
         worker._register_owned_merge_worktree(item.merge_wt)
         result = await asyncio.wait_for(
