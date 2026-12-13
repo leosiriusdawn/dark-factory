@@ -68,9 +68,8 @@ def test_a_nested_selection_restores_the_enclosing_one():
 
 
 def test_a_raising_body_still_restores_the_selection():
-    with pytest.raises(ValueError, match='boom'):
-        with use_durability(Durability.SCRATCH):
-            raise ValueError('boom')
+    with pytest.raises(ValueError, match='boom'), use_durability(Durability.SCRATCH):
+        raise ValueError('boom')
     assert active_triad() == DURABILITY_TRIAD
 
 
