@@ -1186,6 +1186,67 @@ class TestPlainPass:
         assert finding['started_at'] == observed_at.isoformat()
 
 
+
+def _store_of(harness: _Harness) -> ObservationStore:
+    assert isinstance(harness.store, ObservationStore)
+    return harness.store
+
+
+class TestFailedPlainAttempts:
+    @pytest.fixture
+    def seeded(self, harness: _Harness) -> _Harness:
+        _seed_observed(harness, 6, newest_age=timedelta(days=3))
+        return harness
+
+    def test_a_failed_plain_pass_is_followed_by_another_plain_pass(self, seeded: _Harness) -> None:
+        timed_out = _Leg(rc=-9, ended=EndedBy.TIMEOUT)
+        seeded.legs.script = {'alpha': timed_out, 'beta': timed_out}
+        assert seeded.run() != 0
+        assert _newest(seeded).observed is Observed.NO
+        calls = len(seeded.legs.calls)
+
+        seeded.legs.script = {}
+        seeded.clock.now = _START + timedelta(hours=1)
+        assert seeded.run() == 0
+        assert not _observed_any(seeded.legs.calls[calls:])
+        assert _newest(seeded).observed is Observed.NO
+
+    def test_a_killed_plain_attempt_is_followed_by_a_plain_pass(self, seeded: _Harness) -> None:
+        _store_of(seeded).start_pass(_START - timedelta(hours=30), Observed.NO)
+        assert seeded.run() == 0
+        assert not _observed_any(seeded.legs.calls)
+        assert _newest(seeded).observed is Observed.NO
+
+    def test_two_newest_starts_both_failed_plain_attempts_make_the_due_pass_observed(self, seeded: _Harness) -> None:
+        _store_of(seeded).start_pass(_START - timedelta(hours=50), Observed.NO)
+        _seeded(seeded.store, _plain_record(_START - timedelta(hours=26), incomplete=('alpha', 'beta')))
+        assert seeded.run() == 0
+        assert _observed_any(seeded.legs.calls)
+        assert _newest(seeded).observed is Observed.YES
+
+    def test_a_failed_plain_attempt_after_an_observed_start_is_followed_by_a_plain_pass(self, seeded: _Harness) -> None:
+        _store_of(seeded).start_pass(_START - timedelta(hours=50), Observed.YES)
+        _seeded(seeded.store, _plain_record(_START - timedelta(hours=26), incomplete=('alpha', 'beta')))
+        assert seeded.run() == 0
+        assert not _observed_any(seeded.legs.calls)
+        assert _newest(seeded).observed is Observed.NO
+
+    def test_a_failed_plain_attempt_after_a_usable_plain_pass_leaves_the_kind_to_plain_every(self, seeded: _Harness) -> None:
+        _seeded(seeded.store, _plain_record(_START - timedelta(hours=50)))
+        _seeded(seeded.store, _plain_record(_START - timedelta(hours=26), incomplete=('alpha', 'beta')))
+        assert seeded.run() == 0
+        assert _newest(seeded).observed is Observed.YES
+
+    def test_the_retry_bound_counts_starts_of_both_kinds(
+        self, seeded: _Harness, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _store_of(seeded).start_pass(_START - timedelta(hours=5), Observed.YES)
+        _store_of(seeded).start_pass(_START - timedelta(hours=1), Observed.NO)
+        assert seeded.run() == EXIT_COULD_NOT_RUN
+        assert 'bound' in _out(capsys)
+        assert seeded.provision.calls == 0
+        assert seeded.legs.calls == []
+
 @pytest.mark.medium
 class TestBuildShim:
     def test_a_tree_without_the_build_script_builds_no_shim_and_names_it(self, tmp_path: Path) -> None:
