@@ -59,6 +59,7 @@ from orchestrator.merge_lane.scan_lane import (
 from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember
 from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
 from orchestrator.verify import VerifyResult
+from orchestrator.verify_categories import FailureCategory
 
 pytestmark = pytest.mark.asyncio
 
@@ -482,7 +483,7 @@ class TestApplyingAVerdict:
 
         await scene.scanned(entry_verdict())
 
-        assert scene.where('B2') == 'convicted'
+        assert scene.state.pending_convictions()['B2'].evidence.category == FailureCategory.TEST_FAILURE
         [row] = scene.scan_rows()
         assert row['outcome'] == 'applied'
         assert [e for e in scene.escalations.filed if e.task_id == ESCALATION_TASK_ID] == []

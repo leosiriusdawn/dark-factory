@@ -577,6 +577,24 @@ class TestRebuild:
         assert report.ok
         assert _answers(second) == _answers(first)
 
+    @pytest.mark.parametrize('checkpoint_every', [1, 1000], ids=['checkpointed', 'tail_only'])
+    def test_a_conviction_with_a_failure_category_rebuilds_as_it_was_applied(
+        self, tmp_path: Path, checkpoint_every: int,
+    ) -> None:
+        first = _state(EventStore(tmp_path / 'events.db', 'run-a'), RecordingEscalations(),
+                       checkpoint_every=checkpoint_every)
+        first.begin_scan(_scan('obs1', ('a', 'ta'), ('b', 'tb')))
+        evidence = FailureEvidence(category=FailureCategory.TEST_FAILURE, cause_hint='assert', report='1 failed')
+        first.apply_scan('obs1', _verdict({'a': MemberVerdict.CULPRIT, 'b': MemberVerdict.CLEARED}), {'a': evidence})
+
+        second = _state(EventStore(tmp_path / 'events.db', 'run-b'), RecordingEscalations())
+        assert second.rebuild({'a', 'b'}).ok
+
+        live, replayed = first.pending_convictions()['a'], second.pending_convictions()['a']
+        assert live == replayed
+        assert type(live.evidence.category) is type(replayed.evidence.category)
+        assert live.evidence.category == 'test_failure'
+
     def test_two_rebuilds_agree(self, tmp_path: Path) -> None:
         _record_a_history(_state(EventStore(tmp_path / 'events.db', 'run-a'), RecordingEscalations(),
                                  checkpoint_every=4))
@@ -677,27 +695,6 @@ class TestRebuild:
         report = state.rebuild({'a'})
 
         assert report.ok and not state.alone('a')
-
-
-class TestEvidenceOfARedVerify:
-
-    @pytest.mark.parametrize('checkpoint_every', [1, 1000], ids=['checkpointed', 'tail_only'])
-    def test_a_conviction_with_a_failure_category_rebuilds_as_it_was_applied(
-        self, tmp_path: Path, checkpoint_every: int,
-    ) -> None:
-        first = _state(EventStore(tmp_path / 'events.db', 'run-a'), RecordingEscalations(),
-                       checkpoint_every=checkpoint_every)
-        first.begin_scan(_scan('obs1', ('a', 'ta'), ('b', 'tb')))
-        evidence = FailureEvidence(category=FailureCategory.TEST_FAILURE, cause_hint='assert', report='1 failed')
-        first.apply_scan('obs1', _verdict({'a': MemberVerdict.CULPRIT, 'b': MemberVerdict.CLEARED}), {'a': evidence})
-
-        second = _state(EventStore(tmp_path / 'events.db', 'run-b'), RecordingEscalations())
-        assert second.rebuild({'a', 'b'}).ok
-
-        live, replayed = first.pending_convictions()['a'], second.pending_convictions()['a']
-        assert live == replayed
-        assert type(live.evidence.category) is type(replayed.evidence.category)
-        assert live.evidence.category == 'test_failure'
 
 
 def _plant_checkpoint_garbage(store: EventStore, store_port: _Store) -> None:
