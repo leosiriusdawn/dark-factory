@@ -1,0 +1,39 @@
+"""The orchestrator suite's stores skip the per-commit fsync: conftest selects SCRATCH durability.
+
+Every store here lives on a throwaway tmp dir that no test power-fails, and under host I/O
+load the FULL triad's fsync per commit dominated the I/O-bound files (task 13878).  A test
+that asserts the production pragma values opts back to FULL with ``production_durability``.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+import pytest
+from shared.sqlite_durability import DURABILITY_TRIAD, SCRATCH_TRIAD, active_triad
+from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
+
+
+def _store_connection_reads(db_path: Path) -> tuple[str, int]:
+    """journal_mode and synchronous on a connection configured as every orchestrator store does."""
+    conn = sqlite3.connect(db_path)
+    try:
+        apply_full_durability_pragmas_sync(conn, busy_timeout_ms=5000)
+        (journal_mode,) = conn.execute('PRAGMA journal_mode').fetchone()
+        (synchronous,) = conn.execute('PRAGMA synchronous').fetchone()
+    finally:
+        conn.close()
+    return journal_mode, synchronous
+
+
+def test_an_unmarked_test_runs_under_the_scratch_triad(tmp_path: Path) -> None:
+    """Also proves a ``production_durability`` test's FULL selection ends with that test."""
+    assert active_triad() == SCRATCH_TRIAD
+    assert _store_connection_reads(tmp_path / 'store.db') == ('wal', 0)
+
+
+@pytest.mark.production_durability
+def test_a_production_durability_test_sees_the_production_triad(tmp_path: Path) -> None:
+    assert active_triad() == DURABILITY_TRIAD
+    assert _store_connection_reads(tmp_path / 'store.db') == ('wal', 2)
