@@ -344,29 +344,49 @@ def _apply_synthesis_corrections(
     )
 
 
-def _detect_mass_rejection(offered: int, verified: int, *, clusters: str, escalate_fn) -> census_report.MassRejection | None:
-    """The anomaly record when *offered* clusters went to one verify call and
-    none was verified, logged and escalated; None otherwise. *clusters* names
-    what was offered.
+def _unadjudicated(offered: int, rejected: Sequence[Mapping[str, Any]]) -> int:
+    """How many of the *offered* clusters of one verify call got no Verdict:
+    offered minus the distinct candidates *rejected* with a reasoned one."""
+    refuted = {
+        cluster[CANDIDATE_KEY] for cluster in rejected if isinstance(cluster.get("verdict"), verdict_mod.Verdict)
+    }
+    return offered - len(refuted)
 
-    The default verifier fails CLOSED per cluster, so any systemic failure
-    (model unreachable mid-run, a permission denial, persistently unparseable
-    verdicts) presents as an ordinary all-rejected run: the signature of the
-    2026-08-03 sandbox incident, where the verify subprocess was rooted outside
-    the censused tree. An all-rejected run is legitimately possible, so this
-    never fails or defers a run whose mining is paid for. The returned record
-    is the durable trace: the committed report renders it."""
+
+def _detect_mass_rejection(
+    offered: int, verified: int, rejected: Sequence[Mapping[str, Any]], *, clusters: str, escalate_fn,
+) -> census_report.MassRejection | None:
+    """The anomaly record when *offered* clusters went to one verify call,
+    none was verified, and at least one of them got no Verdict, logged and
+    escalated; None otherwise. *rejected* is that call's rejected clusters;
+    *clusters* names what was offered.
+
+    A reasoned refutation is the verifier working, so a call that refutes
+    every cluster with a Verdict is legitimate (reify's census-reify-20261106
+    queue of tooling-only clusters) and stays quiet. Only a cluster with no
+    Verdict can hide a systemic failure: the default verifier fails CLOSED
+    per cluster on an unreachable model, an unparseable reply, or a stated
+    abstention because the tree could not be read (``verdict.parse_verdict``),
+    so such a failure presents as an ordinary rejection. An all-rejected run
+    still never fails or defers a run whose mining is paid for. The returned
+    record is the durable trace: the committed report renders it. Evidence
+    for the rule: task 8682."""
     if not offered or verified:
+        return None
+    unadjudicated = _unadjudicated(offered, rejected)
+    if not unadjudicated:
         return None
     suspect = (
         f"census: ALL {offered} {clusters} cluster(s) were "
         "REJECTED and none survived -- suspect a systemic verifier failure "
         "(model unreachable, tool access denied, or unparseable verdicts) rather "
-        "than genuinely unfounded claims. This is the observable signature of the "
-        "2026-08-03 sandbox incident, where the verify subprocess was rooted "
-        "outside the censused tree and every read was permission-denied. Check "
-        "the per-cluster 'verify failed' warnings above; a run with real findings "
-        "is being reported as an empty census if this is systemic."
+        f"than genuinely unfounded claims. {unadjudicated} of them got no verdict "
+        "(failed closed, abstained, or never answered) and "
+        f"{offered - unadjudicated} were refuted with reasons. This is the observable "
+        "signature of the 2026-08-03 sandbox incident, where the verify subprocess "
+        "was rooted outside the censused tree and every read was permission-denied. "
+        "Check the per-cluster 'verify failed' and 'is not a verdict' warnings above; "
+        "a run with real findings is being reported as an empty census if this is systemic."
     )
     escalate_fn(
         summary=f"legibility census: all {offered} {clusters} cluster(s) rejected -- possible systemic verifier failure",
@@ -956,7 +976,7 @@ def adjudicate(run: CensusRun, effects: CensusEffects, mined: Mined, merged: Mer
     )
     rejected = _offered_replies(verify_result.get("rejected") or [], merged.to_verify, verdict="rejected")
     mass_rejection = _detect_mass_rejection(
-        len(merged.to_verify), len(verified), clusters="verified-candidate", escalate_fn=effects.escalate_fn,
+        len(merged.to_verify), len(verified), rejected, clusters="verified-candidate", escalate_fn=effects.escalate_fn,
     )
     queue = _adjudicate_queue(
         merged.offered,
@@ -966,7 +986,8 @@ def adjudicate(run: CensusRun, effects: CensusEffects, mined: Mined, merged: Mer
         project_root=run.project_root,
     )
     queue_mass_rejection = None if queue.inconclusive is not None else _detect_mass_rejection(
-        len(merged.offered), len(queue.verified), clusters="pending-queue", escalate_fn=effects.escalate_fn,
+        len(merged.offered), len(queue.verified), queue.rejected,
+        clusters="pending-queue", escalate_fn=effects.escalate_fn,
     )
     verified = [*verified, *queue.verified]
     rejected = [*rejected, *queue.rejected]
