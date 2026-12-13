@@ -10,7 +10,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from df_access_classes import Access, AccessClass, Connection, PathAccess, Row
+from df_access_classes import Access, AccessClass, Connection, PathAccess, Row, UnixSocket
 from df_observation_file import ChildObservation, FunctionId, ModuleOwner, PackageOwner, Site
 
 from orchestrator.verify_cache.audit_nodes import PytestNode
@@ -68,7 +68,8 @@ class DefectAccess:
 @dataclass(frozen=True)
 class DefectsTableRow:
     """One site, the tests whose work reached it, their summed seconds, its defect accesses, and whether
-    every one of them was a path under the user's home and outside the repository."""
+    every one of them was at a path (a file's or a named unix socket's) under the user's home and outside
+    the repository."""
 
     site: TableSite
     tests: frozenset[TestRef]
@@ -149,11 +150,12 @@ class _Paths:
         return str(path)
 
     def is_home_only(self, access: Access) -> bool:
-        if not isinstance(access, PathAccess):
-            return False
-        path = access.path
-        in_repository = path.is_relative_to(self.tree) or path.is_relative_to(self.main_checkout)
-        return path.is_relative_to(self.home) and not in_repository
+        match access:
+            case PathAccess(path=path) | UnixSocket(path=PurePosixPath() as path):
+                in_repository = path.is_relative_to(self.tree) or path.is_relative_to(self.main_checkout)
+                return path.is_relative_to(self.home) and not in_repository
+            case Connection() | UnixSocket():
+                return False
 
 
 def defects_table(read: ReadPasses, *, tree: Path, home: Path, main_checkout: Path) -> tuple[DefectsTableRow, ...]:
