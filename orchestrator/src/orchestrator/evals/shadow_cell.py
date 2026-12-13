@@ -25,7 +25,7 @@ from orchestrator.evals.snapshots import (
     create_eval_worktree,
     eval_worktree_root,
 )
-from orchestrator.shadow_eval import CellRequest
+from orchestrator.shadow_run_contract import CellRequest
 from orchestrator.shadow_types import CostBasis, ShadowShape
 from orchestrator.tree_removal import remove_tree
 

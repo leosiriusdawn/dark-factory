@@ -84,7 +84,7 @@ from orchestrator.evals.shadow_runner import (
 )
 from orchestrator.evals.snapshots import cleanup_eval_worktree, eval_worktree_root
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.harness import task_report_from_run
 from orchestrator.implementer_brief_variant import ImplementerBriefVariant
 from orchestrator.run_reports import TaskReport
@@ -104,6 +104,8 @@ TRUE_GATES: Mapping[str, str] = {'test': 'true', 'lint': 'true', 'typecheck': 't
 COMPLETED_AT = '2026-12-08T12:00:00+00:00'
 ONE_STEP_ACTION = IMPLEMENTER_ACTIONS[ImplementerBriefVariant.ONE_STEP]
 HELD_STATES = frozenset(state for state in ShadowCellState if state.held_by_run)
+# Charged in loop-responsive time by wait_responsive, not wall-clock time.
+HOLD_WAIT_SECS = 60.0
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -386,10 +388,10 @@ async def _obey(cwd: Path, *, one_step: bool) -> AgentResult:
     pending = artifacts.get_pending_steps()
     for item in pending[:1] if one_step else pending:
         (cwd / f'{item["id"]}.txt').write_text(f'{item["id"]}\n')
-        await _run(['git', 'add', '-A'], cwd=cwd)
-        await _run(['git', 'commit', '-m', f'Complete {item["id"]}'], cwd=cwd)
-        _, sha, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=cwd)
-        artifacts.update_step_status(item['id'], 'done', commit=sha.strip())
+        await asyncio.to_thread(_git, cwd, 'add', '-A')
+        await asyncio.to_thread(_git, cwd, 'commit', '-m', f'Complete {item["id"]}')
+        sha = await asyncio.to_thread(_git, cwd, 'rev-parse', 'HEAD')
+        artifacts.update_step_status(item['id'], 'done', commit=sha)
     return AgentResult(success=True, output='Completed', cost_usd=1.0)
 
 
@@ -488,14 +490,14 @@ class LiveAgents(AgentStub):
         if self._gate is not None:
             self._gate.set()
 
-    async def until_held(self, count: int, *, timeout: float = 60.0) -> list[Path]:
+    async def until_held(self, count: int) -> list[Path]:
         """Wait until *count* shadow implementers wait at the hold; the cwds they were handed.
 
         Charged in event-loop-responsive time: before the hold each cell cuts
         a worktree and sets up its eval, which a loaded host stretches.
         """
         return await wait_responsive(
-            self._held_at_least(count), timeout=timeout, label=f'{count} shadow implementer(s) held',
+            self._held_at_least(count), timeout=HOLD_WAIT_SECS, label=f'{count} shadow implementer(s) held',
         )
 
     async def _held_at_least(self, count: int) -> list[Path]:

@@ -205,7 +205,7 @@ memory write.
 
 | Shape | Trigger | Candidate runs… | Shared with production | Primary outcome (paired vs production) |
 |---|---|---|---|---|
-| `implementer` | the PLAN → working-phase edge on the production task (`shadow_eval.py::phase_edges`) | the implementer, on production's plan.json, at `branch_base_sha` | plan, base | `tests_pass`, `review_blocking_issues`, `iterations`, `cost_usd` to terminal |
+| `implementer` | the PLAN → working-phase edge on the production task (`shadow_open_policy.py::phase_edges`) | the implementer, on production's plan.json, at `branch_base_sha` | plan, base | `tests_pass`, `review_blocking_issues`, `iterations`, `cost_usd` to terminal |
 | `architect` | `phase_enter(PLAN)` | the architect, live, plan-only | base, briefing | `terminal_kind` split, `plan_quality` (judge, secondary) |
 | `architect-consequence` | as `architect`, then on the candidate plan | leg 1: candidate architect; leg 2: the **incumbent** implementer on the candidate's plan | base, implementer | leg-2 `tests_pass`, `review_blocking_issues`, `iterations`, `cost_usd`; judge secondary |
 | `end-to-end` | `phase_enter(PLAN)` | candidate architect **and** candidate implementer | base | as `implementer`, plus $/done |
@@ -217,7 +217,7 @@ implementer; only the plan differs.
 **Amended 2026-11-25 (Leo, task 5388). The implementer trigger is an edge, not the first
 `phase_exit(PLAN)`.** The workflow reports every raw state-machine move to the coordinator as
 `notify_transition(task_id, prev, new)` and applies no shadow policy. The coordinator's pure
-`shadow_eval.py::phase_edges(prev, new)` turns a move into phase edges, and `SHAPE_TRIGGERS`
+`shadow_open_policy.py::phase_edges(prev, new)` turns a move into phase edges, and `SHAPE_TRIGGERS`
 stays the one map from an edge to a shape. Two moves are therefore not exits of PLAN:
 - the task-start PLAN → PLAN self-move, which re-enters PLAN, so the raw first
   `phase_exit(PLAN)` opens nothing;
@@ -947,7 +947,7 @@ cell with the exception class in `reason`).
 > - **`on_phase(task, phase: WorkflowState, entering)`** takes the task record, because the
 >   open decision needs the stratum and `branch_base_sha`.
 > - **`should_open` is async:** it gathers a store snapshot (`OpenInputs`). The pure part is
->   `shadow_eval.py::decide_open`. Two skip reasons were added: `unknown_candidate` and
+>   `shadow_open_policy.py::decide_open`. Two skip reasons were added: `unknown_candidate` and
 >   `no_base_sha`. A resolver that raises is still `unknown_candidate`, logged at ERROR, and
 >   its skip carries `resolver_error`.
 > - **The open snapshot and the insert share one lock** per coordinator, so `max_concurrent`
@@ -1287,9 +1287,9 @@ for the reason vocabulary). Per-leaf capability→evidence bindings:
   > - **Leg 2** runs through `orchestrator/src/orchestrator/evals/shadow_runner.py::ConsequenceShadowRunner`,
   >   with the incumbent named by `orchestrator/src/orchestrator/config.py::ShadowEvalConfig.consequence_implementer`.
   > - **A candidate opens only the shapes that put its `EvalConfig.role` under test**
-  >   (`orchestrator/src/orchestrator/shadow_eval.py::shape_admits`).
+  >   (`orchestrator/src/orchestrator/shadow_open_policy.py::shape_admits`).
   > - **Leg 2 is not re-sampled:** it inherits leg 1's draw
-  >   (`orchestrator/src/orchestrator/shadow_eval.py::_sampled_out`).
+  >   (`orchestrator/src/orchestrator/shadow_open_policy.py::_sampled_out`).
   > - **The consequence report line's `terminal_kind` split** is taken over the candidate's leg-1
   >   population, joined to leg 2 by `parent_cell_id`
   >   (`orchestrator/src/orchestrator/evals/shadow_report.py::_leg_one_terminal_kinds`).
@@ -1323,9 +1323,9 @@ for the reason vocabulary). Per-leaf capability→evidence bindings:
   >   candidate's model, backend and effort. Pairing a candidate with an incumbent for the other
   >   role is the consequence instrument, not this one.
   > - **The admitted roles** are implementer and architect; a judge-role candidate opens no
-  >   end-to-end cell (`orchestrator/src/orchestrator/shadow_eval.py::shape_admits`).
+  >   end-to-end cell (`orchestrator/src/orchestrator/shadow_open_policy.py::shape_admits`).
   > - **An unlisted candidate is refused by the open gate**
-  >   (`orchestrator/src/orchestrator/shadow_eval.py::_shape_disabled`): every shape offers every
+  >   (`orchestrator/src/orchestrator/shadow_open_policy.py::_shape_disabled`): every shape offers every
   >   candidate to the gate, so the refusal is a named `shadow_cell_skipped`, never a silent no-op.
   > - **The architect candidate's endpoint env** reaches the cell's architect through
   >   `role_env_overrides['architect']`, layered in

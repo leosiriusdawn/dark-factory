@@ -48,7 +48,8 @@ from orchestrator.evals.steward_shadow_runner import StewardShadowRunner
 from orchestrator.event_store import EventType
 from orchestrator.mcp.escalation_recorder import RecorderNeverServed
 from orchestrator.run_store import ShadowCell, ShadowCellQuery
-from orchestrator.shadow_eval import StewardShapeDeps, runner_raised_reason
+from orchestrator.shadow_eval import StewardShapeDeps
+from orchestrator.shadow_run_contract import runner_raised_reason
 from orchestrator.shadow_steward import load_steward_result, steward_arm_config
 from orchestrator.shadow_types import (
     ReferenceKind,

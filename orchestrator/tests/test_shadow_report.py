@@ -51,7 +51,7 @@ from orchestrator.evals.shadow_report import (
     read_shadow_report,
     render_text,
 )
-from orchestrator.shadow_eval import CellEndReason
+from orchestrator.shadow_run_contract import CellEndReason
 from orchestrator.shadow_types import CostBasis, ReferenceKind, ShadowCellState, ShadowShape
 
 _AFTER_OPEN = OPENED_AT + timedelta(hours=1)

@@ -30,7 +30,12 @@ import pytest
 import pytest_asyncio
 from _briefing_helpers import MEMORY_TRANSPORT
 from _eval_config_lookup import named_eval_config
-from _merge_intake_fixtures import build_intake, fresh_request, settled
+from _merge_intake_fixtures import (
+    RecordingLifecycle,
+    build_intake,
+    fresh_request,
+    settled,
+)
 from _shadow_live_rig import (
     CANDIDATES,
     HELD_STATES,
@@ -61,9 +66,14 @@ from _shadow_live_rig import (
 from _workflow_helpers import _derive_meta_root_like_production
 from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS, AgentResult, AllAccountsCappedException
 from shared.cost_store import CostStore
-from test_merge_lane_intake_buffers import RecordingLifecycle
 
-from orchestrator import shadow_eval
+from orchestrator import (
+    shadow_eval,
+    shadow_open_policy,
+    shadow_run_contract,
+    shadow_scoring,
+    shadow_storm_policy,
+)
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.briefing import IMPLEMENTER_ACTIONS
 from orchestrator.agents.token_pricing import TokenUsage
@@ -80,7 +90,7 @@ from orchestrator.evals.shadow_runner import fresh_plan
 from orchestrator.event_store import EventType
 from orchestrator.implementer_brief_variant import ImplementerBriefVariant
 from orchestrator.merge_lane.types import MergeOutcome
-from orchestrator.shadow_eval import CellEndReason
+from orchestrator.shadow_run_contract import CellEndReason
 from orchestrator.shadow_types import ReferenceKind, ShadowCellState
 
 pytestmark = [pytest.mark.usefixtures(
@@ -279,8 +289,13 @@ class TestRow13NeverReachesTheMergeLane:
         assert not is_under(Path(cell.worktree_path), lane_base)
 
 
-def test_row_13_the_coordinator_module_imports_no_merge_client():
-    imported = _imports_of(Path(shadow_eval.__file__))
+@pytest.mark.parametrize(
+    'module',
+    [shadow_eval, shadow_open_policy, shadow_storm_policy, shadow_run_contract, shadow_scoring],
+    ids=lambda module: module.__name__.rpartition('.')[2],
+)
+def test_row_13_the_coordinator_and_its_policy_modules_import_no_merge_client(module):
+    imported = _imports_of(Path(module.__file__))
 
     assert not {name for name in imported if name.startswith('orchestrator.merge_lane')}
     assert not imported & _MERGE_CLIENTS

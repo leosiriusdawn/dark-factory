@@ -4508,7 +4508,7 @@ record and why.
 
 **Storm escape.** The coordinator pauses itself, and files one escalation,
 when the daily budget, the failure streak, the cost ratio or an unreadable
-production cost trips (`orchestrator/src/orchestrator/shadow_eval.py::evaluate_storm`;
+production cost trips (`orchestrator/src/orchestrator/shadow_storm_policy.py::evaluate_storm`;
 PRD decision 10). The pause is durable: it is the `shadow_storm` row in
 `runs.db`, so a restart does not lift it, and while it stands every trigger is
 skipped with `reason=paused`. **No operator command lifts a storm pause

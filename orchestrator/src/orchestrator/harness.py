@@ -121,6 +121,7 @@ from orchestrator.background_service import (
     BackgroundService,
     BackoffPolicy,
     LifecycleRegistry,
+    LifecycleService,
     ManagedService,
 )
 from orchestrator.born_at_l2 import BornAtL2Alarm, file_deduped_born_at_l2
@@ -2300,6 +2301,18 @@ class Harness:
         from any other cause, such as a child a signal ended (task 11974).
         """
         return self._draining
+
+    def lifecycle_services(self) -> tuple[LifecycleService, ...]:
+        """This run's lifecycle services in start order, building the registry on first call."""
+        self._build_lifecycle_registry()
+        if self._lifecycle is None:
+            raise RuntimeError('_build_lifecycle_registry must leave a lifecycle registry set')
+        return tuple(self._lifecycle.services)
+
+    @property
+    def shadow_coordinator(self) -> ShadowCoordinator | None:
+        """This run's coordinator, None until 'shadow-eval' starts or when the run hosts none."""
+        return self._shadow_coordinator
 
     @property
     def _filing_claimant_run_id(self) -> str | None:

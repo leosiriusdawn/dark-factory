@@ -1,6 +1,6 @@
 """Consequence leg 1: a live candidate architect, plan-only, at production's base and turn ceiling.
 
-Implements ``shadow_eval.ShadowRunner`` for the architect shape
+Implements ``shadow_run_contract.ShadowRunner`` for the architect shape
 (``plans/live-shadow-eval-prd.md``, task 5390). The cell is prepared as the
 implementer shape's is (``evals/shadow_cell.py::open_cell_worktree``), run
 through ``run_shadow_architect_eval`` in that prepared worktree, and released
@@ -51,7 +51,7 @@ from orchestrator.evals.shadow_cell import (
 )
 from orchestrator.evals.shadow_invocation import run_shadow_architect_eval
 from orchestrator.evals.shadow_runner import incumbent_implementer
-from orchestrator.shadow_eval import CellRequest, CellRunOutcome, RunEnd
+from orchestrator.shadow_run_contract import CellRequest, CellRunOutcome, RunEnd
 from orchestrator.shadow_types import ShadowShape
 from orchestrator.time_sources import resolve_wall_time_source
 

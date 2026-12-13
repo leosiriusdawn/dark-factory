@@ -44,7 +44,7 @@ from orchestrator.evals.metrics import EvalMetrics
 from orchestrator.evals.results import EvalResult, ResultStore
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.run_store import RunStore, ShadowCell
-from orchestrator.shadow_eval import CellEndReason
+from orchestrator.shadow_run_contract import CellEndReason
 from orchestrator.shadow_steward import StewardCellResult, write_steward_result
 from orchestrator.shadow_types import (
     CostBasis,
