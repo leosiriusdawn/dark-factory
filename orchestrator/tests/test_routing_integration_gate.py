@@ -183,6 +183,9 @@ def config(git_repo: Path) -> OrchestratorConfig:
         # sandboxing — keep sandbox off for hermeticity (mirrors
         # test_workflow_e2e.py's config fixture).
         sandbox=SandboxConfig(enabled=False),
+        # FakeScheduler does not track the task, so the merge-entry task-text
+        # re-check (task 7119) would read it as unreadable and requeue.
+        plan_text_merge_gate_enabled=False,
     )
 
 
@@ -196,7 +199,8 @@ def stock_config(git_repo: Path, code_default_config) -> OrchestratorConfig:
     liveness, reload/reject starting state, digest rollup). Classes that
     need a variant override this fixture by the same name (the standard
     pytest fixture-override pattern) rather than redefining it wholesale --
-    see ``TestByteEquivalenceThroughTheRig`` below.
+    see ``TestByteEquivalenceThroughTheRig`` below. The merge-entry
+    task-text re-check is off, as in ``config``.
     """
     return OrchestratorConfig(
         project_root=git_repo,
@@ -211,6 +215,7 @@ def stock_config(git_repo: Path, code_default_config) -> OrchestratorConfig:
             worktree_dir='.worktrees',
         ),
         sandbox=SandboxConfig(enabled=False),
+        plan_text_merge_gate_enabled=False,
     )
 
 

@@ -132,6 +132,9 @@ def _unbound_workflow(repo: Path) -> TaskWorkflow:
     config.steward_completion_timeout = 300.0
     config.git.main_branch = 'main'
     config.git.branch_prefix = 'task/'
+    # A MagicMock flag reads truthy; the merge-entry task-text re-check (task
+    # 7119) has its own tests in test_plan_text_recheck.py.
+    config.plan_text_merge_gate_enabled = False
     mcp = MagicMock()
     mcp.url = 'http://mcp.invalid:8002'
     wf = TaskWorkflow(

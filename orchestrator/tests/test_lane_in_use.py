@@ -694,6 +694,7 @@ class TestWorkflowSpawnSitesHoldTheSpan:
     async def test_merge_phase_reverify(self, tmp_path: Path, monkeypatch):
         workflow, git_ops, lane = await _workflow_in_lane(tmp_path)
         workflow.config.pre_merge_reverify = True
+        workflow.config.plan_text_merge_gate_enabled = False
         _stub_merge_phase_preamble(monkeypatch, workflow)
         seen: list[str] = []
 

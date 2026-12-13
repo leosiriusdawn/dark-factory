@@ -850,6 +850,9 @@ def _make(
     config.git.branch_prefix = 'task/'
     config.git.main_branch = 'main'
     config.review.reviewer_briefing = ReviewBriefing.DIFF_ONLY
+    # A MagicMock flag reads truthy; the merge-entry task-text re-check (task
+    # 7119) has its own tests in test_plan_text_recheck.py.
+    config.plan_text_merge_gate_enabled = False
 
     set_task_status = AsyncMock()
     scheduler = MagicMock()
