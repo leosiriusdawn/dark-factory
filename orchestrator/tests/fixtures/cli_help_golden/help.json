@@ -547,7 +547,11 @@
       ],
       [
         "--every-hours FLOAT RANGE",
-        "How long a usable observed pass stays current before the next is due.  [x>0; required]"
+        "How long a usable pass of either kind, observed or plain, stays current before the next is due.  [x>0; required]"
+      ],
+      [
+        "--plain-every INTEGER",
+        "One due pass in this many runs plain, without the observer, as the baseline for what observing costs; 0 means never.  [default: 7]"
       ],
       [
         "--help",

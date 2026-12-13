@@ -1,6 +1,9 @@
 """The observed pass: once a day, every audit module's test leg run under the verify cache's observer,
 its record written to the observation store (plans/verify-result-cache-prd-a7-per-test.md leaf O6b).
 
+One due pass in ``plain_every`` runs plain instead: every module once, without the observer, the re-run
+or the second run, its wall seconds and CPU the baseline for what observing costs (A7.22).
+
 The lane runs it as a generic command and reads its output with verify.py::parse_pytest_failures,
 so every line is a '# ' comment naming no test, and it exits 0 unless the pass could not run or
 left no usable record. It never reports a red test to the lane: it only collects observations.
@@ -48,17 +51,26 @@ from orchestrator.verify_cache.observation_store import (
     PassObservation,
     PassRecord,
     PassRun,
+    PassStart,
     RunDirectory,
     SecondRun,
     Shim,
     ShimBuilt,
     ShimNotBuilt,
+    StoredPass,
     StoreMissing,
     TestRef,
     Unusable,
     Usable,
+    Writer,
     observation_dir,
+    observed_usability,
     usability,
+)
+from orchestrator.verify_cache.plain_every import (
+    PLAIN_EVERY_DEFAULT,
+    PLAIN_NEVER,
+    checked_plain_every,
 )
 
 #: Mirrors of df_verify_cache_plugin.py's names, which cannot import this package;
@@ -69,7 +81,8 @@ TRACER_SHIM_ENV = 'DF_VERIFY_CACHE_TRACER_SHIM'
 
 EXIT_COULD_NOT_RUN = 1
 
-#: How many observed passes may start inside one interval without a usable one before the command stops trying.
+#: How many passes of either kind may start inside one interval without a usable one before the command stops
+#: trying.
 MAX_STARTS_PER_INTERVAL = 2
 
 #: An observed leg's session limit over the audit's for the same module: observing measured 1.16x
@@ -101,6 +114,10 @@ class ObservedPassInputs:
     config: OrchestratorConfig
     store: ObservationStore | StoreMissing
     every_hours: float
+    plain_every: int = PLAIN_EVERY_DEFAULT
+
+    def __post_init__(self) -> None:
+        checked_plain_every(self.plain_every)
 
     @property
     def interval(self) -> timedelta:
@@ -108,7 +125,7 @@ class ObservedPassInputs:
 
 
 class LegRunner(Protocol):
-    """One module's observed test leg, as audit_run.run_module runs it on the tree."""
+    """One module's test leg of either kind, as audit_run.run_module runs it on the tree."""
 
     async def __call__(self, mc: ModuleConfig, env: dict[str, str], timeout: float, log_dir: Path) -> ModuleRun: ...
 
@@ -156,21 +173,44 @@ class _BoundReached:
 
 @dataclass(frozen=True)
 class _Due:
-    pass
+    observed: Observed
 
 
 def _decide(
-    records: Sequence[PassRecord], starts: Sequence[datetime], interval: timedelta, now: datetime,
+    stored: Sequence[StoredPass], starts: Sequence[PassStart], interval: timedelta, now: datetime, plain_every: int,
 ) -> _NotDue | _BoundReached | _Due:
-    """Whether a pass is due at *now*: not while the newest usable one is inside *interval*, and not
-    when MAX_STARTS_PER_INTERVAL passes already started inside it without one."""
-    usable = [record for record in records if isinstance(usability(record), Usable)]
+    """Whether a pass is due at *now*, and of which kind: not while this command's newest usable pass of
+    either kind is inside *interval*, and not when MAX_STARTS_PER_INTERVAL passes of either kind already
+    started inside it without one. The audit's records count for none."""
+    usable = [
+        each.record for each in stored
+        if each.record.writer is Writer.OBSERVE_RUN and isinstance(usability(each.record), Usable)
+    ]
     if usable and now < usable[-1].started_at + interval:
         return _NotDue(usable[-1].started_at + interval)
-    recent = tuple(start for start in starts if now - interval < start <= now)
+    recent = tuple(start.started_at for start in starts if now - interval < start.started_at <= now)
     if len(recent) >= MAX_STARTS_PER_INTERVAL:
         return _BoundReached(recent, recent[-MAX_STARTS_PER_INTERVAL] + interval)
-    return _Due()
+    return _Due(_due_kind(usable, starts, plain_every))
+
+
+def _due_kind(usable: Sequence[PassRecord], starts: Sequence[PassStart], plain_every: int) -> Observed:
+    """The one rule for which due pass runs plain, given this command's *usable* passes and every pass start,
+    both oldest first.
+
+    Never when *plain_every* is PLAIN_NEVER; not when the two newest starts were both plain, so a plain pass
+    that keeps failing cannot stop observation; otherwise when the plain_every - 1 newest usable passes were
+    all observed.
+    """
+    if plain_every == PLAIN_NEVER:
+        return Observed.YES
+    newest_two = starts[-2:]
+    if len(newest_two) == 2 and all(start.observed is Observed.NO for start in newest_two):
+        return Observed.YES
+    window = usable[-(plain_every - 1):]
+    if len(window) == plain_every - 1 and all(record.observed is Observed.YES for record in window):
+        return Observed.NO
+    return Observed.YES
 
 
 @dataclass(frozen=True)
@@ -185,7 +225,7 @@ class Budget:
         return cls(started_at, config.git.offline_lane_run_timeout_secs)
 
     def fits(self, limit: float, now: datetime) -> bool:
-        """Whether an observed leg limited to *limit* seconds, started at *now*, ends before the legs' deadline."""
+        """Whether a leg of either kind limited to *limit* seconds, started at *now*, ends before the legs' deadline."""
         legs_deadline = self.started_at + timedelta(seconds=self.lane_bound_secs - PASS_MARGIN_SECS)
         return limit <= (legs_deadline - now).total_seconds()
 
@@ -200,11 +240,11 @@ def observed_limit(config: OrchestratorConfig, mc: ModuleConfig) -> float:
 
 
 def pass_order(modules: Sequence[ModuleConfig], previous: PassRecord | None) -> tuple[ModuleConfig, ...]:
-    """*modules*, those *previous* (the newest observed record) left not run or not completed first, each group in order."""
-    if previous is None or previous.observation is None:
+    """*modules*, those *previous* (the newest record of the same kind) left not run or not completed first, each group in order."""
+    if previous is None:
         return tuple(modules)
     behind = {module.module for module in previous.modules if not module.completed}
-    behind |= {module.module for module in previous.observation.not_run}
+    behind |= {module.module for module in previous.not_run}
     return (*(mc for mc in modules if mc.prefix in behind), *(mc for mc in modules if mc.prefix not in behind))
 
 
@@ -240,7 +280,7 @@ def _sampled_twice(record: PassRecord) -> bool:
     observation = record.observation
     if observation is None or observation.second is None or not observation.second.left_observations:
         return False
-    return isinstance(usability(record), Usable)
+    return isinstance(observed_usability(record), Usable)
 
 
 def observed_env(
@@ -306,39 +346,58 @@ async def rerun_unobserved(
 
 
 @dataclass(frozen=True)
+class _TimedRun:
+    """One leg's module session and the wall seconds it took."""
+
+    run: ModuleRun
+    wall_seconds: float
+
+    @property
+    def module_pass(self) -> ModulePass:
+        run = self.run
+        return ModulePass(run.module, run.cpu, run.ended, run.completed, wall_seconds=self.wall_seconds)
+
+
+@dataclass(frozen=True)
 class _RunOutcome:
-    """One observed run's module sessions, the modules it did not run, those that left observations, and
+    """One run's timed module sessions, the modules it did not run, those that left observations, and
     the session that stopped it when the observer did not start."""
 
-    runs: tuple[ModuleRun, ...]
+    legs: tuple[_TimedRun, ...]
     not_run: tuple[ModuleNotRun, ...]
     left_observations: frozenset[str]
     observer_absent: ModuleRun | None
 
     @property
+    def runs(self) -> tuple[ModuleRun, ...]:
+        return tuple(leg.run for leg in self.legs)
+
+    @property
     def passes(self) -> tuple[ModulePass, ...]:
-        return tuple(ModulePass(run.module, run.cpu, run.ended, run.completed) for run in self.runs)
+        return tuple(leg.module_pass for leg in self.legs)
 
 
 async def observe_run(inputs: ObservedPassInputs, seams: ObservedPassSeams) -> int:
-    """Run an observed pass of *inputs*' tree when one is due and write its record to the store.
+    """Run a pass of *inputs*' tree when one is due, observed or, one in ``plain_every``, plain (A7.22),
+    and write its record to the store.
 
-    0 when no pass is due or the pass left a usable record; EXIT_COULD_NOT_RUN when it could
-    not run, or ran and left no usable record.
+    0 when no pass is due or the pass, of either kind, left a usable record; EXIT_COULD_NOT_RUN when
+    it could not run, or ran and left no usable record.
     """
     try:
         return await _observe(inputs, seams, seams.clock())
     except _CouldNotRun as exc:
-        say(f'the observed pass could not run: {exc}')
+        say(f'the pass could not run: {exc}')
         return EXIT_COULD_NOT_RUN
 
 
 async def _observe(inputs: ObservedPassInputs, seams: ObservedPassSeams, started_at: datetime) -> int:
     store = _usable_store(inputs.store)
-    records, starts = _history(store)
-    decision = _decide(records, starts, inputs.interval, started_at)
+    stored, starts = _history(store)
+    records = tuple(each.record for each in stored)
+    decision = _decide(stored, starts, inputs.interval, started_at, inputs.plain_every)
     if isinstance(decision, _NotDue):
-        say(f'the observed pass is not due: the newest usable one is inside the interval; next due {_iso(decision.next_due)}')
+        say(f'the pass is not due: the newest usable one is inside the interval; next due {_iso(decision.next_due)}')
         return 0
     if isinstance(decision, _BoundReached):
         raise _CouldNotRun(
@@ -350,26 +409,40 @@ async def _observe(inputs: ObservedPassInputs, seams: ObservedPassSeams, started
         raise _CouldNotRun(f'no module under {inputs.tree} declares a test command')
     if not await seams.provision():
         return EXIT_COULD_NOT_RUN
-    run_dir = _start_pass(store, started_at)
-    shim = await asyncio.to_thread(seams.build_shim, run_dir / 'shim')
+    run_dir = _start_pass(store, started_at, decision.observed)
+    context = _PassContext(inputs, seams, store, run_dir, started_at, Budget.of(inputs.config, started_at))
+    if decision.observed is Observed.NO:
+        return await _plain_pass(context, modules, records)
+    return await _observed_pass(context, modules, records)
+
+
+async def _plain_pass(context: _PassContext, modules: Sequence[ModuleConfig], records: Sequence[PassRecord]) -> int:
+    """Each module's leg once, unobserved, newest plain pass's stragglers first; no re-run and no second run."""
+    plain = [record for record in records if record.observed is Observed.NO and record.writer is Writer.OBSERVE_RUN]
+    first = await _run_legs(context, _Plain(), PassRun.FIRST, pass_order(modules, plain[-1] if plain else None))
+    record = _write_record(context, first, None)
+    _summarise_plain(record, first, context.run_dir)
+    return _verdict(record)
+
+
+async def _observed_pass(context: _PassContext, modules: Sequence[ModuleConfig], records: Sequence[PassRecord]) -> int:
+    shim = await asyncio.to_thread(context.seams.build_shim, context.run_dir / 'shim')
     observed = [record for record in records if record.observed is Observed.YES]
-    deselected = no_longer_observed(observed)
-    context = _PassContext(inputs, seams, run_dir, shim, Budget.of(inputs.config, started_at), deselected)
-    first = await _run_observed(context, PassRun.FIRST, pass_order(modules, observed[-1] if observed else None))
+    mode = _Observing(shim, no_longer_observed(observed))
+    first = await _run_legs(context, mode, PassRun.FIRST, pass_order(modules, observed[-1] if observed else None))
     reruns = await _rerun_failures(context, first.runs)
-    second = await _second_run(context, first, records, started_at)
+    second = await _second_run(context, mode, first, records)
     observation = PassObservation(
         shim=shim,
-        not_run=first.not_run,
         left_observations=first.left_observations,
         failed_only_observed=reruns.flagged(_Rerun.ONLY_OBSERVED),
         failed_unobserved_too=reruns.flagged(_Rerun.UNOBSERVED_TOO),
         rerun_without_verdict=reruns.flagged(_Rerun.NO_VERDICT),
-        no_longer_observed=deselected,
+        no_longer_observed=mode.deselected,
         second=second,
     )
-    record = _write_record(store, run_dir, seams, started_at, first.passes, observation)
-    _summarise(record, run_dir)
+    record = _write_record(context, first, observation)
+    _summarise(record, context.run_dir)
     if first.observer_absent is not None:
         absent = first.observer_absent
         say(f'the observer did not start in {absent.module} (see {absent.log_path}); the pass stopped there')
@@ -383,18 +456,18 @@ def _usable_store(store: ObservationStore | StoreMissing) -> ObservationStore:
     return store
 
 
-def _history(store: ObservationStore) -> tuple[tuple[PassRecord, ...], tuple[datetime, ...]]:
+def _history(store: ObservationStore) -> tuple[tuple[StoredPass, ...], tuple[PassStart, ...]]:
     try:
-        return store.records(), store.observed_pass_starts()
+        return store.passes(), store.pass_starts()
     except (MalformedPassRecord, OSError) as exc:
         raise _CouldNotRun(f'the store {store.root} cannot be read: {exc}') from exc
 
 
-def _start_pass(store: ObservationStore, started_at: datetime) -> Path:
-    """The new pass's directory, marked started, once the store is pruned; problems pruning go to its store.log."""
+def _start_pass(store: ObservationStore, started_at: datetime, observed: Observed) -> Path:
+    """The new pass's directory, marked started with its kind, once the store is pruned; problems pruning go to its store.log."""
     pruned = store.prune(started_at)
     try:
-        run_dir = store.start_observed_pass(started_at)
+        run_dir = store.start_pass(started_at, observed)
     except OSError as exc:
         raise _CouldNotRun(f'no pass can start in the store {store.root}: {exc}') from exc
     notes = RunDirectory(run_dir, started_at, store)
@@ -405,49 +478,78 @@ def _start_pass(store: ObservationStore, started_at: datetime) -> Path:
 
 @dataclass(frozen=True)
 class _PassContext:
-    """What every observed leg of one pass shares."""
+    """What every leg of one pass shares."""
 
     inputs: ObservedPassInputs
     seams: ObservedPassSeams
+    store: ObservationStore
     run_dir: Path
-    shim: Shim
+    started_at: datetime
     budget: Budget
-    deselected: frozenset[TestRef]
 
     @property
     def config(self) -> OrchestratorConfig:
         return self.inputs.config
 
-    def deselected_in(self, module: str) -> frozenset[str]:
-        return frozenset(ref.test for ref in self.deselected if ref.module == module)
+
+@dataclass(frozen=True)
+class _Observing:
+    """An observed run's legs: each limited to its observed limit and observed into its own directory,
+    with the shim and without the tests no longer observed."""
+
+    shim: Shim
+    deselected: frozenset[TestRef]
+
+    def limit(self, config: OrchestratorConfig, mc: ModuleConfig) -> float:
+        return observed_limit(config, mc)
+
+    def prepared(self, context: _PassContext, run: PassRun, mc: ModuleConfig) -> tuple[dict[str, str], Path | None]:
+        observations = _made(observation_dir(context.run_dir, run, mc.prefix))
+        deselected = frozenset(ref.test for ref in self.deselected if ref.module == mc.prefix)
+        return observed_env(context.config, mc, observations, self.shim, deselected), observations
 
 
-async def _run_observed(context: _PassContext, run: PassRun, modules: Sequence[ModuleConfig]) -> _RunOutcome:
-    """Each of *modules*' test legs in turn, observed into its own directory, when its limit fits the budget.
+@dataclass(frozen=True)
+class _Plain:
+    """A plain pass's legs: each limited to its module's own limit, with the gate's overlay and nothing observed."""
 
-    Until some module leaves observations, the first whose session completed and left none shows that
-    the observer did not start, so the run stops there: only a completed session proves that tests
-    ran, and any observation file proves that the observer started.
+    def limit(self, config: OrchestratorConfig, mc: ModuleConfig) -> float:
+        return module_timeout(config, mc)
+
+    def prepared(self, context: _PassContext, run: PassRun, mc: ModuleConfig) -> tuple[dict[str, str], Path | None]:
+        return module_env_overlay(context.config, mc), None
+
+
+async def _run_legs(
+    context: _PassContext, mode: _Observing | _Plain, run: PassRun, modules: Sequence[ModuleConfig],
+) -> _RunOutcome:
+    """Each of *modules*' test legs in turn, set up by *mode*, when its limit fits the budget, each timed.
+
+    For an observed run, until some module leaves observations, the first whose session completed and
+    left none shows that the observer did not start, so the run stops there: only a completed session
+    proves that tests ran, and any observation file proves that the observer started.
     """
     log_dir = _made(context.run_dir / 'logs' / run.value)
-    runs: list[ModuleRun] = []
+    legs: list[_TimedRun] = []
     not_run: list[ModuleNotRun] = []
     left: set[str] = set()
     for index, mc in enumerate(modules):
-        limit = observed_limit(context.config, mc)
+        limit = mode.limit(context.config, mc)
         if not context.budget.fits(limit, context.seams.clock()):
             not_run.append(ModuleNotRun(mc.prefix, NotRunReason.BUDGET))
             continue
-        observations = _made(observation_dir(context.run_dir, run, mc.prefix))
-        env = observed_env(context.config, mc, observations, context.shim, context.deselected_in(mc.prefix))
+        env, observations = mode.prepared(context, run, mc)
+        began = context.seams.clock()
         module_run = await context.seams.run_leg(mc, env, limit, log_dir)
-        runs.append(module_run)
+        legs.append(_TimedRun(module_run, (context.seams.clock() - began).total_seconds()))
+        if observations is None:
+            continue
         if _holds_a_file(observations):
             left.add(mc.prefix)
         elif module_run.completed and not left:
             not_run += [ModuleNotRun(rest.prefix, NotRunReason.STOPPED) for rest in modules[index + 1:]]
-            return _RunOutcome(tuple(runs), tuple(not_run), frozenset(left), module_run)
-    return _RunOutcome(tuple(runs), tuple(not_run), frozenset(left), None)
+            return _RunOutcome(tuple(legs), tuple(not_run), frozenset(left), module_run)
+    return _RunOutcome(tuple(legs), tuple(not_run), frozenset(left), None)
 
 
 @dataclass(frozen=True)
@@ -459,7 +561,7 @@ class _Reruns:
 
 
 async def _second_run(
-    context: _PassContext, first: _RunOutcome, records: Sequence[PassRecord], started_at: datetime,
+    context: _PassContext, mode: _Observing, first: _RunOutcome, records: Sequence[PassRecord],
 ) -> SecondRun | None:
     """When due, every module that completed its first run with observations, observed again in first-run
     order at the same head, under the same budget and with no re-runs; None when not due or none qualifies."""
@@ -467,9 +569,9 @@ async def _second_run(
     again = [
         by_prefix[run.module] for run in first.runs if run.completed and run.module in first.left_observations
     ]
-    if not again or not second_run_due(records, started_at):
+    if not again or not second_run_due(records, context.started_at):
         return None
-    outcome = await _run_observed(context, PassRun.SECOND, again)
+    outcome = await _run_legs(context, mode, PassRun.SECOND, again)
     return SecondRun(outcome.passes, outcome.not_run, outcome.left_observations)
 
 
@@ -501,20 +603,32 @@ def _holds_a_file(directory: Path) -> bool:
     return any(path.is_file() for path in directory.iterdir())
 
 
-def _write_record(
-    store: ObservationStore,
-    run_dir: Path,
-    seams: ObservedPassSeams,
-    started_at: datetime,
-    modules: tuple[ModulePass, ...],
-    observation: PassObservation,
-) -> PassRecord:
+def _write_record(context: _PassContext, first: _RunOutcome, observation: PassObservation | None) -> PassRecord:
+    """The pass's record, observed when it has an *observation*, written into its directory."""
+    observed = Observed.NO if observation is None else Observed.YES
     try:
-        record = PassRecord(seams.head(), Observed.YES, started_at, modules, observation)
-        store.write_record(run_dir, record)
+        record = PassRecord(
+            context.seams.head(), observed, context.started_at, first.passes, observation,
+            not_run=first.not_run, writer=Writer.OBSERVE_RUN,
+        )
+        context.store.write_record(context.run_dir, record)
     except (OSError, subprocess.CalledProcessError) as exc:
-        raise _CouldNotRun(f'no pass record written to the store {store.root}: {exc}') from exc
+        raise _CouldNotRun(f'no pass record written to the store {context.store.root}: {exc}') from exc
     return record
+
+
+def _summarise_plain(record: PassRecord, first: _RunOutcome, run_dir: Path) -> None:
+    say(
+        f'plain pass (no observer: the baseline for what observing costs) started {_iso(record.started_at)} '
+        f'at {record.head}; pass directory {run_dir}',
+    )
+    for leg in first.legs:
+        failing = len(leg.run.failures)
+        say(
+            f'{leg.run.module}: {leg.wall_seconds:g}s wall; CPU {leg.run.cpu.user:g}s user, {leg.run.cpu.system:g}s system; '
+            f'{failing} failing test{"" if failing == 1 else "s"}',
+        )
+    say(f'not run: {_listed(f"{module.module} ({module.reason.value})" for module in record.not_run)}')
 
 
 def _summarise(record: PassRecord, run_dir: Path) -> None:
@@ -523,7 +637,7 @@ def _summarise(record: PassRecord, run_dir: Path) -> None:
     say(f'observed pass started {_iso(record.started_at)} at {record.head}; pass directory {run_dir}')
     say(f'run: {_listed(module.module for module in record.modules)}')
     say(f'completed: {_listed(module.module for module in record.modules if module.completed)}')
-    say(f'not run: {_listed(f"{module.module} ({module.reason.value})" for module in observation.not_run)}')
+    say(f'not run: {_listed(f"{module.module} ({module.reason.value})" for module in record.not_run)}')
     say(f'left observations: {_listed(sorted(observation.left_observations))}')
     say(_shim_line(observation.shim))
     say(_second_line(observation.second))
@@ -554,12 +668,13 @@ def _shim_line(shim: Shim) -> str:
 
 
 def _verdict(record: PassRecord) -> int:
+    counted = 'completed and left observations' if record.observed is Observed.YES else 'completed'
     verdict = usability(record)
     if isinstance(verdict, Usable):
-        say(f'usable: {verdict.usable} of {verdict.modules} modules completed and left observations')
+        say(f'usable: {verdict.usable} of {verdict.modules} modules {counted}')
         return 0
     assert isinstance(verdict, Unusable)
-    say('unusable: not more than half of the modules completed and left observations')
+    say(f'unusable: not more than half of the modules {counted}')
     for reason in verdict.missing:
         say(f'  {reason}')
     return EXIT_COULD_NOT_RUN
@@ -694,7 +809,7 @@ def check_observed_pass(store: ObservationStore | StoreMissing) -> CheckFinding:
     if not observed:
         return CheckFinding(CheckVerdict.NOT_YET, (f'no observed pass in the store {store.root} yet',))
     newest = observed[-1]
-    verdict = usability(newest)
+    verdict = observed_usability(newest)
     if isinstance(verdict, Usable):
         reason = f'the newest observed pass is usable: {verdict.usable} of {verdict.modules} modules'
         return CheckFinding(CheckVerdict.PASS, (reason,), newest.head, newest.started_at, verdict.usable)

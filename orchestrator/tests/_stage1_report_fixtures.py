@@ -1,6 +1,6 @@
 """Builders for the stage-1 report's fixture stores, written through the real writers.
 
-A pass record goes in through ObservationStore.start_observed_pass and write_record, and each
+A pass record goes in through ObservationStore.start_pass and write_record, and each
 module's first-run observation files through df_observation_file.ObservationWriter, so a test
 reads back exactly what an observed pass would have left. Imports no test module.
 """
@@ -48,6 +48,7 @@ from orchestrator.verify_cache.observation_store import (
     PassRun,
     ShimBuilt,
     TestRef,
+    Writer,
     observation_dir,
 )
 
@@ -177,7 +178,7 @@ def observed_pass(store: ObservationStore, spec: PassSpec) -> Path:
     Each module of ``spec.observations`` ran and completed unless named in ``spec.incomplete``,
     and left observations unless named in ``spec.silent``; its records are written as one worker's file.
     """
-    run_dir = store.start_observed_pass(spec.started_at)
+    run_dir = store.start_pass(spec.started_at, Observed.YES)
     modules = tuple(
         ModulePass(
             module,
@@ -192,7 +193,6 @@ def observed_pass(store: ObservationStore, spec: PassSpec) -> Path:
         write_observations(run_dir, module, spec.observations[module])
     observation = PassObservation(
         shim=ShimBuilt(run_dir / 'shim' / 'df_child_trace_shim.so'),
-        not_run=spec.not_run,
         left_observations=left,
         failed_only_observed=spec.flags.failed_only_observed,
         failed_unobserved_too=spec.flags.failed_unobserved_too,
@@ -200,7 +200,8 @@ def observed_pass(store: ObservationStore, spec: PassSpec) -> Path:
         no_longer_observed=spec.flags.no_longer_observed,
         second=None,
     )
-    store.write_record(run_dir, PassRecord(spec.head, Observed.YES, spec.started_at, modules, observation))
+    record = PassRecord(spec.head, Observed.YES, spec.started_at, modules, observation, not_run=spec.not_run)
+    store.write_record(run_dir, record)
     return run_dir
 
 
@@ -208,5 +209,5 @@ def audit_pass(store: ObservationStore, started_at: datetime = STARTED) -> Path:
     """An unobserved audit pass's record in *store*; its run directory."""
     run_dir = store.new_run_directory(started_at)
     modules = (ModulePass('alpha', CpuTimes(1.0, 0.0), EndedBy.EXIT, True),)
-    store.write_record(run_dir, PassRecord(HEAD, Observed.NO, started_at, modules))
+    store.write_record(run_dir, PassRecord(HEAD, Observed.NO, started_at, modules, writer=Writer.AUDIT))
     return run_dir

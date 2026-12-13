@@ -33,7 +33,7 @@ from orchestrator.verify_cache import observed_pass
 from orchestrator.verify_cache.audit_run import ModuleRun
 from orchestrator.verify_cache.modes import VERIFY_CACHE_ENV, CacheMode
 from orchestrator.verify_cache.observation_store import (
-    OBSERVED_PASS_PREFIX,
+    OBSERVE_RUN_PASS_PREFIX,
     CpuTimes,
     ModuleNotRun,
     ModulePass,
@@ -51,6 +51,7 @@ from orchestrator.verify_cache.observation_store import (
     TestRef,
     Unusable,
     Usable,
+    Writer,
     observation_dir,
     store_of,
     usability,
@@ -62,6 +63,7 @@ from orchestrator.verify_cache.observed_pass import (
     RerunResult,
     observe_run,
 )
+from orchestrator.verify_cache.plain_every import PLAIN_EVERY_DEFAULT
 
 _START = datetime(2026, 12, 11, 4, 0, tzinfo=UTC)
 _EVERY_HOURS = 24.0
@@ -151,9 +153,9 @@ class _Legs:
         queue = self.queued.get(mc.prefix)
         leg = queue.pop(0) if queue else self.script.get(mc.prefix, _Leg())
         self.clock.advance(leg.seconds)
-        observe_dir = Path(env[observed_pass.OBSERVE_DIR_ENV])
-        if leg.observe:
-            (observe_dir / 'observations-gw0.jsonl').write_text('{}\n')
+        observe_dir = env.get(observed_pass.OBSERVE_DIR_ENV)
+        if leg.observe and observe_dir is not None:
+            (Path(observe_dir) / 'observations-gw0.jsonl').write_text('{}\n')
         if self.on_call is not None:
             self.on_call(call)
         failures = tuple(PytestFailure(test, FailureKind.FAILED, 'AssertionError') for test in leg.failures)
@@ -215,8 +217,9 @@ class _Harness:
     conftest's autouse ``_isolate_orch_config`` pins ``ORCH_PROJECT_ROOT`` to ``tmp_path``, so the tree IS ``tmp_path``.
     """
 
-    def __init__(self, tmp_path: Path, config: OrchestratorConfig | None = None) -> None:
+    def __init__(self, tmp_path: Path, config: OrchestratorConfig | None = None, *, plain_every: int | None = None) -> None:
         self.tree = tmp_path
+        self.plain_every = plain_every
         self.config = config if config is not None else _config(self.tree)
         self.store: ObservationStore | StoreMissing = ObservationStore(tmp_path / 'store')
         self.clock = _Clock(_START)
@@ -231,7 +234,11 @@ class _Harness:
         return self.store.root
 
     def run(self) -> int:
-        inputs = ObservedPassInputs(self.tree, self.config, self.store, _EVERY_HOURS)
+        inputs = (
+            ObservedPassInputs(self.tree, self.config, self.store, _EVERY_HOURS)
+            if self.plain_every is None
+            else ObservedPassInputs(self.tree, self.config, self.store, _EVERY_HOURS, plain_every=self.plain_every)
+        )
         seams = ObservedPassSeams(
             clock=self.clock, head=lambda: _HEAD, provision=self.provision, build_shim=self.shim,
             run_leg=self.legs, rerun=self.rerun,
@@ -245,13 +252,16 @@ class _Harness:
     def pass_dirs(self) -> list[Path]:
         if not self.root.is_dir():
             return []
-        return sorted(path for path in self.root.iterdir() if path.name.startswith(OBSERVED_PASS_PREFIX))
+        return sorted(path for path in self.root.iterdir() if path.name.startswith(OBSERVE_RUN_PASS_PREFIX))
 
     @property
     def first_calls(self) -> list[_LegCall]:
         """The leg calls of each pass's first run, told from a weekly second run's by where they observe."""
         firsts = {observation_dir(pass_dir, PassRun.FIRST, module) for pass_dir in self.pass_dirs() for module in _MODULES}
-        return [call for call in self.legs.calls if Path(call.env[observed_pass.OBSERVE_DIR_ENV]) in firsts]
+        return [
+            call for call in self.legs.calls
+            if (observe_dir := call.env.get(observed_pass.OBSERVE_DIR_ENV)) is not None and Path(observe_dir) in firsts
+        ]
 
     @property
     def first_modules(self) -> list[str]:
@@ -336,7 +346,7 @@ class TestDue:
 class TestRetryBound:
     def test_a_killed_pass_leaves_a_marker_and_the_next_call_runs(self, harness: _Harness) -> None:
         assert isinstance(harness.store, ObservationStore)
-        harness.store.start_observed_pass(_START - timedelta(hours=2))
+        harness.store.start_pass(_START - timedelta(hours=2), Observed.YES)
         assert harness.run() == 0
         assert harness.first_modules == list(_MODULES)
 
@@ -345,8 +355,8 @@ class TestRetryBound:
     ) -> None:
         assert isinstance(harness.store, ObservationStore)
         older = _START - timedelta(hours=5)
-        harness.store.start_observed_pass(older)
-        harness.store.start_observed_pass(_START - timedelta(hours=1))
+        harness.store.start_pass(older, Observed.YES)
+        harness.store.start_pass(_START - timedelta(hours=1), Observed.YES)
 
         assert harness.run() == EXIT_COULD_NOT_RUN
 
@@ -489,7 +499,7 @@ class TestObserverStart:
         assert harness.legs.modules == ['alpha']
         [record] = harness.records()
         assert record.observation is not None
-        assert record.observation.not_run == (
+        assert record.not_run == (
             ModuleNotRun('beta', NotRunReason.STOPPED), ModuleNotRun('tests/scripts', NotRunReason.STOPPED),
         )
         assert isinstance(usability(record), Unusable)
@@ -511,7 +521,7 @@ class TestObserverStart:
         assert harness.legs.modules == ['alpha', 'beta']
         [record] = harness.records()
         assert record.observation is not None
-        assert record.observation.not_run == (ModuleNotRun('tests/scripts', NotRunReason.STOPPED),)
+        assert record.not_run == (ModuleNotRun('tests/scripts', NotRunReason.STOPPED),)
 
     def test_a_module_that_did_not_complete_but_left_observations_proves_the_observer_started(
         self, harness: _Harness, capsys: pytest.CaptureFixture[str],
@@ -521,7 +531,7 @@ class TestObserverStart:
         assert harness.first_modules == list(_MODULES)
         [record] = harness.records()
         assert record.observation is not None
-        assert record.observation.not_run == ()
+        assert record.not_run == ()
         assert 'the observer did not start' not in _out(capsys)
 
 
@@ -547,7 +557,7 @@ class TestBudget:
         assert harness.first_modules == ['alpha', 'tests/scripts']
         [record] = harness.records()
         assert record.observation is not None
-        assert record.observation.not_run == (ModuleNotRun('beta', NotRunReason.BUDGET),)
+        assert record.not_run == (ModuleNotRun('beta', NotRunReason.BUDGET),)
         assert 'beta (budget)' in _out(capsys)
 
     def test_the_next_pass_runs_what_the_last_left_not_run_or_not_completed_first(self, tmp_path: Path) -> None:
@@ -672,7 +682,7 @@ class TestRerun:
         assert harness.run() == 0
         assert harness.legs.modules.count('beta') == 1
         [record] = harness.records()
-        assert ModulePass('beta', CpuTimes(1.0, 0.5), EndedBy.TIMEOUT, False) in record.modules
+        assert ModulePass('beta', CpuTimes(1.0, 0.5), EndedBy.TIMEOUT, False, wall_seconds=60.0) in record.modules
         assert [call.refs for call in harness.rerun.calls] == [(named,)]
 
     def test_a_pass_with_no_observed_failure_reruns_nothing(self, harness: _Harness) -> None:
@@ -822,7 +832,7 @@ class TestSecondRun:
         assert harness.legs.modules == ['alpha', 'beta', 'tests/scripts', 'alpha', 'beta']
         [record] = harness.records()
         assert record.observation is not None
-        assert record.observation.not_run == ()
+        assert record.not_run == ()
         assert record.observation.second is not None
         assert record.observation.second.not_run == (ModuleNotRun('tests/scripts', NotRunReason.BUDGET),)
 
@@ -889,7 +899,7 @@ def _check(store: ObservationStore | StoreMissing, capsys: pytest.CaptureFixture
 
 def _observed_record(started_at: datetime, modules: Sequence[ModulePass], left: frozenset[str]) -> PassRecord:
     observation = PassObservation(
-        shim=ShimNotBuilt('no compiler'), not_run=(), left_observations=left, failed_only_observed=frozenset(),
+        shim=ShimNotBuilt('no compiler'), left_observations=left, failed_only_observed=frozenset(),
         failed_unobserved_too=frozenset(), rerun_without_verdict=frozenset(), no_longer_observed=frozenset(),
         second=None,
     )
@@ -962,6 +972,282 @@ class TestCheck:
         assert any('no main checkout for /x' in line for line in lines)
 
 
+def _seeded(store: ObservationStore | StoreMissing, record: PassRecord) -> Path:
+    """*record* written into *store* as the command that wrote it leaves it: observe-run's into a started
+    pass directory of its kind, the audit's into a run directory with no start marker."""
+    assert isinstance(store, ObservationStore)
+    if record.writer is Writer.AUDIT:
+        run_dir = store.new_run_directory(record.started_at)
+    else:
+        run_dir = store.start_pass(record.started_at, record.observed)
+    store.write_record(run_dir, record)
+    return run_dir
+
+
+def _leg_pass(name: str, *, completed: bool = True, seconds: float | None = None) -> ModulePass:
+    ended = EndedBy.EXIT if completed else EndedBy.TIMEOUT
+    return ModulePass(name, CpuTimes(1.0, 0.0), ended, completed, wall_seconds=seconds)
+
+
+def _usable_observed(started_at: datetime, *, behind: Sequence[str] = ()) -> PassRecord:
+    """A usable observed pass of every module, those in *behind* not completed."""
+    modules = [_leg_pass(name, completed=name not in behind) for name in _MODULES]
+    return _observed_record(started_at, modules, frozenset(name for name in _MODULES if name not in behind))
+
+
+def _plain_record(
+    started_at: datetime, *, not_run: Sequence[str] = (), incomplete: Sequence[str] = (),
+) -> PassRecord:
+    """A plain pass of observe-run over every module, those in *not_run* left out on the budget."""
+    modules = tuple(
+        _leg_pass(name, completed=name not in incomplete, seconds=60.0) for name in _MODULES if name not in not_run
+    )
+    left_out = tuple(ModuleNotRun(name, NotRunReason.BUDGET) for name in not_run)
+    return PassRecord(_HEAD, Observed.NO, started_at, modules, writer=Writer.OBSERVE_RUN, not_run=left_out)
+
+
+def _audit_record(started_at: datetime) -> PassRecord:
+    modules = tuple(_leg_pass(name) for name in _MODULES)
+    return PassRecord(_HEAD, Observed.NO, started_at, modules, writer=Writer.AUDIT)
+
+
+def _a_day_apart(count: int, newest_age: timedelta = timedelta(hours=25)) -> list[datetime]:
+    """*count* starts a day apart, oldest first, the newest *newest_age* before _START."""
+    return [_START - newest_age - timedelta(days=days) for days in reversed(range(count))]
+
+
+def _seed_observed(harness: _Harness, count: int, newest_age: timedelta = timedelta(hours=25)) -> None:
+    for started_at in _a_day_apart(count, newest_age):
+        _seeded(harness.store, _usable_observed(started_at))
+
+
+def _observed_any(calls: Sequence[_LegCall]) -> bool:
+    return any(observed_pass.OBSERVE_ENV in call.env for call in calls)
+
+
+def _newest(harness: _Harness) -> PassRecord:
+    return harness.records()[-1]
+
+
+def _module_line(out: str, module: str) -> str:
+    [line] = [line for line in out.splitlines() if line.startswith(f'# {module}: ')]
+    return line
+
+
+_FAILING = 'tests/test_a.py::test_one'
+
+
+class TestPlainPass:
+    @pytest.mark.parametrize(('observed_before', 'kind'), [(6, Observed.NO), (5, Observed.YES)])
+    def test_six_usable_observed_passes_make_the_due_pass_plain(
+        self, harness: _Harness, observed_before: int, kind: Observed,
+    ) -> None:
+        _seed_observed(harness, observed_before)
+        assert harness.run() == 0
+        assert _observed_any(harness.legs.calls) is (kind is Observed.YES)
+        record = _newest(harness)
+        assert record.started_at == _START
+        assert record.observed is kind
+        assert record.writer is Writer.OBSERVE_RUN
+
+    def test_a_plain_pass_runs_each_module_once_unobserved_within_its_own_limit_and_writes_a_usable_record(
+        self, tmp_path: Path,
+    ) -> None:
+        harness = _Harness(tmp_path, _config(tmp_path, module_limits={'alpha': 100.0}))
+        _seed_observed(harness, 6)
+        harness.legs.script = {'alpha': _Leg(rc=1, failures=(_FAILING,))}
+
+        assert harness.run() == 0
+
+        for call in harness.legs.calls:
+            for name in (observed_pass.OBSERVE_ENV, observed_pass.OBSERVE_DIR_ENV, observed_pass.TRACER_SHIM_ENV):
+                assert name not in call.env
+            assert call.env[VERIFY_CACHE_ENV] == CacheMode.OFF.value
+            assert call.env['OBSERVED_SHARED'] == 'top'
+        assert harness.shim.calls == []
+        assert {call.module: call.timeout for call in harness.legs.calls} == {
+            'alpha': 100.0, 'beta': _MODULE_LIMIT_SECS, 'tests/scripts': _MODULE_LIMIT_SECS,
+        }
+        assert harness.legs.modules == list(_MODULES)
+        assert harness.rerun.calls == []
+        record = _newest(harness)
+        assert record.observed is Observed.NO
+        assert record.writer is Writer.OBSERVE_RUN
+        assert record.observation is None
+        assert isinstance(usability(record), Usable)
+
+    @pytest.mark.parametrize('observed_before', [6, 0], ids=['plain', 'observed'])
+    def test_each_leg_s_wall_seconds_are_recorded(self, harness: _Harness, observed_before: int) -> None:
+        _seed_observed(harness, observed_before)
+        harness.legs.script = {'alpha': _Leg(seconds=30.0), 'beta': _Leg(seconds=45.0), 'tests/scripts': _Leg(seconds=90.0)}
+        assert harness.run() == 0
+        record = _newest(harness)
+        assert [module.wall_seconds for module in record.modules] == [30.0, 45.0, 90.0]
+        if record.observation is not None:
+            assert record.observation.second is not None
+            assert [module.wall_seconds for module in record.observation.second.modules] == [30.0, 45.0, 90.0]
+
+    def test_the_summary_says_it_was_the_plain_pass_and_gives_each_module_s_time_cpu_and_failing_count(
+        self, harness: _Harness, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _seed_observed(harness, 6)
+        harness.legs.script = {
+            'alpha': _Leg(rc=1, failures=(_FAILING,), seconds=30.0), 'beta': _Leg(seconds=45.0),
+            'tests/scripts': _Leg(seconds=90.0),
+        }
+        assert harness.run() == 0
+        out = _out(capsys)
+        assert 'plain pass' in out
+        assert _FAILING not in out
+        alpha = _module_line(out, 'alpha')
+        assert '30' in alpha
+        assert '0.5' in alpha
+        assert '1 failing' in alpha
+        assert '45' in _module_line(out, 'beta')
+        assert '0 failing' in _module_line(out, 'beta')
+        assert '90' in _module_line(out, 'tests/scripts')
+
+    def test_a_plain_pass_whose_modules_mostly_time_out_is_unusable_and_says_so(
+        self, harness: _Harness, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _seed_observed(harness, 6)
+        timed_out = _Leg(rc=-9, ended=EndedBy.TIMEOUT, failures=(_FAILING,))
+        harness.legs.script = {'alpha': timed_out, 'beta': timed_out}
+        assert harness.run() == EXIT_COULD_NOT_RUN
+        record = _newest(harness)
+        assert record.observed is Observed.NO
+        assert isinstance(usability(record), Unusable)
+        out = _out(capsys)
+        assert 'unusable' in out
+        assert _FAILING not in out
+
+    def test_after_a_usable_plain_pass_the_next_due_pass_is_observed(self, harness: _Harness) -> None:
+        _seed_observed(harness, 6)
+        assert harness.run() == 0
+        assert _newest(harness).observed is Observed.NO
+        calls = len(harness.legs.calls)
+
+        harness.clock.now = _START + timedelta(hours=23)
+        assert harness.run() == 0
+        assert len(harness.legs.calls) == calls
+
+        harness.clock.now = _START + timedelta(hours=24)
+        assert harness.run() == 0
+        assert _observed_any(harness.legs.calls[calls:])
+        assert _newest(harness).observed is Observed.YES
+
+    def test_a_usable_audit_record_does_not_hold_the_command_off(self, harness: _Harness) -> None:
+        _seeded(harness.store, _audit_record(_START - timedelta(hours=1)))
+        assert harness.run() == 0
+        assert harness.first_modules == list(_MODULES)
+
+    def test_plain_every_zero_never_runs_plain(self, tmp_path: Path) -> None:
+        harness = _Harness(tmp_path, plain_every=0)
+        _seed_observed(harness, 8)
+        assert harness.run() == 0
+        assert _observed_any(harness.legs.calls)
+        assert _newest(harness).observed is Observed.YES
+
+    @pytest.mark.parametrize('every', [1, -2])
+    def test_a_plain_every_that_would_never_observe_or_means_nothing_is_refused(self, tmp_path: Path, every: int) -> None:
+        with pytest.raises(ValueError, match=str(every)):
+            ObservedPassInputs(tmp_path, _config(tmp_path), ObservationStore(tmp_path / 'store'), _EVERY_HOURS, plain_every=every)
+
+    @pytest.mark.parametrize('every', [0, 2])
+    def test_never_and_every_other_pass_are_accepted(self, tmp_path: Path, every: int) -> None:
+        inputs = ObservedPassInputs(tmp_path, _config(tmp_path), ObservationStore(tmp_path / 'store'), _EVERY_HOURS, plain_every=every)
+        assert inputs.plain_every == every
+
+    def test_a_plain_pass_runs_first_what_the_newest_plain_pass_left_behind(self, harness: _Harness) -> None:
+        starts = _a_day_apart(7)
+        _seeded(harness.store, _plain_record(starts[0], not_run=('beta',)))
+        for started_at in starts[1:-1]:
+            _seeded(harness.store, _usable_observed(started_at))
+        _seeded(harness.store, _usable_observed(starts[-1], behind=('alpha',)))
+        assert harness.run() == 0
+        assert _newest(harness).observed is Observed.NO
+        assert harness.legs.modules == ['beta', 'alpha', 'tests/scripts']
+
+    def test_an_observed_pass_runs_first_what_the_newest_observed_pass_left_behind(self, harness: _Harness) -> None:
+        _seeded(harness.store, _usable_observed(_START - timedelta(hours=49), behind=('alpha',)))
+        _seeded(harness.store, _plain_record(_START - timedelta(hours=25), not_run=('beta',)))
+        assert harness.run() == 0
+        assert _newest(harness).observed is Observed.YES
+        assert harness.first_modules == ['alpha', 'beta', 'tests/scripts']
+
+    def test_the_check_answers_from_the_newest_observed_record_though_a_plain_one_is_newer(
+        self, harness: _Harness, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        observed_at = _START - timedelta(hours=30)
+        _seeded(harness.store, _usable_observed(observed_at))
+        _seeded(harness.store, _plain_record(_START - timedelta(hours=2), incomplete=('alpha', 'beta')))
+        code, _, finding = _check(harness.store, capsys)
+        assert code == 0
+        assert finding['verdict'] == 'pass'
+        assert finding['started_at'] == observed_at.isoformat()
+
+
+
+def _store_of(harness: _Harness) -> ObservationStore:
+    assert isinstance(harness.store, ObservationStore)
+    return harness.store
+
+
+class TestFailedPlainAttempts:
+    @pytest.fixture
+    def seeded(self, harness: _Harness) -> _Harness:
+        _seed_observed(harness, 6, newest_age=timedelta(days=3))
+        return harness
+
+    def test_a_failed_plain_pass_is_followed_by_another_plain_pass(self, seeded: _Harness) -> None:
+        timed_out = _Leg(rc=-9, ended=EndedBy.TIMEOUT)
+        seeded.legs.script = {'alpha': timed_out, 'beta': timed_out}
+        assert seeded.run() != 0
+        assert _newest(seeded).observed is Observed.NO
+        calls = len(seeded.legs.calls)
+
+        seeded.legs.script = {}
+        seeded.clock.now = _START + timedelta(hours=1)
+        assert seeded.run() == 0
+        assert not _observed_any(seeded.legs.calls[calls:])
+        assert _newest(seeded).observed is Observed.NO
+
+    def test_a_killed_plain_attempt_is_followed_by_a_plain_pass(self, seeded: _Harness) -> None:
+        _store_of(seeded).start_pass(_START - timedelta(hours=30), Observed.NO)
+        assert seeded.run() == 0
+        assert not _observed_any(seeded.legs.calls)
+        assert _newest(seeded).observed is Observed.NO
+
+    def test_two_newest_starts_both_failed_plain_attempts_make_the_due_pass_observed(self, seeded: _Harness) -> None:
+        _store_of(seeded).start_pass(_START - timedelta(hours=50), Observed.NO)
+        _seeded(seeded.store, _plain_record(_START - timedelta(hours=26), incomplete=('alpha', 'beta')))
+        assert seeded.run() == 0
+        assert _observed_any(seeded.legs.calls)
+        assert _newest(seeded).observed is Observed.YES
+
+    def test_a_failed_plain_attempt_after_an_observed_start_is_followed_by_a_plain_pass(self, seeded: _Harness) -> None:
+        _store_of(seeded).start_pass(_START - timedelta(hours=50), Observed.YES)
+        _seeded(seeded.store, _plain_record(_START - timedelta(hours=26), incomplete=('alpha', 'beta')))
+        assert seeded.run() == 0
+        assert not _observed_any(seeded.legs.calls)
+        assert _newest(seeded).observed is Observed.NO
+
+    def test_after_a_usable_plain_pass_and_a_failed_one_the_next_pass_is_observed(self, seeded: _Harness) -> None:
+        _seeded(seeded.store, _plain_record(_START - timedelta(hours=50)))
+        _seeded(seeded.store, _plain_record(_START - timedelta(hours=26), incomplete=('alpha', 'beta')))
+        assert seeded.run() == 0
+        assert _newest(seeded).observed is Observed.YES
+
+    def test_the_retry_bound_counts_starts_of_both_kinds(
+        self, seeded: _Harness, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _store_of(seeded).start_pass(_START - timedelta(hours=5), Observed.YES)
+        _store_of(seeded).start_pass(_START - timedelta(hours=1), Observed.NO)
+        assert seeded.run() == EXIT_COULD_NOT_RUN
+        assert 'bound' in _out(capsys)
+        assert seeded.provision.calls == 0
+        assert seeded.legs.calls == []
+
 @pytest.mark.medium
 class TestBuildShim:
     def test_a_tree_without_the_build_script_builds_no_shim_and_names_it(self, tmp_path: Path) -> None:
@@ -997,6 +1283,21 @@ class TestCli:
         result = CliRunner().invoke(main, ['verify-cache', 'observe-run', '--config', str(config_path)])
         assert result.exit_code == 2
         assert '--every-hours' in result.output
+
+    @pytest.mark.parametrize('every', ['1', '-3'])
+    def test_observe_run_refuses_a_plain_every_that_would_never_observe_or_means_nothing(
+        self, tmp_path: Path, every: str,
+    ) -> None:
+        config_path = tmp_path / 'dark-factory-orchestrator.yaml'
+        config_path.write_text(yaml.safe_dump({'project_root': str(tmp_path)}))
+        result = CliRunner().invoke(
+            main,
+            ['verify-cache', 'observe-run', '--every-hours', '24', '--plain-every', every, '--config', str(config_path)],
+        )
+        assert result.exit_code == 2
+        assert '--plain-every' in result.output
+        assert 'No such option' not in result.output
+        assert every in result.output
 
     def test_observe_run_inside_the_interval_of_a_usable_pass_only_says_so(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -1082,3 +1383,12 @@ class TestCommittedLaneEntry:
 
         assert parsed.command is verify_cache_observe_run_cmd
         assert parsed.params['every_hours'] == 24
+        assert parsed.params['plain_every'] == PLAIN_EVERY_DEFAULT == 7
+
+    def test_the_committed_line_with_plain_every_zero_parses_to_never(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        [entry] = _committed_observe_entries(monkeypatch)
+        monkeypatch.chdir(REPO_ROOT / entry.cwd)
+
+        parsed = _parsed_without_running(_program_argv(f'{entry.command} --plain-every 0'))
+
+        assert parsed.params['plain_every'] == 0

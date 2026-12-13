@@ -25,6 +25,7 @@ from orchestrator.config import RELOADABLE_FIELDS, OrchestratorConfig
 from orchestrator.config_census_ignore import audit_census_ignore_entries
 from orchestrator.evals.cli import eval_cli
 from orchestrator.open_file_limit import raise_open_file_soft_limit
+from orchestrator.verify_cache.plain_every import PLAIN_EVERY_DEFAULT, checked_plain_every
 from orchestrator.verify_cache.stage1_report_limits import FILE_EVERY_HOURS_DEFAULT, FILING_CAP
 from orchestrator.verify_cancel import (
     WATCHDOG_HEARTBEAT_TIMEOUT_ENV,
@@ -577,17 +578,29 @@ def verify_cache_audit_run_cmd(config: OrchestratorConfig, nodes: tuple[str, ...
     sys.exit(asyncio.run(run_audit(tree, config, store_of(tree), nodes)))
 
 
+def _checked_plain_every_option(_ctx: click.Context, _param: click.Parameter, value: int) -> int:
+    try:
+        return checked_plain_every(value)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc)) from exc
+
+
 @verify_cache_group.command('observe-run')
 @pass_config(help=f'{CONFIG_OPTION_HELP_PREFIX} Its project_root is the tree observed.')
 @click.option('--every-hours', type=click.FloatRange(min=0, min_open=True), required=True,
-              help='How long a usable observed pass stays current before the next is due.')
-def verify_cache_observe_run_cmd(config: OrchestratorConfig, every_hours: float):
+              help='How long a usable pass of either kind, observed or plain, stays current before the next is due.')
+@click.option('--plain-every', type=int, default=PLAIN_EVERY_DEFAULT, show_default=True,
+              callback=_checked_plain_every_option,
+              help='One due pass in this many runs plain, without the observer, as the baseline for what '
+                   'observing costs; 0 means never.')
+def verify_cache_observe_run_cmd(config: OrchestratorConfig, every_hours: float, plain_every: int):
     """Run every module's test leg under the verify cache's observer, when a pass is due.
 
     The offline lane's verify-cache-observe command (plans/verify-result-cache-prd-a7-per-test.md O6b).
     Each test that failed under observation is re-run unobserved and flagged; the pass record goes
-    to the observation store under the tree's main checkout's data/. Exits 0 when no pass is due or
-    the pass left a usable record, 1 when it could not run or left none; it never names a test.
+    to the observation store under the tree's main checkout's data/. One due pass in --plain-every
+    runs plain instead: each module once, unobserved, timed as the baseline (A7.22). Exits 0 when no
+    pass is due or the pass left a usable record, 1 when it could not run or left none; it never names a test.
     """
     from orchestrator.verify_cache.audit_run import drop_runner_only_env
     from orchestrator.verify_cache.observation_store import store_of
@@ -595,7 +608,7 @@ def verify_cache_observe_run_cmd(config: OrchestratorConfig, every_hours: float)
 
     drop_runner_only_env(os.environ)
     tree = Path(config.project_root)
-    inputs = ObservedPassInputs(tree, config, store_of(tree), every_hours)
+    inputs = ObservedPassInputs(tree, config, store_of(tree), every_hours, plain_every=plain_every)
     sys.exit(asyncio.run(observe_run(inputs, real_seams(tree, config))))
 
 
