@@ -263,6 +263,10 @@ Leo ruled both. They pay whatever stage 2 decides, and no leaf of theirs waits f
 | B0 | `orchestrator/tests/_spawn_seam_guard.py`, two functions | each seam names its attribute on the module: a plain read (`v._run_cmd`) and a plain assignment; the functions keep their `seams` parameter. Never `setattr` on the module, never the module passed as an object: either keys all of `orchestrator/verify.py` for every `orchestrator` test | the guard's tests pass, and still fail for a seam patched behind it |
 | B1 | `fused-memory/tests/_fm_httpx_leaks.py::track_async_httpx_clients` | the marker attribute is written and read by its literal name; `_TRACK_SENTINEL` stays importable, since `test_async_httpx_leak_isolation.py` imports it | its tests pass |
 | B2 | `orchestrator/src/orchestrator/config.py::MergeDeepConfig._validate_depth_table` | the two columns are compared by name | a test pins that both are still checked |
+
+Note 2026-12-13, task 11055: `MergeDeepConfig._validate_depth_table` was removed with the depth table, so place B2
+no longer exists and its fixed-place pin in `orchestrator/tests/test_verify_cache_fallback_places_fixed.py` was
+dropped with it. B0, B1, B3 and B4 are unchanged.
 | B3 | `fused-memory/src/fused_memory/services/mem0_write_retry.py::Mem0RetryPolicy.__post_init__` | each field is named | a test pins that every field is still validated |
 | B4 | `orchestrator/tests/_orch_helpers.py::pydantic_spec` | it uses the value `inspect.getmembers` already returned | its users' tests pass |
 
