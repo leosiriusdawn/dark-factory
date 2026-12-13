@@ -391,6 +391,7 @@ class TestTheRunLoop:
             await board.settle()
 
             assert not board.started('L')
+            assert loop.status_of('L') == ['pending']
             assert scheduler.lock_table.held_modules('L') == restored
             record = scheduler.restored_hold('L')
             assert record is not None

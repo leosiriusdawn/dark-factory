@@ -4,11 +4,13 @@ A slot owns two things it must give back exactly once when it ends: its module
 locks in the scheduler and its permit on the concurrency semaphore. It gives
 its locks back by a release or, when the slot was never used, by a put-back;
 both go through the same exactly-once path. :class:`SlotLease` makes the
-release idempotent, so the two parties that may
-release a slot cannot release it twice: ``Harness._run_slot``'s ``finally`` (the
-normal path), and the terminal-status watcher's force-release of a slot whose
-task row is already terminal but whose coroutine never ended after its
-hard-cancel (``orchestrator/src/orchestrator/harness.py::Harness._force_release_wedged_slot``).
+two idempotent together, so the three ways a slot ends cannot end it twice: the
+run loop's put-back of a slot it never started
+(``orchestrator/src/orchestrator/harness.py::Harness._put_back_if_reserve_holds``),
+``Harness._run_slot``'s ``finally`` (the normal path), and the terminal-status
+watcher's force-release of a slot whose task row is already terminal but whose
+coroutine never ended after its hard-cancel
+(``orchestrator/src/orchestrator/harness.py::Harness._force_release_wedged_slot``).
 A second ``sem.release()`` would silently widen ``max_concurrent_tasks`` for the
 rest of the run; a second ``scheduler.release`` after a re-dispatch would drop
 the new dispatch's locks. :meth:`SlotLease.wait_released` is the slot-ended
