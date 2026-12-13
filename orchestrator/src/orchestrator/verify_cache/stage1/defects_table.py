@@ -61,8 +61,10 @@ class DefectAccess:
                 return f'{kind.value} {path} ({self.row.name})'
             case Connection(host=host, port=port):
                 return f'connection to {host}:{port} ({self.row.name})'
-            case _:
-                return f'unix socket {self.access.path} ({self.row.name})'
+            case UnixSocket(path=None):
+                return f'abstract or unnamed unix socket ({self.row.name})'
+            case UnixSocket(path=path):
+                return f'unix socket {path} ({self.row.name})'
 
 
 @dataclass(frozen=True)
