@@ -19,7 +19,7 @@ from typing import Protocol
 
 from orchestrator.verify_outcome_store import NodeExecution, Outcome
 
-__all__ = ['MESSAGE_MAX_CHARS', 'JunitCaseResult', 'leg_executions']
+__all__ = ['MESSAGE_MAX_CHARS', 'JunitCaseResult', 'failure_summary', 'leg_executions']
 
 MESSAGE_MAX_CHARS = 500
 
@@ -63,11 +63,11 @@ def _execution(node_id: str, result: JunitCaseResult) -> NodeExecution:
         raise ValueError(f'{node_id}: unknown junit status {result.status!r}')
     if outcome in (Outcome.PASS, Outcome.SKIP):
         return NodeExecution(node_id, outcome, result.seconds)
-    exc_type, message = _failure_summary(result.detail)
+    exc_type, message = failure_summary(result.detail)
     return NodeExecution(node_id, outcome, result.seconds, exc_type, message)
 
 
-def _failure_summary(detail: str) -> tuple[str | None, str | None]:
+def failure_summary(detail: str) -> tuple[str | None, str | None]:
     first_line = detail.partition('\n')[0]
     wrapped = _SETUP_OR_TEARDOWN.fullmatch(first_line)
     line = wrapped['inner'] if wrapped else first_line
