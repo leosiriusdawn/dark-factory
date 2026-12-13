@@ -1435,6 +1435,21 @@ def _anchors_read_from_their_own_homes() -> dict[str, str]:
     from fused_memory.maintenance.link_heal_executor import (
         WRITE_FAILURE_ANCHOR as LINK_HEAL_WRITE_FAILURE_ANCHOR,
     )
+    from fused_memory.maintenance.overtaken_claim_alarms import (
+        BACKLOG_ANCHOR as OVERTAKEN_CLAIMS_BACKLOG_ANCHOR,
+    )
+    from fused_memory.maintenance.overtaken_claim_alarms import (
+        BATCH_FAILURES_ANCHOR as OVERTAKEN_CLAIMS_BATCH_FAILURES_ANCHOR,
+    )
+    from fused_memory.maintenance.overtaken_claim_alarms import (
+        OVERTAKEN_BAND_ANCHOR as OVERTAKEN_CLAIMS_OVERTAKEN_BAND_ANCHOR,
+    )
+    from fused_memory.maintenance.overtaken_claim_alarms import (
+        UNCLEAR_SHARE_ANCHOR as OVERTAKEN_CLAIMS_UNCLEAR_SHARE_ANCHOR,
+    )
+    from fused_memory.maintenance.overtaken_claim_alarms import (
+        WRITES_WITHHELD_ANCHOR as OVERTAKEN_CLAIMS_WRITES_WITHHELD_ANCHOR,
+    )
     from fused_memory.middleware.candidate_key_escalation import (
         _ANCHOR_TASK_ID as CANDIDATE_KEY_ANCHOR,
     )
@@ -1558,6 +1573,12 @@ def _anchors_read_from_their_own_homes() -> dict[str, str]:
         'link_heal adjudicator': LINK_HEAL_ADJUDICATOR_ANCHOR,
         'link_heal calibration': LINK_HEAL_CALIBRATION_ANCHOR,
         'link_heal run-report': LINK_HEAL_RUN_REPORT_ANCHOR,
+        # -- the overtaken-claim adjudicator's alarms (task 12466) ------------
+        'overtaken_claims batch-failures': OVERTAKEN_CLAIMS_BATCH_FAILURES_ANCHOR,
+        'overtaken_claims unclear-share': OVERTAKEN_CLAIMS_UNCLEAR_SHARE_ANCHOR,
+        'overtaken_claims overtaken-band': OVERTAKEN_CLAIMS_OVERTAKEN_BAND_ANCHOR,
+        'overtaken_claims backlog': OVERTAKEN_CLAIMS_BACKLOG_ANCHOR,
+        'overtaken_claims writes-withheld': OVERTAKEN_CLAIMS_WRITES_WITHHELD_ANCHOR,
         # -- the ticket janitor's curation backlog, one anchor per defer
         #    reason and backlog kind
         **{
@@ -1720,6 +1741,11 @@ class TestNoTwoFilersShareAnAnchor:
             'link_heal adjudicator',
             'link_heal calibration',
             'link_heal run-report',
+            'overtaken_claims batch-failures',
+            'overtaken_claims unclear-share',
+            'overtaken_claims overtaken-band',
+            'overtaken_claims backlog',
+            'overtaken_claims writes-withheld',
             'curator_escalator',
             'ticket_janitor curator-bucket',
             'dead_letter_escalator',
