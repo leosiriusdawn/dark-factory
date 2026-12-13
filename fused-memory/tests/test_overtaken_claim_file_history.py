@@ -22,7 +22,8 @@ from fused_memory.maintenance.overtaken_claim_file_history import (
     GitFileHistory,
 )
 
-pytestmark = pytest.mark.medium
+# Spawns git, against tmp repositories only.
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 T0 = datetime(2026, 11, 1, 12, tzinfo=UTC)
 

@@ -25,6 +25,9 @@ from fused_memory.maintenance.overtaken_claim_calibration import (
 )
 from fused_memory.maintenance.overtaken_claim_candidates import ClaimKind
 
+# Pins the tracked calibration file's place in the repository tree.
+pytestmark = pytest.mark.whole_tree_guard
+
 IDENTITY = AdjudicatorIdentity(model='opus', prompt_sha256='a' * 64)
 
 
