@@ -1410,7 +1410,10 @@ class TestHTheChainBuildsInsideTheVerifyTask:
             scene.config.merge_deep.chain_cap = 3
             _patch_first_build(monkeypatch, _held_until(build_entered, release_build))
             await allocator.release(local_lease)
-            await wait_responsive(build_entered.wait(), label="H's chain build under way")
+            await wait_responsive(
+                build_entered.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT,
+                label="H's chain build under way",
+            )
             rows = [(r['owner_task_id'], r['link_task_ids']) for r in _reservations(lane)]
             assert rows == [('H', ['F1', 'F2'])]
 
@@ -1425,7 +1428,10 @@ class TestHTheChainBuildsInsideTheVerifyTask:
             assert [r['owner_task_id'] for r in _reservations(lane)] == ['H']
 
             release_build.set()
-            await wait_responsive(s_entered.wait(), label="S's verify under way on H's chain tip")
+            await wait_responsive(
+                s_entered.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT,
+                label="S's verify under way on H's chain tip",
+            )
             (row,) = _reservations(lane)
             assert row['tip'] is not None
             assert await _first_parent(scene, other_host.calls[0]) == row['tip']
