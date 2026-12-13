@@ -5466,8 +5466,8 @@ class OrchestratorConfig(BaseSettings):
             'Block phases that trigger auto-eval. Merge/infra failures are '
             'excluded — they are unlikely to differ on the full path; '
             'infra-class block categories are excluded by '
-            'orchestrator/src/orchestrator/harness.py::'
-            '_AUTO_EVAL_EXCLUDED_BLOCK_CATEGORIES whatever their phase.'
+            'orchestrator/src/orchestrator/auto_eval_trigger.py::'
+            'AUTO_EVAL_EXCLUDED_BLOCK_CATEGORIES whatever their phase.'
         ),
     )
     shadow_eval: ShadowEvalConfig = Field(default_factory=ShadowEvalConfig)
