@@ -38,8 +38,10 @@ caller, bounded by ``identity_lock.maintenance_acquire_timeout_seconds``.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import types
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -1244,13 +1246,14 @@ async def recreate_subgraph_relationships(graphiti: Any, specs: list[dict]) -> S
     an edge between two migrating nodes already exist in their targets.
 
     MOVE specs: each incident RELATES_TO edge and MENTIONS link is recreated
-    once per batch, however many specs it is incident to. An edge goes to the
-    one graph both endpoints resolve to: a spec's own ``target_graph``, or, for
-    an endpoint with no spec, the other endpoint's target when the node is
-    already there. Its ``group_id`` is rewritten to that graph and its
-    ``fact_embedding`` carried byte-exact. An edge whose endpoints resolve to
-    no single graph is recreated nowhere and reported in
-    ``dropped_cross_target``. A MENTIONS link goes to its entity's target.
+    once per batch, by the first spec to read it, however many specs it is
+    incident to. An edge goes to the one graph both endpoints resolve to: a
+    spec's own ``target_graph``, or, for an endpoint with no spec, the other
+    endpoint's target when the node is already there. Its ``group_id`` is
+    rewritten to that graph and its ``fact_embedding`` carried byte-exact. An
+    edge whose endpoints resolve to no single graph is recreated nowhere and
+    reported in ``dropped_cross_target``. A MENTIONS link goes to its entity's
+    target.
 
     MERGE specs, after every MOVE spec: each RELATES_TO edge on the wrong copy
     (``source_graph``) that the home copy (``target_graph``) lacks is recreated
@@ -1258,390 +1261,361 @@ async def recreate_subgraph_relationships(graphiti: Any, specs: list[dict]) -> S
     carried; the wrong copy's incoming ones are censused into
     ``merge_mentions_dropped`` and ``merge_mentions_dropped_uuids``.
 
-    Every write is guarded by a presence probe in its target graph, so a
-    re-run recreates nothing twice. Each spec's source-copy relationship uuids
-    (any type, either direction) are recorded in ``relationships_seen`` under
-    the same hold as its reads; ``delete_source_node`` refuses a copy that
-    gained a relationship since. No DETACH DELETE is issued here.
+    Each spec's source-copy relationship uuids (any type, either direction)
+    are recorded in ``relationships_seen`` under the same hold as its reads.
+    No DETACH DELETE is issued here.
+
+    Specs run one at a time, MOVE before MERGE and otherwise in input order,
+    in chunks. Each chunk holds every graph the batch touches as a MAINTENANCE
+    caller, and starts its next spec only while loop elapsed plus the slowest
+    spec so far is within ``identity_lock.maintenance_max_hold_seconds``, read
+    live. A chunk's first spec always runs, so a single spec slower than the
+    budget still overruns, and the release reports it. Releasing between
+    chunks is safe: the dedupe spans the whole batch, every write is guarded
+    by a presence probe in its target graph (so a re-run recreates nothing
+    twice either), and a relationship a writer adds to an already-processed
+    source copy is caught by ``delete_source_node``'s re-check.
 
     Raises:
         A single edge's or link's embedding read or CREATE failing is
         recorded on ``blocked`` and the batch continues. A per-spec read
         failing (the snapshot, the incident reads, a MERGE spec's census or
-        edge sets) is systemic and raises, with the tally so far, writes
-        included, attached as ``exc.partial_result``.
+        edge sets) is systemic and raises before that spec writes anything,
+        with the tally so far, earlier specs' writes included, attached as
+        ``exc.partial_result``.
     """
     result = SubgraphEdgeResult()
+    batch = _PhaseBBatch(target_of={spec['uuid']: spec['target_graph'] for spec in specs})
+    pending = deque(_moves_then_merges(specs))
     touched = [spec[end] for spec in specs for end in ('source_graph', 'target_graph')]
     try:
-        async with graphiti.bounded_identity_locks(
-            touched, caller=IdentityCaller.MAINTENANCE,
-        ):
-            await _recreate_subgraph_relationships_batch(
-                graphiti, specs, result, op='recreate_subgraph_relationships',
-            )
+        while pending:
+            async with graphiti.bounded_identity_locks(
+                touched, caller=IdentityCaller.MAINTENANCE,
+            ):
+                await _recreate_chunk(graphiti, pending, batch, result)
     except Exception as exc:
         exc.partial_result = result  # type: ignore[attr-defined]
         raise
     return result
 
 
-async def _recreate_subgraph_relationships_batch(
-    graphiti: Any, specs: list[dict], result: SubgraphEdgeResult, *, op: str,
-) -> None:
-    """Phase-B batch work for ``recreate_subgraph_relationships``, mutating
-    *result* in place as it recreates edges/mentions.
+# Compared as a literal: this module must not import from its script consumers.
+_MERGE = 'MERGE'
+_PHASE_B_OP = 'recreate_subgraph_relationships'
 
-    Split out of the public wrapper so it can hold a reference to the SAME
-    ``SubgraphEdgeResult`` it returns on success and attach it to
-    ``exc.partial_result`` on failure -- see
-    ``recreate_subgraph_relationships``'s docstring.
+
+@dataclass
+class _PhaseBBatch:
+    """What one Phase B call carries from spec to spec and chunk to chunk.
+
+    ``target_of`` maps every spec's uuid to its target graph. The seen sets
+    make the first spec to read an edge, a MENTIONS link or a censused
+    episode the one that handles it. ``slowest_spec_s`` is the longest any
+    one spec has taken so far, on the loop clock.
     """
-    target_of: dict[str, str] = {spec['uuid']: spec['target_graph'] for spec in specs}
 
-    # MERGE specs' edges are folded separately (step-10) -- only MOVE specs'
-    # incident edges/mentions are read here. Compared against the literal
-    # 'MERGE' string (not scripts/migrate_cross_graph_leak.py's MERGE
-    # constant) -- this module must not import from its ζ-script consumer.
-    move_specs = [spec for spec in specs if spec.get('disposition') != 'MERGE']
+    target_of: dict[str, str]
+    seen_edges: set[str] = field(default_factory=set)
+    seen_mentions: set[str] = field(default_factory=set)
+    seen_episodes: set[str] = field(default_factory=set)
+    slowest_spec_s: float = 0.0
 
-    edges_by_uuid: dict[str, tuple[_SourceEdge, str]] = {}
-    mentions_by_uuid: dict[str, tuple[list, str, str]] = {}
-    for spec in move_specs:
-        source = graphiti.graph_access.graph(spec['source_graph'])
-        result.relationships_seen[spec['uuid']] = await _read_incident_relationship_uuids(
-            source, spec['uuid'], op=op,
-        )
 
-        for edge in await _read_incident_edges(source, spec['uuid'], op=op):
-            edges_by_uuid.setdefault(edge.uuid, (edge, spec['source_graph']))
+def _moves_then_merges(specs: list[dict]) -> list[dict]:
+    """*specs* with every MOVE spec before every MERGE spec, each kind in input order."""
+    return (
+        [spec for spec in specs if spec.get('disposition') != _MERGE]
+        + [spec for spec in specs if spec.get('disposition') == _MERGE]
+    )
 
-        mentions_result = await source.ro_query(
-            'MATCH (ep:Episodic)-[e:MENTIONS]->(n:Entity {uuid: $uuid}) '
-            'RETURN e.uuid, e.group_id, e.created_at, ep.uuid',
-            {'uuid': spec['uuid']},
-            op=op,
-        )
-        for row in mentions_result.result_set or []:
-            mentions_by_uuid.setdefault(row[0], (row, spec['source_graph'], spec['uuid']))
 
-    for edge_uuid, (edge, source_graph) in edges_by_uuid.items():
-        src_target = target_of.get(edge.src_uuid)
-        dst_target = target_of.get(edge.dst_uuid)
+def _first_sightings(items: Sequence[Any], seen: set[str], key: Callable[[Any], str]) -> list[Any]:
+    """The *items* whose key is not yet in *seen*, adding each key as it is taken."""
+    fresh = []
+    for item in items:
+        if key(item) not in seen:
+            seen.add(key(item))
+            fresh.append(item)
+    return fresh
 
-        # A non-migrating endpoint (no spec of its own -- absent from
-        # target_of) is deliverable only if it is already a home-resident in
-        # the OTHER (migrating) endpoint's resolved target -- a presence
-        # probe decides it. At least one of src_target/dst_target is always
-        # resolved here, since every edge in edges_by_uuid was read via a
-        # MOVE spec's own incident-edge query (so that spec's uuid is always
-        # one of the two endpoints).
-        if src_target is None and dst_target is not None:
-            if await _entity_present_in_graph(
-                graphiti.graph_access.graph(dst_target), edge.src_uuid, op=op,
-            ):
-                src_target = dst_target
-        elif (
-            dst_target is None and src_target is not None
-            and await _entity_present_in_graph(
-                graphiti.graph_access.graph(src_target), edge.dst_uuid, op=op,
-            )
+
+async def _recreate_chunk(
+    graphiti: Any, pending: deque[dict], batch: _PhaseBBatch, result: SubgraphEdgeResult,
+) -> None:
+    """Run specs off the front of *pending* under the caller's hold.
+
+    The first always runs. Each further spec starts only while loop elapsed
+    plus ``batch.slowest_spec_s`` is within
+    ``identity_lock.maintenance_max_hold_seconds``, read live: the clock and
+    the leaf the ``identity_hold_overrun`` report measures against.
+    """
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    while True:
+        spec_started = loop.time()
+        spec = pending.popleft()
+        if spec.get('disposition') == _MERGE:
+            await _fold_merge_spec(graphiti, spec, batch, result)
+        else:
+            await _recreate_move_spec(graphiti, spec, batch, result)
+        batch.slowest_spec_s = max(batch.slowest_spec_s, loop.time() - spec_started)
+        budget_s = graphiti.config.identity_lock.maintenance_max_hold_seconds
+        if not pending or loop.time() - started + batch.slowest_spec_s > budget_s:
+            return
+
+
+async def _recreate_move_spec(
+    graphiti: Any, spec: dict, batch: _PhaseBBatch, result: SubgraphEdgeResult,
+) -> None:
+    """Recreate a MOVE spec's incident edges and MENTIONS links that no earlier spec read.
+
+    Every read precedes the spec's first write, so a failing read raises
+    before this spec writes anything.
+    """
+    uuid, source_graph = spec['uuid'], spec['source_graph']
+    source = graphiti.graph_access.graph(source_graph)
+    result.relationships_seen[uuid] = await _read_incident_relationship_uuids(
+        source, uuid, op=_PHASE_B_OP,
+    )
+    edges = _first_sightings(
+        await _read_incident_edges(source, uuid, op=_PHASE_B_OP), batch.seen_edges,
+        key=lambda edge: edge.uuid,
+    )
+    mentions = await source.ro_query(
+        'MATCH (ep:Episodic)-[e:MENTIONS]->(n:Entity {uuid: $uuid}) '
+        'RETURN e.uuid, e.group_id, e.created_at, ep.uuid',
+        {'uuid': uuid},
+        op=_PHASE_B_OP,
+    )
+    mention_rows = _first_sightings(
+        mentions.result_set or [], batch.seen_mentions, key=lambda row: row[0],
+    )
+    for edge in edges:
+        await _recreate_move_edge(graphiti, edge, source_graph, batch.target_of, result)
+    for row in mention_rows:
+        await _recreate_mention(graphiti, row, uuid, batch.target_of[uuid], result)
+
+
+async def _recreate_move_edge(
+    graphiti: Any, edge: _SourceEdge, source_graph: str, target_of: Mapping[str, str],
+    result: SubgraphEdgeResult,
+) -> None:
+    """Recreate one MOVE edge where both endpoints land, or report why it cannot be."""
+    src_target = target_of.get(edge.src_uuid)
+    dst_target = target_of.get(edge.dst_uuid)
+
+    # An endpoint with no spec is deliverable only if it already lives in the
+    # other endpoint's target. At least one endpoint is always a spec's node.
+    if src_target is None and dst_target is not None:
+        if await _entity_present_in_graph(
+            graphiti.graph_access.graph(dst_target), edge.src_uuid, op=_PHASE_B_OP,
         ):
-            dst_target = src_target
+            src_target = dst_target
+    elif (
+        dst_target is None and src_target is not None
+        and await _entity_present_in_graph(
+            graphiti.graph_access.graph(src_target), edge.dst_uuid, op=_PHASE_B_OP,
+        )
+    ):
+        dst_target = src_target
 
-        if src_target is None or dst_target is None or src_target != dst_target:
-            # The two endpoints do not share one destination graph --
-            # cross-graph RELATES_TO edges are unsupported (FalkorDB edges
-            # are single-graph), so this edge cannot be recreated in EITHER
-            # graph. Reported for human review, never silently lost (unlike
-            # the old move_entity_across_graphs' edges_skipped, which only
-            # ever surfaced a bare count with no record of why).
-            result.dropped_cross_target.append({
-                'edge_uuid': edge_uuid,
-                'src_uuid': edge.src_uuid,
-                'dst_uuid': edge.dst_uuid,
-                'src_target': src_target,
-                'dst_target': dst_target,
-                'reason': (
-                    'edge endpoints resolve to different target graphs (or '
-                    'an undeliverable non-migrating endpoint) -- cross-graph '
-                    'RELATES_TO edges are unsupported; needs manual review'
-                ),
-            })
-            continue
+    if src_target is None or dst_target is None or src_target != dst_target:
+        result.dropped_cross_target.append({
+            'edge_uuid': edge.uuid,
+            'src_uuid': edge.src_uuid,
+            'dst_uuid': edge.dst_uuid,
+            'src_target': src_target,
+            'dst_target': dst_target,
+            'reason': (
+                'edge endpoints resolve to different target graphs (or '
+                'an undeliverable non-migrating endpoint) -- cross-graph '
+                'RELATES_TO edges are unsupported; needs manual review'
+            ),
+        })
+        return
 
-        target_graph_name = src_target
-        target = graphiti.graph_access.graph(target_graph_name)
+    target = graphiti.graph_access.graph(src_target)
+    if await _relates_to_edge_already_in_target(target, edge.uuid, op=_PHASE_B_OP):
+        return
 
-        if await _relates_to_edge_already_in_target(target, edge_uuid, op=op):
-            # Genuine idempotent no-op (re-run after a prior completed/
-            # partial Phase B) -- not a loss, so neither counter is
-            # incremented.
-            continue
+    try:
+        embedding_reply = await _read_edge_fact_embedding(
+            graphiti.graph_access.graph(source_graph), edge.uuid, op=_PHASE_B_OP,
+        )
+        created = await _create_edge_copy(
+            target, edge, group_id=src_target, embedding_reply=embedding_reply,
+            op=_PHASE_B_OP, expected_width=graphiti.config.embedder.dimensions,
+        )
+        _tally_edge_copy(result, created, embedding_reply, edge, graph=src_target)
+    except Exception as exc:
+        _block_edge(result, edge, exc, graph=src_target)
 
-        try:
-            edge_embedding_reply = await _read_edge_fact_embedding(
-                graphiti.graph_access.graph(source_graph), edge_uuid, op=op,
-            )
 
-            edge_create_result = await _create_edge_copy(
-                target, edge, group_id=target_graph_name,
-                embedding_reply=edge_embedding_reply, op=op,
-                expected_width=graphiti.config.embedder.dimensions,
-            )
-            if edge_create_result.relationships_created:
-                result.edges_recreated += 1
-                if edge_embedding_reply is None:
-                    result.embedding_omitted += 1
-            else:
-                result.edges_skipped += 1
-                logger.warning(
-                    'recreate_subgraph_relationships: RELATES_TO edge uuid=%s '
-                    'silently skipped -- other endpoint (src=%s dst=%s) not '
-                    'present in target_graph=%s',
-                    edge_uuid, edge.src_uuid, edge.dst_uuid, target_graph_name,
-                )
-        except Exception as exc:
-            # Per-item isolation (CGL-η follow-up, task 2451): a single bad
-            # edge's embedding read or CREATE (e.g. a transient FalkorDB
-            # error) costs only this ONE edge, not the whole batch -- unlike
-            # a per-spec gather-read failure (outside this try/except),
-            # which remains a systemic/batch-level abort (see this module's
-            # recreate_subgraph_relationships docstring). Both incident node
-            # uuids are recorded so a caller can withhold Phase C
-            # source-deletion for them, preserving create-before-delete for
-            # this un-recreated edge.
-            result.blocked.append({
-                'kind': 'edge',
-                'uuid': edge_uuid,
-                'reason': str(exc),
-                'node_uuids': [edge.src_uuid, edge.dst_uuid],
-            })
-            # error + exc_info (reviewer follow-up, task 2451 amendment):
-            # this broad `except Exception` deliberately isolates any
-            # per-item failure, including a genuine programming error from a
-            # future refactor -- logging the full traceback here (instead of
-            # a bare warning) keeps such a bug diagnosable as a traceback in
-            # the logs rather than reading as a routine per-item data skip,
-            # without narrowing the catch and risking an un-isolated
-            # transient failure aborting the batch again.
-            logger.error(
-                'recreate_subgraph_relationships: RELATES_TO edge uuid=%s '
-                'blocked -- %s: %s (src=%s dst=%s target_graph=%s); batch '
-                'continues',
-                edge_uuid, type(exc).__name__, exc, edge.src_uuid, edge.dst_uuid,
-                target_graph_name,
-                exc_info=True,
-            )
+async def _recreate_mention(
+    graphiti: Any, row: Sequence[Any], entity_uuid: str, target_graph: str,
+    result: SubgraphEdgeResult,
+) -> None:
+    """Recreate one MENTIONS link onto *entity_uuid* in *target_graph*, unless it is already there."""
+    mention_uuid, _group_id, created_at, episode_uuid = row
+    target = graphiti.graph_access.graph(target_graph)
+    if await _mentions_link_already_in_target(target, mention_uuid, op=_PHASE_B_OP):
+        return
 
-    for mention_uuid, (row, _source_graph, entity_uuid) in mentions_by_uuid.items():
-        _mention_uuid, _mention_group_id, mention_created_at, episode_uuid = row
-        target_graph_name = target_of[entity_uuid]
-        target = graphiti.graph_access.graph(target_graph_name)
-
-        if await _mentions_link_already_in_target(target, mention_uuid, op=op):
-            # Genuine idempotent no-op (re-run after a prior completed/
-            # partial Phase B) -- not a loss, so neither counter is
-            # incremented. Mirrors the RELATES_TO skip above.
-            continue
-
-        try:
-            mention_create_result = await target.query(
-                'MATCH (ep:Episodic {uuid: $episode_uuid}), (n:Entity {uuid: $entity_uuid}) '
-                'CREATE (ep)-[e:MENTIONS]->(n) '
-                'SET e.uuid = $edge_uuid, '
-                '    e.group_id = $group_id, '
-                '    e.created_at = $created_at',
-                {
-                    'episode_uuid': episode_uuid,
-                    'entity_uuid': entity_uuid,
-                    'edge_uuid': mention_uuid,
-                    'group_id': target_graph_name,
-                    'created_at': mention_created_at,
-                },
-                op=op,
-            )
-            if mention_create_result.relationships_created:
-                result.mentions_recreated += 1
-            else:
-                result.mentions_skipped += 1
-                logger.warning(
-                    'recreate_subgraph_relationships: MENTIONS link uuid=%s '
-                    'silently skipped -- episode uuid=%s not present in '
-                    'target_graph=%s (entity_uuid=%s)',
-                    mention_uuid, episode_uuid, target_graph_name, entity_uuid,
-                )
-        except Exception as exc:
-            # Per-item isolation, same rationale as the RELATES_TO edge pass
-            # above: a single bad MENTIONS CREATE costs only this ONE link.
-            result.blocked.append({
-                'kind': 'mention',
-                'uuid': mention_uuid,
-                'reason': str(exc),
-                'node_uuids': [entity_uuid],
+    try:
+        created = await target.query(
+            'MATCH (ep:Episodic {uuid: $episode_uuid}), (n:Entity {uuid: $entity_uuid}) '
+            'CREATE (ep)-[e:MENTIONS]->(n) '
+            'SET e.uuid = $edge_uuid, '
+            '    e.group_id = $group_id, '
+            '    e.created_at = $created_at',
+            {
                 'episode_uuid': episode_uuid,
-            })
-            # error + exc_info: see the RELATES_TO MOVE-edge pass's matching
-            # comment above -- keeps a programming-error traceback visible
-            # in the logs instead of reading as a routine per-item skip.
-            logger.error(
-                'recreate_subgraph_relationships: MENTIONS link uuid=%s '
-                'blocked -- %s: %s (entity_uuid=%s target_graph=%s); batch '
-                'continues',
-                mention_uuid, type(exc).__name__, exc, entity_uuid,
-                target_graph_name,
-                exc_info=True,
-            )
-
-    # --- MERGE fold ---
-    # Run AFTER the MOVE-edge pass above has fully completed (sequential
-    # awaits, so this is guaranteed): if a MOVE-pass edge already landed on
-    # this MERGE spec's home copy (e.g. a shared MOVE<->MERGE edge whose
-    # MOVE endpoint was processed first), _read_relates_to_edge_uuids below
-    # observes it in home_edge_uuids and classify_unique_wrong_edges
-    # correctly excludes it here -- no double-create.
-    merge_specs = [spec for spec in specs if spec.get('disposition') == 'MERGE']
-    # Batch-wide dedup set for the dropped-MENTIONS census below (task 4183).
-    # Hoisted OUT of the per-spec loop: it is only ever grown, never reset, so
-    # rebuilding it per spec would be O(specs x accumulated episodes) for an
-    # identical result. Seeded from the list (empty here -- nothing else
-    # writes it) so the two stay in lockstep if that ever stops holding.
-    seen_episodes: set = set(result.merge_mentions_dropped_uuids)
-    for spec in merge_specs:
-        uuid = spec['uuid']
-        wrong_graph = spec['source_graph']
-        home_graph = spec['target_graph']
-        wrong = graphiti.graph_access.graph(wrong_graph)
-        home = graphiti.graph_access.graph(home_graph)
-        result.relationships_seen[uuid] = await _read_incident_relationship_uuids(
-            wrong, uuid, op=op,
+                'entity_uuid': entity_uuid,
+                'edge_uuid': mention_uuid,
+                'group_id': target_graph,
+                'created_at': created_at,
+            },
+            op=_PHASE_B_OP,
         )
-
-        # Dropped-MENTIONS census (task 4183) -- the FIRST read for this
-        # spec, deliberately ahead of the edge fold so a mid-batch systemic
-        # raise still carries the already-censused specs out on
-        # exc.partial_result. Read-only: this fold recreates RELATES_TO only,
-        # so every incoming MENTIONS link on the wrong copy is destroyed IF
-        # the caller's Phase C deletes that copy (an upper bound, not a
-        # confirmed loss -- see the SubgraphEdgeResult docstring). Counting
-        # them here is what turns that risk from silent into reviewable.
-        # Reuses the MOVE pass's
-        # incoming-MENTIONS MATCH pattern with a narrowed projection.
-        # NOT wrapped in a per-item try/except: like _read_incident_edges and
-        # _read_relates_to_edge_uuids below, this is a per-spec gather read,
-        # which this module's documented convention treats as a systemic
-        # failure that RAISES (per-item isolation is reserved for a single
-        # edge/mention's embedding read or CREATE). Swallowing it would let a
-        # backend error read as a census of zero -- reintroducing exactly the
-        # invisibility this census removes.
-        mentions_census = await wrong.ro_query(
-            'MATCH (ep:Episodic)-[e:MENTIONS]->(n:Entity {uuid: $uuid}) '
-            'RETURN e.uuid, ep.uuid',
-            {'uuid': uuid},
-            op=op,
-        )
-        census_rows = mentions_census.result_set or []
-        if census_rows:
-            result.merge_mentions_dropped += len(census_rows)
-            # Dedup across the WHOLE batch (seen_episodes, hoisted above the
-            # loop), preserving first-seen order -- a bare set() for the
-            # reported list would make the report and its tests order-flaky.
-            # spec_episode_uuids is the per-spec ordered list for the warning
-            # below, with its own set for the membership test (a linear scan
-            # of the list would be O(k^2) for a heavily-mentioned entity).
-            spec_episode_uuids = []
-            spec_seen: set = set()
-            for row in census_rows:
-                # Null-tolerant: FalkorDB returns null for a missing property,
-                # and these maintenance scripts run against exactly the kind
-                # of damaged graph where an Episodic node has lost its uuid.
-                # Degrade to a visible placeholder rather than letting a
-                # read-only, purely informational census abort the whole
-                # Phase-B batch MID-MUTATION (this runs outside any per-item
-                # try/except, so a raise here would strand already-CREATEd
-                # edges and block every spec's Phase C).
-                episode_uuid = row[1] if row[1] else '<unknown>'
-                if episode_uuid not in seen_episodes:
-                    seen_episodes.add(episode_uuid)
-                    result.merge_mentions_dropped_uuids.append(episode_uuid)
-                if episode_uuid not in spec_seen:
-                    spec_seen.add(episode_uuid)
-                    spec_episode_uuids.append(episode_uuid)
-            # ONE warning per spec -- this is what preserves the
-            # entity<->episode association the flat uuid list cannot carry.
-            # str() on the join for the same reason as the placeholder above:
-            # a logging-format detail must never be able to fail the fold.
+        if created.relationships_created:
+            result.mentions_recreated += 1
+        else:
+            result.mentions_skipped += 1
             logger.warning(
-                'recreate_subgraph_relationships: MERGE fold -- %d incoming '
-                'MENTIONS link(s) onto wrong copy uuid=%s in wrong_graph=%s '
-                '(home_graph=%s) are AT RISK: Phase C\'s DETACH DELETE of '
-                'that wrong copy destroys them, since MERGE recreates '
-                'RELATES_TO only. Withhold this node\'s Phase-C deletion and '
-                'they survive; reported, not silently lost. Mentioning '
-                'episode uuid(s): %s',
-                len(census_rows), uuid, wrong_graph, home_graph,
-                ', '.join(str(u) for u in spec_episode_uuids),
+                'recreate_subgraph_relationships: MENTIONS link uuid=%s '
+                'silently skipped -- episode uuid=%s not present in '
+                'target_graph=%s (entity_uuid=%s)',
+                mention_uuid, episode_uuid, target_graph, entity_uuid,
             )
-
-        wrong_edges_by_uuid = {
-            edge.uuid: edge for edge in await _read_incident_edges(wrong, uuid, op=op)
-        }
-
-        home_edge_uuids = await _read_relates_to_edge_uuids(home, uuid, op=op)
-        unique_wrong_edge_uuids = classify_unique_wrong_edges(
-            home_edge_uuids, set(wrong_edges_by_uuid),
+    except Exception as exc:
+        # Per-item isolation: one bad link costs only itself. The error log
+        # keeps a programming error's traceback visible.
+        result.blocked.append({
+            'kind': 'mention',
+            'uuid': mention_uuid,
+            'reason': str(exc),
+            'node_uuids': [entity_uuid],
+            'episode_uuid': episode_uuid,
+        })
+        logger.error(
+            'recreate_subgraph_relationships: MENTIONS link uuid=%s '
+            'blocked -- %s: %s (entity_uuid=%s target_graph=%s); batch '
+            'continues',
+            mention_uuid, type(exc).__name__, exc, entity_uuid, target_graph,
+            exc_info=True,
         )
 
-        for edge_uuid in unique_wrong_edge_uuids:
-            edge = wrong_edges_by_uuid[edge_uuid]
 
-            try:
-                edge_embedding_reply = await _read_edge_fact_embedding(wrong, edge_uuid, op=op)
+def _tally_edge_copy(
+    result: SubgraphEdgeResult, created: Any, embedding_reply: str | None, edge: _SourceEdge,
+    *, graph: str,
+) -> None:
+    """Count one edge CREATE: recreated when it created a relationship, else silently skipped."""
+    if created.relationships_created:
+        result.edges_recreated += 1
+        if embedding_reply is None:
+            result.embedding_omitted += 1
+        return
+    result.edges_skipped += 1
+    logger.warning(
+        'recreate_subgraph_relationships: RELATES_TO edge uuid=%s silently '
+        'skipped -- other endpoint (src=%s dst=%s) not present in graph=%s',
+        edge.uuid, edge.src_uuid, edge.dst_uuid, graph,
+    )
 
-                # The home copy of this MERGE node and the edge's other
-                # endpoint must already exist in home_graph, or the edge is
-                # silently skipped -- same convention as the MOVE-edge pass
-                # above / merge_foreign_duplicate. group_id is preserved from
-                # the wrong copy verbatim -- MERGE has no rewrite_group_id
-                # analogue (mirrors merge_foreign_duplicate).
-                edge_create_result = await _create_edge_copy(
-                    home, edge, group_id=edge.group_id,
-                    embedding_reply=edge_embedding_reply, op=op,
-                    expected_width=graphiti.config.embedder.dimensions,
-                )
-                if edge_create_result.relationships_created:
-                    result.edges_recreated += 1
-                    if edge_embedding_reply is None:
-                        result.embedding_omitted += 1
-                else:
-                    result.edges_skipped += 1
-                    logger.warning(
-                        'recreate_subgraph_relationships: MERGE-fold RELATES_TO '
-                        'edge uuid=%s silently skipped -- other endpoint '
-                        '(src=%s dst=%s) not present in home_graph=%s',
-                        edge_uuid, edge.src_uuid, edge.dst_uuid, home_graph,
-                    )
-            except Exception as exc:
-                # Per-item isolation, same rationale as the MOVE-edge pass
-                # above: a single bad MERGE-fold edge costs only itself.
-                result.blocked.append({
-                    'kind': 'edge',
-                    'uuid': edge_uuid,
-                    'reason': str(exc),
-                    'node_uuids': [edge.src_uuid, edge.dst_uuid],
-                })
-                # error + exc_info: see the RELATES_TO MOVE-edge pass's
-                # matching comment above -- keeps a programming-error
-                # traceback visible in the logs instead of reading as a
-                # routine per-item skip.
-                logger.error(
-                    'recreate_subgraph_relationships: MERGE-fold RELATES_TO '
-                    'edge uuid=%s blocked -- %s: %s (src=%s dst=%s '
-                    'home_graph=%s); batch continues',
-                    edge_uuid, type(exc).__name__, exc, edge.src_uuid, edge.dst_uuid,
-                    home_graph,
-                    exc_info=True,
-                )
+
+def _block_edge(result: SubgraphEdgeResult, edge: _SourceEdge, exc: Exception, *, graph: str) -> None:
+    """Record one edge whose embedding read or CREATE raised; the batch continues.
+
+    Both endpoints are named so the caller withholds their Phase C deletion.
+    The error log keeps a programming error's traceback visible.
+    """
+    result.blocked.append({
+        'kind': 'edge',
+        'uuid': edge.uuid,
+        'reason': str(exc),
+        'node_uuids': [edge.src_uuid, edge.dst_uuid],
+    })
+    logger.error(
+        'recreate_subgraph_relationships: RELATES_TO edge uuid=%s blocked -- '
+        '%s: %s (src=%s dst=%s graph=%s); batch continues',
+        edge.uuid, type(exc).__name__, exc, edge.src_uuid, edge.dst_uuid, graph,
+        exc_info=True,
+    )
+
+
+async def _fold_merge_spec(
+    graphiti: Any, spec: dict, batch: _PhaseBBatch, result: SubgraphEdgeResult,
+) -> None:
+    """Fold a MERGE spec's wrong-copy RELATES_TO edges that home lacks onto the home copy.
+
+    The wrong copy's incoming MENTIONS are censused first: Phase C's DETACH
+    DELETE of the wrong copy would destroy them, so they are counted and
+    listed (an upper bound -- a withheld deletion keeps them) with one
+    warning per spec. Home's edge set is read fresh, so an edge an earlier
+    spec already landed there is not created twice.
+    """
+    uuid, wrong_graph, home_graph = spec['uuid'], spec['source_graph'], spec['target_graph']
+    wrong = graphiti.graph_access.graph(wrong_graph)
+    home = graphiti.graph_access.graph(home_graph)
+    result.relationships_seen[uuid] = await _read_incident_relationship_uuids(
+        wrong, uuid, op=_PHASE_B_OP,
+    )
+
+    census = await wrong.ro_query(
+        'MATCH (ep:Episodic)-[e:MENTIONS]->(n:Entity {uuid: $uuid}) '
+        'RETURN e.uuid, ep.uuid',
+        {'uuid': uuid},
+        op=_PHASE_B_OP,
+    )
+    _census_merge_mentions(result, batch, census.result_set or [], uuid, wrong_graph, home_graph)
+
+    wrong_edges_by_uuid = {
+        edge.uuid: edge for edge in await _read_incident_edges(wrong, uuid, op=_PHASE_B_OP)
+    }
+    home_edge_uuids = await _read_relates_to_edge_uuids(home, uuid, op=_PHASE_B_OP)
+    for edge_uuid in classify_unique_wrong_edges(home_edge_uuids, set(wrong_edges_by_uuid)):
+        edge = wrong_edges_by_uuid[edge_uuid]
+        try:
+            embedding_reply = await _read_edge_fact_embedding(wrong, edge_uuid, op=_PHASE_B_OP)
+            created = await _create_edge_copy(
+                home, edge, group_id=edge.group_id, embedding_reply=embedding_reply,
+                op=_PHASE_B_OP, expected_width=graphiti.config.embedder.dimensions,
+            )
+            _tally_edge_copy(result, created, embedding_reply, edge, graph=home_graph)
+        except Exception as exc:
+            _block_edge(result, edge, exc, graph=home_graph)
+
+
+def _census_merge_mentions(
+    result: SubgraphEdgeResult, batch: _PhaseBBatch, rows: Sequence[Sequence[Any]],
+    uuid: str, wrong_graph: str, home_graph: str,
+) -> None:
+    """Count a MERGE wrong copy's incoming MENTIONS links and list their episodes, deduped batch-wide.
+
+    A null episode uuid becomes ``'<unknown>'``: an informational census must
+    never abort the fold on a damaged graph.
+    """
+    if not rows:
+        return
+    result.merge_mentions_dropped += len(rows)
+    episode_uuids = [row[1] if row[1] else '<unknown>' for row in rows]
+    result.merge_mentions_dropped_uuids.extend(
+        _first_sightings(episode_uuids, batch.seen_episodes, key=str),
+    )
+    spec_episode_uuids = _first_sightings(episode_uuids, set(), key=str)
+    logger.warning(
+        'recreate_subgraph_relationships: MERGE fold -- %d incoming '
+        'MENTIONS link(s) onto wrong copy uuid=%s in wrong_graph=%s '
+        '(home_graph=%s) are AT RISK: Phase C\'s DETACH DELETE of '
+        'that wrong copy destroys them, since MERGE recreates '
+        'RELATES_TO only. Withhold this node\'s Phase-C deletion and '
+        'they survive; reported, not silently lost. Mentioning '
+        'episode uuid(s): %s',
+        len(rows), uuid, wrong_graph, home_graph,
+        ', '.join(str(u) for u in spec_episode_uuids),
+    )
 
 
 class SourceRelationshipsAppeared(RuntimeError):
