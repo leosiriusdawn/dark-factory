@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, TypeVar
 
 from shared.elision import word_boundary_head
 from shared.project_id import normalize_project_id
 
-from orchestrator.agents.live_task_status import Lookup, TaskRef, titled_label
+from orchestrator.agents.live_task_status import Lookup, TaskRef, short_commit, titled_label
 from orchestrator.agents.memory_recall import MemoryFailure
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,9 @@ DEPENDENCIES_LABEL = '**Dependencies:**'
 RELATED_TASKS_HEADING = '# Related tasks'
 SIMILAR_TASKS_LABEL = '**Most similar other tasks**'
 SIMILAR_TASKS_LIMIT = 5
+LANDED_CHANGES_LABEL = '**Tasks that recently landed changes to your files**'
+LANDED_TASKS_LIMIT = 5
+LANDED_WINDOW = timedelta(days=14)
 _ITEM_JOIN = ' · '
 
 _T = TypeVar('_T')
@@ -100,6 +104,31 @@ class _SimilarTasks:
     hits: tuple[SimilarHit, ...]
 
 
+@dataclass(frozen=True)
+class _LandedTask:
+    ref: TaskRef
+    title: str | None
+    commit: str
+    landed_at: datetime
+    matched_paths: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _LandedChanges:
+    indexed_through: datetime | None
+    """None when no landing was ever recorded, which is not "nothing landed on these files"."""
+    unindexed_merged_tasks: int
+    tasks: tuple[_LandedTask, ...]
+    omitted: int
+
+    def __post_init__(self) -> None:
+        if self.unindexed_merged_tasks < 0 or self.omitted < 0:
+            raise ValueError(
+                'unindexed_merged_tasks and omitted are not negative '
+                f'(got {self.unindexed_merged_tasks}, {self.omitted})'
+            )
+
+
 def dependency_refs(task: Mapping[str, Any]) -> tuple[str, ...]:
     """The task's dependencies as refs, in order: each a bare id or a 'project:id'."""
     return tuple(
@@ -139,8 +168,13 @@ class RelatedTaskReads:
         """The '# Related tasks' section for the dispatched task *task_id*; '' when there is no task."""
         if task_id is None:
             return ''
-        blocks = [_render_similar_tasks(await self._similar_tasks(task_id, caller))]
-        return '\n\n'.join([RELATED_TASKS_HEADING, *blocks])
+        similar_read = self._similar_tasks(task_id, caller)
+        if not landed_paths:
+            return _compose(_render_similar_tasks(await similar_read))
+        similar, landed = await asyncio.gather(
+            similar_read, self._landed_changes(task_id, landed_paths, caller),
+        )
+        return _compose(_render_similar_tasks(similar), _render_landed_changes(landed))
 
     async def _similar_tasks(self, task_id: str, caller: Caller) -> _SimilarTasks | ReadFailed:
         arguments = {
@@ -153,6 +187,27 @@ class RelatedTaskReads:
         read_at = self._clock()
         project = normalize_project_id(self._project_id)
         return _parsed('search_tasks', reply, lambda payload: _similar_tasks(payload, read_at, project))
+
+    async def _landed_changes(
+        self, task_id: str, paths: Sequence[str], caller: Caller,
+    ) -> _LandedChanges | ReadFailed:
+        arguments = {
+            'paths': list(paths),
+            'project_root': self._project_root,
+            'since': (self._clock() - LANDED_WINDOW).isoformat(),
+            'exclude_task_ids': [task_id],
+            'limit': LANDED_TASKS_LIMIT,
+            **caller.arguments(),
+        }
+        reply = await self._call_tool(
+            'find_tasks_by_landed_files', arguments, f'Task-store read of tasks that landed on {len(paths)} files',
+        )
+        project = normalize_project_id(self._project_id)
+        return _parsed('find_tasks_by_landed_files', reply, lambda payload: _landed_changes(payload, project))
+
+
+def _compose(*blocks: str) -> str:
+    return '\n\n'.join([RELATED_TASKS_HEADING, *blocks])
 
 
 def _parsed(tool_name: str, reply: str | MemoryFailure, parse: Callable[[Mapping[str, Any]], _T]) -> _T | ReadFailed:
@@ -217,6 +272,40 @@ def _similar_hit(value: object, where: str, project: str) -> SimilarHit:
         _optional_text(hit, 'title', where),
         _optional_text(hit, 'status', where),
     )
+
+
+def _landed_changes(payload: Mapping[str, Any], project: str) -> _LandedChanges:
+    indexed_through = payload.get('indexed_through')
+    return _LandedChanges(
+        indexed_through=None if indexed_through is None else _aware_time(indexed_through, 'indexed_through'),
+        unindexed_merged_tasks=_count(payload, 'unindexed_merged_tasks'),
+        tasks=tuple(_landed_task(task, f'tasks[{i}]', project) for i, task in enumerate(_list(payload, 'tasks'))),
+        omitted=_count(payload, 'omitted'),
+    )
+
+
+def _landed_task(value: object, where: str, project: str) -> _LandedTask:
+    task = _mapping(value, where)
+    commit = task.get('commit')
+    if not isinstance(commit, str) or not commit:
+        raise TypeError(f'{where}.commit is not a commit SHA: {commit!r}')
+    paths = task.get('matched_paths')
+    if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
+        raise TypeError(f'{where}.matched_paths is not a list of paths: {paths!r}')
+    return _LandedTask(
+        ref=TaskRef(project, _task_id(task.get('task_id'), f'{where}.task_id')),
+        title=_optional_text(task, 'title', where),
+        commit=commit,
+        landed_at=_aware_time(task.get('landed_at'), f'{where}.landed_at'),
+        matched_paths=tuple(paths),
+    )
+
+
+def _count(mapping: Mapping[str, Any], key: str) -> int:
+    value = mapping.get(key)
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise TypeError(f'{key} is not an integer: {value!r}')
+    return value
 
 
 def _task_id(value: object, where: str) -> str:
@@ -308,3 +397,32 @@ def _render_similar_tasks(similar: _SimilarTasks | ReadFailed) -> str:
 def _similar_item(hit: SimilarHit) -> str:
     ref, title, status = hit
     return f'- {titled_label(ref, title, ref.project_id)} ({"no such task" if status is None else status})'
+
+
+def _render_landed_changes(landed: _LandedChanges | ReadFailed) -> str:
+    if isinstance(landed, ReadFailed):
+        return f'{LANDED_CHANGES_LABEL} could not be read: {landed.reason}'
+    unindexed = _unindexed(landed.unindexed_merged_tasks)
+    if landed.indexed_through is None:
+        never = f'{LANDED_CHANGES_LABEL}: no landing has been recorded yet'
+        return f'{never}; {unindexed}' if unindexed else never
+    window = f'{LANDED_CHANGES_LABEL} (last {LANDED_WINDOW.days} days)'
+    lines = [window + ': none'] if not landed.tasks and not landed.omitted else [
+        window, *(_landed_item(task) for task in landed.tasks),
+    ]
+    if landed.omitted:
+        lines.append(f'- and {landed.omitted} more')
+    if unindexed:
+        lines.append(f'- {unindexed}, so this list may be incomplete')
+    return '\n'.join(lines)
+
+
+def _landed_item(task: _LandedTask) -> str:
+    landed = f'landed {task.landed_at.astimezone(UTC):%m-%d}, {short_commit(task.commit)}'
+    return f'- {titled_label(task.ref, task.title, task.ref.project_id)} ({landed}): {", ".join(task.matched_paths)}'
+
+
+def _unindexed(count: int) -> str:
+    if not count:
+        return ''
+    return f'{count} merged task{" is" if count == 1 else "s are"} not in the index yet'
