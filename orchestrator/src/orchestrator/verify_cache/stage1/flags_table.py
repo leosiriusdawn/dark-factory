@@ -131,10 +131,12 @@ def _flagged(ref: TestRef, observations: list[tuple[date, PassObservation]], sec
 def _hold(refs: list[TestRef], observations: list[tuple[date, PassObservation]]) -> str:
     running = max(_running(ref, observations) for ref in refs)
     passes = 'observed pass' if running == 1 else 'observed passes'
-    return (
-        f'failed only under observation in {running} {passes} running; '
-        f'filed from {NO_LONGER_OBSERVED_AFTER} running, when the observed pass stops observing it'
+    head = (
+        f'failed only under observation in {running} {passes} running'
+        if running
+        else 'did not fail only under observation in the newest observed pass'
     )
+    return f'{head}; filed from {NO_LONGER_OBSERVED_AFTER} running, when the observed pass stops observing it'
 
 
 def _running(ref: TestRef, observations: list[tuple[date, PassObservation]]) -> int:
