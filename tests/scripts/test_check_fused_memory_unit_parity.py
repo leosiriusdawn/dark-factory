@@ -1930,6 +1930,96 @@ def test_checker_and_fix_leave_a_multi_root_unit_untouched(
     assert mod.find_drift(after) == [], mod.find_drift(after)
 
 
+# ---------------------------------------------------------------------------
+# find_render_drift: the installed unit against a fresh preserving render
+# ---------------------------------------------------------------------------
+
+_RENDERED_EMBEDDER_UP_LINE = (
+    "ExecStartPre=-/usr/bin/timeout 10 /usr/bin/docker compose "
+    f"-f {_FM_REPO_ROOT}/fused-memory/docker/docker-compose.yml {_EMBEDDER_UP_ARGS}"
+)
+_REIFY_HOOK_LINE = 'Environment="FUSED_MEMORY_PREDONE_HOOK_REIFY=/x --task {id}"'
+
+
+def _render_drift(installed_text: str, *, template_text: str | None = None, repo_root: str = _FM_REPO_ROOT):
+    return _load_checker().find_render_drift(
+        installed_text,
+        TEMPLATE_PATH.read_text(encoding="utf-8") if template_text is None else template_text,
+        repo_root=repo_root,
+        uv_path=_FM_UV_PATH,
+    )
+
+
+def _without_line(text: str, line: str) -> str:
+    lines = text.splitlines(keepends=True)
+    assert f"{line}\n" in lines, f"fixture anchor {line!r} not found"
+    lines.remove(f"{line}\n")
+    return "".join(lines)
+
+
+def _with_service_line(text: str, line: str) -> str:
+    anchor = "[Service]\n"
+    assert anchor in text
+    return text.replace(anchor, f"{anchor}{line}\n", 1)
+
+
+def test_a_freshly_rendered_unit_has_no_render_drift():
+    difference = _render_drift(_render_fused_unit())
+
+    assert (difference.missing, difference.extra) == ((), ())
+
+
+def test_host_local_project_roots_are_preserved_by_the_render_not_reported():
+    difference = _render_drift(_multi_root_unit())
+
+    assert (difference.missing, difference.extra) == ((), ())
+
+
+def test_a_unit_without_the_embedder_start_line_reports_exactly_that_line_missing():
+    """The 2026-12-06 shape: required keys all present, task 6797's embedder line absent."""
+    installed = _without_line(_render_fused_unit(), _RENDERED_EMBEDDER_UP_LINE)
+
+    difference = _render_drift(installed)
+
+    assert difference.missing == (
+        systemd_unit_parity.UnitDirective("Service", "ExecStartPre", _RENDERED_EMBEDDER_UP_LINE.partition("=")[2]),
+    )
+    assert difference.extra == ()
+
+
+def test_a_host_only_environment_line_in_the_unit_file_is_extra():
+    installed = _with_service_line(_render_fused_unit(), _REIFY_HOOK_LINE)
+
+    difference = _render_drift(installed)
+
+    assert difference.missing == ()
+    assert difference.extra == (
+        systemd_unit_parity.UnitDirective("Service", "Environment", _REIFY_HOOK_LINE.partition("=")[2]),
+    )
+
+
+def test_the_render_substitutes_the_repo_root_it_is_given():
+    installed = _render_fused_unit("/elsewhere")
+
+    difference = _render_drift(installed, repo_root=_FM_REPO_ROOT)
+
+    working_directory = [
+        (directive.value, side)
+        for side, directives in (("missing", difference.missing), ("extra", difference.extra))
+        for directive in directives
+        if directive.key == "WorkingDirectory"
+    ]
+    assert working_directory == [(_FM_REPO_ROOT, "missing"), ("/elsewhere", "extra")]
+
+
+def test_a_render_the_renderer_refuses_raises_naming_the_preserved_variable():
+    template = TEMPLATE_PATH.read_text(encoding="utf-8")
+    template_without_roots = _without_line(template, f"Environment={_PRESERVED_NAME}=__REPO_ROOT__")
+
+    with pytest.raises(ValueError, match=_PRESERVED_NAME):
+        _render_drift(_multi_root_unit(), template_text=template_without_roots)
+
+
 def test_required_environment_directives_are_the_policy_projection():
     """(ii) The required Environment= lines are ENV_POLICY's fused-memory projection.
 
