@@ -33,7 +33,8 @@ drain's admission halt), checked before it claims and again once the slot is
 handed over.  A remote leg whose host is quarantined or no longer a verify
 host moves to an eligible remote, persisted on the sample.  A halted leg, a
 remote leg with no claimable host, or a local leg whose warm lane cannot be
-seeded runs nothing, holds nothing and stays owed for the next landing.  A remote that raises
+seeded or whose persistent merge-verify lane is busy runs nothing, holds
+nothing and stays owed for the next landing.  A remote that raises
 RunnerUnavailable is benched before its slot is released.  The env probes
 run once at the tick that owes a check, against a remote named without a
 lease, so they take no slot.
@@ -52,7 +53,12 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from orchestrator.drift_conclusion import DriftLeg, DriftOutcome
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.git_ops import GitOps, WarmSeedUnavailable
+from orchestrator.git_ops import (
+    GitOps,
+    MergeVerifyLeaseContended,
+    MergeVerifyLeaseHeld,
+    WarmSeedUnavailable,
+)
 from orchestrator.merge_lane.drift_state import DriftCheckState, DriftSample, DriftStateStore
 from orchestrator.merge_lane.liveness import drift_check_lane
 from orchestrator.merge_lane.types import LeaseActivity, LeaseRow
@@ -593,6 +599,8 @@ class DriftCheck:
                 return result
         except WarmSeedUnavailable as unseeded:
             raise _DriftLegHeld(f'no warm lane could be seeded: {unseeded}') from unseeded
+        except (MergeVerifyLeaseContended, MergeVerifyLeaseHeld) as busy:
+            raise _DriftLegHeld(f'the persistent merge-verify lane is busy: {busy}') from busy
 
     def _record_leg(self, sample: DriftSample, leg: DriftLeg, result: VerifyResult) -> None:
         state = self._store.load()
