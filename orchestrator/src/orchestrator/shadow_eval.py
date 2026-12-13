@@ -51,12 +51,11 @@ from orchestrator.shadow_open_policy import (
     candidate_has_credentials,
     cost_basis_of,
     decide_open,
+    enabled_shapes_opened,
     host_verdict,
     phase_edges,
     shape_admits,
-    shape_enabled,
     shape_refused,
-    shapes_triggered_by,
 )
 from orchestrator.shadow_run_contract import (
     CellEndReason,
@@ -320,13 +319,16 @@ class ShadowCoordinator:
     def notify_transition(self, task_id: str, prev: WorkflowState, new: WorkflowState) -> None:
         """The workflow's hook for every raw machine move. Returns at once; never raises.
 
-        Production's plan is read here, inside the workflow's own call, so a
-        cell that runs it gets the plan as the edge left it, before production
-        writes to it again.
+        Spawns a trigger only for a move with an edge that opens an enabled
+        shape. Production's plan is read here, inside the workflow's own call,
+        so a cell that runs it gets the plan as the edge left it, before
+        production writes to it again.
         """
         if self._closing:
             return
         edges = phase_edges(prev, new)
+        if not any(self._triggered_shapes(phase, entering) for phase, entering in edges):
+            return
         production_plan = self._production_plan_at(task_id, edges)
         self._spawn_trigger(
             f'shadow-transition-{task_id}',
@@ -353,11 +355,35 @@ class ShadowCoordinator:
             return None
 
     def notify_merge_finalized(self, payload: Mapping[str, Any]) -> None:
-        """The merge lane's hook for every settled request. Returns at once; never raises."""
-        self._spawn_trigger('shadow-merge-finalized', lambda: self.on_merge_finalized(payload))
+        """The merge lane's hook for every settled request. Returns at once; never raises.
+
+        Spawns a trigger only for a landing. It is not gated on
+        ``shadow_eval.enabled``: cells opened while shadow eval was on still
+        settle after it is switched off.
+        """
+        try:
+            finalized = MergeFinalized.from_payload(payload)
+        except Exception:
+            logger.warning('shadow coordinator: unreadable merge_finalized payload %r', payload)
+            return
+        reference = finalized.reference()
+        if reference is None:
+            return
+        self._spawn_trigger(
+            'shadow-merge-finalized', lambda: self._settle_task(finalized.task_id, reference),
+        )
 
     def notify_steward_l0(self, l0: StewardL0) -> None:
-        """Production's steward is handing *l0* to its agent: pair it. Returns at once; never raises."""
+        """Production's steward is handing *l0* to its agent: pair it. Returns at once; never raises.
+
+        Spawns a trigger only for an L0 the steward shape is configured to pair.
+        """
+        try:
+            if self._config_refuses(ShadowShape.STEWARD, other_session_mode(l0.production_mode)):
+                return
+        except Exception:
+            logger.exception('shadow coordinator: could not read the steward door for %r', l0.escalation_id)
+            return
         self._spawn_trigger(f'shadow-steward-l0-{l0.escalation_id}', lambda: self._on_steward_l0(l0))
 
     def notify_steward_concluded(
@@ -412,13 +438,9 @@ class ShadowCoordinator:
         for phase, entering in edges:
             await self.on_phase(read.task, phase, entering, production_plan=production_plan)
 
-    def _triggered_shapes(self, phase: WorkflowState, entering: bool) -> list[ShadowShape]:
-        """The enabled shapes an edge opens, in ShadowShape order; none while shadow eval is off."""
-        if not self._config.enabled:
-            return []
-        enabled = frozenset(self._config.shapes)
-        triggered = shapes_triggered_by(phase, entering)
-        return [shape for shape in ShadowShape if shape in triggered and shape_enabled(shape, enabled)]
+    def _triggered_shapes(self, phase: WorkflowState, entering: bool) -> tuple[ShadowShape, ...]:
+        """The enabled shapes an edge opens under the live config, read at each call."""
+        return enabled_shapes_opened(self._config, phase, entering)
 
     async def _read_live_task(self, task_id: str) -> TaskRead:
         """The task's record now. Never raises; a failed read is logged here.

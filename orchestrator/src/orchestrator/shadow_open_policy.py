@@ -19,7 +19,7 @@ from types import MappingProxyType
 from shared.psi import PsiSample
 from shared.task_statuses import TaskStatus
 
-from orchestrator.config import PsiAdmissionConfig
+from orchestrator.config import PsiAdmissionConfig, ShadowEvalConfig
 from orchestrator.evals.configs import CANDIDATE_ENDPOINT_PRICES, EvalConfig
 from orchestrator.evals.metrics import RoleUnderTest
 from orchestrator.event_store import ShadowSkipReason
@@ -35,6 +35,7 @@ __all__ = [
     'candidate_has_credentials',
     'cost_basis_of',
     'decide_open',
+    'enabled_shapes_opened',
     'host_verdict',
     'phase_edges',
     'sample_point',
@@ -161,6 +162,17 @@ def shape_enabled(shape: ShadowShape, enabled_shapes: frozenset[ShadowShape]) ->
     if shape is ShadowShape.ARCHITECT:
         return bool(enabled_shapes & {ShadowShape.ARCHITECT, ShadowShape.ARCHITECT_CONSEQUENCE})
     return shape in enabled_shapes
+
+
+def enabled_shapes_opened(
+    config: ShadowEvalConfig, phase: WorkflowState, entering: bool,
+) -> tuple[ShadowShape, ...]:
+    """The enabled shapes an edge opens under *config*, in ShadowShape order; none while shadow eval is off."""
+    if not config.enabled:
+        return ()
+    enabled = frozenset(config.shapes)
+    triggered = shapes_triggered_by(phase, entering)
+    return tuple(shape for shape in ShadowShape if shape in triggered and shape_enabled(shape, enabled))
 
 
 # The candidate roles each shape measures; leg 2's implementer is the
