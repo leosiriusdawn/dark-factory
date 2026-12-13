@@ -2664,6 +2664,7 @@
     "orchestrator/tests/test_plan_files_rebase_dropped.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_plan_files_touched_merge_commits.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_pool_storage_guard.py": {"patch_targets": [], "private_reads": 53},
+    "orchestrator/tests/test_priority_gates_boundary.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_protected_prefixes.py": {"patch_targets": [], "private_reads": 10},
     "orchestrator/tests/test_provenance_gate_integration.py": {"patch_targets": [], "private_reads": 15},
     "orchestrator/tests/test_prune_registrations_chokepoint.py": {"patch_targets": [], "private_reads": 2},
