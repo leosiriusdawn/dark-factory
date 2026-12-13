@@ -11,8 +11,8 @@ from pathlib import Path
 import pytest
 from shared.quality_series.rows import CharterClass
 
-from orchestrator.harness import HarnessReport, TaskReport
 from orchestrator.pause_policy import PauseClass
+from orchestrator.run_reports import HarnessReport, TaskReport
 from orchestrator.run_store import RunExitKind, RunExitReason, RunStore, TaskResultRecord
 from orchestrator.workflow import WorkflowOutcome
 
