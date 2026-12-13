@@ -88,8 +88,9 @@ def _gated_lane_config(
 ) -> OrchestratorConfig:
     """A project whose one module, ``lib``, has a test command exiting *exit_code*
     (passing by default), loaded the way the orchestrator loads it, with verify
-    admission on in a tmp slots dir. The project root is *tmp_path*, where
-    conftest's ORCH_PROJECT_ROOT pins it."""
+    admission on in a tmp slots dir and the merge-entry task-text re-check (task
+    7119) off, since its plans are unstamped. The project root is *tmp_path*,
+    where conftest's ORCH_PROJECT_ROOT pins it."""
     project_root = tmp_path
     (project_root / 'lib').mkdir()
     sleep = (
@@ -108,6 +109,7 @@ def _gated_lane_config(
         'verify_admission_nice_task': 'nice -n 10',
         'verify_admission_nice_background': 'nice -n 10',
         'verify_clock_stop_enabled': False,
+        'plan_text_merge_gate_enabled': False,
     }))
     monkeypatch.setenv('ORCH_CONFIG_PATH', str(config_path))
     return load_config(config_path)
@@ -200,7 +202,9 @@ async def test_implement_phase_verify_records_one_admission_plan_for_its_task(
 async def test_post_rebase_reverify_carries_task_id_and_event_store(tmp_path, monkeypatch):
     """Rollback arm only: the re-verify runs when ``pre_merge_reverify`` is on (task 6580)."""
     store = _RecordingEventStore()
-    workflow = _workflow_on_real_lane(_lane_config(tmp_path, pre_merge_reverify=True), store)
+    workflow = _workflow_on_real_lane(
+        _lane_config(tmp_path, pre_merge_reverify=True, plan_text_merge_gate_enabled=False), store,
+    )
     monkeypatch.setattr(workflow, '_maybe_defer_as_train_member', AsyncMock(return_value=None))
     monkeypatch.setattr(workflow, '_check_scope_invariant', AsyncMock(return_value=None))
     workflow.git_ops.get_main_sha = AsyncMock(return_value='mainsha')

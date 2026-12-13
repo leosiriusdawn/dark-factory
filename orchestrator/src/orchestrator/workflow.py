@@ -4724,6 +4724,8 @@ class TaskWorkflow:
             return _defer
 
         self._enter_phase(WorkflowState.MERGE)
+        if (requeued := await self._requeue_if_task_text_moved()) is not None:
+            return requeued
         # The in-memory pre-enqueue stamp is written here at merge entry, so it
         # covers the pre-loop git probes below, and again at each attempt. It is
         # the signal of the self-redeploy coordinator and of the merge-phase
@@ -6724,6 +6726,31 @@ class TaskWorkflow:
                 data=finding.event_data(),
             )
         return finding.drift
+
+    async def _requeue_if_task_text_moved(self) -> WorkflowOutcome | None:
+        """Requeue into PLAN's revalidation when the live task text no longer certifies the plan; None to merge (plans/task-amendment-delivery-prd.md, task 7119)."""
+        if not (self.config.plan_text_fp_gate_enabled and self.config.plan_text_merge_gate_enabled):
+            return None
+        assert self.artifacts is not None
+        live = await self.scheduler.get_task(self.task_id)
+        if live is None:
+            return await self._exit_requeued(
+                'task text unreadable at merge submission',
+                detail=f'Task {self.task_id}: the live task read returned nothing, so the plan task-text fingerprint was not re-checked',
+                api_error_status=None,
+                requeue_cause=RequeueCause.TASK_TEXT_UNREADABLE,
+            )
+        plan = self.artifacts.read_plan()
+        drift = self._check_plan_text_drift(plan, site=PlanTextDriftSite.MERGE_SUBMISSION, task=live)
+        if drift is None:
+            return None
+        live_fp = task_text_fingerprint(live.get('description'), live.get('details'))
+        return await self._exit_requeued(
+            f'plan task-text fingerprint {drift.value} at merge submission',
+            detail=f'plan _task_text_fp {plan_task_text_fp(plan)!r}, live task text {live_fp}; the next dispatch revalidates',
+            api_error_status=None,
+            requeue_cause=RequeueCause.TASK_TEXT_AMENDED,
+        )
 
     async def _stamp_architect_plan(
         self, finalized_before_invoke: object, *,

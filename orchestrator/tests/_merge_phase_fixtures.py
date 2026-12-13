@@ -71,6 +71,10 @@ def config(git_repo: Path) -> OrchestratorConfig:
 
     Sandbox is off: the consuming tests drive ``_run_merge_phase`` against a
     bare-minimum worktree and exercise gate logic, not sandboxing.
+
+    The task-text re-check at merge entry is off: the task is untracked, so
+    its live text is unreadable, which that re-check requeues on (task 7119;
+    ``orchestrator/tests/test_plan_text_recheck.py`` owns it).
     """
     return OrchestratorConfig(
         project_root=git_repo,
@@ -79,6 +83,7 @@ def config(git_repo: Path) -> OrchestratorConfig:
         max_pre_merge_retries=1,
         steward_completion_timeout=0.5,
         timeouts=TimeoutsConfig(steward=0.5),
+        plan_text_merge_gate_enabled=False,
         git=GitConfig(
             main_branch='main',
             branch_prefix='task/',

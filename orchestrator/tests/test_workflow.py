@@ -90,6 +90,9 @@ def _make_workflow(*, tmp_path: Path, task_id: str = '2656') -> TaskWorkflow:
     # (`merge_train_max_members < 2`) can raise `TypeError: MagicMock < int`.
     config.merge_train_former_enabled = False
     config.merge_train_max_members = 3
+    # A MagicMock flag reads truthy; the merge-entry task-text re-check (task
+    # 7119) has its own tests in test_plan_text_recheck.py.
+    config.plan_text_merge_gate_enabled = False
     # task ν: _submit_to_merge_queue now parses the branch into a typed
     # QueuedBranch (QueuedBranch.parse → canonical_queued_branch_name), which
     # requires a REAL str prefix — a MagicMock branch_prefix raises in

@@ -72,6 +72,9 @@ def _make(
     config.steward_completion_timeout = 300.0
     config.project_root = MOCK_WORKFLOW_PROJECT_ROOT
     config.git.branch_prefix = 'task/'  # a real str for QueuedBranch.parse
+    # A MagicMock flag reads truthy; the merge-entry task-text re-check (task
+    # 7119) has its own tests in test_plan_text_recheck.py.
+    config.plan_text_merge_gate_enabled = False
 
     if update_task_raises:
         update_task = AsyncMock(side_effect=RuntimeError('mcp down'))

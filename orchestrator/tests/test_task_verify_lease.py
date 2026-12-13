@@ -303,6 +303,8 @@ class TestMergePhaseReverifyHoldsLease:
     edit could unwrap this one without failing that test — so it gets its OWN
     held-flock call-site spy (the exact warm-lane-gc race task 3027 targets).
     Each spy raises _StopMergePhase to unwind before the downstream merge path.
+    The task-text re-check at merge entry (task 7119) is off: these plans are
+    unstamped, and test_plan_text_recheck.py owns that re-check.
     """
 
     @pytest.mark.parametrize(
@@ -325,6 +327,7 @@ class TestMergePhaseReverifyHoldsLease:
         rollback arm asks once and records one post_rebase_verify_fail."""
         workflow = _build_task_workflow(
             tmp_path, pre_merge_reverify=(case == 'rollback_red_verify'),
+            plan_text_merge_gate_enabled=False,
         )
         assert workflow.worktree is not None  # narrow Path | None for the spy
         lock_path = lane_lock_path(workflow.worktree)
@@ -376,7 +379,9 @@ class TestMergePhaseReverifyHoldsLease:
         assert waste_types == ['post_rebase_verify_fail'] * expect_verifies
 
     async def test_pre_merge_reverify_holds_task_lane_flock(self, tmp_path: Path):
-        workflow = _build_task_workflow(tmp_path, pre_merge_reverify=True)
+        workflow = _build_task_workflow(
+            tmp_path, pre_merge_reverify=True, plan_text_merge_gate_enabled=False,
+        )
         assert workflow.worktree is not None  # narrow Path | None for the spy
         lock_path = lane_lock_path(workflow.worktree)
 
