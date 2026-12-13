@@ -66,18 +66,29 @@ class ModuleObservations:
 
 
 @dataclass(frozen=True)
+class UnknownSeconds:
+    """Flagged tests whose seconds could not be read, because their module's observation file in the newest
+    pass that flagged them, not the tables pass, was unreadable; *reason* names the file. They count 0: the
+    report is red only when it could not read what the tables are measured from (A7.4)."""
+
+    tests: frozenset[TestRef]
+    reason: str
+
+
+@dataclass(frozen=True)
 class ReadPasses:
     """What the store holds: every observed pass oldest first, the newest usable one the tables read
     (None when none is usable), the newest pass's reasons when it is unusable, every test's seconds in the
-    tables pass (empty when there is none), and each test flagged as failing only under observation with
-    its seconds in the newest pass that flagged it. The tables pass's modules themselves are not kept:
-    :func:`read_store` delivers them one at a time."""
+    tables pass (empty when there is none), each test flagged as failing only under observation with its
+    seconds in the newest pass that flagged it, and the flagged tests whose seconds could not be read there.
+    The tables pass's modules themselves are not kept: :func:`read_store` delivers them one at a time."""
 
     observed: tuple[StoredPass, ...]
     tables_pass: StoredPass | None
     newest_unusable: tuple[str, ...]
     tables_seconds: Mapping[TestRef, float]
     flagged_seconds: Mapping[TestRef, float]
+    unknown_seconds: tuple[UnknownSeconds, ...]
 
 
 @dataclass(frozen=True)
@@ -107,14 +118,18 @@ def read_store(
             return NoProducer()
         tables_pass = _newest_usable(observed)
         tables_seconds = MappingProxyType({} if tables_pass is None else _stream(tables_pass, each_module))
-        flagged_seconds = _flagged_seconds(observed, tables_pass, tables_seconds)
     except (MalformedPassRecord, ObservationFileError) as exc:
         return ReadFailure((str(exc),))
     except OSError as exc:
-        return ReadFailure((f'{type(exc).__name__}: {exc}',))
+        return ReadFailure((_os_error_text(exc),))
+    flagged_seconds, unknown_seconds = _flagged_seconds(observed, tables_pass, tables_seconds)
     newest = usability(observed[-1].record)
     unusable = newest.missing if isinstance(newest, Unusable) else ()
-    return ReadPasses(observed, tables_pass, unusable, tables_seconds, flagged_seconds)
+    return ReadPasses(observed, tables_pass, unusable, tables_seconds, flagged_seconds, unknown_seconds)
+
+
+def _os_error_text(exc: OSError) -> str:
+    return f'{type(exc).__name__}: {exc}'
 
 
 def _newest_usable(observed: tuple[StoredPass, ...]) -> StoredPass | None:
@@ -123,10 +138,8 @@ def _newest_usable(observed: tuple[StoredPass, ...]) -> StoredPass | None:
 
 def _stream(stored: StoredPass, each_module: Callable[[ModuleObservations], None]) -> dict[TestRef, float]:
     """Deliver each module of *stored*'s first run to *each_module* in name order; keep only its tests' seconds."""
-    observation = stored.record.observation
-    assert observation is not None
     seconds: dict[TestRef, float] = {}
-    for module in sorted(observation.left_observations):
+    for module in sorted(_left_observations(stored)):
         seconds.update(_deliver(_first_run(stored, module), each_module))
     return seconds
 
@@ -138,26 +151,47 @@ def _deliver(module: ModuleObservations, each_module: Callable[[ModuleObservatio
 
 def _flagged_seconds(
     observed: tuple[StoredPass, ...], tables_pass: StoredPass | None, tables_seconds: Mapping[TestRef, float],
-) -> Mapping[TestRef, float]:
+) -> tuple[Mapping[TestRef, float], tuple[UnknownSeconds, ...]]:
     """Each flagged test's seconds in the newest pass that flagged it and observed it.
 
-    Passes are read newest first, only the modules of tests still without their seconds, the tables
-    pass's figures taken from *tables_seconds* rather than read again, and reading stops once every
-    flagged test has its seconds.
+    Passes are taken newest first and each test is read at most once: the tables pass's figures come from
+    *tables_seconds*, any other pass's from one read of the flagged module's first run. A module that pass
+    cannot read leaves its flagged tests' seconds unknown, with no older pass consulted for them; a test the
+    module did not observe is left for an older pass. Reading stops once no flagged test is left.
     """
-    unfound = {ref for stored in observed for ref in _flagged_in(stored)}
+    unresolved = {ref for stored in observed for ref in _flagged_in(stored)}
     found: dict[TestRef, float] = {}
+    unknown: list[UnknownSeconds] = []
     for stored in reversed(observed):
-        if not unfound:
+        if not unresolved:
             break
-        wanted = _flagged_in(stored) & unfound
-        observation = stored.record.observation
-        assert observation is not None
-        for module in sorted({ref.module for ref in wanted} & observation.left_observations):
-            seconds = tables_seconds if stored is tables_pass else _seconds(module, _first_run_files(stored, module))
-            found.update({ref: seconds[ref] for ref in wanted if ref in seconds})
-        unfound -= found.keys()
-    return MappingProxyType(found)
+        wanted = _flagged_in(stored) & unresolved
+        for module in sorted({ref.module for ref in wanted} & _left_observations(stored)):
+            tests = frozenset(ref for ref in wanted if ref.module == module)
+            figures = tables_seconds if stored is tables_pass else _read_seconds(stored, module, tests)
+            if isinstance(figures, UnknownSeconds):
+                unknown.append(figures)
+                unresolved -= figures.tests
+            else:
+                seen = {ref: figures[ref] for ref in tests if ref in figures}
+                found.update(seen)
+                unresolved -= seen.keys()
+    return MappingProxyType(found), tuple(unknown)
+
+
+def _read_seconds(stored: StoredPass, module: str, tests: frozenset[TestRef]) -> Mapping[TestRef, float] | UnknownSeconds:
+    try:
+        return _seconds(module, _first_run_files(stored, module))
+    except ObservationFileError as exc:
+        return UnknownSeconds(tests, str(exc))
+    except OSError as exc:
+        return UnknownSeconds(tests, _os_error_text(exc))
+
+
+def _left_observations(stored: StoredPass) -> frozenset[str]:
+    observation = stored.record.observation
+    assert observation is not None
+    return observation.left_observations
 
 
 def _flagged_in(stored: StoredPass) -> frozenset[TestRef]:
