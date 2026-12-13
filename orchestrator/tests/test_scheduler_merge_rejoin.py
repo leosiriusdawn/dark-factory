@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -377,6 +378,62 @@ class TestAHoldWaitingForStartIsNotOwned:
 
         assert scheduler.lock_table.held_modules(_REJOINER) == frozenset()
         assert scheduler.restored_hold(_REJOINER) is None
+
+
+_WAIT_START = datetime(2026, 12, 9, 0, 0, tzinfo=UTC)
+
+
+def _rejoiner_keys(scheduler: Scheduler) -> list[str]:
+    return derive_modules(_RESTORED_FILES, scheduler.config.lock_depth, task_id=_REJOINER)
+
+
+class TestAWaitingHoldRecordsWhenItBeganWaiting:
+    def test_a_waiting_hold_carries_its_wait_start(self, tmp_path: Path) -> None:
+        scheduler, _session, _store = _dispatch_rig(tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+
+        scheduler.restore_hold(
+            _REJOINER, _rejoiner_keys(scheduler), reason='rejoin_stamp',
+            kind=RestoredHoldKind.WAITING_FOR_START, waiting_since=_WAIT_START,
+        )
+
+        record = scheduler.restored_hold(_REJOINER)
+        assert record is not None and record.waiting_since == _WAIT_START
+
+    def test_a_waiting_hold_without_a_wait_start_takes_no_key(self, tmp_path: Path) -> None:
+        scheduler, _session, _store = _dispatch_rig(tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+
+        with pytest.raises(ValueError, match=RestoredHoldKind.WAITING_FOR_START.value):
+            scheduler.restore_hold(
+                _REJOINER, _rejoiner_keys(scheduler), reason='rejoin_stamp',
+                kind=RestoredHoldKind.WAITING_FOR_START,
+            )
+
+        assert scheduler.lock_table.held_modules(_REJOINER) == frozenset()
+        assert scheduler.restored_hold(_REJOINER) is None
+
+    def test_a_hold_that_does_not_wait_carries_no_wait_start(self, tmp_path: Path) -> None:
+        scheduler, _session, _store = _dispatch_rig(tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+
+        with pytest.raises(ValueError, match=RestoredHoldKind.RECOVERED_REQUEST.value):
+            scheduler.restore_hold(
+                _REJOINER, _rejoiner_keys(scheduler), reason='recovered_merge',
+                kind=RestoredHoldKind.RECOVERED_REQUEST, waiting_since=_WAIT_START,
+            )
+
+        assert scheduler.lock_table.held_modules(_REJOINER) == frozenset()
+
+    def test_marking_a_hold_waiting_records_its_wait_start(self, tmp_path: Path) -> None:
+        scheduler, _session, _store = _dispatch_rig(tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+        scheduler.restore_hold(
+            _REJOINER, _rejoiner_keys(scheduler), reason='recovered_merge',
+            kind=RestoredHoldKind.RECOVERED_REQUEST,
+        )
+
+        assert scheduler.mark_restored_hold_waiting(_REJOINER, since=_WAIT_START) is True
+
+        record = scheduler.restored_hold(_REJOINER)
+        assert record is not None
+        assert (record.kind, record.waiting_since) == (RestoredHoldKind.WAITING_FOR_START, _WAIT_START)
 
 
 @pytest.mark.asyncio

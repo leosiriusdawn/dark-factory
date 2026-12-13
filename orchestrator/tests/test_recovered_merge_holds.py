@@ -519,6 +519,9 @@ class TestARejoinStampOwnsTheHold:
         assert not holds.holds(_TID, request.request_id)
         assert _restored_kind(scene.scheduler) is RestoredHoldKind.WAITING_FOR_START
         assert holds.stamp_owned(_TID) == stamp
+        restored = scene.scheduler.restored_hold(_TID)
+        assert restored is not None
+        assert restored.waiting_since == datetime.fromisoformat(stamp.stamped_at)
         holds.release(_TID, request.request_id)
         assert _held(scene.scheduler)[_TID] == _keys(scene.harness, _FILES)
         assert _event_data(scene.store, 'lock_released', _TID) == []
@@ -536,6 +539,8 @@ class TestARejoinStampOwnsTheHold:
         assert acquired['reason'] == LockRestoreReason.REJOIN_STAMP == 'rejoin_stamp'
         assert holds.stamp_owned(_TID) == stamp
         assert _restored_kind(scene.scheduler) is RestoredHoldKind.WAITING_FOR_START
+        restored = scene.scheduler.restored_hold(_TID)
+        assert restored is not None and restored.waiting_since == _STAMPED_AT
 
     async def test_a_task_its_journalled_request_restored_is_skipped(self, tmp_path: Path) -> None:
         scene = _scene(tmp_path)
