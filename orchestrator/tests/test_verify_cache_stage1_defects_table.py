@@ -85,11 +85,9 @@ def _table_of(
     main_checkout: Path | None = None,
 ) -> tuple[DefectsTableRow, ...]:
     observed_pass(store, PassSpec(observations=observations))
-    read = read_store(store)
-    assert isinstance(read, ReadPasses)
     builder = DefectsTableBuilder(tree=tree, home=home, main_checkout=main_checkout or tree)
-    for module in read.modules:
-        builder.add(module)
+    read = read_store(store, builder.add)
+    assert isinstance(read, ReadPasses)
     return builder.rows(read.tables_seconds)
 
 

@@ -53,12 +53,6 @@ def store(tmp_path: Path) -> ObservationStore:
     return ObservationStore(tmp_path / 'store')
 
 
-def _read(store: ObservationStore) -> ReadPasses:
-    read = read_store(store)
-    assert isinstance(read, ReadPasses)
-    return read
-
-
 def _table(store: ObservationStore, records: Sequence[Record]) -> tuple[GapsTableRow, ...]:
     return _table_of(store, {MODULE: records})
 
@@ -69,10 +63,9 @@ def _table_of(store: ObservationStore, observations: Mapping[str, Sequence[Recor
 
 
 def _rows(store: ObservationStore) -> tuple[GapsTableRow, ...]:
-    read = _read(store)
     builder = GapsTableBuilder()
-    for module in read.modules:
-        builder.add(module)
+    read = read_store(store, builder.add)
+    assert isinstance(read, ReadPasses)
     return builder.rows(read.tables_seconds)
 
 

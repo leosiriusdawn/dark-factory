@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import gc
 import subprocess
 import sys
+import weakref
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -61,10 +63,16 @@ def store(tmp_path: Path) -> ObservationStore:
     return ObservationStore(tmp_path / 'store')
 
 
-def _read(store: ObservationStore) -> ReadPasses:
-    read = read_store(store)
+def _read(store: ObservationStore) -> tuple[ReadPasses, list[ModuleObservations]]:
+    """The store's read, and the tables pass's modules in the order read_store delivered them."""
+    delivered: list[ModuleObservations] = []
+    read = read_store(store, delivered.append)
     assert isinstance(read, ReadPasses), read
-    return read
+    return read, delivered
+
+
+def _drop(module: ModuleObservations) -> None:
+    del module
 
 
 def _one_test_pass(
@@ -87,24 +95,24 @@ def _alpha_file(run_dir: Path) -> Path:
 
 class TestNoProducer:
     def test_a_store_whose_root_does_not_exist_has_no_producer(self, store: ObservationStore) -> None:
-        assert read_store(store) == NoProducer()
+        assert read_store(store, _drop) == NoProducer()
 
     def test_a_store_holding_only_an_audit_pass_has_no_producer(self, store: ObservationStore) -> None:
         audit_pass(store)
         store.new_run_directory(STARTED)
-        assert read_store(store) == NoProducer()
+        assert read_store(store, _drop) == NoProducer()
 
 
 class TestReadFailure:
     def test_a_missing_store_is_a_read_failure_carrying_its_reason(self) -> None:
-        failure = read_store(StoreMissing('no main checkout for /lane'))
+        failure = read_store(StoreMissing('no main checkout for /lane'), _drop)
         assert isinstance(failure, ReadFailure)
         assert any('no main checkout for /lane' in reason for reason in failure.reasons)
 
     def test_a_malformed_pass_record_names_its_file(self, store: ObservationStore) -> None:
         run_dir = observed_pass(store, _one_test_pass())
         (run_dir / 'pass.json').write_text('{"format": 2}')
-        failure = read_store(store)
+        failure = read_store(store, _drop)
         assert isinstance(failure, ReadFailure)
         assert any(str(run_dir / 'pass.json') in reason for reason in failure.reasons)
 
@@ -113,7 +121,7 @@ class TestReadFailure:
         path = _alpha_file(run_dir)
         lines = path.read_text().splitlines(keepends=True)
         path.write_text(lines[0].replace('"format": 2', '"format": 1') + ''.join(lines[1:]))
-        failure = read_store(store)
+        failure = read_store(store, _drop)
         assert isinstance(failure, ReadFailure)
         assert any(str(path) in reason and 'format 1' in reason for reason in failure.reasons)
 
@@ -122,7 +130,7 @@ class TestReadFailure:
         path = _alpha_file(run_dir)
         with path.open('a') as stream:
             stream.write('not json\n')
-        failure = read_store(store)
+        failure = read_store(store, _drop)
         assert isinstance(failure, ReadFailure)
         assert any(str(path) in reason for reason in failure.reasons)
 
@@ -131,7 +139,8 @@ class TestReadFailure:
         path = _alpha_file(run_dir)
         with path.open('a') as stream:
             stream.write('{"record": "te')
-        [alpha] = [module for module in _read(store).modules if module.module == 'alpha']
+        _, delivered = _read(store)
+        [alpha] = [module for module in delivered if module.module == 'alpha']
         [observed_file] = alpha.files
         assert observed_file.torn_tail
 
@@ -140,7 +149,7 @@ class TestTablesPass:
     def test_the_newest_usable_pass_is_chosen_over_a_newer_unusable_one(self, store: ObservationStore) -> None:
         usable_dir = observed_pass(store, _one_test_pass())
         observed_pass(store, _one_test_pass(started_at=STARTED + timedelta(days=1), incomplete=frozenset({'alpha'})))
-        read = _read(store)
+        read, _ = _read(store)
         assert read.tables_pass is not None
         assert read.tables_pass.directory == usable_dir
         assert any('alpha' in reason for reason in read.newest_unusable)
@@ -149,15 +158,17 @@ class TestTablesPass:
         self, store: ObservationStore,
     ) -> None:
         observed_pass(store, _one_test_pass(incomplete=frozenset({'alpha', 'beta'})))
-        read = _read(store)
+        read, delivered = _read(store)
         assert read.tables_pass is None
-        assert read.modules == ()
+        assert delivered == []
+        assert not hasattr(read, 'modules')
         assert read.tables_seconds == {}
         assert any('did not complete' in reason for reason in read.newest_unusable)
 
     def test_a_usable_newest_pass_names_no_unusable_reasons(self, store: ObservationStore) -> None:
         observed_pass(store, _one_test_pass())
-        assert _read(store).newest_unusable == ()
+        read, _ = _read(store)
+        assert read.newest_unusable == ()
 
     def test_the_tables_seconds_hold_each_test_s_seconds_in_every_module_of_the_tables_pass(
         self, store: ObservationStore,
@@ -171,7 +182,8 @@ class TestTablesPass:
         observed_pass(store, _one_test_pass(
             started_at=STARTED + timedelta(days=1), observations=newer, incomplete=frozenset({'alpha'}),
         ))
-        assert _read(store).tables_seconds == {
+        read, _ = _read(store)
+        assert read.tables_seconds == {
             TestRef('alpha', 'tests/test_a.py::test_one'): 2.5, TestRef('beta', 'tests/test_b.py::test_b'): 4.0,
         }
 
@@ -182,8 +194,53 @@ class TestTablesPass:
         )
         run_dir = observed_pass(store, spec)
         write_observations(run_dir, 'gamma', (observed_test('tests/test_g.py::test_g'),))
-        read = _read(store)
-        assert sorted(module.module for module in read.modules) == ['alpha', 'beta']
+        _, delivered = _read(store)
+        assert sorted(module.module for module in delivered) == ['alpha', 'beta']
+
+
+class TestStreaming:
+    def test_each_module_of_the_tables_pass_is_delivered_once_in_name_order(self, store: ObservationStore) -> None:
+        observations = {
+            name: (observed_test(f'tests/test_{name}.py::test_{name}'),) for name in ('gamma', 'alpha', 'beta')
+        }
+        observed_pass(store, _one_test_pass(observations=observations))
+        _, delivered = _read(store)
+        assert [module.module for module in delivered] == ['alpha', 'beta', 'gamma']
+
+    def test_a_delivered_module_is_released_before_the_next_is_delivered(self, store: ObservationStore) -> None:
+        observed_pass(store, _one_test_pass(observations={
+            'alpha': (observed_test('tests/test_a.py::test_one'),),
+            'beta': (observed_test('tests/test_b.py::test_b'),),
+        }))
+        earlier: list[weakref.ref[object]] = []
+        calls: list[str] = []
+
+        def each_module(module: ModuleObservations) -> None:
+            gc.collect()
+            assert [ref() for ref in earlier] == [None] * len(earlier)
+            earlier.append(weakref.ref(module))
+            earlier.extend(weakref.ref(observed) for observed in module.files)
+            calls.append(module.module)
+
+        assert isinstance(read_store(store, each_module), ReadPasses)
+        assert calls == ['alpha', 'beta']
+
+    def test_a_flagged_test_of_the_tables_pass_takes_its_seconds_without_a_second_read(
+        self, store: ObservationStore,
+    ) -> None:
+        ref = TestRef('alpha', 'tests/test_a.py::test_one')
+        observations = {'alpha': (observed_test(ref.test, seconds=3.0),), 'beta': ()}
+        run_dir = observed_pass(store, _one_test_pass(
+            observations=observations, flags=Flags(failed_only_observed=frozenset({ref})),
+        ))
+
+        def each_module(module: ModuleObservations) -> None:
+            if module.module == 'alpha':
+                _alpha_file(run_dir).write_text('not json\n')
+
+        read = read_store(store, each_module)
+        assert isinstance(read, ReadPasses), read
+        assert read.flagged_seconds == {ref: 3.0}
 
 
 class TestObservedPasses:
@@ -193,13 +250,13 @@ class TestObservedPasses:
         later = observed_pass(store, _one_test_pass(started_at=STARTED + timedelta(days=1)))
         earlier = observed_pass(store, _one_test_pass())
         audit_pass(store, STARTED + timedelta(hours=1))
-        read = _read(store)
+        read, _ = _read(store)
         assert [stored.directory for stored in read.observed] == [earlier, later]
 
 
 def _module(store: ObservationStore, records: tuple, module: str = 'alpha') -> ModuleObservations:
     observed_pass(store, PassSpec(observations={module: records}))
-    [found] = _read(store).modules
+    _, [found] = _read(store)
     return found
 
 
@@ -267,7 +324,7 @@ class TestCharging:
             run_dir, 'alpha', (observed_test('tests/test_a.py::test_one', functions=(HELPER,)),),
             worker_header=header('gw1'),
         )
-        [module] = _read(store).modules
+        _, [module] = _read(store)
         [loaded] = [item for item in module.works if item.owner == owner]
         assert loaded.tests == frozenset({TestRef('alpha', 'tests/test_a.py::test_one')})
 
@@ -299,7 +356,8 @@ class TestFlaggedSeconds:
             observations = {'alpha': (observed_test('tests/test_a.py::test_one', seconds=spent),)}
             observed_pass(store, _one_test_pass(started_at=STARTED + timedelta(hours=hour), observations=observations, flags=flagged))
         observed_pass(store, _one_test_pass(started_at=STARTED + timedelta(hours=2)))
-        assert _read(store).flagged_seconds == {TestRef('alpha', 'tests/test_a.py::test_one'): 4.0}
+        read, _ = _read(store)
+        assert read.flagged_seconds == {TestRef('alpha', 'tests/test_a.py::test_one'): 4.0}
 
     def test_an_older_pass_is_not_read_once_every_flagged_test_has_its_seconds(self, store: ObservationStore) -> None:
         flagged = Flags(failed_only_observed=frozenset({TestRef('alpha', 'tests/test_a.py::test_one')}))
@@ -307,9 +365,23 @@ class TestFlaggedSeconds:
         observed_pass(store, _one_test_pass(started_at=STARTED + timedelta(hours=1), flags=flagged))
         older_file = _alpha_file(older)
         older_file.write_text('not json\n')
-        assert _read(store).flagged_seconds == {TestRef('alpha', 'tests/test_a.py::test_one'): 1.0}
+        read, _ = _read(store)
+        assert read.flagged_seconds == {TestRef('alpha', 'tests/test_a.py::test_one'): 1.0}
+
+
+    def test_a_test_the_tables_pass_observed_but_did_not_flag_takes_its_seconds_from_the_pass_that_flagged_it(
+        self, store: ObservationStore,
+    ) -> None:
+        ref = TestRef('alpha', 'tests/test_a.py::test_one')
+        older = {'alpha': (observed_test(ref.test, seconds=4.0),), 'beta': ()}
+        observed_pass(store, _one_test_pass(observations=older, flags=Flags(failed_only_observed=frozenset({ref}))))
+        newer = {'alpha': (observed_test(ref.test, seconds=9.0),), 'beta': ()}
+        observed_pass(store, _one_test_pass(started_at=STARTED + timedelta(hours=1), observations=newer))
+        read, _ = _read(store)
+        assert read.flagged_seconds == {ref: 4.0}
 
 
 def test_flags_are_not_needed_to_read_a_pass(store: ObservationStore) -> None:
     observed_pass(store, _one_test_pass(flags=Flags(failed_only_observed=frozenset({TestRef('alpha', 'x')}))))
-    assert _read(store).tables_pass is not None
+    read, _ = _read(store)
+    assert read.tables_pass is not None

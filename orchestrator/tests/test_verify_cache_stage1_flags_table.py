@@ -17,7 +17,12 @@ from orchestrator.verify_cache.stage1.flags_table import (
     flags_table,
     unobserved_too_list,
 )
-from orchestrator.verify_cache.stage1.passes import NoProducer, ReadPasses, read_store
+from orchestrator.verify_cache.stage1.passes import (
+    ModuleObservations,
+    NoProducer,
+    ReadPasses,
+    read_store,
+)
 
 MODULE = 'orchestrator'
 P1 = 'tests/test_a.py::TestX::test_y[p1]'
@@ -57,9 +62,13 @@ def _pass(
 
 
 def _read(store: ObservationStore) -> ReadPasses:
-    read = read_store(store)
+    read = read_store(store, _drop)
     assert isinstance(read, ReadPasses)
     return read
+
+
+def _drop(module: ModuleObservations) -> None:
+    del module
 
 
 def _only_row(store: ObservationStore, tree: Path) -> FlagsTableRow:
@@ -229,4 +238,4 @@ class TestUnobservedTooList:
         assert unobserved_too_list(_read(store)) == ()
 
     def test_an_empty_store_is_no_producer_not_an_empty_list(self, store: ObservationStore) -> None:
-        assert read_store(store) == NoProducer()
+        assert read_store(store, _drop) == NoProducer()
