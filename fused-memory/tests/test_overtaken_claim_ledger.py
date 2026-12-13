@@ -206,9 +206,8 @@ class TestDurability:
 class TestSweepLock:
     def test_a_held_lock_refuses_a_second_holder_by_path_and_pid(self, tmp_path):
         with SweepLock(tmp_path) as held:
-            with pytest.raises(SweepLockHeld) as caught:
-                with SweepLock(tmp_path):
-                    pass
+            with pytest.raises(SweepLockHeld) as caught, SweepLock(tmp_path):
+                pass
             message = str(caught.value)
             assert str(held.lock_path) in message
             assert str(os.getpid()) in message
