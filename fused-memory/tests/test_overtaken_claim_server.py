@@ -205,7 +205,8 @@ class TestAddAmendment:
 
         assert not reply.landed
         assert reply.memory_id is None
-        assert reply.error_type
+        assert reply.error_type == 'ValidationError'
+        assert 'not_a_registered_project' in (reply.error or '')
 
 
 class TestAmendmentRequest:
