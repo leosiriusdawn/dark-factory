@@ -67,7 +67,7 @@ from orchestrator.verify_cache.stage1_report_limits import FILING_CAP
 from orchestrator.verify_cache.tree_objects import TreeReadError
 
 EXIT_COULD_NOT_READ = 1
-REPORT_RECORD_FORMAT = 1
+REPORT_RECORD_FORMAT = 2
 _DETAILS_SHOWN = 3
 
 
@@ -386,10 +386,12 @@ def _filed_lines(filed: Filed) -> Iterator[str]:
 
 @dataclass(frozen=True)
 class SectionRecord:
+    """A section's state, rows and distinct tests, and their seconds; None seconds were not measured."""
+
     state: SectionState
     rows: int
     tests: int
-    seconds: float
+    seconds: float | None
 
     def to_json(self) -> dict[str, object]:
         return {'state': self.state.value, 'rows': self.rows, 'tests': self.tests, 'seconds': self.seconds}
@@ -496,18 +498,27 @@ def _sections(report: Report) -> dict[str, SectionRecord]:
     read, tables = report.read, report.tables
     if isinstance(read, ReadFailure):
         failed = SectionRecord(SectionState.COULD_NOT_READ, 0, 0, 0.0)
-        return dict.fromkeys(('table_1', 'table_2', 'table_3', 'failed_unobserved_too', 'table_4'), failed)
+        return {
+            'table_1': failed,
+            'table_2': failed,
+            'table_3': failed,
+            'failed_unobserved_too': _unobserved_too(SectionState.COULD_NOT_READ, 0),
+            'table_4': failed,
+        }
     flagged = [test for row in tables.flags for test in row.tests]
     seconds = read.tables_seconds if isinstance(read, ReadPasses) else {}
     return {
         'table_1': _counts(_tables_state(read), tables.defects, seconds),
         'table_2': _counts(_tables_state(read), tables.gaps, seconds),
         'table_3': SectionRecord(_flags_state(read), len(tables.flags), len(flagged), sum(test.seconds for test in flagged)),
-        'failed_unobserved_too': SectionRecord(
-            _flags_state(read), len(tables.unobserved_too), len(tables.unobserved_too), 0.0,
-        ),
+        'failed_unobserved_too': _unobserved_too(_flags_state(read), len(tables.unobserved_too)),
         'table_4': SectionRecord(_TABLE_4_STATE, 0, 0, 0.0),
     }
+
+
+def _unobserved_too(state: SectionState, count: int) -> SectionRecord:
+    """The failed-unobserved-too list's record: one row per test, and seconds the report never measures."""
+    return SectionRecord(state, count, count, None)
 
 
 def _counts(
