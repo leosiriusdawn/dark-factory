@@ -218,29 +218,21 @@ type_check_command: "uv run --directory shared pyright --threads 8 src/ tests/"
 #     (b) A SEPARATE 646.13s GREEN run (mem0 956618f8, ticket
 #         tkt_0RT9WWEY36BA5BAEV5F2KRFXJV) recorded against this same
 #         escalation used a DIFFERENT, non-verbatim command — `-p no:xdist -o
-#         addopts=`, which blanks shared/pyproject.toml's own `-m 'not
-#         integration'` filter — so it is this module's own FALLBACK-PATH
-#         figure, the same shape tests/scripts/orchestrator.yaml already
-#         keeps separate from its sizing table, not a larger VERBATIM figure
-#         this block failed to use. KEPT OUT OF THE W TABLE FOR THAT REASON,
-#         but it is NOT unrelated to this budget: verify.py's ENV_TRANSIENT
-#         recovery path re-runs a timed-out test leg via `_serial_pytest_str`/
-#         `_run_or_skip_timed` under this SAME resolved
-#         verify_command_timeout_secs, and that rewrite also blanks the `-m
-#         'not integration'` filter — so the recovery leg is strictly LARGER
-#         than the verbatim command and genuinely shares this budget. Against
-#         800s, this one observed run left only 800/646.13 = ~1.24x
-#         headroom, on a host this block documents producing a ~2.1x
-#         run-to-run spread on the verbatim command alone (141.81s-296.88s
-#         across ten runs) — so the recovery leg could plausibly manufacture
-#         a false infra_timeout even though the verbatim leg had 2.69x
-#         (800/296.88). The raises of tasks 8402 and 11824 grow that
-#         headroom (the budget below over 646.13) as a side effect, not as
-#         a fix.
-#         Filed as a follow-up (tkt_0RTA9VTCQ7W92QZBK2QB94XJJN)
-#         rather than fixed here: treating 646.13s as a second sizing input,
-#         or giving the recovery path its own bound, is a design change
-#         beyond this task's re-measurement scope.
+#         addopts=`, which blanked shared/pyproject.toml's own marker filter —
+#         so it is KEPT OUT OF THE W TABLE. It once stood for verify.py's
+#         ENV_TRANSIENT recovery leg, which re-runs a timed-out test leg via
+#         `_serial_pytest_str` under this SAME verify_command_timeout_secs and
+#         then also blanked that filter. That premise is RETIRED (task 5280):
+#         since task 5079, verify_cmd.py::serial_pytest re-supplies the
+#         governing addopts minus the xdist tokens, so the recovery leg renders
+#         `cd shared && uv run pytest ... -p no:xdist -o 'addopts=-m ...not
+#         integration and not large and not host...' tests/`, the same test set
+#         as the verbatim command, run serially. A merge-role leg is serial too:
+#         verify.run_verification appends the `-n` cap only for slot-gated
+#         roles, and shared's addopts carry no `-n`. So W, a merge-role run, is
+#         already a serial run of the recovery leg's test set and covers it.
+#         The follow-up filed for this (tkt_0RTA9VTCQ7W92QZBK2QB94XJJN, task
+#         5136) is discharged by tasks 5079 and 5280; no budget change.
 #
 #   IT FIRED AGAIN (task 11824): the archive W of (1), 1060.15s, moved
 #   MEASURED_MODULE_SUITE_WORST_SECS['shared'] and the key below in one change.
