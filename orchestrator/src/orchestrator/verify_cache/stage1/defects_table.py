@@ -128,16 +128,18 @@ class DefectsTableRow:
 @dataclass(frozen=True)
 class _Paths:
     """Where the report's tree, its main checkout and the user's home are, to write a child read's site and
-    to tell a path the home switch removes. The tree and the main checkout may sit under home, so they win."""
+    to tell a path the home switch removes. The tree and the main checkout may sit under home, so they win.
+    A child's program is anchored by whether it is tracked, not by where it lies (contract §13)."""
 
     tree: PurePosixPath
     main_checkout: PurePosixPath
     home: PurePosixPath
 
-    def program(self, program: str | None, child: ChildObservation) -> str:
+    def program(self, program: str | None, child: ChildObservation, tracked: frozenset[PurePosixPath]) -> str:
+        """*program* repo-relative when it is a tracked file of the tree, its file name otherwise."""
         text = program or (child.command[0] if child.command else _UNKNOWN_PROGRAM)
         path = PurePosixPath(text)
-        if path.is_relative_to(self.tree) and path != self.tree:
+        if path in tracked and path.is_relative_to(self.tree):
             return str(path.relative_to(self.tree))
         return path.name or _UNKNOWN_PROGRAM
 
@@ -193,16 +195,26 @@ def _sited_defects(work: ChargedWork, paths: _Paths) -> Iterator[tuple[TableSite
             assert observed.row is not None
             yield _anchor(observed.site), DefectAccess(observed.access, observed.row)
     for child in work.children:
+        tracked = _tracked_files(child)
         for child_access in child.accesses:
             if not _is_defect(child_access.row):
                 continue
             assert child_access.row is not None
             access = child_access.access
             if isinstance(access, PathAccess):
-                site = _child_read_site(paths.program(child_access.program, child), paths.read_path(access.path))
+                site = _child_read_site(paths.program(child_access.program, child, tracked), paths.read_path(access.path))
                 yield site, DefectAccess(access, child_access.row)
             elif child.site is not None:
                 yield _anchor(child.site), DefectAccess(access, child_access.row)
+
+
+def _tracked_files(child: ChildObservation) -> frozenset[PurePosixPath]:
+    """The paths *child* accessed that the observed pass classified as tracked files, its execs among them."""
+    return frozenset(
+        item.access.path
+        for item in child.accesses
+        if isinstance(item.access, PathAccess) and item.row is Row.TRACKED_FILE
+    )
 
 
 def _child_read_site(program: str, path: str) -> ChildReadSite | UnanchorableChildRead:
