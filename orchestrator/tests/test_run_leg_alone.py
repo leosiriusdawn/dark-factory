@@ -8,12 +8,13 @@ from pathlib import Path
 
 import pytest
 from _culprit_scan_repo import make_config
+from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
 
 from orchestrator.config import ModuleConfig
 from orchestrator.verify import LegAloneRun, LegVerdict, run_leg_alone
 from orchestrator.verify_evidence import Leg
 
-pytestmark = [pytest.mark.medium, pytest.mark.timeout(120)]
+pytestmark = [pytest.mark.medium, pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)]
 
 _BAD_LINT = 'test ! -e pkg/bad_lint.txt'
 _BAD_TYPE = 'test ! -e pkg/bad_type.txt'
