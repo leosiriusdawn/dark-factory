@@ -124,8 +124,7 @@ class TestReadFailure:
     def test_an_observation_file_of_another_format_names_its_file(self, store: ObservationStore) -> None:
         run_dir = observed_pass(store, _one_test_pass())
         path = _alpha_file(run_dir)
-        lines = path.read_text().splitlines(keepends=True)
-        path.write_text(lines[0].replace('"format": 2', '"format": 1') + ''.join(lines[1:]))
+        _as_format_1(path)
         failure = read_store(store, _drop)
         assert isinstance(failure, ReadFailure)
         assert any(str(path) in reason and 'format 1' in reason for reason in failure.reasons)
@@ -166,7 +165,6 @@ class TestTablesPass:
         read, delivered = _read(store)
         assert read.tables_pass is None
         assert delivered == []
-        assert not hasattr(read, 'modules')
         assert read.tables_seconds == {}
         assert any('did not complete' in reason for reason in read.newest_unusable)
 
@@ -212,23 +210,40 @@ class TestStreaming:
         _, delivered = _read(store)
         assert [module.module for module in delivered] == ['alpha', 'beta', 'gamma']
 
-    def test_a_delivered_module_is_released_before_the_next_is_delivered(self, store: ObservationStore) -> None:
+    def test_a_delivered_module_is_released_before_the_next_is_read(
+        self, store: ObservationStore, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         observed_pass(store, _one_test_pass(observations={
             'alpha': (observed_test('tests/test_a.py::test_one'),),
             'beta': (observed_test('tests/test_b.py::test_b'),),
         }))
         earlier: list[weakref.ref[object]] = []
-        calls: list[str] = []
+        released_when_read: list[bool] = []
+        build = ModuleObservations.of
+
+        def watched_of(module: str, files: tuple) -> ModuleObservations:
+            gc.collect()
+            released_when_read.append(all(ref() is None for ref in earlier))
+            return build(module, files)
 
         def each_module(module: ModuleObservations) -> None:
-            gc.collect()
-            assert [ref() for ref in earlier] == [None] * len(earlier)
             earlier.append(weakref.ref(module))
             earlier.extend(weakref.ref(observed) for observed in module.files)
-            calls.append(module.module)
 
+        monkeypatch.setattr(ModuleObservations, 'of', staticmethod(watched_of))
         assert isinstance(read_store(store, each_module), ReadPasses)
-        assert calls == ['alpha', 'beta']
+        assert released_when_read == [True, True]
+
+    def test_an_error_the_consumer_raises_propagates_as_itself_not_as_a_read_failure(
+        self, store: ObservationStore,
+    ) -> None:
+        observed_pass(store, _one_test_pass())
+
+        def each_module(module: ModuleObservations) -> None:
+            raise PermissionError(f'the consumer of {module.module} failed')
+
+        with pytest.raises(PermissionError, match='the consumer of alpha failed'):
+            read_store(store, each_module)
 
     def test_a_flagged_test_of_the_tables_pass_takes_its_seconds_without_a_second_read(
         self, store: ObservationStore,
@@ -424,11 +439,15 @@ class TestFlaggedSeconds:
     ) -> None:
         ref = TestRef('alpha', 'tests/test_a.py::test_one')
         flagged = Flags(failed_only_observed=frozenset({ref}))
-        for hour, spent in ((0, 1.0), (1, 4.0)):
+
+        def flagging_pass(hour: int, spent: float) -> Path:
             observations = {'alpha': (observed_test(ref.test, seconds=spent),), 'beta': ()}
-            middle = observed_pass(store, _one_test_pass(
+            return observed_pass(store, _one_test_pass(
                 started_at=STARTED + timedelta(hours=hour), observations=observations, flags=flagged,
             ))
+
+        flagging_pass(0, 1.0)
+        middle = flagging_pass(1, 4.0)
         _alpha_file(middle).write_text('not json\n')
         observed_pass(store, _one_test_pass(started_at=STARTED + timedelta(hours=2)))
         read, _ = _read(store)

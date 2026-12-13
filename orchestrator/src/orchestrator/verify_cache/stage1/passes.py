@@ -68,8 +68,9 @@ class ModuleObservations:
 @dataclass(frozen=True)
 class UnknownSeconds:
     """Flagged tests whose seconds could not be read, because their module's observation file in the newest
-    pass that flagged them, not the tables pass, was unreadable; *reason* names the file. They count 0: the
-    report is red only when it could not read what the tables are measured from (A7.4)."""
+    pass that flagged them, not the tables pass, was unreadable; *reason* names the file. They count 0: A7.4
+    makes the report red only when it could not read, and a flagged test's seconds are only a size figure, so
+    the rule applied here is that an unreadable file outside the tables pass does not end the run."""
 
     tests: frozenset[TestRef]
     reason: str
@@ -109,19 +110,25 @@ StoreRead = ReadPasses | NoProducer | ReadFailure
 def read_store(
     store: ObservationStore | StoreMissing, each_module: Callable[[ModuleObservations], None],
 ) -> StoreRead:
-    """Read *store*, calling *each_module* once per module of the tables pass, in name order, as it is read."""
+    """Read *store*, calling *each_module* once per module of the tables pass, in name order, as it is read.
+
+    Only the store's own reads become a :class:`ReadFailure`; whatever *each_module* raises propagates as itself.
+    """
     if isinstance(store, StoreMissing):
         return ReadFailure((f'no observation store: {store.reason}',))
     try:
         observed = tuple(stored for stored in store.passes() if stored.record.observation is not None)
-        if not observed:
-            return NoProducer()
-        tables_pass = _newest_usable(observed)
-        tables_seconds = MappingProxyType({} if tables_pass is None else _stream(tables_pass, each_module))
-    except (MalformedPassRecord, ObservationFileError) as exc:
+    except MalformedPassRecord as exc:
         return ReadFailure((str(exc),))
     except OSError as exc:
         return ReadFailure((_os_error_text(exc),))
+    if not observed:
+        return NoProducer()
+    tables_pass = _newest_usable(observed)
+    streamed = {} if tables_pass is None else _stream(tables_pass, each_module)
+    if isinstance(streamed, ReadFailure):
+        return streamed
+    tables_seconds = MappingProxyType(streamed)
     flagged_seconds, unknown_seconds = _flagged_seconds(observed, tables_pass, tables_seconds)
     newest = usability(observed[-1].record)
     unusable = newest.missing if isinstance(newest, Unusable) else ()
@@ -136,17 +143,30 @@ def _newest_usable(observed: tuple[StoredPass, ...]) -> StoredPass | None:
     return next((stored for stored in reversed(observed) if not isinstance(usability(stored.record), Unusable)), None)
 
 
-def _stream(stored: StoredPass, each_module: Callable[[ModuleObservations], None]) -> dict[TestRef, float]:
-    """Deliver each module of *stored*'s first run to *each_module* in name order; keep only its tests' seconds."""
+def _stream(stored: StoredPass, each_module: Callable[[ModuleObservations], None]) -> dict[TestRef, float] | ReadFailure:
+    """Deliver each module of *stored*'s first run to *each_module* in name order; keep only its tests' seconds.
+
+    Each module is read and delivered inside :func:`_deliver`, so no local here holds it while the next one is
+    read: at most one module is resident at a time.
+    """
     seconds: dict[TestRef, float] = {}
     for module in sorted(_left_observations(stored)):
-        seconds.update(_deliver(_first_run(stored, module), each_module))
+        delivered = _deliver(stored, module, each_module)
+        if isinstance(delivered, ReadFailure):
+            return delivered
+        seconds.update(delivered)
     return seconds
 
 
-def _deliver(module: ModuleObservations, each_module: Callable[[ModuleObservations], None]) -> Mapping[TestRef, float]:
-    each_module(module)
-    return module.seconds
+def _deliver(
+    stored: StoredPass, module: str, each_module: Callable[[ModuleObservations], None],
+) -> Mapping[TestRef, float] | ReadFailure:
+    files = _read_first_run(stored, module)
+    if isinstance(files, str):
+        return ReadFailure((files,))
+    observations = ModuleObservations.of(module, files)
+    each_module(observations)
+    return observations.seconds
 
 
 def _flagged_seconds(
@@ -180,12 +200,18 @@ def _flagged_seconds(
 
 
 def _read_seconds(stored: StoredPass, module: str, tests: frozenset[TestRef]) -> Mapping[TestRef, float] | UnknownSeconds:
+    files = _read_first_run(stored, module)
+    return UnknownSeconds(tests, files) if isinstance(files, str) else _seconds(module, files)
+
+
+def _read_first_run(stored: StoredPass, module: str) -> tuple[ObservationFile, ...] | str:
+    """*module*'s first-run observation files in *stored*, or the reason, naming the file, that they could not be read."""
     try:
-        return _seconds(module, _first_run_files(stored, module))
+        return read_observation_dir(observation_dir(stored.directory, PassRun.FIRST, module))
     except ObservationFileError as exc:
-        return UnknownSeconds(tests, str(exc))
+        return str(exc)
     except OSError as exc:
-        return UnknownSeconds(tests, _os_error_text(exc))
+        return _os_error_text(exc)
 
 
 def _left_observations(stored: StoredPass) -> frozenset[str]:
@@ -198,14 +224,6 @@ def _flagged_in(stored: StoredPass) -> frozenset[TestRef]:
     observation = stored.record.observation
     assert observation is not None
     return observation.failed_only_observed
-
-
-def _first_run(stored: StoredPass, module: str) -> ModuleObservations:
-    return ModuleObservations.of(module, _first_run_files(stored, module))
-
-
-def _first_run_files(stored: StoredPass, module: str) -> tuple[ObservationFile, ...]:
-    return read_observation_dir(observation_dir(stored.directory, PassRun.FIRST, module))
 
 
 def _works(module: str, files: tuple[ObservationFile, ...]) -> tuple[ChargedWork, ...]:

@@ -412,9 +412,9 @@ class ReportRunRecord:
 
 def _read_json(read: StoreRead) -> dict[str, object]:
     if isinstance(read, ReadFailure):
-        return {'passes': [], 'tables_pass': None, 'failure': list(read.reasons)}
+        return {'passes': [], 'tables_pass': None, 'failure': list(read.reasons), 'unknown_seconds': []}
     if isinstance(read, NoProducer):
-        return {'passes': [], 'tables_pass': None, 'failure': None}
+        return {'passes': [], 'tables_pass': None, 'failure': None, 'unknown_seconds': []}
     passes = [
         {
             'directory': str(stored.directory),
@@ -425,7 +425,11 @@ def _read_json(read: StoreRead) -> dict[str, object]:
         for stored in read.observed
     ]
     tables_pass = None if read.tables_pass is None else str(read.tables_pass.directory)
-    return {'passes': passes, 'tables_pass': tables_pass, 'failure': None}
+    unknown = [
+        {'tests': [f'{ref.module}: {ref.test}' for ref in sorted(item.tests)], 'reason': item.reason}
+        for item in read.unknown_seconds
+    ]
+    return {'passes': passes, 'tables_pass': tables_pass, 'failure': None, 'unknown_seconds': unknown}
 
 
 def _sections(report: Report) -> dict[str, SectionRecord]:
