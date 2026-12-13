@@ -42,6 +42,39 @@ class TestApplyFullDurabilityPragmasSync:
         assert checkpoint_row is not None and checkpoint_row[0] == 100
         assert size_row is not None and size_row[0] == 67108864
 
+    def test_applies_the_scratch_triad_when_scratch_is_selected(self, tmp_path: Path) -> None:
+        """Under SCRATCH only synchronous changes (0 == OFF), and the selection ends with its block."""
+        from shared.sqlite_durability import Durability, use_durability
+        from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
+
+        db_path = tmp_path / 'test.db'
+        with use_durability(Durability.SCRATCH):
+            conn = sqlite3.connect(str(db_path))
+            try:
+                apply_full_durability_pragmas_sync(conn, busy_timeout_ms=12345)
+
+                journal_row = conn.execute('PRAGMA journal_mode').fetchone()
+                timeout_row = conn.execute('PRAGMA busy_timeout').fetchone()
+                sync_row = conn.execute('PRAGMA synchronous').fetchone()
+                checkpoint_row = conn.execute('PRAGMA wal_autocheckpoint').fetchone()
+                size_row = conn.execute('PRAGMA journal_size_limit').fetchone()
+            finally:
+                conn.close()
+
+        assert journal_row is not None and journal_row[0] == 'wal'
+        assert timeout_row is not None and timeout_row[0] == 12345
+        assert sync_row is not None and sync_row[0] == 0  # 0 == OFF
+        assert checkpoint_row is not None and checkpoint_row[0] == 100
+        assert size_row is not None and size_row[0] == 67108864
+
+        conn = sqlite3.connect(str(db_path))
+        try:
+            apply_full_durability_pragmas_sync(conn, busy_timeout_ms=12345)
+            after_row = conn.execute('PRAGMA synchronous').fetchone()
+        finally:
+            conn.close()
+        assert after_row is not None and after_row[0] == 2  # 2 == FULL
+
     def test_raises_runtime_error_on_non_wal_journal_mode(self) -> None:
         """Raises RuntimeError when PRAGMA journal_mode returns non-WAL result
         (e.g. 'delete' on a filesystem that doesn't support WAL)."""

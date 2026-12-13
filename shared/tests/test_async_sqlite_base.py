@@ -28,6 +28,7 @@ from shared.async_sqlite_base import (
     apply_wal_pragmas,
     connect_daemon,
 )
+from shared.sqlite_durability import Durability, use_durability
 
 pytestmark = pytest.mark.medium
 
@@ -162,6 +163,35 @@ class TestApplyFullDurabilityPragmas:
         assert sync_row is not None and sync_row[0] == 2  # 2 == FULL
         assert checkpoint_row is not None and checkpoint_row[0] == 100
         assert size_row is not None and size_row[0] == 67108864
+
+    async def test_applies_the_scratch_triad_when_scratch_is_selected(self, tmp_path: Path):
+        """Under SCRATCH only synchronous changes (0 == OFF), and the selection ends with its block."""
+        db_path = tmp_path / 'test.db'
+        with use_durability(Durability.SCRATCH):
+            async with aiosqlite.connect(str(db_path)) as conn:
+                await apply_full_durability_pragmas(conn, busy_timeout_ms=12345)
+                async with conn.execute('PRAGMA journal_mode') as cur:
+                    journal_row = await cur.fetchone()
+                async with conn.execute('PRAGMA busy_timeout') as cur:
+                    timeout_row = await cur.fetchone()
+                async with conn.execute('PRAGMA synchronous') as cur:
+                    sync_row = await cur.fetchone()
+                async with conn.execute('PRAGMA wal_autocheckpoint') as cur:
+                    checkpoint_row = await cur.fetchone()
+                async with conn.execute('PRAGMA journal_size_limit') as cur:
+                    size_row = await cur.fetchone()
+
+        assert journal_row is not None and journal_row[0] == 'wal'
+        assert timeout_row is not None and timeout_row[0] == 12345
+        assert sync_row is not None and sync_row[0] == 0  # 0 == OFF
+        assert checkpoint_row is not None and checkpoint_row[0] == 100
+        assert size_row is not None and size_row[0] == 67108864
+
+        async with aiosqlite.connect(str(db_path)) as conn:
+            await apply_full_durability_pragmas(conn, busy_timeout_ms=12345)
+            async with conn.execute('PRAGMA synchronous') as cur:
+                after_row = await cur.fetchone()
+        assert after_row is not None and after_row[0] == 2  # 2 == FULL
 
 
 # ---------------------------------------------------------------------------
