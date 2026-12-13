@@ -13,16 +13,23 @@ The fix wires ``_inter_iteration_rebase`` (now parametrized with an
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _git_fixtures import LIB_VARIABLE_SEED, seed_repo
 
+from orchestrator.agents.briefing import VerifyAttemptContext
+from orchestrator.agents.invoke import AgentResult
 from orchestrator.artifacts import TaskArtifacts
-from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.base_staleness import BaseStaleness
+from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
+from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.scheduler import TaskAssignment
+from orchestrator.task_verify_dispatch import TaskVerifyPort
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import (
     TaskWorkflow,
@@ -79,6 +86,7 @@ def _make_workflow(
     git_ops: GitOps,
     assignment: TaskAssignment,
     worktree: Path,
+    task_verify: TaskVerifyPort | None = None,
 ) -> tuple[TaskWorkflow, TaskArtifacts]:
     """Wire a minimal TaskWorkflow with all heavy collaborators mocked.
 
@@ -96,6 +104,7 @@ def _make_workflow(
         scheduler=MagicMock(),  # type: ignore[arg-type]
         briefing=MagicMock(),  # type: ignore[arg-type]
         mcp=MagicMock(),  # type: ignore[arg-type]
+        task_verify=task_verify,
     )
     workflow.worktree = worktree
     artifacts = TaskArtifacts(
@@ -368,3 +377,193 @@ class TestVerifyPhaseRebaseInLoop:
             f'got {rebase_mock.await_count}'
         )
         assert verify_mock.await_count == 2
+
+
+# ---------------------------------------------------------------------------
+# Stale-base re-verify: main moves while a verify waits and runs
+# ---------------------------------------------------------------------------
+
+
+def _failing() -> VerifyResult:
+    return VerifyResult(
+        passed=False, test_output='FAILED tests/test_x.py::test_a', lint_output='',
+        type_output='', summary='tests failed',
+    )
+
+
+def _passing() -> VerifyResult:
+    return VerifyResult(
+        passed=True, test_output='ok', lint_output='', type_output='', summary='passed',
+    )
+
+
+async def _land_on_main(repo: Path, relpath: str, text: str) -> str:
+    (repo / relpath).write_text(text)
+    await _run(['git', 'add', relpath], cwd=repo)
+    await _run(['git', 'commit', '-m', f'land {relpath}'], cwd=repo)
+    _, sha, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=repo)
+    return sha.strip()
+
+
+@dataclass
+class _MainAdvancingVerify:
+    """A task verify during which main gains one commit, as it does across an admission wait.
+
+    Call *i* lands ``landings[i]`` on main (``None`` lands nothing) and returns
+    ``results[i]``. Each call first records whether the worktree's HEAD carries
+    the previous call's landing.
+    """
+
+    repo: Path
+    landings: tuple[str | None, ...]
+    results: tuple[VerifyResult, ...]
+    landed: list[str] = field(default_factory=list)
+    worktree_carries_last_landing: list[bool] = field(default_factory=list)
+    calls: int = 0
+
+    async def __call__(
+        self,
+        worktree: Path,
+        config: OrchestratorConfig,
+        module_configs: list[ModuleConfig],
+        task_files: list[str] | None = None,
+        *,
+        attempt_id: int,
+        task_id: str,
+        archive_root: Path | None,
+        force_workspace: bool = False,
+        role: Literal['task'] = 'task',
+        event_store: EventStore | None = None,
+    ) -> VerifyResult:
+        if self.landed:
+            rc, _, _ = await _run(
+                ['git', 'merge-base', '--is-ancestor', self.landed[-1], 'HEAD'], cwd=worktree,
+            )
+            self.worktree_carries_last_landing.append(rc == 0)
+        landing = self.landings[self.calls]
+        if landing is not None:
+            self.landed.append(
+                await _land_on_main(self.repo, landing, f'# landing {self.calls}\n'),
+            )
+        result = self.results[self.calls]
+        self.calls += 1
+        return result
+
+
+@dataclass(frozen=True)
+class _LoopRun:
+    outcome: WorkflowOutcome
+    original_base: str
+    stale_base_entries: list[dict]
+    debugger_contexts: list[VerifyAttemptContext]
+
+
+@pytest.mark.asyncio
+class TestStaleBaseReverify:
+    async def _drive(
+        self, config, git_ops, task_assignment, monkeypatch, verify: _MainAdvancingVerify,
+    ) -> _LoopRun:
+        config.escalate_preexisting_main_break = False
+        wt_info = await git_ops.create_worktree(task_assignment.task_id)
+        workflow, artifacts = _make_workflow(
+            config, git_ops, task_assignment, wt_info.path, task_verify=verify,
+        )
+        artifacts.update_base_commit(wt_info.base_commit)
+        debugger_prompt = AsyncMock(return_value='debug')
+        monkeypatch.setattr(workflow.briefing, 'build_debugger_prompt', debugger_prompt)
+        prompt_builders: list = []
+
+        async def record_dispatch(role, build_prompt, *args, **kwargs):
+            prompt_builders.append(build_prompt)
+            return AgentResult(success=True, output='')
+
+        monkeypatch.setattr(workflow, '_invoke', record_dispatch)
+
+        outcome = await workflow._verify_debugfix_loop()
+        for build_prompt in prompt_builders:
+            await build_prompt()
+        entries, _ = artifacts.read_iteration_log()
+        return _LoopRun(
+            outcome=outcome,
+            original_base=wt_info.base_commit,
+            stale_base_entries=[e for e in entries if e.get('event') == 'stale_base_reverify'],
+            debugger_contexts=[
+                call.kwargs['attempt_context'] for call in debugger_prompt.await_args_list
+            ],
+        )
+
+    async def test_harness_change_on_main_reverifies_on_a_rebased_base_before_any_debugger(
+        self, config, git_ops, task_assignment, monkeypatch,
+    ):
+        verify = _MainAdvancingVerify(
+            repo=config.project_root,
+            landings=('pyproject.toml', None),
+            results=(_failing(), _passing()),
+        )
+
+        run = await self._drive(config, git_ops, task_assignment, monkeypatch, verify)
+
+        assert run.outcome == WorkflowOutcome.DONE
+        assert verify.calls == 2
+        assert verify.worktree_carries_last_landing == [True]
+        assert run.debugger_contexts == []
+        assert len(run.stale_base_entries) == 1
+        entry = run.stale_base_entries[0]
+        assert entry['old_base'] == run.original_base
+        assert entry['main'] == verify.landed[0]
+        assert entry['harness_files'] == ['pyproject.toml']
+
+    async def test_non_harness_change_on_main_reaches_the_debugger_as_staleness(
+        self, config, git_ops, task_assignment, monkeypatch,
+    ):
+        verify = _MainAdvancingVerify(
+            repo=config.project_root,
+            landings=('notes.txt', None),
+            results=(_failing(), _passing()),
+        )
+
+        run = await self._drive(config, git_ops, task_assignment, monkeypatch, verify)
+
+        assert run.outcome == WorkflowOutcome.DONE
+        assert run.stale_base_entries == []
+        assert [ctx.base_staleness for ctx in run.debugger_contexts] == [
+            BaseStaleness(base=run.original_base, main=verify.landed[0], distance_commits=1),
+        ]
+
+    async def test_stale_base_reverify_happens_at_most_once_per_loop(
+        self, config, git_ops, task_assignment, monkeypatch,
+    ):
+        config.max_failure_signature_repeat = 5
+        verify = _MainAdvancingVerify(
+            repo=config.project_root,
+            landings=('pyproject.toml',) * 3,
+            results=(_failing(),) * 3,
+        )
+
+        run = await self._drive(config, git_ops, task_assignment, monkeypatch, verify)
+
+        assert run.outcome == WorkflowOutcome.BLOCKED
+        assert verify.calls == 3
+        assert len(run.stale_base_entries) == 1
+        assert [ctx.base_staleness for ctx in run.debugger_contexts] == [
+            BaseStaleness(
+                base=verify.landed[0], main=verify.landed[1], distance_commits=1,
+                harness_files_rebase_delivers=('pyproject.toml',),
+            ),
+        ]
+
+    async def test_rebase_before_verify_off_neither_reverifies_nor_briefs_staleness(
+        self, config, git_ops, task_assignment, monkeypatch,
+    ):
+        config.rebase_before_verify = False
+        verify = _MainAdvancingVerify(
+            repo=config.project_root,
+            landings=('pyproject.toml', None),
+            results=(_failing(), _passing()),
+        )
+
+        run = await self._drive(config, git_ops, task_assignment, monkeypatch, verify)
+
+        assert run.outcome == WorkflowOutcome.DONE
+        assert run.stale_base_entries == []
+        assert [ctx.base_staleness for ctx in run.debugger_contexts] == [None]
