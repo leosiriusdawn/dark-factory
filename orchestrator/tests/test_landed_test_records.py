@@ -170,6 +170,7 @@ class TestDisposition:
         record = _record(unmodified=IMPORT_CANNOT_RUN, ruling=NOT_PORTABLE)
 
         assert record.disposition is Disposition.NOT_PORTABLE
+        assert record.ruling is not None
         assert record.ruling.internal == 'calc._CACHE'
 
     def test_an_unmeasured_adapter_is_its_own_disposition(self):
