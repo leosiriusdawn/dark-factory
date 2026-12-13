@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -90,14 +91,13 @@ class FlagsTableRow:
 
 def flags_table(read: ReadPasses, tree: Path) -> tuple[FlagsTableRow, ...]:
     """Table 3: one row per test function flagged failing only under observation, largest seconds first."""
-    observations = [(stored.record.started_at.date(), _observation(stored.record.observation)) for stored in read.observed]
     records = tuple(stored.record for stored in read.observed)
     filed_now = no_longer_observed(records)
-    flagged = {ref for _, observation in observations for ref in observation.failed_only_observed} | filed_now
+    flagged = {ref for record in records for ref in _observation(record.observation).failed_only_observed} | filed_now
     groups: defaultdict[tuple[str, str], list[TestRef]] = defaultdict(list)
     for ref in sorted(flagged):
         groups[ref.module, _function_of(ref.test)].append(ref)
-    rows = [_row(refs, observations, records, filed_now, read, tree) for refs in groups.values()]
+    rows = [_row(refs, records, filed_now, read.flagged_seconds, tree) for refs in groups.values()]
     return tuple(sorted(rows, key=lambda row: (-row.seconds, row.tests[0].ref)))
 
 
@@ -115,19 +115,19 @@ def _observation(observation: PassObservation | None) -> PassObservation:
 
 def _row(
     refs: list[TestRef],
-    observations: list[tuple[date, PassObservation]],
     records: tuple[PassRecord, ...],
     filed_now: frozenset[TestRef],
-    read: ReadPasses,
+    flagged_seconds: Mapping[TestRef, float],
     tree: Path,
 ) -> FlagsTableRow:
-    tests = tuple(_flagged(ref, observations, read.flagged_seconds.get(ref, 0.0)) for ref in refs)
+    tests = tuple(_flagged(ref, records, flagged_seconds.get(ref, 0.0)) for ref in refs)
     site, unfileable = _anchor(refs[0], tree)
     hold = None if filed_now.intersection(refs) else _hold(refs, records)
     return FlagsTableRow(site, tests, hold, unfileable)
 
 
-def _flagged(ref: TestRef, observations: list[tuple[date, PassObservation]], seconds: float) -> FlaggedTest:
+def _flagged(ref: TestRef, records: tuple[PassRecord, ...], seconds: float) -> FlaggedTest:
+    observations = [(record.started_at.date(), _observation(record.observation)) for record in records]
     only = [day for day, observation in observations if ref in observation.failed_only_observed]
     too = [day for day, observation in observations if ref in observation.failed_unobserved_too]
     days = sorted({*only, *too})
