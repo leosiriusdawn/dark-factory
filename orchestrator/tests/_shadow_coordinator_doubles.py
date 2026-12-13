@@ -34,14 +34,8 @@ from orchestrator.evals.configs import (
 from orchestrator.evals.metrics import EvalMetrics, RoleUnderTest
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.run_store import RunStore
-from orchestrator.shadow_eval import (
-    CellRequest,
-    CellRunOutcome,
-    RunEnd,
-    ShadowCoordinator,
-    ShadowCoordinatorDeps,
-    ShadowRunner,
-)
+from orchestrator.shadow_eval import ShadowCoordinator, ShadowCoordinatorDeps
+from orchestrator.shadow_run_contract import CellRequest, CellRunOutcome, RunEnd, ShadowRunner
 from orchestrator.shadow_storm_policy import StormTrip
 from orchestrator.shadow_types import ShadowShape
 

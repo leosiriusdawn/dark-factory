@@ -52,14 +52,8 @@ from orchestrator.evals.steward_shadow_runner import StewardShadowRunner
 from orchestrator.routing import RoutingDecision, resolve_route
 from orchestrator.routing_dispatch import route_inputs_for
 from orchestrator.sentinel_l1 import SentinelL1, file_sentinel_l1
-from orchestrator.shadow_eval import (
-    CellRequest,
-    CellRunOutcome,
-    ShadowCoordinator,
-    ShadowCoordinatorDeps,
-    ShadowRunner,
-    StewardShapeDeps,
-)
+from orchestrator.shadow_eval import ShadowCoordinator, ShadowCoordinatorDeps, StewardShapeDeps
+from orchestrator.shadow_run_contract import CellRequest, CellRunOutcome, ShadowRunner
 from orchestrator.shadow_steward import steward_arm_config
 from orchestrator.shadow_storm_policy import StormTrip
 from orchestrator.shadow_types import ShadowShape

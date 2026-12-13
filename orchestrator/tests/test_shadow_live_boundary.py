@@ -84,7 +84,7 @@ from orchestrator.evals.shadow_runner import fresh_plan
 from orchestrator.event_store import EventType
 from orchestrator.implementer_brief_variant import ImplementerBriefVariant
 from orchestrator.merge_lane.types import MergeOutcome
-from orchestrator.shadow_eval import CellEndReason
+from orchestrator.shadow_run_contract import CellEndReason
 from orchestrator.shadow_types import ReferenceKind, ShadowCellState
 
 pytestmark = [pytest.mark.usefixtures(

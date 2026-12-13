@@ -44,14 +44,9 @@ from orchestrator.evals.live_fixture import live_stratum
 from orchestrator.evals.metrics import RoleUnderTest
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.run_store import CellChange, RunStore, ShadowCell, ShadowCellQuery
-from orchestrator.shadow_eval import (
-    CREDIT_WINDOW,
-    CellRunOutcome,
-    RunEnd,
-    ShadowCoordinator,
-    ShadowCoordinatorDeps,
-)
+from orchestrator.shadow_eval import CREDIT_WINDOW, ShadowCoordinator, ShadowCoordinatorDeps
 from orchestrator.shadow_open_policy import HostVerdict, cost_basis_of, sample_point
+from orchestrator.shadow_run_contract import CellRunOutcome, RunEnd
 from orchestrator.shadow_scoring import ShadowReference, score_architect_cell
 from orchestrator.shadow_types import (
     CostBasis,

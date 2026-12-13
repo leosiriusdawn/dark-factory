@@ -55,15 +55,8 @@ from orchestrator.git_ops import GitOps
 from orchestrator.routing import RoutingDecision
 from orchestrator.routing_dispatch import resolve_and_record_route
 from orchestrator.run_store import RunStore, ShadowCell
-from orchestrator.shadow_eval import (
-    CellRequest,
-    CellRunOutcome,
-    RunEnd,
-    ShadowCoordinator,
-    ShadowCoordinatorDeps,
-    ShadowRunner,
-    StewardShapeDeps,
-)
+from orchestrator.shadow_eval import ShadowCoordinator, ShadowCoordinatorDeps, StewardShapeDeps
+from orchestrator.shadow_run_contract import CellRequest, CellRunOutcome, RunEnd, ShadowRunner
 from orchestrator.shadow_steward import steward_arm_config
 from orchestrator.shadow_storm_policy import StormTrip
 from orchestrator.shadow_types import CostBasis, ShadowCellState, ShadowShape, ShadowStormCause

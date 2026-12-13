@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from orchestrator.run_store import CellChange, RunStore, ShadowCell, ShadowCellQuery
-from orchestrator.shadow_eval import CellEndReason
+from orchestrator.shadow_run_contract import CellEndReason
 from orchestrator.shadow_scoring import ShadowReference
 from orchestrator.shadow_types import (
     CostBasis,

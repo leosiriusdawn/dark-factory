@@ -37,7 +37,7 @@ from shared.cost_store import CostStore
 
 from orchestrator.event_store import EventType
 from orchestrator.run_store import ShadowCell, ShadowCellQuery
-from orchestrator.shadow_eval import CellRunOutcome, RunEnd
+from orchestrator.shadow_run_contract import CellRunOutcome, RunEnd
 from orchestrator.shadow_types import ReferenceKind, ShadowCellState, ShadowShape, ShadowStormCause
 from orchestrator.workflow_types import WorkflowState
 
