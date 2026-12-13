@@ -193,7 +193,7 @@ from orchestrator.reserve_dispatch_hold import (
     dispatch_work_class,
     reserve_hold,
 )
-from orchestrator.restored_hold import RestoredHold, RestoredHoldKind
+from orchestrator.restored_hold import RestoredHold, RestoredHoldKind, start_first_order
 from orchestrator.run_slots import DispatchScope
 from orchestrator.scheduler_priority_lookup import LookupPins, last_written_tiers
 from orchestrator.scheduler_reads import (
@@ -1628,6 +1628,7 @@ class Scheduler:
         'starvation',
         'empty_candidate_gate',
         'psi_gate',
+        'select_start_first',
         'select_pins',
         'select_timed_gates',
         'select_scored',
@@ -7664,8 +7665,8 @@ class Scheduler:
         docs/prds/dispatch-admission-load-cap.md).
 
         Reads: none on ctx. Writes: ``ctx.psi_hold``. Computed ONCE per
-        tick, before every dispatch loop (pinned, timed-gate, scored), so a
-        single hold decision governs all three (DA-D5 parity) and ``len(self._dispatched)``
+        tick, before every dispatch loop (start-first, pinned, timed-gate,
+        scored), so a single hold decision governs all four (DA-D5 parity) and ``len(self._dispatched)``
         is read before this tick's own dispatch can mutate it (stable floor
         comparison). Runs after the empty-candidate short-circuit so an idle
         tick never pays for a PSI read. Always continues.
@@ -7724,8 +7725,9 @@ class Scheduler:
         heavy candidate skipped this tick.
 
         Per-tick dedup lives on ``ctx.dispatch_deferred_emitted`` (promoted
-        from a ``nonlocal`` closure variable so ``_phase_select_pins``,
-        ``_phase_select_timed_gates`` and ``_phase_select_scored`` — separate
+        from a ``nonlocal`` closure variable so ``_phase_select_start_first``,
+        ``_phase_select_pins``, ``_phase_select_timed_gates`` and
+        ``_phase_select_scored`` — separate
         phase methods — share the SAME once-per-tick decision/event).
         """
         if ctx.dispatch_deferred_emitted:
@@ -7877,7 +7879,37 @@ class Scheduler:
         the store's row re-read after the claim (:meth:`_confirm_claim`), or
         when that re-read fails; otherwise returns ``_CONTINUE``.
         """
-        for task in timed_gates(ctx.candidates):
+        return await self._dispatch_first_admitted(ctx, timed_gates(ctx.candidates))
+
+    async def _phase_select_start_first(self, ctx: TickContext) -> object:
+        """Start a task whose restored hold waits for a start ahead of every pin and every scored candidate (task 13821).
+
+        Reads: ``ctx.candidates``, ``ctx.scope``, ``ctx.psi_hold``,
+        ``ctx.dropped_at_confirmation``, and the scheduler's own restored holds
+        through :func:`orchestrator.restored_hold.start_first_order`, which
+        fixes the order: oldest wait first, then the id tie-break.  Writes:
+        none on ctx.  Members are the pass's candidates only, so every gate
+        the candidate set already applied still holds, and the loop applies
+        the host-load hold, lock admission and the claim's store re-read
+        (:meth:`_dispatch_first_admitted`).  A member any gate refuses is
+        passed over with no park, reservation or skip count; an exemption
+        from a gate belongs in that gate's own predicate, never here.  A tick
+        restricted to a scope other than ANY skips this phase.
+        """
+        if ctx.scope is not DispatchScope.ANY:
+            return _CONTINUE
+        by_id = {str(task.get('id', '')): task for task in ctx.candidates}
+        members = [by_id[tid] for tid in start_first_order(self._restored_holds) if tid in by_id]
+        return await self._dispatch_first_admitted(ctx, members)
+
+    async def _dispatch_first_admitted(self, ctx: TickContext, tasks: Iterable[dict]) -> object:
+        """Dispatch the first of *tasks*, in the given order, that the host-load hold, lock admission and the claim's store re-read admit.
+
+        Records no park, reservation or skip count for a task it passes over.
+        Ends the tick when it dispatches, or when the store re-read fails;
+        otherwise returns ``_CONTINUE``.
+        """
+        for task in tasks:
             tid = str(task.get('id', ''))
             if tid in ctx.dropped_at_confirmation:
                 continue
@@ -8679,7 +8711,9 @@ class Scheduler:
     async def acquire_next(self, scope: DispatchScope = DispatchScope.ANY) -> TaskAssignment | None:
         """Find next eligible task under the value/h scoring model.
 
-        Pinned tasks dispatch first, then timed gates
+        The start order is the ``select_*`` phases of ``_TICK_PHASE_ORDER``:
+        a task whose restored hold waits for a start goes first
+        (``_phase_select_start_first``), then pinned tasks, then timed gates
         (orchestrator/timed_gates.py), then candidates in
         ``_score_candidates()`` order: tier base is dominant, and age + CPM
         (+ continuity) bonuses order tasks within a tier.

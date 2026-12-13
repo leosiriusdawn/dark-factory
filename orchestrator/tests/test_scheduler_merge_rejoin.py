@@ -280,20 +280,26 @@ class TestADispatchOverARestoredHoldIsAUnion:
     async def test_a_pin_parked_behind_the_restored_hold_does_not_stop_the_rejoiner(
         self, tmp_path: Path,
     ) -> None:
-        scheduler, _session, _store = _dispatch_rig(
+        scheduler, session, _store = _dispatch_rig(
             tmp_path,
-            [make_task(_REJOINER, 'medium', _TASK_FILES), make_task(_PINNED, 'high', ['a.py'])],
+            [
+                make_task(_REJOINER, 'medium', _TASK_FILES, status='in-progress'),
+                make_task(_PINNED, 'high', ['a.py']),
+            ],
             pinned=(_PINNED,),
         )
         restored = _restore(scheduler)
         scheduler.finish_startup()
         assert scheduler.lock_table.try_acquire(_PINNED, ['a.py']) is False
 
+        assert await scheduler.acquire_next() is None
+        assert _PINNED in scheduler.get_state_snapshot().pin_reservations
+
+        session.row(_REJOINER)['status'] = 'pending'
         assignment = await scheduler.acquire_next()
 
         assert assignment is not None and assignment.task_id == _REJOINER
         assert scheduler.lock_table.held_modules(_REJOINER) >= restored
-        assert _PINNED in scheduler.get_state_snapshot().pin_reservations
 
         scheduler.release(_REJOINER)
         later = await scheduler.acquire_next()

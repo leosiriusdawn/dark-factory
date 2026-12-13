@@ -7,9 +7,12 @@ else, so it keeps its keys but no one owns the task
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
+
+from orchestrator.id_tie_break import id_tie_break
 
 
 class RestoredHoldKind(StrEnum):
@@ -49,3 +52,18 @@ class RestoredHold:
 
     def waiting(self, since: datetime) -> RestoredHold:
         return replace(self, kind=RestoredHoldKind.WAITING_FOR_START, waiting_since=since)
+
+
+def start_first_order(holds: Mapping[str, RestoredHold]) -> list[str]:
+    """The ids whose hold waits for a start, in the order the start-first step tries them: oldest wait first, then the id tie-break."""
+    waiting: list[tuple[datetime, tuple[float, str], str]] = []
+    for task_id, hold in holds.items():
+        if not hold.kind.waits_for_start:
+            continue
+        if hold.waiting_since is None:
+            raise ValueError(
+                f'Task {task_id}: restored hold of kind {hold.kind.value!r} waits for a start '
+                'but carries no waiting_since'
+            )
+        waiting.append((hold.waiting_since, id_tie_break(task_id), task_id))
+    return [task_id for _since, _tie, task_id in sorted(waiting)]
