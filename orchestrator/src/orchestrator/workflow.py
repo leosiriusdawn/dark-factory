@@ -11838,20 +11838,11 @@ class TaskWorkflow:
         """
         assert self.worktree is not None and self.artifacts is not None
 
-        old_base = self.artifacts.read_base_commit()
-        if not old_base:
+        staleness = await self._recorded_base_staleness()
+        if staleness is None:
             return None
-
-        current_main = await self.git_ops.get_main_sha()
-        if current_main == old_base:
-            return None
-
-        if not await self.git_ops.is_ancestor(old_base, current_main):
-            return None  # unexpected topology — skip
-
-        changed_files = await self.git_ops.get_changed_files(
-            old_base, current_main,
-        )
+        old_base, current_main = staleness.base, staleness.main
+        changed_files = list(staleness.changed_files)
 
         # Commit any uncommitted work before rebasing.  ``commit()`` no-ops
         # on a clean tree so verify-phase callers (which always run on a
@@ -11890,7 +11881,7 @@ class TaskWorkflow:
         is_first = self.metrics.inter_iteration_rebases == 0
         self.metrics.inter_iteration_rebases += 1
 
-        distance = await self.git_ops.get_rebase_distance(old_base, current_main)
+        distance = staleness.distance_commits
         cohort = classify_rebase_cohort(
             distance, is_first, self.config.rebase_reseed_distance_threshold,
         )
@@ -11958,7 +11949,15 @@ class TaskWorkflow:
             },
         )
 
-    async def _verify_base_staleness(self) -> BaseStaleness | None:
+    async def _recorded_base_staleness(self) -> BaseStaleness | None:
+        assert self.artifacts is not None
+        return await measure_base_staleness(
+            self.git_ops,
+            self.artifacts.read_base_commit() or '',
+            [mc.prefix for mc in self._module_configs],
+        )
+
+    async def _measure_verify_base_staleness(self) -> BaseStaleness | None:
         """How far the base the last verify ran on trails main, or None when it does not.
 
         None also when ``config.rebase_before_verify`` is off, or when the
@@ -11966,13 +11965,8 @@ class TaskWorkflow:
         """
         if not self.config.rebase_before_verify:
             return None
-        assert self.artifacts is not None
         try:
-            return await measure_base_staleness(
-                self.git_ops,
-                self.artifacts.read_base_commit() or '',
-                [mc.prefix for mc in self._module_configs],
-            )
+            return await self._recorded_base_staleness()
         except Exception:
             logger.warning(
                 'Task %s: base staleness measurement failed; treating the base as current',
@@ -12261,7 +12255,7 @@ class TaskWorkflow:
                 )
                 return WorkflowOutcome.DONE
 
-            staleness = await self._verify_base_staleness()
+            staleness = await self._measure_verify_base_staleness()
             if (
                 staleness is not None
                 and staleness.rebase_changes_verify_harness

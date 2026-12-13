@@ -1,9 +1,18 @@
-"""How far the base a task verify ran on trails main, and which verify-harness files main changed since.
+"""How far a task branch's base trails main, what main changed since, and which of those are verify-harness files.
+
+``measure_base_staleness`` is the one answer to "is this base behind main?": the
+verify loop briefs its debugger from it, and
+``orchestrator/src/orchestrator/workflow.py::TaskWorkflow._inter_iteration_rebase``
+rebases only when it says so.
 
 A rebase delivers ``pyproject.toml``, because verify reads it from the worktree. A
 module ``orchestrator.yaml`` arrives only on an orchestrator restart, because the task
 verify's module commands come from the snapshot ``orchestrator/src/orchestrator/config.py::load_config``
 takes once at start.
+
+``UNMEASURED_DISTANCE`` names the -1 that
+``orchestrator/src/orchestrator/git_ops.py::GitOps.get_rebase_distance`` returns
+when it cannot count.
 """
 
 from __future__ import annotations
@@ -27,7 +36,8 @@ class MainHistory(Protocol):
     async def get_rebase_distance(self, old_base: str, new_base: str) -> int: ...
 
 
-def _check_base_staleness(base: str, main: str, distance_commits: int) -> None:
+def _check_base_staleness(staleness: BaseStaleness) -> None:
+    base, main, distance_commits = staleness.base, staleness.main, staleness.distance_commits
     if not base or not main:
         raise ValueError(
             f'BaseStaleness needs both shas: base={base!r}, main={main!r}'
@@ -39,6 +49,15 @@ def _check_base_staleness(base: str, main: str, distance_commits: int) -> None:
             f'BaseStaleness distance_commits must be {UNMEASURED_DISTANCE} (unmeasured) '
             f'or at least 1, got {distance_commits}'
         )
+    unchanged_harness_files = sorted(
+        set(staleness.harness_files_rebase_delivers + staleness.harness_files_restart_delivers)
+        - set(staleness.changed_files)
+    )
+    if unchanged_harness_files:
+        raise ValueError(
+            f'BaseStaleness harness files must be among changed_files, '
+            f'these are not: {unchanged_harness_files}'
+        )
 
 
 @dataclass(frozen=True)
@@ -46,11 +65,12 @@ class BaseStaleness:
     base: str
     main: str
     distance_commits: int
+    changed_files: tuple[str, ...] = ()
     harness_files_rebase_delivers: tuple[str, ...] = ()
     harness_files_restart_delivers: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        _check_base_staleness(self.base, self.main, self.distance_commits)
+        _check_base_staleness(self)
 
     @property
     def rebase_changes_verify_harness(self) -> bool:
@@ -69,12 +89,14 @@ def classify_base_staleness(
     changed_files: Iterable[str],
     module_prefixes: Iterable[str],
 ) -> BaseStaleness:
-    changed = set(changed_files)
+    changed_in_order = tuple(changed_files)
+    changed = set(changed_in_order)
     prefixes = list(module_prefixes)
     return BaseStaleness(
         base=base,
         main=main,
         distance_commits=distance_commits,
+        changed_files=changed_in_order,
         harness_files_rebase_delivers=_matching(
             changed,
             [REBASE_DELIVERED_HARNESS_FILENAME]
@@ -90,16 +112,19 @@ def classify_base_staleness(
 async def measure_base_staleness(
     git: MainHistory, base: str, module_prefixes: Iterable[str],
 ) -> BaseStaleness | None:
-    """*base*'s staleness against current main; None when it is unknown, current, or off main's history."""
+    """*base*'s staleness against current main; None when *base* is unknown, off main's history, or main has no commit it lacks."""
     if not base:
         return None
     main = await git.get_main_sha()
     if main == base or not await git.is_ancestor(base, main):
         return None
+    distance_commits = await git.get_rebase_distance(base, main)
+    if distance_commits == 0:
+        return None
     return classify_base_staleness(
         base=base,
         main=main,
-        distance_commits=await git.get_rebase_distance(base, main),
+        distance_commits=distance_commits,
         changed_files=await git.get_changed_files(base, main),
         module_prefixes=module_prefixes,
     )

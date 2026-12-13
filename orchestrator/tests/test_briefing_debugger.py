@@ -13,6 +13,11 @@ from pathlib import Path
 
 import pytest
 
+from orchestrator.agents.base_staleness_briefing import (
+    BASE_STALENESS_HEADING,
+    REBASE_DELIVERED_HEADING,
+    RESTART_DELIVERED_HEADING,
+)
 from orchestrator.agents.briefing import (
     BriefingAssembler,
     PriorAttemptCause,
@@ -124,13 +129,11 @@ def test_debugger_role_prompt_names_the_sections_the_briefing_can_carry():
     assert '## Verify Logs' in prompt
     assert '"Excerpt: N of M characters shown"' in prompt
     assert '# Verify Attempt' in prompt
-    assert '# Base Staleness' in prompt
+    assert BASE_STALENESS_HEADING in prompt
 
 
 _BASE = 'a' * 40
 _MAIN = 'b' * 40
-_REBASE_HEADING = '## Delivered by a rebase'
-_RESTART_HEADING = '## Delivered only by an orchestrator restart'
 
 
 async def _stale_prompt(briefing: BriefingAssembler, staleness: BaseStaleness) -> str:
@@ -143,16 +146,17 @@ async def _stale_prompt(briefing: BriefingAssembler, staleness: BaseStaleness) -
 async def test_base_staleness_names_distance_command_and_files_by_delivery(briefing):
     prompt = await _stale_prompt(briefing, BaseStaleness(
         base=_BASE, main=_MAIN, distance_commits=7,
+        changed_files=('pyproject.toml', 'scripts/orchestrator.yaml', 'lib.py'),
         harness_files_rebase_delivers=('pyproject.toml',),
         harness_files_restart_delivers=('scripts/orchestrator.yaml',),
     ))
 
-    section_at = prompt.index('# Base Staleness')
+    section_at = prompt.index(BASE_STALENESS_HEADING)
     assert prompt.index('# Verify Attempt') < section_at < prompt.index('# Failures')
     assert '7 commits behind main' in prompt
     assert f'git log --oneline {_BASE}..{_MAIN}' in prompt
-    rebase_at = prompt.index(_REBASE_HEADING)
-    restart_at = prompt.index(_RESTART_HEADING)
+    rebase_at = prompt.index(REBASE_DELIVERED_HEADING)
+    restart_at = prompt.index(RESTART_DELIVERED_HEADING)
     assert rebase_at < prompt.index('`pyproject.toml`') < restart_at
     assert restart_at < prompt.index('`scripts/orchestrator.yaml`')
 
@@ -163,10 +167,10 @@ async def test_base_staleness_without_harness_files_has_no_delivery_subheadings(
         briefing, BaseStaleness(base=_BASE, main=_MAIN, distance_commits=2),
     )
 
-    assert '# Base Staleness' in prompt
+    assert BASE_STALENESS_HEADING in prompt
     assert f'git log --oneline {_BASE}..{_MAIN}' in prompt
-    assert _REBASE_HEADING not in prompt
-    assert _RESTART_HEADING not in prompt
+    assert REBASE_DELIVERED_HEADING not in prompt
+    assert RESTART_DELIVERED_HEADING not in prompt
 
 
 @pytest.mark.asyncio
@@ -175,7 +179,7 @@ async def test_unmeasured_distance_is_not_printed(briefing):
         briefing, BaseStaleness(base=_BASE, main=_MAIN, distance_commits=-1),
     )
 
-    section = prompt[prompt.index('# Base Staleness'):prompt.index('# Failures')]
+    section = prompt[prompt.index(BASE_STALENESS_HEADING):prompt.index('# Failures')]
     assert '-1' not in section
 
 
@@ -189,4 +193,4 @@ async def test_no_base_staleness_leaves_the_prompt_unchanged(briefing):
     ))
 
     assert omitted == explicit_none
-    assert '# Base Staleness' not in omitted
+    assert BASE_STALENESS_HEADING not in omitted

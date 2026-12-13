@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from _git_fixtures import LIB_VARIABLE_SEED, seed_repo
+from _review_merge_repo import commit_off_main, commit_on_main
 
 from orchestrator.base_staleness import (
     BaseStaleness,
@@ -14,7 +15,7 @@ from orchestrator.base_staleness import (
     measure_base_staleness,
 )
 from orchestrator.config import GitConfig
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 
 BASE = 'a' * 40
 MAIN = 'b' * 40
@@ -49,6 +50,11 @@ class TestClassifyBaseStaleness:
         assert staleness.harness_files_restart_delivers == ('scripts/orchestrator.yaml',)
         assert staleness.rebase_changes_verify_harness is True
         assert (staleness.base, staleness.main, staleness.distance_commits) == (BASE, MAIN, 3)
+
+    def test_carries_every_changed_file_in_the_order_given(self):
+        staleness = _classify(['lib.py', 'pyproject.toml', 'a.txt'], [])
+
+        assert staleness.changed_files == ('lib.py', 'pyproject.toml', 'a.txt')
 
     def test_multi_segment_prefix_matches_its_own_pyproject(self):
         staleness = _classify(['tests/scripts/pyproject.toml'], ['tests/scripts'])
@@ -85,6 +91,15 @@ class TestBaseStalenessInvariants:
         with pytest.raises(ValueError, match=named):
             BaseStaleness(base=base, main=main, distance_commits=distance)
 
+    def test_harness_file_outside_changed_files_raises_naming_it(self):
+        with pytest.raises(ValueError, match='scripts/orchestrator.yaml'):
+            BaseStaleness(
+                base=BASE, main=MAIN, distance_commits=1,
+                changed_files=('pyproject.toml',),
+                harness_files_rebase_delivers=('pyproject.toml',),
+                harness_files_restart_delivers=('scripts/orchestrator.yaml',),
+            )
+
     def test_unmeasured_distance_sentinel_is_accepted(self):
         assert BaseStaleness(base=BASE, main=MAIN, distance_commits=-1).distance_commits == -1
 
@@ -110,14 +125,6 @@ def git_ops(repo: Path) -> GitOps:
     )
 
 
-async def _commit(repo: Path, relpath: str, text: str) -> str:
-    (repo / relpath).write_text(text)
-    await _run(['git', 'add', relpath], cwd=repo)
-    await _run(['git', 'commit', '-m', f'change {relpath}'], cwd=repo)
-    _, sha, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=repo)
-    return sha.strip()
-
-
 @pytest.mark.medium
 @pytest.mark.asyncio
 class TestMeasureBaseStaleness:
@@ -129,21 +136,30 @@ class TestMeasureBaseStaleness:
     async def test_unknown_base_is_not_stale(self, git_ops):
         assert await measure_base_staleness(git_ops, '', []) is None
 
+    async def test_abbreviated_spelling_of_main_is_not_stale(self, git_ops):
+        main = await git_ops.get_main_sha()
+
+        assert await measure_base_staleness(git_ops, main[:12], []) is None
+
     async def test_main_advanced_by_a_root_pyproject_change(self, git_ops, repo):
         old_main = await git_ops.get_main_sha()
-        new_main = await _commit(repo, 'pyproject.toml', '[tool.pytest.ini_options]\n')
+        new_main = commit_on_main(
+            repo, {'pyproject.toml': '[tool.pytest.ini_options]\n'}, 'change pyproject.toml',
+        )
 
         staleness = await measure_base_staleness(git_ops, old_main, [])
 
         assert staleness == BaseStaleness(
             base=old_main, main=new_main, distance_commits=1,
+            changed_files=('pyproject.toml',),
             harness_files_rebase_delivers=('pyproject.toml',),
             harness_files_restart_delivers=(),
         )
 
     async def test_base_off_main_history_is_not_stale(self, git_ops, repo):
-        await _run(['git', 'checkout', '-b', 'side'], cwd=repo)
-        side_sha = await _commit(repo, 'pyproject.toml', '[tool.ruff]\n')
-        await _run(['git', 'checkout', 'main'], cwd=repo)
+        side_sha = commit_off_main(
+            repo, await git_ops.get_main_sha(), {'pyproject.toml': '[tool.ruff]\n'},
+            'change pyproject.toml off main',
+        )
 
         assert await measure_base_staleness(git_ops, side_sha, []) is None
