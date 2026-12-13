@@ -616,3 +616,44 @@ async def get_curator_state(
         client, config, 'get_curator_state', {}, 'get_curator_state',
         timeout=timeout,
     )
+
+
+async def get_referent_source_counts(
+    client: httpx.AsyncClient, config: DashboardConfig, timeout: float = 10, hours: int = 168,
+) -> dict:
+    """Fetch the per-project referent-source counts over the last *hours*.
+
+    First-success semantics are correct: every URL reads the one write
+    journal. On all-fail returns ``{'offline': True, 'error': ...}``.
+
+    *timeout* is a per-HTTP-request budget (see :func:`mcp_tool_call`), NOT a
+    bound on this call: the failover walks up to N URLs, each of which may
+    perform a three-post cold-session handshake. ``api_referent_sources``
+    wraps it in ``asyncio.wait_for`` at ``enclosing_deadline(timeout)``.
+    """
+    return await _first_success(
+        client, config, 'get_referent_source_counts', {'hours': hours},
+        'get_referent_source_counts', timeout=timeout,
+    )
+
+
+REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS = 60
+
+
+def referent_source_datum(
+    raw: Mapping[str, Any], *, measured_at: datetime,
+) -> Datum[dict[str, Any]]:
+    """The referent-source window as one Datum: the one normaliser of that answer.
+
+    An offline fan-out or a tool error is ``unknown`` carrying the error text
+    verbatim, so an unreadable journal is a hole, never a fresh reading of zero
+    projects.
+    """
+    if raw.get('offline') or 'error' in raw:
+        return unknown_datum(
+            raw.get('error') or 'get_referent_source_counts reported offline without an error',
+            REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
+        )
+    return Datum(
+        dict(raw), measured_at, DatumState.FRESH, None, REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
+    )
