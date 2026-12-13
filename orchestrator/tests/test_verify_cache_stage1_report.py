@@ -513,6 +513,26 @@ class TestFiling:
         assert filing['attempted'] is False
         assert 'in progress' in filing['why_not']
 
+    async def test_an_unreadable_filing_run_record_is_printed_and_recorded_with_exit_0_and_no_call(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        observed_pass(layout.store, PassSpec(observations={MODULE: (_read_at('/srv/data', THING_READ, 2.0),)}))
+        record = run_record_path(layout.checkout, Instrument.REPORT)
+        record.parent.mkdir(parents=True)
+        record.write_text('{not json')
+        status, lines = await _report(layout, server_url, capsys)
+        assert status == 0
+        assert fake.calls() == ()
+        assert any(
+            line.startswith('# Filing: not attempted:') and 'unreadable' in line and str(record) in line for line in lines
+        )
+        filing = _last_run(layout)['filing']
+        assert filing['attempted'] is False
+        assert 'unreadable' in filing['why_not']
+        assert str(record) in filing['why_not']
+        assert filing['submitted'] == 0
+        assert record.read_text() == '{not json'
+
     async def test_an_unreachable_server_is_printed_and_recorded_with_exit_0(
         self, layout: Layout, capsys: pytest.CaptureFixture[str],
     ) -> None:
