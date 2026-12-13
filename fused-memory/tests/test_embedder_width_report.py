@@ -36,6 +36,7 @@ report = load_script_module(_SCRIPT, mod_name='embedder_width_report')
 WIDTH = 1536
 GRAPH_READS = {'ro_query'}
 QDRANT_READS = {'collection_exists', 'get_collection', 'get_collections', 'count'}
+_OUTER_GUARD_S = 5.0
 
 
 def _raw_graph(error: Exception | None = None) -> MagicMock:
@@ -223,7 +224,7 @@ async def test_live_stores_connect_to_the_given_falkordb_and_bound_writes_by_the
         )
         with pytest.raises(TimeoutError) as write:
             await asyncio.wait_for(
-                stores.graph_access.graph('g').query('CREATE (n)', op='probe'), timeout=5.0,
+                stores.graph_access.graph('g').query('CREATE (n)', op='probe'), timeout=_OUTER_GUARD_S,
             )
 
     assert str(write.value) == 'Graphiti probe timed out after 0.05s'
