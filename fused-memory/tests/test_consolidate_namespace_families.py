@@ -1905,16 +1905,15 @@ class TestDeleteJunkKeyHoldsTheKeysIdentityLock:
         graph.delete.assert_not_awaited()
 
     @virtual_clock_test
-    async def test_a_path_shaped_key_deletes_with_no_lock_taken(self, make_backend, mock_config):
+    async def test_a_path_shaped_key_is_skipped_by_lock_groups_and_deleted(self, make_backend, mock_config):
+        """Without lock_groups' path-shaped skip, the lock call would raise PathShapedProjectIdError."""
         graph = _make_graph_mock([])
         graphiti = make_backend(
             mock_config, graph_access=FakeGraphAccess({_PATH_SHAPED_JUNK_KEY: graph}),
         )
-        graphiti.config.identity_lock.maintenance_acquire_timeout_seconds = 0.01
 
         async with asyncio.timeout(_HANG_GUARD_S):
-            async with identity_lock_held_by_another_task(graphiti, 'dark_factory'):
-                disposition = await _mod.delete_junk_key(graphiti, _PATH_SHAPED_JUNK_KEY, 0)
+            disposition = await _mod.delete_junk_key(graphiti, _PATH_SHAPED_JUNK_KEY, 0)
 
         assert disposition == 'DELETE'
         graph.delete.assert_awaited_once_with()
