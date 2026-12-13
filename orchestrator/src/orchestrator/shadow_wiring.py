@@ -59,9 +59,9 @@ from orchestrator.shadow_eval import (
     ShadowCoordinatorDeps,
     ShadowRunner,
     StewardShapeDeps,
-    StormTrip,
 )
 from orchestrator.shadow_steward import steward_arm_config
+from orchestrator.shadow_storm_policy import StormTrip
 from orchestrator.shadow_types import ShadowShape
 from orchestrator.steward_session_mode import StewardSessionMode
 

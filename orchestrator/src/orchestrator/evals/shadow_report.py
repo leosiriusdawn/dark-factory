@@ -29,8 +29,9 @@ from orchestrator.evals.metrics import EvalMetrics, terminal_kind_of
 from orchestrator.evals.paired_stats import PairedDifference, bootstrap_mean_ci
 from orchestrator.evals.results import ResultLoadError, load_result
 from orchestrator.run_store import RunStore, ShadowCell, ShadowCellQuery
-from orchestrator.shadow_eval import PRODUCTION_COST_BASIS, CellEndReason
+from orchestrator.shadow_eval import CellEndReason
 from orchestrator.shadow_scoring import CellVerdict, ShadowReference, score_implementer_cell
+from orchestrator.shadow_storm_policy import PRODUCTION_COST_BASIS
 from orchestrator.shadow_types import CostBasis, ReferenceKind, ShadowCellState, ShadowShape
 
 __all__ = [

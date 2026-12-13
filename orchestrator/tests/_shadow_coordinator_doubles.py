@@ -41,8 +41,8 @@ from orchestrator.shadow_eval import (
     ShadowCoordinator,
     ShadowCoordinatorDeps,
     ShadowRunner,
-    StormTrip,
 )
+from orchestrator.shadow_storm_policy import StormTrip
 from orchestrator.shadow_types import ShadowShape
 
 if TYPE_CHECKING:
