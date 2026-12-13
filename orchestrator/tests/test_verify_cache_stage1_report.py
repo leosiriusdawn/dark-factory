@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import pytest
@@ -1078,6 +1079,7 @@ _DYNAMIC_SEED = {
     'pkg/m.py': 'def f(x=None, name="real"):\n    return getattr(x, name)\n',
     'tests/test_t.py': 'from pkg.m import f\n\n\ndef test_t():\n    assert f() is None\n',
 }
+_STATIC_SEED = {**_DYNAMIC_SEED, 'pkg/m.py': 'def f(x=None, name="real"):\n    return None\n'}
 
 
 @dataclass(frozen=True)
@@ -1090,10 +1092,16 @@ class KeyedScene:
     runs_db: Path
 
 
-def _keyed_scene(layout: Layout, *, runs_db: bool = True) -> KeyedScene:
+def _keyed_scene(
+    layout: Layout,
+    *,
+    runs_db: bool = True,
+    seed: Mapping[str, str] = _DYNAMIC_SEED,
+    landing: Mapping[str, str | None] = MappingProxyType({'docs/l1.txt': 'l1\n'}),
+) -> KeyedScene:
     repo = FixtureRepo(layout.checkout, layout.lane)
-    head = repo.commit_on_main(_DYNAMIC_SEED, 'seed: f looks a computed name up')
-    landed = repo.commit_on_main({'docs/l1.txt': 'l1\n'}, 'L1')
+    head = repo.commit_on_main(seed, 'seed')
+    landed = repo.commit_on_main(landing, 'L1')
     spec = PassSpec(observations={ALPHA: (observed_test(NODE_A, seconds=2.0, functions=(TEST_A, DYNAMIC_F)),)})
     observed_pass_at(layout.store, spec, head, STARTED)
     db = runs_db_of(layout.checkout)
@@ -1175,6 +1183,20 @@ class TestFigures:
         assert sections[f'key_held_{KeyVariant.NARROW}']['not_yet_keyed'] == 1
         assert sections['landings']['not_yet_keyed'] == 0
         assert sections['table_1']['not_yet_keyed'] is None
+
+    async def test_a_landing_that_adds_a_fall_back_place_is_listed_and_files_nothing(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        scene = _keyed_scene(layout, seed=_STATIC_SEED, landing={'pkg/m.py': _DYNAMIC_SEED['pkg/m.py']})
+
+        status, lines = await _report(layout, server_url, capsys)
+
+        assert status == 0
+        landings = _section(lines, LANDINGS_HEADING)
+        assert any(scene.landed in line and '1 added, 0 removed' in line for line in landings), landings
+        assert any('added pkg/m.py f' in line and 'sampled s reach it' in line for line in landings), landings
+        assert _last_run(layout)['sections']['landings']['rows'] == 1
+        assert not fake.calls('submit_task')
 
     async def test_the_figures_file_nothing(
         self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
