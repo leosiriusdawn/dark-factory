@@ -1665,6 +1665,20 @@ entries:
     manifested_phase: implement
     note: The task's premises assumed a dependency (S26 upsilon) had delivered memory_mutations.py, but the file does not exist and the capability has not landed. The agent found the mismatch and redirected the edit to memory_metadata_policy.py.
     evidence_quote: 'S26 upsilon has not landed: memory_mutations.py does not exist and update_memory is still in memory_service.py.'
+  - date: '2026-12-12'
+    project: dark_factory
+    session: 6bbfb237-7069-4374-8a1e-24eacca4c810
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The task text's factual premise about restart replay was wrong, and the agent found it by observing live versus rebuilt state. The title names tasks dispatched on unverified premises, and this is that mechanism, with a single occurrence. Phases are not supported by the digest.
+    evidence_quote: 'One premise in the task text was wrong, and I recorded a correction: a restart replay does not fail, it diverges.'
+  - date: '2026-12-12'
+    project: dark_factory
+    session: 07444d10-59c7-40a0-87cc-b6cbbb3b105f
+    origin_phase: unknown
+    manifested_phase: recon
+    note: 'The recon session checked task 6430''s metadata.files against main and found the path does not exist, which is the premise-verification gap this entry names. The digest does not show who filed the task, so origin phase is unknown. Partial match: the digest records a single not_found signal and does not show the task being dispatched on the bad premise.'
+    evidence_quote: get_task 6430 metadata.files; git cat-file -e main:<path> -> does not exist. main..task/11256 = 0 commits; no dependents
   last_seen_runs:
   - census-dark_factory-20261024
   - census-dark_factory-20261210
@@ -5420,6 +5434,13 @@ entries:
     manifested_phase: recon
     note: The agent called the deferred get_task tool before loading its schema, guessed an undeclared 'fields' argument, and was rejected at validation. The error text states the schema was not in the prompt at call time and points to ToolSearch, which matches the entry's mechanism.
     evidence_quote: 'This tool''s input schema was not in your prompt when you called it. The input schema is: {"type":"object","properties":{"id":{"title":"Id","type":"string"},"project_root":{"title":"Project Root","type":"string"},"tag":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Tag"}},"required":["id","project_root"],"title":"get_taskArguments"}'
+  - date: '2026-12-12'
+    project: dark_factory
+    session: 3d3563bd-163c-47eb-ba45-1917df2b3543
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The agent called the deferred Monitor tool before loading its schema via ToolSearch, guessed the parameters, and got a validation failure. The error text confirms the schema was not in the discovered-tool set.
+    evidence_quote: 'This tool''s schema was not sent to the API — it was not in the discovered-tool set derived from message history. Without the schema in your prompt, typed parameters (arrays, numbers, booleans) get emitted as strings and the client-side parser rejects them. Load the tool first: call ToolSearch with query "select:Monitor", then retry this call.'
   last_seen_runs:
   - census-dark_factory-20261024
   - census-dark_factory-20261031
@@ -26811,6 +26832,13 @@ entries:
     manifested_phase: ops
     note: 'The Retry Loops bucket flags a designed watcher-rearm.sh bounded wait (exit 124, watcher-rearm-declared, WATCHER_REARM_OUTCOME: CEILING) as a retry loop, although the designed-outcome marker is present in the same entry.'
     evidence_quote: 'Bash x5 (1 designed-outcome results: [exit 124] [watcher-rearm-declared]) (5 distinct results)'
+  - date: '2026-12-12'
+    project: dark_factory
+    session: 0c6bb283-4174-4697-8bd0-2d14529177b2
+    origin_phase: ops
+    manifested_phase: ops
+    note: The Retry Loops bucket flags eight identical watcher-rearm.sh re-arm calls of a long-running escalation watcher as a retry loop. The digest does not show the date-check half of the entry title, so this match rests on the re-arm half.
+    evidence_quote: 'Bash x8 (8 distinct results): {"command": "export DARK_FACTORY_ROOT=/home/leo/src/dark-factory && scripts/watcher-rearm.sh --queue-dir /home/leo/src/dark-factory/data/escalations --level 2 --timeout 3600", "description": "Re-arm L2 escalation watcher (background)"'
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -31618,6 +31646,13 @@ entries:
     origin_phase: unknown
     manifested_phase: unknown
     evidence_quote: 'AttributeError: ''DeliveredCheck'' object has no attribute ''name'''
+  - date: '2026-12-12'
+    project: dark_factory
+    session: f1154480-89f5-4ca7-9cbc-1fe4c2063152/subagents/agent-aa6b3cafe5cc96b68
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: An ad-hoc python3 -c probe against tasks.db guessed a dict/row key that does not exist and failed with KeyError, matching the title's 'guess the shape of structured models ... fail with KeyError' mechanism. The digest does not show the phase.
+    evidence_quote: 'KeyError: ''merge_retry_pending'''
   filing: withheld
 - id: entry-cand-20261209-6
   title: Ruff isort flags a TDD RED commit's import of a not-yet-written first-party module as a spurious I001, forcing a hand-applied override of a gate
@@ -31859,6 +31894,55 @@ entries:
     manifested_phase: unknown
     note: The not_found signal (record 85) fires on command-not-found text that is quoted documentation prose, not an actual failed command. The quoted line is a doc comment about exit 127, not a shell failure.
     evidence_quote: 269:# check <file>`` that exits 127 (command not found)
+  - date: '2026-12-12'
+    project: dark_factory
+    session: fac1f7b4-a62b-45ec-8723-a5e747712329/subagents/agent-af58bda70739a7ceb
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: 'The digest''s not_found signal fired on text that was not a failed command: a source-grep line containing a ''does not exist'' string literal, and a prose sentence describing a hypothetical ModuleNotFoundError. The entry names documentation prose, and these hits are source and analysis text, so this is the same mechanism in a related form.'
+    evidence_quote: "[does not exist] 585\t        return ShimNotBuilt(f'{script} does not exist')"
+  - date: '2026-12-12'
+    project: dark_factory
+    session: 0c6bb283-4174-4697-8bd0-2d14529177b2
+    origin_phase: ops
+    manifested_phase: ops
+    note: The not_found signal fired on the text '[does not exist]' from a provisioning-document passage quoted in the session, not on a failed shell command.
+    evidence_quote: '- (record 423) [does not exist] ...module at a time for merges; each solar project 1 task turn. If the roster file does not exist yet because the laptop has not been migrated (task ζ), create it with this host only.'
+  - date: '2026-12-12'
+    project: dark_factory
+    session: f1154480-89f5-4ca7-9cbc-1fe4c2063152
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The not_found signal fired on quoted plan prose ('does not exist'), not on a failed command, which is the mechanism this entry names.
+    evidence_quote: "## Not Found\n- (record 297) [does not exist] 167\t  plan's third task is cut against a step that does not exist."
+  - date: '2026-12-12'
+    project: dark_factory
+    session: 6b9c87ee-05d1-4731-a66e-28c9e503a7a4
+    origin_phase: recon
+    manifested_phase: recon
+    note: The digest's not_found signal fired on text inside a recon report record (a finding that a file 'does not exist'), not on a failed tool call. This is the same detector-fires-on-quoted-prose mechanism the entry names, though the quoted text is a report record rather than documentation prose and is not a command-not-found message.
+    evidence_quote: (record 48) [does not exist] ...ot-video/docs/mass-task-reset-2026-04-21-findings.md this cycle returned \"File does not exist\". NOT met.
+  - date: '2026-12-12'
+    project: dark_factory
+    session: c9994285-1157-4896-8b89-299f4e1446e9
+    origin_phase: unknown
+    manifested_phase: recon
+    note: The not_found signal fired on error text quoted inside a recon finding, not on a failed command in this session. The digest has no actual failed command, so the origin phase cannot be determined.
+    evidence_quote: '- (record 28) [modulenotfounderror] ...or/escalation/shared (19:51 UTC), every qdrant-integration pass went rc=4 with `ModuleNotFoundError: No module named ''openai''` in fused-memory''s conftest, filed as unconfirmable/detect_red_named_no_test.'
+  - date: '2026-12-12'
+    project: dark_factory
+    session: f620f6ae-364a-40d4-9898-aef4c3fdc67e
+    origin_phase: unknown
+    manifested_phase: recon
+    note: The single not_found hit is prose instructing creation of a config file and describing a missing directory, not a failed command. The digest shows no executed command, so the signal fired on quoted prose, as this entry's title describes.
+    evidence_quote: (record 39) [does not exist] ...eate ~/.config/orchestrator/verify-hosts.yaml on the workstation (the directory does not exist today).
+  - date: '2026-12-12'
+    project: dark_factory
+    session: 3fcfa663-6572-4552-98fa-cfe961b7a807
+    origin_phase: unknown
+    manifested_phase: recon
+    note: The sole not_found signal is a command-not-found phrase quoted from a recon agent's prose describing the __fallback__ profile, not an actual failed shell command, which is the mechanism this entry names.
+    evidence_quote: '[command not found] ...s''s __fallback__ profile, which runs bare pytest/ruff/pyright — all fail with \"command not found\"'
 candidates:
 - id: cand-20260715-1
   title: Recon remediation cycles timeout on fused-memory I/O
