@@ -32,8 +32,9 @@ from _recording_event_store import _RecordingEventStore
 from shared.quality_series.rows import CharterClass
 
 from orchestrator.event_store import EventType
-from orchestrator.harness import Harness, TaskReport
+from orchestrator.harness import Harness
 from orchestrator.requeue_cause import RequeueCause
+from orchestrator.run_reports import TaskReport
 from orchestrator.slot_lease import SlotLease
 from orchestrator.workflow import TerminalReport, WorkflowOutcome, WorkflowState
 

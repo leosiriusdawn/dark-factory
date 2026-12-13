@@ -30,7 +30,7 @@ from _workflow_helpers import (
 from orchestrator.config import GitConfig, OrchestratorConfig, SandboxConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
-from orchestrator.harness import TaskReport
+from orchestrator.run_reports import TaskReport
 from orchestrator.scheduler import Scheduler, TaskAssignment
 from orchestrator.slot_lease import SlotLease
 from orchestrator.verify import VerifyResult

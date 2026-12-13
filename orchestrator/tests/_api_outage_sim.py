@@ -42,7 +42,8 @@ from shared.task_statuses import TaskStatus
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.artifacts import ReviewAggregation, TaskArtifacts
 from orchestrator.config import OrchestratorConfig, TranscriptArchiveConfig
-from orchestrator.harness import Harness, TaskReport
+from orchestrator.harness import Harness
+from orchestrator.run_reports import TaskReport
 from orchestrator.scheduler import Scheduler, TaskAssignment
 from orchestrator.slot_lease import SlotLease
 from orchestrator.verify import VerifyResult

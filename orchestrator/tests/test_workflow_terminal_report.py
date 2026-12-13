@@ -42,7 +42,7 @@ from _workflow_helpers import (
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.exit_contract import VERDICT_LOG_ATTRIBUTE, ExitVerdictKind
 from orchestrator.git_ops import GitOps
-from orchestrator.harness import TaskReport
+from orchestrator.run_reports import TaskReport
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.slot_lease import SlotLease
 from orchestrator.verify import VerifyResult

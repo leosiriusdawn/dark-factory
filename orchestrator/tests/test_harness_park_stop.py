@@ -1017,7 +1017,8 @@ class TestHarnessRunForever:
         harness, _, _ = _make_harness_with_mocks(tmp_path)
         self._neutralise(harness)
 
-        from orchestrator.harness import TaskReport, WorkflowOutcome
+        from orchestrator.run_reports import TaskReport
+        from orchestrator.workflow_types import WorkflowOutcome
 
         assignment = MagicMock()
         assignment.task_id = 'T1'
