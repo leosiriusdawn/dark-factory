@@ -11164,8 +11164,8 @@ def create_mcp_server(
                 MCP context); a re-stamp records it as ``stamped_by``.
             manifest_root: Absolute path of a git worktree of
                 *project_root*'s repository that holds the batch's PRD family
-                (a PRD not yet on main). Its capability-manifest sidecar is
-                the one stamped. Omitted, the sidecar is searched for in
+                (a PRD not yet on main). Its capability-manifest sidecars
+                are the ones stamped. Omitted, sidecars are searched for in
                 *project_root*.
 
         RELEASE RULE (``pending``/``cancelled``): only a ``planning`` hold, or a
@@ -11226,10 +11226,11 @@ def create_mcp_server(
         Like ``manifest_stamping``, the key is attached ONLY when non-empty,
         so a clean batch's response is byte-identical to the pre-gate one.
 
-        A ``pending`` commit also stamps any capability-manifest sidecar the
-        batch names and attaches the ``manifest_stamping`` report, plus
-        ``manifest_stamping_action_required`` when it needs repair; it never
-        blocks the flip. The contract is the
+        A ``pending`` commit also stamps EVERY capability-manifest sidecar
+        the batch's PRD-bound tasks derive and attaches the
+        ``manifest_stamping`` report (one per-sidecar report under
+        ``sidecars``), plus ``manifest_stamping_action_required`` when the
+        batch needs repair; it never blocks the flip. The contract is the
         ``fused_memory.server.manifest_stamping`` module docstring. A
         ``manifest_root`` that is not an existing worktree of *project_root*'s
         repository, or that is the main checkout itself, is refused with
@@ -11344,12 +11345,13 @@ def create_mcp_server(
             await task_interceptor.index_committed_tasks(list(tasks_data), project_root)
             # Best-effort/never-raising (PRD γ, task 2578) — stamps real
             # task_ids + copies MECHANICAL delivered_checks for any batch
-            # task carrying prd_path/prd_task_label metadata. Reuses the
-            # already-fetched tasks_data (no extra reads). Attaches the report
-            # key whenever a batch task carries prd_path (naming any derived
-            # sidecar absent from the root searched under sidecar_not_found),
-            # so a batch with no capability-manifest involvement gets a
-            # byte-identical legacy response.
+            # task carrying prd_path/prd_task_label metadata, in every
+            # sidecar the batch derives (one per-sidecar report each, task
+            # 7111). Reuses the already-fetched tasks_data (no extra reads).
+            # Attaches the report key whenever a batch task carries prd_path
+            # (naming any derived sidecar absent from the root searched under
+            # sidecar_not_found), so a batch with no capability-manifest
+            # involvement gets a byte-identical legacy response.
             manifest_report = await stamp_capability_manifests(
                 project_root=project_root,
                 ids=ids,
