@@ -5389,8 +5389,21 @@ class OrchestratorConfig(BaseSettings):
             'Task 4031: when the task description/details no longer '
             'fingerprint to the plan _task_text_fp (or the plan has none), '
             'decline the Lever-B revalidation skip and tell the revalidating '
-            'architect. OFF restores the pre-4031 skip; plans are still '
-            'stamped.'
+            'architect. Task 7119: it also governs the crash-recovered plan '
+            'check, which routes such a recovered plan to that revalidation '
+            'instead of adopting it. OFF restores the pre-4031 skip and '
+            'adopts recovered plans as-is; plans are still stamped.'
+        ),
+    )
+    plan_text_merge_gate_enabled: bool = Field(
+        default=True,
+        description=(
+            'Task 7119: at merge-phase entry, re-read the live task text and '
+            'compare it with the plan _task_text_fp. An amended, missing or '
+            'unreadable fingerprint requeues the run into PLAN revalidation '
+            'instead of merging. Has effect only while '
+            'plan_text_fp_gate_enabled is on, because that gate is what makes '
+            'the next dispatch revalidate. OFF restores the pre-7119 merge.'
         ),
     )
     max_revalidation_age_hours: float = Field(
@@ -8211,6 +8224,9 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # self.config at each revalidation decision and never captured, so a
         # flip affects only the next decision.
         'plan_text_fp_gate_enabled',
+        # Merge-submission task-text re-check (task 7119) — read off self.config
+        # at each merge-phase entry and never captured.
+        'plan_text_merge_gate_enabled',
         # Merge-verify host selection order (task 5097, Lever C) — green-tier
         # because the policy is read per HostAllocator.acquire call and never
         # captured on the allocator, so a flip only changes which host the NEXT

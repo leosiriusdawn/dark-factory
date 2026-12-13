@@ -3780,8 +3780,13 @@ write it.
   `mem0_update.enabled` bullet below both give: a kill switch you can only
   pull by restarting the unit is not a kill switch. Enable, retune and
   kill all land on the next dispatch round.
-- `plan_text_fp_gate_enabled` (task 4031 amendment gate; OFF = pre-4031
-  Lever-B skip).
+- `plan_text_fp_gate_enabled` (task 4031 amendment gate, which since task
+  7119 also routes a drifted crash-recovered plan to revalidation; OFF =
+  pre-4031 Lever-B skip, and recovered plans are adopted as-is).
+- `plan_text_merge_gate_enabled` (task 7119 merge-submission re-check: an
+  amended, missing or unreadable task-text fingerprint requeues the run into
+  revalidation instead of merging; OFF = merge without re-checking the task
+  text; inert unless `plan_text_fp_gate_enabled` is on).
 - `defect_tests.*` (whole submodel: `mode`, `max_plan_repairs`,
   `max_proof_replans`, `proof_timeout_secs`, `streak_threshold`,
   `test_file_pattern`). `mode` (`off` / `shadow` / `enforce`, shipped
