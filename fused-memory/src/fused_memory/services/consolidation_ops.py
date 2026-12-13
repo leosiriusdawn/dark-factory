@@ -46,6 +46,7 @@ and are imported BY the tool rather than the other way round.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -301,14 +302,16 @@ async def group_declaration(
     ``SUPERSEDED_BY_METADATA_KEY``, contributes nothing. Task links merge by
     :func:`~fused_memory.utils.referent_resolution.union_links`; file paths
     keep member order, de-duplicated, up to ``MAX_FILE_LINKS``, and any
-    dropped beyond it are logged at WARNING. A read that raises propagates.
+    dropped beyond it are logged at WARNING. The members are read
+    concurrently, and a read that raises propagates.
     """
+    records = await asyncio.gather(*(
+        memory_service.get_memory_by_id(project_id=project_id, memory_id=member_id)
+        for member_id in member_ids
+    ))
     task_links = []
     file_paths: dict[str, None] = {}
-    for member_id in member_ids:
-        record = await memory_service.get_memory_by_id(
-            project_id=project_id, memory_id=member_id,
-        )
+    for record in records:
         metadata = (record or {}).get('metadata') or {}
         if record is None or SUPERSEDED_BY_METADATA_KEY in metadata:
             continue
@@ -479,10 +482,6 @@ async def apply_retain_arm(
     canonical_meta: dict[str, Any] = {}
     canonical_id: str
     if canonical_content is not None:
-        # `CanonicalUniquenessViolation` and `MemoryMetadataValidationError`
-        # are left to propagate to `@mcp_tool_errors`: the op refused before
-        # touching anything, so there is no partial state to describe and
-        # the flattened {'error', 'error_type'} envelope is the whole truth.
         try:
             links = await group_declaration(
                 memory_service, project_id=project_id, member_ids=group_ids,
@@ -504,6 +503,10 @@ async def apply_retain_arm(
             })
         canonical_meta = dict(extra_canonical_meta or {})
         canonical_meta.update({'topic': topic, 'canonical': True})
+        # `CanonicalUniquenessViolation` and `MemoryMetadataValidationError`
+        # are left to propagate to `@mcp_tool_errors`: the op refused before
+        # touching anything, so there is no partial state to describe and
+        # the flattened {'error', 'error_type'} envelope is the whole truth.
         written = await memory_service.add_memory(
             content=canonical_content,
             category=category,
