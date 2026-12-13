@@ -13557,6 +13557,45 @@ async def run_node_id_groups(
     return tuple([await run_group(i, g) for i, g in enumerate(groups)])
 
 
+class LegVerdict(StrEnum):
+    """What one module leg run alone says of its tree (:func:`run_leg_alone`)."""
+
+    PASSED = 'passed'
+    FAILED = 'failed'
+    NO_VERDICT = 'no_verdict'
+
+
+@dataclass(frozen=True)
+class LegAloneRun:
+    """A leg's verdict and the run behind it; ``verify`` is None when nothing ran or the run raised."""
+
+    verdict: LegVerdict
+    verify: VerifyResult | None
+
+
+async def run_leg_alone(
+    tree: Path, config: OrchestratorConfig, module_config: ModuleConfig, leg: verify_evidence.Leg,
+) -> LegAloneRun:
+    """*module_config*'s *leg* command alone on *tree*, once, in the merge role, as the merge gate runs a module leg.
+
+    NO_VERDICT when the module has no command for *leg*, or the run raised,
+    timed out or hit an infra-transient category (``_host_failure_categories``,
+    the main probes' predicate); otherwise PASSED or FAILED by its exit.
+    A cancellation propagates.
+    """
+    alone = verify_evidence.without_legs(module_config, frozenset(verify_evidence.Leg) - {leg})
+    if alone is None:
+        return LegAloneRun(LegVerdict.NO_VERDICT, None)
+    try:
+        result = await run_verification(tree, config, alone, max_retries=0, role='merge')
+    except Exception:
+        logger.warning('run_leg_alone: the %s leg of module %s raised in %s', leg, module_config.prefix, tree, exc_info=True)
+        return LegAloneRun(LegVerdict.NO_VERDICT, None)
+    if result.timed_out or _host_failure_categories(result):
+        return LegAloneRun(LegVerdict.NO_VERDICT, result)
+    return LegAloneRun(LegVerdict.PASSED if result.passed else LegVerdict.FAILED, result)
+
+
 #: Generous per-test timeout (seconds) injected into the main-tip-sweep
 #: isolated PRE-FILTER's re-run command via ``_with_pytest_timeout_str``.
 #: Same rationale as ``_MERGE_FLAKE_CONFIRM_TIMEOUT_SECS``: the

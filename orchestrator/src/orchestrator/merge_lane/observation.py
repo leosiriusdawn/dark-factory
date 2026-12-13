@@ -27,6 +27,7 @@ from shared.merge_evidence import (
 
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.merge_lane.batch_rule import RulePlan
+from orchestrator.merge_lane.culprit_scan import LEG_OF_CHECK_KIND
 from orchestrator.merge_lane.tested_tree import TestedTree
 from orchestrator.merge_lane.types import MergeOutcome
 from orchestrator.merge_lane.verify_failure_outcome import infra_red
@@ -59,7 +60,7 @@ VerdictSink = Callable[[VerdictFacts, VerifyResult], None]
 _SESSION_TRUNCATED = 'session_truncated'
 _LEG_WITHOUT_VERDICT_PREFIX = 'leg_without_verdict:'
 
-_CHECK_KIND_OF_LEG = {Leg.LINT: CheckKind.LINT, Leg.TYPE: CheckKind.TYPE}
+_CHECK_KIND_OF_LEG = {leg: kind for kind, leg in LEG_OF_CHECK_KIND.items()}
 
 
 def verdict_facts(result: VerifyResult, *, duration_secs: float, host: str) -> VerdictFacts:
@@ -93,7 +94,7 @@ def _failing_checks(result: VerifyResult) -> FailingChecks:
     return FailingChecks(
         checks=tests + legs,
         complete=_complete(result),
-        blocker=_blocker(result, has_tests=bool(tests), has_legs=bool(legs)),
+        blocker=_blocker(result, has_tests=bool(tests), legs=legs),
     )
 
 
@@ -116,15 +117,18 @@ def _leg_checks(units: tuple[VerifyUnit, ...]) -> Iterator[Check]:
             yield Check(_CHECK_KIND_OF_LEG[leg], module, None)
 
 
-def _blocker(result: VerifyResult, *, has_tests: bool, has_legs: bool) -> ScanBlocker | None:
+def _blocker(result: VerifyResult, *, has_tests: bool, legs: tuple[Check, ...]) -> ScanBlocker | None:
+    """Why *result*'s red cannot be scanned, first match; a global command's leg is a check the scan cannot run."""
     if is_unscoped_gate_failure(result):
         return ScanBlocker.UNSCOPED_GATE
-    if not has_tests and not has_legs:
+    if has_tests:
+        return None
+    if not legs:
         return ScanBlocker.NO_CHECKS
-    if not has_tests and _test_leg_red(result):
+    if _test_leg_red(result):
         return ScanBlocker.NO_IDS
-    if has_legs:
-        return ScanBlocker.LEG_RED
+    if all(check.module == GLOBAL_MODULE for check in legs):
+        return ScanBlocker.GLOBAL_LEG
     return None
 
 
