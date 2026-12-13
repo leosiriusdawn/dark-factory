@@ -113,6 +113,7 @@ from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER, SpeculativeMerge
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_cache import tree_objects
 from orchestrator.verify_cache.replay import CacheAccess
+from orchestrator.verify_categories import FailureCategory
 from orchestrator.verify_runner import RunnerUnavailable
 
 
@@ -1313,7 +1314,8 @@ class TreeScanRunner:
     checks ``culprit_scan.live_checks`` names from those runs, as ``run_scan``
     does -- each member: a member's files are its own tree's, or the root's
     plus its tip's, and a member with neither tree gets the NO_TREE run
-    ``run_scan`` gives it, asking the answer nothing. Records each run's
+    ``run_scan`` gives it, asking the answer nothing. A failing tree's
+    evidence carries a red verify's ``FailureCategory``. Records each run's
     ``(scan, tree_budget_secs, concurrency)`` in ``runs`` and every call in
     ``calls`` (``'reclaim'`` or ``'run:<observation id>'``). ``running`` is
     the asyncio task of the run in progress; ``entered`` is set when a run
@@ -1379,7 +1381,9 @@ class TreeScanRunner:
         confirm = {c: confirm_from.get(c, CheckStatus.PASS) for c in failed}
         labels = ', '.join(str(c.test_id or c.module) for c in failed)
         failure = (
-            FailureEvidence(category='test_failure', cause_hint=f'{name}: {labels}', report=f'{name} failed {labels}')
+            FailureEvidence(
+                category=FailureCategory.TEST_FAILURE, cause_hint=f'{name}: {labels}', report=f'{name} failed {labels}',
+            )
             if failed and said.evidence else None
         )
         return TreeRun(tree=name, statuses=statuses, confirm=confirm, failure=failure, secs=1.0,

@@ -59,6 +59,7 @@ from orchestrator.merge_lane.scan_lane import (
 from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember
 from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
 from orchestrator.verify import VerifyResult
+from orchestrator.verify_categories import FailureCategory
 
 pytestmark = pytest.mark.asyncio
 
@@ -474,6 +475,18 @@ class TestApplyingAVerdict:
         assert conviction.tip == 'tB2'
         assert conviction.checks == (T,)
         assert conviction.evidence.report == 'B2 failed tests/test_t.py::test_t'
+
+    async def test_a_conviction_whose_evidence_carries_a_failure_category_is_applied(
+        self, make_scene: Callable[..., Scene],
+    ) -> None:
+        scene = make_scene({'tip': {T: FAIL}, 'B2': {T: FAIL}})
+
+        await scene.scanned(entry_verdict())
+
+        assert scene.state.pending_convictions()['B2'].evidence.category == FailureCategory.TEST_FAILURE
+        [row] = scene.scan_rows()
+        assert row['outcome'] == 'applied'
+        assert [e for e in scene.escalations.filed if e.task_id == ESCALATION_TASK_ID] == []
 
     async def test_row11_no_member_tree_is_asked_for(self, make_scene: Callable[..., Scene]) -> None:
         answer = ByTree({'base': {T: FAIL}, 'tip': {T: FAIL}})
