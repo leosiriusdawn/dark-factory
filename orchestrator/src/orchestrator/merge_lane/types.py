@@ -2410,8 +2410,9 @@ class InflightEntry:
 
 
 @dataclass(frozen=True)
-class NoHost:
-    """``VerifyDispatcher.dispatch`` found no free verify host: park ``item``.
+class ParkedDispatch:
+    """``VerifyDispatcher.dispatch`` started no verify, so the loop parks
+    ``item`` on the redispatch park.
 
     ``item`` is what the dispatch produced, so a dispatch-time re-merge's
     replacement rather than the item it superseded, and its merger-ahead cap
@@ -2423,9 +2424,21 @@ class NoHost:
     def __post_init__(self) -> None:
         if self.item.cap_permit is not None:
             raise ValueError(
-                'NoHost.item must hold no cap_permit: dispatch released it; got '
+                f'{type(self).__name__}.item must hold no cap_permit: dispatch released it; got '
                 f'task={self.item.request.task_id!r} cap_permit={self.item.cap_permit!r}',
             )
+
+
+@dataclass(frozen=True)
+class NoHost(ParkedDispatch):
+    """``VerifyDispatcher.dispatch`` found no free verify host: park ``item``."""
+
+
+@dataclass(frozen=True)
+class AnchorPending(ParkedDispatch):
+    """``item``'s live anchor is still building its planned chain, so its
+    successor base is undecided: park ``item``, holding its permit, with no
+    lease and no re-merge, until the build decides (task 12569)."""
 
 
 @dataclass

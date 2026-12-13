@@ -54,6 +54,7 @@ from orchestrator.merge_lane.post_merge_verify import (
 from orchestrator.merge_lane.remerge_base import DispatchAnchor, RemergeClaim, entry_successor_base
 from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember, resolve_tested_tree
 from orchestrator.merge_lane.types import (
+    AnchorPending,
     ChainPlan,
     ChainResult,
     DecidedItem,
@@ -66,6 +67,7 @@ from orchestrator.merge_lane.types import (
     MergeOutcome,
     MergeRequest,
     NoHost,
+    ParkedDispatch,
     RealMergeItem,
     RemergeBase,
     SpeculativeItem,
@@ -189,6 +191,16 @@ def _anchor_reason(item: RealMergeItem, remerged: bool, stacking: DispatchAnchor
     if remerged and item.remerge_base is not None:
         return item.remerge_base.reason
     return stacking.anchor.reason
+
+
+def _parked_for_the_build(item: RealMergeItem, stacking: DispatchAnchor) -> AnchorPending:
+    """*item* waits for its anchor's owner to decide its successor base (task 12569)."""
+    logger.info(
+        'Task %s: live tip %s is provisional while its owner builds its chain; '
+        'parked until the build decides',
+        item.request.task_id, stacking.anchor.tip,
+    )
+    return AnchorPending(item)
 
 
 def _predispatch(item: SpeculativeItem, status: InflightStatus) -> InflightEntry:
@@ -397,14 +409,17 @@ class VerifyDispatcher:
             dispatch_facts=with_chain_members(GATE_INLINE_VERIFY_FACTS, req, None), **gate_kwargs,
         )
 
-    async def dispatch(self, item: SpeculativeItem) -> InflightEntry | NoHost:
+    async def dispatch(self, item: SpeculativeItem) -> InflightEntry | ParkedDispatch:
         """Dispatch *item* to a verify host.
 
         An :class:`InflightEntry` for the caller's frontier, which is a
         passthrough with no lease for an abandoned, halted or decided item, or
-        :class:`NoHost` when no slot is free, holding the item this dispatch
-        produced (a dispatch-time re-merge's replacement when there was one)
-        for the redispatch park. No return carries a cap permit.
+        a :class:`ParkedDispatch` for the redispatch park: :class:`NoHost`
+        when no slot is free, holding the item this dispatch produced (a
+        dispatch-time re-merge's replacement when there was one), or
+        :class:`AnchorPending` when its live anchor is still building its
+        chain, holding the item untouched (task 12569). No return carries a
+        cap permit.
         """
         item = self._release_cap_permit(item)
         req = item.request
@@ -449,16 +464,21 @@ class VerifyDispatcher:
 
     async def _dispatch_on_free_host(
         self, item: RealMergeItem, allocator: HostAllocator,
-    ) -> InflightEntry | NoHost:
+    ) -> InflightEntry | ParkedDispatch:
         """Re-merge a stale or dead-based item first, then verify what is current.
 
-        The entry keeps the ORIGINAL speculative flag; the permit follows the
-        item, so a replacement carries the permit its claim decided.
+        An item whose live anchor is still provisional parks before any
+        re-merge cause is weighed, so it takes no lease, discards nothing and
+        keeps its permit (task 12569). The entry keeps the ORIGINAL
+        speculative flag; the permit follows the item, so a replacement
+        carries the permit its claim decided.
         """
         was_speculative = item.speculative
         in_verify = self._frontier.has_inflight_verify()
         main_sha = await self._dispatch_main_sha(item, in_verify)
         stacking = self._remerge.dispatch_anchor(item, main_sha)
+        if stacking.tip_pending:
+            return _parked_for_the_build(item, stacking)
         cause = self._remerge_cause(item, main_sha, in_verify, stacking)
         if cause is not None:
             replacement = await self._remerge_stale(item, main_sha, cause)
@@ -546,11 +566,14 @@ class VerifyDispatcher:
         """Discard *item*'s build and re-merge it onto its claimed base.
 
         The registry holds the request at MERGING for the re-merge window.
-        A head's planned chain can publish while the re-merge runs, so the
-        replacement is re-checked once against INV-3 and the stacking rule
-        before the window closes (task 12567).  A merger holding *item*'s
-        commit (D2) is re-pointed only at the final replacement, so it never
-        stacks on an intermediate one that the re-check discards.
+        The replacement's base can die, or its anchor move, while the
+        re-merge runs, so it is re-checked once against INV-3 and the
+        stacking rule before the window closes (task 12567). That includes an
+        older entry's build still undecided when a newer anchor's verify dies;
+        a head's planned chain no longer publishes under it, since a dispatch
+        beside an undecided build parks first (task 12569).  A merger holding
+        *item*'s commit (D2) is re-pointed only at the final replacement, so
+        it never stacks on an intermediate one that the re-check discards.
         """
         req = item.request
         self._custody.note_transition(

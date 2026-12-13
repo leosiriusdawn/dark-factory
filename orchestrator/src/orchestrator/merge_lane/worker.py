@@ -270,9 +270,9 @@ from orchestrator.merge_lane.types import (
     MergeOutcome,
     MergeReadyPredicate,
     MergeRequest,
-    NoHost,
     OperatorMergeCancel,
     OutcomeKind,
+    ParkedDispatch,
     PendingGate,
     QueuedBranch,
     RealMergeItem,
@@ -12780,11 +12780,12 @@ class SpeculativeMergeWorker:
                     )
                     continue
 
-                if isinstance(dispatched, NoHost):
-                    # No host available: park what the dispatch produced on the
-                    # redispatch park's front (it came off the front, or the
-                    # park was empty).
-                    self._park_unhosted(dispatched, front=True)
+                if isinstance(dispatched, ParkedDispatch):
+                    # No host available, or the live anchor's chain build is
+                    # undecided (task 12569): park what the dispatch produced
+                    # on the redispatch park's front (it came off the front,
+                    # or the park was empty).
+                    self._park_undispatched(dispatched, front=True)
                     fill_done = True
                     break
                 entry = dispatched
@@ -13115,12 +13116,13 @@ class SpeculativeMergeWorker:
                     )
                     continue
 
-                if isinstance(dispatched, NoHost):
-                    # No host: park what the dispatch produced BEHIND the park.
-                    # This arm may be reached with the park non-empty (a rebased
-                    # head waiting for a host, task 8525), and a queue item is
+                if isinstance(dispatched, ParkedDispatch):
+                    # No host, or an undecided anchor build (task 12569): park
+                    # what the dispatch produced BEHIND the park.  This arm
+                    # may be reached with the park non-empty (a rebased head
+                    # waiting for a host, task 8525), and a queue item is
                     # newer than every parked one.
-                    self._park_unhosted(dispatched, front=False)
+                    self._park_undispatched(dispatched, front=False)
                     continue
                 entry = dispatched
 
@@ -16259,22 +16261,22 @@ class SpeculativeMergeWorker:
             )
         return entry
 
-    def _park_unhosted(self, no_host: NoHost, *, front: bool) -> None:
-        """Park the item a hostless dispatch produced on the redispatch park."""
-        item = no_host.item
+    def _park_undispatched(self, parked: ParkedDispatch, *, front: bool) -> None:
+        """Park the item a dispatch that started no verify produced on the redispatch park."""
+        item = parked.item
         self._note_transition(
             item.request.request_id, ItemLifecycleState.DISPATCHING,
             ItemLifecycleState.REDISPATCH_PARKED, live_obj=item,
         )
         self._intake.request_redispatch(item, front=front)
 
-    async def _dispatch_deciding(self, item: SpeculativeItem) -> InflightEntry | NoHost:
+    async def _dispatch_deciding(self, item: SpeculativeItem) -> InflightEntry | ParkedDispatch:
         """:meth:`VerifyDispatcher.dispatch`, publishing to a merger held on *item* (task
         7720) what *item*'s successors stack on: the dispatched entry's chain
         tip, else its own commit, which a dispatch-time re-merge replaced
         after the merger queued it. None on a raise, or when the entry built
-        no commit. A :class:`NoHost` return decides nothing, since the item
-        dispatches again later.
+        no commit. A :class:`ParkedDispatch` return decides nothing, since the
+        item dispatches again later.
 
         The decision is published here, at dispatch, unless the dispatch
         reserved a chain (task 7824). Then its verify task publishes it once
@@ -16287,7 +16289,7 @@ class SpeculativeMergeWorker:
         except BaseException:
             self._lookahead_hold.decide(rid, None)
             raise
-        if isinstance(dispatched, NoHost):
+        if isinstance(dispatched, ParkedDispatch):
             return dispatched
         if dispatched.chain_plan is None:
             self._decide_lookahead(dispatched)
