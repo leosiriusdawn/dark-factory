@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ from shared.testing_virtual_clock import virtual_clock_test
 
 from orchestrator.evals import runner
 from orchestrator.evals.configs import EvalConfig
+from orchestrator.evals.outcome import EvalOutcome
 from orchestrator.evals.results import ResultStore
 from orchestrator.workflow import WorkflowOutcome
 from orchestrator.workflow_types import TerminalReport
@@ -224,3 +226,40 @@ async def test_a_workflow_that_fails_after_its_ceiling_fired_reports_timeout(
     result = await _run_executor('run_eval', tmp_path, ResultStore(tmp_path / 'results'))
 
     assert result.outcome == 'timeout'
+
+
+class _ClaimsAfterTheCutOffWorkflow:
+    """Runs until cancelled, then returns *claimed*: a report naming a fact other than the ceiling."""
+
+    def __init__(self, claimed: TerminalReport) -> None:
+        self._claimed = claimed
+
+    async def run(self) -> TerminalReport:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return self._claimed
+        raise AssertionError('the event is never set')
+
+
+@pytest.mark.parametrize('claimed', [
+    pytest.param(
+        dataclasses.replace(ended(WorkflowOutcome.BLOCKED), cap_patience_spent=True),
+        id='cap-patience-spent',
+    ),
+    pytest.param(
+        dataclasses.replace(ended(WorkflowOutcome.BLOCKED), api_error_status=429),
+        id='provider-limit',
+    ),
+])
+@virtual_clock_test
+async def test_a_fired_ceiling_beats_what_the_report_claims(
+    claimed: TerminalReport, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    stub_workflow_cell(
+        monkeypatch, executor_task(tmp_path), _ClaimsAfterTheCutOffWorkflow(claimed),
+    )
+
+    result = await _run_executor('run_eval', tmp_path, ResultStore(tmp_path / 'results'))
+
+    assert result.outcome is EvalOutcome.TIMEOUT
