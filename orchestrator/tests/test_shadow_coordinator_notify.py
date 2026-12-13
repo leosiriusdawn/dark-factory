@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
+from collections.abc import Callable
 
 import pytest
 import pytest_asyncio
@@ -33,13 +34,14 @@ from _shadow_coordinator_doubles import (
     make_task,
     shadow_config,
 )
+from _steward_shadow_doubles import LINEAGE_ID, steward_l0
 from shared.cost_store import CostStore
 
 from orchestrator.event_store import EventType
 from orchestrator.run_store import ShadowCell, ShadowCellQuery
 from orchestrator.shadow_run_contract import CellRunOutcome, RunEnd
 from orchestrator.shadow_types import ReferenceKind, ShadowCellState, ShadowShape, ShadowStormCause
-from orchestrator.workflow_types import WorkflowState
+from orchestrator.workflow_types import StewardResolved, WorkflowState
 
 _S = ShadowCellState
 _W = WorkflowState
@@ -205,15 +207,89 @@ class TestNotifiesAreSynchronousAndSafe:
 @pytest.mark.asyncio
 class TestJoin:
     async def test_join_returns_when_a_trigger_ended_in_the_loop_turn_join_was_called(self, rig):
-        rig.coordinator.notify_transition(_TASK, _W.PLAN, _W.PLAN)
-        # One loop turn: the trigger's only step ends it first, so join runs
-        # while its done-callback is still queued for the next turn.
+        rig.coordinator.notify_transition('absent-task', _W.PLAN, _W.EXECUTE)
+        # One loop turn: the absent record is answered without suspending, so
+        # the trigger's only step ends it first, and join runs while its
+        # done-callback is still queued for the next turn.
         await asyncio.sleep(0)
         await rig.coordinator.join()
 
-        assert rig.reader.reads == []
-        assert rig.plans.reads == []
+        assert rig.reader.reads == ['absent-task']
         assert _cells(rig) == []
+
+
+def _tasks_added_by(notify: Callable[[], None]) -> set[asyncio.Task]:
+    """The tasks a synchronous notify call scheduled, by asyncio's own view."""
+    before = asyncio.all_tasks()
+    notify()
+    return asyncio.all_tasks() - before
+
+
+_LANDING = {'task_id': _TASK, 'request_id': 'req-1', 'branch': _TASK, 'state': 'done', 'merge_sha': _SHA}
+
+
+@pytest.mark.asyncio
+class TestANotifyThatOpensNothingSpawnsNothing:
+    async def test_a_transition_while_shadow_eval_is_off(self, tmp_path, costs):
+        rig = build_coordinator(tmp_path, costs, config=shadow_config(enabled=False))
+
+        added = _tasks_added_by(lambda: rig.coordinator.notify_transition(_TASK, _W.PLAN, _W.EXECUTE))
+        await rig.coordinator.join()
+
+        assert added == set()
+        assert rig.plans.reads == []
+
+    @pytest.mark.parametrize(('prev', 'new'), [(_W.PLAN, _W.PLAN), (_W.EXECUTE, _W.VERIFY)])
+    async def test_a_transition_whose_edges_open_no_listed_shape(self, rig, prev, new):
+        added = _tasks_added_by(lambda: rig.coordinator.notify_transition(_TASK, prev, new))
+
+        assert added == set()
+
+    async def test_a_merge_outcome_that_landed_nothing(self, rig):
+        payload = {'task_id': _TASK, 'state': 'superseded', 'merge_sha': None}
+
+        added = _tasks_added_by(lambda: rig.coordinator.notify_merge_finalized(payload))
+
+        assert added == set()
+
+    async def test_an_unreadable_merge_payload_is_logged_by_payload(self, rig, caplog):
+        payload = {'state': 'done'}
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.shadow_eval'):
+            added = _tasks_added_by(lambda: rig.coordinator.notify_merge_finalized(payload))
+
+        assert added == set()
+        [record] = [r for r in caplog.records if r.name == 'orchestrator.shadow_eval']
+        assert record.levelno == logging.WARNING
+        assert repr(payload) in record.getMessage()
+
+    async def test_a_landing_still_settles_after_shadow_eval_is_switched_off(self, tmp_path, costs, rig):
+        await _planning_done(rig)
+        off = build_coordinator(tmp_path, costs, config=shadow_config(enabled=False), store=rig.store)
+
+        added = _tasks_added_by(lambda: off.coordinator.notify_merge_finalized(_LANDING))
+        await off.coordinator.join()
+
+        assert len(added) == 1
+        [cell] = _cells(rig)
+        assert cell.state is _S.SETTLED
+        assert (cell.reference_kind, cell.reference_sha) == (ReferenceKind.LANDED, _SHA)
+
+    async def test_an_l0_while_the_steward_shape_is_unlisted(self, rig, tmp_path):
+        l0 = steward_l0(worktree=tmp_path)
+
+        added = _tasks_added_by(lambda: rig.coordinator.notify_steward_l0(l0))
+
+        assert added == set()
+
+    async def test_a_steward_conclusion_and_end_are_owed_whatever_the_config(self, rig):
+        concluded = _tasks_added_by(lambda: rig.coordinator.notify_steward_concluded(
+            LINEAGE_ID, 'esc-4242-1', StewardResolved('ruled'),
+        ))
+        ended = _tasks_added_by(lambda: rig.coordinator.notify_steward_ended(LINEAGE_ID))
+        await rig.coordinator.join()
+
+        assert (len(concluded), len(ended)) == (1, 1)
 
 
 _ACCEPTED_PLAN = {
