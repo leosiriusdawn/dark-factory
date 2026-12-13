@@ -1404,6 +1404,7 @@ class TestLaneRunBound:
             output_format=OutputFormat.OPAQUE,
             timeout_secs=600.0,
             launcher=UNPREFIXED,
+            nice=(),
         ))
 
         await asyncio.wait({ready, run}, return_when=asyncio.FIRST_COMPLETED)

@@ -613,7 +613,7 @@ async def test_a_red_pass_hands_its_confirm_a_runner_through_the_resolved_launch
     async def confirm_through_runner(
         target: ConfirmTarget, detect: RunRecord | None, runner: ConfirmRunner,
     ) -> Confirmed | Unconfirmable:
-        await runner(['sh', '-c', 'exit 0'], cwd=tmp_path, output_format=OutputFormat.OPAQUE, junit_path=None)
+        await runner(['sh', '-c', 'exit 0'], cwd=tmp_path, output_format=OutputFormat.OPAQUE, junit_path=None, nice=())
         return REPRODUCED
 
     await run_pass(

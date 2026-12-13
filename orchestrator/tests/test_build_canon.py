@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import logging
 import os
 import shlex
@@ -105,15 +106,17 @@ class TestShellCommand:
 
 
 class TestArgv:
-    COMMAND = ['nice', '-n', '19', 'sh', '-c', 'x']
+    COMMAND = ['sh', '-c', 'x']
+    NICE = ['nice', '-n', '19']
 
-    def test_unprefixed_argv_is_unchanged(self):
-        assert UNPREFIXED.argv(self.COMMAND) == self.COMMAND
+    def test_unprefixed_argv_is_the_nice_tier_then_the_command(self):
+        assert UNPREFIXED.argv(self.COMMAND, self.NICE) == [*self.NICE, *self.COMMAND]
+        assert UNPREFIXED.argv(self.COMMAND, ()) == self.COMMAND
 
     @pytest.mark.asyncio
-    async def test_prefixed_argv_only_puts_the_primitive_ahead(self, wt, primitive):
+    async def test_prefixed_argv_keeps_the_primitive_inside_the_nice_tier(self, wt, primitive):
         launcher = await _prefixed(wt)
-        assert launcher.argv(self.COMMAND) == [*launcher.prefix, *self.COMMAND]
+        assert launcher.argv(self.COMMAND, self.NICE) == [*self.NICE, *launcher.prefix, *self.COMMAND]
 
 
 class TestReap:
@@ -130,6 +133,39 @@ class TestReap:
         message = warnings[0].getMessage()
         assert str(target) in message
         assert 'unprefixed' in message
+
+    @pytest.mark.asyncio
+    async def test_a_link_to_a_stamped_generation_is_unlinked_loudly(self, wt, caplog):
+        generation = wt / '.gen.1'
+        (generation / 'debug').mkdir(parents=True)
+        (generation / '.reify-build-root').write_text(CANON)
+        target = wt / 'target'
+        target.symlink_to('.gen.1')
+        caplog.set_level(logging.WARNING, logger=LOGGER)
+        assert await _unset(wt) == UNPREFIXED
+        assert not os.path.lexists(target)
+        assert (generation / '.reify-build-root').is_file()
+        assert list(wt.parent.iterdir()) == [wt]
+        warnings = [r for r in caplog.records if r.name == LOGGER and r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert str(target) in warnings[0].getMessage()
+
+    @pytest.mark.asyncio
+    async def test_a_stamped_dir_it_cannot_claim_is_named_in_a_warning(self, wt, caplog):
+        target = _stamped_target(wt)
+        caplog.set_level(logging.WARNING, logger=LOGGER)
+        fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            assert await _unset(wt) == UNPREFIXED
+        finally:
+            os.close(fd)
+        assert (target / '.reify-build-root').is_file()
+        warnings = [r for r in caplog.records if r.name == LOGGER and r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        message = warnings[0].getMessage()
+        assert str(target) in message
+        assert 'unprefixed in it' in message
 
     @pytest.mark.asyncio
     async def test_unstamped_or_unlisted_dirs_are_left_alone(self, wt):

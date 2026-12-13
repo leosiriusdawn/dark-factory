@@ -53,9 +53,9 @@ class LegLauncher:
             return cmd
         return f'{shlex.join([*nice, *self.prefix, "/bin/bash", "-c"])} {shlex.quote(cmd)}'
 
-    def argv(self, command: Sequence[str]) -> list[str]:
-        """An offline-lane argv: the primitive, when prefixed, ahead of *command*, which carries its own nice tier."""
-        return [*self.prefix, *command]
+    def argv(self, command: Sequence[str], nice: Sequence[str]) -> list[str]:
+        """An offline-lane argv: nice outermost, then the primitive, then *command*, as in ``shell_command``."""
+        return [*nice, *self.prefix, *command]
 
 
 UNPREFIXED = LegLauncher()
@@ -100,25 +100,55 @@ def _claim_stamped(
     claims: list[Path] = []
     for name in build_dirs:
         path = worktree / name
-        if not (path / STAMP_FILE).is_file() or not _hold(path, held):
+        if not (path / STAMP_FILE).is_file():
             continue
-        claimed = claims_dir / f'{worktree.name}-{path.name}-{secrets.token_hex(4)}'
-        try:
-            claims_dir.mkdir(exist_ok=True)
-            os.rename(path, claimed)
-        except OSError as exc:
-            if os.path.lexists(path):
-                logger.warning(
-                    'build_canon: could not claim stamped %s (%s); the leg runs unprefixed in it',
-                    path, exc,
-                )
+        if path.is_symlink():
+            _unlink_stamped_link(path)
             continue
-        logger.warning(
-            'build_canon: removing %s, built at the canonical path; the leg runs unprefixed',
-            path,
-        )
-        claims.append(claimed)
+        claimed = _claim(path, claims_dir / f'{worktree.name}-{path.name}-{secrets.token_hex(4)}', held)
+        if claimed is not None:
+            claims.append(claimed)
     return claims
+
+
+def _unlink_stamped_link(link: Path) -> None:
+    """Drop a link to a stamped build (reify's ``target -> .gen.N``); the generation it names is the project's to collect."""
+    try:
+        os.unlink(link)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        _warn_left_in_place(link, str(exc))
+        return
+    logger.warning(
+        'build_canon: removing %s, a link to a build at the canonical path; the leg runs unprefixed',
+        link,
+    )
+
+
+def _claim(path: Path, claimed: Path, held: ExitStack) -> Path | None:
+    if not _hold(path, held):
+        _warn_left_in_place(path, 'another removal holds it, or it cannot be opened')
+        return None
+    try:
+        claimed.parent.mkdir(exist_ok=True)
+        os.rename(path, claimed)
+    except OSError as exc:
+        _warn_left_in_place(path, str(exc))
+        return None
+    logger.warning(
+        'build_canon: removing %s, built at the canonical path; the leg runs unprefixed',
+        path,
+    )
+    return claimed
+
+
+def _warn_left_in_place(path: Path, why: str) -> None:
+    if os.path.lexists(path):
+        logger.warning(
+            'build_canon: could not claim stamped %s (%s); the leg runs unprefixed in it',
+            path, why,
+        )
 
 
 def _claim_abandoned(claims_dir: Path, held: ExitStack) -> list[Path]:

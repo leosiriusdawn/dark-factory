@@ -9,12 +9,12 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from functools import partial
 from pathlib import Path
 
 import pytest
-from _canon_stub import canon_calls, write_canon_stub
+from _canon_stub import canon_calls, canon_niceness, write_canon_stub
 from _lane_episode_fakes import PYTEST_TIMEOUT_LINE
 from shared.lane_probe import LANE_ROLE_VARIABLE, OFFLINE_LANE_ROLE
 from shared.verify_admission import nice_prefix
@@ -216,6 +216,7 @@ async def _launch_exit_0(store: RunRecordStore, worktree: Path, meter: PressureM
         output_format=OutputFormat.OPAQUE,
         timeout_secs=_UNREACHED_BOUND_SECS,
         launcher=UNPREFIXED,
+        nice=(),
         meter=meter,
     )
     return launched.record
@@ -280,6 +281,7 @@ async def test_an_async_tests_chained_pytest_timeout_is_recorded_as_the_timeout_
         output_format=OutputFormat.PYTEST,
         timeout_secs=_UNREACHED_BOUND_SECS,
         launcher=UNPREFIXED,
+        nice=(),
         meter=_ScriptedMeter(),
     )
 
@@ -331,7 +333,7 @@ async def test_a_confirm_sub_run_records_its_own_window(tmp_path: Path):
     assert lane_pass is not None
     confirm = confirm_runner(store, lane_pass, lambda: _UNREACHED_BOUND_SECS, meter=_ScriptedMeter())
 
-    launched = await confirm(['sh', '-c', 'exit 0'], cwd=worktree, output_format=OutputFormat.OPAQUE, junit_path=None)
+    launched = await confirm(['sh', '-c', 'exit 0'], cwd=worktree, output_format=OutputFormat.OPAQUE, junit_path=None, nice=())
 
     assert launched.record.phase == Phase.CONFIRM.value
     assert _stored(store, 'q', Phase.CONFIRM).pressure == _STARVED_WINDOW
@@ -360,6 +362,10 @@ def _store_with_canon_pass(tmp_path: Path, command: str = 'q', leg: Leg = Leg.GE
     return store, worktree
 
 
+# nice -n 19 saturates at the ceiling whatever the test process's own niceness.
+_BACKGROUND_NICENESS = 19
+
+
 def _prefixed(worktree: Path) -> LegLauncher:
     return LegLauncher.through(worktree / PRIMITIVE)
 
@@ -371,7 +377,9 @@ def _resolver(launcher: LegLauncher) -> Callable[[Path], Awaitable[LegLauncher]]
     return launcher_for
 
 
-async def _launch_through(store: RunRecordStore, worktree: Path, launcher: LegLauncher) -> RunRecord:
+async def _launch_through(
+    store: RunRecordStore, worktree: Path, launcher: LegLauncher, nice: Sequence[str] = (),
+) -> RunRecord:
     lane_pass = store.current_pass('q')
     assert lane_pass is not None
     launched = await launch(
@@ -384,6 +392,7 @@ async def _launch_through(store: RunRecordStore, worktree: Path, launcher: LegLa
         output_format=OutputFormat.OPAQUE,
         timeout_secs=_UNREACHED_BOUND_SECS,
         launcher=launcher,
+        nice=nice,
     )
     return launched.record
 
@@ -396,6 +405,17 @@ async def test_a_prefixed_launch_runs_its_argv_through_the_primitive(tmp_path: P
 
     assert record.returncode == 0
     assert canon_calls(worktree) == [['exec', '--', 'sh', '-c', 'exit 0']]
+
+
+@pytest.mark.asyncio
+async def test_a_prefixed_launch_runs_the_primitive_inside_its_nice_tier(tmp_path: Path):
+    store, worktree = _store_with_canon_pass(tmp_path)
+
+    record = await _launch_through(store, worktree, _prefixed(worktree), nice_prefix('background'))
+
+    assert record.returncode == 0
+    assert canon_calls(worktree) == [['exec', '--', 'sh', '-c', 'exit 0']]
+    assert canon_niceness(worktree) == [_BACKGROUND_NICENESS]
 
 
 @pytest.mark.asyncio
@@ -418,7 +438,8 @@ async def test_a_generic_commands_detect_goes_through_the_resolved_launcher(tmp_
     returncode, _tail = await run_command(LaneCommand(name='q', command='true'), worktree, _HEAD)
 
     assert returncode == 0
-    assert canon_calls(worktree) == [['exec', '--', *nice_prefix('background'), 'sh', '-c', 'true']]
+    assert canon_calls(worktree) == [['exec', '--', 'sh', '-c', 'true']]
+    assert canon_niceness(worktree) == [_BACKGROUND_NICENESS]
 
 
 @pytest.mark.asyncio
@@ -430,10 +451,14 @@ async def test_a_confirm_sub_run_goes_through_its_launcher(tmp_path: Path):
         store, lane_pass, lambda: _UNREACHED_BOUND_SECS, launcher=_prefixed(worktree),
     )
 
-    launched = await confirm(['sh', '-c', 'exit 0'], cwd=worktree, output_format=OutputFormat.OPAQUE, junit_path=None)
+    launched = await confirm(
+        ['sh', '-c', 'exit 0'], cwd=worktree, output_format=OutputFormat.OPAQUE, junit_path=None,
+        nice=nice_prefix('background'),
+    )
 
     assert launched.record.phase == Phase.CONFIRM.value
     assert canon_calls(worktree) == [['exec', '--', 'sh', '-c', 'exit 0']]
+    assert canon_niceness(worktree) == [_BACKGROUND_NICENESS]
 
 
 def _write_script(worktree: Path, relative: str) -> None:
@@ -445,15 +470,15 @@ def _write_script(worktree: Path, relative: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ('factory', 'command', 'leg', 'script', 'args'),
+    ('factory', 'command', 'leg', 'script', 'args', 'niceness'),
     [
-        (suite_runner, LEGACY_NUMERIC_COMMAND, Leg.NUMERIC, RUN_OFFLINE_DEEP_SCRIPT, ['--test-threads=2']),
-        (infra_runner, LEGACY_INFRA_COMMAND, Leg.INFRA, RUN_ALL_INFRA_SCRIPT, ['--scope', INFRA_SCOPE]),
+        (suite_runner, LEGACY_NUMERIC_COMMAND, Leg.NUMERIC, RUN_OFFLINE_DEEP_SCRIPT, ['--test-threads=2'], _BACKGROUND_NICENESS),
+        (infra_runner, LEGACY_INFRA_COMMAND, Leg.INFRA, RUN_ALL_INFRA_SCRIPT, ['--scope', INFRA_SCOPE], os.nice(0)),
     ],
     ids=['suite', 'infra'],
 )
 async def test_the_legacy_detect_seams_go_through_the_resolved_launcher(
-    tmp_path: Path, factory, command: str, leg: Leg, script: str, args: list[str],
+    tmp_path: Path, factory, command: str, leg: Leg, script: str, args: list[str], niceness: int,
 ):
     store, worktree = _store_with_canon_pass(tmp_path, command, leg)
     _write_script(worktree, script)
@@ -463,3 +488,4 @@ async def test_the_legacy_detect_seams_go_through_the_resolved_launcher(
 
     assert returncode == 0
     assert canon_calls(worktree) == [['exec', '--', script, *args]]
+    assert canon_niceness(worktree) == [niceness]

@@ -356,6 +356,7 @@ async def launch(
     output_format: OutputFormat,
     timeout_secs: float,
     launcher: LegLauncher,
+    nice: Sequence[str],
     junit_path: Path | None = None,
     meter: PressureMeter = host_pressure_totals,
 ) -> Launched:
@@ -369,7 +370,7 @@ async def launch(
     A child still running after *timeout_secs* has its process group killed, and any other group still
     under *cwd* with it, and its run is recorded ``ended_by`` timeout.
     The record's ``pressure`` is the window between *meter*'s readings just before the spawn and after the end.
-    A prefixed *launcher* starts *argv* through the tree's build primitive; *argv* carries its own nice tier.
+    *nice* is the run's priority tier; a prefixed *launcher* starts *argv* through the tree's build primitive inside it.
     """
     output_path = lane_pass.output_path(phase)
     started_at = store.now()
@@ -377,7 +378,7 @@ async def launch(
         with output_path.open('wb') as output:
             before = _pressure_reading(meter, lane_pass, phase)
             proc = await spawn_group_leader(
-                *launcher.argv(argv), kill_group=_terminate_group, cwd=str(cwd), env=temp_root.export_into(env),
+                *launcher.argv(argv, nice), kill_group=_terminate_group, cwd=str(cwd), env=temp_root.export_into(env),
                 stdout=output.fileno(), stderr=asyncio.subprocess.STDOUT,
             )
             ended = await _within_bound(proc, proc.wait(), timeout_secs, cwd)
@@ -545,7 +546,7 @@ async def provision_worktree(worktree: Path, command: str, timeout_secs: float) 
 
 
 class ConfirmRunner(Protocol):
-    """Runs one confirm sub-run of a bound pass; a junit-producing confirm writes to ``junit_path``."""
+    """Runs one confirm sub-run of a bound pass at the *nice* tier; a junit-producing confirm writes to ``junit_path``."""
 
     @property
     def junit_path(self) -> Path: ...
@@ -557,6 +558,7 @@ class ConfirmRunner(Protocol):
         cwd: Path,
         output_format: OutputFormat,
         junit_path: Path | None,
+        nice: Sequence[str],
     ) -> Launched: ...
 
 
@@ -576,6 +578,7 @@ class _PassConfirmRunner:
         cwd: Path,
         output_format: OutputFormat,
         junit_path: Path | None,
+        nice: Sequence[str],
     ) -> Launched:
         return await launch(
             argv,
@@ -587,6 +590,7 @@ class _PassConfirmRunner:
             output_format=output_format,
             timeout_secs=self.run_bound(),
             launcher=self.launcher,
+            nice=nice,
             junit_path=junit_path,
             meter=self.meter,
         )
@@ -631,6 +635,7 @@ def suite_runner(
     async def run_suite(wt_path: Path, head: str, threads: int) -> tuple[int, str]:
         launched = await launch(
             [RUN_OFFLINE_DEEP_SCRIPT, f'--test-threads={threads}'],
+            nice=nice_prefix('background'),
             cwd=wt_path,
             env=_lane_env(),
             store=store,
@@ -658,6 +663,7 @@ def infra_runner(
     async def run_infra(wt_path: Path, head: str, threads: int) -> tuple[int, str]:
         launched = await launch(
             [RUN_ALL_INFRA_SCRIPT, '--scope', INFRA_SCOPE],
+            nice=(),
             cwd=wt_path,
             env=_lane_env(),
             store=store,
@@ -689,7 +695,8 @@ def command_runner(
         lane_pass = require_current_pass(store, cmd.name)
         command, junit_path = _with_junit(cmd.command, lane_pass.junit_path(Phase.DETECT))
         launched = await launch(
-            [*nice_prefix('background'), 'sh', '-c', command],
+            ['sh', '-c', command],
+            nice=nice_prefix('background'),
             cwd=await asyncio.to_thread(command_cwd, wt_path, cmd),
             env=_lane_env(),
             store=store,

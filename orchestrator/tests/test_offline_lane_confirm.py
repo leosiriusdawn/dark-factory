@@ -150,6 +150,7 @@ class _Call:
     cwd: Path
     output_format: OutputFormat
     junit_path: Path | None
+    nice: list[str]
 
 
 @dataclass
@@ -162,9 +163,9 @@ class _FakeRunner:
     calls: list[_Call] = field(default_factory=list)
 
     async def __call__(
-        self, argv: Any, *, cwd: Path, output_format: OutputFormat, junit_path: Path | None,
+        self, argv: Any, *, cwd: Path, output_format: OutputFormat, junit_path: Path | None, nice: Any,
     ) -> Launched:
-        self.calls.append(_Call(list(argv), cwd, output_format, junit_path))
+        self.calls.append(_Call(list(argv), cwd, output_format, junit_path, list(nice)))
         return Launched(self.rerun, self.text[-2000:], self.text)
 
     @property
@@ -232,7 +233,7 @@ class TestConfirmMode:
         run_cwd = target.worktree / 'fused-memory'
         call = runner.only_call
         assert (call.cwd, call.output_format) == (run_cwd, OutputFormat.PYTEST)
-        assert call.argv[0] == 'nice' and call.argv[-3:-1] == ['sh', '-c']
+        assert call.nice == nice_prefix('background') and call.argv[-3:-1] == ['sh', '-c']
         if _narrowable(command):
             assert outcome == Confirmed(ConfirmMode.NARROWED, ('tests/t.py::test_a',), (), ())
             assert call.junit_path == JUNIT_PATH
@@ -597,6 +598,7 @@ class TestLegacyLegs:
         assert outcome == Confirmed(ConfirmMode.LEG_NATIVE, ('tests::test_b', 'tests::test_a'), (), ())
         assert runner.only_call == _Call(
             [RUN_OFFLINE_DEEP_SCRIPT, '--test-threads=1', '--confirm-failed'], tmp_path, OutputFormat.OPAQUE, None,
+            nice_prefix('background'),
         )
 
     @pytest.mark.asyncio
@@ -617,7 +619,7 @@ class TestLegacyLegs:
 
         assert outcome == Confirmed(ConfirmMode.INTERSECTED, ('test_x.sh',), ('test_y.sh',), ('test_z.sh',))
         assert runner.only_call == _Call(
-            [RUN_ALL_INFRA_SCRIPT, '--scope', INFRA_SCOPE], tmp_path, OutputFormat.INFRA, None,
+            [RUN_ALL_INFRA_SCRIPT, '--scope', INFRA_SCOPE], tmp_path, OutputFormat.INFRA, None, [],
         )
 
     @pytest.mark.asyncio
@@ -858,7 +860,7 @@ def _appending(command: str = AUDIT_COMMAND) -> LaneCommand:
 
 
 def _appended_ids_argv(command: str, *ids: str) -> list[str]:
-    return [*nice_prefix('background'), 'sh', '-c', f'{command} "$@"', 'sh', *ids]
+    return ['sh', '-c', f'{command} "$@"', 'sh', *ids]
 
 
 class TestAppendedIdsNarrowing:
@@ -887,6 +889,7 @@ class TestAppendedIdsNarrowing:
         assert outcome == Confirmed(ConfirmMode.NARROWED, ids, (), ())
         assert runner.only_call == _Call(
             _appended_ids_argv(AUDIT_COMMAND, *ids), project / 'fused-memory', OutputFormat.PYTEST, None,
+            nice_prefix('background'),
         )
 
     @pytest.mark.asyncio
@@ -1256,7 +1259,7 @@ class TestCancelledLaunch:
         sub_run = asyncio.create_task(launch(
             ['sh', '-c', script], cwd=tmp_path, env=dict(os.environ), store=store,
             lane_pass=lane_pass, phase=Phase.DETECT, output_format=OutputFormat.PYTEST,
-            timeout_secs=_unreached_bound(), launcher=UNPREFIXED,
+            timeout_secs=_unreached_bound(), launcher=UNPREFIXED, nice=(),
         ))
         root = Path(await _wait_for_file(started))
         sleeper = int(await _wait_for_file(grandchild))

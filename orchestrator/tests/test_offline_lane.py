@@ -799,8 +799,8 @@ async def test_default_suite_runner_builds_run_offline_deep_command(tmp_path: Pa
     mock_exec.assert_awaited_once()
     argv = mock_exec.call_args.args
     kwargs = mock_exec.call_args.kwargs
-    assert list(argv) == ['scripts/run-offline-deep.sh', '--test-threads=6'], (
-        'argv must invoke the offline-deep script with the thread count'
+    assert list(argv) == [*nice_prefix('background'), 'scripts/run-offline-deep.sh', '--test-threads=6'], (
+        'argv must invoke the offline-deep script with the thread count, in the background tier its own role applies'
     )
     assert kwargs['cwd'] == str(wt_path), 'cwd must be the _offline-deep worktree'
     assert kwargs['env']['DF_VERIFY_ROLE'] == 'offline', (
@@ -1051,7 +1051,9 @@ async def test_a_red_numeric_pass_runs_the_serial_confirm_failed_invocation(tmp_
     lane_pass = worker.records.current_pass(LEGACY_NUMERIC_COMMAND)
     assert lane_pass is not None
     confirm_call = mock_exec.call_args_list[1]
-    assert list(confirm_call.args) == ['scripts/run-offline-deep.sh', '--test-threads=1', '--confirm-failed']
+    assert list(confirm_call.args) == [
+        *nice_prefix('background'), 'scripts/run-offline-deep.sh', '--test-threads=1', '--confirm-failed',
+    ]
     assert confirm_call.kwargs['cwd'] == str(wt_path)
     _assert_lane_env(confirm_call.kwargs['env'])
     assert lane_pass.output_path(Phase.CONFIRM).read_bytes() == b'tests::test_b\ntests::test_a\n'
@@ -1986,7 +1988,7 @@ async def test_the_workers_command_runner_goes_through_the_primitive_when_canon_
     returncode, _tail = await worker.command_runner(LaneCommand(name='q', command='true'), wt, _CANON_HEAD)
 
     assert returncode == 0
-    assert canon_calls(wt) == [['exec', '--', *nice_prefix('background'), 'sh', '-c', 'true']]
+    assert canon_calls(wt) == [['exec', '--', 'sh', '-c', 'true']]
 
 
 @pytest.mark.asyncio
