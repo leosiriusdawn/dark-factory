@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from _interrupt_points import wait_until_exists
 from shared.testing_own_time import OwnTimeExceeded, WallLimitExceeded, run_on_own_time
 
 from orchestrator.build_canon import (
@@ -193,8 +194,7 @@ class TestReap:
         path = os.environ['PATH']
         _put_hanging_rm_on_path(tmp_path / 'bin', started, monkeypatch)
         resolution = asyncio.create_task(_unset(wt))
-        while not started.exists():
-            await asyncio.sleep(0.01)
+        await wait_until_exists(started)
         resolution.cancel()
         with pytest.raises(asyncio.CancelledError):
             await resolution
