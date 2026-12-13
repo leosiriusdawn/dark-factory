@@ -647,6 +647,7 @@ async def _make_merged_item(
     content: str,
     *,
     task_id: str | None = None,
+    task_files: list[str] | None = None,
 ):
     """Create a merged RealMergeItem on a fresh branch (real git, no mocks).
 
@@ -667,7 +668,7 @@ async def _make_merged_item(
         branch=QueuedBranch.parse(branch, config.git.branch_prefix),
         worktree=wt,
         pre_rebased=False,
-        task_files=None,
+        task_files=task_files,
         module_configs=[],
         config=config,
         result=loop.create_future(),
@@ -2313,7 +2314,7 @@ async def _strike_dead_verifies(
         verifier.then(hangs_until(asyncio.Event()))
         req, item = await _make_merged_item(
             git_ops, config, f'{task_id}-strike-{strike}', f'strike{strike}.py',
-            f's={strike}\n', task_id=task_id,
+            f's={strike}\n', task_id=task_id, task_files=[f'strike{strike}.py'],
         )
         worker._register_owned_merge_worktree(item.merge_wt)
         result = await asyncio.wait_for(
@@ -2322,6 +2323,9 @@ async def _strike_dead_verifies(
         assert result.status == InflightStatus.REQUEUED, result
         assert q.get_nowait() is req
     dispatcher.VERIFY_ABANDON_POLL_SECS, clock.tick = poll, tick
+    assert verifier.entered_count == strikes, (
+        'every strike must hang in its own verify, or its script is left for the next one'
+    )
     verifier.verified.clear()
     verifier.verify_calls.clear()
     verifier.entered_count = 0
