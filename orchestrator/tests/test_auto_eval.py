@@ -219,6 +219,13 @@ def _auto_eval_events(f: _Fixture) -> list:
     ]
 
 
+def _auto_eval_skipped_events(f: _Fixture) -> list:
+    return [
+        c for c in f.event_emit.call_args_list
+        if c.args and c.args[0] == EventType.auto_eval_skipped
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Harness._find_prior_auto_eval_redos
 # ---------------------------------------------------------------------------
@@ -1114,3 +1121,122 @@ async def test_supersede_cancel_failure_is_isolated(tmp_path: Path):
     assert set(emit_calls[0].kwargs['data']['superseded_redo_ids']) == {
         'redo-old-1', 'redo-old-2',
     }
+
+
+# ---------------------------------------------------------------------------
+# Total accounting: with auto-eval enabled, every optimistic-path block emits
+# exactly one of auto_eval_dispatched / auto_eval_skipped.
+# ---------------------------------------------------------------------------
+
+
+def _exhaust_budget(f: _Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def _high_used() -> float:
+        return 100.0
+
+    monkeypatch.setattr(f.harness, '_auto_eval_budget_used_24h', _high_used)
+
+
+def _reject_the_pending_flip(f: _Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    _rejecting_flip(f)
+
+
+def _decline_cases() -> list:
+    return [
+        pytest.param(
+            {}, {'block_phase': 'merge'}, None,
+            'block_phase_not_eligible', None, id='phase-not-eligible',
+        ),
+        pytest.param(
+            {}, {'block_phase': 'plan', 'block_category': 'infra_issue'}, None,
+            'block_category_excluded', None, id='category-excluded',
+        ),
+        pytest.param(
+            {'auto_eval_redo': True}, {}, None,
+            'original_is_redo', None, id='original-is-redo',
+        ),
+        pytest.param(
+            {'redo_budget_usd': 10.0}, {}, _exhaust_budget,
+            'budget_exhausted', None, id='budget-exhausted',
+        ),
+        pytest.param(
+            {'submit_payload': {'error': 'curator full'}}, {}, None,
+            'submit_produced_no_redo', None, id='submit-failed',
+        ),
+        pytest.param(
+            {'submit_payload': {
+                'task_id': 'other-redo', 'status': 'pending',
+                'combined': True, 'planning_mode': True,
+            }}, {}, None,
+            'submit_produced_no_redo', None, id='submit-combined',
+        ),
+        pytest.param(
+            {'submit_payload': {'ticket': 'tkt_x'}}, {}, None,
+            'submit_produced_no_redo', None, id='submit-ticket',
+        ),
+        pytest.param(
+            {}, {}, _reject_the_pending_flip,
+            'pending_flip_failed', 'redo-1', id='pending-flip-failed',
+        ),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('make_kwargs', 'report_kwargs', 'arrange', 'reason', 'redo_task_id'),
+    _decline_cases(),
+)
+async def test_every_declined_optimistic_block_emits_one_skipped_event(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    make_kwargs: dict,
+    report_kwargs: dict,
+    arrange,
+    reason: str,
+    redo_task_id: str | None,
+):
+    f = _make(project_root=tmp_path / 'proj', **make_kwargs)
+    if arrange is not None:
+        arrange(f, monkeypatch)
+    report = _make_report(**report_kwargs)
+
+    await f.harness._maybe_auto_eval(f.assignment, report)
+
+    assert _auto_eval_events(f) == []
+    [skipped] = _auto_eval_skipped_events(f)
+    assert skipped.kwargs['task_id'] == 'orig-task'
+    data = skipped.kwargs['data']
+    assert data['reason'] == reason
+    assert data['optimistic_path'] == 'simple_task'
+    assert data['block_phase'] == report.block_phase
+    assert data['block_category'] == report.block_category
+    assert data['redo_task_id'] == redo_task_id
+
+
+@pytest.mark.asyncio
+async def test_a_dispatched_redo_emits_no_skipped_event(tmp_path: Path):
+    f = _make(project_root=tmp_path / 'proj')
+
+    await f.harness._maybe_auto_eval(f.assignment, _make_report())
+
+    assert len(_auto_eval_events(f)) == 1
+    assert _auto_eval_skipped_events(f) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('make_kwargs', 'report_kwargs'),
+    [
+        pytest.param({}, {'outcome': WorkflowOutcome.DONE}, id='not-blocked'),
+        pytest.param({'optimistic_path': None}, {}, id='full-path-dispatch'),
+        pytest.param({'auto_eval_enabled': False}, {}, id='auto-eval-disabled'),
+    ],
+)
+async def test_a_non_trigger_emits_neither_event(
+    tmp_path: Path, make_kwargs: dict, report_kwargs: dict,
+):
+    f = _make(project_root=tmp_path / 'proj', **make_kwargs)
+
+    await f.harness._maybe_auto_eval(f.assignment, _make_report(**report_kwargs))
+
+    assert _auto_eval_events(f) == []
+    assert _auto_eval_skipped_events(f) == []
