@@ -3280,13 +3280,20 @@ no longer matches, the result carries `amendment_advisory`:
 
 A task with no stamp, a metadata-only write that rotates nothing, and a
 whitespace-only reflow get no advisory. The running agent of an
-`in-progress` task does not see the amendment. Its next dispatch takes the
-revalidation path (task 4031) and re-plans against the new text.
+`in-progress` task still does not see the amendment. But when that run
+reaches merge, the orchestrator re-reads the task text, declines to merge
+and requeues the task
+(`orchestrator/src/orchestrator/workflow.py::TaskWorkflow._requeue_if_task_text_moved`).
+Its next dispatch then takes the revalidation path (task 4031) and re-plans
+against the new text (task 7119; kill switch `plan_text_merge_gate_enabled`).
+A crash-recovered plan whose stamp no longer matches is revalidated the same
+way instead of being resumed as-is.
 
 `will_replan` True is a prediction, not an observation. It assumes the
-orchestrator's default `plan_text_fp_gate_enabled: true`, which fused-memory
-cannot read, and a later dispatch. An `in-progress` task whose running agent
-marks it done first never gets one.
+orchestrator's defaults `plan_text_fp_gate_enabled: true` and
+`plan_text_merge_gate_enabled: true`, which fused-memory cannot read, and a
+later dispatch. An `in-progress` task that reaches done without a merge
+submission never gets one: an agent-reported done, or a done found on main.
 
 Every such amendment also journals a `task_text_amended` reconciliation
 event carrying the advisory plus `writer_source` (`update_task` or
