@@ -14,6 +14,7 @@ from shared.task_statuses import TaskStatus
 
 from orchestrator.event_store import EventType
 from orchestrator.module_charter import derive_modules
+from orchestrator.restored_hold import RestoredHold, RestoredHoldKind
 
 if TYPE_CHECKING:
     from orchestrator.event_store import EventStore
@@ -55,10 +56,14 @@ _STAMP_VOID_STATUSES: frozenset[str] = frozenset({TaskStatus.DONE, TaskStatus.CA
 class _RequestOwner:
     request_id: str
 
+    kind = RestoredHoldKind.RECOVERED_REQUEST
+
 
 @dataclass(frozen=True)
 class _StampOwner:
     stamp: RejoinStamp
+
+    kind = RestoredHoldKind.WAITING_FOR_START
 
     @property
     def request_id(self) -> str:
@@ -99,9 +104,10 @@ class HoldTasks(Protocol):
         self, ids: list[str] | None = ...,
     ) -> tuple[dict[str, str], Exception | None]: ...
     def restore_hold(
-        self, task_id: str, modules: list[str], /, *, reason: str,
+        self, task_id: str, modules: list[str], /, *, reason: str, kind: RestoredHoldKind,
     ) -> UncontestedAcquisition: ...
-    def holds_restored(self, tid: str, /) -> bool: ...
+    def restored_hold(self, tid: str, /) -> RestoredHold | None: ...
+    def mark_restored_hold_waiting(self, task_id: str, /) -> bool: ...
     def release_restored_hold(self, task_id: str, /) -> bool: ...
     async def flush_state_snapshot(self) -> None: ...
 
@@ -121,7 +127,7 @@ class RecoveredMergeHolds:
         """True while *task_id*'s locks are this request's restored hold, never again once it was dispatched."""
         return (
             self._owners.get(task_id) == _RequestOwner(request_id)
-            and self._tasks.holds_restored(task_id)
+            and self._tasks.restored_hold(task_id) is not None
         )
 
     def release(self, task_id: str, request_id: str) -> None:
@@ -136,11 +142,12 @@ class RecoveredMergeHolds:
         if self._owners.get(task_id) != _RequestOwner(request_id):
             return
         self._owners[task_id] = _StampOwner(stamp)
+        self._tasks.mark_restored_hold_waiting(task_id)
 
     def stamp_owned(self, task_id: str) -> RejoinStamp | None:
         """The stamp that owns *task_id*'s still-undispatched hold, if one does."""
         owner = self._owners.get(task_id)
-        if isinstance(owner, _StampOwner) and self._tasks.holds_restored(task_id):
+        if isinstance(owner, _StampOwner) and self._tasks.restored_hold(task_id) is not None:
             return owner.stamp
         return None
 
@@ -153,7 +160,7 @@ class RecoveredMergeHolds:
         for tid, owner in list(self._owners.items()):
             if not isinstance(owner, _StampOwner):
                 continue
-            if not self._tasks.holds_restored(tid):
+            if self._tasks.restored_hold(tid) is None:
                 del self._owners[tid]
                 continue
             age = (now - datetime.fromisoformat(owner.stamp.stamped_at)).total_seconds()
@@ -305,7 +312,7 @@ class RecoveredMergeHolds:
             return False
 
     def _take(self, tid: str, owner: _Owner, keys: list[str], reason: LockRestoreReason) -> bool:
-        acquisition = self._tasks.restore_hold(tid, keys, reason=reason)
+        acquisition = self._tasks.restore_hold(tid, keys, reason=reason, kind=owner.kind)
         if acquisition.acquired:
             self._owners[tid] = owner
             logger.info(

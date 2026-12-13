@@ -49,6 +49,7 @@ from orchestrator.recovered_merge_holds import (
     OverdueRejoin,
     RecoveredMergeHolds,
 )
+from orchestrator.restored_hold import RestoredHoldKind
 from orchestrator.scheduler import Scheduler
 
 pytestmark = pytest.mark.medium
@@ -101,6 +102,11 @@ def _event_data(store: EventStore, name: str, task_id: str) -> list[dict]:
 
 def _held(scheduler: Scheduler) -> Mapping[str, tuple[str, ...]]:
     return scheduler.get_state_snapshot().held_by_task
+
+
+def _restored_kind(scheduler: Scheduler) -> RestoredHoldKind | None:
+    restored = scheduler.restored_hold(_TID)
+    return restored.kind if restored is not None else None
 
 
 def _held_on_disk(h: Harness) -> Mapping[str, tuple[str, ...]]:
@@ -509,7 +515,7 @@ class TestARejoinStampOwnsTheHold:
 
         assert _held(scene.scheduler)[_TID] == _keys(scene.harness, _FILES)
         assert not holds.holds(_TID, request.request_id)
-        assert scene.scheduler.holds_restored(_TID)
+        assert _restored_kind(scene.scheduler) is RestoredHoldKind.WAITING_FOR_START
         assert holds.stamp_owned(_TID) == stamp
         holds.release(_TID, request.request_id)
         assert _held(scene.scheduler)[_TID] == _keys(scene.harness, _FILES)
@@ -527,7 +533,7 @@ class TestARejoinStampOwnsTheHold:
         [acquired] = _event_data(scene.store, 'lock_acquired', _TID)
         assert acquired['reason'] == LockRestoreReason.REJOIN_STAMP == 'rejoin_stamp'
         assert holds.stamp_owned(_TID) == stamp
-        assert scene.scheduler.holds_restored(_TID)
+        assert _restored_kind(scene.scheduler) is RestoredHoldKind.WAITING_FOR_START
 
     async def test_a_task_its_journalled_request_restored_is_skipped(self, tmp_path: Path) -> None:
         scene = _scene(tmp_path)
