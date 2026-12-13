@@ -625,34 +625,27 @@ _REGISTRY_PREFIXES = frozenset(mc.prefix for mc in _DRIFT_REGISTRY)
 
 
 @pytest.mark.asyncio
-class TestDriftCheckFullGateSpecNoDerivation:
-    """The check's spec is the full gate over the config's registry, task_files None."""
+class TestDriftCheckRunsTheFullGateOnBothLegs:
+    """Both legs run the full gate: no leg narrows it to a diff of its host's main."""
 
-    async def test_the_check_runs_the_full_gate_over_the_registry(self, tmp_path: Path) -> None:
-        """Fix 1b (task 2886, PRD §8δ): re-dispatching a scoped spec that produced a
-        trivial pass would trivially pass on both hosts and could never catch the
-        trivial-pass divergence class.  The spec is built from config alone, so
-        no landing's task scope can narrow it and nothing derives task files.
+    async def test_neither_leg_derives_a_scope_from_its_host(self, tmp_path: Path) -> None:
+        """Fix 1b (task 2886, PRD §8δ): a leg scoped to a diff could never see an
+        environment difference elsewhere in the gate.  The local leg is handed no
+        files and the remote leg's spec carries None, both the full gate (task 7466).
         """
-        import orchestrator.verify_runner as _vr
+        scene = _DriftScene.build(tmp_path, registry=_DRIFT_REGISTRY, merge_verify_breadth='scoped')
+        local_scopes: list[Any] = []
 
-        scene = _DriftScene.build(tmp_path, registry=_DRIFT_REGISTRY)
-        spec_calls: list[tuple[Any, frozenset[str]]] = []
-        orig_build_spec = _vr.build_merge_verify_spec
+        async def record(_wt: Path, _config: Any, _modules: Any, task_files: Any, **_options: Any) -> VerifyResult:
+            local_scopes.append(task_files)
+            return _PASS
 
-        def spy_build_spec(config, module_configs, task_files, **kw):
-            spec_calls.append((task_files, frozenset(mc.prefix for mc in module_configs)))
-            return orig_build_spec(config, module_configs, task_files, **kw)
+        verifier = FakeVerifier(delegates_to(record))
 
-        derive_spy = AsyncMock(return_value=['derived/from/mq.py'])
-        with (
-            patch('orchestrator.merge_lane.drift.build_merge_verify_spec', side_effect=spy_build_spec),
-            patch('orchestrator.merge_lane.post_merge_verify._derive_task_files_from_git', derive_spy),
-        ):
-            await _finished(await scene.land(scene.check(), _laptop_verdict()))
+        await _finished(await scene.land(scene.check(verifier), _laptop_verdict()))
 
-        assert spec_calls == [(None, _REGISTRY_PREFIXES)]
-        derive_spy.assert_not_awaited()
+        assert local_scopes == [()]
+        assert scene.remote.run_merge_verify.await_args.args[1].task_files is None
 
 
 # ---------------------------------------------------------------------------

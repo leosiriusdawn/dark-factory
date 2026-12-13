@@ -351,7 +351,9 @@ class MergeVerifySpec:
     ------
     verify_commands     : one VerifyCommand per module, scoped to task_files
     unscoped_typecheck  : the _run_unscoped_typechecks gate spec
-    task_files          : files in the merge commit (None → full verify)
+    task_files          : the dispatcher's scope: the merge's files, or None for the
+                          full gate, which no leg narrows to a diff against its
+                          own host's main
     verify_env          : environment overrides (RUSTC_WRAPPER, CARGO_INCREMENTAL, …).
                           APPLIED ONTO the consuming host's config in
                           run_merge_verify_on_worktree (task 5496): the spec wins
@@ -602,6 +604,7 @@ def build_merge_verify_spec(
     The spec is a host-independent projection carried through dispatch for
     forward-compat with γ/δ (the remote runner consumes it over the wire).
     LocalRunner does not use it to drive execution — it uses the live objects.
+    A None *task_files* is the full gate on every leg.
     """
     verify_commands = tuple(VerifyCommand.from_module_config(mc) for mc in module_configs)
     unscoped_commands = tuple(
@@ -914,6 +917,16 @@ class VerifyRunner(Protocol):
 # ---------------------------------------------------------------------------
 
 
+def _merge_leg_task_files(task_files: tuple[str, ...] | None) -> tuple[str, ...]:
+    """The files a merge leg hands ``run_scoped``: the scope's files, or () for the full gate.
+
+    Never None, because ``run_scoped_verification`` reads None as "derive the
+    files from this host's ``git.main_branch``", and a merge leg runs the scope
+    its dispatcher decided (task 7466).
+    """
+    return () if task_files is None else task_files
+
+
 class LocalRunner:
     """Wraps the current local verify path (run_scoped_verification + _run_unscoped_typechecks).
 
@@ -949,6 +962,9 @@ class LocalRunner:
         dispatch_reason: str | None = None,
     ) -> None:
         """Initialise LocalRunner.
+
+        *task_files* is the merge's scope as its dispatcher decided it: the
+        changed files, or None for the full gate.  The runner never derives one.
 
         *archive_root* threads merge-verify logs to ``data/verify-logs/<task_id>/``
         when set.  Default ``None`` preserves byte-identical behaviour for all
@@ -1027,7 +1043,7 @@ class LocalRunner:
             self._merge_wt,
             self._config,
             self._module_configs,
-            task_files=self._task_files,
+            task_files=_merge_leg_task_files(self._task_files),
             max_retries=0,
             is_merge_verify=True,
             force_workspace=self._config.merge_verify_workspace,
