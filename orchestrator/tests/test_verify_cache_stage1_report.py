@@ -509,6 +509,18 @@ class TestFiling:
         assert fake.submitted_keys() == (_site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),)
         assert _last_run(layout)['filing']['attempted'] is True
 
+    async def test_a_table_3_row_whose_file_the_tree_lacks_is_printed_not_filed_beside_a_filed_row(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        flags = Flags(failed_only_observed=frozenset({TestRef(MODULE, T2)}))
+        records = (_read_at('/srv/data', THING_READ, 2.0), observed_test(T2))
+        observed_pass(layout.store, PassSpec(observations={MODULE: records}, flags=flags))
+        status, lines = await _report(layout, server_url, capsys)
+        assert status == 0
+        assert any('test_t2' in line and 'not filed:' in line and 'no test file' in line for line in lines)
+        assert fake.submitted_keys() == (_site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),)
+        assert _last_run(layout)['filing']['attempted'] is True
+
     async def test_rows_f1_refuses_are_printed_and_recorded_as_not_filed_and_the_exit_is_0(
         self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
     ) -> None:
