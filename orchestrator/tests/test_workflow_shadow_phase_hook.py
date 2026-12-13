@@ -4,7 +4,7 @@ A phase move happens in one place inside the workflow. With a
 ``shadow_coordinator`` it tells that sink ``(task_id, prev, new)`` after the
 phase events are written, and applies no shadow policy of its own: deciding
 which move is a phase edge is the coordinator's job
-(``shadow_eval.py::phase_edges``). A sink that raises never breaks a run.
+(``shadow_open_policy.py::phase_edges``). A sink that raises never breaks a run.
 
 Every test drives a whole ``TaskWorkflow.run()``. The workflow is real and
 built through ``build_workflow`` with an eval-mode MCP stub and a real

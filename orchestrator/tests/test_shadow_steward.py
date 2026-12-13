@@ -21,7 +21,7 @@ from shared.task_statuses import TaskStatus
 
 from orchestrator.evals.metrics import RoleUnderTest
 from orchestrator.evals.results import ResultLoadError
-from orchestrator.shadow_eval import candidate_has_credentials, cost_basis_of, shape_admits
+from orchestrator.shadow_open_policy import candidate_has_credentials, cost_basis_of, shape_admits
 from orchestrator.shadow_steward import (
     ProductionL0Record,
     RecordedCall,

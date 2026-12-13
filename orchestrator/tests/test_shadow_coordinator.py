@@ -48,14 +48,12 @@ from orchestrator.shadow_eval import (
     CREDIT_WINDOW,
     CellEndReason,
     CellRunOutcome,
-    HostVerdict,
     RunEnd,
     ShadowCoordinator,
     ShadowCoordinatorDeps,
-    cost_basis_of,
     run_end_change,
-    sample_point,
 )
+from orchestrator.shadow_open_policy import HostVerdict, cost_basis_of, sample_point
 from orchestrator.shadow_scoring import ShadowReference, score_architect_cell
 from orchestrator.shadow_types import (
     CostBasis,

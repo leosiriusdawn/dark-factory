@@ -293,7 +293,7 @@ def _escalation_uncontained(leg: LegInvocation) -> str | None:
     return f'task_id={leg.task_id!r} cwd={str(leg.cwd)!r}'
 
 
-# Ordered like shadow_eval.py::_OPEN_GATES: each rule returns the offending
+# Ordered like shadow_open_policy.py::_OPEN_GATES: each rule returns the offending
 # value it observed, or None when the leg passes it.
 _ISOLATION_RULES: tuple[tuple[IsolationGap, Callable[[LegInvocation], str | None]], ...] = (
     (IsolationGap.STRICT_MCP_OFF, _strict_mcp_off),

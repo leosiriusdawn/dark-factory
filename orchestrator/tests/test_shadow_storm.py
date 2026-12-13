@@ -39,20 +39,17 @@ from orchestrator.shadow_eval import (
     TRAILING_WINDOW,
     CostPair,
     CostRatioVerdict,
-    HostVerdict,
-    OpenInputs,
     RatioSkip,
     RunEndedCell,
     StormFacts,
     StormState,
     StormTrip,
-    budget_exhausted,
     cost_ratio_verdict,
-    decide_open,
     evaluate_storm,
     failure_streak_tripped,
     storm_window_start,
 )
+from orchestrator.shadow_open_policy import HostVerdict, OpenInputs, budget_exhausted, decide_open
 from orchestrator.shadow_types import (
     CostBasis,
     PlanSource,

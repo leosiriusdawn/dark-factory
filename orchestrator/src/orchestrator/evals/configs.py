@@ -789,7 +789,7 @@ def _claude_endpoint_config(
         logger.warning(
             "ν candidate %r has no base URL — ANTHROPIC_AUTH_TOKEN is left "
             "blank, so the shadow credential gate "
-            "(shadow_eval.py::candidate_has_credentials) skips it as "
+            "(shadow_open_policy.py::candidate_has_credentials) skips it as "
             "no_credentials and no key goes to an unknown endpoint.",
             name,
         )
