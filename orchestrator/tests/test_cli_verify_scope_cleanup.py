@@ -60,8 +60,10 @@ from orchestrator.task_verify_spec import task_spec_to_json
 from orchestrator.verify_cancel import (
     WATCHDOG_FIRE_TRIGGER_TOKEN,
     WatchdogTrigger,
+    collect_descendants,
     kill_process_tree,
     pgid_file,
+    read_ppid_map,
 )
 from orchestrator.verify_runner import result_from_json
 from orchestrator.verify_scope_registry import reap_dead_runs, registry_dir
@@ -273,6 +275,8 @@ def _kill_leftover_scopes(fake: FakeScopeSystemd) -> None:
 class _RealVerifyTask:
     """A real ``verify-task --request-id`` child whose one leg leaves an orphaned scope.
 
+    The orphan is handed over only once it has escaped the child's /proc tree.
+
     Its stderr goes to a file and its stdout to /dev/null, so no wait can block
     on a pipe the test is not reading. Only stdin, the dispatch channel, is a pipe.
     """
@@ -337,14 +341,26 @@ class _RealVerifyTask:
                 self.child.stdin.close()
 
     def wait_for_leg_orphan(self) -> int:
-        """The pid of the orphan the leg started, waited for on the child's own time."""
-        if not wait_for_child(self.child, lambda: _holds_a_pid(self.orphan_pidfile)):
+        """The leg orphan's pid, once it is outside the child's /proc walk, on the child's own time."""
+        if not wait_for_child(self.child, self._leg_orphan_escaped):
             returncode = self.child.poll()
-            pytest.fail(
-                f'verify-task (poll={returncode!r}) never started its leg orphan; '
-                f'stderr: {self.stop()[-3000:]}'
+            orphan = _held_pid(self.orphan_pidfile)
+            unmet = (
+                'never started its leg orphan' if orphan is None
+                else f"leg orphan {orphan} never left the child's /proc tree"
             )
-        return read_pidfile(self.orphan_pidfile)
+            pytest.fail(
+                f'verify-task (poll={returncode!r}) {unmet}; stderr: {self.stop()[-3000:]}'
+            )
+        orphan = _held_pid(self.orphan_pidfile)
+        assert orphan is not None
+        return orphan
+
+    def _leg_orphan_escaped(self) -> bool:
+        orphan = _held_pid(self.orphan_pidfile)
+        return orphan is not None and orphan not in collect_descendants(
+            self.child.pid, read_ppid_map(),
+        )
 
     def stop(self) -> str:
         """Kill the child's tree, then every scope nothing stopped, then reap; its stderr."""
@@ -357,12 +373,11 @@ class _RealVerifyTask:
         return self.stderr()
 
 
-def _holds_a_pid(path: Path) -> bool:
+def _held_pid(path: Path) -> int | None:
     try:
-        int(path.read_text().strip())
+        return int(path.read_text().strip())
     except (OSError, ValueError):
-        return False
-    return True
+        return None
 
 
 @contextlib.contextmanager
