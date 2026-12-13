@@ -478,9 +478,11 @@ type_check_command: "uv run --project shared pyright scripts/"
 # Any green run of this form is therefore at least 5562s, so
 # min_budget(S) >= 11100, past the 7200 that ruling D17 caps a leg budget at
 # (tests/scripts/test_module_verify_budgets.py::CENSUS_FLOOR_REFUSAL_CEILING).
-# No budget can cover it. W and the key below are NOT raised; the conflict is
-# escalated (task 5280), and the general fix, a separate bound for the serial
-# recovery leg in verify.py, is follow-up tkt_0RY34R7JTS4GPZ16Z2QPZVZQVP.
+# No value of this key can cover it, so W and the key below are NOT raised.
+# OPEN GAP, owned by task 13829 (a bound of its own for the serial recovery
+# leg, fleet-wide): until task 13829 lands, ENV_TRANSIENT serial recovery of
+# this leg is killed at this budget, and the verify ends as infra_timeout
+# ("Verification timed out during env-recovery retry") instead of recovering.
 # A second sequential run was not made: it could only raise S, so it could
 # not change that outcome.
 #
@@ -512,7 +514,7 @@ type_check_command: "uv run --project shared pyright scripts/"
 # MIN_MODULE_BUDGET_SECS = min_budget(W) = 3500. The ~2.6x multiple below is
 # this family's sizing habit, not a gate; 4100 is ~2.33x W.
 # W is the parallel form's archive worst only: the serial recovery form of
-# (1) has no green run and cannot fit under D17 at all (escalated, task 5280).
+# (1) has no green run and cannot fit under D17, an open gap task 13829 owns.
 # HISTORY (task 13082): the ceiling floor bound at 3600 while the ceiling was 1800.
 # HISTORY (task 11916): min_budget bound at 3500 while the ceiling was <= 1560.
 # HISTORY (task 11825): W = 1219.31s (run 7) sized the key at 2500 through
