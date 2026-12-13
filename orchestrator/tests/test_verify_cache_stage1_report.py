@@ -72,6 +72,7 @@ from orchestrator.verify_cache.stage1.passes import (
     NoProducer,
     ReadFailure,
     StoreRead,
+    UnknownSeconds,
     read_store,
 )
 from orchestrator.verify_cache.stage1_report import (
@@ -753,6 +754,10 @@ _ONE_HELD = Filed(
     lookup_failure='refused',
     submitted=0,
 )
+_USABLE = PassSummary(Path('/passes/usable'), HEAD, STARTED, True)
+_UNUSABLE = PassSummary(Path('/passes/unusable'), HEAD, STARTED, False)
+_FAILURE = ('pass.json is malformed',)
+_UNKNOWN = UnknownSeconds(frozenset({TestRef(MODULE, T)}), 'its observation file was unreadable')
 
 
 @pytest.mark.asyncio
@@ -867,6 +872,25 @@ class TestRunRecord:
     async def test_a_read_summary_of_no_producer_or_a_failed_read_holds_no_passes(self) -> None:
         assert ReadSummary.of(NoProducer()) == ReadSummary()
         assert ReadSummary.of(ReadFailure(('r',))) == ReadSummary(failure=('r',))
+
+    @pytest.mark.parametrize(
+        ('fields', 'named'),
+        [
+            ({'passes': (_USABLE,), 'failure': _FAILURE}, '/passes/usable'),
+            ({'tables_pass': _USABLE.directory, 'failure': _FAILURE}, '/passes/usable'),
+            ({'unknown_seconds': (_UNKNOWN,), 'failure': _FAILURE}, _UNKNOWN.reason),
+            ({'passes': (_USABLE,), 'tables_pass': Path('/passes/elsewhere')}, '/passes/elsewhere'),
+            ({'passes': (_USABLE, _UNUSABLE), 'tables_pass': _UNUSABLE.directory}, '/passes/unusable'),
+        ],
+        ids=['failure-with-passes', 'failure-with-tables-pass', 'failure-with-unknown-seconds',
+             'tables-pass-not-read', 'tables-pass-unusable'],
+    )
+    async def test_a_read_summary_no_read_could_give_is_refused_naming_what_does_not_fit(
+        self, fields: dict[str, Any], named: str,
+    ) -> None:
+        with pytest.raises(ValueError) as raised:
+            ReadSummary(**fields)
+        assert named in str(raised.value)
 
     async def test_a_read_summary_of_passes_none_usable_names_no_tables_pass(self, layout: Layout) -> None:
         incomplete = observed_pass(
