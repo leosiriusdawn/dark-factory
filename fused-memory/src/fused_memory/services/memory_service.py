@@ -1137,7 +1137,7 @@ class MemoryService:
         ``defer_transient_mem0_failure=False`` is for callers that need the Mem0
         id synchronously because they act on it in the same call: a transient
         failure is then reported failed, not queued, and is safe to re-run
-        (an openai error proves nothing persisted, per
+        (a transient failure proves nothing persisted, per
         ``mem0_write_retry.classify_transient_provider_failure``).
         """
         scope = Scope(project_id=project_id, agent_id=agent_id, session_id=session_id)
