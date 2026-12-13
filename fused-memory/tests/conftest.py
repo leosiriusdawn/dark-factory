@@ -86,7 +86,6 @@ if _escalation_src not in sys.path:
 
 from _fm_helpers import (  # noqa: E402
     complete_paged_read,
-    install_identity_mocks,
     pydantic_spec,
     reap_leaked_ticket_workers,
     resolve_xdist_worker_id,
@@ -800,8 +799,9 @@ def make_backend_over_fake_graphiti():
     The real backend stays in the path; only the graphiti_core client is
     replaced.  ``_driver_for`` returns None because there is no FalkorDB
     driver and the fake ignores ``client.search(driver=...)``.
-    ``install_identity_mocks`` keeps the post-write reconcile off the
-    nonexistent driver.
+    The backend's own identity-lock methods serve in the test's hold
+    namespace, and FakeGraphitiClient's results carry no nodes, so the
+    post-write node reconcile reads no graph.
     Its width guard (``_width_guards.empty_registry_guard``) probes no unregistered graph.
     """
     def _factory(
@@ -813,7 +813,6 @@ def make_backend_over_fake_graphiti():
         backend.client = fake  # type: ignore[assignment]
         backend._client_for = MagicMock(return_value=fake)  # type: ignore[method-assign]  # debt: task 12925
         backend._driver_for = MagicMock(return_value=None)  # type: ignore[method-assign]  # debt: task 12925
-        install_identity_mocks(backend, config=config)  # type: ignore[arg-type]  # debt: ticket tkt_0RY2YT03FD99KQ3GWMGXFSRZJ8
         return backend
 
     return _factory

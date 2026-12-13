@@ -230,6 +230,10 @@ def install_identity_mocks(
         need the awaited call to not raise. Tests that care about
         resolve/collapse behavior override this per-test.
 
+    It is for MagicMock doubles only: a real GraphitiBackend needs none of it,
+    because it owns these methods and takes ``hold_namespace=`` and config at
+    construction.
+
     Args:
         mock_graphiti: The ``MagicMock()`` a test injects as the service's ``graphiti=``.
             Mutated in place; nothing is returned.
