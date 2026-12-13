@@ -1625,3 +1625,75 @@ class TestReferentSourceDatum:
         )
 
         assert datum == unknown_datum('no journal', REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS)
+
+    _PREDATES_REASON = (
+        'get_referent_source_counts returned no projects list: fused-memory predates task 3674'
+    )
+
+    @pytest.mark.defect('review:3674:d3f36b9135b7')
+    def test_an_empty_answer_from_an_older_server_is_unknown_not_fresh(self):
+        from dashboard.data.memory import (
+            REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
+            referent_source_datum,
+        )
+
+        datum = referent_source_datum({}, measured_at=self.MEASURED_AT)
+
+        assert datum == unknown_datum(self._PREDATES_REASON, REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS)
+
+    @pytest.mark.defect('review:3674:d3f36b9135b7')
+    def test_an_answer_without_a_projects_key_is_unknown(self):
+        from dashboard.data.memory import (
+            REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
+            referent_source_datum,
+        )
+        raw = {k: v for k, v in _REFERENT_WINDOW.items() if k != 'projects'}
+
+        datum = referent_source_datum(raw, measured_at=self.MEASURED_AT)
+
+        assert datum == unknown_datum(self._PREDATES_REASON, REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS)
+
+    @pytest.mark.defect('review:3674:d3f36b9135b7')
+    def test_a_projects_value_that_is_not_a_list_is_unknown(self):
+        from dashboard.data.memory import (
+            REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
+            referent_source_datum,
+        )
+
+        datum = referent_source_datum(
+            {**_REFERENT_WINDOW, 'projects': {'dark_factory': {}}}, measured_at=self.MEASURED_AT,
+        )
+
+        assert datum == unknown_datum(self._PREDATES_REASON, REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS)
+
+    @pytest.mark.defect('review:3674:d3f36b9135b7')
+    @pytest.mark.parametrize('entry', [
+        pytest.param(
+            {k: v for k, v in _REFERENT_WINDOW['projects'][0].items() if k != 'writes'},
+            id='entry-without-writes',
+        ),
+        pytest.param(None, id='non-object-entry'),
+    ])
+    def test_a_project_entry_without_a_writes_object_is_unknown(self, entry):
+        from dashboard.data.memory import referent_source_datum
+
+        datum = referent_source_datum(
+            {**_REFERENT_WINDOW, 'projects': [entry]}, measured_at=self.MEASURED_AT,
+        )
+
+        assert datum.state is DatumState.UNKNOWN
+        assert datum.value is None
+        assert 'writes' in datum.reason
+
+    def test_an_empty_projects_list_is_still_a_fresh_measurement(self):
+        from dashboard.data.memory import (
+            REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
+            referent_source_datum,
+        )
+        raw = {**_REFERENT_WINDOW, 'projects': []}
+
+        datum = referent_source_datum(raw, measured_at=self.MEASURED_AT)
+
+        assert datum == Datum(
+            raw, self.MEASURED_AT, DatumState.FRESH, None, REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
+        )

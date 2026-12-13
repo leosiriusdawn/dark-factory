@@ -92,3 +92,15 @@ def test_a_hung_tool_call_is_bounded_and_degrades(client, monkeypatch):
     assert cancelled, 'asyncio.wait_for never cancelled the hung leg'
     assert leg.await_args is not None
     assert leg.await_args.kwargs.get('timeout') == budget
+
+
+@pytest.mark.defect('review:3674:d3f36b9135b7')
+def test_an_older_server_without_the_tool_is_unknown_not_a_fresh_empty_window(client):
+    with patch('dashboard.data.memory.mcp_tool_call', new=_answering({})):
+        resp = client.get(_PATH)
+
+    assert resp.status_code == 200, resp.text
+    datum = resp.json()['REFERENT_SOURCE_COUNTS']
+    assert datum['state'] == 'unknown'
+    assert datum['value'] is None
+    assert 'predates task 3674' in datum['reason']
