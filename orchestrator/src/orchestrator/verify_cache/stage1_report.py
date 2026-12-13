@@ -25,6 +25,7 @@ from orchestrator.verify_cache.defect_filing import (
     Filed,
     Filer,
     FilingInProgress,
+    FilingLockUnavailable,
     FilingRun,
     FilingState,
     Instrument,
@@ -213,7 +214,9 @@ async def _attempt(inputs: ReportInputs, rows: list[DefectRow], run: FilingRun) 
         return FilingNotAttempted(f'another filing attempt is in progress: {exc}')
     except RunRecordUnreadable as exc:
         return FilingNotAttempted(f'the filing run record is unreadable: {exc}')
-    except ValueError as exc:
+    except FilingLockUnavailable as exc:
+        return FilingNotAttempted(f'the filing lock could not be taken: {exc}')
+    except (OSError, ValueError) as exc:
         return FilingInterrupted(f'{type(exc).__name__}: {exc}')
 
 
