@@ -167,19 +167,32 @@ def orphan_command(pidfile: Path, *, spawner_gate: Path | None = None) -> str:
 
 
 def spawner_gate_release(gate: Path) -> Callable[[], bool]:
-    """Open *gate* for writing to release the spawner orphan_command's *spawner_gate* blocks."""
+    """A wait predicate releasing the spawner blocked on *gate* (see orphan_command).
+
+    It opens the fifo for writing and answers False only while no reader holds it,
+    then True from the releasing call onward, so a wait that re-checks its
+    predicate (_verify_task_cli.py::wait_for_child) still sees it released.
+    """
+    released = False
 
     def release() -> bool:
-        try:
-            fd = os.open(gate, os.O_WRONLY | os.O_NONBLOCK)
-        except OSError as exc:
-            if exc.errno != errno.ENXIO:
-                raise
-            return False
-        os.close(fd)
-        return True
+        nonlocal released
+        released = released or _try_open_for_writing(gate)
+        return released
 
     return release
+
+
+def _try_open_for_writing(fifo: Path) -> bool:
+    """Open and close *fifo* for writing; False only when no reader holds it (ENXIO)."""
+    try:
+        fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError as exc:
+        if exc.errno != errno.ENXIO:
+            raise
+        return False
+    os.close(fd)
+    return True
 
 
 def launch_scope(unit: str, command: str) -> None:
