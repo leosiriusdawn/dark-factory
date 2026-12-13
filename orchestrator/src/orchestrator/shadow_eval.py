@@ -4,10 +4,14 @@ Each orchestrator process owns one coordinator. It turns production's phase
 moves into shadow cells, drives each cell's run, settles the cell against
 production's own outcome, and pauses itself on a storm. Synchronous callers
 (the workflow, the merge lane) reach it through the ``notify_*`` methods, which
-return at once and leave the work to a trigger task the coordinator owns. The pure policy
-(sampling, the open-gate walk, the storm guards) is module functions over
-typed snapshots; the coordinator only gathers those snapshots and records
-their consequences. Design: plans/live-shadow-eval-prd.md C2.
+return at once and leave the work to a trigger task the coordinator owns.
+
+The pure policy lives beside it: sampling and the open-gate walk in
+``shadow_open_policy.py``, the storm guards in ``shadow_storm_policy.py``, and
+C4's settle reading and scoring in ``shadow_scoring.py``. What a runner is
+handed and reports is ``shadow_run_contract.py``. The coordinator only gathers
+those modules' snapshots and records their consequences.
+Design: plans/live-shadow-eval-prd.md C2.
 """
 
 from __future__ import annotations
@@ -27,7 +31,6 @@ from escalation.models import Escalation
 from shared.cost_store import CostStore
 from shared.psi import PsiSample
 from shared.task_read import TaskAbsent, TaskFound, TaskRead, TaskReadFailed
-from shared.task_statuses import TaskStatus
 
 from orchestrator.config import PsiAdmissionConfig, ShadowEvalConfig
 from orchestrator.evals.configs import EvalConfig, get_config_by_name
@@ -63,7 +66,12 @@ from orchestrator.shadow_run_contract import (
     run_end_change,
     runner_raised_reason,
 )
-from orchestrator.shadow_scoring import ShadowReference, consequence_leg_warranted
+from orchestrator.shadow_scoring import (
+    MergeFinalized,
+    ShadowReference,
+    consequence_leg_warranted,
+    task_is_cancelled,
+)
 from orchestrator.shadow_steward import (
     ProductionL0Record,
     StewardConclusions,
@@ -102,12 +110,10 @@ __all__ = [
     'CREDIT_WINDOW',
     'EXPIRE_BATCH_LIMIT',
     'ExpireSweep',
-    'MergeFinalized',
     'ShadowCoordinator',
     'ShadowCoordinatorDeps',
     'StewardLineages',
     'StewardShapeDeps',
-    'task_is_cancelled',
 ]
 
 
@@ -118,58 +124,6 @@ CREDIT_WINDOW = timedelta(hours=5)
 # --------------------------------------------------------------------------- #
 # Production's outcome, as a settle reads it                                   #
 # --------------------------------------------------------------------------- #
-
-# Only these advance main with a merge_sha. 'superseded' is replaced by a later
-# request and 'conflict'/'blocked' may be retried, so none of them is final.
-_LANDING_STATES = frozenset({'done', 'done_wip_recovery'})
-
-
-
-def task_is_cancelled(read: TaskRead) -> bool:
-    """Whether a live task read says the task was cancelled, so it will not land.
-
-    A run that ends blocked or cancelled says nothing of the kind: such a task
-    is routinely re-dispatched and lands. An absent or unreadable record, and
-    a missing or unknown status, are False.
-    """
-    if not isinstance(read, TaskFound):
-        return False
-    try:
-        return TaskStatus(read.task.get('status')) is TaskStatus.CANCELLED
-    except ValueError:
-        return False
-
-
-def _required_text(payload: Mapping[str, Any], name: str) -> str:
-    value = payload.get(name)
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f'merge_finalized payload: {name} must be a non-blank str (got {value!r})')
-    return value
-
-
-@dataclass(frozen=True)
-class MergeFinalized:
-    """The fields of a ``merge_finalized`` payload that a settle reads, parsed once."""
-
-    task_id: str
-    state: str
-    merge_sha: str | None
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> MergeFinalized:
-        sha = payload.get('merge_sha')
-        return cls(
-            task_id=_required_text(payload, 'task_id'),
-            state=_required_text(payload, 'state'),
-            merge_sha=sha if isinstance(sha, str) and sha.strip() else None,
-        )
-
-    def reference(self) -> ShadowReference | None:
-        """The landed reference, or ``None`` when this outcome landed nothing."""
-        if self.state in _LANDING_STATES and self.merge_sha is not None:
-            return ShadowReference.landed(self.merge_sha)
-        return None
-
 
 @dataclass(frozen=True)
 class _Landing:

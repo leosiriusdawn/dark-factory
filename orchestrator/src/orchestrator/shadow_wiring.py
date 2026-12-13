@@ -1,7 +1,9 @@
 """Builds one run's shadow coordinator from production's own effect boundaries.
 
-``shadow_eval.py`` owns every shadow policy. This module only binds the
-coordinator's dependencies to the run it lives in:
+The shadow policy lives in ``shadow_open_policy.py``,
+``shadow_storm_policy.py`` and ``shadow_scoring.py``, and the coordinator that
+applies it in ``shadow_eval.py``. This module only binds the coordinator's
+dependencies to the run it lives in:
 - the run's stores;
 - one runner per shape behind ``ShadowRunnerByShape``: the implementer
   shape, consequence leg 1 (the architect shape), consequence leg 2 and the

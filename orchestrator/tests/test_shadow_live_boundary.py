@@ -67,7 +67,13 @@ from _workflow_helpers import _derive_meta_root_like_production
 from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS, AgentResult, AllAccountsCappedException
 from shared.cost_store import CostStore
 
-from orchestrator import shadow_eval
+from orchestrator import (
+    shadow_eval,
+    shadow_open_policy,
+    shadow_run_contract,
+    shadow_scoring,
+    shadow_storm_policy,
+)
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.briefing import IMPLEMENTER_ACTIONS
 from orchestrator.agents.token_pricing import TokenUsage
@@ -283,8 +289,13 @@ class TestRow13NeverReachesTheMergeLane:
         assert not is_under(Path(cell.worktree_path), lane_base)
 
 
-def test_row_13_the_coordinator_module_imports_no_merge_client():
-    imported = _imports_of(Path(shadow_eval.__file__))
+@pytest.mark.parametrize(
+    'module',
+    [shadow_eval, shadow_open_policy, shadow_storm_policy, shadow_run_contract, shadow_scoring],
+    ids=lambda module: module.__name__.rpartition('.')[2],
+)
+def test_row_13_the_coordinator_and_its_policy_modules_import_no_merge_client(module):
+    imported = _imports_of(Path(module.__file__))
 
     assert not {name for name in imported if name.startswith('orchestrator.merge_lane')}
     assert not imported & _MERGE_CLIENTS
