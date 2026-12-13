@@ -107,9 +107,10 @@ async def test_a_stalled_store_read_answers_read_deadline_exceeded_naming_the_st
 
 @pytest.mark.timing(reason='the get_task read deadline expiring is the behaviour under test')
 @pytest.mark.asyncio
-async def test_a_stalled_store_read_is_named_even_when_resolving_the_root_outlasts_the_deadline(
+async def test_a_slow_git_resolve_cannot_move_where_the_stalled_read_deadline_expires(
     tmp_path, monkeypatch,
 ):
+    """Guards this file's harness, not get_task: reply_once_stalled counts the deadline from the fake's stall, so a return to a wall-clock deadline fails here every run instead of flaking under load (task 13814)."""
     _init_git_repo(tmp_path / 'repo')
     slow_git_on_path(monkeypatch, tmp_path / 'bin', delay_s=2.0)
 
