@@ -3,6 +3,7 @@ sampled tests, the per-pass record, and the (pass, commit) pairs still to key (t
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 from collections.abc import Iterable, Mapping
@@ -15,7 +16,7 @@ from _stage1_report_fixtures import PassSpec, observed_test
 
 from orchestrator.merge_test_schedule.git_reads import GitCli
 from orchestrator.verify_cache import tree_objects
-from orchestrator.verify_cache.definition_graph import build_graph
+from orchestrator.verify_cache.definition_graph import GraphBuildError, build_graph
 from orchestrator.verify_cache.graph_parts import MemoizedParts, PartStore
 from orchestrator.verify_cache.keyed_pairs import (
     GraphSource,
@@ -42,7 +43,13 @@ from orchestrator.verify_cache.keyed_pairs import (
 )
 from orchestrator.verify_cache.merge_verified_trees import MergeVerify
 from orchestrator.verify_cache.observation_store import ObservationStore, TestRef
-from orchestrator.verify_cache.report_key import Access, AccessKind, KeyObservation, ObservedCode, reporting_keys
+from orchestrator.verify_cache.report_key import (
+    Access,
+    AccessKind,
+    KeyObservation,
+    ObservedCode,
+    reporting_keys,
+)
 from orchestrator.verify_cache.source_model import RULE_VERSION, FallbackReason, Place
 
 T0 = datetime(2026, 12, 9, 3, 0, tzinfo=UTC)
@@ -171,7 +178,7 @@ _TEST_SOURCE = (
 
 @pytest.fixture
 def repo(tmp_path: Path) -> FixtureRepo:
-    return FixtureRepo.create(tmp_path / 'repo')
+    return FixtureRepo.create(tmp_path)
 
 
 def _seed(repo: FixtureRepo) -> str:
@@ -228,6 +235,7 @@ class _CountingReader:
         return self._inner.gitlinks(tree, paths)
 
 
+@pytest.mark.medium
 class TestKeyTree:
     def test_every_sampled_test_is_keyed_with_its_three_keys_cut_to_16_hex(self, repo: FixtureRepo, tmp_path: Path) -> None:
         head = _seed(repo)
@@ -455,3 +463,17 @@ class TestRemaining:
         found = remaining(two_windows, {'pass-gone': _keyed_at(H0)})
 
         assert found.removals == ('pass-gone',)
+
+
+@pytest.mark.medium
+class TestLoopThread:
+    def test_key_tree_refuses_an_event_loop_thread_rather_than_storing_an_unreadable_tree(
+        self, repo: FixtureRepo, tmp_path: Path,
+    ) -> None:
+        head = _seed(repo)
+
+        async def on_the_loop() -> object:
+            return key_tree(_observations(), head, _source(repo, tmp_path), tree_objects.SyncTreeReader(repo.checkout))
+
+        with pytest.raises(GraphBuildError, match='INV-8'):
+            asyncio.run(on_the_loop())
