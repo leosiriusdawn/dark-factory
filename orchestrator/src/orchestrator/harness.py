@@ -205,7 +205,11 @@ from orchestrator.merge_lane.landing_evidence import (
     is_valid_sha_40,
     validate_attributed_landing,
 )
-from orchestrator.merge_lane.queue_store import MergeQueueStore, recover_pending_merges
+from orchestrator.merge_lane.queue_store import (
+    JournaledMergeQueue,
+    MergeQueueStore,
+    recover_pending_merges,
+)
 from orchestrator.merge_lane.scan_lane import CulpritScanRunner
 from orchestrator.merge_lane.skew_tripwire import emit_pipeline_landing_tripwire
 from orchestrator.merge_lane.tip_relation import select_recovery_winner
@@ -2190,8 +2194,17 @@ class Harness:
         # and ``_workflow_cancel_recent`` method below are thin back-compat
         # shims that forward to the Scheduler.
 
-        # Merge queue — single worker owns all main-branch advancement
-        self._merge_queue: asyncio.Queue = asyncio.Queue()
+        # Durable journal for in-flight merge requests (task 1772).
+        # Recovered on restart by _recover_pending_merges (called from run()
+        # after _rehydrate_merge_halt).
+        self._merge_store: MergeQueueStore = MergeQueueStore(
+            orchestrator_data_dir(config.project_root) / 'merge_queue.json'
+        )
+        # Merge queue — single worker owns all main-branch advancement.  It
+        # journals each request it accepts into _merge_store (task 4839), and
+        # the worker re-admits into the same store, so both share its one
+        # record of which Future owns each request's journal entry.
+        self._merge_queue: asyncio.Queue = JournaledMergeQueue(self._merge_store)
         # Single shared registry injected into both the escalation server and
         # every TaskWorkflow so the MCP coalesce gate sees workflow-path merges.
         from orchestrator.merge_lane.worker import InFlightMergeRegistry
@@ -2231,12 +2244,6 @@ class Harness:
                 max_age_secs=self.config.orchestrator_restart_lease_max_age_secs,
             ),
             emit=self._emit_fleet_drain,
-        )
-        # Durable journal for in-flight merge requests (task 1772).
-        # Recovered on restart by _recover_pending_merges (called from run()
-        # after _rehydrate_merge_halt).
-        self._merge_store: MergeQueueStore = MergeQueueStore(
-            orchestrator_data_dir(config.project_root) / 'merge_queue.json'
         )
 
         # Post-merge staleness hook — restart services when a landed diff

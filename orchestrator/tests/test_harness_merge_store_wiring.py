@@ -11,6 +11,9 @@ Verifies that:
            recover_pending_merges with harness._merge_store, harness._merge_queue,
            harness.git_ops, harness.config, harness.event_store, and
            main_branch/branch_prefix from harness.config.git.
+
+(task 4839) Test 4: a request enqueued on the harness's merge queue is in the
+           harness's journal at acceptance, before any merger drains it.
 """
 
 from __future__ import annotations
@@ -25,8 +28,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from orchestrator.harness import Harness
+from orchestrator.merge_lane.intake import enqueue_merge_request
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
 from orchestrator.merge_lane.queue_store import MergeQueueStore, PersistedMergeRequest
+from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
 
 # ---------------------------------------------------------------------------
 # Shared harness builder — mirrors test_harness_merge_registry_wiring
@@ -273,3 +278,34 @@ class TestRecoverPendingMergesDelegates:
         )
         assert lookup('7810') == row
         assert lookup('unknown') is None
+
+
+# ---------------------------------------------------------------------------
+# Test 4 — the harness's merge queue journals each request at acceptance
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestHarnessMergeQueueJournalsAtAcceptance:
+    """The harness's one merge queue writes into the harness's journal (task 4839)."""
+
+    async def test_an_enqueued_request_is_journaled_before_any_merger_runs(
+        self, mock_orch_config, tmp_path: Path,
+    ):
+        h = _build_harness(mock_orch_config)
+        # Off, so the queue's lane assignment reads no git for the request.
+        mock_orch_config.narrow_merge_gate.enabled = False
+        req = MergeRequest(
+            task_id='4839',
+            branch=QueuedBranch.parse('4839', mock_orch_config.git.branch_prefix),
+            worktree=tmp_path / 'wt',
+            pre_rebased=False,
+            task_files=None,
+            module_configs=[],
+            config=mock_orch_config,
+            result=asyncio.get_running_loop().create_future(),
+        )
+
+        await enqueue_merge_request(h._merge_queue, req, None)
+
+        assert [r.request_id for r in h._merge_store.load()] == [req.request_id]

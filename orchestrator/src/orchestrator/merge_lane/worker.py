@@ -146,13 +146,12 @@ from orchestrator.merge_lane.intake import (
     normalize_lane,
 )
 from orchestrator.merge_lane.intake_buffers import (
-    MERGE_WORKER_SHUTDOWN_REASON,
     IntakeLifecycle,
+    MergeArrivalQueue,
     MergeIntake,
     RelaneRefused,
     answers_to,
     ignore_pick,
-    resolved_with_shutdown,
 )
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
 from orchestrator.merge_lane.landing_evidence import branch_is_degenerate, patch_content_contained
@@ -194,6 +193,11 @@ from orchestrator.merge_lane.ports import (
 from orchestrator.merge_lane.post_merge_verify import (
     placeholder_local_runner,
     run_post_merge_verify,
+)
+from orchestrator.merge_lane.queue_store import (
+    MERGE_WORKER_SHUTDOWN_REASON,
+    MergeQueueStore,
+    resolved_with_shutdown,
 )
 from orchestrator.merge_lane.rebased_head import (
     is_gate_reanchor,
@@ -5034,14 +5038,14 @@ class SpeculativeMergeWorker:
     def __init__(
         self,
         git_ops: GitOps,
-        queue: asyncio.Queue[MergeRequest],
+        queue: MergeArrivalQueue,
         event_store: EventStore | None = None,
         on_merge_landed: Callable[[str, str, str], Awaitable[object]] | None = None,
         speculation_depth: int = _MERGE_AHEAD_BOUND,
         escalation_queue: Any = None,
         train_callback_factory: TrainCallbackFactory | None = None,
         merge_ready_predicate: MergeReadyPredicate | None = None,
-        merge_store: Any = None,
+        merge_store: MergeQueueStore | None = None,
         scheduler: Any = None,
         mcp: Any = None,
         usage_gate: Any = None,
@@ -5099,11 +5103,10 @@ class SpeculativeMergeWorker:
         # hooks/reference-transaction main-move log, which yields the same
         # (base, head) pair.
         self._on_merge_landed = on_merge_landed
-        # Durable journal (task 1772): records worker-owned requests on accept,
-        # removes them on terminal.  None-safe so bare-worker tests (no store) are
-        # unaffected.  Typed Any to keep merge_queue.py free of an import from
-        # merge_queue_store.py (one-directional dependency).
-        self._merge_store: Any = merge_store
+        # Durable journal (task 1772): the MergeQueueStore the intake re-admits
+        # each buffered request to; the store removes a request at its final
+        # terminal.  None-safe so bare-worker tests (no store) are unaffected.
+        self._merge_store = merge_store
         # K = number of verify runners; sizes both caps so speculation depth
         # and merger-ahead bound track runner count as a single knob (PRD D4).
         # Default = _MERGE_AHEAD_BOUND (1) → byte-identical to prior behaviour.
@@ -5798,9 +5801,11 @@ class SpeculativeMergeWorker:
         # A request's gate attempts leave the lane with it, whichever exit it
         # took, so a resubmission starts its own count (task 8525). Its batch
         # state leaves too (task 11051), and a drop (a cancelled Future) ends it
-        # although the journal keeps the entry
-        # (orchestrator/src/orchestrator/merge_lane/intake_buffers.py::survives_restart).
-        # Only the shutdown outcome keeps it: the request comes back after the restart.
+        # whether or not the journal keeps the entry: it keeps a bare cancel's
+        # and drops an operator cancel's
+        # (orchestrator/src/orchestrator/merge_lane/queue_store.py::survives_restart).
+        # Only the shutdown outcome keeps the batch state: the request comes back
+        # after the restart.
         request = _request_of(retired)
         self._gate_retries.pop(request.task_id, None)
         if not resolved_with_shutdown(request.result):
@@ -10431,11 +10436,12 @@ class SpeculativeMergeWorker:
         # reach it only after the awaits above it, and the loop can finalize
         # it during any of them. If the in-progress
         # verify then resolves to any non-shutdown terminal during one of
-        # this coroutine's later await windows, _on_terminal's REMOVE arm
-        # deletes the durable journal record out from under it. Setting the
-        # SHUTDOWN_REASON terminal synchronously -- before any await -- lets
-        # single-threaded asyncio pre-empt that race: _on_terminal's existing
-        # KEEP guard (blocked + MERGE_WORKER_SHUTDOWN_REASON) fires
+        # this coroutine's later await windows, the REMOVE arm of
+        # MergeQueueStore.admit's terminal callback deletes the durable journal
+        # record out from under it. Setting the SHUTDOWN_REASON terminal
+        # synchronously -- before any await -- lets single-threaded asyncio
+        # pre-empt that race: that callback's KEEP guard (survives_restart:
+        # blocked + MERGE_WORKER_SHUTDOWN_REASON) fires
         # deterministically, so recover_pending_merges can re-enqueue the
         # request on the next boot.
         #
