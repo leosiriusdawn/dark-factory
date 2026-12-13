@@ -48,6 +48,7 @@ const {
   planRouteText,
   planRouteHealth,
   referentSourceCounts,
+  referentWritesText,
   referentSourceRows,
 } = readings;
 const { isDatum, datumView, EM_DASH } = datum;
@@ -518,4 +519,8 @@ test('referentSourceRows: a project with nothing recorded shows a dash, not a de
 test('referentSourceRows: a non-empty project filter keeps only the named projects', () => {
   const counts = referentSourceCounts(referentData(referentReading('fresh', REFERENT_WINDOW)));
   assert.deepEqual(referentSourceRows(counts, ['reify']).map(r => r.project_id), ['reify']);
+});
+
+test('referentWritesText: the panel reading is every project\'s recorded writes', () => {
+  assert.equal(referentWritesText(REFERENT_WINDOW), '8 writes');
 });

@@ -79,6 +79,7 @@ const TAB_ENDPOINTS = Object.freeze({
     '/api/v2/dashboard/memory',
     '/api/v2/dashboard/memory-graphs',
     '/api/v2/dashboard/memory-evals',
+    '/api/v2/dashboard/referent-sources',
   ]),
   recon: Object.freeze(['/api/v2/dashboard/recon']),
   merge: Object.freeze(['/api/v2/dashboard/merge-queue']),
