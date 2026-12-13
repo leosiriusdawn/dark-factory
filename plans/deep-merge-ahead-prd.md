@@ -239,7 +239,13 @@ Phase 3 — observability + rollout:
     stacked on it.
   - **Successor base**: what successors of a chained entry stack on is its
     chain tip (`remerge_base.py::entry_successor_base`). The next item is
-    merged onto the tip and needs only its own look-ahead permit.
+    merged onto the tip and needs only its own look-ahead permit. For a
+    dispatch that reserved a chain, the successor base is provisional until
+    the build decides: `remerge_base.py::pending_successor_base` is set, and
+    a verify dispatch whose anchor is pending parks as `AnchorPending`, with
+    no lease and its permit kept, until the build decides or the owner's
+    verify task ends (task 12569). The look-ahead hold below waits on the
+    same decision.
   - **Look-ahead hold**: when cap>0, the merger waits, before its look-ahead
     pop, for the dispatch of the speculative item it just queued
     (`merge_lane/lookahead_hold.py`). The dispatch publishes the successor
