@@ -26,7 +26,13 @@ from orchestrator.config_census_ignore import audit_census_ignore_entries
 from orchestrator.evals.cli import eval_cli
 from orchestrator.open_file_limit import raise_open_file_soft_limit
 from orchestrator.verify_cache.plain_every import PLAIN_EVERY_DEFAULT, checked_plain_every
-from orchestrator.verify_cache.stage1_report_limits import FILE_EVERY_HOURS_DEFAULT, FILING_CAP
+from orchestrator.verify_cache.stage1_report_limits import (
+    FILE_EVERY_HOURS_DEFAULT,
+    FILING_CAP,
+    KEY_FILES_PER_MODULE_DEFAULT,
+    KEY_PAIRS_PER_RUN_DEFAULT,
+    LANDINGS_PER_RUN_DEFAULT,
+)
 from orchestrator.verify_cancel import (
     WATCHDOG_HEARTBEAT_TIMEOUT_ENV,
     WATCHDOG_HEARTBEAT_TIMEOUT_SECS,
@@ -630,10 +636,23 @@ def verify_cache_observed_pass_check_cmd():
 @click.option('--file-every-hours', type=click.FloatRange(min=0, min_open=True), default=FILE_EVERY_HOURS_DEFAULT,
               help=f'At most {FILING_CAP} defect tasks are filed per this many hours; '
                    f'the report\'s own window ({FILE_EVERY_HOURS_DEFAULT:g}) when omitted.')
-def verify_cache_report_cmd(config: OrchestratorConfig, file_every_hours: float):
-    """Print the stage-1 report's four defect tables from the observation store, filing the first and the third.
+@click.option('--key-pairs-per-run', type=click.IntRange(min=1), default=KEY_PAIRS_PER_RUN_DEFAULT,
+              help='At most this many (observed pass, commit) pairs are keyed per run.')
+@click.option('--landings-per-run', type=click.IntRange(min=1), default=LANDINGS_PER_RUN_DEFAULT,
+              help='At most this many landings on main have their fall-back places computed per run.')
+@click.option('--key-files-per-module', type=click.IntRange(min=1), default=KEY_FILES_PER_MODULE_DEFAULT,
+              help='Every test of this many test files per module is sampled for the key figures.')
+def verify_cache_report_cmd(
+    config: OrchestratorConfig, file_every_hours: float, key_pairs_per_run: int, landings_per_run: int,
+    key_files_per_module: int,
+):
+    """Print the stage-1 report's four defect tables from the observation store, filing the first and the third,
+    and its key figures.
 
-    plans/verify-result-cache-prd-a7-per-test.md A7.4. Every line is a '# ' comment naming no test.
+    plans/verify-result-cache-prd-a7-per-test.md A7.4 and leaf R2. Every line is a '# ' comment naming no test.
+    The key figures say how often a narrow key would have held at a merge verify, what differed between runs
+    under the same key, and which fall-back places tests reach; they file nothing.
+    The work per run is bounded: each run keys at most the given pairs and landings and keeps the rest for later.
     Exits 1 only when it could not read what the observed passes wrote, and then files nothing (I19);
     an unreachable task server or a filing already in progress is printed and exits 0.
     """
@@ -644,6 +663,7 @@ def verify_cache_report_cmd(config: OrchestratorConfig, file_every_hours: float)
     from orchestrator.verify_cache.defect_filing import file_rows
     from orchestrator.verify_cache.observation_store import store_of
     from orchestrator.verify_cache.observed_pass import say
+    from orchestrator.verify_cache.stage1.keying_run import KeyingLimits
     from orchestrator.verify_cache.stage1_report import (
         EXIT_COULD_NOT_READ,
         ReportInputs,
@@ -667,6 +687,7 @@ def verify_cache_report_cmd(config: OrchestratorConfig, file_every_hours: float)
         home=Path.home(),
         runs_db=runs_db(main_checkout),
         main_ref=config.git.main_branch,
+        keying=KeyingLimits(key_pairs_per_run, landings_per_run, key_files_per_module),
     )
     sys.exit(asyncio.run(run_report(inputs)))
 
