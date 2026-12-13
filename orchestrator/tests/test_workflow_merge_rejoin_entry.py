@@ -28,6 +28,7 @@ from shared.merge_rejoin_record import (
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.event_store import EventType
 from orchestrator.merge_rejoin import FallThroughCause, RejoinStep
+from orchestrator.requeue_cause import RequeueCause
 from orchestrator.workflow import WorkflowOutcome
 
 pytestmark = pytest.mark.medium
@@ -69,12 +70,24 @@ def _stamp(tip: str | None) -> RejoinStamp:
 
 class _Scene:
     def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.tmp_path = tmp_path
+        self.monkeypatch = monkeypatch
         self.worktree = tmp_path / 'wt'
         _init_git_repo(self.worktree)
+        self.head = _git(self.worktree, 'rev-parse', 'HEAD')
+        self._dispatch()
+
+    def redispatch(self) -> None:
+        """A later dispatch of the same task: a fresh workflow over the same worktree and row."""
+        metadata = dict(self.wf.task.get('metadata') or {})
+        self._dispatch()
+        self.wf.task['metadata'] = metadata
+
+    def _dispatch(self) -> None:
+        tmp_path, monkeypatch = self.tmp_path, self.monkeypatch
         self.f: _Fixture = _make(
             worktree=self.worktree, project_root=tmp_path / 'proj', branch_on_main=False,
         )
-        self.head = _git(self.worktree, 'rev-parse', 'HEAD')
         wf = self.f.wf
         wf.worktree = None
         wf.git_ops.create_worktree = AsyncMock(return_value=SimpleNamespace(
@@ -107,8 +120,21 @@ class _Scene:
         wf.git_ops.branch_tip_if_no_commits_beyond = AsyncMock(return_value=None)
         wf.git_ops.release_lane_for_terminal_task = AsyncMock()
         wf.merge_queue = self.merge_queue = asyncio.Queue()
+        self.merge_and_finalise = AsyncMock(wraps=wf._merge_and_finalise)
+        monkeypatch.setattr(wf, '_merge_and_finalise', self.merge_and_finalise)
         self.requests: list[Any] = []
         self.writes_before_submit: list[Any] = []
+        self.report: Any = None
+
+    def refuse_the_stamp_consume(self, refusal: str) -> None:
+        """The store does not land a ``merge_rejoin`` write: it answers False, or raises."""
+        async def _update_task(task_id: str, metadata: dict | None = None, **kwargs: Any):
+            if isinstance(metadata, dict) and set(metadata) == {MERGE_REJOIN_METADATA_KEY}:
+                if refusal == 'raises':
+                    raise RuntimeError('task store unreachable')
+                return False
+            return True
+        self.f.update_task.side_effect = _update_task
 
     @property
     def wf(self):
@@ -125,6 +151,7 @@ class _Scene:
         stamp_tip = None if tip is NO_TIP else (self.head if tip is None else tip)
         assert stamp_tip is None or isinstance(stamp_tip, str)
         record = MergeRejoinRecord(count=1, stamp=_stamp(stamp_tip))
+        self.stamped_record = record.to_metadata()
         self.wf.task['metadata'] = {
             'files': list(PLAN_FILES),
             MERGE_REJOIN_METADATA_KEY: record.to_metadata(),
@@ -150,7 +177,8 @@ class _Scene:
 
         worker = asyncio.create_task(_merge_worker())
         try:
-            return (await asyncio.wait_for(self.wf.run(), WORKFLOW_RUN_HANG_GUARD_SECS)).outcome
+            self.report = await asyncio.wait_for(self.wf.run(), WORKFLOW_RUN_HANG_GUARD_SECS)
+            return self.report.outcome
         finally:
             worker.cancel()
 
@@ -305,3 +333,68 @@ class TestNoStampLeavesTheMergeRetryFastPathAlone:
         assert [r.task_files for r in scene.requests] == [PLAN_FILES]
         assert scene.rejoin_writes() == []
         assert scene.rejoin_events() == []
+
+
+STAMP_UNCONSUMED = 'review:10216:dd839bcef94d'
+REFUSALS = [pytest.param('returns_false', id='write_false'),
+            pytest.param('raises', id='write_raises')]
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect(STAMP_UNCONSUMED)
+class TestAStampWhoseConsumeDoesNotLandRequeuesTheTask:
+    @pytest.mark.parametrize('refusal', REFUSALS)
+    @pytest.mark.parametrize('stamp_args', [
+        pytest.param({}, id='would_enter_merge_phase'),
+        pytest.param({'plan_files': None}, id='would_fall_through'),
+    ])
+    async def test_it_neither_plans_nor_merges(
+        self, scene: _Scene, refusal: str, stamp_args: dict,
+    ):
+        scene.stamped(**stamp_args)
+        scene.refuse_the_stamp_consume(refusal)
+
+        outcome = await scene.run()
+
+        assert outcome == WorkflowOutcome.REQUEUED
+        assert scene.report.requeue_cause is RequeueCause.REJOIN_STAMP_UNCONSUMED
+        scene.plan.assert_not_called()
+        scene.merge_and_finalise.assert_not_called()
+        assert scene.requests == []
+
+    @pytest.mark.parametrize('refusal', REFUSALS)
+    @pytest.mark.parametrize('stamp_args', [
+        pytest.param({}, id='would_enter_merge_phase'),
+        pytest.param({'plan_files': None}, id='would_fall_through'),
+    ])
+    async def test_the_row_is_pending_and_keeps_its_stamp(
+        self, scene: _Scene, refusal: str, stamp_args: dict,
+    ):
+        scene.stamped(**stamp_args)
+        scene.refuse_the_stamp_consume(refusal)
+
+        await scene.run()
+
+        assert scene.f.set_task_status.await_args_list[-1].args == (scene.wf.task_id, 'pending')
+        assert scene.wf.task['metadata'][MERGE_REJOIN_METADATA_KEY] == scene.stamped_record
+        assert scene.rejoin_events() == []
+
+    async def test_a_stamp_that_outlived_its_rejoin_does_not_skip_review(self, scene: _Scene):
+        scene.stamped(plan_files=None)
+        scene.refuse_the_stamp_consume('returns_false')
+
+        first = await scene.run()
+
+        assert first == WorkflowOutcome.REQUEUED
+        scene.plan.assert_not_called()
+
+        scene.redispatch()
+        second = await scene.run()
+
+        assert second == WorkflowOutcome.DONE
+        scene.plan.assert_awaited_once()
+        scene.merge_and_finalise.assert_not_called()
+        assert scene.rejoin_writes() == [_consumed_count_one()]
+        assert [event['step'] for event in scene.rejoin_events()] == [
+            RejoinStep.FELL_THROUGH.value,
+        ]
