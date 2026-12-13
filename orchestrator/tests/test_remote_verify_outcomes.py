@@ -85,25 +85,47 @@ def _merge_worktree(tmp_path: Path) -> tuple[Path, Path]:
     return worktree, report
 
 
+async def _shipped_merge_outcomes(
+    worktree: Path, reports: tuple[JunitReportRef, ...],
+) -> tuple[LegOutcomes, ...] | None:
+    """What a runner's merge verify ships as its legs' outcomes when its scoped verify wrote *reports*."""
+    gate = MagicMock(broken=False, timed_out=False, failing_subprojects=[], timed_out_subprojects=[])
+    result = await run_merge_verify_on_worktree(
+        worktree, OrchestratorConfig(merge_verify_workspace=False, merge_verify_breadth='scoped'), _merge_spec(),
+        run_scoped=AsyncMock(return_value=_green(junit_reports=reports)), run_unscoped=AsyncMock(return_value=gate),
+    )
+    return result.leg_outcomes
+
+
 @pytest.mark.asyncio
 async def test_a_runners_merge_verify_ships_its_legs_outcomes(tmp_path: Path) -> None:
     worktree, report = _merge_worktree(tmp_path)
-    scoped = _green(junit_reports=(JunitReportRef(report, _MERGE_MODULE, None),))
-    gate = MagicMock(broken=False, timed_out=False, failing_subprojects=[], timed_out_subprojects=[])
 
-    result = await run_merge_verify_on_worktree(
-        worktree, OrchestratorConfig(merge_verify_workspace=False, merge_verify_breadth='scoped'), _merge_spec(),
-        run_scoped=AsyncMock(return_value=scoped), run_unscoped=AsyncMock(return_value=gate),
-    )
+    shipped = await _shipped_merge_outcomes(worktree, (JunitReportRef(report, _MERGE_MODULE, None),))
 
-    assert result.leg_outcomes is not None
-    (leg,) = result.leg_outcomes
+    assert shipped is not None
+    (leg,) = shipped
     assert isinstance(leg, LegOutcomes)
     assert (leg.leg, leg.segment) == (_MERGE_MODULE, None)
     assert leg.passed == ((f'{_MERGE_TEST_FILE}::test_passes', 0.01),)
     assert [(e.node_id, e.outcome, e.exc_type, e.message) for e in leg.non_passing] == [
         (f'{_MERGE_TEST_FILE}::test_fails', Outcome.FAIL, 'AssertionError', 'AssertionError: one is not two'),
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_runners_merge_verify_whose_legs_wrote_no_junit_ships_no_legs(tmp_path: Path) -> None:
+    worktree, _report = _merge_worktree(tmp_path)
+
+    assert await _shipped_merge_outcomes(worktree, ()) == ()
+
+
+@pytest.mark.asyncio
+async def test_a_runners_merge_verify_whose_reports_none_parsed_ships_none(tmp_path: Path) -> None:
+    worktree, report = _merge_worktree(tmp_path)
+    report.write_text('not a junit report', encoding='utf-8')
+
+    assert await _shipped_merge_outcomes(worktree, (JunitReportRef(report, _MERGE_MODULE, None),)) is None
 
 
 _TIP = 'a' * 40
@@ -227,6 +249,25 @@ class TestRemoteRunnerRecordsItsVerdictsOutcomes:
         assert result.run_key is not None
         assert run_identity(db, result.run_key) is None
         assert len([r for r in caplog.records if r.levelno == logging.WARNING and result.run_key in r.getMessage()]) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_verdict_whose_legs_wrote_no_junit_records_nothing_and_warns_nothing(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        db = verify_outcomes_db(tmp_path)
+        runner = _laptop(_green(leg_outcomes=()), outcomes_db=db)
+
+        with caplog.at_level(logging.WARNING):
+            result = await runner.run_merge_verify(
+                _MERGE_SHA, _merge_spec(), task_id='6667', archive_root=tmp_path / 'logs',
+            )
+
+        assert result.run_key is not None
+        assert run_identity(db, result.run_key) is None
+        assert [
+            r for r in caplog.records
+            if r.levelno >= logging.WARNING and (r.name == 'orchestrator.leg_outcomes' or result.run_key in r.getMessage())
+        ] == []
 
     @pytest.mark.asyncio
     async def test_a_no_verdict_still_records_and_its_record_names_the_run(self, tmp_path: Path) -> None:

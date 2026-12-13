@@ -2073,9 +2073,9 @@ class RemoteRunner:
         either colour, also archives its test legs' timings tables as
         ``attempt-1.remote-<name><infix>[.<segment>].timings-<utc_ts>.json``.
         Any archival error is swallowed so the VerifyResult is always returned
-        unchanged (PRD §A Invariant 5).  Given both, the verdict's per-test
-        outcomes are recorded too, with *chain_task_ids* and *dispatch_reason*,
-        under the ``run_key`` the result carries (:meth:`_dispatch`).
+        unchanged (PRD §A Invariant 5).  Given both, and an outcomes store, the
+        verdict's per-test outcomes are recorded too, with *chain_task_ids* and
+        *dispatch_reason*, under the ``run_key`` the result carries (:meth:`_dispatch`).
 
         Raises RunnerUnavailable when the host produced no usable verdict.  A
         ``no_verdict`` first archives, given both *task_id* and *archive_root*,
@@ -2144,8 +2144,9 @@ class RemoteRunner:
         record, not a log.  The result's archive_log_paths name exactly those
         log and summary workstation files and worktree_log_paths is emptied, since
         laptop paths mean nothing here.  *task_id* must equal ``spec.task_id``.
-        With *archive_root*, the verdict's per-test outcomes are recorded too, with
-        *base_sha* and *dispatch_reason*, under the result's ``run_key`` (:meth:`_dispatch`).
+        With *archive_root* and an outcomes store, the verdict's per-test outcomes are
+        recorded too, with *base_sha* and *dispatch_reason*, under the result's
+        ``run_key`` (:meth:`_dispatch`).
 
         Raises RunnerUnavailable when the host produced no usable verdict.  A
         ``no_verdict`` first archives, with *archive_root*, what a red would

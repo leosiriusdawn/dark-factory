@@ -1,4 +1,5 @@
-"""The typed dispatch facts a ``merge_verify`` row carries.
+"""The typed dispatch facts a ``merge_verify`` row carries, and the reason a land-time
+trust anchor records in the per-test outcome store.
 
 Rationale: ``plans/merge-lane-policy-prd.md`` D10.
 """

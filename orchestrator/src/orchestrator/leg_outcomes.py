@@ -12,13 +12,16 @@ from datetime import datetime
 from pathlib import Path
 
 from orchestrator import verify_outcome_store
-from orchestrator.verify_outcome_store import NodeExecution, Outcome, RunIdentity
+from orchestrator.verify_outcome_store import (
+    NON_PASSING_OUTCOMES,
+    NodeExecution,
+    Outcome,
+    RunIdentity,
+)
 
 __all__ = ['LegOutcomes', 'leg_outcomes_from_wire', 'record_remote_leg_outcomes']
 
 logger = logging.getLogger(__name__)
-
-_NON_PASSING = frozenset({Outcome.FAIL, Outcome.ERROR})
 
 
 @dataclass(frozen=True)
@@ -34,7 +37,7 @@ class LegOutcomes:
     def __post_init__(self) -> None:
         if not self.leg:
             raise ValueError(f'leg outcomes.leg = {self.leg!r}: expected a non-empty leg name')
-        stray = next((e for e in self.non_passing if e.outcome not in _NON_PASSING), None)
+        stray = next((e for e in self.non_passing if e.outcome not in NON_PASSING_OUTCOMES), None)
         if stray is not None:
             raise ValueError(f'leg outcomes.non_passing holds {stray!r}: expected only fail and error executions')
         _pair_executions(self)  # refuses a pair no NodeExecution could hold
@@ -66,7 +69,7 @@ class LegOutcomes:
             raise TypeError(f'leg outcomes.leg = {leg!r}: expected a string')
         return cls(
             leg=leg,
-            segment=_optional_str(raw, 'segment', _present(raw, 'segment')),
+            segment=_optional_str('segment', _present(raw, 'segment')),
             passed=_pairs(raw, 'passed'),
             skipped=_pairs(raw, 'skipped'),
             non_passing=tuple(_execution_from_wire(row) for row in _sequence(raw, 'non_passing')),
@@ -95,11 +98,16 @@ def record_remote_leg_outcomes(
     *,
     recorded_at: datetime,
 ) -> None:
-    """Record each of *outcomes* under *run* through ``verify_outcome_store.record_leg``; never raises."""
+    """Record each of *outcomes* under *run* through ``verify_outcome_store.record_leg``; never raises.
+
+    () records nothing quietly: no leg wrote a junit report, as a local verify
+    records nothing then. None warns: the host predates task 12335 or none of
+    its reports parsed (``verify.leg_outcomes_of``).
+    """
     if outcomes is None:
         logger.warning(
-            'leg_outcomes: remote verify run %s on %s at %s carries no per-test outcomes (no junit report '
-            'on the host, or a host predating task 12335), so nothing is recorded',
+            'leg_outcomes: remote verify run %s on %s at %s carries no per-test outcomes (a host predating '
+            'task 12335, or junit reports none of which parsed), so nothing is recorded',
             run.run_key, run.runner, run.sha,
         )
         return
@@ -133,7 +141,7 @@ def _present(raw: Mapping[str, object], key: str) -> object:
     return raw[key]
 
 
-def _optional_str(raw: Mapping[str, object], key: str, value: object) -> str | None:
+def _optional_str(key: str, value: object) -> str | None:
     if value is not None and not isinstance(value, str):
         raise TypeError(f'leg outcomes.{key} = {value!r}: expected a string or null')
     return value
@@ -172,6 +180,6 @@ def _execution_from_wire(row: object) -> NodeExecution:
         node_id,
         Outcome(outcome),
         _seconds(_present(row, 'seconds'), f'leg outcomes.non_passing[{node_id!r}].seconds'),
-        _optional_str(row, 'non_passing.exc_type', _present(row, 'exc_type')),
-        _optional_str(row, 'non_passing.message', _present(row, 'message')),
+        _optional_str('non_passing.exc_type', _present(row, 'exc_type')),
+        _optional_str('non_passing.message', _present(row, 'message')),
     )

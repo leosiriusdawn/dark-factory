@@ -164,6 +164,16 @@ class TestRecordRemoteLegOutcomes:
         assert run.run_key in message and 'laptop' in message and 'a' * 40 in message
         assert run_identity(db, run.run_key) is None
 
+    def test_no_legs_writes_nothing_and_warns_nothing(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+        db = verify_outcomes_db(tmp_path)
+        run = _remote_run()
+
+        with caplog.at_level(logging.WARNING, logger=_LOGGER):
+            record_remote_leg_outcomes(db, run, (), recorded_at=_AT)
+
+        assert [r for r in caplog.records if r.name == _LOGGER] == []
+        assert run_identity(db, run.run_key) is None
+
     @pytest.mark.parametrize('outcomes', [None, (_leg(),)], ids=['no-outcomes', 'one-leg'])
     def test_an_unopenable_store_never_raises(self, tmp_path: Path, outcomes: tuple[LegOutcomes, ...] | None) -> None:
         db = verify_outcomes_db(tmp_path)
@@ -202,3 +212,6 @@ class TestOnTheVerifyResultWire:
         wire.pop('leg_outcomes', None)
 
         assert result_from_json(json.dumps(wire)).leg_outcomes is None
+
+    def test_no_legs_cross_as_no_legs_not_as_none(self) -> None:
+        assert result_from_json(result_to_json(_verdict(leg_outcomes=()))).leg_outcomes == ()

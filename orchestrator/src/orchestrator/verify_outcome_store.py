@@ -33,6 +33,7 @@ from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
 
 __all__ = [
     'LOCAL_RUNNER',
+    'NON_PASSING_OUTCOMES',
     'FileLastRun',
     'FileRunTotals',
     'NodeExecution',
@@ -143,7 +144,7 @@ class Outcome(StrEnum):
     SKIP = 'skip'
 
 
-_NON_PASSING = frozenset({Outcome.FAIL, Outcome.ERROR})
+NON_PASSING_OUTCOMES = frozenset({Outcome.FAIL, Outcome.ERROR})
 
 
 def new_run_key() -> str:
@@ -203,7 +204,7 @@ class NodeExecution:
         object.__setattr__(self, 'outcome', Outcome(self.outcome))
         if not math.isfinite(self.seconds) or self.seconds < 0:
             raise ValueError(f'{self.node_id}: seconds must be finite and non-negative, got {self.seconds!r}')
-        if self.outcome not in _NON_PASSING and (self.exc_type is not None or self.message is not None):
+        if self.outcome not in NON_PASSING_OUTCOMES and (self.exc_type is not None or self.message is not None):
             raise ValueError(
                 f'{self.node_id}: a {self.outcome} carries no failure summary, '
                 f'got exc_type={self.exc_type!r}, message={self.message!r}'
@@ -627,7 +628,7 @@ def _write_leg(
         [
             (run_id, node_ids[e.node_id], leg, segment, str(e.outcome), e.exc_type, e.message, stamp)
             for e in executions
-            if e.outcome in _NON_PASSING
+            if e.outcome in NON_PASSING_OUTCOMES
         ],
     )
 
