@@ -1,7 +1,8 @@
 """The stage-1 figures' bounded incremental keying run (plans/verify-result-cache-prd-a7-per-test.md, leaf R2).
 
 One run keys at most a budget of units, the newest usable observed pass's head first: a unit is a (pass, commit)
-pair, or comparing a pass's second run with its first. Each pass's sampled tests are read once per run, one
+pair, comparing a pass with the next when that pair was keyed before the next pass existed, or comparing a
+pass's second run with its first. Each pass's sampled tests are read once per run, one
 module resident at a time, and the pass's record is written after every unit, so a killed run keeps what it
 finished. The run then computes the landings due since the oldest usable observed pass's head, within their own
 budget, and deletes the records of passes the store no longer holds. Synchronous: only the lane's report process
@@ -115,7 +116,16 @@ class _SecondRun:
     window: PassWindow
 
 
-_Unit = Pair | _SecondRun
+@dataclass(frozen=True)
+class _NextPass:
+    """The unit comparing a pass's observations with the next pass's, when the next pass's head was already keyed
+    in this pass's window (as a merge verify) before the next pass existed."""
+
+    window: PassWindow
+    following: PassWindow
+
+
+_Unit = Pair | _SecondRun | _NextPass
 
 
 def advance(
@@ -199,17 +209,28 @@ def _records(
 
 
 def _due(found: Sequence[PassWindow], records: Mapping[str, KeyedPass], passes: Mapping[str, StoredPass]) -> list[_Unit]:
-    """The pairs still to key in remaining()'s order, then each pass's second-run comparison not yet made."""
+    """The pairs still to key in remaining()'s order, then each pass's next-pass comparison its pairs will not make,
+    then each pass's second-run comparison not yet made."""
     second_runs = [
         _SecondRun(window) for window in found
         if second_run_modules(passes[window.pass_directory.name])
-        and _missing(records.get(window.pass_directory.name), 'second_run_differs')
+        and _second_run_missing(records.get(window.pass_directory.name))
     ]
-    return [*remaining(found, records).pairs, *second_runs]
+    next_passes = [
+        _NextPass(window, following) for window, following in zip(found, found[1:], strict=False)
+        if _next_pass_missing(records.get(window.pass_directory.name), following.head)
+    ]
+    return [*remaining(found, records).pairs, *next_passes, *second_runs]
 
 
-def _missing(record: KeyedPass | None, summary: str) -> bool:
-    return record is None or getattr(record, summary) is None
+def _second_run_missing(record: KeyedPass | None) -> bool:
+    return record is None or record.second_run_differs is None
+
+
+def _next_pass_missing(record: KeyedPass | None, following_head: str) -> bool:
+    """True when the next pass's head is keyed in *record* but the comparison was not made: keying that pair again
+    is never due, so the comparison is its own unit. A head not yet keyed is compared when its pair is keyed."""
+    return record is not None and following_head in record.trees and record.next_pass_differs is None
 
 
 def second_run_modules(stored: StoredPass) -> frozenset[str]:
@@ -259,6 +280,8 @@ class _Run:
     def key(self, unit: _Unit) -> None:
         if isinstance(unit, _SecondRun):
             self._compare_second_run(unit.window)
+        elif isinstance(unit, _NextPass):
+            self._compare_next_pass(unit.window, unit.following)
         else:
             self._key_pair(unit.window, unit.tree.commit)
 
@@ -276,6 +299,12 @@ class _Run:
         if following is not None and commit == following.head and record.next_pass_differs is None:
             changes['next_pass_differs'] = _differs(taken.observations, self._sample(following).observations)
         self._store(window, dataclasses.replace(record, **changes))
+
+    def _compare_next_pass(self, window: PassWindow, following: PassWindow) -> None:
+        taken = self._sample(window)
+        record = self._record(window, taken)
+        differs = _differs(taken.observations, self._sample(following).observations)
+        self._store(window, dataclasses.replace(record, next_pass_differs=differs))
 
     def _compare_second_run(self, window: PassWindow) -> None:
         taken = self._sample(window)

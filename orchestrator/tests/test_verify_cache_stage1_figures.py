@@ -378,6 +378,24 @@ class TestWhatAKeyedPassHolds:
         assert two.scene.record(two.p1).next_pass_differs == {REF_T: ('executed', 'worker_loaded')}
         assert two.scene.record(two.p2).next_pass_differs is None
 
+    def test_a_next_pass_at_a_commit_already_keyed_as_a_merge_verify_still_gets_its_comparison(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = Scene.create(tmp_path)
+        h0 = scene.repo.commit_on_main(_SEED, 'seed')
+        x = scene.commit('x')
+        p1 = observed_pass_at(scene.store, _spec(TEST_T, F), h0, T0)
+        write_merge_verifies(scene.runs_db, [MergeVerifyRow(T0 + HOUR, x)])
+        scene.progress(_limits())
+        assert (p1.name, x) in scene.keyed()
+
+        observed_pass_at(scene.store, _spec(TEST_T, F, G, loads=[_defect_load()]), x, T0 + DAY)
+        first = scene.progress(_limits())
+        last = scene.progress(_limits())
+
+        assert scene.record(p1).next_pass_differs == {REF_T: ('executed', 'worker_loaded')}
+        assert (first.pairs_keyed, last.pairs_keyed, last.pairs_remaining) == (2, 0, 0)
+
     def test_a_pass_with_a_second_run_stores_what_differs_from_it_at_one_unit_of_the_budget(
         self, tmp_path: Path,
     ) -> None:
