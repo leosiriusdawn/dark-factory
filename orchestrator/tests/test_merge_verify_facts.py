@@ -258,5 +258,5 @@ class TestClosedVocabulary:
 
     def test_chain_depth_basis_values(self) -> None:
         assert {b.value for b in ChainDepthBasis} == {
-            'pass_estimate', 'no_estimate',
+            'pass_estimate', 'no_estimate', 'cost_rule',
         }

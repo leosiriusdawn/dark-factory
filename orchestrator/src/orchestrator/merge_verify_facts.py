@@ -68,6 +68,8 @@ class ChainDepthBasis(StrEnum):
     PASS_ESTIMATE = 'pass_estimate'
     #: The window held no verdicts, so the first row applied.
     NO_ESTIMATE = 'no_estimate'
+    #: The batch rule of plans/merge-pool-batches-prd.md 6.5 sized the batch.
+    COST_RULE = 'cost_rule'
 
 
 @dataclasses.dataclass(frozen=True)
@@ -83,6 +85,11 @@ class ChainDepthReason:
     pass_estimate: float | None
     row: tuple[float, int] | None
     queue_depth: int
+
+    @classmethod
+    def cost_rule(cls, *, pass_estimate: float, queue_depth: int) -> ChainDepthReason:
+        """The batch rule sized the batch at a per-item *pass_estimate*; no table row applied."""
+        return cls(basis=ChainDepthBasis.COST_RULE, pass_estimate=pass_estimate, row=None, queue_depth=queue_depth)
 
     def wire(self) -> dict[str, object]:
         return {
