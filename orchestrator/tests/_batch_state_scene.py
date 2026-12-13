@@ -45,6 +45,7 @@ __all__ = [
     'HoldingTreeVerifier',
     'Running',
     'batch_rows',
+    'chain_depth_reasons',
     'chain_items',
     'deep_scene',
     'first_call',
@@ -186,6 +187,14 @@ def chain_items(scene: RestartScene, task_id: str) -> list[int]:
     """The ``chain_items`` of every verify *task_id* owned, from every run, in order."""
     return [
         row['data']['chain_items'] for row in _rows(scene, EventType.merge_verify)
+        if row['task_id'] == task_id
+    ]
+
+
+def chain_depth_reasons(scene: RestartScene, task_id: str) -> list[dict[str, Any] | None]:
+    """The ``chain_depth_reason`` of every verify *task_id* owned, from every run, in order."""
+    return [
+        row['data']['chain_depth_reason'] for row in _rows(scene, EventType.merge_verify)
         if row['task_id'] == task_id
     ]
 
