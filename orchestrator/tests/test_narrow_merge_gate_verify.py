@@ -64,6 +64,8 @@ class _Scene:
         root = tmp_path / 'repo'
         root.mkdir()
         self.repo = LandingRepo.init(root)
+        self.repo.git('config', 'user.email', 'test@test.com')
+        self.repo.git('config', 'user.name', 'Test')
         self.repo.commit('base', {
             'README.md': 'hello\n', 'docs/a.md': 'a\n', **(REGISTERED_MODULE if registry else _CARGO_WORKSPACE),
         })
