@@ -431,6 +431,17 @@ The procedure, as the task states it:
 1. **Population.** Sampled tasks whose production run landed (merge_finalized done, or a train
    landing). For each arm with a finished cell, the control included, take the test files
    production's landed change added or modified.
+
+   *Amended 2026-12-13 (task 7995), before any result for the class existed: until that task
+   no cell settled on a train landing.* Named rule `train_union_reference`: a landed cell is
+   skipped, and counted under that reason, when its `reference_sha` is the merge of a train
+   landing that names other tasks: a coalesced or declared train member, the tip included,
+   whether the tip settled through `merge_finalized` or `train_merged`. That merge's
+   first-parent diff, which `evals/landed_test_trees.py::landed_test_files` reads, is the whole
+   train's change, so it would carry co-members' tests no arm implemented. An attributed solo
+   passer's `merge_sha` is its own landing and stays in. The read is
+   `orchestrator/src/orchestrator/event_store.py::EventStore.latest_train_landing`
+   (`TrainLanding.spans_other_tasks`).
 2. **Step one, unmodified.** Put those test files into a copy of the arm's final tree,
    replacing the arm's own versions of the same files, and run them once. Per test: pass, fail,
    or cannot run (collection, import or signature error).
