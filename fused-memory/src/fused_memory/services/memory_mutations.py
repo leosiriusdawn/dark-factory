@@ -16,7 +16,11 @@ from fused_memory.backends.mem0_client import (
     _FUSED_MEMORY_OWNED_METADATA_KEYS,
     split_managed_metadata,
 )
-from fused_memory.content_amend_contract import parent_content_amend_refused
+from fused_memory.content_amend_contract import (
+    is_removal_only,
+    parent_content_amend_refused,
+    redaction_adds_text,
+)
 from fused_memory.memory_metadata import DECLARED_LINK_KEYS, ParentHasChildrenError
 from fused_memory.middleware.mem0_update_storm_escalator import Mem0UpdateStormEscalator
 from fused_memory.models.enums import SourceStore
@@ -771,11 +775,31 @@ class MemoryMutations:
                 label, project_id, storm['count'],
             )
 
-    async def _content_amend_refusal(self, memory_id: str, *, project_id: str) -> dict | None:
+    async def _content_amend_refusal(
+        self,
+        memory_id: str,
+        *,
+        project_id: str,
+        before: str,
+        after: str,
+        redaction: bool,
+        agent_id: str | None,
+        reason: str | None,
+    ) -> dict | None:
         """The refusal a content amend of *memory_id* earns, or None when its text may change."""
+        if redaction and not is_removal_only(before, after):
+            return redaction_adds_text(memory_id)
         scan = await self.list_child_ids(memory_id, project_id=project_id)
-        if scan.ids or scan.truncated:
+        if not (scan.ids or scan.truncated):
+            return None
+        if not redaction:
             return parent_content_amend_refused(memory_id, scan.ids, truncated=scan.truncated)
+        logger.warning(
+            'update_memory: redaction of parent memory %s with %s%d child record(s) %s '
+            'by agent %r: %s',
+            memory_id, 'at least ' if scan.truncated else '', len(scan.ids),
+            ', '.join(scan.ids), agent_id, reason,
+        )
         return None
 
     async def update_memory(
@@ -792,6 +816,7 @@ class MemoryMutations:
         causation_id: str | None = None,
         emit_event: bool = False,
         _source: str = 'mcp_tool',
+        redaction: bool = False,
     ) -> dict:
         """Amend a Mem0 record's content and/or patch its metadata IN PLACE.
 
@@ -861,8 +886,12 @@ class MemoryMutations:
         that has children is refused before validation and journaling, and the
         refusal is RETURNED as ``ParentContentAmendRefused`` naming the
         children and the supersede remedy, like ``MemoryNotFound``. Metadata-only
-        updates are unaffected. Rationale: the "a parent's text is frozen"
-        addendum in ``plans/mem0-in-place-update-decision.md``.
+        updates are unaffected. *redaction* is the one escape: content that only
+        cuts text out of the stored text (``RedactionAddsText`` otherwise, on
+        any record) lands even on a parent, logged at WARNING and journaled
+        with ``redaction`` and without the ``content_before`` pre-image it
+        removes. Rationale: the "a parent's text is frozen" addendum in
+        ``plans/mem0-in-place-update-decision.md``.
         """
         metadata_patch, metadata_delete_keys, ignored_keys = _without_declared_links(
             metadata_patch, metadata_delete_keys,
@@ -904,7 +933,10 @@ class MemoryMutations:
                 'metadata_patched': False,
             }, ignored_keys)
         if content is not None:
-            refusal = await self._content_amend_refusal(memory_id, project_id=project_id)
+            refusal = await self._content_amend_refusal(
+                memory_id, project_id=project_id, before=existing.get('content') or '',
+                after=content, redaction=redaction, agent_id=agent_id, reason=reason,
+            )
             if refusal is not None:
                 return refusal
 
@@ -998,7 +1030,12 @@ class MemoryMutations:
             # to diff against, which is exactly the forensic evidence a
             # silent-rewrite alarm exists to make reachable. Truncated at 200
             # like `content`, same convention update_edge uses for `fact`.
-            params['content_before'] = (existing.get('content') or '')[:200]
+            # A redaction is the exception: its pre-image is the secret being
+            # removed, and params is also the backend row payload.
+            if redaction:
+                params['redaction'] = True
+            else:
+                params['content_before'] = (existing.get('content') or '')[:200]
 
         async with self._journaled_op(
             'update_memory', params, source=_source, project_id=project_id,
