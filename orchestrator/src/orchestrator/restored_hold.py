@@ -29,6 +29,22 @@ class RestoredHoldKind(StrEnum):
 _WAITING_KINDS: frozenset[RestoredHoldKind] = frozenset({RestoredHoldKind.WAITING_FOR_START})
 
 
+class WaitStartMismatch(ValueError):
+    """A restored hold whose wait start disagrees with its kind: a waiting kind carries a timezone-aware wait start, any other kind none."""
+
+    def __init__(self, kind: RestoredHoldKind, waiting_since: datetime | None) -> None:
+        super().__init__(
+            f'A restored hold of kind {kind.value!r} carries a timezone-aware time it began '
+            f'waiting exactly when its kind waits for a start; got waiting_since={waiting_since!r}'
+        )
+
+
+def _wait_start(kind: RestoredHoldKind, waiting_since: datetime | None) -> datetime:
+    if waiting_since is None or waiting_since.utcoffset() is None:
+        raise WaitStartMismatch(kind, waiting_since)
+    return waiting_since
+
+
 @dataclass(frozen=True)
 class RestoredHold:
     """A restored hold's owner, when it began waiting for a start (None unless its kind waits), and the restored keys an unconfirmed claim unioned over (None with no claim)."""
@@ -38,11 +54,10 @@ class RestoredHold:
     under_claim: frozenset[str] | None = None
 
     def __post_init__(self) -> None:
-        if self.kind.waits_for_start != (self.waiting_since is not None):
-            raise ValueError(
-                f'A restored hold of kind {self.kind.value!r} carries the time it began '
-                f'waiting exactly when its kind waits for a start; got waiting_since={self.waiting_since!r}'
-            )
+        if self.kind.waits_for_start:
+            _wait_start(self.kind, self.waiting_since)
+        elif self.waiting_since is not None:
+            raise WaitStartMismatch(self.kind, self.waiting_since)
 
     def claimed(self, keys: frozenset[str]) -> RestoredHold:
         return replace(self, under_claim=keys)
@@ -54,16 +69,20 @@ class RestoredHold:
         return replace(self, kind=RestoredHoldKind.WAITING_FOR_START, waiting_since=since)
 
 
-def start_first_order(holds: Mapping[str, RestoredHold]) -> list[str]:
-    """The ids whose hold waits for a start, in the order the start-first step tries them: oldest wait first, then the id tie-break."""
-    waiting: list[tuple[datetime, tuple[float, str], str]] = []
-    for task_id, hold in holds.items():
-        if not hold.kind.waits_for_start:
-            continue
-        if hold.waiting_since is None:
-            raise ValueError(
-                f'Task {task_id}: restored hold of kind {hold.kind.value!r} waits for a start '
-                'but carries no waiting_since'
-            )
-        waiting.append((hold.waiting_since, id_tie_break(task_id), task_id))
-    return [task_id for _since, _tie, task_id in sorted(waiting)]
+@dataclass(frozen=True)
+class StartFirstMember:
+    """A task whose restored hold waits for a start, with the kind and the time it began waiting."""
+
+    task_id: str
+    kind: RestoredHoldKind
+    waiting_since: datetime
+
+
+def start_first_order(holds: Mapping[str, RestoredHold]) -> list[StartFirstMember]:
+    """The holds that wait for a start, in the order the start-first step tries them: oldest wait first, then the id tie-break."""
+    members = [
+        StartFirstMember(task_id, hold.kind, _wait_start(hold.kind, hold.waiting_since))
+        for task_id, hold in holds.items()
+        if hold.kind.waits_for_start
+    ]
+    return sorted(members, key=lambda member: (member.waiting_since, id_tie_break(member.task_id)))

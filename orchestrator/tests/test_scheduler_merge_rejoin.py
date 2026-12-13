@@ -23,7 +23,7 @@ from orchestrator.event_store import EventStore
 from orchestrator.merge_rejoin import RejoinStampUnwritten, RejoinWrite
 from orchestrator.module_charter import derive_modules
 from orchestrator.overrides import OverrideStore
-from orchestrator.restored_hold import RestoredHoldKind
+from orchestrator.restored_hold import RestoredHoldKind, WaitStartMismatch
 from orchestrator.scheduler import Scheduler, SetTaskStatusRejected
 
 _TID = '77'
@@ -413,6 +413,18 @@ class TestAWaitingHoldRecordsWhenItBeganWaiting:
             scheduler.restore_hold(
                 _REJOINER, _rejoiner_keys(scheduler), reason='rejoin_stamp',
                 kind=RestoredHoldKind.WAITING_FOR_START,
+            )
+
+        assert scheduler.lock_table.held_modules(_REJOINER) == frozenset()
+        assert scheduler.restored_hold(_REJOINER) is None
+
+    def test_a_waiting_hold_with_a_naive_wait_start_takes_no_key(self, tmp_path: Path) -> None:
+        scheduler, _session, _store = _dispatch_rig(tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+
+        with pytest.raises(WaitStartMismatch, match=RestoredHoldKind.WAITING_FOR_START.value):
+            scheduler.restore_hold(
+                _REJOINER, _rejoiner_keys(scheduler), reason='rejoin_stamp',
+                kind=RestoredHoldKind.WAITING_FOR_START, waiting_since=_WAIT_START.replace(tzinfo=None),
             )
 
         assert scheduler.lock_table.held_modules(_REJOINER) == frozenset()

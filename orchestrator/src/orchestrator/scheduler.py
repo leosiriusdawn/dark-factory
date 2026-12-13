@@ -5388,7 +5388,7 @@ class Scheduler:
         """End *task_id*'s fairness episode because it just dispatched (task 5308).
 
         THE single place a dispatch settles fairness state, called for EVERY
-        dispatch — pin, timed-gate and scored loops, top or not: the skip count,
+        dispatch — every ``select_*`` phase of ``_TICK_PHASE_ORDER``, top or not: the skip count,
         blocked-install streak, ``pin_blocked`` episode (task 6040) and
         ``park_refused`` episode (task 6328) are dropped, and the task's own parks are
         consumed (``reservation_used``, plus ``reservation_restored`` for each
@@ -7520,9 +7520,9 @@ class Scheduler:
         tasks whose deps are all done and that aren't dispatched or in
         their post-requeue cooldown window. ``_dispatch_eligibility``
         encapsulates all gates; the pin-dispatch loop calls it
-        too, and the timed-gate and scored loops read these candidates, so
-        every dispatch path applies the same gates (single source of
-        truth). A task ``ctx.scope``
+        too, and every other ``select_*`` phase of ``_TICK_PHASE_ORDER``
+        reads these candidates, so every dispatch path applies the same
+        gates (single source of truth). A task ``ctx.scope``
         does not admit is dropped first. Always continues.
         """
         candidates: list[dict] = []
@@ -7899,8 +7899,11 @@ class Scheduler:
         """
         if ctx.scope is not DispatchScope.ANY:
             return _CONTINUE
+        order = start_first_order(self._restored_holds)
+        if not order:
+            return _CONTINUE
         by_id = {str(task.get('id', '')): task for task in ctx.candidates}
-        members = [by_id[tid] for tid in start_first_order(self._restored_holds) if tid in by_id]
+        members = [by_id[member.task_id] for member in order if member.task_id in by_id]
         return await self._dispatch_first_admitted(ctx, members)
 
     async def _dispatch_first_admitted(self, ctx: TickContext, tasks: Iterable[dict]) -> object:
@@ -8109,7 +8112,7 @@ class Scheduler:
     ) -> None:
         """First half of every dispatch: settle *task_id*'s per-task state once its :meth:`_claim` succeeded.
 
-        Every dispatch path (pin, timed gate, scored) calls this and then
+        Every ``select_*`` phase of ``_TICK_PHASE_ORDER`` calls this and then
         :meth:`_finish_dispatch`; the scored path runs its own top bump and
         backfill-grant record in between.
         """
@@ -9330,14 +9333,13 @@ class Scheduler:
 
     def _start_first_queue(self) -> tuple[StartFirstEntry, ...]:
         """The restored holds that wait for a start, in :func:`start_first_order`, as the snapshot lists them."""
-        entries: list[StartFirstEntry] = []
-        for tid in start_first_order(self._restored_holds):
-            hold = self._restored_holds[tid]
-            assert hold.waiting_since is not None, f'Task {tid}: start_first_order listed a hold with no waiting_since'
-            entries.append(StartFirstEntry(
-                task_id=tid, kind=hold.kind.value, waiting_since=hold.waiting_since.isoformat(),
-            ))
-        return tuple(entries)
+        return tuple(
+            StartFirstEntry(
+                task_id=member.task_id, kind=member.kind.value,
+                waiting_since=member.waiting_since.isoformat(),
+            )
+            for member in start_first_order(self._restored_holds)
+        )
 
     def _waits_for_start(self, tid: str) -> bool:
         restored_hold = self._restored_holds.get(tid)
