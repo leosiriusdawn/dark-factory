@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
+import pytest_asyncio
 from _git_fixtures import seed_repo
+from _shared_baseline import BaselineSlot
 from _verify_cache_fixtures import (
     CODE_D1,
     CODE_D2,
@@ -73,6 +77,72 @@ _DECISION_BASELINE_GROUP = 'verify_cache_decision_baseline'
 @pytest.fixture
 def seam(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, markers: Path) -> None:
     use_real_legs(tmp_path, monkeypatch, markers)
+
+
+class RecordedFanOut(NamedTuple):
+    """The workspace restored to one recorded ON merge, that merge's result and its recorded entries."""
+
+    repo: Path
+    registry: Registry
+    access: CacheAccess
+    markers: Path
+    modules: list[ModuleConfig]
+    first: VerifyResult
+    recorded: dict[str, Entry]
+
+
+_Recording = tuple[VerifyResult, dict[str, Entry]]
+
+
+@pytest.fixture(scope='module')
+def fan_out_slot(tmp_path_factory: pytest.TempPathFactory) -> BaselineSlot[_Recording]:
+    return BaselineSlot(tmp_path_factory.mktemp('fan_out_baseline'))
+
+
+@pytest.fixture(scope='module')
+def lint_cfg_slot(tmp_path_factory: pytest.TempPathFactory) -> BaselineSlot[_Recording]:
+    return BaselineSlot(tmp_path_factory.mktemp('lint_cfg_baseline'))
+
+
+@pytest_asyncio.fixture
+async def fan_out_recorded(fan_out_slot: BaselineSlot[_Recording], monkeypatch: pytest.MonkeyPatch) -> RecordedFanOut:
+    """The standard modules after one recorded ON merge."""
+    return await _recorded_fan_out(fan_out_slot, monkeypatch, lint_cfg=False)
+
+
+@pytest_asyncio.fixture
+async def lint_cfg_recorded(lint_cfg_slot: BaselineSlot[_Recording], monkeypatch: pytest.MonkeyPatch) -> RecordedFanOut:
+    """lint/alpha.cfg committed, alpha's lint reading it, after one recorded ON merge."""
+    return await _recorded_fan_out(lint_cfg_slot, monkeypatch, lint_cfg=True)
+
+
+def _fan_out_modules(markers: Path, *, lint_cfg: bool) -> list[ModuleConfig]:
+    alpha = cache_module('alpha', markers)
+    if lint_cfg:
+        alpha = dataclasses.replace(alpha, lint_command=f'echo alpha:lint >> {markers} && cat lint/alpha.cfg')
+    return [alpha, cache_module('beta', markers)]
+
+
+async def _recorded_fan_out(
+    slot: BaselineSlot[_Recording], monkeypatch: pytest.MonkeyPatch, *, lint_cfg: bool,
+) -> RecordedFanOut:
+    def attach(root: Path) -> tuple[Path, Registry, CacheAccess, Path, list[ModuleConfig]]:
+        markers = root / 'markers.txt'
+        use_real_legs(root, monkeypatch, markers)
+        registry = Registry(root / 'verify_cache.db')
+        access = CacheAccess(registry=registry, orchestrator_code=TEST_CODE)
+        return root / 'repo', registry, access, markers, _fan_out_modules(markers, lint_cfg=lint_cfg)
+
+    async def build(root: Path) -> _Recording:
+        repo = seed_repo(root / 'repo', WORKSPACE_SEED)
+        if lint_cfg:
+            commit_edit(repo, 'lint/alpha.cfg', 'strict = true\n')
+        repo, registry, access, _, modules = attach(root)
+        first = await merge_gate(repo, cache_config(repo), modules, access)
+        return first, await record_run(registry, first)
+
+    first, recorded = await slot.checkout(build)
+    return RecordedFanOut(*attach(slot.directory), first, recorded)
 
 
 def _replay_hint(unit_id: str, entry: Entry) -> str:
