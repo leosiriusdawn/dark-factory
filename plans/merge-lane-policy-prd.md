@@ -136,7 +136,7 @@ flight is built on the live in-flight tip, not on main.
      (D2) is re-pointed once, at the final replacement, so it never stacks on a replacement the re-check
      discards; when a re-merge raises, it is told the original commit is dead.
    - *Pending* (task 12569). While the live tip's owner is still building its planned chain (task 7824),
-     its successor base is provisional: `remerge_base.py::pending_successor_base` is set, and
+     its successor base is provisional: `remerge_base.py::undecided_build` is set, and
      `remerge_base.py::dispatch_anchor` answers `tip_pending`. Refusals and the permit rule are applied
      first, so an item that cannot stack never waits.
      - `verify_dispatch.py::VerifyDispatcher.dispatch` then parks the item as `AnchorPending`, before INV-3,

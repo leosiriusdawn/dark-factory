@@ -37,7 +37,7 @@ def entry_successor_base(entry: InflightEntry) -> str | None:
     """What a successor of *entry* stacks on: the chain tip when *entry*'s
     dispatch chained links (task 7720), else *entry*'s own merge commit.
 
-    The answer is provisional while :func:`pending_successor_base` is set:
+    The answer is provisional while :func:`undecided_build` is set:
     the own commit then stands in for a chain tip not yet built (task 12569).
     """
     chain = entry.chain
@@ -46,7 +46,7 @@ def entry_successor_base(entry: InflightEntry) -> str | None:
     return entry_commit(entry)
 
 
-def pending_successor_base(entry: InflightEntry) -> asyncio.Future[None] | None:
+def undecided_build(entry: InflightEntry) -> asyncio.Future[None] | None:
     """*entry*'s undone build decision while its planned chain is still
     building, else None (task 12569).  The one definition of the window in
     which :func:`entry_successor_base` answers provisionally."""
@@ -263,7 +263,7 @@ class DispatchAnchor:
 def _owner_pending(anchor: RemergeBase, frontier: Sequence[InflightEntry]) -> bool:
     """Whether the entry *anchor* stacks on is still deciding its successor base."""
     return anchor.speculative and any(
-        pending_successor_base(entry) is not None
+        undecided_build(entry) is not None
         for entry in frontier
         if entry_successor_base(entry) == anchor.tip
     )

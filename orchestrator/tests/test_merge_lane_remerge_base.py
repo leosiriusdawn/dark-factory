@@ -863,9 +863,9 @@ class TestAnUndecidedChainBuildIsAPendingAnchor:
         )
         unplanned = _entry(config, 'p', base=_MAIN, commit='sha-p', verify=verifies.pending())
 
-        assert remerge_base.pending_successor_base(undecided) is undecided.successor_base_decided
-        assert remerge_base.pending_successor_base(decided) is None
-        assert remerge_base.pending_successor_base(unplanned) is None
+        assert remerge_base.undecided_build(undecided) is undecided.successor_base_decided
+        assert remerge_base.undecided_build(decided) is None
+        assert remerge_base.undecided_build(unplanned) is None
 
     async def test_a_main_based_item_beside_an_undecided_tip_restacks_once_it_decides(
         self, config: OrchestratorConfig, verifies: VerifyTasks,
@@ -997,7 +997,7 @@ class TestAnUndecidedChainBuildIsAPendingAnchor:
             dataclasses.replace(planned, chain_plan=None)
 
 
-_OWNER_KINDS =('live', 'vacated', 'verify_dead', 'gate_parked', 'dead_chained')
+_OWNER_KINDS = ('live', 'vacated', 'verify_dead', 'gate_parked', 'dead_chained')
 
 
 def _random_frontier(

@@ -209,7 +209,7 @@ from orchestrator.merge_lane.remerge_base import (
     entry_bases,
     entry_successor_base,
     frontier_tip,
-    pending_successor_base,
+    undecided_build,
 )
 from orchestrator.merge_lane.request_ledger import (
     RequestLedger,
@@ -13174,7 +13174,7 @@ class SpeculativeMergeWorker:
         head = self._inflight[0]
         while (task := head.pending_task) is not None and not task.done():
             await asyncio.wait(
-                {task, *self._undecided_successor_bases()},
+                {task, *self._undecided_builds()},
                 timeout=self._verify_dispatch.VERIFY_ABANDON_POLL_SECS,
                 return_when=asyncio.FIRST_COMPLETED,
             )
@@ -13184,11 +13184,11 @@ class SpeculativeMergeWorker:
                 return True
         return False
 
-    def _undecided_successor_bases(self) -> set[asyncio.Future[None]]:
+    def _undecided_builds(self) -> set[asyncio.Future[None]]:
         """The in-flight entries' chain builds still deciding their successor base."""
         return {
             pending for entry in self._inflight
-            if (pending := pending_successor_base(entry)) is not None
+            if (pending := undecided_build(entry)) is not None
         }
 
     async def _await_host_for_parked_item(self) -> None:

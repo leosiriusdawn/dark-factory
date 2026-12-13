@@ -2300,7 +2300,7 @@ class InflightEntry:
                      ended first (task 12569); ``None`` when the dispatch
                      planned no chain, so it exists iff :attr:`chain_plan`
                      does.  Until it is done the successor base is provisional
-                     (remerge_base.py::pending_successor_base).
+                     (remerge_base.py::undecided_build).
     """
 
     item: SpeculativeItem
