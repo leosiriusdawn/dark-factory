@@ -19,9 +19,10 @@ from _task_verify_fixtures import task_verify_spec
 from shared.project_layout import verify_outcomes_db
 
 from orchestrator.config import OrchestratorConfig
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.leg_timings import JunitReportRef
-from orchestrator.merge_verify_facts import RunnerReason
+from orchestrator.merge_verify_facts import ChainMembers, MergeVerifyDispatchFacts, RunnerReason
 from orchestrator.verify import VerifyResult, unconsumed_replay_result
 from orchestrator.verify_outcome_store import (
     NodeExecution,
@@ -37,6 +38,7 @@ from orchestrator.verify_runner import (
     RemoteRunner,
     RunnerUnavailable,
     UnscopedTypecheckSpec,
+    VerifyRunnerPool,
     result_to_json,
     run_merge_verify_on_worktree,
 )
@@ -235,3 +237,34 @@ class TestRemoteRunnerRecordsItsVerdictsOutcomes:
         run_key = json.loads(record_path.read_text(encoding='utf-8'))['run_key']
         assert run_identity(db, run_key) is not None
         assert {row[0] for row in _recorded_non_passing(db)} == {run_key}
+
+
+class TestTheMergePoolNamesTheChainAndReason:
+    @pytest.mark.asyncio
+    async def test_each_remote_dispatch_records_its_chain_and_reason_under_the_events_run_key(
+        self, tmp_path: Path,
+    ) -> None:
+        db = verify_outcomes_db(tmp_path)
+        events = EventStore(tmp_path / 'runs.db', run_id='run-1')
+        pool = VerifyRunnerPool(
+            [_laptop(_green(leg_outcomes=(LegOutcomes.of('mod', None, [_PASS]),)), outcomes_db=db)],
+            event_store=events, task_id='6667', archive_root=tmp_path / 'logs',
+        )
+        facts = MergeVerifyDispatchFacts(
+            runner_reason=RunnerReason.PREFER_REMOTE_FREE,
+            members=ChainMembers(request_ids=('r7', 'r8'), task_ids=('7', '8')),
+        )
+
+        first = await pool.dispatch(_MERGE_SHA, _merge_spec(), dispatch_facts=facts)
+        retry = await pool.dispatch(_MERGE_SHA, _merge_spec(), attempt=1, dispatch_facts=facts.as_retry())
+
+        assert first.run_key is not None and retry.run_key is not None
+        assert first.run_key != retry.run_key
+        run = run_identity(db, first.run_key)
+        assert run is not None
+        assert (run.chain_task_ids, run.dispatch_reason) == (('7', '8'), 'prefer_remote_free')
+        retried = run_identity(db, retry.run_key)
+        assert retried is not None
+        assert (retried.chain_task_ids, retried.dispatch_reason) == (('7', '8'), 'retry_held_host')
+        rows = events.fetch_events_by_type(EventType.merge_verify)
+        assert [row['data']['run_key'] for row in rows] == [first.run_key, retry.run_key]
