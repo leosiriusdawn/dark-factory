@@ -26,8 +26,9 @@ from shared.task_submit import SubmitOutcome, parse_submit_task_result
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
-from orchestrator.harness import Harness, TaskReport
+from orchestrator.harness import Harness
 from orchestrator.module_charter import derive_modules
+from orchestrator.run_reports import TaskReport
 from orchestrator.scheduler import Scheduler, SetTaskStatusRejected, TaskAssignment
 from orchestrator.task_status import ACTIVE_TASK_STATUSES
 from orchestrator.workflow import WorkflowOutcome

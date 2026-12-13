@@ -237,7 +237,7 @@ timeouts:
 
 # Model routing policy (task epsilon, plans/adaptive-model-routing-prd.md).
 # allowed_models is deliberately NOT set here -- it stays sourced from
-# routing.DEFAULT_ALLOWED_MODELS (task beta's "allowlist home"), so that
+# config.DEFAULT_ALLOWED_MODELS (RoutingConfig's field default), so that
 # schema and its default remain single-sourced. `ladder` orders models
 # weakest -> strongest for a policy rule's ladder-relative "+N" bumps
 # (RuleSet.model), clamped at the top.

@@ -30,7 +30,7 @@ from _shadow_coordinator_doubles import (
 from shared.cost_store import CostStore
 
 from orchestrator.event_store import EventType
-from orchestrator.harness import TaskReport
+from orchestrator.run_reports import TaskReport
 from orchestrator.run_store import ShadowCell, ShadowCellQuery
 from orchestrator.shadow_scoring import ShadowReference, score_implementer_cell
 from orchestrator.shadow_types import ReferenceKind, ShadowCellState, ShadowShape
