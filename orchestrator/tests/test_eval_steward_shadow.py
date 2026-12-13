@@ -48,7 +48,7 @@ from orchestrator.evals.steward_shadow import (
 )
 from orchestrator.fm_retry import FM_NULL_SENTINEL_URL
 from orchestrator.mcp.escalation_recorder import RecorderNeverServed, read_recorded_calls
-from orchestrator.shadow_eval import RunEnd
+from orchestrator.shadow_run_contract import RunEnd
 from orchestrator.shadow_steward import RecordedCall, load_steward_result, steward_arm_config
 from orchestrator.shadow_types import StewardAction
 from orchestrator.steward_session_mode import StewardSessionMode

@@ -144,6 +144,7 @@ PURE_STDLIB_LEAVES = (
     'transcript_fields',
     'verify_admission',
     'verify_scope_tag',
+    'wait_ledger',
     'watchdog_bounds',
     'whole_tree_guard_family',
     'write_queue_statuses',

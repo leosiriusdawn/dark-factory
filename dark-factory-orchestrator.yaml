@@ -408,7 +408,7 @@ test_command: "cd shared && uv run pytest tests/ --timeout=300 && cd ../escalati
 # The doc mirrors the ruff leg ONLY, never the check_bare_magicmock_config.py
 # tail: disjoint target list, and gate-internal rather than something a
 # contributor runs.
-lint_command: "uv run ruff check shared escalation fused-memory orchestrator dashboard sampler cockpit client-feed conftest.py df_pytest_isolation.py df_pytest_child_env.py df_pytest_cost_class.py df_pytest_interception.py df_verify_cache_plugin.py df_access_classes.py df_test_observer.py df_observation_file.py df_test_environment.py skills && python3 fused-memory/scripts/check_bare_magicmock_config.py shared/tests escalation/tests fused-memory/tests orchestrator/tests dashboard/tests sampler/tests cockpit/tests client-feed/tests"
+lint_command: "uv run ruff check shared escalation fused-memory orchestrator dashboard sampler cockpit client-feed conftest.py df_pytest_isolation.py df_pytest_child_env.py df_pytest_cost_class.py df_pytest_interception.py df_verify_cache_plugin.py df_access_classes.py df_test_observer.py df_observation_file.py df_test_environment.py df_child_trace.py skills && python3 fused-memory/scripts/check_bare_magicmock_config.py shared/tests escalation/tests fused-memory/tests orchestrator/tests dashboard/tests sampler/tests cockpit/tests client-feed/tests"
 #
 # DECIDED — skills/orchestrator.yaml (task 3554, deciding what task 3485
 # deferred). Supersedes 3485's "WHY NOT" block, which stood here as a
@@ -1217,7 +1217,6 @@ verify_env_probes:
 # Port scheme: reify=xxx0, autopilot-video=xxx1, dark-factory=xxx2
 fused_memory:
   url: "http://localhost:8002"
-  project_id: "dark_factory"
   config_path: "fused-memory/config/config.yaml"
   server_command: []
 
@@ -1927,6 +1926,15 @@ git:
       fix_task_priority: "high"
       confirm_appends_ids: true
       enabled: false
+    # Stage 1's observed pass (plans/verify-result-cache-prd-a7-per-test.md A7.2, A7.21,
+    # task 13326): every module's test suite run with the observer on. The command itself
+    # starts a pass at most once every 24 hours and otherwise exits at once. It reports to
+    # the observation store and never names a failing test to the lane, so there is no
+    # confirm_appends_ids. `enabled: false` switches it off.
+    - name: verify-cache-observe
+      command: 'DF_VERIFY_CACHE=off PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator verify-cache observe-run --every-hours 24 --config dark-factory-orchestrator.yaml'
+      cwd: "."
+      fix_task_priority: "high"
     # Per-test recordings (plans/verify-result-cache-prd.md A3, task 5656): its own
     # command, writing each green module's recordings to the main checkout's registry.
     # SWITCHED OFF 2026-12-07 by Leo's ruling (task 13119): the recorder records one
@@ -1939,6 +1947,16 @@ git:
       cwd: "."
       fix_task_priority: "medium"
       enabled: false
+    # The test-environment census (plans/verify-result-cache-prd-a7-per-test.md A7.7):
+    # which tests fail only with both test-environment switches on. It exits 0 unless it
+    # could not run, and files the failing tests itself, slowly (a test must fail in two
+    # censuses). It runs once a day (--every-hours 24) and must stay after every
+    # cost-class-off-gate-* entry. Leaf σX removes this entry once both changes are
+    # switched on.
+    - name: verify-cache-env-census
+      command: 'PROJECT_ROOT="$PWD" uv run --project orchestrator python scripts/verify_cache_env_census.py --every-hours 24 --config dark-factory-orchestrator.yaml'
+      cwd: "."
+      fix_task_priority: "medium"
 
 # Variable-depth speculative verify placement (task 2359) — ACTIVATE the deep
 # probe (operator decision, 2026-07-19). probe_fraction=0.5: half of second-slot
@@ -2007,6 +2025,27 @@ merge_deep:
   chain_cap: 6
   # No warm spec pool here, so builds are git-only (8 builds, max 31 s).
   chain_build_timeout_secs: 300
+
+# Culprit scans of a red batch (task 11052; plans/merge-pool-batches-prd.md D6).
+# auto acts as on until task beta1 fits the scan's cost. Green tier: scan: off
+# applied with mcp__escalation__reload_config is the kill switch; red batches then
+# send their members alone, and each waiting scan is abandoned to that fallback
+# unrun (merge_scan reason scan_off). A scan already running runs to its end.
+# merge_deep.chain_cap: 0 still turns batching off.
+merge_evidence:
+  scan: auto
+
+# MERGE POOL PROMOTION PERIOD (2026-12-12, task 13626,
+# plans/priority-at-later-gates-prd.md D9). Under merge_pool.order: priority, a
+# request below 'high' rises one tier per promote_after_secs waited since its own
+# enqueue. That period is what scripts/merge_pool_promotion_period.py printed for
+# 2026-11-28..2026-12-12: n=402 merge requests, p95 33947 s, rounded up to the
+# hour. Order stays arrival until gate ι2 (the human gate of D14) flips it; picks
+# still record the promoted rank. Both leaves are green tier: they apply at the
+# next mcp__escalation__reload_config.
+merge_pool:
+  order: arrival
+  promote_after_secs: 36000
 
 # Merge pre-verify screen (task 7919). Kill switch: a hot reload of manifest: null.
 # It fails open; a streak of errored screens files merge_screen_unavailable.

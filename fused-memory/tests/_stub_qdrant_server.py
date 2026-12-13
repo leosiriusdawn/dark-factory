@@ -23,6 +23,9 @@ local shard, ``Initializing`` while an opted-in create is still running and
 ``Active`` otherwise; a point upsert into an ``Initializing`` shard answers
 Qdrant's 500, as a real Qdrant does before the shard takes writes.
 
+A collection's info (``GET /collections/{name}``) reports one vector config, sized
+as the collection was created, or as the test sets it.
+
 Binds a loopback address on port 0, so ``-n auto`` xdist workers cannot collide.
 """
 
@@ -67,6 +70,10 @@ def _not_found(name: str) -> dict[str, Any]:
     return _error(f"Not found: Collection `{name}` doesn't exist!")
 
 
+#: The vector size a collection that exists from the start reports, unless the test sets one: fused-memory's tracked width.
+DEFAULT_VECTOR_SIZE = 1536
+
+
 #: Qdrant 1.17.1's 500 message for a point upsert into a shard that is not yet Active (measured 2026-11-20).
 _NO_ACTIVE_REPLICA = (
     'Service internal error: Failed to apply operation to at least one `Active` replica. '
@@ -90,6 +97,7 @@ class StubQdrantServer:
         conflict_on_create: Iterable[str],
         create_status: Mapping[str, int],
         point_counts: Mapping[str, int],
+        collection_sizes: Mapping[str, int],
         initializing_during_create: Iterable[str],
         on_create_received: Mapping[str, Callable[[], None]],
     ) -> None:
@@ -105,6 +113,7 @@ class StubQdrantServer:
         self._conflict_on_create = frozenset(conflict_on_create)
         self._create_status = dict(create_status)
         self._point_counts = dict(point_counts)
+        self._collection_sizes = dict(collection_sizes)
         self._initializing_during_create = frozenset(initializing_during_create)
         self._on_create_received = dict(on_create_received)
         self._state_lock = threading.Lock()
@@ -112,6 +121,7 @@ class StubQdrantServer:
         self._create_requests: Counter[str] = Counter()
         self._delete_requests: Counter[str] = Counter()
         self._exists_requests: Counter[str] = Counter()
+        self._info_requests: Counter[str] = Counter()
         self._upsert_requests: Counter[str] = Counter()
         self._create_bodies: dict[str, list[dict[str, Any]]] = {}
         self._created: dict[str, threading.Event] = {}
@@ -142,6 +152,11 @@ class StubQdrantServer:
         """How many ``GET /collections/{name}/exists`` requests the server has received."""
         with self._state_lock:
             return self._exists_requests[name]
+
+    def collection_info_requests(self, name: str) -> int:
+        """How many ``GET /collections/{name}`` requests the server has received."""
+        with self._state_lock:
+            return self._info_requests[name]
 
     def upserts(self, name: str) -> int:
         """How many ``PUT /collections/{name}/points`` requests the server has received."""
@@ -208,6 +223,38 @@ class StubQdrantServer:
         with self._state_lock:
             self._exists_requests[name] += 1
         return 200, _ok({'exists': self._exists(name)})
+
+    def _vector_size(self, name: str) -> int:
+        with self._state_lock:
+            if name in self._collection_sizes:
+                return self._collection_sizes[name]
+            bodies = self._create_bodies.get(name, [])
+        sizes = [body['vectors']['size'] for body in bodies if 'size' in body.get('vectors', {})]
+        return sizes[-1] if sizes else DEFAULT_VECTOR_SIZE
+
+    def _collection_info(self, name: str) -> tuple[int, dict[str, Any]]:
+        """Qdrant's collection info, the fields qdrant-client requires (model ``CollectionInfo``)."""
+        with self._state_lock:
+            self._info_requests[name] += 1
+        if not self._exists(name):
+            return 404, _not_found(name)
+        return 200, _ok({
+            'status': 'green',
+            'optimizer_status': 'ok',
+            'segments_count': 1,
+            'points_count': self._point_counts.get(name, 0),
+            'config': {
+                'params': {'vectors': {'size': self._vector_size(name), 'distance': 'Cosine'}},
+                'hnsw_config': {'m': 16, 'ef_construct': 100, 'full_scan_threshold': 10000},
+                'optimizer_config': {
+                    'deleted_threshold': 0.2,
+                    'vacuum_min_vector_number': 1000,
+                    'default_segment_number': 0,
+                    'flush_interval_sec': 5,
+                },
+            },
+            'payload_schema': {},
+        })
 
     def _collection_names(self) -> list[str]:
         with self._state_lock:
@@ -308,6 +355,8 @@ class StubQdrantServer:
                 return 200, {'title': 'qdrant - vector search engine', 'version': STUB_SERVER_VERSION}
             case 'GET', ['collections']:
                 return self._list_collections()
+            case 'GET', ['collections', name]:
+                return self._collection_info(name)
             case 'GET', ['collections', name, 'exists']:
                 return self._check_exists(name)
             case 'GET', ['collections', name, 'cluster']:
@@ -384,6 +433,7 @@ def stub_qdrant_server(
     conflict_on_create: Iterable[str] = (),
     create_status: Mapping[str, int] | None = None,
     point_counts: Mapping[str, int] | None = None,
+    collection_sizes: Mapping[str, int] | None = None,
     initializing_during_create: Iterable[str] = (),
     on_create_received: Mapping[str, Callable[[], None]] | None = None,
 ) -> Iterator[StubQdrantServer]:
@@ -401,7 +451,10 @@ def stub_qdrant_server(
     present at once and the 409 follows its create delay.  A create of a
     collection in *create_status* answers that error status and leaves it
     absent.  *point_counts* is what a point count of each named collection
-    answers while it exists (0 for one not named).  A create of a collection in
+    answers while it exists (0 for one not named).  *collection_sizes* is the
+    vector size each named collection's info reports; any other collection
+    reports the size it was created at, or ``DEFAULT_VECTOR_SIZE`` when it
+    exists from the start.  A create of a collection in
     *initializing_during_create* makes it present at once with its shard
     ``Initializing``, as Qdrant does, and turns the shard ``Active`` only when its
     create delay ends, just before answering 200; every other collection that
@@ -420,6 +473,7 @@ def stub_qdrant_server(
         conflict_on_create=conflict_on_create,
         create_status=create_status or {},
         point_counts=point_counts or {},
+        collection_sizes=collection_sizes or {},
         initializing_during_create=initializing_during_create,
         on_create_received=on_create_received or {},
     )

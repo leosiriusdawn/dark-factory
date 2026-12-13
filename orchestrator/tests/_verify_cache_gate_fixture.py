@@ -43,12 +43,10 @@ from _verify_cache_fixtures import (
 )
 from _verify_cache_plugin_fixture import plugin_seed_files
 from _verify_cache_remote_host import RemoteHost
-from df_verify_cache_plugin import ENFORCE_ENV
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
 from orchestrator.config import (
-    FusedMemoryConfig,
     GitConfig,
     LaneCommand,
     ModuleConfig,
@@ -148,7 +146,7 @@ def _leg_conftest(prefix: str) -> str:
 def _test_prelude(prefix: str) -> str:
     """A test module's head: the repo root, and ``_ran(name)`` leaving ``<prefix>:<name>`` in the markers file."""
     return (
-        'import os\nimport subprocess\nimport sys\nfrom pathlib import Path\n\nimport pytest\n\n'
+        'import os\nimport sys\nfrom pathlib import Path\n\nimport pytest\n\n'
         'ROOT = Path(__file__).resolve().parents[2]\n\n\n'
         f"def _ran(name):\n    with open(os.environ['{MARKERS_ENV}'], 'a') as markers:\n"
         f"        markers.write(f'{prefix}:{{name}}\\n')\n\n\n"
@@ -157,11 +155,6 @@ def _test_prelude(prefix: str) -> str:
 
 _ALPHA_T1 = "def test_t1():\n    _ran('t1')\n    assert alpha.a.f() == 1\n"
 _ALPHA_T1_CALLS_C = _ALPHA_T1 + '    assert alpha.c.h() == 3\n'
-#: A test reading repository state it cannot key: it spawns git in the repo, with no repo_state mark.
-_ALPHA_T4 = (
-    "def test_t4():\n    _ran('t4')\n"
-    "    subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=ROOT, check=True, capture_output=True)\n"
-)
 _ALPHA_T5 = "def test_t5():\n    _ran('t5')\n"
 
 
@@ -329,7 +322,7 @@ class GateWorkspace:
     def add_remote_host(self, *, interpreter: str = INTERPRETER, modes: VerifyCacheConfig = _HOST_OFF) -> RemoteHost:
         """Create host R: a second checkout of the repo, outside it, running under *interpreter* and
         verifying under the loaded config with its own host *modes*. A workspace has room for one."""
-        checkout = self.repo.parent / 'remote'
+        checkout = self.repo.parent / 'remote' / self.repo.name
         workspace_git(self.repo, 'worktree', 'add', '-q', '--detach', str(checkout))
         pin_interpreter(checkout, interpreter)
         return RemoteHost(checkout, modes, self.loaded.model_copy(update={'project_root': checkout}))
@@ -362,13 +355,6 @@ class GateWorkspace:
         """Which of *module*'s tests ran since the last verify started, by name (``t1``, ``flag``...)."""
         return {name for prefix, _, name in (marker.partition(':') for marker in self._marker_runs(legs=False))
                 if prefix == module}
-
-    def enforcing(self) -> OrchestratorConfig:
-        """The loaded config, its legs failing a test that reads repository state without the repo_state mark."""
-        return self.config().model_copy(update={'verify_env': {ENFORCE_ENV: '1'}})
-
-    def add_unmarked_git_test(self) -> None:
-        self._commit_alpha_tests(extra=(_ALPHA_T4,))
 
     def add_new_test(self) -> None:
         self._commit_alpha_tests(extra=(_ALPHA_T5,))
@@ -468,8 +454,6 @@ class GateWorkspace:
         return await entries_for(self.registry, result)
 
 
-#: The project a lane pass files its flake-ledger rows under.
-_LANE_PROJECT_ID = 'verify_cache_gate'
 #: Above every audit row's timeout, so only the merge-landed trigger arms a pass.
 _LANE_POLL_OUT_OF_REACH_SECS = 3600.0
 
@@ -508,7 +492,6 @@ class GateLane:
                 offline_lane_legacy_numeric_enabled=False, offline_lane_commands=[audit_lane_command()],
                 offline_lane_poll_interval_secs=_LANE_POLL_OUT_OF_REACH_SECS,
             ),
-            fused_memory=FusedMemoryConfig(project_id=_LANE_PROJECT_ID),
         )
         client, queue, clock = FakeLedgerClient([]), EscalationQueue(scratch / 'escalations'), Clock()
         worker = OfflineLaneWorker(

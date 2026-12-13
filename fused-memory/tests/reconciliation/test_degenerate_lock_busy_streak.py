@@ -16,7 +16,7 @@ import pytest
 from escalation.queue import EscalationQueue
 from shared.streak import KeyedStreaks
 
-from fused_memory.backends.graphiti_client import IdentityLockBusy
+from fused_memory.backends.identity_lock import IdentityLockBusy
 from fused_memory.models.reconciliation import StageId, StageReport
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.reconciliation.degenerate_task_node_sweep import (
@@ -59,7 +59,7 @@ def _cycle_stage(
 
 
 def _lock_busy() -> AsyncMock:
-    return AsyncMock(side_effect=IdentityLockBusy(_PROJECT, 0.01))
+    return AsyncMock(side_effect=IdentityLockBusy(_PROJECT, 0.01, holder_pid=4242))
 
 
 def _filings(queue: EscalationQueue) -> list:

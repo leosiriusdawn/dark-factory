@@ -55,6 +55,10 @@ Pending (non-blocking, confirmatory): the study's S/C control re-runs
    verify the tip. No `_merge_ahead_cap` interaction, no per-item chain
    worktrees (intermediate links are commit SHAs only), no persistent chain
    state — invalidation = rebuild-per-round. Merges cost ~1–2 s per 6-chain.
+   - 2026-12-10 (task 9935; `plans/priority-at-later-gates-prd.md` §6.4):
+     "in submission order" now reads "in pool order". The chain's links are
+     the waiting requests as `MergeIntake.pool_order()` lists them, which is
+     submission order only under `merge_pool.order: arrival`.
 2. **Anchor + deep tip allocation (v1).** Slot 1 is unchanged: head I0
    verified against real main (trust anchor). Slot 2 redirects to the chain
    tip. Nested/deeper allocations are explicitly deferred to the week-after
@@ -235,7 +239,13 @@ Phase 3 — observability + rollout:
     stacked on it.
   - **Successor base**: what successors of a chained entry stack on is its
     chain tip (`remerge_base.py::entry_successor_base`). The next item is
-    merged onto the tip and needs only its own look-ahead permit.
+    merged onto the tip and needs only its own look-ahead permit. For a
+    dispatch that reserved a chain, the successor base is provisional until
+    the build decides: `remerge_base.py::undecided_build` is set, and
+    a verify dispatch whose anchor is pending parks as `AnchorPending`, with
+    no lease and its permit kept, until the build decides or the owner's
+    verify task ends (task 12569). The look-ahead hold below waits on the
+    same decision.
   - **Look-ahead hold**: when cap>0, the merger waits, before its look-ahead
     pop, for the dispatch of the speculative item it just queued
     (`merge_lane/lookahead_hold.py`). The dispatch publishes the successor
@@ -271,7 +281,7 @@ Phase 3 — observability + rollout:
 | Head-fail + tip-pass | an in-flight entry's verify red (flake) and undelivered, a later verify green whose tree contains it (chained or not), on whole-tree evidence of the full gate breadth | while the stack's root, or a landed member of it, is still main, every in-flight entry that tree contains lands on its verdict with its own verify cancelled, and so do that entry's own chain links; a narrow-gate, trivial or scoped-breadth green adopts nothing; a delivered outcome is never retracted (task 10995, `orchestrator/src/orchestrator/merge_lane/contained_entries.py`) |
 | Stale CAS aborts walk | main advanced externally mid-verify | walk aborts at first CAS failure; unlanded items requeue; next round rebuilds |
 | Kill switch byte-identity | cap=0 | dispatch/behavior identical to pre-PRD golden transcript |
-| Deep fails never feed thrash guard | 2 consecutive tip fails (disjoint members) | zero blocked MergeOutcomes, `consecutive_merge_thrash` untouched (3003's signature class cannot recur via chains) |
+| Deep fails never feed thrash guard | 2 consecutive tip fails (disjoint members) | zero blocked MergeOutcomes, `consecutive_merge_thrash` untouched (3003's signature class cannot recur via chains); amended 2026-12-11 by task 11052 (plans/merge-pool-batches-prd.md L3): a red tip still resolves no member, but a member a culprit scan convicts is resolved blocked with `block_category` POST_MERGE_VERIFY and its own tree's failure category and cause hint, so it feeds the merge-thrash ladder like any verify failure |
 | Lease released on head-cancel | tip pass cancels in-flight head verify | `warm-lane-lock-guard.sh check` (3071's oracle) reads IDLE within one round |
 | Hot-reload | cap 0→6 via reload_config | next dispatch round builds a chain; no restart |
 | Timeout margin | 16-item chain (cap 32) | verify completes ≪ 7200 s or times out cleanly via existing path |

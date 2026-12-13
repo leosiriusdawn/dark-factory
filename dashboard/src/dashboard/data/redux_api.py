@@ -410,6 +410,21 @@ def shape_memory_graphs(ops: Datum[MemoryOps], *, served_at: datetime) -> dict[s
 
 
 # ---------------------------------------------------------------------------
+# REFERENT_SOURCE_COUNTS
+# ---------------------------------------------------------------------------
+
+
+def shape_referent_source_counts(
+    counts: Datum[dict[str, Any]], *, served_at: datetime,
+) -> dict[str, Any]:
+    """Return ``{REFERENT_SOURCE_COUNTS, served_at}``: the referent-source window as served."""
+    return {
+        'REFERENT_SOURCE_COUNTS': _wire_served(counts, 'REFERENT_SOURCE_COUNTS', served_at),
+        'served_at': served_at.isoformat(),
+    }
+
+
+# ---------------------------------------------------------------------------
 # RECON_STATE + AGENTS
 # ---------------------------------------------------------------------------
 

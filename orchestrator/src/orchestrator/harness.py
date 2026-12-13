@@ -14,7 +14,7 @@ import os
 import time
 from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import Enum, StrEnum
 from pathlib import Path
@@ -50,6 +50,7 @@ from shared.cost_store import CostStore
 from shared.eval_lane import eval_lane_provenance
 from shared.loop_stall import LoopStallMonitor
 from shared.mcp_envelope import resolver_failed
+from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY
 from shared.project_layout import (
     escalation_queue_dir,
     orchestrator_data_dir,
@@ -57,7 +58,6 @@ from shared.project_layout import (
     startup_failures_json,
 )
 from shared.psi import resolve_own_cgroup
-from shared.quality_series.rows import CharterClass
 from shared.repo_paths import (
     rejected_dark_factory_root_override,
     resolve_dark_factory_root,
@@ -116,11 +116,18 @@ from orchestrator.auto_eval_pair import (
     commit_committed_at,
 )
 from orchestrator.auto_eval_redo import redo_submit_text
+from orchestrator.auto_eval_trigger import (
+    AutoEvalSkip,
+    AutoEvalSkipReason,
+    OptimisticBlock,
+    optimistic_block,
+)
 from orchestrator.background_service import (
     DEFAULT_BACKOFF_SECS,
     BackgroundService,
     BackoffPolicy,
     LifecycleRegistry,
+    LifecycleService,
     ManagedService,
 )
 from orchestrator.born_at_l2 import BornAtL2Alarm, file_deduped_born_at_l2
@@ -206,7 +213,12 @@ from orchestrator.merge_lane.landing_evidence import (
     is_valid_sha_40,
     validate_attributed_landing,
 )
-from orchestrator.merge_lane.queue_store import MergeQueueStore, recover_pending_merges
+from orchestrator.merge_lane.queue_store import (
+    JournaledMergeQueue,
+    MergeQueueStore,
+    recover_pending_merges,
+)
+from orchestrator.merge_lane.scan_lane import CulpritScanRunner
 from orchestrator.merge_lane.skew_tripwire import emit_pipeline_landing_tripwire
 from orchestrator.merge_lane.tip_relation import select_recovery_winner
 from orchestrator.merge_lane.worker import (
@@ -215,6 +227,7 @@ from orchestrator.merge_lane.worker import (
     reconcile_landed_task,
 )
 from orchestrator.merge_phase_strand import MergePhaseStrandSweep, StrandRecovery, StrandSources
+from orchestrator.merge_rejoin import pending_stamps
 from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
 from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.offline_lane_pass import lane_pass_outcome_hooks
@@ -232,7 +245,7 @@ from orchestrator.project_slice_weight import ensure_project_slice_weight
 from orchestrator.provenance_conflict import ProvenanceConflictSink
 from orchestrator.ptodo_liveness_sweep import run_ptodo_liveness_pass
 from orchestrator.quarantine_provenance import QuarantineOutcome
-from orchestrator.recovered_merge_holds import RecoveredMergeHolds
+from orchestrator.recovered_merge_holds import STAMP_HOLD_STATUSES, RecoveredMergeHolds
 from orchestrator.recovered_merge_owner import RecoveredMergeOwner
 from orchestrator.recovery_emission import (
     STREAK_CHARGING_SITES,
@@ -255,7 +268,7 @@ from orchestrator.recovery_emission import (
     veto_signature,
 )
 from orchestrator.recovery_pins import records_pin_recovery
-from orchestrator.requeue_cause import RequeueCause
+from orchestrator.rejoin_wait import RejoinWaitPass
 from orchestrator.reserve_dispatch_hold import ReserveHold, ReserveHoldTick, reserve_refusal
 from orchestrator.reserve_slot_wait import (
     SLOT_WAIT_SENTINEL,
@@ -274,6 +287,7 @@ from orchestrator.reserve_work_class import (
 )
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewReport
 from orchestrator.reviewer_fingerprint import reviewer_config_fingerprint
+from orchestrator.run_reports import HarnessReport, TaskReport
 from orchestrator.run_slots import DispatchScope, RunSlots
 from orchestrator.run_store import RunExitReason, RunStore
 from orchestrator.scheduled_deploy_settle import ScheduledDeploySettler
@@ -572,23 +586,13 @@ _STRANDED_MERGE_RESUBMIT_GRACE_S: float = MERGE_REQUEST_RESUBMIT_GRACE_S
 #                       cancelling mid-review discards that work.
 #   'merge-deferred' — train-parked (PRD § 9.8); its worktree is owned by
 #                       the group-merge worker, not safe to reclaim here.
-# This narrower set gates the actual cancel dispatch in _maybe_auto_eval via
+# This narrower set gates the actual cancel dispatch in _dispatch_auto_eval_redo via
 # _filter_cancellable_redos, which re-checks each candidate's CURRENT status
 # immediately before cancelling — closing the race window between the
 # initial _find_prior_auto_eval_redos snapshot and the cancel loop (a
 # candidate that completed/was cancelled on its own in the interim is simply
 # excluded by that re-check and left alone).
 _AUTO_EVAL_SUPERSEDE_SAFE_STATUSES: frozenset[str] = frozenset({'pending'})
-
-# Block categories that never trigger an auto-eval redo whatever their phase:
-# they report the worktree, the host or the run's wall clock, not the plan, so
-# a full-path redo would meet the same failure. The WorktreeConflictError,
-# BranchResetError and VerifyInfraError rows of
-# orchestrator/src/orchestrator/workflow_types.py::_disposition_table route to
-# three of them; see _maybe_auto_eval.
-_AUTO_EVAL_EXCLUDED_BLOCK_CATEGORIES: frozenset[str] = frozenset(
-    {'wip_conflict', 'infra_issue', 'branch_reset'},
-)
 
 # Grace period added to the watcher rotation timeout on top of
 # watcher_rotation_hours*3600.  Gives the agent time to emit its digest and
@@ -1076,165 +1080,6 @@ def _acquire_project_lock(project_root: Path) -> IO:
     lock_file.write(f'PID {os.getpid()} started {datetime.now(UTC).isoformat()}')
     lock_file.flush()
     return lock_file
-
-
-@dataclass
-class TaskReport:
-    task_id: str
-    title: str
-    outcome: WorkflowOutcome
-    cost_usd: float = 0.0
-    duration_ms: int = 0
-    agent_invocations: int = 0
-    execute_iterations: int = 0
-    verify_attempts: int = 0
-    review_cycles: int = 0
-    steward_cost_usd: float = 0.0
-    steward_invocations: int = 0
-    completed_at: str = ''
-    # Block-context surfacing for the per-task retry cap.  Populated by
-    # _run_slot from the TerminalReport returned by workflow.run() (TR-1)
-    # when the outcome is REQUEUED (harmless/empty on DONE paths).
-    #
-    # Task 3068 made block_reason/block_phase DURABLE: both are now emitted on
-    # the EventType.task_completed payload AND persisted to runs.db's
-    # task_results (via both save_task_result and save_run).  block_detail
-    # remains purely in-memory — it carries unbounded raw agent/verify output,
-    # so it stays out of the two operationally-queried, rotated stores.
-    block_reason: str = ''
-    block_detail: str = ''
-    block_phase: str = ''
-    # ``TerminalReport.block_category``: the escalation taxonomy of a
-    # ``_mark_blocked`` exit, read by ``_maybe_auto_eval``'s trigger.
-    block_category: str = ''
-    # Task 2988 (PRD ε / W3): whether a REQUEUED outcome counts against the
-    # per-task requeue cap.  Mapped from ``TerminalReport.counts_against_
-    # requeue_cap`` in _run_slot and passed to
-    # ``scheduler.record_requeue(counts_against_cap=...)`` in _apply_retry_cap.
-    # Defaults True so DONE paths and any report built without it keep the
-    # pre-2988 counting behaviour.
-    counts_against_requeue_cap: bool = True
-    # Task 3315 (PRD contract C2): the STRUCTURED HTTP status of a
-    # server-side API failure, mapped from ``TerminalReport.api_error_status``
-    # in _run_slot and passed to
-    # ``scheduler.record_requeue(api_error_status=...)`` in _apply_retry_cap,
-    # where it is the PRIMARY transient-requeue routing signal (INV-1) —
-    # the ``agent API error: HTTP <n>`` marker regex over block_reason
-    # survives only as the legacy fallback.
-    #
-    # Like block_detail above, this is IN-MEMORY ONLY: it is neither
-    # persisted by run_store.save_task_result nor emitted on the
-    # EventType.task_completed payload.  The cap-exhaust forensics read
-    # RequeueRecord.server_error_status, which record_requeue stamps in
-    # memory; their durable trail is the HTTP-status distribution on the
-    # retry_cap_exhausted event (task 3322).
-    api_error_status: int | None = None
-    # Task 6771: the structured cause of a REQUEUED outcome, mapped from
-    # ``TerminalReport.requeue_cause`` in _run_slot and passed to
-    # ``scheduler.record_requeue(requeue_cause=...)`` in _apply_retry_cap,
-    # whence it reaches the retry_cap_exhausted escalation.  In-memory only,
-    # like api_error_status.
-    requeue_cause: RequeueCause = RequeueCause.UNCLASSIFIED
-    # PRD plans/quality-dashboard-prd.md decision 9: the architect-stage block cause.
-    charter_class: CharterClass | None = None
-    # Mapped from TerminalReport.merge_sha in _run_slot; the review checkpoint's merge-window input.
-    merge_sha: str | None = None
-
-    @property
-    def charter_class_value(self) -> str | None:
-        """The stored and emitted form of :attr:`charter_class`: its value, or None."""
-        return None if self.charter_class is None else self.charter_class.value
-
-
-@dataclass
-class HarnessReport:
-    started_at: str = ''
-    completed_at: str = ''
-    total_tasks: int = 0
-    completed: int = 0
-    blocked: int = 0
-    escalated: int = 0
-    total_cost_usd: float = 0.0
-    task_reports: list[TaskReport] = field(default_factory=list)
-    paused_for_cap: bool = False
-    cap_pause_duration_secs: float = 0.0
-    review_checkpoints: int = 0
-    review_checkpoints_skipped: int = 0
-    review_findings: int = 0
-    review_tasks_created: int = 0
-    review_cost_usd: float = 0.0
-
-    @property
-    def reviews_attempted(self) -> int:
-        return self.review_checkpoints + self.review_checkpoints_skipped
-
-    def record_review(self, review: ReviewReport) -> None:
-        if not review.ran:
-            self.review_checkpoints_skipped += 1
-            return
-        self.review_checkpoints += 1
-        self.review_findings += review.findings_count
-        self.review_tasks_created += len(review.tasks_created)
-        self.review_cost_usd += review.cost_usd
-
-    def to_dict(self) -> dict:
-        return {
-            'started_at': self.started_at,
-            'completed_at': self.completed_at,
-            'total_tasks': self.total_tasks,
-            'completed': self.completed,
-            'blocked': self.blocked,
-            'escalated': self.escalated,
-            'total_cost_usd': self.total_cost_usd,
-            'paused_for_cap': self.paused_for_cap,
-            'cap_pause_duration_secs': self.cap_pause_duration_secs,
-            'review_checkpoints': self.review_checkpoints,
-            'review_checkpoints_skipped': self.review_checkpoints_skipped,
-            'review_findings': self.review_findings,
-            'review_tasks_created': self.review_tasks_created,
-            'review_cost_usd': self.review_cost_usd,
-            'task_reports': [
-                {
-                    'task_id': r.task_id,
-                    'title': r.title,
-                    'outcome': r.outcome.value,
-                    'cost_usd': r.cost_usd,
-                    'duration_ms': r.duration_ms,
-                    'agent_invocations': r.agent_invocations,
-                    'completed_at': r.completed_at,
-                }
-                for r in self.task_reports
-            ],
-        }
-
-    def summary(self) -> str:
-        lines = [
-            f'Orchestrator run complete: {self.completed}/{self.total_tasks} tasks done',
-            f'  Blocked: {self.blocked}',
-            f'  Escalated: {self.escalated}',
-            f'  Total cost: ${self.total_cost_usd:.2f}',
-            f'  Duration: {self.started_at} → {self.completed_at}',
-        ]
-        if self.paused_for_cap:
-            lines.append(f'  Cap pause: {self.cap_pause_duration_secs:.0f}s total')
-        if self.reviews_attempted > 0:
-            lines.append(
-                f'  Review checkpoints: {self.review_checkpoints} ran, '
-                f'{self.review_checkpoints_skipped} skipped '
-                f'({self.review_findings} findings, '
-                f'{self.review_tasks_created} tasks, '
-                f'${self.review_cost_usd:.2f})'
-            )
-        lines.extend([
-            '',
-            'Per-task results:',
-        ])
-        for r in self.task_reports:
-            lines.append(
-                f'  {r.task_id}: {r.outcome.value} '
-                f'(${r.cost_usd:.2f}, {r.agent_invocations} invocations)'
-            )
-        return '\n'.join(lines)
 
 
 def build_train_callback_factory(
@@ -2349,14 +2194,26 @@ class Harness:
         # and ``_workflow_cancel_recent`` method below are thin back-compat
         # shims that forward to the Scheduler.
 
-        # Merge queue — single worker owns all main-branch advancement
-        self._merge_queue: asyncio.Queue = asyncio.Queue()
+        # Durable journal for in-flight merge requests (task 1772).
+        # Recovered on restart by _recover_pending_merges (called from run()
+        # after _rehydrate_merge_halt).
+        self._merge_store: MergeQueueStore = MergeQueueStore(
+            orchestrator_data_dir(config.project_root) / 'merge_queue.json'
+        )
+        # Merge queue — single worker owns all main-branch advancement.  It
+        # journals each request it accepts into _merge_store (task 4839), and
+        # the worker re-admits into the same store, so both share its one
+        # record of which Future owns each request's journal entry.
+        self._merge_queue: asyncio.Queue = JournaledMergeQueue(self._merge_store)
         # Single shared registry injected into both the escalation server and
         # every TaskWorkflow so the MCP coalesce gate sees workflow-path merges.
         from orchestrator.merge_lane.worker import InFlightMergeRegistry
         self._merge_inflight_registry: InFlightMergeRegistry = InFlightMergeRegistry()
         self._merge_worker: SpeculativeMergeWorker | None = None
         self._merge_worker_task: asyncio.Task | None = None
+        # Built at startup step 1c0a; the rejoin-wait pass reads it.
+        self._recovered_merge_holds: RecoveredMergeHolds | None = None
+        self._rejoin_wait: RejoinWaitPass | None = None
         # Remote verify host health for the PROCESS lifetime (task 6670, PRD
         # plans/remote-task-leg-verify-prd.md §5.6): one quarantine set, shared
         # by reference with every merge worker built below, and the task path's
@@ -2390,12 +2247,6 @@ class Harness:
                 max_age_secs=self.config.orchestrator_restart_lease_max_age_secs,
             ),
             emit=self._emit_fleet_drain,
-        )
-        # Durable journal for in-flight merge requests (task 1772).
-        # Recovered on restart by _recover_pending_merges (called from run()
-        # after _rehydrate_merge_halt).
-        self._merge_store: MergeQueueStore = MergeQueueStore(
-            orchestrator_data_dir(config.project_root) / 'merge_queue.json'
         )
 
         # Post-merge staleness hook — restart services when a landed diff
@@ -2432,7 +2283,7 @@ class Harness:
         self.cost_store: CostStore | None = None
 
         # Auto-eval — process-local set of redo task ids dispatched during
-        # this run. Used by the daily-budget query in ``_maybe_auto_eval``.
+        # this run. Used by the daily-budget query in ``_dispatch_auto_eval_redo``.
         self._auto_eval_redo_task_ids: set[str] = set()
 
         # Singleton lock — held for the duration of run()
@@ -2446,6 +2297,18 @@ class Harness:
         from any other cause, such as a child a signal ended (task 11974).
         """
         return self._draining
+
+    def lifecycle_services(self) -> tuple[LifecycleService, ...]:
+        """This run's lifecycle services in start order, building the registry on first call."""
+        self._build_lifecycle_registry()
+        if self._lifecycle is None:
+            raise RuntimeError('_build_lifecycle_registry must leave a lifecycle registry set')
+        return tuple(self._lifecycle.services)
+
+    @property
+    def shadow_coordinator(self) -> ShadowCoordinator | None:
+        """This run's coordinator, None until 'shadow-eval' starts or when the run hosts none."""
+        return self._shadow_coordinator
 
     @property
     def _filing_claimant_run_id(self) -> str | None:
@@ -2619,7 +2482,7 @@ class Harness:
         Registration order (also the ``stop_all()`` REVERSE order — LR-2):
         loop-stall-monitor, escalation-server, shadow-eval, merge-worker, claimant-lease, offline-lane,
         orphan-l0-reaper, terminal-status-watcher, watcher-supervisor,
-        stranded-reconcile, main-tip-sweep, no-landings-breaker,
+        stranded-reconcile, rejoin-wait, main-tip-sweep, no-landings-breaker,
         deterministic-recon-sweep, scheduled-deploy-settle, warm-lane-gc,
         ptodo-liveness-sweep, deferred-suggestion-recovery, task-meta-gc,
         stale-service-restart, merge-heartbeat, verify-admission-watch,
@@ -2716,6 +2579,14 @@ class Harness:
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
             ))
+        registry.register(BackgroundService(
+            name='rejoin-wait',
+            pass_fn=self._run_rejoin_wait_pass,
+            interval_secs=self.config.stranded_reconcile_interval_secs,
+            backoff=sweep_backoff,
+            stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+            max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+        ))
         if self.config.main_tip_sweep_enabled:
             registry.register(BackgroundService(
                 name='main-tip-sweep',
@@ -3023,6 +2894,21 @@ class Harness:
         requires an ``Awaitable[None]`` pass_fn (task 2241, W10-η).
         """
         await self._scan_for_terminal_active_tasks()
+
+    async def _run_rejoin_wait_pass(self) -> None:
+        """The rejoin-wait ``pass_fn``: ``rejoin_wait.py::RejoinWaitPass`` over step 1c0a's holds, a no-op before it."""
+        if self._recovered_merge_holds is None:
+            return
+        if self._rejoin_wait is None:
+            self._rejoin_wait = RejoinWaitPass(
+                holds=self._recovered_merge_holds,
+                tasks=self.scheduler,
+                escalations=self._escalation_queue,
+                event_store=self.event_store,
+                max_wait_secs=lambda: self.config.merge_rejoin.max_wait_secs,
+                clock=lambda: datetime.now(UTC),
+            )
+        await self._rejoin_wait.run_pass()
 
     async def _run_stranded_reconcile_pass(self) -> None:
         """Async ``pass_fn`` wrapper folding the four-step stranded pass.
@@ -11448,7 +11334,7 @@ class Harness:
     async def _find_prior_auto_eval_redos(self, original_id: str) -> list[str]:
         """Find active auto-eval redo siblings spawned from ``original_id``.
 
-        Used by ``_maybe_auto_eval`` to supersede stale redo attempts before
+        Used by ``_dispatch_auto_eval_redo`` to supersede stale redo attempts before
         dispatching a new one, so at most one live redo per ``spawned_from``
         survives at a time. Best-effort: fails open to ``[]`` on any error
         since this is housekeeping/dedupe, not a dispatch-blocking check.
@@ -11485,7 +11371,7 @@ class Harness:
         """Re-check prior-redo candidates immediately before cancelling them.
 
         ``candidate_ids`` is normally the snapshot ``_find_prior_auto_eval_redos``
-        returned at the *start* of ``_maybe_auto_eval`` — several awaits
+        returned just after ``_dispatch_auto_eval_redo``'s budget check — several awaits
         (submit_task + a status flip) before the cancel loop actually runs.
         This re-check closes two hazards in that window (task 2075 review
         amendment):
@@ -11625,21 +11511,67 @@ class Harness:
     async def _maybe_auto_eval(
         self, assignment, report: TaskReport,
     ) -> None:
-        """Dispatch an auto-eval redo when the optimistic path blocked.
+        """Account for every optimistic-path block: dispatch a full-path redo or record why not.
 
-        Triggers when:
-        - ``report.outcome`` is BLOCKED.
-        - The original task carries ``metadata.optimistic_path`` (set by
-          Lever B or Lever C).
-        - The original task is NOT itself an auto-eval redo.
-        - ``report.block_phase`` is in ``config.auto_eval_phases``.
-        - ``report.block_category`` is not in
-          ``_AUTO_EVAL_EXCLUDED_BLOCK_CATEGORIES``. ``auto_eval_phases``
-          excludes merge/infra failures as "unlikely to differ on the full
-          path", but a worktree conflict, a verify-infra failure or a branch
-          reset blocks from a working phase (a setup-time conflict reads as
-          ``plan``); the category is what tells them apart.
-        - The 24h auto-eval USD budget has not been exhausted.
+        With ``auto_eval_enabled``, each block that
+        ``orchestrator/src/orchestrator/auto_eval_trigger.py::optimistic_block``
+        reports as a trigger emits exactly one of ``auto_eval_dispatched`` /
+        ``auto_eval_skipped``; any other call emits nothing.
+        """
+        if not getattr(self.config, 'auto_eval_enabled', False):
+            return
+        block = optimistic_block(
+            outcome=report.outcome,
+            block_phase=report.block_phase,
+            block_category=report.block_category,
+            task_metadata=assignment.task.get('metadata') or {},
+            eligible_phases=self.config.auto_eval_phases,
+        )
+        if block is None:
+            return
+        skip = block.static_skip
+        if skip is None:
+            try:
+                skip = await self._dispatch_auto_eval_redo(
+                    assignment, report, block.optimistic_path,
+                )
+            except Exception as exc:
+                self._emit_auto_eval_skipped(
+                    assignment.task_id, report, block,
+                    AutoEvalSkip(AutoEvalSkipReason.HOOK_RAISED),
+                    error=type(exc).__name__,
+                )
+                raise
+        if skip is not None:
+            self._emit_auto_eval_skipped(assignment.task_id, report, block, skip)
+
+    def _emit_auto_eval_skipped(
+        self,
+        task_id: str,
+        report: TaskReport,
+        block: OptimisticBlock,
+        skip: AutoEvalSkip,
+        error: str | None = None,
+    ) -> None:
+        if not self.event_store:
+            return
+        data = {
+            'reason': skip.reason.value,
+            'optimistic_path': block.optimistic_path,
+            'block_phase': report.block_phase,
+            'block_category': report.block_category,
+            'redo_task_id': skip.redo_task_id,
+        }
+        if error is not None:
+            data['error'] = error
+        self.event_store.emit(EventType.auto_eval_skipped, task_id=str(task_id), data=data)
+
+    async def _dispatch_auto_eval_redo(
+        self, assignment, report: TaskReport, optimistic_path: str,
+    ) -> AutoEvalSkip | None:
+        """Submit and release a full-path redo of an optimistic-path block.
+
+        Returns None once the redo is dispatched, else the reason it was not.
 
         A sibling task is submitted via ``submit_task(planning_mode=True)``
         (curator dedupe bypass) with ``metadata.force_full_path=True`` to
@@ -11659,21 +11591,7 @@ class Harness:
         siblings are deliberately left alone — see
         ``_AUTO_EVAL_SUPERSEDE_SAFE_STATUSES``.
         """
-        if not getattr(self.config, 'auto_eval_enabled', False):
-            return
-        if report.outcome != WorkflowOutcome.BLOCKED:
-            return
-        if report.block_phase not in self.config.auto_eval_phases:
-            return
-        if report.block_category in _AUTO_EVAL_EXCLUDED_BLOCK_CATEGORIES:
-            return
-
         task_metadata = (assignment.task.get('metadata') or {})
-        optimistic_path = str(task_metadata.get('optimistic_path') or '')
-        if not optimistic_path:
-            return
-        if task_metadata.get('auto_eval_redo'):
-            return
 
         # Daily budget check — skip the redo when exhausted.
         used = await self._auto_eval_budget_used_24h()
@@ -11683,7 +11601,7 @@ class Harness:
                 'skipping redo',
                 assignment.task_id, used, self.config.auto_eval_redo_budget_usd,
             )
-            return
+            return AutoEvalSkip(AutoEvalSkipReason.BUDGET_EXHAUSTED)
 
         original_id = assignment.task_id
 
@@ -11735,7 +11653,7 @@ class Harness:
                 'flip (%r) — aborting redo',
                 original_id, outcome,
             )
-            return
+            return AutoEvalSkip(AutoEvalSkipReason.SUBMIT_PRODUCED_NO_REDO)
 
         # Flip the new task from deferred → pending so the scheduler picks
         # it up on the next tick. Scheduler.set_task_status retries transient
@@ -11763,7 +11681,9 @@ class Harness:
                 'redo task %s: %s; original not renamed',
                 original_id, exc, new_task_id, disposition,
             )
-            return
+            return AutoEvalSkip(
+                AutoEvalSkipReason.PENDING_FLIP_FAILED, redo_task_id=str(new_task_id),
+            )
 
         # Cross-reference the new id back onto the original task.
         # ``task_metadata`` is the dispatch-time snapshot, so only the owned
@@ -11783,10 +11703,10 @@ class Harness:
 
         # Only now that the redo is released: set the original's worktree +
         # branch aside under new_branch for forensic comparison.
-        old_path = self.git_ops.worktree_base / original_id
         renamed = False
-        if old_path.exists():
-            try:
+        try:
+            old_path = self.git_ops.worktree_base / original_id
+            if old_path.exists():
                 await self.git_ops.rename_worktree(
                     old_path=old_path,
                     new_path=self.git_ops.worktree_base / new_branch,
@@ -11794,12 +11714,12 @@ class Harness:
                     new_branch=new_branch,
                 )
                 renamed = True
-            except Exception as exc:
-                logger.warning(
-                    'Task %s: auto-eval rename failed (%s) — continuing '
-                    'without rename',
-                    original_id, exc,
-                )
+        except Exception as exc:
+            logger.warning(
+                'Task %s: auto-eval rename failed (%s) — continuing '
+                'without rename',
+                original_id, exc,
+            )
 
         # Supersede prior redo siblings now that the replacement redo is
         # confirmed created — at most one live redo per spawned_from should
@@ -11859,6 +11779,7 @@ class Harness:
             original_id, new_task_id, renamed, used,
             len(cancellable_redo_ids), cancellable_redo_ids,
         )
+        return None
 
     async def _auto_eval_budget_used_24h(self) -> float:
         """Sum cost_usd from invocations table for known auto-eval redo
@@ -12870,6 +12791,9 @@ class Harness:
                 NULL_FINALIZED_SINK if self._shadow_coordinator is None else self._shadow_coordinator
             ),
             merge_evidence=self.config.merge_evidence,
+            scan_runner=CulpritScanRunner(self.git_ops, self.config),
+            merge_pool=self.config.merge_pool,
+            note_pick=self._unknown_tier_streak(PriorityGate.MERGE_POOL).note_pick,
         )
         # Manage every remote host from the start, so a task-path bench before
         # the first merge lands on a tracked host (task 6670).  Without a
@@ -12971,14 +12895,19 @@ class Harness:
     def _verify_admission_priority_wiring(self) -> AdmissionPriorityWiring:
         """Task-verify plans' priority wiring (task 8261): the scheduler lookup, and one
         unknown-tier streak whose L1s go to the late-bound escalation queue."""
-        streak = UnknownTierStreak(
-            PriorityGate.VERIFY_ADMISSION, lookup_wired=True,
+        streak = self._unknown_tier_streak(PriorityGate.VERIFY_ADMISSION)
+        return AdmissionPriorityWiring(lookup=self._task_priority, note_pick=streak.note_pick)
+
+    def _unknown_tier_streak(self, gate: PriorityGate) -> UnknownTierStreak:
+        """*gate*'s unknown-tier streak over the scheduler lookup, its L1s filed to and
+        resolved on the late-bound escalation queue."""
+        return UnknownTierStreak(
+            gate, lookup_wired=True,
             escalate=lambda l1: file_sentinel_l1(self._escalation_queue, l1),
             resolve=lambda sentinel, resolution: resolve_sentinel_l1(
                 self._escalation_queue, sentinel, resolution,
             ),
         )
-        return AdmissionPriorityWiring(lookup=self._task_priority, note_pick=streak.note_pick)
 
     def _note_verify_host_readmitted(self, name: str) -> None:
         """The merge lane's readmission hook: re-offer *name* to the task pool's waiters."""
@@ -14231,7 +14160,10 @@ class Harness:
         files through
         ``orchestrator/src/orchestrator/recovered_merge_holds.py::RecoveredMergeHolds``
         (task 10093), before the first ``acquire_next``, which
-        ``Scheduler.finish_startup`` gates.
+        ``Scheduler.finish_startup`` gates. So does each pending or in-progress
+        task whose ``merge_rejoin`` stamp a recovered request's fixable failure
+        left (plans/one-merge-request-per-task-prd.md D19): the stamp, not a
+        request, owns that hold until the task is dispatched.
         """
         report = await recover_pending_merges(
             self._merge_store,
@@ -14250,6 +14182,7 @@ class Harness:
         holds = RecoveredMergeHolds(
             self.scheduler, lock_depth=self.config.lock_depth, event_store=self.event_store,
         )
+        self._recovered_merge_holds = holds
         RecoveredMergeOwner(
             tasks=self.scheduler,
             escalations=self._escalation_queue,
@@ -14259,8 +14192,17 @@ class Harness:
             event_store=self.event_store,
             holds=holds,
             stopping=lambda: self.draining,
+            branch_tip=lambda request: self.git_ops.resolve_branch_sha(
+                f'{self.config.git.branch_prefix}{request.task_id}',
+            ),
         ).adopt(requests, schedule=self._schedule_coro_threadsafe)
         await holds.restore(requests)
+        stamped, unread = await SchedulerChronicFlakeTaskClient(
+            self.scheduler, self.config.project_root,
+        ).find_tasks_by_metadata(
+            MERGE_REJOIN_METADATA_KEY, None, list(STAMP_HOLD_STATUSES), include_value=True,
+        )
+        await holds.restore_from_stamps(unread if unread is not None else pending_stamps(stamped))
         logger.info(
             '_recover_pending_merges: recovered=%d dropped=%d coalesced=%d '
             'journal_corrupt=%s',

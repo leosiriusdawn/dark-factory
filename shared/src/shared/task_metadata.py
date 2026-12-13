@@ -46,6 +46,7 @@ from shared.followup_hold_records import (
     FollowupHold,
     FollowupHolder,
 )
+from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord
 from shared.pure_gate_provenance import PURE_GATE_FROM_KEY
 from shared.strand_conversion import STRAND_CONVERTED_METADATA_KEY, StrandConverted
 from shared.task_deferral import DeferralRecord
@@ -1238,6 +1239,9 @@ register_metadata_submodel('routing', RoutingState, cardinality='dict')
 # `| None = None` field, staying absent from model_dump() when unset (no
 # None-noise on every task).
 register_metadata_submodel('merge_retry_pending', MergeRetryPending, cardinality='dict')
+
+# merge_rejoin: plans/one-merge-request-per-task-prd.md D18.
+register_metadata_submodel(MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, cardinality='dict')
 
 # recurrence (PRD docs/prds/recurring-deterministic-tasks.md R-D4, task
 # 4676): registered at import time like milestone/routing/merge_retry_pending

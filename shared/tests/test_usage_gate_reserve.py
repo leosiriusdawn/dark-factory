@@ -39,8 +39,10 @@ from shared.config_models import UsageCapConfig
 from shared.cost_store import CostStore
 from shared.invocation_outcome import OK, AuthFailed, CapHit
 from shared.testing import make_gate_mock
+from shared.testing_fake_clock import FakeClock as FakeMonotonic
 from shared.testing_virtual_clock import virtual_clock_test
 from shared.usage_gate import AccountLease, AccountState, InvokeSlot, PoolFrozen, UsageGate
+from shared.wait_ledger import TimeLedger, bound_ledger
 
 pytestmark = pytest.mark.medium
 
@@ -735,6 +737,20 @@ class TestReserveWait:
         [(_, started)] = await events(store, 'reserve_wait_started')
         assert started['kind'] == 'background'
         assert started['unclassified'] is True
+        await cancel(waiter)
+
+    async def test_the_wait_is_a_limit_wait_on_the_bound_ledger(self, tmp_path: Path) -> None:
+        gate, _ = refused_state(tmp_path)
+        monotonic = FakeMonotonic()
+        ledger = TimeLedger(monotonic)
+
+        with bound_ledger(ledger):
+            waiter = asyncio.create_task(gate.before_invoke(work_class=LOW))
+        await let_run()
+        monotonic.advance(30)
+
+        assert gate.reserve_waiters == 1
+        assert (ledger.waited(), ledger.active()) == (30, 0)
         await cancel(waiter)
 
 

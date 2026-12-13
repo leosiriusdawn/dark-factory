@@ -206,7 +206,9 @@ class _SampleRun:
     """One run of a sample's legs: the full gate (task 2886 fix 1b) and the hosts it runs on.
 
     The spec is built from config alone, so no landing's task scope narrows
-    it and a resumed check needs no request.
+    it and a resumed check needs no request.  Its scope is the full gate
+    (task_files None), which neither leg narrows to a diff of its host's main
+    (verify_runner.py::LocalRunner).
     """
 
     config: OrchestratorConfig
@@ -219,7 +221,7 @@ class _SampleRun:
     def of(cls, config: OrchestratorConfig, sample: DriftSample, allocator: HostAllocator) -> _SampleRun:
         registry = list(config.module_configs_or_empty.values())
         module_configs = effective_merge_module_configs(config, registry)
-        spec = build_merge_verify_spec(config, module_configs, None)
+        spec = build_merge_verify_spec(config, module_configs, task_files=None)
         return cls(config, sample, allocator, module_configs, spec)
 
     def host(self, leg: DriftLeg) -> str:
@@ -556,7 +558,7 @@ class DriftCheck:
         try:
             async with drift_check_lane(self._ports.git_ops(), sha) as wt:
                 runner = LocalRunner(
-                    wt, run.config, run.module_configs, None,
+                    wt, run.config, run.module_configs, task_files=None,
                     run_scoped=verifier.run_scoped,
                     run_unscoped=verifier.run_unscoped_typechecks,
                     task_id=run.sample.task_id,

@@ -48,9 +48,10 @@ from orchestrator.evals.architect_eval import (
     invoke_architect,
     open_eval_artifacts,
 )
+from orchestrator.evals.cell_run_limit import WallClockLimit
 from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.eval_gate import GATE_UNSET
-from orchestrator.evals.fixture_gate import fixture_task_gate
+from orchestrator.evals.fixture_gate import fixture_final_gate, fixture_task_gate
 from orchestrator.evals.judge import PlanQualityVerdict
 from orchestrator.evals.measurement import (
     MeasurementStage,
@@ -1868,7 +1869,9 @@ class TestArchitectCellProfile:
         with pytest.raises(_WorktreeReached):
             await _run_profiled_architect_cell(
                 monkeypatch, recorder,
-                profile=CellProfile(recorder.builder, fixture_task_gate),
+                profile=CellProfile(
+                    recorder.builder, fixture_task_gate, fixture_final_gate, WallClockLimit(),
+                ),
             )
 
         assert recorder.events == ['build', 'create_worktree']
@@ -1892,7 +1895,9 @@ class TestArchitectCellProfile:
         with pytest.raises(_BuilderRefused):
             await _run_profiled_architect_cell(
                 monkeypatch, recorder,
-                profile=CellProfile(recorder.builder, fixture_task_gate),
+                profile=CellProfile(
+                    recorder.builder, fixture_task_gate, fixture_final_gate, WallClockLimit(),
+                ),
             )
 
         assert recorder.events == ['build']

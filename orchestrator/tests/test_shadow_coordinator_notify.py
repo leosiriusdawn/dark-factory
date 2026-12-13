@@ -1,11 +1,11 @@
-"""The coordinator's synchronous notify entry points and its phase-edge rule (task 5388).
+"""The coordinator's synchronous notify entry points (task 5388).
 
-The workflow reports raw machine moves and the merge lane reports settled
-requests from synchronous code, so ``notify_transition`` and
-``notify_merge_finalized`` return at once and do their work in a trigger task
-the coordinator owns. Which moves are
-phase edges is the pure ``phase_edges`` rule; ``SHAPE_TRIGGERS`` still decides
-which edge opens which shape.
+The workflow reports raw machine moves, the merge lane settled requests and
+production's steward its L0s, all from synchronous code. So each notify door
+returns at once and never raises, and it spawns a trigger task the
+coordinator owns only for a move that opens an enabled shape, a landing, or
+an L0 the steward shape pairs (task 13289). The phase-edge rule itself is
+tested in test_shadow_open_decision.py.
 
 An implementer cell runs production's plan as it stood at the PLAN -> EXECUTE
 edge, so ``notify_transition`` reads that plan inside the workflow's own call
@@ -20,7 +20,8 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
-from datetime import UTC, datetime
+from collections.abc import Callable, Mapping
+from typing import Any, cast
 
 import pytest
 import pytest_asyncio
@@ -34,13 +35,15 @@ from _shadow_coordinator_doubles import (
     make_task,
     shadow_config,
 )
+from _steward_shadow_doubles import LINEAGE_ID, steward_l0
 from shared.cost_store import CostStore
 
 from orchestrator.event_store import EventType
 from orchestrator.run_store import ShadowCell, ShadowCellQuery
-from orchestrator.shadow_eval import CellRunOutcome, RunEnd, phase_edges, run_end_change
+from orchestrator.shadow_run_contract import CellRunOutcome, RunEnd
 from orchestrator.shadow_types import ReferenceKind, ShadowCellState, ShadowShape, ShadowStormCause
-from orchestrator.workflow_types import WorkflowState
+from orchestrator.steward_session_mode import StewardSessionMode
+from orchestrator.workflow_types import StewardResolved, WorkflowState
 
 _S = ShadowCellState
 _W = WorkflowState
@@ -74,23 +77,6 @@ def _skip_reasons(rig: CoordinatorRig) -> list[str]:
 async def _planning_done(rig: CoordinatorRig, task_id: str = _TASK) -> None:
     rig.coordinator.notify_transition(task_id, _W.PLAN, _W.EXECUTE)
     await rig.coordinator.join()
-
-
-class TestPhaseEdges:
-    def test_re_entering_planning_starts_it_again_and_ends_nothing(self):
-        assert phase_edges(_W.PLAN, _W.PLAN) == ((_W.PLAN, True),)
-
-    def test_moving_on_to_work_ends_planning_and_enters_execute(self):
-        assert phase_edges(_W.PLAN, _W.EXECUTE) == ((_W.PLAN, False), (_W.EXECUTE, True))
-
-    @pytest.mark.parametrize('stop', [_W.BLOCKED, _W.CANCELLED, _W.ESCALATED, _W.DONE])
-    def test_leaving_planning_for_a_stop_is_no_completion(self, stop):
-        assert phase_edges(_W.PLAN, stop) == ((stop, True),)
-
-    @pytest.mark.parametrize('settled', [_W.DONE, _W.BLOCKED])
-    @pytest.mark.parametrize('new', [_W.PLAN, _W.EXECUTE, _W.MERGE])
-    def test_a_move_out_of_done_or_blocked_exits_nothing(self, settled, new):
-        assert phase_edges(settled, new) == ((new, True),)
 
 
 @pytest.mark.asyncio
@@ -190,6 +176,18 @@ class TestNotifiesAreSynchronousAndSafe:
 
         assert returned == [None, None]
 
+    async def test_a_door_that_cannot_read_its_input_returns_none_and_schedules_nothing(self, rig, tmp_path):
+        no_mode = steward_l0(worktree=tmp_path, production_mode=cast(StewardSessionMode, 'neither'))
+        returned: list[object] = []
+
+        added = _tasks_added_by(lambda: returned.extend([
+            rig.coordinator.notify_steward_l0(no_mode),
+            rig.coordinator.notify_merge_finalized(cast(Mapping[str, Any], None)),
+        ]))
+
+        assert returned == [None, None]
+        assert added == set()
+
     async def test_a_notify_after_close_has_begun_does_nothing(self, rig):
         await rig.coordinator.aclose()
 
@@ -223,15 +221,89 @@ class TestNotifiesAreSynchronousAndSafe:
 @pytest.mark.asyncio
 class TestJoin:
     async def test_join_returns_when_a_trigger_ended_in_the_loop_turn_join_was_called(self, rig):
-        rig.coordinator.notify_transition(_TASK, _W.PLAN, _W.PLAN)
-        # One loop turn: the trigger's only step ends it first, so join runs
-        # while its done-callback is still queued for the next turn.
+        rig.coordinator.notify_transition('absent-task', _W.PLAN, _W.EXECUTE)
+        # One loop turn: the absent record is answered without suspending, so
+        # the trigger's only step ends it first, and join runs while its
+        # done-callback is still queued for the next turn.
         await asyncio.sleep(0)
         await rig.coordinator.join()
 
-        assert rig.reader.reads == []
-        assert rig.plans.reads == []
+        assert rig.reader.reads == ['absent-task']
         assert _cells(rig) == []
+
+
+def _tasks_added_by(notify: Callable[[], None]) -> set[asyncio.Task]:
+    """The tasks a synchronous notify call scheduled, by asyncio's own view."""
+    before = asyncio.all_tasks()
+    notify()
+    return asyncio.all_tasks() - before
+
+
+_LANDING = {'task_id': _TASK, 'request_id': 'req-1', 'branch': _TASK, 'state': 'done', 'merge_sha': _SHA}
+
+
+@pytest.mark.asyncio
+class TestANotifyThatOpensNothingSpawnsNothing:
+    async def test_a_transition_while_shadow_eval_is_off(self, tmp_path, costs):
+        rig = build_coordinator(tmp_path, costs, config=shadow_config(enabled=False))
+
+        added = _tasks_added_by(lambda: rig.coordinator.notify_transition(_TASK, _W.PLAN, _W.EXECUTE))
+        await rig.coordinator.join()
+
+        assert added == set()
+        assert rig.plans.reads == []
+
+    @pytest.mark.parametrize(('prev', 'new'), [(_W.PLAN, _W.PLAN), (_W.EXECUTE, _W.VERIFY)])
+    async def test_a_transition_whose_edges_open_no_listed_shape(self, rig, prev, new):
+        added = _tasks_added_by(lambda: rig.coordinator.notify_transition(_TASK, prev, new))
+
+        assert added == set()
+
+    async def test_a_merge_outcome_that_landed_nothing(self, rig):
+        payload = {'task_id': _TASK, 'state': 'superseded', 'merge_sha': None}
+
+        added = _tasks_added_by(lambda: rig.coordinator.notify_merge_finalized(payload))
+
+        assert added == set()
+
+    async def test_an_unreadable_merge_payload_is_logged_by_payload(self, rig, caplog):
+        payload = {'state': 'done'}
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.shadow_eval'):
+            added = _tasks_added_by(lambda: rig.coordinator.notify_merge_finalized(payload))
+
+        assert added == set()
+        [record] = [r for r in caplog.records if r.name == 'orchestrator.shadow_eval']
+        assert record.levelno == logging.WARNING
+        assert repr(payload) in record.getMessage()
+
+    async def test_a_landing_still_settles_after_shadow_eval_is_switched_off(self, tmp_path, costs, rig):
+        await _planning_done(rig)
+        off = build_coordinator(tmp_path, costs, config=shadow_config(enabled=False), store=rig.store)
+
+        added = _tasks_added_by(lambda: off.coordinator.notify_merge_finalized(_LANDING))
+        await off.coordinator.join()
+
+        assert len(added) == 1
+        [cell] = _cells(rig)
+        assert cell.state is _S.SETTLED
+        assert (cell.reference_kind, cell.reference_sha) == (ReferenceKind.LANDED, _SHA)
+
+    async def test_an_l0_while_the_steward_shape_is_unlisted(self, rig, tmp_path):
+        l0 = steward_l0(worktree=tmp_path)
+
+        added = _tasks_added_by(lambda: rig.coordinator.notify_steward_l0(l0))
+
+        assert added == set()
+
+    async def test_a_steward_conclusion_and_end_are_owed_whatever_the_config(self, rig):
+        concluded = _tasks_added_by(lambda: rig.coordinator.notify_steward_concluded(
+            LINEAGE_ID, 'esc-4242-1', StewardResolved('ruled'),
+        ))
+        ended = _tasks_added_by(lambda: rig.coordinator.notify_steward_ended(LINEAGE_ID))
+        await rig.coordinator.join()
+
+        assert (len(concluded), len(ended)) == (1, 1)
 
 
 _ACCEPTED_PLAN = {
@@ -309,14 +381,6 @@ class TestTheImplementerCellFreezesTheEdgePlan:
         assert record.exc_info[1] is rig.plans.raises
         [request] = rig.runner.prepared
         assert request.plan is None
-
-
-class TestProviderLimit:
-    def test_a_provider_limit_run_is_cap_excluded_by_its_own_reason(self):
-        change = run_end_change(CellRunOutcome(RunEnd.PROVIDER_LIMIT), datetime(2026, 12, 8, tzinfo=UTC))
-
-        assert change.state is _S.CAP_EXCLUDED
-        assert change.reason == 'provider_limit'
 
 
 async def _finish(rig: CoordinatorRig, task_id: str, **script) -> None:

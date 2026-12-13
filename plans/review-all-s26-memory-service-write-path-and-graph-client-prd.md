@@ -1800,3 +1800,48 @@ scores 0. `resolve_topic_anchor_enabled` was rewritten by η but already existed
   injected graph access. So the test replaces only the injected backend's own `initialize` with a recording
   stub, and the rest of `MemoryService.initialize()` runs for real. Task 10025 owns a FalkorDB
   connection-factory seam for `initialize()`.
+
+### φ re-measurement (task 9252)
+
+Taken by φ (task 9252) on 2026-12-11, with the instrument and one-liner above, run through the worktree's own
+`.venv/bin/python` from the repo root.
+
+**Baseline.** `memory_service.py` was byte-identical from π's measurement through main `33bd0f9201` and main
+`ee11ae2694`, where this branch started: 4,232 lines, 1,539 prose (36.4%), complexipy 310 over 105 functions,
+max `MemoryService::get_entity` 28, five functions over 15 (`get_entity` 28, `_fan_out` 23, `add_memory` 20,
+`recover_mem0_intents` 20, `get_status` 20).
+
+**Clean-cut verdict: yes.** An AST dependency walk over the read methods shows they touch only the two
+backends, `config`, the router, the write journal, the recon ledger and recon journal, and the planned-episode
+registry, which `initialize()` assigns after construction; none of the write path's queue, classifier, identity
+reconciler, mutators, alarms or plan route. The write path reaches reads only through three public callbacks
+(`get_memory_by_id`, `count_memories_by_metadata`, `get_memories_by_metadata`), so the reads moved into
+`fused-memory/src/fused_memory/services/memory_reads.py::MemoryReads`, built by `MemoryService.__init__` from
+constructor-injected collaborators (the registry through a call-time `planned_uuids` callable), with one
+delegate per public read left on the service.
+
+Measured on `task/9252` twice: after the split, at the commit "refactor(fused-memory): extract the read path
+into services/memory_reads.py::MemoryReads (task 9252 step-3)" (`d3308d717f` before any rebase), and after the
+prose pass, at the commit "docs(fused-memory): Comments-stance prose pass over memory_reads.py (task 9252
+step-5)" (`e454d35a24` before any rebase). The commits are named by subject because a rebase renames their shas.
+
+| Module | When | Lines | Prose lines (%) | complexipy total | Functions | Max function (value) | Over 15 |
+|---|---|---:|---:|---:|---:|---|---:|
+| `fm/services/memory_service.py` | after the split | 2,786 | 795 (28.5%) | 174 | 89 | `MemoryService::add_memory` (20) | 3 |
+| `fm/services/memory_reads.py` | after the split | 1,636 | 756 (46.2%) | 137 | 44 | `MemoryReads::get_entity` (28) | 2 |
+| `fm/services/memory_service.py` | after the prose pass | 2,312 | 324 (14.0%) | 174 | 89 | `MemoryService::add_memory` (20) | 3 |
+| `fm/services/memory_reads.py` | after the prose pass | 1,166 | 286 (24.5%) | 137 | 44 | `MemoryReads::get_entity` (28) | 2 |
+
+The functions over the ceiling: `MemoryService::add_memory`, `::recover_mem0_intents` and `::get_status`, each
+20; `MemoryReads::get_entity` 28 and `::_fan_out` 23. The two files together total 311 against the baseline's
+310: the delegates and `_planned_uuids` add one.
+
+**Signal.** `memory_service.py` below 3,000 lines: yes, 2,312 (2,786 after the split alone).
+
+**Heuristic 14** (soft ceiling 1,500 lines, alarm 2,000):
+- `memory_service.py`, 2,312 lines: alarm, as expected after this cut. Owner: task 13645, which measures the
+  next cut of the remainder (lifecycle, queue execution, the write API).
+- `memory_reads.py`, 1,166 lines: below the soft ceiling.
+- `fused-memory/tests/test_memory_service.py`, 11,335 lines: alarm. Owner: task 13645, which also relocates its
+  read-behaviour classes into `fused-memory/tests/test_memory_reads.py`. φ added only the delegate-parity seam
+  file and moved the tests that reached `_search_graphiti` / `_search_mem0` onto public `search`.

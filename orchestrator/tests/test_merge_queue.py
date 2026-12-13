@@ -36,8 +36,9 @@ from _merge_lane_fakes import (
     running_lane,
     times_out,
 )
+from _merge_pool_fixtures import drain_picks
 from _merge_queue_harness import drive_verify_and_advance
-from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT
+from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT, stop_merge_worker
 from _orch_helpers import (
     MERGE_GATE_BARRIER_TIMEOUT,
     MERGE_RESULT_TIMEOUT,
@@ -113,6 +114,8 @@ from orchestrator.merge_lane.worker import (
     _is_speculation_race,
     item_merge_wt,
 )
+from orchestrator.merge_pool_config import MergePoolConfig
+from orchestrator.task_priority import TaskPriority
 from orchestrator.verify import VerifyResult, cached_main_baseline_failing_ids
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
 
@@ -2396,24 +2399,21 @@ class TestSpeculativeMergeWorker:
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue, verifier=FakeVerifier())
         worker_task = asyncio.create_task(worker.run())
+        try:
+            lane_run = LaneRun(worker_task)
+            req_n = _make_request('am-n', 'am-n', wt_n, config)
+            req_n1 = _make_request('am-n1', 'am-n1', wt_n1, config)
+            await queue.put(req_n)
+            await queue.put(req_n1)
 
-        req_n = _make_request('am-n', 'am-n', wt_n, config)
-        req_n1 = _make_request('am-n1', 'am-n1', wt_n1, config)
-        await queue.put(req_n)
-        await queue.put(req_n1)
+            outcome_n = await lane_run.outcome(req_n, timeout=None)
+            outcome_n1 = await lane_run.outcome(req_n1, timeout=None)
 
-        outcome_n = await wait_responsive(
-            req_n.result, timeout=RESPONSIVE_WAIT_WALL_CAP, label='am-n: MergeOutcome',
-        )
-        outcome_n1 = await wait_responsive(
-            req_n1.result, timeout=RESPONSIVE_WAIT_WALL_CAP, label='am-n1: MergeOutcome',
-        )
-
-        assert outcome_n.status == 'done', f'N: {outcome_n}'
-        assert outcome_n1.status == 'already_merged', f'N+1: {outcome_n1}'
-
-        await worker.stop()
-        await worker_task
+            assert outcome_n.status == 'done', f'N: {outcome_n}'
+            assert outcome_n1.status == 'already_merged', f'N+1: {outcome_n1}'
+        finally:
+            await worker.stop()
+            await worker_task
 
     async def test_unknown_branch_emits_terminal_merge_attempt(
         self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
@@ -4914,23 +4914,18 @@ class TestSpeculativeMergeWorker:
             queue.put_nowait(req_n1)
             queue.put_nowait(req_n2)
 
-            # Wait for both N+1 and N+2 to sit in the verifier queue — proves the
-            # two-deep speculative prefetch ran (only possible at K=2).
-            # 30s (not the file's more common 15s poll budget): under heavy
-            # `-n auto` host load the real git-subprocess merges backing N+1/N+2
-            # can exceed 15s wall-clock with no logic fault (mirrors the sibling
-            # test_chain_invalidated_pre_rebased_n2_verify_runs).  The assertion
-            # — N+1 and N+2 must both reach the verifier queue — is unchanged.
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline:
-                if worker._verifier_queue.qsize() >= 2:
-                    break
-                await asyncio.sleep(0.05)
-            else:
-                pytest.fail(
-                    'N+1 and N+2 did not both appear in the verifier queue within '
-                    '30 s.  N+2 must be speculatively prefetched after N+1 (K=2).'
-                )
+            # Wait, with no deadline, until N+1 and N+2 are both on the verifier
+            # queue: their progress is git merges, which a starved host slows
+            # without bound. Both waiting proves the two-deep speculative
+            # prefetch ran, which only K=2 allows.
+            await LaneRun(worker_task).until(
+                lambda: all(
+                    lane_state(worker, req.request_id) == 'awaiting_verify'
+                    for req in (req_n1, req_n2)
+                ),
+                label='sf-n1 and sf-n2 awaiting verify behind gated sf-n (K=2)',
+                unresolved=(req_n, req_n1, req_n2),
+            )
 
             # Release gate → N passes verify → main advances; N+1 and N+2 land in
             # order on the advanced tree.
@@ -5036,24 +5031,17 @@ class TestSpeculativeMergeWorker:
             queue.put_nowait(req_n1)
             queue.put_nowait(req_n2)
 
-            # 30 s (not the file's more common 15 s poll budget) to match this
-            # same test's own wait_for(..., timeout=30) calls below: under
-            # heavy host load the real git-subprocess merges backing N+1/N+2
-            # can occasionally exceed 15 s wall-clock with no logic fault
-            # (observed flake: attempt-1 timed out at 15 s while 667/668
-            # sibling tests passed; the identical scenario passed repeatedly
-            # in isolation and full-file reruns). The assertion itself —
-            # N+1 and N+2 must both reach the verifier queue — is unchanged.
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline:
-                if worker._verifier_queue.qsize() >= 2:
-                    break
-                await asyncio.sleep(0.05)
-            else:
-                pytest.fail(
-                    'N+1 and N+2 did not both appear in the verifier queue within '
-                    '30 s.  N+2 must be speculatively prefetched after N+1 (K=2).'
-                )
+            # Wait, with no deadline, until N+1 and N+2 are both on the verifier
+            # queue: their progress is git merges, which a starved host slows
+            # without bound.
+            await LaneRun(worker_task).until(
+                lambda: all(
+                    lane_state(worker, req.request_id) == 'awaiting_verify'
+                    for req in (req_n1, req_n2)
+                ),
+                label='pr-n1 and pr-n2 awaiting verify behind gated pr-n (K=2)',
+                unresolved=(req_n, req_n1, req_n2),
+            )
 
             gate_open.set()
             outcome_n = await wait_responsive(req_n.result, label='pr-n: MergeOutcome')
@@ -5153,21 +5141,17 @@ class TestSpeculativeMergeWorker:
             queue.put_nowait(req_n1)
             queue.put_nowait(req_n2)
 
-            # 30s (not the file's more common 15s poll budget): under heavy
-            # `-n auto` host load the real git-subprocess merges backing N+1/N+2
-            # can exceed 15s wall-clock with no logic fault (mirrors the sibling
-            # test_chain_invalidated_pre_rebased_n2_verify_runs).  The assertion
-            # — N+1 and N+2 must both reach the verifier queue — is unchanged.
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline:
-                if worker._verifier_queue.qsize() >= 2:
-                    break
-                await asyncio.sleep(0.05)
-            else:
-                pytest.fail(
-                    'N+1 and N+2 did not both appear in the verifier queue within '
-                    '30 s.  N+2 must be speculatively prefetched after N+1 is built.'
-                )
+            # Wait, with no deadline, until N+1 and N+2 are both on the verifier
+            # queue: their progress is git merges, which a starved host slows
+            # without bound.
+            await LaneRun(worker_task).until(
+                lambda: all(
+                    lane_state(worker, req.request_id) == 'awaiting_verify'
+                    for req in (req_n1, req_n2)
+                ),
+                label='prb-n1 and prb-n2 awaiting verify behind gated prb-n (K=2)',
+                unresolved=(req_n, req_n1, req_n2),
+            )
 
             gate_open.set()
             outcome_n = await wait_responsive(req_n.result, label='prb-n: MergeOutcome')
@@ -7977,15 +7961,13 @@ class TestPushHook:
         worker_task = asyncio.create_task(worker.run())
 
         push_mock = AsyncMock(return_value='pushed')
-        with patch.object(git_ops, 'push_main', push_mock):
-            req = _make_request('spec-push', 'spec-push', worktree, config)
-            await queue.put(req)
-            result = await wait_responsive(req.result, label='spec-push: MergeOutcome')
-
-        await worker.stop()
-        worker_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await worker_task
+        try:
+            with patch.object(git_ops, 'push_main', push_mock):
+                req = _make_request('spec-push', 'spec-push', worktree, config)
+                await queue.put(req)
+                result = await LaneRun(worker_task).outcome(req, timeout=None)
+        finally:
+            await stop_merge_worker(worker, worker_task)
 
         assert result.status == 'done'
         assert result.push_status == 'pushed'
@@ -19822,7 +19804,7 @@ class TestSoftCancelMidVerify:
           - return False without advancing main.
 
         The blocked verify is never released, so a drive whose abort poll
-        misses the detach fails at the wait bound instead of hanging.
+        misses the detach is a real hang, left to the per-test timeout.
         """
         wt = await _make_branch_with_file(
             git_ops, 'sc-a', 'sc_a.py', 'y = 2\n',
@@ -19877,17 +19859,15 @@ class TestSoftCancelMidVerify:
         ):
             task = asyncio.create_task(drive_verify_and_advance(worker, item))
             # Wait until the blocking verify has started.
-            await wait_responsive(
-                verify_started.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT, label='verify_started',
-            )
+            await LaneRun(task).reaches(verify_started, label='verify_started', unresolved=(req,))
 
             # Simulate sole-waiter detach: cancels req.result.
             registry.detach(req.branch.bare_id, req.request_id)
 
             # The mock verify is never released: the drive returns only if the
-            # abort poll cancels it, and one that never notices the detach
-            # fails at the bound instead of hanging.
-            result = await wait_responsive(task, label='the abandoned verify is aborted')
+            # abort poll cancels it, and one that never notices the detach is
+            # a real hang, left to the per-test timeout.
+            result = await task
 
         # (a) result must be False — no advance.
         assert result is False, (
@@ -20246,8 +20226,10 @@ class TestLanePickOrderHelpers:
 
 async def _intake_over_branches(
     git_ops: GitOps, requests: Sequence[MergeRequest], paths: Mapping[str, str],
+    **worker_kwargs: Any,
 ):
-    """Buffer *requests* on a fresh worker and recompute its suffix-conflict graph.
+    """Buffer *requests* on a fresh worker (built with *worker_kwargs*) and
+    recompute its suffix-conflict graph.
 
     *paths* maps a request_id to the one path its branch commits; requests whose
     branches commit the SAME path form a footprint clique. A request absent from
@@ -20258,7 +20240,7 @@ async def _intake_over_branches(
             await _make_branch_with_file(
                 git_ops, req.branch.bare_id, paths[req.request_id], f'{req.request_id}\n',
             )
-    intake = SpeculativeMergeWorker(git_ops, asyncio.Queue())._intake
+    intake = SpeculativeMergeWorker(git_ops, asyncio.Queue(), **worker_kwargs)._intake
     for req in requests:
         intake.buffer_owned_request(req)
     await intake.recompute_suffix_conflict_graph()
@@ -20436,6 +20418,59 @@ class TestAgingPickOrder:
             "High-lane item must beat normal-lane regardless of aging key"
         )
         assert intake_c.pop_next_pickable() is req_lo
+
+    @staticmethod
+    def _resubmission_scene(
+        config: OrchestratorConfig, git_repo: Path,
+    ) -> tuple[list[MergeRequest], dict[str, str], dict[str, TaskPriority]]:
+        """An older and a younger request, then a re-submitted one: the oldest
+        first submission and the newest enqueue, all three on one path. The
+        younger is critical and the other two low."""
+        older = _make_request('t-old', 't-old', git_repo, config, request_id='mr-old')
+        younger = _make_request('t-young', 't-young', git_repo, config, request_id='mr-young')
+        resubmitted = _make_request(
+            't-resub', 't-resub', git_repo, config,
+            merge_first_enqueued_at=older.enqueued_at - 3600.0, request_id='mr-resub',
+        )
+        younger.enqueued_at = older.enqueued_at + 1.0
+        resubmitted.enqueued_at = older.enqueued_at + 2.0
+        reqs = [older, younger, resubmitted]
+        paths = {req.request_id: 'clique.py' for req in reqs}
+        tiers = {
+            't-old': TaskPriority(tier='low'), 't-young': TaskPriority(tier='critical'),
+            't-resub': TaskPriority(tier='low'),
+        }
+        return reqs, paths, tiers
+
+    async def test_arrival_ignores_a_wired_priority_lookup(
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+    ):
+        """O3 / boundary row 6: under 'arrival' a lookup changes no pick, and a
+        re-submitted request keeps the seniority of its first submission."""
+        reqs, paths, tiers = self._resubmission_scene(config, git_repo)
+        unwired = drain_picks(await _intake_over_branches(git_ops, reqs, paths))
+        for req in reqs:
+            req.result = asyncio.get_running_loop().create_future()
+
+        wired = drain_picks(await _intake_over_branches(
+            git_ops, reqs, {},  # the branches committed above still stand
+            task_priority=tiers.__getitem__, merge_pool=MergePoolConfig(order='arrival'),
+        ))
+
+        assert unwired == ['t-resub', 't-old', 't-young']
+        assert wired == unwired
+
+    async def test_priority_hands_the_worker_lookup_to_its_intake(
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+    ):
+        reqs, paths, tiers = self._resubmission_scene(config, git_repo)
+
+        intake = await _intake_over_branches(
+            git_ops, reqs, paths,
+            task_priority=tiers.__getitem__, merge_pool=MergePoolConfig(order='priority'),
+        )
+
+        assert drain_picks(intake) == ['t-young', 't-resub', 't-old']
 
 
 @pytest.mark.asyncio
@@ -20830,16 +20865,15 @@ class TestOperatorHalt:
             caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'),
         ):
             task = asyncio.create_task(drive_verify_and_advance(worker, item))
-            await wait_responsive(
-                verify_started.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT, label='verify_started',
-            )
+            await LaneRun(task).reaches(verify_started, label='verify_started', unresolved=(req,))
 
             # Operator halt while the verify is in flight.
             worker.operator_halt('operator halt test')
 
             # The mock verify is never released: the drive returns only if the
-            # abort poll cancels it on the halt.
-            result = await wait_responsive(task, label='the halted verify is aborted')
+            # abort poll cancels it on the halt. A drive that never notices the
+            # halt is a real hang, left to the per-test timeout.
+            result = await task
 
         # (a) no advance.
         assert result is False, f'Expected False after operator-halt abort; got {result!r}'
@@ -20917,9 +20951,7 @@ class TestOperatorHalt:
             side_effect=_blocking_verify,
         ):
             task = asyncio.create_task(drive_verify_and_advance(worker, item))
-            await wait_responsive(
-                verify_started.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT, label='verify_started',
-            )
+            await LaneRun(task).reaches(verify_started, label='verify_started', unresolved=(req,))
 
             # Automatic WIP halt while the verify is in flight.
             worker.halt_for_wip('wip halt regression')
@@ -20938,7 +20970,7 @@ class TestOperatorHalt:
 
             # Let the verify run to completion — proves it was never aborted.
             release_event.set()
-            result = await asyncio.wait_for(task, timeout=30)
+            result = await task
 
         assert completed, 'verify must run to completion under an automatic WIP halt'
         assert result is True, 'verify completion must advance main (no abort)'

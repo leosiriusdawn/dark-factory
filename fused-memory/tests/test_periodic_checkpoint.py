@@ -259,6 +259,11 @@ async def test_collect_targets_checkpoints_the_overreach_shadow_sidecar(tmp_path
         await shadow.close()
 
 
+def test_collect_targets_omits_an_absent_declared_link_registry() -> None:
+    targets = _collect_targets(memory_service=SimpleNamespace(declared_link_registry=None))
+    assert 'declared_link_registry' not in {name for name, _ in targets}
+
+
 def test_collect_targets_omits_an_absent_overreach_shadow() -> None:
     targets = _collect_targets(memory_service=SimpleNamespace(overreach_shadow=None))
     assert 'overreach_shadow' not in {name for name, _ in targets}
@@ -325,6 +330,7 @@ def test_the_invocations_ledger_is_checkpointed_after_every_other_store() -> Non
         memory_service=SimpleNamespace(
             durable_queue=_Store(),
             planned_episode_registry=_Store(),
+            declared_link_registry=_Store(),
             overreach_shadow=_Store(),
         ),
         recon_ledger=_Store(),
@@ -339,6 +345,7 @@ def test_the_invocations_ledger_is_checkpointed_after_every_other_store() -> Non
         'write_journal',
         'durable_queue',
         'planned_episode_registry',
+        'declared_link_registry',
         'overreach_shadow',
         'invocations_ledger',
     ]

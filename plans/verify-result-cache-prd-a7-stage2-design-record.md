@@ -123,6 +123,21 @@ And, the same day:
 - **Tests that run a repository shell script "stay uncached at first"** (not objected to on 2026-12-07)
   was overtaken by his own proposal to trace children.
 
+### 1.5 Decisions of 2026-12-10 and 2026-12-12
+
+- **The cache audit is off** (2026-12-10). His words: "I got rid of the main tip sweep because it uses a
+  lot of CPU and CPU is scarce. The audit is reintroducing a similar amount of CPU load that the main tip
+  sweep took." And then: "Is the audit hot reloadable? If so, turn it off and pre-authorise turning it on,
+  or set milestones pre-authorised to turn it on, for the stage 1 observation requirement." What was done
+  with it: the audit was switched off at once. The lead then found that stage 1's observation did not need
+  the audit at all, made the observed pass a command of its own, at most one pass a day, and left the audit
+  off. He was told so on 2026-12-10 and again on 2026-12-12 and did not object; he has not ruled on it in
+  words. Plan section A7.21; section 8 below.
+- **One pass in seven runs plain** (2026-12-12). With the audit off, the cost of observing and the rotating
+  schedule's replay timing had no plain full-suite baseline. He was given three options: one daily observed
+  pass in seven runs plain; drop the timing mark from the schedule's turn-on check; leave it. His words:
+  "One daily observed pass in seven runs plain". Plan section A7.22.
+
 ## 2. The direction the design has taken
 
 Each position is marked **ruled** (section 1), **proposed by Leo and adopted**, **the lead's
@@ -439,4 +454,6 @@ costs in CPU a day. (2) Whether the guard of 2026-12-10 (no `verify_cache` mode 
 audit entry is disabled) is kept, replaced by a narrower rule, or dropped with the audit. (3) Whether the
 lane should again find flaky and red tests from full runs, and by what means, or leave that to merge
 verifies. (4) Whether stage 1's daily observed pass continues once stage 2 has a home for recording.
+(5) Whether the weekly plain pass (plan section A7.22) continues once the rotating schedule's turn-on check
+has passed and the cost of observing is known.
 

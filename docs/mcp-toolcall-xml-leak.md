@@ -627,11 +627,11 @@ rather than dropped silently.
 ### The sweep verifies persistence; it does not trust a returned response
 
 `MemoryService.add_memory` **swallows a Mem0 write failure**: it catches
-`Exception`, logs it, folds the failure into `AddMemoryResponse.message` as
-`[mem0_error: ...]`, and returns *normally*. A returned response is therefore
+`Exception`, logs it, reports the failure in `AddMemoryResponse.store_errors`
+under `mem0`, and returns *normally*. A returned response is therefore
 not by itself evidence that anything was written. The sweep checks three
 independent things before marking a record repaired — non-empty `memory_ids`,
-`mem0` present in `stores_written`, and no `mem0_error` in `message` — and a
+`mem0` present in `stores_written`, and no `mem0` entry in `store_errors` — and a
 non-raising add that fails any of them is treated **identically to a throw**.
 
 ### The four non-zero exit conditions that need a human

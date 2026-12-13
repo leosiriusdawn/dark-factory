@@ -18,17 +18,22 @@ from typing import Any
 
 import pytest
 from _git_fixtures import README_SEED, seed_repo
-from _merge_intake_fixtures import INTAKE_GIT, build_intake, fresh_request, settled
+from _merge_intake_fixtures import (
+    INTAKE_GIT,
+    RecordingLifecycle,
+    build_intake,
+    fresh_request,
+    settled,
+)
 from _merge_lane_fakes import branch_merge_request, lane_scene_config, make_lane, merge_through_lane
-from test_merge_lane_intake_buffers import RecordingLifecycle
 
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.intake import enqueue_merge_request
+from orchestrator.merge_lane.queue_store import MergeQueueStore
 from orchestrator.merge_lane.types import (
     ItemLifecycleState,
     MergeOutcome,
-    MergeRequest,
 )
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
@@ -53,18 +58,8 @@ class RaisingSink:
         raise RuntimeError('shadow sink exploded')
 
 
-class RecordingJournal:
-    """The durable merge journal's two writes, recorded."""
-
-    def __init__(self) -> None:
-        self.recorded: list[str] = []
-        self.removed: list[str] = []
-
-    def record(self, item: MergeRequest) -> None:
-        self.recorded.append(item.request_id)
-
-    def remove(self, request_id: str) -> None:
-        self.removed.append(request_id)
+def journaled_ids(journal: MergeQueueStore) -> list[str]:
+    return [record.request_id for record in journal.load()]
 
 
 async def test_a_landed_request_reaches_the_sink_once_with_the_events_payload(tmp_path):
@@ -125,31 +120,32 @@ async def test_a_requeued_request_rebuffered_at_queued_is_reported_once(tmp_path
 
 
 async def test_a_raising_sink_does_not_stop_the_journal_cleanup(tmp_path):
-    journal = RecordingJournal()
+    journal = MergeQueueStore(tmp_path / 'merge_queue.json')
     intake = build_intake(
         tmp_path, RecordingLifecycle(), finalized_sink=RaisingSink(), merge_store=journal,
     )
     req = fresh_request(tmp_path, '104')
 
     intake.buffer_owned_request(req)
+    assert journaled_ids(journal) == [req.request_id]
     req.result.set_result(MergeOutcome('done', merge_sha=MERGE_SHA))
     await settled()
 
-    assert journal.recorded == [req.request_id]
-    assert journal.removed == [req.request_id]
+    assert journaled_ids(journal) == []
 
 
 async def test_an_intake_without_a_sink_settles_as_before(tmp_path):
-    journal = RecordingJournal()
+    journal = MergeQueueStore(tmp_path / 'merge_queue.json')
     intake = build_intake(tmp_path, RecordingLifecycle(), merge_store=journal)
     req = fresh_request(tmp_path, '105')
 
     intake.buffer_owned_request(req)
+    assert journaled_ids(journal) == [req.request_id]
     req.result.set_result(MergeOutcome('done', merge_sha=MERGE_SHA))
     await settled()
 
     assert intake.buffered('normal') == (req,)
-    assert journal.removed == [req.request_id]
+    assert journaled_ids(journal) == []
 
 
 async def test_the_worker_routes_a_landing_to_its_shadow_coordinator(tmp_path):

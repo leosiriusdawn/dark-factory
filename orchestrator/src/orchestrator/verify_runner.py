@@ -63,7 +63,7 @@ from typing import (
 
 from shared.git_async import run_git
 
-from orchestrator import flake_ledger, verify
+from orchestrator import flake_ledger, verify, verify_outcome_store
 from orchestrator.config import EnvProbeConfig, ModuleConfig, VerifyCacheConfig, VerifyHostPolicy
 from orchestrator.deployed_sha import DeployedSha, resolve_code_checkout
 from orchestrator.drift_conclusion import (
@@ -78,6 +78,7 @@ from orchestrator.drift_conclusion import (
     divergence_escalation,
 )
 from orchestrator.event_store import EventType
+from orchestrator.leg_outcomes import leg_outcomes_from_wire, record_remote_leg_outcomes
 from orchestrator.leg_timings import LegCaseTimings, case_timings_from_wire, case_timings_of
 from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts, RunnerReason
 from orchestrator.narrow_gate_plan import NarrowGateDecision
@@ -110,6 +111,7 @@ from orchestrator.verify import (
     VerifyResult,
     _target_subprocess_env,
     archive_verify_logs,
+    leg_outcomes_of,
 )
 from orchestrator.verify_cache.modes import VerifyRole
 from orchestrator.verify_cache.recorder import (
@@ -349,7 +351,9 @@ class MergeVerifySpec:
     ------
     verify_commands     : one VerifyCommand per module, scoped to task_files
     unscoped_typecheck  : the _run_unscoped_typechecks gate spec
-    task_files          : files in the merge commit (None → full verify)
+    task_files          : the dispatcher's scope: the merge's files, or None for the
+                          full gate, which no leg narrows to a diff against its
+                          own host's main
     verify_env          : environment overrides (RUSTC_WRAPPER, CARGO_INCREMENTAL, …).
                           APPLIED ONTO the consuming host's config in
                           run_merge_verify_on_worktree (task 5496): the spec wins
@@ -541,7 +545,7 @@ def result_from_dict(d: dict) -> VerifyResult:
     """Reconstruct a VerifyResult from a dict (as produced by result_to_dict).
 
     Generic ``VerifyResult(**d)`` for every field but the nested wire fields
-    ``flake_suppression``, ``cache_report`` and ``case_timings``, each rebuilt typed by
+    ``flake_suppression``, ``cache_report``, ``case_timings`` and ``leg_outcomes``, each rebuilt typed by
     its own ``*_from_wire``.  ``flake_suppression`` (task
     3789 ε) is a nested dataclass, so ``asdict``/JSON hands it back as a plain dict with
     ``verdict``/``call_site`` as strings and ``test_ids`` as a list — passing that
@@ -552,7 +556,7 @@ def result_from_dict(d: dict) -> VerifyResult:
     its optional nested ``global_verify_command`` — this file's established idiom for a
     newly-added optional field.
 
-    None of the three rebuilds raises: a malformed sub-payload degrades to
+    None of the four rebuilds raises: a malformed sub-payload degrades to
     ``None`` with a loud warning, because anything raising out of here becomes a
     ``RunnerUnavailable`` in
     ``orchestrator/src/orchestrator/verify_runner.py::RemoteRunner.run_merge_verify`` and
@@ -579,6 +583,9 @@ def result_from_dict(d: dict) -> VerifyResult:
         raw_timings = d.get('case_timings')
         if raw_timings is not None:
             d = {**d, 'case_timings': case_timings_from_wire(raw_timings)}
+        raw_outcomes = d.get('leg_outcomes')
+        if raw_outcomes is not None:
+            d = {**d, 'leg_outcomes': leg_outcomes_from_wire(raw_outcomes)}
     return VerifyResult(**d)
 
 
@@ -597,6 +604,7 @@ def build_merge_verify_spec(
     The spec is a host-independent projection carried through dispatch for
     forward-compat with γ/δ (the remote runner consumes it over the wire).
     LocalRunner does not use it to drive execution — it uses the live objects.
+    A None *task_files* is the full gate on every leg.
     """
     verify_commands = tuple(VerifyCommand.from_module_config(mc) for mc in module_configs)
     unscoped_commands = tuple(
@@ -770,7 +778,11 @@ async def run_merge_verify_on_worktree(
     )
     result = with_cache_report(await runner.run_merge_verify(merge_sha, spec))
     # The reports live in merge_wt, which the CLI reaps after this returns.
-    return dataclasses.replace(result, case_timings=await asyncio.to_thread(case_timings_of, result.junit_reports))
+    return dataclasses.replace(
+        result,
+        case_timings=await asyncio.to_thread(case_timings_of, result.junit_reports),
+        leg_outcomes=await asyncio.to_thread(leg_outcomes_of, result.junit_reports, worktree=merge_wt),
+    )
 
 
 def _spec_field_overrides(spec: MergeVerifySpec, config: OrchestratorConfig) -> dict[str, Any]:
@@ -905,6 +917,16 @@ class VerifyRunner(Protocol):
 # ---------------------------------------------------------------------------
 
 
+def _merge_leg_task_files(task_files: tuple[str, ...] | None) -> tuple[str, ...]:
+    """The files a merge leg hands ``run_scoped``: the scope's files, or () for the full gate.
+
+    Never None, because ``run_scoped_verification`` reads None as "derive the
+    files from this host's ``git.main_branch``", and a merge leg runs the scope
+    its dispatcher decided (task 7466).
+    """
+    return () if task_files is None else task_files
+
+
 class LocalRunner:
     """Wraps the current local verify path (run_scoped_verification + _run_unscoped_typechecks).
 
@@ -937,8 +959,12 @@ class LocalRunner:
         verify_cache: CacheAccess | None = None,
         narrow_gate: NarrowGateDecision | None = None,
         chain_task_ids: tuple[str, ...] | None = None,
+        dispatch_reason: str | None = None,
     ) -> None:
         """Initialise LocalRunner.
+
+        *task_files* is the merge's scope as its dispatcher decided it: the
+        changed files, or None for the full gate.  The runner never derives one.
 
         *archive_root* threads merge-verify logs to ``data/verify-logs/<task_id>/``
         when set.  Default ``None`` preserves byte-identical behaviour for all
@@ -968,6 +994,8 @@ class LocalRunner:
         *narrow_gate* is this verify's merge gate decision, handed to ``run_scoped`` (docs/narrow-merge-gate.md).
 
         *chain_task_ids* are the merge chain's task ids, handed to ``run_scoped`` so the verify outcome store records them on the run.
+
+        *dispatch_reason* is why this verify runs locally, handed to ``run_scoped`` for the outcome store's run row.
         """
         self._merge_wt = merge_wt
         self._config = config
@@ -981,6 +1009,7 @@ class LocalRunner:
         self._verify_cache = verify_cache
         self._narrow_gate = narrow_gate
         self._chain_task_ids = chain_task_ids
+        self._dispatch_reason = dispatch_reason
 
     async def health(self) -> bool:
         return True
@@ -1008,11 +1037,13 @@ class LocalRunner:
         options_when_set: dict[str, Any] = {} if self._narrow_gate is None else {'narrow_gate': self._narrow_gate}
         if self._chain_task_ids is not None:
             options_when_set['chain_task_ids'] = self._chain_task_ids
+        if self._dispatch_reason is not None:
+            options_when_set['dispatch_reason'] = self._dispatch_reason
         scoped = await self._run_scoped(
             self._merge_wt,
             self._config,
             self._module_configs,
-            task_files=self._task_files,
+            task_files=_merge_leg_task_files(self._task_files),
             max_retries=0,
             is_merge_verify=True,
             force_workspace=self._config.merge_verify_workspace,
@@ -1548,6 +1579,7 @@ def _no_verdict_record_payload(
         'duration_ms': outcome.duration_ms,
         'failing_test_ids': result.failing_test_ids,
         'skipped_test_ids': result.skipped_test_ids,
+        'run_key': result.run_key,
     }
 
 
@@ -1644,6 +1676,7 @@ class RemoteRunner:
         heartbeat_interval: float | None = None,
         id_factory: Callable[[], str] | None = None,
         watchdog_heartbeat_timeout_secs: float | None = None,
+        outcomes_db: Path | None = None,
     ) -> None:
         if not posixpath.isabs(gate_checkouts_path):
             raise ValueError(
@@ -1654,6 +1687,8 @@ class RemoteRunner:
             check_watchdog_heartbeat_timeout(f'RemoteRunner {name!r}', watchdog_heartbeat_timeout_secs)
         self.name = _undotted(name, 'runner name')
         self._watchdog_heartbeat_timeout_secs = watchdog_heartbeat_timeout_secs
+        # The per-test outcome store this runner's verdicts are recorded into (task 12335).
+        self._outcomes_db = outcomes_db
         self._ssh_host = ssh_host
         self._git_remote = git_remote
         self._cwd = cwd
@@ -2031,6 +2066,8 @@ class RemoteRunner:
         archive_root: Path | None = None,
         event_store: Any = None,
         verify_cache: RemoteCache | None = None,
+        chain_task_ids: tuple[str, ...] | None = None,
+        dispatch_reason: str | None = None,
     ) -> VerifyResult:
         """Run the combined merge-verify bundle on the remote host.
 
@@ -2052,7 +2089,9 @@ class RemoteRunner:
         either colour, also archives its test legs' timings tables as
         ``attempt-1.remote-<name><infix>[.<segment>].timings-<utc_ts>.json``.
         Any archival error is swallowed so the VerifyResult is always returned
-        unchanged (PRD §A Invariant 5).
+        unchanged (PRD §A Invariant 5).  Given both, and an outcomes store, the
+        verdict's per-test outcomes are recorded too, with *chain_task_ids* and
+        *dispatch_reason*, under the ``run_key`` the result carries (:meth:`_dispatch`).
 
         Raises RunnerUnavailable when the host produced no usable verdict.  A
         ``no_verdict`` first archives, given both *task_id* and *archive_root*,
@@ -2080,6 +2119,9 @@ class RemoteRunner:
         outcome = await self._dispatch(
             merge_sha, 'verify-merge', spec_to_json(spec), request_id=request_id,
             archive=archive, event_store=event_store, task_id=task_id,
+            outcome_run=self._outcome_run(
+                archive, merge_sha, base_sha=None, chain_task_ids=chain_task_ids, dispatch_reason=dispatch_reason,
+            ),
         )
         result = outcome.result
         if archive is not None:
@@ -2103,6 +2145,8 @@ class RemoteRunner:
         archive_root: Path | None,
         event_store: Any = None,
         verify_cache: RemoteCache | None = None,
+        base_sha: str | None = None,
+        dispatch_reason: str | None = None,
     ) -> VerifyResult:
         """Run a task-role verify of ``spec.tip_sha`` on the remote host (PRD §5.2).
 
@@ -2116,6 +2160,9 @@ class RemoteRunner:
         record, not a log.  The result's archive_log_paths name exactly those
         log and summary workstation files and worktree_log_paths is emptied, since
         laptop paths mean nothing here.  *task_id* must equal ``spec.task_id``.
+        With *archive_root* and an outcomes store, the verdict's per-test outcomes are
+        recorded too, with *base_sha* and *dispatch_reason*, under the result's
+        ``run_key`` (:meth:`_dispatch`).
 
         Raises RunnerUnavailable when the host produced no usable verdict.  A
         ``no_verdict`` first archives, with *archive_root*, what a red would
@@ -2146,6 +2193,9 @@ class RemoteRunner:
             spec.tip_sha, 'verify-task', task_spec_to_json(spec),
             request_id=request_id, archive=archive,
             event_store=event_store, task_id=task_id,
+            outcome_run=self._outcome_run(
+                archive, spec.tip_sha, base_sha=base_sha, chain_task_ids=None, dispatch_reason=dispatch_reason,
+            ),
         )
         archived: list[Path] = []
         if archive is not None:
@@ -2299,6 +2349,7 @@ class RemoteRunner:
         archive: _RemoteArchiveTarget | None,
         event_store: Any = None,
         task_id: str | None = None,
+        outcome_run: verify_outcome_store.RunIdentity | None = None,
     ) -> _DispatchOutcome:
         """Ensure the gate, mirror the project's tags, push *sha* to ``refs/merge-verify/<request_id>``, run *subcommand* over ssh, parse the verdict.
 
@@ -2318,7 +2369,9 @@ class RemoteRunner:
 
         Every parsed verdict, of any colour, first archives its test legs'
         timings tables to *archive* (when given), before the callers stamp
-        their pass-summary or no-verdict record.
+        their pass-summary or no-verdict record.  It then records its per-test
+        outcomes under *outcome_run* (when given) and is returned carrying that
+        run's key and never its outcomes (:meth:`_recorded`).
 
         Otherwise raises RunnerUnavailable, whose ``kind`` says why, whenever
         the host produced no usable verdict — a parseable no-verdict result
@@ -2340,6 +2393,7 @@ class RemoteRunner:
                 outcome = await self._run_gate_verify(sha, subcommand, spec_json, request_id)
                 if archive is not None:
                     self._archive_case_timings(archive, outcome.result)
+                outcome = await self._recorded(outcome, outcome_run)
                 if verify.is_no_verdict_summary(outcome.result.summary):
                     if self._cancelled_by_this_dispatcher(request_id):
                         raise VerifyCancelledByDispatcher(
@@ -2381,10 +2435,60 @@ class RemoteRunner:
         if ssh_rc != 0:
             raise self._failed_verify_exit(ssh_rc, ssh_stderr, request_id)
         return _DispatchOutcome(
-            result=self._parse_wire_result(ssh_stdout),
+            # Off the event loop: a result carrying leg_outcomes runs to megabytes per leg.
+            result=await asyncio.to_thread(self._parse_wire_result, ssh_stdout),
             ssh_stderr=ssh_stderr,
             duration_ms=duration_ms,
         )
+
+    def _outcome_run(
+        self,
+        archive: _RemoteArchiveTarget | None,
+        sha: str,
+        *,
+        base_sha: str | None,
+        chain_task_ids: tuple[str, ...] | None,
+        dispatch_reason: str | None,
+    ) -> verify_outcome_store.RunIdentity | None:
+        """The run a verdict of *sha* records under; None, recording nothing, without an archive or a store.
+
+        A local verify likewise records iff it archives (verify.run_scoped_verification).
+        """
+        if archive is None or self._outcomes_db is None:
+            return None
+        try:
+            return verify_outcome_store.RunIdentity(
+                run_key=verify_outcome_store.new_run_key(),
+                stage=verify_outcome_store.Stage(archive.role),
+                runner=self.name,
+                task_id=archive.task_id,
+                attempt=archive.attempt_id,
+                sha=sha,
+                base_sha=base_sha,
+                chain_task_ids=chain_task_ids,
+                dispatch_reason=dispatch_reason,
+            )
+        except (TypeError, ValueError):  # observability may not fail a verify
+            logger.warning('RemoteRunner %r: a verdict of %s records nothing', self.name, sha, exc_info=True)
+            return None
+
+    async def _recorded(
+        self, outcome: _DispatchOutcome, run: verify_outcome_store.RunIdentity | None,
+    ) -> _DispatchOutcome:
+        """*outcome* once its per-test outcomes are recorded under *run*: carrying the run's key, never the outcomes.
+
+        The outcomes run to megabytes per leg, so no dispatcher-side consumer of
+        the result (drift_state, events, a workflow) ever holds them.
+        """
+        if run is not None and self._outcomes_db is not None:
+            await asyncio.to_thread(
+                record_remote_leg_outcomes, self._outcomes_db, run, outcome.result.leg_outcomes,
+                recorded_at=datetime.now(UTC),
+            )
+        stamped = dataclasses.replace(
+            outcome.result, run_key=None if run is None else run.run_key, leg_outcomes=None,
+        )
+        return dataclasses.replace(outcome, result=stamped)
 
     def _cancelled_by_this_dispatcher(self, request_id: str) -> bool:
         """Whether :meth:`cancel_verify` signalled *request_id*, so its verify dies by this dispatcher's hand."""
@@ -3059,7 +3163,9 @@ class VerifyRunnerPool:
         ``base_relation``; both keys are always present, None when the caller
         reported no allocation decision.  A RunnerUnavailable fallback to
         local reports ``remote_quarantined``.  Vocabulary:
-        ``orchestrator/merge_verify_facts.py``.
+        ``orchestrator/merge_verify_facts.py``.  A remote runner records its
+        verdict's per-test outcomes with the facts' chain task ids and runner
+        reason, under the ``run_key`` the event then carries.
 
         Fail-safe (PRD §A Invariant 2 / D5): if the selected runner raises
         RunnerUnavailable, dispatch reports it to the pool's *on_unavailable*
@@ -3090,6 +3196,11 @@ class VerifyRunnerPool:
                     archive_root=self._archive_root,
                     event_store=self._event_store,
                     verify_cache=self._remote_cache,
+                    chain_task_ids=(
+                        dispatch_facts.members.task_ids
+                        if dispatch_facts is not None and dispatch_facts.members is not None else None
+                    ),
+                    dispatch_reason=None if dispatch_facts is None else dispatch_facts.runner_reason,
                 )
             else:
                 result = await selected.run_merge_verify(merge_sha, spec)

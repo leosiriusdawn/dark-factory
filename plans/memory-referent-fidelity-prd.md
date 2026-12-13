@@ -335,7 +335,8 @@ Postconditions:
 | **λ** | **Dated** undeclared-referent census (+7 days) → tightening decision | operational | **leaf** (`metadata.milestone` delayed) | a census report giving the undeclared fraction over ≥7 days of production data, with a recommendation to tighten or hold | ι, κ |
 
 **G7 walk.** `storm-escape-required` — η carries the repair streak counter; δ's gate
-rejections are counted by ι. `no-lockstep-duplication` — β exists specifically to
+rejections are counted by ι. (At ι, gate-rejection counting was deferred to task 9654:
+a rejected write never reaches the journal ι reads.) `no-lockstep-duplication` — β exists specifically to
 prevent the four-site regex; C′ was folded into ζ for the same reason.
 `structured-facts-at-failure` — ζ emits structured repair records rather than the
 `logger.debug`-only shape `ReconcileStats` currently uses. `corroborate-before-acting`
@@ -374,6 +375,11 @@ transitional phase.
 2. **Where declaration-rate counters live.** `write_journal.db` `write_ops` has free-text
    `operation` and JSON `params`, so no migration is needed either way. **Suggested
    resolution:** `write_ops.params`, read by a dashboard query. Decide in ι.
+   **Resolved in ι (task 3674):** the counters live in `backend_ops.payload`, which ε
+   (task 3670) stamps at the consumer, not in `write_ops.params`. They are read by
+   `fused-memory/src/fused_memory/services/referent_telemetry.py`, served through the
+   `get_referent_source_counts` MCP tool and the dashboard's `/referent-sources` panel.
+   The unit is distinct writes, not attempts.
 3. **Whether `add_episode` gets `entities` in the same leaf as `add_memory`.**
    `add_episode` explicitly does not persist metadata today. **Suggested resolution:**
    both in δ; split only if the gate stack diverges. Decide in δ.

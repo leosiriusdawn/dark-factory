@@ -11,7 +11,8 @@ config there.  Field classification (the task-5295 audit pattern):
   keys survive), ``scope_cargo``, ``verify_cold_preprovision_command``
   (non-empty replaces the host's; '' keeps the host's own), ``verify_cache``
   (the dispatcher's registry view, plans/verify-result-cache-prd.md A5; set
-  only by RemoteRunner.run_task_verify).
+  only by RemoteRunner.run_task_verify), ``tests_only_selection`` (the
+  dispatcher's ``verify_task_tests_only_selection``, docs/tests-only-task-selection.md).
 - IDENTITY: ``attempt_id``, ``task_id``, ``tip_sha`` (the pushed ref's target).
 - HOST-SHAPED, deliberately absent: role (the type is the role), pytest_n /
   verify_admission_pytest_n, base_sha, every timeout, verify_timeout_retries,
@@ -36,6 +37,7 @@ from typing import Literal
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.verify_cache.remote_view import ShippedView
+from orchestrator.verify_selection import SelectorMode
 from orchestrator.verify_spec_shared import (
     VerifyCommand,
     apply_spec_to_host_config,
@@ -73,6 +75,7 @@ class TaskVerifySpec:
     task_id: str
     tip_sha: str
     verify_cache: ShippedView | None = None
+    tests_only_selection: SelectorMode = SelectorMode.OFF
 
     def __post_init__(self) -> None:
         _require('verify_commands', self.verify_commands,
@@ -89,6 +92,7 @@ class TaskVerifySpec:
         _require('task_id', self.task_id, _is_str, 'a str')
         _require('tip_sha', self.tip_sha, _is_str, 'a str')
         _require('verify_cache', self.verify_cache, _is_optional_view, 'a ShippedView or None')
+        _require('tests_only_selection', self.tests_only_selection, _is_selector_mode, _SELECTOR_MODE_EXPECTED)
         if not _FULL_SHA.fullmatch(self.tip_sha):
             raise ValueError(
                 f'TaskVerifySpec.tip_sha must be a full 40-hex lowercase SHA, '
@@ -99,7 +103,11 @@ class TaskVerifySpec:
 
 def _require(field: str, value: object, holds: Callable[[object], bool], expected: str) -> None:
     if not holds(value):
-        raise TypeError(f'TaskVerifySpec.{field} must be {expected}, got {value!r}')
+        raise _mistyped(field, expected, value)
+
+
+def _mistyped(field: str, expected: str, value: object) -> TypeError:
+    return TypeError(f'TaskVerifySpec.{field} must be {expected}, got {value!r}')
 
 
 def _is_bool(value: object) -> bool:
@@ -120,6 +128,20 @@ def _is_optional_command(value: object) -> bool:
 
 def _is_optional_view(value: object) -> bool:
     return value is None or isinstance(value, ShippedView)
+
+
+_SELECTOR_MODE_VALUES = frozenset(str(mode) for mode in SelectorMode)
+_SELECTOR_MODE_EXPECTED = f'a SelectorMode, one of {sorted(_SELECTOR_MODE_VALUES)}'
+
+
+def _is_selector_mode(value: object) -> bool:
+    return isinstance(value, SelectorMode)
+
+
+def _decoded_selector_mode(value: object) -> SelectorMode:
+    if isinstance(value, str) and value in _SELECTOR_MODE_VALUES:
+        return SelectorMode(value)
+    raise _mistyped('tests_only_selection', _SELECTOR_MODE_EXPECTED, value)
 
 
 def _is_str_mapping(value: object) -> bool:
@@ -185,6 +207,7 @@ def build_task_verify_spec(
         attempt_id=attempt_id,
         task_id=task_id,
         tip_sha=tip_sha,
+        tests_only_selection=config.verify_task_tests_only_selection,
     )
 
 
@@ -200,7 +223,10 @@ def apply_task_verify_spec(
     the host's.
     """
     module_configs = [module_config_from_command(vc) for vc in spec.verify_commands]
-    field_overrides: dict[str, object] = {'scope_cargo': spec.scope_cargo}
+    field_overrides: dict[str, object] = {
+        'scope_cargo': spec.scope_cargo,
+        'verify_task_tests_only_selection': spec.tests_only_selection,
+    }
     if spec.verify_cache is not None:
         field_overrides['verify_cache'] = config.verify_cache.with_mode('task', spec.verify_cache.mode)
     applied = apply_spec_to_host_config(
@@ -236,6 +262,7 @@ def spec_to_dict(spec: TaskVerifySpec) -> dict:
         'task_id': spec.task_id,
         'tip_sha': spec.tip_sha,
         'verify_cache': spec.verify_cache.to_wire() if spec.verify_cache is not None else None,
+        'tests_only_selection': str(spec.tests_only_selection),
     }
 
 
@@ -249,7 +276,8 @@ def spec_from_dict(d: dict) -> TaskVerifySpec:
 
     Arrays become tuples only when they ARE arrays, so every other top-level
     wire value reaches ``__post_init__`` unchanged and is type-checked there,
-    a mismatch raising a TypeError that names the field.
+    a mismatch raising a TypeError that names the field. The selector mode is
+    the one decoded value, and a string naming no mode raises that same error.
     """
     require_exact_keys(d, _FIELD_NAMES, 'TaskVerifySpec')
     commands = d['verify_commands']
@@ -274,6 +302,7 @@ def spec_from_dict(d: dict) -> TaskVerifySpec:
         task_id=d['task_id'],
         tip_sha=d['tip_sha'],
         verify_cache=ShippedView.from_wire(raw_view) if raw_view is not None else None,
+        tests_only_selection=_decoded_selector_mode(d['tests_only_selection']),
     )
 
 

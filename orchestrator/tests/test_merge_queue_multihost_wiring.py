@@ -363,20 +363,49 @@ class TestRunPostMergeVerifyPoolWiring:
         # and the pool would have PREFERRED it if it were.
         assert es.field('runner') == ['local']
 
-    async def test_dispatching_host_derives_task_files_when_enabled_runners(self, tmp_path):
-        """With enabled runner + task_files=None, derivation runs on dispatching host."""
+    @pytest.mark.parametrize('verify_runners', [
+        pytest.param([], id='lever_c_off'),
+        pytest.param([_make_runner_cfg('laptop')], id='lever_c_on'),
+    ])
+    async def test_the_dispatching_host_derives_the_scope(self, tmp_path, verify_runners):
+        """The dispatching host decides the merge's scope, whatever the runners.
+
+        A request carrying no files has its scope derived here, against this
+        host's main, so no leg ever derives one of its own (task 7466). The
+        merge worktree is one commit of src/x.py ahead of main, and the scope
+        is observed where it lands: the files the verify was asked to run.
+        """
+        from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
+
+        config = probe_free_orch_config(verify_runners=verify_runners)
+        req = merge_request_for_verify(config, task_files=None, worktree=tmp_path)
+        git_ops = git_ops_mock_for_verify()
+        merge_wt = await _init_merge_wt_with_change(tmp_path / 'merge-wt')
+        verifier = _RecordingVerifier()
+
+        await run_post_merge_verify(
+            git_ops, req, merge_wt,
+            timeouts={}, enospc_retries={},
+            max_timeouts=2, max_enospc=1,
+            merge_sha='abc123',
+            verifier=verifier,
+        )
+
+        assert verifier.scoped_calls[0]['task_files'] == ('src/x.py',)
+
+    async def test_an_empty_dispatcher_derivation_runs_the_full_gate(self, tmp_path):
+        """A derivation that finds no diff is the full gate, never a leg's own derivation.
+
+        HEAD is main, so the dispatcher derives nothing; the verify is handed
+        no files, which run_scoped runs as the full gate rather than deriving
+        a scope against its own host's main (task 7466).
+        """
         from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 
         config = probe_free_orch_config(verify_runners=[_make_runner_cfg('laptop')])
         req = merge_request_for_verify(config, task_files=None, worktree=tmp_path)
         git_ops = git_ops_mock_for_verify()
-        # A real merge worktree, one commit of src/x.py ahead of main: the
-        # REAL derivation runs `git diff main...HEAD` here and finds it.
-        merge_wt = await _init_merge_wt_with_change(tmp_path / 'merge-wt')
-
-        # The derived scope is observed where it LANDS -- the scope the verify
-        # was actually asked to run -- rather than on the spec builder that
-        # computes it.
+        merge_wt = seed_repo(tmp_path / 'merge-wt', _MERGE_WT_SEED)
         verifier = _RecordingVerifier()
 
         await run_post_merge_verify(
@@ -387,40 +416,7 @@ class TestRunPostMergeVerifyPoolWiring:
             verifier=verifier,
         )
 
-        assert len(verifier.scoped_calls) >= 1
-        # The tuple is what the spec carried, unchanged -- the assertion the
-        # builder spy used to make, now made where the scope is consumed.
-        assert verifier.scoped_calls[0]['task_files'] == ('src/x.py',)
-
-    async def test_gate_no_derivation_when_no_enabled_runners(self, tmp_path):
-        """With no enabled runners + task_files=None, run_post_merge_verify does NOT
-        proactively call _derive_task_files_from_git (Lever C gate — byte-identical path)."""
-        from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
-
-        config = probe_free_orch_config(verify_runners=[])  # Lever C off
-        req = merge_request_for_verify(config, task_files=None, worktree=tmp_path)
-        git_ops = git_ops_mock_for_verify()
-
-        # A real merge worktree one commit ahead of main: the derivation WOULD
-        # find src/x.py here, so an unscoped verify is only explicable by the
-        # Lever C gate holding.
-        merge_wt = await _init_merge_wt_with_change(tmp_path / 'merge-wt')
-
-        verifier = _RecordingVerifier()
-
-        await run_post_merge_verify(
-            git_ops, req, merge_wt,
-            timeouts={}, enospc_retries={},
-            max_timeouts=2, max_enospc=1,
-            merge_sha='abc123',
-            verifier=verifier,
-        )
-
-        # The verify must have been asked for the UNSCOPED run (task_files=None
-        # -- the byte-identical local-only path), which is the observable the
-        # spec's task_files argument existed to prove, and which a proactive
-        # derivation on this checkout would have replaced with ('src/x.py',).
-        assert verifier.scoped_calls[0]['task_files'] is None
+        assert verifier.scoped_calls[0]['task_files'] == ()
 
 
 # ---------------------------------------------------------------------------

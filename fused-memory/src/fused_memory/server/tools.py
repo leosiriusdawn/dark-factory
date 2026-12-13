@@ -38,6 +38,10 @@ from fused_memory.backends.defect_records import (
     parse_outcome_wire,
 )
 from fused_memory.backends.graphiti_client import NodeNotFoundError
+from fused_memory.backends.landed_files_index import (
+    DEFAULT_LANDED_FILES_LIMIT,
+    parse_landed_files_query,
+)
 from fused_memory.backends.mem0_client import (
     _FUSED_MEMORY_OWNED_METADATA_KEYS,
     MEM0_MANAGED_METADATA_KEYS,
@@ -58,9 +62,11 @@ from fused_memory.config.schema import (
     FusedMemoryConfig,
     ProceduralTopicCluster,
     ServerConfig,
+    WriteJournalConfig,
 )
 from fused_memory.embedder.endpoint_probe import EmbedderEndpointProbe
 from fused_memory.embedder.status import embedder_identity_status
+from fused_memory.embedder.width_sweep import WidthSweep
 from fused_memory.mcp_tools.scheduler_state import (
     read_scheduler_events,
     served_scheduler_state,
@@ -142,7 +148,6 @@ from fused_memory.models.enums import (
     MEM0_PRIMARY,
     MemoryCategory,
     SourceStore,
-    routes_to_graphiti,
 )
 from fused_memory.models.scope import resolve_main_checkout, resolve_project_id
 from fused_memory.reconciliation.citation_verifier import (
@@ -172,6 +177,7 @@ from fused_memory.reconciliation.recon_prose_grammar import (
     is_proposed_resolution_framing,
 )
 from fused_memory.reconciliation.task_filter import ACTIVE_TASK_STATUSES
+from fused_memory.server.add_memory_replay import AddMemoryReplay, WriteAttempt, write_key
 from fused_memory.server.consolidation import (
     ProposalLimits,
     build_consolidation_result,
@@ -183,7 +189,7 @@ from fused_memory.server.delete_tombstone import (
     read_record_before_delete,
     tombstone_confirmed_delete,
 )
-from fused_memory.server.entities_gate import entities_gate
+from fused_memory.server.entities_gate import NoteDestination, entities_gate
 from fused_memory.server.entity_mint_authz import (
     resolve_entity_mint_authorization,
     validate_mint_name,
@@ -320,6 +326,10 @@ from fused_memory.services.read_telemetry import (
     summarize_search_results,
     summarize_task_search,
     task_search_params,
+)
+from fused_memory.services.referent_telemetry import (
+    DEFAULT_WINDOW_HOURS,
+    read_referent_source_window,
 )
 from fused_memory.services.rejected_writes import RejectingGate, SubmittedWrite
 from fused_memory.services.store_records import metadata_row_text
@@ -695,7 +705,10 @@ Conventions:
   timeout, call get_wal_status (no I/O); if it answers, the server is up: retry a READ once. A
   timed-out WRITE may still land: check (search, get_task) before retrying, unless it carried a
   client_op_id (set_task_status, update_task, add_dependency, remove_dependency): repeat it with
-  the same client_op_id. Stop at a second bare timeout and report it; do not vary the arguments.
+  the same client_op_id. Repeat a timed-out add_memory unchanged: it won't write twice
+  (barring a restart mid-write); it answers write_outcome='replayed' (first ids) or
+  'unresolved' (server deadline) while running. Stop at a second bare timeout and report it;
+  do not vary the arguments.
 - "Unable to connect" means this server is unreachable, not that your arguments are wrong: every
   fused-memory call fails alike, so do not retry with other ids, tickets or tools. Report the
   outage once, carry on with work that does not need it, and later probe get_wal_status before
@@ -1521,13 +1534,19 @@ def create_mcp_server(
     id_resolver: IdResolver | None = None,
     markup_residue_spool: MarkupResidueSpool | None = None,
     embedder_probe: EmbedderEndpointProbe | None = None,
+    width_sweep: WidthSweep | None = None,
     read_deadline: ReadDeadline | None = None,
+    add_memory_replay: AddMemoryReplay | None = None,
 ) -> FastMCP:
     """Create and configure the FastMCP server with all tools."""
 
     mcp = FastMCP('Fused Memory', instructions=FUSED_MEMORY_INSTRUCTIONS)
     _read_deadline = (
         read_deadline if read_deadline is not None else ReadDeadline.from_config(ServerConfig())
+    )
+    _add_memory_replay = (
+        add_memory_replay if add_memory_replay is not None
+        else AddMemoryReplay.from_config(WriteJournalConfig(), ServerConfig(), journal=write_journal)
     )
 
     _resolver = per_use_id_resolver(memory_service, id_resolver)
@@ -3368,11 +3387,16 @@ def create_mcp_server(
                 episode is about. TRI-STATE: omit it (or None) to say you never
                 considered referents and let the content scan derive them; pass
                 [] to say you DID consider them and none apply; pass a list to
-                declare them. Each entry is
-                {'kind': 'task', 'id': <digits>, 'project_id': <optional>} —
-                'kind' and 'project_id' are optional and default to 'task' and
-                the local project; 'id' is the task number's digits (an int, or
-                a string of ASCII digits), never a label like "Task 3127". This
+                declare them. A task entry is
+                {'kind': 'task', 'id': <digits>, 'project_id': <optional>,
+                'relation': <optional>} — 'kind' and 'project_id' are optional
+                and default to 'task' and the local project; 'id' is the task
+                number's digits (an int, or a string of ASCII digits), never a
+                label like "Task 3127"; 'relation' is one of 'blocker',
+                'cause', 'fix', 'relevant', at most one per task. A FILE entry
+                ({'kind': 'file', 'path': ...}) is REJECTED here, naming
+                dual_write: an episode keeps no note, and file links are kept
+                only on notes — use add_memory with a notes category. This
                 is NOT "all entities": extraction legitimately derives entities
                 no caller could predict, and this parameter names only the
                 referents the episode is ABOUT. A declaration the content
@@ -3438,8 +3462,14 @@ def create_mcp_server(
         # through `canonicalize_project_id` — so the gate and `MemoryService`
         # classify local-vs-foreign referents identically. A raw id here would
         # let the two disagree about whether a qualifier names us.
+        # An episode keeps no note of its own (its extracted facts carry no
+        # declaration), so a file entry here could only be lost.
         if err := entities_gate(
-            entities, content=content, group_id=project_id, agent_id=agent_id,
+            entities,
+            content=content,
+            group_id=project_id,
+            agent_id=agent_id,
+            note_destination=NoteDestination.STORES_NONE,
         ):
             return err
         # task 2022: auto-upgrade the batch-queue / decompose-and-queue plan-episode
@@ -3722,14 +3752,21 @@ def create_mcp_server(
         conflict is ever rejected: an absent declaration, or [] (you
         considered referents and none applied), never is.
 
-        A declaration is RECORDED only on a write that reaches Graphiti — an
-        entities_and_relations, temporal_facts or decisions_and_rationale
-        category, or dual_write=True. On an explicit Mem0-primary category
-        (procedural_knowledge, preferences_and_norms,
-        observations_and_summaries) without dual_write, the referent set has
-        nowhere to live: your `entities` is shape-checked, then discarded, and
-        never conflict-rejected. With category omitted it IS conflict-checked,
-        because the destination is not known until the write is classified.
+        A declaration is RECORDED on every write, so every one is
+        conflict-checked. A task entry may carry a 'relation' word saying how
+        the memory leans on the task: 'blocker' when what the memory says holds
+        only until the task finishes; 'cause' when the task introduced what the
+        memory describes; 'fix' when the task is meant to remove the problem
+        the memory describes; 'relevant' when related only: nothing in the
+        memory leans on the task. A FILE entry,
+        {'kind': 'file', 'path': <repo-relative path>}, says "re-examine this
+        memory when the file changes"; file links are kept only on a note, so a
+        file entry on a graph-only write (an entities_and_relations,
+        temporal_facts or decisions_and_rationale category without dual_write)
+        is rejected as a ValidationError naming dual_write. With no category,
+        the server picks the store after this check: if it picks the graph
+        alone, the write still lands and the reply lists the paths it did not
+        keep under file_links_not_recorded.
 
         Content claiming that a named commit or ticket exists ("landed in commit
         <sha>", "re-filed as ticket tkt_...") is cross-checked against git /
@@ -3776,9 +3813,27 @@ def create_mcp_server(
         memory_ids is empty, the message says mem0_pending_retry, and the
         server retries the write for as long as its failures stay transient. A
         later non-transient failure dead-letters it (status 'dead' in the
-        write journal's mem0_intents, logged at ERROR). Do NOT re-submit the
-        same content (that would duplicate it). The Mem0 leg has landed only
+        write journal's mem0_intents, logged at ERROR). Re-issuing the
+        identical call does not duplicate it: it is answered from this write
+        (see TIMEOUTS AND RETRIES). The Mem0 leg has landed only
         when the ack lists mem0 in stores_written and memory_ids is non-empty.
+
+        TIMEOUTS AND RETRIES. If a call times out client-side or returns
+        write_outcome='unresolved' (the server's own deadline reply; the write
+        is still running and may land), re-issue the IDENTICAL call: same
+        project_id, agent_id, category, dual_write, content, metadata and
+        entities. Within write_journal.add_memory_replay_window_seconds
+        (default 1 h) it does not write twice, barring the residuals listed in
+        :mod:`fused_memory.server.add_memory_replay` (chiefly a server restart
+        mid-write): it returns the original write's ack plus
+        write_outcome='replayed', write_key and replay_source ('in_flight' or
+        'recorded'). An identical call made deliberately within the window is
+        answered the same way, even after a delete_memory of the written
+        memory: it then names the deleted ids and stores nothing, so change
+        the call to store it again. A call that joins an identical write still
+        running shares its outcome; a rejection or an ack that reached no store
+        comes back unmarked. Such an outcome is not recorded, so a retry after
+        the write finishes is a fresh attempt.
 
         Args:
             content: The memory itself (a fact, preference, procedure, etc.)
@@ -3802,12 +3857,18 @@ def create_mcp_server(
                       memory is about. TRI-STATE: omit it (or None) to say you
                       never considered referents and let the content scan derive
                       them; pass [] to say you DID consider them and none apply;
-                      pass a list to declare them. Each entry is
-                      {'kind': 'task', 'id': <digits>, 'project_id': <optional>}
-                      — 'kind' and 'project_id' are optional and default to
-                      'task' and the local project; 'id' is the task number's
-                      digits (an int, or a string of ASCII digits), never a
-                      label like "Task 3127". This is NOT "all entities": the
+                      pass a list to declare them. A task entry is
+                      {'kind': 'task', 'id': <digits>, 'project_id': <optional>,
+                      'relation': <optional>} — 'kind' and 'project_id' are
+                      optional and default to 'task' and the local project;
+                      'id' is the task number's digits (an int, or a string of
+                      ASCII digits), never a label like "Task 3127"; 'relation'
+                      is one of 'blocker', 'cause', 'fix', 'relevant', at most
+                      one per task. A file entry is {'kind': 'file', 'path':
+                      <repo-relative path>}, at most ten distinct files,
+                      refused on a graph-only category and listed under
+                      file_links_not_recorded when an unclassified write lands
+                      on the graph alone. This is NOT "all entities": the
                       extraction pipeline legitimately derives entities no caller
                       could predict, and this parameter names only the referents
                       the memory is ABOUT. A declaration the content contradicts
@@ -3819,11 +3880,8 @@ def create_mcp_server(
                       a single un-wrapped dict, a bad entry inside the list — is
                       rejected as a ValidationError whose message carries the
                       accepted entry shape, so you never have to guess the
-                      remedy. Absence is never rejected. RECORDED only on a write that
-                      reaches Graphiti (a GRAPHITI_PRIMARY category, or
-                      dual_write=True); on an explicit Mem0-primary category
-                      without dual_write it is shape-checked, then discarded,
-                      and never conflict-rejected — see the scope note above.
+                      remedy. Absence is never rejected. Recorded on every
+                      write — see the note above.
         """
         agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
         project_id, err = _canonicalize_project_id_arg(project_id)
@@ -3833,16 +3891,51 @@ def create_mcp_server(
             return err
         if err := _known_project_gate(project_id):
             return err
+        key = write_key(
+            project_id=project_id,
+            agent_id=agent_id,
+            category=category,
+            dual_write=dual_write,
+            content=content,
+            metadata=metadata,
+            entities=entities,
+        )
+        return await _add_memory_replay.run(
+            key,
+            lambda: _add_memory_unkeyed(
+                content=content,
+                project_id=project_id,
+                category=category,
+                agent_id=agent_id,
+                session_id=session_id,
+                metadata=metadata,
+                dual_write=dual_write,
+                entities=entities,
+            ),
+        )
+
+    async def _add_memory_unkeyed(
+        *,
+        content: str,
+        project_id: str,
+        category: str | None,
+        agent_id: str | None,
+        session_id: str | None,
+        metadata: dict | None,
+        dual_write: bool,
+        entities: Any,
+    ) -> WriteAttempt:
+        """add_memory's write past identity and project validation; run under its replay key."""
         if err := await _backlog_gate(project_id):
-            return err
+            return WriteAttempt.refused(err)
         if category is not None and category not in _VALID_CATEGORIES:
-            return {
+            return WriteAttempt.refused({
                 'error': (
                     f'Invalid category {category!r}. '
                     f'Must be one of {sorted(_VALID_CATEGORIES)} or None.'
                 ),
                 'error_type': 'ValidationError',
-            }
+            })
         # task 3669 / PRD leaf delta: reject a declaration the content itself
         # contradicts. Grouped with the structural argument validations above
         # and deliberately ahead of EVERY I/O-bearing gate below — write
@@ -3858,20 +3951,19 @@ def create_mcp_server(
         # classify local-vs-foreign referents identically. A raw id here would
         # let the two disagree about whether a qualifier names us.
         #
-        # `category is None` counts as recorded: the classifier picks the
-        # destination below this boundary, and running it here too would be a
-        # second classification site (INV-5).
-        declaration_recorded = category is None or routes_to_graphiti(
-            MemoryCategory(category), dual_write=dual_write,
-        )
+        # `category is None` is UNDECIDED: the classifier picks the destination
+        # below this boundary, and running it here too would be a second
+        # classification site (INV-5).
         if err := entities_gate(
             entities,
             content=content,
             group_id=project_id,
             agent_id=agent_id,
-            declaration_recorded=declaration_recorded,
+            note_destination=NoteDestination.of(
+                None if category is None else MemoryCategory(category), dual_write=dual_write,
+            ),
         ):
-            return err
+            return WriteAttempt.refused(err)
         submitted = SubmittedWrite(
             content=content,
             category=category,
@@ -3900,7 +3992,7 @@ def create_mcp_server(
             and agent_id.startswith('recon-stage-')
             and is_mixed_temporal_framing(content)
         ):
-            return await record_rejected_write(
+            return WriteAttempt.refused(await record_rejected_write(
                 write_journal,
                 submitted,
                 RejectingGate.RECON_MIXED_TEMPORAL_FRAMING,
@@ -3910,11 +4002,11 @@ def create_mcp_server(
                     'agent_id': agent_id,
                     **excerpt_fields(content_excerpt=content),
                 },
-            )
+            ))
         if (block := _flag_kind_refusal_block(agent_id, content, metadata)) is not None:
-            return await record_rejected_write(
+            return WriteAttempt.refused(await record_rejected_write(
                 write_journal, submitted, RejectingGate.FLAG_MARKER, block
-            )
+            ))
         allow_near_duplicate = (
             isinstance(metadata, dict) and metadata.get('allow_near_duplicate') is True
         )
@@ -4043,7 +4135,7 @@ def create_mcp_server(
                 if topic_match is not None:
                     matched_cluster, matched_phrases = topic_match
                     live_gate = await _live_topic_gate(matched_cluster)
-                    return await record_rejected_write(
+                    return WriteAttempt.refused(await record_rejected_write(
                         write_journal,
                         submitted,
                         RejectingGate.TOPIC_CLUSTER,
@@ -4054,7 +4146,7 @@ def create_mcp_server(
                             ),
                             'category': category,
                         },
-                    )
+                    ))
         # Cosine near-duplicate search — kept procedural_knowledge-only. Unlike
         # the topic pre-check above (task 3430 widened that one to also cover
         # preferences_and_norms), this path stays scoped to procedural_knowledge:
@@ -4118,7 +4210,7 @@ def create_mcp_server(
                 near_dup_results = []
             near_dup_match = find_near_duplicate_memory(near_dup_results, near_dup_threshold)
             if near_dup_match is not None:
-                return await record_rejected_write(
+                return WriteAttempt.refused(await record_rejected_write(
                     write_journal,
                     submitted,
                     RejectingGate.NEAR_DUPLICATE,
@@ -4127,7 +4219,7 @@ def create_mcp_server(
                     ),
                     matched_memory_id=near_dup_match.id,
                     similarity=cosine_of(near_dup_match),
-                )
+                ))
         # task 4715: checked after every tool-level reject guard above, so a
         # write they reject pays no authority I/O; for every writer, like
         # add_episode's. Reported only once the service has accepted the write
@@ -4415,7 +4507,7 @@ def create_mcp_server(
         )
         if task_facts is not None:
             ack['task_facts'] = task_facts
-        return ack
+        return WriteAttempt.written(ack, result)
 
     @mcp.tool()
     @mcp_tool_errors()
@@ -6852,6 +6944,7 @@ def create_mcp_server(
             topic=topic,
             canonical_content=canonical_content,
             retain_ids=retain_ids,
+            group_ids=[*supersedes_ids, *retain_ids],
             category=category,
             agent_id=agent_id,
             run_id=run_id,
@@ -8347,7 +8440,12 @@ def create_mcp_server(
 
         When the server runs the startup embedder probe, the top-level
         ``embedder`` block reports the probed endpoint, and ``config_overlay``
-        the active config overlay's provenance.
+        the active config overlay's provenance. With the startup width sweep,
+        ``embedder.scope.registry`` names the project registry the vector
+        containers were classified against, and ``embedder.width_guard``
+        reports each in-scope container's width verdict (``status`` is
+        ``pending``, ``ok``, ``unknown`` or ``mismatch``) beside the
+        ``excluded`` and ``unclassified`` containers.
 
         The top-level ``plan_route`` field is the ChatGPT-plan route's cap
         latch (task 9944): ``state`` (``ok``, ``capped`` or ``unconfigured``),
@@ -8446,7 +8544,7 @@ def create_mcp_server(
             result['markup_residue'] = await asyncio.to_thread(markup_residue_spool.status)
 
         if embedder_probe is not None and isinstance(result, dict) and 'error' not in result:
-            result.update(embedder_identity_status(memory_service.config, embedder_probe))
+            result.update(embedder_identity_status(memory_service.config, embedder_probe, width_sweep))
 
         return result
 
@@ -8627,6 +8725,38 @@ def create_mcp_server(
             'account_count': gate.account_count,
             'registries': registries,
         }
+
+    @mcp.tool()
+    @mcp_tool_errors()
+    async def get_referent_source_counts(
+        project_id: str | None = None, hours: int = DEFAULT_WINDOW_HOURS,
+    ) -> dict[str, Any]:
+        """Per-project counts of how each Graphiti write's referents were resolved, over the last ``hours``.
+
+        The four buckets are the sources in
+        ``utils/referent_resolution.py::ReferentSource``. The unit is distinct
+        WRITES, so a retried write counts once; that differs from
+        ``EpisodeIdentityReconciler.counts.referent_sources``, which counts
+        attempts in this process only. ``unrecorded`` counts journal rows that
+        name no known source. ``undeclared_fraction`` and ``none_fraction`` are
+        over ``recorded`` and are null when nothing was recorded. A sustained
+        ``none_fraction`` of 1.0 means the referent plumbing has regressed
+        (INV-4). ``hours`` is bounded 1..744; omit ``project_id`` for every
+        project.
+        """
+        if project_id is not None:
+            project_id, err = _canonicalize_project_id_arg(project_id)
+            if err:
+                return err
+        if write_journal is None:
+            return {
+                'error': 'referent telemetry has no write journal to read on this server',
+                'error_type': 'WriteJournalUnavailable',
+            }
+        window = await read_referent_source_window(
+            write_journal.db_path, until=datetime.now(UTC), hours=hours, project_id=project_id,
+        )
+        return window.to_wire()
 
     @mcp.tool()
     @mcp_tool_errors()
@@ -10898,6 +11028,74 @@ def create_mcp_server(
         )
         return response
 
+    @mcp.tool()
+    @mcp_tool_errors()
+    async def find_tasks_by_landed_files(
+        paths: list[str],
+        project_root: str,
+        since: str | None = None,
+        exclude_task_ids: list[str | int] | None = None,
+        limit: int = DEFAULT_LANDED_FILES_LIMIT,
+        caller_agent_id: str | None = None,
+        caller_task_id: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """The tasks whose merges landed on *paths*, ranked (plans/fused-recall-relations-and-routes-prd.md C5).
+
+        A task landed on a path when it was closed done with a ``merged``
+        completion record and the merge's diff against its first parent touched
+        the path; a rename counts as the old path removed and the new path
+        added. ``found_on_main`` closes are never indexed. Each matched path
+        weighs 1 / (the number of tasks that landed on it since ``since``), and
+        a task scores the sum over its matched paths, so a file many tasks
+        touched says little. The ranking is computed here; do not re-rank.
+
+        Args:
+            paths: Repo-relative file paths (required); duplicates collapse; at most
+                200 distinct non-empty paths.
+            project_root: Absolute path to project root.
+            since: Optional ISO-8601 instant with a UTC offset; only landings at or
+                after it count, in the scores too. Omit for no lower bound.
+            exclude_task_ids: Task ids to leave out of ``tasks`` (they still count
+                in each path's weight).
+            limit: Tasks to return, >= 1; values above 100 are clamped to 100
+                (default 20).
+            caller_agent_id: Who is ASKING — attribution only, never used to filter
+            caller_task_id: Which task is asking — attribution only, never used to filter
+
+        Returns:
+            {'indexed_through', 'unindexed_merged_tasks', 'tasks', 'omitted'}.
+            ``tasks`` entries carry task_id, title, status, commit (full SHA),
+            landed_at, matched_paths and score, best first; ``omitted`` counts the
+            ranked tasks past ``limit``. ``indexed_through`` null means nothing was
+            ever recorded, and ``unindexed_merged_tasks`` counts merged done tasks
+            whose completion's merge has no recorded landing (a merge that changed
+            no file is a recorded landing with no path rows); both differ from
+            "nothing landed on these files", so show them. Invalid input answers a ValidationError before any read.
+        """
+        agent_id, session_id = _resolve_identity(None, None, ctx)
+        try:
+            query = parse_landed_files_query(
+                paths=paths, since=since, exclude_task_ids=exclude_task_ids, limit=limit,
+            )
+        except ValueError as e:
+            return {'error': str(e), 'error_type': 'ValidationError'}
+        normalized = await asyncio.to_thread(_normalize_project_root, project_root)
+        if isinstance(normalized, dict):
+            return normalized
+        reply = await task_interceptor.find_tasks_by_landed_files(normalized, query)
+        await _log_read(
+            operation='find_tasks_by_landed_files',
+            project_id=resolve_project_id(normalized),
+            agent_id=agent_id,
+            session_id=session_id,
+            params=caller_params(caller_agent_id=caller_agent_id, caller_task_id=caller_task_id),
+            result_summary={
+                'paths': len(query.paths), 'returned': len(reply['tasks']), 'omitted': reply['omitted'],
+            },
+        )
+        return dict(reply)
+
     async def _defect_write_reply(
         project_root: str,
         task_id: str,
@@ -11094,8 +11292,8 @@ def create_mcp_server(
                 MCP context); a re-stamp records it as ``stamped_by``.
             manifest_root: Absolute path of a git worktree of
                 *project_root*'s repository that holds the batch's PRD family
-                (a PRD not yet on main). Its capability-manifest sidecar is
-                the one stamped. Omitted, the sidecar is searched for in
+                (a PRD not yet on main). Its capability-manifest sidecars
+                are the ones stamped. Omitted, sidecars are searched for in
                 *project_root*.
 
         RELEASE RULE (``pending``/``cancelled``): only a ``planning`` hold, or a
@@ -11156,10 +11354,11 @@ def create_mcp_server(
         Like ``manifest_stamping``, the key is attached ONLY when non-empty,
         so a clean batch's response is byte-identical to the pre-gate one.
 
-        A ``pending`` commit also stamps any capability-manifest sidecar the
-        batch names and attaches the ``manifest_stamping`` report, plus
-        ``manifest_stamping_action_required`` when it needs repair; it never
-        blocks the flip. The contract is the
+        A ``pending`` commit also stamps EVERY capability-manifest sidecar
+        the batch's PRD-bound tasks derive and attaches the
+        ``manifest_stamping`` report (one per-sidecar report under
+        ``sidecars``), plus ``manifest_stamping_action_required`` when the
+        batch needs repair; it never blocks the flip. The contract is the
         ``fused_memory.server.manifest_stamping`` module docstring. A
         ``manifest_root`` that is not an existing worktree of *project_root*'s
         repository, or that is the main checkout itself, is refused with
@@ -11274,12 +11473,13 @@ def create_mcp_server(
             await task_interceptor.index_committed_tasks(list(tasks_data), project_root)
             # Best-effort/never-raising (PRD γ, task 2578) — stamps real
             # task_ids + copies MECHANICAL delivered_checks for any batch
-            # task carrying prd_path/prd_task_label metadata. Reuses the
-            # already-fetched tasks_data (no extra reads). Attaches the report
-            # key whenever a batch task carries prd_path (naming any derived
-            # sidecar absent from the root searched under sidecar_not_found),
-            # so a batch with no capability-manifest involvement gets a
-            # byte-identical legacy response.
+            # task carrying prd_path/prd_task_label metadata, in every
+            # sidecar the batch derives (one per-sidecar report each, task
+            # 7111). Reuses the already-fetched tasks_data (no extra reads).
+            # Attaches the report key whenever a batch task carries prd_path
+            # (naming any derived sidecar absent from the root searched under
+            # sidecar_not_found), so a batch with no capability-manifest
+            # involvement gets a byte-identical legacy response.
             manifest_report = await stamp_capability_manifests(
                 project_root=project_root,
                 ids=ids,

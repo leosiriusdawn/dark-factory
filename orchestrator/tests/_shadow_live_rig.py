@@ -65,7 +65,6 @@ from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import (
-    FusedMemoryConfig,
     GitConfig,
     OrchestratorConfig,
     PsiAdmissionConfig,
@@ -77,6 +76,7 @@ from orchestrator.evals.judge import PlanQualityVerdict
 from orchestrator.evals.measurement import Scored
 from orchestrator.evals.runner import build_eval_orch_config, eval_mcp_lifecycle
 from orchestrator.evals.shadow_architect_runner import ArchitectShadowRunner
+from orchestrator.evals.shadow_cell import CELL_TIP_REF_NAMESPACE
 from orchestrator.evals.shadow_runner import (
     ConsequenceShadowRunner,
     EndToEndShadowRunner,
@@ -84,9 +84,10 @@ from orchestrator.evals.shadow_runner import (
 )
 from orchestrator.evals.snapshots import cleanup_eval_worktree, eval_worktree_root
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.git_ops import GitOps, _run
-from orchestrator.harness import TaskReport, task_report_from_run
+from orchestrator.git_ops import GitOps
+from orchestrator.harness import task_report_from_run
 from orchestrator.implementer_brief_variant import ImplementerBriefVariant
+from orchestrator.run_reports import TaskReport
 from orchestrator.run_store import RunStore, ShadowCell, ShadowCellQuery
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.shadow_eval import ShadowCoordinator
@@ -103,6 +104,8 @@ TRUE_GATES: Mapping[str, str] = {'test': 'true', 'lint': 'true', 'typecheck': 't
 COMPLETED_AT = '2026-12-08T12:00:00+00:00'
 ONE_STEP_ACTION = IMPLEMENTER_ACTIONS[ImplementerBriefVariant.ONE_STEP]
 HELD_STATES = frozenset(state for state in ShadowCellState if state.held_by_run)
+# Charged in loop-responsive time by wait_responsive, not wall-clock time.
+HOLD_WAIT_SECS = 60.0
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -123,6 +126,17 @@ def is_detached(worktree: Path) -> bool:
 
 def refs_of(repo: Path) -> str:
     return _git(repo, 'for-each-ref')
+
+
+def refs_naming(repo: Path, cell: ShadowCell) -> list[str]:
+    """*repo*'s ``for-each-ref`` lines that name *cell*."""
+    return [line for line in refs_of(repo).splitlines() if cell.cell_id in line]
+
+
+def tip_ref_line(cell: ShadowCell) -> str:
+    """The ``for-each-ref`` line of the ref keeping a workflow *cell*'s final tip, its only ref."""
+    assert cell.tip_sha is not None, f'cell {cell.cell_id} kept no tip'
+    return f'{cell.tip_sha} commit\t{CELL_TIP_REF_NAMESPACE}{cell.cell_id}'
 
 
 def rig_plan(steps: int = 2) -> dict:
@@ -374,10 +388,10 @@ async def _obey(cwd: Path, *, one_step: bool) -> AgentResult:
     pending = artifacts.get_pending_steps()
     for item in pending[:1] if one_step else pending:
         (cwd / f'{item["id"]}.txt').write_text(f'{item["id"]}\n')
-        await _run(['git', 'add', '-A'], cwd=cwd)
-        await _run(['git', 'commit', '-m', f'Complete {item["id"]}'], cwd=cwd)
-        _, sha, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=cwd)
-        artifacts.update_step_status(item['id'], 'done', commit=sha.strip())
+        await asyncio.to_thread(_git, cwd, 'add', '-A')
+        await asyncio.to_thread(_git, cwd, 'commit', '-m', f'Complete {item["id"]}')
+        sha = await asyncio.to_thread(_git, cwd, 'rev-parse', 'HEAD')
+        artifacts.update_step_status(item['id'], 'done', commit=sha)
     return AgentResult(success=True, output='Completed', cost_usd=1.0)
 
 
@@ -476,14 +490,14 @@ class LiveAgents(AgentStub):
         if self._gate is not None:
             self._gate.set()
 
-    async def until_held(self, count: int, *, timeout: float = 60.0) -> list[Path]:
+    async def until_held(self, count: int) -> list[Path]:
         """Wait until *count* shadow implementers wait at the hold; the cwds they were handed.
 
         Charged in event-loop-responsive time: before the hold each cell cuts
         a worktree and sets up its eval, which a loaded host stretches.
         """
         return await wait_responsive(
-            self._held_at_least(count), timeout=timeout, label=f'{count} shadow implementer(s) held',
+            self._held_at_least(count), timeout=HOLD_WAIT_SECS, label=f'{count} shadow implementer(s) held',
         )
 
     async def _held_at_least(self, count: int) -> list[Path]:
@@ -535,7 +549,7 @@ class Production:
     """One repo and the production task run in it, with or without a shadow coordinator."""
 
     def __init__(self, root: Path, base: OrchestratorConfig, agents: LiveAgents) -> None:
-        self.repo = root / 'repo'
+        self.repo = root / PROJECT_ID
         self.config = base.model_copy(update={'project_root': self.repo})
         self.git_ops = GitOps(self.config.git, self.repo)
         self.worktree = self.git_ops.worktree_base / TASK_ID
@@ -661,7 +675,6 @@ class LiveShadow:
             'max_concurrent_tasks': 1,
             'git': GitConfig(main_branch='main', branch_prefix='task/', remote='origin',
                              worktree_dir='.worktrees'),
-            'fused_memory': FusedMemoryConfig(project_id=PROJECT_ID),
             'test_command': TRUE_GATES['test'],
             'lint_command': TRUE_GATES['lint'],
             'type_check_command': TRUE_GATES['typecheck'],
@@ -670,12 +683,14 @@ class LiveShadow:
         }
         if sandbox is not None:
             fields['sandbox'] = sandbox
-        return OrchestratorConfig(project_root=self._tmp, **fields)
+        project_root = self._tmp / PROJECT_ID
+        project_root.mkdir(exist_ok=True)
+        return OrchestratorConfig(project_root=project_root, **fields)
 
     def production(self, name: str, base: OrchestratorConfig) -> Production:
         root = self._tmp / name
-        seed_repo(root / 'repo')
         production = Production(root, base, self.agents)
+        seed_repo(production.repo)
         production.cut_worktree()
         return production
 

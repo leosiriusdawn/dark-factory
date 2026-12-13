@@ -654,6 +654,9 @@ async def _make_merged_item(
     to drive multiple separate merged items against the SAME task_id (e.g.
     to accumulate a per-task counter across repeated dispatch attempts).
 
+    The request's scope is *filename*, the one file the branch commits, so
+    the dispatcher never derives it with git inside the abort-poll window.
+
     Duplicated from test_merge_queue_concurrent_verify.py's
     TestRunInflightVerifyAbortPoll._make_merged_item (per-file duplication
     convention — see this file's module docstring).
@@ -667,7 +670,7 @@ async def _make_merged_item(
         branch=QueuedBranch.parse(branch, config.git.branch_prefix),
         worktree=wt,
         pre_rebased=False,
-        task_files=None,
+        task_files=[filename],
         module_configs=[],
         config=config,
         result=loop.create_future(),
@@ -2322,6 +2325,9 @@ async def _strike_dead_verifies(
         assert result.status == InflightStatus.REQUEUED, result
         assert q.get_nowait() is req
     dispatcher.VERIFY_ABANDON_POLL_SECS, clock.tick = poll, tick
+    assert verifier.entered_count == strikes, (
+        'every strike must hang in its own verify, or its script is left for the next one'
+    )
     verifier.verified.clear()
     verifier.verify_calls.clear()
     verifier.entered_count = 0

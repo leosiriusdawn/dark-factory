@@ -653,6 +653,7 @@ class FleetMcp:
             'get_queue_stats': server.queue_stats,
             'get_wal_status': server.wal_status,
             'get_curator_state': server.curator_state,
+            'get_referent_source_counts': server.referent_source_counts,
         }
         self._live_queue_depth = fleet.live_queue_depth
         self._refused: list[str] = []
@@ -756,7 +757,7 @@ class FleetMcp:
 
 
 class _ServerStatus:
-    """What the fleet's one fused-memory server reports of itself: stores, write queue, WAL, curator gate.
+    """What the fleet's one fused-memory server reports of itself: stores, write queue, WAL, curator gate, referent sources.
 
     A read addressed anywhere but the fleet's fused-memory URLs raises.
     """
@@ -806,6 +807,27 @@ class _ServerStatus:
     def curator_state(self, url: str, _args: Mapping[str, Any]) -> dict[str, Any]:
         self._check(url)
         return {'paused': False, 'paused_reason': None, 'soonest_open_at': None, 'account_count': self._account_count}
+
+    def referent_source_counts(self, url: str, args: Mapping[str, Any]) -> dict[str, Any]:
+        """One project per root, each counting writes in every bucket, as the live week did on 2026-12-13."""
+        self._check(url)
+        until = self._now
+        writes = {'declared': 1786, 'metadata': 0, 'derived': 4, 'none': 4}
+        recorded = sum(writes.values())
+        return {
+            'since': (until - timedelta(hours=args['hours'])).isoformat(),
+            'until': until.isoformat(),
+            'unit': 'writes',
+            'sources': list(writes),
+            'projects': [
+                {
+                    'project_id': pid, 'writes': dict(writes), 'unrecorded': 0, 'recorded': recorded,
+                    'undeclared_fraction': (recorded - writes['declared']) / recorded,
+                    'none_fraction': writes['none'] / recorded,
+                }
+                for pid in sorted(self._project_ids)
+            ],
+        }
 
 
 def _event(at: datetime, task_id: str, event_type: str, data: Mapping[str, Any]) -> dict[str, Any]:

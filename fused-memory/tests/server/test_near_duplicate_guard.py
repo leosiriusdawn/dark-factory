@@ -51,7 +51,7 @@ from fused_memory.server.near_duplicate_guard import (
     resolve_topic_guard_clusters,
 )
 from fused_memory.server.topic_cluster_store import TopicClusterStore
-from fused_memory.services.memory_service import RRF_K
+from fused_memory.services.memory_reads import RRF_K
 from fused_memory.utils.clip_disclosure import TRUNCATION_FACTS_KEY
 
 # The real post-RRF relevance_score for a rank-1 hit on the guard's

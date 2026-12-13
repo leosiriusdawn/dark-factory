@@ -132,6 +132,11 @@ class EventType(StrEnum):
     # unheld: [keys] (empty when underivable), blockers: [{module, owner, kind}],
     # error: repr of what failed, or None}
     recovered_merge_hold_incomplete = 'recovered_merge_hold_incomplete'
+    # A recovered merge request's fixable failure sent its task back to its own
+    # workflow at the merge phase; written only by
+    # orchestrator/src/orchestrator/merge_rejoin.py::emit_task_rejoined_merge.
+    # data: {request_id, outcome_kind, step, cause (None unless step is fell_through)}
+    task_rejoined_merge = 'task_rejoined_merge'
     # Durable persist of the plan-tightened lock set on the success branch of
     # handle_blast_radius_expansion. Payload: {files, released, acquired,
     # persisted: bool}. Complements lock_released (reason='plan_refinement')
@@ -388,7 +393,9 @@ class EventType(StrEnum):
     # data.queue_depth = remaining depth AFTER removal (excludes the dequeued item)
     # PLUS the pick record of task 9908 (absent if recording failed): the
     # picked request's id, lane, tier and pin and what still waited, from
-    # orchestrator/src/orchestrator/merge_pool_facts.py::PickRecords.
+    # orchestrator/src/orchestrator/merge_pool_facts.py::PickRecords; the pick
+    # and each waiting entry also carry rank, age_secs and, when promotion moved
+    # it, base_rank (task 9935).
     merge_dequeued = 'merge_dequeued'
     merge_coalesced = 'merge_coalesced'
     # Periodic queue-depth heartbeat: emitted while items wait in the pipeline.
@@ -499,6 +506,10 @@ class EventType(StrEnum):
     # Task 11051 (§6.6): one row per start, the batch state's rebuild report {ok, reason,
     # checkpoint_age_secs, rows_applied, rows_skipped} from merge_lane/batch_state.py.
     merge_batch_state_rebuild = 'merge_batch_state_rebuild'
+    # Task 11052 (plans/merge-pool-batches-prd.md §6.4): one row per culprit scan applied or
+    # abandoned, data built by merge_lane/scan_lane.py::merge_scan_data ({observation_id,
+    # request_ids, outcome, reason, trees, verdict, waited_secs, probe}).
+    merge_scan = 'merge_scan'
     # Contract-currency (INV-2, plans/merge-verdict-integrity-prd.md §1, §3.1)
     # telemetry: a RemoteRunner's verdict is adoptable only if the remote ran
     # the dispatcher's own gate code.  Since task 6565 every remote verify runs
@@ -975,6 +986,9 @@ class EventType(StrEnum):
     # redo task dispatched on the full-architect path so the optimistic
     # path's outcome can be ground-truthed against a baseline.
     auto_eval_dispatched = 'auto_eval_dispatched'
+    # One decision event per optimistic-path block the auto-eval hook declined
+    # or failed to dispatch, its reason from auto_eval_trigger.AutoEvalSkipReason.
+    auto_eval_skipped = 'auto_eval_skipped'
 
     # Retry cap — per-task REQUEUED counter exceeded; emitted once per
     # cap-exhaustion event by Scheduler.trigger_retry_cap_exhausted.

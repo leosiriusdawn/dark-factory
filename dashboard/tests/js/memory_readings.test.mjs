@@ -47,6 +47,10 @@ const {
   planRoute,
   planRouteText,
   planRouteHealth,
+  referentSourceCounts,
+  referentSourceNames,
+  referentWritesText,
+  referentSourceRows,
 } = readings;
 const { isDatum, datumView, EM_DASH } = datum;
 
@@ -418,4 +422,131 @@ test('before the /memory-graphs receipt both ops readings are not yet fetched', 
     assert.equal(reading.state, 'unknown');
     assert.equal(reading.reason, 'not yet fetched');
   }
+});
+
+// ── Referent declarations ───────────────────────────────────────────────────
+// Served by /referent-sources as one Datum (server half
+// dashboard/src/dashboard/data/memory.py::referent_source_datum); every count
+// and fraction is derived server-side by fused-memory's referent_telemetry.
+
+const REFERENT_SOURCES_ENDPOINT = '/api/v2/dashboard/referent-sources';
+
+function referentProject(projectId, writes, overrides) {
+  return {
+    project_id: projectId,
+    writes: { declared: 0, metadata: 0, derived: 0, none: 0, ...writes },
+    unrecorded: 0, recorded: 0, undeclared_fraction: null, none_fraction: null,
+    ...overrides,
+  };
+}
+
+const REFERENT_WINDOW = Object.freeze({
+  since: '2026-09-26T12:00:00+00:00',
+  until: '2026-10-03T12:00:00+00:00',
+  unit: 'writes',
+  sources: ['declared', 'metadata', 'derived', 'none'],
+  projects: [
+    referentProject('reify', { none: 4 }, { recorded: 4, undeclared_fraction: 1, none_fraction: 1 }),
+    referentProject('dark_factory', { declared: 3, derived: 1 }, {
+      unrecorded: 2, recorded: 4, undeclared_fraction: 0.25, none_fraction: 0,
+    }),
+    referentProject('quiet', {}),
+  ],
+});
+
+function referentReading(state, value) {
+  if (state === 'unknown') {
+    return {
+      value: null, as_of: null, state,
+      reason: 'referent telemetry has no write journal to read on this server',
+      freshness_bound_seconds: 60,
+    };
+  }
+  return { value, as_of: MEASURED_AT, state, reason: null, freshness_bound_seconds: 60 };
+}
+
+function referentData(served, receipts = { [REFERENT_SOURCES_ENDPOINT]: RECEIPT }) {
+  return { REFERENT_SOURCE_COUNTS: served, __receipt: receipts };
+}
+
+test('referentSourceCounts: a fresh window is the served Datum, stamped with its receipt', () => {
+  const served = referentReading('fresh', REFERENT_WINDOW);
+  const counts = referentSourceCounts(referentData(served));
+  assert.ok(isDatum(counts));
+  assert.equal(counts.state, 'fresh');
+  assert.deepEqual(counts.value, REFERENT_WINDOW);
+  assert.equal(counts._served_at, SERVED_AT);
+});
+
+test('referentSourceCounts: a served unknown keeps the SERVER\'s reason verbatim', () => {
+  const counts = referentSourceCounts(referentData(referentReading('unknown')));
+  assert.equal(counts.state, 'unknown');
+  assert.match(counts.reason, /no write journal/);
+});
+
+test('referentSourceCounts: a delivered payload with no Datum is a hole naming the /referent-sources payload', () => {
+  const counts = referentSourceCounts({ __receipt: { [REFERENT_SOURCES_ENDPOINT]: RECEIPT } });
+  assert.equal(counts.state, 'unknown');
+  assert.match(counts.reason, /\/referent-sources payload/);
+});
+
+test('referentSourceCounts: before the first receipt the window is not yet fetched', () => {
+  const counts = referentSourceCounts(referentData(referentReading('fresh', REFERENT_WINDOW), {}));
+  assert.equal(counts.reason, 'not yet fetched');
+});
+
+test('referentSourceRows: a hole has no rows, never a table of zeros', () => {
+  assert.deepEqual(referentSourceRows(referentSourceCounts(referentData(referentReading('unknown'))), []), []);
+});
+
+test('referentSourceRows: one row per project, sorted, carrying the served counts and fractions as percents', () => {
+  const rows = referentSourceRows(referentSourceCounts(referentData(referentReading('fresh', REFERENT_WINDOW))), []);
+  assert.deepEqual(rows.map(r => r.project_id), ['dark_factory', 'quiet', 'reify']);
+  assert.deepEqual(rows[0], {
+    project_id: 'dark_factory',
+    buckets: [['declared', 3], ['metadata', 0], ['derived', 1], ['none', 0]],
+    unrecorded: 2, recorded: 4, undeclared_text: '25%', none_text: '0%',
+  });
+  assert.equal(rows[2].undeclared_text, '100%');
+  assert.equal(rows[2].none_text, '100%');
+});
+
+test('referentSourceRows: a project with nothing recorded shows a dash, not a derived 0%', () => {
+  const rows = referentSourceRows(referentSourceCounts(referentData(referentReading('fresh', REFERENT_WINDOW))), []);
+  const quiet = rows.find(r => r.project_id === 'quiet');
+  assert.equal(quiet.undeclared_text, EM_DASH);
+  assert.equal(quiet.none_text, EM_DASH);
+});
+
+test('referentSourceRows: a non-empty project filter keeps only the named projects', () => {
+  const counts = referentSourceCounts(referentData(referentReading('fresh', REFERENT_WINDOW)));
+  assert.deepEqual(referentSourceRows(counts, ['reify']).map(r => r.project_id), ['reify']);
+});
+
+test('referentSourceRows: the buckets follow the SERVED sources, so a new source gets a cell', () => {
+  const window5 = {
+    ...REFERENT_WINDOW,
+    sources: [...REFERENT_WINDOW.sources, 'inferred'],
+    projects: [referentProject('reify', { none: 4, inferred: 2 }, { recorded: 6 })],
+  };
+  const [row] = referentSourceRows(referentSourceCounts(referentData(referentReading('fresh', window5))), []);
+  assert.deepEqual(row.buckets.map(([source]) => source), window5.sources);
+  assert.deepEqual(row.buckets.at(-1), ['inferred', 2]);
+});
+
+test('referentSourceNames: the served vocabulary in its order; a hole has none', () => {
+  assert.deepEqual(
+    referentSourceNames(referentSourceCounts(referentData(referentReading('fresh', REFERENT_WINDOW)))),
+    ['declared', 'metadata', 'derived', 'none'],
+  );
+  assert.deepEqual(referentSourceNames(referentSourceCounts(referentData(referentReading('unknown')))), []);
+});
+
+test('referentWritesText: with no filter the panel reading is every project\'s recorded writes', () => {
+  assert.equal(referentWritesText(REFERENT_WINDOW), '8 writes');
+  assert.equal(referentWritesText(REFERENT_WINDOW, []), '8 writes');
+});
+
+test('referentWritesText: a project filter sums only the projects the table shows', () => {
+  assert.equal(referentWritesText(REFERENT_WINDOW, ['reify']), '4 writes');
 });

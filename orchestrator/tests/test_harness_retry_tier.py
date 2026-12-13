@@ -26,7 +26,8 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from orchestrator.config import OrchestratorConfig
-from orchestrator.harness import Harness, TaskReport, _bumped_routing_dump
+from orchestrator.harness import Harness, _bumped_routing_dump
+from orchestrator.run_reports import TaskReport
 from orchestrator.workflow import WorkflowOutcome
 
 

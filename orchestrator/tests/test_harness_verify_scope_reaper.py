@@ -32,6 +32,7 @@ from _fake_systemctl import fake_systemctl as fake_systemctl
 from _fake_systemctl import recorded_calls
 from _fake_systemd_run import fake_systemd_run as fake_systemd_run
 from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
+from _orch_helpers import HermeticMcpSession
 from _verify_scope_sweep_rig import (
     INCARNATION_START,
     PREDECESSOR_STAMP_USEC,
@@ -236,6 +237,10 @@ def _neutralise_heavy_startup(harness: Harness) -> None:
     assert harness._lifecycle is not None
     harness._lifecycle.start_all = AsyncMock()
     harness._lifecycle.stop_all = AsyncMock()
+    # Startup step 1c0a reads rejoin stamps through the Scheduler; a caller's
+    # own task store (test_scheduled_deploy_hold_e2e's) is kept.
+    if harness.scheduler._mcp_session is None:
+        harness.scheduler._mcp_session = HermeticMcpSession()
 
     harness._dismiss_stale_escalations = AsyncMock()
     harness._rehydrate_merge_halt = AsyncMock()

@@ -130,15 +130,23 @@ flight is built on the live in-flight tip, not on main.
    - `remerge_base.py::dispatch_anchor` is the policy, and `verify_dispatch.py::VerifyDispatcher` applies it
      after INV-3 and before Mechanism 2.
    - The bound: at most two re-merges per dispatch attempt, made only after a free host was seen. The second
-     is only for a re-merge's replacement whose tree no longer holds the live tip, or whose base died, by the
-     time the re-merge returns. The case behind it: a head's planned chain (task 7824) publishes during the
-     re-merge, so the head's own commit the claim read is no longer `entry_successor_base`. The replacement
-     is re-checked once, against INV-3 and the stacking rule only, never Mechanism 2 (task 12567,
+     is only for a re-merge's replacement whose base died, or whose anchor moved, during the first. The
+     replacement is re-checked once, against INV-3 and the stacking rule only, never Mechanism 2 (task 12567,
      `verify_dispatch.py::VerifyDispatcher._remerge_stale`). A merger holding the original build's commit
      (D2) is re-pointed once, at the final replacement, so it never stacks on a replacement the re-check
      discards; when a re-merge raises, it is told the original commit is dead.
-   - Residual: an item dispatched wholly inside a head's pending-build window, with no re-merge, still
-     launches on the head's provisional own commit (task 12568).
+   - *Pending* (task 12569). While the live tip's owner is still building its planned chain (task 7824),
+     its successor base is provisional: `remerge_base.py::undecided_build` is set, and
+     `remerge_base.py::dispatch_anchor` answers `tip_pending`. Refusals and the permit rule are applied
+     first, so an item that cannot stack never waits.
+     - `verify_dispatch.py::VerifyDispatcher.dispatch` then parks the item as `AnchorPending`, before INV-3,
+       the restack, Mechanism 2 and any lease: no lease, no re-merge, no discard row, permit kept. An item
+       already built on the owner's provisional own commit waits too; that was task 12568's residual.
+     - The item is re-dispatched when the build decides, built or degraded, or when the owner's verify ends
+       first (`InflightEntry.successor_base_decided`). `worker.py::SpeculativeMergeWorker._await_head_verify_or_refill`
+       wakes on that decision; its poll slice stays as the backstop.
+     - Recovery claims (`remerge_base.py::claim_remerge_base`) do not wait; their replacements wait at their
+       own dispatch.
    - With no free permit the item verifies as built, and its `merge_verify` row carries
      `anchor_reason: no_permit`. The verifier never blocks on a permit. Every `merge_verify` row names the
      base decision it ran under (`merge_verify_facts.py::MergeVerifyDispatchFacts.anchor_reason`).
@@ -213,6 +221,17 @@ and restored at start from `merge_batch_state` rows. Members of a red batch that
 red set, members that were cleared become new; when one of a red set is blocked on its own red verify the
 others are new requests again. A raised batch verify sends its owner alone and a gate-rebased head (D3) goes
 alone, both until they leave the lane. Task 11047's file-backed set is removed.
+
+Amended 2026-12-11, task 11052 (plans/merge-pool-batches-prd.md task sigma2, L1/L3/L5): a red batch whose
+failing checks are readable and whose root is known is scanned for its culprit
+(`orchestrator/src/orchestrator/merge_lane/scan_lane.py::ScanQueue`); its members wait in scan, hidden from every
+pick, until the scan ends. A member whose own tree fails a check twice where the root and base pass it is blocked
+with that run's report, with no verify of its own (`orchestrator/src/orchestrator/merge_lane/conviction.py`). The
+members the scan clears ride later batches as cleared. When the root or the base fails a check, every member is
+released as new: it rides a later batch, and goes alone only when a second scan releases it
+(plans/merge-pool-batches-prd.md section 7 rows 11-13). What the scan cannot settle (no root, a blocker, a full
+scan queue, a control that reports an error, a scan that dies, a scan still waiting when `scan: off` is applied)
+takes the task 11051 fallback above: its members verify alone. dark_factory runs `merge_evidence.scan: auto`.
 
 **D7. Depth from a rolling pass-rate estimate, no fixed cap.** p̂ = per-item pass estimate from the last 30
 tip verdicts of the rounds the policy sized, p̂ = pass_rate^(1/mean k). A round the policy did not size (a
@@ -410,8 +429,9 @@ patterns match runs that entry's node ids, scoped exactly as a screen check is.
 | 2 | direct commit lands under head A; B stacked on A | A passed | gate row written; A″ dispatched as an item on the fastest free host; B re-anchored on A″ (`base_relation=rebased_head`), not voided; when A″ lands, B lands with no gate row |
 | 3 | the frozen tip is a vacated entry (3082 shape) | tip entry `vacated=True` | `choose_remerge_base` returns main with reason `tip_vacated`; `verify_base_frozen_tip_violations` of the new class = 0 |
 | 3a | walk-back: the newest entry is dead, vacated or verify-dead and an older one is live | D1 as amended by task 11002 | `choose_remerge_base` returns the older entry with `live_tip`; the detector raises no divergence (`test_merge_lane_remerge_base.py::TestChooseRemergeBaseWalksBack`; `test_merge_lane_stacked_dispatch.py::TestAFreshRequestWalksBackPastARedNeighbour`) |
-| 3b | dispatch-time rule: an item built on main is dispatched while a live entry verifies | a free host and a free permit | re-merged onto the live tip before its verify; at most two re-merges per dispatch attempt, the second only for a replacement whose tree lost the live tip, or whose base died, during the first (task 12567); `speculative_discard{reason: not_on_live_tip}` (`test_merge_lane_verify_dispatch.py::TestDispatchTimeStacking`, `::TestAReplacementIsRecheckedBeforeItLaunches`) |
+| 3b | dispatch-time rule: an item built on main is dispatched while a live entry verifies | a free host and a free permit | re-merged onto the live tip before its verify; at most two re-merges per dispatch attempt, the second only for a replacement whose base died, or whose anchor moved, during the first (task 12567); `speculative_discard{reason: not_on_live_tip}` (`test_merge_lane_verify_dispatch.py::TestDispatchTimeStacking`) |
 | 3c | no-permit case | as 3b with the ledger exhausted | verifies as built, never awaiting a permit; `merge_verify{anchor_reason: no_permit}` (`test_merge_lane_verify_dispatch.py::TestDispatchTimeStacking`, `::TestAnchorReasonOnTheVerify`) |
+| 3d | pending anchor: an item is dispatched while the live tip's owner is still building its planned chain | a free host and a free permit, chain_cap > 0 | parked as `AnchorPending` with no lease, no re-merge and its permit; re-dispatched when the build decides, then re-merged once onto the chain tip; after a degraded build, an item already built on the owner's own commit launches as built; `merge_verify{anchor_reason: live_tip}` (task 12569; `test_merge_lane_remerge_base.py::TestAnUndecidedChainBuildIsAPendingAnchor`, `test_merge_lane_verify_dispatch.py::TestADispatchBesideAnUndecidedChainIsParked`, `test_merge_lane_stacked_dispatch.py::TestADispatchBesideAnUnbuiltChainAnchorsOnItsTip`) |
 | 4 | permit conservation across a cascade re-anchor | ledger depth K | `speculation_accounting_violations` empty after 100 randomized cascades (property test) |
 | 5 | laptop finishes B while local head A still verifies | K = 3 | laptop lease released at B's verdict; C dispatched to the laptop stacked on B; B lands after A with no gate |
 | 6 | gate re-verify needs a host while both are busy | | A″ waits for a host (no deadlock: it is at the front of redispatch) and takes the first free one |

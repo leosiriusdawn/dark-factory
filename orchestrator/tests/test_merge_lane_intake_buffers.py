@@ -20,7 +20,9 @@ from typing import Any
 
 import pytest
 from _git_fixtures import README_SEED, seed_repo
+from _merge_intake_fixtures import RecordingLifecycle
 from _merge_lane_fakes import lane_scene_config, make_lane, running_lane
+from _merge_pool_fixtures import PriorityTable, drain_picks
 from test_merge_lane_coalesce_admission import _TrainHooks
 
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -29,14 +31,12 @@ from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.halt import HaltState
 from orchestrator.merge_lane.intake import MERGE_LANES
 from orchestrator.merge_lane.intake_buffers import (
-    MERGE_WORKER_SHUTDOWN_REASON,
-    IntakeLifecycle,
     MergeIntake,
     RelaneRefused,
-    resolved_with_shutdown,
-    survives_restart,
 )
 from orchestrator.merge_lane.lane_assignment import LaneAssignment
+from orchestrator.merge_lane.pool_order import PoolEntry, PoolRanker, order_pool
+from orchestrator.merge_lane.queue_store import MergeQueueStore
 from orchestrator.merge_lane.types import (
     DecidedItem,
     ItemLifecycleState,
@@ -45,8 +45,10 @@ from orchestrator.merge_lane.types import (
     MergeRequest,
     QueuedBranch,
 )
+from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.narrow_gate_class import MissReason
 from orchestrator.suffix_graph import EMPTY_SUFFIX_CONFLICT_GRAPH
+from orchestrator.task_priority import PINNED, TaskPriority
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
@@ -55,60 +57,6 @@ _GIT = GitConfig(
     push_after_advance=False,
 )
 State = ItemLifecycleState
-
-
-class RecordingLifecycle:
-    """The lifecycle port over a plain registry, recording every hop it was asked for."""
-
-    def __init__(self) -> None:
-        self.states: dict[str, ItemLifecycleState] = {}
-        self.live: dict[str, MergeRequest] = {}
-        self.hops: list[tuple[str, ItemLifecycleState, ItemLifecycleState]] = []
-
-    def current(self, request_id: str) -> ItemLifecycleState | None:
-        return self.states.get(request_id)
-
-    def register(self, request: MergeRequest, initial: ItemLifecycleState) -> str:
-        assert request.request_id not in self.states, request.request_id
-        self.states[request.request_id] = initial
-        self.live[request.request_id] = request
-        return request.request_id
-
-    def advance_if_at(
-        self, request_id: str, from_state: ItemLifecycleState, to_state: ItemLifecycleState,
-        *, live_obj: MergeRequest | None = None,
-    ) -> bool:
-        if self.states.get(request_id) != from_state:
-            return False
-        self.note_transition(request_id, from_state, to_state, live_obj=live_obj)
-        return True
-
-    def note_transition(
-        self, request_id: str, from_state: ItemLifecycleState, to_state: ItemLifecycleState,
-        *, live_obj: MergeRequest | None = None,
-    ) -> None:
-        self.hops.append((request_id, from_state, to_state))
-        self.states[request_id] = to_state
-        if live_obj is not None:
-            self.live[request_id] = live_obj
-
-    def live_request(self, request_id: str) -> MergeRequest | None:
-        return self.live.get(request_id)
-
-    def retire(self, request_id: str) -> None:
-        current = self.states.get(request_id)
-        if current is not None and current != ItemLifecycleState.TERMINAL:
-            self.note_transition(request_id, current, ItemLifecycleState.TERMINAL)
-        self.live.pop(request_id, None)
-
-    def port(self) -> IntakeLifecycle:
-        return IntakeLifecycle(
-            current=self.current,
-            register=self.register,
-            advance_if_at=self.advance_if_at,
-            note_transition=self.note_transition,
-            live_request=self.live_request,
-        )
 
 
 @dataclasses.dataclass
@@ -139,7 +87,10 @@ def scene(tmp_path: Path) -> Scene:
 
 def build_scene(
     tmp_path: Path, *, assert_merger_owns: Callable[[str], None], repo: Path | None = None,
+    merge_store: MergeQueueStore | None = None,
+    **pool: Any,
 ) -> Scene:
+    """*pool* passes merge_pool, task_priority, now and note_pick through to the intake."""
     queue: asyncio.Queue[Any] = asyncio.Queue()
     lifecycle = RecordingLifecycle()
     halt = HaltState(MERGE_LANES, on_resume=lambda: None)
@@ -154,7 +105,7 @@ def build_scene(
         lifecycle=lifecycle.port(),
         halt=halt,
         admission_halted=lambda: admission[0],
-        merge_store=None,
+        merge_store=merge_store,
         event_store=events,
         escalation_queue=None,
         git_ops=lambda: git_ops,
@@ -163,6 +114,7 @@ def build_scene(
         retire_item=lifecycle.retire,
         assert_merger_owns=assert_merger_owns,
         is_reserved=lambda request_id: request_id in reserved,
+        **pool,
     )
     return Scene(
         intake, queue, lifecycle, halt, events,
@@ -354,6 +306,26 @@ async def test_a_distinct_twin_of_a_live_request_is_coalesced_as_already_merged(
     assert coalesced_sources(scene) == ['duplicate_submission']
 
 
+async def test_a_coalesced_twin_leaves_the_live_originals_journal_record(
+    tmp_path: Path,
+) -> None:
+    store = MergeQueueStore(tmp_path / 'merge_queue.json')
+    scene = build_scene(tmp_path, assert_merger_owns=any_writer, merge_store=store)
+    original = request(scene, '101')
+    store.admit(original)
+    scene.lifecycle.register(original, State.VERIFYING)
+    twin = request(scene, '101', request_id=original.request_id)
+    store.admit(twin)
+
+    scene.intake.buffer_owned_request(twin)
+    await asyncio.sleep(0)
+
+    assert [record.request_id for record in store.load()] == [original.request_id]
+    original.result.set_result(MergeOutcome('done'))
+    await asyncio.sleep(0)
+    assert store.load() == []
+
+
 async def test_a_redrain_of_the_live_original_leaves_its_future_pending(
     scene: Scene,
 ) -> None:
@@ -462,43 +434,6 @@ async def test_the_suffix_state_starts_empty_and_remembers_main(scene: Scene) ->
     scene.intake.note_main_sha('a' * 40)
 
     assert scene.intake.last_known_main_sha == 'a' * 40
-
-
-# ---------------------------------------------------------------------------
-# (h) Which requests come back on the next start
-# ---------------------------------------------------------------------------
-
-
-SettleFuture = Callable[[asyncio.Future[MergeOutcome]], object]
-
-
-@pytest.mark.parametrize(('settle', 'shut_down', 'survives'), [
-    pytest.param(lambda fut: None, False, False, id='still-pending'),
-    pytest.param(lambda fut: fut.cancel(), False, True, id='cancelled'),
-    pytest.param(
-        lambda fut: fut.set_result(MergeOutcome('blocked', reason=MERGE_WORKER_SHUTDOWN_REASON)),
-        True, True, id='shutdown-outcome',
-    ),
-    pytest.param(
-        lambda fut: fut.set_result(MergeOutcome('blocked', reason='merge conflict')),
-        False, False, id='other-blocked-outcome',
-    ),
-    pytest.param(
-        lambda fut: fut.set_result(MergeOutcome('done')), False, False, id='done-outcome',
-    ),
-    pytest.param(
-        lambda fut: fut.set_exception(RuntimeError('merger error')), False, False,
-        id='exception-set',
-    ),
-])
-async def test_only_a_cancelled_or_shut_down_request_survives_a_restart(
-    settle: SettleFuture, shut_down: bool, survives: bool,
-) -> None:
-    result: asyncio.Future[MergeOutcome] = asyncio.get_running_loop().create_future()
-    settle(result)
-
-    assert resolved_with_shutdown(result) is shut_down
-    assert survives_restart(result) is survives
 
 
 # ---------------------------------------------------------------------------
@@ -636,3 +571,186 @@ async def test_a_halted_docs_lane_is_skipped_until_unhalted(scene: Scene) -> Non
 
     scene.halt.unhalt_lane('docs')
     assert scene.intake.pop_next_pickable() is docs
+
+
+# ---------------------------------------------------------------------------
+# (h) The pool order: what the pick takes next follows merge_pool.order (task 9935)
+# ---------------------------------------------------------------------------
+
+POOL_NOW = 1_800_000_000.0
+
+
+def pool_scene(tmp_path: Path, table: PriorityTable, settings: MergePoolConfig, **pool: Any) -> Scene:
+    return build_scene(
+        tmp_path, assert_merger_owns=any_writer,
+        merge_pool=settings, task_priority=table, now=lambda: POOL_NOW, **pool,
+    )
+
+
+def aged(scene: Scene, task_id: str, first: float, *, lane: MergeLaneName = 'normal', **identity: Any) -> MergeRequest:
+    return request(
+        scene, task_id, lane=lane, enqueued_at=POOL_NOW - 5.0, merge_first_enqueued_at=first, **identity,
+    )
+
+
+def buffer_all(scene: Scene, *requests: MergeRequest) -> None:
+    for req in requests:
+        scene.intake.buffer_owned_request(req)
+
+
+def pick(scene: Scene) -> MergeRequest:
+    picked = scene.intake.pop_next_pickable()
+    assert picked is not None
+    return picked
+
+
+LOW = TaskPriority(tier='low')
+HIGH_TIER = TaskPriority(tier='high')
+
+
+async def test_the_arrival_pool_order_is_every_buffer_lane_by_lane(scene: Scene) -> None:
+    normal = request(scene, '101')
+    docs = request(scene, '102', lane='docs', lane_assignment=DOCS_ONLY)
+    high = request(scene, '103', lane='high')
+    reserved = request(scene, '104')
+    buffer_all(scene, normal, docs, high, reserved)
+    scene.reserved.add(reserved.request_id)
+    scene.halt.halt_lane('high', 'test halt')
+
+    assert scene.intake.pool_order() == (
+        PoolEntry('high', high), PoolEntry('docs', docs),
+        PoolEntry('normal', normal), PoolEntry('normal', reserved),
+    )
+
+
+async def test_the_priority_pool_order_is_order_pools(tmp_path: Path) -> None:
+    table = PriorityTable({'101': LOW, '102': HIGH_TIER, '104': TaskPriority(tier='critical')})
+    scene = pool_scene(tmp_path, table, MergePoolConfig(order='priority'))
+    reqs = [
+        aged(scene, '101', 100.0), aged(scene, '102', 200.0),
+        aged(scene, '103', 300.0, lane='high'), aged(scene, '104', 400.0),
+    ]
+    buffer_all(scene, *reqs)
+    scene.reserved.add(reqs[1].request_id)
+    scene.halt.halt_lane('high', 'test halt')
+
+    expected = order_pool(
+        {lane: scene.intake.buffered(lane) for lane in MERGE_LANES}, MERGE_LANES,
+        order='priority', ranker=PoolRanker(lookup=table, promote_after_secs=None, now=POOL_NOW),
+    )
+
+    assert scene.intake.pool_order() == expected
+    assert [e.request.task_id for e in expected] == ['103', '104', '102', '101']
+
+
+async def test_a_high_tier_request_is_picked_ahead_of_older_low_ones(tmp_path: Path) -> None:
+    """Row 1 at the pick."""
+    table = PriorityTable({'101': LOW, '102': LOW, '103': LOW, '104': HIGH_TIER})
+    scene = pool_scene(tmp_path, table, MergePoolConfig(order='priority'))
+    reqs = [aged(scene, tid, first) for tid, first in (('101', 100.0), ('102', 200.0), ('103', 300.0), ('104', 400.0))]
+    buffer_all(scene, *reqs)
+
+    assert drain_picks(scene.intake) == ['104', '101', '102', '103']
+    assert [hop for hop in scene.lifecycle.hops if hop[2] is State.MERGING] == [
+        (reqs[i].request_id, State.LANE_BUFFERED, State.MERGING) for i in (3, 0, 1, 2)
+    ]
+
+
+async def test_under_priority_the_lane_still_leads_and_the_filter_still_holds(tmp_path: Path) -> None:
+    """Row 4: a high-lane low-tier request precedes a pinned normal one; reserved and halted skip."""
+    pin = TaskPriority(tier=PINNED, pin_order=0)
+    table = PriorityTable({'101': LOW, '102': pin, '103': LOW, '104': LOW, '105': pin})
+    scene = pool_scene(tmp_path, table, MergePoolConfig(order='priority'))
+    high_low = aged(scene, '101', 300.0, lane='high')
+    pinned = aged(scene, '102', 200.0)
+    buffer_all(scene, pinned, high_low)
+
+    assert drain_picks(scene.intake) == ['101', '102']
+
+    reserved_head = aged(scene, '103', 100.0, lane='high')
+    normal_low = aged(scene, '104', 400.0)
+    halted_docs = aged(scene, '105', 50.0, lane='docs', lane_assignment=DOCS_ONLY)
+    buffer_all(scene, reserved_head, normal_low, halted_docs)
+    scene.reserved.add(reserved_head.request_id)
+    scene.halt.halt_lane('docs', 'test halt')
+
+    assert drain_picks(scene.intake) == ['104']
+    assert scene.intake.buffered('high') == (reserved_head,)
+    assert scene.intake.buffered('docs') == (halted_docs,)
+
+
+async def test_a_pin_added_after_buffering_is_honoured_at_the_next_pick(tmp_path: Path) -> None:
+    """Row 22 at the pool."""
+    table = PriorityTable({'101': LOW, '102': LOW, '103': LOW})
+    scene = pool_scene(tmp_path, table, MergePoolConfig(order='priority'))
+    buffer_all(scene, *(aged(scene, tid, first) for tid, first in (('101', 100.0), ('102', 200.0), ('103', 300.0))))
+
+    assert pick(scene).task_id == '101'
+
+    table.rows['103'] = TaskPriority(tier=PINNED, pin_order=0)
+
+    assert drain_picks(scene.intake) == ['103', '102']
+
+
+async def test_flipping_the_order_on_the_held_config_changes_the_next_pick(tmp_path: Path) -> None:
+    table = PriorityTable({'101': LOW, '102': LOW, '103': HIGH_TIER, '104': HIGH_TIER})
+    settings = MergePoolConfig()
+    scene = pool_scene(tmp_path, table, settings)
+    buffer_all(scene, *(
+        aged(scene, tid, first)
+        for tid, first in (('101', 100.0), ('102', 200.0), ('103', 300.0), ('104', 400.0))
+    ))
+
+    assert pick(scene).task_id == '101'
+
+    settings.order = 'priority'
+
+    assert pick(scene).task_id == '103'
+
+
+async def test_take_buffered_searches_pool_order_and_restores_exactly(tmp_path: Path) -> None:
+    table = PriorityTable({'101': LOW, '102': HIGH_TIER})
+    scene = pool_scene(tmp_path, table, MergePoolConfig(order='priority'))
+    first_101 = aged(scene, '101', 100.0)
+    tail = aged(scene, '103', 150.0)
+    twin_102 = aged(scene, '102', 300.0)
+    other_102 = aged(scene, '102', 200.0)
+    buffer_all(scene, first_101, tail, twin_102, other_102)
+    before = scene.intake.buffered('normal')
+
+    taken = scene.intake.take_buffered('102')
+
+    assert taken is not None
+    assert taken == ('normal', 3, other_102)
+    lane, index, req = taken
+    scene.intake.restore_buffered(lane, index, req)
+    assert scene.intake.buffered('normal') == before
+
+
+async def test_take_buffered_takes_the_twin_the_chain_reserved_wherever_it_sorts(tmp_path: Path) -> None:
+    scene = pool_scene(tmp_path, PriorityTable({'102': LOW}), MergePoolConfig(order='priority'))
+    older_twin = aged(scene, '102', 200.0)
+    chained_twin = aged(scene, '102', 300.0)
+    buffer_all(scene, older_twin, chained_twin)
+    scene.reserved.add(chained_twin.request_id)
+
+    taken = scene.intake.take_buffered('102')
+
+    assert [entry.request for entry in scene.intake.pool_order()] == [older_twin]
+    assert taken == ('normal', 1, chained_twin)
+
+
+async def test_note_pick_hears_each_picked_requests_priority(tmp_path: Path) -> None:
+    table = PriorityTable({'101': LOW, '102': HIGH_TIER})
+    heard: list[TaskPriority] = []
+    scene = pool_scene(tmp_path, table, MergePoolConfig(), note_pick=heard.append)
+    buffer_all(scene, aged(scene, '101', 100.0), aged(scene, '102', 200.0))
+    scene.halt.halt_lane('normal', 'test halt')
+
+    assert scene.intake.pop_next_pickable() is None
+    assert heard == []
+
+    scene.halt.unhalt_lane('normal')
+    drain_picks(scene.intake)
+
+    assert heard == [LOW, HIGH_TIER]

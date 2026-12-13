@@ -93,10 +93,10 @@ from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
-from orchestrator.harness import TaskReport
 from orchestrator.merge_lane.landed_outbox import MergeProvenance
 from orchestrator.module_charter import derive_modules
 from orchestrator.requeue_cause import RequeueCause
+from orchestrator.run_reports import TaskReport
 from orchestrator.scheduler import BlastRadiusResult, SetTaskStatusRejected, TaskAssignment
 from orchestrator.slot_lease import SlotLease
 from orchestrator.unblock_types import BlockClass

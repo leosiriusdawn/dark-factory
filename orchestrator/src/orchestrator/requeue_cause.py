@@ -62,5 +62,8 @@ class RequeueCause(StrEnum):
     ARCHITECT_BLOCKING_DEPENDENCY = 'architect_blocking_dependency'
     """The architect named an unfinished task this one must wait for."""
 
+    REJOIN_STAMP_UNCONSUMED = 'rejoin_stamp_unconsumed'
+    """The task store did not land the consume of a ``merge_rejoin`` stamp."""
+
     UNCLASSIFIED = 'unclassified'
     """A REQUEUED exit whose producer stamps no cause."""

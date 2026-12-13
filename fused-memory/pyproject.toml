@@ -45,6 +45,11 @@ markers = [
 ]
 pythonpath = ["src", "../orchestrator/src"]
 asyncio_mode = "strict"
+filterwarnings = [
+    # Rationale and the two emission paths: orchestrator/pyproject.toml's filterwarnings block.
+    "error:coroutine .* was never awaited:RuntimeWarning",
+    "error:Exception ignored.*coroutine object:pytest.PytestUnraisableExceptionWarning",
+]
 # --max-worker-restart=0 (task 5114) stays under signal, as in
 # orchestrator/pyproject.toml, for the worker deaths a timeout no longer causes.
 # The reason, the recorded set that pins it (RESTART_DISABLED_CONFIGS), and an

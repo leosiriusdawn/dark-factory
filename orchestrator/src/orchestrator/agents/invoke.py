@@ -692,7 +692,9 @@ def _parse_codex_output(
     returncode alone is not a failure signal. A failed run's output is only
     codex-authored text — its error events, or a synthetic exit line when it
     died without one (timeout, crash) — so a reply that discusses caps is
-    never read as one by classify_invocation.
+    never read as one by classify_invocation. A clean exit that yields no
+    agent_message is a failure too (subtype ``error_no_agent_message``), whose
+    output is codex-authored text, never the raw JSONL.
 
     codex's input_tokens INCLUDES its cached_input_tokens; the result's
     input_tokens excludes them, the AgentResult convention every backend shares.
@@ -789,6 +791,8 @@ def _parse_codex_output(
 
     if is_error:
         output_text = '\n'.join(error_parts)
+        subtype = 'error'
+        success = False
     elif result.returncode != 0 or result.timed_out:
         if agent_parts:
             logger.info(
@@ -796,9 +800,20 @@ def _parse_codex_output(
                 _codex_exit_line(result), '\n'.join(agent_parts),
             )
         output_text = '\n'.join([_codex_exit_line(result), *error_parts])
+        success = result.returncode == 0
+        subtype = 'success' if success else 'error'
+    elif not agent_parts:
+        logger.warning(
+            'codex exited cleanly with no agent_message among %d parsed events; raw stream head: %.500s',
+            len(events), result.stdout,
+        )
+        output_text = '\n'.join([f'codex produced no agent_message ({len(events)} events parsed)', *error_parts])
+        subtype = 'error_no_agent_message'
+        success = False
     else:
-        output_parts = agent_parts + error_parts
-        output_text = '\n'.join(output_parts) if output_parts else result.stdout[:2000]
+        output_text = '\n'.join(agent_parts + error_parts)
+        subtype = 'success'
+        success = True
 
     uncached_input_tokens = total_input_tokens - total_cached_input_tokens
     if uncached_input_tokens < 0:
@@ -814,14 +829,14 @@ def _parse_codex_output(
     )
 
     return AgentResult(
-        success=result.returncode == 0 and not is_error,
+        success=success,
         output=output_text,
         cost_usd=cost,
         cost_basis=ProcessCostBasis.USAGE_ESTIMATE,
         duration_ms=result.duration_ms,
         turns=num_turns,
         session_id=session_id,
-        subtype='success' if result.returncode == 0 and not is_error else 'error',
+        subtype=subtype,
         stderr=result.stderr,
         timed_out=result.timed_out,
         input_tokens=uncached_input_tokens,

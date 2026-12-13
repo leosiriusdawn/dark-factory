@@ -15,13 +15,21 @@ from pathlib import Path
 
 import pytest
 from _canon_stub import canon_calls, write_canon_stub
+from _lane_episode_fakes import PYTEST_TIMEOUT_LINE
 from shared.lane_probe import LANE_ROLE_VARIABLE, OFFLINE_LANE_ROLE
 from shared.verify_admission import nice_prefix
 
 from orchestrator.build_canon import PRIMITIVE, UNPREFIXED, LegLauncher
 from orchestrator.config import LaneCommand
 from orchestrator.offline_lane_names import LEGACY_INFRA_COMMAND, LEGACY_NUMERIC_COMMAND
-from orchestrator.offline_lane_records import Leg, Phase, RunRecord, RunRecordStore, WindowPressure
+from orchestrator.offline_lane_records import (
+    FailureRecord,
+    Leg,
+    Phase,
+    RunRecord,
+    RunRecordStore,
+    WindowPressure,
+)
 from orchestrator.offline_lane_runs import (
     INFRA_SCOPE,
     RUN_ALL_INFRA_SCRIPT,
@@ -38,6 +46,7 @@ from orchestrator.offline_lane_runs import (
 from orchestrator.offline_lane_starvation import (
     HostStallSnapshot,
     PressureMeter,
+    explained_by_starvation,
     host_pressure_totals,
 )
 
@@ -221,6 +230,62 @@ async def test_a_launched_sub_run_records_the_window_pressure_its_meter_read(tmp
     assert record.pressure == _STARVED_WINDOW
     assert _stored(store, 'q', Phase.DETECT).pressure == _STARVED_WINDOW
 
+
+
+_CHAINED_TIMEOUT_NODE = (
+    'tests/test_app.py::TestDecisionQueueRender::test_a_height_only_resize_does_not_reflow_and_keeps_the_scroll'
+)
+_CHAINED_TIMEOUT_LOG = f"""\
+=================================== FAILURES ===================================
+_ TestDecisionQueueRender.test_a_height_only_resize_does_not_reflow_and_keeps_the_scroll _
+[gw13] linux -- Python 3.13.9 /wt/.venv/bin/python
+asyncio/runners.py:118: in run
+    return self._loop.run_until_complete(task)
+asyncio/base_events.py:723: in run_until_complete
+    raise RuntimeError('Event loop stopped before Future completed.')
+E   RuntimeError: Event loop stopped before Future completed.
+
+The above exception was the direct cause of the following exception:
+../shared/src/shared/pytest_timeout_delivery.py:122: in pytest_runtest_call
+    return (yield from _enforce_fired_timeout(item))
+../shared/src/shared/pytest_timeout_delivery.py:76: in _enforce_fired_timeout
+    raise pytest.fail.Exception(str(timeout), pytrace=True) from exc
+E   {PYTEST_TIMEOUT_LINE}
+----------------------------- Captured stdout call -----------------------------
++++++++++++++++++++++++++++++++++++ Timeout ++++++++++++++++++++++++++++++++++++
++++++++++++++++++++++++++++++++++++ Timeout ++++++++++++++++++++++++++++++++++++
+=========================== short test summary info ============================
+FAILED {_CHAINED_TIMEOUT_NODE}
+1 failed, 542 passed in 83.69s (0:01:23)
+"""
+
+
+@pytest.mark.asyncio
+async def test_an_async_tests_chained_pytest_timeout_is_recorded_as_the_timeout_and_explained_by_starvation(
+    tmp_path: Path,
+):
+    store, worktree = _store_with_pass(tmp_path)
+    log = tmp_path / 'cockpit.log'
+    log.write_text(_CHAINED_TIMEOUT_LOG)
+    lane_pass = store.current_pass('q')
+    assert lane_pass is not None
+
+    launched = await launch(
+        ['cat', str(log)],
+        cwd=worktree,
+        env={'PATH': os.environ['PATH']},
+        store=store,
+        lane_pass=lane_pass,
+        phase=Phase.DETECT,
+        output_format=OutputFormat.PYTEST,
+        timeout_secs=_UNREACHED_BOUND_SECS,
+        launcher=UNPREFIXED,
+        meter=_ScriptedMeter(),
+    )
+
+    record = launched.record
+    assert record.failures == (FailureRecord(_CHAINED_TIMEOUT_NODE, 'failed', PYTEST_TIMEOUT_LINE),)
+    assert explained_by_starvation(_CHAINED_TIMEOUT_NODE, [record])
 
 def _unreadable_pressure(name: str) -> str:
     raise OSError(f'no /proc/pressure/{name}')

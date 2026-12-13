@@ -23,9 +23,9 @@ THE THREE CLASSES.
 
 - ``SPEC_CARRIED``: the dispatcher's value rides the spec and wins on the
   remote leg.  Each such row is checked by a behavioural probe below, which goes
-  through ``run_merge_verify_on_worktree`` and the wire codec.  A
-  ``HOST_DECIDING`` row may still have carried sub-reads; each is probed the
-  same way in ``_CARRIED_SUB_READ_PROBES``.
+  through ``run_merge_verify_on_worktree`` and the wire codec.  A row of
+  another class may still have carried sub-reads; each is probed the same way
+  in ``_CARRIED_SUB_READ_PROBES``.
 - ``MERGE_NEUTRAL``: the host supplies the value, but no value of it can turn a
   failing verify into a passing one.  Scheduling, fan-out caps and timeouts that
   fail closed are in this class.
@@ -125,14 +125,6 @@ MERGE_PATH_CONFIG_READS: Mapping[str, Classified] = MappingProxyType({
         "remote's cargo scope.",
     ),
     # HOST_DECIDING
-    'git': Classified(
-        Fidelity.HOST_DECIDING,
-        "git.main_branch drives the remote's _derive_task_files_from_git whenever "
-        'spec.task_files is None: merge_lane/drift.py ships None, and so does the serial route when '
-        "the dispatcher's own derivation comes back empty. git.merge_config_only_full_gate_globs "
-        'rides the spec (task 7465), checked by _CARRIED_SUB_READ_PROBES.',
-        follow_ups=('agent-followup-5295-remote-task-files-derivation',),
-    ),
     'test_command': Classified(
         Fidelity.HOST_DECIDING, _GLOBAL_COMMANDS_FROM_HOST, follow_ups=('agent-followup-5295-global-commands',)
     ),
@@ -151,7 +143,22 @@ MERGE_PATH_CONFIG_READS: Mapping[str, Classified] = MappingProxyType({
         follow_ups=('7067',),
     ),
     # MERGE_NEUTRAL
+    'git': Classified(
+        Fidelity.MERGE_NEUTRAL,
+        'git.main_branch is read only to derive task files when run_scoped_verification is handed '
+        "None, and by _outcome_run for a task-role run's base. LocalRunner.run_merge_verify hands "
+        "every merge leg its dispatcher's scope, with () for the full gate, so neither read runs on a "
+        'merge leg (task 7466; pinned by test_verify_runner.py::TestRunMergeVerifyOnWorktree::'
+        'test_a_full_gate_spec_runs_every_module_on_a_host_whose_main_lacks_the_commit). '
+        'git.merge_config_only_full_gate_globs rides the spec (task 7465), checked by '
+        '_CARRIED_SUB_READ_PROBES.',
+    ),
     'concurrent_verify': Classified(Fidelity.MERGE_NEUTRAL, 'Leg order only: every leg still runs.'),
+    'verify_task_tests_only_selection': Classified(
+        Fidelity.MERGE_NEUTRAL,
+        'Task role only: apply_tests_only_selection returns the fallback unchanged for role merge, '
+        'so no host value changes a merge verify.',
+    ),
     'sequential_lint_first': Classified(
         Fidelity.MERGE_NEUTRAL, 'Lint-first skips test and type check only after lint is already red.'
     ),
@@ -580,7 +587,7 @@ _CARRIED_PROBES: Mapping[str, _CarriedProbe] = MappingProxyType({
 })
 
 
-# Carried leaves of a row that stays HOST_DECIDING for its other leaves, keyed '<row>.<leaf>'.
+# Carried leaves of a row whose class its other leaves decide, keyed '<row>.<leaf>'.
 _CARRIED_SUB_READ_PROBES: Mapping[str, _CarriedProbe] = MappingProxyType({
     'git.merge_config_only_full_gate_globs': _CarriedProbe(
         dispatcher={'git': {'merge_config_only_full_gate_globs': ['dark-factory-orchestrator.yaml']}},

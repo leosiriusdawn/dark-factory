@@ -81,7 +81,7 @@ def _build_task_report(
     cost_usd: float = 1.0,
     steward_cost_usd: float = 0.5,
 ):
-    from orchestrator.harness import TaskReport
+    from orchestrator.run_reports import TaskReport
 
     return TaskReport(
         task_id='t1',

@@ -18,8 +18,9 @@ from __future__ import annotations
 
 import functools
 import json
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -73,7 +74,7 @@ def _fake_collect_metrics(collect_side_effect: BaseException | None) -> AsyncMoc
 
     async def fake_collect(
         _wf, _wt, _task, *, role, replay_frame=None, sandbox_backend=None, endpoint_kind=None,
-        outcome,
+        outcome, final_gate,
     ):
         if collect_side_effect is not None:
             raise collect_side_effect
@@ -169,7 +170,17 @@ def _off_allowlist_judge_cfg() -> EvalConfig:
     return EvalConfig('judge-fable', 'claude', 'claude-fable-5', 'medium', role=RoleUnderTest.JUDGE)
 
 
-def _route(cfg, role_name: str, *, plan_shape: PlanShape | None = None, routing_tier: int = 0):
+_NO_SPEND: Mapping[str, float | None] = MappingProxyType({})
+
+
+def _route(
+    cfg,
+    role_name: str,
+    *,
+    plan_shape: PlanShape | None = None,
+    routing_tier: int = 0,
+    spend_by_model: Mapping[str, float | None] = _NO_SPEND,
+):
     from orchestrator.routing import RoleDefaults, RouteInputs, resolve_route
 
     return resolve_route(
@@ -181,6 +192,7 @@ def _route(cfg, role_name: str, *, plan_shape: PlanShape | None = None, routing_
             routing_tier=routing_tier,
             dispatch_count=0,
             role_defaults=RoleDefaults('sonnet', 'high', 5.0, 50),
+            spend_by_model=spend_by_model,
         ),
         cfg,
     )
@@ -338,6 +350,56 @@ class TestCellRoutingPinsEveryRoleModel:
         assert decisions['resettled_adjudicator'].rejected == ()
         routes = [DispatchedRoute(name, decision, None) for name, decision in decisions.items()]
         assert off_pin_roles(dispatched_models(routes, cfg.models)) == []
+
+
+# ---------------------------------------------------------------------------
+# task 5366 — an eval cell is built with no cost_store
+# (evals/hermeticity.py::refuse_production_writers), so it has no spend to read.
+# A per-model ceiling inherited from production would be unevaluated, and the
+# candidate on that model would be refused onto the role default. The cell
+# carries no ceilings, so its candidate keeps its model.
+# ---------------------------------------------------------------------------
+
+def _base_with_fable52_ceiling(tmp_path: Path):
+    base = _base_config(tmp_path)
+    return base.model_copy(update={'routing': base.routing.model_copy(update={
+        'allowed_models': [*base.routing.allowed_models, 'claude-fable-5-2'],
+        'per_model_daily_ceiling_usd': {'claude-fable-5-2': 150.0},
+    })})
+
+
+class TestEvalCellIsNotGatedByProductionCeilings:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('role_name', 'build_kwargs'),
+        [
+            ('implementer', lambda: {'config': named_eval_config('implementer-fable52-high')}),
+            ('implementer', lambda: {'config': named_eval_config('implementer-fable52-medium')}),
+            (
+                'architect',
+                lambda: {
+                    'config': _impl_cfg(),
+                    'architect_config': named_eval_config('architect-fable52-high'),
+                },
+            ),
+        ],
+        ids=['fable52-high-implementer', 'fable52-medium-implementer', 'fable52-high-architect'],
+    )
+    async def test_a_candidate_on_a_ceilinged_model_routes_unrejected(
+        self, tmp_path: Path, role_name: str, build_kwargs,
+    ):
+        from orchestrator.evals.runner import build_eval_orch_config
+        from orchestrator.routing_dispatch import ceiling_spend_by_model
+
+        base = _base_with_fable52_ceiling(tmp_path)
+        cfg = build_eval_orch_config(task={}, base_config=base, **build_kwargs())
+        spend = await ceiling_spend_by_model(cfg, None)
+
+        decision = _route(cfg, role_name, spend_by_model=spend)
+        assert decision.model == 'claude-fable-5-2'
+        assert decision.source_layer == 'config'
+        assert decision.rejected == ()
+        assert base.routing.per_model_daily_ceiling_usd == {'claude-fable-5-2': 150.0}
 
 
 # ---------------------------------------------------------------------------

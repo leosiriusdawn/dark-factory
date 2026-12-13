@@ -335,6 +335,18 @@
       ]
     },
     {
+      "path": "/api/v2/dashboard/referent-sources",
+      "query": {},
+      "data_keyed_maps": [],
+      "history": [
+        {
+          "budget_bytes": 18000,
+          "task": "3674",
+          "reason": "Measured 2026-12-13: 1,571 bytes, by building this route's payload with task 3674's code (read_referent_source_window over the live write journal opened read-only, then referent_source_datum plus shape_referent_source_counts, serialized as Starlette's JSONResponse does), since the live dashboard still served main's code. 7 projects wrote in the 168 h window. The payload is O(projects): about 200 bytes per project row. Small; the 16 KiB headroom floor sets this budget."
+        }
+      ]
+    },
+    {
       "path": "/api/v2/dashboard/invariants",
       "query": {},
       "data_keyed_maps": [],

@@ -247,7 +247,10 @@ Plan 1's `task_facts` reply field gains one key per task entry and one top-level
 ### C5 — The landed-files index
 
 Table `task_landed_files(task_id, path, commit_sha, landed_at)` in the task store, added as the next free
-step of the schema ladder in `backends/sqlite_task_backend.py`.
+step of the schema ladder in `backends/sqlite_task_backend.py`. Each indexed landing is also recorded in
+`task_landings(task_id, commit_sha, landed_at)`, so a merge that changed no file against its first parent
+(22 of 4,927 merged done tasks on 2026-12-11, e.g. task 6287's 0d5139f809) is an indexed landing with no
+path rows.
 
 - **Writer:** fused-memory itself. When a task is set done with a completion record
   (`metadata.done_provenance`) of kind `merged`, the task store middleware
@@ -258,8 +261,9 @@ step of the schema ladder in `backends/sqlite_task_backend.py`.
 - **Only `merged` completions are indexed.** A task closed as "found on main" names a commit that is often
   another task's merge, so indexing it would credit the wrong task.
 - **Repair and backfill:** `fused-memory/scripts/rebuild_task_landed_files.py` fills rows for `merged` done
-  tasks that have none. It is the one-off backfill (under a minute for 4,498 merges), and the adjudicator's
-  nightly timer (C7, leaf ζ) runs it before each sweep, because the sweep also reads the index.
+  tasks whose merge has no recorded landing. It is the one-off backfill (under a minute for 4,498 merges),
+  and the adjudicator's nightly timer (C7, leaf ζ) runs it before each sweep, because the sweep also reads
+  the index. It lists a merge that changed no file as `empty`, not as a failure.
 - **Why not `metadata.files`:** that list is the scheduler's lock list, several writers overwrite it, and on
   a done task without a merge commit it holds what was declared, not what landed.
 - **Reader:** tool `find_tasks_by_landed_files(paths, since, project_root, exclude_task_ids, limit)`:
@@ -274,8 +278,8 @@ step of the schema ladder in `backends/sqlite_task_backend.py`.
   `score` is the sum over matched paths of 1 / (number of distinct tasks that landed on that path since
   `since`), so a file sixty tasks touched counts for little. Ranking is computed here and nowhere else.
   `indexed_through` is null when no landing has ever been recorded, and `unindexed_merged_tasks` counts
-  `merged` done tasks with no rows; a reader must show both as different from "nothing landed on these
-  files". At most 200 paths.
+  `merged` done tasks whose completion's merge has no recorded landing; a reader must show both as
+  different from "nothing landed on these files". At most 200 paths.
 - A few merges land several tasks at once (16 tasks shared 6 merge commits in November). Each of those
   tasks is credited with the whole merge's files.
 - Not in the index: commits made directly to main (65 a day, mostly documents), which name no task; a

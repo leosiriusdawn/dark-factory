@@ -147,12 +147,11 @@ class TestAddMemoryEntitiesGate:
         'category',
         ['observations_and_summaries', 'preferences_and_norms', 'procedural_knowledge'],
     )
-    async def test_a_mem0_primary_write_is_never_conflict_rejected(self, category):
-        """The declaration on this write is discarded, so a conflict verdict
-        could only cost a false rejection (task 6059).
+    async def test_a_notes_write_is_conflict_checked(self, category):
+        """A note now keeps its declaration, so a contradicted one is refused (B6).
 
-        `search` answers no hits, so the procedural near-duplicate guard finds
-        nothing to block on and every category must reach the write.
+        `search` answers no hits, so the procedural near-duplicate guard has
+        nothing to block on: the refusal is the entities gate's.
         """
         mock_service = AsyncMock()
         mock_service.search.return_value = []
@@ -161,8 +160,8 @@ class TestAddMemoryEntitiesGate:
 
         result = await _call(server, category=category, dual_write=False, entities=_CONFLICTING)
 
-        assert 'error' not in result, f'{result!r}'
-        mock_service.add_memory.assert_called_once()
+        assert result.get('error_type') == 'DeclaredReferentConflictRejected', f'{result!r}'
+        mock_service.add_memory.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_dual_write_still_rejects(self):
@@ -235,6 +234,100 @@ class TestAddMemoryEntitiesGate:
             'the control never reached the near-duplicate search, so the '
             'ordering assertion above proves nothing'
         )
+
+
+#: One file entry, the shape C1 adds beside a task entry.
+_FILE_ENTRY = [{'kind': 'file', 'path': 'orchestrator/src/orchestrator/verify.py'}]
+
+
+class TestAddMemoryFileEntries:
+    """A file link is kept only on a note; a write that stores none refuses it (B8)."""
+
+    @pytest.mark.asyncio
+    async def test_a_graph_only_write_refuses_it_naming_dual_write(self):
+        mock_service = AsyncMock()
+        configure_pass_through_add_memory(mock_service)
+        server = create_mcp_server(mock_service)
+
+        result = await _call(
+            server, category='decisions_and_rationale', dual_write=False, entities=_FILE_ENTRY,
+        )
+
+        assert result.get('error_type') == 'ValidationError', f'{result!r}'
+        assert 'dual_write' in result.get('error', ''), f'{result!r}'
+        mock_service.add_memory.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_dual_write_reaches_the_service(self):
+        mock_service = AsyncMock()
+        configure_pass_through_add_memory(mock_service)
+        server = create_mcp_server(mock_service)
+
+        result = await _call(
+            server, category='decisions_and_rationale', dual_write=True, entities=_FILE_ENTRY,
+        )
+
+        assert 'error' not in result, f'{result!r}'
+        mock_service.add_memory.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_a_notes_write_reaches_the_service(self):
+        mock_service = AsyncMock()
+        configure_pass_through_add_memory(mock_service)
+        server = create_mcp_server(mock_service)
+
+        result = await _call(server, category='observations_and_summaries', entities=_FILE_ENTRY)
+
+        assert 'error' not in result, f'{result!r}'
+        mock_service.add_memory.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_an_unclassified_write_reaches_the_service(self):
+        mock_service = AsyncMock()
+        configure_pass_through_add_memory(mock_service)
+        server = create_mcp_server(mock_service)
+
+        result = await _call(server, category=None, entities=_FILE_ENTRY)
+
+        assert 'error' not in result, f'{result!r}'
+        mock_service.add_memory.assert_called_once()
+
+
+class TestAddMemoryRelationWords:
+    """A word outside the four (B3), or two words on one task (B4), is refused."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'entities',
+        [
+            pytest.param([{'id': 3127, 'relation': 'depends'}], id='unknown-word'),
+            pytest.param(
+                [{'id': 3127, 'relation': 'blocker'}, {'id': 3127, 'relation': 'fix'}],
+                id='two-words-one-task',
+            ),
+        ],
+    )
+    async def test_is_refused_with_the_hint_and_nothing_written(self, entities):
+        mock_service = AsyncMock()
+        configure_pass_through_add_memory(mock_service)
+        server = create_mcp_server(mock_service)
+
+        result = await _call(server, entities=entities)
+
+        assert result.get('error_type') == 'ValidationError', f'{result!r}'
+        assert _DECLARED_REFERENT_HINT in result.get('error', ''), f'{result!r}'
+        mock_service.add_memory.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_relation_word_on_a_corroborated_task_writes(self):
+        mock_service = AsyncMock()
+        configure_pass_through_add_memory(mock_service)
+        server = create_mcp_server(mock_service)
+
+        result = await _call(server, entities=[{'id': 3127, 'relation': 'blocker'}])
+
+        assert 'error' not in result, f'{result!r}'
+        mock_service.add_memory.assert_called_once()
 
 
 class TestAddMemoryForwardsTheDeclaration:
@@ -422,6 +515,19 @@ class TestAddEpisodeEntitiesGate:
 
         assert 'error' not in result, f'entities={entities!r} was blocked: {result!r}'
         mock_service.add_episode.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_a_file_entry_is_refused_naming_dual_write(self):
+        """An episode keeps no note of its own, so its file link would be lost."""
+        mock_service = AsyncMock()
+        _pass_through_episode(mock_service)
+        server = create_mcp_server(mock_service)
+
+        result = await _call_episode(server, entities=_FILE_ENTRY)
+
+        assert result.get('error_type') == 'ValidationError', f'{result!r}'
+        assert 'dual_write' in result.get('error', ''), f'{result!r}'
+        mock_service.add_episode.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_the_rejection_is_cheap_no_live_authority_round_trip(self):

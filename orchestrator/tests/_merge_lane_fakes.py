@@ -42,6 +42,10 @@ its unscoped type gate passed on only when a test opts in: ``FakeRemoteRunner``
 through *gate_tree_repo*, and the local host through ``TreeReportingVerifier``.
 ``GatedAdvanceGitOps`` is the real ``GitOps`` with ``advance_main`` held on an
 Event, which keeps a finalize head at FINALIZING with its verify done.
+``TreeScanRunner`` is the lane's ``ScanRunner`` (task 11052): it answers each
+tree of a culprit scan through an injected ``ScanAnswer`` by the tree's name
+and, given a repo, by the ``*.txt`` names in it, runs member trees only on
+the live checks as ``run_scan`` does, and can hold a run on an Event or die.
 
 Since task 5037 every merge-lane module, and ``suffix_graph``, logs under
 exactly ``'orchestrator.merge_lane'``; filter caplog by that name. A
@@ -72,11 +76,22 @@ from typing import Any, ClassVar, Protocol
 
 import pytest_asyncio
 from _merge_worker_drive import make_merge_request
+from shared.merge_evidence import Check
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import AdvanceOutcome, GitOps
+from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane import MergeLane
+from orchestrator.merge_lane.culprit_scan import (
+    CheckStatus,
+    FailureEvidence,
+    ScanInput,
+    ScanMember,
+    TreeProblem,
+    TreeRun,
+    live_checks,
+)
 from orchestrator.merge_lane.gates import PostMergePyrightResult
 from orchestrator.merge_lane.intake import enqueue_merge_request
 from orchestrator.merge_lane.ports import ClockPort, VerifyPort
@@ -98,6 +113,7 @@ from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER, SpeculativeMerge
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_cache import tree_objects
 from orchestrator.verify_cache.replay import CacheAccess
+from orchestrator.verify_categories import FailureCategory
 from orchestrator.verify_runner import RunnerUnavailable
 
 
@@ -176,7 +192,10 @@ def lane_scene_config(
     """The ``OrchestratorConfig`` for a merge-lane test scene.
 
     The main-health probe is off (``escalate_preexisting_main_break=False``);
-    ``main_health_probe_spawned`` says why. *overrides* are any further
+    ``main_health_probe_spawned`` says why. Culprit scans are off
+    (``merge_evidence`` at its defaults) unless *overrides* name
+    ``merge_evidence``: the suite reads the operational
+    ``dark-factory-orchestrator.yaml``, which scans. *overrides* are any further
     ``OrchestratorConfig`` fields the scene needs. A scene that exercises the
     probe builds ``OrchestratorConfig`` itself with
     ``escalate_preexisting_main_break`` named, and
@@ -185,7 +204,8 @@ def lane_scene_config(
     """
     return OrchestratorConfig(
         project_root=project_root, git=git,
-        escalate_preexisting_main_break=False, **overrides,
+        escalate_preexisting_main_break=False,
+        **{'merge_evidence': MergeEvidenceConfig(), **overrides},
     )
 
 
@@ -914,15 +934,19 @@ class RecordingEscalations:
     injected ``escalation_queue`` -- ``make_id`` and ``submit`` -- plus the
     ``has_open_l1`` dedup probe the lane asks before filing. Every submitted
     ``Escalation`` lands in ``filed`` in order; ``open_it`` makes the next
-    probe report a prior open L1.
+    probe report a prior open L1. With *open_once_filed* the probe also
+    reports an L1 this queue has filed under the task id as still open.
     """
 
-    def __init__(self, *, open_l1: bool = False) -> None:
+    def __init__(self, *, open_l1: bool = False, open_once_filed: bool = False) -> None:
         self.open_l1 = open_l1
+        self.open_once_filed = open_once_filed
         self.filed: list[Any] = []
 
     def has_open_l1(self, task_id: str, *, category: str | None = None) -> bool:
-        return self.open_l1
+        return self.open_l1 or (
+            self.open_once_filed and any(e.task_id == task_id and e.level == 1 for e in self.filed)
+        )
 
     def make_id(self, task_id: str) -> str:
         return f'esc-{task_id}-{len(self.filed) + 1}'
@@ -976,7 +1000,7 @@ class PendingRequest(Protocol):
 
 
 class LaneStoppedBeforeBarrier(AssertionError):
-    """The lane's ``run()`` ended before it reached the barrier named *label*."""
+    """The task driving the lane ended before it reached the barrier named *label*."""
 
     def __init__(self, label: str) -> None:
         super().__init__(f'{label}: the lane stopped before reaching the barrier')
@@ -984,7 +1008,7 @@ class LaneStoppedBeforeBarrier(AssertionError):
 
 
 class LaneStoppedBeforeResolving(AssertionError):
-    """The lane's ``run()`` ended before it resolved request *task_id*."""
+    """The task driving the lane ended before it resolved request *task_id*."""
 
     def __init__(self, task_id: str) -> None:
         super().__init__(f'the lane stopped before resolving request {task_id!r}')
@@ -1017,19 +1041,23 @@ _CONDITION_RECHECK_SECS = 0.05
 
 @dataclasses.dataclass(frozen=True)
 class LaneRun:
-    """A lane's ``run()`` task, as ``running_lane`` yields it."""
+    """The task driving a lane: its ``run()`` as ``running_lane`` yields it, or a harness drive.
 
-    task: asyncio.Task[None]
+    A harness drive is lane work a test runs directly, such as
+    ``_merge_queue_harness.py::drive_verify_and_advance``.
+    """
+
+    task: asyncio.Task[object]
 
     async def outcome(
         self, request: PendingRequest, *, timeout: float | None = 120.0,
     ) -> MergeOutcome:
         """The outcome the lane resolves *request* with.
 
-        Watches the ``run()`` task while waiting, so a lane that stops first
-        fails at once instead of surfacing as a timeout. With ``timeout=None``
-        it reads no clock, and a lane that stays alive without resolving
-        *request* is a real hang, left to the per-test timeout.
+        Watches the task driving the lane while waiting, so a lane that stops
+        first fails at once instead of surfacing as a timeout. With
+        ``timeout=None`` it reads no clock, and a lane that stays alive without
+        resolving *request* is a real hang, left to the per-test timeout.
         """
         done, _ = await asyncio.wait(
             {self.task, request.result}, timeout=timeout,
@@ -1049,8 +1077,8 @@ class LaneRun:
     ) -> None:
         """Return once *barrier* is set, reading no clock.
 
-        Fails at once if the lane's ``run()`` ends first, or if a request in
-        *unresolved* is resolved first. A lane that stays alive without
+        Fails at once if the task driving the lane ends first, or if a request
+        in *unresolved* is resolved first. A lane that stays alive without
         reaching the barrier is a real hang, left to the per-test timeout.
         """
         watched = tuple(unresolved)
@@ -1076,8 +1104,8 @@ class LaneRun:
     ) -> None:
         """Return once *condition* holds, reading no deadline.
 
-        Re-checks every ``_CONDITION_RECHECK_SECS``, and at once when the
-        lane's ``run()`` ends or a request in *unresolved* is resolved; like
+        Re-checks every ``_CONDITION_RECHECK_SECS``, and at once when the task
+        driving the lane ends or a request in *unresolved* is resolved; like
         ``reaches``, it fails at once if either happens while the condition is
         false. It is for lane state no Event marks, a state the lane holds
         until the test moves it on. A lane that stays alive without the
@@ -1099,7 +1127,7 @@ class LaneRun:
             raise RequestResolvedBeforeBarrier(label, resolved.task_id, _resolution(resolved.result))
 
     def _raise_if_stopped(self, stopped: AssertionError) -> None:
-        """Once ``run()`` has ended, raise its own exception, or else *stopped*."""
+        """Once ``self.task`` has ended, raise its own exception, or else *stopped*."""
         if self.task.done():
             self.task.result()
             raise stopped
@@ -1243,9 +1271,10 @@ class RestartScene:
         return EventStore(self.events_db, run_id)
 
     def lane(self, queue: asyncio.Queue[Any], *, run_id: str, **kwargs: Any) -> MergeLane:
+        """A lane over the scene, scanning as the scene's config says unless *kwargs* name ``merge_evidence``."""
         return make_lane(
             self.git_ops, queue, event_store=self.events(run_id), merge_store=MergeQueueStore(self.journal),
-            **kwargs,
+            **{'merge_evidence': self.config.merge_evidence, **kwargs},
         )
 
     async def restarted(
@@ -1258,3 +1287,108 @@ class RestartScene:
             enqueue_merge_request=enqueue_merge_request, select_recovery_winner=select_recovery_winner,
         )
         return self.lane(queue, run_id=run_id, **kwargs), queue, list(report.get('requests', []))
+
+
+# ---------------------------------------------------------------------------
+# The culprit scan's runner (task 11052)
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class TreeAnswer:
+    """What one scanned tree reports: the first run's statuses, the confirm run's, and a problem.
+
+    ``confirm`` None repeats ``statuses``; ``evidence`` False leaves a failing tree with no FailureEvidence.
+    """
+
+    statuses: Mapping[Check, CheckStatus]
+    confirm: Mapping[Check, CheckStatus] | None = None
+    problem: TreeProblem | None = None
+    evidence: bool = True
+
+
+#: ``(tree name, its *.txt names or None with no repo, the checks asked) -> TreeAnswer``.
+ScanAnswer = Callable[[str, 'frozenset[str] | None', tuple[Check, ...]], TreeAnswer]
+
+
+class TreeScanRunner:
+    """A ``ScanRunner`` answering each tree of a scan by name, or by its files when given *repo*.
+
+    Runs the root, the base when it differs, the tip, then -- only on the live
+    checks ``culprit_scan.live_checks`` names from those runs, as ``run_scan``
+    does -- each member: a member's files are its own tree's, or the root's
+    plus its tip's, and a member with neither tree gets the NO_TREE run
+    ``run_scan`` gives it, asking the answer nothing. A failing tree's
+    evidence carries a red verify's ``FailureCategory``. Records each run's
+    ``(scan, tree_budget_secs, concurrency)`` in ``runs`` and every call in
+    ``calls`` (``'reclaim'`` or ``'run:<observation id>'``). ``running`` is
+    the asyncio task of the run in progress; ``entered`` is set when a run
+    starts. A run waits on ``hold`` when set, then raises ``die`` when set.
+    """
+
+    def __init__(self, answer: ScanAnswer, *, repo: Path | None = None) -> None:
+        self.answer = answer
+        self.repo = repo
+        self.hold: asyncio.Event | None = None
+        self.die: BaseException | None = None
+        self.runs: list[tuple[ScanInput, float, int]] = []
+        self.calls: list[str] = []
+        self.running: asyncio.Task[Any] | None = None
+        self.entered = asyncio.Event()
+
+    async def reclaim_leaked(self) -> None:
+        self.calls.append('reclaim')
+
+    async def run(self, scan: ScanInput, *, tree_budget_secs: float, concurrency: int) -> tuple[TreeRun, ...]:
+        self.calls.append(f'run:{scan.observation_id}')
+        self.runs.append((scan, tree_budget_secs, concurrency))
+        self.running = asyncio.current_task()
+        self.entered.set()
+        if self.hold is not None:
+            await self.hold.wait()
+        if self.die is not None:
+            raise self.die
+        names = ('root', 'tip') if scan.base_commit == scan.root_commit else ('root', 'base', 'tip')
+        controls = [await self._tree(name, await self._control_files(scan, name), scan.checks) for name in names]
+        live = live_checks(scan, controls)
+        if not live:
+            return tuple(controls)
+        members = [await self._member(scan, m, live) for m in scan.members]
+        return (*controls, *members)
+
+    async def _member(self, scan: ScanInput, member: ScanMember, live: tuple[Check, ...]) -> TreeRun:
+        if member.own_tree is None and member.tip is None:
+            return TreeRun(
+                tree=member.request_id, statuses={}, confirm={}, failure=None, secs=0.0, problem=TreeProblem.NO_TREE,
+            )
+        return await self._tree(member.request_id, await self._member_files(scan, member), live)
+
+    async def _control_files(self, scan: ScanInput, name: str) -> frozenset[str] | None:
+        if self.repo is None:
+            return None
+        commit = {'root': scan.root_commit, 'base': scan.base_commit, 'tip': scan.tip_commit}[name]
+        return await commit_tree(self.repo, commit)
+
+    async def _member_files(self, scan: ScanInput, member: ScanMember) -> frozenset[str] | None:
+        if self.repo is None:
+            return None
+        if member.own_tree is not None:
+            return await commit_tree(self.repo, member.own_tree)
+        assert member.tip is not None, 'a member with neither tree gets its NO_TREE run before any file lookup'
+        return await commit_tree(self.repo, scan.root_commit) | await commit_tree(self.repo, member.tip)
+
+    async def _tree(self, name: str, files: frozenset[str] | None, checks: tuple[Check, ...]) -> TreeRun:
+        said = self.answer(name, files, checks)
+        statuses = {c: said.statuses.get(c, CheckStatus.PASS) for c in checks}
+        confirm_from = statuses if said.confirm is None else said.confirm
+        failed = [c for c in checks if statuses[c] is CheckStatus.FAIL]
+        confirm = {c: confirm_from.get(c, CheckStatus.PASS) for c in failed}
+        labels = ', '.join(str(c.test_id or c.module) for c in failed)
+        failure = (
+            FailureEvidence(
+                category=FailureCategory.TEST_FAILURE, cause_hint=f'{name}: {labels}', report=f'{name} failed {labels}',
+            )
+            if failed and said.evidence else None
+        )
+        return TreeRun(tree=name, statuses=statuses, confirm=confirm, failure=failure, secs=1.0,
+                       problem=said.problem)

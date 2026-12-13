@@ -477,6 +477,51 @@ class TestParseCodexFailedTurnReportsOnlyCodexErrors:
         assert 'review complete' in agent_result.output
 
 
+class TestParseCodexNoAgentMessageIsAFailure:
+    """Task 5366: a clean codex exit that yields no agent_message is a failure
+    whose output is codex-authored text, never the raw JSONL stream."""
+
+    def test_clean_exit_without_agent_message_fails_with_explicit_subtype(self) -> None:
+        agent_result = _parse_codex_output(_codex_stream(
+            {'type': 'thread.started', 'thread_id': 'tid-nam-1'},
+            {'type': 'turn.started'},
+            {'type': 'turn.completed', 'usage': {'input_tokens': 10, 'output_tokens': 5}},
+        ), 'gpt-6-astra')
+
+        assert agent_result.success is False
+        assert agent_result.subtype == 'error_no_agent_message'
+        assert '"type"' not in agent_result.output
+        assert 'thread.started' not in agent_result.output
+        assert 'turn.completed' not in agent_result.output
+        assert 'agent_message' in agent_result.output
+        assert agent_result.turns == 1
+        assert agent_result.session_id == 'tid-nam-1'
+        assert agent_result.output_tokens == 5
+        outcome = classify_invocation(agent_result, strict_confirm=True, backend='codex')
+        assert isinstance(outcome, Failure)
+        assert not isinstance(outcome, CapHit)
+
+    def test_item_level_error_without_agent_message_is_a_failure_carrying_the_error(self) -> None:
+        agent_result = _parse_codex_output(_codex_stream(
+            {'type': 'thread.started', 'thread_id': 'tid-nam-2'},
+            {'type': 'item.completed', 'item': {'type': 'error', 'message': _CODEX_MODEL_METADATA_WARNING}},
+            {'type': 'turn.completed', 'usage': {'input_tokens': 10, 'output_tokens': 5}},
+        ), 'gpt-6-astra')
+
+        assert agent_result.success is False
+        assert agent_result.subtype == 'error_no_agent_message'
+        assert _CODEX_MODEL_METADATA_WARNING in agent_result.output
+
+    def test_single_json_object_without_codex_events_is_a_failure(self) -> None:
+        agent_result = _parse_codex_output(
+            _make_subprocess_result(stdout=json.dumps({'result': 'x'}), returncode=0), 'gpt-6-astra',
+        )
+
+        assert agent_result.success is False
+        assert agent_result.subtype == 'error_no_agent_message'
+        assert '"result"' not in agent_result.output
+
+
 _ASTRA_PRICES = {
     'gpt-6-astra': PriceEntry(input_per_1m=10.0, output_per_1m=50.0, cached_input_per_1m=1.0),
 }

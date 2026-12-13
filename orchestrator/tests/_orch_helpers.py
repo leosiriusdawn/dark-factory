@@ -1174,8 +1174,8 @@ class HermeticMcpSession:
 
         Supported tools: ``get_tasks``, ``get_statuses``,
         ``get_external_statuses``, ``set_task_claimant``, ``set_task_status``,
-        ``get_task``, ``update_task``. Unknown tool names raise
-        ``NotImplementedError``.
+        ``get_task``, ``update_task``, ``find_tasks_by_metadata`` (an empty
+        page). Unknown tool names raise ``NotImplementedError``.
         """
         if name == 'get_tasks':
             return self._envelope(json.dumps({'tasks': self._tasks}))
@@ -1208,6 +1208,8 @@ class HermeticMcpSession:
             return self._envelope(json.dumps({'id': arguments.get('id')}))
         if name == 'update_task':
             return self._envelope(json.dumps({'id': arguments.get('id')}))
+        if name == 'find_tasks_by_metadata':
+            return self._envelope(json.dumps({'results': [], 'pagination': {'has_more': False}}))
         raise NotImplementedError(
             f'HermeticMcpSession: unknown tool {name!r} — add a branch in '
             'call_tool if this tool is needed by the test'

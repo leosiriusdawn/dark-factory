@@ -131,14 +131,14 @@ class TestTemporalGuardRoundTrip:
     async def test_search_excludes_planning_episode_edges(
         self, service_with_real_registry
     ):
-        """After registering a planning episode, _search_graphiti excludes its edges."""
+        """After registering a planning episode, search excludes its edges."""
         from _fm_helpers import MockEdge
         svc, reg = service_with_real_registry
         ep_uuid = 'integration-ep-plan-002'
         project_id = 'integ-project'
         scope = Scope(project_id=project_id)
 
-        # Register under the same canonical group_id _search_graphiti will look
+        # Register under the same canonical group_id search will look
         # up (mirrors memory_service.add_episode(), which derives group_id from
         # this same Scope for both the registry write and the search read).
         await reg.register(ep_uuid, scope.graphiti_group_id)
@@ -151,10 +151,12 @@ class TestTemporalGuardRoundTrip:
         )
         injected_backends(svc).graphiti.search = AsyncMock(return_value=[planned_edge])
 
-        results = await svc._search_graphiti(
-            'CostStore', scope, limit=10, include_planned=False
+        results = await svc.search(
+            'CostStore', project_id=project_id, stores=['graphiti'], limit=10,
+            include_planned=False, anchor_topics=False,
         )
 
+        assert not results.degraded
         assert len(results) == 0, (
             'Edge whose entire provenance is from a planned episode should be excluded'
         )
@@ -179,8 +181,9 @@ class TestTemporalGuardRoundTrip:
         )
         injected_backends(svc).graphiti.search = AsyncMock(return_value=[planned_edge])
 
-        results = await svc._search_graphiti(
-            'CostStore', scope, limit=10, include_planned=True
+        results = await svc.search(
+            'CostStore', project_id=project_id, stores=['graphiti'], limit=10,
+            include_planned=True, anchor_topics=False,
         )
 
         assert len(results) == 1, 'Planned edge should appear when include_planned=True'
@@ -210,9 +213,11 @@ class TestTemporalGuardRoundTrip:
         injected_backends(svc).graphiti.search = AsyncMock(return_value=[planned_edge])
 
         # Before promotion: excluded
-        results = await svc._search_graphiti(
-            'CostStore', scope, limit=10, include_planned=False
+        results = await svc.search(
+            'CostStore', project_id=project_id, stores=['graphiti'], limit=10,
+            include_planned=False, anchor_topics=False,
         )
+        assert not results.degraded
         assert len(results) == 0, 'Edge should be excluded before promotion'
 
         # Promote the episode
@@ -220,8 +225,9 @@ class TestTemporalGuardRoundTrip:
         assert not await reg.is_planned(ep_uuid), 'Episode should not be planned after promotion'
 
         # After promotion: visible in normal search
-        results = await svc._search_graphiti(
-            'CostStore', scope, limit=10, include_planned=False
+        results = await svc.search(
+            'CostStore', project_id=project_id, stores=['graphiti'], limit=10,
+            include_planned=False, anchor_topics=False,
         )
         assert len(results) == 1, 'Edge should be visible after promotion'
         assert not results[0].metadata.get('planned'), (
@@ -272,11 +278,18 @@ class TestTemporalGuardRoundTrip:
         injected_backends(svc).graphiti.search = AsyncMock(return_value=[edge])
 
         # Step 3: normal search excludes it
-        results = await svc._search_graphiti('TaskStore', scope, limit=10, include_planned=False)
+        results = await svc.search(
+            'TaskStore', project_id=project_id, stores=['graphiti'], limit=10,
+            include_planned=False, anchor_topics=False,
+        )
+        assert not results.degraded
         assert len(results) == 0, 'Planning edge must be excluded before task done'
 
         # Step 4: include_planned search finds it
-        results = await svc._search_graphiti('TaskStore', scope, limit=10, include_planned=True)
+        results = await svc.search(
+            'TaskStore', project_id=project_id, stores=['graphiti'], limit=10,
+            include_planned=True, anchor_topics=False,
+        )
         assert len(results) == 1
         assert results[0].metadata.get('planned') is True
 
@@ -284,7 +297,10 @@ class TestTemporalGuardRoundTrip:
         await reg.promote(ep_uuid)
 
         # Step 6: normal search now includes it
-        results = await svc._search_graphiti('TaskStore', scope, limit=10, include_planned=False)
+        results = await svc.search(
+            'TaskStore', project_id=project_id, stores=['graphiti'], limit=10,
+            include_planned=False, anchor_topics=False,
+        )
         assert len(results) == 1, 'Edge must be visible in normal search after promotion'
         assert not results[0].metadata.get('planned')
 
@@ -359,22 +375,24 @@ class TestBatchPlanAutoTagRoundTrip:
                 episodes=[episode_uuid],
             )
         ])
-        scope = Scope(project_id=project_id)
 
         # Excluded from default search (this is the user-observable signal
         # this task fixes: planned-but-undone batch deliverables stay out of
         # factual search).
-        default_results = await svc._search_graphiti(
-            'Merge-queue modularization', scope, limit=10, include_planned=False
+        default_results = await svc.search(
+            'Merge-queue modularization', project_id=project_id, stores=['graphiti'], limit=10,
+            include_planned=False, anchor_topics=False,
         )
+        assert not default_results.degraded
         assert len(default_results) == 0, (
             'Batch-plan edge should be excluded from default search before '
             'the related task is done'
         )
 
         # Still recoverable via include_planned=True.
-        planned_results = await svc._search_graphiti(
-            'Merge-queue modularization', scope, limit=10, include_planned=True
+        planned_results = await svc.search(
+            'Merge-queue modularization', project_id=project_id, stores=['graphiti'], limit=10,
+            include_planned=True, anchor_topics=False,
         )
         assert len(planned_results) == 1, (
             'Batch-plan edge should be visible with include_planned=True'
@@ -461,20 +479,22 @@ class TestProposedResolutionAutoTagRoundTrip:
                 episodes=[episode_uuid],
             )
         ])
-        scope = Scope(project_id=project_id)
 
         # Excluded from default search (this is the user-observable signal this
         # task fixes: a proposed/unchosen option must not surface as fact).
-        default_results = await svc._search_graphiti(
-            'entry.verify_task', scope, limit=10, include_planned=False
+        default_results = await svc.search(
+            'entry.verify_task', project_id=project_id, stores=['graphiti'], limit=10,
+            include_planned=False, anchor_topics=False,
         )
+        assert not default_results.degraded
         assert len(default_results) == 0, (
             'Proposed-resolution edge should be excluded from default search'
         )
 
         # Still recoverable via include_planned=True.
-        planned_results = await svc._search_graphiti(
-            'entry.verify_task', scope, limit=10, include_planned=True
+        planned_results = await svc.search(
+            'entry.verify_task', project_id=project_id, stores=['graphiti'], limit=10,
+            include_planned=True, anchor_topics=False,
         )
         assert len(planned_results) == 1, (
             'Proposed-resolution edge should be visible with include_planned=True'

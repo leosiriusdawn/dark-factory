@@ -43,11 +43,10 @@ from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import render_add_memory_message
 from fused_memory.models.scope import Scope, resolve_project_id_for_root
 from fused_memory.services import memory_metadata_policy, memory_service
-from fused_memory.services.memory_service import (
-    MemoryService,
-    StoreInventory,
-)
+from fused_memory.services.memory_reads import StoreInventory
+from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.plan_route import PlanRouteSnapshot, PlanRouteStateName
+from fused_memory.services.planned_episode_registry import PlannedEpisodeRegistry
 from fused_memory.services.queued_writes import (
     QueueCallback,
     QueuedEpisodeWrite,
@@ -335,7 +334,7 @@ class TestAddMemory:
         """success must be False when the only targeted store's direct call fails.
 
         For a Mem0-only write (preferences_and_norms), if mem0.add raises,
-        _graphiti_error is None and _mem0_error is set.
+        store_errors holds only the mem0 entry.
         """
         mock_journal = MagicMock()
         mock_journal.log_write_op = AsyncMock()
@@ -527,7 +526,7 @@ class TestAddMemory:
         (
             'backend_mock_kwargs',
             'expected_stores',
-            'expected_message_notes',
+            'expected_store_errors',
             'expected_journal_error',
         ),
         [
@@ -541,16 +540,23 @@ class TestAddMemory:
             pytest.param(
                 {'side_effect': RuntimeError('qdrant down')},
                 [],
-                {'mem0_error': 'qdrant down'},
+                {SourceStore.mem0: 'qdrant down'},
                 'qdrant down',
                 id='raised',
             ),
             pytest.param(
                 {'return_value': {'results': []}},
                 [],
-                {'mem0_empty_result': 'empty_result: mem0 add returned zero memory_ids'},
+                {SourceStore.mem0: 'empty_result: mem0 add returned zero memory_ids'},
                 'empty_result: mem0 add returned zero memory_ids',
                 id='zero_ids',
+            ),
+            pytest.param(
+                {'side_effect': RuntimeError()},
+                [],
+                {SourceStore.mem0: 'RuntimeError'},
+                'RuntimeError',
+                id='raised_without_message',
             ),
         ],
     )
@@ -559,7 +565,7 @@ class TestAddMemory:
         service,
         backend_mock_kwargs,
         expected_stores,
-        expected_message_notes,
+        expected_store_errors,
         expected_journal_error,
     ):
         """add_memory says mem0 was written — in the response, the journal and
@@ -582,10 +588,21 @@ class TestAddMemory:
         assert journal_kwargs['result_summary']['stores_queued'] == []
         assert journal_kwargs['success'] is (expected_journal_error is None)
         assert journal_kwargs['error'] == expected_journal_error
+        assert result.store_errors == expected_store_errors
+        for store in expected_store_errors:
+            assert store not in result.stores_written
+            assert store not in result.stores_queued
+            assert store not in result.stores_pending_retry
+        assert journal_kwargs['result_summary']['store_errors'] == {
+            s.value: t for s, t in expected_store_errors.items()
+        }
+        assert mock_journal.resolve_mem0_intent.await_args.kwargs.get(
+            'reason'
+        ) == expected_store_errors.get(SourceStore.mem0)
         assert result.message == render_add_memory_message(
-            stores_written=expected_stores, **expected_message_notes
+            stores_written=expected_stores, store_errors=expected_store_errors
         )
-        for error_text in expected_message_notes.values():
+        for error_text in expected_store_errors.values():
             assert error_text in result.message
 
     @pytest.mark.asyncio
@@ -614,10 +631,15 @@ class TestAddMemory:
         assert journal_kwargs['result_summary']['stores_queued'] == ['graphiti']
         assert journal_kwargs['success'] is False
         assert journal_kwargs['error'] == 'empty_result: mem0 add returned zero memory_ids'
+        assert result.store_errors == {
+            SourceStore.mem0: 'empty_result: mem0 add returned zero memory_ids'
+        }
         assert result.message == render_add_memory_message(
             stores_written=[],
             stores_queued=[SourceStore.graphiti],
-            mem0_empty_result='empty_result: mem0 add returned zero memory_ids',
+            store_errors={
+                SourceStore.mem0: 'empty_result: mem0 add returned zero memory_ids'
+            },
         )
         assert 'empty_result: mem0 add returned zero memory_ids' in result.message
 
@@ -636,13 +658,19 @@ class TestAddMemory:
         assert SourceStore.graphiti not in result.stores_written
         assert SourceStore.graphiti not in result.stores_queued
         assert SourceStore.graphiti not in result.stores_pending_retry
+        assert result.store_errors == {SourceStore.graphiti: 'RuntimeError: queue down'}
         assert '[graphiti_error: RuntimeError: queue down]' in result.message
-        assert mock_journal.log_write_op.call_args[1]['success'] is False
+        journal_kwargs = mock_journal.log_write_op.call_args[1]
+        assert journal_kwargs['success'] is False
+        assert journal_kwargs['result_summary']['store_errors'] == {
+            'graphiti': 'RuntimeError: queue down'
+        }
 
     @pytest.mark.asyncio
     async def test_a_dual_write_whose_both_legs_fail_keeps_both_error_texts(self, service):
         service.durable_queue.enqueue = AsyncMock(side_effect=RuntimeError('queue down'))
         injected_backends(service).mem0.add = AsyncMock(side_effect=RuntimeError('qdrant down'))
+        mock_journal = service.write_journal
 
         result = await service.add_memory(
             content='We decided to use PostgreSQL for its JSON support',
@@ -655,8 +683,18 @@ class TestAddMemory:
         assert result.stores_written == []
         assert result.stores_queued == []
         assert result.stores_pending_retry == []
+        assert result.store_errors == {
+            SourceStore.graphiti: 'RuntimeError: queue down',
+            SourceStore.mem0: 'qdrant down',
+        }
         assert '[graphiti_error: RuntimeError: queue down]' in result.message
         assert '[mem0_error: qdrant down]' in result.message
+        journal_kwargs = mock_journal.log_write_op.call_args[1]
+        assert journal_kwargs['error'] == 'RuntimeError: queue down'
+        assert journal_kwargs['result_summary']['store_errors'] == {
+            'graphiti': 'RuntimeError: queue down',
+            'mem0': 'qdrant down',
+        }
 
 
 class TestAddSystemRecord:
@@ -864,7 +902,7 @@ class TestAddSystemRecord:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ('backend_mock_kwargs', 'expected_stores', 'expected_message_notes'),
+        ('backend_mock_kwargs', 'expected_stores', 'expected_store_errors'),
         [
             pytest.param(
                 {'return_value': {'results': [{'id': 'sys-1'}]}},
@@ -875,23 +913,29 @@ class TestAddSystemRecord:
             pytest.param(
                 {'side_effect': RuntimeError('qdrant down')},
                 [],
-                {'mem0_error': 'qdrant down'},
+                {SourceStore.mem0: 'qdrant down'},
                 id='raised',
             ),
             pytest.param(
                 {'return_value': {'results': []}},
                 [],
                 {
-                    'mem0_empty_result': (
+                    SourceStore.mem0: (
                         'empty_result: mem0 add_system_record returned zero memory_ids'
                     ),
                 },
                 id='zero_ids',
             ),
+            pytest.param(
+                {'side_effect': RuntimeError()},
+                [],
+                {SourceStore.mem0: 'RuntimeError'},
+                id='raised_without_message',
+            ),
         ],
     )
     async def test_stores_written_and_journal_stores_reflect_mem0_outcome(
-        self, service, backend_mock_kwargs, expected_stores, expected_message_notes,
+        self, service, backend_mock_kwargs, expected_stores, expected_store_errors,
     ):
         """On the guaranteed-persistence system-write path, the response's
         stores_written and the journal's stores say mem0 only when Mem0
@@ -913,10 +957,16 @@ class TestAddSystemRecord:
         assert result.stores_written == expected_stores
         journal_kwargs = mock_journal.log_write_op.call_args[1]
         assert journal_kwargs['result_summary']['stores'] == expected_store_values
+        assert journal_kwargs['success'] is (SourceStore.mem0 not in expected_store_errors)
+        assert journal_kwargs['error'] == expected_store_errors.get(SourceStore.mem0)
+        assert result.store_errors == expected_store_errors
+        assert journal_kwargs['result_summary']['store_errors'] == {
+            s.value: t for s, t in expected_store_errors.items()
+        }
         assert result.message == render_add_memory_message(
-            stores_written=expected_stores, **expected_message_notes
+            stores_written=expected_stores, store_errors=expected_store_errors
         )
-        for error_text in expected_message_notes.values():
+        for error_text in expected_store_errors.values():
             assert error_text in result.message
 
     # -- Amendment (task 2620 review): same task_id normalization as add_memory --
@@ -1557,7 +1607,7 @@ class TestSearch:
         assert results[0].temporal is None
         assert results[0].created_at == '2026-08-22T09:30:00+00:00', (
             'a Graphiti hit must carry a recency tiebreaker (esc-3578-5); created_at '
-            'is dropped at memory_service.py::MemoryService._search_graphiti'
+            'is dropped at services/memory_reads.py::MemoryReads._search_graphiti'
         )
 
     @pytest.mark.asyncio
@@ -1673,7 +1723,7 @@ class TestSearch:
 
     @pytest.mark.asyncio
     async def test_search_pushes_categories_to_mem0_backend(self, service):
-        """categories kwarg must be forwarded from MemoryService.search → _search_mem0
+        """categories kwarg must be forwarded from MemoryService.search → MemoryReads._search_mem0
         → Mem0Backend.search so the filter is applied server-side (task 1083)."""
         injected_backends(service).mem0.search = AsyncMock(return_value={'results': []})
         await service.search(
@@ -1684,7 +1734,7 @@ class TestSearch:
         )
         call_kwargs = injected_backends(service).mem0.search.call_args.kwargs
         assert 'categories' in call_kwargs, (
-            '_search_mem0 did not forward categories kwarg to mem0.search'
+            'MemoryReads._search_mem0 did not forward categories kwarg to mem0.search'
         )
         assert call_kwargs['categories'] == ['preferences_and_norms']
 
@@ -3163,6 +3213,8 @@ class TestMem0BackendAddInferContract:
 
     @pytest.mark.asyncio
     async def test_add_passes_infer_false_to_async_memory(self, mock_config):
+        from _qdrant_width import qdrant_reporting_width
+
         from fused_memory.backends.mem0_client import Mem0Backend
 
         backend = Mem0Backend(mock_config)
@@ -3172,6 +3224,7 @@ class TestMem0BackendAddInferContract:
             return_value={'results': [{'id': 'mem0-new', 'event': 'ADD'}]}
         )
         backend._instances = {'autopilot_video': mock_instance}
+        backend._async_qdrant_client = qdrant_reporting_width(mock_config.embedder.dimensions)
 
         scope = Scope(project_id='autopilot_video', agent_id='t')
         result = await backend.add(
@@ -3592,7 +3645,7 @@ class TestGetEntity:
             side_effect=RuntimeError('search failed')
         )
 
-        with patch('fused_memory.services.memory_service.logger') as mock_logger, \
+        with patch('fused_memory.services.memory_reads.logger') as mock_logger, \
              pytest.raises(RuntimeError, match='search_nodes failed'):
             await service.get_entity('entity', project_id='test')
 
@@ -3621,7 +3674,7 @@ class TestGetEntity:
         )
         injected_backends(service).graphiti.search = AsyncMock(return_value=[])
 
-        with patch('fused_memory.services.memory_service.logger') as mock_logger, \
+        with patch('fused_memory.services.memory_reads.logger') as mock_logger, \
              pytest.raises(asyncio.CancelledError):
             await service.get_entity('entity', project_id='test')
 
@@ -3646,7 +3699,7 @@ class TestGetEntity:
             side_effect=asyncio.CancelledError()
         )
 
-        with patch('fused_memory.services.memory_service.logger') as mock_logger, \
+        with patch('fused_memory.services.memory_reads.logger') as mock_logger, \
              pytest.raises(asyncio.CancelledError):
             await service.get_entity('entity', project_id='test')
 
@@ -3679,7 +3732,7 @@ class TestGetEntity:
             side_effect=asyncio.CancelledError()
         )
 
-        with patch('fused_memory.services.memory_service.logger') as mock_logger, \
+        with patch('fused_memory.services.memory_reads.logger') as mock_logger, \
              pytest.raises(asyncio.CancelledError):
             await service.get_entity('entity', project_id='test')
 
@@ -3941,7 +3994,7 @@ class TestGetEntity:
 
         injected_backends(service).graphiti.get_valid_edges_for_node = AsyncMock(side_effect=fake_edges)
 
-        with patch('fused_memory.services.memory_service.logger') as mock_logger, \
+        with patch('fused_memory.services.memory_reads.logger') as mock_logger, \
              pytest.raises(RuntimeError, match='u-1 failed'):
             await service.get_entity('Alice', project_id='test')
 
@@ -3964,7 +4017,7 @@ class TestGetEntity:
             side_effect=asyncio.CancelledError()
         )
 
-        with patch('fused_memory.services.memory_service.logger') as mock_logger, \
+        with patch('fused_memory.services.memory_reads.logger') as mock_logger, \
              pytest.raises(asyncio.CancelledError):
             await service.get_entity('Task 138', project_id='test')
 
@@ -4972,7 +5025,7 @@ class TestExecuteGraphitiWritePlanningRegistration:
 
 
 class TestSearchGraphitiFiltering:
-    """step-11: _search_graphiti excludes edges whose ALL episodes are in planned registry."""
+    """step-11: search's Graphiti leg excludes edges whose ALL episodes are in planned registry."""
 
     @pytest.fixture
     def service_with_registry(self, service):
@@ -4990,8 +5043,6 @@ class TestSearchGraphitiFiltering:
         """Edge whose ALL episode UUIDs are in the planned registry is excluded by default."""
         from _fm_helpers import MockEdge
 
-        from fused_memory.models.scope import Scope
-
         ep1, ep2 = 'plan-ep-1', 'plan-ep-2'
         service_with_registry.planned_episode_registry.get_planned_uuids = AsyncMock(
             return_value={ep1, ep2}
@@ -5004,9 +5055,12 @@ class TestSearchGraphitiFiltering:
             ),
         ])
 
-        scope = Scope(project_id='test')
-        results = await service_with_registry._search_graphiti('CostStore', scope, 10)
+        results = await service_with_registry.search(
+            'CostStore', project_id='test', stores=['graphiti'], limit=10,
+            anchor_topics=False,
+        )
 
+        assert not results.degraded
         assert len(results) == 0, (
             'Edge with all-planned episodes must be excluded from default search results'
         )
@@ -5017,8 +5071,6 @@ class TestSearchGraphitiFiltering:
     ):
         """Edge with mixed episodes (some planned, some not) is NOT excluded."""
         from _fm_helpers import MockEdge
-
-        from fused_memory.models.scope import Scope
 
         ep_planned = 'plan-ep-1'
         ep_real = 'real-ep-2'
@@ -5033,8 +5085,10 @@ class TestSearchGraphitiFiltering:
             ),
         ])
 
-        scope = Scope(project_id='test')
-        results = await service_with_registry._search_graphiti('fact', scope, 10)
+        results = await service_with_registry.search(
+            'fact', project_id='test', stores=['graphiti'], limit=10,
+            anchor_topics=False,
+        )
 
         assert len(results) == 1, (
             'Edge with mixed episodes must NOT be excluded (only exclude all-planned)'
@@ -5047,8 +5101,6 @@ class TestSearchGraphitiFiltering:
         """Edge with no episode provenance is NOT excluded (not a planned edge)."""
         from _fm_helpers import MockEdge
 
-        from fused_memory.models.scope import Scope
-
         service_with_registry.planned_episode_registry.get_planned_uuids = AsyncMock(
             return_value={'plan-ep-1'}
         )
@@ -5060,8 +5112,10 @@ class TestSearchGraphitiFiltering:
             ),
         ])
 
-        scope = Scope(project_id='test')
-        results = await service_with_registry._search_graphiti('fact', scope, 10)
+        results = await service_with_registry.search(
+            'fact', project_id='test', stores=['graphiti'], limit=10,
+            anchor_topics=False,
+        )
 
         assert len(results) == 1, 'Edge with no episodes must NOT be excluded'
 
@@ -5071,8 +5125,6 @@ class TestSearchGraphitiFiltering:
     ):
         """Edge with all non-planned episodes is NOT excluded."""
         from _fm_helpers import MockEdge
-
-        from fused_memory.models.scope import Scope
 
         service_with_registry.planned_episode_registry.get_planned_uuids = AsyncMock(
             return_value={'plan-ep-1'}
@@ -5085,8 +5137,10 @@ class TestSearchGraphitiFiltering:
             ),
         ])
 
-        scope = Scope(project_id='test')
-        results = await service_with_registry._search_graphiti('fact', scope, 10)
+        results = await service_with_registry.search(
+            'fact', project_id='test', stores=['graphiti'], limit=10,
+            anchor_topics=False,
+        )
 
         assert len(results) == 1, 'Edge with non-planned episodes must NOT be excluded'
 
@@ -5095,21 +5149,21 @@ class TestSearchGraphitiFiltering:
         """When planned_episode_registry is None, no filtering occurs."""
         from _fm_helpers import MockEdge
 
-        from fused_memory.models.scope import Scope
-
         service.planned_episode_registry = None
         injected_backends(service).graphiti.search = AsyncMock(return_value=[
             MockEdge(fact='Some fact', uuid='edge-1', episodes=['ep-1']),
         ])
 
-        scope = Scope(project_id='test')
-        results = await service._search_graphiti('fact', scope, 10)
+        results = await service.search(
+            'fact', project_id='test', stores=['graphiti'], limit=10,
+            anchor_topics=False,
+        )
 
         assert len(results) == 1, 'Without registry, all edges must be returned'
 
 
 class TestSearchGraphitiIncludePlanned:
-    """step-13: _search_graphiti with include_planned=True includes planned edges and marks them."""
+    """step-13: search's Graphiti leg with include_planned=True includes planned edges and marks them."""
 
     @pytest.fixture
     def service_with_registry(self, service):
@@ -5127,8 +5181,6 @@ class TestSearchGraphitiIncludePlanned:
         """With include_planned=True, edges that would normally be filtered are included."""
         from _fm_helpers import MockEdge
 
-        from fused_memory.models.scope import Scope
-
         ep1, ep2 = 'plan-ep-1', 'plan-ep-2'
         service_with_registry.planned_episode_registry.get_planned_uuids = AsyncMock(
             return_value={ep1, ep2}
@@ -5141,9 +5193,9 @@ class TestSearchGraphitiIncludePlanned:
             ),
         ])
 
-        scope = Scope(project_id='test')
-        results = await service_with_registry._search_graphiti(
-            'CostStore', scope, 10, include_planned=True
+        results = await service_with_registry.search(
+            'CostStore', project_id='test', stores=['graphiti'], limit=10, include_planned=True,
+            anchor_topics=False,
         )
 
         assert len(results) == 1, (
@@ -5157,8 +5209,6 @@ class TestSearchGraphitiIncludePlanned:
         """With include_planned=True, planned edges have metadata['planned'] = True."""
         from _fm_helpers import MockEdge
 
-        from fused_memory.models.scope import Scope
-
         ep1 = 'plan-ep-1'
         service_with_registry.planned_episode_registry.get_planned_uuids = AsyncMock(
             return_value={ep1}
@@ -5171,9 +5221,9 @@ class TestSearchGraphitiIncludePlanned:
             ),
         ])
 
-        scope = Scope(project_id='test')
-        results = await service_with_registry._search_graphiti(
-            'planned', scope, 10, include_planned=True
+        results = await service_with_registry.search(
+            'planned', project_id='test', stores=['graphiti'], limit=10, include_planned=True,
+            anchor_topics=False,
         )
 
         assert len(results) == 1
@@ -5190,8 +5240,7 @@ class TestSearchGraphitiIncludePlanned:
         """metadata['planned'] coexists with store_rank/store_score stamping."""
         from _fm_helpers import MockEdge
 
-        from fused_memory.models.scope import Scope
-        from fused_memory.services.memory_service import RRF_K
+        from fused_memory.services.memory_reads import RRF_K
 
         ep1 = 'plan-ep-1'
         service_with_registry.planned_episode_registry.get_planned_uuids = AsyncMock(
@@ -5202,9 +5251,9 @@ class TestSearchGraphitiIncludePlanned:
             MockEdge(fact='PRD: planned fact', uuid='edge-planned', episodes=[ep1]),
         ])
 
-        scope = Scope(project_id='test')
-        results = await service_with_registry._search_graphiti(
-            'planned', scope, 10, include_planned=True
+        results = await service_with_registry.search(
+            'planned', project_id='test', stores=['graphiti'], limit=10, include_planned=True,
+            anchor_topics=False,
         )
 
         assert [r.id for r in results] == ['edge-real', 'edge-planned']
@@ -5219,12 +5268,11 @@ class TestSearchGraphitiIncludePlanned:
 
 
 class TestSearchMem0Filtering:
-    """step-15: _search_mem0 filtering — exclude planned=True by default, include with flag."""
+    """step-15: search's Mem0 leg filtering — exclude planned=True by default, include with flag."""
 
     @pytest.mark.asyncio
     async def test_planned_result_excluded_by_default(self, service):
         """Result with metadata.planned=True is excluded from default search."""
-        from fused_memory.models.scope import Scope
 
         injected_backends(service).mem0.search = AsyncMock(return_value={
             'results': [
@@ -5237,9 +5285,12 @@ class TestSearchMem0Filtering:
             ]
         })
 
-        scope = Scope(project_id='test')
-        results = await service._search_mem0('GraphQL', scope, 10)
+        results = await service.search(
+            'GraphQL', project_id='test', stores=['mem0'], limit=10,
+            anchor_topics=False,
+        )
 
+        assert not results.degraded
         assert len(results) == 0, (
             'Result with planned=True must be excluded from default Mem0 search'
         )
@@ -5247,7 +5298,6 @@ class TestSearchMem0Filtering:
     @pytest.mark.asyncio
     async def test_planned_result_included_when_include_planned_true(self, service):
         """Result with metadata.planned=True is included when include_planned=True."""
-        from fused_memory.models.scope import Scope
 
         injected_backends(service).mem0.search = AsyncMock(return_value={
             'results': [
@@ -5260,8 +5310,10 @@ class TestSearchMem0Filtering:
             ]
         })
 
-        scope = Scope(project_id='test')
-        results = await service._search_mem0('GraphQL', scope, 10, include_planned=True)
+        results = await service.search(
+            'GraphQL', project_id='test', stores=['mem0'], limit=10, include_planned=True,
+            anchor_topics=False,
+        )
 
         assert len(results) == 1, (
             'Result with planned=True must be included when include_planned=True'
@@ -5270,7 +5322,6 @@ class TestSearchMem0Filtering:
     @pytest.mark.asyncio
     async def test_non_planned_result_not_excluded(self, service):
         """Result without planned metadata is NOT excluded."""
-        from fused_memory.models.scope import Scope
 
         injected_backends(service).mem0.search = AsyncMock(return_value={
             'results': [
@@ -5283,14 +5334,16 @@ class TestSearchMem0Filtering:
             ]
         })
 
-        scope = Scope(project_id='test')
-        results = await service._search_mem0('PostgreSQL', scope, 10)
+        results = await service.search(
+            'PostgreSQL', project_id='test', stores=['mem0'], limit=10,
+            anchor_topics=False,
+        )
 
         assert len(results) == 1, 'Non-planned result must NOT be excluded'
 
 
 class TestSearchMem0RrfFields:
-    """Task 3658: _search_mem0 stamps store_rank/store_score and scores via RRF.
+    """Task 3658: search's Mem0 leg stamps store_rank/store_score and scores via RRF.
 
     The Mem0 cosine no longer reaches relevance_score at all — it moves to
     metadata['store_score'], the honest per-store signal the E1 retrieval probe
@@ -5301,8 +5354,7 @@ class TestSearchMem0RrfFields:
     @pytest.mark.asyncio
     async def test_rank_is_contiguous_over_survivors_and_score_is_rrf(self, service):
         """Ranks are 1-based over survivors; a planned skip does not consume one."""
-        from fused_memory.models.scope import Scope
-        from fused_memory.services.memory_service import RRF_K
+        from fused_memory.services.memory_reads import RRF_K
 
         injected_backends(service).mem0.search = AsyncMock(return_value={
             'results': [
@@ -5322,8 +5374,10 @@ class TestSearchMem0RrfFields:
             ]
         })
 
-        scope = Scope(project_id='test')
-        results = await service._search_mem0('storage', scope, 10)
+        results = await service.search(
+            'storage', project_id='test', stores=['mem0'], limit=10,
+            anchor_topics=False,
+        )
 
         assert [r.id for r in results] == ['m-1', 'm-3']
         assert [r.metadata['store_rank'] for r in results] == [1, 2], (
@@ -5344,7 +5398,6 @@ class TestSearchMem0RrfFields:
     @pytest.mark.asyncio
     async def test_preexisting_metadata_keys_survive_stamping(self, service):
         """category/planned and other backend keys coexist with the two new keys."""
-        from fused_memory.models.scope import Scope
 
         injected_backends(service).mem0.search = AsyncMock(return_value={
             'results': [
@@ -5359,8 +5412,10 @@ class TestSearchMem0RrfFields:
             ]
         })
 
-        scope = Scope(project_id='test')
-        results = await service._search_mem0('planned', scope, 10, include_planned=True)
+        results = await service.search(
+            'planned', project_id='test', stores=['mem0'], limit=10, include_planned=True,
+            anchor_topics=False,
+        )
 
         meta = results[0].metadata
         assert meta['category'] == 'procedural_knowledge'
@@ -5372,14 +5427,13 @@ class TestSearchMem0RrfFields:
 
     @pytest.mark.asyncio
     async def test_stamping_does_not_mutate_the_backend_response_dict(self, service):
-        """_search_mem0 must COPY the backend metadata dict before stamping.
+        """search's Mem0 leg must COPY the backend metadata dict before stamping.
 
         `meta` is the dict object lifted straight out of the Mem0Backend.search
         response; stamping into it would mutate the caller's response structure
         in place — invisible in the common path, and exactly the kind of
         aliasing bug no other test would catch.
         """
-        from fused_memory.models.scope import Scope
 
         meta_1 = {'category': 'observations_and_summaries'}
         meta_2 = {'category': 'observations_and_summaries'}
@@ -5390,8 +5444,10 @@ class TestSearchMem0RrfFields:
             ]
         })
 
-        scope = Scope(project_id='test')
-        results = await service._search_mem0('anything', scope, 10)
+        results = await service.search(
+            'anything', project_id='test', stores=['mem0'], limit=10,
+            anchor_topics=False,
+        )
 
         for original in (meta_1, meta_2):
             assert 'store_rank' not in original, (
@@ -5408,8 +5464,7 @@ class TestSearchMem0RrfFields:
     @pytest.mark.asyncio
     async def test_missing_score_defaults_to_zero_and_still_gets_a_rank(self, service):
         """A result with no 'score' key keeps the existing 0.0 default."""
-        from fused_memory.models.scope import Scope
-        from fused_memory.services.memory_service import RRF_K
+        from fused_memory.services.memory_reads import RRF_K
 
         injected_backends(service).mem0.search = AsyncMock(return_value={
             'results': [
@@ -5417,8 +5472,10 @@ class TestSearchMem0RrfFields:
             ]
         })
 
-        scope = Scope(project_id='test')
-        results = await service._search_mem0('anything', scope, 10)
+        results = await service.search(
+            'anything', project_id='test', stores=['mem0'], limit=10,
+            anchor_topics=False,
+        )
 
         assert len(results) == 1
         assert results[0].metadata['store_score'] == 0.0
@@ -5427,12 +5484,11 @@ class TestSearchMem0RrfFields:
 
 
 class TestSearchMem0CreatedAt:
-    """step-1 (task-1369): _search_mem0 propagates Mem0 server-stamped created_at to MemoryResult."""
+    """step-1 (task-1369): search's Mem0 leg propagates Mem0 server-stamped created_at to MemoryResult."""
 
     @pytest.mark.asyncio
     async def test_created_at_populated_from_top_level_field(self, service):
         """When mem0.search returns a result with top-level created_at, MemoryResult.created_at is set."""
-        from fused_memory.models.scope import Scope
 
         injected_backends(service).mem0.search = AsyncMock(return_value={
             'results': [
@@ -5446,8 +5502,10 @@ class TestSearchMem0CreatedAt:
             ]
         })
 
-        scope = Scope(project_id='test')
-        results = await service._search_mem0('x', scope, 10)
+        results = await service.search(
+            'x', project_id='test', stores=['mem0'], limit=10,
+            anchor_topics=False,
+        )
 
         assert len(results) == 1
         assert results[0].created_at == '2026-05-15T10:00:00+00:00', (
@@ -5457,7 +5515,6 @@ class TestSearchMem0CreatedAt:
     @pytest.mark.asyncio
     async def test_created_at_is_none_when_key_absent(self, service):
         """When mem0.search returns a result without created_at, MemoryResult.created_at is None."""
-        from fused_memory.models.scope import Scope
 
         injected_backends(service).mem0.search = AsyncMock(return_value={
             'results': [
@@ -5470,8 +5527,10 @@ class TestSearchMem0CreatedAt:
             ]
         })
 
-        scope = Scope(project_id='test')
-        results = await service._search_mem0('y', scope, 10)
+        results = await service.search(
+            'y', project_id='test', stores=['mem0'], limit=10,
+            anchor_topics=False,
+        )
 
         assert len(results) == 1
         assert results[0].created_at is None, (
@@ -5480,69 +5539,53 @@ class TestSearchMem0CreatedAt:
 
 
 class TestSearchIncludePlannedPassthrough:
-    """step-17: MemoryService.search passes include_planned to _search_graphiti and _search_mem0."""
+    """step-17: MemoryService.search hands include_planned to both store legs."""
+
+    @pytest.fixture
+    def seeded_service(self, service):
+        """Both stores hold one planned-only hit: a Graphiti edge and a Mem0 memory."""
+        from _fm_helpers import MockEdge
+
+        registry = MagicMock(spec=PlannedEpisodeRegistry)
+        registry.get_planned_uuids = AsyncMock(return_value={'plan-ep-1'})
+        service.planned_episode_registry = registry
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[
+            MockEdge(fact='PRD: planned edge', uuid='edge-planned', episodes=['plan-ep-1']),
+        ])
+        injected_backends(service).mem0.search = AsyncMock(return_value={
+            'results': [
+                {
+                    'id': 'm-planned',
+                    'memory': 'PRD: planned memory',
+                    'score': 0.9,
+                    'metadata': {'category': 'decisions_and_rationale', 'planned': True},
+                },
+            ]
+        })
+        return service
 
     @pytest.mark.asyncio
-    async def test_include_planned_true_passes_through_to_graphiti(self, service):
-        """search(include_planned=True) passes the flag to _search_graphiti."""
-        from unittest.mock import patch
-
-        captured_kwargs = {}
-
-        async def mock_search_graphiti(query, scope, limit, include_planned=False):
-            captured_kwargs['include_planned'] = include_planned
-            return []
-
-        with patch.object(service, '_search_graphiti', side_effect=mock_search_graphiti):
-            await service.search(
-                query='test', project_id='test', stores=['graphiti'],
-                include_planned=True
-            )
-
-        assert captured_kwargs.get('include_planned') is True, (
-            'include_planned=True must be forwarded to _search_graphiti'
+    async def test_default_drops_planned_hits_from_both_stores(self, seeded_service):
+        results = await seeded_service.search(
+            'planned', project_id='test', stores=['graphiti', 'mem0'], limit=10,
+            anchor_topics=False,
         )
+
+        assert list(results) == []
+        assert not results.degraded
 
     @pytest.mark.asyncio
-    async def test_include_planned_false_passes_through_to_mem0(self, service):
-        """search(include_planned=False) [default] passes False to _search_mem0."""
-        from unittest.mock import patch
-
-        captured_kwargs = {}
-
-        async def mock_search_mem0(query, scope, limit, include_planned=False, categories=None):
-            captured_kwargs['include_planned'] = include_planned
-            return []
-
-        with patch.object(service, '_search_mem0', side_effect=mock_search_mem0):
-            await service.search(
-                query='test', project_id='test', stores=['mem0'],
-            )
-
-        assert captured_kwargs.get('include_planned') is False, (
-            'include_planned=False (default) must be forwarded to _search_mem0'
+    async def test_include_planned_returns_planned_hits_from_both_stores(self, seeded_service):
+        results = await seeded_service.search(
+            'planned', project_id='test', stores=['graphiti', 'mem0'], limit=10,
+            include_planned=True, anchor_topics=False,
         )
 
-    @pytest.mark.asyncio
-    async def test_include_planned_true_passes_through_to_mem0(self, service):
-        """search(include_planned=True) passes True to _search_mem0."""
-        from unittest.mock import patch
-
-        captured_kwargs = {}
-
-        async def mock_search_mem0(query, scope, limit, include_planned=False, categories=None):
-            captured_kwargs['include_planned'] = include_planned
-            return []
-
-        with patch.object(service, '_search_mem0', side_effect=mock_search_mem0):
-            await service.search(
-                query='test', project_id='test', stores=['mem0'],
-                include_planned=True
-            )
-
-        assert captured_kwargs.get('include_planned') is True, (
-            'include_planned=True must be forwarded to _search_mem0'
-        )
+        by_id = {r.id: r for r in results}
+        assert set(by_id) == {'edge-planned', 'm-planned'}
+        assert by_id['edge-planned'].metadata['planned'] is True
+        assert by_id['m-planned'].metadata['planned'] is True
+        assert not results.degraded
 
 
 class TestQueueTransientConfigWiring:
@@ -5567,15 +5610,13 @@ class TestQueueTransientConfigWiring:
 
 
 class TestSearchGraphitiInvalidatedFiltering:
-    """Task 312: _search_graphiti filters out edges where invalid_at is not None."""
+    """Task 312: search's Graphiti leg filters out edges where invalid_at is not None."""
 
     # step-1: edge with invalid_at set is excluded
     @pytest.mark.asyncio
     async def test_edge_with_invalid_at_excluded(self, service):
-        """Edge with non-null invalid_at is excluded from _search_graphiti results."""
+        """Edge with non-null invalid_at is excluded from Graphiti search results."""
         from _fm_helpers import MockEdge
-
-        from fused_memory.models.scope import Scope
 
         dt_invalid = datetime(2024, 9, 1, 10, 0, 0, tzinfo=UTC)
         injected_backends(service).graphiti.search = AsyncMock(return_value=[
@@ -5587,9 +5628,12 @@ class TestSearchGraphitiInvalidatedFiltering:
             ),
         ])
 
-        scope = Scope(project_id='test')
-        results = await service._search_graphiti('Service B', scope, 10)
+        results = await service.search(
+            'Service B', project_id='test', stores=['graphiti'], limit=10,
+            anchor_topics=False,
+        )
 
+        assert not results.degraded
         assert len(results) == 0, (
             'Edge with non-null invalid_at must be excluded from search results'
         )
@@ -5597,10 +5641,8 @@ class TestSearchGraphitiInvalidatedFiltering:
     # step-3: edge with invalid_at=None is NOT excluded
     @pytest.mark.asyncio
     async def test_edge_without_invalid_at_not_excluded(self, service):
-        """Edge with invalid_at=None (valid fact) is included in _search_graphiti results."""
+        """Edge with invalid_at=None (valid fact) is included in Graphiti search results."""
         from _fm_helpers import MockEdge
-
-        from fused_memory.models.scope import Scope
 
         dt_valid = datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC)
         injected_backends(service).graphiti.search = AsyncMock(return_value=[
@@ -5612,8 +5654,10 @@ class TestSearchGraphitiInvalidatedFiltering:
             ),
         ])
 
-        scope = Scope(project_id='test')
-        results = await service._search_graphiti('Service A', scope, 10)
+        results = await service.search(
+            'Service A', project_id='test', stores=['graphiti'], limit=10,
+            anchor_topics=False,
+        )
 
         assert len(results) == 1, (
             'Edge with invalid_at=None must be included in search results'
@@ -5626,8 +5670,6 @@ class TestSearchGraphitiInvalidatedFiltering:
         """3 edges (2 valid, 1 invalidated) → exactly 2 results, invalidated excluded."""
         from _fm_helpers import MockEdge
 
-        from fused_memory.models.scope import Scope
-
         dt_valid = datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC)
         dt_invalid = datetime(2024, 9, 1, 0, 0, 0, tzinfo=UTC)
         injected_backends(service).graphiti.search = AsyncMock(return_value=[
@@ -5636,8 +5678,10 @@ class TestSearchGraphitiInvalidatedFiltering:
             MockEdge(fact='Current fact C', uuid='edge-valid-c', valid_at=dt_valid, invalid_at=None),
         ])
 
-        scope = Scope(project_id='test')
-        results = await service._search_graphiti('fact', scope, 10)
+        results = await service.search(
+            'fact', project_id='test', stores=['graphiti'], limit=10,
+            anchor_topics=False,
+        )
 
         assert len(results) == 2, (
             'Only 2 of 3 edges are valid; 1 invalidated edge must be excluded'
@@ -5649,16 +5693,17 @@ class TestSearchGraphitiInvalidatedFiltering:
         assert 'edge-valid-a' in result_ids
         assert 'edge-valid-c' in result_ids
 
-    # step-7: _search_graphiti over-fetches from Graphiti to compensate for filtered edges
+    # step-7: search's Graphiti leg over-fetches from Graphiti to compensate for filtered edges
     @pytest.mark.asyncio
     async def test_overfetch_compensates_for_filtered_edges(self, service):
-        """_search_graphiti calls graphiti.search with num_results=int(limit*1.5)+1."""
-        from fused_memory.models.scope import Scope
+        """search's Graphiti leg calls graphiti.search with num_results=int(limit*1.5)+1."""
 
         injected_backends(service).graphiti.search = AsyncMock(return_value=[])
 
-        scope = Scope(project_id='test')
-        await service._search_graphiti('query', scope, limit=10)
+        await service.search(
+            'query', project_id='test', stores=['graphiti'], limit=10,
+            anchor_topics=False,
+        )
 
         injected_backends(service).graphiti.search.assert_called_once()
         call_kwargs = injected_backends(service).graphiti.search.call_args
@@ -5675,8 +5720,6 @@ class TestSearchGraphitiInvalidatedFiltering:
         """When Graphiti returns more valid edges than limit, results are capped at limit."""
         from _fm_helpers import MockEdge
 
-        from fused_memory.models.scope import Scope
-
         dt_valid = datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC)
         # 15 valid edges returned by Graphiti
         edges = [
@@ -5685,8 +5728,10 @@ class TestSearchGraphitiInvalidatedFiltering:
         ]
         injected_backends(service).graphiti.search = AsyncMock(return_value=edges)
 
-        scope = Scope(project_id='test')
-        results = await service._search_graphiti('fact', scope, limit=10)
+        results = await service.search(
+            'fact', project_id='test', stores=['graphiti'], limit=10,
+            anchor_topics=False,
+        )
 
         assert len(results) == 10, (
             'Results must be truncated to limit=10 when Graphiti returns more valid edges'
@@ -5709,8 +5754,7 @@ class TestSearchGraphitiInvalidatedFiltering:
         """
         from _fm_helpers import MockEdge
 
-        from fused_memory.models.scope import Scope
-        from fused_memory.services.memory_service import RRF_K
+        from fused_memory.services.memory_reads import RRF_K
 
         dt_valid = datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC)
         dt_invalid = datetime(2024, 9, 1, 0, 0, 0, tzinfo=UTC)
@@ -5723,8 +5767,10 @@ class TestSearchGraphitiInvalidatedFiltering:
             MockEdge(fact='Fact at pos 4', uuid='pos-4', valid_at=dt_valid, invalid_at=None),        # survivor -> rank 3
         ])
 
-        scope = Scope(project_id='test')
-        results = await service._search_graphiti('fact', scope, limit=10)
+        results = await service.search(
+            'fact', project_id='test', stores=['graphiti'], limit=10,
+            anchor_topics=False,
+        )
 
         assert len(results) == 3, 'Three edges should survive filtering'
 
@@ -5774,8 +5820,6 @@ class TestSearchGraphitiInvalidatedFiltering:
         """
         from _fm_helpers import MockEdge
 
-        from fused_memory.models.scope import Scope
-
         dt_valid = datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC)
         dt_retired = datetime(2024, 9, 1, 0, 0, 0, tzinfo=UTC)
 
@@ -5803,8 +5847,10 @@ class TestSearchGraphitiInvalidatedFiltering:
             ),
         ])
 
-        scope = Scope(project_id='test')
-        results = await service._search_graphiti('fact', scope, limit=10)
+        results = await service.search(
+            'fact', project_id='test', stores=['graphiti'], limit=10,
+            anchor_topics=False,
+        )
 
         assert [r.id for r in results] == ['edge-active', 'edge-restored'], (
             'the superseded edge must be dropped (task 312) and the restored '
@@ -5938,7 +5984,7 @@ class TestSearchRrfMerge:
     @pytest.mark.asyncio
     async def test_relevance_score_is_the_fused_ordinal(self, service):
         """Every merged result scores 1/(RRF_K + its own store_rank)."""
-        from fused_memory.services.memory_service import RRF_K
+        from fused_memory.services.memory_reads import RRF_K
 
         service.router.route = AsyncMock(return_value=self._route(SourceStore.graphiti))
         self._seed_both_stores(service)
@@ -7469,7 +7515,7 @@ class TestSearchFailureDiagnostics:
 
         RED: search() does not populate failure_diagnostics yet.
         """
-        from fused_memory.services.memory_service import SearchResults
+        from fused_memory.services.memory_reads import SearchResults
 
         injected_backends(service).graphiti.search = AsyncMock(side_effect=RuntimeError('cypher boom'))
         injected_backends(service).mem0.search = AsyncMock(return_value={
@@ -7609,7 +7655,7 @@ class TestSearchFailureDiagnostics:
         """
         injected_backends(service).graphiti.search = AsyncMock(side_effect=RuntimeError('cypher boom'))
 
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_reads'):
             await service.search(query='qshape', project_id='reify')
 
         matching = [r for r in caplog.records if r.message == 'search.store_failed']
@@ -7810,7 +7856,7 @@ class TestGetMemoryTimeoutNotCoercedToNotFound:
 
     @pytest.mark.asyncio
     async def test_mem0_read_timeout_propagates(self, service):
-        from fused_memory.services.memory_service import MemoryNotFoundError
+        from fused_memory.services.memory_reads import MemoryNotFoundError
 
         uuid = '77a3f6bc-0000-0000-0000-000000000000'
         injected_backends(service).mem0.get = AsyncMock(
@@ -8094,8 +8140,15 @@ class TestGetMem0DeletionTombstone:
     cite_memory, so it is deliberately NOT widened — see the last test here.
     """
 
+    @pytest.fixture
+    def service_with_ledger(self, mock_config, build_memory_service):
+        """Factory: the ``service`` fixture's service, constructed with *recon_ledger*."""
+        def _build(recon_ledger) -> MemoryService:
+            return _mocked_service(mock_config, build_memory_service, recon_ledger=recon_ledger)
+        return _build
+
     @pytest.mark.asyncio
-    async def test_returns_decoded_payload_with_row_timestamps(self, service):
+    async def test_returns_decoded_payload_with_row_timestamps(self, service_with_ledger):
         """The decoded payload, plus the row's own created_at/expires_at.
 
         The row's timestamps are exposed under tombstone_-prefixed keys rather
@@ -8116,10 +8169,11 @@ class TestGetMem0DeletionTombstone:
             'recon_pool': 'stage1_cycle_summary',
             'run_id': 'run-victim', # the VICTIM's, distinct from deleting_run_id
         }
-        service.recon_ledger = MagicMock()
-        service.recon_ledger.get_mem0_tombstone = AsyncMock(
+        ledger = MagicMock()
+        ledger.get_mem0_tombstone = AsyncMock(
             return_value=_tombstone_row(json.dumps(payload))
         )
+        service = service_with_ledger(ledger)
 
         result = await service.get_mem0_deletion_tombstone('dark_factory', 'mem-victim')
 
@@ -8130,15 +8184,16 @@ class TestGetMem0DeletionTombstone:
         assert result['tombstone_expires_at'] == '2026-08-19T00:00:00+00:00'
         # The victim's created_at must survive the merge unclobbered.
         assert result['created_at'] == '2026-07-01T00:00:00+00:00'
-        service.recon_ledger.get_mem0_tombstone.assert_awaited_once_with(
+        ledger.get_mem0_tombstone.assert_awaited_once_with(
             'dark_factory', 'mem-victim'
         )
 
     @pytest.mark.asyncio
-    async def test_no_row_returns_none(self, service):
+    async def test_no_row_returns_none(self, service_with_ledger):
         """No tombstone for this uuid → None (the ordinary never-deleted case)."""
-        service.recon_ledger = MagicMock()
-        service.recon_ledger.get_mem0_tombstone = AsyncMock(return_value=None)
+        ledger = MagicMock()
+        ledger.get_mem0_tombstone = AsyncMock(return_value=None)
+        service = service_with_ledger(ledger)
 
         assert await service.get_mem0_deletion_tombstone('dark_factory', 'm') is None
 
@@ -8146,25 +8201,26 @@ class TestGetMem0DeletionTombstone:
     async def test_no_ledger_wired_returns_none_without_raising(self, service):
         """A deployment running recon_ledger_enabled=False degrades to None.
 
-        Same getattr(self, 'recon_ledger', None) optional-store precedent as
-        get_cycle_summary_presence and summary_pool.write_cycle_summary.
+        The service is built without a ledger, the same optional store
+        get_cycle_summary_presence and summary_pool.write_cycle_summary accept.
         """
         assert getattr(service, 'recon_ledger', None) is None
         assert await service.get_mem0_deletion_tombstone('dark_factory', 'm') is None
 
     @pytest.mark.asyncio
-    async def test_malformed_payload_returns_none_and_warns(self, service, caplog):
+    async def test_malformed_payload_returns_none_and_warns(self, service_with_ledger, caplog):
         """Undecodable payload_json → None plus one WARNING, never a raise.
 
         A corrupt tombstone must not break the read of the record it documents:
         the auditor still gets a clean not-found rather than a stack trace.
         """
-        service.recon_ledger = MagicMock()
-        service.recon_ledger.get_mem0_tombstone = AsyncMock(
+        ledger = MagicMock()
+        ledger.get_mem0_tombstone = AsyncMock(
             return_value=_tombstone_row('{not json at all')
         )
+        service = service_with_ledger(ledger)
 
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_reads'):
             result = await service.get_mem0_deletion_tombstone('dark_factory', 'mem-victim')
 
         assert result is None
@@ -8173,7 +8229,7 @@ class TestGetMem0DeletionTombstone:
         assert 'mem-victim' in caplog.text
 
     @pytest.mark.asyncio
-    async def test_raising_store_returns_none_and_warns(self, service, caplog):
+    async def test_raising_store_returns_none_and_warns(self, service_with_ledger, caplog):
         """A raising ledger read → None plus one WARNING with exc_info.
 
         The docstring promises "fail-safe throughout", so the guard belongs
@@ -8184,12 +8240,13 @@ class TestGetMem0DeletionTombstone:
         the undiscoverability class task 3041 was filed to fix (reviewer
         finding robustness, amendment pass).
         """
-        service.recon_ledger = MagicMock()
-        service.recon_ledger.get_mem0_tombstone = AsyncMock(
+        ledger = MagicMock()
+        ledger.get_mem0_tombstone = AsyncMock(
             side_effect=RuntimeError('database is locked')
         )
+        service = service_with_ledger(ledger)
 
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_reads'):
             result = await service.get_mem0_deletion_tombstone('dark_factory', 'mem-victim')
 
         assert result is None
@@ -8201,40 +8258,42 @@ class TestGetMem0DeletionTombstone:
         )
 
     @pytest.mark.asyncio
-    async def test_ordinary_absence_is_silent(self, service, caplog):
+    async def test_ordinary_absence_is_silent(self, service, service_with_ledger, caplog):
         """No ledger and no row are ordinary STATES, not faults — neither logs.
 
         The other half of the loud-over-silent split: if every never-deleted
         lookup warned, the fault WARNING above would drown in noise and stop
         meaning "the tombstone store is broken".
         """
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
-            assert await service.get_mem0_deletion_tombstone('dark_factory', 'm') is None
+        ledger = MagicMock()
+        ledger.get_mem0_tombstone = AsyncMock(return_value=None)
+        ledgered = service_with_ledger(ledger)
 
-            service.recon_ledger = MagicMock()
-            service.recon_ledger.get_mem0_tombstone = AsyncMock(return_value=None)
+        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_reads'):
             assert await service.get_mem0_deletion_tombstone('dark_factory', 'm') is None
+            assert await ledgered.get_mem0_deletion_tombstone('dark_factory', 'm') is None
 
         assert not [r for r in caplog.records if r.levelno >= logging.WARNING], (
             f'ordinary absence must be silent: {caplog.text!r}'
         )
 
     @pytest.mark.asyncio
-    async def test_non_object_payload_returns_none_and_warns(self, service, caplog):
+    async def test_non_object_payload_returns_none_and_warns(self, service_with_ledger, caplog):
         """Valid JSON that isn't an object (e.g. a list) is treated as malformed."""
-        service.recon_ledger = MagicMock()
-        service.recon_ledger.get_mem0_tombstone = AsyncMock(
+        ledger = MagicMock()
+        ledger.get_mem0_tombstone = AsyncMock(
             return_value=_tombstone_row('[1, 2, 3]')
         )
+        service = service_with_ledger(ledger)
 
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_reads'):
             result = await service.get_mem0_deletion_tombstone('dark_factory', 'mem-victim')
 
         assert result is None
         assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
 
     @pytest.mark.asyncio
-    async def test_get_memory_by_id_contract_unchanged_by_a_present_tombstone(self, service):
+    async def test_get_memory_by_id_contract_unchanged_by_a_present_tombstone(self, service_with_ledger):
         """LOAD-BEARING: get_memory_by_id still returns plain None on a miss, and
         still PROPAGATES a backend TimeoutError, even when a tombstone exists.
 
@@ -8244,10 +8303,11 @@ class TestGetMem0DeletionTombstone:
         flip every one of them. The tombstone is surfaced at the MCP tool
         boundary instead (server/tools.py), not here.
         """
-        service.recon_ledger = MagicMock()
-        service.recon_ledger.get_mem0_tombstone = AsyncMock(
+        ledger = MagicMock()
+        ledger.get_mem0_tombstone = AsyncMock(
             return_value=_tombstone_row('{"deleter": "stage1_cycle_summary_trim"}')
         )
+        service = service_with_ledger(ledger)
 
         injected_backends(service).mem0.get_point_by_id = AsyncMock(return_value=None)
         assert await service.get_memory_by_id(project_id='dark_factory', memory_id='mem-victim') is None

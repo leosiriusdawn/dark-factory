@@ -37,6 +37,7 @@ from typing import Any
 import pytest
 from _fm_falkor_live import FALKOR_HOST, FALKOR_PORT, falkor_skipif, unique_graph_name
 from _fm_helpers import load_script_module
+from _width_guards import empty_registry_guard
 from falkordb.asyncio import FalkorDB
 from redis.exceptions import ConnectionError as RedisConnectionError
 from shared.testing_streams import (
@@ -228,7 +229,7 @@ class TestPayloadKind:
                 self.source_descriptions.append(kwargs['source_description'])
 
         client = _RecordingClient()
-        backend = GraphitiBackend(mock_config)
+        backend = GraphitiBackend(mock_config, width_guard=empty_registry_guard(mock_config))
         monkeypatch.setattr(backend, '_client_for', lambda group_id: client)
 
         asyncio.run(

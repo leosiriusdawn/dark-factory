@@ -2216,6 +2216,146 @@ class TestParsePytestFailures:
             'tests/d.py::test_4',
         ]
 
+    _DIRECT_CAUSE = 'The above exception was the direct cause of the following exception:'
+    _DURING_HANDLING = 'During handling of the above exception, another exception occurred:'
+
+    @pytest.mark.parametrize('separator', [_DIRECT_CAUSE, _DURING_HANDLING], ids=['direct-cause', 'during-handling'])
+    def test_a_chained_failure_without_a_reason_takes_the_outermost_exceptions_e_line(self, separator):
+        output = (
+            '=== FAILURES ===\n'
+            '___ TestBox.test_x ___\n'
+            "base_events.py:723: in run_until_complete\n"
+            'E   RuntimeError: Event loop stopped before Future completed.\n'
+            '\n'
+            f'{separator}\n'
+            'pytest_timeout_delivery.py:122: in pytest_runtest_call\n'
+            'pytest_timeout_delivery.py:76: in _enforce_fired_timeout\n'
+            'E   Failed: Timeout (>10.0s) from pytest-timeout.\n'
+            '----------------------------- Captured stdout call -----------------------------\n'
+            '+++ Timeout +++\n'
+            'stack line\n'
+            '=== short test summary info ===\n'
+            'FAILED tests/a.py::TestBox::test_x\n'
+        )
+        assert self._parse(output) == [
+            ('tests/a.py::TestBox::test_x', 'failed', 'Failed: Timeout (>10.0s) from pytest-timeout.'),
+        ]
+
+    def test_a_three_exception_chain_takes_the_last_exceptions_e_line(self):
+        output = (
+            '=== FAILURES ===\n'
+            '___ TestBox.test_x ___\n'
+            'E   KeyError: first\n'
+            '\n'
+            f'{self._DURING_HANDLING}\n'
+            'E   ValueError: second\n'
+            '\n'
+            f'{self._DIRECT_CAUSE}\n'
+            'E   OSError: third\n'
+            '=== short test summary info ===\n'
+            'FAILED tests/a.py::TestBox::test_x\n'
+        )
+        assert self._parse(output) == [('tests/a.py::TestBox::test_x', 'failed', 'OSError: third')]
+
+    def test_a_chained_failures_first_line_is_the_same_with_or_without_the_summary_reason(self):
+        section = (
+            '=== FAILURES ===\n'
+            '___ TestBox.test_x ___\n'
+            'E   RuntimeError: inner cause\n'
+            '\n'
+            f'{self._DIRECT_CAUSE}\n'
+            'E   ValueError: outer reason\n'
+            '=== short test summary info ===\n'
+        )
+        wide = self._parse(section + 'FAILED tests/a.py::TestBox::test_x - ValueError: outer reason\n')
+        narrow = self._parse(section + 'FAILED tests/a.py::TestBox::test_x\n')
+        assert wide == narrow == [('tests/a.py::TestBox::test_x', 'failed', 'ValueError: outer reason')]
+
+    def test_a_chain_separator_quoted_in_captured_output_does_not_move_the_reading(self):
+        output = (
+            '=== FAILURES ===\n'
+            '___ TestBox.test_x ___\n'
+            'tests/a.py:3: in test_x\n'
+            'E   AssertionError: body\n'
+            '------------------------------ Captured log call -------------------------------\n'
+            'ERROR root:a.py:9 handler failed\n'
+            'Traceback (most recent call last):\n'
+            '  File "a.py", line 5, in f\n'
+            'KeyError: k\n'
+            '\n'
+            f'{self._DIRECT_CAUSE}\n'
+            '\n'
+            'Traceback (most recent call last):\n'
+            '  File "a.py", line 7, in g\n'
+            'ValueError: v\n'
+            '=== short test summary info ===\n'
+            'FAILED tests/a.py::TestBox::test_x\n'
+        )
+        assert self._parse(output) == [('tests/a.py::TestBox::test_x', 'failed', 'AssertionError: body')]
+
+    _TRIMMED_TIMEOUT_OUTPUT = (
+        '=================================== FAILURES ===================================\n'
+        '___________________ TestMidLength.test_a_mid_length_node_id ____________________\n'
+        '\n'
+        'self = <test_t.TestMidLength object at 0x739bf2dc7610>\n'
+        '\n'
+        '    def test_a_mid_length_node_id(self):\n'
+        '>       pytest.fail("Timeout (>10.0s) from pytest-timeout.")\n'
+        'E       Failed: Timeout (>10.0s) from pytest-timeout.\n'
+        '\n'
+        'tests/test_t.py:6: Failed\n'
+        '=========================== short test summary info ============================\n'
+        'FAILED tests/test_t.py::TestMidLength::test_a_mid_length_node_id - Failed: Ti...\n'
+        '============================== 1 failed in 0.20s ===============================\n'
+    )
+
+    def test_a_reason_pytest_trimmed_to_fit_the_terminal_reads_in_full_from_the_section(self):
+        assert self._parse(self._TRIMMED_TIMEOUT_OUTPUT) == [
+            (
+                'tests/test_t.py::TestMidLength::test_a_mid_length_node_id', 'failed',
+                'Failed: Timeout (>10.0s) from pytest-timeout.',
+            ),
+        ]
+
+    def test_a_trimmed_reason_the_section_does_not_extend_is_kept_as_stated(self):
+        output = self._TRIMMED_TIMEOUT_OUTPUT.replace('E       Failed: Timeout', 'E       Other: Timeout')
+        assert self._parse(output) == [
+            ('tests/test_t.py::TestMidLength::test_a_mid_length_node_id', 'failed', 'Failed: Ti...'),
+        ]
+
+    def test_a_trimmed_reason_with_no_section_is_kept_as_stated(self):
+        output = (
+            '=== short test summary info ===\n'
+            'FAILED tests/test_t.py::TestMidLength::test_a_mid_length_node_id - Failed: Ti...\n'
+        )
+        assert self._parse(output) == [
+            ('tests/test_t.py::TestMidLength::test_a_mid_length_node_id', 'failed', 'Failed: Ti...'),
+        ]
+
+    @pytest.mark.parametrize('chained', [True, False], ids=['chained', 'unchained'])
+    def test_an_e_line_printed_in_captured_output_is_never_read_as_the_reason(self, chained):
+        cause = (
+            'Traceback (most recent call last):\n'
+            '  File "tests/a.py", line 5, in test_x\n'
+            "KeyError: 'inner'\n"
+            '\n'
+            f'{self._DIRECT_CAUSE}\n'
+            '\n'
+        ) if chained else ''
+        output = (
+            '=== FAILURES ===\n'
+            '___ TestBox.test_x ___\n'
+            f'{cause}'
+            'Traceback (most recent call last):\n'
+            '  File "tests/a.py", line 7, in test_x\n'
+            'ValueError: outer\n'
+            '----------------------------- Captured stdout call -----------------------------\n'
+            'E   fake from stdout\n'
+            '=== short test summary info ===\n'
+            'FAILED tests/a.py::TestBox::test_x\n'
+        )
+        assert self._parse(output) == [('tests/a.py::TestBox::test_x', 'failed', '')]
+
 
 class TestReproducedFailures:
     """``reproduced_failures(original, rerun)`` — the one home of the kind rule."""

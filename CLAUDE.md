@@ -313,7 +313,7 @@ add_memory(content="Task 3127 moved retries into the caller because they hid lat
 Always pass these parameters on write operations:
 - **`project_id`**: `"dark_factory"`
 - **`agent_id`**: descriptive identifier, e.g. `"claude-interactive"`, `"claude-task-7"`, `"reconciliation-stage-1"`
-- **`entities`**: declare what the write is about (`[]` if nothing), e.g. `[{'kind': 'task', 'id': 3127}]`. Omitting it always succeeds; a declaration your own content contradicts is rejected.
+- **`entities`**: declare what the write is about (`[]` if nothing), e.g. `[{'kind': 'task', 'id': 3127}]`. Omitting it always succeeds; a declaration your own content contradicts is rejected. A task entry may add a `relation` word and a note may declare the files it describes; when to use each is in `/memory` (`.claude/commands/memory.md`).
 
 ## Task Routing
 

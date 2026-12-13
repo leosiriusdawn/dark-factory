@@ -470,20 +470,41 @@ under heavy concurrent verify load the store can miss legs. That covers:
   `task_verify_dispatch`'s local path), stage `task`;
 - local merge verifies through `verify_runner.py::LocalRunner` under
   `merge_verify_breadth: full`, the remote cross-check's local trust anchor
-  included, stage `merge`.
+  included, stage `merge`;
+- remote verifies, under the remote runner's own configured name (task
+  12335). The runner host ships each junit leg's per-test outcomes back in
+  the verdict (`VerifyResult.leg_outcomes`), and the dispatcher's
+  `verify_runner.py::RemoteRunner` records every verdict it parses, a
+  no-verdict included, whenever the dispatch has an archive target: task
+  verifies from `task_verify_dispatch`, merge verifies from the merge pool,
+  and host preflights (stage `merge`, `task_id` `preflight`). The drift
+  probes and the verdict-parity harness pass no archive and record nothing.
+  A verify whose legs wrote no junit report (lint or type only, a test
+  command that is not a structured pytest, such as reify's `verify.sh`, or
+  a leg killed before it wrote its report) records nothing, quietly, as a
+  local one does. A host that predates task 12335, or whose junit reports
+  were written and none parsed, ships no outcomes: its verdict stands, its
+  run key has no `verify_run` row, and the dispatcher logs one WARNING.
 
-Nothing else writes rows yet: remote and laptop runners (and so host
-preflights, which dispatch only to remote runners), on-main probes, the
-history leg (`merge_lane/history_leg.py`), the merge-lane gates that call
+Nothing else writes rows yet: on-main probes, the history leg
+(`merge_lane/history_leg.py`), the merge-lane gates that call
 `run_verification` directly, and the CLI `verify-merge` path. Their absence
-from the store is not evidence a verify did not run. Every row's `runner` is
-`local` today.
+from the store is not evidence a verify did not run.
+
+**The wire cost.** A passing or skipped case crosses as a `[node id,
+seconds]` pair, a failure or error as a full row with its exception type and
+first-line message. That is about 140 bytes a case, mostly the node id,
+measured on archived reports on 2026-12-13: 6.9 MB for the largest
+orchestrator merge leg (49,153 cases, whose gzipped junit is 1.0 MB), 0.48 MB
+for a 3,477-case task-role orchestrator leg, and 0.23 MB for the median
+task-role leg (1,280 cases). The dispatcher parses the verdict and writes its
+rows off the event loop, then drops the outcomes from the result it returns.
 
 **Tables and keys.**
 
 | Table | One row per | Key |
 |---|---|---|
-| `verify_run` | recorded verify run: `stage`, `runner`, `task_id`, `attempt` (1 for a merge verify), `sha` (the worktree HEAD), `base_sha` (task stage only: `git merge-base <main> HEAD`), `chain_task_ids` (merge stage: JSON array of the chain's task ids), `recorded_at` (its first leg) | `run_key` (unique), `id` |
+| `verify_run` | recorded verify run: `stage`, `runner` (`local` or a remote runner's name), `task_id`, `attempt` (1 for a merge verify), `sha` (the verified commit), `base_sha` (task stage only: `git merge-base <main> HEAD`), `chain_task_ids` (merge stage: JSON array of the chain's task ids), `dispatch_reason` (below), `recorded_at` (its first leg) | `run_key` (unique), `id` |
 | `test_file` | test file, repo-relative path | `id`; `path` unique |
 | `test_node` | test, repo-relative pytest node id, its `file` and `function` (the node id without its `[param]` suffix) | `id`; `node_id` unique |
 | `test_day` | test × UTC day × stage × runner × leg, with summed counters | `(test, day, stage, runner, leg)` |
@@ -493,6 +514,27 @@ from the store is not evidence a verify did not run. Every row's `runner` is
 `leg` is the leg's module prefix (`orchestrator`, `tests/scripts`, …), or
 `__global__` for a leg with none. `segment` is the segment label of a
 segmented leg, NULL otherwise. Every timestamp is UTC ISO-8601.
+
+**Why a run ran where it ran.** `verify_run.dispatch_reason` is in its
+dispatcher's own vocabulary (task 12335):
+
+- Task stage: `task_verify_dispatch.py::DispatchReason`. `remote` is the
+  remote run; a local run carries why it ran locally (`not_eligible`,
+  `no_host`, `local_granted_first`, `dirty_tree`, `runner_unavailable`, …),
+  and a parity re-run of a remote verdict is `cross_check` or `red_confirm`.
+  NULL under `verify_task_host_policy: local`.
+- Merge stage: `merge_verify_facts.py::RunnerReason`. A remote run carries
+  its dispatch's reason (`prefer_remote_free`, `retry_held_host`, …), and the
+  land-time local trust anchor that re-verifies a remote green is
+  `cross_check`. NULL on a primary local merge run, whose `merge_verify` row
+  carries `runner_reason` under the same `run_key`, and on a host preflight.
+
+So a cross-checked verdict is two runs at one `sha`: the remote one and a
+`local` one with reason `cross_check`. To count each verdict once, leave the
+re-runs out of joins on `verify_run`, `test_file_run` and `test_non_passing`
+with `(r.dispatch_reason IS NULL OR r.dispatch_reason NOT IN ('cross_check',
+'red_confirm'))`. `test_day` has no run column, so its per-day aggregate
+cannot be split by reason: its `local` rows include the re-runs.
 
 **Counters.** `executions` counts every testcase, skips included; `failures`,
 `errors` and `skips` count those outcomes; `seconds` sums junit time (setup,
@@ -516,10 +558,13 @@ as `run_key`, and in `workflow_verify` and `merge_verify` event data as
 `run_key`. The key is None exactly when the run was not eligible to record
 (no `archive_root` or no `task_id`). A key with no `verify_run` row means no
 leg reached the store: no report was written (no attempt id, `scoped` merge
-breadth, a killed leg), it did not parse, or the write failed. The key is off
-the remote wire, so a remote verdict's events carry None. A task-role red
+breadth, a killed leg, a host that ships no outcomes), it did not parse, or
+the write failed. The dispatcher mints a remote run's key, so the key never
+crosses the wire and the remote verdict's events carry it; a remote
+no-verdict's archived `no-verdict` record carries it too. A task-role red
 emits no `workflow_verify` row, so for it the archived plan's `run_key` is the
-join to the store.
+join to the store. A remote run archives no plan: join it by `task_id`,
+`attempt` and `sha`.
 
 **The queries.** Read them through the API
 (`verify_outcome_store.node_totals`, `file_last_runs`, `file_run_totals`,
@@ -566,9 +611,9 @@ WHERE np.recorded_at >= '2026-12-08' ORDER BY np.recorded_at, np.id;"
 `test_day` at most about 190-250k rows a day, `test_file_run` about 50k,
 `test_non_passing` about 30, `verify_run` about 7.5k a month. That is about
 0.4-0.5 GB a month for local runs alone, and up to about 1.2-1.5 GB a month
-once remote runners record. Nothing prunes the store yet: the verify-logs cap
-and `verify.py::_prune_archive` do not touch it, and its retention policy is
-task 13392.
+with remote runners recording. Nothing prunes the store yet: the verify-logs
+cap and `verify.py::_prune_archive` do not touch it, and its retention policy
+is task 13392.
 
 ### Per-leg pytest temp roots (tasks 10939, 11079)
 
@@ -2608,6 +2653,112 @@ held for as long as its request is live. The two-pass count starts only once
 the request resolves without landing (blocked, cancelled, or superseded into
 a train that derailed). Re-read the task after any non-landed outcome.
 
+### Restart rejoin: a recovered merge request that failed fixably (task 10216)
+
+A merge request recovered from the journal at startup has no workflow
+awaiting it. When it fails in a way the task's own workflow can fix, the
+task is sent back to that workflow at the merge phase instead of being
+blocked. The outcomes that rejoin are the keys of
+`orchestrator/src/orchestrator/recovered_merge_owner.py::REJOIN_ON`; read the
+table there. In short: a content conflict with main, and a red merge verify.
+Every other outcome keeps the task-7277 behaviour: the task is blocked and
+one L1 is filed.
+
+**The record.** A rejoin writes the task's `merge_rejoin` metadata record
+(`shared/src/shared/merge_rejoin_record.py::MergeRejoinRecord`): a `stamp`
+naming the request, its outcome kind, reason, branch tip, files and
+`stamped_at`, and a `count` of rejoins since the task last landed. The stamp
+is written before the task is moved to `pending`. The count is bounded at 2;
+a third fixable failure before a landing blocks the task and files the L1
+instead. A stamp that does not reach the store also blocks the task and files
+the L1. A pend that fails after the stamp landed does not: the task has
+rejoined, its hold passes to the stamp, and the stranded sweep pends the
+stamped `in-progress` row. The record is reset when the task goes `done`.
+
+**The workflow side.** On its next dispatch the workflow consumes the stamp
+(the count is kept). If the worktree still contains the stamped tip and the
+plan lists files, it goes straight to the merge phase, skipping planning,
+execution and review. Otherwise it runs the full pipeline. A consume the task
+store does not land (the write is refused or raises) requeues the task with
+cause `rejoin_stamp_unconsumed`, the stamp kept, and enters neither the merge
+phase nor the full pipeline. That requeue counts against the requeue cap, so a
+store that keeps refusing ends at the cap's block.
+
+**The event.** Each step emits `task_rejoined_merge` with `step`:
+`stamped` (the owner wrote the stamp), `entered_merge_phase`, or
+`fell_through` with a `cause` of `no_plan`, `plan_has_no_files` or
+`work_missing`.
+
+**The held files.** The task keeps the files its recovered request held
+from startup until it is dispatched again, so no other task takes them in
+between. The stamp owns that hold, and a restart restores it from the stamp
+(`lock_acquired` with reason `rejoin_stamp`). At dispatch the task's own
+files are added to the held ones; nothing is released. One status rule
+decides the hold, in a running process and across a restart alike: it is
+kept while the task is anything but `done` or `cancelled`.
+
+A hold a stamp owns waits for a start, and everywhere counts as nobody being
+on the task: `Scheduler.held_task_ids` and `Scheduler.is_actively_held` leave
+it out (ruling esc-10216-5). So the claimant lease does not stamp the row, the
+dispatch gate does not refuse it, and the stranded sweep may set a stamped
+`in-progress` row `pending` once no live claimant remains. Its locks stay in
+the lock table. A hold restored for a request still in the queue counts as
+held, as before.
+
+**The wait bound.** `merge_rejoin.max_wait_secs` (default 21600, six hours;
+green tier, read at each pass) bounds how long a stamped task may wait for
+its dispatch. The `rejoin-wait` service runs on
+`stranded_reconcile_interval_secs` and files one `merge_request_stuck` L1
+from `harness-rejoin-wait` per overdue stamp. The L1 states the row's live
+status and its claimant (run id and heartbeat, or none), read just before
+filing. The hold is kept. The key is
+deliberately absent from project yaml until every orchestrator has restarted
+on this code.
+
+**What you do with that L1.** Find out why the task is not dispatching: its
+dependencies, run-slot pressure, the host-load hold, the allowance reserve
+hold, or a status that is no longer `pending`. A pin does not hold it back:
+it starts ahead of pins (§"Start-first step"). If the work should not land,
+cancel the task; that releases the hold. If it should, clear what blocks the
+dispatch and close the L1.
+
+### Start-first step: a waiting rejoin task starts ahead of everything (task 13821)
+
+Leo's ruling of 2026-12-13, shared with
+`plans/resume-interrupted-tasks-prd.md` §5.3 and §6 choice 2: a task that
+waits to be started again is started before any other task, pins and
+critical tasks included.
+
+**Where it sits.** Phase `select_start_first` in
+`orchestrator/src/orchestrator/scheduler.py::Scheduler._TICK_PHASE_ORDER`,
+after the host-load hold is computed (`psi_gate`) and before every pin
+(operator, watchdog, main-health fix), and so before critical tasks.
+
+**Members.** The pass's candidates whose restored hold waits for a start;
+today that is a hold a rejoin stamp owns. Order: oldest wait first (the
+stamp's `stamped_at`), then task id. One function decides both:
+`orchestrator/src/orchestrator/restored_hold.py::start_first_order`.
+
+**What it obeys.** Pause; the host-load hold, with no exemption of its own (a
+main-health fix is exempt by its own predicate); the allowance reserve hold;
+dependency and delivered-check verdicts; lock admission; the store re-read
+at claim confirmation; the run-slot limit; and the dispatch scope (a pass
+scoped to the main-health-fix reserve skips it). A member that cannot start
+is passed over, and the step itself records nothing against it: no run slot,
+park, reservation or skip count. It keeps its files, and the next member is
+tried. When no member starts, pins and the rest of the pass run as before,
+and the scored phase later in that pass treats a member as an ordinary
+candidate, so a member can show a skip count or a park from that phase.
+
+**How to read it.**
+
+- A `scheduler_tick` event with `terminal_phase: select_start_first` names a
+  start this step made.
+- `get_scheduler_state` field `start_first_queue` lists the waiting members
+  in start order, each with `task_id`, `kind` and `waiting_since`. A member
+  the next pass's gates would refuse is still listed.
+- A host-load deferral of a member shows as `dispatch_deferred` naming it.
+
 ### A merge phase stranded before enqueue (`merge_phase_stranded`, task 4589)
 
 A workflow in the merge phase can stall before it ever enqueues a merge
@@ -3583,6 +3734,12 @@ write it.
   `pytest` default, task role, no test touched): the verify then fails as
   `no_tests_ran` unless this is true. Green-tier because it is read fresh per
   verify. Rationale: `docs/fallback-test-floor.md`.
+- `verify_task_tests_only_selection` (default off; off|log|on). Task role
+  only, on projects with no module configs: a diff whose declared files all
+  sit under the test roots runs the touched tests plus the repo-wide readers
+  instead of the configured suite (on), or records that selection while still
+  running the suite (log). Green-tier because it is read fresh per verify.
+  Rationale: `docs/tests-only-task-selection.md`.
 - `verify_cgroup_cpu_weight_merge` / `_task` / `_background` (the per-role
   cgroup `CPUWeight` a verify scope is spawned with when
   `verify_use_cgroup_scope` is on; read at each scope spawn, so a reload
@@ -3816,13 +3973,29 @@ a bind change is restart-only in both processes (the orchestrator's
   escalation is open. Resolves and refusals do not count toward it.
   Reload-safe for the same per-`record()` reason as the `mem0_update` storm
   leaves above.
-- `identity_lock.acquire_timeout_seconds` — the bound (default 5.0 s) on the
-  wait for the per-`group_id` write-identity lock, taken by `merge_entities`,
-  `rename_entity`, `delete_entity`, `reassign_edge`, `ensure_entity_node` and
-  the cross-graph moves. On expiry an MCP tool returns an `IdentityLockBusy`
-  refusal naming the group and changes nothing. The cross-graph moves, which
-  scripts call in-process, raise `IdentityLockBusy` before touching any graph.
-  Read per call, so a reload applies from the next call.
+- `identity_lock.acquire_timeout_seconds` — the INTERACTIVE bound (default
+  5.0 s) on the wait for the per-`group_id` write-identity lock, taken
+  in-process and host-wide by `merge_entities`, `rename_entity`,
+  `delete_entity`, `reassign_edge` and `ensure_entity_node`. On expiry an MCP
+  tool returns an `IdentityLockBusy` refusal naming the group and the holder's
+  pid, and changes nothing. Until γ of
+  `plans/fm-cross-process-identity-exclusion-prd.md` bounds the durable-queue
+  worker's host-wide wait, a refusal naming the server's own pid
+  `(this process)` while a maintenance script runs usually means the worker
+  holds the group in-process while it queues behind the script's host-wide
+  hold. The script is the real blocker:
+  `fused_memory.backends.identity_holds.held_names()` lists every host-wide
+  hold with its holder.
+- `identity_lock.maintenance_acquire_timeout_seconds` — the MAINTENANCE bound
+  (default 300 s) on the same wait, for the cross-graph moves. Scripts call
+  them in-process, and on expiry they raise `IdentityLockBusy`, naming the
+  holder's pid, before touching any graph.
+- `identity_lock.maintenance_max_hold_seconds` — the budget (default 60 s)
+  for one MAINTENANCE hold. A hold that lasts longer logs one
+  `identity_hold_overrun: <json>` WARNING on release, naming the groups, the
+  hold time and the pid. It is reported, not enforced.
+
+  All three are read per call, so a reload applies from the next call.
 - `reconciliation.live_workflow_max_worktree_age_hours` — the age (default
   168 h, 7 days) past which a registered task worktree whose branch has no
   recent own commit counts as stale (task 4341). Staleness downgrades
@@ -4121,7 +4294,11 @@ routing:
   of the ladder; a model absent from `ladder` can't be bumped from.
 - **`per_model_daily_ceiling_usd`** — optional per-model trailing-24h USD
   spend ceiling. Empty by default (no ceiling check, no extra cost-store
-  read).
+  read). When a ceiling'd model's trailing-24h spend cannot be read (the
+  cost store is unreadable or not wired), that model is refused as
+  `model-ceiling-unevaluated` rather than treated as $0 spent. Eval and
+  shadow cells carry no ceilings: they read and record no spend, and
+  production's trailing-24h spend does not gate them.
 - **`rules`** — the ordered policy-rule table, first match wins. Empty in
   the base schema; any shipped default rule lives in the orchestrator's
   own defaults file so it can be retuned without a code change.
@@ -4178,9 +4355,12 @@ Whenever a higher layer would set `model`, the candidate is checked
 against `routing.allowed_models` and `per_model_daily_ceiling_usd`. On
 failure, that layer's model assignment is skipped — the next-lower layer's
 already-validated model is kept — and a reason string
-(`model-not-in-allowlist`, `model-ceiling-exhausted`, or
-`model-capacity-exhausted` — see below) is recorded on the routing
-decision. **A dispatch is never blocked by a routing misconfiguration.**
+(`model-not-in-allowlist`, `model-ceiling-exhausted`,
+`model-ceiling-unevaluated`, or `model-capacity-exhausted` — see below) is
+recorded on the routing decision. When a ceiling'd model's trailing-24h
+spend cannot be read (cost store unreadable or not wired), that candidate
+is refused as `model-ceiling-unevaluated` and the next-lower layer's model
+is kept. **A dispatch is never blocked by a routing misconfiguration.**
 This validation applies only to claude-backend roles.
 
 ### Model-scoped account caps (`usage_cap.scoped_cap_models`)
@@ -4297,9 +4477,38 @@ paired line per candidate. It exits 1 when any settled cell is tagged
 measurement. It also exits 1, with an error message, when the project has no
 `runs.db` or the shape is unsupported.
 
+**Landed tests.** `orchestrator eval-shadow landed-tests [--limit-tasks N]
+[--control NAME] [--force] [--report-only] [--json]`
+(`orchestrator/src/orchestrator/evals/cli.py::eval_shadow_landed_tests_cmd`;
+takes the usual `--config`). For each landed implementer cell, it runs the
+test files production's landed change added or modified in that cell's kept
+tree. A blinded Claude adapter may repair how a test reaches the code, and
+gpt-6.2-sol on codex, under the ChatGPT login, audits a sample of those
+adaptations. It then prints each arm against the control, which is
+`shadow_eval.consequence_implementer` unless `--control` names another. The
+procedure is pre-registered in `plans/live-shadow-eval-prd.md`
+§"Production's landed tests (task 11772)"; `--limit-tasks 10` is its pilot.
+The check spends usage through one campaign usage gate. Each arm's record
+sits beside its cell's result as `<result stem>.landed-tests.json`. A re-run
+skips an arm whose record is complete unless `--force` is given. A record that
+is unmeasured, holds a test the adapter left unmeasured, or cannot be read is
+checked again by the next run without `--force`. `--report-only` reads the
+records without running anything. Because it reads stored records
+only, `--report-only` cannot show the gaps a run met: skipped cells, tasks
+without landed tests, and tasks whose base commit failed to provision.
+Blinded trees are made under
+`<project_root>-eval-worktrees/landed-tests/` and removed after each arm. The
+command exits 1 when an arm's record is unmeasured or unreadable, or a task's
+base commit failed to provision, and, like `report`, when the project has no
+`runs.db`. Each `report` line also shows its paired cells' landed-test shares
+in the `landed unmod/adapt/np/fail` column. When one of those records cannot
+be read (malformed, or written under an older schema) the column shows `?`,
+the line is tagged `landed_tests_unreadable`, and a trailer line names the
+record and why.
+
 **Storm escape.** The coordinator pauses itself, and files one escalation,
 when the daily budget, the failure streak, the cost ratio or an unreadable
-production cost trips (`orchestrator/src/orchestrator/shadow_eval.py::evaluate_storm`;
+production cost trips (`orchestrator/src/orchestrator/shadow_storm_policy.py::evaluate_storm`;
 PRD decision 10). The pause is durable: it is the `shadow_storm` row in
 `runs.db`, so a restart does not lift it, and while it stands every trigger is
 skipped with `reason=paused`. **No operator command lifts a storm pause
@@ -6784,6 +6993,8 @@ claim the timer is armed; `scripts/user_timers.py check` answers that.
   applies the same floor. It also covers the repo-root fallback chain and the
   merge-history leg. The fallback chain is a recorded exception
   (`LEGS_SHORT_OF_THEIR_CEILING`, esc-9396-1).
+  The module-independent rules for sizing and raising a module's budget are
+  in `docs/module-verify-budgets.md`.
 - **Where findings go.** Each breach is one `escalate_info` (`risk_identified`,
   agent role `timeout-headroom-selfcheck`). Its opaque `task_id` slot is
   `timeout-headroom:<kind>:<subject>:<bound>`, where `<kind>` is

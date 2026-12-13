@@ -86,12 +86,14 @@ if _escalation_src not in sys.path:
 
 from _fm_helpers import (  # noqa: E402
     complete_paged_read,
-    install_identity_mocks,
     pydantic_spec,
     reap_leaked_ticket_workers,
     resolve_xdist_worker_id,
 )
 from _graphiti_fake import FakeGraphitiClient  # noqa: E402
+from _width_guards import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
+    empty_registry_guard,
+)
 from shared.pytest_fake_clock import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
     fake_clock as fake_clock,
 )
@@ -367,6 +369,27 @@ def _isolate_fm_data_dir(monkeypatch, tmp_path):
     monkeypatch.setenv('DARK_FACTORY_DATA_DIR', str(tmp_path / 'data'))
 
 
+@pytest.fixture(autouse=True)
+def _identity_hold_namespace():
+    """Run each test in its own identity-hold namespace, never the live server's (task 13035).
+
+    Every backend built during the test resolves this namespace, and the guard
+    aborts any production-namespace bind before the kernel sees it. A recorded
+    bind fails the test even if the code under test swallowed the exception.
+    The imports are function-local: a module-level one here would need an
+    ``E402`` suppression, which ``scripts/inline_suppressions.py`` refuses.
+    """
+    from _identity_hold_children import fresh_test_namespace
+    from _identity_hold_guard import guarding_production_holds
+
+    from fused_memory.backends.identity_holds import scoped_namespace
+
+    with guarding_production_holds() as production_binds, scoped_namespace(fresh_test_namespace()):
+        yield
+    if production_binds:
+        pytest.fail(f'test bound production identity holds: {production_binds!r}')
+
+
 @pytest.fixture
 def code_default_config(monkeypatch, tmp_path):
     """Resolve ``FusedMemoryConfig()`` from the SCHEMA alone, on request.
@@ -630,6 +653,7 @@ def make_backend():
     ``graph_access=`` injects the provider every raw Cypher call resolves its
     graph through; ``_graph_access_fake.FakeGraphAccess`` is the test one.
     For a real driver and spec'd sub-clients, use make_wired_backend.
+    Its width guard (``_width_guards.empty_registry_guard``) probes no unregistered graph.
     """
     def _factory(
         config, *, registered_graph_ids=(), driver=None, graph_access=None,
@@ -639,6 +663,7 @@ def make_backend():
             MagicMock() if driver is None else driver,
             registered_graph_ids=registered_graph_ids,
             graph_access=graph_access,
+            width_guard=empty_registry_guard(config),
         )
         backend.client = MagicMock()
         return backend
@@ -741,6 +766,7 @@ def make_wired_backend(make_graph_driver):
     default driver is ``make_graph_driver({})``, which wires no graph.  Unlike
     make_backend, it assigns no base ``client``.  The registry is empty.
     An injected ``graph_access`` serves every raw Cypher call, as in make_backend.
+    Its width guard (``_width_guards.empty_registry_guard``) probes no unregistered graph.
     """
     def _factory(config, driver=None, *, graph_access=None) -> WiredBackend:
         sub_clients = SubClients(
@@ -753,6 +779,7 @@ def make_wired_backend(make_graph_driver):
             make_graph_driver({}) if driver is None else driver,
             registered_graph_ids=(),
             graph_access=graph_access,
+            width_guard=empty_registry_guard(config),
             **sub_clients._asdict(),
         )
         return WiredBackend(backend, sub_clients)
@@ -772,17 +799,20 @@ def make_backend_over_fake_graphiti():
     The real backend stays in the path; only the graphiti_core client is
     replaced.  ``_driver_for`` returns None because there is no FalkorDB
     driver and the fake ignores ``client.search(driver=...)``.
-    ``install_identity_mocks`` keeps the post-write reconcile off the
-    nonexistent driver.
+    The backend's own identity-lock methods serve in the test's hold
+    namespace, and FakeGraphitiClient's results carry no nodes, so the
+    post-write node reconcile reads no graph.
+    Its width guard (``_width_guards.empty_registry_guard``) probes no unregistered graph.
     """
     def _factory(
         config, fake: FakeGraphitiClient, *, registered_graph_ids=(),
     ) -> GraphitiBackend:
-        backend = GraphitiBackend(config, registered_graph_ids=registered_graph_ids)
+        backend = GraphitiBackend(
+            config, registered_graph_ids=registered_graph_ids, width_guard=empty_registry_guard(config),
+        )
         backend.client = fake  # type: ignore[assignment]
         backend._client_for = MagicMock(return_value=fake)  # type: ignore[method-assign]  # debt: task 12925
         backend._driver_for = MagicMock(return_value=None)  # type: ignore[method-assign]  # debt: task 12925
-        install_identity_mocks(backend)  # type: ignore[arg-type]
         return backend
 
     return _factory

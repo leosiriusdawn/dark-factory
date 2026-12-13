@@ -1,10 +1,16 @@
-"""The ``merge_evidence`` config file: its defaults, bounds, project-YAML path and hot reload (task 11051)."""
+"""The ``merge_evidence`` config file: its defaults, bounds, project-YAML path, hot reload (task 11051) and where scanning is on (task 11052)."""
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
 import yaml
+from _batch_state_scene import deep_scene
+from _git_fixtures import README_SEED, seed_repo
+from _merge_intake_fixtures import INTAKE_GIT
+from _merge_lane_fakes import TreeAnswer, TreeScanRunner, lane_scene_config, make_lane
+from _shipped_config import shipped_config
 from pydantic import ValidationError
 
 from orchestrator.config import (
@@ -14,7 +20,9 @@ from orchestrator.config import (
     census_config_keys,
     load_config,
 )
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_lane import MergeLane
 
 _DEFAULTS = {
     'scan': 'off',
@@ -121,3 +129,46 @@ class TestHotReload:
         assert 'merge_evidence.checkpoint_every' not in report['restart_required']
         assert live.merge_evidence is held
         assert held.checkpoint_every == 9
+
+
+def _named_runner() -> TreeScanRunner:
+    return TreeScanRunner(lambda tree, files, checks: TreeAnswer(statuses={}))
+
+
+def _scanning(lane: MergeLane) -> bool:
+    return lane.snapshot()['evidence']['scanning']
+
+
+@pytest.mark.medium
+@pytest.mark.asyncio
+class TestTheOperationalSwitch:
+    """dark_factory scans red batches (``scan: auto``, on until task beta1); lane scenes do not unless they ask."""
+
+    async def test_the_shipped_yaml_scans_with_a_runner(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        evidence = shipped_config(monkeypatch).merge_evidence
+        repo = seed_repo(tmp_path / 'repo', README_SEED)
+
+        lane = make_lane(GitOps(INTAKE_GIT, repo), merge_evidence=evidence, scan_runner=_named_runner())
+
+        assert evidence.scan == 'auto'
+        assert _scanning(lane) is True
+
+    async def test_a_lane_scene_config_pins_scan_off_over_the_operational_yaml(self, tmp_path: Path) -> None:
+        assert load_config().merge_evidence.scan == 'auto'
+
+        assert lane_scene_config(tmp_path, INTAKE_GIT).merge_evidence.scan == 'off'
+        asked = lane_scene_config(tmp_path, INTAKE_GIT, merge_evidence=MergeEvidenceConfig(scan='on'))
+        assert asked.merge_evidence.scan == 'on'
+
+    @pytest.mark.parametrize(('asked', 'scans'), [
+        pytest.param(None, False, id='scene_default'),
+        pytest.param(MergeEvidenceConfig(scan='on'), True, id='scene_asks_for_scan_on'),
+    ])
+    async def test_a_restart_scene_lane_runs_with_its_config_s_scan_mode(
+        self, tmp_path: Path, asked: MergeEvidenceConfig | None, scans: bool,
+    ) -> None:
+        scene = deep_scene(tmp_path) if asked is None else deep_scene(tmp_path, merge_evidence=asked)
+
+        lane = scene.lane(asyncio.Queue(), run_id='first', scan_runner=_named_runner())
+
+        assert _scanning(lane) is scans

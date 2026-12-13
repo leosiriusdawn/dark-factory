@@ -4,8 +4,12 @@ plans/merge-pool-batches-prd.md §6.3. The module holds no lane state: every
 call carries what it needs. ``scan_input`` builds a ``ScanInput`` from a
 tested tree and its failing checks; ``run_scan`` runs the trees and returns
 one ``TreeRun`` each; ``attribute`` turns those runs into a ``ScanVerdict``,
-purely. ``run_tree`` runs one tree on its own. ``main`` is the read-only
+purely. ``live_checks`` names the checks the control runs leave to the
+members. ``run_tree`` runs one tree on its own. ``main`` is the read-only
 command ``python -m orchestrator.merge_lane.culprit_scan <observation id>``.
+
+A test check runs as its node id in its module's test leg; a lint or
+type-check check runs as its module's leg alone (``LEG_OF_CHECK_KIND``).
 """
 
 from __future__ import annotations
@@ -16,7 +20,7 @@ import contextlib
 import logging
 import sys
 import time
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
 from pathlib import Path
@@ -39,13 +43,16 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, WorktreeKind
 from orchestrator.merge_lane.tested_tree import TestedTree, TestedTreeViolation
 from orchestrator.verify import (
+    LegVerdict,
     NodeIdCollection,
     NodeIdGroup,
     NodeIdGroupRun,
     NodeIdResult,
+    VerifyResult,
     node_id_collections,
     node_id_module_candidates,
     provision_merge_tree,
+    run_leg_alone,
     run_node_id_groups,
 )
 from orchestrator.verify_evidence import Leg, module_leg_of, red_module_legs, units_from_wire
@@ -53,6 +60,7 @@ from orchestrator.verify_evidence import Leg, module_leg_of, red_module_legs, un
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    'LEG_OF_CHECK_KIND',
     'CheckStatus',
     'FailureEvidence',
     'MemberVerdict',
@@ -64,11 +72,16 @@ __all__ = [
     'TreeProblem',
     'TreeRun',
     'attribute',
+    'live_checks',
     'main',
     'run_scan',
     'run_tree',
     'scan_input',
 ]
+
+
+#: The module leg each non-test check kind runs as.
+LEG_OF_CHECK_KIND: Mapping[CheckKind, Leg] = MappingProxyType({CheckKind.LINT: Leg.LINT, CheckKind.TYPE: Leg.TYPE})
 
 
 class CheckStatus(StrEnum):
@@ -201,7 +214,7 @@ def scan_input(
 
 @dataclass(frozen=True)
 class FailureEvidence:
-    """The verify result of a tree's first failing run."""
+    """The first run's verify result of a check that failed on both of a tree's runs."""
 
     category: str
     cause_hint: str | None
@@ -210,7 +223,10 @@ class FailureEvidence:
 
 @dataclass(frozen=True)
 class TreeRun:
-    """One tree's runs: ``statuses`` of the first, ``confirm`` of the second run of what failed."""
+    """One tree's runs: ``statuses`` of the first, ``confirm`` of the second run of what failed.
+
+    ``failure`` is the evidence of the first check that failed both runs; None when none did.
+    """
 
     tree: str
     statuses: Mapping[Check, CheckStatus]
@@ -411,19 +427,19 @@ def _verdict(
 # Running one tree
 # ---------------------------------------------------------------------------
 
-#: Where a check runs: its module's prefix and its root-qualified id; None when it runs nowhere.
+#: Where a test check runs: its module's prefix and its root-qualified id; None when it runs nowhere.
 _Target = tuple[str, str] | None
 
 
 def _map_check(
     tree: Path, module_configs: Mapping[str, ModuleConfig], check: Check, red_test_modules: frozenset[str],
 ) -> _Target:
-    """*check*'s module on *tree*, with the flake gate's mapping; None for a leg, no module or several.
+    """Test *check*'s module on *tree*, with the flake gate's mapping; None for no module or several.
 
     A root-qualified id whose file is not in *tree* still names its module by
     its leading prefix, so it can read ABSENT there.
     """
-    if check.kind is not CheckKind.TEST or not check.test_id:
+    if not check.test_id:
         return None
     candidates = node_id_module_candidates(tree, module_configs, check.test_id, require_file=False)
     if len(candidates) > 1:
@@ -437,7 +453,11 @@ def _map_checks(
     checks: Sequence[Check],
     red_test_modules: frozenset[str],
 ) -> dict[Check, _Target]:
-    return {check: _map_check(tree, module_configs, check, red_test_modules) for check in checks}
+    """Each test check's target; a leg check names its module and needs none."""
+    return {
+        check: _map_check(tree, module_configs, check, red_test_modules)
+        for check in checks if check.kind is CheckKind.TEST
+    }
 
 
 @dataclass(frozen=True)
@@ -551,11 +571,12 @@ async def _tree_work(
             if worktree is None or problem is not None:
                 return problem or TreeProblem.PROVISION_FAILED
             mapping = mapper(worktree)
-            progress.statuses, progress.failure = await _run_checks(env, worktree, checks, mapping)
+            progress.statuses, failed_runs = await _run_checks(env, worktree, checks, mapping)
         failed = [c for c, status in progress.statuses.items() if status is CheckStatus.FAIL]
         if failed:
             async with gate.alone(), budget.work():
                 progress.confirm, _ = await _run_checks(env, worktree, failed, mapping)
+        progress.failure = _confirmed(failed_runs, progress.confirm)
     return None
 
 
@@ -580,10 +601,42 @@ async def _prepare(env: _Env, spec: _TreeSpec, worktree: Path | None) -> TreePro
     return None
 
 
+@dataclass(frozen=True)
+class _FailedRun:
+    """The checks one verify of a run failed, a test module's or a leg's, and that verify's evidence."""
+
+    checks: tuple[Check, ...]
+    evidence: FailureEvidence
+
+
+_Ran = tuple[dict[Check, CheckStatus], tuple[_FailedRun, ...]]
+
+
 async def _run_checks(
     env: _Env, worktree: Path, checks: Sequence[Check], mapping: Mapping[Check, _Target],
-) -> tuple[dict[Check, CheckStatus], FailureEvidence | None]:
-    """One run of *checks* on *worktree*, by module, serially, in the merge role."""
+) -> _Ran:
+    """One run of *checks* on *worktree*, in the merge role: the tests, then the legs; statuses in *checks* order.
+
+    The failed runs are the test modules' in run order, then the legs'.
+    """
+    tests = [check for check in checks if check.kind is CheckKind.TEST]
+    legs = [check for check in checks if check.kind is not CheckKind.TEST]
+    test_statuses, test_failed = await _run_tests(env, worktree, tests, mapping)
+    leg_statuses, leg_failed = await _run_legs(env, worktree, legs)
+    statuses = test_statuses | leg_statuses
+    return {check: statuses[check] for check in checks}, test_failed + leg_failed
+
+
+def _confirmed(failed_runs: Sequence[_FailedRun], confirm: Mapping[Check, CheckStatus]) -> FailureEvidence | None:
+    """The evidence of the first failed run with a check the second run failed too; None when none has one."""
+    return next(
+        (run.evidence for run in failed_runs if any(confirm.get(c) is CheckStatus.FAIL for c in run.checks)),
+        None,
+    )
+
+
+async def _run_tests(env: _Env, worktree: Path, checks: Sequence[Check], mapping: Mapping[Check, _Target]) -> _Ran:
+    """One run of the test *checks* on *worktree*, by module, serially."""
     statuses: dict[Check, CheckStatus] = {}
     groups: dict[str, dict[Check, str]] = {}
     for check in checks:
@@ -598,12 +651,12 @@ async def _run_checks(
         NodeIdGroup(module=env.module_configs[prefix], qualified_by_id={c.test_id or '': q for c, q in by_check.items()})
         for prefix, by_check in groups.items()
     ])
-    failure: FailureEvidence | None = None
+    failed: list[_FailedRun] = []
     for group_run in group_runs:
         group = groups[group_run.module]
         statuses.update(await _group_statuses(env, worktree, group_run, group))
-        failure = failure or _failure_of(group_run, statuses, group)
-    return statuses, failure
+        failed.extend(_failed_run(group_run.verify, statuses, group))
+    return statuses, tuple(failed)
 
 
 async def _group_statuses(
@@ -624,15 +677,43 @@ def _status_of(result: NodeIdResult, held: NodeIdCollection | None) -> CheckStat
     return CheckStatus.ABSENT if held is NodeIdCollection.NOT_IN_FILE else CheckStatus.ERROR
 
 
-def _failure_of(
-    group_run: NodeIdGroupRun, statuses: Mapping[Check, CheckStatus], group: Mapping[Check, str],
-) -> FailureEvidence | None:
-    verify = group_run.verify
-    if verify is None or not any(statuses[c] is CheckStatus.FAIL for c in group):
-        return None
-    return FailureEvidence(
+def _failed_run(
+    verify: VerifyResult | None, statuses: Mapping[Check, CheckStatus], checks: Iterable[Check],
+) -> tuple[_FailedRun, ...]:
+    """*verify*'s failed run of the *checks* it ran, when it failed one; else none."""
+    failing = tuple(c for c in checks if statuses[c] is CheckStatus.FAIL)
+    if verify is None or not failing:
+        return ()
+    evidence = FailureEvidence(
         category=verify.category, cause_hint=verify.cause_hint or None, report=verify.failure_report(),
     )
+    return (_FailedRun(failing, evidence),)
+
+
+_STATUS_OF_LEG_VERDICT: Mapping[LegVerdict, CheckStatus] = MappingProxyType({
+    LegVerdict.PASSED: CheckStatus.PASS, LegVerdict.FAILED: CheckStatus.FAIL, LegVerdict.NO_VERDICT: CheckStatus.ERROR,
+})
+
+
+async def _run_legs(env: _Env, worktree: Path, legs: Sequence[Check]) -> _Ran:
+    """Each leg check run alone on *worktree*, serially, in order."""
+    statuses: dict[Check, CheckStatus] = {}
+    failed: list[_FailedRun] = []
+    for check in legs:
+        statuses[check], verify = await _run_leg(env, worktree, check)
+        failed.extend(_failed_run(verify, statuses, (check,)))
+    return statuses, tuple(failed)
+
+
+async def _run_leg(env: _Env, worktree: Path, check: Check) -> tuple[CheckStatus, VerifyResult | None]:
+    """*check*'s module leg alone: ERROR for a module not registered, ABSENT for one not in *worktree*."""
+    module = env.module_configs.get(check.module or '')
+    if module is None:
+        return CheckStatus.ERROR, None
+    if not (worktree / module.prefix).is_dir():
+        return CheckStatus.ABSENT, None
+    run = await run_leg_alone(worktree, env.config, module, LEG_OF_CHECK_KIND[check.kind])
+    return _STATUS_OF_LEG_VERDICT[run.verdict], run.verify
 
 
 async def run_tree(
@@ -646,7 +727,7 @@ async def run_tree(
     tree: str = 'control',
     red_test_modules: frozenset[str] = frozenset(),
 ) -> TreeRun:
-    """Run *checks* on *commit* alone, mapped on that tree, the failing ones twice; never raises.
+    """Run *checks* on *commit* alone, its test checks mapped on that tree, the failing ones twice; never raises.
 
     The tree runs exactly as one of :func:`run_scan`'s trees does: a fresh
     ``CULPRIT_SCAN`` worktree, provisioned as the merge gate provisions its
@@ -749,7 +830,7 @@ def _control_specs(scan: ScanInput) -> tuple[_TreeSpec, ...]:
     return (root, _TreeSpec('base', scan.base_commit), tip)
 
 
-def _live_checks(scan: ScanInput, controls: Sequence[TreeRun]) -> tuple[Check, ...]:
+def live_checks(scan: ScanInput, controls: Sequence[TreeRun]) -> tuple[Check, ...]:
     """The checks that fail on the tip and pass or are absent on the root and the base; none after a problem."""
     found = _controls(scan, {run.tree: run for run in controls})
     return () if found is None else _classify(scan.checks, found).of(_Class.LIVE)
@@ -779,9 +860,10 @@ async def run_scan(
 ) -> tuple[TreeRun, ...]:
     """Run *scan*'s checks on the root, the base (when it differs) and the tip, then on each member alone.
 
-    The checks are mapped to modules once, on the tip. The controls run one
-    after the other; the members run only on the live checks, ``concurrency``
-    at a time, starting in land order, and only when no control has a problem.
+    The test checks are mapped to modules once, on the tip; a leg check names
+    its own. The controls run one after the other; the members run only on
+    the live checks, ``concurrency`` at a time, starting in land order, and
+    only when no control has a problem.
     A member's second run starts when no other tree of the scan is running,
     and a tree's budget does not count the wait for it.
     Returns the controls' runs, then the members' in land order; with no
@@ -800,7 +882,7 @@ async def run_scan(
         controls.append(await _run_tree_spec(
             env, spec, scan.checks, mapper, budget_secs=tree_budget_secs, gate=_OpenGate(),
         ))
-    live = _live_checks(scan, controls)
+    live = live_checks(scan, controls)
     if not live:
         return tuple(controls)
     gate = _TreeGate(concurrency)

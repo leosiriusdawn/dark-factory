@@ -368,22 +368,24 @@ fire-and-forget follow-up tasks via `submit_task` as they work.
 
 ### 3.3 Scheduler tick
 
-`Scheduler.acquire_next()` runs a **23-phase pipeline** every tick
+`Scheduler.acquire_next()` runs a **27-phase pipeline** every tick
 (`orchestrator/src/orchestrator/scheduler.py`, `_TICK_PHASE_ORDER`):
 
 ```
-backfill_dep_status → backfill_terminal_dep_records → stale_sweep →
-cooldown_gc → redispatch_stranded_blocked → external_dep_policy →
-delivered_check_gate → drain_park_eviction → park_gc → stamp_milestone →
-override_snapshot_gc → compute_priorities → reserve_now → override_diff →
-build_candidates → landed_outbox_gate → already_landed_gate → starvation →
-empty_candidate_gate → psi_gate → select_pins → select_timed_gates →
-select_scored
+backfill_dep_status → unfinished_dep_graph → backfill_terminal_dep_records →
+stale_sweep → cooldown_gc → redispatch_stranded_blocked → external_dep_policy →
+delivered_check_gate → queued_work_reads → drain_park_eviction → park_gc →
+stamp_milestone → override_snapshot_gc → compute_priorities → reserve_now →
+override_diff → build_candidates → landed_outbox_gate → already_landed_gate →
+auto_eval_pair_gate → starvation → empty_candidate_gate → psi_gate →
+select_start_first → select_pins → select_timed_gates → select_scored
 ```
 
 The first phase that short-circuits ends the tick early; otherwise
-`select_pins`/`select_timed_gates`/`select_scored` produce the next
-`TaskAssignment`. A deterministic predicate or pure gate whose milestone has
+`select_start_first`/`select_pins`/`select_timed_gates`/`select_scored`
+produce the next `TaskAssignment`. A task whose restored hold waits for a
+start (a rejoin) is started ahead of every pin (OPERATIONS.md §"Start-first
+step"). A deterministic predicate or pure gate whose milestone has
 opened dispatches ahead of the tier-scored candidates
 (`orchestrator/src/orchestrator/timed_gates.py`). A task
 becomes dispatch-eligible only once every dependency gate is satisfied:
@@ -902,12 +904,14 @@ submit→poll contract for both humans and agents; prefer it over raw
 ### 5.2 Two layers
 
 - **Layer 1 — the speculative suffix.** A reorderable graph of queued
-  requests, ordered by conflict footprint. A younger request that conflicts
-  with an older one is bounced (a mechanical speculative rebase is tried
-  first, and a clean rebase simply stays queued); a request whose rebase hits
-  a real conflict, or that is bounced more than `MERGE_BOUNCE_CAP` times,
-  resolves `blocked` with a needs-rebase `reason` (block category
-  `merge_needs_rebase`).
+  requests, ordered by conflict footprint. The pick order follows
+  `merge_pool.order` (`arrival` by default; `priority` takes each lane by task
+  priority, `orchestrator/src/orchestrator/merge_lane/pool_order.py`). A
+  younger request that conflicts with an older one is bounced (a mechanical
+  speculative rebase is tried first, and a clean rebase simply stays queued);
+  a request whose rebase hits a real conflict, or that is bounced more than
+  `merge_pool.bounce_cap` times (default 20), resolves `blocked` with a
+  needs-rebase `reason` (block category `merge_needs_rebase`).
 - **Layer 2 — the frozen verify frontier.** The prefix of
   `{verifying} ∪ {landed}` requests is immutable; the actively-verifying
   request's tests run against that frozen prefix's tip, not a

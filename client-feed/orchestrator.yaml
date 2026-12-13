@@ -19,7 +19,10 @@ type_check_command: "uv run --directory client-feed pyright --threads 8 src/ tes
 # 20261126T085457 and hit the 600s timeout in passes 20261126T031642-a750b3 and
 # 20261126T052727-a61744 (confirm). The task's architect measured it serial at
 # 291.97s (nice 0, loadavg ~100) and 655.27s wall in the (audit) context.
-# 600 is the absolute floor, since min_budget(W) = 200 is below it: see
-# sampler/orchestrator.yaml (2). Rules and the raise-together pin:
-# tests/scripts/test_module_verify_budgets.py::test_module_carries_its_own_measured_verify_budget
+# 600 is task 3473's absolute floor, kept since min_budget(W) = 200 is below
+# it. The module-independent rules, including the cold cascade (a cold verify
+# does NOT inherit this warm value) and raise-together, are in
+# docs/module-verify-budgets.md. Raise-together pin:
+# tests/scripts/test_module_verify_budgets.py::MEASURED_MODULE_SUITE_WORST_SECS['client-feed'];
+# gated by test_module_carries_its_own_measured_verify_budget[client-feed].
 verify_command_timeout_secs: 600

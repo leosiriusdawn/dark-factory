@@ -447,7 +447,7 @@ def _promoted_parent(parent_id: str, record: Mapping[str, Any]) -> MemoryResult:
     """Turn a raw ``get_memory_by_id`` record into a search-hit-shaped parent.
 
     ``get_memory_by_id`` returns the FULL unprocessed Qdrant payload, whereas
-    ``MemoryService._search_mem0`` builds a hit's ``metadata`` from mem0's
+    ``services/memory_reads.py::MemoryReads._search_mem0`` builds a hit's ``metadata`` from mem0's
     already-normalized ``item['metadata']`` — the mem0-owned keys stripped.
     Forwarding the raw payload here would give ONE canonical two different
     wire shapes depending on how it was reached (direct hit vs. upward

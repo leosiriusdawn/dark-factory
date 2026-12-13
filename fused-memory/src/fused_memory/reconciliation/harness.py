@@ -1489,6 +1489,8 @@ class ReconciliationHarness:
             return FilteredTaskTree(unavailable_reason=TaskTreeUnavailableReason.non_absolute_project_root)
         try:
             tasks_data = await self.taskmaster.get_tasks(project_root=project_root)
+            if not isinstance(tasks_data, dict):
+                raise TypeError(f'get_tasks returned {type(tasks_data).__name__}, not dict')
             raw_count = len(tasks_data.get('tasks', []))
             filtered = filter_task_tree(tasks_data)
             # Anomaly predicate is intentionally narrow (task-985 policy): only the

@@ -1,4 +1,9 @@
-"""Git checkouts for the markup-sink suites to resolve a project root from.
+"""Git checkouts built from nothing: a loud one-command runner, and a main checkout with one linked lane.
+
+The runner exists to build a checkout, starting with a ``git init`` in a directory
+that is not yet a repository, which ``orchestrator/tests/_scene_git.py::git``
+refuses by design. Work inside a repository that already exists, and any read of
+git's output, goes through that guarded runner.
 
 Every task runs in a linked worktree that ``git worktree remove`` deletes, so a
 record a lane files must land in its MAIN checkout. The plan-tools and

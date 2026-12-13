@@ -1,0 +1,18 @@
+{
+  "task_id": "11053",
+  "reason": "Review amendment on task 11053: RateWindow's seed now confirms an empty fetch_recent_events_by_type read with the raising fetch_newest (rule_rates.py::_newest_rows), so a seed read that failed silently for one row type is dropped whole and retried instead of skipping that type's older rows for good. The guard adds one condition (+2 cognitive in rule_rates.py); the same task's previous amendment already lowered the cluster total by 8 by moving the row decoders to their owners.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/rule_rates.py",
+      "baseline": 44,
+      "current": 46
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6409,
+      "current": 6411
+    }
+  ]
+}

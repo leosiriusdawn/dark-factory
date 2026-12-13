@@ -30,8 +30,10 @@ from _store_mutation_preflight_contract import (
 
 from fused_memory.backends.graph_access import GraphHandle
 from fused_memory.backends.graphiti_client import GraphitiBackend
+from fused_memory.backends.identity_lock import IdentityLockBusy
 from fused_memory.maintenance.cross_graph_move import (
     CreateResult,
+    SourceRelationshipsAppeared,
     SubgraphEdgeResult,
 )
 from fused_memory.services.memory_service import MemoryService
@@ -750,37 +752,6 @@ class TestClassifyNode:
 
 
 # ===========================================================================
-# Tests: rekey_node_in_place (step-25/26 review-fix)
-# ===========================================================================
-
-class TestRekeyNodeInPlace:
-    """Tests for async rekey_node_in_place(graph, uuid, new_group_id).
-
-    Anti-data-loss invariant: an in-place re-key must NEVER open a
-    CREATE-then-DETACH-DELETE window -- it only ever SETs group_id.
-    """
-
-    @pytest.mark.asyncio
-    async def test_rewrites_group_id_in_place_no_create_no_delete(self):
-        """Rewrites group_id via graph.query (a mutation, not ro_query): at
-        least one call carries 'SET' + 'group_id' with new_group_id as a
-        param, and NO call ever carries 'CREATE' or 'DETACH DELETE'."""
-        graph = _make_graph_mock()
-
-        await _mod.rekey_node_in_place(_handle(graph), 'u0', 'know_live')
-
-        graph.query.assert_awaited()
-        graph.ro_query.assert_not_called()
-        cyphers = [extract_cypher(call) for call in graph.query.call_args_list]
-        params_list = [extract_params(call) for call in graph.query.call_args_list]
-        assert any('SET' in c and 'group_id' in c for c in cyphers)
-        assert all('CREATE' not in c for c in cyphers)
-        assert all('DETACH DELETE' not in c for c in cyphers)
-        assert any(p.get('gid') == 'know_live' for p in params_list)
-        assert all(p.get('uuid') == 'u0' for p in params_list)
-
-
-# ===========================================================================
 # Tests: run() dry-run (step-13/14)
 # ===========================================================================
 
@@ -1167,6 +1138,29 @@ class TestRunApplyRekeyAndGuard:
         assert report['exit_code'] == 0
 
     @pytest.mark.asyncio
+    async def test_a_busy_rekey_graph_blocks_that_node_naming_the_holder(
+        self, make_graphiti, tmp_path, monkeypatch,
+    ):
+        rekey_node = _classified_node(
+            'u-rekey', source_graph='know_live', target_graph='know_live',
+            disposition=_mod.REKEY,
+        )
+        manifest_path = self._write_manifest(tmp_path, [rekey_node], {'know_live': 1})
+        busy = IdentityLockBusy('know_live', 0.2, holder_pid=4242)
+        rekey_mock = AsyncMock(side_effect=busy)
+        monkeypatch.setattr(_mod, 'rekey_node_in_place', rekey_mock)
+        graphiti = make_graphiti({'know_live': _make_graph_mock(ro_pages=[[]])})
+
+        report = await _mod.run(_args(apply=True, manifest=str(manifest_path)), graphiti)
+
+        rekey_mock.assert_awaited_once_with(graphiti, 'u-rekey', 'know_live', 'know_live')
+        assert report['apply_results'] == [{
+            'uuid': 'u-rekey', 'disposition': _mod.REKEY, 'applied': False, 'blocked': True,
+            'error': str(busy),
+        }]
+        assert report['exit_code'] != 0
+
+    @pytest.mark.asyncio
     async def test_move_or_merge_with_source_equals_target_is_refused(
         self, make_graphiti, tmp_path, monkeypatch,
     ):
@@ -1540,7 +1534,7 @@ class TestRunApplyPhaseBarrier:
             call_log.append(('recreate', tuple(sorted(spec['uuid'] for spec in specs))))
             return SubgraphEdgeResult()
 
-        async def _fake_delete(graphiti, uuid, source_graph):
+        async def _fake_delete(graphiti, uuid, source_graph, *, relationships_seen):
             call_log.append(('delete', uuid))
 
         monkeypatch.setattr(_mod, 'create_moved_node', AsyncMock(side_effect=_fake_create))
@@ -1590,6 +1584,79 @@ class TestRunApplyPhaseBarrier:
 # Tests: run() apply preserves a co-moving pair's shared edge
 # (task 2415, step-13/14)
 # ===========================================================================
+
+class TestRunApplyPhaseCRecheck:
+    """Phase C hands delete_source_node what Phase B saw on each source copy,
+    and a refusal blocks that node only."""
+
+    def _scenario(self, make_graphiti, tmp_path, monkeypatch, *, delete_mock, recreate_result):
+        nodes = [
+            _classified_node(
+                'u-move', source_graph='reify', target_graph='dark_factory', disposition=_mod.MOVE,
+            ),
+            _classified_node(
+                'u-merge', source_graph='reify', target_graph='know_live', disposition=_mod.MERGE,
+            ),
+        ]
+        manifest_path = tmp_path / 'manifest.json'
+        manifest_path.write_text(json.dumps(_mod.build_manifest(nodes, {'reify': 2}, dry_run=True)))
+        monkeypatch.setattr(_mod, 'create_moved_node', AsyncMock(return_value=CreateResult(
+            uuid='u-move', source_graph='reify', target_graph='dark_factory',
+        )))
+        monkeypatch.setattr(
+            _mod, 'recreate_subgraph_relationships', AsyncMock(return_value=recreate_result),
+        )
+        monkeypatch.setattr(_mod, 'delete_source_node', delete_mock)
+        graphiti = make_graphiti({
+            name: _make_graph_mock(ro_pages=[[]]) for name in ('reify', 'dark_factory', 'know_live')
+        })
+        return _args(apply=True, manifest=str(manifest_path)), graphiti
+
+    @pytest.mark.asyncio
+    async def test_each_delete_carries_its_specs_phase_b_snapshot(
+        self, make_graphiti, tmp_path, monkeypatch,
+    ):
+        delete_mock = AsyncMock(return_value=None)
+        snapshots = {'u-move': frozenset({'e1'}), 'u-merge': frozenset({'e2', 'm2'})}
+        args, graphiti = self._scenario(
+            make_graphiti, tmp_path, monkeypatch, delete_mock=delete_mock,
+            recreate_result=SubgraphEdgeResult(relationships_seen=snapshots),
+        )
+
+        await _mod.run(args, graphiti)
+
+        assert {c.args: c.kwargs for c in delete_mock.call_args_list} == {
+            (graphiti, 'u-move', 'reify'): {'relationships_seen': frozenset({'e1'})},
+            (graphiti, 'u-merge', 'reify'): {'relationships_seen': frozenset({'e2', 'm2'})},
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_refused_delete_blocks_that_node_naming_the_refusal(
+        self, make_graphiti, tmp_path, monkeypatch,
+    ):
+        refusal = SourceRelationshipsAppeared(
+            uuid='u-move', source_graph='reify', appeared=['e-new'],
+        )
+
+        async def _delete(_graphiti, uuid, _source_graph, *, relationships_seen):
+            if uuid == 'u-move':
+                raise refusal
+
+        args, graphiti = self._scenario(
+            make_graphiti, tmp_path, monkeypatch, delete_mock=AsyncMock(side_effect=_delete),
+            recreate_result=SubgraphEdgeResult(),
+        )
+
+        report = await _mod.run(args, graphiti)
+
+        by_uuid = {row['uuid']: row for row in report['apply_results']}
+        assert by_uuid['u-move'] == {
+            'uuid': 'u-move', 'disposition': _mod.MOVE, 'applied': False, 'blocked': True,
+            'error': str(refusal),
+        }
+        assert by_uuid['u-merge']['applied'] is True
+        assert report['exit_code'] == 1
+
 
 class TestRunApplyCoMovingPreserved:
     """Proves the three-phase barrier-ordered apply preserves a co-moving
@@ -2408,7 +2475,7 @@ class TestRunApplyStoreMutationPreflight:
         assert {r['uuid'] for r in report['apply_results'] if r['applied']} == {
             'u-move', 'u-merge', 'u-rekey',
         }
-        mocks['rekey'].assert_awaited_once()
+        mocks['rekey'].assert_awaited_once_with(graphiti, 'u-rekey', 'reify', 'dark_factory')
         mocks['create'].assert_awaited_once()
         mocks['recreate'].assert_awaited_once()
         assert mocks['delete'].await_count == 2

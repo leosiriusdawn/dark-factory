@@ -25,10 +25,8 @@ from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.models.scope import Scope
 from fused_memory.services.graph_mutations import RemoveEdgesResult
 from fused_memory.services.id_resolver import IdResolver
-from fused_memory.services.memory_service import (
-    MemoryService,
-    StoreInventory,
-)
+from fused_memory.services.memory_reads import StoreInventory
+from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.write_journal import WriteJournal
 
 #: Enrolled in the whole-tree guard family for the boundary-16 scan below,
@@ -520,6 +518,7 @@ class TestBoundary16OverTheTree:
             'services/episode_identity.py',
             'services/graph_mutations.py',
             'services/memory_mutations.py',
+            'services/memory_reads.py',
             'reconciliation/degenerate_task_node_sweep.py',
             'maintenance/reindex.py',
         } <= rels
@@ -547,7 +546,8 @@ class TestBoundary16OverTheTree:
         assert hits == {}
 
     @pytest.mark.parametrize(
-        'collaborator', ['episode_identity.py', 'graph_mutations.py', 'memory_mutations.py'],
+        'collaborator',
+        ['episode_identity.py', 'graph_mutations.py', 'memory_mutations.py', 'memory_reads.py'],
     )
     def test_a_service_collaborator_imports_no_service(self, collaborator):
         tree = ast.parse((_PACKAGE_ROOT / 'services' / collaborator).read_text())

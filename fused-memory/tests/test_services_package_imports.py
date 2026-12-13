@@ -44,6 +44,11 @@ _PACKAGE = SRC / 'fused_memory'
             id='memory_mutations',
         ),
         pytest.param(
+            'fused_memory.services.memory_reads',
+            _PACKAGE / 'services' / 'memory_reads.py',
+            id='memory_reads',
+        ),
+        pytest.param(
             'fused_memory.services.journaled_ops',
             _PACKAGE / 'services' / 'journaled_ops.py',
             id='journaled_ops',

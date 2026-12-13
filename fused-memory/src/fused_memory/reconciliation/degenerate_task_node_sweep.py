@@ -52,9 +52,9 @@ from typing import Any
 
 from fused_memory.backends.graphiti_client import (
     ActiveEdgesError,
-    IdentityLockBusy,
     NodeNotFoundError,
 )
+from fused_memory.backends.identity_lock import IdentityLockBusy
 from fused_memory.reconciliation.task_filter import FilteredTaskTree
 
 try:

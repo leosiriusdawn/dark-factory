@@ -1,12 +1,16 @@
-"""The facts the merge lane records for the merge-pool calibration (task 9908).
+"""The merge pool at the lane: what it records (task 9908) and the order it
+takes requests in (task 9935).
 
-Every key is additive: ``merge_queued`` names the request, its lane, tier, pin,
+Every recorded key is additive: ``merge_queued`` names the request, its lane, tier, pin,
 head and age; ``merge_dequeued`` names the pick and everything still waiting at
 that instant; ``merge_verify`` names the requests the verify covered. Each
 scene drives a real lane over a real tmp repo and reads the rows a real
 ``EventStore`` wrote. Recording must never change what the lane does, so the
 scenes without a lookup, or with a raising one, must land exactly as the
-scene with one does.
+scene with one does. The lane's readers (``unfrozen_suffix``,
+``chain_snapshot`` and ``snapshot()``, which ``get_merge_queue``,
+``merge_status`` and the heartbeat's head of line read) all list the waiting
+requests in the pool order ``merge_pool.order`` names.
 """
 from __future__ import annotations
 
@@ -29,12 +33,19 @@ from _merge_lane_fakes import (
     passes,
     running_lane,
 )
+from _merge_pool_fixtures import PriorityTable
 from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT
 from _orch_helpers import wait_responsive
 from _poll_responsive import poll_responsive
 from shared.scheduler_state import SchedulerStateSnapshot
 
-from orchestrator.config import DepthRow, GitConfig, MergeDeepConfig
+from orchestrator.config import (
+    DepthRow,
+    GitConfig,
+    MergeDeepConfig,
+    OrchestratorConfig,
+    apply_reload,
+)
 from orchestrator.eligibility_clock import EligibilityClock, EligibilityClockStore
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps, _run
@@ -45,6 +56,7 @@ from orchestrator.merge_lane import (
     QueuedBranch,
     enqueue_merge_request,
 )
+from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.overrides import OverrideStore
 from orchestrator.scheduler import Scheduler
 from orchestrator.task_priority import TaskPriority, TaskPriorityLookup
@@ -58,6 +70,7 @@ _GIT = GitConfig(
 _FIRST_SUBMITTED = 1000.0
 _SHARED = ''.join(f'line{i}\n' for i in range(1, 21))
 
+_RANK = {'pinned': 0, 'critical': 1, 'high': 2, 'medium': 3, 'low': 4}
 _NEW_QUEUED_KEYS = ('request_id', 'lane', 'tier', 'pinned', 'head_sha', 'first_enqueued_at')
 _NEW_DEQUEUED_KEYS = (
     'request_id', 'lane', 'tier', 'pinned', 'waiting', 'waiting_dropped',
@@ -84,10 +97,13 @@ class _Scene:
         await _run(['git', 'add', 'shared.txt'], cwd=self.repo)
         await _run(['git', 'commit', '-m', 'seed shared.txt'], cwd=self.repo)
 
-    def lane(self, verifier: FakeVerifier, task_priority: TaskPriorityLookup | None) -> MergeLane:
+    def lane(
+        self, verifier: FakeVerifier, task_priority: TaskPriorityLookup | None,
+        *, merge_pool: MergePoolConfig | None = None,
+    ) -> MergeLane:
         return MergeLane(
             self.git_ops, self.queue, event_store=self.store, verifier=verifier,
-            task_priority=task_priority,
+            task_priority=task_priority, merge_pool=merge_pool,
         )
 
     async def request(
@@ -128,10 +144,6 @@ class _Scene:
         return [data for tid, data in self.rows(event_type) if tid == task_id]
 
 
-def _lookup(table: dict[str, TaskPriority]) -> TaskPriorityLookup:
-    return lambda task_id: table.get(task_id, TaskPriority())
-
-
 def _raising(task_id: str) -> TaskPriority:
     raise RuntimeError(f'scheduler gone for {task_id}')
 
@@ -162,7 +174,7 @@ class TestSingleRequest:
     async def test_every_new_key_is_recorded_for_one_request(self, tmp_path: Path) -> None:
         scene = _Scene(tmp_path)
         req = await scene.request('solo', snapshot_tip=True)
-        priority = _lookup({'solo': TaskPriority(tier='high', pinned=True)})
+        priority = PriorityTable({'solo': TaskPriority(tier='high', pinned=True)})
 
         async with running_lane(scene.lane(FakeVerifier(), priority)):
             await scene.submit(req, priority)
@@ -227,7 +239,7 @@ class TestSingleRequest:
         scene = _Scene(tmp_path)
         req = await scene.request('aged')
         req.merge_first_enqueued_at = time.time() - 3600
-        priority = _lookup({
+        priority = PriorityTable({
             'aged': TaskPriority(tier='pinned', pinned=True, base_tier='low', pin_order=1),
         })
 
@@ -293,7 +305,7 @@ class TestLookupFailureLeavesTheLaneAlone:
     async def test_keys_are_null_and_the_lane_lands_as_it_does_with_a_lookup(
         self, tmp_path: Path, broken: TaskPriorityLookup | None,
     ) -> None:
-        good = _lookup({'pa': TaskPriority('high', False), 'pb': TaskPriority('low', True)})
+        good = PriorityTable({'pa': TaskPriority('high', False), 'pb': TaskPriority('low', True)})
         with_lookup, landed = await _two_sequential_merges(tmp_path / 'with', good)
         without, landed_without = await _two_sequential_merges(tmp_path / 'without', broken)
 
@@ -324,7 +336,7 @@ class TestWaitingSetAtThePick:
         )
         loner = await scene.request('wd')
         loner.lane = 'high'
-        priority = _lookup({'wb': TaskPriority('medium', False), 'wd': TaskPriority('high', True)})
+        priority = PriorityTable({'wb': TaskPriority('medium', False), 'wd': TaskPriority('high', True)})
         release, entered = asyncio.Event(), asyncio.Event()
         verifier = FakeVerifier(scripts={'wd': VerifyScript(
             result=passes().result, release=release, entered=entered,
@@ -332,11 +344,13 @@ class TestWaitingSetAtThePick:
         for req in (head, left, right, loner):
             await scene.submit(req, priority)
 
+        pick_not_before = time.time()
         async with running_lane(scene.lane(verifier, priority)):
             try:
                 await wait_responsive(entered.wait(), label='wd verify entry')
             finally:
                 release.set()
+        pick_not_after = time.time()
 
         first_task, first = scene.rows('merge_dequeued')[0]
         assert first_task == 'wd', 'the high lane picks first'
@@ -344,11 +358,14 @@ class TestWaitingSetAtThePick:
             ('wx', 'normal'), ('wb', 'normal'), ('wc', 'normal'),
         ]
         by_task = {w['task_id']: w for w in first['waiting']}
+        waited = by_task['wb'].pop('age_secs')
         assert by_task['wb'] == {
             'request_id': left.request_id, 'task_id': 'wb', 'lane': 'normal',
             'tier': 'medium', 'pinned': False, 'first_enqueued_at': _FIRST_SUBMITTED,
-            'reserved': False, 'in_graph': True,
+            'reserved': False, 'in_graph': True, 'rank': _RANK['medium'],
         }
+        rounding = 0.001
+        assert pick_not_before - _FIRST_SUBMITTED - rounding <= waited <= pick_not_after - _FIRST_SUBMITTED + rounding
         assert by_task['wx']['tier'] is None
         assert first['in_graph'] and all(w['in_graph'] for w in first['waiting'])
         assert (first['tier'], first['pinned'], first['lane']) == ('high', True, 'high')
@@ -407,3 +424,195 @@ class TestBatchMembersOnMergeVerify:
         for (task_id, _), row in zip(scene.rows('merge_verify'), rows, strict=True):
             assert row['chain_items'] == 1
             assert row['chain_task_ids'] == [task_id]
+
+
+class TestTheLaneReadsThePoolOrder:
+    """Three low-tier requests, submitted youngest first, then a high-tier one,
+    all buffered while admission is halted so the merger picks none of them."""
+
+    _LOWS = (('pl-young', 3000.0), ('pl-mid', 2000.0), ('pl-old', 1000.0))
+    _PRIORITY = ['pl-high', 'pl-old', 'pl-mid', 'pl-young']
+    _ARRIVAL = ['pl-young', 'pl-mid', 'pl-old', 'pl-high']
+
+    async def _buffered_readers(
+        self, scene: _Scene, settings: MergePoolConfig, *, flip: OrchestratorConfig | None = None,
+    ) -> tuple[list[str], list[str], list[tuple[str, str, int]], str | None]:
+        table = {tid: TaskPriority(tier='low') for tid, _ in self._LOWS}
+        table['pl-high'] = TaskPriority(tier='high')
+        priority = PriorityTable(table)
+        reqs = []
+        for tid, first in (*self._LOWS, ('pl-high', 4000.0)):
+            req = await scene.request(tid)
+            req.merge_first_enqueued_at = first
+            reqs.append(req)
+        lane = scene.lane(FakeVerifier(), priority, merge_pool=settings)
+        lane.halt_admission('task 9935: hold the pool still')
+        async with running_lane(lane):
+            for req in reqs:
+                await scene.submit(req, priority)
+            await poll_responsive(
+                lambda: len(lane.unfrozen_suffix()) == len(reqs),
+                timeout=REAL_GIT_MERGE_RESULT_TIMEOUT, label='all four buffered',
+            )
+            if flip is not None:
+                apply_reload(scene.config, flip)
+            by_rid = {req.request_id: req.task_id for req in reqs}
+            suffix = [by_rid[rid] for rid in lane.unfrozen_suffix()]
+            chain = [req.task_id for req in lane.chain_snapshot()]
+            snap = lane.snapshot()
+        entries = [(e['task_id'], e['state'], e['position']) for e in snap['entries']]
+        return suffix, chain, entries, snap['head_of_line']
+
+    @staticmethod
+    def _queued(order: list[str]) -> list[tuple[str, str, int]]:
+        return [(tid, 'queued', i) for i, tid in enumerate(order)]
+
+    async def test_under_priority_every_reader_lists_the_high_tier_first(self, tmp_path: Path) -> None:
+        suffix, chain, entries, head = await self._buffered_readers(
+            _Scene(tmp_path), MergePoolConfig(order='priority'),
+        )
+
+        assert suffix == chain == self._PRIORITY
+        assert entries == self._queued(self._PRIORITY)
+        assert head == 'pl-high'
+
+    async def test_under_arrival_every_reader_keeps_submission_order(self, tmp_path: Path) -> None:
+        suffix, chain, entries, head = await self._buffered_readers(
+            _Scene(tmp_path), MergePoolConfig(order='arrival'),
+        )
+
+        assert suffix == chain == self._ARRIVAL
+        assert entries == self._queued(self._ARRIVAL)
+        assert head == 'pl-young'
+
+    async def test_a_reload_of_the_held_config_reorders_the_readers(self, tmp_path: Path) -> None:
+        scene = _Scene(tmp_path)
+        fresh = scene.config.model_copy(deep=True)
+        fresh.merge_pool.order = 'priority'
+
+        suffix, chain, entries, head = await self._buffered_readers(
+            scene, scene.config.merge_pool, flip=fresh,
+        )
+
+        assert scene.config.merge_pool.order == 'priority'
+        assert suffix == chain == self._PRIORITY
+        assert entries == self._queued(self._PRIORITY)
+        assert head == 'pl-high'
+
+
+class TestThePickTakesThePoolOrderAndRecordsTheStanding:
+    """Under ``merge_pool.order: priority`` the merger takes the best-standing
+    request, and each ``merge_dequeued`` row says where the pick and every
+    waiting request stood: ``rank`` and ``age_secs``."""
+
+    _PRIORITY = MergePoolConfig(order='priority')
+
+    @staticmethod
+    async def _buffered(lane: MergeLane, count: int) -> None:
+        await poll_responsive(
+            lambda: len(lane.unfrozen_suffix()) == count,
+            timeout=REAL_GIT_MERGE_RESULT_TIMEOUT, label=f'{count} buffered',
+        )
+
+    async def _lows(self, scene: _Scene, *task_ids: str) -> list[MergeRequest]:
+        reqs = []
+        for n, tid in enumerate(task_ids):
+            req = await scene.request(tid)
+            req.merge_first_enqueued_at = _FIRST_SUBMITTED + n
+            reqs.append(req)
+        return reqs
+
+    async def test_row_1_the_high_tier_is_picked_ahead_of_older_low_tiers(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _Scene(tmp_path)
+        lows = await self._lows(scene, 'r1-a', 'r1-b', 'r1-c')
+        high = await scene.request('r1-high')
+        high.merge_first_enqueued_at = _FIRST_SUBMITTED + 100
+        table = {req.task_id: TaskPriority(tier='low') for req in lows}
+        table['r1-high'] = TaskPriority(tier='high')
+        priority = PriorityTable(table)
+        lane = scene.lane(FakeVerifier(), priority, merge_pool=self._PRIORITY)
+        lane.halt_admission('task 9935: hold the pool until all four wait')
+
+        async with running_lane(lane):
+            for req in (*lows, high):
+                await scene.submit(req, priority)
+            await self._buffered(lane, 4)
+            lane.resume_admission()
+            outcomes = await _outcomes([*lows, high])
+
+        assert {o.status for o in outcomes.values()} == {'done'}
+        first_task, first = scene.rows('merge_dequeued')[0]
+        assert first_task == 'r1-high'
+        assert [w['task_id'] for w in first['waiting']] == ['r1-a', 'r1-b', 'r1-c']
+        assert first['rank'] == _RANK['high']
+        assert [w['rank'] for w in first['waiting']] == [_RANK['low']] * 3
+        picked = (first['rank'], -first['age_secs'])
+        for waiting in first['waiting']:
+            assert 'base_rank' not in waiting
+            assert picked <= (waiting['rank'], -waiting['age_secs']), waiting
+
+    async def test_row_2_a_pin_arriving_mid_verify_waits_for_the_verify_it_does_not_cancel(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _Scene(tmp_path)
+        low = await scene.request('r2-low')
+        pinned = await scene.request('r2-pin')
+        priority = PriorityTable({
+            'r2-low': TaskPriority(tier='low'),
+            'r2-pin': TaskPriority(tier='pinned', pinned=True, base_tier='low', pin_order=1),
+        })
+        release, entered = asyncio.Event(), asyncio.Event()
+        verifier = FakeVerifier(scripts={'r2-low': VerifyScript(
+            result=passes().result, release=release, entered=entered,
+        )})
+
+        async with running_lane(scene.lane(verifier, priority, merge_pool=self._PRIORITY)):
+            try:
+                await scene.submit(low, priority)
+                await wait_responsive(entered.wait(), label='r2-low verify entry')
+                await scene.submit(pinned, priority)
+                await poll_responsive(
+                    lambda: any(t == 'r2-pin' for t, _ in scene.rows('merge_queued')),
+                    timeout=REAL_GIT_MERGE_RESULT_TIMEOUT, label='the pin queued',
+                )
+            finally:
+                release.set()
+            outcomes = await _outcomes([low, pinned])
+
+        assert {t: o.status for t, o in outcomes.items()} == {'r2-low': 'done', 'r2-pin': 'done'}
+        assert verifier.verified.count('r2-low') == 1, 'the held verify was never re-run'
+        assert [t for t, _ in scene.rows('merge_dequeued')] == ['r2-low', 'r2-pin']
+
+    async def test_row_21_a_pin_is_honoured_before_the_schedulers_first_tick(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _Scene(tmp_path)
+        lows = await self._lows(scene, 'r21-a', 'r21-b', 'r21-c')
+        pinned = await scene.request('r21-pin')
+        pinned.merge_first_enqueued_at = _FIRST_SUBMITTED + 100
+        overrides = OverrideStore(tmp_path / 'overrides.db')
+        overrides.set_override(str(scene.config.project_root), 'r21-pin', pinned=True)
+        snapshot_path = tmp_path / 'scheduler_state.json'
+        snapshot = SchedulerStateSnapshot(effective_priorities=dict.fromkeys(
+            ('r21-a', 'r21-b', 'r21-c', 'r21-pin'), 'low',
+        ))
+        snapshot_path.write_text(json.dumps(snapshot.to_json()))
+        scheduler = Scheduler(
+            scene.config, override_store=overrides, state_snapshot_path=snapshot_path,
+        )
+        lane = scene.lane(FakeVerifier(), scheduler.task_priority, merge_pool=self._PRIORITY)
+        lane.halt_admission('task 9935: hold the pool until all four wait')
+        for req in (*lows, pinned):
+            await scene.submit(req, scheduler.task_priority)
+
+        async with running_lane(lane):
+            await self._buffered(lane, 4)
+            lane.resume_admission()
+            outcomes = await _outcomes([*lows, pinned])
+
+        assert {o.status for o in outcomes.values()} == {'done'}
+        first_task, first = scene.rows('merge_dequeued')[0]
+        assert first_task == 'r21-pin'
+        assert (first['tier'], first['rank']) == ('pinned', _RANK['pinned'])

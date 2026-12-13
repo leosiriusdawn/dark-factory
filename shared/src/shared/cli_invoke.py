@@ -44,6 +44,7 @@ from shared.transcript_fields import (
     record_field,
 )
 from shared.vllm_bridge_route import BridgeSettings, bridge_upstream
+from shared.wait_ledger import SpanKind, waiting
 from shared.watchdog_bounds import (
     KillRegime,
     WatchdogKill,
@@ -2905,9 +2906,10 @@ async def invoke_with_cap_retry(
             )
 
     async def _cool_down(secs: float) -> None:
-        """Wait out a cap with the capped attempt's spend already in the store."""
+        """Wait out a cap, a limit wait, with the capped attempt's spend already in the store."""
         await _write_owed_row()
-        await asyncio.sleep(secs)
+        with waiting(SpanKind.LIMIT_WAIT):
+            await asyncio.sleep(secs)
 
     # Default to Claude-specific invocation when no invoke_fn was provided
     invoke: Callable[..., Awaitable[AgentResult]] = invoke_fn or invoke_claude_agent

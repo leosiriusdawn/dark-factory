@@ -32,9 +32,11 @@ from _shadow_live_rig import (
     fixture_id_of,
     head_of,
     is_detached,
+    refs_naming,
     refs_of,
     report_of,
     shadow_config,
+    tip_ref_line,
 )
 from _shadow_report_seed import seed_production_cost
 from _workflow_helpers import _derive_meta_root_like_production
@@ -119,9 +121,8 @@ class TestAListedCandidate:
                 (candidate.model, candidate.effort),
             }
 
-        refs = refs_of(wired.production.repo)
-        assert cell.cell_id not in refs
-        assert fixture_id_of(cell) not in refs
+        assert refs_naming(wired.production.repo, cell) == [tip_ref_line(cell)]
+        assert fixture_id_of(cell) not in refs_of(wired.production.repo)
         assert wired.events_of(EventType.merge_queued) == []
         assert wired.production.merge_queue.empty()
 

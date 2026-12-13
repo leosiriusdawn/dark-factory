@@ -24,6 +24,7 @@ from typing import Any
 
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
+from _lane_scene_reads import landed_task_files, parked_behind_a_build
 from _merge_deep_scene import _permit_census, _spy_chain_lane_release
 from _merge_lane_fakes import (
     FakeClock,
@@ -134,19 +135,7 @@ def _reservations(lane: MergeLane) -> list[dict[str, Any]]:
 
 
 async def _landed_task_files(scene: _Scene) -> list[str]:
-    """The task files main's first-parent history added, oldest first."""
-    _, log, _ = await _run(
-        ['git', 'log', '--first-parent', '--reverse', '--format=%H', 'main'],
-        cwd=scene.git_ops.project_root,
-    )
-    landed: list[str] = []
-    for sha in log.split()[1:]:
-        _, names, _ = await _run(
-            ['git', 'diff', '--name-only', '--diff-filter=A', f'{sha}^1', sha],
-            cwd=scene.git_ops.project_root,
-        )
-        landed.extend(n.removesuffix('.txt') for n in names.split() if n.endswith('.txt'))
-    return landed
+    return await landed_task_files(scene.git_ops.project_root)
 
 
 class _FirstVerifyScripted(FakeVerifier):
@@ -1356,13 +1345,17 @@ class TestHTheChainBuildsInsideTheVerifyTask:
             assert _reservations(lane) == []
             _assert_no_live_permit(lane)
 
-    async def test_a_head_alone_chains_while_a_second_entry_dispatches_mid_build(
+    async def test_a_head_alone_chains_while_a_second_entry_waits_for_its_build(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Epsilon (task 8527): H was merged and S stacked on it while chains
         were off. A reload turns them on before H dispatches, alone in the
-        frontier, and reserves F1 and F2. S dispatches onto the other host
-        mid-build, sits behind H, and lands after H's chain."""
+        frontier, and reserves F1 and F2. A host frees for S mid-build, but
+        H's successor base is provisional until its build decides, so S waits
+        without verifying and then verifies on H's chain tip (task 12569).
+
+        S's verify is held until H's chain has landed: a green S on the chain
+        tip first would adopt H (task 10995), a different landing path."""
         deep = MergeDeepConfig(
             chain_cap=0, chain_build_timeout_secs=300,
             chain_reservation_timeout_secs=1e9, depth_table=[DepthRow(0.0, 3)],
@@ -1370,12 +1363,14 @@ class TestHTheChainBuildsInsideTheVerifyTask:
         scene = _scene(tmp_path, monkeypatch, merge_deep=deep)
         reqs = await _requests(scene, 'H', 'S', 'F1', 'F2')
         build_entered, release_build = asyncio.Event(), asyncio.Event()
-        s_entered = asyncio.Event()
-        other_host = FakeRemoteRunner('other-host', entered=s_entered)
+        release_h, release_s, s_entered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        other_host = FakeRemoteRunner('other-host', release=release_s, entered=s_entered)
+        verifier = FakeVerifier(scripts={'H': hangs_until(release_h)})
         async with _running(
-            scene, verifier=FakeVerifier(), remotes=[other_host], speculation_depth=1,
+            scene, verifier=verifier, remotes=[other_host], speculation_depth=1,
         ) as run:
             lane = run.lane
+            lane.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
             allocator = lane.ensure_host_allocator(scene.config)
             local_lease = allocator.acquire_local(lambda: None)
             remote_lease = allocator.acquire_remote()
@@ -1393,22 +1388,43 @@ class TestHTheChainBuildsInsideTheVerifyTask:
             scene.config.merge_deep.chain_cap = 3
             _patch_first_build(monkeypatch, _held_until(build_entered, release_build))
             await allocator.release(local_lease)
-            await wait_responsive(build_entered.wait(), label="H's chain build under way")
+            await wait_responsive(
+                build_entered.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT,
+                label="H's chain build under way",
+            )
             rows = [(r['owner_task_id'], r['link_task_ids']) for r in _reservations(lane)]
             assert rows == [('H', ['F1', 'F2'])]
 
             await allocator.release(remote_lease)
-            await wait_responsive(s_entered.wait(), label="S's verify under way mid-build")
+            await _until(
+                lambda: s_entered.is_set() or parked_behind_a_build(lane) > 0,
+                label="S's dispatch on the freed host met H's undecided build",
+            )
+            await _lane_time_passes(run, 300)
+            assert not s_entered.is_set()
+            assert other_host.calls == []
             assert [r['owner_task_id'] for r in _reservations(lane)] == ['H']
 
             release_build.set()
+            await wait_responsive(
+                s_entered.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT,
+                label="S's verify under way on H's chain tip",
+            )
+            (row,) = _reservations(lane)
+            assert row['tip'] is not None
+            assert await _first_parent(scene, other_host.calls[0]) == row['tip']
+
+            release_h.set()
             outcomes = {
                 name: await wait_responsive(reqs[name].result, label=f'{name} outcome')
-                for name in ('H', 'S', 'F1', 'F2')
+                for name in ('H', 'F1', 'F2')
             }
+            release_s.set()
+            outcomes['S'] = await wait_responsive(reqs['S'].result, label='S outcome')
             assert _all_done(outcomes)
             assert [outcomes[n].landed_via_chain for n in ('H', 'F1', 'F2')] == [1, 1, 1]
             assert await _landed_task_files(scene) == ['H', 'F1', 'F2', 'S']
+            assert len(other_host.calls) == 1
             cancelled = [
                 event for event in scene.events.fetch_events_by_type(
                     EventType.merge_verify_cancelled,

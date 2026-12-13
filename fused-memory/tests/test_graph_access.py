@@ -8,6 +8,7 @@ the run.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Awaitable
 from pathlib import Path
 from typing import TypeVar
@@ -15,9 +16,16 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fm_falkor_live import FALKOR_HOST, FALKOR_PORT, falkor_skipif
-from _graph_access_fake import HangingRawGraph, wait_forever, with_backend_budgets
+from _graph_access_fake import (
+    HangingRawGraph,
+    fake_falkordb,
+    wait_forever,
+    with_backend_budgets,
+)
 from _import_closure import SRC, modules_loaded_by_importing
+from _offline_falkor_connects import record_offline_connects
 from pydantic import ValidationError
+from shared.testing_virtual_clock import virtual_clock_test
 
 from fused_memory.backends import graphiti_client, paged_read
 from fused_memory.backends.graph_access import (
@@ -41,6 +49,8 @@ _T = TypeVar('_T')
 _OUTER_GUARD_S = 5.0
 _READ_S = 0.05
 _WRITE_S = 0.08
+_SERVER_TIMEOUT_MS = 5000
+"""An arbitrary server TIMEOUT whose forwarding is checked; no read here waits on it."""
 
 _PAGE_TEMPLATE = 'MATCH (n:Entity) RETURN n.uuid ORDER BY n.uuid SKIP {skip} LIMIT {limit}'
 _CENSUS = 'MATCH (n:Entity) RETURN count(*)'
@@ -106,6 +116,22 @@ class TestBudgetedGraphForwardsTheRawCallShape:
 
         with pytest.raises(RuntimeError, match='^boom$'):
             await getattr(_budgeted(raw), method)('C', op='x')
+
+    @pytest.mark.asyncio
+    async def test_a_server_timeout_reaches_the_raw_read_as_its_timeout(self):
+        raw = MagicMock()
+        raw.ro_query = AsyncMock()
+
+        await _budgeted(raw).ro_query('C', {'k': 1}, op='x', server_timeout_ms=_SERVER_TIMEOUT_MS)
+
+        raw.ro_query.assert_awaited_once_with('C', {'k': 1}, timeout=_SERVER_TIMEOUT_MS)
+
+    @pytest.mark.asyncio
+    async def test_a_server_timeout_read_is_still_client_budgeted(self):
+        with pytest.raises(TimeoutError) as raised:
+            await _guarded(_budgeted(HangingRawGraph()).ro_query('C', {'k': 1}, op='x', server_timeout_ms=_SERVER_TIMEOUT_MS))
+
+        assert str(raised.value) == f'Graphiti x timed out after {_READ_S}s'
 
     @pytest.mark.asyncio
     async def test_ro_query_compact_issues_the_compact_read_command_verbatim(self):
@@ -242,6 +268,47 @@ class TestPagedRoQuery:
         assert read.incomplete_kind == expected_kind
 
 
+class TestPagedRoQueryServerTimeout:
+    @pytest.mark.asyncio
+    async def test_the_census_and_every_page_carry_the_server_timeout(self, make_graph_mock):
+        raw = make_graph_mock([[f'u{i}'] for i in range(7)])
+
+        await paged_ro_query(
+            _budgeted(raw), _PAGE_TEMPLATE, _CENSUS, op='enum', page_size=3,
+            server_timeout_ms=_SERVER_TIMEOUT_MS,
+        )
+
+        calls = raw.ro_query.await_args_list
+        assert len(calls) >= 3
+        assert any('count(' in call.args[0] for call in calls)
+        assert all(call.kwargs == {'timeout': _SERVER_TIMEOUT_MS} for call in calls)
+
+    @pytest.mark.asyncio
+    async def test_without_it_no_timeout_reaches_the_raw_graph(self, make_graph_mock):
+        raw = make_graph_mock([[f'u{i}'] for i in range(7)])
+
+        await paged_ro_query(_budgeted(raw), _PAGE_TEMPLATE, _CENSUS, op='enum', page_size=3)
+
+        calls = raw.ro_query.await_args_list
+        assert len(calls) >= 3
+        assert all(call.kwargs == {} for call in calls)
+
+    @pytest.mark.asyncio
+    async def test_the_read_is_the_same_with_or_without_it(self, make_graph_mock):
+        rows = [[f'u{i}'] for i in range(7)]
+
+        timed = await paged_ro_query(
+            _budgeted(make_graph_mock(rows)), _PAGE_TEMPLATE, _CENSUS, op='enum', page_size=3,
+            server_timeout_ms=_SERVER_TIMEOUT_MS,
+        )
+        untimed = await paged_ro_query(
+            _budgeted(make_graph_mock(rows)), _PAGE_TEMPLATE, _CENSUS, op='enum', page_size=3,
+        )
+
+        assert timed == untimed
+        assert (timed.rows, timed.complete, timed.expected_rows) == (rows, True, 7)
+
+
 class TestOpBoundReader:
     @pytest.mark.asyncio
     async def test_it_reads_through_the_handle_under_its_op(self):
@@ -250,7 +317,7 @@ class TestOpBoundReader:
 
         result = await OpBoundReader(handle, op='x').ro_query('C', {'k': 1})
 
-        handle.ro_query.assert_awaited_once_with('C', {'k': 1}, op='x')
+        handle.ro_query.assert_awaited_once_with('C', {'k': 1}, op='x', server_timeout_ms=None)
         assert result is handle.ro_query.return_value
 
     @pytest.mark.asyncio
@@ -320,9 +387,9 @@ _UNPAGED_CYPHER_METHODS = [
                  'get_edges_by_uuids', _READ_S, id='get_edges_by_uuids'),
     pytest.param(lambda b: b.get_edge_invalid_at('e', group_id='g'),
                  'get_edge_invalid_at', _READ_S, id='get_edge_invalid_at'),
-    pytest.param(lambda b: b.update_node_embedding('n', [0.5], group_id='g'),
+    pytest.param(lambda b: b.update_node_embedding('n', [0.5] * b.config.embedder.dimensions, group_id='g'),
                  'update_node_embedding', _WRITE_S, id='update_node_embedding'),
-    pytest.param(lambda b: b.update_edge_embedding('e', [0.5], group_id='g'),
+    pytest.param(lambda b: b.update_edge_embedding('e', [0.5] * b.config.embedder.dimensions, group_id='g'),
                  'update_edge_embedding', _WRITE_S, id='update_edge_embedding'),
     pytest.param(lambda b: b.list_indices(group_id='g'), 'list_indices', _READ_S,
                  id='list_indices'),
@@ -501,6 +568,102 @@ class TestTheConnectionHasASocketTimeout:
             assert driver.client.connection.get_connection_kwargs()['socket_timeout'] == 12.5
         finally:
             await driver.client.aclose()
+
+
+class TestOpenFalkorGraphAccess:
+    """Budgeted graph access over one FalkorDB connection, for tools without a GraphitiBackend."""
+
+    @staticmethod
+    def _opened(falkordb: FalkorDBProviderConfig | None = None):
+        return graphiti_client.open_falkor_graph_access(
+            falkordb or FalkorDBProviderConfig(),
+            read_budget_s=_READ_S,
+            write_budget_s=_WRITE_S,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('password', 'expected'), [('p', 'p'), ('', None), (None, None)],
+    )
+    async def test_it_connects_to_the_uris_address_with_the_configured_password_and_socket_timeout(
+        self, monkeypatch, password, expected,
+    ):
+        connect = record_offline_connects(monkeypatch, fake_falkordb())
+        falkordb = FalkorDBProviderConfig(
+            uri='redis://falkor-host:6390', password=password, socket_timeout_seconds=12.5,
+        )
+
+        async with self._opened(falkordb):
+            pass
+
+        connect.assert_called_once_with(
+            host='falkor-host', port=6390, password=expected, socket_timeout=12.5,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('password', ['p', '', None])
+    async def test_it_connects_exactly_as_graphiti_backend_initialize_does(
+        self, mock_config, monkeypatch, password,
+    ):
+        connect = record_offline_connects(monkeypatch, fake_falkordb())
+        monkeypatch.setattr(graphiti_client, 'Graphiti', MagicMock(return_value=AsyncMock()))
+        mock_config.llm.providers.openai.api_key = ''
+        mock_config.graphiti.falkordb.uri = 'redis://falkor-host:6390'
+        mock_config.graphiti.falkordb.password = password
+        mock_config.graphiti.falkordb.socket_timeout_seconds = 12.5
+
+        await GraphitiBackend(mock_config, registered_graph_ids=()).initialize(
+            skip_maintenance=True,
+        )
+        async with self._opened(mock_config.graphiti.falkordb):
+            pass
+
+        backend_connect, opener_connect = connect.call_args_list
+        assert opener_connect == backend_connect
+
+    @pytest.mark.asyncio
+    async def test_opening_provisions_no_index(self, monkeypatch):
+        connection = fake_falkordb({'g': HangingRawGraph()})
+        record_offline_connects(monkeypatch, connection)
+
+        async with self._opened():
+            await asyncio.sleep(0)
+
+            assert connection.method_calls == []
+
+    @virtual_clock_test
+    async def test_reads_run_on_the_read_budget_and_writes_on_the_write_budget(
+        self, monkeypatch,
+    ):
+        record_offline_connects(monkeypatch, fake_falkordb({'g': HangingRawGraph()}))
+
+        async with self._opened() as access:
+            with pytest.raises(TimeoutError) as read:
+                await _guarded(access.graph('g').ro_query('MATCH (n) RETURN n', op='probe'))
+            with pytest.raises(TimeoutError) as write:
+                await _guarded(access.graph('g').query('CREATE (n)', op='probe'))
+
+        assert str(read.value) == f'Graphiti probe timed out after {_READ_S}s'
+        assert str(write.value) == f'Graphiti probe timed out after {_WRITE_S}s'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('body_raises', [False, True], ids=['clean-exit', 'body-raises'])
+    async def test_the_connection_is_closed_on_exit_and_when_the_body_raises(
+        self, monkeypatch, body_raises,
+    ):
+        connection = fake_falkordb()
+        record_offline_connects(monkeypatch, connection)
+
+        expectation = (
+            pytest.raises(RuntimeError, match='body failed')
+            if body_raises else contextlib.nullcontext()
+        )
+        with expectation:
+            async with self._opened():
+                if body_raises:
+                    raise RuntimeError('body failed')
+
+        connection.aclose.assert_awaited_once()
 
 
 def test_the_egress_module_loads_no_graphiti_and_no_falkordb():

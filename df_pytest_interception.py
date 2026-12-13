@@ -8,6 +8,7 @@ name the functions that call an entry point on their caller's behalf, this layer
 """
 from __future__ import annotations
 
+import _posixsubprocess
 import asyncio
 import builtins
 import contextlib
@@ -27,26 +28,57 @@ import threading
 import time
 from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import dataclass, field
+from enum import StrEnum
 from types import CodeType, FrameType, MappingProxyType
 from typing import Any, TypeVar
 
 RawPath = str | bytes | os.PathLike[str] | os.PathLike[bytes]
 
 
+class SpawnEntry(StrEnum):
+    """The entry point a process start came through."""
+
+    POPEN = 'subprocess.Popen'
+    SYSTEM = 'os.system'
+    POSIX_SPAWN = 'os.posix_spawn'
+    POSIX_SPAWNP = 'os.posix_spawnp'
+
+
 @dataclass(frozen=True)
 class Spawn:
-    """A process start: *args* as the spawner received them (a str stays one str)."""
+    """A process start through *entry*: *args* as the spawner received them (a str stays one str)."""
 
     args: str | tuple[str, ...]
     shell: bool
     executable: str | None = None
     cwd: str | None = None
     env: Mapping[str, str] | None = field(default=None, hash=False)
+    entry: SpawnEntry = field(kw_only=True)
 
 
 @dataclass(frozen=True)
 class Fork:
     """A bare ``os.fork``: no argv, no cwd."""
+
+
+@dataclass(frozen=True)
+class Exec:
+    """An ``os.execv``/``os.execve``, which replaces the process: delivered before the call, so
+    only a failed exec leaves a process to act on it. *path* is the open descriptor of an
+    ``os.execve`` given one (fexecve)."""
+
+    path: str | int
+    args: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ForkExec:
+    """A direct call of ``_posixsubprocess.fork_exec``, as multiprocessing's spawn and forkserver
+    start methods make: *args* as given, *executables* the candidates it tries in turn. Popen
+    never comes through here, since subprocess binds the function at its own import."""
+
+    args: tuple[str, ...]
+    executables: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -153,7 +185,7 @@ class Listing:
     path: RawPath
 
 
-Call = Spawn | Fork | Connect | Bind | Sleep | Walk | Read | SourceLines | Probe | Stat | Listing
+Call = Spawn | Fork | Exec | ForkExec | Connect | Bind | Sleep | Walk | Read | SourceLines | Probe | Stat | Listing
 Listener = Callable[[Call, FrameType | None], None]
 Parse = Callable[..., Call | None]
 
@@ -174,20 +206,33 @@ def _popen_spawn(self: subprocess.Popen[Any], *args: Any, **kwargs: Any) -> Spaw
         executable=None if executable is None else os.fsdecode(executable),
         cwd=None if cwd is None else os.fsdecode(cwd),
         env=bound['env'],
+        entry=SpawnEntry.POPEN,
     )
 
 
 def _system_spawn(command: str | bytes) -> Spawn:
-    return Spawn(args=os.fsdecode(command), shell=True)
+    return Spawn(args=os.fsdecode(command), shell=True, entry=SpawnEntry.SYSTEM)
 
 
-def _posix_spawn(path: Any, argv: Any, env: Mapping[str, str], *_: Any, **__: Any) -> Spawn:
-    decoded = tuple(os.fsdecode(arg) for arg in argv) or (os.fsdecode(path),)
-    return Spawn(args=decoded, shell=False, executable=os.fsdecode(path), env=env)
+def _posix_spawn_of(entry: SpawnEntry) -> Parse:
+    def parse(path: Any, argv: Any, env: Mapping[str, str], *_: Any, **__: Any) -> Spawn:
+        decoded = tuple(os.fsdecode(arg) for arg in argv) or (os.fsdecode(path),)
+        return Spawn(args=decoded, shell=False, executable=os.fsdecode(path), env=env, entry=entry)
+    return parse
 
 
 def _fork(*_: Any, **__: Any) -> Fork:
     return Fork()
+
+
+def _exec(path: Any, args: Any, *_: Any, **__: Any) -> Exec:
+    return Exec(path if isinstance(path, int) else os.fsdecode(path), tuple(os.fsdecode(arg) for arg in args))
+
+
+def _direct_fork_exec(args: Any, executable_list: Any, *_: Any, **__: Any) -> ForkExec:
+    return ForkExec(
+        tuple(os.fsdecode(arg) for arg in args or ()), tuple(os.fsdecode(executable) for executable in executable_list),
+    )
 
 
 def _connect(sock: socket.socket, address: Any) -> Connect:
@@ -332,9 +377,12 @@ _GLOBBER: type = getattr(glob, '_StringGlobber', object)
 _ENTRY_POINTS: tuple[_EntryPoint, ...] = (
     _EntryPoint(subprocess.Popen, '_execute_child', Spawn, _popen_spawn, accepts=_EXECUTE_CHILD_SIGNATURE),
     _EntryPoint(os, 'system', Spawn, _system_spawn),
-    _EntryPoint(os, 'posix_spawn', Spawn, _posix_spawn),
-    _EntryPoint(os, 'posix_spawnp', Spawn, _posix_spawn),
+    _EntryPoint(os, 'posix_spawn', Spawn, _posix_spawn_of(SpawnEntry.POSIX_SPAWN)),
+    _EntryPoint(os, 'posix_spawnp', Spawn, _posix_spawn_of(SpawnEntry.POSIX_SPAWNP)),
     _EntryPoint(os, 'fork', Fork, _fork),
+    _EntryPoint(os, 'execv', Exec, _exec),
+    _EntryPoint(os, 'execve', Exec, _exec),
+    _EntryPoint(_posixsubprocess, 'fork_exec', ForkExec, _direct_fork_exec),
     _EntryPoint(socket.socket, 'connect', Connect, _connect),
     _EntryPoint(socket.socket, 'connect_ex', Connect, _connect),
     _EntryPoint(socket.socket, 'bind', Bind, _bound, after=True),

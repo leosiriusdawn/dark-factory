@@ -16,7 +16,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from enum import Enum, StrEnum
 from functools import partial
 from pathlib import Path
@@ -59,6 +59,7 @@ from shared.defects import PlanCheck
 from shared.dependency_ref import DependencyRef
 from shared.mcp_envelope import tool_write_failure
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
+from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, RejoinStamp
 from shared.prompt_artifact import PromptArtifactStore, default_artifacts_root
 from shared.python_env import without_python_env_selection
 from shared.quality_series.rows import CharterClass
@@ -145,6 +146,7 @@ from orchestrator.config import (
     EscalationConfig,
     ModuleConfig,
     OrchestratorConfig,
+    resolve_module_configs,
 )
 from orchestrator.curator_submit import SubmitBatchResult, submit_task_batch
 from orchestrator.decision_note import decision_note_fields
@@ -262,6 +264,7 @@ from orchestrator.merge_lane.unmeasured_delivery import (
     diagnose_unmeasured_branch,
     find_work_on_sibling_ref,
 )
+from orchestrator.merge_rejoin import FallThroughCause, RejoinStep, emit_task_rejoined_merge
 from orchestrator.merger_failure import merger_failure_report
 from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
 from orchestrator.narrow_gate_delta import train_exclusions
@@ -350,7 +353,7 @@ from orchestrator.routing import (
     _config_key,
     resolve_route,
 )
-from orchestrator.routing_dispatch import plan_shape_fields
+from orchestrator.routing_dispatch import ceiling_spend_by_model, plan_shape_fields
 from orchestrator.scheduler import (
     BlastRadiusResult,
     SetTaskStatusRejected,
@@ -1662,18 +1665,6 @@ def _routing_inputs_digest(
     }
     basis = json.dumps(payload, sort_keys=True).encode('utf-8')
     return hashlib.sha256(basis).hexdigest()[:16]
-
-
-def _trailing_24h_window() -> tuple[str, str]:
-    """Return ``(start_iso, end_iso)`` for the trailing-24h window ending now.
-
-    Mirrors the ``cutoff_24h_iso, now_iso`` pattern used by
-    ``harness.py``'s ``_enforce_cost_ceilings``/``digest.py``'s cost-stats
-    helper — kept as its own function here (rather than inlined) so
-    ``_invoke``'s ceiling-spend lookup reads as one call.
-    """
-    now = datetime.now(UTC)
-    return (now - timedelta(hours=24)).isoformat(), now.isoformat()
 
 
 def _charter_class_detail(detail: str, charter_class: CharterClass | None) -> str:
@@ -3434,6 +3425,13 @@ class TaskWorkflow:
             if recovery == WorkflowOutcome.DONE:
                 return recovery
 
+            # A recovered merge request's fixable failure sent this task back
+            # (plans/one-merge-request-per-task-prd.md D18); it outranks the
+            # merge-retry obligation below, which it clears.
+            _rejoined = await self._resume_rejoin_if_stamped(branch_name)
+            if _rejoined is not None:
+                return _rejoined
+
             # ── Durable merge-retry resume (task 2795) ────────────────
             # If a merge-phase escalation was resolved via `resume`, _requeue
             # stamped metadata.merge_retry_pending and returned REQUEUED for an
@@ -4532,6 +4530,89 @@ class TaskWorkflow:
         await self._clear_merge_retry_pending()
         return await self._merge_and_finalise(branch_name)
 
+    async def _resume_rejoin_if_stamped(self, branch_name: str) -> WorkflowOutcome | None:
+        """Enter the merge phase for a task a recovered merge request sent back with a ``merge_rejoin`` stamp.
+
+        Any ``merge_retry_pending`` is cleared and the stamp consumed before
+        anything else runs. A consume the store does not land requeues the
+        task (``RequeueCause.REJOIN_STAMP_UNCONSUMED``, cap-counted) with the
+        stamp kept, so a stamp never outlives the rejoin it was read for.
+        After a landed consume the task enters the merge phase, or, without
+        its work or plan, runs the full pipeline (returns None); the
+        ``task_rejoined_merge`` event names which
+        (plans/one-merge-request-per-task-prd.md D18).
+        """
+        record = self._merge_rejoin_record()
+        if record is None or record.stamp is None:
+            return None
+        await self._clear_merge_retry_pending()
+        plan = self.artifacts.read_plan() if self.artifacts is not None else {}
+        cause = await self._rejoin_fall_through_cause(record.stamp, plan)
+        if not await self._consume_rejoin_stamp(record):
+            return await self._exit_requeued(
+                reason=f'merge_rejoin stamp from {record.stamp.request_id} not consumed',
+                detail='The task store did not land the merge_rejoin stamp consume; '
+                       'the stamp is kept for the next dispatch.',
+                api_error_status=None,
+                requeue_cause=RequeueCause.REJOIN_STAMP_UNCONSUMED,
+            )
+        emit_task_rejoined_merge(
+            self.event_store, task_id=self.task_id, stamp=record.stamp,
+            step=RejoinStep.ENTERED_MERGE_PHASE if cause is None else RejoinStep.FELL_THROUGH,
+            cause=cause,
+        )
+        if cause is not None:
+            logger.warning(
+                'Task %s: merge_rejoin stamp from %s consumed without its %s; '
+                'running the full pipeline', self.task_id, record.stamp.request_id, cause.value,
+            )
+            return None
+        self.plan = plan
+        return await self._merge_and_finalise(branch_name)
+
+    def _merge_rejoin_record(self) -> MergeRejoinRecord | None:
+        try:
+            return MergeRejoinRecord.from_metadata(self.task.get('metadata') or {})
+        except ValidationError:
+            logger.warning(
+                'Task %s: malformed %s record ignored', self.task_id, MERGE_REJOIN_METADATA_KEY,
+                exc_info=True,
+            )
+            return None
+
+    async def _rejoin_fall_through_cause(
+        self, stamp: RejoinStamp, plan: dict,
+    ) -> FallThroughCause | None:
+        if stamp.tip is None or not await self._worktree_contains(stamp.tip):
+            return FallThroughCause.WORK_MISSING
+        if not plan:
+            return FallThroughCause.NO_PLAN
+        if not plan.get('files'):
+            return FallThroughCause.PLAN_HAS_NO_FILES
+        return None
+
+    async def _worktree_contains(self, commit: str) -> bool:
+        head = await self._get_head_commit()
+        return bool(head) and await self.git_ops.is_ancestor(commit, head)
+
+    async def _consume_rejoin_stamp(self, record: MergeRejoinRecord) -> bool:
+        """Clear the stamp and keep the count; True only when the write landed, which memory follows."""
+        consumed = record.consumed().to_metadata()
+        try:
+            written = await self.scheduler.update_task(
+                self.task_id, {MERGE_REJOIN_METADATA_KEY: consumed},
+            )
+        except Exception:
+            logger.warning(
+                'Task %s: could not consume the merge_rejoin stamp', self.task_id, exc_info=True,
+            )
+            return False
+        if not written:
+            logger.warning('Task %s: the merge_rejoin stamp consume was not written', self.task_id)
+            return False
+        self._mutable_task_metadata()[MERGE_REJOIN_METADATA_KEY] = consumed
+        return True
+
     async def _rebase_before_enqueue(self) -> bool:
         """Phase 1 of the merge phase: rebase onto main before enqueueing.
 
@@ -5200,22 +5281,14 @@ class TaskWorkflow:
         mods = modules if modules is not None else self.modules
         if not mods:
             return []
-        seen: dict[str, ModuleConfig] = {}
-        missing: set[str] = set()
-        for m in mods:
-            mc = self.config.for_module(m)
-            if mc:
-                seen[mc.prefix] = mc
-            else:
-                prefix = m.strip('/').split('/')[0]
-                missing.add(prefix)
-        if missing:
+        resolved = resolve_module_configs(self.config, mods)
+        if resolved.unconfigured:
             logger.warning(
                 'Task %s: subprojects without orchestrator.yaml: %s — '
                 'these will use global verification config',
-                self.task_id, missing,
+                self.task_id, resolved.unconfigured,
             )
-        return list(seen.values())
+        return resolved.configs
 
     def _maybe_warn_missing_escalation(self, role_name: str) -> None:
         """Emit a single WARNING when an escalation-capable role is invoked without a queue."""
@@ -9939,7 +10012,7 @@ class TaskWorkflow:
                         requeue_cause=triage.requeue_cause,
                     )
                 return await self._mark_blocked(triage.reason, detail=triage.detail)
-            self.metrics.review_rounds += (ReviewRoundCounts.of(reviews),)
+            self.metrics.review_rounds += (ReviewRoundCounts.of(reviews, review_tree_hash),)
             await self._apply_review_defect_rulings(reviews, verdict_cycle=review_cycle + 1)
             if not reviews.has_blocking_issues:
                 reviews = await self._scope_review_suggestions(
@@ -10016,6 +10089,12 @@ class TaskWorkflow:
                     # the reviews-amend archive + set_review_counters above.
                     pre_amendment_head = await self._get_head_commit()
                     amend_ok = await self._amend(in_scope, amendment_round)
+                    if not amend_ok and self.escalation_queue is None:
+                        return await self._mark_blocked(
+                            'The suggestion amendment overwrote the plan, and '
+                            'there is no escalation queue to resolve it',
+                            detail=reviews.format_for_escalation(),
+                        )
                     if not amend_ok:
                         return WorkflowOutcome.ESCALATED
                     self.metrics.amendment_rounds += 1
@@ -15632,37 +15711,6 @@ class TaskWorkflow:
             'CLAUDE_SPAWN_PARENT_ID': parent_id,
         }
 
-    async def _ceiling_spend_by_model(self) -> dict[str, float]:
-        """Trailing-24h USD spend per model carrying a configured
-        ``routing.per_model_daily_ceiling_usd`` entry (PRD adaptive-model-
-        routing, task ε invariant 6).
-
-        Queried ONLY for ceiling'd models, and only when a cost_store is
-        wired — empty at stock config (no ceilings configured), so zero
-        cost_store reads fire and byte-equivalence (invariant 3) holds.
-        Best-effort per model: a query failure for one model is logged and
-        that model is simply omitted from the result — ``resolve_route``
-        then defaults its spend to 0.0 (fail-open; a dispatch is never
-        blocked by a cost-query hiccup, mirroring harness.py's
-        ``_enforce_cost_ceilings``).
-        """
-        ceilings = self.config.routing.per_model_daily_ceiling_usd
-        if not ceilings or not self.cost_store:
-            return {}
-        start_iso, end_iso = _trailing_24h_window()
-        spend: dict[str, float] = {}
-        for model_name in ceilings:
-            try:
-                spend[model_name] = await self.cost_store.model_cost_in_window(
-                    model_name, start_iso, end_iso,
-                )
-            except Exception:
-                logger.warning(
-                    'Task %s: failed to fetch trailing-24h spend for model %s',
-                    self.task_id, model_name, exc_info=True,
-                )
-        return spend
-
     def _scope_capacity_snapshot(self) -> dict[str, bool] | None:
         """Resolve-time advisory per-scoped-model headroom snapshot for the
         routing resolver (task δ, invariants S7/S8).
@@ -15672,8 +15720,7 @@ class TaskWorkflow:
         ``scope_capacity_snapshot()`` (task γ): True per scoped model iff >=1
         account has headroom, ``{}`` when the scoped-cap kill switch is off.
         Best-effort/fail-open — a read hiccup is logged and degrades to
-        ``None`` (mirrors ``_ceiling_spend_by_model``), so a snapshot failure
-        NEVER blocks dispatch (S7). The snapshot is advisory only: the gate's
+        ``None``, so a snapshot failure NEVER blocks dispatch (S7). The snapshot is advisory only: the gate's
         own invoke-time scope predicate stays authoritative, so a stale
         snapshot degrades to a scope-wait/failover, never a wrong-and-stuck
         decision (S8).
@@ -15866,7 +15913,7 @@ class TaskWorkflow:
             routing_tier=routing_state.routing_tier,
             dispatch_count=int(task_metadata.get('dispatch_count', 0)),
             role_defaults=role_defaults,
-            spend_by_model=await self._ceiling_spend_by_model(),
+            spend_by_model=await ceiling_spend_by_model(self.config, self.cost_store),
             scope_capacity=self._scope_capacity_snapshot(),
         )
         decision = resolve_route(route_inputs, self.config)
@@ -20219,9 +20266,10 @@ class TaskWorkflow:
         """The review-cap arm with no escalation queue: defer the suggestions, then amend the blockers.
 
         Returns None once amendment round ``amendment_round + 1`` has run, and
-        the loop re-reviews in full. Otherwise it returns the outcome that ends
-        the loop: BLOCKED, with the review inlined, when the amendment allowance
-        is spent; ESCALATED when the amendment overwrote the plan.
+        the loop re-reviews in full. Otherwise it ends the loop BLOCKED, with
+        the review inlined: when the amendment allowance is spent, or when the
+        amendment overwrote the plan, which an escalation would otherwise leave
+        for a resolver this workflow does not have.
         """
         scoped, disposition = await self._defer_capped_review_suggestions(
             reviews, amendment_ctx, amendment_round,
@@ -20242,7 +20290,11 @@ class TaskWorkflow:
         if not await self._amend_review_blockers(
             reviews.blocking_issues, amendment_round + 1,
         ):
-            return WorkflowOutcome.ESCALATED
+            return await self._mark_blocked(
+                'The blocker amendment at the review cap overwrote the plan, and '
+                'there is no escalation queue to resolve it',
+                detail=scoped.format_for_escalation(),
+            )
         return None
 
     async def _amend_review_blockers(

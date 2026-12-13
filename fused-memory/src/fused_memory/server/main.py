@@ -45,6 +45,7 @@ from fused_memory.recon_state.audit_trail_rotation import (  # noqa: E402  # deb
 from fused_memory.reconciliation.consolidation_gate import (  # noqa: E402
     closure_exists_probe,
 )
+from fused_memory.server.add_memory_replay import AddMemoryReplay  # noqa: E402  # debt: task 10130
 from fused_memory.server.background_loops import (  # noqa: E402  # debt: task 10130
     CHECKPOINT_INTERVAL,
     backfill_followup_holds_at_startup,
@@ -118,19 +119,21 @@ _CLEANUP_STEP_TIMEOUT = 5.0
 # Per-step budget for the memory_service.close step specifically (task 2701).
 # MemoryService.close() runs its sub-closes sequentially, each individually
 # time-boxed, so this outer step budget must dominate their sum,
-# services/memory_service.py::MemoryService.close_budget_secs, with margin.
-# 20s does and fits inside _FORCE_EXIT_BUDGET's existing headroom (the
-# worst-case step sum below rises to 70s <= 75s) while leaving
+# services/memory_service.py::MemoryService.close_budget_secs, with margin:
+# strictly exceed it, so the last sub-close ends on its own budget rather
+# than on this one. 21s exceeds today's 20s sum and fits inside
+# _FORCE_EXIT_BUDGET's existing headroom (the worst-case step sum below
+# rises to 71s <= 75s) while leaving
 # graceful+force<systemd untouched —
 # so the schema.py _MIRROR_* mirror and the systemd-template parity test stay
 # valid. Guarded by TestShutdownBudgetArithmetic in tests/test_server_shutdown.py.
-_MEMORY_CLOSE_STEP_TIMEOUT = 20.0
+_MEMORY_CLOSE_STEP_TIMEOUT = 21.0
 
 # Total wall-clock budget between _graceful_shutdown starting and a hard
 # os._exit(1) firing from a background thread. Must exceed the sum of per-step
 # timeouts plus headroom so clean shutdowns never trip it.
 # Worst case (Fix A): drain(5)+close(5)+sqlite_watchdog(5)+event_queue(5)
-# +harness_cancel(25)+memory_close(20)+journal_close(5) = 70s; +5s headroom = 75.
+# +harness_cancel(25)+memory_close(21)+journal_close(5) = 71s; +4s headroom = 75.
 _FORCE_EXIT_BUDGET = 75.0
 
 # A repeat stop signal this soon after the first is the same stop delivered
@@ -611,14 +614,27 @@ async def run_server():
     recon_journal = recon_stores.journal if recon_stores is not None else None
     recon_ledger = recon_stores.ledger if recon_stores is not None else None
 
+    from qdrant_client import AsyncQdrantClient
+
     from fused_memory.backends.graphiti_client import GraphitiBackend
+    from fused_memory.backends.mem0_client import Mem0Backend
+    from fused_memory.embedder.scope import ProjectRegistry, ScopeRules
+    from fused_memory.embedder.width_guard import EmbedderWidthGuard
+    from fused_memory.embedder.width_sweep import WidthSweep
+
+    # ONE width guard gates every store, so the startup sweep's verdicts are
+    # the ones the backends and the curator consult.
+    width_registry = await asyncio.to_thread(ProjectRegistry.from_environment, config.taskmaster)
+    width_rules = await asyncio.to_thread(ScopeRules.from_config, config, width_registry)
+    width_guard = EmbedderWidthGuard(width_rules, configured_width=config.embedder.dimensions)
 
     # main keeps the graph backend it injects: the FalkorDB server alarm
     # watches the same connection the service writes through.
-    graphiti = GraphitiBackend(config)
+    graphiti = GraphitiBackend(config, width_guard=width_guard)
     memory_service = MemoryService(
         config,
         graphiti=graphiti,
+        mem0=Mem0Backend(config, width_guard=width_guard),
         write_journal=write_journal,
         known_projects=_known_projects_map,
         taskmaster=taskmaster,
@@ -626,6 +642,11 @@ async def run_server():
         recon_ledger=recon_ledger,
     )
     await memory_service.initialize()
+    width_sweep = WidthSweep.over_stores(
+        width_guard, width_registry, graphiti.graph_access,
+        AsyncQdrantClient(url=config.mem0.qdrant_url, timeout=int(config.queue.backend_read_timeout_seconds)),
+    )
+    width_sweep.start()
 
     # Reconcile any crash-mid-write dual-store mem0 intents (task 2710) before
     # any writer runs; the journal is wired at construction. Idempotent — no
@@ -873,6 +894,7 @@ async def run_server():
             prefix_registry=prefix_registry,
             scope_violation_escalator=scope_violation_escalator,
             path_scope_adjudicator=path_scope_adjudicator,
+            width_guard=width_guard,
         )
         await task_interceptor.start()
         # Wire interceptor back into targeted so reconciler-initiated metadata writes
@@ -971,6 +993,7 @@ async def run_server():
             prefix_registry=prefix_registry,
             scope_violation_escalator=scope_violation_escalator,
             path_scope_adjudicator=path_scope_adjudicator,
+            width_guard=width_guard,
         )
         await task_interceptor.start()
         task_interceptor.set_write_journal(write_journal)
@@ -1001,7 +1024,11 @@ async def run_server():
         recon_journal=recon_journal,
         markup_residue_spool=markup_residue_spool,
         embedder_probe=embedder_probe,
+        width_sweep=width_sweep,
         read_deadline=ReadDeadline.from_config(config.server),
+        add_memory_replay=AddMemoryReplay.from_config(
+            config.write_journal, config.server, journal=write_journal,
+        ),
     )
 
     # The ToolManager.call_tool wrappers, in the ONE order that works. The
@@ -1327,6 +1354,8 @@ async def run_server():
         loop_lag_task.cancel()
         with contextlib.suppress(BaseException):
             await loop_lag_task
+        with contextlib.suppress(BaseException):
+            await width_sweep.aclose()
         await _shutdown_with_watchdog(
             memory_service=memory_service,
             task_interceptor=task_interceptor,

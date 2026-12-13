@@ -273,11 +273,16 @@ CREATE TABLE IF NOT EXISTS mem0_intents (
 CREATE INDEX IF NOT EXISTS idx_mi_status ON mem0_intents(status);
 CREATE INDEX IF NOT EXISTS idx_mi_write_op ON mem0_intents(write_op_id);
 
--- idempotent_ops: client-supplied idempotency keys for mutating task writes
--- (task 2712). client_op_id PRIMARY KEY IS the required unique index, so a
--- retry with the same key records once (INSERT OR IGNORE, first-write-wins)
--- and replays the recorded outcome. CREATE TABLE IF NOT EXISTS runs on every
--- initialize(), so existing DBs gain the table with no ALTER migration.
+-- idempotent_ops: idempotency keys and the outcome each one recorded. Two
+-- writers: mutating task writes under their client-supplied key (task 2712),
+-- and add_memory replay acks keyed 'add_memory:<write key>'
+-- (server/add_memory_replay.py, task 4872). client_op_id PRIMARY KEY IS the
+-- required unique index, so a retry with the same key records once (INSERT OR
+-- IGNORE, first-write-wins; add_memory replay replaces a row older than its
+-- window, because rows are only pruned at startup after
+-- idempotent_ops_retention_days) and replays the recorded outcome. CREATE
+-- TABLE IF NOT EXISTS runs on every initialize(), so existing DBs gain the
+-- table with no ALTER migration.
 CREATE TABLE IF NOT EXISTS idempotent_ops (
     client_op_id TEXT PRIMARY KEY,
     operation TEXT NOT NULL,
@@ -1042,23 +1047,28 @@ class WriteJournal:
         return [dict(row) for row in rows]
 
     # ------------------------------------------------------------------
-    # idempotent_ops: client-supplied idempotency keys for mutating task
-    # writes (task 2712 / survey finding D5)
+    # idempotent_ops: idempotency keys for mutating task writes (task 2712 /
+    # survey finding D5) and add_memory replay acks (task 4872)
     # ------------------------------------------------------------------
 
-    async def get_idempotent_result(self, client_op_id: str) -> dict | None:
+    async def get_idempotent_result(
+        self, client_op_id: str, *, recorded_since: datetime | None = None
+    ) -> dict | None:
         """Replay a previously-recorded result for ``client_op_id``.
 
-        Returns the recorded outcome dict on a hit, or ``None`` on a miss.
+        Returns the recorded outcome dict on a hit, or ``None`` on a miss. With
+        ``recorded_since``, a row recorded before that instant is a miss.
         Fails OPEN: any read error logs a warning and returns ``None`` (so a
         rare DB hiccup lets the write proceed rather than wedging it) — the
         journal's never-block discipline.
         """
+        query = 'SELECT result FROM idempotent_ops WHERE client_op_id = ?'
+        params: tuple[str, ...] = (client_op_id,)
+        if recorded_since is not None:
+            query += ' AND created_at >= ?'
+            params += (recorded_since.isoformat(),)
         try:
-            row = await self._require_access().read_one(
-                'SELECT result FROM idempotent_ops WHERE client_op_id = ?',
-                (client_op_id,),
-            )
+            row = await self._require_access().read_one(query, params)
             if row is None:
                 return None
             return json.loads(row[0])
@@ -1067,28 +1077,48 @@ class WriteJournal:
             return None
 
     async def record_idempotent_result(
-        self, client_op_id: str, operation: str, result: dict
+        self,
+        client_op_id: str,
+        operation: str,
+        result: dict,
+        *,
+        recorded_at: datetime | None = None,
+        replace_recorded_before: datetime | None = None,
     ) -> None:
         """Record the outcome of a mutating write under ``client_op_id``.
 
-        ``INSERT OR IGNORE`` on the ``client_op_id`` PRIMARY KEY makes the
-        first write win: a duplicate key (a rare concurrent double) is a no-op,
-        never a corruption or an overwrite. Fire-and-forget — logs on failure
-        but never raises (mirrors ``log_write_op``).
+        The row's ``created_at`` is ``recorded_at`` (default: now, UTC). The
+        first write wins on the ``client_op_id`` PRIMARY KEY: a duplicate key
+        (a rare concurrent double) is a no-op, never a corruption or an
+        overwrite — except that a row recorded before
+        ``replace_recorded_before`` is replaced. That expired row is an
+        add_memory replay record whose window has passed
+        (server/add_memory_replay.py). Fire-and-forget — logs on failure but
+        never raises (mirrors ``log_write_op``).
         """
         try:
+            stamp = (recorded_at or datetime.now(UTC)).isoformat()
+            row = (client_op_id, operation, json.dumps(result, default=str), stamp)
             async with self._require_access().write() as db:
-                await db.execute(
-                    """INSERT OR IGNORE INTO idempotent_ops
+                if replace_recorded_before is None:
+                    await db.execute(
+                        """INSERT OR IGNORE INTO idempotent_ops
                        (client_op_id, operation, result, created_at)
                        VALUES (?, ?, ?, ?)""",
-                    (
-                        client_op_id,
-                        operation,
-                        json.dumps(result, default=str),
-                        datetime.now(UTC).isoformat(),
-                    ),
-                )
+                        row,
+                    )
+                else:
+                    await db.execute(
+                        """INSERT INTO idempotent_ops
+                           (client_op_id, operation, result, created_at)
+                           VALUES (?, ?, ?, ?)
+                           ON CONFLICT(client_op_id) DO UPDATE SET
+                               operation = excluded.operation,
+                               result = excluded.result,
+                               created_at = excluded.created_at
+                           WHERE idempotent_ops.created_at < ?""",
+                        (*row, replace_recorded_before.isoformat()),
+                    )
         except Exception as e:
             logger.warning(
                 f'Failed to record idempotent_ops for {client_op_id}: {e}'
@@ -1098,10 +1128,12 @@ class WriteJournal:
         """Age out old ``idempotent_ops`` rows past a retention window.
 
         One row accrues per mutating task write (update_task / set_task_status /
-        add_dependency / remove_dependency), so — like ``mem0_intents`` — this
-        table grows without bound if never swept. A client idempotency key only
-        needs to outlive the ambiguous-transport-failure retry window it guards
-        (seconds to minutes; a higher-level retry at most hours), so an
+        add_dependency / remove_dependency) and per add_memory that reached a
+        store (server/add_memory_replay.py), so — like ``mem0_intents`` — this
+        table grows without bound if never swept. A key only needs to outlive
+        the retry window it guards (seconds to minutes for a transport retry;
+        ``WriteJournalConfig.add_memory_replay_window_seconds`` for add_memory,
+        which that config validates to fit inside this horizon), so an
         aggressive TTL is safe: rows whose ``created_at`` is older than
         ``older_than_days`` are deleted and the count returned. Intended to run
         at startup alongside ``prune_mem0_intents``. The horizon's home is

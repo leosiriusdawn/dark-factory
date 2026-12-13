@@ -26,6 +26,8 @@ from shared.merge_evidence import (
 )
 
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.merge_lane.batch_rule import RulePlan
+from orchestrator.merge_lane.culprit_scan import LEG_OF_CHECK_KIND
 from orchestrator.merge_lane.tested_tree import TestedTree
 from orchestrator.merge_lane.types import MergeOutcome
 from orchestrator.merge_lane.verify_failure_outcome import infra_red
@@ -58,7 +60,7 @@ VerdictSink = Callable[[VerdictFacts, VerifyResult], None]
 _SESSION_TRUNCATED = 'session_truncated'
 _LEG_WITHOUT_VERDICT_PREFIX = 'leg_without_verdict:'
 
-_CHECK_KIND_OF_LEG = {Leg.LINT: CheckKind.LINT, Leg.TYPE: CheckKind.TYPE}
+_CHECK_KIND_OF_LEG = {leg: kind for kind, leg in LEG_OF_CHECK_KIND.items()}
 
 
 def verdict_facts(result: VerifyResult, *, duration_secs: float, host: str) -> VerdictFacts:
@@ -92,7 +94,7 @@ def _failing_checks(result: VerifyResult) -> FailingChecks:
     return FailingChecks(
         checks=tests + legs,
         complete=_complete(result),
-        blocker=_blocker(result, has_tests=bool(tests), has_legs=bool(legs)),
+        blocker=_blocker(result, has_tests=bool(tests), legs=legs),
     )
 
 
@@ -115,15 +117,18 @@ def _leg_checks(units: tuple[VerifyUnit, ...]) -> Iterator[Check]:
             yield Check(_CHECK_KIND_OF_LEG[leg], module, None)
 
 
-def _blocker(result: VerifyResult, *, has_tests: bool, has_legs: bool) -> ScanBlocker | None:
+def _blocker(result: VerifyResult, *, has_tests: bool, legs: tuple[Check, ...]) -> ScanBlocker | None:
+    """Why *result*'s red cannot be scanned, first match; a global command's leg is a check the scan cannot run."""
     if is_unscoped_gate_failure(result):
         return ScanBlocker.UNSCOPED_GATE
-    if not has_tests and not has_legs:
+    if has_tests:
+        return None
+    if not legs:
         return ScanBlocker.NO_CHECKS
-    if not has_tests and _test_leg_red(result):
+    if _test_leg_red(result):
         return ScanBlocker.NO_IDS
-    if has_legs:
-        return ScanBlocker.LEG_RED
+    if all(check.module == GLOBAL_MODULE for check in legs):
+        return ScanBlocker.GLOBAL_LEG
     return None
 
 
@@ -197,14 +202,19 @@ def merge_observation_data(
     merge_commit: str,
     tree: TestedTree | None,
     facts: VerdictFacts,
+    rule_plan: RulePlan | None,
 ) -> dict[str, Any]:
-    """The data of one ``merge_observation`` row: the verdict of *request_id*'s verify of *merge_commit*."""
+    """The data of one ``merge_observation`` row: the verdict of *request_id*'s verify of *merge_commit*.
+
+    *rule_plan* is the batch rule's shadow plan for the dispatch, None when the deep policy was not asked.
+    """
     return {
         'observation_id': observation_id,
         'request_id': request_id,
         'merge_commit': merge_commit,
         'tree': None if tree is None else tree.to_wire(),
         'facts': facts.to_event_data(),
+        'rule_plan': None if rule_plan is None else rule_plan.to_wire(),
     }
 
 
@@ -216,6 +226,7 @@ def write_merge_observation(
     merge_commit: str,
     tree: TestedTree | None,
     facts: VerdictFacts,
+    rule_plan: RulePlan | None,
 ) -> str | None:
     """Write one ``merge_observation`` row keyed on *task_id*, the owner; its observation id, or None with no store."""
     if event_store is None:
@@ -230,6 +241,7 @@ def write_merge_observation(
             merge_commit=merge_commit,
             tree=tree,
             facts=facts,
+            rule_plan=rule_plan,
         ),
     )
     return observation_id

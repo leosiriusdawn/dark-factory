@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _injected_backends import injected_backends
 from _queued_write_fixtures import enqueued, envelope, episode_write, mem0_fact, queued
+from _width_guards import empty_registry_guard
 
 from fused_memory.backends.graphiti_client import GraphitiBackend
 from fused_memory.services.queued_writes import QueuedGraphitiMemoryWrite, QueuedMem0Fact
@@ -28,7 +29,7 @@ from fused_memory.services.queued_writes import QueuedGraphitiMemoryWrite, Queue
 @pytest.fixture
 def backend(mock_config):
     """GraphitiBackend with a mocked graphiti_core client."""
-    b = GraphitiBackend(mock_config)
+    b = GraphitiBackend(mock_config, width_guard=empty_registry_guard(mock_config))
     mock_client = MagicMock()
     mock_client.add_episode = AsyncMock(return_value=None)
     b.client = mock_client

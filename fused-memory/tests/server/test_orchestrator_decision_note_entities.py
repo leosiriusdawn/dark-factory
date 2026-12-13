@@ -14,9 +14,11 @@ from __future__ import annotations
 import pytest
 from orchestrator.decision_note import decision_note_fields
 
-from fused_memory.server.entities_gate import entities_gate
+from fused_memory.server.entities_gate import NoteDestination, entities_gate
 
 _PROJECT_ID = 'dark_factory'
+#: decisions_and_rationale is Graphiti-primary: the note keeps no notes-store copy.
+_NO_NOTE = NoteDestination.STORES_NONE
 _TASK_ID = '4102'
 _RATIONALE = 'It already pages the store'
 #: An adjacent sibling, one edit from the declared task: the typo axis's evidence.
@@ -34,13 +36,16 @@ def test_a_decision_note_passes_the_gate(decision_text: str) -> None:
     fields = decision_note_fields(_TASK_ID, {'decision': decision_text, 'rationale': _RATIONALE})
 
     assert fields['entities'] == [{'kind': 'task', 'id': _TASK_ID}]
-    assert entities_gate(fields['entities'], content=fields['content'], group_id=_PROJECT_ID) is None
+    assert entities_gate(
+        fields['entities'], content=fields['content'], group_id=_PROJECT_ID, note_destination=_NO_NOTE,
+    ) is None
 
 
 def test_the_bare_decision_text_would_have_its_declaration_rejected() -> None:
     """Premise: without the task named in the note, the sibling reads as a typo of the declaration."""
     block = entities_gate(
         [{'kind': 'task', 'id': _TASK_ID}], content=_NAMES_A_SIBLING, group_id=_PROJECT_ID,
+        note_destination=_NO_NOTE,
     )
 
     assert block is not None
@@ -61,7 +66,9 @@ def test_every_task_number_the_note_declares_passes_the_gate(task_id: str) -> No
     fields = decision_note_fields(task_id, _NEUTRAL_DECISION)
 
     assert fields['entities'] == [{'kind': 'task', 'id': task_id}]
-    assert entities_gate(fields['entities'], content=fields['content'], group_id=_PROJECT_ID) is None
+    assert entities_gate(
+        fields['entities'], content=fields['content'], group_id=_PROJECT_ID, note_destination=_NO_NOTE,
+    ) is None
 
 
 @pytest.mark.parametrize('task_id', _UNDECLARED_IDS.values(), ids=_UNDECLARED_IDS)
@@ -70,6 +77,7 @@ def test_the_gate_refuses_a_declaration_of_an_id_the_note_omits(task_id: str) ->
     fields = decision_note_fields(task_id, _NEUTRAL_DECISION)
     block = entities_gate(
         [{'kind': 'task', 'id': task_id}], content=fields['content'], group_id=_PROJECT_ID,
+        note_destination=_NO_NOTE,
     )
 
     assert 'entities' not in fields

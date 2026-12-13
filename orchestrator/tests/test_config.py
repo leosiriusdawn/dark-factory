@@ -5162,3 +5162,19 @@ class TestWarmLaneDfPreferredScripts:
         }
         assert report['restart_required'] == {}
         assert held.warm_lane_df_preferred_scripts == ['warm-lane-gc.sh']
+
+
+class TestMergeRejoinConfig:
+    """``merge_rejoin.max_wait_secs`` bounds how long a rejoin stamp's hold waits for dispatch (plans/one-merge-request-per-task-prd.md D19)."""
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_the_default_wait_is_six_hours(self) -> None:
+        assert OrchestratorConfig().merge_rejoin.max_wait_secs == 21600
+
+    @pytest.mark.parametrize('bad', [0, -1, -21600])
+    def test_a_wait_that_is_not_positive_is_refused(self, bad: float) -> None:
+        with pytest.raises(ValidationError):
+            OrchestratorConfig.model_validate({'merge_rejoin': {'max_wait_secs': bad}})
+
+    def test_the_wait_is_green_tier_reloadable(self) -> None:
+        assert 'merge_rejoin.max_wait_secs' in RELOADABLE_FIELDS

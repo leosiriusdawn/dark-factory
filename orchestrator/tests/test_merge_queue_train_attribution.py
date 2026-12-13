@@ -32,6 +32,8 @@ from orchestrator.merge_lane.worker import (
 )
 from orchestrator.verify_runner import HostAllocator
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Helpers shared by both test classes
 # ---------------------------------------------------------------------------

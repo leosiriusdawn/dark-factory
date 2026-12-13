@@ -276,7 +276,7 @@ class TestReplay:
                     'stores_queued': [],
                     'stores_pending_retry': [],
                     'message': render_add_memory_message(
-                        stores_written=[], mem0_error='429 no credits'
+                        stores_written=[], store_errors={SourceStore.mem0: '429 no credits'}
                     ),
                 },
                 'NOT_LANDED',

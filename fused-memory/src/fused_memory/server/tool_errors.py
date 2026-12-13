@@ -23,6 +23,9 @@ rendered as a structured refusal and logged as one WARNING line.
 A read deadline is expected traffic under load, so ``ReadDeadlineExceeded`` is
 rendered as its own ``to_error_dict()`` reply and logged as one WARNING line
 carrying the stage timings.
+
+An embedder width refusal (task 6800) is rendered as its own ``to_error_dict()``
+reply and logged as one WARNING line.
 """
 
 from __future__ import annotations
@@ -33,8 +36,9 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from fused_memory.backends.graphiti_client import IdentityLockBusy
+from fused_memory.backends.identity_lock import IdentityLockBusy
 from fused_memory.backends.task_backend_errors import is_invalid_task_id
+from fused_memory.embedder.width import EmbedderWidthRefusal
 from fused_memory.server.read_deadline import ReadDeadlineExceeded
 
 logger = logging.getLogger(__name__)
@@ -68,9 +72,13 @@ def mcp_tool_errors(
                     'error_type': type(e).__name__,
                     'group_id': e.group_id,
                     'waited_s': e.waited_s,
+                    'holder_pid': e.holder_pid,
                 }
             except ReadDeadlineExceeded as e:
                 logger.warning(f'{op} read deadline exceeded: {e}')
+                return e.to_error_dict()
+            except EmbedderWidthRefusal as e:
+                logger.warning(f'{op} refused by the embedder width guard: {e}')
                 return e.to_error_dict()
             except Exception as e:
                 # logger.exception (full traceback) for every exception but
