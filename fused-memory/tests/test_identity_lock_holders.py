@@ -30,7 +30,7 @@ from _injected_backends import injected_backends
 from _queued_write_fixtures import queued
 from shared.testing_virtual_clock import virtual_clock_test
 
-from fused_memory.backends.graphiti_client import IdentityLockBusy, IdentityLockReentry
+from fused_memory.backends.identity_lock import IdentityLockBusy, IdentityLockReentry
 from fused_memory.services.memory_service import MemoryService
 
 _P = 'dark_factory'

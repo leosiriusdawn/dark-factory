@@ -39,7 +39,8 @@ from _graph_mutations_fixtures import build_graph_mutations, graph_double
 from _injected_backends import injected_backends
 from shared.testing_virtual_clock import virtual_clock_test
 
-from fused_memory.backends.graphiti_client import _PROVENANCE_RANK_ORDER, IdentityLockBusy
+from fused_memory.backends.graphiti_client import _PROVENANCE_RANK_ORDER
+from fused_memory.backends.identity_lock import IdentityLockBusy
 
 _PROJECT = 'dark_factory'
 _NAME = 'Task 3222'

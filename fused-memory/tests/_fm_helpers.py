@@ -41,6 +41,7 @@ from openai import RateLimitError
 from pydantic import BaseModel
 from shared.project_layout import tasks_db
 
+from fused_memory.backends import identity_holds
 from fused_memory.backends.graphiti_client import (
     INCOMPLETE_KINDS,
     GraphitiBackend,
@@ -236,6 +237,7 @@ def install_identity_mocks(mock_graphiti: MagicMock) -> None:
         return lock
 
     mock_graphiti._identity_lock_for = MagicMock(side_effect=_lock_for)
+    mock_graphiti._hold_namespace = identity_holds.default_namespace()
     mock_graphiti.identity_lock = functools.partial(GraphitiBackend.identity_lock, mock_graphiti)
     mock_graphiti.identity_lock_held = functools.partial(
         GraphitiBackend.identity_lock_held, mock_graphiti,

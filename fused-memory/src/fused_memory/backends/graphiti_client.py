@@ -12,7 +12,6 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
-from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, TypedDict, TypeVar
@@ -76,6 +75,8 @@ from fused_memory.backends.graph_access import (
     OpBoundReader,
     paged_ro_query,
 )
+from fused_memory.backends.identity_holds import default_namespace
+from fused_memory.backends.identity_lock import held_here, hold_groups
 from fused_memory.backends.llm_clients import (
     CategoryRoutedLLMClient,
     ExplicitEffortOpenAIClient,
@@ -648,64 +649,6 @@ class AmbiguousEntityError(Exception):
         self.name = name
         self.group_id = group_id
         self.uuids = tuple(uuids)
-
-
-class IdentityLockBusy(Exception):
-    """A bounded wait for :meth:`GraphitiBackend.identity_lock` expired.
-
-    Expected contention, not a fault: the call touched nothing and is safe to
-    retry.  ``group_id`` and ``waited_s`` carry the refusal's evidence.
-    """
-
-    def __init__(self, group_id: str, waited_s: float) -> None:
-        super().__init__(
-            f'identity lock for group {group_id!r} is still held by another holder '
-            f'after waiting {waited_s:.3f}s (the durable-queue worker holds it across '
-            'LLM extraction); retry, or raise identity_lock.acquire_timeout_seconds'
-        )
-        self.group_id = group_id
-        self.waited_s = waited_s
-
-
-class IdentityLockReentry(RuntimeError):
-    """The task holding a group's identity lock asked for it again.
-
-    asyncio.Lock is not reentrant, so waiting would deadlock; refusing names
-    the bug instead.
-    """
-
-    def __init__(self, group_id: str) -> None:
-        super().__init__(
-            f'identity lock for group {group_id!r} re-entered by the task holding it '
-            '(or by a task spawned under that hold)'
-        )
-        self.group_id = group_id
-
-
-_HELD_IDENTITY_LOCKS: ContextVar[frozenset[asyncio.Lock]] = ContextVar(
-    'held_identity_locks', default=frozenset(),
-)
-
-
-async def _acquire_identity_lock(
-    lock: asyncio.Lock, group_id: str, timeout: float | None,
-) -> None:
-    if timeout is not None and (
-        isinstance(timeout, bool) or not isinstance(timeout, int | float) or not timeout > 0
-    ):
-        raise ValueError(
-            f'identity_lock timeout must be None or a positive number of seconds, '
-            f'got {timeout!r}'
-        )
-    if timeout is None:
-        await lock.acquire()
-        return
-    loop = asyncio.get_running_loop()
-    started = loop.time()
-    try:
-        await asyncio.wait_for(lock.acquire(), timeout)
-    except TimeoutError:
-        raise IdentityLockBusy(group_id, loop.time() - started) from None
 
 
 class IncompleteEnumerationError(Exception):
@@ -1387,8 +1330,10 @@ class GraphitiBackend:
         *,
         registered_graph_ids: Iterable[str] | None = None,
         width_guard: EmbedderWidthGuard | None = None,
+        hold_namespace: str | None = None,
     ):
         self.config = config
+        self._hold_namespace = default_namespace() if hold_namespace is None else hold_namespace
         self._width_guard = EmbedderWidthGuard.for_config(config) if width_guard is None else width_guard
         self._registered_graph_ids: frozenset[str] = (
             _derive_registered_graph_ids(config)
@@ -1432,6 +1377,7 @@ class GraphitiBackend:
         cross_encoder: CrossEncoderClient | None = None,
         graph_access: GraphAccess | None = None,
         width_guard: EmbedderWidthGuard | None = None,
+        hold_namespace: str | None = None,
     ) -> 'GraphitiBackend':
         """A backend over *driver* and the given sub-clients, wired without ``initialize()``.
 
@@ -1443,7 +1389,12 @@ class GraphitiBackend:
         An injected *graph_access* serves every raw Cypher call until ``close()``;
         graphiti_core calls still run over *driver*.
         """
-        backend = cls(config, registered_graph_ids=registered_graph_ids, width_guard=width_guard)
+        backend = cls(
+            config,
+            registered_graph_ids=registered_graph_ids,
+            width_guard=width_guard,
+            hold_namespace=hold_namespace,
+        )
         backend._attach(
             driver,
             llm_client=llm_client,
@@ -1621,42 +1572,33 @@ class GraphitiBackend:
         return lock
 
     @_canonicalize_group_args
-    @contextlib.asynccontextmanager
-    async def identity_lock(
+    def identity_lock(
         self, group_id: str, *, timeout: float | None,
-    ) -> AsyncIterator[None]:
+    ) -> contextlib.AbstractAsyncContextManager[None]:
         """Hold the group's write-time-identity lock for the ``async with`` body.
 
-        It serializes every in-process identity mutation for one group.  MCP
-        and reconciliation callers pass ``identity_lock.acquire_timeout_seconds``
-        and get :class:`IdentityLockBusy` when it expires.  The durable-queue
+        It serializes every identity mutation for one group, in this process
+        through :meth:`_identity_lock_for` and host-wide through the group's
+        identity hold in this backend's namespace, both under one deadline of
+        *timeout* seconds.  MCP and reconciliation callers pass a bound and get
+        ``identity_lock.IdentityLockBusy`` when it expires.  The durable-queue
         worker (``MemoryService._execute_graphiti_write``) is the ONE unbounded
         holder (``timeout=None``), across graphiti_core's LLM extraction.  Never
         hold it across a Mem0 write (task 2202 B3).
 
         A task created under the hold inherits the holder's context (D8).  That
         is right for an awaited child: its lock-taking call raises
-        :class:`IdentityLockReentry` instead of deadlocking.  It is also why a
-        detached task that outlives the hold must never be spawned under it.
-
-        In-process only; the cross-process design is gate σ.
+        ``identity_lock.IdentityLockReentry`` instead of deadlocking.  It is also
+        why a detached task that outlives the hold must never be spawned under it.
         """
-        lock = self._identity_lock_for(group_id)
-        held = _HELD_IDENTITY_LOCKS.get()
-        if lock in held:
-            raise IdentityLockReentry(group_id)
-        await _acquire_identity_lock(lock, group_id, timeout)
-        token = _HELD_IDENTITY_LOCKS.set(held | {lock})
-        try:
-            yield
-        finally:
-            _HELD_IDENTITY_LOCKS.reset(token)
-            lock.release()
+        return hold_groups(
+            self._hold_namespace, (group_id,), lock_for=self._identity_lock_for, timeout=timeout,
+        )
 
     @_canonicalize_group_args
     def identity_lock_held(self, group_id: str) -> bool:
         """Whether the current task holds :meth:`identity_lock` for the group."""
-        return self._identity_lock_for(group_id) in _HELD_IDENTITY_LOCKS.get()
+        return held_here(self._hold_namespace, group_id)
 
     @_canonicalize_group_args
     @contextlib.asynccontextmanager
@@ -3510,13 +3452,10 @@ class GraphitiBackend:
         dup-uuid-group count are logged at DEBUG so this cost is observable;
         see also _run_startup_identity_scan's aggregate elapsed_ms.
 
-        Concurrency note: repair writes are NOT serialized against another
-        process's concurrent initialize() (no cross-process lock is taken).
-        `identity_lock` is an in-process asyncio.Lock keyed on this
-        instance's own `_identity_locks` dict — a second orchestrator process
-        has an entirely separate registry, so acquiring it here would not
-        actually prevent two processes from racing on the same dup-uuid
-        group. This is accepted as safe: each racing writer targets the same
+        Concurrency note: the repair takes no identity lock today, so its
+        writes are NOT serialized against another process's concurrent
+        initialize(); ε of plans/fm-cross-process-identity-exclusion-prd.md
+        puts it under one. The race is accepted as safe meanwhile: each racing writer targets the same
         ID(e) with its own fresh uuid4, so the last SET simply wins — the
         per-uuid uniqueness postcondition still holds either way. The only
         cost is harmless churn (an extra re-mint) and the possibility that

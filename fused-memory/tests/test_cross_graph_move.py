@@ -26,11 +26,8 @@ from _relates_to_doubles import EdgeFixture, answer_edge_read, written_edge_prop
 from shared.testing_virtual_clock import virtual_clock_test
 
 from fused_memory.backends.graph_access import GraphHandle
-from fused_memory.backends.graphiti_client import (
-    IdentityLockBusy,
-    IdentityLockReentry,
-    NodeNotFoundError,
-)
+from fused_memory.backends.graphiti_client import NodeNotFoundError
+from fused_memory.backends.identity_lock import IdentityLockBusy, IdentityLockReentry
 from fused_memory.backends.relates_to_schema import CROSS_GRAPH_REASSERTED_PROPERTIES
 from fused_memory.embedder.width import ContainerFamily, EmbedderWidthMismatch
 from fused_memory.maintenance import cross_graph_move
