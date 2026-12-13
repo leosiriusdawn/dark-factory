@@ -4,7 +4,7 @@ import asyncio
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import click
 from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV, CheckoutRootError, runs_db, tasks_db
@@ -15,6 +15,9 @@ from orchestrator.evals.paths import project_checkout
 from orchestrator.main_checkout_defaults import cli_default
 from orchestrator.routing import RoleDefaults, RouteInputs, RoutingDecision, resolve_route
 from orchestrator.shadow_types import ShadowShape, ShadowSubject
+
+if TYPE_CHECKING:
+    from orchestrator.evals.landed_test_check import LandedPopulation, LandedTestRun
 
 PACKAGED_TASKS_DIR = Path(__file__).parent / 'tasks'
 
@@ -743,8 +746,7 @@ def eval_shadow_report_cmd(config, shape, candidate, as_json):
             ))
             rendered = render_text(report)
     except RunsDbMissingError as e:
-        click.echo(f'Error: {e}. Does --config name the intended project?', err=True)
-        sys.exit(1)
+        _refuse_missing_runs_db(e)
     except UnsupportedShapeError as e:
         click.echo(f'Error: {e}', err=True)
         sys.exit(1)
@@ -754,6 +756,85 @@ def eval_shadow_report_cmd(config, shape, candidate, as_json):
         click.echo(rendered, nl=False)
     if not report.complete:
         sys.exit(1)
+
+
+def _refuse_missing_runs_db(error: FileNotFoundError) -> NoReturn:
+    click.echo(f'Error: {error}. Does --config name the intended project?', err=True)
+    sys.exit(1)
+
+
+LANDED_TESTS_SCRATCH = 'landed-tests'
+
+
+@eval_shadow.command('landed-tests')
+@pass_config(help=CONFIG_OPTION_HELP_PREFIX)
+@click.option('--limit-tasks', type=click.IntRange(min=1), default=None,
+              help='Check only the first N landed tasks, in landing order (default: every landed task).')
+@click.option('--control', default=None,
+              help='The arm every other arm is set against (default: shadow_eval.consequence_implementer).')
+@click.option('--force', is_flag=True, help='Re-check arms that already have a record.')
+@click.option('--report-only', is_flag=True, help='Report the stored records without running the check.')
+@click.option('--json', 'as_json', is_flag=True, help='Emit the report as JSON.')
+def eval_shadow_landed_tests_cmd(config, limit_tasks, control, force, report_only, as_json):
+    """Run production's landed tests in each arm's kept tree, then report each arm against the control.
+
+    The procedure is pre-registered in plans/live-shadow-eval-prd.md
+    §"Production's landed tests (task 11772)". Exits 1 when an arm's record
+    is unmeasured, in either form, so a short table never reads as a
+    complete measurement.
+    """
+    from orchestrator.evals.landed_test_check import landed_population
+    from orchestrator.evals.landed_test_report import (
+        build_landed_test_report,
+        read_arm_records,
+        render_text,
+    )
+    from orchestrator.evals.shadow_report import RunsDbMissingError
+    from orchestrator.run_store import RunStore
+
+    db_path = runs_db(config.project_root)
+    if not db_path.is_file():
+        _refuse_missing_runs_db(RunsDbMissingError(db_path))
+    population = landed_population(
+        RunStore(db_path), config.fused_memory.project_id, limit_tasks=limit_tasks,
+    )
+    run = None
+    if population.tasks and not report_only:
+        run = asyncio.run(_run_landed_test_check(population, config, force=force))
+        click.echo(
+            f'landed-tests: checked {len(run.tasks)} task(s); records written {len(run.written)}, '
+            f'kept {len(run.kept)}, audited {len(run.audited)}',
+            err=True,
+        )
+    report = build_landed_test_report(
+        read_arm_records(cell for task in population.tasks for cell in task.cells),
+        control=control or config.shadow_eval.consequence_implementer,
+        run=run,
+    )
+    if as_json:
+        click.echo(json.dumps(report.to_dict(), indent=2))
+    else:
+        click.echo(render_text(report), nl=False)
+    if not report.complete:
+        sys.exit(1)
+
+
+async def _run_landed_test_check(
+    population: 'LandedPopulation', config: OrchestratorConfig, *, force: bool,
+) -> 'LandedTestRun':
+    """The check over *population*, its adapter and auditor sharing one campaign usage gate."""
+    from orchestrator.evals.eval_gate import campaign_usage_gate
+    from orchestrator.evals.landed_test_check import LandedTestDeps, run_landed_test_check
+    from orchestrator.evals.landed_test_llm import ClaudeTestAdapter, CodexTestAuditor
+    from orchestrator.evals.snapshots import eval_worktree_root
+
+    async with campaign_usage_gate(config) as gate:
+        deps = LandedTestDeps(
+            adapter=ClaudeTestAdapter(usage_gate=gate),
+            auditor=CodexTestAuditor(usage_gate=gate),
+            scratch_root=eval_worktree_root(config.project_root) / LANDED_TESTS_SCRATCH,
+        )
+        return await run_landed_test_check(population, config, deps, force=force)
 
 
 def _run_judge_cmd(max_rounds: int = 50, reset: bool = False):

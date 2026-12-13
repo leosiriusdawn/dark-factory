@@ -306,6 +306,39 @@
     ],
     "usage": "[OPTIONS] COMMAND [ARGS]..."
   },
+  "eval-shadow landed-tests": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set)."
+      ],
+      [
+        "--limit-tasks INTEGER RANGE",
+        "Check only the first N landed tasks, in landing order (default: every landed task).  [x>=1]"
+      ],
+      [
+        "--control TEXT",
+        "The arm every other arm is set against (default: shadow_eval.consequence_implementer)."
+      ],
+      [
+        "--force",
+        "Re-check arms that already have a record."
+      ],
+      [
+        "--report-only",
+        "Report the stored records without running the check."
+      ],
+      [
+        "--json",
+        "Emit the report as JSON."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
   "eval-shadow report": {
     "options": [
       [

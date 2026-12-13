@@ -119,6 +119,13 @@ def line_shares(records: Iterable[ArmRecord]) -> LandedTestShares:
     )
 
 
+def headline_shares(shares: LandedTestShares) -> str:
+    """Pass unmodified, pass after adaptation, not portable and behavioural failure, as one ``/``-joined cell."""
+    return '/'.join(_percent(share) for share in (
+        shares.pass_unmodified, shares.pass_after_adaptation, shares.not_portable, shares.behavioural_failure,
+    ))
+
+
 def _ruled_adapted(test: TestRecord) -> bool:
     return test.ruling is not None and test.ruling.verdict is AdapterVerdict.ADAPTED
 

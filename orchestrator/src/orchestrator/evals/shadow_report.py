@@ -2,7 +2,8 @@
 
 Contract: plans/live-shadow-eval-prd.md C5. A settled cell's verdict is C4's,
 from ``shadow_scoring.implementer_verdict``; an unreviewed cell is counted on
-its own and never paired.
+its own and never paired. A line also carries the landed-test shares of its
+paired cells' records (``landed_test_report.line_shares``).
 """
 
 from __future__ import annotations
@@ -17,6 +18,12 @@ from typing import Any
 
 from shared.cost_store import CostStore
 
+from orchestrator.evals.landed_test_report import (
+    LandedTestShares,
+    headline_shares,
+    line_shares,
+    read_arm_records,
+)
 from orchestrator.evals.metrics import EvalMetrics, terminal_kind_of
 from orchestrator.evals.paired_stats import PairedDifference, bootstrap_mean_ci
 from orchestrator.evals.results import ResultLoadError, load_result
@@ -46,7 +53,7 @@ _COLUMN_GAP = '  '
 _COLUMNS = (
     'shape', 'candidate', 'incumbent', 'pairs', 'unpaired', 'unreviewed', 'cap_excluded',
     'stuck', 'expired', 'failed', 'usable \u0394 [95% CI]', '$/usable cand', '$/usable inc',
-    'credits/usable cand', 'credits/usable inc', 'terminal_kind', 'tags',
+    'credits/usable cand', 'credits/usable inc', 'terminal_kind', 'landed unmod/adapt/np/fail', 'tags',
 )
 # On a pair production landed, so production's side of the difference is usable.
 _PRODUCTION_USABLE_ON_A_PAIR = 1.0
@@ -227,6 +234,7 @@ class ReportLine:
     terminal_kinds: tuple[tuple[str, int], ...]
     leg_one_ended: _EndCounts
     result_missing: tuple[MissingResult, ...]
+    landed_tests: LandedTestShares | None
     n_min: int
 
     @property
@@ -267,6 +275,7 @@ class ReportLine:
             'leg_one_ended': {end.value: count for end, count in self.leg_one_ended},
             'tags': [tag.value for tag in self.tags],
             'result_missing': [gap.to_dict() for gap in self.result_missing],
+            'landed_tests': None if self.landed_tests is None else self.landed_tests.to_dict(),
         }
 
 
@@ -553,8 +562,15 @@ def _summarise_line(
         terminal_kinds=split.counts,
         leg_one_ended=split.leg_one_ended,
         result_missing=(*(r for r in read if isinstance(r, MissingResult)), *split.missing),
+        landed_tests=_landed_tests(pairs),
         n_min=n_min,
     )
+
+
+def _landed_tests(pairs: Sequence[_ScoredCell]) -> LandedTestShares | None:
+    """The landed-test shares of the paired cells' records, None when no paired cell has one."""
+    records = read_arm_records(pair.cell for pair in pairs)
+    return line_shares(records) if records else None
 
 
 def _candidate_cost(basis: CostBasis, pairs: Sequence[_ScoredCell]) -> CostPerUsable:
@@ -627,6 +643,7 @@ def _row_cells(line: ReportLine) -> tuple[str, ...]:
             *(f'{kind}:{count}' for kind, count in line.terminal_kinds),
             *(f'{_LEG_ONE_PREFIX}{end.value}:{count}' for end, count in line.leg_one_ended),
         )),
+        _NO_FIGURE if line.landed_tests is None else headline_shares(line.landed_tests),
         _joined(tag.value for tag in line.tags),
     )
 

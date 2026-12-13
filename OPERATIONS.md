@@ -4371,6 +4371,26 @@ paired line per candidate. It exits 1 when any settled cell is tagged
 measurement. It also exits 1, with an error message, when the project has no
 `runs.db` or the shape is unsupported.
 
+**Landed tests.** `orchestrator eval-shadow landed-tests [--limit-tasks N]
+[--control NAME] [--force] [--report-only] [--json]`
+(`orchestrator/src/orchestrator/evals/cli.py::eval_shadow_landed_tests_cmd`;
+takes the usual `--config`). For each landed implementer cell, it runs the
+test files production's landed change added or modified in that cell's kept
+tree. A blinded Claude adapter may repair how a test reaches the code, and
+gpt-6.2-sol on codex, under the ChatGPT login, audits a sample of those
+adaptations. It then prints each arm against the control, which is
+`shadow_eval.consequence_implementer` unless `--control` names another. The
+procedure is pre-registered in `plans/live-shadow-eval-prd.md`
+§"Production's landed tests (task 11772)"; `--limit-tasks 10` is its pilot.
+The check spends usage through one campaign usage gate. Each arm's record
+sits beside its cell's result as `<result stem>.landed-tests.json`. A re-run
+skips an arm that has one unless `--force` is given, and `--report-only`
+reads the records without running anything. Blinded trees are made under
+`<project_root>-eval-worktrees/landed-tests/` and removed after each arm. The
+command exits 1 when an arm's record is unmeasured, and, like `report`, when
+the project has no `runs.db`. Each `report` line also shows its paired cells'
+landed-test shares in the `landed unmod/adapt/np/fail` column.
+
 **Storm escape.** The coordinator pauses itself, and files one escalation,
 when the daily budget, the failure streak, the cost ratio or an unreadable
 production cost trips (`orchestrator/src/orchestrator/shadow_eval.py::evaluate_storm`;
