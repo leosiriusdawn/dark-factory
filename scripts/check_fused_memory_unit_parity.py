@@ -75,18 +75,21 @@ import sys
 from collections.abc import Callable, Sequence
 from typing import Final
 
-# A bare module-name import, the same mechanism the three sibling checkers use
+# Bare module-name imports, the same mechanism the three sibling checkers use
 # — do not add a path shim. It resolves in BOTH contexts this script runs in:
 # under the CLI python puts the executed script's own directory (``scripts/``)
 # at ``sys.path[0]``, and under pytest ``tests/scripts/conftest.py`` inserts
 # ``scripts/`` explicitly (load-bearing, because pyproject sets
 # ``--import-mode=importlib``, under which pytest deliberately does not perform
 # that sys.path mutation itself).
+from render_systemd_unit import UNITS, render_unit
 from systemd_unit_parity import (
     ENV_POLICY,
     SERVICE_SECTION,
+    DirectiveDifference,
     ParityExit,
     UnitFamily,
+    directive_difference,
     emit,
     emit_block,
     environment_assignments,
@@ -327,6 +330,34 @@ def _drift_entries(drift: list[str], unit_text: str) -> str:
         if entry == BARE_COMPOSE_UP_DRIFT:
             entries.extend(_compose_up_bypass_details(unit_text))
     return "\n".join(entries)
+
+
+def find_render_drift(
+    installed_text: str,
+    template_text: str,
+    *,
+    repo_root: str,
+    uv_path: str,
+) -> DirectiveDifference:
+    """How *installed_text* differs from a fresh preserving render of *template_text*.
+
+    The render is what setup-host.sh section 4 installs: render_systemd_unit.py
+    substitutes *repo_root* and *uv_path* and keeps this host's ENV_POLICY
+    host-local values from *installed_text*, so neither a host path nor a
+    host-local value reads as a difference. ``missing`` is what the render
+    declares and the unit file does not; ``extra`` the reverse.
+
+    Raises the renderer's ValueError when the render cannot preserve a
+    host-local value (render_systemd_unit.py::apply_preserved).
+    """
+    rendered, _preserved, _skipped = render_unit(
+        template_text,
+        repo_root=repo_root,
+        uv_path=uv_path,
+        installed_text=installed_text,
+        spec=UNITS["fused-memory"],
+    )
+    return directive_difference(rendered, installed_text)
 
 
 # ---------------------------------------------------------------------------

@@ -1465,12 +1465,12 @@ def _gate_repo(
     """A tmp repo root holding the template and (optionally) the checker.
 
     The checker is copied from the real repo so the gate drives the real one;
-    only the TREE is fake. ``systemd_unit_parity.py`` is copied BESIDE it: the
-    checker imports ``find_dropins`` from that sibling by bare module name,
-    which resolves off ``sys.path[0]`` — the executed script's own directory —
-    so the sibling must be in the SAME fake ``scripts/`` dir or every gate test
-    dies at import with a ModuleNotFoundError that looks nothing like the
-    wiring under test. Same reason, same spelling, as
+    only the TREE is fake. ``systemd_unit_parity.py`` and
+    ``render_systemd_unit.py`` are copied BESIDE it: the checker imports both
+    by bare module name, which resolves off ``sys.path[0]`` — the executed
+    script's own directory — so each sibling must be in the SAME fake
+    ``scripts/`` dir or every gate test dies at import with a
+    ModuleNotFoundError that looks nothing like the wiring under test. Same reason, same spelling, as
     tests/scripts/test_check_orchestrator_unit_parity.py's installer harness.
     """
     repo = tmp_path / "repo"
@@ -1483,7 +1483,7 @@ def _gate_repo(
             repo,
             CHECKER_PATH.name,
             body=checker_body,
-            siblings=("systemd_unit_parity.py",),
+            siblings=("systemd_unit_parity.py", "render_systemd_unit.py"),
         )
     return repo
 

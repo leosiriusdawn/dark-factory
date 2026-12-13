@@ -32,9 +32,11 @@ deltas, and any ``Probe`` adding a verdict class of its own.
 Constraints
 -----------
 - It imports no checker, and the driver lives HERE rather than in a new
-  sibling: setup-host.sh's section harnesses copy only this file beside a real
-  or stubbed checker (tests/scripts/setup_host_sections.py::write_checker), so
-  whatever a checker needs from scripts/ must be in it.
+  sibling: setup-host.sh's section harnesses copy a real checker's sibling
+  imports beside it (tests/scripts/setup_host_sections.py::write_checker,
+  ``siblings=``), so every new sibling is one more file each harness must
+  name. Every checker needs this file; the fused-memory checker also needs
+  render_systemd_unit.py.
 - Stdlib-only, so every checker runs under a bare system ``python3`` with no
   environment set up.
 
