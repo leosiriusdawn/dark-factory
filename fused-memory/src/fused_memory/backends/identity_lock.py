@@ -99,6 +99,23 @@ def held_here(namespace: str, group: str) -> bool:
     return (namespace, group) in _HELD.get()
 
 
+def foreign_hold(namespace: str, group: str) -> bool:
+    """Whether another process holds *group*'s host-wide name in *namespace*, without waiting.
+
+    A hold of this process, by any task, is never foreign.  The probe binds the
+    name and releases it at once when it is free; IdentityHoldUnavailable
+    propagates.
+    """
+    name = hold_name(namespace, group)
+    if name in _names_held_by_this_process:
+        return False
+    probe = try_hold(name)
+    if probe is None:
+        return True
+    probe.release()
+    return False
+
+
 class _Deadline:
     """One deadline on the loop clock, shared by every wait of one acquisition."""
 

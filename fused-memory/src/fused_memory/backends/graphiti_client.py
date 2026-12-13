@@ -78,7 +78,7 @@ from fused_memory.backends.graph_access import (
     paged_ro_query,
 )
 from fused_memory.backends.identity_holds import default_namespace
-from fused_memory.backends.identity_lock import held_here, hold_groups
+from fused_memory.backends.identity_lock import foreign_hold, held_here, hold_groups
 from fused_memory.backends.llm_clients import (
     CategoryRoutedLLMClient,
     ExplicitEffortOpenAIClient,
@@ -1613,6 +1613,11 @@ class GraphitiBackend:
     def identity_lock_held(self, group_id: str) -> bool:
         """Whether the current task holds :meth:`identity_lock` for the group."""
         return held_here(self._hold_namespace, group_id)
+
+    @_canonicalize_group_args
+    def foreign_hold(self, group_id: str) -> bool:
+        """Whether another process holds the group's host-wide identity hold, without waiting."""
+        return foreign_hold(self._hold_namespace, group_id)
 
     def identity_locks(
         self, group_ids: Iterable[str], *, timeout: float | None,
