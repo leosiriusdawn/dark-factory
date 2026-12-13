@@ -727,7 +727,9 @@ class MemoryService:
                 backend='graphiti',
                 operation='add_episode',
                 # The durable half of the referent telemetry, from the same
-                # decode as the in-process counter above.
+                # decode as the in-process counter above. Its one reader is
+                # services/referent_telemetry.py, which keys off group_id and
+                # referent_source: rename either in both places.
                 payload={
                     'content': value.content[:200],
                     'group_id': group_id,

@@ -41,7 +41,8 @@ from fused_memory.utils.referent_resolution import local_referent
 #: The single normative site for the "which check fired" field the PRD's
 #: §Contract requires on every repair record — a check name must be REGISTERED
 #: here, never spelled as a bare string at a call site, or the two consumers
-#: (leaf eta's repair, leaf iota's rate) key off vocabularies that drift.
+#: (leaf eta's repair, the findings counters in
+#: ``EpisodeIdentityReconciler.counts``) key off vocabularies that drift.
 #:
 #: The C' post-LLM veto is deliberately NOT a third member. Post-write,
 #: "extracted Task N was merged onto the Task M node" is observationally
@@ -54,8 +55,8 @@ REFERENT_CHECKS: tuple[str, ...] = ('set-membership', 'per-edge-pairing')
 
 #: THE closed vocabulary of finding AXES — the counter buckets that are not
 #: check names (task 3671, PRD leaf zeta). Registered here for the reason
-#: :data:`REFERENT_CHECKS` and :class:`~fused_memory.services.episode_identity.RepairOutcome` are: leaf iota
-#: keys a rate off these names, so a bucket must be REGISTERED rather than
+#: :data:`REFERENT_CHECKS` and :class:`~fused_memory.services.episode_identity.RepairOutcome` are: a
+#: findings-rate reader keys off these names, so a bucket must be REGISTERED rather than
 #: spelled as a bare string at the construction site and again at every reader.
 #:
 #: An AXIS answers an independent question ABOUT a finding; a CHECK names which
@@ -70,7 +71,7 @@ REFERENT_CHECKS: tuple[str, ...] = ('set-membership', 'per-edge-pairing')
 #:   pool. A NO-OBSERVABLE-DEFECT row: real and recorded, but not evidence of a
 #:   scanner regression, and the dominant legitimate ``source='metadata'`` write
 #:   shape produces it routinely. Registered as its own axis, and NOT folded out
-#:   of the check bucket, so leaf iota can SUBTRACT it from the membership rate
+#:   of the check bucket, so a findings-rate reader can SUBTRACT it from the membership rate
 #:   — which needs the denominator still there. Conflating it into the check
 #:   would let ordinary ambient-task writes read as a scanner regression, the
 #:   same argument ``'failed'`` makes one register down.
@@ -315,9 +316,9 @@ class ReferentFinding:
         already carries both inputs — an operator reads the corroboration off
         :attr:`cited` and :attr:`endpoint_referent` on the log line.
 
-        Its two consumers are the ``'corroborated'`` counter bucket (so leaf
-        iota can subtract these rows from the membership rate rather than read
-        them as scanner defects) and the operator log's level (INFO rather than
+        Its two consumers are the ``'corroborated'`` counter bucket (so a
+        findings-rate reader can subtract these rows from the membership rate
+        rather than read them as scanner defects) and the operator log's level (INFO rather than
         WARNING, for the alert-fatigue reason the pairing arm's
         ``cited_declared`` narrowing already refused to create).
 
@@ -520,8 +521,8 @@ def _candidate_pool(
     unguarded fallback yields the sole candidate ``Task 3668`` and hands leaf eta
     a ``resolvable=True`` instruction to repoint a CORRECT edge onto the task the
     agent merely happened to be working on — manufacturing the exact
-    misattribution this PRD exists to prevent, and polluting the rate leaf iota
-    samples with a finding that has no observable defect.
+    misattribution this PRD exists to prevent, and polluting the findings
+    counters with a finding that has no observable defect.
 
     THE CORROBORATION GUARD IS NOT SUFFICIENT ON ITS OWN, and two further vetoes
     sit beside it because it closes only the SUBSET of that shape where the fact
@@ -616,7 +617,7 @@ def _candidate_pool(
     That guard lives THERE, not here, and this function is unchanged by it: no
     veto is added and none is reordered. This pass still detects and records
     (a finding drawn from the fallback is still ``resolvable``, which is what
-    leaf iota's rate counts); the refusal belongs at the one site where a write
+    the findings counters count); the refusal belongs at the one site where a write
     can actually happen. Its rule is deliberately not restated here — read it at
     that function (SPOT).
     """
@@ -930,8 +931,8 @@ class ReferentStats:
 
     The in-process half of INV-2's structured record: leaf eta reads
     :attr:`findings` off the return value, inside the same identity-lock
-    critical section, and acts on it. (The process-lifetime half leaf iota
-    reads is ``EpisodeIdentityReconciler.counts.findings``.)
+    critical section, and acts on it. (The process-lifetime half is
+    ``EpisodeIdentityReconciler.counts.findings``.)
 
     The three summary counts are ``@property`` comprehensions over
     :attr:`findings` rather than fields precisely so they CANNOT drift from the

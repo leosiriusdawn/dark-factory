@@ -20,13 +20,13 @@ decision 3).  Rejecting on absence would lose memories from every agent that
 does not retry — ``/reflect`` at session end is the named case — so the
 undeclared majority flows through untouched and pays for no scan at all.
 
-This module counts nothing.  PRD leaf iota owns the declaration-rate telemetry
-surface end to end (``write_ops.params`` plus ``EpisodeIdentityReconciler.counts.referent_sources``), and
-standing up a second counter here would fork that surface before iota has
-chosen its shape — the same INV-5 pressure that produced beta and gamma.  The
-structured block returned to the caller already satisfies INV-2
-(structured-facts-at-failure); the ``logger.warning`` beside it is the interim
-operator-greppable record until iota lands.  No kill-switch either: unlike the
+This module counts nothing.  PRD leaf iota's declaration-rate read path is
+``services/referent_telemetry.py``, over the referent source each Graphiti
+write stamps into ``backend_ops.payload``.  A rejected write never reaches the
+queue, so it is in none of iota's source buckets; durable rejection counting is
+task 9654.  The structured block returned to the caller already satisfies INV-2
+(structured-facts-at-failure); until task 9654 lands, the ``logger.warning``
+beside it is the only operator-greppable record of a rejection.  No kill-switch either: unlike the
 near-duplicate guard (whose switch exists because it costs an embedding
 round-trip on every write) this gate is a pure in-memory scan, and rejecting on
 conflict IS the leaf's entire user-observable signal — a switch could only turn
@@ -180,9 +180,10 @@ def entities_gate(
             # a decision.
             content_referents=scan.refs + scan.ambiguous,
         )
-        # The interim operator-greppable record until leaf iota's telemetry
-        # surface lands (INV-4: a rejection nobody can count is a rejection
-        # nobody can see). Carries the same fields as the block, so grepping
+        # The only operator-greppable record of a rejection until durable
+        # rejection counting (task 9654) lands; a rejected write is in none of
+        # leaf iota's source buckets (INV-4: a rejection nobody can count is a
+        # rejection nobody can see). Carries the same fields as the block, so grepping
         # the log and reading the agent's error tell the same story.
         logger.warning(
             'entities_gate: rejecting write — declared referents contradict the '
@@ -241,8 +242,9 @@ def build_entities_conflict_block(
     ``ProceduralKnowledgeKnownTopicClusterWriteRejected``.  The two failures
     need opposite remedies — one is "your list is the wrong shape", the other
     is "your list disagrees with your own prose" — and merging them behind one
-    type would leave leaf iota unable to separate structural rejections from
-    the semantic misattribution signal this PRD exists to produce.
+    type would leave the rejection counter (task 9654) unable to separate
+    structural rejections from the semantic misattribution signal this PRD
+    exists to produce.
 
     Args:
         declared: The FULL declared set, so the agent sees what it sent beside

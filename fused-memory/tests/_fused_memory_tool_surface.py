@@ -46,6 +46,7 @@ REVIEWED_FUSED_MEMORY_STAGE_SAFE = frozenset(
         'get_queue_stats',
         'get_curator_state',
         'get_wal_status',
+        'get_referent_source_counts',
         'get_dead_letters',
         'get_tasks',
         'get_statuses',
