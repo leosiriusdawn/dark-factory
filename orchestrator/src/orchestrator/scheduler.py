@@ -63,6 +63,7 @@ from shared.scheduler_state import (
     PinQueueEntry,
     RequeueCooldown,
     SchedulerStateSnapshot,
+    StartFirstEntry,
 )
 from shared.status_paging import (
     StatusPage,
@@ -8973,6 +8974,7 @@ class Scheduler:
             pin_reservations=_park_records(self.lock_table.snapshot_pin_reservations()),
             effective_priorities=dict(self._last_effective_priorities),
             pin_queue=tuple(pin_queue),
+            start_first_queue=self._start_first_queue(),
             overrides=overrides,
             current_holders=one_holder_per_key(held_by_task),
             held_by_task=held_by_task,
@@ -9325,6 +9327,17 @@ class Scheduler:
             return False
         self.release(task_id)
         return True
+
+    def _start_first_queue(self) -> tuple[StartFirstEntry, ...]:
+        """The restored holds that wait for a start, in :func:`start_first_order`, as the snapshot lists them."""
+        entries: list[StartFirstEntry] = []
+        for tid in start_first_order(self._restored_holds):
+            hold = self._restored_holds[tid]
+            assert hold.waiting_since is not None, f'Task {tid}: start_first_order listed a hold with no waiting_since'
+            entries.append(StartFirstEntry(
+                task_id=tid, kind=hold.kind.value, waiting_since=hold.waiting_since.isoformat(),
+            ))
+        return tuple(entries)
 
     def _waits_for_start(self, tid: str) -> bool:
         restored_hold = self._restored_holds.get(tid)
