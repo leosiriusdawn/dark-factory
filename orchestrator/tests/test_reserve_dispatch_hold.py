@@ -41,6 +41,7 @@ from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig, Starvati
 from orchestrator.eligibility_clock import EligibilityClockStore
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.harness import Harness
+from orchestrator.module_charter import derive_modules
 from orchestrator.overrides import OverrideSource, OverrideStore
 from orchestrator.reserve_dispatch_hold import (
     QUERY_WARNING_INTERVAL_SECS,
@@ -49,6 +50,7 @@ from orchestrator.reserve_dispatch_hold import (
     reserve_hold,
     reserve_refusal,
 )
+from orchestrator.restored_hold import RestoredHoldKind
 from orchestrator.run_slots import DispatchScope
 from orchestrator.scheduler import Scheduler, SchedulerCallbacks, TaskAssignment
 from orchestrator.starvation_state import StarvationStateStore
@@ -351,6 +353,52 @@ class TestTheRunLoop:
             assert not board.started('L')
 
             board.gates['H'].set()
+            loop.release()
+            await board.until(lambda: board.started('L'), 'L starts once the reserve releases')
+
+        await loop.drive_then_release(drive)
+
+    @pytest.mark.defect('followup:13821:12ad55d2af37f56b')
+    async def test_c5b_a_waiting_rejoin_task_put_back_keeps_its_restored_files(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        loop = _loop(tmp_path, monkeypatch)
+        board = loop.board
+        recorded = board.scheduler.acquire_next
+        picked: list[str] = []
+
+        async def cap_once_l_is_picked(scope: DispatchScope = DispatchScope.ANY) -> TaskAssignment | None:
+            assignment = await recorded(scope)
+            if assignment is not None and assignment.task_id == 'L' and not picked:
+                picked.append('L')
+                cap_all_but_reserve(loop.gate)
+            return assignment
+
+        monkeypatch.setattr(board.scheduler, 'acquire_next', cap_once_l_is_picked)
+
+        async def drive() -> None:
+            scheduler = board.scheduler
+            acquisition = scheduler.restore_hold(
+                'L', derive_modules(['rejoin_L.py'], scheduler.config.lock_depth, task_id='L'),
+                reason='rejoin_stamp', kind=RestoredHoldKind.WAITING_FOR_START,
+                waiting_since=datetime(2026, 12, 1, tzinfo=UTC),
+            )
+            assert acquisition.contested == ()
+            restored = frozenset(acquisition.acquired)
+
+            board.file(plain('L', 'low'))
+            await board.until(lambda: bool(picked), 'the loop picks L')
+            await board.settle()
+
+            assert not board.started('L')
+            assert scheduler.lock_table.held_modules('L') == restored
+            record = scheduler.restored_hold('L')
+            assert record is not None
+            assert record.kind is RestoredHoldKind.WAITING_FOR_START
+            assert record.under_claim is None
+            assert 'L' not in scheduler.held_task_ids()
+            assert not scheduler.is_actively_held('L')
+
             loop.release()
             await board.until(lambda: board.started('L'), 'L starts once the reserve releases')
 
