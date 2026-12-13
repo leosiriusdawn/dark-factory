@@ -228,6 +228,21 @@ class TestKeyObservations:
         }
 
 
+    def test_a_load_triggered_in_the_test_adds_its_keyable_accesses(self, tmp_path: Path) -> None:
+        load = observed_load(
+            ModuleOwner('alpha/app/core.py', None), TEST_ONE,
+            accesses=[path_access(_in_tree('alpha/app/table.csv'), Row.TRACKED_FILE, ModuleOwner('alpha/app/core.py', None))],
+        )
+        collected = observed_load(
+            ModuleOwner('alpha/app/other.py', None),
+            accesses=[path_access(_in_tree('alpha/app/other.csv'), Row.TRACKED_FILE, ModuleOwner('alpha/app/other.py', None))],
+        )
+        module = _module(tmp_path, (header(), [observed_test(TEST_ONE), load, collected]))
+
+        found = _observation(key_observations(module, {MODULE: frozenset({FILE_A})}, TREE, KNOWN), TEST_ONE)
+
+        assert found.accesses == {Access(AccessKind.READ, 'alpha/app/table.csv')}
+
 def _child_read(path: str, row: Row) -> ChildAccess:
     return child_access(PathAccess(PurePosixPath(path), PathAccessKind.READ, True), row)
 
