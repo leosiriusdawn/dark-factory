@@ -276,9 +276,6 @@ def harness(git_config: GitConfig, git_ops: GitOps, mock_orch_config) -> Harness
     return h
 
 
-# The project id a red pass's flake-ledger rows are written under.
-
-
 def _build_worker(
     git_ops: GitOps,
     tmp_path: Path,

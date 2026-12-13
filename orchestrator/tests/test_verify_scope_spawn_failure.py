@@ -194,9 +194,10 @@ async def _verify_test_leg_only(
 ) -> VerifyResult:
     """A scoped role='task' verify of module ``pkg`` with no lint or type leg;
     *project_root*, when given, is the project whose slice its scope spawns under."""
-    config = OrchestratorConfig(verify_use_cgroup_scope=True)
-    if project_root is not None:
-        config = OrchestratorConfig(verify_use_cgroup_scope=True, project_root=project_root)
+    config = (
+        OrchestratorConfig(verify_use_cgroup_scope=True) if project_root is None
+        else OrchestratorConfig(verify_use_cgroup_scope=True, project_root=project_root)
+    )
     return await run_verification(
         worktree,
         config,

@@ -201,8 +201,6 @@ _SPAWNS_PER_FIXTURE_COMMIT = 2
 # caller-supplied git_overrides sets.
 _DEFAULT_INFRA_GIT_OVERRIDES: dict[str, Any] = {'offline_lane_infra_enabled': True}
 
-# The project id a red pass's flake-ledger rows are written under.
-
 # ---------------------------------------------------------------------------
 # Shared end-to-end scaffolding (prerequisite P1)
 # ---------------------------------------------------------------------------

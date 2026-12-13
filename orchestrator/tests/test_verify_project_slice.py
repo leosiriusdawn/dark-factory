@@ -138,7 +138,7 @@ class TestRealScopeProjectSlice:
             pytest.skip('systemd user scopes under a slice unavailable on this host')
         config = OrchestratorConfig(
             verify_use_cgroup_scope=True,
-            project_root=worktree.parent / real_project_slice.project_id,
+            project_root=real_project_slice.project_root,
         )
         module_config = ModuleConfig(
             prefix='pkg',
