@@ -392,20 +392,19 @@ class TestRunPostMergeVerifyPoolWiring:
         # builder spy used to make, now made where the scope is consumed.
         assert verifier.scoped_calls[0]['task_files'] == ('src/x.py',)
 
-    async def test_gate_no_derivation_when_no_enabled_runners(self, tmp_path):
-        """With no enabled runners + task_files=None, run_post_merge_verify does NOT
-        proactively call _derive_task_files_from_git (Lever C gate — byte-identical path)."""
+    async def test_the_dispatcher_derives_the_scope_with_lever_c_off(self, tmp_path):
+        """The dispatching host decides the merge's scope whether or not Lever C is on.
+
+        With no enabled runners and a request carrying no files, the scope is
+        still derived here, against this host's main, so no leg ever derives
+        one of its own (task 7466).
+        """
         from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 
-        config = probe_free_orch_config(verify_runners=[])  # Lever C off
+        config = probe_free_orch_config(verify_runners=[])
         req = merge_request_for_verify(config, task_files=None, worktree=tmp_path)
         git_ops = git_ops_mock_for_verify()
-
-        # A real merge worktree one commit ahead of main: the derivation WOULD
-        # find src/x.py here, so an unscoped verify is only explicable by the
-        # Lever C gate holding.
         merge_wt = await _init_merge_wt_with_change(tmp_path / 'merge-wt')
-
         verifier = _RecordingVerifier()
 
         await run_post_merge_verify(
@@ -416,11 +415,7 @@ class TestRunPostMergeVerifyPoolWiring:
             verifier=verifier,
         )
 
-        # The verify must have been asked for the UNSCOPED run (task_files=None
-        # -- the byte-identical local-only path), which is the observable the
-        # spec's task_files argument existed to prove, and which a proactive
-        # derivation on this checkout would have replaced with ('src/x.py',).
-        assert verifier.scoped_calls[0]['task_files'] is None
+        assert verifier.scoped_calls[0]['task_files'] == ('src/x.py',)
 
 
 # ---------------------------------------------------------------------------
