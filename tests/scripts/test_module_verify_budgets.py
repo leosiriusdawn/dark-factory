@@ -204,14 +204,16 @@ REPO_ROOT = pathlib.Path(__file__).parents[2]
 #                 with an unidentified failure (its log was lost to a concurrent
 #                 driver collision); nothing here is sized from it.
 #
-#   sampler       MAKES ASSERTION (b)'s DEGENERACY CONCRETE, so it is stated
-#                 here as well as in the test docstring: `min_budget(22.49)` ==
-#                 `(int(44.98) // 100) * 100` == 0, so (b) asserts `budget >= 0`
-#                 for sampler — literally unfalsifiable. What carries this module
-#                 is (a) declared-at-all, (c) strictly-below-root, (d) honoured
-#                 by the real resolver, (e) survives the plan->execution bridge
-#                 and (f) the cold fall-through. Do not infer a measurement floor
-#                 here that does not exist.
+#   sampler       W is an ARCHIVE figure since task 5280: the worst GREEN run
+#                 of the verbatim test_command in the verify archive, task 11929
+#                 attempt 1, task role, read on 2026-12-13 by
+#                 `scripts/timeout_headroom_selfcheck.py --dry-run`. It replaced
+#                 the 22.49s hand-swept W, under which `min_budget(22.49)` == 0
+#                 made assertion (b) assert `budget >= 0`, literally
+#                 unfalsifiable. At W, `min_budget` == 100, so (b) now asserts a
+#                 real if modest floor; the declared 600 is the yaml's absolute
+#                 floor, ~9x W. The run and its summary path are in
+#                 sampler/orchestrator.yaml's provenance block.
 #
 #   shared        W is the worst GREEN run of the verbatim test_command in the
 #                 verify archive: task 8254 attempt 1, merge role, read on
@@ -278,16 +280,18 @@ REPO_ROOT = pathlib.Path(__file__).parents[2]
 #                 below are exercised for this module like every other — only
 #                 (b) and (c) are excepted.
 #
-# ONE METHODOLOGICAL LIMIT ON FOUR ENTRIES. The concurrent arm of the task-3473
-# sweep was a 6-WAY wave, and four entries still come from it: escalation,
-# dashboard, sampler and cockpit. Production's
+# ONE METHODOLOGICAL LIMIT ON THREE ENTRIES. The concurrent arm of the task-3473
+# sweep was a 6-WAY wave, and three entries still come from it: escalation,
+# dashboard and cockpit. Task 5280's 2026-12-13 archive re-measure found each
+# one's archive worst BELOW its sweep figure, so the all-time-worst rule keeps
+# the sweep figure as W. Production's
 # ``verify.run_full_verification`` gathers over EVERY registered module
-# config, including the dominant `orchestrator` segment, so for those four the
+# config, including the dominant `orchestrator` segment, so for those three the
 # measured wave remains a LOWER BOUND on the fully-concurrent cost, not a
-# reproduction of it. See the same note in each of those four yamls'
+# reproduction of it. See the same note in each of those three yamls'
 # provenance blocks for what bounds the gap. It does not apply to `shared`,
-# `orchestrator` or `fused-memory`, whose figures did not come from that sweep
-# AT ALL — each is drawn from production verify runs (see their entries
+# `orchestrator`, `fused-memory` or `sampler`, whose W did not come from that
+# sweep — each is drawn from production verify runs (see their entries
 # above), so the 6-way/9-way distinction is not the axis their error bars lie
 # on — nor to `client-feed`, re-measured separately by task 11846.
 MEASURED_MODULE_SUITE_WORST_SECS: dict[str, float] = {
@@ -299,7 +303,12 @@ MEASURED_MODULE_SUITE_WORST_SECS: dict[str, float] = {
     # `scripts/timeout_headroom_selfcheck.py --dry-run` on 2026-12-05.
     'fused-memory': 2363.1722706481814,
     'dashboard': 653.54,
-    'sampler': 22.49,
+    # Raised 22.49 -> 65.20 by task 5280: the worst GREEN run of the verbatim
+    # test_command in the verify archive, task 11929 attempt-1, task role,
+    # 2026-12-01, read by `scripts/timeout_headroom_selfcheck.py --dry-run` on
+    # 2026-12-13. escalation, dashboard and cockpit were re-measured by the
+    # same dry-run and kept their larger task-3473 sweep figures.
+    'sampler': 65.20401696674526,
     'cockpit': 130.50,
     'client-feed': 140.89,
     # Worst green archive run of the verbatim test_command, task 9158
@@ -524,12 +533,14 @@ def test_module_carries_its_own_measured_verify_budget(
       frozen table, so if a suite doubles tomorrow the constant still passes.
       Detecting that requires RE-MEASUREMENT, which a table cannot do to
       itself.
-    * ASSERTION (b) DEGENERATES FOR CHEAP SUITES AND IS VACUOUS FOR SOME
-      MODULES HERE. ``min_budget`` floors to the nearest 100s, so any suite
-      whose worst run is under 50s yields a floor of 0 and (b) asserts
-      ``budget >= 0`` — literally unfalsifiable. sampler's worst run is
-      22.49s, giving exactly that. For such modules the load-bearing
-      assertions are (a), (c), (d), (e) and (f); (b) carries nothing. Two
+    * ASSERTION (b) DEGENERATES FOR CHEAP SUITES. ``min_budget`` floors to
+      the nearest 100s, so any suite whose worst run is under 50s yields a
+      floor of 0 and (b) asserts ``budget >= 0`` — literally unfalsifiable.
+      No module here is in that regime today: sampler was, at a 22.49s W,
+      until task 5280's archive re-measure raised its W to 65.20s, so (b)
+      now asserts ``budget >= 100`` for it. For a module that falls back
+      into the regime, the load-bearing assertions are (a), (c), (d), (e)
+      and (f); (b) carries nothing. Two
       dishonest repairs were rejected: clamping the floor to a hand-set
       minimum would destroy the DERIVED-not-hand-set property task 3458
       introduced precisely because a hand-coded pair had already rotted, and

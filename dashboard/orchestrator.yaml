@@ -63,6 +63,20 @@ type_check_command: "uv run --directory dashboard pyright src/ tests/"
 #    653.54s wall /646.23s pytest @ loadavg 123.76  <- the INCONVENIENT one
 #                                                      (6-way concurrent wave)
 #
+# ARCHIVE RE-MEASURE, 2026-12-13 (task 5280): read by
+# `scripts/timeout_headroom_selfcheck.py --dry-run --project-root <main
+# checkout>` from the main checkout's verify archive:
+#    550.10s green test command, task 4560 attempt 1, merge role, started
+#    2026-12-02T18:02:52Z; summary, in the main checkout:
+#    data/verify-logs/4560/attempt-1.dashboard.summary-20261202T181208_688351Z.json
+# NOT the verbatim test_command: it is verify's ENV_TRANSIENT serial recovery
+# form of it (`cd dashboard && uv run pytest ... -p no:xdist -o addopts=
+# tests/`), and that verify's lint and type legs exited 1 (category
+# env_transient). The test leg itself is green, and the dry-run takes the
+# leg's worst green test command of any command (rule (e)).
+# W = max(653.54, 550.10) = 653.54s: the sweep figure stays the all-time worst
+# (rule (e)). A lower archive worst does not lower W.
+#
 # (1a) THESE ARE THE FIRST MEASUREMENTS THIS SUITE HAS EVER HAD, which is an
 # error bar worth stating rather than leaving implied. Task 3062 attempt-2 —
 # the run that produced the per-segment figures the repo-root yaml's own budget
@@ -72,13 +86,15 @@ type_check_command: "uv run --directory dashboard pyright src/ tests/"
 # low by roughly 1.5x-3.4x against measurement. So unlike shared, escalation and
 # fused-memory, there is no independent earlier figure to cross-check these six
 # against; they stand alone. They also show the widest spread in the sweep,
-# 2.3x (283.47s -> 653.54s).
+# 2.3x (283.47s -> 653.54s). The first LATER figure is task 5280's archive
+# re-measure above, 550.10s, inside that spread.
 #
 # (1b) THE CONCURRENT ARM OF THAT SWEEP WAS A 6-WAY WAVE, a lower bound on the
 # full gather rather than a reproduction of it (docs/module-verify-budgets.md,
 # rule (d)).
 #
-# (2) SIZING. W = 653.54s, the WORST run, never the mean.
+# (2) SIZING. W = 653.54s, the WORST run, never the mean; still the all-time
+# worst after task 5280's 2026-12-13 archive re-measure (550.10s).
 #     B ~= 2.6 x W = 1699.2 -> rounded up to 1700 (task 3473's habit; the
 #     gated floor is min_budget(W) = 1300).
 # With no earlier figure to corroborate against, sizing against the max matters

@@ -46,6 +46,15 @@ type_check_command: "uv run --directory cockpit pyright src/ tests/"
 #    130.50s wall /117.27s pytest @ loadavg 191.12  <- the INCONVENIENT one
 #                                                      (6-way concurrent wave)
 #
+# ARCHIVE RE-MEASURE, 2026-12-13 (task 5280): read by
+# `scripts/timeout_headroom_selfcheck.py --dry-run --project-root <main
+# checkout>` from the main checkout's verify archive:
+#     53.91s green, task 11929 attempt 1, task role, the verbatim test_command,
+#     started 2026-12-01T08:34:23Z; summary, in the main checkout:
+#     data/verify-logs/11929/attempt-1.cockpit.summary-20261201T083517_042891Z.json
+# W = max(130.50, 53.91) = 130.50s: the sweep figure stays the all-time worst
+# (rule (e)). A lower archive worst does not lower W.
+#
 # (1a) ONE RUN WAS RED, recorded rather than quietly dropped. The 99.21s run
 # exited rc=1 with `1 failed, 320 passed, 3 deselected` while the five other runs
 # of the byte-identical command on the byte-identical tree all reported 321
@@ -62,7 +71,8 @@ type_check_command: "uv run --directory cockpit pyright src/ tests/"
 # full gather rather than a reproduction of it (docs/module-verify-budgets.md,
 # rule (d)).
 #
-# (2) SIZING. W = 130.50s, the worst GREEN run. 2.6 x W = 339.3, which rounds to
+# (2) SIZING. W = 130.50s, the worst GREEN run, still the all-time worst after
+# task 5280's 2026-12-13 archive re-measure (53.91s). 2.6 x W = 339.3, which rounds to
 # 400. The 600s ABSOLUTE FLOOR binds instead:
 #     B = max(600, ceil_to_100(2.6 x W)) = max(600, 400) = 600.
 # The floor exists because this host has a DOCUMENTED ~3x run-to-run spread for

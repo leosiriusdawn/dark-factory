@@ -151,8 +151,9 @@ def min_budget(worst: float) -> int:
     and text does not stop being subject to that rule by being relocated.
 
     ROUNDS DOWN, AND DEGENERATES TO ZERO for cheap suites: ``min_budget(22.49)
-    == 0``, the sampler case ``test_module_verify_budgets.py`` records, where a
-    ``budget >= floor`` assertion becomes VACUOUSLY true for any declared value.
+    == 0``, the case sampler was in until task 5280 re-measured its W (see
+    ``test_module_verify_budgets.py``), where a ``budget >= floor`` assertion
+    becomes VACUOUSLY true for any declared value.
     Publishers whose suites sit above that regime pin it explicitly rather than
     assuming it — see ``test_min_module_budget_is_derived_from_the_measured_
     worst_run``'s non-degeneracy assertion.
