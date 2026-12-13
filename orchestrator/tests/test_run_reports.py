@@ -75,7 +75,4 @@ def test_importing_run_reports_loads_neither_harness_nor_run_store(tmp_path: Pat
 
     assert 'orchestrator.harness' not in loaded
     assert 'orchestrator.run_store' not in loaded
-
-
-def test_importing_run_store_does_not_load_harness(tmp_path: Path) -> None:
-    assert 'orchestrator.harness' not in orchestrator_modules_loaded_by('orchestrator.run_store', tmp_path)
+    assert 'orchestrator.review_checkpoint' not in loaded

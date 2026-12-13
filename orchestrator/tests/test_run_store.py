@@ -9,12 +9,15 @@ from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 
 import pytest
+from _import_probe import orchestrator_modules_loaded_by
 from shared.quality_series.rows import CharterClass
 
 from orchestrator.pause_policy import PauseClass
 from orchestrator.run_reports import HarnessReport, TaskReport
 from orchestrator.run_store import RunExitKind, RunExitReason, RunStore, TaskResultRecord
 from orchestrator.workflow import WorkflowOutcome
+
+pytestmark = pytest.mark.medium
 
 
 def _sample_report() -> HarnessReport:
@@ -1575,3 +1578,7 @@ class TestCharterClassPersistence:
         assert '777' in message
         assert 'run-a' in message
         assert 'bogus' in message
+
+
+def test_importing_run_store_does_not_load_harness(tmp_path: Path) -> None:
+    assert 'orchestrator.harness' not in orchestrator_modules_loaded_by('orchestrator.run_store', tmp_path)
