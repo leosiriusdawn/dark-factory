@@ -49,7 +49,10 @@ const { expandSchedulerWire: expandSchedulerPayload } = window.DF_SCHEDULER_WIRE
 // (withReceipt). This registry is the ONE place a later leaf flips a row.
 //
 // A spec may also carry `decode`, which applyKey runs over the value before
-// storing it; a throw refuses the whole response and keeps the prior value.
+// storing it. A throw reaches refreshOne's catch, which keeps this key's prior
+// value and records the response as failed. Only this key is kept: a key the
+// same response applied before it stays applied, without the new receipt. So
+// a decoded key must be its endpoint's only key, as SCHEDULER is.
 const PLAIN = Object.freeze({ kind: 'plain' });
 const DATUM = Object.freeze({ kind: 'datum' });
 
