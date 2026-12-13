@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
+from _stage1_figures_fixtures import observed_pass_at
 from _stage1_report_fixtures import (
     STARTED,
     Flags,
@@ -42,12 +43,14 @@ from orchestrator.verify_cache.observation_store import (
     TestRef,
     observation_dir,
 )
+from orchestrator.verify_cache.stage1 import passes
 from orchestrator.verify_cache.stage1.passes import (
     ChargedWork,
     ModuleObservations,
     NoProducer,
     ReadFailure,
     ReadPasses,
+    read_run,
     read_store,
 )
 
@@ -461,3 +464,67 @@ def test_a_pass_flagging_a_test_it_did_not_observe_is_still_the_tables_pass(stor
     observed_pass(store, _one_test_pass(flags=Flags(failed_only_observed=frozenset({TestRef('alpha', 'x')}))))
     read, _ = _read(store)
     assert read.tables_pass is not None
+
+
+def _stored(store: ObservationStore, run_dir: Path) -> passes.StoredPass:
+    return next(stored for stored in store.passes() if stored.directory == run_dir)
+
+
+class TestReadRun:
+    def test_the_first_run_gives_the_module_s_first_run_files(self, store: ObservationStore) -> None:
+        run_dir = observed_pass(store, _one_test_pass())
+
+        files = read_run(_stored(store, run_dir), PassRun.FIRST, 'alpha')
+
+        assert not isinstance(files, str), files
+        assert [test.nodeid for observed in files for test in observed.tests] == ['tests/test_a.py::test_one']
+
+    def test_the_second_run_gives_the_files_the_second_run_left(self, store: ObservationStore) -> None:
+        run_dir = observed_pass_at(
+            store, _one_test_pass(), 'a' * 40, STARTED,
+            second={'alpha': (observed_test('tests/test_a.py::test_again'),)},
+        )
+
+        files = read_run(_stored(store, run_dir), PassRun.SECOND, 'alpha')
+
+        assert not isinstance(files, str), files
+        assert [test.nodeid for observed in files for test in observed.tests] == ['tests/test_a.py::test_again']
+
+    def test_a_file_of_another_format_gives_the_reason_naming_it(self, store: ObservationStore) -> None:
+        run_dir = observed_pass(store, _one_test_pass())
+        path = _alpha_file(run_dir)
+        _as_format_1(path)
+
+        reason = read_run(_stored(store, run_dir), PassRun.FIRST, 'alpha')
+
+        assert isinstance(reason, str)
+        assert str(path) in reason and 'format 1' in reason
+
+    def test_an_unreadable_file_gives_the_reason_naming_it(self, store: ObservationStore) -> None:
+        run_dir = observed_pass(store, _one_test_pass())
+        path = _alpha_file(run_dir)
+        with path.open('a') as stream:
+            stream.write('not json\n')
+
+        reason = read_run(_stored(store, run_dir), PassRun.FIRST, 'alpha')
+
+        assert isinstance(reason, str)
+        assert str(path) in reason
+
+    def test_read_store_reads_each_module_through_it(
+        self, store: ObservationStore, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        observed_pass(store, _one_test_pass(observations={
+            'alpha': (observed_test('tests/test_a.py::test_one'),),
+            'beta': (observed_test('tests/test_b.py::test_b'),),
+        }))
+        calls: list[tuple[PassRun, str]] = []
+        real = passes.read_run
+
+        def counting(stored: passes.StoredPass, run: PassRun, module: str) -> object:
+            calls.append((run, module))
+            return real(stored, run, module)
+
+        monkeypatch.setattr(passes, 'read_run', counting)
+        _read(store)
+        assert calls == [(PassRun.FIRST, 'alpha'), (PassRun.FIRST, 'beta')]
