@@ -972,3 +972,40 @@ records content changes alone, so it remains the record of content amendments.
 The new reading holds only for writes made after task 4898 deployed. The stamp is not backfilled,
 so a metadata-only patch made before then (`12cb03b2`'s included) is still invisible in
 `updated_at`.
+
+### Addendum 2026-12 — a parent's text is frozen (task 7163)
+
+**Ruling.** Leo, 2026-10-19, ruling 5d: a Mem0 record that has live children (records whose
+`metadata.parent_id` names it) never has its TEXT rewritten in place. Its sightings and amendments
+were judged against that text, so rewriting it silently changes what they attest to. Evidence: the
+write-triage soak's correctness analysis, at the gitignored main-checkout path
+`data/write-triage-soak-2026-10-19/correctness-analysis-2026-10-19.md` §2, found 34 parents
+edited after a child attached; `05ba0405` was rewritten to "tool verified working".
+
+**The gate.** `services/memory_mutations.py::MemoryMutations.update_memory` refuses a content amend
+of a record with children. It runs after the existence read and before metadata validation and
+journaling, on the content arm only, through `list_child_ids` (one count, plus a scroll only when
+the count is non-zero). A truncated scan refuses too. The refusal is RETURNED as
+`ParentContentAmendRefused` with `child_ids`, `truncated` and `remedy`, like `MemoryNotFound`, so
+it leaves no journal row, backend write or event. It is unconditional, as delete's child gate is.
+Metadata-only updates are unaffected.
+
+**The remedy.** Write the correction as a new record: `add_memory` with
+`metadata.supersedes=[<id>]`. Task 7156's `services/supersession_mark.py` then stamps the
+superseded record with `x_superseded_by` through a metadata-only patch, which the gate admits.
+
+**The redaction escape.** `redaction=True` lets a secret or a leaked fragment be cut out of a
+parent. `content_amend_contract.is_removal_only` checks it mechanically on every record: the new
+text is the stored text with spans removed, an interior cut is replaced by `[REDACTED]` or
+`[REDACTED: <label>]`, and nothing is added (`RedactionAddsText` otherwise). A redaction of a
+parent is logged at WARNING with its children, agent and reason. Its journal row carries
+`redaction=True` and no `content_before`, because that pre-image is the secret being removed.
+
+**Callers audited.** Every in-repo caller of `update_memory` is metadata-only except two.
+`scripts/sweep_uuid_prefixes.py` amends content and already reports a returned refusal per record.
+`fused-memory/scripts/tag_cgl_eta_rehome_scope.py` writes the raw backend over a one-shot population
+that is already tagged, so it is inert. Neither changes.
+
+**Known residual.** mem0's own `AsyncMemory.update` writes the previous text into its history
+database (`persist_history` defaults on), so a redaction removes a secret from the live record but
+not from mem0's `history.db`. A follow-up was filed for it.
