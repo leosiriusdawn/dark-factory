@@ -22,7 +22,7 @@ from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.write_journal import WriteJournal
 from fused_memory.utils.stage_trace import mark_stage
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 TASK = {'id': 7, 'title': 'traced read', 'description': 'what', 'details': 'how', 'status': 'pending'}
 
