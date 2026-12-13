@@ -22,6 +22,8 @@ from fused_memory.maintenance.overtaken_claim_file_history import (
     GitFileHistory,
 )
 
+pytestmark = pytest.mark.medium
+
 T0 = datetime(2026, 11, 1, 12, tzinfo=UTC)
 
 
