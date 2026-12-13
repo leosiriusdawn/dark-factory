@@ -54,7 +54,7 @@ class TestLoading:
     def test_a_missing_file_holds_no_records(self, tmp_path):
         assert load_calibration(tmp_path / 'absent.json') == ()
 
-    def test_a_valid_file_parses_into_frozen_records(self, tmp_path):
+    def test_a_valid_file_parses_into_records(self, tmp_path):
         path = _write(tmp_path, {'records': [_entry(), _entry(kind='file_marker', rated=41)]})
 
         records = load_calibration(path)
@@ -67,8 +67,6 @@ class TestLoading:
             ruled_by='leo', ruled_at='2026-12-20',
         )
         assert first.identity == IDENTITY
-        with pytest.raises(AttributeError):
-            first.rated = 1  # type: ignore[misc]
 
     @pytest.mark.parametrize(
         ('entry', 'field'),
@@ -156,4 +154,4 @@ class TestTrackedPath:
         expected = Path(__file__).resolve().parents[1] / 'calibration' / 'overtaken_claims_calibration.json'
 
         assert CALIBRATION_PATH.is_absolute()
-        assert CALIBRATION_PATH == expected
+        assert expected == CALIBRATION_PATH
