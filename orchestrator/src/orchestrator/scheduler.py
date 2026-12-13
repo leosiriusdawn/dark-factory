@@ -9241,6 +9241,7 @@ class Scheduler:
 
     def restore_hold(
         self, task_id: str, modules: list[str], *, reason: str, kind: RestoredHoldKind,
+        waiting_since: datetime | None = None,
     ) -> UncontestedAcquisition:
         """Re-take, for a task no workflow runs, every free key of *modules*; name the rest.
 
@@ -9252,10 +9253,13 @@ class Scheduler:
         (:meth:`restored_hold`); the dispatch's acquire is a union with it, and
         a claim refused before its dispatch leaves it as it was. The caller is
         ``orchestrator/src/orchestrator/recovered_merge_holds.py::RecoveredMergeHolds``.
+        A *kind* that waits for a start needs *waiting_since*, any other kind
+        refuses one; an invalid pair raises before any key is taken.
         """
+        restored_hold = RestoredHold(kind, waiting_since=waiting_since)
         result = self.lock_table.acquire_uncontested(task_id, modules)
         if result.acquired:
-            self._restored_holds[task_id] = RestoredHold(kind)
+            self._restored_holds[task_id] = restored_hold
             self._emit_lock_event(
                 EventType.lock_acquired,
                 task_id=task_id,
@@ -9268,8 +9272,8 @@ class Scheduler:
         """*tid*'s hold :meth:`restore_hold` took, while no release or confirmed dispatch has ended it."""
         return self._restored_holds.get(tid)
 
-    def mark_restored_hold_waiting(self, task_id: str) -> bool:
-        """Make *task_id*'s restored hold one that waits for a start; False, changing nothing, with none.
+    def mark_restored_hold_waiting(self, task_id: str, since: datetime) -> bool:
+        """Make *task_id*'s restored hold one that waits for a start, since *since*; False, changing nothing, with none.
 
         A confirmed claim has ended the record, so the mark is never set while
         a workflow runs the task.
@@ -9277,7 +9281,7 @@ class Scheduler:
         restored_hold = self._restored_holds.get(task_id)
         if restored_hold is None:
             return False
-        self._restored_holds[task_id] = restored_hold.waiting()
+        self._restored_holds[task_id] = restored_hold.waiting(since)
         return True
 
     def release_restored_hold(self, task_id: str) -> bool:
@@ -9290,7 +9294,7 @@ class Scheduler:
 
     def _waits_for_start(self, tid: str) -> bool:
         restored_hold = self._restored_holds.get(tid)
-        return restored_hold is not None and restored_hold.kind is RestoredHoldKind.WAITING_FOR_START
+        return restored_hold is not None and restored_hold.kind.waits_for_start
 
     async def handle_blast_radius_expansion(
         self,
