@@ -1,5 +1,5 @@
-"""The observation store: one directory per audit run or observed pass, outside every tree, holding its logs
-and a detect's or an observed pass's record (plans/verify-result-cache-prd-a7-per-test.md A7.0, A7.14)."""
+"""The observation store: one directory per audit run or observe-run pass of either kind, outside every tree,
+holding its logs and a detect's or an observe-run pass's record (plans/verify-result-cache-prd-a7-per-test.md A7.0, A7.14)."""
 
 from __future__ import annotations
 
@@ -49,7 +49,8 @@ _SECOND_RUN_KEYS = frozenset({'modules', 'not_run', 'left_observations'})
 _FLAG_NAMES = ('failed_only_observed', 'failed_unobserved_too', 'rerun_without_verdict', 'no_longer_observed')
 _OBSERVATION_KEYS = frozenset({'shim', 'left_observations', 'second', *_FLAG_NAMES})
 _FORMAT_2_OBSERVATION_KEYS = _OBSERVATION_KEYS | {'not_run'}
-_STARTED_KEYS_BY_FORMAT = {1: frozenset({'format', 'started_at'}), _STARTED_FORMAT: frozenset({'format', 'started_at', 'observed'})}
+_FORMAT_1_STARTED_KEYS = frozenset({'format', 'started_at'})
+_STARTED_KEYS = _FORMAT_1_STARTED_KEYS | {'observed'}
 
 _E = TypeVar('_E', bound=StrEnum)
 
@@ -259,34 +260,48 @@ class PassObservation:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class PassRecord:
     """What one audit or observe-run pass ran: the head it ran at, whether it was observed, when it started,
     each module's test leg, the modules it did not run, and which command wrote it.
 
     An observed pass, and only an observed one, carries its ``observation``; ``modules`` is its first run.
-    A record that does not say who wrote it gets ``_writer_unsaid``'s answer; the audit never observes.
+    A constructor that does not say who wrote it gets ``_writer_unsaid``'s answer, so ``writer`` is always
+    set; the audit never observes.
     """
 
     head: str
     observed: Observed
     started_at: datetime
     modules: tuple[ModulePass, ...]
-    observation: PassObservation | None = None
-    not_run: tuple[ModuleNotRun, ...] = field(default=(), kw_only=True)
-    writer: Writer | None = field(default=None, kw_only=True)
+    observation: PassObservation | None
+    not_run: tuple[ModuleNotRun, ...]
+    writer: Writer
 
-    def __post_init__(self) -> None:
-        if (self.observed is Observed.YES) != (self.observation is not None):
-            present = 'None' if self.observation is None else 'present'
-            raise ValueError(f'PassRecord.observed is {self.observed.value!r} but its observation is {present}')
-        if self.writer is None:
-            object.__setattr__(self, 'writer', _writer_unsaid(self.observed))
-        if self.observed is Observed.YES and self.writer is Writer.AUDIT:
-            raise ValueError(f'PassRecord.writer is {Writer.AUDIT.value!r} but observed is {self.observed.value!r}: the audit never observes')
+    def __init__(
+        self,
+        head: str,
+        observed: Observed,
+        started_at: datetime,
+        modules: tuple[ModulePass, ...],
+        observation: PassObservation | None = None,
+        *,
+        not_run: tuple[ModuleNotRun, ...] = (),
+        writer: Writer | None = None,
+    ) -> None:
+        if (observed is Observed.YES) != (observation is not None):
+            present = 'None' if observation is None else 'present'
+            raise ValueError(f'PassRecord.observed is {observed.value!r} but its observation is {present}')
+        said = _writer_unsaid(observed) if writer is None else writer
+        if observed is Observed.YES and said is Writer.AUDIT:
+            raise ValueError(f'PassRecord.writer is {Writer.AUDIT.value!r} but observed is {observed.value!r}: the audit never observes')
+        for name, value in (
+            ('head', head), ('observed', observed), ('started_at', started_at), ('modules', modules),
+            ('observation', observation), ('not_run', not_run), ('writer', said),
+        ):
+            object.__setattr__(self, name, value)
 
     def to_json(self) -> dict[str, object]:
-        assert self.writer is not None
         return {
             'format': RECORD_FORMAT,
             'head': self.head,
@@ -523,7 +538,8 @@ class PlainPass:
 
 @dataclass(frozen=True)
 class ObservationStore:
-    """The store's root: one sub-directory per audit run or observed pass, a detect's or an observed pass's holding its pass record."""
+    """The store's root: one sub-directory per audit run or observe-run pass of either kind; an audit
+    detect's and an observe-run pass's hold its pass record, a confirm's none."""
 
     root: Path
 
@@ -573,7 +589,11 @@ class ObservationStore:
         return tuple(sorted(starts, key=lambda start: start.started_at))
 
     def nearest_plain_pass(self, at: datetime) -> PlainPass | None:
-        """The usable plain pass of observe-run whose start is nearest *at*, the earlier on a tie; None when there is none."""
+        """The usable plain pass of observe-run whose start is nearest *at*, the earlier on a tie; None when there is none.
+
+        Reads every record in the store, so it raises MalformedPassRecord, naming the file, when any record is
+        malformed, and OSError when the store cannot be read.
+        """
         plain = [
             stored.record
             for stored in self.passes()
@@ -611,26 +631,30 @@ def _read_record(path: Path) -> PassRecord:
 
 
 def _read_start(path: Path) -> PassStart:
-    """The start marker at *path*; a format-1 marker is an observed pass's, from before a pass could be plain."""
+    """The start marker at *path*."""
     where = 'StartedPass'
     try:
         payload = json.loads(path.read_text(encoding='utf-8'))
-        fields = wire_fields(payload, _STARTED_KEYS_BY_FORMAT[_declared_start_format(payload)], where)
+        fields = wire_fields(_start_in_current_shape(payload, where), _STARTED_KEYS, where)
         found_format = typed_field(fields, 'format', int, where)
-        if found_format not in _STARTED_KEYS_BY_FORMAT:
-            raise ValueError(f'{where}.format is {found_format}; this reader reads formats {sorted(_STARTED_KEYS_BY_FORMAT)}')
-        observed = Observed.YES if found_format == 1 else _member(Observed, fields, 'observed', where)
-        return PassStart(path.parent, _aware_time(fields, 'started_at', where), observed)
+        if found_format != _STARTED_FORMAT:
+            raise ValueError(f'{where}.format is {found_format}; this reader reads formats {[1, _STARTED_FORMAT]}')
+        return PassStart(path.parent, _aware_time(fields, 'started_at', where), _member(Observed, fields, 'observed', where))
     except (TypeError, ValueError) as exc:
         raise MalformedPassRecord(f'{path}: {exc}') from exc
 
 
-def _declared_start_format(payload: object) -> int:
-    """The marker format whose keys *payload* must have: the one it declares when known, else the current one."""
+def _start_in_current_shape(payload: object, where: str) -> object:
+    """*payload* in the current marker shape when it declares format 1, after checking that format's own keys;
+    any other payload unchanged, for the strict decode to read or refuse.
+
+    A format-1 marker is an observed pass's, from before a pass could be plain.
+    """
     found = payload.get('format') if isinstance(payload, dict) else None
-    if isinstance(found, int) and not isinstance(found, bool) and found in _STARTED_KEYS_BY_FORMAT:
-        return found
-    return _STARTED_FORMAT
+    if not isinstance(found, int) or isinstance(found, bool) or found != 1:
+        return payload
+    fields = wire_fields(payload, _FORMAT_1_STARTED_KEYS, where)
+    return {**fields, 'format': _STARTED_FORMAT, 'observed': Observed.YES.value}
 
 
 @dataclass(frozen=True)

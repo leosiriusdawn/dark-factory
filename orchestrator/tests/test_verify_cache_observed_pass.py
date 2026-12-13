@@ -1232,7 +1232,7 @@ class TestFailedPlainAttempts:
         assert not _observed_any(seeded.legs.calls)
         assert _newest(seeded).observed is Observed.NO
 
-    def test_a_failed_plain_attempt_after_a_usable_plain_pass_leaves_the_kind_to_plain_every(self, seeded: _Harness) -> None:
+    def test_after_a_usable_plain_pass_and_a_failed_one_the_next_pass_is_observed(self, seeded: _Harness) -> None:
         _seeded(seeded.store, _plain_record(_START - timedelta(hours=50)))
         _seeded(seeded.store, _plain_record(_START - timedelta(hours=26), incomplete=('alpha', 'beta')))
         assert seeded.run() == 0

@@ -81,7 +81,8 @@ TRACER_SHIM_ENV = 'DF_VERIFY_CACHE_TRACER_SHIM'
 
 EXIT_COULD_NOT_RUN = 1
 
-#: How many observed passes may start inside one interval without a usable one before the command stops trying.
+#: How many passes of either kind may start inside one interval without a usable one before the command stops
+#: trying.
 MAX_STARTS_PER_INTERVAL = 2
 
 #: An observed leg's session limit over the audit's for the same module: observing measured 1.16x
@@ -124,7 +125,7 @@ class ObservedPassInputs:
 
 
 class LegRunner(Protocol):
-    """One module's observed test leg, as audit_run.run_module runs it on the tree."""
+    """One module's test leg of either kind, as audit_run.run_module runs it on the tree."""
 
     async def __call__(self, mc: ModuleConfig, env: dict[str, str], timeout: float, log_dir: Path) -> ModuleRun: ...
 
@@ -181,35 +182,30 @@ def _decide(
     """Whether a pass is due at *now*, and of which kind: not while this command's newest usable pass of
     either kind is inside *interval*, and not when MAX_STARTS_PER_INTERVAL passes of either kind already
     started inside it without one. The audit's records count for none."""
-    ours = [
-        each for each in stored
+    usable = [
+        each.record for each in stored
         if each.record.writer is Writer.OBSERVE_RUN and isinstance(usability(each.record), Usable)
     ]
-    usable = [each.record for each in ours]
     if usable and now < usable[-1].started_at + interval:
         return _NotDue(usable[-1].started_at + interval)
     recent = tuple(start.started_at for start in starts if now - interval < start.started_at <= now)
     if len(recent) >= MAX_STARTS_PER_INTERVAL:
         return _BoundReached(recent, recent[-MAX_STARTS_PER_INTERVAL] + interval)
-    return _Due(_due_kind(usable, frozenset(each.directory for each in ours), starts, plain_every))
+    return _Due(_due_kind(usable, starts, plain_every))
 
 
-def _due_kind(
-    usable: Sequence[PassRecord], usable_dirs: frozenset[Path], starts: Sequence[PassStart], plain_every: int,
-) -> Observed:
-    """The one rule for which due pass runs plain, given this command's *usable* passes (oldest first), the
-    directories holding them, and every pass start (oldest first).
+def _due_kind(usable: Sequence[PassRecord], starts: Sequence[PassStart], plain_every: int) -> Observed:
+    """The one rule for which due pass runs plain, given this command's *usable* passes and every pass start,
+    both oldest first.
 
-    Never when *plain_every* is PLAIN_NEVER; not when the two newest starts were both plain attempts whose
-    directories hold no usable record, so a plain pass that keeps failing cannot stop observation; otherwise
-    when the plain_every - 1 newest usable passes were all observed.
+    Never when *plain_every* is PLAIN_NEVER; not when the two newest starts were both plain, so a plain pass
+    that keeps failing cannot stop observation; otherwise when the plain_every - 1 newest usable passes were
+    all observed.
     """
     if plain_every == PLAIN_NEVER:
         return Observed.YES
     newest_two = starts[-2:]
-    if len(newest_two) == 2 and all(
-        start.observed is Observed.NO and start.directory not in usable_dirs for start in newest_two
-    ):
+    if len(newest_two) == 2 and all(start.observed is Observed.NO for start in newest_two):
         return Observed.YES
     window = usable[-(plain_every - 1):]
     if len(window) == plain_every - 1 and all(record.observed is Observed.YES for record in window):
@@ -229,7 +225,7 @@ class Budget:
         return cls(started_at, config.git.offline_lane_run_timeout_secs)
 
     def fits(self, limit: float, now: datetime) -> bool:
-        """Whether an observed leg limited to *limit* seconds, started at *now*, ends before the legs' deadline."""
+        """Whether a leg of either kind limited to *limit* seconds, started at *now*, ends before the legs' deadline."""
         legs_deadline = self.started_at + timedelta(seconds=self.lane_bound_secs - PASS_MARGIN_SECS)
         return limit <= (legs_deadline - now).total_seconds()
 
