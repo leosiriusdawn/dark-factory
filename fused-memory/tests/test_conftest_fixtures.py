@@ -5,6 +5,7 @@ until conftest.py is extended in step-2.
 """
 from __future__ import annotations
 
+import asyncio
 import inspect
 import os
 import re
@@ -18,6 +19,7 @@ import pytest
 from _fm_helpers import (
     extract_cypher,
     extract_params,
+    identity_lock_held_by_another_task,
     incomplete_paged_read,
     lease_dir_fixture,  # also activates the autouse lease-dir isolation here
     load_script_module,
@@ -31,6 +33,7 @@ from fused_memory.backends.graphiti_client import (
     GraphitiBackend,
     PagedRead,
 )
+from fused_memory.backends.identity_lock import IdentityLockBusy, IdentityLockReentry
 from fused_memory.models.scope import KNOWN_PROJECT_ROOTS_ENV
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
@@ -546,6 +549,35 @@ class TestMakeBackendOverFakeGraphiti:
             mock_config, FakeGraphitiClient(), registered_graph_ids={'Reg-A'},
         )
         assert backend.registered_graph_ids == frozenset({'reg_a'})
+
+    @pytest.mark.asyncio
+    async def test_the_backend_holds_its_own_identity_lock(
+        self, mock_config, make_backend_over_fake_graphiti,
+    ):
+        backend = make_backend_over_fake_graphiti(mock_config, FakeGraphitiClient())
+
+        async with backend.identity_lock('g', timeout=None):
+            assert backend.identity_lock_held('g') is True
+            with pytest.raises(IdentityLockReentry):
+                async with backend.identity_lock('g', timeout=None):
+                    pass
+
+        assert backend.identity_lock_held('g') is False
+
+    @pytest.mark.asyncio
+    async def test_its_identity_lock_is_shared_across_the_tests_hold_namespace(
+        self, mock_config, make_backend_over_fake_graphiti,
+    ):
+        holder = make_backend_over_fake_graphiti(mock_config, FakeGraphitiClient())
+        contender = make_backend_over_fake_graphiti(mock_config, FakeGraphitiClient())
+
+        async with asyncio.timeout(5):
+            async with identity_lock_held_by_another_task(holder, 'g'):
+                with pytest.raises(IdentityLockBusy) as exc_info:
+                    async with contender.identity_lock('g', timeout=0.05):
+                        pass
+
+        assert exc_info.value.group_id == 'g'
 
 
 # ---------------------------------------------------------------------------
