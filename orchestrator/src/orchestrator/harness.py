@@ -50,6 +50,7 @@ from shared.cost_store import CostStore
 from shared.eval_lane import eval_lane_provenance
 from shared.loop_stall import LoopStallMonitor
 from shared.mcp_envelope import resolver_failed
+from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY
 from shared.project_layout import (
     escalation_queue_dir,
     orchestrator_data_dir,
@@ -219,6 +220,7 @@ from orchestrator.merge_lane.worker import (
     reconcile_landed_task,
 )
 from orchestrator.merge_phase_strand import MergePhaseStrandSweep, StrandRecovery, StrandSources
+from orchestrator.merge_rejoin import pending_stamps
 from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
 from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.offline_lane_pass import lane_pass_outcome_hooks
@@ -236,7 +238,7 @@ from orchestrator.project_slice_weight import ensure_project_slice_weight
 from orchestrator.provenance_conflict import ProvenanceConflictSink
 from orchestrator.ptodo_liveness_sweep import run_ptodo_liveness_pass
 from orchestrator.quarantine_provenance import QuarantineOutcome
-from orchestrator.recovered_merge_holds import RecoveredMergeHolds
+from orchestrator.recovered_merge_holds import STAMP_HOLD_STATUSES, RecoveredMergeHolds
 from orchestrator.recovered_merge_owner import RecoveredMergeOwner
 from orchestrator.recovery_emission import (
     STREAK_CHARGING_SITES,
@@ -259,6 +261,7 @@ from orchestrator.recovery_emission import (
     veto_signature,
 )
 from orchestrator.recovery_pins import records_pin_recovery
+from orchestrator.rejoin_wait import RejoinWaitPass
 from orchestrator.reserve_dispatch_hold import ReserveHold, ReserveHoldTick, reserve_refusal
 from orchestrator.reserve_slot_wait import (
     SLOT_WAIT_SENTINEL,
@@ -2211,6 +2214,9 @@ class Harness:
         self._merge_inflight_registry: InFlightMergeRegistry = InFlightMergeRegistry()
         self._merge_worker: SpeculativeMergeWorker | None = None
         self._merge_worker_task: asyncio.Task | None = None
+        # Built at startup step 1c0a; the rejoin-wait pass reads it.
+        self._recovered_merge_holds: RecoveredMergeHolds | None = None
+        self._rejoin_wait: RejoinWaitPass | None = None
         # Remote verify host health for the PROCESS lifetime (task 6670, PRD
         # plans/remote-task-leg-verify-prd.md §5.6): one quarantine set, shared
         # by reference with every merge worker built below, and the task path's
@@ -2467,7 +2473,7 @@ class Harness:
         Registration order (also the ``stop_all()`` REVERSE order — LR-2):
         loop-stall-monitor, escalation-server, shadow-eval, merge-worker, claimant-lease, offline-lane,
         orphan-l0-reaper, terminal-status-watcher, watcher-supervisor,
-        stranded-reconcile, main-tip-sweep, no-landings-breaker,
+        stranded-reconcile, rejoin-wait, main-tip-sweep, no-landings-breaker,
         deterministic-recon-sweep, scheduled-deploy-settle, warm-lane-gc,
         ptodo-liveness-sweep, deferred-suggestion-recovery, task-meta-gc,
         stale-service-restart, merge-heartbeat, verify-admission-watch,
@@ -2564,6 +2570,14 @@ class Harness:
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
             ))
+        registry.register(BackgroundService(
+            name='rejoin-wait',
+            pass_fn=self._run_rejoin_wait_pass,
+            interval_secs=self.config.stranded_reconcile_interval_secs,
+            backoff=sweep_backoff,
+            stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+            max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+        ))
         if self.config.main_tip_sweep_enabled:
             registry.register(BackgroundService(
                 name='main-tip-sweep',
@@ -2871,6 +2885,21 @@ class Harness:
         requires an ``Awaitable[None]`` pass_fn (task 2241, W10-η).
         """
         await self._scan_for_terminal_active_tasks()
+
+    async def _run_rejoin_wait_pass(self) -> None:
+        """The rejoin-wait ``pass_fn``: ``rejoin_wait.py::RejoinWaitPass`` over step 1c0a's holds, a no-op before it."""
+        if self._recovered_merge_holds is None:
+            return
+        if self._rejoin_wait is None:
+            self._rejoin_wait = RejoinWaitPass(
+                holds=self._recovered_merge_holds,
+                tasks=self.scheduler,
+                escalations=self._escalation_queue,
+                event_store=self.event_store,
+                max_wait_secs=lambda: self.config.merge_rejoin.max_wait_secs,
+                clock=lambda: datetime.now(UTC),
+            )
+        await self._rejoin_wait.run_pass()
 
     async def _run_stranded_reconcile_pass(self) -> None:
         """Async ``pass_fn`` wrapper folding the four-step stranded pass.
@@ -14087,7 +14116,10 @@ class Harness:
         files through
         ``orchestrator/src/orchestrator/recovered_merge_holds.py::RecoveredMergeHolds``
         (task 10093), before the first ``acquire_next``, which
-        ``Scheduler.finish_startup`` gates.
+        ``Scheduler.finish_startup`` gates. So does each pending or in-progress
+        task whose ``merge_rejoin`` stamp a recovered request's fixable failure
+        left (plans/one-merge-request-per-task-prd.md D19): the stamp, not a
+        request, owns that hold until the task is dispatched.
         """
         report = await recover_pending_merges(
             self._merge_store,
@@ -14106,6 +14138,7 @@ class Harness:
         holds = RecoveredMergeHolds(
             self.scheduler, lock_depth=self.config.lock_depth, event_store=self.event_store,
         )
+        self._recovered_merge_holds = holds
         RecoveredMergeOwner(
             tasks=self.scheduler,
             escalations=self._escalation_queue,
@@ -14115,8 +14148,17 @@ class Harness:
             event_store=self.event_store,
             holds=holds,
             stopping=lambda: self.draining,
+            branch_tip=lambda request: self.git_ops.resolve_branch_sha(
+                f'{self.config.git.branch_prefix}{request.task_id}',
+            ),
         ).adopt(requests, schedule=self._schedule_coro_threadsafe)
         await holds.restore(requests)
+        stamped, unread = await SchedulerChronicFlakeTaskClient(
+            self.scheduler, self.config.project_root,
+        ).find_tasks_by_metadata(
+            MERGE_REJOIN_METADATA_KEY, None, list(STAMP_HOLD_STATUSES), include_value=True,
+        )
+        await holds.restore_from_stamps(unread if unread is not None else pending_stamps(stamped))
         logger.info(
             '_recover_pending_merges: recovered=%d dropped=%d coalesced=%d '
             'journal_corrupt=%s',

@@ -3466,6 +3466,19 @@ class ChronicFlakeConfig(BaseModel):
     )
 
 
+class MergeRejoinConfig(BaseModel):
+    """How long a rejoin stamp's file hold waits for its task's dispatch before an L1 (plans/one-merge-request-per-task-prd.md D19)."""
+
+    max_wait_secs: float = Field(
+        default=21600,
+        gt=0,
+        description=(
+            'Seconds a stamp-owned file hold may wait for its task to be dispatched '
+            'before one merge_request_stuck L1 is filed; the hold is kept either way.'
+        ),
+    )
+
+
 class FlakeLedgerConfig(BaseModel):
     """Flake-ledger health sweep: kill switch, cadence and thresholds (task 3792).
 
@@ -6608,6 +6621,7 @@ class OrchestratorConfig(BaseSettings):
 
     # Flake-ledger health sweep (task 3792), plans/flake-ledger-prd.md §5.6.
     flake_ledger: FlakeLedgerConfig = Field(default_factory=FlakeLedgerConfig)
+    merge_rejoin: MergeRejoinConfig = Field(default_factory=MergeRejoinConfig)
 
     # Zero-progress requeue backstop (task 3068). An absent stanza in
     # orchestrator.yaml yields the ENABLED-by-default instance — this is the
@@ -7941,6 +7955,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     _submodel_leaf_paths('chronic_flake', ChronicFlakeConfig),
     # Flake-ledger health sweep (task 3792): every leaf is read per sweep tick.
     _submodel_leaf_paths('flake_ledger', FlakeLedgerConfig),
+    # Read at each rejoin-wait pass (rejoin_wait.py::RejoinWaitPass).
+    _submodel_leaf_paths('merge_rejoin', MergeRejoinConfig),
     # Zero-progress requeue backstop (task 3068) — same whole-submodel-group
     # idiom.  Green-tier deliberately: an operator must be able to retune the
     # threshold or silence a noisy detector WITHOUT a fleet restart, because a

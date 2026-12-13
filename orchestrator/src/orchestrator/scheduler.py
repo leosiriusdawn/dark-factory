@@ -52,6 +52,7 @@ from shared.mcp_envelope import (
     tool_error_text,
 )
 from shared.mcp_idempotency import maybe_inject_client_op_id
+from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, RejoinStamp
 from shared.project_layout import scheduler_state_json
 from shared.psi import PsiSample, read_psi_sample
 from shared.scheduler_state import (
@@ -140,6 +141,7 @@ from orchestrator.lock_table import (
 )
 from orchestrator.main_health_fix_owner import is_main_health_fix
 from orchestrator.mcp_lifecycle import ORCHESTRATOR_MCP_IDENTITY, mcp_call
+from orchestrator.merge_rejoin import RejoinStampUnwritten, RejoinWrite
 from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
 from orchestrator.overrides import OverrideRow, OverrideSource, OverrideStore
 from orchestrator.park_eviction_requests import ParkEvictionRequestStore
@@ -191,6 +193,7 @@ from orchestrator.reserve_dispatch_hold import (
     dispatch_work_class,
     reserve_hold,
 )
+from orchestrator.restored_hold import RestoredHold, RestoredHoldKind
 from orchestrator.run_slots import DispatchScope
 from orchestrator.scheduler_priority_lookup import LookupPins, last_written_tiers
 from orchestrator.scheduler_reads import (
@@ -1790,9 +1793,10 @@ class Scheduler:
         # Claims held by nothing before them whose row _confirm_claim is still
         # re-reading; held_task_ids withholds them from the claimant lease.
         self._unconfirmed_claims: set[str] = set()
-        # Tasks whose locks are a hold restore_hold took and no dispatch has
-        # superseded since; _claim and release end the mark, so it never returns.
-        self._restored_holds: set[str] = set()
+        # Tasks whose locks are a hold restore_hold took and no confirmed
+        # dispatch has superseded since; a confirmed claim and release end the
+        # record, and a claim undone before its dispatch leaves it as it was.
+        self._restored_holds: dict[str, RestoredHold] = {}
         # Task 2408 mechanism 2: attribute-injected by the Harness right
         # after it constructs its EscalationQueue (harness.py, mirroring the
         # review_checkpoint.escalation_queue injection one line above that
@@ -2880,6 +2884,31 @@ class Scheduler:
         await self.set_task_claimant(task_id, claimant_run_id=None, heartbeat_at=None)
         await self.set_task_status(task_id, status)
 
+    async def stamp_rejoin_then_pend(self, task_id: str, stamp: RejoinStamp) -> RejoinWrite:
+        """Write *stamp* into the task's ``merge_rejoin`` record, then clear its claim and pend it.
+
+        At the rejoin bound nothing is written. A stamp that does not reach the
+        store raises :class:`RejoinStampUnwritten` before any status write, so a
+        pended task always carries its stamp (plans/one-merge-request-per-task-prd.md D18).
+        Any other raise comes from the claim clear or the pend, after the stamp landed.
+        """
+        read = await self.read_task(task_id)
+        if not isinstance(read, TaskFound):
+            raise RejoinStampUnwritten(task_id, f'its row could not be read: {read!r:.300}')
+        record = MergeRejoinRecord.from_metadata(read.task.get('metadata') or {}).rejoined(stamp)
+        if record is None:
+            return RejoinWrite.BOUND_REACHED
+        try:
+            written = await self.update_task(
+                task_id, {MERGE_REJOIN_METADATA_KEY: record.to_metadata()}, metadata_mode='merge',
+            )
+        except Exception as exc:
+            raise RejoinStampUnwritten(task_id, f'update_task raised {exc!r:.300}') from exc
+        if not written:
+            raise RejoinStampUnwritten(task_id, 'update_task failed or was refused')
+        await self.clear_claim_then_set_status(task_id, TaskStatus.PENDING)
+        return RejoinWrite.PENDED
+
     async def mark_done(
         self,
         task_id: str,
@@ -2906,6 +2935,30 @@ class Scheduler:
         await self.set_task_status(
             task_id, TaskStatus.DONE, done_provenance=provenance,
         )
+        await self._clear_merge_rejoin(task_id)
+
+    async def _clear_merge_rejoin(self, task_id: str) -> None:
+        """Best-effort: a landing ends the rejoin bound's count, so reset the task's ``merge_rejoin`` record."""
+        cleared = MergeRejoinRecord().to_metadata()
+        try:
+            task = await self.get_task(task_id)
+            stored = ((task or {}).get('metadata') or {}).get(MERGE_REJOIN_METADATA_KEY, cleared)
+            if stored == cleared:
+                return
+            written = await self.update_task(
+                task_id, {MERGE_REJOIN_METADATA_KEY: cleared}, metadata_mode='merge',
+            )
+        except Exception:
+            logger.warning(
+                'Task %s is done, but clearing its %s record raised',
+                task_id, MERGE_REJOIN_METADATA_KEY, exc_info=True,
+            )
+            return
+        if not written:
+            logger.warning(
+                'Task %s is done, but clearing its %s record did not reach the store',
+                task_id, MERGE_REJOIN_METADATA_KEY,
+            )
 
     async def get_status(self, task_id: str) -> str | None:
         """Return the current status of ``task_id``, or ``None`` on failure.
@@ -8335,6 +8388,8 @@ class Scheduler:
             task_id, modules, built_on=plan.attempts, admitted_parks=admitted_parks,
         ):
             return _ClaimOutcome.LOCKS_REFUSED
+        restored_hold = self._restored_holds.get(task_id)
+        restored_keys = frozenset(self.lock_table.held_modules(task_id))
         held_before = self.is_actively_held(task_id)
         attempt = self._create_claim_attempt(task_id)
         try:
@@ -8351,7 +8406,8 @@ class Scheduler:
                 'which admits() reported admitted; the read and the acquire must agree'
             )
         self._dispatched.add(task_id)
-        self._restored_holds.discard(task_id)
+        if restored_hold is not None:
+            self._restored_holds[task_id] = restored_hold.claimed(restored_keys)
         if not held_before:
             self._unconfirmed_claims.add(task_id)
         return _ClaimOutcome.CLAIMED
@@ -8468,8 +8524,14 @@ class Scheduler:
         entry and leaves a successor relation in force, since
         ``lock_table.release`` is reserved to :meth:`release`
         (orchestrator/tests/test_lock_release_single_writer_guard.py).
+        A claim over a restored hold withdraws only what it added, and the hold
+        stays restored, waiting for a start if it was marked so meanwhile.
         """
-        self.lock_table.withdraw_acquire(task_id)
+        restored_hold = self._restored_holds.get(task_id)
+        under_claim = restored_hold.under_claim if restored_hold is not None else None
+        self.lock_table.withdraw_acquire(task_id, keep=under_claim or frozenset())
+        if restored_hold is not None:
+            self._restored_holds[task_id] = restored_hold.unclaimed()
         self._dispatched.discard(task_id)
         self._end_live_attempt(task_id)
 
@@ -8497,6 +8559,7 @@ class Scheduler:
         finally:
             self._unconfirmed_claims.discard(task_id)
         if isinstance(outcome, _ConfirmedClaim):
+            self._restored_holds.pop(task_id, None)
             return outcome
         self._unclaim(task_id)
         if outcome is _DispatchRefusal.NO_LONGER_DISPATCHABLE:
@@ -9177,20 +9240,22 @@ class Scheduler:
         return result
 
     def restore_hold(
-        self, task_id: str, modules: list[str], *, reason: str,
+        self, task_id: str, modules: list[str], *, reason: str, kind: RestoredHoldKind,
     ) -> UncontestedAcquisition:
         """Re-take, for a task no workflow runs, every free key of *modules*; name the rest.
 
         Unlike :meth:`acquire_uncontested` it writes no module cache (a partial
         set cached there would under-lock a later dispatch), status or park.
         Synchronous, so a caller's check and this acquire cannot interleave.
-        The hold stays restored until a release of the task or a dispatch of
-        it ends that for good (:meth:`holds_restored`). The caller is
+        The hold stays restored, owned as *kind* says, until a release of the
+        task or a confirmed dispatch of it ends that for good
+        (:meth:`restored_hold`); the dispatch's acquire is a union with it, and
+        a claim refused before its dispatch leaves it as it was. The caller is
         ``orchestrator/src/orchestrator/recovered_merge_holds.py::RecoveredMergeHolds``.
         """
         result = self.lock_table.acquire_uncontested(task_id, modules)
         if result.acquired:
-            self._restored_holds.add(task_id)
+            self._restored_holds[task_id] = RestoredHold(kind)
             self._emit_lock_event(
                 EventType.lock_acquired,
                 task_id=task_id,
@@ -9199,16 +9264,33 @@ class Scheduler:
             )
         return result
 
-    def holds_restored(self, tid: str) -> bool:
-        """True while *tid*'s locks are the hold :meth:`restore_hold` took; a dispatch ends it for good."""
-        return tid in self._restored_holds
+    def restored_hold(self, tid: str) -> RestoredHold | None:
+        """*tid*'s hold :meth:`restore_hold` took, while no release or confirmed dispatch has ended it."""
+        return self._restored_holds.get(tid)
+
+    def mark_restored_hold_waiting(self, task_id: str) -> bool:
+        """Make *task_id*'s restored hold one that waits for a start; False, changing nothing, with none.
+
+        A confirmed claim has ended the record, so the mark is never set while
+        a workflow runs the task.
+        """
+        restored_hold = self._restored_holds.get(task_id)
+        if restored_hold is None:
+            return False
+        self._restored_holds[task_id] = restored_hold.waiting()
+        return True
 
     def release_restored_hold(self, task_id: str) -> bool:
-        """End *task_id*'s restored hold through :meth:`release`; False, releasing nothing, once superseded."""
-        if task_id not in self._restored_holds:
+        """End *task_id*'s restored hold through :meth:`release`; False, releasing nothing, once superseded or under a claim."""
+        restored_hold = self._restored_holds.get(task_id)
+        if restored_hold is None or restored_hold.under_claim is not None:
             return False
         self.release(task_id)
         return True
+
+    def _waits_for_start(self, tid: str) -> bool:
+        restored_hold = self._restored_holds.get(tid)
+        return restored_hold is not None and restored_hold.kind is RestoredHoldKind.WAITING_FOR_START
 
     async def handle_blast_radius_expansion(
         self,
@@ -9519,7 +9601,7 @@ class Scheduler:
         """
         self._dispatched.discard(task_id)
         self._dispatched_priority.pop(task_id, None)
-        self._restored_holds.discard(task_id)
+        self._restored_holds.pop(task_id, None)
         # Consume this task's pending transient-cooldown stamp (task 3317 /
         # PRD contract C3).  UNCONDITIONAL and ahead of the `requeued` branch:
         # the cap-exhaust path records a transient requeue and then releases
@@ -9637,6 +9719,8 @@ class Scheduler:
     def held_task_ids(self) -> frozenset[str]:
         """The tasks :meth:`is_actively_held` counts, less a claim still being confirmed (see :meth:`_confirm_claim`).
 
+        A restored hold waiting for a start keeps its locks, but no one holds
+        its task (OPERATIONS.md §"Restart rejoin").
         The input of ``orchestrator/src/orchestrator/claimant_lease.py::ClaimantLease``.
         A lock holder is enumerated from ``LockTable.snapshot_held_by_task``,
         which omits a keyless holder; every keyless hold a dispatch takes is
@@ -9649,19 +9733,22 @@ class Scheduler:
             | frozenset(self.lock_table.snapshot_held_by_task())
             | cancelled
         )
-        return held - self._unconfirmed_claims
+        waiting = {tid for tid in self._restored_holds if self._waits_for_start(tid)}
+        return held - self._unconfirmed_claims - waiting
 
     def is_actively_held(self, tid: str) -> bool:
         """True if *tid* is dispatched (a claim still being confirmed included),
         holds a module lock, or was recently cancelled (still inside the
         reconcile grace window).
 
-        The single public liveness check a reconcile sweep should use before
-        acting on a task.
+        A restored hold waiting for a start keeps its locks, but no one holds
+        its task (OPERATIONS.md §"Restart rejoin"); a dispatched claim over it
+        still counts. The single public liveness check a reconcile sweep
+        should use before acting on a task.
         """
         return (
             tid in self._dispatched
-            or self.lock_table.is_held(tid)
+            or (self.lock_table.is_held(tid) and not self._waits_for_start(tid))
             or self.workflow_cancel_recent(tid)
         )
 
