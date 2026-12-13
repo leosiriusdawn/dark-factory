@@ -35,6 +35,7 @@ from fused_memory.backends.relates_to_schema import CROSS_GRAPH_REASSERTED_PROPE
 from fused_memory.embedder.width import ContainerFamily, EmbedderWidthMismatch
 from fused_memory.maintenance import cross_graph_move
 from fused_memory.maintenance.cross_graph_move import (
+    UUIDLESS_RELATIONSHIP,
     CreateResult,
     EpisodeCreateResult,
     ForeignDuplicateSuspectedError,
@@ -1743,19 +1744,29 @@ class _OneNodeSourceGraph:
     It answers Phase B's incident RELATES_TO and MENTIONS reads, and the
     incident-relationship count, page and ``$seen`` difference reads, from
     that state. A DETACH DELETE removes the node with every relationship.
+    The key None stands for a relationship with no uuid property; as in
+    Cypher, ``NOT r.uuid IN $seen`` is null for it, so only an explicit
+    ``r.uuid IS NULL`` lets it through.
     """
 
-    def __init__(self, node_uuid: str, relationships: dict[str, str]) -> None:
+    def __init__(self, node_uuid: str, relationships: dict[str | None, str]) -> None:
         self.node_uuid = node_uuid
         self.node_present = True
         self.relationships = dict(relationships)
         self.query = AsyncMock(side_effect=self._query)
         self.ro_query = AsyncMock(side_effect=self._ro_query)
 
-    def _incident(self, kind: str | None = None) -> list[str]:
+    def _incident(self, kind: str | None = None) -> list[str | None]:
         if not self.node_present:
             return []
-        return sorted(u for u, t in self.relationships.items() if kind in (None, t))
+        found = [u for u, t in self.relationships.items() if kind in (None, t)]
+        return sorted(found, key=lambda u: (u is None, u or ''))
+
+    @staticmethod
+    def _outside_seen(cypher: str, uuid: str | None, seen: list[str]) -> bool:
+        if uuid is None:
+            return 'r.uuid IS NULL' in cypher
+        return uuid not in seen
 
     async def _query(self, cypher: str, params: dict | None = None) -> MagicMock:
         if 'DETACH DELETE' in cypher:
@@ -1766,7 +1777,7 @@ class _OneNodeSourceGraph:
     async def _ro_query(self, cypher: str, params: dict | None = None) -> MagicMock:
         params = params or {}
         if 'seen' in params:
-            rows = [[u] for u in self._incident() if u not in params['seen']]
+            rows = [[u] for u in self._incident() if self._outside_seen(cypher, u, params['seen'])]
         elif '-[r]-' in cypher and 'count(' in cypher:
             rows = [[len(self._incident())]]
         elif '-[r]-' in cypher:
@@ -1878,6 +1889,36 @@ class TestPhaseCRefusesARelationshipThatAppearedAfterPhaseB:
         assert raised.value.appeared == ('e1',)
         assert _detach_deletes(source) == []
         assert source.node_present
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('arrives', ['before_phase_b', 'after_phase_b'])
+    async def test_a_relationship_with_no_uuid_refuses_and_survives(
+        self, arrives, mock_config, make_backend, make_graph_mock,
+    ):
+        """A uuid-less relationship cannot be shown to be one Phase B recorded,
+        so it refuses wherever it came from: a damaged graph these scripts repair."""
+        source = _OneNodeSourceGraph(NODE_UUID_FIXTURE, {'e1': 'RELATES_TO'})
+        backend = _backend_over(make_backend, mock_config, {
+            SOURCE_GRAPH_FIXTURE: source, TARGET_GRAPH_FIXTURE: make_graph_mock(),
+        })
+        if arrives == 'before_phase_b':
+            source.relationships[None] = 'HAS_MEMBER'
+        result = await self._phase_b(
+            backend, _move_spec(NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, TARGET_GRAPH_FIXTURE),
+        )
+        assert result.seen_relationships(NODE_UUID_FIXTURE) == frozenset({'e1'})
+        source.relationships[None] = 'HAS_MEMBER'
+
+        with pytest.raises(SourceRelationshipsAppeared) as raised:
+            await delete_source_node(
+                backend, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE,
+                relationships_seen=result.seen_relationships(NODE_UUID_FIXTURE),
+            )
+
+        assert raised.value.appeared == (UUIDLESS_RELATIONSHIP,)
+        assert UUIDLESS_RELATIONSHIP in str(raised.value)
+        assert _detach_deletes(source) == []
+        assert source.node_present and None in source.relationships
 
 
 # ---------------------------------------------------------------------------

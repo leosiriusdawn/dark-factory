@@ -1134,6 +1134,8 @@ class SubgraphEdgeResult:
 # definition both the Phase B snapshot and the Phase C re-check read.
 _INCIDENT_RELATIONSHIPS = 'MATCH (n:Entity {uuid: $uuid})-[r]-()'
 _APPEARED_REPORT_LIMIT = 100
+#: How SourceRelationshipsAppeared names a relationship that has no uuid property.
+UUIDLESS_RELATIONSHIP = '<no uuid>'
 
 
 async def _read_incident_relationship_uuids(
@@ -1142,6 +1144,7 @@ async def _read_incident_relationship_uuids(
     """Every relationship uuid incident to Entity *uuid*, paged past the server's row cap.
 
     A short read only shrinks the snapshot, which makes Phase C refuse: it fails safe.
+    A relationship with no uuid is left out; the re-check refuses on it whatever the snapshot holds.
     """
     read = await paged_ro_query(
         graph,
@@ -1151,7 +1154,7 @@ async def _read_incident_relationship_uuids(
         op=op,
         params={'uuid': uuid},
     )
-    return frozenset(row[0] for row in read.rows)
+    return frozenset(row[0] for row in read.rows if row[0] is not None)
 
 
 async def _relationships_appeared_since(
@@ -1159,16 +1162,22 @@ async def _relationships_appeared_since(
 ) -> tuple[str, ...]:
     """Relationship uuids incident to Entity *uuid* that are not in *seen*, sorted.
 
-    The difference is taken on the server, so the reply is bounded by what
-    appeared rather than by the node's degree.
+    A relationship with no uuid cannot be shown to be in *seen*, so it counts
+    as appeared, reported as UUIDLESS_RELATIONSHIP; ``IS NULL`` is spelled out
+    because ``NOT null IN $seen`` is null, which WHERE drops. The difference is
+    taken on the server, so the reply is bounded by what appeared rather than
+    by the node's degree.
     """
     result = await graph.ro_query(
-        f'{_INCIDENT_RELATIONSHIPS} WHERE NOT r.uuid IN $seen '
+        f'{_INCIDENT_RELATIONSHIPS} WHERE r.uuid IS NULL OR NOT r.uuid IN $seen '
         f'RETURN DISTINCT r.uuid LIMIT {_APPEARED_REPORT_LIMIT}',
         {'uuid': uuid, 'seen': sorted(seen)},
         op=op,
     )
-    return tuple(sorted(row[0] for row in result.result_set or []))
+    return tuple(sorted(
+        UUIDLESS_RELATIONSHIP if row[0] is None else row[0]
+        for row in result.result_set or []
+    ))
 
 
 async def _entity_present_in_graph(graph: GraphHandle, uuid: str, *, op: str) -> bool:
@@ -1651,10 +1660,10 @@ async def delete_source_node(
 
     Under the source graph's MAINTENANCE hold, the node's incident
     relationships (any type, either direction) are compared with
-    *relationships_seen*. One outside it raises SourceRelationshipsAppeared and
-    nothing is deleted, so a relationship written between the phases is never
-    destroyed with the source copy. A recorded relationship removed since does
-    not refuse.
+    *relationships_seen*. One outside it, or one with no uuid, raises
+    SourceRelationshipsAppeared and nothing is deleted, so a relationship
+    written between the phases is never destroyed with the source copy. A
+    recorded relationship removed since does not refuse.
 
     Call it after Phase B has run for the whole batch, with
     ``SubgraphEdgeResult.seen_relationships(uuid)``. Idempotent: an absent node
