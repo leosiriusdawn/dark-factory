@@ -639,7 +639,7 @@ def verify_cache_report_cmd(config: OrchestratorConfig, file_every_hours: float)
     """
     from datetime import UTC, datetime
 
-    from shared.project_layout import CheckoutRootError, main_checkout_of
+    from shared.project_layout import CheckoutRootError, main_checkout_of, runs_db
 
     from orchestrator.verify_cache.defect_filing import file_rows
     from orchestrator.verify_cache.observation_store import store_of
@@ -665,6 +665,8 @@ def verify_cache_report_cmd(config: OrchestratorConfig, file_every_hours: float)
         file_every_hours=file_every_hours,
         now=datetime.now(UTC),
         home=Path.home(),
+        runs_db=runs_db(main_checkout),
+        main_ref=config.git.main_branch,
     )
     sys.exit(asyncio.run(run_report(inputs)))
 

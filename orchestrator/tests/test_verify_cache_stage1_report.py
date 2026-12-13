@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import fcntl
 import functools
@@ -81,7 +82,7 @@ from orchestrator.verify_cache.observed_pass import NO_LONGER_OBSERVED_AFTER
 from orchestrator.verify_cache.registry import Registry, registry_db_path
 from orchestrator.verify_cache.source_model import RULE_VERSION
 from orchestrator.verify_cache.stage1.home_switch import HOME_SWITCH_GUARD
-from orchestrator.verify_cache.stage1.keying_run import KeyingLimits, KeyingProgress
+from orchestrator.verify_cache.stage1.keying_run import KeyingProgress
 from orchestrator.verify_cache.stage1.passes import (
     ModuleObservations,
     NoProducer,
@@ -906,8 +907,10 @@ class TestRunRecord:
         inputs = _inputs(layout, 'http://127.0.0.1:1')
         read = read_store(layout.store, lambda module: None)
         assert isinstance(read, ReadPasses)
-        figures = measure_figures(
-            FigureInputs(layout.lane, layout.checkout, inputs.runs_db, inputs.keying, NOW, inputs.main_ref), read,
+        figures = await asyncio.to_thread(
+            measure_figures,
+            FigureInputs(layout.lane, layout.checkout, inputs.runs_db, inputs.keying, NOW, inputs.main_ref),
+            read,
         )
         report = Report(read, Tables(), FilingNotAttempted('why'), figures)
         record = ReportRunRecord.of(report, inputs)
@@ -922,8 +925,9 @@ class TestRunRecord:
             landings_remaining=progress.landings_remaining,
             events=SectionState.NO_PRODUCER,
         )
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            record.keying.pairs_keyed = 0  # type: ignore[misc]
+        for field in dataclasses.fields(KeyingRecord):
+            with pytest.raises(dataclasses.FrozenInstanceError):
+                setattr(record.keying, field.name, None)
         assert record.to_json()['keying'] == {
             'state': 'measured',
             'rule_version': RULE_VERSION,
