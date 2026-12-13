@@ -128,7 +128,7 @@
     "orchestrator/src/orchestrator/merge_lane/dispatch_ports.py": {"cognitive": 0, "function_local_imports": 0, "lines": 239, "prose_lines": 35, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/disposition.py": {"cognitive": 56, "function_local_imports": 0, "lines": 726, "prose_lines": 442, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/docs_landing.py": {"cognitive": 27, "function_local_imports": 0, "lines": 227, "prose_lines": 36, "reexport_names": 0},
-    "orchestrator/src/orchestrator/merge_lane/drift.py": {"cognitive": 71, "function_local_imports": 0, "lines": 589, "prose_lines": 87, "reexport_names": 0},
+    "orchestrator/src/orchestrator/merge_lane/drift.py": {"cognitive": 71, "function_local_imports": 0, "lines": 591, "prose_lines": 89, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/drift_state.py": {"cognitive": 29, "function_local_imports": 0, "lines": 266, "prose_lines": 28, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/gate_reaper_watch.py": {"cognitive": 12, "function_local_imports": 0, "lines": 179, "prose_lines": 28, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/gates.py": {"cognitive": 426, "function_local_imports": 0, "lines": 4305, "prose_lines": 1712, "reexport_names": 0},
