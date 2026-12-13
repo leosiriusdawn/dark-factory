@@ -642,3 +642,115 @@ def test_the_map_is_the_assignments_with_the_later_one_winning():
 
     assert env == dict(parity.environment_assignments(directives, "Service"))
     assert env == {"A": "3", "B": "2"}
+
+
+# ---------------------------------------------------------------------------
+# How two unit texts' directives differ
+# ---------------------------------------------------------------------------
+
+
+def _directive(section: str, key: str, value: str) -> "parity.UnitDirective":
+    return parity.UnitDirective(section=section, key=key, value=value)
+
+
+_BASE_UNIT = (
+    "[Unit]\n"
+    "Description=x\n"
+    "\n"
+    "[Service]\n"
+    "Type=simple\n"
+    "ExecStartPre=/a\n"
+    "ExecStart=/bin/run --one --two\n"
+    "Environment=A=1\n"
+)
+
+
+def test_identical_texts_differ_in_nothing():
+    difference = parity.directive_difference(_BASE_UNIT, _BASE_UNIT)
+
+    assert difference.missing == ()
+    assert difference.extra == ()
+
+
+def test_order_comments_blank_lines_and_continuations_make_no_difference():
+    rewritten = (
+        "# a leading comment\n"
+        "[Unit]\n"
+        "; another comment\n"
+        "Description=x\n"
+        "[Service]\n"
+        "\n"
+        "Environment=A=1\n"
+        "ExecStart=/bin/run \\\n"
+        "    --one \\\n"
+        "    --two\n"
+        "# between directives\n"
+        "ExecStartPre=/a\n"
+        "Type=simple\n"
+    )
+
+    difference = parity.directive_difference(_BASE_UNIT, rewritten)
+
+    assert difference == parity.DirectiveDifference(missing=(), extra=())
+
+
+def test_a_directive_on_one_side_only_is_missing_or_extra_by_side():
+    expected = _BASE_UNIT + "Restart=always\n"
+    actual = _BASE_UNIT + "WatchdogSec=120\n"
+
+    difference = parity.directive_difference(expected, actual)
+
+    assert difference.missing == (_directive("Service", "Restart", "always"),)
+    assert difference.extra == (_directive("Service", "WatchdogSec", "120"),)
+
+
+def test_a_directive_declared_more_often_on_one_side_is_counted_per_occurrence():
+    expected = _BASE_UNIT + "ExecStartPre=/a\n"
+
+    difference = parity.directive_difference(expected, _BASE_UNIT)
+
+    assert difference.missing == (_directive("Service", "ExecStartPre", "/a"),)
+    assert difference.extra == ()
+
+
+def test_a_changed_value_is_one_missing_and_one_extra_entry():
+    actual = _BASE_UNIT.replace("Type=simple", "Type=notify")
+
+    difference = parity.directive_difference(_BASE_UNIT, actual)
+
+    assert difference.missing == (_directive("Service", "Type", "simple"),)
+    assert difference.extra == (_directive("Service", "Type", "notify"),)
+
+
+def test_a_directive_moved_to_another_section_carries_both_sections():
+    expected = "[Unit]\nAfter=x.service\n[Service]\nType=simple\n"
+    actual = "[Unit]\n[Service]\nType=simple\nAfter=x.service\n"
+
+    difference = parity.directive_difference(expected, actual)
+
+    assert difference.missing == (_directive("Unit", "After", "x.service"),)
+    assert difference.extra == (_directive("Service", "After", "x.service"),)
+
+
+def test_entries_come_in_the_file_order_of_their_own_side():
+    expected = (
+        "[Unit]\nDescription=x\nAfter=b\n"
+        "[Service]\nEnvironment=Z=1\nType=simple\nEnvironment=A=1\n"
+        "[Install]\nWantedBy=default.target\n"
+    )
+    actual = "[Install]\nAlias=y\n[Service]\nRestart=always\nType=simple\n[Unit]\nBefore=c\n"
+
+    difference = parity.directive_difference(expected, actual)
+
+    assert difference.missing == (
+        _directive("Unit", "Description", "x"),
+        _directive("Unit", "After", "b"),
+        _directive("Service", "Environment", "Z=1"),
+        _directive("Service", "Environment", "A=1"),
+        _directive("Install", "WantedBy", "default.target"),
+    )
+    assert difference.extra == (
+        _directive("Install", "Alias", "y"),
+        _directive("Service", "Restart", "always"),
+        _directive("Unit", "Before", "c"),
+    )
