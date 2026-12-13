@@ -1,8 +1,8 @@
 """The /api/v2/dashboard/scheduler wire codec: dashboard.data.scheduler_wire::compact_scheduler.
 
-The fixtures are legacy rows, modules and pins in the shapes the collector in
-dashboard/src/dashboard/data/scheduler.py emits: _compose_rows and
-_stranded_park_rows for rows, _module_contention_counts for modules.
+The fixtures are legacy rows, modules and pins in the collector's shapes, built
+by dashboard/tests/_scheduler_shapes.py; a stranded row adds the markers
+scheduler.py::_stranded_park_rows gives one.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ import copy
 from typing import Any
 
 import pytest
+from _scheduler_shapes import scheduler_module, scheduler_pin, scheduler_row
 from _scheduler_wire_node import expand_scheduler_wire
 
 from dashboard.data.scheduler_wire import (
@@ -27,52 +28,10 @@ ALPHA_PATH = 'src/alpha/core'
 GHOST_PATH = 'src/ghost/gone'
 
 
-def _row(task_id: str, project: str, root: str, **fields: Any) -> dict[str, Any]:
-    """A _compose_rows row: every field at the value a task with no scheduler state gets."""
-    return {
-        'task_id': task_id,
-        'title': f'Task {task_id} of {project}',
-        'declared_priority': None,
-        'effective_priority': None,
-        'priority_differs': False,
-        'skip_count': 0,
-        'park_state': None,
-        'age_seconds': 0,
-        'lock_set': [],
-        'pinned': False,
-        'reserve_now': False,
-        'boost_tier': None,
-        'ttl_until': None,
-        'project': project,
-        'project_root': root,
-        **fields,
-    }
-
-
-def _module(path: str, project: str, **fields: Any) -> dict[str, Any]:
-    """A _module_contention_counts entry for a free, unparked module."""
-    return {
-        'path': path,
-        'holders': [],
-        'holder': None,
-        'at_holder_limit': False,
-        'contention': 0,
-        'project': project,
-        'holder_project': None,
-        'holder_live': None,
-        'parked_by': None,
-        'parked_by_project': None,
-        'parked_owner_live': False,
-        'park_stack': [],
-        'has_dead_park': False,
-        **fields,
-    }
-
-
 def _plain_row() -> dict[str, Any]:
     """(a) Every override field at its default, a non-empty lock set, an effective priority."""
-    return _row(
-        '101', 'alpha', ALPHA_ROOT,
+    return scheduler_row(
+        '101', project='alpha', project_root=ALPHA_ROOT,
         effective_priority='high', priority_differs=True,
         lock_set=[SHARED_PATH, ALPHA_PATH],
     )
@@ -80,8 +39,8 @@ def _plain_row() -> dict[str, Any]:
 
 def _pinned_row() -> dict[str, Any]:
     """(b) Pinned, boosted, skipped and parked, with an empty lock set."""
-    return _row(
-        '102', 'alpha', ALPHA_ROOT,
+    return scheduler_row(
+        '102', project='alpha', project_root=ALPHA_ROOT,
         pinned=True, boost_tier='urgent', ttl_until='2026-12-14T00:00:00+00:00',
         skip_count=3, age_seconds=420,
         park_state={'modules': [ALPHA_PATH], 'installed_at': '2026-12-13T20:00:00+00:00'},
@@ -90,8 +49,8 @@ def _pinned_row() -> dict[str, Any]:
 
 def _stranded_row() -> dict[str, Any]:
     """(c) A dead park owner's synthetic row, parked on a path no module entry names."""
-    return _row(
-        '909', 'beta', BETA_ROOT,
+    return scheduler_row(
+        '909', project='beta', project_root=BETA_ROOT,
         title='(stranded park)',
         park_state={'modules': [GHOST_PATH], 'installed_at': '2026-12-13T19:00:00+00:00'},
         age_seconds=3600,
@@ -103,13 +62,13 @@ def _stranded_row() -> dict[str, Any]:
 
 def _beta_row() -> dict[str, Any]:
     """(d) A beta task wanting the path an alpha module also carries."""
-    return _row('201', 'beta', BETA_ROOT, lock_set=[SHARED_PATH])
+    return scheduler_row('201', project='beta', project_root=BETA_ROOT, lock_set=[SHARED_PATH])
 
 
 def _held_module() -> dict[str, Any]:
     """(e) A module two alpha tasks want, held to its limit by one of them."""
-    return _module(
-        SHARED_PATH, 'alpha',
+    return scheduler_module(
+        SHARED_PATH, project='alpha',
         holders=['101'], holder='101', at_holder_limit=True, contention=2,
         holder_project='alpha', holder_live=True,
     )
@@ -117,8 +76,8 @@ def _held_module() -> dict[str, Any]:
 
 def _parked_module() -> dict[str, Any]:
     """(e) A module parked by a live owner over a dead shadowed one."""
-    return _module(
-        ALPHA_PATH, 'alpha',
+    return scheduler_module(
+        ALPHA_PATH, project='alpha',
         contention=1,
         parked_by='150', parked_by_project='alpha', parked_owner_live=True,
         park_stack=[
@@ -131,14 +90,14 @@ def _parked_module() -> dict[str, Any]:
 
 def _beta_shared_module() -> dict[str, Any]:
     """(d) Beta's own entry for the path alpha's held module also names."""
-    return _module(SHARED_PATH, 'beta', contention=1)
+    return scheduler_module(SHARED_PATH, project='beta', contention=1)
 
 
 def _pins() -> list[dict[str, Any]]:
     """(f) One pin per project."""
     return [
-        {'task_id': '102', 'order': 0, 'project': 'alpha', 'project_root': ALPHA_ROOT},
-        {'task_id': '201', 'order': 1, 'project': 'beta', 'project_root': BETA_ROOT},
+        scheduler_pin('102', 0, project='alpha', project_root=ALPHA_ROOT),
+        scheduler_pin('201', 1, project='beta', project_root=BETA_ROOT),
     ]
 
 
@@ -364,7 +323,7 @@ def test_the_memo_hands_each_call_its_own_top_level_containers():
 
 
 def test_one_label_with_two_roots_is_refused_naming_the_label_and_both_roots():
-    rows = [_plain_row(), _row('103', 'alpha', '/elsewhere/alpha')]
+    rows = [_plain_row(), scheduler_row('103', project='alpha', project_root='/elsewhere/alpha')]
 
     with pytest.raises(ValueError, match='alpha') as excinfo:
         _compact(rows=rows)
@@ -374,7 +333,7 @@ def test_one_label_with_two_roots_is_refused_naming_the_label_and_both_roots():
 
 
 def test_a_pin_whose_root_disagrees_with_its_projects_rows_is_refused():
-    pins = [{'task_id': '102', 'order': 0, 'project': 'alpha', 'project_root': '/elsewhere/alpha'}]
+    pins = [scheduler_pin('102', 0, project='alpha', project_root='/elsewhere/alpha')]
 
     with pytest.raises(ValueError, match='/elsewhere/alpha'):
         _compact(pin_queue=pins)
@@ -423,7 +382,7 @@ def test_a_row_whose_project_is_not_a_str_is_refused_naming_it(project):
 
 @pytest.mark.parametrize('project', [None, 7])
 def test_a_pin_whose_project_is_not_a_str_is_refused_naming_it(project):
-    pins = [{'task_id': '102', 'order': 0, 'project': project, 'project_root': ALPHA_ROOT}]
+    pins = [scheduler_pin('102', 0, project=project, project_root=ALPHA_ROOT)]
 
     with pytest.raises(ValueError, match=repr(project)):
         _compact(pin_queue=pins)

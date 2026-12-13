@@ -21,6 +21,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from _scheduler_shapes import scheduler_module, scheduler_pin, scheduler_row
 from _task_units import measured_unit, units_by_label
 from shared.scheduler_state import SchedulerStateSnapshot
 
@@ -749,31 +750,17 @@ async def test_collect_scheduler_state_all_urls_fail_marks_project_offline(
 # ---------------------------------------------------------------------------
 
 
-def _full_row(task_id, *, project='proj-a', root='/srv/proj-a', lock_set=('src/a.py',)):
-    """A row with every key scheduler.py::_compose_rows gives one."""
-    return {
-        'task_id': task_id, 'title': f'T{task_id}', 'declared_priority': None,
-        'effective_priority': None, 'priority_differs': False, 'skip_count': 0,
-        'park_state': None, 'age_seconds': 0, 'lock_set': list(lock_set), 'pinned': False,
-        'reserve_now': False, 'boost_tier': None, 'ttl_until': None,
-        'project': project, 'project_root': root,
-    }
+def _locking_row(task_id, path='src/a.py'):
+    """proj-a's task *task_id*, wanting *path*."""
+    return scheduler_row(task_id, lock_set=[path])
 
 
-def _full_module(path, *, project='proj-a', holder=None, contention=0):
-    """A module entry with every key scheduler.py::_module_contention_counts gives one."""
-    return {
-        'path': path, 'holders': [holder] if holder else [], 'holder': holder,
-        'at_holder_limit': bool(holder), 'contention': contention, 'project': project,
-        'holder_project': project if holder else None, 'holder_live': True if holder else None,
-        'parked_by': None, 'parked_by_project': None, 'parked_owner_live': False,
-        'park_stack': [], 'has_dead_park': False,
-    }
-
-
-def _full_pin(task_id, order, *, project='proj-a', root='/srv/proj-a'):
-    """A pin entry as collect_scheduler_state tags it."""
-    return {'task_id': task_id, 'order': order, 'project': project, 'project_root': root}
+def _held_module(path, *, holder, contention):
+    """proj-a's *path*, held to its limit by a live *holder*."""
+    return scheduler_module(
+        path, holders=[holder], holder=holder, at_holder_limit=True, contention=contention,
+        holder_project='proj-a', holder_live=True,
+    )
 
 
 def test_shape_scheduler_envelope():
@@ -781,9 +768,9 @@ def test_shape_scheduler_envelope():
     from dashboard.data.redux_api import shape_scheduler
     from dashboard.data.scheduler_wire import compact_scheduler
 
-    rows = [_full_row('1')]
-    modules = [_full_module('src/a.py', holder='1', contention=1)]
-    pin_queue = [_full_pin('1', 0)]
+    rows = [_locking_row('1')]
+    modules = [_held_module('src/a.py', holder='1', contention=1)]
+    pin_queue = [scheduler_pin('1', 0)]
     events_by_task = {'1': {'labels': [], 'values': []}}
     snapshot_at = '2026-01-01T00:00:00+00:00'
     paused_entry = {'project': 'proj-a', 'reason': 'park-stop: 3 tasks'}
@@ -890,9 +877,9 @@ def test_shape_scheduler_top_level_lists_are_shallow_copies():
     """
     from dashboard.data.redux_api import shape_scheduler
 
-    rows = [_full_row('1')]
-    modules = [_full_module('src/a.py')]
-    pin_queue = [_full_pin('1', 0)]
+    rows = [_locking_row('1')]
+    modules = [scheduler_module('src/a.py')]
+    pin_queue = [scheduler_pin('1', 0)]
     events_by_task = {'1': {'labels': [], 'values': []}}
 
     paused_projects = [{'project': 'p1', 'reason': 'park-stop: x'}]
@@ -918,9 +905,9 @@ def test_shape_scheduler_top_level_lists_are_shallow_copies():
     inner['offline_projects'].append('sentinel')
     inner['paused_projects'].append({'project': 'sentinel', 'reason': None})
 
-    assert rows == [_full_row('1')], 'rows must not be mutated by caller'
-    assert modules == [_full_module('src/a.py')], 'modules must not be mutated'
-    assert pin_queue == [_full_pin('1', 0)], 'pin_queue must not be mutated'
+    assert rows == [_locking_row('1')], 'rows must not be mutated by caller'
+    assert modules == [scheduler_module('src/a.py')], 'modules must not be mutated'
+    assert pin_queue == [scheduler_pin('1', 0)], 'pin_queue must not be mutated'
     assert 'sentinel' not in events_by_task, 'events_by_task must be a copy'
     assert len(paused_projects) == 1, 'paused_projects must not be mutated by caller'
 
@@ -929,9 +916,9 @@ def test_shape_scheduler_compacts_one_snapshots_lists_once():
     """Every poll inside one snapshot-cache fill gets the same lists, and is served one compaction."""
     from dashboard.data.redux_api import shape_scheduler
 
-    rows = [_full_row('1'), _full_row('2', lock_set=('src/b.py',))]
-    modules = [_full_module('src/a.py')]
-    pin_queue = [_full_pin('1', 0)]
+    rows = [_locking_row('1'), _locking_row('2', 'src/b.py')]
+    modules = [scheduler_module('src/a.py')]
+    pin_queue = [scheduler_pin('1', 0)]
 
     def served():
         return shape_scheduler(
@@ -1015,9 +1002,9 @@ def test_scheduler_endpoint_serves_each_path_and_root_once(client):
     """The route serves the compact wire: a shared lock path and a project root cross once."""
     from unittest.mock import AsyncMock, patch
 
-    rows = [_full_row('1', lock_set=('src/a.py',)), _full_row('2', lock_set=('src/a.py',))]
+    rows = [_locking_row('1'), _locking_row('2')]
     state = (
-        rows, [_full_module('src/a.py', holder='1', contention=2)], [_full_pin('2', 0)],
+        rows, [_held_module('src/a.py', holder='1', contention=2)], [scheduler_pin('2', 0)],
         {}, [], [], {}, [],
     )
     with patch(
