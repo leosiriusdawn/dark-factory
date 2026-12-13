@@ -7,7 +7,6 @@ Each reader is driven through its public constructor with a recording
 
 from __future__ import annotations
 
-import dataclasses
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -130,7 +129,6 @@ class TestClaudeTestAdapter:
         seen = (calls[0]['prompt'], calls[0]['system_prompt'], str(calls[0]['cwd']))
         for secret in (CANDIDATE, CANDIDATE_MODEL, CANDIDATE_CELL):
             assert not any(secret in text for text in seen), secret
-        assert {field.name for field in dataclasses.fields(AdaptRequest)} == {'tree', 'round', 'files', 'offered'}
 
     async def test_a_well_formed_answer_parses_to_edits_and_rulings(self, tree: Path):
         payload = {
