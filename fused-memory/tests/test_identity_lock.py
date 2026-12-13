@@ -27,7 +27,11 @@ from fused_memory.backends.identity_holds import (
     scoped_namespace,
     try_hold,
 )
-from fused_memory.backends.identity_lock import IdentityLockBusy, IdentityLockReentry
+from fused_memory.backends.identity_lock import (
+    IdentityLockBusy,
+    IdentityLockOrder,
+    IdentityLockReentry,
+)
 
 _HANG_GUARD_S = 5
 
@@ -308,6 +312,133 @@ class TestHostWideHold:
         async with asyncio.timeout(_HANG_GUARD_S):
             async with backend_a.identity_lock('g1', timeout=None):
                 assert backend_b.identity_lock_held('g1') is True
+
+
+
+def _assert_free_host_wide(*groups: str) -> None:
+    for group in groups:
+        probe = try_hold(hold_name(default_namespace(), group))
+        assert probe is not None, group
+        probe.release()
+
+
+class TestOrderCheck:
+    """A task holding groups may only take groups that sort above every one it holds."""
+
+    @virtual_clock_test
+    async def test_a_lower_group_under_a_hold_raises_and_acquires_nothing(
+        self, mock_config, make_backend,
+    ):
+        backend = make_backend(mock_config)
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with backend.identity_lock('b', timeout=None):
+                with pytest.raises(IdentityLockOrder) as exc_info:
+                    async with backend.identity_lock('a', timeout=1.0):
+                        pass
+                _assert_free_host_wide('a')
+            async with backend.identity_lock('a', timeout=0.01):
+                pass
+
+        assert exc_info.value.group_id == 'a'
+        assert exc_info.value.held == ('b',)
+
+    @virtual_clock_test
+    async def test_ascending_nesting_is_allowed(self, mock_config, make_backend):
+        backend = make_backend(mock_config)
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with backend.identity_lock('a', timeout=None):
+                async with backend.identity_lock('b', timeout=1.0):
+                    assert backend.identity_lock_held('a') is True
+                    assert backend.identity_lock_held('b') is True
+
+    @virtual_clock_test
+    async def test_a_multi_group_request_below_a_hold_raises_and_holds_neither(
+        self, mock_config, make_backend,
+    ):
+        backend = make_backend(mock_config)
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with backend.identity_lock('b', timeout=None):
+                with pytest.raises(IdentityLockOrder) as exc_info:
+                    async with backend.identity_locks(['c', 'a'], timeout=1.0):
+                        pass
+                assert backend.identity_lock_held('a') is False
+                assert backend.identity_lock_held('c') is False
+                _assert_free_host_wide('a', 'c')
+
+        assert exc_info.value.group_id == 'a'
+        assert exc_info.value.held == ('b',)
+
+    @virtual_clock_test
+    async def test_re_entry_wins_over_order(self, mock_config, make_backend):
+        backend = make_backend(mock_config)
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with backend.identity_lock('b', timeout=None):
+                with pytest.raises(IdentityLockReentry) as exc_info:
+                    async with backend.identity_locks(['a', 'b'], timeout=1.0):
+                        pass
+
+        assert exc_info.value.group_id == 'b'
+
+
+class TestMultiGroupAcquisition:
+    """identity_locks takes every group or none of them, under one deadline."""
+
+    @virtual_clock_test
+    async def test_a_busy_later_group_releases_the_earlier_ones(
+        self, mock_config, make_backend,
+    ):
+        backend = make_backend(mock_config)
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with identity_lock_held_by_another_task(backend, 'b'):
+                with pytest.raises(IdentityLockBusy) as exc_info:
+                    async with backend.identity_locks(['a', 'b'], timeout=0.01):
+                        pass
+                _assert_free_host_wide('a')
+                async with backend.identity_lock('a', timeout=0.01):
+                    pass
+
+        assert exc_info.value.group_id == 'b'
+
+    @virtual_clock_test
+    async def test_an_unbounded_waiter_does_not_sit_on_a_group_while_another_is_held(
+        self, mock_config, make_backend,
+    ):
+        backend = make_backend(mock_config)
+        foreign_b = try_hold(hold_name(default_namespace(), 'b'))
+        assert foreign_b is not None
+        observed: dict[str, bool] = {}
+
+        async def take_both():
+            async with backend.identity_locks(['a', 'b'], timeout=None):
+                observed['a'] = backend.identity_lock_held('a')
+                observed['b'] = backend.identity_lock_held('b')
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            waiter = asyncio.create_task(take_both())
+            try:
+                for _ in range(3):
+                    await asyncio.sleep(1)
+                assert not waiter.done()
+                _assert_free_host_wide('a')
+            finally:
+                foreign_b.release()
+            await waiter
+
+        assert observed == {'a': True, 'b': True}
+
+    @virtual_clock_test
+    async def test_a_path_shaped_group_is_skipped_host_wide(self, mock_config, make_backend):
+        backend = make_backend(mock_config)
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with backend.identity_locks(['-home-leo-src-x', 'know-live'], timeout=1.0):
+                assert try_hold(hold_name(default_namespace(), 'know_live')) is None
+                _assert_free_host_wide('-home-leo-src-x')
 
 
 def test_identity_lock_busy_requires_its_holder() -> None:

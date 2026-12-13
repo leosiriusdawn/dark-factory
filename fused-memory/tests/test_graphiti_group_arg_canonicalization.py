@@ -18,6 +18,7 @@ Organised by pipeline layer / test focus:
   TestGroupIdsFilterAgreement           — step-5/6 (search, search_nodes,
                                            build_communities)
   TestCompletenessSweep                 — step-7/8 (every remaining method)
+  TestIdentityLocksSkipsPathShapedIds   — task 13035 (identity_locks)
   TestIdentityLockKeyAgreement          — step-9/10 (_identity_lock_for)
 """
 
@@ -262,6 +263,7 @@ _POSITIVE_PATH_COVERED = frozenset({
     'search',
     'search_nodes',
     'build_communities',
+    'identity_locks',
 })
 
 
@@ -325,8 +327,10 @@ def _public_group_arg_methods() -> set[str]:
 # `scan_episode_toolcall_leaks` (task 3233) joined because it resolves its
 # group's graph and filters episodes on $group_id, as redact_episode_content does.
 #
-# `identity_lock`, `identity_lock_held` and `identity_locks` (task 9194) joined
-# because they key the identity lock registry, as _identity_lock_for does.
+# `identity_lock` and `identity_lock_held` (task 9194) joined because they key
+# the identity lock registry, as _identity_lock_for does. `identity_locks` left
+# for _POSITIVE_PATH_COVERED (task 13035): it SKIPS a path-shaped id, since no
+# writer can lock one, and TestIdentityLocksSkipsPathShapedIds pins that.
 _ALL_GROUP_ARG_SWEEP_CASES = [
     ('get_episode_by_uuid', ('ep1',), {'group_id': _PATH_SHAPED}),
     ('remove_episode', ('ep1',), {'group_id': _PATH_SHAPED}),
@@ -392,7 +396,6 @@ _ALL_GROUP_ARG_SWEEP_CASES = [
     ('retrieve_episodes', (), {'group_ids': [_PATH_SHAPED]}),
     ('identity_lock', (), {'group_id': _PATH_SHAPED, 'timeout': None}),
     ('identity_lock_held', (), {'group_id': _PATH_SHAPED}),
-    ('identity_locks', (), {'group_ids': [_PATH_SHAPED], 'timeout': None}),
 ]
 
 
@@ -438,6 +441,21 @@ class TestCompletenessSweep:
             f'{method_name}: expected no client calls before rejection, '
             f'got: {backend.client.method_calls!r}'
         )
+
+
+class TestIdentityLocksSkipsPathShapedIds:
+    """identity_locks drops a path-shaped id and holds its canonical siblings (task 13035)."""
+
+    @pytest.mark.asyncio
+    async def test_a_path_shaped_id_is_skipped_while_its_sibling_is_held(
+        self, mock_config, make_backend,
+    ):
+        backend = make_backend(mock_config)
+
+        async with backend.identity_locks([_PATH_SHAPED, 'know-live'], timeout=1.0):
+            assert backend.identity_lock_held('know_live') is True
+
+        assert backend._identity_lock_for('know_live').locked() is False
 
 
 class TestIdentityLockKeyAgreement:
