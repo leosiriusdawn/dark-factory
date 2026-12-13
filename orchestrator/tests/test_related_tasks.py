@@ -19,14 +19,26 @@ from _related_tasks_helpers import (
     task_facts_reply,
     tool_error_reply,
 )
+from _task_facts_helpers import task_facts_field
 
-from orchestrator.agents.live_task_status import TITLE_LIMIT, short_commit
+from orchestrator.agents.live_task_status import (
+    TITLE_LIMIT,
+    FactsUnavailable,
+    LiveTaskFacts,
+    Lookup,
+    lookup_fields_defect,
+    parse_task_facts,
+    parse_task_ref,
+    short_commit,
+)
 from orchestrator.agents.memory_recall import MemoryFailure
 from orchestrator.agents.related_tasks import (
     LANDED_TASKS_LIMIT,
     LANDED_WINDOW,
     SIMILAR_TASKS_LIMIT,
     Caller,
+    DependencyFacts,
+    ReadFailed,
     RelatedTaskReads,
     dependency_refs,
     render_dependency_line,
@@ -357,3 +369,57 @@ class TestLandedChanges:
         reads = RelatedTaskReads(call_tool, project_id=PROJECT, project_root=tmp_path, clock=lambda: NOW)
         await reads.related_section('9000', LANDED_PATHS, CALLER)
         assert most_in_flight == 2
+
+
+def _raw_entry(*, ref: object = 'dark_factory:7403', lookup: Lookup = Lookup.FOUND,
+               status: str | None = 'done', reason: str | None = None) -> dict:
+    return {
+        'ref': ref, 'lookup': lookup.value, 'status': status, 'title': 'Short title',
+        'reason': reason, 'waits_on': [], 'finished': None,
+    }
+
+
+async def _both_parsers(entry: dict, tmp_path: Path):
+    call_tool = FakeCallTool({'get_task_facts': as_text(task_facts_reply(entry))})
+    dependency = await _reads(call_tool, tmp_path).dependency_facts(('7403',), CALLER)
+    live = parse_task_facts(task_facts_field({**entry, 'binding': 'structural', 'result_ids': ['1']}))
+    return dependency, live
+
+
+def _ref_is_well_formed(ref: object) -> bool:
+    try:
+        parse_task_ref(ref, 'ref')
+    except ValueError:
+        return False
+    return True
+
+
+class TestDependencyEntriesFollowTheC3EntryRules:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('reason', [None, 'project not registered'])
+    @pytest.mark.parametrize('status', [None, 'done'])
+    @pytest.mark.parametrize('lookup', list(Lookup))
+    async def test_both_parsers_accept_the_same_lookup_fields(self, lookup, status, reason, tmp_path):
+        dependency, live = await _both_parsers(_raw_entry(lookup=lookup, status=status, reason=reason), tmp_path)
+        defect = lookup_fields_defect(lookup, status, reason)
+
+        if defect is None:
+            assert isinstance(dependency, DependencyFacts), dependency
+            (fact,) = dependency.facts
+            assert (fact.lookup, fact.status, fact.reason) == (lookup, status, reason)
+            assert isinstance(live, LiveTaskFacts), live
+        else:
+            assert isinstance(dependency, ReadFailed), dependency
+            assert dependency.reason.startswith('malformed reply')
+            assert defect.split(' (')[0] in dependency.reason
+            assert isinstance(live, FactsUnavailable), live
+            assert live.malformed
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('ref', ['dark_factory:7403', 'reify:12', '7403', ':7403', 'dark_factory:', 7403])
+    async def test_both_parsers_accept_the_same_ref_forms(self, ref, tmp_path):
+        dependency, live = await _both_parsers(_raw_entry(ref=ref), tmp_path)
+        well_formed = _ref_is_well_formed(ref)
+
+        assert isinstance(dependency, DependencyFacts) is well_formed, dependency
+        assert isinstance(live, LiveTaskFacts) is well_formed, live
