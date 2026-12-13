@@ -1000,7 +1000,7 @@ class PendingRequest(Protocol):
 
 
 class LaneStoppedBeforeBarrier(AssertionError):
-    """The lane's ``run()`` ended before it reached the barrier named *label*."""
+    """The task driving the lane ended before it reached the barrier named *label*."""
 
     def __init__(self, label: str) -> None:
         super().__init__(f'{label}: the lane stopped before reaching the barrier')
@@ -1041,9 +1041,13 @@ _CONDITION_RECHECK_SECS = 0.05
 
 @dataclasses.dataclass(frozen=True)
 class LaneRun:
-    """A lane's ``run()`` task, as ``running_lane`` yields it."""
+    """The task driving a lane: its ``run()`` as ``running_lane`` yields it, or a harness drive.
 
-    task: asyncio.Task[None]
+    A harness drive is lane work a test runs directly, such as
+    ``_merge_queue_harness.py::drive_verify_and_advance``.
+    """
+
+    task: asyncio.Task[object]
 
     async def outcome(
         self, request: PendingRequest, *, timeout: float | None = 120.0,
