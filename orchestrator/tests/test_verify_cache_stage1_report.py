@@ -18,7 +18,8 @@ from typing import Any
 import pytest
 import yaml
 from _fake_task_server import FakeTaskServer
-from _git_checkouts import git, main_checkout_with_lane
+from _git_checkouts import main_checkout_with_lane
+from _scene_git import git
 from _stage1_report_fixtures import (
     HEAD,
     STARTED,
@@ -369,7 +370,7 @@ class TestRows:
 
 def _heads(layout: Layout) -> tuple[str, str]:
     """The lane's head without the home switch's guard, then a commit adding it."""
-    without = git('rev-parse', 'HEAD', cwd=layout.lane)
+    without = git(layout.lane, 'rev-parse', 'HEAD')
     return without, commit_home_switch_guard(layout.lane)
 
 

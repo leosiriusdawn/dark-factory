@@ -1,4 +1,9 @@
-"""Git checkouts for the markup-sink suites to resolve a project root from.
+"""Git checkouts built from nothing: a loud one-command runner, and a main checkout with one linked lane.
+
+The runner exists to build a checkout, starting with a ``git init`` in a directory
+that is not yet a repository, which ``orchestrator/tests/_scene_git.py::git``
+refuses by design. Work inside a repository that already exists, and any read of
+git's output, goes through that guarded runner.
 
 Every task runs in a linked worktree that ``git worktree remove`` deletes, so a
 record a lane files must land in its MAIN checkout. The plan-tools and
@@ -10,12 +15,11 @@ import subprocess
 from pathlib import Path
 
 
-def git(*args: str, cwd: Path) -> str:
-    """Run one git command in *cwd*, failing loudly; its stripped stdout."""
-    done = subprocess.run(
+def git(*args: str, cwd: Path) -> None:
+    """Run one git command in *cwd*, failing loudly."""
+    subprocess.run(
         ['git', *args], cwd=str(cwd), check=True, capture_output=True, text=True,
     )
-    return done.stdout.strip()
 
 
 def main_checkout_with_lane(root: Path) -> tuple[Path, Path]:

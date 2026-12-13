@@ -5,8 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from _git_checkouts import git
 from _git_fixtures import seed_repo
+from _scene_git import git
 from _stage1_report_fixtures import commit_home_switch_guard
 
 from orchestrator.verify_cache.stage1.home_switch import HOME_SWITCH_GUARD, holds_home_switch
@@ -19,7 +19,7 @@ pytestmark = pytest.mark.medium
 def repo(tmp_path: Path) -> tuple[Path, str, str]:
     """A repository of two commits, the second adding the home switch's guard; with both shas."""
     repo = seed_repo(tmp_path / 'repo')
-    first = git('rev-parse', 'HEAD', cwd=repo)
+    first = git(repo, 'rev-parse', 'HEAD')
     return repo, first, commit_home_switch_guard(repo)
 
 

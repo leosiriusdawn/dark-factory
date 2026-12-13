@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 
-from _git_checkouts import git
+from _scene_git import git
 from df_access_classes import Access, Connection, PathAccess, PathAccessKind, Row
 from df_observation_file import (
     COLLECTION,
@@ -221,6 +221,6 @@ def commit_home_switch_guard(repo: Path) -> str:
     guard = repo / HOME_SWITCH_GUARD
     guard.parent.mkdir(parents=True, exist_ok=True)
     guard.write_text('def test_masked():\n    pass\n')
-    git('add', HOME_SWITCH_GUARD, cwd=repo)
-    git('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-m', 'the home switch', cwd=repo)
-    return git('rev-parse', 'HEAD', cwd=repo)
+    git(repo, 'add', HOME_SWITCH_GUARD)
+    git(repo, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-m', 'the home switch')
+    return git(repo, 'rev-parse', 'HEAD')
