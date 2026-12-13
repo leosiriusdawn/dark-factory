@@ -42,6 +42,7 @@ from dashboard.data.merge_queue import LandingRateSeries, MergeAttempts
 from dashboard.data.outcome_colors import assign_outcome_colors
 from dashboard.data.performance import EMPTY_HISTORY, PerformanceHistory, PerformanceListing
 from dashboard.data.reconciliation import AgentActivity
+from dashboard.data.scheduler_wire import compact_scheduler
 from dashboard.data.stats_utils import percentile
 from dashboard.data.utils import resolve_now
 from dashboard.data.write_journal import MemoryOps
@@ -1473,13 +1474,16 @@ def shape_scheduler(
     recovery_events: dict,
     snapshot_at: str | None,
 ) -> dict:
-    """Return ``{SCHEDULER: {rows, modules, pin_queue, events_by_task, snapshot_at, offline, offline_projects, degraded, degraded_projects, paused, paused_projects, recovery_events, recovery_event_counts}}``.
+    """Return ``{SCHEDULER: {rows, modules, pin_queue, paths, project_roots, row_defaults, module_defaults, events_by_task, snapshot_at, offline, offline_projects, degraded, degraded_projects, paused, paused_projects, recovery_events, recovery_event_counts}}``.
 
-    Pure, I/O-free — mirrors ``shape_curator`` style.  Shallow-copies top-level
-    containers only (``list(rows)``, ``dict(events_by_task)``); inner dicts and
-    sparkline lists are still aliased to the caller's objects.  This is benign
-    because the collector builds fresh dicts, but callers must not mutate the
-    inner objects if they need the originals to remain unchanged.
+    Pure, I/O-free — mirrors ``shape_curator`` style.  ``rows``, ``modules``
+    and ``pin_queue`` and their five companion tables are the compact wire
+    form, built fresh by
+    ``dashboard/src/dashboard/data/scheduler_wire.py::compact_scheduler``;
+    ``dashboard/src/dashboard/static/redux/scheduler_wire.js::expandSchedulerWire``
+    is its inverse, which data.js applies on arrival.  ``events_by_task`` is
+    shallow-copied, so its sparkline lists are still aliased to the caller's
+    objects: callers must not mutate them if they need the originals unchanged.
 
     ``recovery_events`` arrives from the collector keyed by project label
     (see the shape contract in ``dashboard.data.scheduler``) and is projected
@@ -1506,9 +1510,7 @@ def shape_scheduler(
     """
     return {
         'SCHEDULER': {
-            'rows': list(rows),
-            'modules': list(modules),
-            'pin_queue': list(pin_queue),
+            **compact_scheduler(rows=rows, modules=modules, pin_queue=pin_queue),
             'events_by_task': dict(events_by_task),
             'snapshot_at': snapshot_at,
             'offline': bool(offline_projects),
