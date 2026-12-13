@@ -16,6 +16,7 @@ the module docstring and ``plans/cross-graph-entity-leak-prd.md`` decision 5.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from unittest.mock import AsyncMock, MagicMock
 
@@ -26,7 +27,7 @@ from _relates_to_doubles import EdgeFixture, answer_edge_read, written_edge_prop
 from shared.testing_virtual_clock import virtual_clock_test
 
 from fused_memory.backends.graph_access import GraphHandle
-from fused_memory.backends.graphiti_client import NodeNotFoundError
+from fused_memory.backends.graphiti_client import IdentityCaller, NodeNotFoundError
 from fused_memory.backends.identity_lock import IdentityLockBusy, IdentityLockReentry
 from fused_memory.backends.relates_to_schema import CROSS_GRAPH_REASSERTED_PROPERTIES
 from fused_memory.embedder.width import ContainerFamily, EmbedderWidthMismatch
@@ -3625,6 +3626,203 @@ class TestEveryCrossGraphMutatorHoldsItsGraphsIdentityLocks:
 
         source.query.assert_awaited_once()
         assert 'DETACH DELETE' in extract_cypher(source.query.call_args)
+
+
+# ---------------------------------------------------------------------------
+# Phase B holds no acquisition past identity_lock.maintenance_max_hold_seconds:
+# it releases between specs, judged by the slowest spec seen so far.
+# ---------------------------------------------------------------------------
+
+SPEC_COST_S = 10.0
+_OVERRUN_PREFIX = 'identity_hold_overrun: '
+_CHUNK_CREATED_AT = '2026-01-01T00:00:00+00:00'
+
+
+def _overrun_records(caplog: pytest.LogCaptureFixture) -> list[dict]:
+    return [
+        json.loads(record.getMessage().removeprefix(_OVERRUN_PREFIX))
+        for record in caplog.records
+        if record.getMessage().startswith(_OVERRUN_PREFIX)
+    ]
+
+
+class _CostlySourceGraph:
+    """A raw source graph of RELATES_TO edges and MENTIONS links by uuid.
+
+    Each spec's incident RELATES_TO read costs SPEC_COST_S on the loop clock,
+    or raises for the uuid named by *fail_on*.
+    """
+
+    def __init__(
+        self, edges: dict[str, tuple[str, str]], mentions: dict[str, str] | None = None,
+        *, fail_on: str | None = None,
+    ) -> None:
+        self.edges = edges
+        self.mentions = mentions or {}
+        self.fail_on = fail_on
+        self.ro_query = AsyncMock(side_effect=self._ro_query)
+        self.query = AsyncMock()
+
+    def _incident(self, uuid: str) -> list[str]:
+        return sorted(
+            [e for e, ends in self.edges.items() if uuid in ends]
+            + [m for m, entity in self.mentions.items() if entity == uuid]
+        )
+
+    async def _ro_query(self, cypher: str, params: dict | None = None) -> MagicMock:
+        uuid = (params or {}).get('uuid')
+        if '-[r]-' in cypher and 'count(' in cypher:
+            rows = [[len(self._incident(uuid))]]
+        elif '-[r]-' in cypher:
+            rows = [[u] for u in self._incident(uuid)]
+        elif 'properties(e)' in cypher:
+            if uuid == self.fail_on:
+                raise RuntimeError(f'incident read failed for {uuid}')
+            await asyncio.sleep(SPEC_COST_S)
+            rows = [
+                [{'uuid': e, 'group_id': 'g_src'}, src, dst]
+                for e, (src, dst) in sorted(self.edges.items()) if uuid in (src, dst)
+            ]
+        elif 'MENTIONS' in cypher:
+            rows = [
+                [m, 'g_src', _CHUNK_CREATED_AT, f'ep-{m}']
+                for m, entity in sorted(self.mentions.items()) if entity == uuid
+            ]
+        else:
+            rows = []
+        return MagicMock(result_set=rows)
+
+
+def _recording_target(name: str, writes: list[tuple[str, dict]]) -> MagicMock:
+    """A raw target graph whose presence probes find nothing and whose writes all land."""
+    raw = MagicMock()
+    raw.ro_query = AsyncMock(return_value=MagicMock(result_set=[]))
+
+    async def _write(cypher: str, params: dict | None = None) -> MagicMock:
+        writes.append((name, params or {}))
+        return MagicMock(relationships_created=1)
+
+    raw.query = AsyncMock(side_effect=_write)
+    return raw
+
+
+def _written_uuids(writes: list[tuple[str, dict]]) -> list[str]:
+    return [params.get('edge_uuid') or params['props']['uuid'] for _graph, params in writes]
+
+
+def _chain_specs(count: int) -> list[dict]:
+    return [_move_spec(f'n{i}', 'g_src', 'g_tgt') for i in range(1, count + 1)]
+
+
+def _chain_edges(count: int) -> dict[str, tuple[str, str]]:
+    return {f'e{i}{i + 1}': (f'n{i}', f'n{i + 1}') for i in range(1, count)}
+
+
+class TestPhaseBReleasesBetweenSpecsWithinTheMaintenanceHoldBudget:
+    """Within one acquisition, Phase B starts the next spec only while loop
+    elapsed plus the slowest spec so far fits maintenance_max_hold_seconds."""
+
+    @pytest.fixture(autouse=True)
+    def _no_embeddings(self, monkeypatch):
+        monkeypatch.setattr(cross_graph_move, '_read_compact_vector', AsyncMock(return_value=None))
+
+    def _backend(self, make_backend, mock_config, graphs: dict, *, max_hold_s: float):
+        backend = _backend_over(make_backend, mock_config, graphs)
+        backend.config.identity_lock.maintenance_max_hold_seconds = max_hold_s
+        return backend
+
+    @virtual_clock_test
+    async def test_a_batch_costlier_than_the_budget_completes_with_no_overrun(
+        self, mock_config, make_backend, caplog,
+    ):
+        writes: list[tuple[str, dict]] = []
+        source = _CostlySourceGraph(_chain_edges(4), {f'm{i}': f'n{i}' for i in range(1, 5)})
+        backend = self._backend(make_backend, mock_config, {
+            'g_src': source, 'g_tgt': _recording_target('g_tgt', writes),
+        }, max_hold_s=2.5 * SPEC_COST_S)
+
+        with caplog.at_level(logging.WARNING):
+            result = await recreate_subgraph_relationships(backend, _chain_specs(4))
+
+        assert (result.edges_recreated, result.mentions_recreated) == (3, 4)
+        assert sorted(_written_uuids(writes)) == ['e12', 'e23', 'e34', 'm1', 'm2', 'm3', 'm4']
+        assert _overrun_records(caplog) == []
+
+    @virtual_clock_test
+    async def test_a_waiting_caller_enters_while_specs_remain(self, mock_config, make_backend):
+        writes: list[tuple[str, dict]] = []
+        backend = self._backend(make_backend, mock_config, {
+            'g_src': _CostlySourceGraph(_chain_edges(4)),
+            'g_tgt': _recording_target('g_tgt', writes),
+        }, max_hold_s=2.5 * SPEC_COST_S)
+        backend.config.identity_lock.acquire_timeout_seconds = 100 * SPEC_COST_S
+        writes_when_entered: list[int] = []
+
+        async def compete() -> None:
+            async with backend.bounded_identity_locks(['g_tgt'], caller=IdentityCaller.INTERACTIVE):
+                writes_when_entered.append(len(writes))
+
+        phase_b = asyncio.create_task(recreate_subgraph_relationships(backend, _chain_specs(4)))
+        await asyncio.sleep(SPEC_COST_S / 2)
+        competitor = asyncio.create_task(compete())
+        result = await phase_b
+        await competitor
+
+        assert result.edges_recreated == 3
+        assert len(writes_when_entered) == 1
+        assert 0 < writes_when_entered[0] < len(writes)
+
+    @virtual_clock_test
+    async def test_a_shared_edge_split_across_chunks_is_recreated_once(
+        self, mock_config, make_backend,
+    ):
+        writes: list[tuple[str, dict]] = []
+        backend = self._backend(make_backend, mock_config, {
+            'g_src': _CostlySourceGraph(_chain_edges(2)),
+            'g_tgt': _recording_target('g_tgt', writes),
+        }, max_hold_s=1.5 * SPEC_COST_S)
+
+        result = await recreate_subgraph_relationships(backend, _chain_specs(2))
+
+        assert result.edges_recreated == 1
+        assert _written_uuids(writes) == ['e12']
+
+    @virtual_clock_test
+    async def test_merge_specs_run_after_every_move_spec(self, mock_config, make_backend):
+        writes: list[tuple[str, dict]] = []
+        source = _CostlySourceGraph({'e-move': ('n1', 'x'), 'e-merge': ('n2', 'y')}, {'m1': 'n1'})
+        backend = self._backend(make_backend, mock_config, {
+            'g_src': source,
+            'g_tgt': _recording_target('g_tgt', writes),
+            'g_home': _recording_target('g_home', writes),
+        }, max_hold_s=100 * SPEC_COST_S)
+
+        await recreate_subgraph_relationships(backend, [
+            _merge_spec('n2', 'g_src', 'g_home'),
+            _move_spec('n1', 'g_src', 'g_tgt'),
+        ])
+
+        assert [graph for graph, _params in writes] == ['g_tgt', 'g_home']
+        assert _written_uuids(writes) == ['m1', 'e-merge']
+
+    @virtual_clock_test
+    async def test_a_systemic_failure_in_a_later_chunk_carries_the_earlier_chunks(
+        self, mock_config, make_backend,
+    ):
+        writes: list[tuple[str, dict]] = []
+        backend = self._backend(make_backend, mock_config, {
+            'g_src': _CostlySourceGraph(_chain_edges(3), fail_on='n3'),
+            'g_tgt': _recording_target('g_tgt', writes),
+        }, max_hold_s=1.5 * SPEC_COST_S)
+
+        with pytest.raises(RuntimeError, match='incident read failed for n3') as raised:
+            await recreate_subgraph_relationships(backend, _chain_specs(3))
+
+        partial = raised.value.partial_result
+        assert partial.edges_recreated == 2
+        assert _written_uuids(writes) == ['e12', 'e23']
+        assert partial.seen_relationships('n1') == frozenset({'e12'})
+        assert partial.seen_relationships('n2') == frozenset({'e12', 'e23'})
 
 
 # ---------------------------------------------------------------------------
