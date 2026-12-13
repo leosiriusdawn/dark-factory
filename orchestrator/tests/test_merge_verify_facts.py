@@ -170,6 +170,14 @@ class TestChainDepthReason:
             _table_row_reason(), 'queue_depth', 1,
         )
 
+    def test_wire_of_the_cost_rules_choice_has_no_row(self) -> None:
+        assert ChainDepthReason.cost_rule(pass_estimate=0.86, queue_depth=6).wire() == {
+            'basis': 'cost_rule',
+            'pass_estimate': 0.86,
+            'row': None,
+            'queue_depth': 6,
+        }
+
 
 class TestChainDepthReasonOnTheRow:
     def test_with_chain_depth_reason_is_a_new_value(self) -> None:
@@ -183,6 +191,13 @@ class TestChainDepthReasonOnTheRow:
     def test_event_fields_carry_the_wire_shape(self) -> None:
         facts = MergeVerifyDispatchFacts().with_chain_depth_reason(_table_row_reason())
         assert facts.event_fields()['chain_depth_reason'] == _table_row_reason().wire()
+
+    def test_event_fields_carry_the_cost_rules_reason(self) -> None:
+        reason = ChainDepthReason.cost_rule(pass_estimate=0.86, queue_depth=6)
+        facts = MergeVerifyDispatchFacts().with_chain_depth_reason(reason)
+        assert facts.event_fields()['chain_depth_reason'] == {
+            'basis': 'cost_rule', 'pass_estimate': 0.86, 'row': None, 'queue_depth': 6,
+        }
 
     def test_reason_survives_covering_and_retry(self) -> None:
         members = ChainMembers(('mr-a', 'mr-b'), ('101', '102'))
