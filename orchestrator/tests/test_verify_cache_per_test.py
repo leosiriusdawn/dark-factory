@@ -11,11 +11,13 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
+from typing import NamedTuple
 
 import df_verify_cache_plugin as plugin
 import pytest
 import pytest_asyncio
 from _git_fixtures import RepoSeed, build_repo
+from _shared_baseline import BaselineSlot
 from _verify_cache_fixtures import (
     LOG_MODES,
     MARKERS_ENV,
@@ -721,13 +723,23 @@ class SeamRepo:
     with real legs, against a registry holding alpha's per-test recordings."""
 
     def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.repo = build_repo(root / 'repo', _SEAM_SEED)
+        """The workspace seeded under *root*, its real legs set through *monkeypatch*."""
+        self.repo = root / 'repo'
         self.markers = root / 'markers.txt'
         self.registry = Registry(root / 'verify_cache.db')
         self.access = CacheAccess(registry=self.registry, orchestrator_code=TEST_CODE)
         self.modules = [cache_module('alpha', self.markers), cache_module('beta', self.markers)]
         self.store = EventStore(root / 'runs.db', run_id='r')
         use_real_legs(root, monkeypatch, self.markers)
+
+    @classmethod
+    def build(cls, root: Path, monkeypatch: pytest.MonkeyPatch) -> SeamRepo:
+        cls.seed(root)
+        return cls(root, monkeypatch)
+
+    @staticmethod
+    def seed(root: Path) -> None:
+        build_repo(root / 'repo', _SEAM_SEED)
 
     async def record(self, *tests: int) -> None:
         """Record alpha's *tests* at HEAD under the toolchain the verify reads."""
@@ -808,7 +820,32 @@ class _CountedRecordingReads(Registry):
 
 @pytest.fixture
 def seam(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SeamRepo:
-    return SeamRepo(tmp_path, monkeypatch)
+    return SeamRepo.build(tmp_path, monkeypatch)
+
+
+class RecordedSeam(NamedTuple):
+    """A seam restored to alpha's tests 1-3 recorded and then one recorded gate, and that gate's entries."""
+
+    seam: SeamRepo
+    entries: dict[str, Entry]
+
+
+@pytest.fixture(scope='module')
+def seam_baseline_slot(tmp_path_factory: pytest.TempPathFactory) -> BaselineSlot[dict[str, Entry]]:
+    return BaselineSlot(tmp_path_factory.mktemp('seam_baseline'))
+
+
+@pytest_asyncio.fixture
+async def recorded_seam(
+    seam_baseline_slot: BaselineSlot[dict[str, Entry]], monkeypatch: pytest.MonkeyPatch,
+) -> RecordedSeam:
+    async def build(root: Path) -> dict[str, Entry]:
+        seam = SeamRepo.build(root, monkeypatch)
+        await seam.record(1, 2, 3)
+        return await seam.recorded_gate()
+
+    entries = await seam_baseline_slot.checkout(build)
+    return RecordedSeam(SeamRepo(seam_baseline_slot.directory, monkeypatch), entries)
 
 
 def _alpha_test(result: VerifyResult):
