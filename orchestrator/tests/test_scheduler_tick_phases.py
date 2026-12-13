@@ -1013,6 +1013,12 @@ class TestTickPhaseOrderLiteral:
         assert order.count('auto_eval_pair_gate') == 1
         assert order.index('auto_eval_pair_gate') == order.index('already_landed_gate') + 1
         assert order.index('auto_eval_pair_gate') < order.index('starvation')
+        # (10) the start-first step (task 13821) runs once, after the host-load
+        # hold is computed and immediately before the pins, so a task whose
+        # restored hold waits for a start goes ahead of every pin.
+        assert order.count('select_start_first') == 1
+        assert order.index('psi_gate') < order.index('select_start_first')
+        assert order.index('select_pins') == order.index('select_start_first') + 1
 
         # Every label genuinely drives dispatch — it maps to a real
         # coroutine method on Scheduler, not just a decorative string.
