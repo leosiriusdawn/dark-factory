@@ -94,7 +94,7 @@ def _failing_checks(result: VerifyResult) -> FailingChecks:
     return FailingChecks(
         checks=tests + legs,
         complete=_complete(result),
-        blocker=_blocker(result, has_tests=bool(tests), has_legs=bool(legs)),
+        blocker=_blocker(result, has_tests=bool(tests), legs=legs),
     )
 
 
@@ -117,13 +117,18 @@ def _leg_checks(units: tuple[VerifyUnit, ...]) -> Iterator[Check]:
             yield Check(_CHECK_KIND_OF_LEG[leg], module, None)
 
 
-def _blocker(result: VerifyResult, *, has_tests: bool, has_legs: bool) -> ScanBlocker | None:
+def _blocker(result: VerifyResult, *, has_tests: bool, legs: tuple[Check, ...]) -> ScanBlocker | None:
+    """Why *result*'s red cannot be scanned, first match; a global command's leg is a check the scan cannot run."""
     if is_unscoped_gate_failure(result):
         return ScanBlocker.UNSCOPED_GATE
-    if not has_tests and not has_legs:
+    if has_tests:
+        return None
+    if not legs:
         return ScanBlocker.NO_CHECKS
-    if not has_tests and _test_leg_red(result):
+    if _test_leg_red(result):
         return ScanBlocker.NO_IDS
+    if all(check.module == GLOBAL_MODULE for check in legs):
+        return ScanBlocker.GLOBAL_LEG
     return None
 
 

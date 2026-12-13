@@ -238,6 +238,40 @@ class TestBlocker:
         assert failing.blocker is None
         assert failing.complete is True
 
+    @pytest.mark.parametrize('leg', [Leg.LINT, Leg.TYPE])
+    def test_red_global_legs_alone_are_a_blocker(self, leg: Leg) -> None:
+        red = _result(category='lint_error', units=(_unit(GLOBAL_MODULE, leg, UnitOutcome.RAN_RED),))
+
+        failing = _failing(red)
+
+        assert [check.module for check in failing.checks] == [GLOBAL_MODULE]
+        assert failing.blocker is ScanBlocker.GLOBAL_LEG
+
+    @pytest.mark.parametrize(
+        'red',
+        [
+            pytest.param(
+                _result(
+                    test_output=_failed_lines(ID_X),
+                    units=(_unit(GLOBAL_MODULE, Leg.LINT, UnitOutcome.RAN_RED),),
+                ),
+                id='beside_a_test_check',
+            ),
+            pytest.param(
+                _result(
+                    category='lint_error',
+                    units=(
+                        _unit(GLOBAL_MODULE, Leg.TYPE, UnitOutcome.RAN_RED),
+                        _unit('m1', Leg.LINT, UnitOutcome.RAN_RED),
+                    ),
+                ),
+                id='beside_a_module_leg',
+            ),
+        ],
+    )
+    def test_a_red_global_leg_beside_a_check_the_scan_runs_can_be_scanned(self, red: VerifyResult) -> None:
+        assert _failing(red).blocker is None
+
     def test_the_unscoped_gate_stays_a_blocker_beside_a_red_leg(self) -> None:
         red = _result(
             category=UNSCOPED_TYPECHECK_FAILED_CATEGORY, summary='shared',
