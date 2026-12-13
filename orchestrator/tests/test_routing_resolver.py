@@ -22,6 +22,7 @@ import pytest
 from shared.routing_split import split_bucket
 
 from orchestrator.config import (
+    DEFAULT_ALLOWED_MODELS,
     BackendsConfig,
     BudgetsConfig,
     EffortConfig,
@@ -35,7 +36,6 @@ from orchestrator.config import (
     TurnsConfig,
 )
 from orchestrator.routing import (
-    DEFAULT_ALLOWED_MODELS,
     PlanShape,
     RoleDefaults,
     RouteInputs,
