@@ -521,7 +521,7 @@ async def _drive_returns_false() -> bool:
 async def _lane_run(
     run: Callable[[], Coroutine[Any, Any, object]] = _runs_until_cancelled,
 ) -> AsyncIterator[LaneRun]:
-    """A ``LaneRun`` around a stand-in ``run()`` task; by default one that never ends."""
+    """A ``LaneRun`` around a stand-in task driving the lane; by default one that never ends."""
     task = asyncio.create_task(run())
     try:
         yield LaneRun(task)
@@ -579,8 +579,8 @@ class TestLaneRunReachesABarrier:
     """``LaneRun.reaches``: wait, with no clock, for a barrier the lane must reach.
 
     It fails at once on the two states from which the barrier can no longer be
-    reached in order: the lane's ``run()`` ended, or a request that must still
-    be pending was resolved.
+    reached in order: the task driving the lane ended, or a request that must
+    still be pending was resolved.
     """
 
     @pytest.mark.asyncio
@@ -631,26 +631,21 @@ class TestLaneRunReachesABarrier:
         assert is_its_outcome(raised.value.outcome)
         assert isinstance(raised.value, AssertionError)
 
+    @pytest.mark.parametrize(
+        'driver', [_returns, _drive_returns_false], ids=['lane-run', 'harness-drive'],
+    )
     @pytest.mark.asyncio
-    async def test_a_lane_whose_run_returns_first_fails_naming_the_barrier(self):
+    async def test_a_lane_whose_driving_task_returns_first_fails_naming_the_barrier(
+        self, driver: Callable[[], Coroutine[Any, Any, object]],
+    ):
         barrier = asyncio.Event()
-        async with _lane_run(_returns) as run:
+        async with _lane_run(driver) as run:
             with _leaves_no_task_pending():
                 with pytest.raises(LaneStoppedBeforeBarrier) as raised:
                     await run.reaches(barrier, label='H under way', unresolved=(_request('H'),))
 
         assert raised.value.label == 'H under way'
         assert isinstance(raised.value, AssertionError)
-
-    @pytest.mark.asyncio
-    async def test_a_harness_drive_that_returns_a_value_first_fails_naming_the_barrier(self):
-        barrier = asyncio.Event()
-        async with _lane_run(_drive_returns_false) as run:
-            with _leaves_no_task_pending():
-                with pytest.raises(LaneStoppedBeforeBarrier) as raised:
-                    await run.reaches(barrier, label='verify_started')
-
-        assert raised.value.label == 'verify_started'
 
     @pytest.mark.asyncio
     async def test_a_lane_whose_run_raises_first_propagates_that_exception(self):
@@ -664,8 +659,8 @@ class TestLaneRunReachesABarrier:
 class TestLaneRunUntil:
     """``LaneRun.until``: wait, with no deadline, until a condition on lane state holds.
 
-    It fails at once on the same two states as ``reaches``: the lane's ``run()``
-    ended, or a request that must still be pending was resolved.
+    It fails at once on the same two states as ``reaches``: the task driving the
+    lane ended, or a request that must still be pending was resolved.
     """
 
     @pytest.mark.asyncio
@@ -802,7 +797,7 @@ class TestLaneRunUntil:
 
 
 class TestLaneRunOutcome:
-    """``LaneRun.outcome`` watches the lane's ``run()`` while it waits for a request."""
+    """``LaneRun.outcome`` watches the task driving the lane while it waits for a request."""
 
     @_OUTCOME_WAITS
     @pytest.mark.asyncio
