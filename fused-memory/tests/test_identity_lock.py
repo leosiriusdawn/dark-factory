@@ -3,11 +3,12 @@
 The public hold over GraphitiBackend's in-process lock registry and the
 host-wide identity hold behind it: re-entry refusal, child-task inheritance,
 bounded waits and the busy holder, canonical keys, sorted multi-group
-acquisition and the hold's namespace.
+acquisition, the hold's namespace and foreign_hold.
 
-Every case runs on the virtual clock and contends in-process only, so a
+Every lock case runs on the virtual clock and contends in-process only, so a
 bounded wait expires only while the loop is idle and never under host load.
-Cross-process contention is in test_identity_lock_cross_process.py.
+The one child process here holds a name for foreign_hold to see, and waits on
+nothing; cross-process contention is in test_identity_lock_cross_process.py.
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ import os
 
 import pytest
 from _fm_helpers import identity_lock_held_by_another_task
+from _identity_hold_children import holding
 from _width_guards import empty_registry_guard
 from shared.testing_virtual_clock import virtual_clock_test
 
@@ -578,3 +580,40 @@ def test_identity_lock_busy_requires_its_holder() -> None:
     no_holder: dict[str, int] = {}
     with pytest.raises(TypeError, match='holder_pid'):
         IdentityLockBusy('g', 0.1, **no_holder)
+
+
+class TestForeignHold:
+    """foreign_hold(group_id): does another process hold the group host-wide?
+
+    Synchronous and non-blocking; a hold of this process is never foreign.
+    """
+
+    @virtual_clock_test
+    async def test_a_free_group_is_not_foreign_and_stays_free(self, mock_config, make_backend):
+        backend = make_backend(mock_config)
+
+        assert backend.foreign_hold('g1') is False
+
+        _assert_free_host_wide('g1')
+
+    @virtual_clock_test
+    async def test_a_hold_of_another_task_in_this_process_is_not_foreign(
+        self, mock_config, make_backend,
+    ):
+        backend = make_backend(mock_config)
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with identity_lock_held_by_another_task(backend, 'g1'):
+                assert backend.foreign_hold('g1') is False
+                assert try_hold(hold_name(default_namespace(), 'g1')) is None
+                assert backend._identity_lock_for('g1').locked() is True
+
+    @pytest.mark.medium
+    @pytest.mark.parametrize('asked_as', ['know_live', 'know-live'])
+    def test_a_hold_of_another_process_is_foreign_under_either_spelling(
+        self, mock_config, make_backend, asked_as,
+    ):
+        backend = make_backend(mock_config)
+
+        with holding(hold_name(default_namespace(), 'know_live')):
+            assert backend.foreign_hold(asked_as) is True

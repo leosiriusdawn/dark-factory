@@ -332,6 +332,9 @@ def _public_group_arg_methods() -> set[str]:
 # the identity lock registry, as _identity_lock_for does. `identity_locks` left
 # for _POSITIVE_PATH_COVERED (task 13035): it SKIPS a path-shaped id, since no
 # writer can lock one, and TestIdentityLocksSkipsPathShapedIds pins that.
+#
+# `foreign_hold` (task 13035) joined because it names the group's host-wide
+# hold; its row pins the refusal before any bind.
 _ALL_GROUP_ARG_SWEEP_CASES = [
     ('get_episode_by_uuid', ('ep1',), {'group_id': _PATH_SHAPED}),
     ('remove_episode', ('ep1',), {'group_id': _PATH_SHAPED}),
@@ -397,6 +400,7 @@ _ALL_GROUP_ARG_SWEEP_CASES = [
     ('retrieve_episodes', (), {'group_ids': [_PATH_SHAPED]}),
     ('identity_lock', (), {'group_id': _PATH_SHAPED, 'timeout': None}),
     ('identity_lock_held', (), {'group_id': _PATH_SHAPED}),
+    ('foreign_hold', (), {'group_id': _PATH_SHAPED}),
 ]
 
 
