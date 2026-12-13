@@ -42,6 +42,19 @@ class VerdictError(ValueError):
     """A verifier reply, or a Verdict's fields, outside the C4 contract."""
 
 
+class VerdictAbstained(VerdictError):
+    """A reply whose ``verified`` is an explicit null: the verifier could not
+    check the claim, and *reason* is what it stated (empty when it stated
+    none)."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(
+            "verifier abstained ('verified' is None): it could not check the claim: "
+            + (repr(reason) if reason else "it stated no reason")
+        )
+
+
 _BOUNDED = reprlib.Repr()
 _BOUNDED.maxstring = _BOUNDED.maxother = 120
 
@@ -208,10 +221,7 @@ def _verified(raw: Mapping[str, object]) -> bool:
     value = raw.get("verified")
     if "verified" in raw and value is None:
         stated, _ = _reason(raw.get("reason"))
-        raise VerdictError(
-            "verifier abstained ('verified' is None): it could not check the claim: "
-            + (repr(stated) if stated else "it stated no reason")
-        )
+        raise VerdictAbstained(stated)
     if not isinstance(value, bool):
         raise VerdictError(
             f"verifier reply field 'verified' must be a JSON bool, got {_bounded_repr(value)}"

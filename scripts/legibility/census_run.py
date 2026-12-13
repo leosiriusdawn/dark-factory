@@ -344,7 +344,7 @@ def _apply_synthesis_corrections(
     )
 
 
-def _unadjudicated(offered: int, rejected: Sequence[Mapping[str, Any]]) -> int:
+def _verdictless(offered: int, rejected: Sequence[Mapping[str, Any]]) -> int:
     """How many of the *offered* clusters of one verify call got no Verdict:
     offered minus the distinct candidates *rejected* with a reasoned one."""
     refuted = {
@@ -373,16 +373,16 @@ def _detect_mass_rejection(
     for the rule: task 8682."""
     if not offered or verified:
         return None
-    unadjudicated = _unadjudicated(offered, rejected)
-    if not unadjudicated:
+    verdictless = _verdictless(offered, rejected)
+    if not verdictless:
         return None
     suspect = (
         f"census: ALL {offered} {clusters} cluster(s) were "
         "REJECTED and none survived -- suspect a systemic verifier failure "
         "(model unreachable, tool access denied, or unparseable verdicts) rather "
-        f"than genuinely unfounded claims. {unadjudicated} of them got no verdict "
+        f"than genuinely unfounded claims. {verdictless} of them got no verdict "
         "(failed closed, abstained, or never answered) and "
-        f"{offered - unadjudicated} were refuted with reasons. This is the observable "
+        f"{offered - verdictless} were refuted with reasons. This is the observable "
         "signature of the 2026-08-03 sandbox incident, where the verify subprocess "
         "was rooted outside the censused tree and every read was permission-denied. "
         "Check the per-cluster 'verify failed' and 'is not a verdict' warnings above; "

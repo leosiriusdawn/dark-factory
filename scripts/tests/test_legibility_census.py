@@ -4723,16 +4723,13 @@ def test_run_census_warns_and_escalates_when_every_cluster_is_rejected(tmp_path,
     assert kwargs["census_state_path"].exists()
 
 
-_VERIFIER_OPENER = "You are the periodic-census verifier"
-
-
 def _real_verifier_kwargs(tmp_path, reply_for_title, *, escalate_fn):
     """run_census kwargs over the three novel clusters, verified by the REAL
     census_verify.build_verify_fn; each verify prompt is answered with
     ``reply_for_title(title)`` for the cluster title it names."""
 
     def response_fn(prompt, model):
-        if prompt.startswith(_VERIFIER_OPENER):
+        if prompt.startswith("You are the periodic-census verifier"):
             [title] = [title for title in _THREE_NOVEL_TITLES if f'"{title}"' in prompt]
             return reply_for_title(title)
         return _three_novel_invoke(prompt, model)
@@ -4785,8 +4782,8 @@ def test_run_census_still_alarms_when_one_all_rejected_cluster_got_no_verdict(tm
     assert "rejected" in escalation["summary"]
     detail = escalation["detail"].lower()
     assert "systemic" in detail
-    assert re.search(r"\b1\b", detail), "how many clusters got no verdict"
-    assert re.search(r"\b2\b", detail), "how many were refuted with reasons"
+    assert re.search(r"\b1\b[^.]*no verdict", detail), "how many clusters got no verdict"
+    assert re.search(r"\b2\b[^.]*refuted", detail), "how many were refuted with reasons"
     assert _run_record(kwargs)["mass_rejection"] == {"offered": 3}
 
 
