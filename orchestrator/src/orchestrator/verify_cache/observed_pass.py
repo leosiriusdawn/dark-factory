@@ -57,6 +57,7 @@ from orchestrator.verify_cache.observation_store import (
     TestRef,
     Unusable,
     Usable,
+    Writer,
     observation_dir,
     usability,
 )
@@ -204,7 +205,7 @@ def pass_order(modules: Sequence[ModuleConfig], previous: PassRecord | None) -> 
     if previous is None or previous.observation is None:
         return tuple(modules)
     behind = {module.module for module in previous.modules if not module.completed}
-    behind |= {module.module for module in previous.observation.not_run}
+    behind |= {module.module for module in previous.not_run}
     return (*(mc for mc in modules if mc.prefix in behind), *(mc for mc in modules if mc.prefix not in behind))
 
 
@@ -360,7 +361,6 @@ async def _observe(inputs: ObservedPassInputs, seams: ObservedPassSeams, started
     second = await _second_run(context, first, records, started_at)
     observation = PassObservation(
         shim=shim,
-        not_run=first.not_run,
         left_observations=first.left_observations,
         failed_only_observed=reruns.flagged(_Rerun.ONLY_OBSERVED),
         failed_unobserved_too=reruns.flagged(_Rerun.UNOBSERVED_TOO),
@@ -368,7 +368,7 @@ async def _observe(inputs: ObservedPassInputs, seams: ObservedPassSeams, started
         no_longer_observed=deselected,
         second=second,
     )
-    record = _write_record(store, run_dir, seams, started_at, first.passes, observation)
+    record = _write_record(store, run_dir, seams, started_at, first, observation)
     _summarise(record, run_dir)
     if first.observer_absent is not None:
         absent = first.observer_absent
@@ -506,11 +506,14 @@ def _write_record(
     run_dir: Path,
     seams: ObservedPassSeams,
     started_at: datetime,
-    modules: tuple[ModulePass, ...],
+    first: _RunOutcome,
     observation: PassObservation,
 ) -> PassRecord:
     try:
-        record = PassRecord(seams.head(), Observed.YES, started_at, modules, observation)
+        record = PassRecord(
+            seams.head(), Observed.YES, started_at, first.passes, observation,
+            not_run=first.not_run, writer=Writer.OBSERVE_RUN,
+        )
         store.write_record(run_dir, record)
     except (OSError, subprocess.CalledProcessError) as exc:
         raise _CouldNotRun(f'no pass record written to the store {store.root}: {exc}') from exc
@@ -523,7 +526,7 @@ def _summarise(record: PassRecord, run_dir: Path) -> None:
     say(f'observed pass started {_iso(record.started_at)} at {record.head}; pass directory {run_dir}')
     say(f'run: {_listed(module.module for module in record.modules)}')
     say(f'completed: {_listed(module.module for module in record.modules if module.completed)}')
-    say(f'not run: {_listed(f"{module.module} ({module.reason.value})" for module in observation.not_run)}')
+    say(f'not run: {_listed(f"{module.module} ({module.reason.value})" for module in record.not_run)}')
     say(f'left observations: {_listed(sorted(observation.left_observations))}')
     say(_shim_line(observation.shim))
     say(_second_line(observation.second))

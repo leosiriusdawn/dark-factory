@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
@@ -22,7 +22,7 @@ from shared.safe_io import atomic_write_text
 
 from orchestrator.deployed_sha import checkout_head
 from orchestrator.offline_lane_records import EndedBy
-from orchestrator.verify_cache.wire import typed_field, wire_fields
+from orchestrator.verify_cache.wire import optional_field, typed_field, wire_fields
 
 STORE_DIRNAME = 'verify-cache-observations'
 
@@ -30,7 +30,7 @@ STORE_DIRNAME = 'verify-cache-observations'
 #: the stage-1 capstone counts (plans/verify-result-cache-prd-a7-per-test.md A7.10), with room to re-check late.
 RETENTION = timedelta(days=30)
 
-RECORD_FORMAT = 2
+RECORD_FORMAT = 3
 _RECORD_NAME = 'pass.json'
 _NOTES_NAME = 'store.log'
 _STARTED_NAME = 'started.json'
@@ -39,13 +39,15 @@ FALLBACK_PREFIX = 'df-verify-cache-audit-'
 OBSERVED_PASS_PREFIX = 'observed-'
 
 _FORMAT_1_KEYS = frozenset({'format', 'head', 'observed', 'started_at', 'modules'})
-_RECORD_KEYS_BY_FORMAT = {1: _FORMAT_1_KEYS, RECORD_FORMAT: _FORMAT_1_KEYS | {'observation'}}
-_MODULE_KEYS = frozenset({'module', 'cpu_user', 'cpu_system', 'ended', 'completed'})
+_OLDER_RECORD_KEYS = {1: _FORMAT_1_KEYS, 2: _FORMAT_1_KEYS | {'observation'}}
+_RECORD_KEYS = _FORMAT_1_KEYS | {'observation', 'not_run', 'writer'}
+_MODULE_KEYS = frozenset({'module', 'cpu_user', 'cpu_system', 'ended', 'completed', 'wall_seconds'})
 _TEST_REF_KEYS = frozenset({'module', 'test'})
 _NOT_RUN_KEYS = frozenset({'module', 'reason'})
 _SECOND_RUN_KEYS = frozenset({'modules', 'not_run', 'left_observations'})
 _FLAG_NAMES = ('failed_only_observed', 'failed_unobserved_too', 'rerun_without_verdict', 'no_longer_observed')
-_OBSERVATION_KEYS = frozenset({'shim', 'not_run', 'left_observations', 'second', *_FLAG_NAMES})
+_OBSERVATION_KEYS = frozenset({'shim', 'left_observations', 'second', *_FLAG_NAMES})
+_FORMAT_2_OBSERVATION_KEYS = _OBSERVATION_KEYS | {'not_run'}
 _STARTED_KEYS = frozenset({'format', 'started_at'})
 
 _E = TypeVar('_E', bound=StrEnum)
@@ -54,6 +56,19 @@ _E = TypeVar('_E', bound=StrEnum)
 class Observed(StrEnum):
     YES = 'yes'
     NO = 'no'
+
+
+class Writer(StrEnum):
+    """Which command wrote a pass record: the audit, which never observes, or observe-run."""
+
+    AUDIT = 'audit'
+    OBSERVE_RUN = 'observe-run'
+
+
+def _writer_unsaid(observed: Observed) -> Writer:
+    """The writer of a record that does not say, as every record before format 3: the audit wrote
+    the unobserved ones and observe-run the observed ones."""
+    return Writer.OBSERVE_RUN if observed is Observed.YES else Writer.AUDIT
 
 
 @dataclass(frozen=True)
@@ -74,12 +89,14 @@ class CpuTimes:
 
 @dataclass(frozen=True)
 class ModulePass:
-    """One module's test leg in a pass: its CPU, how it ended, and whether its session reached a verdict."""
+    """One module's test leg in a pass: its CPU, how it ended, whether its session reached a verdict,
+    and its wall seconds when they were measured."""
 
     module: str
     cpu: CpuTimes
     ended: EndedBy
     completed: bool
+    wall_seconds: float | None = field(default=None, kw_only=True)
 
     def to_json(self) -> dict[str, object]:
         return {
@@ -88,6 +105,7 @@ class ModulePass:
             'cpu_system': float(self.cpu.system),
             'ended': self.ended.value,
             'completed': self.completed,
+            'wall_seconds': None if self.wall_seconds is None else float(self.wall_seconds),
         }
 
     @classmethod
@@ -99,6 +117,7 @@ class ModulePass:
             cpu,
             _member(EndedBy, fields, 'ended', where),
             typed_field(fields, 'completed', bool, where),
+            wall_seconds=optional_field(fields, 'wall_seconds', float, where),
         )
 
 
@@ -121,7 +140,7 @@ class TestRef:
 
 
 class NotRunReason(StrEnum):
-    """Why an observed pass did not run a module: its limit did not fit the budget, or the pass stopped."""
+    """Why a pass did not run a module: its limit did not fit the budget, or the observed pass stopped."""
 
     BUDGET = 'budget'
     STOPPED = 'stopped'
@@ -205,12 +224,11 @@ class SecondRun:
 
 @dataclass(frozen=True)
 class PassObservation:
-    """What an observed pass adds to its record: the shim, the first run's modules not run and those that
-    left observations, the re-run's flags on tests that failed under observation, and the weekly second run.
+    """What an observed pass adds to its record: the shim, the first run's modules that left observations,
+    the re-run's flags on tests that failed under observation, and the weekly second run.
     """
 
     shim: Shim
-    not_run: tuple[ModuleNotRun, ...]
     left_observations: frozenset[str]
     failed_only_observed: frozenset[TestRef]
     failed_unobserved_too: frozenset[TestRef]
@@ -222,7 +240,6 @@ class PassObservation:
         flags = {name: [ref.to_json() for ref in sorted(getattr(self, name))] for name in _FLAG_NAMES}
         return {
             'shim': _shim_json(self.shim),
-            'not_run': [module.to_json() for module in self.not_run],
             'left_observations': sorted(self.left_observations),
             **flags,
             'second': None if self.second is None else self.second.to_json(),
@@ -235,7 +252,6 @@ class PassObservation:
         second = fields['second']
         return cls(
             shim=_shim_from_json(fields['shim'], f'{where}.shim'),
-            not_run=_items(fields, 'not_run', ModuleNotRun.from_json, where),
             left_observations=_names(fields, 'left_observations', where),
             second=None if second is None else SecondRun.from_json(second, f'{where}.second'),
             **flags,
@@ -244,9 +260,11 @@ class PassObservation:
 
 @dataclass(frozen=True)
 class PassRecord:
-    """What one audit or observed pass ran: the head it ran at, whether it was observed, when it started, and each module's test leg.
+    """What one audit or observe-run pass ran: the head it ran at, whether it was observed, when it started,
+    each module's test leg, the modules it did not run, and which command wrote it.
 
     An observed pass, and only an observed one, carries its ``observation``; ``modules`` is its first run.
+    A record that does not say who wrote it gets ``_writer_unsaid``'s answer; the audit never observes.
     """
 
     head: str
@@ -254,44 +272,86 @@ class PassRecord:
     started_at: datetime
     modules: tuple[ModulePass, ...]
     observation: PassObservation | None = None
+    not_run: tuple[ModuleNotRun, ...] = field(default=(), kw_only=True)
+    writer: Writer | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         if (self.observed is Observed.YES) != (self.observation is not None):
             present = 'None' if self.observation is None else 'present'
             raise ValueError(f'PassRecord.observed is {self.observed.value!r} but its observation is {present}')
+        if self.writer is None:
+            object.__setattr__(self, 'writer', _writer_unsaid(self.observed))
+        if self.observed is Observed.YES and self.writer is Writer.AUDIT:
+            raise ValueError(f'PassRecord.writer is {Writer.AUDIT.value!r} but observed is {self.observed.value!r}: the audit never observes')
 
     def to_json(self) -> dict[str, object]:
+        assert self.writer is not None
         return {
             'format': RECORD_FORMAT,
             'head': self.head,
             'observed': self.observed.value,
             'started_at': self.started_at.astimezone(UTC).isoformat(),
             'modules': [module.to_json() for module in self.modules],
+            'not_run': [module.to_json() for module in self.not_run],
+            'writer': self.writer.value,
             'observation': None if self.observation is None else self.observation.to_json(),
         }
 
     @classmethod
     def from_json(cls, payload: object, where: str) -> PassRecord:
-        fields = wire_fields(payload, _record_keys(payload), where)
+        fields = wire_fields(_in_current_shape(payload, where), _RECORD_KEYS, where)
         found_format = typed_field(fields, 'format', int, where)
-        if found_format not in _RECORD_KEYS_BY_FORMAT:
-            raise ValueError(f'{where}.format is {found_format}; this reader reads formats {sorted(_RECORD_KEYS_BY_FORMAT)}')
-        observation = fields.get('observation')
+        if found_format != RECORD_FORMAT:
+            known = sorted((*_OLDER_RECORD_KEYS, RECORD_FORMAT))
+            raise ValueError(f'{where}.format is {found_format}; this reader reads formats {known}')
+        observation = fields['observation']
         return cls(
             typed_field(fields, 'head', str, where),
             _member(Observed, fields, 'observed', where),
             _aware_time(fields, 'started_at', where),
             _items(fields, 'modules', ModulePass.from_json, where),
             None if observation is None else PassObservation.from_json(observation, f'{where}.observation'),
+            not_run=_items(fields, 'not_run', ModuleNotRun.from_json, where),
+            writer=_member(Writer, fields, 'writer', where),
         )
 
 
-def _record_keys(payload: object) -> frozenset[str]:
-    """The keys a record of *payload*'s declared format must have; the current format's when it declares none it knows."""
+def _in_current_shape(payload: object, where: str) -> object:
+    """*payload* in the current format's shape when it declares an older format, after checking that
+    format's own keys; any other payload unchanged, for the strict decode to read or refuse.
+
+    Format 1 had no observation; format 2 kept the not-run modules in its observation; neither measured
+    wall seconds or said who wrote it.
+    """
     found = payload.get('format') if isinstance(payload, dict) else None
-    if isinstance(found, int) and not isinstance(found, bool) and found in _RECORD_KEYS_BY_FORMAT:
-        return _RECORD_KEYS_BY_FORMAT[found]
-    return _RECORD_KEYS_BY_FORMAT[RECORD_FORMAT]
+    if not isinstance(found, int) or isinstance(found, bool) or found not in _OLDER_RECORD_KEYS:
+        return payload
+    fields = wire_fields(payload, _OLDER_RECORD_KEYS[found], where)
+    observed = _member(Observed, fields, 'observed', where)
+    current = {
+        **fields,
+        'format': RECORD_FORMAT,
+        'modules': _untimed(fields['modules']),
+        'not_run': [],
+        'writer': _writer_unsaid(observed).value,
+        'observation': fields.get('observation'),
+    }
+    if current['observation'] is None:
+        return current
+    observation = dict(wire_fields(current['observation'], _FORMAT_2_OBSERVATION_KEYS, f'{where}.observation'))
+    current['not_run'] = observation.pop('not_run')
+    second = observation['second']
+    if isinstance(second, dict) and 'modules' in second:
+        observation['second'] = {**second, 'modules': _untimed(second['modules'])}
+    current['observation'] = observation
+    return current
+
+
+def _untimed(modules: object) -> object:
+    """An older record's *modules* with no wall seconds measured; anything not a list of objects is left for the decode to refuse."""
+    if not isinstance(modules, list):
+        return modules
+    return [{**module, 'wall_seconds': None} if isinstance(module, dict) else module for module in modules]
 
 
 _D = TypeVar('_D')
@@ -334,8 +394,8 @@ def usability(record: PassRecord) -> Usable | Unusable:
     uncounted = [
         reason for module in record.modules if (reason := _why_not_counted(module, observation.left_observations))
     ]
-    not_run = [f'{module.module}: not run ({module.reason.value})' for module in observation.not_run]
-    total = len(record.modules) + len(observation.not_run)
+    not_run = [f'{module.module}: not run ({module.reason.value})' for module in record.not_run]
+    total = len(record.modules) + len(record.not_run)
     if total == 0:
         return Unusable(('the pass knew no audit module',))
     usable = len(record.modules) - len(uncounted)
@@ -543,7 +603,7 @@ class RunDirectory:
             self.note('no pass record written: this run has no observation store')
             return
         try:
-            record = PassRecord(checkout_head(tree), observed, self.started_at, tuple(modules))
+            record = PassRecord(checkout_head(tree), observed, self.started_at, tuple(modules), writer=Writer.AUDIT)
             self.store.write_record(self.path, record)
         except (OSError, subprocess.CalledProcessError) as exc:
             self.note(f'no pass record written for {tree}: {_described(exc)}')

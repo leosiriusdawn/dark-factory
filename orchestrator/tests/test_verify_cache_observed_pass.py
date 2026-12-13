@@ -489,7 +489,7 @@ class TestObserverStart:
         assert harness.legs.modules == ['alpha']
         [record] = harness.records()
         assert record.observation is not None
-        assert record.observation.not_run == (
+        assert record.not_run == (
             ModuleNotRun('beta', NotRunReason.STOPPED), ModuleNotRun('tests/scripts', NotRunReason.STOPPED),
         )
         assert isinstance(usability(record), Unusable)
@@ -511,7 +511,7 @@ class TestObserverStart:
         assert harness.legs.modules == ['alpha', 'beta']
         [record] = harness.records()
         assert record.observation is not None
-        assert record.observation.not_run == (ModuleNotRun('tests/scripts', NotRunReason.STOPPED),)
+        assert record.not_run == (ModuleNotRun('tests/scripts', NotRunReason.STOPPED),)
 
     def test_a_module_that_did_not_complete_but_left_observations_proves_the_observer_started(
         self, harness: _Harness, capsys: pytest.CaptureFixture[str],
@@ -521,7 +521,7 @@ class TestObserverStart:
         assert harness.first_modules == list(_MODULES)
         [record] = harness.records()
         assert record.observation is not None
-        assert record.observation.not_run == ()
+        assert record.not_run == ()
         assert 'the observer did not start' not in _out(capsys)
 
 
@@ -547,7 +547,7 @@ class TestBudget:
         assert harness.first_modules == ['alpha', 'tests/scripts']
         [record] = harness.records()
         assert record.observation is not None
-        assert record.observation.not_run == (ModuleNotRun('beta', NotRunReason.BUDGET),)
+        assert record.not_run == (ModuleNotRun('beta', NotRunReason.BUDGET),)
         assert 'beta (budget)' in _out(capsys)
 
     def test_the_next_pass_runs_what_the_last_left_not_run_or_not_completed_first(self, tmp_path: Path) -> None:
@@ -822,7 +822,7 @@ class TestSecondRun:
         assert harness.legs.modules == ['alpha', 'beta', 'tests/scripts', 'alpha', 'beta']
         [record] = harness.records()
         assert record.observation is not None
-        assert record.observation.not_run == ()
+        assert record.not_run == ()
         assert record.observation.second is not None
         assert record.observation.second.not_run == (ModuleNotRun('tests/scripts', NotRunReason.BUDGET),)
 
@@ -889,7 +889,7 @@ def _check(store: ObservationStore | StoreMissing, capsys: pytest.CaptureFixture
 
 def _observed_record(started_at: datetime, modules: Sequence[ModulePass], left: frozenset[str]) -> PassRecord:
     observation = PassObservation(
-        shim=ShimNotBuilt('no compiler'), not_run=(), left_observations=left, failed_only_observed=frozenset(),
+        shim=ShimNotBuilt('no compiler'), left_observations=left, failed_only_observed=frozenset(),
         failed_unobserved_too=frozenset(), rerun_without_verdict=frozenset(), no_longer_observed=frozenset(),
         second=None,
     )

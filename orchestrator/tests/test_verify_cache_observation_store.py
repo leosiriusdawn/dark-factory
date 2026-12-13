@@ -379,6 +379,17 @@ _SECOND = SecondRun(
 )
 
 
+def _timed(module: ModulePass, seconds: float) -> ModulePass:
+    return ModulePass(module.module, module.cpu, module.ended, module.completed, wall_seconds=seconds)
+
+
+_TIMED_SECOND = SecondRun(
+    modules=(_timed(ModulePass('alpha', CpuTimes(2.5, 0.5), EndedBy.EXIT, True), 33.5),),
+    not_run=(ModuleNotRun('beta', NotRunReason.BUDGET),),
+    left_observations=frozenset({'alpha'}),
+)
+
+
 class TestObservedPassRecord:
     @pytest.mark.parametrize(
         'record',
@@ -425,17 +436,6 @@ class TestObservedPassRecord:
         [record] = store.records()
         assert record.writer is Writer.AUDIT
         assert record.not_run == ()
-
-
-def _timed(module: ModulePass, seconds: float) -> ModulePass:
-    return ModulePass(module.module, module.cpu, module.ended, module.completed, wall_seconds=seconds)
-
-
-_TIMED_SECOND = SecondRun(
-    modules=(_timed(ModulePass('alpha', CpuTimes(2.5, 0.5), EndedBy.EXIT, True), 33.5),),
-    not_run=(ModuleNotRun('beta', NotRunReason.BUDGET),),
-    left_observations=frozenset({'alpha'}),
-)
 
 
 def _plain(
