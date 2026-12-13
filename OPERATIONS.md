@@ -2744,9 +2744,11 @@ main-health fix is exempt by its own predicate); the allowance reserve hold;
 dependency and delivered-check verdicts; lock admission; the store re-read
 at claim confirmation; the run-slot limit; and the dispatch scope (a pass
 scoped to the main-health-fix reserve skips it). A member that cannot start
-is passed over and consumes nothing: no run slot, park, reservation or skip
-count. It keeps its files, and the next member is tried. When no member
-starts, pins and the rest of the pass run as before.
+is passed over, and the step itself records nothing against it: no run slot,
+park, reservation or skip count. It keeps its files, and the next member is
+tried. When no member starts, pins and the rest of the pass run as before,
+and the scored phase later in that pass treats a member as an ordinary
+candidate, so a member can show a skip count or a park from that phase.
 
 **How to read it.**
 
