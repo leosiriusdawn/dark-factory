@@ -120,15 +120,38 @@ class Tables:
 class FilingAttempted:
     filed: Filed
 
+    def to_json(self) -> dict[str, object]:
+        return {
+            'attempted': True,
+            'why_not': None,
+            'interrupted': None,
+            'server_answered': self.filed.server_answered,
+            'lookup_failure': self.filed.lookup_failure,
+            'submitted': self.filed.submitted,
+            'counts': {state.value: count for state, count in self.filed.counts().items()},
+        }
+
 
 @dataclass(frozen=True)
 class FilingNotAttempted:
     why: str
 
+    def to_json(self) -> dict[str, object]:
+        return {
+            'attempted': False, 'why_not': self.why, 'interrupted': None, 'server_answered': None,
+            'lookup_failure': None, 'submitted': 0, 'counts': {},
+        }
+
 
 @dataclass(frozen=True)
 class FilingInterrupted:
     why: str
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            'attempted': True, 'why_not': None, 'interrupted': self.why, 'server_answered': None,
+            'lookup_failure': None, 'submitted': None, 'counts': {},
+        }
 
 
 FilingOutcome = FilingAttempted | FilingNotAttempted | FilingInterrupted
@@ -373,15 +396,74 @@ class SectionRecord:
 
 
 @dataclass(frozen=True)
+class PassSummary:
+    """One observed pass the report read: where it is, the head and time it started at, and whether it is usable."""
+
+    directory: Path
+    head: str
+    started_at: datetime
+    usable: bool
+
+    @classmethod
+    def of(cls, stored: StoredPass) -> PassSummary:
+        record = stored.record
+        return cls(stored.directory, record.head, record.started_at, isinstance(usability(record), Usable))
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            'directory': str(self.directory),
+            'head': self.head,
+            'started_at': self.started_at.isoformat(),
+            'usable': self.usable,
+        }
+
+
+@dataclass(frozen=True)
+class ReadSummary:
+    """What the report read: the observed passes oldest first, the pass the tables read, why the read
+    failed if it did, and the flagged tests whose seconds are unknown."""
+
+    passes: tuple[PassSummary, ...] = ()
+    tables_pass: Path | None = None
+    failure: tuple[str, ...] | None = None
+    unknown_seconds: tuple[UnknownSeconds, ...] = ()
+
+    @classmethod
+    def of(cls, read: StoreRead) -> ReadSummary:
+        match read:
+            case ReadFailure(reasons=reasons):
+                return cls(failure=reasons)
+            case NoProducer():
+                return cls()
+            case ReadPasses():
+                return cls(
+                    passes=tuple(PassSummary.of(stored) for stored in read.observed),
+                    tables_pass=None if read.tables_pass is None else read.tables_pass.directory,
+                    unknown_seconds=read.unknown_seconds,
+                )
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            'passes': [summary.to_json() for summary in self.passes],
+            'tables_pass': None if self.tables_pass is None else str(self.tables_pass),
+            'failure': None if self.failure is None else list(self.failure),
+            'unknown_seconds': [
+                {'tests': [f'{ref.module}: {ref.test}' for ref in sorted(item.tests)], 'reason': item.reason}
+                for item in self.unknown_seconds
+            ],
+        }
+
+
+@dataclass(frozen=True)
 class ReportRunRecord:
     """What one run read, each section's state and counts, and the filing outcome. The filing cap's
     stamp lives in F1's run record, which this names and does not copy."""
 
     at: datetime
     run_id: str
-    read: dict[str, object]
-    sections: dict[str, SectionRecord]
-    filing: dict[str, object]
+    read: ReadSummary
+    sections: Mapping[str, SectionRecord]
+    filing: FilingOutcome
     filing_run_record: Path
 
     @classmethod
@@ -389,9 +471,9 @@ class ReportRunRecord:
         return cls(
             at=inputs.now,
             run_id=_run_id(inputs.now),
-            read=_read_json(report.read),
-            sections=_sections(report),
-            filing=_filing_json(report.filing),
+            read=ReadSummary.of(report.read),
+            sections=MappingProxyType(_sections(report)),
+            filing=report.filing,
             filing_run_record=run_record_path(inputs.main_checkout, Instrument.REPORT),
         )
 
@@ -400,36 +482,14 @@ class ReportRunRecord:
             'format': REPORT_RECORD_FORMAT,
             'at': self.at.isoformat(),
             'run_id': self.run_id,
-            'read': self.read,
+            'read': self.read.to_json(),
             'sections': {name: section.to_json() for name, section in self.sections.items()},
-            'filing': self.filing,
+            'filing': self.filing.to_json(),
             'filing_run_record': str(self.filing_run_record),
         }
 
     def write(self, path: Path) -> None:
         atomic_write_text(path, json.dumps(self.to_json(), indent=2) + '\n', mkdir=True)
-
-
-def _read_json(read: StoreRead) -> dict[str, object]:
-    if isinstance(read, ReadFailure):
-        return {'passes': [], 'tables_pass': None, 'failure': list(read.reasons), 'unknown_seconds': []}
-    if isinstance(read, NoProducer):
-        return {'passes': [], 'tables_pass': None, 'failure': None, 'unknown_seconds': []}
-    passes = [
-        {
-            'directory': str(stored.directory),
-            'head': stored.record.head,
-            'started_at': stored.record.started_at.isoformat(),
-            'usable': isinstance(usability(stored.record), Usable),
-        }
-        for stored in read.observed
-    ]
-    tables_pass = None if read.tables_pass is None else str(read.tables_pass.directory)
-    unknown = [
-        {'tests': [f'{ref.module}: {ref.test}' for ref in sorted(item.tests)], 'reason': item.reason}
-        for item in read.unknown_seconds
-    ]
-    return {'passes': passes, 'tables_pass': tables_pass, 'failure': None, 'unknown_seconds': unknown}
 
 
 def _sections(report: Report) -> dict[str, SectionRecord]:
@@ -458,31 +518,3 @@ def _counts(
     """A section's rows, its distinct tests and their seconds, each test counted once however many rows it reaches."""
     tests = {test for row in rows for test in row.tests}
     return SectionRecord(state, len(rows), len(tests), sum(seconds.get(test, 0.0) for test in tests))
-
-
-def _filing_json(filing: FilingOutcome) -> dict[str, object]:
-    match filing:
-        case FilingNotAttempted(why=why):
-            return {
-                'attempted': False, 'why_not': why, 'interrupted': None, 'server_answered': None,
-                'lookup_failure': None, 'submitted': 0, 'counts': {},
-            }
-        case FilingInterrupted(why=why):
-            return {
-                'attempted': True, 'why_not': None, 'interrupted': why, 'server_answered': None,
-                'lookup_failure': None, 'submitted': None, 'counts': {},
-            }
-        case FilingAttempted(filed=filed):
-            return _filed_json(filed)
-
-
-def _filed_json(filed: Filed) -> dict[str, object]:
-    return {
-        'attempted': True,
-        'why_not': None,
-        'interrupted': None,
-        'server_answered': filed.server_answered,
-        'lookup_failure': filed.lookup_failure,
-        'submitted': filed.submitted,
-        'counts': {state.value: count for state, count in filed.counts().items()},
-    }
