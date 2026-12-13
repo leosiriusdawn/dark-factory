@@ -3861,15 +3861,37 @@ class IdentityLockConfig(BaseModel):
         default=5.0,
         gt=0,
         description=(
-            'Bound on every MCP and reconciliation identity mutator\'s wait for '
-            'backends/graphiti_client.py::GraphitiBackend.identity_lock: '
-            'merge_entities, rename_entity, delete_entity, reassign_edge, '
-            'ensure_entity_node and the maintenance/cross_graph_move.py moves. '
-            'The durable-queue worker is the one unbounded holder, across a full '
-            'LLM extraction, so an unbounded wait here could block an MCP request '
-            'for tens of seconds. On expiry the call refuses with IdentityLockBusy '
-            'naming the group and touches nothing. Green-tier hot-reloadable: '
-            'read live per call and passed as identity_lock\'s timeout argument.'
+            'The INTERACTIVE caller class\'s bound (MCP tools, reconciliation) on '
+            'both halves of backends/graphiti_client.py::GraphitiBackend.'
+            'bounded_identity_locks: merge_entities, rename_entity, delete_entity, '
+            'reassign_edge and ensure_entity_node. The cross_graph_move moves use '
+            'maintenance_acquire_timeout_seconds instead. The durable-queue worker '
+            'is the one unbounded holder, across a full LLM extraction, so an '
+            'unbounded wait here could block an MCP request for tens of seconds. '
+            'On expiry the call refuses with IdentityLockBusy naming the group and '
+            'its holder, and touches nothing. Green-tier hot-reloadable: read live '
+            'per call.'
+        ),
+    )
+    maintenance_acquire_timeout_seconds: float = Field(
+        default=300.0,
+        gt=0,
+        description=(
+            'The MAINTENANCE caller class\'s bound on both halves of '
+            'backends/graphiti_client.py::GraphitiBackend.bounded_identity_locks: '
+            'the maintenance/cross_graph_move.py moves and the raw maintenance '
+            'sites. On expiry the call refuses with IdentityLockBusy and touches '
+            'nothing. Green-tier hot-reloadable: read live per call.'
+        ),
+    )
+    maintenance_max_hold_seconds: float = Field(
+        default=60.0,
+        gt=0,
+        description=(
+            'Budget for one MAINTENANCE hold taken through '
+            'GraphitiBackend.bounded_identity_locks. A hold that lasts longer '
+            'logs identity_hold_overrun on release; it is not enforced. '
+            'Green-tier hot-reloadable: read live per call.'
         ),
     )
 
