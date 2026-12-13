@@ -778,8 +778,11 @@ successful write, so a refused or failed write never carries it:
 | `polarity_warnings` | each per-sidecar report under `manifest_stamping.sidecars` | warn-tier findings for checks that were still copied |
 | `substitutions` | each per-sidecar report under `manifest_stamping.sidecars` | `{task_id, label, name, code, replaced, substitute}` for each declared-filename grep copied as the `kind: "path"` check it prescribes |
 
-The full `manifest_stamping` report shape is stated once, in
-`skills/prd/references/decompose-mode.md` Step 5.5.
+The full `manifest_stamping` report shape is the contract in the
+`fused-memory/src/fused_memory/server/manifest_stamping.py` module docstring,
+the home `commit_planning`'s own docstring names;
+`skills/prd/references/decompose-mode.md` Step 5.5 summarises it for decompose
+sessions.
 
 **Auditing the existing population.** `scripts/audit_delivered_checks.py` is a
 read-only, status-aware sweep over the descriptors already committed, which the
