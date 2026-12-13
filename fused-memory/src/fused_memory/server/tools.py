@@ -3754,14 +3754,19 @@ def create_mcp_server(
 
         A declaration is RECORDED on every write, so every one is
         conflict-checked. A task entry may carry a 'relation' word saying how
-        the memory leans on the task: 'blocker' (it holds only until the task
-        finishes), 'cause' (the task introduced it), 'fix' (the task is meant
-        to remove it) or 'relevant'. A FILE entry,
+        the memory leans on the task: 'blocker' when what the memory says holds
+        only until the task finishes; 'cause' when the task introduced what the
+        memory describes; 'fix' when the task is meant to remove the problem
+        the memory describes; 'relevant' when related only: nothing in the
+        memory leans on the task. A FILE entry,
         {'kind': 'file', 'path': <repo-relative path>}, says "re-examine this
         memory when the file changes"; file links are kept only on a note, so a
         file entry on a graph-only write (an entities_and_relations,
         temporal_facts or decisions_and_rationale category without dual_write)
-        is rejected as a ValidationError naming dual_write.
+        is rejected as a ValidationError naming dual_write. With no category,
+        the server picks the store after this check: if it picks the graph
+        alone, the write still lands and the reply lists the paths it did not
+        keep under file_links_not_recorded.
 
         Content claiming that a named commit or ticket exists ("landed in commit
         <sha>", "re-filed as ticket tkt_...") is cross-checked against git /
@@ -3860,8 +3865,10 @@ def create_mcp_server(
                       ASCII digits), never a label like "Task 3127"; 'relation'
                       is one of 'blocker', 'cause', 'fix', 'relevant', at most
                       one per task. A file entry is {'kind': 'file', 'path':
-                      <repo-relative path>}, at most ten, refused on a
-                      graph-only write. This is NOT "all entities": the
+                      <repo-relative path>}, at most ten distinct files,
+                      refused on a graph-only category and listed under
+                      file_links_not_recorded when an unclassified write lands
+                      on the graph alone. This is NOT "all entities": the
                       extraction pipeline legitimately derives entities no caller
                       could predict, and this parameter names only the referents
                       the memory is ABOUT. A declaration the content contradicts

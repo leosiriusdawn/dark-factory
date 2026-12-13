@@ -53,9 +53,13 @@ import pytest
 from orchestrator.agents.roles import ROLES
 from orchestrator.review_checkpoint import render_reflection_instructions
 
+from fused_memory.models.enums import MemoryCategory
 from fused_memory.server.entities_gate import NoteDestination, entities_gate
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.utils.referent_resolution import render_referent_declaration_guidance
+from fused_memory.utils.referent_resolution import (
+    RELATION_MEANINGS,
+    render_referent_declaration_guidance,
+)
 
 pytestmark = [pytest.mark.whole_tree_guard]
 
@@ -66,6 +70,8 @@ _DECLARATION_KEYWORD = 'entities'
 
 _DECLARATION_RE = re.compile(rf'(?<!\w){_DECLARATION_KEYWORD}[ \t]*=(?!=)[ \t]*')
 _CONTENT_RE = re.compile(r'(?<!\w)content[ \t]*=(?!=)[ \t]*')
+_CATEGORY_RE = re.compile(r'(?<!\w)category[ \t]*=(?!=)[ \t]*')
+_DUAL_WRITE_RE = re.compile(r'(?<!\w)dual_write[ \t]*=[ \t]*True\b')
 _WRITE_CALL_RE = re.compile(r'add_(?:memory|episode)[ \t]*\(')
 _STRING_RE = re.compile(r"""'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*\"""")
 
@@ -77,6 +83,10 @@ class DeclaredExample:
     literal: list[Any]
     content: str | None
     where: str
+    #: Whether the write keeps a note, read from the call's own tool,
+    #: ``category=`` and ``dual_write=``, so a file entry is judged as the live
+    #: tool would judge it.
+    note_destination: NoteDestination = NoteDestination.UNDECIDED
 
 
 def _declared_examples(text: str, *, origin: str) -> list[DeclaredExample]:
@@ -101,6 +111,7 @@ def _declared_example(text: str, match: re.Match[str], *, origin: str) -> Declar
         literal=_list_literal(text, match.end(), where=where),
         content=_call_content(text, match.start(), where=where),
         where=where,
+        note_destination=_call_destination(text, match.start(), where=where),
     )
 
 
@@ -139,6 +150,32 @@ def _call_content(text: str, offset: int, *, where: str) -> str | None:
         'quoted string, so the declaration cannot be checked against it.'
     )
     return ast.literal_eval(string.group())
+
+
+def _call_destination(text: str, offset: int, *, where: str) -> NoteDestination:
+    """Where the write call enclosing *offset* keeps its note, as the live tools decide.
+
+    An ``add_episode`` keeps none. An ``add_memory`` with a quoted ``category=``
+    is judged by :meth:`NoteDestination.of`; with no quoted category the server
+    classifies it, so it stays UNDECIDED, as does a declaration outside any call.
+    """
+    call = _enclosing_write_call(text, offset)
+    if call is None:
+        return NoteDestination.UNDECIDED
+    if text[:call[0]].rstrip().endswith('add_episode'):
+        return NoteDestination.STORES_NONE
+    match = _CATEGORY_RE.search(text, *call)
+    string = None if match is None else _STRING_RE.match(text, match.end())
+    if string is None:
+        return NoteDestination.UNDECIDED
+    value = ast.literal_eval(string.group())
+    assert value in {c.value for c in MemoryCategory}, (
+        f'{where}: the enclosing call names category {value!r}, which is not a '
+        'memory category, so its declaration cannot be judged as the tool would.'
+    )
+    return NoteDestination.of(
+        MemoryCategory(value), dual_write=_DUAL_WRITE_RE.search(text, *call) is not None,
+    )
 
 
 def _enclosing_write_call(text: str, offset: int) -> tuple[int, int] | None:
@@ -239,7 +276,7 @@ def _rejection(example: DeclaredExample) -> str | None:
         example.literal,
         content=example.content if example.content is not None else _CONTENT_NAMING_NO_TASK,
         group_id=_GROUP_ID,
-        note_destination=NoteDestination.UNDECIDED,
+        note_destination=example.note_destination,
     )
     if block is None:
         return None
@@ -376,3 +413,63 @@ add_episode(source="text", content="Task 333 notes", entities=[{'kind': 'task', 
         (222, None),
         (333, 'Task 333 notes'),
     ]
+
+
+_FILE_ENTRY = "[{'kind': 'file', 'path': 'scripts/x.py'}]"
+
+
+@pytest.mark.parametrize(
+    ('call', 'accepted'),
+    [
+        (f'add_memory(content="x", category="procedural_knowledge", entities={_FILE_ENTRY})', True),
+        (f'add_memory(content="x", category="decisions_and_rationale", entities={_FILE_ENTRY})', False),
+        (
+            f'add_memory(content="x", category="decisions_and_rationale", dual_write=True, '
+            f'entities={_FILE_ENTRY})',
+            True,
+        ),
+        (f'add_memory(content="x", entities={_FILE_ENTRY})', True),
+        (f'add_episode(content="x", entities={_FILE_ENTRY})', False),
+    ],
+    ids=['notes-category', 'graph-category', 'graph-dual-write', 'unclassified', 'episode'],
+)
+def test_a_file_entry_is_judged_by_its_own_calls_destination(call, accepted):
+    [example] = _declared_examples(call, origin=_ORIGIN)
+
+    assert (_rejection(example) is None) is accepted
+
+
+def test_an_unknown_category_fails_loudly():
+    with pytest.raises(AssertionError, match='not a memory category'):
+        _declared_examples(
+            'add_memory(content="x", category="decisions", entities=[])', origin=_ORIGIN,
+        )
+
+
+# ── Restated relation meanings match their one home ──────────────────────────
+
+
+def _tool_description(tool_name: str) -> str:
+    tool = create_mcp_server(AsyncMock())._tool_manager.get_tool(tool_name)
+    assert tool is not None, f'the {tool_name} tool is not registered on the MCP server'
+    return tool.description
+
+
+@pytest.mark.parametrize(
+    ('site_id', 'load'),
+    [
+        ('add_memory-tool-description', lambda: _tool_description('add_memory')),
+        ('.claude/commands/memory.md', partial(_read_repo_doc, '.claude/commands/memory.md')),
+    ],
+    ids=['add_memory-tool-description', 'memory.md'],
+)
+def test_every_restated_relation_meaning_is_the_one_in_relation_meanings(site_id, load):
+    text = ' '.join(load().split())
+
+    missing = [
+        f'{word.value}: {meaning}' for word, meaning in RELATION_MEANINGS.items() if meaning not in text
+    ]
+    assert not missing, (
+        f'{site_id} restates the relation words without these meanings, worded as '
+        f'referent_resolution.RELATION_MEANINGS words them: {missing}'
+    )
