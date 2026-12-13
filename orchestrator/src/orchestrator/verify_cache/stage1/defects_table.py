@@ -29,7 +29,7 @@ from orchestrator.verify_cache.stage1.anchors import (
     child_read_site,
     code_site,
 )
-from orchestrator.verify_cache.stage1.passes import ChargedWork, ReadPasses, seconds_by_test, works
+from orchestrator.verify_cache.stage1.passes import ChargedWork, ReadPasses
 
 #: How many accesses a filed row's statement lists before it counts the rest.
 STATEMENT_ACCESSES = 10
@@ -159,14 +159,12 @@ def defects_table(read: ReadPasses, *, tree: Path, home: Path, main_checkout: Pa
     paths = _Paths(PurePosixPath(tree), PurePosixPath(main_checkout), PurePosixPath(home))
     tests: defaultdict[TableSite, set[TestRef]] = defaultdict(set)
     accesses: defaultdict[TableSite, dict[DefectAccess, None]] = defaultdict(dict)
-    seconds: dict[TestRef, float] = {}
     for module in read.modules:
-        seconds.update(seconds_by_test(module))
-        for work in works(module):
+        for work in module.works:
             for site, access in _sited_defects(work, paths):
                 tests[site].update(work.tests)
                 accesses[site][access] = None
-    rows = (_row(site, frozenset(tests[site]), tuple(found), seconds, paths) for site, found in accesses.items())
+    rows = (_row(site, frozenset(tests[site]), tuple(found), read.tables_seconds, paths) for site, found in accesses.items())
     return tuple(sorted(rows, key=lambda row: (-row.seconds, row.site_text)))
 
 

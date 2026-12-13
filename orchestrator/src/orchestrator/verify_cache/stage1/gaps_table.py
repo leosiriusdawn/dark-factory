@@ -25,8 +25,6 @@ from orchestrator.verify_cache.stage1.passes import (
     ChargedWork,
     ModuleObservations,
     ReadPasses,
-    seconds_by_test,
-    works,
 )
 
 
@@ -82,10 +80,9 @@ def gaps_table(read: ReadPasses) -> tuple[GapsTableRow, ...]:
     """Table 2 of *read*'s tables pass: one row per gap and site, largest summed seconds first."""
     tests: defaultdict[tuple[ToolGap, GapSite], set[TestRef]] = defaultdict(set)
     details: defaultdict[tuple[ToolGap, GapSite], dict[str, None]] = defaultdict(dict)
-    seconds: dict[TestRef, float] = {}
+    seconds = read.tables_seconds
     for module in read.modules:
-        seconds.update(seconds_by_test(module))
-        found = [(work.tests, gap) for work in works(module) for gap in _work_gaps(work)]
+        found = [(work.tests, gap) for work in module.works for gap in _work_gaps(work)]
         found += [(_file_tests(module.module, observed), gap) for observed in module.files for gap in _file_gaps(module, observed)]
         for charged, gap in found:
             tests[gap.gap, gap.site].update(charged)

@@ -60,7 +60,6 @@ from orchestrator.verify_cache.stage1.passes import (
     ReadPasses,
     StoreRead,
     read_store,
-    seconds_by_test,
 )
 from orchestrator.verify_cache.stage1_report_limits import FILING_CAP
 from orchestrator.verify_cache.tree_objects import TreeReadError
@@ -418,7 +417,7 @@ def _sections(report: Report) -> dict[str, SectionRecord]:
         failed = SectionRecord(SectionState.COULD_NOT_READ, 0, 0, 0.0)
         return dict.fromkeys(('table_1', 'table_2', 'table_3', 'failed_unobserved_too', 'table_4'), failed)
     flagged = [test for row in tables.flags for test in row.tests]
-    seconds = _tables_seconds(read)
+    seconds = read.tables_seconds if isinstance(read, ReadPasses) else {}
     return {
         'table_1': _counts(_tables_state(read), tables.defects, seconds),
         'table_2': _counts(_tables_state(read), tables.gaps, seconds),
@@ -428,12 +427,6 @@ def _sections(report: Report) -> dict[str, SectionRecord]:
         ),
         'table_4': SectionRecord(_TABLE_4_STATE, 0, 0, 0.0),
     }
-
-
-def _tables_seconds(read: NoProducer | ReadPasses) -> dict[TestRef, float]:
-    if isinstance(read, NoProducer):
-        return {}
-    return {test: seconds for module in read.modules for test, seconds in seconds_by_test(module).items()}
 
 
 def _counts(

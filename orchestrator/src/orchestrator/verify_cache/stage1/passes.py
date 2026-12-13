@@ -39,23 +39,43 @@ from orchestrator.verify_cache.observation_store import (
 
 
 @dataclass(frozen=True)
+class ChargedWork:
+    """One test window, wider-fixture phase or load, and the tests its work is charged to; ``owner`` is a load's."""
+
+    tests: frozenset[TestRef]
+    accesses: tuple[ObservedAccess, ...]
+    unplaced: tuple[UnplacedAccess, ...]
+    children: tuple[ChildObservation, ...]
+    owner: ModuleOwner | PackageOwner | None
+
+
+@dataclass(frozen=True)
 class ModuleObservations:
-    """One module's first-run observation files in the tables' pass, one per worker."""
+    """One module's first-run observation files in the tables' pass, one per worker, with the observed work
+    charged to its tests and each test's seconds, both derived once by :meth:`of`."""
 
     module: str
     files: tuple[ObservationFile, ...]
+    works: tuple[ChargedWork, ...]
+    seconds: Mapping[TestRef, float]
+
+    @classmethod
+    def of(cls, module: str, files: tuple[ObservationFile, ...]) -> ModuleObservations:
+        return cls(module, files, _works(module, files), _seconds(module, files))
 
 
 @dataclass(frozen=True)
 class ReadPasses:
     """What the store holds: every observed pass oldest first, the newest usable one the tables read
-    (None when none is usable), the newest pass's reasons when it is unusable, the tables' modules, and
-    each test flagged as failing only under observation with its seconds in the newest pass that flagged it."""
+    (None when none is usable), the newest pass's reasons when it is unusable, the tables' modules, every
+    test's seconds in the tables pass (empty when there is none), and each test flagged as failing only
+    under observation with its seconds in the newest pass that flagged it."""
 
     observed: tuple[StoredPass, ...]
     tables_pass: StoredPass | None
     newest_unusable: tuple[str, ...]
     modules: tuple[ModuleObservations, ...]
+    tables_seconds: Mapping[TestRef, float]
     flagged_seconds: Mapping[TestRef, float]
 
 
@@ -83,6 +103,7 @@ def read_store(store: ObservationStore | StoreMissing) -> StoreRead:
             return NoProducer()
         tables_pass = _newest_usable(observed)
         modules = () if tables_pass is None else _module_observations(tables_pass)
+        tables_seconds = MappingProxyType({ref: spent for module in modules for ref, spent in module.seconds.items()})
         flagged_seconds = _flagged_seconds(observed, tables_pass, modules)
     except (MalformedPassRecord, ObservationFileError) as exc:
         return ReadFailure((str(exc),))
@@ -90,7 +111,7 @@ def read_store(store: ObservationStore | StoreMissing) -> StoreRead:
         return ReadFailure((f'{type(exc).__name__}: {exc}',))
     newest = usability(observed[-1].record)
     unusable = newest.missing if isinstance(newest, Unusable) else ()
-    return ReadPasses(observed, tables_pass, unusable, modules, flagged_seconds)
+    return ReadPasses(observed, tables_pass, unusable, modules, tables_seconds, flagged_seconds)
 
 
 def _newest_usable(observed: tuple[StoredPass, ...]) -> StoredPass | None:
@@ -122,7 +143,7 @@ def _flagged_seconds(
         assert observation is not None
         for module in sorted({ref.module for ref in wanted} & observation.left_observations):
             reused = already_read.get(module) if stored is tables_pass else None
-            seconds = seconds_by_test(reused or _first_run(stored, module))
+            seconds = reused.seconds if reused is not None else _seconds(module, _first_run_files(stored, module))
             found.update({ref: seconds[ref] for ref in wanted if ref in seconds})
         unfound -= found.keys()
     return MappingProxyType(found)
@@ -135,40 +156,29 @@ def _flagged_in(stored: StoredPass) -> frozenset[TestRef]:
 
 
 def _first_run(stored: StoredPass, module: str) -> ModuleObservations:
-    return ModuleObservations(module, read_observation_dir(observation_dir(stored.directory, PassRun.FIRST, module)))
+    return ModuleObservations.of(module, _first_run_files(stored, module))
 
 
-@dataclass(frozen=True)
-class ChargedWork:
-    """One test window, wider-fixture phase or load, and the tests its work is charged to; ``owner`` is a load's."""
-
-    tests: frozenset[TestRef]
-    accesses: tuple[ObservedAccess, ...]
-    unplaced: tuple[UnplacedAccess, ...]
-    children: tuple[ChildObservation, ...]
-    owner: ModuleOwner | PackageOwner | None
+def _first_run_files(stored: StoredPass, module: str) -> tuple[ObservationFile, ...]:
+    return read_observation_dir(observation_dir(stored.directory, PassRun.FIRST, module))
 
 
-def works(module: ModuleObservations) -> tuple[ChargedWork, ...]:
+def _works(module: str, files: tuple[ObservationFile, ...]) -> tuple[ChargedWork, ...]:
     """Every piece of observed work in *module*'s run, each charged to its tests.
 
     A test's own work and its wider fixtures' work during it are its own; a load triggered in a test
     is that test's; a module's load at collection is charged to the tests that ran a function of
     its file; a package's load at collection is charged to no test.
     """
-    tests = [test for observed in module.files for test in observed.tests]
-    runners = _runners_by_path(module.module, tests)
-    charged = [work for test in tests for work in _test_works(module.module, test)]
-    charged += [
-        _load_work(module.module, load, runners) for observed in module.files for load in observed.loads
-    ]
+    tests = [test for observed in files for test in observed.tests]
+    runners = _runners_by_path(module, tests)
+    charged = [work for test in tests for work in _test_works(module, test)]
+    charged += [_load_work(module, load, runners) for observed in files for load in observed.loads]
     return tuple(charged)
 
 
-def seconds_by_test(module: ModuleObservations) -> Mapping[TestRef, float]:
-    return MappingProxyType({
-        TestRef(module.module, test.nodeid): test.seconds for observed in module.files for test in observed.tests
-    })
+def _seconds(module: str, files: tuple[ObservationFile, ...]) -> Mapping[TestRef, float]:
+    return MappingProxyType({TestRef(module, test.nodeid): test.seconds for observed in files for test in observed.tests})
 
 
 def _runners_by_path(module: str, tests: list[TestObservation]) -> Mapping[str, frozenset[TestRef]]:
