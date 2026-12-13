@@ -62,7 +62,7 @@ from pathlib import Path
 from typing import IO, TYPE_CHECKING
 
 from orchestrator import offline_lane_confirm, offline_lane_runs
-from orchestrator.build_canon import LegLauncher, leg_launcher
+from orchestrator.build_canon import LegLauncher, resolve_leg_launcher_reaping_stamped
 from orchestrator.offline_lane_episodes import LaneEngine, LaneTaskClient
 from orchestrator.offline_lane_pass import (
     ConfirmSeam,
@@ -336,7 +336,7 @@ class OfflineLaneWorker:
         return self.config.git.offline_lane_run_timeout_secs
 
     async def _launcher_for(self, wt: Path) -> LegLauncher:
-        return await leg_launcher(self.config.build_canon, wt, self.config.git.reap_build_artifact_dirs)
+        return await resolve_leg_launcher_reaping_stamped(self.config.build_canon, wt, self.config.git.reap_build_artifact_dirs)
 
     def _enabled_legs(self) -> tuple[LaneLeg, ...]:
         git = self.config.git

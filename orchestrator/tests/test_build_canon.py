@@ -15,10 +15,11 @@ from shared.testing_own_time import OwnTimeExceeded, WallLimitExceeded, run_on_o
 
 from orchestrator.build_canon import (
     BWRAP,
+    CLAIMS_DIR,
     UNPREFIXED,
     LegLauncher,
     agent_path,
-    leg_launcher,
+    resolve_leg_launcher_reaping_stamped,
     session_bind_prefix,
 )
 from orchestrator.build_canon_config import BuildCanonConfig
@@ -53,7 +54,11 @@ def _stamped_target(wt: Path) -> Path:
 
 
 async def _prefixed(wt: Path) -> LegLauncher:
-    return await leg_launcher(BuildCanonConfig(root=CANON), wt, ['target'])
+    return await resolve_leg_launcher_reaping_stamped(BuildCanonConfig(root=CANON), wt, ['target'])
+
+
+async def _unset(wt: Path) -> LegLauncher:
+    return await resolve_leg_launcher_reaping_stamped(BuildCanonConfig(), wt, ['target'])
 
 
 class TestResolution:
@@ -68,7 +73,7 @@ class TestResolution:
 
     @pytest.mark.asyncio
     async def test_unset_root_is_unprefixed_even_with_primitive(self, wt, primitive):
-        assert await leg_launcher(BuildCanonConfig(), wt, ['target']) == UNPREFIXED
+        assert await _unset(wt) == UNPREFIXED
 
 
 class TestShellCommand:
@@ -99,17 +104,15 @@ class TestShellCommand:
 
 
 class TestArgv:
-    BACKGROUND = ['nice', '-n', '19']
+    COMMAND = ['nice', '-n', '19', 'sh', '-c', 'x']
 
     def test_unprefixed_argv_is_unchanged(self):
-        assert UNPREFIXED.argv(['sh', '-c', 'x'], background=self.BACKGROUND) == ['sh', '-c', 'x']
+        assert UNPREFIXED.argv(self.COMMAND) == self.COMMAND
 
     @pytest.mark.asyncio
-    async def test_prefixed_argv_runs_the_primitive_in_the_background_tier(self, wt, primitive):
+    async def test_prefixed_argv_only_puts_the_primitive_ahead(self, wt, primitive):
         launcher = await _prefixed(wt)
-        assert launcher.argv(['sh', '-c', 'x'], background=self.BACKGROUND) == [
-            *self.BACKGROUND, *launcher.prefix, 'sh', '-c', 'x',
-        ]
+        assert launcher.argv(self.COMMAND) == [*launcher.prefix, *self.COMMAND]
 
 
 class TestReap:
@@ -117,7 +120,7 @@ class TestReap:
     async def test_unset_root_removes_a_stamped_build_dir_loudly(self, wt, caplog):
         target = _stamped_target(wt)
         caplog.set_level(logging.WARNING, logger=LOGGER)
-        assert await leg_launcher(BuildCanonConfig(), wt, ['target']) == UNPREFIXED
+        assert await _unset(wt) == UNPREFIXED
         assert not target.exists()
         assert list(wt.iterdir()) == []
         assert list(wt.parent.iterdir()) == [wt]
@@ -134,7 +137,7 @@ class TestReap:
         other = wt / 'build'
         other.mkdir()
         (other / '.reify-build-root').write_text(CANON)
-        await leg_launcher(BuildCanonConfig(), wt, ['target'])
+        await _unset(wt)
         assert (plain / 'debug').is_dir()
         assert (other / '.reify-build-root').is_file()
 
@@ -146,15 +149,17 @@ class TestReap:
 
     @pytest.mark.asyncio
     async def test_missing_build_dir_is_fine(self, wt):
-        assert await leg_launcher(BuildCanonConfig(), wt, ['target', 'absent']) == UNPREFIXED
+        assert await resolve_leg_launcher_reaping_stamped(
+            BuildCanonConfig(), wt, ['target', 'absent'],
+        ) == UNPREFIXED
 
     @pytest.mark.asyncio
     async def test_concurrent_resolvers_reap_once(self, wt, caplog):
         target = _stamped_target(wt)
         caplog.set_level(logging.WARNING, logger=LOGGER)
         results = await asyncio.gather(
-            leg_launcher(BuildCanonConfig(), wt, ['target']),
-            leg_launcher(BuildCanonConfig(), wt, ['target']),
+            _unset(wt),
+            _unset(wt),
         )
         assert results == [UNPREFIXED, UNPREFIXED]
         assert not target.exists()
@@ -164,21 +169,64 @@ class TestReap:
         assert len(warnings) == 1
 
     @pytest.mark.asyncio
-    async def test_an_unfinished_removal_leaves_nothing_in_the_worktree(self, wt, monkeypatch):
+    async def test_a_failed_removal_is_finished_by_a_later_resolution(self, wt):
+        if os.geteuid() == 0:
+            pytest.skip('root removes a read-only dir regardless')
+        locked = _stamped_target(wt) / 'debug'
+        locked.chmod(0o500)
+        try:
+            assert await _unset(wt) == UNPREFIXED
+            assert list(wt.iterdir()) == []
+            assert list(wt.parent.iterdir()) != [wt]
+        finally:
+            for leftover in wt.parent.rglob('debug'):
+                leftover.chmod(0o700)
+
+        assert await _unset(wt) == UNPREFIXED
+
+        assert list(wt.parent.iterdir()) == [wt]
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_removal_is_finished_by_a_later_resolution(self, wt, tmp_path, monkeypatch):
         _stamped_target(wt)
-
-        async def removal_never_finishes(path: Path, *, ignore_errors: bool = False) -> None:
-            return None
-
-        monkeypatch.setattr('orchestrator.build_canon.remove_tree', removal_never_finishes)
-        assert await leg_launcher(BuildCanonConfig(), wt, ['target']) == UNPREFIXED
+        started = tmp_path / 'rm-started'
+        path = os.environ['PATH']
+        _put_hanging_rm_on_path(tmp_path / 'bin', started, monkeypatch)
+        resolution = asyncio.create_task(_unset(wt))
+        while not started.exists():
+            await asyncio.sleep(0.01)
+        resolution.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await resolution
         assert list(wt.iterdir()) == []
+        monkeypatch.setenv('PATH', path)
+
+        assert await _unset(wt) == UNPREFIXED
+
+        assert sorted(tmp_path.iterdir()) == sorted([wt, tmp_path / 'bin', started])
+
+    @pytest.mark.asyncio
+    async def test_another_worktrees_abandoned_claim_is_removed_too(self, wt, tmp_path):
+        other = tmp_path / 'other'
+        other.mkdir()
+        abandoned = tmp_path / CLAIMS_DIR / 'other-target-0000'
+        (abandoned / 'debug').mkdir(parents=True)
+
+        assert await _unset(wt) == UNPREFIXED
+
+        assert sorted(tmp_path.iterdir()) == sorted([wt, other])
+
+
+def _put_hanging_rm_on_path(bin_dir: Path, started: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An ``rm`` that announces itself and never finishes, ahead of the real one on PATH."""
+    bin_dir.mkdir()
+    rm = bin_dir / 'rm'
+    rm.write_text(f'#!/bin/sh\n: > {shlex.quote(str(started))}\nexec sleep 600\n')
+    rm.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
 
 
 _BWRAP_PROBE_BUDGET_SECS = 10
-# Inside pytest-timeout's per-test budget, so a wedged child is named by the
-# TimeoutError below rather than by an os._exit of the xdist worker.
-_CHILD_TIMEOUT_SECS = 30
 
 
 def _bwrap_can_bind() -> bool:
@@ -239,7 +287,7 @@ class TestSessionBindRealBwrap:
             stdout=asyncio.subprocess.PIPE,
             start_new_session=True,
         )
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=_CHILD_TIMEOUT_SECS)
+        out, _ = await proc.communicate()
         pgrp, sid, visible = out.decode().split()
         assert int(pgrp) == proc.pid
         assert int(sid) == proc.pid
@@ -256,10 +304,10 @@ class TestSessionBindRealBwrap:
             start_new_session=True,
         )
         assert proc.stdout is not None
-        ready = await asyncio.wait_for(proc.stdout.readline(), timeout=_CHILD_TIMEOUT_SECS)
+        ready = await proc.stdout.readline()
         assert ready.strip() == b'ready'
         os.killpg(proc.pid, signal.SIGTERM)
-        rest, _ = await asyncio.wait_for(proc.communicate(), timeout=_CHILD_TIMEOUT_SECS)
+        rest, _ = await proc.communicate()
         assert b'got-term' in rest
 
 

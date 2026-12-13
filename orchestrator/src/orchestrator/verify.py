@@ -83,7 +83,7 @@ from orchestrator import (
     verify_plan,
     verify_tests_only_selection,
 )
-from orchestrator.build_canon import leg_launcher
+from orchestrator.build_canon import resolve_leg_launcher_reaping_stamped
 from orchestrator.cargo_scope import (
     discover_workspace_crates,
     files_to_crates,
@@ -8850,7 +8850,9 @@ async def run_verification(
 
     # Once per call, before any leg: concurrent module verifies share the
     # worktree, and the reap inside must run before a leg rebuilds (PRD C8).
-    launcher = await leg_launcher(config.build_canon, worktree, config.git.reap_build_artifact_dirs)
+    launcher = await resolve_leg_launcher_reaping_stamped(
+        config.build_canon, worktree, config.git.reap_build_artifact_dirs,
+    )
 
     # Resolve the streaming log path for each label.  Identical to the
     # filename computed in ``_persist_attempt_logs`` so that ``_run_cmd``'s

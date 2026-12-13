@@ -369,7 +369,7 @@ async def launch(
     A child still running after *timeout_secs* has its process group killed, and any other group still
     under *cwd* with it, and its run is recorded ``ended_by`` timeout.
     The record's ``pressure`` is the window between *meter*'s readings just before the spawn and after the end.
-    A prefixed *launcher* starts *argv* through the tree's build primitive under the lane's background tier.
+    A prefixed *launcher* starts *argv* through the tree's build primitive; *argv* carries its own nice tier.
     """
     output_path = lane_pass.output_path(phase)
     started_at = store.now()
@@ -377,7 +377,7 @@ async def launch(
         with output_path.open('wb') as output:
             before = _pressure_reading(meter, lane_pass, phase)
             proc = await spawn_group_leader(
-                *launcher.argv(argv, nice_prefix('background')), kill_group=_terminate_group, cwd=str(cwd), env=temp_root.export_into(env),
+                *launcher.argv(argv), kill_group=_terminate_group, cwd=str(cwd), env=temp_root.export_into(env),
                 stdout=output.fileno(), stderr=asyncio.subprocess.STDOUT,
             )
             ended = await _within_bound(proc, proc.wait(), timeout_secs, cwd)

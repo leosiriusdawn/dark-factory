@@ -41,6 +41,7 @@ from pydantic import ValidationError
 from shared.testing_virtual_clock import virtual_clock_test
 from shared.verify_admission import nice_prefix
 
+from orchestrator.build_canon import CLAIMS_DIR
 from orchestrator.build_canon_config import BuildCanonConfig
 from orchestrator.config import (
     RELOADABLE_FIELDS,
@@ -1999,4 +2000,4 @@ async def test_the_workers_command_runner_reaps_a_stamped_dir_when_canon_is_unse
     assert returncode == 0
     assert canon_calls(wt) is None
     assert not (wt / 'target').exists()
-    assert list(wt.parent.glob('.canon-reap-*')) == []
+    assert not (wt.parent / CLAIMS_DIR).exists()
