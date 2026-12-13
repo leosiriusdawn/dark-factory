@@ -20,6 +20,7 @@ from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY, FollowupItem, par
 from shared.task_text_fingerprint import TaskTextDrift
 
 from orchestrator.agents.amendment_findings import AmendmentFindings
+from orchestrator.agents.base_staleness_briefing import render_base_staleness_section
 from orchestrator.agents.branch_history_guidance import BRANCH_HISTORY_HEADING
 from orchestrator.agents.defect_briefing import (
     format_closures_awaiting_ruling,
@@ -52,6 +53,7 @@ from orchestrator.agents.steward_digest import (
     render_handled_digest,
 )
 from orchestrator.artifacts import format_issue_section
+from orchestrator.base_staleness import BaseStaleness
 from orchestrator.config import OrchestratorConfig
 from orchestrator.escalation_rulings import (
     Ruling,
@@ -522,12 +524,14 @@ class VerifyAttemptContext:
 
     ``attempt`` is the 1-based number of the verify attempt that just failed.
     ``prior_causes`` holds one entry per earlier failed attempt in the same
-    loop, oldest first.
+    loop, oldest first. ``base_staleness`` says how far the base that attempt
+    verified trails main, when it does.
     """
 
     attempt: int
     max_attempts: int
     prior_causes: tuple[PriorAttemptCause, ...] = ()
+    base_staleness: BaseStaleness | None = None
 
 
 def _format_prior_cause(attempt: int, prior: PriorAttemptCause) -> str:
@@ -1457,6 +1461,9 @@ This task holds locks for the following modules:
 
         identity = self._agent_identity(scope.task_id, 'debugger')
         verify_attempt = _format_verify_attempt(attempt_context) if attempt_context else ''
+        base_staleness = render_base_staleness_section(
+            attempt_context.base_staleness if attempt_context else None,
+        )
         scope_drift_block = _format_scope_drift(scope_drift)
         scope_drift_section = f'{scope_drift_block}\n' if scope_drift_block else ''
 
@@ -1470,7 +1477,7 @@ This task holds locks for the following modules:
 **Task:** {plan.get('title', 'Unknown')}
 **Analysis:** {plan.get('analysis', 'N/A')}
 
-{verify_attempt}{scope_drift_section}# Failures
+{verify_attempt}{base_staleness}{scope_drift_section}# Failures
 
 ```
 {failures}
