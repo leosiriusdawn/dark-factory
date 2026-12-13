@@ -184,20 +184,21 @@ def landed_population(store: RunStore, project_id: str, *, limit_tasks: int | No
         by_task.setdefault(cell.task_id, []).append(cell)
     events = EventStore(store.db_path, _POPULATION_READER)
     union: list[ShadowCell] = []
-    eligible: list[list[ShadowCell]] = []
+    eligible: list[tuple[LandedTask, list[ShadowCell]]] = []
     for cells in by_task.values():
-        if _is_train_union_reference(events, _landed_task(cells)):
+        task = _landed_task(cells)
+        if _is_train_union_reference(events, task):
             union.extend(cells)
         else:
-            eligible.append(cells)
+            eligible.append((task, cells))
     chosen = eligible[:limit_tasks]
     return LandedPopulation(
-        tasks=tuple(_landed_task(cells) for cells in chosen),
+        tasks=tuple(task for task, _ in chosen),
         skipped=(
             *(SkippedCell(c.cell_id, c.task_id, c.candidate, SkipReason.TRAIN_UNION_REFERENCE) for c in union),
             *(
                 SkippedCell(cell.cell_id, cell.task_id, cell.candidate, reason)
-                for cells in chosen for cell in cells if (reason := _skip_reason(cell)) is not None
+                for _, cells in chosen for cell in cells if (reason := _skip_reason(cell)) is not None
             ),
         ),
     )

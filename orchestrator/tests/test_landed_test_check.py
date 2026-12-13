@@ -93,7 +93,7 @@ from orchestrator.evals.landed_test_records import (
 )
 from orchestrator.evals.landed_test_trees import landed_test_files
 from orchestrator.evals.measurement import MeasurementStage, Unmeasured, UnmeasuredCause
-from orchestrator.event_store import EventStore
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.run_store import ShadowCell
 from orchestrator.shadow_types import ReferenceKind, ShadowCellState, ShadowShape
 from orchestrator.verify import NodeIdResult, run_node_id_results
@@ -664,6 +664,28 @@ class TestLandedPopulation:
 
         assert [task.task_id for task in population.tasks] == ['task-b']
         assert self._skips(population) == {('cell-a', 'task-a', 'train_union_reference')}
+
+    def test_an_unreadable_train_landing_raises_rather_than_admitting_the_task(self, tmp_path):
+        project = make_project(tmp_path)
+        _seed_landed(project, 'cell-a', 'task-a', 1)
+        self._train_events(project).emit(
+            EventType.train_merged,
+            task_id='task-z',
+            phase='merge',
+            data={'train_id': 'coalesce-train-0001', 'member_task_ids': ['task-a', 'task-z']},
+        )
+
+        with pytest.raises(ValueError, match='merge_sha'):
+            landed_population(project.store, PROJECT_ID)
+
+    def test_a_task_past_the_limit_is_still_checked_for_its_reference(self, tmp_path):
+        project = make_project(tmp_path)
+        _seed_landed(project, 'cell-a', 'task-a', 1)
+        _seed_landed(project, 'cell-b1', 'task-b', 2)
+        _seed_landed(project, 'cell-b2', 'task-b', 3, reference_sha='9' * 40)
+
+        with pytest.raises(ValueError, match='reference_sha'):
+            landed_population(project.store, PROJECT_ID, limit_tasks=1)
 
 
 _ARM_FIELDS = (
