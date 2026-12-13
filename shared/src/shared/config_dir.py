@@ -32,7 +32,8 @@ from shared.proc_liveness import pid_alive
 
 logger = logging.getLogger(__name__)
 
-_HOME_CLAUDE = Path.home() / '.claude'
+def _home_claude_dir() -> Path:
+    return Path.home() / '.claude'
 
 
 def ambient_config_dir(environ: Mapping[str, str] = os.environ) -> Path:
@@ -41,7 +42,7 @@ def ambient_config_dir(environ: Mapping[str, str] = os.environ) -> Path:
     ``invoke_claude_agent`` builds that child's env from ``agent_subprocess_env``,
     which inherits ``CLAUDE_CONFIG_DIR``; unset or empty means the CLI default.
     """
-    return Path(environ['CLAUDE_CONFIG_DIR']) if environ.get('CLAUDE_CONFIG_DIR') else _HOME_CLAUDE
+    return Path(environ['CLAUDE_CONFIG_DIR']) if environ.get('CLAUDE_CONFIG_DIR') else _home_claude_dir()
 
 # Files to symlink from ~/.claude/ into the per-task config dir.
 # Provides settings/hooks without duplicating config.
@@ -382,8 +383,9 @@ class TaskConfigDir:
 
     def _setup_symlinks(self) -> None:
         """Symlink shared config files from ~/.claude/."""
+        home_claude = _home_claude_dir()
         for name in _SYMLINK_FILES:
-            src = _HOME_CLAUDE / name
+            src = home_claude / name
             dst = self._dir / name
             if src.exists() and not dst.exists():
                 try:
