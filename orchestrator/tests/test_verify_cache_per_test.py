@@ -825,11 +825,15 @@ def _test_entries(recorded: dict[str, Entry]) -> set[str]:
     return {unit_id.removeprefix(f'test:{_A[:-1]}') for unit_id in recorded if unit_id.startswith('test:')}
 
 
+#: The seam tests that start from alpha's tests 1-3 recorded, then one recorded gate, built once per worker.
+_SEAM_BASELINE_GROUP = 'verify_cache_seam_baseline'
+
+
 class TestReplayAtTheVerifySeam:
+    @pytest.mark.xdist_group(_SEAM_BASELINE_GROUP)
     @pytest.mark.asyncio
-    async def test_row_15_an_edit_one_test_ran_replays_the_others_and_runs_it(self, seam):
-        await seam.record(1, 2, 3)
-        first = await seam.recorded_gate()
+    async def test_row_15_an_edit_one_test_ran_replays_the_others_and_runs_it(self, recorded_seam):
+        seam, first = recorded_seam
         assert seam.ran() == _SEAM_TESTS
         assert _test_entries(first) == {'t1', 't2', 't3'}
         commit_edit(seam.repo, _SEAM_B, 'def g():\n    return 2  # edited\n')
@@ -841,10 +845,10 @@ class TestReplayAtTheVerifySeam:
         assert _hits(result) == {'t1': _SEAM_EVIDENCE, 't3': _SEAM_EVIDENCE}
         assert _alpha_test(result).outcome is UnitOutcome.RAN_GREEN
 
+    @pytest.mark.xdist_group(_SEAM_BASELINE_GROUP)
     @pytest.mark.asyncio
-    async def test_row_16_editing_a_file_one_test_read_reruns_only_that_test(self, seam):
-        await seam.record(1, 2, 3)
-        await seam.recorded_gate()
+    async def test_row_16_editing_a_file_one_test_read_reruns_only_that_test(self, recorded_seam):
+        seam, _ = recorded_seam
         commit_edit(seam.repo, _SEAM_B, 'def g():\n    return 2  # edited\n')
         await seam.recorded_gate()
         commit_edit(seam.repo, _PLANS, 'x: 2\n')
@@ -855,10 +859,10 @@ class TestReplayAtTheVerifySeam:
         assert seam.ran() == {'t3', 't5'}
         assert set(_hits(result)) == {'t1', 't2'}
 
+    @pytest.mark.xdist_group(_SEAM_BASELINE_GROUP)
     @pytest.mark.asyncio
-    async def test_row_18_an_unrecorded_test_always_runs_and_is_never_recorded(self, seam):
-        await seam.record(1, 2, 3)
-        recorded = await seam.recorded_gate()
+    async def test_row_18_an_unrecorded_test_always_runs_and_is_never_recorded(self, recorded_seam):
+        seam, recorded = recorded_seam
         assert 't5' in seam.ran()
         commit_edit(seam.repo, _SEAM_B, 'def g():\n    return 2  # edited\n')
 
@@ -903,10 +907,10 @@ class TestReplayAtTheVerifySeam:
         assert 't1' in task_ran
         assert 't1' in seam.ran()
 
+    @pytest.mark.xdist_group(_SEAM_BASELINE_GROUP)
     @pytest.mark.asyncio
-    async def test_a_failing_test_makes_the_module_red_though_another_replayed(self, seam):
-        await seam.record(1, 2, 3)
-        await seam.recorded_gate()
+    async def test_a_failing_test_makes_the_module_red_though_another_replayed(self, recorded_seam):
+        seam, _ = recorded_seam
         commit_edit(seam.repo, _SEAM_B, 'def g():\n    return 3\n')
 
         result = await seam.gate()
@@ -986,10 +990,11 @@ class TestReplayAtTheVerifySeam:
             f'test:{_A}1', f'test:{_A}3',
         }
 
+    @pytest.mark.xdist_group(_SEAM_BASELINE_GROUP)
     @pytest.mark.asyncio
-    async def test_a_never_cache_module_runs_every_recorded_test(self, seam):
-        await seam.record(1, 2, 3)
-        assert _test_entries(await seam.recorded_gate()) == {'t1', 't2', 't3'}
+    async def test_a_never_cache_module_runs_every_recorded_test(self, recorded_seam):
+        seam, recorded = recorded_seam
+        assert _test_entries(recorded) == {'t1', 't2', 't3'}
         seam.modules[0] = cache_module('alpha', seam.markers, verify_cache='never')
 
         result = await seam.gate()
@@ -1000,10 +1005,10 @@ class TestReplayAtTheVerifySeam:
         assert alpha.tests is None
         assert 'per-test tier' not in (alpha.reason or '')
 
+    @pytest.mark.xdist_group(_SEAM_BASELINE_GROUP)
     @pytest.mark.asyncio
-    async def test_a_runner_has_no_per_test_tier_and_runs_every_test(self, seam):
-        await seam.record(1, 2, 3)
-        await seam.recorded_gate()
+    async def test_a_runner_has_no_per_test_tier_and_runs_every_test(self, recorded_seam):
+        seam, _ = recorded_seam
         commit_edit(seam.repo, _SEAM_B, 'def g():\n    return 2  # edited\n')
 
         result = await seam.gate_as_runner()
@@ -1012,10 +1017,10 @@ class TestReplayAtTheVerifySeam:
         assert seam.ran() == _SEAM_TESTS
         assert _alpha_test(result).tests is None
 
+    @pytest.mark.xdist_group(_SEAM_BASELINE_GROUP)
     @pytest.mark.asyncio
-    async def test_a_module_whose_test_unit_replays_keys_none_of_its_recorded_tests(self, seam):
-        await seam.record(1, 2, 3)
-        await seam.recorded_gate()
+    async def test_a_module_whose_test_unit_replays_keys_none_of_its_recorded_tests(self, recorded_seam):
+        seam, _ = recorded_seam
         counted = _CountedRecordingReads(seam.registry.path)
         seam.access = CacheAccess(registry=counted, orchestrator_code=TEST_CODE)
         commit_edit(seam.repo, 'beta/src/beta/__init__.py', 'B = 2\n')
@@ -1026,10 +1031,10 @@ class TestReplayAtTheVerifySeam:
         assert _alpha_test(result).outcome is UnitOutcome.CACHE_HIT
         assert counted.read_modules == ['beta']
 
+    @pytest.mark.xdist_group(_SEAM_BASELINE_GROUP)
     @pytest.mark.asyncio
-    async def test_the_kill_switch_keys_no_recorded_test(self, seam):
-        await seam.record(1, 2, 3)
-        await seam.recorded_gate()
+    async def test_the_kill_switch_keys_no_recorded_test(self, recorded_seam):
+        seam, _ = recorded_seam
         counted = _CountedRecordingReads(seam.registry.path)
         seam.access = CacheAccess(registry=counted, orchestrator_code=TEST_CODE)
         commit_edit(seam.repo, _SEAM_B, 'def g():\n    return 2  # edited\n')
@@ -1045,10 +1050,10 @@ class TestReplayAtTheVerifySeam:
         assert seam.ran() == _SEAM_TESTS
         assert counted.read_modules == []
 
+    @pytest.mark.xdist_group(_SEAM_BASELINE_GROUP)
     @pytest.mark.asyncio
-    async def test_a_corrupt_recording_turns_off_only_its_module_s_per_test_tier_and_says_why(self, seam):
-        await seam.record(1, 2, 3)
-        await seam.recorded_gate()
+    async def test_a_corrupt_recording_turns_off_only_its_module_s_per_test_tier_and_says_why(self, recorded_seam):
+        seam, _ = recorded_seam
         seam.corrupt_recordings('alpha')
         commit_edit(seam.repo, _SEAM_B, 'def g():\n    return 2  # edited\n')
 
@@ -1061,10 +1066,10 @@ class TestReplayAtTheVerifySeam:
         assert alpha.reason is not None
         assert 'per-test tier: per-test keying of module alpha failed' in alpha.reason
 
+    @pytest.mark.xdist_group(_SEAM_BASELINE_GROUP)
     @pytest.mark.asyncio
-    async def test_a_corrupt_recording_leaves_the_module_tier_s_replays_standing(self, seam):
-        await seam.record(1, 2, 3)
-        await seam.recorded_gate()
+    async def test_a_corrupt_recording_leaves_the_module_tier_s_replays_standing(self, recorded_seam):
+        seam, _ = recorded_seam
         seam.corrupt_recordings('alpha')
         commit_edit(seam.repo, 'beta/src/beta/__init__.py', 'B = 2\n')
 
