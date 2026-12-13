@@ -14,7 +14,15 @@ from typing import Any, TypeVar
 from shared.elision import word_boundary_head
 from shared.project_id import normalize_project_id
 
-from orchestrator.agents.live_task_status import Lookup, TaskRef, short_commit, titled_label
+from orchestrator.agents.live_task_status import (
+    ITEM_JOIN,
+    Lookup,
+    TaskRef,
+    lookup_fields_defect,
+    parse_task_ref,
+    short_commit,
+    titled_label,
+)
 from orchestrator.agents.memory_recall import MemoryFailure
 
 logger = logging.getLogger(__name__)
@@ -32,7 +40,6 @@ SIMILAR_TASKS_LIMIT = 5
 LANDED_CHANGES_LABEL = '**Tasks that recently landed changes to your files**'
 LANDED_TASKS_LIMIT = 5
 LANDED_WINDOW = timedelta(days=14)
-_ITEM_JOIN = ' · '
 
 _T = TypeVar('_T')
 
@@ -75,16 +82,9 @@ class DependencyFact:
     reason: str | None
 
     def __post_init__(self) -> None:
-        if (self.status is not None) != (self.lookup is Lookup.FOUND):
-            raise ValueError(
-                f'DependencyFact for {self.ref!r}: status is set iff FOUND '
-                f'(lookup={self.lookup}, status={self.status!r})'
-            )
-        if (self.reason is not None) != (self.lookup is Lookup.COULD_NOT_CHECK):
-            raise ValueError(
-                f'DependencyFact for {self.ref!r}: reason is set iff COULD_NOT_CHECK '
-                f'(lookup={self.lookup}, reason={self.reason!r})'
-            )
+        broken = lookup_fields_defect(self.lookup, self.status, self.reason)
+        if broken is not None:
+            raise ValueError(f'DependencyFact for {self.ref!r} breaks an invariant: {broken}')
 
 
 @dataclass(frozen=True)
@@ -248,7 +248,7 @@ def _dependency_fact(value: object, where: str) -> DependencyFact:
     except ValueError:
         raise ValueError(f'{where}.lookup is not one of {[m.value for m in Lookup]} (got {lookup!r})') from None
     return DependencyFact(
-        ref=_task_ref(entry.get('ref'), f'{where}.ref'),
+        ref=parse_task_ref(entry.get('ref'), f'{where}.ref'),
         lookup=member,
         status=_optional_text(entry, 'status', where),
         title=_optional_text(entry, 'title', where),
@@ -316,14 +316,6 @@ def _task_id(value: object, where: str) -> str:
     return value
 
 
-def _task_ref(value: object, where: str) -> TaskRef:
-    if isinstance(value, str):
-        project_id, colon, task_id = value.partition(':')
-        if colon and project_id and task_id:
-            return TaskRef(project_id, task_id)
-    raise ValueError(f"{where} is not a 'project:id' ref: {value!r}")
-
-
 def _aware_time(value: object, where: str) -> datetime:
     if not isinstance(value, str):
         raise TypeError(f'{where} is not a string: {value!r}')
@@ -370,7 +362,7 @@ def render_dependency_line(
     if not facts.facts:
         return f'{bare} (title and status could not be read: the reply named none of them)'
     project = normalize_project_id(project_id)
-    return f'{DEPENDENCIES_LABEL} {_ITEM_JOIN.join(_dependency_item(fact, project) for fact in facts.facts)}'
+    return f'{DEPENDENCIES_LABEL} {ITEM_JOIN.join(_dependency_item(fact, project) for fact in facts.facts)}'
 
 
 def _dependency_item(fact: DependencyFact, project: str) -> str:
