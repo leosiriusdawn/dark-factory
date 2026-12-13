@@ -50,6 +50,7 @@ from orchestrator.verify_cache.observation_store import (
     CpuTimes,
     ObservationStore,
     Observed,
+    Writer,
     store_of,
 )
 
@@ -900,6 +901,7 @@ class TestPassRecord:
         [record] = store.records()
         assert record.head == lane_tree.head()
         assert record.observed is Observed.NO
+        assert record.writer is Writer.AUDIT
         assert [(module.module, module.ended, module.completed) for module in record.modules] == [
             ('alpha', EndedBy.EXIT, True), ('beta', EndedBy.SIGNAL, False), ('tests/scripts', EndedBy.EXIT, True),
         ], record
