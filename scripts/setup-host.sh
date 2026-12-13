@@ -232,8 +232,10 @@ UV_PATH="$(command -v uv)"
 # KNOWN_PROJECT_ROOTS_ENV, and reconciliation/harness.py raises
 # UnknownProjectError for a project outside the resulting set. Collapsing it
 # de-registers every OTHER project from RECONCILIATION — and invisibly, because
-# the post-install parity gate (section 12) checks only host-invariant safety
-# directives and is structurally incapable of seeing this variable's value.
+# the post-install parity gate (section 12) cannot see this variable's value:
+# its required directives exclude host-local names, and its comparison against
+# a fresh render of the template is a PRESERVING render, which keeps this
+# host's value from the installed unit before comparing.
 #
 # THE RENDERER OWNS THE DESTINATION rather than being redirected into it.
 # `python3 render_systemd_unit.py ... > "$UNIT_DIR/<unit>"` would be the same
@@ -1221,9 +1223,13 @@ else
 fi
 
 # Fused-memory unit parity check — guard host-invariant safety switches
-# (Environment=MEM0_TELEMETRY=false, WatchdogSec=120).  Warn-only: drift does
-# not abort the install; re-run with --fix to correct in-place without clobbering
-# host-specific lines (e.g. extra DASHBOARD_KNOWN_PROJECT_ROOTS entries).
+# (Environment=MEM0_TELEMETRY=false, WatchdogSec=120), and compare the whole
+# unit file with a fresh preserving render of the template: rendered with the
+# same REPO_ROOT and UV_PATH section 4 used, keeping this host's ENV_POLICY
+# host-local values (e.g. extra DASHBOARD_KNOWN_PROJECT_ROOTS entries), so it
+# cannot see their values either.  Warn-only: drift does not abort the install;
+# --fix corrects missing required directives in place without clobbering
+# host-specific lines, and never applies a render difference.
 #
 # POST-INSTALL HEALTH CHECK, not a gate on anything: the fused-memory unit is
 # rendered and installed back in section 4, and nothing installs after this

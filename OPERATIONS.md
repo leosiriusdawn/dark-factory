@@ -5824,6 +5824,16 @@ other compose `up` beside the FalkorDB AOF gate. The `[drift]` report prints
 each flagged line and the tokens it read as services. An option's separate value
 is read as a service too, so write options as one token (`--pull=never`).
 
+The checker also compares the whole unit file with a fresh preserving render of
+`scripts/fused-memory.service.template`: the template with `--repo-root` and
+`--uv-path` substituted (setup-host.sh passes its own `REPO_ROOT` and `UV_PATH`),
+plus this host's host-local values kept from the installed unit. A directive
+only the render declares is a `[render-missing]` entry and one only the unit
+file declares a `[render-extra]` entry. `--fix` never applies a render
+difference: re-render with `scripts/setup-host.sh`, or move a host-only setting
+into a drop-in. Run from a task worktree, pass `--repo-root` for the checkout the
+installed unit was rendered from.
+
 **The cutover hold.** `scripts/fused-memory-cutover-hold.conf` is a drop-in whose
 one `ConditionPathExists=!` directive names the cutover lock file. That file is
 the lock path's only definition: read the path there, never from a copy. `%h` in
@@ -5840,8 +5850,9 @@ Once α2 installs the drop-in, it stays installed; only the lock comes and goes.
 So from then on, every run of `scripts/check_fused_memory_unit_parity.py`
 reports an `[override]` naming it and exits 1, and exit 1 alone no longer
 separates real drift from this drop-in. Read the report. If its only finding is
-the `[override]` for the cutover hold, with no `[drift]` line and no other
-drop-in, the unit is at parity. A follow-up filed from task 6797 (ticket
+the `[override]` for the cutover hold, with no `[drift]` line, no
+`[render-missing]`, `[render-extra]` or `[render-unverified]` block, and no
+other drop-in, the unit is at parity. A follow-up filed from task 6797 (ticket
 `tkt_0RWV3564630WNF15APKKRXVZMJ`) is to teach the checker to recognise this
 drop-in.
 
