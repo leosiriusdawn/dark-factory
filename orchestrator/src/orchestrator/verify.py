@@ -1339,6 +1339,7 @@ _XDIST_CRASH_SURFACES = (
     (_XDIST_NODE_DOWN_PRECEDING_NODEID_RE, FailureKind.FAILED),
 )
 _SUMMARY_REASON_SEPARATOR = ' - '
+_TRIMMED_REASON_SUFFIX = '...'  # _pytest/terminal.py::_format_trimmed
 _SECTION_HEADER_RE = re.compile(r'^_+ (.+?) _+$', re.MULTILINE)
 _SECTION_END_RE = re.compile(rf'^(?:_+ .+ _+|{_PYTEST_BARRED_HEADER})$', re.MULTILINE)
 _ERROR_SECTION_PREFIX_RE = re.compile(r'^ERROR (?:at (?:setup|teardown) of|collecting) ')
@@ -1401,12 +1402,12 @@ def _section_body_of(sections: _SectionBodies, node_id: str, kind: FailureKind) 
     return naming_path[0] if len(naming_path) == 1 else None
 
 
-def _outermost_exception_offset(body: str) -> int:
-    """Where *body*'s report of its outermost chained exception starts, ignoring captured output."""
+def _outermost_exception_span(body: str) -> tuple[int, int]:
+    """Where *body*'s report of its outermost chained exception starts and its captured output begins."""
     captured = _CAPTURED_SUBHEADER_RE.search(body)
-    traceback = body[: captured.start()] if captured else body
-    separators = list(_CHAIN_SEPARATOR_RE.finditer(traceback))
-    return separators[-1].end() if separators else 0
+    end = captured.start() if captured else len(body)
+    separators = list(_CHAIN_SEPARATOR_RE.finditer(body, 0, end))
+    return (separators[-1].end() if separators else 0), end
 
 
 def _section_first_error_line(sections: _SectionBodies, node_id: str, kind: FailureKind) -> str:
@@ -1416,7 +1417,7 @@ def _section_first_error_line(sections: _SectionBodies, node_id: str, kind: Fail
     """
     body = _section_body_of(sections, node_id, kind)
     traceback_line = (
-        _PYTEST_TRACEBACK_E_RE.search(body, _outermost_exception_offset(body)) if body is not None else None
+        _PYTEST_TRACEBACK_E_RE.search(body, *_outermost_exception_span(body)) if body is not None else None
     )
     if traceback_line:
         return traceback_line.group(0).removeprefix(_TRACEBACK_E_PREFIX).strip()
@@ -1433,6 +1434,21 @@ def _stated_first_line(matches: list[_FailureMatch]) -> str | None:
     return ''
 
 
+def _may_be_trimmed(stated: str | None) -> bool:
+    return stated is None or stated.endswith(_TRIMMED_REASON_SUFFIX)
+
+
+def _first_line(stated: str | None, sections: _SectionBodies, node_id: str, kind: FailureKind) -> str:
+    """*stated*, completed from the test's section when pytest left it off or trimmed it to fit."""
+    if stated is None:
+        return _section_first_error_line(sections, node_id, kind)
+    if not stated.endswith(_TRIMMED_REASON_SUFFIX):
+        return stated
+    from_section = _section_first_error_line(sections, node_id, kind)
+    kept = stated.removesuffix(_TRIMMED_REASON_SUFFIX)
+    return from_section if from_section and from_section.startswith(kept) else stated
+
+
 def parse_pytest_failures(test_output: str) -> tuple[PytestFailure, ...]:
     """Parse the failing, errored and crashed tests named in pytest *test_output*.
 
@@ -1441,7 +1457,8 @@ def parse_pytest_failures(test_output: str) -> tuple[PytestFailure, ...]:
     node that is both FAILED and ERROR yields two entries.  ``first_line`` is the
     reason on the short-summary line, else the first ``E   `` line of the
     outermost chained exception in the test's own FAILURES/ERRORS section, else
-    ``''``; it is not length-capped.  Sections
+    ``''``; it is not length-capped.  A reason pytest trimmed to ``...`` is
+    replaced by that ``E   `` line when the line extends it.  Sections
     sharing a title are told apart by the ``path:line:`` lines naming the test's
     file; if that does not single one out, ``first_line`` is ``''``.  Returns
     ``()`` for falsy *test_output*.
@@ -1452,12 +1469,9 @@ def parse_pytest_failures(test_output: str) -> tuple[PytestFailure, ...]:
     for match in _failure_matches(test_output):
         by_identity.setdefault((match.node_id, match.kind), []).append(match)
     stated = {identity: _stated_first_line(matches) for identity, matches in by_identity.items()}
-    sections = _section_bodies(test_output) if None in stated.values() else {}
+    sections = _section_bodies(test_output) if any(map(_may_be_trimmed, stated.values())) else {}
     return tuple(
-        PytestFailure(
-            node_id, kind,
-            _section_first_error_line(sections, node_id, kind) if line is None else line,
-        )
+        PytestFailure(node_id, kind, _first_line(line, sections, node_id, kind))
         for (node_id, kind), line in stated.items()
     )
 
