@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -19,16 +20,23 @@ from orchestrator.verify_cache.definition_graph import (
     GraphBuildError,
     TreeReader,
     build_graph,
+    import_reach,
 )
 from orchestrator.verify_cache.graph_parts import PartStore
 from orchestrator.verify_cache.report_key import (
     Access,
     AccessKind,
+    CachingAccessReader,
+    KeyBases,
     KeyObservation,
     ObservedCode,
+    ReportingKeys,
     WidestKey,
+    import_files,
     reporting_key,
+    reporting_keys,
 )
+from orchestrator.verify_cache.source_model import FallbackReason, Place
 from orchestrator.verify_cache.tree_objects import DirectoryEntry, Gitlink, TreeReadError
 
 pytestmark = pytest.mark.medium
@@ -486,3 +494,164 @@ class TestWidest:
         assert without_place != with_place
         assert without_place == _key(literal, observation, tmp_path)
         assert with_place != _key(_widest_tree(), observation, tmp_path)
+
+
+def _three_keys(observation: KeyObservation, graph: DefinitionGraph, tree: MemoryTree) -> tuple[str, str, str]:
+    return (
+        reporting_key(observation, graph, tree, None),
+        reporting_key(observation, graph, tree, WidestKey.WORKER),
+        reporting_key(observation, graph, tree, WidestKey.IMPORTS),
+    )
+
+
+class TestReportingKeys:
+    def test_the_three_keys_are_reporting_keys_three_forms_and_places_are_the_closures(self, tmp_path):
+        tree = _widest_tree()
+        graph = _graph(tree.tree, tree, tmp_path)
+        observation = _widest_observation()
+
+        keys = reporting_keys(observation, graph, tree)
+
+        assert (keys.narrow, keys.worker, keys.imports) == _three_keys(observation, graph, tree)
+        assert len({keys.narrow, keys.worker, keys.imports}) == 3
+        assert keys.rule_version == graph.rule_version
+        assert keys.places == {Place('app/svc.py', 'run', FallbackReason.COMPUTED_GETATTR)}
+
+    def test_a_test_off_the_widest_key_has_one_key_and_no_places(self, tmp_path):
+        tree = _widest_tree()
+        graph = _graph(tree.tree, tree, tmp_path)
+        observation = _widest_observation(place=False)
+
+        keys = reporting_keys(observation, graph, tree)
+
+        assert keys == ReportingKeys(graph.rule_version, keys.narrow, keys.narrow, keys.narrow, frozenset())
+        assert keys.narrow == reporting_key(observation, graph, tree, None)
+
+
+_OTHER_TEST = 'other/test_other.py'
+_BASES_FILES: dict[str, bytes] = {
+    **_FILES,
+    _OTHER_TEST: dedent_source(
+        """
+        from app.core import h
+
+
+        def test_other():
+            assert h() == 3
+        """
+    ),
+}
+
+
+def _bases_observations() -> list[KeyObservation]:
+    return [
+        _observe(reads=['README.md']),
+        _observe(executed=((_TEST, 'test_flow'), ('app/core.py', 'g')), listings=['app/data']),
+        KeyObservation(
+            test_file=_OTHER_TEST,
+            executed=frozenset({ObservedCode(_OTHER_TEST, 'test_other'), ObservedCode('app/core.py', 'h')}),
+            loads_started=frozenset({_OTHER_TEST, 'app/__init__.py', 'app/core.py'}),
+        ),
+        _observe(ran_at_load=(('app/core.py', 'h'),)),
+    ]
+
+
+class TestKeyBases:
+    def test_shared_bases_give_the_keys_computed_without_them(self, tmp_path):
+        tree = MemoryTree(_BASES_FILES)
+        graph = _graph(tree.tree, tree, tmp_path)
+        bases = KeyBases(graph)
+
+        shared = [reporting_keys(observation, graph, tree, bases=bases) for observation in _bases_observations()]
+
+        assert shared == [reporting_keys(observation, graph, tree) for observation in _bases_observations()]
+
+    def test_bases_built_on_another_graph_are_refused(self, tmp_path):
+        tree = MemoryTree(_BASES_FILES)
+        other = _widest_tree()
+        bases = KeyBases(_graph(other.tree, other, tmp_path))
+
+        with pytest.raises(ValueError, match=tree.tree):
+            reporting_keys(_observe(), _graph(tree.tree, tree, tmp_path), tree, bases=bases)
+
+
+class TestImportFiles:
+    def test_the_test_file_its_present_conftest_slots_and_what_their_imports_reach(self, tmp_path):
+        tree = _base()
+        graph = _graph(tree.tree, tree, tmp_path)
+
+        assert import_files(_TEST, graph) == {_TEST, 'tests/conftest.py', 'app/__init__.py', 'app/core.py'}
+        assert import_files(_TEST, graph) == import_reach(graph, [_TEST, 'tests/conftest.py', 'conftest.py'])
+
+
+@dataclass(frozen=True)
+class _CountingReader(MemoryTree):
+    """A memory tree that records every access read it answers: (method, the paths asked)."""
+
+    asked: list[tuple[str, tuple[str, ...]]] = field(default_factory=list, compare=False, hash=False, repr=False)
+
+    def keyed_ids(self, tree: str, paths: Iterable[str]) -> Mapping[str, str | None]:
+        wanted = tuple(paths)
+        self.asked.append(('keyed_ids', wanted))
+        return super().keyed_ids(tree, wanted)
+
+    def directory_entries(self, tree: str, paths: Iterable[str]) -> Mapping[str, tuple[DirectoryEntry, ...] | None]:
+        wanted = tuple(paths)
+        self.asked.append(('directory_entries', wanted))
+        return super().directory_entries(tree, wanted)
+
+    def gitlinks(self, tree: str, paths: Iterable[str]) -> Mapping[str, Gitlink | None]:
+        wanted = tuple(paths)
+        self.asked.append(('gitlinks', wanted))
+        return super().gitlinks(tree, wanted)
+
+
+_CACHED_OBSERVATIONS = [
+    _observe(reads=['README.md', 'app/data/config.json']),
+    _observe(listings=['app/data', ''], reads=['app/data/sub/x.json']),
+    _observe(listings=['README.md'], reads=['absent.txt']),
+]
+
+
+class TestCachingAccessReader:
+    def test_after_a_prefetch_every_key_is_computed_without_asking_the_inner_reader(self, tmp_path):
+        inner = _CountingReader(_FILES)
+        graph = _graph(inner.tree, inner, tmp_path)
+        reader = CachingAccessReader(inner)
+        reader.prefetch(inner.tree, [access for observation in _CACHED_OBSERVATIONS for access in observation.accesses])
+        asked_by_prefetch = len(inner.asked)
+        inner.asked.clear()
+
+        keys = [reporting_keys(observation, graph, reader) for observation in _CACHED_OBSERVATIONS]
+
+        assert inner.asked == []
+        assert asked_by_prefetch == 3
+        assert keys == [reporting_keys(observation, graph, _base()) for observation in _CACHED_OBSERVATIONS]
+
+    def test_a_path_never_prefetched_is_read_through_once(self, tmp_path):
+        inner = _CountingReader(_FILES)
+        reader = CachingAccessReader(inner)
+
+        first = reader.keyed_ids(inner.tree, ['README.md'])
+        second = reader.keyed_ids(inner.tree, ['README.md'])
+
+        assert first == second == _base().keyed_ids(inner.tree, ['README.md'])
+        assert inner.asked == [('keyed_ids', ('README.md',))]
+
+    def test_what_one_tree_holds_is_never_answered_for_another(self, tmp_path):
+        inner = _CountingReader(_FILES)
+        edited = _CountingReader({**_FILES, 'README.md': b'# changed\n'})
+        reader = CachingAccessReader(inner)
+        reader.keyed_ids(inner.tree, ['README.md'])
+
+        with pytest.raises(TreeReadError, match=edited.tree):
+            reader.keyed_ids(edited.tree, ['README.md'])
+
+    def test_a_tree_read_error_of_the_inner_reader_propagates(self, tmp_path):
+        tree = _UnreadableTree(_FILES)
+        reader = CachingAccessReader(tree)
+
+        with pytest.raises(TreeReadError, match='unreadable'):
+            reader.prefetch(tree.tree, _CACHED_OBSERVATIONS[0].accesses)
+        with pytest.raises(TreeReadError, match='unreadable'):
+            reporting_keys(_CACHED_OBSERVATIONS[0], _graph(tree.tree, tree, tmp_path), reader)
