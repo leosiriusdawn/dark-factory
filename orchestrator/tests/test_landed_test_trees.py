@@ -59,6 +59,7 @@ def _committed_files(repo: Path, sha: str) -> dict[str, bytes]:
     return {path: committed_bytes(repo, sha, path) for path in paths}
 
 
+@pytest.mark.asyncio
 class TestLandedTestFiles:
     async def test_the_overlay_is_the_test_support_files_production_landed(self, rig: LandedRig):
         landed = await landed_test_files(rig.root, rig.reference_sha)
@@ -166,6 +167,7 @@ class TestNodeIdsIn:
         assert found.parse_error
 
 
+@pytest.mark.asyncio
 class TestBlindedTree:
     async def test_the_tree_is_the_tip_with_production_tests_overlaid(self, rig: LandedRig, tmp_path: Path):
         landed = await landed_test_files(rig.root, rig.reference_sha)
