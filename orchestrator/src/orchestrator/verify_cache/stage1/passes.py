@@ -1,13 +1,14 @@
 """The observation store as the stage-1 report reads it, and the observed work charged to each test.
 
-The report's tables read the newest usable observed pass, first run only, module by module; its
-flags table reads every observed pass's record (plans/verify-result-cache-prd-a7-per-test.md A7.4).
+The report's tables read the newest usable observed pass, first run only, one module at a time: each
+module is handed to the report as it is read and kept by nothing here afterwards. Its flags table reads
+every observed pass's record (plans/verify-result-cache-prd-a7-per-test.md A7.4).
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 
@@ -67,14 +68,14 @@ class ModuleObservations:
 @dataclass(frozen=True)
 class ReadPasses:
     """What the store holds: every observed pass oldest first, the newest usable one the tables read
-    (None when none is usable), the newest pass's reasons when it is unusable, the tables' modules, every
-    test's seconds in the tables pass (empty when there is none), and each test flagged as failing only
-    under observation with its seconds in the newest pass that flagged it."""
+    (None when none is usable), the newest pass's reasons when it is unusable, every test's seconds in the
+    tables pass (empty when there is none), and each test flagged as failing only under observation with
+    its seconds in the newest pass that flagged it. The tables pass's modules themselves are not kept:
+    :func:`read_store` delivers them one at a time."""
 
     observed: tuple[StoredPass, ...]
     tables_pass: StoredPass | None
     newest_unusable: tuple[str, ...]
-    modules: tuple[ModuleObservations, ...]
     tables_seconds: Mapping[TestRef, float]
     flagged_seconds: Mapping[TestRef, float]
 
@@ -94,7 +95,10 @@ class ReadFailure:
 StoreRead = ReadPasses | NoProducer | ReadFailure
 
 
-def read_store(store: ObservationStore | StoreMissing) -> StoreRead:
+def read_store(
+    store: ObservationStore | StoreMissing, each_module: Callable[[ModuleObservations], None],
+) -> StoreRead:
+    """Read *store*, calling *each_module* once per module of the tables pass, in name order, as it is read."""
     if isinstance(store, StoreMissing):
         return ReadFailure((f'no observation store: {store.reason}',))
     try:
@@ -102,39 +106,47 @@ def read_store(store: ObservationStore | StoreMissing) -> StoreRead:
         if not observed:
             return NoProducer()
         tables_pass = _newest_usable(observed)
-        modules = () if tables_pass is None else _module_observations(tables_pass)
-        tables_seconds = MappingProxyType({ref: spent for module in modules for ref, spent in module.seconds.items()})
-        flagged_seconds = _flagged_seconds(observed, tables_pass, modules)
+        tables_seconds = MappingProxyType({} if tables_pass is None else _stream(tables_pass, each_module))
+        flagged_seconds = _flagged_seconds(observed, tables_pass, tables_seconds)
     except (MalformedPassRecord, ObservationFileError) as exc:
         return ReadFailure((str(exc),))
     except OSError as exc:
         return ReadFailure((f'{type(exc).__name__}: {exc}',))
     newest = usability(observed[-1].record)
     unusable = newest.missing if isinstance(newest, Unusable) else ()
-    return ReadPasses(observed, tables_pass, unusable, modules, tables_seconds, flagged_seconds)
+    return ReadPasses(observed, tables_pass, unusable, tables_seconds, flagged_seconds)
 
 
 def _newest_usable(observed: tuple[StoredPass, ...]) -> StoredPass | None:
     return next((stored for stored in reversed(observed) if not isinstance(usability(stored.record), Unusable)), None)
 
 
-def _module_observations(stored: StoredPass) -> tuple[ModuleObservations, ...]:
+def _stream(stored: StoredPass, each_module: Callable[[ModuleObservations], None]) -> dict[TestRef, float]:
+    """Deliver each module of *stored*'s first run to *each_module* in name order; keep only its tests' seconds."""
     observation = stored.record.observation
     assert observation is not None
-    return tuple(_first_run(stored, module) for module in sorted(observation.left_observations))
+    seconds: dict[TestRef, float] = {}
+    for module in sorted(observation.left_observations):
+        seconds.update(_deliver(_first_run(stored, module), each_module))
+    return seconds
+
+
+def _deliver(module: ModuleObservations, each_module: Callable[[ModuleObservations], None]) -> Mapping[TestRef, float]:
+    each_module(module)
+    return module.seconds
 
 
 def _flagged_seconds(
-    observed: tuple[StoredPass, ...], tables_pass: StoredPass | None, tables_modules: tuple[ModuleObservations, ...],
+    observed: tuple[StoredPass, ...], tables_pass: StoredPass | None, tables_seconds: Mapping[TestRef, float],
 ) -> Mapping[TestRef, float]:
     """Each flagged test's seconds in the newest pass that flagged it and observed it.
 
-    Passes are read newest first, only the modules of tests still without their seconds, the tables'
-    pass's modules as already read, and reading stops once every flagged test has its seconds.
+    Passes are read newest first, only the modules of tests still without their seconds, the tables
+    pass's figures taken from *tables_seconds* rather than read again, and reading stops once every
+    flagged test has its seconds.
     """
     unfound = {ref for stored in observed for ref in _flagged_in(stored)}
     found: dict[TestRef, float] = {}
-    already_read = {module.module: module for module in tables_modules}
     for stored in reversed(observed):
         if not unfound:
             break
@@ -142,8 +154,7 @@ def _flagged_seconds(
         observation = stored.record.observation
         assert observation is not None
         for module in sorted({ref.module for ref in wanted} & observation.left_observations):
-            reused = already_read.get(module) if stored is tables_pass else None
-            seconds = reused.seconds if reused is not None else _seconds(module, _first_run_files(stored, module))
+            seconds = tables_seconds if stored is tables_pass else _seconds(module, _first_run_files(stored, module))
             found.update({ref: seconds[ref] for ref in wanted if ref in seconds})
         unfound -= found.keys()
     return MappingProxyType(found)

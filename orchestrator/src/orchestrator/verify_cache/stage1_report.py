@@ -55,6 +55,7 @@ from orchestrator.verify_cache.stage1.gaps_table import (
 )
 from orchestrator.verify_cache.stage1.home_switch import HOME_SWITCH_GUARD, holds_home_switch
 from orchestrator.verify_cache.stage1.passes import (
+    ModuleObservations,
     NoProducer,
     ReadFailure,
     ReadPasses,
@@ -141,11 +142,10 @@ class Report:
 
 async def run_report(inputs: ReportInputs) -> int:
     """Read the store, build the tables, file tables 1 and 3, print, and write the run record (I19)."""
-    read = await asyncio.to_thread(read_store, inputs.store)
+    read, tables = await asyncio.to_thread(_read_tables, inputs)
     if isinstance(read, ReadFailure):
-        report = Report(read, Tables(), FilingNotAttempted(STATE_TEXT[SectionState.COULD_NOT_READ]))
+        report = Report(read, tables, FilingNotAttempted(STATE_TEXT[SectionState.COULD_NOT_READ]))
     else:
-        tables = await asyncio.to_thread(_tables, read, inputs)
         home_hold = await _home_hold(read, tables, inputs.tree)
         report = Report(read, tables, await _file(inputs, tables, home_hold))
     _print(report)
@@ -157,15 +157,19 @@ async def run_report(inputs: ReportInputs) -> int:
     return EXIT_COULD_NOT_READ if isinstance(read, ReadFailure) else 0
 
 
-def _tables(read: StoreRead, inputs: ReportInputs) -> Tables:
-    if not isinstance(read, ReadPasses):
-        return Tables()
+def _read_tables(inputs: ReportInputs) -> tuple[StoreRead, Tables]:
+    """Read the store, feeding each module of the tables pass to tables 1 and 2 as it is read."""
     defects = DefectsTableBuilder(tree=inputs.tree, home=inputs.home, main_checkout=inputs.main_checkout)
     gaps = GapsTableBuilder()
-    for module in read.modules:
+
+    def each_module(module: ModuleObservations) -> None:
         defects.add(module)
         gaps.add(module)
-    return Tables(
+
+    read = read_store(inputs.store, each_module)
+    if not isinstance(read, ReadPasses):
+        return read, Tables()
+    return read, Tables(
         defects=defects.rows(read.tables_seconds),
         gaps=gaps.rows(read.tables_seconds),
         flags=flags_table(read, inputs.tree),
