@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-__all__ = ['AGENT_ROLE', 'CATEGORY', 'RejoinWaitPass', 'TaskStatuses']
+__all__ = ['AGENT_ROLE', 'CATEGORY', 'RejoinWaitPass', 'RowFacts', 'RowUnread', 'TaskStatuses']
 
 AGENT_ROLE = 'harness-rejoin-wait'
 CATEGORY = 'merge_request_stuck'
@@ -30,6 +30,23 @@ class TaskStatuses(Protocol):
     async def get_statuses(
         self, ids: list[str] | None = ...,
     ) -> tuple[dict[str, str], Exception | None]: ...
+    async def get_task(self, task_id: str, /) -> dict | None: ...
+
+
+@dataclass(frozen=True)
+class RowFacts:
+    """What an overdue task's row said when its L1 was filed."""
+
+    status: str | None
+    claimant_run_id: str | None
+    heartbeat_at: str | None
+
+
+@dataclass(frozen=True)
+class RowUnread:
+    """The overdue task's row could not be read; *error* says why."""
+
+    error: str
 
 
 @dataclass(frozen=True)
@@ -49,7 +66,7 @@ class RejoinWaitPass:
             return
         self.holds.release_void(statuses)
         for overdue in self.holds.overdue_rejoins(self.clock(), self.max_wait_secs()):
-            self._alert(overdue)
+            await self._alert(overdue)
 
     async def _read_statuses(self) -> dict[str, str] | None:
         ids = self.holds.stamp_owned_ids()
@@ -65,14 +82,15 @@ class RejoinWaitPass:
             return None
         return statuses
 
-    def _alert(self, overdue: OverdueRejoin) -> None:
+    async def _alert(self, overdue: OverdueRejoin) -> None:
         key = (overdue.task_id, overdue.stamp.request_id)
         if key in self._alerted or self.escalations is None:
             return
         self._alerted.add(key)
         if self.escalations.has_open_l1(overdue.task_id, category=CATEGORY):
             return
-        esc = _escalation(self.escalations.make_id(overdue.task_id), overdue)
+        row = await self._read_row(overdue.task_id)
+        esc = _escalation(self.escalations.make_id(overdue.task_id), overdue, row)
         self.escalations.submit(esc)
         if self.event_store is not None:
             self.event_store.emit(
@@ -92,7 +110,28 @@ class RejoinWaitPass:
         )
 
 
-def _escalation(esc_id: str, overdue: OverdueRejoin) -> Escalation:
+    async def _read_row(self, task_id: str) -> RowFacts | RowUnread:
+        try:
+            row = await self.tasks.get_task(task_id)
+        except Exception as exc:
+            logger.warning('Rejoin wait: reading the row of task %s raised', task_id, exc_info=True)
+            return RowUnread(repr(exc))
+        if row is None:
+            return RowUnread('the task store returned no row')
+        return RowFacts(row.get('status'), row.get('claimant_run_id'), row.get('heartbeat_at'))
+
+
+def _row_lines(row: RowFacts | RowUnread) -> tuple[str, ...]:
+    if isinstance(row, RowUnread):
+        return (f'row unread: {row.error}',)
+    claimant = (
+        f'claimant: {row.claimant_run_id} (heartbeat {row.heartbeat_at})'
+        if row.claimant_run_id else 'claimant: none'
+    )
+    return (f'status: {row.status}', claimant)
+
+
+def _escalation(esc_id: str, overdue: OverdueRejoin, row: RowFacts | RowUnread) -> Escalation:
     stamp = overdue.stamp
     return Escalation(
         id=esc_id,
@@ -110,8 +149,9 @@ def _escalation(esc_id: str, overdue: OverdueRejoin) -> Escalation:
             f'stamped_at: {stamp.stamped_at}',
             f'age_secs: {overdue.age_secs:.0f}',
             f'files held for it: {", ".join(stamp.files)}',
-            'The task is pending with its rejoin stamp and still holds those files, '
-            'but no dispatch has picked it up. The hold is kept.',
+            *_row_lines(row),
+            'No start of the task has been confirmed since its stamp, it still holds '
+            'those files, and the hold is kept.',
         )),
         suggested_action='investigate_and_retry',
         level=1,
