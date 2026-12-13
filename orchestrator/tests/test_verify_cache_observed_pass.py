@@ -12,7 +12,7 @@ import json
 import os
 import shlex
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -57,6 +57,7 @@ from orchestrator.verify_cache.observation_store import (
 )
 from orchestrator.verify_cache.observed_pass import (
     EXIT_COULD_NOT_RUN,
+    NO_LONGER_OBSERVED_AFTER,
     ObservedPassInputs,
     ObservedPassSeams,
     RerunResult,
@@ -706,6 +707,47 @@ class TestRerun:
         assert harness.rerun.calls == []
         [record] = harness.records()
         assert _flags(record) == _only(rerun_without_verdict=frozenset({_ONE}))
+
+
+
+def _flagging(day: int, *refs: TestRef) -> PassRecord:
+    record = _observed_record(_START + timedelta(days=day), (), frozenset())
+    assert record.observation is not None
+    return replace(record, observation=replace(record.observation, failed_only_observed=frozenset(refs)))
+
+
+def _history(*flags: bool) -> tuple[PassRecord, ...]:
+    return tuple(_flagging(day, *((_ONE,) if flagged else ())) for day, flagged in enumerate(flags))
+
+
+class TestOnlyObservedStreak:
+    def test_the_streak_counts_the_newest_consecutive_flagging_passes_only(self) -> None:
+        assert observed_pass.only_observed_streak(_history(True, False, True, True), _ONE) == 2
+
+    def test_the_streak_is_zero_when_the_newest_pass_did_not_flag_it(self) -> None:
+        assert observed_pass.only_observed_streak(_history(True, True, False), _ONE) == 0
+
+    def test_an_empty_history_has_no_streak(self) -> None:
+        assert observed_pass.only_observed_streak((), _ONE) == 0
+
+    @pytest.mark.parametrize(
+        ('flags', 'filed'),
+        [
+            ((True, True, True), True),
+            ((False, True, True, True), True),
+            ((True, True), False),
+            ((True, True, True, False), False),
+            ((True, False, True, True), False),
+        ],
+        ids=['three', 'three-after-a-miss', 'two', 'broken-by-the-newest', 'broken-in-the-window'],
+    )
+    def test_no_longer_observed_files_exactly_the_streaks_that_reached_the_threshold(
+        self, flags: tuple[bool, ...], filed: bool,
+    ) -> None:
+        records = _history(*flags)
+        streak = observed_pass.only_observed_streak(records, _ONE)
+        assert (_ONE in observed_pass.no_longer_observed(records)) == (streak >= NO_LONGER_OBSERVED_AFTER)
+        assert (_ONE in observed_pass.no_longer_observed(records)) is filed
 
 
 _TIMED_OUT = _Leg(rc=-9, ended=EndedBy.TIMEOUT, observe=False)
