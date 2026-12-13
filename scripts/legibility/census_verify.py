@@ -89,7 +89,8 @@ def build_verify_fn(
     and refuted clusters carry their parsed Verdict under ``"verdict"``.
 
     Fail-closed per cluster: any per-cluster failure (an invocation error,
-    unparseable output, a reply that is no verdict) rejects that cluster
+    unparseable output, a reply that is no verdict, a reply that abstains
+    because it could not read the tree) rejects that cluster
     rather than crashing the census, and no "fixed" entry is ever reported.
     A rejection is evidence against the claim, not a sign the verifier could
     not see the tree, only because ``census.census_stage_specs`` roots the

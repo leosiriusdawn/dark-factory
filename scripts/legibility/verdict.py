@@ -206,6 +206,12 @@ def count_normalisations(verdicts: Iterable[Verdict]) -> dict[str, int]:
 
 def _verified(raw: Mapping[str, object]) -> bool:
     value = raw.get("verified")
+    if "verified" in raw and value is None:
+        stated, _ = _reason(raw.get("reason"))
+        raise VerdictError(
+            "verifier abstained ('verified' is None): it could not check the claim: "
+            + (repr(stated) if stated else "it stated no reason")
+        )
     if not isinstance(value, bool):
         raise VerdictError(
             f"verifier reply field 'verified' must be a JSON bool, got {_bounded_repr(value)}"
@@ -350,7 +356,9 @@ def parse_verdict(
 ) -> Verdict:
     """The Verdict a verifier reply states, every repair it needed recorded
     on ``Verdict.normalisations``. Raises VerdictError only when ``verified``
-    is not a JSON bool: without it the reply is no verdict at all."""
+    is not a JSON bool: without it the reply is no verdict at all. A null
+    ``verified`` is the verifier's stated abstention (it could not read the
+    tree), raised with its reason."""
     root = Path(project_root).resolve()
     verified = _verified(raw)
     reason, reason_notes = _reason(raw.get("reason"))
@@ -437,12 +445,17 @@ def reply_instructions(project_root: str) -> str:
     return (
         "Respond with STRICT JSON ONLY (no prose, no markdown fences), for a "
         "verified and a refuted claim alike, exactly this shape: "
-        '{"verified": true|false, "reason": "...", '
+        '{"verified": true|false|null, "reason": "...", '
         '"anchor": "path/to/file.py::symbol | path/to/file | slug:<kebab>", '
         '"tags": ["h<n>", ...], '
         f'"severity": {severities}, "severity_reason": "...", "route": {routes}, '
         f'"remediation": {{"path": "<path relative to {project_root}>", '
         '"change": "<one sentence>"} | null}.\n\n'
+        'verified: null ONLY when a read of the tree itself failed or was denied '
+        "(a tool call refused, a path you could not open), with reason saying what "
+        "blocked you. A claim about tooling, harness or sandbox behaviour outside "
+        "the tree is NOT an abstention: if it is not an observable fact about the "
+        "tree, it is false.\n"
         f"anchor: relative to {project_root}; the enclosing top-level or "
         "class-level definition, else the file, else slug:<kebab> for a non-code "
         "subject (a prompt, a contract, an operating practice).\n"
