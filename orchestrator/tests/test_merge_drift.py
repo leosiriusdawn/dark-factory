@@ -55,13 +55,19 @@ from orchestrator import verify
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig, VerifyRunnerConfig
 from orchestrator.drift_conclusion import DriftLeg
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.git_ops import GitOps, WorktreeKind
+from orchestrator.git_ops import (
+    GitOps,
+    MergeVerifyLeaseContended,
+    MergeVerifyLeaseHeld,
+    WorktreeKind,
+)
 from orchestrator.merge_lane import MergeLane, intake
 from orchestrator.merge_lane.drift import DriftCheck, DriftCheckPorts
 from orchestrator.merge_lane.drift_state import DriftCheckState, DriftSample, DriftStateStore
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
 from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
 from orchestrator.verify import VerifyResult
+from orchestrator.verify_cancel import lane_lock_path
 from orchestrator.verify_runner import DriftDetector, HostAllocator, RunnerUnavailable
 from orchestrator.warm_base_promote import MERGE_VERIFY_BUILT_AT_REF
 
@@ -1656,6 +1662,39 @@ class TestAHeldLegStaysOwed:
         assert seeded
         assert scene.parity_events() == 1
         assert scene.store.load() == DriftCheckState(land_count=2)
+
+    @pytest.mark.parametrize('busy', ['contended', 'held_by_another_process'])
+    async def test_a_busy_persistent_lane_holds_the_leg_until_the_lane_frees(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, busy: str,
+    ) -> None:
+        lane = tmp_path / '_merge-verify'
+        refusal = (
+            MergeVerifyLeaseContended(lane_lock_path(lane), 30.0) if busy == 'contended'
+            else MergeVerifyLeaseHeld(lane, 4242)
+        )
+        git_ops = _persistent_lane_git_ops(lane)
+        git_ops.reset_persistent_merge_worktree = AsyncMock(side_effect=[refusal, lane])
+        scene = _DriftScene.build(tmp_path, git_ops=git_ops)
+        verifier = FakeVerifier()
+        check = scene.check(verifier)
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
+            await _finished(await scene.land(check, _laptop_verdict()))
+
+        assert verifier.entered_count == 0
+        assert {h['slot_state'] for h in scene.allocator.host_states()} == {'free'}
+        sample = scene.store.load().sample
+        assert sample is not None and sample.pending_legs == (DriftLeg.LOCAL,)
+        assert _outcomes(scene) == []
+        git_ops.promote_warm_base_if_due.assert_not_awaited()
+        assert _lane_warnings(caplog) == [], 'a busy lane holds the leg at INFO, not as a failure'
+
+        await _finished(await scene.land(check, _local_verdict()))
+
+        assert verifier.entered_count == 1
+        assert scene.parity_events() == 1
+        assert scene.store.load() == DriftCheckState(land_count=2)
+        git_ops.promote_warm_base_if_due.assert_awaited_once_with(lane, 'drift-sha')
 
     async def test_a_leg_without_a_verdict_drops_the_sample_and_stays_owed(self, tmp_path: Path) -> None:
         scene = _DriftScene.build(tmp_path)
