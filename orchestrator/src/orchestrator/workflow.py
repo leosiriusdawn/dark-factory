@@ -68,7 +68,6 @@ from shared.task_metadata import RetryLedger, RoutingDecisionMirror, RoutingStat
 from shared.task_statuses import TaskStatus
 from shared.task_text_fingerprint import (
     TaskTextDrift,
-    task_text_drift,
     task_text_fingerprint,
 )
 from shared.transcript_archive import (
@@ -272,6 +271,7 @@ from orchestrator.plan_descope import (
     done_step_items,
     done_step_records,
 )
+from orchestrator.plan_text_drift import PlanTextDriftSite, find_plan_text_drift
 from orchestrator.recovery_pins import records_pin_blocked_recovery
 from orchestrator.recut_ruling import recut_supersession, ruling_to_enforce
 from orchestrator.requeue_cause import RequeueCause
@@ -6703,30 +6703,27 @@ class TaskWorkflow:
     def _current_task_text_fp(self) -> str:
         return task_text_fingerprint(self.task.get('description'), self.task.get('details'))
 
-    def _check_plan_text_drift(self, plan: dict) -> TaskTextDrift | None:
-        """The plan's task-text drift, or None when current or the gate is off; a drift is emitted."""
+    def _check_plan_text_drift(
+        self, plan: Mapping[str, object], *,
+        site: PlanTextDriftSite = PlanTextDriftSite.REVALIDATION,
+        task: Mapping[str, object] | None = None,
+    ) -> TaskTextDrift | None:
+        """*plan*'s drift from *task* (default ``self.task``) found at *site*, or None when current or the gate is off; a drift is emitted."""
         if not self.config.plan_text_fp_gate_enabled:
             return None
-        current_fp = self._current_task_text_fp()
-        plan_fp = plan_task_text_fp(plan)
-        drift = task_text_drift(plan_fp, current_fp)
-        if drift is TaskTextDrift.CURRENT:
+        finding = find_plan_text_drift(plan, self.task if task is None else task, site=site)
+        if finding is None:
             return None
         logger.info(
-            'Task %s: plan task-text %s (plan %r, task %s) — revalidating',
-            self.task_id, drift.value, plan_fp, current_fp,
+            'Task %s: plan task-text %s at %s (plan %r, task %s)',
+            self.task_id, finding.drift.value, finding.site.value, finding.plan_text_fp, finding.task_text_fp,
         )
         if self.event_store:
             self.event_store.emit(
-                EventType.plan_text_drift, task_id=self.task_id, phase='plan',
-                data={
-                    'drift': drift.value,
-                    'plan_text_fp': plan_fp,
-                    'task_text_fp': current_fp,
-                    'plan_session_id': str(plan.get('_session_id') or ''),
-                },
+                EventType.plan_text_drift, task_id=self.task_id, phase=finding.site.phase,
+                data=finding.event_data(),
             )
-        return drift
+        return finding.drift
 
     async def _stamp_architect_plan(
         self, finalized_before_invoke: object, *,
