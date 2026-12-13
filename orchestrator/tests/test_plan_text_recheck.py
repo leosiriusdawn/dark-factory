@@ -143,3 +143,86 @@ async def test_unamended_text_reaches_the_queue(tmp_path: Path):
 
     _assert_reached_the_queue(await scene.merge(_ORIGINAL))
     assert scene.events(EventType.plan_text_drift) == []
+
+
+async def _recovered_with_a_done_step(tmp_path: Path) -> tuple[AmendmentScene, str]:
+    """A plan authored at ``_ORIGINAL`` with step-1 done at a real branch commit and step-2 pending."""
+    scene = AmendmentScene(tmp_path)
+    work = scene.commit({PLAN_FILE: 'def greet(name):\n    assert name\n    return name\n'}, 'step-1: test the greeting')
+    await scene.seed_plan(_ORIGINAL, [Step('step-1', 'test', work), Step('step-2', 'impl')])
+    return scene, work
+
+
+def _done_commit(scene: AmendmentScene, step_id: str) -> str | None:
+    step = next(step for step in scene.plan()['steps'] if step['id'] == step_id)
+    return step['commit'] if step.get('status') == 'done' else None
+
+
+async def test_unamended_recovered_plan_is_adopted(tmp_path: Path):
+    scene, work = await _recovered_with_a_done_step(tmp_path)
+
+    recovered = await scene.recover(_ORIGINAL)
+
+    assert recovered.outcome is WorkflowOutcome.PLANNED
+    assert recovered.prompts == []
+    assert scene.events(EventType.plan_text_drift) == []
+    assert _done_commit(scene, 'step-1') == work
+    assert scene.plan()[PLAN_TASK_TEXT_FP_KEY] == _FP_ORIGINAL
+
+
+async def test_amended_recovered_plan_is_revalidated(tmp_path: Path):
+    scene, work = await _recovered_with_a_done_step(tmp_path)
+    authoring_session = scene.plan()['_session_id']
+
+    recovered = await scene.recover(_AMENDED, architect=[confirm()])
+
+    assert recovered.outcome is WorkflowOutcome.PLANNED
+    assert len(recovered.prompts) == 1
+    assert _AMENDED in recovered.prompts[0]
+    assert 'step-1' in recovered.prompts[0]
+    assert scene.events(EventType.plan_text_drift, site='recovered_plan') == [{
+        'site': 'recovered_plan',
+        'drift': 'amended',
+        'plan_text_fp': _FP_ORIGINAL,
+        'task_text_fp': _FP_AMENDED,
+        'plan_session_id': authoring_session,
+    }]
+    assert scene.event_phases(EventType.plan_text_drift, site='recovered_plan') == ['plan']
+    assert scene.count(EventType.plan_text_drift, site='revalidation', drift='amended') == 1
+    assert scene.plan()[PLAN_TASK_TEXT_FP_KEY] == _FP_AMENDED
+    assert _done_commit(scene, 'step-1') == work
+
+
+async def test_unstamped_recovered_plan_is_revalidated(tmp_path: Path):
+    scene, _ = await _recovered_with_a_done_step(tmp_path)
+    scene.strip_fingerprint()
+
+    recovered = await scene.recover(_ORIGINAL, architect=[confirm()])
+
+    assert recovered.outcome is WorkflowOutcome.PLANNED
+    assert len(recovered.prompts) == 1
+    assert scene.count(EventType.plan_text_drift, site='recovered_plan', drift='unstamped', plan_text_fp=None) == 1
+
+
+async def test_gate_off_adopts_an_amended_recovered_plan_without_minting(tmp_path: Path):
+    scene, work = await _recovered_with_a_done_step(tmp_path)
+    scene.config.plan_text_fp_gate_enabled = False
+
+    recovered = await scene.recover(_AMENDED)
+
+    assert recovered.outcome is WorkflowOutcome.PLANNED
+    assert recovered.prompts == []
+    assert scene.events(EventType.plan_text_drift) == []
+    assert scene.plan()[PLAN_TASK_TEXT_FP_KEY] == _FP_ORIGINAL
+    assert _done_commit(scene, 'step-1') == work
+
+
+async def test_eval_mode_adopts_an_amended_provided_plan(tmp_path: Path):
+    scene, _ = await _recovered_with_a_done_step(tmp_path)
+
+    recovered = await scene.recover(_AMENDED, eval_mode=True)
+
+    assert recovered.outcome is WorkflowOutcome.PLANNED
+    assert recovered.prompts == []
+    assert scene.events(EventType.plan_text_drift) == []
+    assert scene.plan()[PLAN_TASK_TEXT_FP_KEY] == _FP_ORIGINAL

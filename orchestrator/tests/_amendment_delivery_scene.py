@@ -31,12 +31,17 @@ the first put, the in-flight registry, the module configs and
 ``rebind_branch_to_head``. The task-role re-verify after the rebase stays off,
 as ``pre_merge_reverify`` ships, so nothing verifies.
 
+``recover`` hands a fresh dispatch the plan on disk as its crash-recovered
+plan, a deep copy as the harness's boot snapshot carries it, and runs the
+workflow's plan-establishing seam: adopt it, or route it to ``_plan()``.
+
 Every reach into workflow internals lives in this module, so the test file
 reads as postconditions only.
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import subprocess
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -501,6 +506,28 @@ class AmendmentScene:
             statuses(),
         )
 
+    async def recover(
+        self,
+        description: str,
+        details: str | None = None,
+        *,
+        architect: Sequence[Action] = (),
+        eval_mode: bool = False,
+    ) -> Dispatch:
+        """A redispatch at this task text handed the plan on disk as its recovered plan.
+
+        *eval_mode* marks the worktree external, where a provided plan is an
+        eval fixture rather than a crash-recovered one.
+        """
+        recovered = copy.deepcopy(self.artifacts.read_plan())
+        workflow = self._workflow(description, details, initial_plan=recovered)
+        if eval_mode:
+            workflow._worktree_external = True
+        prompts: list[str] = []
+        with self._agent(prompts, [architect]):
+            outcome = await workflow._establish_plan()
+        return Dispatch(outcome=outcome, prompts=prompts)
+
     @contextmanager
     def _agent(
         self, prompts: list[str], passes: Sequence[Sequence[Action]],
@@ -557,7 +584,9 @@ class AmendmentScene:
             self._title = title
         return await self._metadata.update_task(task_id, metadata, metadata_mode='merge')
 
-    def _workflow(self, description: str, details: str | None) -> TaskWorkflow:
+    def _workflow(
+        self, description: str, details: str | None, *, initial_plan: dict | None = None,
+    ) -> TaskWorkflow:
         """A fresh dispatch, reading this task text and the stored metadata."""
         self._text = {'description': description, 'details': details}
         task = self._stored_task()
@@ -574,6 +603,7 @@ class AmendmentScene:
             briefing=self.briefing,
             mcp=FakeMcp(),
             event_store=self.event_store,
+            initial_plan=initial_plan,
         )
         workflow.worktree = self.worktree
         self._open_artifacts(workflow)
