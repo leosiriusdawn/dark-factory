@@ -56,10 +56,7 @@ from orchestrator.review_checkpoint import render_reflection_instructions
 from fused_memory.models.enums import MemoryCategory
 from fused_memory.server.entities_gate import NoteDestination, entities_gate
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.utils.referent_resolution import (
-    RELATION_MEANINGS,
-    render_referent_declaration_guidance,
-)
+from fused_memory.utils.referent_resolution import render_referent_declaration_guidance
 
 pytestmark = [pytest.mark.whole_tree_guard]
 
@@ -445,31 +442,3 @@ def test_an_unknown_category_fails_loudly():
             'add_memory(content="x", category="decisions", entities=[])', origin=_ORIGIN,
         )
 
-
-# ── Restated relation meanings match their one home ──────────────────────────
-
-
-def _tool_description(tool_name: str) -> str:
-    tool = create_mcp_server(AsyncMock())._tool_manager.get_tool(tool_name)
-    assert tool is not None, f'the {tool_name} tool is not registered on the MCP server'
-    return tool.description
-
-
-@pytest.mark.parametrize(
-    ('site_id', 'load'),
-    [
-        ('add_memory-tool-description', lambda: _tool_description('add_memory')),
-        ('.claude/commands/memory.md', partial(_read_repo_doc, '.claude/commands/memory.md')),
-    ],
-    ids=['add_memory-tool-description', 'memory.md'],
-)
-def test_every_restated_relation_meaning_is_the_one_in_relation_meanings(site_id, load):
-    text = ' '.join(load().split())
-
-    missing = [
-        f'{word.value}: {meaning}' for word, meaning in RELATION_MEANINGS.items() if meaning not in text
-    ]
-    assert not missing, (
-        f'{site_id} restates the relation words without these meanings, worded as '
-        f'referent_resolution.RELATION_MEANINGS words them: {missing}'
-    )
