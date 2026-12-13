@@ -36,6 +36,7 @@ import asyncio
 import contextlib
 import fcntl
 import logging
+import math
 import os
 import re
 import time
@@ -2332,6 +2333,79 @@ async def _strike_dead_verifies(
     verifier.verify_calls.clear()
     verifier.entered_count = 0
     assert dispatcher.dead_verify_aborts(task_id) == strikes
+
+
+class _PollCountingClock(FakeClock):
+    """A ``FakeClock`` that counts the abort poll's completed waits.
+
+    ``wait_for_any`` is the abort poll's cadence and nothing else in the lane
+    calls it, so each return is one completed poll.
+    """
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.polls_returned = 0
+        self.poll_bell = asyncio.Event()
+
+    async def wait_for_any(
+        self, aws: Collection[asyncio.Future[Any]], timeout: float,
+    ) -> set[asyncio.Future[Any]]:
+        done = await super().wait_for_any(aws, timeout)
+        self.polls_returned += 1
+        self.poll_bell.set()
+        return done
+
+    async def await_polls(self, n: int) -> None:
+        """Wait until *n* more abort polls have completed, counting rather than one-shot."""
+        target = self.polls_returned + n
+        while self.polls_returned < target:
+            self.poll_bell.clear()
+            await self.poll_bell.wait()
+
+
+class _SlowToStartVerifier(FakeVerifier):
+    """A ``FakeVerifier`` whose verifies are slow to start, measured in abort polls.
+
+    ``ensure_disk_space`` is the first step of the launched verify task, so
+    holding it for *polls* completed abort polls is a verify a loaded host
+    has not yet brought to ``run_scoped``.
+    """
+
+    def __init__(self, clock: _PollCountingClock, polls: int) -> None:
+        super().__init__()
+        self.clock = clock
+        self.polls = polls
+        self.held = 0
+
+    async def ensure_disk_space(self, *args: Any, **kwargs: Any) -> Any:
+        self.held += 1
+        await self.clock.await_polls(self.polls)
+        return await super().ensure_disk_space(*args, **kwargs)
+
+
+@pytest.mark.asyncio
+class TestStrikeDeadVerifies:
+    """``_strike_dead_verifies`` lands each strike on a verify that is in its
+    hang (task 13846), however long the verify takes to get there."""
+
+    async def test_a_strike_lands_on_a_verify_however_slow_it_is_to_start(
+        self, git_ops: GitOps, config: OrchestratorConfig,
+    ) -> None:
+        from orchestrator.merge_lane.verify_dispatch import VerifyDispatcher
+
+        budget = VerifyDispatcher.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS
+        polls = math.ceil(budget / _LANE_SECS_PER_READING) + 1
+        clock = _PollCountingClock()
+        verifier = _SlowToStartVerifier(clock, polls)
+        q: asyncio.Queue[MergeRequest] = asyncio.Queue()
+        worker = make_lane(git_ops, q, verifier=verifier, clock=clock)
+
+        await _strike_dead_verifies(
+            worker, verifier, clock, q, git_ops, config, 'slow-start', 2,
+        )
+
+        assert verifier.held == 2
+        assert verifier.next_script('slow-start') is verifier.default
 
 
 def _held_lane_reset(warm_path: Path, holder_pgid: int) -> Any:
