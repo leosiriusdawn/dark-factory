@@ -157,7 +157,6 @@ class _Ports:
         self.placement: DeepPlacement = NO_DEEP_PLACEMENT
         self.built: ChainResult | None = None
         self.build_gate: asyncio.Event | None = None
-        self.successor_base_decided = asyncio.Event()
         self.live_trees: tuple[tested_tree.TestedTree, ...] = ()
         self.live_trees_error: BaseException | None = None
         self._streak = 0
@@ -251,7 +250,6 @@ class _Ports:
     def _decide_successor_base(self, slot: InflightEntrySlot) -> None:
         assert slot.entry is not None
         self.record('decide_successor_base', slot.entry.chain, slot.entry.tree)
-        self.successor_base_decided.set()
 
     def _live_trees(self) -> tuple[tested_tree.TestedTree, ...]:
         if self.live_trees_error is not None:
