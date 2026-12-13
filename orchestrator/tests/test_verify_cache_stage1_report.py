@@ -240,8 +240,11 @@ class TestStates:
         assert record['read']['passes'] == []
         assert record['read']['tables_pass'] is None
         assert set(record['sections']) == {'table_1', 'table_2', 'table_3', 'failed_unobserved_too', 'table_4'}
-        for section in record['sections'].values():
-            assert section == {'state': 'could_not_read', 'rows': 0, 'tests': 0, 'seconds': 0.0}
+        for name in ('table_1', 'table_2', 'table_3', 'table_4'):
+            assert record['sections'][name] == {'state': 'could_not_read', 'rows': 0, 'tests': 0, 'seconds': 0.0}
+        assert record['sections']['failed_unobserved_too'] == {
+            'state': 'could_not_read', 'rows': 0, 'tests': 0, 'seconds': None,
+        }
         filing = record['filing']
         assert filing['attempted'] is False
         assert filing['why_not'] == 'could not read what the passes wrote'
@@ -769,7 +772,7 @@ class TestRunRecord:
         usable = observed_pass(layout.store, PassSpec(observations={MODULE: (_read_at('/srv/data', THING_READ, 2.0),)}))
         await _report(layout, server_url, capsys)
         record = _last_run(layout)
-        assert record['format'] == 1
+        assert record['format'] == 2
         assert record['at'] == NOW.isoformat()
         assert record['run_id']
         passes = record['read']['passes']
@@ -811,6 +814,22 @@ class TestRunRecord:
         observed_pass(layout.store, PassSpec(observations={MODULE: (observed_test(T, seconds=2.0, accesses=reads),)}))
         await _report(layout, server_url, capsys)
         assert _last_run(layout)['sections']['table_1'] == {'state': 'measured', 'rows': 2, 'tests': 1, 'seconds': 2.0}
+
+    @pytest.mark.parametrize(
+        ('arrange', 'expected'),
+        [
+            (_measured_pass, {'state': 'measured', 'rows': 1, 'tests': 1, 'seconds': None}),
+            (_an_empty_store, {'state': 'no_producer', 'rows': 0, 'tests': 0, 'seconds': None}),
+        ],
+        ids=['measured', 'no-producer'],
+    )
+    async def test_the_failed_unobserved_too_list_records_its_seconds_as_not_measured(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+        arrange: Callable[[Layout], object], expected: dict[str, object],
+    ) -> None:
+        arrange(layout)
+        await _report(layout, server_url, capsys)
+        assert _last_run(layout)['sections']['failed_unobserved_too'] == expected
 
     async def test_the_record_holds_the_read_and_the_filing_as_typed_values(self, layout: Layout) -> None:
         usable = observed_pass(layout.store, PassSpec(observations={MODULE: (observed_test(T),)}))
