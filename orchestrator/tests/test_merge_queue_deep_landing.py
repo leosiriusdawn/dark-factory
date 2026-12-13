@@ -3546,12 +3546,12 @@ async def _make_delta_scene(
 
     real_build = merge_queue.build_chain
 
-    async def _recording_build(git_ops_, queue_snapshot, head_merge_commit, **kw):
+    async def _recording_build(git_ops_, members, head_merge_commit, **kw):
         scene.built.append({
-            'queue_snapshot': tuple(queue_snapshot),
+            'members': tuple(members),
             'head_merge_commit': head_merge_commit, **kw,
         })
-        return await real_build(git_ops_, queue_snapshot, head_merge_commit, **kw)
+        return await real_build(git_ops_, members, head_merge_commit, **kw)
 
     monkeypatch.setattr(merge_queue, 'build_chain', _recording_build)
 

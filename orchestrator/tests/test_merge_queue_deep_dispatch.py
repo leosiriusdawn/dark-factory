@@ -219,8 +219,8 @@ def _spy_build_chain(
 ) -> list[dict]:
     """Replace ``orchestrator.merge_lane.worker.build_chain`` with a recorder.
 
-    Returns the list of recorded call kwargs (``{'git_ops', 'queue_snapshot',
-    'head_merge_commit', 'cap', 'target_depth', 'verify_is_local'}``) — step-11
+    Returns the list of recorded call kwargs (``{'git_ops', 'members',
+    'head_merge_commit', 'verify_is_local'}``) — step-11
     asserts it stays EMPTY on every declining path; step-13 reads its contents.
 
     *result* defaults to a ZERO-LINK :class:`ChainResult`, which per its
@@ -235,21 +235,17 @@ def _spy_build_chain(
     real = merge_queue.build_chain
 
     async def _recording(
-        git_ops, queue_snapshot, head_merge_commit, *, cap, target_depth,
-        verify_is_local: bool = True,
+        git_ops, members, head_merge_commit, *, verify_is_local: bool = True,
     ):
         calls.append({
             'git_ops': git_ops,
-            'queue_snapshot': tuple(queue_snapshot),
+            'members': tuple(members),
             'head_merge_commit': head_merge_commit,
-            'cap': cap,
-            'target_depth': target_depth,
             'verify_is_local': verify_is_local,
         })
         if passthrough:
             return await real(
-                git_ops, queue_snapshot, head_merge_commit,
-                cap=cap, target_depth=target_depth, verify_is_local=verify_is_local,
+                git_ops, members, head_merge_commit, verify_is_local=verify_is_local,
             )
         return result if result is not None else ChainResult(links=[], tip=head_merge_commit)
 
@@ -376,7 +372,7 @@ class TestDeepChainPlacementGate:
 
         assert len(built) == 1, 'a head alone in the frontier must reach build_chain'
         assert built[0]['head_merge_commit'] == head_item.merge_result.merge_commit
-        assert (built[0]['cap'], built[0]['target_depth']) == (5, 5)
+        assert len(built[0]['members']) == 5
         assert scans == [5]
 
     async def test_queue_shorter_than_two_declines(self, git_repo, monkeypatch):
@@ -431,7 +427,7 @@ class TestDeepChainPlacementGate:
 
         assert reason.queue_depth == 6, 'the dispatcher is chain item #1'
         assert reason == ChainDepthReason.cost_rule(pass_estimate=1.0, queue_depth=6)
-        assert (built[0]['cap'], built[0]['target_depth']) == (5, 5)
+        assert len(built[0]['members']) == 5
 
     async def test_a_waiting_train_does_not_cut_the_batch_short(self, git_repo, monkeypatch):
         """Plain, train, plain waiting under a size-three pin plan the two plain requests.
@@ -523,17 +519,14 @@ class TestDeepChainPlacementBuild:
     async def test_build_chain_is_called_with_the_exact_contract(
         self, git_repo: Path, monkeypatch,
     ):
-        """The four arguments, and the UNIT CONVERSION between the two depth spaces.
+        """The three arguments: the plan's links, the base and the lane locality.
 
-        ``choose_depth`` counts ITEMS IN THE CHAIN (the dispatching item is
-        #1); ``build_chain`` counts ADDITIONAL LINKS BEYOND the base it is
-        handed.  The gate is the seam between those units, so it must pass
-        ``d - 1`` — an off-by-one here silently builds one item too many
-        (over-running the chosen depth) or one too few.
+        ``build_chain`` is handed exactly the members the rule batched behind
+        the dispatching item, in pool order, and merges every one of them.
 
         ``head_merge_commit`` is the DISPATCHING ITEM's merge commit, not
         ``frozen_prefix_tip``: the chain must be a contiguous continuation of
-        the queue through this item, and seeding it at the frozen tip would
+        the batch through this item, and seeding it at the frozen tip would
         skip the very item being dispatched — a hole that breaks the in-order
         prefix property δ's CAS walk depends on.
         """
@@ -550,12 +543,10 @@ class TestDeepChainPlacementBuild:
         assert len(built) == 1
         call = built[0]
         assert call['git_ops'] is git_ops
-        assert call['queue_snapshot'] == expected_snapshot
+        assert call['members'] == expected_snapshot, 'the pin at six takes both waiting requests'
         assert call['head_merge_commit'] == head == item.merge_result.merge_commit
         assert call['head_merge_commit'] != worker.frozen_prefix_tip(main_sha)
-        # queue depth 1 + 2 = 3 under the row (0.0, 6) -> d = 3 (items).
-        assert call['cap'] == 2, 'd - 1: chain_cap bounds nothing'
-        assert call['target_depth'] == 2, 'd - 1: extra links beyond the dispatching item'
+        assert call['verify_is_local'] is True
         assert res is not None
         await merge_liveness.release_chain_build_lane(
             git_ops, res.lane, warm=res.lane_warm,
@@ -728,7 +719,7 @@ class TestDeepChainPlacementBuild:
         res = (await place_and_build(worker, item)).chain
 
         assert walks == [2], f'expected exactly one O(n) walk, got {walks}'
-        assert [r.task_id for r in built[0]['queue_snapshot']] == ['102', '103'], (
+        assert [r.task_id for r in built[0]['members']] == ['102', '103'], (
             'the reused snapshot is the one build_chain was handed'
         )
         assert worker.chain_snapshot() == (), (
@@ -930,7 +921,7 @@ class TestDeepChainPlacementBuild:
 
         res = (await place_and_build(worker, item)).chain
 
-        assert built[0]['target_depth'] == 3, 'queue_len 4 -> d 4 -> 3 extra links'
+        assert [r.task_id for r in built[0]['members']] == ['102', '103', '104']
         assert res is not None, 'a short chain is useful — do not discard it'
         assert [tid for tid, _ in res.links] == ['102', '103']
         assert res.truncated_at == '104'
