@@ -20,6 +20,7 @@ from _stage1_report_fixtures import (
 )
 from df_access_classes import Connection, Row, UnixSocket
 from df_observation_file import (
+    ChildAccess,
     FixtureWork,
     FunctionId,
     ModuleOwner,
@@ -88,6 +89,16 @@ def _unix_socket(path: str | None) -> ObservedAccess:
     return ObservedAccess(address, THING_READ, Row.OTHER_CONNECTION)
 
 
+def _ran(program: str, row: Row) -> ChildAccess:
+    """A child's exec of *program*, which the trace records as a read of the program's own path."""
+    return child_read(program, row, program=None)
+
+
+def _exec_row(program: str) -> Row:
+    """The row the observed pass gives the exec of a test program: the in-tree script is tracked."""
+    return Row.TRACKED_FILE if program.startswith('{tree}') else Row.PLATFORM
+
+
 class TestRow28:
     def test_a_read_under_home_is_one_home_only_row_and_a_platform_read_is_none(
         self, store: ObservationStore, tree: Path, home: Path,
@@ -127,8 +138,9 @@ class TestSiteRule:
         self, store: ObservationStore, tree: Path, home: Path, program: str, path: str, expected: ChildReadSite,
     ) -> None:
         filled = {'home': home, 'tree': tree}
+        ran = _ran(program.format(**filled), _exec_row(program))
         read = child_read(path.format(**filled), Row.UNLISTED_OUTSIDE_PATH, program.format(**filled))
-        records = (observed_test(T, children=(child(THING_READ, accesses=(read,)),)),)
+        records = (observed_test(T, children=(child(THING_READ, accesses=(ran, read)),)),)
         [row] = _table(store, tree, home, records)
         assert row.site == expected
 
@@ -187,6 +199,38 @@ class TestSiteRule:
         assert path in row.site_text
 
 
+class TestProgramAnchor:
+    """A child's program is anchored repo-relative only when it is tracked, its file name otherwise (contract §13)."""
+
+    @pytest.mark.parametrize(
+        ('program', 'exec_row', 'expected'),
+        [
+            ('{tree}/.venv/bin/python', Row.TOOLCHAIN, ChildReadSite('python', '/srv/x')),
+            ('{tree}/build/tool', Row.UNTRACKED_STATE, ChildReadSite('tool', '/srv/x')),
+            ('{tree}/scripts/run.sh', None, ChildReadSite('run.sh', '/srv/x')),
+        ],
+        ids=['toolchain-in-tree', 'untracked-in-tree', 'exec-not-seen'],
+    )
+    def test_an_untracked_program_in_the_tree_is_its_file_name(
+        self, store: ObservationStore, tree: Path, home: Path, program: str, exec_row: Row | None,
+        expected: ChildReadSite,
+    ) -> None:
+        filled = program.format(tree=tree)
+        ran = () if exec_row is None else (_ran(filled, exec_row),)
+        read = child_read('/srv/x', Row.UNLISTED_OUTSIDE_PATH, filled)
+        records = (observed_test(T, children=(child(THING_READ, accesses=(*ran, read)),)),)
+        assert expected in {row.site for row in _table(store, tree, home, records)}
+
+    def test_a_tracked_program_in_the_tree_is_repo_relative(
+        self, store: ObservationStore, tree: Path, home: Path,
+    ) -> None:
+        program = f'{tree}/scripts/run.sh'
+        read = child_read('/srv/x', Row.UNLISTED_OUTSIDE_PATH, program)
+        records = (observed_test(T, children=(child(THING_READ, accesses=(_ran(program, Row.TRACKED_FILE), read)),)),)
+        [row] = _table(store, tree, home, records)
+        assert row.site == ChildReadSite('scripts/run.sh', '/srv/x')
+
+
 class TestTreeUnderHome:
     """The lane's tree is a worktree of the main checkout, and both sit under the user's home on this host."""
 
@@ -218,8 +262,9 @@ class TestTreeUnderHome:
         program: str, path: str, expected: ChildReadSite,
     ) -> None:
         filled = {'home': home, 'tree': nested_tree, 'main': main_checkout}
+        ran = _ran(program.format(**filled), _exec_row(program))
         read = child_read(path.format(**filled), Row.UNLISTED_OUTSIDE_PATH, program.format(**filled))
-        records = (observed_test(T, children=(child(THING_READ, accesses=(read,)),)),)
+        records = (observed_test(T, children=(child(THING_READ, accesses=(ran, read)),)),)
         [row] = _table(store, nested_tree, home, records, main_checkout=main_checkout)
         assert row.site == expected
 
