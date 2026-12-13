@@ -352,6 +352,11 @@ def _drift_entries(drift: list[str], unit_text: str) -> str:
     return "\n".join(entries)
 
 
+# ---------------------------------------------------------------------------
+# Render comparison
+# ---------------------------------------------------------------------------
+
+
 def find_render_drift(
     installed_text: str,
     template_text: str,
@@ -380,9 +385,13 @@ def find_render_drift(
     return directive_difference(rendered, installed_text)
 
 
-# ---------------------------------------------------------------------------
-# Render comparison
-# ---------------------------------------------------------------------------
+@dataclasses.dataclass(frozen=True)
+class RenderCompared:
+    """A comparison that ran: what differs, and the substitutions the render was made with."""
+
+    difference: DirectiveDifference
+    repo_root: str
+    uv_path: str
 
 
 @dataclasses.dataclass(frozen=True)
@@ -392,7 +401,7 @@ class RenderUnverified:
     reason: str
 
 
-RenderOutcome = DirectiveDifference | RenderUnverified
+RenderOutcome = RenderCompared | RenderUnverified
 
 
 def _read_template(template_path: pathlib.Path) -> str | None:
@@ -416,15 +425,16 @@ def compare_with_render(
     if uv_path is None:
         return RenderUnverified("no `uv` on PATH to substitute for __UV_PATH__; pass --uv-path")
     try:
-        return find_render_drift(installed_text, template_text, repo_root=repo_root, uv_path=uv_path)
+        difference = find_render_drift(installed_text, template_text, repo_root=repo_root, uv_path=uv_path)
     except ValueError as exc:
         return RenderUnverified(f"the renderer refused: {exc}")
+    return RenderCompared(difference, repo_root=repo_root, uv_path=uv_path)
 
 
 def render_is_finding(outcome: RenderOutcome) -> bool:
     if isinstance(outcome, RenderUnverified):
         return True
-    return bool(outcome.missing or outcome.extra)
+    return bool(outcome.difference.missing or outcome.difference.extra)
 
 
 def _render_tail(repo_root: str, uv_path: str) -> tuple[str, ...]:
@@ -442,8 +452,6 @@ def _report_render(
     *,
     installed_path: pathlib.Path,
     template_path: pathlib.Path,
-    repo_root: str,
-    uv_path: str | None,
 ) -> None:
     """Emit [render-unverified], or a [render-missing] and a [render-extra] block for what differs."""
     if isinstance(outcome, RenderUnverified):
@@ -453,8 +461,8 @@ def _report_render(
         )
         return
     blocks = (
-        ("render-missing", outcome.missing, "declares that the unit file does not"),
-        ("render-extra", outcome.extra, "does not declare, but the unit file does"),
+        ("render-missing", outcome.difference.missing, "declares that the unit file does not"),
+        ("render-extra", outcome.difference.extra, "does not declare, but the unit file does"),
     )
     for tag, directives, relation in blocks:
         if not directives:
@@ -467,7 +475,7 @@ def _report_render(
                 f"of {template_path} {relation}:"
             ),
             entries=[f"  [{d.section}] {d.key}={d.value}" for d in directives],
-            tail=_render_tail(repo_root, str(uv_path)),
+            tail=_render_tail(outcome.repo_root, outcome.uv_path),
             out=sys.stdout,
         )
 
@@ -845,8 +853,7 @@ def main(argv: Sequence[str]) -> int:
     render = compare_with_render(
         final_text, template_text, template_path=template_path, repo_root=args.repo_root, uv_path=uv_path
     )
-    _report_render(render, installed_path=installed_path, template_path=template_path,
-                   repo_root=args.repo_root, uv_path=uv_path)
+    _report_render(render, installed_path=installed_path, template_path=template_path)
 
     if drift_remains and not args.fix:
         _log(
