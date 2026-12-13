@@ -13,7 +13,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 
 from fused_memory.config.reload import RELOADABLE_FIELDS, _iter_leaves, diff_config
 from fused_memory.config.schema import (
@@ -24,19 +24,7 @@ from fused_memory.config.schema import (
 
 TRACKED_CONFIG_YAML = Path(__file__).resolve().parent.parent / 'config' / 'config.yaml'
 
-
-def _schema_leaves(model: type[BaseModel], prefix: str = '') -> tuple[str, ...]:
-    leaves: list[str] = []
-    for name, field in model.model_fields.items():
-        annotation = field.annotation
-        if isinstance(annotation, type) and issubclass(annotation, BaseModel):
-            leaves.extend(_schema_leaves(annotation, prefix=f'{prefix}{name}.'))
-        else:
-            leaves.append(f'{prefix}{name}')
-    return tuple(sorted(leaves))
-
-
-LEAVES = _schema_leaves(OvertakenClaimsConfig)
+LEAVES = tuple(sorted(OvertakenClaimsConfig.model_fields))
 
 
 @pytest.fixture(autouse=True)
@@ -114,8 +102,7 @@ class TestTrackedConfigShipsInShadow:
 class TestEveryLeafIsGreenTier:
     CHANGED = {
         'projects': ['dark_factory'],
-        'writes.task_link': True,
-        'writes.file_marker': True,
+        'writes': OvertakenClaimsWrites(task_link=True),
         'adjudicator_model': 'sonnet',
         'shard_size': 20,
         'field_chars': 2000,
@@ -127,14 +114,14 @@ class TestEveryLeafIsGreenTier:
         'backlog_alarm_runs': 5,
     }
 
-    def test_the_schema_declares_twelve_leaves(self):
-        assert len(LEAVES) == 12, LEAVES
+    def test_the_schema_declares_eleven_leaves(self):
+        assert len(LEAVES) == 11, LEAVES
 
     def test_every_leaf_is_allowlisted(self):
         missing = {f'overtaken_claims.{leaf}' for leaf in LEAVES} - RELOADABLE_FIELDS
         assert not missing, f'unregistered overtaken_claims leaves: {sorted(missing)}'
 
-    def test_the_reload_walker_yields_each_leaf_on_its_own(self):
+    def test_the_reload_walker_yields_the_write_switches_as_one_leaf(self):
         walked = {
             path for path, _ in _iter_leaves(FusedMemoryConfig())
             if path.startswith('overtaken_claims.')
@@ -148,16 +135,10 @@ class TestEveryLeafIsGreenTier:
     def test_changed_leaf_lands_in_applied_candidates(self, leaf):
         live = FusedMemoryConfig()
         fresh = FusedMemoryConfig()
-        owner_path, _, field = f'overtaken_claims.{leaf}'.rpartition('.')
-        live_owner = live
-        fresh_owner = fresh
-        for part in owner_path.split('.'):
-            live_owner = getattr(live_owner, part)
-            fresh_owner = getattr(fresh_owner, part)
-        old = getattr(live_owner, field)
+        old = getattr(live.overtaken_claims, leaf)
         new_value = self.CHANGED[leaf]
         assert old != new_value
-        object.__setattr__(fresh_owner, field, new_value)
+        object.__setattr__(fresh.overtaken_claims, leaf, new_value)
 
         d = diff_config(live, fresh)
 

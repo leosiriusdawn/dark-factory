@@ -324,6 +324,22 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset({
     'link_heal.max_adjudications_per_run',
     'link_heal.calibration_kappa_margin',
     'link_heal.calibration_min_project_items',
+    # ---- The overtaken-claim adjudicator (task 12466;
+    # plans/fused-recall-relations-and-routes-prd.md C7) ----
+    # The consumer is fused-memory/scripts/overtaken_claims.py, which loads
+    # config at each run start. ``writes`` reloads whole, as curator.janitor
+    # does: only curator.pack_sweep is descended leaf by leaf.
+    'overtaken_claims.projects',
+    'overtaken_claims.writes',
+    'overtaken_claims.adjudicator_model',
+    'overtaken_claims.shard_size',
+    'overtaken_claims.field_chars',
+    'overtaken_claims.shard_failure_streak',
+    'overtaken_claims.max_adjudications_per_run',
+    'overtaken_claims.rejudge_after_days',
+    'overtaken_claims.unclear_share_ceiling',
+    'overtaken_claims.share_alarm_min_verdicts',
+    'overtaken_claims.backlog_alarm_runs',
     # The held-follow-up packing sweep (task 8452). PackSweep reads
     # self._config.curator.pack_sweep off the shared FusedMemoryConfig at every
     # tick and before every sleep, and captures nothing at construction
