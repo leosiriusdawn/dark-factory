@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -10,6 +11,8 @@ from _related_tasks_helpers import (
     as_text,
     degraded_search_reply,
     fact_entry,
+    landed_files_reply,
+    landed_task,
     no_stored_vector_reply,
     similar_hit,
     similar_tasks_reply,
@@ -17,9 +20,11 @@ from _related_tasks_helpers import (
     tool_error_reply,
 )
 
-from orchestrator.agents.live_task_status import TITLE_LIMIT
+from orchestrator.agents.live_task_status import TITLE_LIMIT, short_commit
 from orchestrator.agents.memory_recall import MemoryFailure
 from orchestrator.agents.related_tasks import (
+    LANDED_TASKS_LIMIT,
+    LANDED_WINDOW,
     SIMILAR_TASKS_LIMIT,
     Caller,
     RelatedTaskReads,
@@ -228,3 +233,127 @@ class TestSimilarTasks:
         call_tool = FakeCallTool()
         assert await _reads(call_tool, tmp_path).related_section(None, (), CALLER) == ''
         assert call_tool.calls == []
+
+
+LANDED_PATHS = ('scripts/readout.py', 'scripts/x.py')
+LANDED_LABEL = '**Tasks that recently landed changes to your files**'
+COMMIT_8374 = '0a1b2c3d1e' + 'f' * 30
+COMMIT_8380 = '9e8d7c6b5a4f3e2d1c0b' + 'a' * 20
+
+
+def _landed_call_tool(landed_reply: str | MemoryFailure) -> FakeCallTool:
+    return FakeCallTool({
+        'search_tasks': as_text(similar_tasks_reply()),
+        'find_tasks_by_landed_files': landed_reply,
+    })
+
+
+async def _landed_section(landed_reply: str | MemoryFailure, tmp_path: Path) -> str:
+    return await _reads(_landed_call_tool(landed_reply), tmp_path).related_section('9000', LANDED_PATHS, CALLER)
+
+
+def _landed_block(section: str) -> str:
+    """The changed-files block: everything after the similar-tasks block."""
+    heading, similar, *rest = section.split('\n\n')
+    assert heading == '# Related tasks'
+    assert similar == '**Most similar other tasks**: none found'
+    return '\n\n'.join(rest)
+
+
+class TestLandedChanges:
+    @pytest.mark.asyncio
+    async def test_one_find_tasks_by_landed_files_call(self, tmp_path):
+        call_tool = _landed_call_tool(as_text(landed_files_reply()))
+        await _reads(call_tool, tmp_path).related_section('9000', LANDED_PATHS, CALLER)
+        assert call_tool.calls_to('find_tasks_by_landed_files') == [{
+            'paths': ['scripts/readout.py', 'scripts/x.py'],
+            'project_root': str(tmp_path),
+            'since': '2026-11-29T15:04:30+00:00',
+            'exclude_task_ids': ['9000'],
+            'limit': LANDED_TASKS_LIMIT,
+            'caller_agent_id': 'claude-task-9000-architect',
+            'caller_task_id': '9000',
+        }]
+        assert (LANDED_TASKS_LIMIT, LANDED_WINDOW.days) == (5, 14)
+
+    @pytest.mark.asyncio
+    async def test_landed_tasks_render_in_tool_order_with_every_matched_path(self, tmp_path):
+        reply = landed_files_reply(
+            landed_task(8374, 'Readout script', COMMIT_8374, '2026-11-28T09:12:44.123Z', ['scripts/readout.py']),
+            landed_task(8380, 'Other', COMMIT_8380, '2026-12-01T23:59:00.000Z', list(LANDED_PATHS), score=0.5),
+            omitted=17,
+        )
+        assert _landed_block(await _landed_section(as_text(reply), tmp_path)) == '\n'.join([
+            f'{LANDED_LABEL} (last 14 days)',
+            '- 8374 "Readout script" (landed 11-28, 0a1b2c3d1e): scripts/readout.py',
+            f'- 8380 "Other" (landed 12-01, {short_commit(COMMIT_8380)}): scripts/readout.py, scripts/x.py',
+            '- and 17 more',
+        ])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('unindexed', 'line'), [
+        (3, '- 3 merged tasks are not in the index yet, so this list may be incomplete'),
+        (1, '- 1 merged task is not in the index yet, so this list may be incomplete'),
+    ])
+    async def test_unindexed_merges_are_named(self, tmp_path, unindexed, line):
+        reply = landed_files_reply(
+            landed_task(8374, 'Readout script', COMMIT_8374, '2026-11-28T09:12:44.123Z', ['scripts/readout.py']),
+            unindexed_merged_tasks=unindexed,
+        )
+        block = _landed_block(await _landed_section(as_text(reply), tmp_path))
+        assert block.splitlines()[-1] == line
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('unindexed', 'line'), [
+        (0, f'{LANDED_LABEL}: no landing has been recorded yet'),
+        (3, f'{LANDED_LABEL}: no landing has been recorded yet; 3 merged tasks are not in the index yet'),
+    ])
+    async def test_nothing_ever_indexed_is_not_none(self, tmp_path, unindexed, line):
+        reply = landed_files_reply(indexed_through=None, unindexed_merged_tasks=unindexed)
+        assert _landed_block(await _landed_section(as_text(reply), tmp_path)) == line
+
+    @pytest.mark.asyncio
+    async def test_healthy_empty_read_says_none(self, tmp_path):
+        block = _landed_block(await _landed_section(as_text(landed_files_reply()), tmp_path))
+        assert block == f'{LANDED_LABEL} (last 14 days): none'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('reply', 'reason'), [
+        (as_text(tool_error_reply('paths must be strings', 'ValidationError')), 'ValidationError: paths must be strings'),
+        (MemoryFailure.TIMEOUT, 'timeout'),
+        ('not json', 'malformed reply'),
+        (as_text({**landed_files_reply(), 'omitted': -1}), 'malformed reply'),
+    ])
+    async def test_failed_read_costs_only_its_own_block(self, tmp_path, reply, reason):
+        block = _landed_block(await _landed_section(reply, tmp_path))
+        assert block.startswith(f'{LANDED_LABEL} could not be read: {reason}')
+        assert '\n' not in block
+
+    @pytest.mark.asyncio
+    async def test_no_paths_make_no_landed_call(self, tmp_path):
+        call_tool = _landed_call_tool(as_text(landed_files_reply()))
+        section = await _reads(call_tool, tmp_path).related_section('9000', (), CALLER)
+        assert call_tool.calls_to('find_tasks_by_landed_files') == []
+        assert LANDED_LABEL not in section
+
+    @pytest.mark.asyncio
+    async def test_the_two_reads_run_concurrently(self, tmp_path):
+        in_flight = 0
+        most_in_flight = 0
+        replies = {
+            'search_tasks': as_text(similar_tasks_reply()),
+            'find_tasks_by_landed_files': as_text(landed_files_reply()),
+        }
+
+        async def call_tool(tool_name, arguments, subject):
+            nonlocal in_flight, most_in_flight
+            in_flight += 1
+            most_in_flight = max(most_in_flight, in_flight)
+            for _ in range(3):
+                await asyncio.sleep(0)
+            in_flight -= 1
+            return replies[tool_name]
+
+        reads = RelatedTaskReads(call_tool, project_id=PROJECT, project_root=tmp_path, clock=lambda: NOW)
+        await reads.related_section('9000', LANDED_PATHS, CALLER)
+        assert most_in_flight == 2
