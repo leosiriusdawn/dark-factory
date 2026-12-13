@@ -1,0 +1,232 @@
+"""The briefing's task-store reads about the tasks related to a dispatch, and the blocks that print them (plans/fused-recall-relations-and-routes-prd.md C6)."""
+
+from __future__ import annotations
+
+import json
+import logging
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, TypeVar
+
+from shared.elision import word_boundary_head
+from shared.project_id import normalize_project_id
+
+from orchestrator.agents.live_task_status import Lookup, TaskRef, titled_label
+from orchestrator.agents.memory_recall import MemoryFailure
+
+logger = logging.getLogger(__name__)
+
+ToolCall = Callable[[str, dict[str, Any], str], Awaitable[str | MemoryFailure]]
+"""Calls one fused-memory tool with (tool_name, arguments, subject): its reply text, or why there is none."""
+
+REASON_LIMIT = 200
+"""The most characters of a could-not-be-read reason a block prints."""
+
+DEPENDENCIES_LABEL = '**Dependencies:**'
+_ITEM_JOIN = ' · '
+
+_T = TypeVar('_T')
+
+
+@dataclass(frozen=True)
+class Caller:
+    """Who asks, sent with every read for attribution: the prompt's agent id and its task."""
+
+    agent_id: str
+    task_id: str | None
+
+    def arguments(self) -> dict[str, str]:
+        named = {'caller_agent_id': self.agent_id}
+        if self.task_id is not None:
+            named['caller_task_id'] = self.task_id
+        return named
+
+
+@dataclass(frozen=True)
+class ReadFailed:
+    """A read that produced nothing usable, with why, as one bounded line."""
+
+    reason: str
+
+    def __post_init__(self) -> None:
+        one_line = ' '.join(str(self.reason).split())
+        if not one_line:
+            raise ValueError(f'ReadFailed needs a non-empty reason, got {self.reason!r}')
+        if len(one_line) > REASON_LIMIT:
+            one_line = word_boundary_head(one_line, REASON_LIMIT - 1) + '…'
+        object.__setattr__(self, 'reason', one_line)
+
+
+@dataclass(frozen=True)
+class DependencyFact:
+    ref: TaskRef
+    lookup: Lookup
+    status: str | None
+    title: str | None
+    reason: str | None
+
+    def __post_init__(self) -> None:
+        if (self.status is not None) != (self.lookup is Lookup.FOUND):
+            raise ValueError(
+                f'DependencyFact for {self.ref!r}: status is set iff FOUND '
+                f'(lookup={self.lookup}, status={self.status!r})'
+            )
+        if (self.reason is not None) != (self.lookup is Lookup.COULD_NOT_CHECK):
+            raise ValueError(
+                f'DependencyFact for {self.ref!r}: reason is set iff COULD_NOT_CHECK '
+                f'(lookup={self.lookup}, reason={self.reason!r})'
+            )
+
+
+@dataclass(frozen=True)
+class DependencyFacts:
+    read_at: datetime
+    facts: tuple[DependencyFact, ...]
+
+
+def dependency_refs(task: Mapping[str, Any]) -> tuple[str, ...]:
+    """The task's dependencies as refs, in order: each a bare id or a 'project:id'."""
+    return tuple(
+        str(dep.get('id', dep)) if isinstance(dep, Mapping) else str(dep)
+        for dep in task.get('dependencies') or ()
+    )
+
+
+class RelatedTaskReads:
+    """Reads, through *call_tool*, what the task store says about the tasks related to a dispatch."""
+
+    def __init__(
+        self,
+        call_tool: ToolCall,
+        project_id: str,
+        project_root: str | Path,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ):
+        self._call_tool = call_tool
+        self._project_id = project_id
+        self._project_root = str(project_root)
+        self._clock = clock
+
+    async def dependency_facts(
+        self, refs: Sequence[str], caller: Caller,
+    ) -> DependencyFacts | ReadFailed | None:
+        """The live facts of *refs*; None when there are none to read."""
+        if not refs:
+            return None
+        arguments = {'refs': list(refs), 'project_id': self._project_id, **caller.arguments()}
+        reply = await self._call_tool('get_task_facts', arguments, f'Task-store read of dependencies {list(refs)}')
+        return _parsed('get_task_facts', reply, _dependency_facts)
+
+
+def _parsed(tool_name: str, reply: str | MemoryFailure, parse: Callable[[Mapping[str, Any]], _T]) -> _T | ReadFailed:
+    """*reply* parsed by *parse*, or why it could not be; never raises."""
+    if isinstance(reply, MemoryFailure):
+        return ReadFailed(reply.value)
+    try:
+        payload = json.loads(reply)
+    except ValueError:
+        return _malformed(tool_name, f'not JSON: {reply!r}')
+    if not isinstance(payload, Mapping):
+        return _malformed(tool_name, f'not a JSON object: {payload!r}')
+    if 'error' in payload:
+        return ReadFailed(f'{payload.get("error_type", "error")}: {payload["error"]}')
+    try:
+        return parse(payload)
+    except (ValueError, TypeError, KeyError) as exc:
+        return _malformed(tool_name, str(exc))
+
+
+def _malformed(tool_name: str, defect: str) -> ReadFailed:
+    logger.warning(f'{tool_name} answered a malformed reply: {defect}')
+    return ReadFailed(f'malformed reply: {defect}')
+
+
+def _dependency_facts(payload: Mapping[str, Any]) -> DependencyFacts:
+    return DependencyFacts(
+        read_at=_aware_time(payload.get('read_at'), 'read_at'),
+        facts=tuple(_dependency_fact(entry, f'tasks[{i}]') for i, entry in enumerate(_list(payload, 'tasks'))),
+    )
+
+
+def _dependency_fact(value: object, where: str) -> DependencyFact:
+    entry = _mapping(value, where)
+    lookup = entry.get('lookup')
+    try:
+        member = Lookup(lookup)
+    except ValueError:
+        raise ValueError(f'{where}.lookup is not one of {[m.value for m in Lookup]} (got {lookup!r})') from None
+    return DependencyFact(
+        ref=_task_ref(entry.get('ref'), f'{where}.ref'),
+        lookup=member,
+        status=_optional_text(entry, 'status', where),
+        title=_optional_text(entry, 'title', where),
+        reason=_optional_text(entry, 'reason', where),
+    )
+
+
+def _task_ref(value: object, where: str) -> TaskRef:
+    if isinstance(value, str):
+        project_id, colon, task_id = value.partition(':')
+        if colon and project_id and task_id:
+            return TaskRef(project_id, task_id)
+    raise ValueError(f"{where} is not a 'project:id' ref: {value!r}")
+
+
+def _aware_time(value: object, where: str) -> datetime:
+    if not isinstance(value, str):
+        raise TypeError(f'{where} is not a string: {value!r}')
+    try:
+        instant = datetime.fromisoformat(value)
+    except ValueError:
+        raise ValueError(f'{where} is not an ISO-8601 time: {value!r}') from None
+    if instant.utcoffset() is None:
+        raise ValueError(f'{where} has no UTC offset: {value!r}')
+    return instant
+
+
+def _mapping(value: object, where: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise TypeError(f'{where} is not a JSON object: {value!r}')
+    return value
+
+
+def _list(mapping: Mapping[str, Any], key: str) -> list[Any]:
+    value = mapping.get(key)
+    if not isinstance(value, list):
+        raise TypeError(f'{key} is not a list: {value!r}')
+    return value
+
+
+def _optional_text(mapping: Mapping[str, Any], key: str, where: str) -> str | None:
+    value = mapping.get(key)
+    if value is not None and not isinstance(value, str):
+        raise TypeError(f'{where}.{key} is not a string: {value!r}')
+    return value
+
+
+def render_dependency_line(
+    refs: Sequence[str], facts: DependencyFacts | ReadFailed | None, project_id: str,
+) -> str:
+    """The task block's dependency line: titled and with status when read, bare ids when not; '' with no refs."""
+    if not refs:
+        return ''
+    bare = f'{DEPENDENCIES_LABEL} {", ".join(refs)}'
+    if facts is None:
+        return bare
+    if isinstance(facts, ReadFailed):
+        return f'{bare} (title and status could not be read: {facts.reason})'
+    if not facts.facts:
+        return f'{bare} (title and status could not be read: the reply named none of them)'
+    project = normalize_project_id(project_id)
+    return f'{DEPENDENCIES_LABEL} {_ITEM_JOIN.join(_dependency_item(fact, project) for fact in facts.facts)}'
+
+
+def _dependency_item(fact: DependencyFact, project: str) -> str:
+    if fact.lookup is Lookup.FOUND:
+        return f'{titled_label(fact.ref, fact.title, project)} ({fact.status})'
+    label = titled_label(fact.ref, None, project)
+    if fact.lookup is Lookup.NO_SUCH_TASK:
+        return f'{label} (no such task)'
+    return f'{label} (could not check: {fact.reason})'

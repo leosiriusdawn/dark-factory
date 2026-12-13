@@ -61,6 +61,7 @@ class TestDependencyLine:
     def test_no_dependencies_give_no_refs(self, task):
         assert dependency_refs(task) == ()
 
+    @pytest.mark.asyncio
     async def test_one_get_task_facts_call_names_refs_project_and_caller(self, tmp_path):
         call_tool = FakeCallTool({'get_task_facts': as_text(task_facts_reply())})
         await _reads(call_tool, tmp_path).dependency_facts(('7403', '7404', 'reify:132'), CALLER)
@@ -72,16 +73,19 @@ class TestDependencyLine:
             'caller_task_id': '9000',
         }]
 
+    @pytest.mark.asyncio
     async def test_caller_without_a_task_sends_no_caller_task_id(self, tmp_path):
         call_tool = FakeCallTool({'get_task_facts': as_text(task_facts_reply())})
         await _reads(call_tool, tmp_path).dependency_facts(('7403',), Caller('claude-steward', None))
         assert 'caller_task_id' not in call_tool.calls_to('get_task_facts')[0]
 
+    @pytest.mark.asyncio
     async def test_no_refs_make_no_call(self, tmp_path):
         call_tool = FakeCallTool()
         assert await _reads(call_tool, tmp_path).dependency_facts((), CALLER) is None
         assert call_tool.calls == []
 
+    @pytest.mark.asyncio
     async def test_found_entries_render_title_and_status(self, tmp_path):
         reply = task_facts_reply(
             fact_entry('dark_factory:7403', status='done', title='Short title'),
@@ -90,11 +94,13 @@ class TestDependencyLine:
         line = await _dependency_line(as_text(reply), tmp_path)
         assert line == '**Dependencies:** 7403 "Short title" (done) · 7404 "Other title" (pending)'
 
+    @pytest.mark.asyncio
     async def test_foreign_ref_keeps_its_project(self, tmp_path):
         reply = task_facts_reply(fact_entry('reify:132', status='in-progress', title='Reify work'))
         line = await _dependency_line(as_text(reply), tmp_path, refs=('reify:132',))
         assert line == '**Dependencies:** reify:132 "Reify work" (in-progress)'
 
+    @pytest.mark.asyncio
     async def test_long_title_is_fitted_and_double_quotes_become_single(self, tmp_path):
         long_title = 'x' * (TITLE_LIMIT + 20)
         reply = task_facts_reply(
@@ -105,6 +111,7 @@ class TestDependencyLine:
         fitted = 'x' * (TITLE_LIMIT - 1) + '…'
         assert line == f'**Dependencies:** 7403 "{fitted}" (done) · 7404 "Say \'hi\'" (done)'
 
+    @pytest.mark.asyncio
     async def test_unanswered_entries_say_why(self, tmp_path):
         reply = task_facts_reply(
             fact_entry('dark_factory:7405', lookup='no_such_task'),
@@ -115,6 +122,7 @@ class TestDependencyLine:
             '**Dependencies:** 7405 (no such task) · reify:132 (could not check: project not registered)'
         )
 
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(('reply', 'reason'), [
         (MemoryFailure.TIMEOUT, 'timeout'),
         (MemoryFailure.TRANSPORT, 'transport'),
@@ -124,6 +132,7 @@ class TestDependencyLine:
         line = await _dependency_line(reply, tmp_path)
         assert line == f'**Dependencies:** 7403, 7404 (title and status could not be read: {reason})'
 
+    @pytest.mark.asyncio
     @pytest.mark.parametrize('text', [
         'not json at all',
         '{"read_at": "2026-11-13T15:04:05+00:00"}',

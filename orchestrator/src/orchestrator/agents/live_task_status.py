@@ -22,6 +22,8 @@ __all__ = [
     'combine_task_facts',
     'parse_task_facts',
     'render_live_task_status',
+    'short_commit',
+    'titled_label',
 ]
 
 TASK_FACTS_KEY = 'task_facts'
@@ -373,7 +375,7 @@ def _finished(entry: TaskStatusEntry) -> str:
     if entry.finished_how:
         parts.append(entry.finished_how.replace('_', ' '))
     if entry.finished_commit:
-        parts.append(entry.finished_commit[:10])
+        parts.append(short_commit(entry.finished_commit))
     return f' ({" ".join(parts)})' if parts else ''
 
 
@@ -383,11 +385,21 @@ def _waits(entry: TaskStatusEntry, project: str) -> str:
     return ', waits on ' + ', '.join(f'{_label(ref, project)} ({status})' for ref, status in entry.waits_on)
 
 
+def short_commit(sha: str) -> str:
+    """A commit as every task block abbreviates it."""
+    return sha[:10]
+
+
 def _titled(entry: TaskStatusEntry, project: str) -> str:
-    label = _label(entry.ref, project)
-    if entry.title is None:
+    return titled_label(entry.ref, entry.title, project)
+
+
+def titled_label(ref: TaskRef, title: str | None, project: str) -> str:
+    """*ref*'s label, then its title made one line, double quotes made single, and fitted to TITLE_LIMIT."""
+    label = _label(ref, project)
+    if title is None:
         return label
-    one_line = ' '.join(entry.title.split()).replace('"', "'")
+    one_line = ' '.join(title.split()).replace('"', "'")
     return f'{label} "{_fit_title(one_line)}"'
 
 
