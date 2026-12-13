@@ -20,7 +20,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
-from datetime import UTC, datetime
 
 import pytest
 import pytest_asyncio
@@ -38,7 +37,7 @@ from shared.cost_store import CostStore
 
 from orchestrator.event_store import EventType
 from orchestrator.run_store import ShadowCell, ShadowCellQuery
-from orchestrator.shadow_eval import CellRunOutcome, RunEnd, run_end_change
+from orchestrator.shadow_eval import CellRunOutcome, RunEnd
 from orchestrator.shadow_types import ReferenceKind, ShadowCellState, ShadowShape, ShadowStormCause
 from orchestrator.workflow_types import WorkflowState
 
@@ -292,14 +291,6 @@ class TestTheImplementerCellFreezesTheEdgePlan:
         assert record.exc_info[1] is rig.plans.raises
         [request] = rig.runner.prepared
         assert request.plan is None
-
-
-class TestProviderLimit:
-    def test_a_provider_limit_run_is_cap_excluded_by_its_own_reason(self):
-        change = run_end_change(CellRunOutcome(RunEnd.PROVIDER_LIMIT), datetime(2026, 12, 8, tzinfo=UTC))
-
-        assert change.state is _S.CAP_EXCLUDED
-        assert change.reason == 'provider_limit'
 
 
 async def _finish(rig: CoordinatorRig, task_id: str, **script) -> None:

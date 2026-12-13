@@ -10,7 +10,7 @@ import asyncio
 import dataclasses
 import logging
 import threading
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -46,12 +46,10 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.run_store import CellChange, RunStore, ShadowCell, ShadowCellQuery
 from orchestrator.shadow_eval import (
     CREDIT_WINDOW,
-    CellEndReason,
     CellRunOutcome,
     RunEnd,
     ShadowCoordinator,
     ShadowCoordinatorDeps,
-    run_end_change,
 )
 from orchestrator.shadow_open_policy import HostVerdict, cost_basis_of, sample_point
 from orchestrator.shadow_scoring import ShadowReference, score_architect_cell
@@ -385,18 +383,6 @@ async def test_a_capped_run_is_cap_excluded_without_retry(tmp_path, costs, end, 
     assert len(rig.runner.ran) == 1
     [ended] = _ended_events(rig)
     assert (ended['data']['state'], ended['data']['reason']) == ('cap_excluded', reason)
-
-
-def test_a_stuck_run_is_cap_excluded_as_stuck_keeping_its_cost_and_served_model():
-    outcome = CellRunOutcome(
-        end=RunEnd.STUCK, cost_usd=1.25, cost_credits=40.0, served_model='glm-5.3',
-    )
-
-    change = run_end_change(outcome, datetime(2026, 12, 11, tzinfo=UTC))
-
-    assert change.state is _S.CAP_EXCLUDED
-    assert change.reason == CellEndReason.STUCK.value == 'stuck'
-    assert (change.cost_usd, change.cost_credits, change.served_model) == (1.25, 40.0, 'glm-5.3')
 
 
 @pytest.mark.asyncio

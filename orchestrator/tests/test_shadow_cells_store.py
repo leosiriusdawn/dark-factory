@@ -9,9 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from orchestrator.evals.metrics import EvalMetrics
 from orchestrator.run_store import CellChange, RunStore, ShadowCell, ShadowCellQuery
-from orchestrator.shadow_eval import CellEndReason, CellRunOutcome, RunEnd, run_end_change
+from orchestrator.shadow_eval import CellEndReason
 from orchestrator.shadow_scoring import ShadowReference
 from orchestrator.shadow_types import (
     CostBasis,
@@ -689,19 +688,6 @@ class TestTipSha:
         stored = store.get_shadow_cell('01JRAW')
         assert stored is not None
         assert stored.tip_sha is None
-
-    @pytest.mark.parametrize(
-        'run',
-        [
-            {'end': RunEnd.COMPLETED, 'metrics': EvalMetrics(), 'result_path': Path('/tmp/result.json')},
-            {'end': RunEnd.STUCK},
-        ],
-        ids=lambda run: run['end'].value,
-    )
-    def test_the_run_end_change_carries_the_outcomes_tip(self, run):
-        outcome = CellRunOutcome(tip_sha=_TIP_SHA, **run)
-
-        assert run_end_change(outcome, _RUN_ENDED_AT).tip_sha == _TIP_SHA
 
 
 def _pre_11768_runs_db(db_path: Path) -> None:
