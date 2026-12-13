@@ -430,6 +430,20 @@ class ReadSummary:
     failure: tuple[str, ...] | None = None
     unknown_seconds: tuple[UnknownSeconds, ...] = ()
 
+    def __post_init__(self) -> None:
+        if self.failure is not None and (self.passes or self.tables_pass is not None or self.unknown_seconds):
+            raise ValueError(
+                'a failed read holds no passes, tables pass or unknown seconds: '
+                f'failure={self.failure!r} passes={self.passes!r} tables_pass={self.tables_pass!r} '
+                f'unknown_seconds={self.unknown_seconds!r}'
+            )
+        usable = [summary.directory for summary in self.passes if summary.usable]
+        if self.tables_pass is not None and self.tables_pass not in usable:
+            raise ValueError(
+                f'the tables pass is one of the usable passes read: tables_pass={self.tables_pass} '
+                f'usable={[str(directory) for directory in usable]}'
+            )
+
     @classmethod
     def of(cls, read: StoreRead) -> ReadSummary:
         match read:
