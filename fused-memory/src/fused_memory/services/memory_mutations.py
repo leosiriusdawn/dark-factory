@@ -911,8 +911,8 @@ class MemoryMutations:
         cuts text out of the stored text (``RedactionAddsText`` otherwise, on
         any record) lands even on a parent, logged at WARNING and journaled
         with ``redaction`` and ``redaction_removed_chars`` and without the
-        ``content_before`` pre-image it removes. Rationale: the "a parent's text is frozen" addendum in
-        ``plans/mem0-in-place-update-decision.md``.
+        ``content_before`` pre-image it removes. Rationale: the "a parent's
+        text is frozen" addendum in ``plans/mem0-in-place-update-decision.md``.
         """
         metadata_patch, metadata_delete_keys, ignored_keys = _without_declared_links(
             metadata_patch, metadata_delete_keys,
