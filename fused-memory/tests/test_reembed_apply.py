@@ -794,6 +794,7 @@ async def rollback(scene: BackupScene, out: Path) -> Rollback:
     )
 
 
+@pytest.mark.defect('review:6803:caa6f4d142c0')
 class TestReembedFromAnOlderBackup:
     @pytest.mark.asyncio
     async def test_it_is_a_reembed_that_embeds_only_the_three_changed_texts_after_one_validation(self, rollback):

@@ -167,6 +167,7 @@ class TestBackupSource:
             'm1': _vector(5),
         }
 
+    @pytest.mark.defect('review:6803:caa6f4d142c0')
     def test_a_mem0_lookup_returns_each_points_own_vector_by_its_typed_id_while_its_text_matches(self, backup):
         found = BackupSource(backup).lookup(ContainerFamily.QDRANT_MEM0, MEM0, None, [
             RecordText(1, 'one'),
@@ -177,6 +178,7 @@ class TestBackupSource:
         assert found == {1: _vector(6), 2: _vector(7), UUID_ID: _vector(8)}
         assert [type(record_id) for record_id in found] == [int, int, str]
 
+    @pytest.mark.defect('review:6803:caa6f4d142c0')
     def test_a_mem0_lookup_omits_a_changed_text_a_new_text_an_unheld_id_and_an_id_of_another_type(self, backup):
         found = BackupSource(backup).lookup(ContainerFamily.QDRANT_MEM0, MEM0, None, [
             RecordText(1, 'uno'),
@@ -187,6 +189,7 @@ class TestBackupSource:
 
         assert found == {}
 
+    @pytest.mark.defect('review:6803:caa6f4d142c0')
     def test_a_mem0_lookup_never_takes_another_collections_same_id_point(self, backup):
         source = BackupSource(backup)
 
@@ -195,6 +198,7 @@ class TestBackupSource:
             1: _vector(9),
         }
 
+    @pytest.mark.defect('review:6803:caa6f4d142c0')
     def test_a_curator_lookup_by_point_id_returns_the_vector_while_the_task_text_matches(self, backup):
         source = BackupSource(backup)
 
