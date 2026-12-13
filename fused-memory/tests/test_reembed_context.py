@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -28,7 +27,6 @@ _CONFIG_FALKORDB = 'redis://config-falkordb.invalid:7001'
 _CONFIG_QDRANT = 'http://config-qdrant.invalid:7002'
 _PROFILE_FALKORDB = 'redis://profile-falkordb.invalid:7003'
 _PROFILE_QDRANT = 'http://profile-qdrant.invalid:7004'
-_OUTER_GUARD_S = 5.0
 
 
 class StoreOpener:
@@ -114,15 +112,9 @@ async def test_engine_stores_connect_to_the_given_falkordb_on_the_configured_bud
             host='scratch-host', port=6380, password='p', socket_timeout=12.5,
         )
         with pytest.raises(TimeoutError) as read:
-            await asyncio.wait_for(
-                stores.graph_access.graph('g').ro_query('MATCH (n) RETURN n', op='probe'),
-                timeout=_OUTER_GUARD_S,
-            )
+            await stores.graph_access.graph('g').ro_query('MATCH (n) RETURN n', op='probe')
         with pytest.raises(TimeoutError) as write:
-            await asyncio.wait_for(
-                stores.graph_access.graph('g').query('CREATE (n)', op='probe'),
-                timeout=_OUTER_GUARD_S,
-            )
+            await stores.graph_access.graph('g').query('CREATE (n)', op='probe')
 
     assert str(read.value) == 'Graphiti probe timed out after 0.05s'
     assert str(write.value) == 'Graphiti probe timed out after 0.08s'
