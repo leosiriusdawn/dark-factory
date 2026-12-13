@@ -3146,7 +3146,9 @@ class VerifyRunnerPool:
         ``base_relation``; both keys are always present, None when the caller
         reported no allocation decision.  A RunnerUnavailable fallback to
         local reports ``remote_quarantined``.  Vocabulary:
-        ``orchestrator/merge_verify_facts.py``.
+        ``orchestrator/merge_verify_facts.py``.  A remote runner records its
+        verdict's per-test outcomes with the facts' chain task ids and runner
+        reason, under the ``run_key`` the event then carries.
 
         Fail-safe (PRD §A Invariant 2 / D5): if the selected runner raises
         RunnerUnavailable, dispatch reports it to the pool's *on_unavailable*
@@ -3177,6 +3179,11 @@ class VerifyRunnerPool:
                     archive_root=self._archive_root,
                     event_store=self._event_store,
                     verify_cache=self._remote_cache,
+                    chain_task_ids=(
+                        dispatch_facts.members.task_ids
+                        if dispatch_facts is not None and dispatch_facts.members is not None else None
+                    ),
+                    dispatch_reason=None if dispatch_facts is None else dispatch_facts.runner_reason,
                 )
             else:
                 result = await selected.run_merge_verify(merge_sha, spec)
