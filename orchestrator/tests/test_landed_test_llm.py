@@ -119,8 +119,8 @@ class TestClaudeTestAdapter:
         assert TEST_MUL in prompt
         assert "ImportError: cannot import name 'mul' from 'calc'" in prompt
         assert PRODUCTION_TEST in prompt
-        for rule in ('imports', 'expected values', 'not_portable', 'left_as_is'):
-            assert rule in system_prompt
+        for verdict in AdapterVerdict:
+            assert verdict.value in system_prompt
 
     async def test_nothing_the_adapter_sees_names_the_arm(self, tree: Path):
         invoke, calls = _recording_invoke(answered({'edits': [_edit()], 'rulings': [_ruling()]}))
