@@ -24,8 +24,12 @@ from _landed_test_rig import (
     CANDIDATE_CALC,
     CANDIDATE_CELL,
     CANDIDATE_MODEL,
+    CONFTEST_PATH,
     CONTROL,
     CONTROL_CELL,
+    HELPER,
+    HELPER_PATH,
+    LANDED_CONFTEST,
     MODULE_PREFIX,
     PRODUCTION_TEST,
     RIG_DIR,
@@ -222,7 +226,9 @@ class TestCheckArmUnmodifiedAndAdapted:
         (request,) = adapter.requests
         assert request.round == 1
         assert [(offered.node_id, offered.run) for offered in request.offered] == [(TEST_MUL, test.unmodified)]
-        assert [(view.path, view.source) for view in request.files] == [(TEST_PATH, PRODUCTION_TEST)]
+        assert [(view.path, view.source) for view in request.files] == [
+            (TEST_PATH, PRODUCTION_TEST), (HELPER_PATH, HELPER), (CONFTEST_PATH, LANDED_CONFTEST),
+        ]
         assert test.adapted is not None and test.adapted.outcome is TestOutcome.PASSED
         assert test.adapted_round == 1
         assert test.ruling == AdapterRuling(TEST_MUL, AdapterVerdict.ADAPTED, RENAME_REASON)
@@ -360,10 +366,11 @@ HOLLOWED_TEST = '\n\ndef test_mul():\n    assert True\n'
 
 
 class RecordingRunner:
-    """The real node-id runner, recording each call's calc.py, test file text and ids."""
+    """The real node-id runner, recording each call's calc.py, test file text and ids, and its conftest text."""
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, tuple[str, ...]]] = []
+        self.conftests: list[tuple[str, str, tuple[str, ...]]] = []
 
     async def __call__(
         self, tree: Path, config: OrchestratorConfig, module_configs: Sequence[ModuleConfig],
@@ -371,6 +378,7 @@ class RecordingRunner:
     ) -> Mapping[str, NodeIdResult]:
         calc = (tree / CALC_PATH).read_text(encoding='utf-8')
         self.calls.append((calc, (tree / TEST_PATH).read_text(encoding='utf-8'), tuple(ids)))
+        self.conftests.append((calc, (tree / CONFTEST_PATH).read_text(encoding='utf-8'), tuple(ids)))
         return await run_node_id_results(tree, config, module_configs, ids, concurrent_groups=concurrent_groups)
 
     def on_base(self) -> list[tuple[str, tuple[str, ...]]]:
@@ -435,6 +443,43 @@ class TestCheckTaskSanity:
         assert checked.arms == ()
         assert adapter.requests == []
         assert list(scratch.iterdir()) == []
+
+
+FIXTURE_TEST = 'def test_mul(product):\n    assert product == 6\n'
+FIXTURE_CONFTEST = 'import pytest\nfrom calc import mul\n\n\n@pytest.fixture\ndef product():\n    return mul(2, 3)\n'
+CONFTEST_RENAMED = AdapterAnswer(
+    edits=(FileEdit(CONFTEST_PATH, 'from calc import mul\n', 'from calc import multiply as mul\n', 'calc names it multiply'),),
+    rulings=(AdapterRuling(TEST_MUL, AdapterVerdict.ADAPTED, 'the fixture reaches multiply'),),
+)
+
+
+@runs_real_pytest
+class TestCheckTaskSupportFiles:
+    async def test_a_conftest_the_landed_change_brought_is_adapted_and_its_text_is_run_on_the_base(
+        self, tmp_path, scratch,
+    ):
+        rig = build_landed_rig(
+            tmp_path / RIG_DIR, production_tests={TEST_PATH: FIXTURE_TEST, CONFTEST_PATH: FIXTURE_CONFTEST},
+        )
+        runner = RecordingRunner()
+        adapter = ScriptedAdapter({1: CONFTEST_RENAMED})
+
+        checked = await check_task(
+            _task(rig, candidate_cell(rig)), _config(rig.root), _deps(scratch, adapter, run_ids=runner),
+        )
+
+        record = _arm(checked.arms, CANDIDATE_CELL)
+        (test,) = record.tests
+        assert test.disposition is Disposition.PASSED_ADAPTED
+        assert (CONFTEST_PATH, FIXTURE_CONFTEST) in [(view.path, view.source) for view in adapter.requests[0].files]
+        (adaptation,) = record.adaptations
+        assert (adaptation.path, adaptation.original) == (CONFTEST_PATH, FIXTURE_CONFTEST)
+        assert record.production_sources[TEST_PATH] == FIXTURE_TEST
+        assert test.on_base_adapted is not None and not test.on_base_adapted.passed
+        base_conftests = [
+            (tree_conftest, ids) for calc, tree_conftest, ids in runner.conftests if calc == BASE_CALC
+        ]
+        assert base_conftests == [(FIXTURE_CONFTEST, (TEST_MUL,)), (adaptation.adapted, (TEST_MUL,))]
 
 
 HARNESS_GAP_TESTS = (
@@ -798,6 +843,29 @@ class TestAuditRecords:
         assert marks[_node(TEST_PATH, marked)] == AuditMark(AuditVerdict.NOT_WEAKENED, 'audited before')
         assert (marks[_node(TEST_PATH, unsampled)], marks[_node(TEST_PATH, not_portable)]) == (None, None)
         assert [record.audit_cost_usd for record in audited] == [2 * AUDIT_REQUEST_COST_USD, AUDIT_REQUEST_COST_USD]
+
+    async def test_a_support_file_edit_is_audited_beside_the_unedited_test_file_it_serves(self):
+        (index,) = _sampled(AUDIT_CELL, TEST_PATH, 1)
+        conftest = 'pkg/tests/conftest.py'
+        fixture = 'import pytest\n\n\n@pytest.fixture\ndef six():\n    return 6\n'
+        edits = (FileEdit(conftest, 'return 6', 'return 7', 'a fixture value'),)
+        arm = replace(
+            _audit_arm(AUDIT_CELL, [_adapted(TEST_PATH, index)], [
+                FileAdaptation(conftest, 1, edits, fixture, apply_edits(fixture, edits)),
+            ]),
+            production_sources={TEST_PATH: AUDIT_SOURCE, conftest: fixture},
+        )
+        auditor = ScriptedAuditor()
+
+        await audit_records((arm,), auditor)
+
+        ((item,),) = [request.items for request in auditor.requests]
+        assert (item.node_id, item.original_source, item.adapted_source) == (
+            _node(TEST_PATH, index), AUDIT_SOURCE, AUDIT_SOURCE,
+        )
+        assert [(file.path, file.original_source, file.adapted_source) for file in item.support] == [
+            (conftest, fixture, fixture.replace('return 6', 'return 7')),
+        ]
 
     async def test_a_weakened_mark_rejects_an_adaptation_that_changed_an_expected_value(self):
         weakened, honest = 2, _sampled(AUDIT_CELL, TEST_PATH, 2)[1]

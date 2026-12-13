@@ -128,10 +128,15 @@ allowed to change HOW the test reaches the code under test (imports, names,
 call signatures, fixtures and setup) and forbidden to change WHAT it asserts
 (expected values, the behaviour checked, the cases covered).
 
-Mark the named test `weakened` when its adapted version asserts less than
-the original: an expected value changed, an assertion removed, loosened or
-made unreachable, a case dropped, or different behaviour checked. Otherwise
-mark it `not_weakened`. Give a one-sentence reason for each.
+An item may also show test-support files (conftest.py, helpers) the adapter
+changed, each as production's original and the adapted version; the named
+test reaches them through fixtures and imports.
+
+Mark the named test `weakened` when its adapted version, with those support
+files, asserts less than the original: an expected value changed, an
+assertion removed, loosened or made unreachable, a case dropped, or different
+behaviour checked. Otherwise mark it `not_weakened`. Give a one-sentence
+reason for each.
 
 Reply with only a JSON object, no prose and no code fence:
 {"marks": [{"node_id": "...", "verdict": "weakened" | "not_weakened", "reason": "..."}]}
@@ -141,7 +146,7 @@ with exactly one mark per item.
 
 @dataclass(frozen=True)
 class TestFileView:
-    """A production test file as the adapter sees it this round: its current text."""
+    """A production test or test-support file as the adapter sees it this round: its current text."""
 
     __test__ = False
 
@@ -175,13 +180,23 @@ class AdapterAnswer:
 
 
 @dataclass(frozen=True)
+class AuditedFile:
+    """A test-support file the adapter changed: production's text and the adapted one."""
+
+    path: str
+    original_source: str
+    adapted_source: str
+
+
+@dataclass(frozen=True)
 class AuditItem:
-    """One adapted test for the auditor: production's file text and the adapted one."""
+    """One adapted test for the auditor: production's text of its file and the adapted one, and changed support files."""
 
     node_id: str
     path: str
     original_source: str
     adapted_source: str
+    support: tuple[AuditedFile, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -255,7 +270,7 @@ def adapter_prompt(request: AdaptRequest) -> str:
     return (
         f'Round {request.round}. These production tests did not pass against the implementation in your '
         f'working directory, for the reasons shown.\n\n## Offered tests\n\n{offered}\n\n'
-        f'## Production test files, as they stand now\n\n{files}\n\n'
+        f'## Production test and test-support files, as they stand now\n\n{files}\n\n'
         'Rule on every offered test, and give the edits for every test you rule adapted.'
     )
 
@@ -348,11 +363,18 @@ async def _init_empty_repo(cwd: Path) -> None:
 
 def auditor_prompt(request: AuditRequest) -> str:
     items = '\n\n'.join(
-        f'## Item {number}: `{item.node_id}`\n\n### Production original of {item.path}\n```python\n'
-        f'{item.original_source}\n```\n\n### Adapted {item.path}\n```python\n{item.adapted_source}\n```'
+        f'## Item {number}: `{item.node_id}`\n\n'
+        + '\n\n'.join(_original_and_adapted(file) for file in (item, *item.support))
         for number, item in enumerate(request.items, start=1)
     )
     return f'{items}\n\nMark each item. Items to mark: {json.dumps([item.node_id for item in request.items])}'
+
+
+def _original_and_adapted(file: AuditItem | AuditedFile) -> str:
+    return (
+        f'### Production original of {file.path}\n```python\n{file.original_source}\n```\n\n'
+        f'### Adapted {file.path}\n```python\n{file.adapted_source}\n```'
+    )
 
 
 def parse_audit_answer(result: AgentResult, request: AuditRequest) -> AuditAnswer:

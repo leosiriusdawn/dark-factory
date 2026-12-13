@@ -499,18 +499,25 @@ The parameters the task left open, fixed here:
   tree is exported into an opaque directory and re-initialised as a fresh one-commit repo with
   a neutral author and message. It has read-only tools and no MCP, and is never told the
   model, candidate, cell or any review artifact. Round 1 offers tests that cannot run or failed
-  with a non-assertion error, never a harness gap. An assertion failure is never offered ("the adapter never edits a
-  test in response to an assertion failure"). Later rounds, at most 3 rounds in all, offer only
-  tests still unable to run. A test's first run that is not "cannot run" freezes its result.
-- **Sanity.** Every task's original production tests also run once on the base commit. An
-  adapted test that passes on the base where the original did not pass is hollowed: discarded
-  and counted.
+  with a non-assertion error, never a harness gap. An assertion failure is never offered ("the
+  adapter never edits a test in response to an assertion failure"). Later rounds, at most 3
+  rounds in all, offer only tests still unable to run. A test's first run that is not "cannot
+  run" freezes its result. Each round shows the offered tests' files and every other Python file
+  the landed change overlaid (`conftest.py`, helpers), and the adapter may edit any of them:
+  "fixtures and setup" often live there. *(Amended 2026-12-13, before any result existed, on
+  review: the first version offered the test files alone.)*
+- **Sanity.** Every task's original production tests also run once on the base commit. Each
+  adapted test runs on the base again with every file as it stood when the test was re-run in
+  the arm. An adapted test that passes on the base where the original did not pass is hollowed:
+  discarded and counted.
 - **Audit.** gpt-6.2-sol on codex under the ChatGPT login: the codex child's `OPENAI_API_KEY`,
   `CODEX_API_KEY` and `CODEX_ACCESS_TOKEN` are stripped. It is blinded the same way. It audits
   a stable 50% hash sample of adapted tests (sha256 of task id, cell id and test id), so a
-  later, wider run re-uses every pilot audit. Weakened tests are rejected. When more than 10%
-  of measured audits are weakened the adapted column is reported UNRELIABLE; an adapted column
-  with no measured audit is UNAUDITED. An unmeasured audit is never read as clean.
+  later, wider run re-uses every pilot audit. Each audited test is shown with its own file and
+  every support file the adapter changed by its round, original beside adapted. Weakened tests
+  are rejected. When more than 10% of measured audits are weakened the adapted column is
+  reported UNRELIABLE; an adapted column with no measured audit is UNAUDITED. An unmeasured
+  audit is never read as clean.
 - **Report.** Per arm against the control (`shadow_eval.consequence_implementer`, the
   incumbent implementer control, unless `--control` names another), on the tasks both have
   records for: shares of production's tests, harness gaps excluded, passing unmodified, passing after adaptation

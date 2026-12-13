@@ -27,6 +27,7 @@ from orchestrator.evals.configs import CODEX_SOL_MODEL
 from orchestrator.evals.landed_test_llm import (
     AdapterAnswer,
     AdaptRequest,
+    AuditedFile,
     AuditItem,
     AuditRequest,
     ClaudeTestAdapter,
@@ -241,6 +242,21 @@ class TestCodexTestAuditor:
         assert TEST_MUL in text and OTHER_TEST in text
         for secret in (CANDIDATE, CANDIDATE_MODEL, CANDIDATE_CELL):
             assert secret not in text
+
+    async def test_an_items_changed_support_files_are_shown_as_original_and_adapted(self):
+        conftest = 'pkg/tests/conftest.py'
+        original = 'from calc import mul\n'
+        adapted = 'from calc import multiply as mul\n'
+        item = AuditItem(
+            TEST_MUL, TEST_PATH, PRODUCTION_TEST, PRODUCTION_TEST, support=(AuditedFile(conftest, original, adapted),),
+        )
+        invoke, calls = _recording_invoke(answered(_marks((TEST_MUL, 'not_weakened'))))
+
+        await CodexTestAuditor(invoke=invoke).audit(AuditRequest((item,)))
+
+        prompt = calls[0]['prompt']
+        assert f'Production original of {conftest}\n```python\n{original}' in prompt
+        assert f'Adapted {conftest}\n```python\n{adapted}' in prompt
 
     async def test_each_item_gets_its_mark(self):
         invoke, _calls = _recording_invoke(answered(_marks((TEST_MUL, 'weakened'), (OTHER_TEST, 'not_weakened'))))

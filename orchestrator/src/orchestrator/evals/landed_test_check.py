@@ -17,6 +17,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig, resolve_module_configs
@@ -24,6 +25,7 @@ from orchestrator.evals.landed_test_llm import (
     AdapterAnswer,
     AdaptRequest,
     AuditAnswer,
+    AuditedFile,
     AuditItem,
     AuditRequest,
     OfferedTest,
@@ -71,6 +73,8 @@ MAX_ADAPTER_ROUNDS = 3
 #: Pre-registered: the share of adapted tests the auditor sees, by a stable hash (:func:`audit_sampled`).
 AUDIT_SAMPLE_PERCENT = 50
 
+_PYTHON_SUFFIX = '.py'
+
 Provision = Callable[[Path, OrchestratorConfig], Awaitable[bool]]
 ResolveModules = Callable[[OrchestratorConfig, Sequence[str]], Sequence[ModuleConfig]]
 
@@ -94,10 +98,15 @@ class LandedTestDeps:
 
 @dataclass(frozen=True)
 class ProductionTests:
-    """Production's landed test files, with their pytest files' text, node ids, and those that would not parse."""
+    """Production's landed test files: its pytest files' text and node ids, and its support files' text.
+
+    ``support`` is every other landed Python file of the overlay
+    (``conftest.py``, helpers); the adapter may edit it as it may a test.
+    """
 
     files: LandedTestFiles
     sources: Mapping[str, str]
+    support: Mapping[str, str]
     node_ids: tuple[tuple[str, str], ...]
     unparseable: tuple[str, ...]
 
@@ -108,9 +117,18 @@ class ProductionTests:
         return cls(
             files=landed,
             sources=sources,
+            support={
+                path: data.decode('utf-8') for path, data in landed.overlay.items()
+                if path.endswith(_PYTHON_SUFFIX) and path not in sources
+            },
             node_ids=tuple((node_id, path) for path, ids in parsed.items() for node_id in ids.ids),
             unparseable=tuple(path for path, ids in parsed.items() if ids.parse_error is not None),
         )
+
+    @property
+    def editable(self) -> dict[str, str]:
+        """Production's text of every file the adapter may edit: the pytest files, then the support files."""
+        return {**self.sources, **self.support}
 
     @property
     def unsupported(self) -> tuple[str, ...]:
@@ -306,19 +324,20 @@ async def _check_over_base(
     arms = []
     for cell in task.cells:
         arm = await check_arm(cell, production, config, deps, on_base=on_base)
-        arms.append(await _sanity(arm, base, production.sources))
+        arms.append(await _sanity(arm, base, production.editable))
     return TaskCheck(task.task_id, TaskOutcome.CHECKED, tuple(arms))
 
 
 async def _sanity(arm: ArmRecord, base: _TreeRunner, originals: Mapping[str, str]) -> ArmRecord:
-    """*arm* with each adapted test re-run on the base in its adapted text."""
+    """*arm* with each adapted test re-run on the base, every file as it stood when that test was re-run in the arm."""
     rounds: dict[int, list[TestRecord]] = {}
     for test in arm.tests:
         if test.adapted_round is not None:
             rounds.setdefault(test.adapted_round, []).append(test)
     on_base_adapted: dict[str, TestRun] = {}
     for round_, adapted in sorted(rounds.items()):
-        texts = {test.path: adapted_source(arm, test.path, round_, originals[test.path]) for test in adapted}
+        edited = dict.fromkeys(adaptation.path for adaptation in arm.adaptations if adaptation.round <= round_)
+        texts = {path: adapted_source(arm, path, round_, originals[path]) for path in edited}
         on_base_adapted.update(await _run_with_texts(base, texts, originals, [test.node_id for test in adapted]))
     return replace(arm, tests=tuple(
         replace(test, on_base_adapted=on_base_adapted[test.node_id]) if test.node_id in on_base_adapted else test
@@ -388,13 +407,27 @@ async def _audit_arm(record: ArmRecord, auditor: TestAuditor) -> ArmRecord:
 
 
 def _audit_item(record: ArmRecord, test: TestRecord) -> AuditItem | None:
-    """The audit item for *test* when one is due: adapted, sampled, edited by its round, and not measured yet."""
-    if test.adapted_round is None or (test.audit is not None and test.audit.measured):
+    """The audit item for *test* when one is due: adapted, sampled, a file edited by its round, and not measured yet.
+
+    The item shows the test's own file and every support file edited by
+    then; a test file other than its own cannot change what it asserts.
+    """
+    round_ = test.adapted_round
+    if round_ is None or (test.audit is not None and test.audit.measured):
         return None
-    adaptation = _adaptation_by(record, test.path, test.adapted_round)
-    if adaptation is None or not audit_sampled(record.task_id, record.cell_id, test.node_id):
+    if not audit_sampled(record.task_id, record.cell_id, test.node_id):
         return None
-    return AuditItem(test.node_id, test.path, adaptation.original, adaptation.adapted)
+    tested = {other.path for other in record.tests}
+    support = tuple(
+        AuditedFile(adaptation.path, adaptation.original, adaptation.adapted)
+        for path in dict.fromkeys(adaptation.path for adaptation in record.adaptations if adaptation.path not in tested)
+        if (adaptation := _adaptation_by(record, path, round_)) is not None
+    )
+    own = _adaptation_by(record, test.path, round_)
+    if own is None and not support:
+        return None
+    original = own.original if own is not None else record.production_sources[test.path]
+    return AuditItem(test.node_id, test.path, original, original if own is None else own.adapted, support)
 
 
 def _audit_marks(answer: Scored[AuditAnswer] | Unmeasured, items: Sequence[AuditItem]) -> dict[str, AuditMark]:
@@ -427,7 +460,7 @@ async def _check_tree(
     if not await deps.provision(tree, config):
         return _arm_record(cell, production, unmeasured=ArmUnmeasured.PROVISIONING_FAILED)
     modules = deps.resolve_modules(config, list(production.sources))
-    arm = _ArmRun(_TreeRunner(tree, config, modules, deps.run_ids), deps.adapter, production.sources)
+    arm = _ArmRun(_TreeRunner(tree, config, modules, deps.run_ids), deps.adapter, production)
     await arm.run(production.node_ids, on_base)
     return _arm_record(
         cell, production,
@@ -467,6 +500,7 @@ def _arm_record(
         tests=tests,
         adaptations=adaptations,
         unsupported_files=production.unsupported,
+        production_sources=MappingProxyType(production.editable),
         unmeasured=unmeasured,
         adapter_cost_usd=adapter_cost_usd,
     )
@@ -538,11 +572,12 @@ class _Progress:
 class _ArmRun:
     """One arm's tests: the unmodified run, then up to :data:`MAX_ADAPTER_ROUNDS` adapter rounds."""
 
-    def __init__(self, runner: _TreeRunner, adapter: TestAdapter, originals: Mapping[str, str]) -> None:
+    def __init__(self, runner: _TreeRunner, adapter: TestAdapter, production: ProductionTests) -> None:
         self._runner = runner
         self._adapter = adapter
-        self._originals = originals
-        self._texts = dict(originals)
+        self._originals = production.editable
+        self._support = tuple(production.support)
+        self._texts = dict(self._originals)
         self._progress: dict[str, _Progress] = {}
         self.adaptations: list[FileAdaptation] = []
         self.adapter_cost_usd = 0.0
@@ -571,7 +606,7 @@ class _ArmRun:
         await self._apply_answer(round_, offered, answer.value)
 
     def _request(self, round_: int, offered: Sequence[_Progress]) -> AdaptRequest:
-        paths = dict.fromkeys(progress.path for progress in offered)
+        paths = dict.fromkeys((*(progress.path for progress in offered), *self._support))
         return AdaptRequest(
             tree=self._runner.tree,
             round=round_,

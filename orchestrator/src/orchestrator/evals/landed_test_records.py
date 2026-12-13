@@ -14,9 +14,10 @@ import json
 import math
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, TypeVar
 
 from shared.safe_io import atomic_write_text
@@ -206,7 +207,7 @@ class FileEdit:
 
 @dataclass(frozen=True)
 class FileAdaptation:
-    """One round's edits to one production test file: ``adapted`` is its text after them, ``original`` production's."""
+    """One round's edits to one production test or test-support file: ``adapted`` is its text after them, ``original`` production's."""
 
     path: str
     round: int
@@ -440,7 +441,11 @@ class ArmUnmeasured(StrEnum):
 
 @dataclass(frozen=True)
 class ArmRecord:
-    """One arm's landed-test record for one task, stored beside its cell's result (:func:`landed_tests_path`)."""
+    """One arm's landed-test record for one task, stored beside its cell's result (:func:`landed_tests_path`).
+
+    ``production_sources`` holds production's text of each file the adapter
+    could edit, so the record alone shows the auditor what a test asserted.
+    """
 
     project_id: str
     task_id: str
@@ -455,6 +460,7 @@ class ArmRecord:
     unmeasured: ArmUnmeasured | None = None
     adapter_cost_usd: float = 0.0
     audit_cost_usd: float = 0.0
+    production_sources: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
 
     def __post_init__(self) -> None:
         for name in ('project_id', 'task_id', 'cell_id', 'candidate', 'base_sha', 'reference_sha', 'tip_sha'):
@@ -488,6 +494,7 @@ class ArmRecord:
             'unmeasured': _enum_value(self.unmeasured),
             'adapter_cost_usd': self.adapter_cost_usd,
             'audit_cost_usd': self.audit_cost_usd,
+            'production_sources': dict(self.production_sources),
         }
 
     @classmethod
@@ -506,6 +513,7 @@ class ArmRecord:
             unmeasured=_optional_enum(ArmUnmeasured, data['unmeasured']),
             adapter_cost_usd=data['adapter_cost_usd'],
             audit_cost_usd=data['audit_cost_usd'],
+            production_sources=MappingProxyType(dict(data['production_sources'])),
         )
 
 
