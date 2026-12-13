@@ -193,7 +193,7 @@ def entities_gate(
         )
 
     resolution = resolve_referents(
-        declared=entities,
+        declared=declaration,
         metadata=None,
         content=content,
         group_id=group_id,

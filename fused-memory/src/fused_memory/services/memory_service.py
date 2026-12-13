@@ -1068,7 +1068,7 @@ class MemoryService:
             else parse_declaration(declared_referents, group_id=scope.graphiti_group_id)
         )
         resolution = resolve_referents(
-            declared=declared_referents,
+            declared=None if declared_referents is None else declaration,
             metadata=None,
             content=content,
             group_id=scope.graphiti_group_id,
@@ -1235,7 +1235,7 @@ class MemoryService:
         graphiti_referents = (
             DecodedReferents.from_resolution(
                 resolve_referents(
-                    declared=declared_referents,
+                    declared=None if declared_referents is None else declaration,
                     metadata=meta,
                     content=content,
                     group_id=scope.graphiti_group_id,

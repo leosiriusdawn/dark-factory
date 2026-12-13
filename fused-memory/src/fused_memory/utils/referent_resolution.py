@@ -855,9 +855,11 @@ def parse_declaration(declared: list[dict], *, group_id: str) -> Declaration:
     )
 
 
-def _declared_referents(declared: list[dict], *, group_id: str) -> ReferentSet:
-    """The task referents of a declaration, free of relations and files."""
-    return tuple(link.referent for link in parse_declaration(declared, group_id=group_id).task_links)
+def _declared_referents(declared: list[dict] | Declaration, *, group_id: str) -> ReferentSet:
+    """The task referents of a declaration, free of relations and files; parses raw entries."""
+    if not isinstance(declared, Declaration):
+        declared = parse_declaration(declared, group_id=group_id)
+    return tuple(link.referent for link in declared.task_links)
 
 
 def _metadata_referents(metadata: dict | None, *, group_id: str) -> ReferentSet:
@@ -948,7 +950,7 @@ def _metadata_referents(metadata: dict | None, *, group_id: str) -> ReferentSet:
 
 def resolve_referents(
     *,
-    declared: list[dict] | None,
+    declared: list[dict] | Declaration | None,
     metadata: dict | None,
     content: str | None,
     group_id: str,
@@ -970,7 +972,10 @@ def resolve_referents(
     Args:
         declared: The caller's explicit referent entries, or None. TRI-STATE:
             None means "never considered" and falls through; ``[]`` means
-            "considered, none apply" and is honoured as a declaration.
+            "considered, none apply" and is honoured as a declaration. A
+            caller that already holds the :class:`Declaration`
+            :func:`parse_declaration` gave for this *group_id* passes it
+            instead, so the entries are parsed once.
         metadata: The write's ambient metadata; ``task_id`` is bridged from it.
             ``dict | None`` to match the shape δ actually holds — every
             metadata-bearing signature in server/tools.py is
