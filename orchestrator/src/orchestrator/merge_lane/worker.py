@@ -14375,11 +14375,10 @@ class SpeculativeMergeWorker:
         a green tip's links, and it runs only from :meth:`_finalize_inflight`'s PASS arm,
         only after chain item #1 is confirmed on main at *head_sha*.
 
-        SOUNDNESS.  ``links`` is a CONTIGUOUS PREFIX in land order
-        (``build_chain``'s decision-4 purity; :meth:`chain_snapshot`'s refusal
-        of clique-minimality), so every member's landed tree is a SUBSET of the
-        tip tree that just went green — each was verified, cumulatively, by the
-        one verify that passed.  Landing them in that same order, each CASing
+        SOUNDNESS.  ``links`` is a prefix of the members ``build_chain`` was
+        given, in land order (``build_chain``'s decision-4 purity), so every
+        member's landed tree is a SUBSET of the tip tree that just went green —
+        each was verified, cumulatively, by the one verify that passed.  Landing them in that same order, each CASing
         against its PREDECESSOR's merge commit, reproduces on main exactly the
         history the tip was built from.
 

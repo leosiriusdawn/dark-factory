@@ -2233,8 +2233,8 @@ more** mergeable items and `merge_deep.chain_cap > 0`, the second verify
 slot instead builds a **chain**: it claims one pooled `_spec-N` lane, merges
 the members the batch rule chose onto the head in pool order inside that single lane
 (truncating at the first textual conflict), verifies only the resulting
-**tip**, and on a pass CAS-lands the whole verified prefix in submission
-order. One passing verify can therefore land k items — and it is not a
+**tip**, and on a pass CAS-lands the whole verified prefix in that same
+(pool) order. One passing verify can therefore land k items — and it is not a
 statistical bet, because the suite that passed ran on the exact cumulative
 tree being landed.
 
