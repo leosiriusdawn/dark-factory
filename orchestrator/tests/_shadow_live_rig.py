@@ -388,9 +388,9 @@ async def _obey(cwd: Path, *, one_step: bool) -> AgentResult:
     pending = artifacts.get_pending_steps()
     for item in pending[:1] if one_step else pending:
         (cwd / f'{item["id"]}.txt').write_text(f'{item["id"]}\n')
-        _git(cwd, 'add', '-A')
-        _git(cwd, 'commit', '-m', f'Complete {item["id"]}')
-        sha = _git(cwd, 'rev-parse', 'HEAD')
+        await asyncio.to_thread(_git, cwd, 'add', '-A')
+        await asyncio.to_thread(_git, cwd, 'commit', '-m', f'Complete {item["id"]}')
+        sha = await asyncio.to_thread(_git, cwd, 'rev-parse', 'HEAD')
         artifacts.update_step_status(item['id'], 'done', commit=sha)
     return AgentResult(success=True, output='Completed', cost_usd=1.0)
 
