@@ -500,6 +500,15 @@ class TestFiling:
         assert fake.submitted_keys() == (_site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),)
         assert _last_run(layout)['filing']['attempted'] is True
 
+    async def test_a_code_site_f1_refuses_is_printed_not_filed_beside_a_filed_row(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        refused = _read_at('/srv/x', FunctionId('orchestrator/../x.py', 'f', 1), 1.0, T2)
+        lines = await _report_beside_a_filed_row(layout, server_url, capsys, refused)
+        assert any('..' in line and 'not filed:' in line and 'F1 cannot write' in line for line in lines)
+        assert fake.submitted_keys() == (_site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),)
+        assert _last_run(layout)['filing']['attempted'] is True
+
     async def test_rows_f1_refuses_are_printed_and_recorded_as_not_filed_and_the_exit_is_0(
         self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
     ) -> None:

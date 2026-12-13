@@ -201,6 +201,33 @@ class TestSiteRule:
         assert path in row.site_text
 
 
+    @pytest.mark.parametrize(
+        'site',
+        [
+            FunctionId('orchestrator/../x.py', 'f', 1),
+            FunctionId('orchestrator/src/orchestrator/x.py', '', 1),
+            FunctionId('orchestrator/src/orchestrator/x.py', 'A::b', 1),
+            ModuleOwner('/srv/conf.py', None),
+        ],
+        ids=['dot-dot-segment', 'no-member', 'two-separators', 'absolute-module'],
+    )
+    def test_a_code_site_f1_refuses_is_a_row_that_is_not_fileable(
+        self, store: ObservationStore, tree: Path, home: Path, site: FunctionId | ModuleOwner,
+    ) -> None:
+        access = path_access('/srv/data', Row.UNLISTED_OUTSIDE_PATH, site)
+        match site:
+            case FunctionId():
+                records: tuple[Record, ...] = (observed_test(T, accesses=(access,)),)
+            case ModuleOwner():
+                records = (observed_test(T), observed_load(site, T, accesses=(access,)))
+        [row] = _table(store, tree, home, records)
+        assert not row.fileable
+        assert row.unfileable_reason is not None
+        assert 'F1 cannot write' in row.unfileable_reason
+        assert site.path in row.unfileable_reason
+        assert site.path in row.site_text
+
+
 class TestProgramAnchor:
     """A child's program is anchored repo-relative only when it is tracked, its file name otherwise (contract §13)."""
 
