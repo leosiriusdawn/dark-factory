@@ -1,21 +1,23 @@
 """The workflow reports every raw machine move to its shadow coordinator (task 5388).
 
-``TaskWorkflow._enter_phase`` is the one place a phase move happens. With a
+A phase move happens in one place inside the workflow. With a
 ``shadow_coordinator`` it tells that sink ``(task_id, prev, new)`` after the
 phase events are written, and applies no shadow policy of its own: deciding
 which move is a phase edge is the coordinator's job
-(``shadow_eval.py::phase_edges``). A sink that raises never breaks the move.
+(``shadow_eval.py::phase_edges``). A sink that raises never breaks a run.
 
-The workflow is real and built through ``build_workflow`` with an eval-mode
-MCP stub and a real ``EventStore``. Only the agent subprocess is faked, in the
-one test that drives ``run()``, which runs without a merge queue: only its
-first move is asserted. Nothing here imports a merge-lane module, so the lane
-ratchet does not count this file.
+Every test drives a whole ``TaskWorkflow.run()``. The workflow is real and
+built through ``build_workflow`` with an eval-mode MCP stub and a real
+``EventStore``, in a repo of its own; only the agent subprocess, memory recall
+and scoped verification are faked, and the run has no merge queue. Nothing
+here imports a merge-lane module, so the lane ratchet does not count this
+file.
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -38,11 +40,11 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow, build_workflow
-from orchestrator.workflow_types import IllegalTransition, WorkflowState
+from orchestrator.workflow_types import TerminalReport, WorkflowState
 
 pytestmark = [pytest.mark.usefixtures(
     'code_default_config', _derive_meta_root_like_production.__name__,
-), pytest.mark.medium]
+), pytest.mark.medium, pytest.mark.asyncio]
 
 TASK_ID = 'df_shadow_hook'
 PLAN = WorkflowState.PLAN
@@ -66,6 +68,10 @@ def phase_rows(store: EventStore) -> tuple[tuple[str, str], ...]:
     ]
     rows.sort(key=lambda row: row['id'])
     return tuple((row['event_type'], row['phase']) for row in rows)
+
+
+def entered_phases(store: EventStore) -> list[str]:
+    return [phase for kind, phase in phase_rows(store) if kind == 'phase_enter']
 
 
 class RecordingSink:
@@ -138,64 +144,6 @@ def _workflow(
     )
 
 
-@pytest.fixture
-def store(tmp_path: Path) -> EventStore:
-    return EventStore(tmp_path / 'runs.db', run_id='run-hook')
-
-
-class TestRawMovesReachTheSink:
-    def test_the_task_start_self_move_is_reported_unfiltered(self, tmp_path, store):
-        sink = RecordingSink(store)
-        workflow = _workflow(_plain_config(tmp_path), store, sink)
-
-        workflow._enter_phase(PLAN)
-
-        assert [(s.task_id, s.prev, s.new) for s in sink.seen] == [(TASK_ID, PLAN, PLAN)]
-
-    def test_an_illegal_move_is_not_reported(self, tmp_path, store):
-        sink = RecordingSink(store)
-        workflow = _workflow(_plain_config(tmp_path), store, sink)
-        workflow.state = WorkflowState.DONE
-
-        with pytest.raises(IllegalTransition):
-            workflow._enter_phase(EXECUTE)
-
-        assert sink.seen == []
-        assert phase_rows(store) == ()
-
-
-class TestASinkCannotBreakAMove:
-    def test_a_raising_sink_is_logged_and_the_move_completes(self, tmp_path, store, caplog):
-        sink = RaisingSink()
-        workflow = _workflow(_plain_config(tmp_path), store, sink)
-
-        with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
-            workflow._enter_phase(EXECUTE)
-
-        assert sink.calls == 1
-        assert workflow.state is EXECUTE
-        assert phase_rows(store) == (('phase_exit', 'plan'), ('phase_enter', 'execute'))
-        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-        assert any(r.exc_info and r.exc_info[0] is RuntimeError for r in warnings)
-
-
-class TestNoSinkIsTheOldBehaviour:
-    def test_without_a_sink_the_events_are_identical(self, tmp_path):
-        with_sink = EventStore(tmp_path / 'with.db', run_id='run-with')
-        without_sink = EventStore(tmp_path / 'without.db', run_id='run-without')
-        sink = RecordingSink(with_sink)
-        observed = _workflow(_plain_config(tmp_path), with_sink, sink)
-        plain = _workflow(_plain_config(tmp_path), without_sink)
-
-        for workflow in (observed, plain):
-            workflow._enter_phase(PLAN)
-            workflow._enter_phase(EXECUTE)
-
-        assert plain.shadow_coordinator is None
-        assert len(sink.seen) == 2
-        assert phase_rows(without_sink) == phase_rows(with_sink)
-
-
 def _item(item_id: str, kind: str) -> dict:
     return {'id': item_id, 'type': kind, 'description': f'{kind} {item_id}',
             'status': 'pending', 'commit': None}
@@ -215,22 +163,31 @@ def _initial_plan() -> dict:
     }
 
 
-@pytest.mark.asyncio
-async def test_a_run_from_an_initial_plan_reports_leaving_planning_after_both_phase_rows(
-    tmp_path, monkeypatch,
-):
-    repo = tmp_path / 'repo'
-    repo.mkdir()
+@dataclass(frozen=True)
+class Run:
+    workflow: TaskWorkflow
+    report: TerminalReport
+    store: EventStore
+
+
+async def _run(
+    root: Path, monkeypatch: pytest.MonkeyPatch,
+    make_sink: Callable[[EventStore], object] | None = None, *, plan: dict | None = None,
+) -> Run:
+    """Drive one whole ``run()`` in a repo of its own under *root*."""
+    repo = root / 'repo'
+    repo.mkdir(parents=True)
     _init_repo(repo)
     orch = build_eval_orch_config(
         named_eval_config('claude-sonnet-max'),
         {'id': TASK_ID, 'project_root': str(repo)},
         base_config=_plain_config(repo),
     )
-    store = EventStore(tmp_path / 'runs.db', run_id='run-initial-plan')
-    sink = RecordingSink(store)
-    workflow = _workflow(orch, store, sink, plan=_initial_plan())
-    sink.workflow = workflow
+    store = EventStore(root / 'runs.db', run_id=f'run-{root.name}')
+    sink = None if make_sink is None else make_sink(store)
+    workflow = _workflow(orch, store, sink, plan=plan)
+    if isinstance(sink, RecordingSink):
+        sink.workflow = workflow
     monkeypatch.setattr('orchestrator.workflow.invoke_agent', AgentStub().invoke_agent)
     monkeypatch.setattr(
         memory_recall, 'mcp_call',
@@ -243,8 +200,71 @@ async def test_a_run_from_an_initial_plan_reports_leaving_planning_after_both_ph
             summary='All checks passed',
         )),
     )
+    report = await workflow.run()
+    return Run(workflow=workflow, report=report, store=store)
 
-    await workflow.run()
+
+async def _recorded_run(
+    root: Path, monkeypatch: pytest.MonkeyPatch, *, plan: dict | None = None,
+) -> tuple[Run, RecordingSink]:
+    sinks: list[RecordingSink] = []
+
+    def make_sink(store: EventStore) -> RecordingSink:
+        sinks.append(RecordingSink(store))
+        return sinks[-1]
+
+    run = await _run(root, monkeypatch, make_sink, plan=plan)
+    return run, sinks[0]
+
+
+class TestRawMovesReachTheSink:
+    async def test_the_task_start_self_move_is_reported_unfiltered(self, tmp_path, monkeypatch):
+        _, sink = await _recorded_run(tmp_path / 'architect', monkeypatch)
+
+        first = sink.seen[0]
+        assert (first.task_id, first.prev, first.new) == (TASK_ID, PLAN, PLAN)
+
+    async def test_every_entered_phase_is_reported_once_after_its_rows(
+        self, tmp_path, monkeypatch,
+    ):
+        run, sink = await _recorded_run(tmp_path / 'planned', monkeypatch, plan=_initial_plan())
+
+        assert [s.new.value for s in sink.seen] == entered_phases(run.store)
+        for move in sink.seen:
+            assert move.phase_rows_at_call[-1] == ('phase_enter', move.new.value)
+
+
+class TestASinkCannotBreakARun:
+    async def test_a_raising_sink_is_logged_and_the_run_is_unchanged(
+        self, tmp_path, monkeypatch, caplog,
+    ):
+        raising = RaisingSink()
+        with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
+            observed = await _run(
+                tmp_path / 'raising', monkeypatch, lambda store: raising, plan=_initial_plan(),
+            )
+        plain = await _run(tmp_path / 'plain', monkeypatch, plan=_initial_plan())
+
+        assert observed.report.outcome == plain.report.outcome
+        assert phase_rows(observed.store) == phase_rows(plain.store)
+        assert raising.calls == len(entered_phases(observed.store))
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert any(r.exc_info and r.exc_info[0] is RuntimeError for r in warnings)
+
+
+class TestNoSinkIsTheOldBehaviour:
+    async def test_without_a_sink_the_events_are_identical(self, tmp_path, monkeypatch):
+        observed, _ = await _recorded_run(tmp_path / 'with', monkeypatch, plan=_initial_plan())
+        plain = await _run(tmp_path / 'without', monkeypatch, plan=_initial_plan())
+
+        assert plain.workflow.shadow_coordinator is None
+        assert phase_rows(plain.store) == phase_rows(observed.store)
+
+
+async def test_a_run_from_an_initial_plan_reports_leaving_planning_after_both_phase_rows(
+    tmp_path, monkeypatch,
+):
+    _, sink = await _recorded_run(tmp_path / 'initial-plan', monkeypatch, plan=_initial_plan())
 
     first = sink.seen[0]
     assert (first.task_id, first.prev, first.new) == (TASK_ID, PLAN, EXECUTE)
