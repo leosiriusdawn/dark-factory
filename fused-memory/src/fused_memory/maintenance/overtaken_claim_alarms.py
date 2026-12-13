@@ -183,7 +183,7 @@ class _AlarmRoute:
     dedupe: bool = True
 
 
-_RUNBOOK = "OPERATIONS.md section 'Overtaken-claim adjudicator'"
+_RUNBOOK = 'OPERATIONS.md §"Nightly overtaken-claim adjudicator (02:45)"'
 
 _ROUTES: Mapping[str, _AlarmRoute] = MappingProxyType({
     BATCH_FAILURES_ANCHOR: _AlarmRoute(

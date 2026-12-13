@@ -6870,6 +6870,7 @@ declared registry and its `LoadState`-aware detector).
 | 02:00 | Shared-repo incremental repack + commit-graph (every orchestrator root, one at a time) | `shared-repo-git-maintenance.timer` |
 | 02:15 | link-heal sweep (adjudicate new triage children; records + report; writes gated) | `fused-memory-link-heal.timer` |
 | 02:30 | Transcript secret sweep (leo-laptop runs its own copy) | `transcript-secret-sweep.timer` |
+| 02:45 | Overtaken-claim adjudicator (landed-files rebuild, then judge declared blocker/fix and file claims; ledger + report; writes per kind gated on calibration) | `fused-memory-overtaken-claims.timer` |
 | 03:00 | Legibility trickle coder | `legibility-trickle@.timer` |
 | 03:15 | Scheduled memory evals (produce, judge, file `eval_regression`); runs for hours because of e6, see its section | `fused-memory-memory-eval.timer` |
 | 03:30 | fused-memory flag-marker drain | `fused-memory-flag-marker-sweep.timer` |
@@ -6892,7 +6893,8 @@ for the 01:30 job; [§9a Cross-repo lock-charter reconciliation](#9a-cross-repo-
 for the 01:45 job; [docs/shared-repo-git-maintenance.md](docs/shared-repo-git-maintenance.md)
 for the 02:00 job; [docs/flag-marker-sweep-recurring.md](docs/flag-marker-sweep-recurring.md)
 for the 03:30 job; [Nightly link-heal sweep (02:15)](#nightly-link-heal-sweep-0215) for the
-02:15 one; the sections below for the 02:30, 03:00, 03:15, 03:45, 04:00 and 05:00 ones,
+02:15 one; [Nightly overtaken-claim adjudicator (02:45)](#nightly-overtaken-claim-adjudicator-0245)
+for the 02:45 one; the sections below for the 02:30, 03:00, 03:15, 03:45, 04:00 and 05:00 ones,
 [Cross-project return brief (05:30)](#cross-project-return-brief-0530) for the 05:30 one, and
 [The owner sweep timer (06:00) and its age](#the-owner-sweep-timer-0600-and-its-age) in §12a
 for the 06:00 one, and
@@ -7390,6 +7392,136 @@ was off on the laptop when measured on 2026-11-16, and `Persistent=true`
 catches up a missed night. A laptop dry run:
 `ssh leo-laptop 'PATH=$HOME/.local/bin:$PATH /home/leo/src/dark-factory/scripts/transcript-secret-sweep.sh --host-configs-dir /home/leo/.config/orchestrator --no-escalation --dry-run'`
 (uv is not on a non-login ssh PATH).
+
+### Nightly overtaken-claim adjudicator (02:45)
+
+The job asks a judge whether a note's declared claim has been overtaken: a
+`blocker` or `fix` link to a task that has since finished, or a declared file
+that a later commit on `main` touched. The contract is
+`plans/fused-recall-relations-and-routes-prd.md` C7 (task 12466). Its four
+files are `scripts/fused-memory-overtaken-claims.{sh,service,timer}` and
+`scripts/install-overtaken-claims-timer.sh`, which kicks no immediate run.
+Installing it is task π 12468's deployment. This section does not claim the
+timer is installed: `systemctl --user list-timers --all` is the check.
+
+- **What one run does.** The wrapper first runs `overtaken_claims.py roots`
+  and rebuilds the landed-files index of each root it prints, one
+  `fused-memory/scripts/rebuild_task_landed_files.py --project-root R --apply`
+  at a time, then runs `overtaken_claims.py sweep`. A failing `roots` or
+  rebuild is named on stderr and never stops the sweep, since a stale index
+  only delays a file claim; the run then exits 1, unless the sweep itself
+  failed, whose status wins. The sweep
+  (`fused-memory/src/fused_memory/maintenance/overtaken_claim_sweep.py::run_sweep`)
+  covers each project of `overtaken_claims.projects`, else the home project.
+  It lists the notes that declare a task link or a file by scanning each
+  project's notes collection directly, skipping superseded notes and its own
+  amendments. A `task_link` claim is due when a declared `blocker` or `fix`
+  task is done or cancelled, whichever project holds it. A `file_marker`
+  claim is due when a commit on `main` touched the declared path after the
+  note was created. A project with no known root cannot be checked, and the
+  report counts its file claims under `file_markers_without_root`; a path
+  whose history git could not read is listed under `unread`. A run judges at
+  most `overtaken_claims.max_adjudications_per_run` (200) claims, oldest note
+  first, and counts the rest as backlog per kind.
+- **The judge.** `overtaken_claims.adjudicator_model` (default `opus`),
+  briefed by `fused-memory/calibration/overtaken_claims_brief.md`, sees the
+  note's text, capped at `overtaken_claims.field_chars`, and the kind. For a
+  task link it also sees the relation and the task's title, status and how it
+  finished; for a file, the path, the titles of the tasks that landed on it
+  since the note was created, and a capped diff of the path over that period.
+  It answers `overtaken`, `holds` or `unclear` with one sentence. Its
+  **identity** is the model as configured together with the sha256 of the
+  prompt. Each judge call is recorded in the invocations ledger under the
+  `overtaken_claim_adjudicator` role.
+- **Each claim is judged once.** A task link is judged again only after its
+  task was seen unfinished since the verdict. An `overtaken` file marker is
+  never judged again; a `holds` or `unclear` one waits for a further commit
+  and `overtaken_claims.rejudge_after_days` (30). A verdict given in shadow
+  or on a `--dry-run` run is ledgered and counts as that judgment, so
+  switching a kind's writes on later writes nothing for it.
+- **Shadow, and when it writes.** As shipped the job only records verdicts and
+  writes its report: `overtaken_claims.writes.task_link` and
+  `.file_marker` are `false`, and no calibration file exists. A kind writes
+  only when its switch is `true`, the run is not a `--dry-run`, and
+  `fused-memory/calibration/overtaken_claims_calibration.json` holds a record
+  for that kind under the judge's current identity. That tracked file is
+  created only by leaf λ (task 12470) from gate θ's ruling (task 12469); an
+  invalid one refuses the run. The report's `standing` names each kind's
+  state: `writes_off`; `allowed`; `identity_unmatched`, where records exist
+  for the kind but none for the current model and prompt, so the model or
+  brief changed since the ruling; or `uncalibrated`, with no record for the
+  kind. A kind whose switch is on but whose standing is not `allowed` records
+  each `overtaken` verdict as `withheld` and files the writes-withheld alarm.
+  An allowed write first re-reads the task's facts (or the path's newest
+  commit) and the note's text hash, and records `stale_input` with no write
+  if either changed since the judgment. Otherwise it adds one amendment
+  through the server's `add_memory` tool, in the note's own category, with
+  `parent_id` the note, `kind: amendment`, `x_contested: true`,
+  `source: overtaken_claims` and agent id `overtaken-claims-adjudicator`; its
+  text is the judge's sentence. An amendment a crashed run already left is
+  adopted, not repeated. When a task whose claim got an `overtaken` amendment
+  is later seen unfinished, the next run with `writes.task_link` on adds a
+  second amendment with a fixed sentence saying it was reopened, with no
+  judge call. `holds` and
+  `unclear` write nothing.
+- **Where it records.** The ledger is
+  `data/reconciliation/overtaken_claims.db` (`<reconciliation.data_dir>`): one
+  row per run with its backlog per kind, every judgment with what was seen
+  and the identity, the last time each task was seen unfinished, and each
+  write outcome (`written`, `adopted`, `stale_input`, `failed`, `withheld`).
+  Each run replaces one report,
+  `data/reconciliation/overtaken_claims_report.json`, which lists every
+  judgment with its verdict and sentence, the standing, the counts, the
+  backlog, what could not be read and the alarms filed. No run-report
+  escalation is filed. A sweep started while another runs is refused: the
+  first holds `overtaken_claims.lock` in the same directory.
+- **Alarms.** These are the job's only route to a human. Each is filed at
+  level 1 into the home project's escalation queue, folded under its own
+  anchor, so a repeat while one is pending adds nothing
+  (`fused-memory/src/fused_memory/maintenance/overtaken_claim_alarms.py`):
+  - `overtaken-claims-batch-failures`: `overtaken_claims.shard_failure_streak`
+    (3) judge calls failed in a row and the run stopped judging. Read the
+    newest run's failed judgments in the ledger, check the judge model is
+    reachable, and re-run the sweep.
+  - `overtaken-claims-unclear-share`: more than
+    `overtaken_claims.unclear_share_ceiling` (25%) of a kind's verdicts in one
+    run were `unclear`, over at least `share_alarm_min_verdicts` (20). Review
+    those verdicts; improve the brief or raise the ceiling.
+  - `overtaken-claims-overtaken-band`: a writing kind's `overtaken` share in
+    one run fell outside the band of its calibration record, over the same
+    minimum. Compare the verdicts with the record; if the judge drifted,
+    switch the kind off and recalibrate.
+  - `overtaken-claims-backlog`: each of the last
+    `overtaken_claims.backlog_alarm_runs` (3) runs ended with a kind's backlog
+    above zero. Raise `max_adjudications_per_run`, or run the sweep again to
+    drain it.
+  - `overtaken-claims-writes-withheld`: a kind with its switch on withheld
+    writes because no record holds the current identity. Recalibrate and
+    record the new identity, or switch the kind off.
+- **Run it by hand.** From the main checkout, in the wrapper's environment,
+  with the fused-memory server running (the sweep probes it and exits 2 when
+  it does not answer):
+
+  ```bash
+  CONFIG_PATH=fused-memory/config/config.yaml \
+  uv run --no-sync --project fused-memory python fused-memory/scripts/overtaken_claims.py sweep --dry-run
+  ```
+
+  `sweep` takes `--project P` (repeatable) and `--dry-run`, which judges,
+  ledgers and reports but writes no amendment; `--config` and `--server-url`
+  go before the command. `roots` prints the root of each covered project and
+  names any project without one on stderr.
+  `scripts/fused-memory-overtaken-claims.sh --dry-run` runs the whole nightly
+  job, rebuilds included. A bare `python` is the system interpreter, which has
+  no `fused_memory`.
+- **Install the timer.** `scripts/install-overtaken-claims-timer.sh` copies
+  both units into the user unit directory, enables the timer and checks
+  `list-timers`; re-running it is harmless.
+- **Exit codes.** 0 when the run is complete. 1 when a judgment, read or write
+  failed, or the report could not be written; for the wrapper, also when
+  `roots` or a rebuild failed. 2 when the run was refused before it began: the
+  lock is held, the server or the census did not answer, or the calibration
+  file is invalid.
 
 ### Legibility trickle accounts (03:00)
 
