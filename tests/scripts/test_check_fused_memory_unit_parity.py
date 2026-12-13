@@ -38,6 +38,12 @@ REPO_ROOT = pathlib.Path(__file__).parents[2]
 CHECKER_PATH = REPO_ROOT / "scripts" / "check_fused_memory_unit_parity.py"
 TEMPLATE_PATH = REPO_ROOT / "scripts" / "fused-memory.service.template"
 
+# The checkout and uv every render-comparing run substitutes, passed explicitly
+# so that no result depends on where this suite runs or on the host's PATH.
+_FM_REPO_ROOT = "/home/leo/src/dark-factory"
+_FM_UV_PATH = "/home/leo/.local/bin/uv"
+_RENDER_FLAGS = ("--template", str(TEMPLATE_PATH), "--repo-root", _FM_REPO_ROOT, "--uv-path", _FM_UV_PATH)
+
 # The checker's own log tag, duplicated here only as a literal to strip from
 # captured output (see _untagged). That the CHECKER still spells it this way is
 # asserted against the module in test_main_every_emitted_line_carries_the_log_tag.
@@ -344,7 +350,7 @@ def test_parity_checker_subprocess_exit_1_on_divergent_timeout_stop_sec(
     """
     divergent = _write_unit(tmp_path, _DIVERGENT_TIMEOUT_STOP_SEC_UNIT, name="divergent.service")
     result = subprocess.run(
-        [sys.executable, str(CHECKER_PATH), "--installed", str(divergent)],
+        [sys.executable, str(CHECKER_PATH), "--installed", str(divergent), *_RENDER_FLAGS],
         capture_output=True,
         text=True,
     )
@@ -591,7 +597,7 @@ def test_main_names_the_flagged_compose_up_line_and_the_services_read_from_it(
     compose_up_line = _EMBEDDER_UP_LINE.replace(_EMBEDDER_UP_ARGS, "up -d --wait-timeout 30 embedder")
     installed = _write_unit(tmp_path, _CLEAN_UNIT.replace(_GATE_LINE, f"{_GATE_LINE}\n{compose_up_line}"))
 
-    rc = mod.main(["--installed", str(installed)])
+    rc = mod.main(_render_argv(installed))
 
     assert rc == 1
     out = _untagged(capsys.readouterr().out)
@@ -606,7 +612,7 @@ def test_fix_never_synthesizes_the_aof_gate_and_reports_it_as_residual_drift(
     mod = _load_checker()
     installed = _write_unit(tmp_path, _BARE_COMPOSE_UP_UNIT)
 
-    rc = mod.main(["--installed", str(installed), "--fix"])
+    rc = mod.main(_render_argv(installed, "--fix"))
 
     assert rc == 1
     assert installed.read_text(encoding="utf-8") == _BARE_COMPOSE_UP_UNIT
@@ -625,11 +631,21 @@ def _write_unit(tmp_path: pathlib.Path, content: str, name: str = "fused-memory.
     return p
 
 
+def _render_argv(installed: pathlib.Path, *extra: str, template: pathlib.Path = TEMPLATE_PATH) -> list[str]:
+    return [
+        "--installed", str(installed),
+        "--template", str(template),
+        "--repo-root", _FM_REPO_ROOT,
+        "--uv-path", _FM_UV_PATH,
+        *extra,
+    ]
+
+
 def test_main_returns_0_on_parity(tmp_path: pathlib.Path):
     """main() returns 0 when the installed unit has all required directives."""
     mod = _load_checker()
-    installed = _write_unit(tmp_path, _CLEAN_UNIT)
-    rc = mod.main(["--installed", str(installed)])
+    installed = _write_unit(tmp_path, _render_fused_unit())
+    rc = mod.main(_render_argv(installed))
     assert rc == 0
 
 
@@ -637,7 +653,7 @@ def test_main_returns_1_on_drift(tmp_path: pathlib.Path, capsys: pytest.CaptureF
     """main() returns 1 and prints missing directives when the unit has drift."""
     mod = _load_checker()
     installed = _write_unit(tmp_path, _MISSING_MEM0_UNIT)
-    rc = mod.main(["--installed", str(installed)])
+    rc = mod.main(_render_argv(installed))
     assert rc == 1
     captured = capsys.readouterr()
     assert "MEM0_TELEMETRY" in captured.out or "MEM0_TELEMETRY" in captured.err
@@ -647,15 +663,15 @@ def test_main_returns_2_when_installed_absent(tmp_path: pathlib.Path):
     """main() returns 2 when the installed unit file does not exist."""
     mod = _load_checker()
     missing = tmp_path / "nonexistent.service"
-    rc = mod.main(["--installed", str(missing)])
+    rc = mod.main(_render_argv(missing))
     assert rc == 2
 
 
 def test_main_fix_rewrites_file(tmp_path: pathlib.Path):
     """main(--fix) rewrites the installed unit to add missing directives."""
     mod = _load_checker()
-    installed = _write_unit(tmp_path, _DRIFTED_WITH_HOST_SPECIFIC)
-    rc = mod.main(["--installed", str(installed), "--fix"])
+    installed = _write_unit(tmp_path, _drifted_rendered_unit())
+    rc = mod.main(_render_argv(installed, "--fix"))
     # After --fix the unit must have parity
     fixed_text = installed.read_text(encoding="utf-8")
     sections = mod.parse_unit_sections(fixed_text)
@@ -670,8 +686,8 @@ def test_main_fix_calls_daemon_reload(tmp_path: pathlib.Path):
     `systemctl` stub, not by patching the checker.
     """
     mod = _load_checker()
-    installed = _write_unit(tmp_path, _DRIFTED_WITH_HOST_SPECIFIC)
-    mod.main(["--installed", str(installed), "--fix"])
+    installed = _write_unit(tmp_path, _drifted_rendered_unit())
+    mod.main(_render_argv(installed, "--fix"))
     assert systemctl_calls(tmp_path) == [["--user", "daemon-reload"]]
 
 
@@ -689,9 +705,9 @@ def test_main_fix_survives_a_failing_daemon_reload_with_tagged_warning(
         "systemctl",
         "printf 'first failure line\\nsecond failure line\\n' >&2\nexit 5\n",
     )
-    installed = _write_unit(tmp_path, _DRIFTED_WITH_HOST_SPECIFIC)
+    installed = _write_unit(tmp_path, _drifted_rendered_unit())
 
-    rc = mod.main(["--installed", str(installed), "--fix"])
+    rc = mod.main(_render_argv(installed, "--fix"))
 
     err = capsys.readouterr().err
     assert rc == 0, err
@@ -714,9 +730,9 @@ def test_main_fix_is_silent_when_systemctl_is_absent(
     empty_bin = tmp_path / "empty-bin"
     empty_bin.mkdir()
     monkeypatch.setenv("PATH", str(empty_bin))
-    installed = _write_unit(tmp_path, _DRIFTED_WITH_HOST_SPECIFIC)
+    installed = _write_unit(tmp_path, _drifted_rendered_unit())
 
-    rc = mod.main(["--installed", str(installed), "--fix"])
+    rc = mod.main(_render_argv(installed, "--fix"))
 
     captured = capsys.readouterr()
     assert rc == 0, captured.err
@@ -794,14 +810,14 @@ def test_a_dropin_over_a_clean_unit_is_not_parity(
     exactly the configuration that is not running.
     """
     mod = _load_checker()
-    installed = _write_unit(tmp_path, _CLEAN_UNIT)
+    installed = _write_unit(tmp_path, _render_fused_unit())
     dropin = _plant_fm_dropin(installed, "10-override.conf", _FM_DROPIN)
 
     # Precondition: the file layer genuinely has nothing to report, so the
     # exit 1 below can only be coming from the drop-in.
     assert mod.find_drift(_CLEAN_UNIT) == []
 
-    rc = mod.main(["--installed", str(installed)])
+    rc = mod.main(_render_argv(installed))
 
     captured = capsys.readouterr()
     out = captured.out + captured.err
@@ -824,13 +840,13 @@ def test_every_applying_fm_dropin_is_named_by_path(
     fixing half the problem and re-running into the same red.
     """
     mod = _load_checker()
-    installed = _write_unit(tmp_path, _CLEAN_UNIT)
+    installed = _write_unit(tmp_path, _render_fused_unit())
     first = _plant_fm_dropin(installed, "10-override.conf", _FM_DROPIN)
     second = _plant_fm_dropin(
         installed, "20-limits.conf", "[Service]\nTimeoutStartSec=60\n"
     )
 
-    rc = mod.main(["--installed", str(installed)])
+    rc = mod.main(_render_argv(installed))
 
     captured = capsys.readouterr()
     out = captured.out + captured.err
@@ -852,10 +868,10 @@ def test_fm_dropin_report_is_worded_apart_from_drift(
     how to inspect the merged result.
     """
     mod = _load_checker()
-    installed = _write_unit(tmp_path, _CLEAN_UNIT)
+    installed = _write_unit(tmp_path, _render_fused_unit())
     _plant_fm_dropin(installed, "10-override.conf", _FM_DROPIN)
 
-    mod.main(["--installed", str(installed)])
+    mod.main(_render_argv(installed))
 
     captured = capsys.readouterr()
     out = captured.out + captured.err
@@ -882,11 +898,11 @@ def test_fm_override_report_carries_the_log_tag_on_every_physical_line(
     than assumed to carry over from the drift path.
     """
     mod = _load_checker()
-    installed = _write_unit(tmp_path, _CLEAN_UNIT)
+    installed = _write_unit(tmp_path, _render_fused_unit())
     _plant_fm_dropin(installed, "10-override.conf", _FM_DROPIN)
     _plant_fm_dropin(installed, "20-limits.conf", "[Service]\nTimeoutStartSec=60\n")
 
-    rc = mod.main(["--installed", str(installed)])
+    rc = mod.main(_render_argv(installed))
 
     captured = capsys.readouterr()
     assert rc == 1, f"{captured.out}\n{captured.err}"
@@ -909,10 +925,10 @@ def test_a_non_conf_file_in_the_dropin_dir_is_not_an_override(
     rather than a bare "the directory exists" test.
     """
     mod = _load_checker()
-    installed = _write_unit(tmp_path, _CLEAN_UNIT)
+    installed = _write_unit(tmp_path, _render_fused_unit())
     _plant_fm_dropin(installed, "override.conf.bak", _FM_DROPIN)
 
-    rc = mod.main(["--installed", str(installed)])
+    rc = mod.main(_render_argv(installed))
 
     captured = capsys.readouterr()
     out = captured.out + captured.err
@@ -947,7 +963,7 @@ def test_fix_does_not_report_success_while_an_override_applies(
     report success, because what it wrote is not what would run.
     """
     mod = _load_checker()
-    installed = _write_unit(tmp_path, _DRIFTED_WITH_HOST_SPECIFIC)
+    installed = _write_unit(tmp_path, _drifted_rendered_unit())
     _plant_fm_dropin(installed, "10-override.conf", _FM_DROPIN)
 
     # Precondition: WITHOUT the drop-in this exact input returns 0 — pinned by
@@ -956,7 +972,7 @@ def test_fix_does_not_report_success_while_an_override_applies(
         _DRIFTED_WITH_HOST_SPECIFIC
     )
 
-    rc = mod.main(["--installed", str(installed), "--fix"])
+    rc = mod.main(_render_argv(installed, "--fix"))
 
     captured = capsys.readouterr()
     out = captured.out + captured.err
@@ -980,11 +996,11 @@ def test_fix_on_a_clean_unit_with_an_override_still_returns_1(
     it — while the verdict is still not parity.
     """
     mod = _load_checker()
-    installed = _write_unit(tmp_path, _CLEAN_UNIT)
+    installed = _write_unit(tmp_path, _render_fused_unit())
     _plant_fm_dropin(installed, "10-override.conf", _FM_DROPIN)
     before = installed.read_bytes()
 
-    rc = mod.main(["--installed", str(installed), "--fix"])
+    rc = mod.main(_render_argv(installed, "--fix"))
 
     captured = capsys.readouterr()
     out = captured.out + captured.err
@@ -1010,11 +1026,11 @@ def test_fix_never_removes_a_dropin(
     the tempting wrong way to green the two tests above.
     """
     mod = _load_checker()
-    installed = _write_unit(tmp_path, _DRIFTED_WITH_HOST_SPECIFIC)
+    installed = _write_unit(tmp_path, _drifted_rendered_unit())
     dropin = _plant_fm_dropin(installed, "10-override.conf", _FM_DROPIN)
     before = dropin.read_bytes()
 
-    rc = mod.main(["--installed", str(installed), "--fix"])
+    rc = mod.main(_render_argv(installed, "--fix"))
     capsys.readouterr()
 
     assert rc == 1
@@ -1040,7 +1056,7 @@ _HOOK_TEXT = f"[Service]\n{_HOOK_LINE}\n"
 def _classify(tmp_path: pathlib.Path, *dropins: tuple[str, str]):
     """Plant *dropins* beside a clean unit and classify what find_dropins lists."""
     mod = _load_checker()
-    installed = _write_unit(tmp_path, _CLEAN_UNIT)
+    installed = _write_unit(tmp_path, _render_fused_unit())
     for name, text in dropins:
         _plant_fm_dropin(installed, name, text)
     listed = systemd_unit_parity.find_dropins(installed.parent, installed.name)
@@ -1136,7 +1152,7 @@ def test_anything_beyond_one_matching_hook_assignment_is_unrecognised(
 
 def test_a_hook_named_dropin_that_is_not_utf8_is_unrecognised(tmp_path: pathlib.Path):
     mod = _load_checker()
-    installed = _write_unit(tmp_path, _CLEAN_UNIT)
+    installed = _write_unit(tmp_path, _render_fused_unit())
     dropin = _plant_fm_dropin(installed, _HOOK_DROPIN, "")
     dropin.write_bytes(b"[Service]\nEnvironment=FUSED_MEMORY_PREDONE_HOOK_REIFY=\xff\xfe\n")
 
@@ -1167,10 +1183,10 @@ def test_a_project_hook_dropin_alone_is_parity(
     tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
 ):
     mod = _load_checker()
-    installed = _write_unit(tmp_path, _CLEAN_UNIT)
+    installed = _write_unit(tmp_path, _render_fused_unit())
     hook = _plant_fm_dropin(installed, _HOOK_DROPIN, _HOOK_TEXT)
 
-    rc = mod.main(["--installed", str(installed)])
+    rc = mod.main(_render_argv(installed))
 
     out = _main_output(capsys)
     assert rc == 0, out
@@ -1185,10 +1201,10 @@ def test_a_hook_named_dropin_setting_more_is_an_override(
     tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
 ):
     mod = _load_checker()
-    installed = _write_unit(tmp_path, _CLEAN_UNIT)
+    installed = _write_unit(tmp_path, _render_fused_unit())
     hook = _plant_fm_dropin(installed, _HOOK_DROPIN, f"{_HOOK_TEXT}WatchdogSec=600\n")
 
-    rc = mod.main(["--installed", str(installed)])
+    rc = mod.main(_render_argv(installed))
 
     out = _main_output(capsys)
     assert rc == 1, out
@@ -1204,11 +1220,11 @@ def test_a_hook_named_override_points_at_the_hook_contract(
     tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
 ):
     mod = _load_checker()
-    installed = _write_unit(tmp_path, _CLEAN_UNIT)
+    installed = _write_unit(tmp_path, _render_fused_unit())
     override = _plant_fm_dropin(installed, "10-override.conf", _FM_DROPIN)
     hook = _plant_fm_dropin(installed, _HOOK_DROPIN, f"{_HOOK_TEXT}WatchdogSec=600\n")
 
-    rc = mod.main(["--installed", str(installed)])
+    rc = mod.main(_render_argv(installed))
 
     out = _main_output(capsys)
     assert rc == 1, out
@@ -1225,11 +1241,11 @@ def test_a_project_hook_beside_an_override_lists_only_the_override_as_a_finding(
     tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
 ):
     mod = _load_checker()
-    installed = _write_unit(tmp_path, _CLEAN_UNIT)
+    installed = _write_unit(tmp_path, _render_fused_unit())
     hook = _plant_fm_dropin(installed, _HOOK_DROPIN, _HOOK_TEXT)
     override = _plant_fm_dropin(installed, "10-override.conf", _FM_DROPIN)
 
-    rc = mod.main(["--installed", str(installed)])
+    rc = mod.main(_render_argv(installed))
 
     out = _main_output(capsys)
     assert rc == 1, out
@@ -1244,10 +1260,10 @@ def test_fix_succeeds_when_the_only_dropin_is_a_project_hook(
     tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
 ):
     mod = _load_checker()
-    installed = _write_unit(tmp_path, _DRIFTED_WITH_HOST_SPECIFIC)
+    installed = _write_unit(tmp_path, _drifted_rendered_unit())
     _plant_fm_dropin(installed, _HOOK_DROPIN, _HOOK_TEXT)
 
-    rc = mod.main(["--installed", str(installed), "--fix"])
+    rc = mod.main(_render_argv(installed, "--fix"))
 
     out = _main_output(capsys)
     assert rc == 0, out
@@ -1293,7 +1309,7 @@ def test_main_every_emitted_line_carries_the_log_tag(
     # Missing FIVE required directives — comfortably past one, so the report is
     # unambiguously multi-line and the continuation lines are exercised.
     installed = _write_unit(tmp_path, _MISSING_RESTART_DIRECTIVES_UNIT)
-    rc = mod.main(["--installed", str(installed)])
+    rc = mod.main(_render_argv(installed))
     captured = capsys.readouterr()
 
     assert rc == 1, f"{captured.out}\n{captured.err}"
@@ -1345,9 +1361,10 @@ def test_main_fix_returns_1_when_execstartpre_unsynthesizable(
     """
     mod = _load_checker()
     installed = _write_unit(tmp_path, _MISSING_MEM0_UNIT)
-    rc = mod.main(["--installed", str(installed), "--fix"])
+    rc = mod.main(_render_argv(installed, "--fix"))
     assert rc == 1
     combined = "".join(capsys.readouterr())
+    assert "--fix cannot synthesize" in combined, combined
     assert "ExecStartPre=" in combined, (
         "The residual, un-synthesizable directive must be named in the output."
     )
@@ -1369,7 +1386,7 @@ def test_main_fix_appended_count_excludes_unsynthesizable_prefix(
     exact_only = mod.find_drift(_MISSING_MEM0_UNIT, required_prefixes=())
     assert len(full_drift) == len(exact_only) + len(mod.REQUIRED_SERVICE_DIRECTIVE_PREFIXES)
     installed = _write_unit(tmp_path, _MISSING_MEM0_UNIT)
-    mod.main(["--installed", str(installed), "--fix"])
+    mod.main(_render_argv(installed, "--fix"))
     out = capsys.readouterr().out
     assert f"Appended {len(exact_only)} directive" in out
     assert f"Appended {len(full_drift)} directive" not in out
@@ -1390,9 +1407,9 @@ def test_parity_checker_callable_as_subprocess(tmp_path: pathlib.Path):
     - Clean unit  → exit 0
     - Drifted unit → exit 1 and prints the missing directive to stdout
     """
-    clean = _write_unit(tmp_path, _CLEAN_UNIT, name="clean.service")
+    clean = _write_unit(tmp_path, _render_fused_unit(), name="clean.service")
     result_clean = subprocess.run(
-        [sys.executable, str(CHECKER_PATH), "--installed", str(clean)],
+        [sys.executable, str(CHECKER_PATH), "--installed", str(clean), *_RENDER_FLAGS],
         capture_output=True,
         text=True,
     )
@@ -1403,7 +1420,7 @@ def test_parity_checker_callable_as_subprocess(tmp_path: pathlib.Path):
 
     drifted = _write_unit(tmp_path, _MISSING_MEM0_UNIT, name="drifted.service")
     result_drifted = subprocess.run(
-        [sys.executable, str(CHECKER_PATH), "--installed", str(drifted)],
+        [sys.executable, str(CHECKER_PATH), "--installed", str(drifted), *_RENDER_FLAGS],
         capture_output=True,
         text=True,
     )
@@ -1502,11 +1519,13 @@ def _gate_unit_dir(
 def _run_gate(
     tmp_path: pathlib.Path, repo: pathlib.Path, unit_dir: pathlib.Path
 ) -> subprocess.CompletedProcess:
+    """Run the section-11 gate slice. UV_PATH is assigned in section 4 of the real script."""
     return run_section(
         tmp_path,
         slice_section(_GATE_START, _GATE_END),
         repo_root=repo,
         unit_dir=unit_dir,
+        env_extra={"UV_PATH": _GATE_UV_PATH},
     )
 
 
@@ -1518,7 +1537,7 @@ def _run_gate(
 # never emits.
 _USAGE_ERROR_CHECKER = usage_error_checker(
     CHECKER_PATH.name,
-    "[-h] [--installed INSTALLED] [--template TEMPLATE] [--fix]",
+    "[-h] [--installed INSTALLED] [--template TEMPLATE] [--repo-root REPO_ROOT] [--uv-path UV_PATH] [--fix]",
     "--installed",
 )
 
@@ -1542,8 +1561,6 @@ def test_gate_tag_appears_on_every_real_exit_path_and_neither_collision(
     stdout and stderr are MERGED throughout, because the [skip] line and the
     drift trailer go to stderr — which is also why the gate captures 2>&1.
     """
-    template = TEMPLATE_PATH.read_text(encoding="utf-8")
-
     def _merged(argv: list[str]) -> tuple[int, str]:
         result = subprocess.run(
             [sys.executable, *argv],
@@ -1553,20 +1570,20 @@ def test_gate_tag_appears_on_every_real_exit_path_and_neither_collision(
         return result.returncode, result.stdout + result.stderr
 
     # exit 0 — a unit that carries every required directive.
-    parity = _write_unit(tmp_path, template, name="parity.service")
-    rc, out = _merged([str(CHECKER_PATH), "--installed", str(parity)])
+    parity = _write_unit(tmp_path, _render_fused_unit(), name="parity.service")
+    rc, out = _merged([str(CHECKER_PATH), "--installed", str(parity), *_RENDER_FLAGS])
     assert rc == 0, out
     assert _REPORT_TAG in out, f"exit 0 emitted no tagged report:\n{out}"
 
     # exit 1 — a required directive removed.
     drifted = _write_unit(tmp_path, _MISSING_MEM0_UNIT, name="drifted.service")
-    rc, out = _merged([str(CHECKER_PATH), "--installed", str(drifted)])
+    rc, out = _merged([str(CHECKER_PATH), "--installed", str(drifted), *_RENDER_FLAGS])
     assert rc == 1, out
     assert _REPORT_TAG in out, f"exit 1 emitted no tagged report:\n{out}"
 
     # exit 2 — the installed unit is absent.
     rc, out = _merged(
-        [str(CHECKER_PATH), "--installed", str(tmp_path / "nonexistent.service")]
+        [str(CHECKER_PATH), "--installed", str(tmp_path / "nonexistent.service"), *_RENDER_FLAGS]
     )
     assert rc == 2, out
     assert _REPORT_TAG in out, f"exit 2 emitted no tagged report:\n{out}"
@@ -1602,9 +1619,7 @@ def test_gate_missing_checker_does_not_read_as_not_installed(
     at all.
     """
     repo = _gate_repo(tmp_path, with_checker=False)
-    unit_dir = _gate_unit_dir(
-        tmp_path, content=TEMPLATE_PATH.read_text(encoding="utf-8")
-    )
+    unit_dir = _gate_unit_dir(tmp_path, content=_render_fused_unit(str(repo), _GATE_UV_PATH))
 
     result = _run_gate(tmp_path, repo, unit_dir)
 
@@ -1629,9 +1644,7 @@ def test_gate_usage_error_does_not_read_as_not_installed(tmp_path: pathlib.Path)
     The marker, not the exit code, is what makes a status believable.
     """
     repo = _gate_repo(tmp_path, checker_body=_USAGE_ERROR_CHECKER)
-    unit_dir = _gate_unit_dir(
-        tmp_path, content=TEMPLATE_PATH.read_text(encoding="utf-8")
-    )
+    unit_dir = _gate_unit_dir(tmp_path, content=_render_fused_unit(str(repo), _GATE_UV_PATH))
 
     result = _run_gate(tmp_path, repo, unit_dir)
 
@@ -1662,9 +1675,7 @@ def test_gate_untagged_report_is_not_believed(tmp_path: pathlib.Path):
     produced it. The old marker alternation believed exactly this stub.
     """
     repo = _gate_repo(tmp_path, checker_body=_UNTAGGED_OK_CHECKER)
-    unit_dir = _gate_unit_dir(
-        tmp_path, content=TEMPLATE_PATH.read_text(encoding="utf-8")
-    )
+    unit_dir = _gate_unit_dir(tmp_path, content=_render_fused_unit(str(repo), _GATE_UV_PATH))
 
     result = _run_gate(tmp_path, repo, unit_dir)
 
@@ -1683,9 +1694,7 @@ def test_gate_reports_parity_when_the_installed_unit_matches(
 ):
     """Happy path — the fix must not degenerate into 'always report failure'."""
     repo = _gate_repo(tmp_path)
-    unit_dir = _gate_unit_dir(
-        tmp_path, content=TEMPLATE_PATH.read_text(encoding="utf-8")
-    )
+    unit_dir = _gate_unit_dir(tmp_path, content=_render_fused_unit(str(repo), _GATE_UV_PATH))
 
     result = _run_gate(tmp_path, repo, unit_dir)
 
@@ -1746,9 +1755,7 @@ def test_gate_reports_an_override_as_needing_manual_removal(
     `OK ... parity with template`.
     """
     repo = _gate_repo(tmp_path)
-    unit_dir = _gate_unit_dir(
-        tmp_path, content=TEMPLATE_PATH.read_text(encoding="utf-8")
-    )
+    unit_dir = _gate_unit_dir(tmp_path, content=_render_fused_unit(str(repo), _GATE_UV_PATH))
     dropin_dir = unit_dir / "fused-memory.service.d"
     dropin_dir.mkdir(parents=True, exist_ok=True)
     (dropin_dir / "10-override.conf").write_text(_FM_DROPIN, encoding="utf-8")
@@ -1918,8 +1925,6 @@ _MULTI_ROOTS = ",".join(
     )
 )
 
-_FM_REPO_ROOT = "/home/leo/src/dark-factory"
-_FM_UV_PATH = "/home/leo/.local/bin/uv"
 
 
 def _render_fused_unit(repo_root: str = _FM_REPO_ROOT, uv_path: str = _FM_UV_PATH) -> str:
@@ -1931,6 +1936,14 @@ def _render_fused_unit(repo_root: str = _FM_REPO_ROOT, uv_path: str = _FM_UV_PAT
         repo_root=repo_root,
         uv_path=uv_path,
     )
+
+
+def _drifted_rendered_unit() -> str:
+    """A correctly-configured host's unit missing required directives --fix can append."""
+    text = _multi_root_unit()
+    for line in ("Environment=MEM0_TELEMETRY=false", "KillMode=mixed", "TimeoutStopSec=90"):
+        text = _without_line(text, line)
+    return text
 
 
 def _multi_root_unit(repo_root: str = _FM_REPO_ROOT) -> str:
@@ -1965,14 +1978,12 @@ def test_checker_and_fix_leave_a_multi_root_unit_untouched(
     installed = _write_unit(tmp_path, _multi_root_unit())
     before = installed.read_bytes()
 
-    assert mod.main(["--installed", str(installed), "--template", str(TEMPLATE_PATH)]) == 0
+    assert mod.main(_render_argv(installed)) == 0
     out = capsys.readouterr().out
     assert "[ok]" in out and "parity" in out, out
 
     assert (
-        mod.main(
-            ["--installed", str(installed), "--template", str(TEMPLATE_PATH), "--fix"]
-        )
+        mod.main(_render_argv(installed, "--fix"))
         == 0
     )
     capsys.readouterr()
@@ -2081,16 +2092,6 @@ def test_a_render_the_renderer_refuses_raises_naming_the_preserved_variable():
 # ---------------------------------------------------------------------------
 
 _RENDER_BLOCKS = ("[render-missing]", "[render-extra]", "[render-unverified]")
-
-
-def _render_argv(installed: pathlib.Path, *extra: str, template: pathlib.Path = TEMPLATE_PATH) -> list[str]:
-    return [
-        "--installed", str(installed),
-        "--template", str(template),
-        "--repo-root", _FM_REPO_ROOT,
-        "--uv-path", _FM_UV_PATH,
-        *extra,
-    ]
 
 
 def _block_entries(out: str, tag: str) -> list[str]:

@@ -2,13 +2,16 @@
 
 Verifies that the installed user unit (~/.config/systemd/user/fused-memory.service)
 carries all host-invariant safety directives committed in the template
-(scripts/fused-memory.service.template). Alarms on drift; optionally fixes it.
+(scripts/fused-memory.service.template), and that it matches a fresh preserving
+render of that template directive for directive. Alarms on drift; optionally
+appends the missing required directives.
 
 Exit codes
 ----------
 The family's codes are defined once, in
-``systemd_unit_parity.py::ParityExit``. Here, drift means a required directive
-is missing from the installed unit.
+``systemd_unit_parity.py::ParityExit``. Here, a finding is a missing required
+directive, a render difference, a render that could not be made, or an
+unrecognised drop-in.
 
 An exit status alone is not enough to read this script's verdict: 2 is also
 what `python3` returns for a script it cannot open and what argparse returns
@@ -23,24 +26,38 @@ Usage
   # verify only
   python3 scripts/check_fused_memory_unit_parity.py
 
-  # verify with explicit paths
+  # verify with explicit paths; --repo-root is the checkout the installed unit
+  # was rendered from (pass it when running from a task worktree), --uv-path
+  # the uv it was rendered with (default: `uv` on PATH)
   python3 scripts/check_fused_memory_unit_parity.py \\
       --installed ~/.config/systemd/user/fused-memory.service \\
-      --template  scripts/fused-memory.service.template
+      --template  scripts/fused-memory.service.template \\
+      --repo-root ~/src/dark-factory \\
+      --uv-path   ~/.local/bin/uv
 
   # verify and fix in place (appends missing directives, reloads systemd)
   python3 scripts/check_fused_memory_unit_parity.py --fix
 
 Design notes
 ------------
-- Stdlib-only (pathlib, argparse, subprocess, sys) plus the sibling
-  scripts/systemd_unit_parity.py, which is itself stdlib-only — so this still
-  runs under a plain python3 with no environment set up.
+- Stdlib-only plus the siblings scripts/systemd_unit_parity.py and
+  scripts/render_systemd_unit.py, both stdlib-only — so this still runs under a
+  plain python3 with no environment set up.
 - Required directives are an explicit curated allow-list of host-INVARIANT safety
-  switches. They are NOT auto-derived from the template, because some template lines
-  are host-specific (e.g. ExecStartPre= lines carrying host paths) and would produce
-  false drift alarms on other machines. Their Environment= part is
-  ``systemd_unit_parity.py::ENV_POLICY``'s required projection.
+  switches: the set --fix can synthesize, because each is one exact line. Their
+  Environment= part is ``systemd_unit_parity.py::ENV_POLICY``'s required
+  projection.
+- The whole unit file is ALSO compared with a fresh render of the template
+  (``find_render_drift``). The render is a PRESERVING one, through
+  render_systemd_unit.py::render_unit: __REPO_ROOT__/__UV_PATH__ are
+  substituted with --repo-root/--uv-path, and this host's ENV_POLICY host-local
+  values are kept from the installed unit, so host paths and extra project roots
+  raise no false alarm. Each directive the render declares and the unit file
+  lacks is a ``[render-missing]`` entry, each one the other way a
+  ``[render-extra]`` entry; a comparison that could not be made (no readable
+  template, no uv, a renderer refusal) is ``[render-unverified]``. All three are
+  findings. The comparison reads the text the run ends with, so after --fix it
+  reads what --fix wrote. --fix never applies a render difference.
 - --fix only APPENDS missing directives; it never removes or reorders existing lines.
   This preserves intentionally host-specific lines (e.g. extra
   DASHBOARD_KNOWN_PROJECT_ROOTS entries) that live only in the installed unit.
@@ -70,6 +87,7 @@ import argparse
 import dataclasses
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
@@ -361,6 +379,98 @@ def find_render_drift(
 
 
 # ---------------------------------------------------------------------------
+# Render comparison
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class RenderUnverified:
+    """Why the installed unit could not be compared with a fresh render of its template."""
+
+    reason: str
+
+
+RenderOutcome = DirectiveDifference | RenderUnverified
+
+
+def _read_template(template_path: pathlib.Path) -> str | None:
+    try:
+        return template_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def compare_with_render(
+    installed_text: str,
+    template_text: str | None,
+    *,
+    template_path: pathlib.Path,
+    repo_root: str,
+    uv_path: str | None,
+) -> RenderOutcome:
+    """find_render_drift, or why it could not run: no template text, no uv, or a renderer refusal."""
+    if template_text is None:
+        return RenderUnverified(f"the template {template_path} is absent or unreadable")
+    if uv_path is None:
+        return RenderUnverified("no `uv` on PATH to substitute for __UV_PATH__; pass --uv-path")
+    try:
+        return find_render_drift(installed_text, template_text, repo_root=repo_root, uv_path=uv_path)
+    except ValueError as exc:
+        return RenderUnverified(f"the renderer refused: {exc}")
+
+
+def render_is_finding(outcome: RenderOutcome) -> bool:
+    if isinstance(outcome, RenderUnverified):
+        return True
+    return bool(outcome.missing or outcome.extra)
+
+
+def _render_tail(repo_root: str, uv_path: str) -> tuple[str, ...]:
+    return (
+        "The render is what scripts/setup-host.sh section 4 installs: the template "
+        f"with --repo-root {repo_root} and --uv-path {uv_path} substituted, plus this "
+        "host's ENV_POLICY host-local values kept from the installed unit.",
+        "--fix never applies a render difference. Re-render with "
+        "scripts/setup-host.sh, or move a host-only setting into a drop-in.",
+    )
+
+
+def _report_render(
+    outcome: RenderOutcome,
+    *,
+    installed_path: pathlib.Path,
+    template_path: pathlib.Path,
+    repo_root: str,
+    uv_path: str | None,
+) -> None:
+    """Emit [render-unverified], or a [render-missing] and a [render-extra] block for what differs."""
+    if isinstance(outcome, RenderUnverified):
+        _log(
+            f"[render-unverified] {installed_path} was not compared with a fresh "
+            f"render of its template: {outcome.reason}"
+        )
+        return
+    blocks = (
+        ("render-missing", outcome.missing, "declares that the unit file does not"),
+        ("render-extra", outcome.extra, "does not declare, but the unit file does"),
+    )
+    for tag, directives, relation in blocks:
+        if not directives:
+            continue
+        emit_block(
+            LOG_TAG,
+            tag,
+            header=(
+                f"{installed_path}: {len(directives)} directive(s) a fresh render "
+                f"of {template_path} {relation}:"
+            ),
+            entries=[f"  [{d.section}] {d.key}={d.value}" for d in directives],
+            tail=_render_tail(repo_root, str(uv_path)),
+            out=sys.stdout,
+        )
+
+
+# ---------------------------------------------------------------------------
 # Fix
 # ---------------------------------------------------------------------------
 
@@ -611,12 +721,7 @@ def daemon_reload() -> None:
 # ---------------------------------------------------------------------------
 
 
-def main(argv: Sequence[str]) -> int:
-    """Parse args and run parity check (and optional fix); return a ParityExit.
-
-    systemd_unit_parity.py::ParityExit is the one statement of what each code
-    means — an unrecognised drop-in alone is FINDING, never PARITY.
-    """
+def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Verify/fix parity of installed fused-memory systemd unit."
     )
@@ -633,16 +738,74 @@ def main(argv: Sequence[str]) -> int:
         help="Path to the source-of-truth template (default: %(default)s)",
     )
     parser.add_argument(
+        "--repo-root",
+        default=str(_SCRIPT_DIR.parent),
+        help=(
+            "Checkout substituted for __REPO_ROOT__ in the render the unit is "
+            "compared with: the one the installed unit was rendered from "
+            "(default: %(default)s)"
+        ),
+    )
+    parser.add_argument(
+        "--uv-path",
+        default=None,
+        help="uv substituted for __UV_PATH__ in that render (default: `uv` on PATH)",
+    )
+    parser.add_argument(
         "--fix",
         action="store_true",
         help="Append missing required directives to the installed unit and daemon-reload.",
     )
-    args = parser.parse_args(argv)
+    return parser.parse_args(argv)
 
+
+def _self_check_template(template_path: pathlib.Path, template_text: str) -> None:
+    template_drift = find_drift(template_text)
+    if template_drift:
+        _log(
+            f"[warn] Template {template_path} is itself missing: {template_drift}",
+            stream=sys.stderr,
+        )
+
+
+def _fix_in_place(installed_path: pathlib.Path, unit_text: str) -> str:
+    """Append the missing required directives, reload, report what --fix could not; return the text written."""
+    # fix_unit_text only ever synthesizes EXACT directives — a host-specific
+    # prefix directive (e.g. ExecStartPre=, whose value carries __REPO_ROOT__
+    # / host paths) cannot be guessed. So the count of lines actually
+    # appended is the number of missing EXACT directives, NOT len(drift)
+    # (which also counts un-synthesizable prefix misses).
+    appended = find_drift(unit_text, required_prefixes=(), check_aof_gate=False)
+    fixed_text = fix_unit_text(unit_text)
+    installed_path.write_text(fixed_text, encoding="utf-8")
+    _log(f"[fixed] Appended {len(appended)} directive(s) to {installed_path}")
+    daemon_reload()
+
+    residual = find_drift(fixed_text)
+    if residual:
+        _log(
+            f"[drift] {installed_path}: --fix cannot synthesize host-specific "
+            f"directive(s) (value carries host paths — add them by hand):\n"
+            + _drift_entries(residual, fixed_text),
+            stream=sys.stderr,
+        )
+    return fixed_text
+
+
+def main(argv: Sequence[str]) -> int:
+    """Parse args and run parity check (and optional fix); return a ParityExit.
+
+    systemd_unit_parity.py::ParityExit is the one statement of what each code
+    means. Each of these alone is FINDING, never PARITY: required drift left
+    after the run, a render difference, a render that could not be made, and
+    an unrecognised drop-in (a drop-in is layered OVER a matching unit file, so
+    an `[ok]` beside one would be a green claim covering exactly the
+    configuration that is not running).
+    """
+    args = _parse_args(argv)
     installed_path: pathlib.Path = args.installed
     template_path: pathlib.Path = args.template
 
-    # Exit code 2: installed unit absent
     if not installed_path.exists():
         _log(
             f"[skip] Installed unit not found at {installed_path} "
@@ -654,94 +817,48 @@ def main(argv: Sequence[str]) -> int:
     unit_text = installed_path.read_text(encoding="utf-8")
     drift = find_drift(unit_text)
 
-    # Consulted EVEN WHEN the unit file itself is at parity: a drop-in is
-    # layered OVER a matching unit file, so it is invisible to the whole-line
-    # membership comparison above. `--installed` names a FILE here (the three
-    # sibling checkers take an installed-DIR), so the drop-in directory is
-    # derived from it rather than passed in.
+    # `--installed` names a FILE here (the three sibling checkers take an
+    # installed-DIR), so the drop-in directory is derived from it.
     classification = classify_dropins(find_dropins(installed_path.parent, installed_path.name))
     for known in classification.known:
         _log(f"[known-dropin] {known.path}: {known.description}")
     if classification.unrecognised:
         _report_override(installed_path, list(classification.unrecognised))
 
-    # Also verify that the template itself is not drifted (self-sanity check).
-    if template_path.exists():
-        template_drift = find_drift(template_path.read_text(encoding="utf-8"))
-        if template_drift:
-            _log(
-                f"[warn] Template {template_path} is itself missing: {template_drift}",
-                stream=sys.stderr,
-            )
+    template_text = _read_template(template_path)
+    if template_text is not None:
+        _self_check_template(template_path, template_text)
 
-    if not drift:
-        if classification.unrecognised:
-            # NOT parity, and deliberately not exit 0: the required directives
-            # all matched, but what this run could not establish is that the
-            # EFFECTIVE configuration matches. Reporting `[ok] ... parity` here
-            # would be a green claim covering exactly the configuration that is
-            # not running.
-            return ParityExit.FINDING
-        _log(f"[ok] {installed_path}: parity — all required directives present.")
-        return ParityExit.PARITY
+    final_text = unit_text
+    if drift:
+        _log(
+            f"[drift] {installed_path}: missing required directives:\n"
+            + _drift_entries(drift, unit_text)
+        )
+        if args.fix:
+            final_text = _fix_in_place(installed_path, unit_text)
+    drift_remains = bool(find_drift(final_text))
 
-    _log(
-        f"[drift] {installed_path}: missing required directives:\n"
-        + _drift_entries(drift, unit_text)
+    uv_path = args.uv_path or shutil.which("uv")
+    render = compare_with_render(
+        final_text, template_text, template_path=template_path, repo_root=args.repo_root, uv_path=uv_path
     )
+    _report_render(render, installed_path=installed_path, template_path=template_path,
+                   repo_root=args.repo_root, uv_path=uv_path)
 
-    if args.fix:
-        # fix_unit_text only ever synthesizes EXACT directives — a host-specific
-        # prefix directive (e.g. ExecStartPre=, whose value carries __REPO_ROOT__
-        # / host paths) cannot be guessed. So the count of lines actually
-        # appended is the number of missing EXACT directives, NOT len(drift)
-        # (which also counts un-synthesizable prefix misses).
-        appended = find_drift(unit_text, required_prefixes=(), check_aof_gate=False)
-        fixed_text = fix_unit_text(unit_text)
-        installed_path.write_text(fixed_text, encoding="utf-8")
-        _log(f"[fixed] Appended {len(appended)} directive(s) to {installed_path}")
-        daemon_reload()
-
-        # Re-check the written text with the default (prefix-aware) config. Any
-        # residual drift is an un-synthesizable prefix directive that --fix
-        # could not resolve; report it and exit 1 (drift) rather than falsely
-        # signalling parity with exit 0 — a follow-up plain verify would exit 1.
-        residual = find_drift(fixed_text)
-        if residual:
-            _log(
-                f"[drift] {installed_path}: --fix cannot synthesize host-specific "
-                f"directive(s) (value carries host paths — add them by hand):\n"
-                + _drift_entries(residual, fixed_text),
-                stream=sys.stderr,
-            )
-            return ParityExit.FINDING
-
-        # An unrecognised drop-in is neither synthesizable nor removable HERE,
-        # so a --fix run that repaired everything it could must still decline
-        # to report success. The repair was real and is kept; what it cannot establish is
-        # that the values it just wrote are the ones that would take effect,
-        # because the drop-in lives in a DIFFERENT FILE and systemd merges it
-        # over them at load time. Reporting 0 would be the checker
-        # manufacturing the reassurance.
-        #
-        # Reported and NOT removed, following the lms precedent: a drop-in can
-        # be load-bearing (task 3750), so removal has a correct owner with
-        # preconditions — scripts/remove-lms-arm-worktree-dropin.sh — that a
-        # general-purpose parity checker has no business re-implementing.
-        # The [override] block was already emitted above and is worded APART
-        # from the residual-drift report just above: they share exit 1 but send
-        # the operator to different places (hand-add a host-specific directive
-        # vs. inspect and remove a drop-in).
-        if classification.unrecognised:
-            return ParityExit.FINDING
-        return ParityExit.PARITY
-
+    if drift_remains and not args.fix:
+        _log(
+            "Run with --fix to append missing directives without clobbering "
+            "host-specific lines.",
+            stream=sys.stderr,
+        )
+    if drift_remains or render_is_finding(render) or classification.unrecognised:
+        return ParityExit.FINDING
     _log(
-        "Run with --fix to append missing directives without clobbering "
-        "host-specific lines.",
-        stream=sys.stderr,
+        f"[ok] {installed_path}: parity — all required directives present, and the "
+        "unit file matches a fresh render of its template."
     )
-    return ParityExit.FINDING
+    return ParityExit.PARITY
 
 
 if __name__ == "__main__":

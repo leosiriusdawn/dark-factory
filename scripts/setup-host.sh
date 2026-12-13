@@ -1255,7 +1255,9 @@ else
   # The `&& x=0 || x=$?` idiom is what keeps `set -e` from aborting here.
   _fm_parity_out="$(python3 "$_fm_parity_script" \
        --installed "$UNIT_DIR/fused-memory.service" \
-       --template  "$REPO_ROOT/scripts/fused-memory.service.template" 2>&1)" \
+       --template  "$REPO_ROOT/scripts/fused-memory.service.template" \
+       --repo-root "$REPO_ROOT" \
+       --uv-path   "$UV_PATH" 2>&1)" \
        && _fm_parity_exit=0 || _fm_parity_exit=$?
   printf '%s\n' "$_fm_parity_out"
 
@@ -1303,6 +1305,9 @@ else
     warn "Fused-memory unit: DRIFT detected or unverifiable state — see the"
     warn "  [fused_memory_unit_parity] report above for which it was."
     warn "  Missing directives: run python3 $_fm_parity_script --fix."
+    warn "  A render difference ([render-missing]/[render-extra]): --fix CANNOT"
+    warn "  resolve it — re-run this script to re-render the unit, or move a"
+    warn "  host-only setting into a drop-in."
     warn "  A drop-in override: --fix CANNOT resolve it — it appends to the"
     warn "  unit FILE and the override lives in a different one, so it needs"
     warn "  manual removal (or move the setting into the committed template)."
