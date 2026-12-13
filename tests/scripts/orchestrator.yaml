@@ -126,8 +126,9 @@ test_command: "uv run --project shared pytest tests/scripts/ --tb=short -q --tim
 # what a command collects. A command-string dedupe could not catch it, since
 # the two commands differ. A full-breadth pass (verify.run_full_verification,
 # and the merge gate at merge_verify_breadth "full") now drops a pytest target
-# another listed module owns from the leg that reaches into it, so tests/scripts/
-# runs once there, under this leg with this leg's flags
+# another listed module owns, and that module's own leg collects, from the leg
+# that reaches into it, so tests/scripts/ runs once there, under this leg with
+# this leg's flags
 # (orchestrator/src/orchestrator/full_breadth_targets.py::drop_foreign_test_targets;
 # gated by tests/scripts/test_full_breadth_tree_ownership.py). Still not
 # deduped: a task-role verify whose diff touches both scripts/ production code

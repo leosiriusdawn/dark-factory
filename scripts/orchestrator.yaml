@@ -206,8 +206,8 @@ test_command: "uv run --project shared pytest tests/scripts/ scripts/tests/ --tb
 # above). A command-string dedupe could not catch it: the two commands differ.
 # A full-breadth pass (verify.run_full_verification, and the merge gate at
 # merge_verify_breadth "full") now drops a pytest target another listed module
-# owns from the leg that reaches into it, so tests/scripts/ runs only under
-# its own leg there
+# owns, and that module's own leg collects, from the leg that reaches into it,
+# so tests/scripts/ runs only under its own leg there
 # (orchestrator/src/orchestrator/full_breadth_targets.py::drop_foreign_test_targets;
 # gated by tests/scripts/test_full_breadth_tree_ownership.py). The task-role
 # arm-3 floor still runs the declared union, which is what WHY A UNION AND NOT A

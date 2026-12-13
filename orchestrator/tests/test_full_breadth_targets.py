@@ -1,14 +1,19 @@
 """Contract of orchestrator.full_breadth_targets.drop_foreign_test_targets.
 
-Under a full-breadth pass every listed module runs its whole tree, so a pytest
-target lying in ANOTHER listed module's tree is dropped from the leg that
-reaches into it, and that tree runs once, under its owner's leg.
+Under a full-breadth pass every listed module runs its own leg, so a pytest
+target lying in ANOTHER listed module's tree, which that module's leg also
+collects, is dropped from the leg that reaches into it, and runs once, under
+its owner's leg. When the owner's leg does not collect it, it is kept.
 """
 
 from __future__ import annotations
 
 from orchestrator.config import ModuleConfig
-from orchestrator.full_breadth_targets import drop_foreign_test_targets
+from orchestrator.full_breadth_targets import (
+    collected_test_targets,
+    drop_foreign_test_targets,
+    target_covers,
+)
 from orchestrator.verify_cmd import parse_config_command
 
 SCRIPTS_UNION = (
@@ -103,6 +108,57 @@ def test_a_node_id_target_is_owned_by_its_file() -> None:
     pruned = drop_foreign_test_targets([leg, _tests_scripts()])[0]
 
     assert _targets(pruned) == ('scripts/tests/',)
+
+
+class TestATargetIsDroppedOnlyWhenItsOwnersLegRunsIt:
+    def test_an_owner_with_no_test_command(self) -> None:
+        scripts = _scripts()
+
+        assert drop_foreign_test_targets([scripts, _leg('tests/scripts', None)])[0] is scripts
+
+    def test_an_owner_whose_targets_are_narrower_than_its_prefix(self) -> None:
+        scripts = _scripts()
+        owner = _leg('tests/scripts', 'uv run --project shared pytest tests/scripts/test_a.py -q')
+
+        assert drop_foreign_test_targets([scripts, owner])[0] is scripts
+
+    def test_an_owner_whose_command_cannot_be_read(self) -> None:
+        scripts = _scripts()
+        owner = _leg('tests/scripts', f'{TESTS_SCRIPTS} && echo done')
+
+        assert drop_foreign_test_targets([scripts, owner])[0] is scripts
+
+    def test_an_owner_running_one_node_of_a_file_does_not_cover_the_file(self) -> None:
+        leg = _leg('scripts', 'uv run --project shared pytest scripts/tests/ tests/scripts/test_a.py -q')
+        owner = _leg('tests/scripts', 'uv run --project shared pytest tests/scripts/test_a.py::test_x -q')
+
+        assert drop_foreign_test_targets([leg, owner])[0] is leg
+
+    def test_an_owner_running_the_file_covers_its_nodes(self) -> None:
+        leg = _leg('scripts', 'uv run --project shared pytest scripts/tests/ tests/scripts/test_a.py::test_x -q')
+        owner = _leg('tests/scripts', 'uv run --project shared pytest tests/scripts/test_a.py -q')
+
+        assert _targets(drop_foreign_test_targets([leg, owner])[0]) == ('scripts/tests/',)
+
+    def test_a_target_stays_run_when_its_owners_covering_target_is_dropped_too(self) -> None:
+        leg = _leg('scripts', 'uv run --project shared pytest scripts/tests/ tests/scripts/test_a.py -q')
+        owner = _leg('tests/scripts', 'uv run --project shared pytest tests/scripts/test_b.py tests/ -q')
+        legs = [leg, owner, _leg('tests', 'uv run --project shared pytest tests/ -q')]
+
+        pruned = drop_foreign_test_targets(legs)
+
+        assert [_targets(mc) for mc in pruned] == [('scripts/tests/',), ('tests/scripts/test_b.py',), ('tests/',)]
+        assert _uncovered(legs, pruned) == []
+
+
+def _uncovered(before: list[ModuleConfig], after: list[ModuleConfig]) -> list[str]:
+    run_after = [target for mc in after for target in collected_test_targets(mc) or ()]
+    return [
+        target
+        for mc in before
+        for target in collected_test_targets(mc) or ()
+        if not any(target_covers(outer, target) for outer in run_after)
+    ]
 
 
 def test_a_leg_whose_every_target_is_foreign_keeps_its_command() -> None:

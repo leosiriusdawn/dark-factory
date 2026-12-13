@@ -1590,7 +1590,7 @@ def test_scripts_full_suite_pytest_covers_scripts_tests(
     )
 
     # The command that FULL_SUITE slot runs is mc.test_command less any target
-    # another listed module owns (verify.py prunes a full-breadth pass through
+    # another listed module owns and runs (verify.py prunes a full-breadth pass through
     # orchestrator/src/orchestrator/full_breadth_targets.py::
     # drop_foreign_test_targets, task 5280). OWN_TESTS_DIR is this module's own
     # tree and is never pruned, and (2) and (3) render the declared value, so
