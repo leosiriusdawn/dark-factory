@@ -47,8 +47,6 @@ from orchestrator.verify_cache.stage1.passes import (
     ReadFailure,
     ReadPasses,
     read_store,
-    seconds_by_test,
-    works,
 )
 
 HELPER = FunctionId('alpha/src/alpha/helper.py', 'read_it', 3)
@@ -154,11 +152,28 @@ class TestTablesPass:
         read = _read(store)
         assert read.tables_pass is None
         assert read.modules == ()
+        assert read.tables_seconds == {}
         assert any('did not complete' in reason for reason in read.newest_unusable)
 
     def test_a_usable_newest_pass_names_no_unusable_reasons(self, store: ObservationStore) -> None:
         observed_pass(store, _one_test_pass())
         assert _read(store).newest_unusable == ()
+
+    def test_the_tables_seconds_hold_each_test_s_seconds_in_every_module_of_the_tables_pass(
+        self, store: ObservationStore,
+    ) -> None:
+        observations = {
+            'alpha': (observed_test('tests/test_a.py::test_one', seconds=2.5),),
+            'beta': (observed_test('tests/test_b.py::test_b', seconds=4.0),),
+        }
+        observed_pass(store, _one_test_pass(observations=observations))
+        newer = {'alpha': (observed_test('tests/test_a.py::test_one', seconds=7.0),), 'beta': ()}
+        observed_pass(store, _one_test_pass(
+            started_at=STARTED + timedelta(days=1), observations=newer, incomplete=frozenset({'alpha'}),
+        ))
+        assert _read(store).tables_seconds == {
+            TestRef('alpha', 'tests/test_a.py::test_one'): 2.5, TestRef('beta', 'tests/test_b.py::test_b'): 4.0,
+        }
 
     def test_only_modules_that_left_observations_are_read(self, store: ObservationStore) -> None:
         spec = _one_test_pass(
@@ -202,13 +217,13 @@ class TestCharging:
         work = FixtureWork('tests', 'db', 'session', Phase.SETUP)
         fixture = {work: _fixture_reading('/home/u/fixture')}
         record = observed_test('tests/test_a.py::test_one', accesses=(HOME_READ,), fixtures=fixture)
-        charged = _charged(works(_module(store, (record,))))
+        charged = _charged(_module(store, (record,)).works)
         one = frozenset({TestRef('alpha', 'tests/test_a.py::test_one')})
         assert charged == {'/home/u/.config/x': one, '/home/u/fixture': one}
 
     def test_a_load_triggered_in_a_test_is_charged_to_that_test(self, store: ObservationStore) -> None:
         load = observed_load(ModuleOwner('alpha/src/alpha/lazy.py', None), 'tests/test_a.py::test_one', accesses=(HOME_READ,))
-        charged = works(_module(store, (observed_test('tests/test_a.py::test_one'), load)))
+        charged = _module(store, (observed_test('tests/test_a.py::test_one'), load)).works
         [loaded] = [item for item in charged if item.owner is not None]
         assert loaded.tests == frozenset({TestRef('alpha', 'tests/test_a.py::test_one')})
 
@@ -225,7 +240,7 @@ class TestCharging:
             ),
             observed_load(owner, accesses=(HOME_READ,)),
         )
-        charged = works(_module(store, records))
+        charged = _module(store, records).works
         [loaded] = [item for item in charged if item.owner == owner]
         assert loaded.tests == frozenset({
             TestRef('alpha', 'tests/test_a.py::test_one'), TestRef('alpha', 'tests/test_b.py::test_two'),
@@ -234,12 +249,12 @@ class TestCharging:
     def test_a_package_load_at_collection_is_charged_to_no_test(self, store: ObservationStore) -> None:
         owner = PackageOwner('yaml')
         records = (observed_test('tests/test_a.py::test_one', functions=(TEST_A,)), observed_load(owner))
-        [loaded] = [item for item in works(_module(store, records)) if item.owner == owner]
+        [loaded] = [item for item in _module(store, records).works if item.owner == owner]
         assert loaded.tests == frozenset()
 
     def test_a_test_s_seconds_are_its_observation_s_seconds(self, store: ObservationStore) -> None:
         records = (observed_test('tests/test_a.py::test_one', seconds=2.5), observed_test('tests/test_a.py::test_two'))
-        assert seconds_by_test(_module(store, records)) == {
+        assert _module(store, records).seconds == {
             TestRef('alpha', 'tests/test_a.py::test_one'): 2.5, TestRef('alpha', 'tests/test_a.py::test_two'): 1.0,
         }
 
@@ -253,7 +268,7 @@ class TestCharging:
             worker_header=header('gw1'),
         )
         [module] = _read(store).modules
-        [loaded] = [item for item in works(module) if item.owner == owner]
+        [loaded] = [item for item in module.works if item.owner == owner]
         assert loaded.tests == frozenset({TestRef('alpha', 'tests/test_a.py::test_one')})
 
 
