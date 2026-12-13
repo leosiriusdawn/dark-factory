@@ -259,6 +259,7 @@ from orchestrator.merge_lane.types import (
     DeepPlacement,
     EscalationRecord,
     GroupMergeRequest,
+    HeldWorktree,
     InflightEntry,
     InflightEntrySlot,
     InFlightMergeRegistry,
@@ -15359,8 +15360,7 @@ class SpeculativeMergeWorker:
             # is the better evidence and this verdict is declined outright
             # — no `MergeOutcome('blocked')` is resolved for it and the prefix
             # behind it is not stranded.  Falls through to the PASS arm, which
-            # keeps reading `vr` for `merge_wt` / `spec_warm` / `warm_results`
-            # because the verify really did run and really does own them.
+            # lands it from :meth:`_landing_worktree`.
             #
             # DEFENSE IN DEPTH (review fix #4): the decline is additionally
             # gated on the outcome NOT having been delivered yet.
@@ -15368,9 +15368,8 @@ class SpeculativeMergeWorker:
             # anything but a landing, but this entry's own verify can still
             # deliver between the adopter's claim and the cancel its teardown
             # sends.  Declining a delivered verdict does not un-deliver it: it merely
-            # sends the entry to the PASS arm, which advances main from an
-            # already-disposed worktree and then has its `'done'` silently
-            # dropped onto the resolved future.
+            # sends the entry to the PASS arm, which advances main and then has
+            # its `'done'` silently dropped onto the resolved future.
             _delivered = req.result.done()
             if (
                 vr is not None and vr.outcome is not None
@@ -15445,20 +15444,8 @@ class SpeculativeMergeWorker:
                 return False
 
             # ── PASS: CAS advance_main ───────────────────────────────────────
-            # Reached when verify passed (vr.outcome is None) or verify_task=None.
-            # tasks 3186, 10995: with no `vr` this reads the POST-verify path
-            # `_claim_for_vouch` published onto the entry, not the
-            # dead pre-verify ephemeral it was constructed with (review fix #3).
-            merge_wt = entry.merge_wt if vr is None else vr.merge_wt
-            if merge_wt is None and entry.lands_on_vouch:
-                # task 3186 (PRD δ) only: a DECLINED fail verdict (above) is
-                # the one way this arm can be reached with `vr.merge_wt` unset
-                # — the fail path is allowed to hand back None, the pass path
-                # never is.  Scoped to the adopted case so an ordinary PASS
-                # with a missing worktree still trips the assert below rather
-                # than silently landing from the entry's stale handle.
-                merge_wt = entry.merge_wt
-            assert merge_wt is not None
+            # Reached when verify passed (vr.outcome is None), verify_task=None,
+            # or a fail verdict was declined above for a vouch.
             # Reached only by falling through the PASSTHROUGH/pre-dispatch returns
             # above, both of which return unconditionally for a DecidedItem-backed
             # entry — item is always a RealMergeItem here (task ο).
@@ -15473,39 +15460,28 @@ class SpeculativeMergeWorker:
             # warm run, so default to {} — matching pre-refactor behaviour.
             _warm_results: dict[str, str] = vr.warm_results if vr is not None else {}
 
-            # Precompute spec_warm for cleanup routing — True when the verify ran
-            # in a warm _spec- lane (not an ephemeral throwaway worktree).
-            #
-            # task 3186 (PRD δ), review fix #3: an ADOPTED head has no `vr`, so
-            # the warmth comes from what adoption published alongside the
-            # worktree.  It must travel WITH the path: routing a pooled lane
-            # through the cold arm would `git worktree remove` a pool member —
-            # a permanently lost slot, the hazard `_release_or_cleanup`'s "WHICH
-            # ONE DO I CALL?" rule exists to prevent.  `entry.spec_warm`
-            # defaults False, so every non-adopted `vr is None` entry (the
-            # passthrough / pre-established-PASS compat shim) is unchanged.
-            _vr_spec_warm = vr.spec_warm if vr is not None else entry.spec_warm
-
             # Short-circuit: if abandonment landed while verify completed,
             # skip the expensive CAS loop (mirrors _verify_and_advance :6934).
             # Retired as a gate cancelled mid-re-verify is, now that a full
             # gate re-verify is this verify (task 8525).
             if self._request_abandoned(req):
-                await self._release_or_cleanup(merge_wt, spec_warm=_vr_spec_warm)
+                handed_wt, handed_warm = self._handed_back_worktree(entry, vr)
+                await self._release_or_cleanup(handed_wt, spec_warm=handed_warm)
                 self._record_abandoned_item(item)
                 self._retire_item(req.request_id)
                 return False
 
-            self._note_rebased_head_cleared(item)
-            # ── Step 5: CAS advance_main ──────────────────────────────────
-            advanced = await self._advance_candidate(entry, LandingCandidate(
-                item=item, sha=merge_commit, merge_wt=merge_wt,
-                spec_warm=_vr_spec_warm, warm_results=_warm_results,
-                verified_commit=merge_commit,
-                own_verify_passed=own_verify_passed(vr, lands_on_vouch=entry.lands_on_vouch),
-                chain_vouch=chain_links_vouch(vr, entry.vouch),
-                typecheck_coverage=landing_typecheck_coverage(vr, entry.vouch),
-            ))
+            async with self._landing_worktree(entry, vr, merge_commit) as landing:
+                self._note_rebased_head_cleared(item)
+                # ── Step 5: CAS advance_main ──────────────────────────────
+                advanced = await self._advance_candidate(entry, LandingCandidate(
+                    item=item, sha=merge_commit, merge_wt=landing.merge_wt,
+                    spec_warm=landing.spec_warm, warm_results=_warm_results,
+                    verified_commit=merge_commit,
+                    own_verify_passed=own_verify_passed(vr, lands_on_vouch=entry.lands_on_vouch),
+                    chain_vouch=chain_links_vouch(vr, entry.vouch),
+                    typecheck_coverage=landing_typecheck_coverage(vr, entry.vouch),
+                ))
             return advanced
 
         finally:
@@ -16052,6 +16028,41 @@ class SpeculativeMergeWorker:
         self._register_owned_merge_worktree(merge_wt)
         await self._release_or_cleanup(candidate.merge_wt, spec_warm=candidate.spec_warm)
         return merge_wt
+
+    @contextlib.asynccontextmanager
+    async def _landing_worktree(
+        self, entry: InflightEntry, vr: InflightVerifyResult | None, merge_commit: str,
+    ) -> AsyncIterator[HeldWorktree]:
+        """The worktree *entry* lands from.  For a red verdict declined for a vouch
+        this releases what its verify handed back and makes a fresh one at the
+        verified commit, released again here if the landing raises (task 13017).
+
+        That red took its own worktree with it
+        (``merge_lane/post_merge_verify.py::_PostMergeVerify``).
+        """
+        handed_wt, handed_warm = self._handed_back_worktree(entry, vr)
+        if vr is None or vr.outcome is None:
+            assert handed_wt is not None
+            yield HeldWorktree(handed_wt, handed_warm)
+            return
+        await self._release_or_cleanup(handed_wt, spec_warm=handed_warm)
+        fresh = await self._git_ops.create_ephemeral_verify_worktree(merge_commit)
+        self._register_owned_merge_worktree(fresh)
+        try:
+            yield HeldWorktree(fresh, spec_warm=False)
+        except BaseException:
+            await self._cleanup_owned_merge_worktree(fresh)
+            raise
+
+    @staticmethod
+    def _handed_back_worktree(
+        entry: InflightEntry, vr: InflightVerifyResult | None,
+    ) -> tuple[Path | None, bool]:
+        """The worktree *entry*'s verify handed back and its warmth; with no
+        *vr*, what ``_claim_for_vouch`` published onto the entry (tasks 3186, 10995)."""
+        if vr is None:
+            return entry.merge_wt, entry.spec_warm
+        return vr.merge_wt, vr.spec_warm
 
     def _record_unlanded_rebase(self, gate: PendingGate) -> None:
         """A gated head leaves the lane without landing *gate*'s rebased commit: it is dead.
