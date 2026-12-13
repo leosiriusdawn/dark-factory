@@ -1538,6 +1538,12 @@ sandbox:
 # next orchestrator restart.
 strict_mcp_config: true
 
+# Leo 2026-12-13, gate 10455: the reviewer's system prompt carries CLAUDE.md
+# (task 10454), so its prefix and the CLAUDE.md tokens are read from cache across
+# worktrees instead of being written again per dispatch. One role first; a
+# one-week read of its sessions gates the rest. Hot-reloadable (green tier).
+claude_md_in_system_prompt: [reviewer_comprehensive]
+
 # Post-merge staleness hook — U2 restart-on-merge for the orchestrator fleet
 # itself. Flips the (previously dormant, enabled=False-by-default) coordinator
 # on for dark-factory's own daemon. All six orchestrator-*.service units are
