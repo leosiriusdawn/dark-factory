@@ -53,7 +53,7 @@ import pytest
 from orchestrator.agents.roles import ROLES
 from orchestrator.review_checkpoint import render_reflection_instructions
 
-from fused_memory.server.entities_gate import entities_gate
+from fused_memory.server.entities_gate import NoteDestination, entities_gate
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.utils.referent_resolution import render_referent_declaration_guidance
 
@@ -239,6 +239,7 @@ def _rejection(example: DeclaredExample) -> str | None:
         example.literal,
         content=example.content if example.content is not None else _CONTENT_NAMING_NO_TASK,
         group_id=_GROUP_ID,
+        note_destination=NoteDestination.UNDECIDED,
     )
     if block is None:
         return None

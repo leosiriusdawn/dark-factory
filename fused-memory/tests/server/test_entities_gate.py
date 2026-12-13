@@ -23,12 +23,14 @@ import json
 
 import pytest
 
-from fused_memory.server.entities_gate import entities_gate
+from fused_memory.server.entities_gate import NoteDestination, entities_gate
 from fused_memory.utils.clip_disclosure import TRUNCATION_FACTS_KEY
 from fused_memory.utils.referent_resolution import _DECLARED_REFERENT_HINT
 from server.entities_declaration_shapes import FALSY_NON_LIST_SHAPES, MALFORMED_SHAPES
 
 GROUP = 'dark_factory'
+#: Where most cases' write keeps its note; conflict and shape verdicts do not depend on it.
+STORES_NOTE = NoteDestination.STORES_NOTE
 
 #: Content whose prose names exactly one own-project referent, Task 3127.
 _CITES_3127 = 'the fix for Task 3127 landed'
@@ -49,10 +51,10 @@ class TestAbsenceIsNeverRejected:
     """
 
     def test_none_with_a_referent_in_the_prose_returns_none(self):
-        assert entities_gate(None, content=_CITES_3127, group_id=GROUP) is None
+        assert entities_gate(None, content=_CITES_3127, group_id=GROUP, note_destination=STORES_NOTE) is None
 
     def test_none_with_no_referent_in_the_prose_returns_none(self):
-        assert entities_gate(None, content=_CITES_NOTHING, group_id=GROUP) is None
+        assert entities_gate(None, content=_CITES_NOTHING, group_id=GROUP, note_destination=STORES_NOTE) is None
 
     def test_the_empty_declaration_does_not_reject_even_when_the_scan_found_one(self):
         """``[]`` is tri-state arm 2, not a collapsed ``None``.
@@ -62,7 +64,7 @@ class TestAbsenceIsNeverRejected:
         on absence, and gamma's ``_conflicting_referents`` iterates the
         DECLARED entries, so an empty declaration has nothing to contradict.
         """
-        assert entities_gate([], content=_CITES_3127, group_id=GROUP) is None
+        assert entities_gate([], content=_CITES_3127, group_id=GROUP, note_destination=STORES_NOTE) is None
 
     def test_a_declaration_the_scan_cannot_speak_to_returns_none(self):
         """An empty per-kind scan is uninformative, never contradictory.
@@ -73,17 +75,17 @@ class TestAbsenceIsNeverRejected:
         a shape the scanner cannot see.
         """
         assert entities_gate(
-            [{'kind': 'task', 'id': 3129}], content=_CITES_NOTHING, group_id=GROUP,
+            [{'kind': 'task', 'id': 3129}], content=_CITES_NOTHING, group_id=GROUP, note_destination=STORES_NOTE,
         ) is None
 
     def test_a_corroborated_declaration_returns_none(self):
         assert entities_gate(
-            [{'kind': 'task', 'id': 3127}], content=_CITES_3127, group_id=GROUP,
+            [{'kind': 'task', 'id': 3127}], content=_CITES_3127, group_id=GROUP, note_destination=STORES_NOTE,
         ) is None
 
     def test_agent_id_is_optional_on_the_accepted_path(self):
         """The parameter defaults, so a caller with no identity still gates."""
-        assert entities_gate([], content=_CITES_3127, group_id=GROUP) is None
+        assert entities_gate([], content=_CITES_3127, group_id=GROUP, note_destination=STORES_NOTE) is None
 
 
 class TestMalformedDeclarationsAreRejected:
@@ -99,7 +101,7 @@ class TestMalformedDeclarationsAreRejected:
     @pytest.mark.parametrize('declared', MALFORMED_SHAPES)
     def test_each_malformed_shape_blocks_the_write(self, declared):
         block = entities_gate(
-            declared, content=_CITES_3127, group_id=GROUP, agent_id='claude-interactive',
+            declared, content=_CITES_3127, group_id=GROUP, agent_id='claude-interactive', note_destination=STORES_NOTE,
         )
 
         assert isinstance(block, dict), f'expected a block, got {block!r}'
@@ -116,7 +118,7 @@ class TestMalformedDeclarationsAreRejected:
         the hint text is exactly the lockstep duplication this batch keeps
         guarding against, and it would let the two drift silently.
         """
-        block = entities_gate(declared, content=_CITES_3127, group_id=GROUP)
+        block = entities_gate(declared, content=_CITES_3127, group_id=GROUP, note_destination=STORES_NOTE)
 
         assert isinstance(block, dict), f'expected a block, got {block!r}'
         assert _DECLARED_REFERENT_HINT in block['error'], f'{block!r}'
@@ -125,7 +127,7 @@ class TestMalformedDeclarationsAreRejected:
         """An exception has no room for a structured key, so gamma folds the
         remediation into the message.  A second copy under ``hint`` would be
         the same text maintained at two sites."""
-        block = entities_gate([{'id': 'abc'}], content=_CITES_3127, group_id=GROUP)
+        block = entities_gate([{'id': 'abc'}], content=_CITES_3127, group_id=GROUP, note_destination=STORES_NOTE)
 
         assert isinstance(block, dict), f'expected a block, got {block!r}'
         assert 'hint' not in block, f'{block!r}'
@@ -146,12 +148,12 @@ class TestMalformedDeclarationsAreRejected:
         ``not entities`` shortcut appears.
         """
         for _label, falsy in FALSY_NON_LIST_SHAPES:
-            block = entities_gate(falsy, content=_CITES_3127, group_id=GROUP)
+            block = entities_gate(falsy, content=_CITES_3127, group_id=GROUP, note_destination=STORES_NOTE)
             assert isinstance(block, dict), f'{falsy!r} was read as absence: {block!r}'
             assert block['error_type'] == 'ValidationError', f'{falsy!r}: {block!r}'
 
     def test_the_malformed_block_is_json_safe(self):
-        block = entities_gate([{'id': 'abc'}], content=_CITES_3127, group_id=GROUP)
+        block = entities_gate([{'id': 'abc'}], content=_CITES_3127, group_id=GROUP, note_destination=STORES_NOTE)
 
         assert json.loads(json.dumps(block)) == block
 
@@ -172,7 +174,7 @@ class TestConflictingDeclarationsAreRejected:
             [{'kind': 'task', 'id': 3129}],
             content=_CITES_3127,
             group_id=GROUP,
-            agent_id='claude-interactive',
+            agent_id='claude-interactive', note_destination=STORES_NOTE,
         )
 
         assert isinstance(block, dict), f'expected a block, got {block!r}'
@@ -187,7 +189,7 @@ class TestConflictingDeclarationsAreRejected:
 
     def test_the_conflict_block_is_json_safe(self):
         block = entities_gate(
-            [{'kind': 'task', 'id': 3129}], content=_CITES_3127, group_id=GROUP,
+            [{'kind': 'task', 'id': 3129}], content=_CITES_3127, group_id=GROUP, note_destination=STORES_NOTE,
         )
 
         assert isinstance(block, dict), f'expected a block, got {block!r}'
@@ -210,7 +212,7 @@ class TestConflictingDeclarationsAreRejected:
         """
         content = 'dark_factory:2500 blocks task 2500 here'
         block = entities_gate(
-            [{'kind': 'task', 'id': 2501}], content=content, group_id='reify',
+            [{'kind': 'task', 'id': 2501}], content=content, group_id='reify', note_destination=STORES_NOTE,
         )
 
         assert isinstance(block, dict), f'the ambiguous scan did not reject: {block!r}'
@@ -228,7 +230,7 @@ class TestConflictingDeclarationsAreRejected:
         assert entities_gate(
             [{'kind': 'task', 'id': 2500}],
             content='dark_factory:2500 blocks task 2500 here',
-            group_id='reify',
+            group_id='reify', note_destination=STORES_NOTE,
         ) is None
 
     def test_the_project_axis_conflicts_and_spells_the_foreign_node_name(self):
@@ -261,7 +263,7 @@ class TestConflictingDeclarationsAreRejected:
         block = entities_gate(
             [{'kind': 'task', 'id': 3129}],
             content='mirrors reify:3129',
-            group_id=GROUP,
+            group_id=GROUP, note_destination=STORES_NOTE,
         )
 
         assert isinstance(block, dict), f'the project axis did not reject: {block!r}'
@@ -281,7 +283,7 @@ class TestConflictingDeclarationsAreRejected:
         block = entities_gate(
             [{'kind': 'task', 'id': 3128, 'project_id': 'reify'}],
             content='mirrors reify:3129',
-            group_id=GROUP,
+            group_id=GROUP, note_destination=STORES_NOTE,
         )
 
         assert isinstance(block, dict), f'the foreign conflict did not reject: {block!r}'
@@ -297,7 +299,7 @@ class TestConflictingDeclarationsAreRejected:
         assert entities_gate(
             [{'kind': 'task', 'id': 132, 'project_id': 'reify'}],
             content='Fixed the bug in Task 3127.',
-            group_id=GROUP,
+            group_id=GROUP, note_destination=STORES_NOTE,
         ) is None
 
     def test_a_multi_entry_partial_conflict_names_only_the_contradicted_entry(self):
@@ -309,7 +311,7 @@ class TestConflictingDeclarationsAreRejected:
         beside what was refused.
         """
         block = entities_gate(
-            [{'id': 3127}, {'id': 3129}], content=_CITES_3127, group_id=GROUP,
+            [{'id': 3127}, {'id': 3129}], content=_CITES_3127, group_id=GROUP, note_destination=STORES_NOTE,
         )
 
         assert isinstance(block, dict), f'the partial conflict did not reject: {block!r}'
@@ -324,7 +326,7 @@ class TestConflictingDeclarationsAreRejected:
         assert entities_gate(
             [{'id': 3127, 'project_id': 'dark_factory'}],
             content=_CITES_3127,
-            group_id=GROUP,
+            group_id=GROUP, note_destination=STORES_NOTE,
         ) is None
 
 
@@ -366,14 +368,14 @@ class TestHonestMixedDeclarationsAreAccepted:
         assert entities_gate(
             [{'kind': 'task', 'id': number} for number in declared],
             content=content,
-            group_id=group_id,
+            group_id=group_id, note_destination=STORES_NOTE,
         ) is None
 
     def test_a_near_miss_typo_beside_an_unscannable_slug_still_blocks(self):
         block = entities_gate(
             [{'kind': 'task', 'id': 3129}],
             content='Merged task-173-fillet-fix after task 3127 landed.',
-            group_id=GROUP,
+            group_id=GROUP, note_destination=STORES_NOTE,
         )
 
         assert isinstance(block, dict), f'the near-miss typo was not caught: {block!r}'
@@ -396,12 +398,12 @@ class TestProseColonNumberIsNotAForeignRef:
     )
     def test_the_live_sighting_is_accepted(self, content, declared):
         assert entities_gate(
-            [{'kind': 'task', 'id': declared}], content=content, group_id=GROUP,
+            [{'kind': 'task', 'id': declared}], content=content, group_id=GROUP, note_destination=STORES_NOTE,
         ) is None
 
     def test_a_tight_foreign_ref_still_conflicts(self):
         block = entities_gate(
-            [{'kind': 'task', 'id': 2500}], content='blocked on reify:2500', group_id=GROUP,
+            [{'kind': 'task', 'id': 2500}], content='blocked on reify:2500', group_id=GROUP, note_destination=STORES_NOTE,
         )
 
         assert isinstance(block, dict), f'the tight foreign ref was not caught: {block!r}'
@@ -409,29 +411,79 @@ class TestProseColonNumberIsNotAForeignRef:
         assert block['conflicts'] == ['Task 2500'], f'{block!r}'
 
 
-class TestADiscardedDeclarationIsShapeCheckedOnly:
-    """A declaration the write will not record can buy no attribution, so it
-    is never conflict-rejected; a malformed one is still a wiring bug."""
+class TestEveryDeclaredWriteIsConflictChecked:
+    """Every declaration is recorded, so every one is conflict-checked (B6),
+    whichever store keeps the write."""
 
-    def test_a_conflicting_declaration_is_accepted(self):
+    @pytest.mark.parametrize('destination', list(NoteDestination))
+    def test_a_conflicting_declaration_is_rejected(self, destination):
+        block = entities_gate(
+            [{'id': 3129}], content=_CITES_3127, group_id=GROUP, note_destination=destination,
+        )
+
+        assert isinstance(block, dict), f'expected a block, got {block!r}'
+        assert block['error_type'] == 'DeclaredReferentConflictRejected', f'{block!r}'
+
+    @pytest.mark.parametrize('destination', list(NoteDestination))
+    def test_a_related_corroborated_declaration_passes(self, destination):
         assert entities_gate(
-            [{'id': 3129}], content=_CITES_3127, group_id=GROUP, declaration_recorded=False,
+            [{'id': 3127, 'relation': 'fix'}],
+            content=_CITES_3127,
+            group_id=GROUP,
+            note_destination=destination,
         ) is None
 
-    @pytest.mark.parametrize('declared', MALFORMED_SHAPES)
-    def test_a_malformed_declaration_still_blocks(self, declared):
+    def test_the_destination_is_required(self):
+        with pytest.raises(TypeError):
+            entities_gate([{'id': 3127}], content=_CITES_3127, group_id=GROUP)  # type: ignore[call-arg]
+
+    def test_the_old_declaration_recorded_switch_is_gone(self):
+        with pytest.raises(TypeError):
+            entities_gate(  # type: ignore[call-arg]
+                [{'id': 3127}],
+                content=_CITES_3127,
+                group_id=GROUP,
+                note_destination=STORES_NOTE,
+                declaration_recorded=False,
+            )
+
+
+class TestAFileEntryNeedsANote:
+    """A file link is kept only on a note, so a write that stores none refuses it."""
+
+    _FILE = [{'kind': 'file', 'path': 'orchestrator/src/orchestrator/verify.py'}]
+
+    def test_a_write_that_stores_no_note_refuses_it_naming_dual_write(self):
         block = entities_gate(
-            declared, content=_CITES_3127, group_id=GROUP, declaration_recorded=False,
+            self._FILE,
+            content=_CITES_NOTHING,
+            group_id=GROUP,
+            note_destination=NoteDestination.STORES_NONE,
         )
 
         assert isinstance(block, dict), f'expected a block, got {block!r}'
         assert block['error_type'] == 'ValidationError', f'{block!r}'
+        assert 'dual_write' in block['error'], f'{block!r}'
+        assert json.loads(json.dumps(block)) == block
 
-    def test_the_default_is_the_strict_direction(self):
-        block = entities_gate([{'id': 3129}], content=_CITES_3127, group_id=GROUP)
+    @pytest.mark.parametrize(
+        'destination', [NoteDestination.STORES_NOTE, NoteDestination.UNDECIDED],
+    )
+    def test_a_write_that_may_store_a_note_accepts_it(self, destination):
+        assert entities_gate(
+            [*self._FILE, {'id': 3127, 'relation': 'cause'}],
+            content=_CITES_3127,
+            group_id=GROUP,
+            note_destination=destination,
+        ) is None
 
-        assert isinstance(block, dict), f'expected a block, got {block!r}'
-        assert block['error_type'] == 'DeclaredReferentConflictRejected', f'{block!r}'
+    def test_a_task_only_declaration_passes_on_a_write_that_stores_no_note(self):
+        assert entities_gate(
+            [{'id': 3127, 'relation': 'blocker'}],
+            content=_CITES_3127,
+            group_id=GROUP,
+            note_destination=NoteDestination.STORES_NONE,
+        ) is None
 
 
 class TestTheGateStaysPermissiveWhileTheProducerNarrows:
@@ -458,7 +510,7 @@ class TestTheGateStaysPermissiveWhileTheProducerNarrows:
             [{'kind': 'task', 'id': 132}],
             content='mirrors evil_proj:132',
             group_id=GROUP,
-            agent_id='claude-interactive',
+            agent_id='claude-interactive', note_destination=STORES_NOTE,
         )
 
         assert isinstance(block, dict), f'the junk-qualified conflict was not caught: {block!r}'
@@ -476,7 +528,7 @@ class TestBlocksDiscloseTheirExcerptClip:
 
     def test_a_conflict_block_reports_its_cut_excerpt(self):
         block = entities_gate(
-            [{'kind': 'task', 'id': 3129}], content=_LONG_CITES_3127, group_id=GROUP,
+            [{'kind': 'task', 'id': 3129}], content=_LONG_CITES_3127, group_id=GROUP, note_destination=STORES_NOTE,
         )
 
         assert isinstance(block, dict), f'expected a block, got {block!r}'
@@ -486,7 +538,7 @@ class TestBlocksDiscloseTheirExcerptClip:
         ], f'{block!r}'
 
     def test_a_malformed_block_reports_its_cut_excerpt(self):
-        block = entities_gate([{'id': 'abc'}], content=_LONG_CITES_3127, group_id=GROUP)
+        block = entities_gate([{'id': 'abc'}], content=_LONG_CITES_3127, group_id=GROUP, note_destination=STORES_NOTE)
 
         assert isinstance(block, dict), f'expected a block, got {block!r}'
         assert block['content_excerpt'] == _LONG_CITES_3127[:200], f'{block!r}'
@@ -495,15 +547,15 @@ class TestBlocksDiscloseTheirExcerptClip:
         ], f'{block!r}'
 
     def test_an_uncut_block_carries_no_truncation_facts(self):
-        conflict = entities_gate([{'kind': 'task', 'id': 3129}], content=_CITES_3127, group_id=GROUP)
-        malformed = entities_gate([{'id': 'abc'}], content=_CITES_3127, group_id=GROUP)
+        conflict = entities_gate([{'kind': 'task', 'id': 3129}], content=_CITES_3127, group_id=GROUP, note_destination=STORES_NOTE)
+        malformed = entities_gate([{'id': 'abc'}], content=_CITES_3127, group_id=GROUP, note_destination=STORES_NOTE)
 
         assert isinstance(conflict, dict) and TRUNCATION_FACTS_KEY not in conflict, f'{conflict!r}'
         assert isinstance(malformed, dict) and TRUNCATION_FACTS_KEY not in malformed, f'{malformed!r}'
 
     def test_a_cut_block_stays_json_safe(self):
         block = entities_gate(
-            [{'kind': 'task', 'id': 3129}], content=_LONG_CITES_3127, group_id=GROUP,
+            [{'kind': 'task', 'id': 3129}], content=_LONG_CITES_3127, group_id=GROUP, note_destination=STORES_NOTE,
         )
 
         assert json.loads(json.dumps(block)) == block
