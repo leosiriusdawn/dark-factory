@@ -6,7 +6,7 @@ named ``test_row_<N>_<scenario>``.
 Rows 12-14 and 25 are marked ``large``, off the gate, by the gate 12872 ruling
 (option B): they are the slowest rows, each driving real offline-lane audit
 passes. The other rows spawn nested pytest sessions too, through a ``pytest``
-shim under ``tmp_path`` that the cost-class plugin reads as a temp-root fake;
+shim under the session's temp root that the cost-class plugin reads as a fake;
 they stay ``medium`` by that ruling, not because docs/test-cost-classes.md
 classes them so. Every row runs, from ``orchestrator/``, with
 ``pytest -m "large or not large" tests/test_verify_cache_integration_gate.py``."""
@@ -14,6 +14,7 @@ classes them so. Every row runs, from ``orchestrator/``, with
 from __future__ import annotations
 
 import math
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple
@@ -22,6 +23,7 @@ import pytest
 import pytest_asyncio
 from _offline_lane_red_path_fixtures import COMMIT_SPAWNS, DRIVE_BOUND_SECS, SETUP_SPAWNS
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT, required_timeout_secs
+from _shared_baseline import BaselineSlot
 from _verify_cache_fixtures import (
     LOG_MODES,
     ON_MODES,
@@ -96,6 +98,47 @@ class Recorded(NamedTuple):
 
     gate: GateWorkspace
     baseline: VerifyResult
+
+
+@pytest.fixture(scope='module')
+def gate_baseline_slot(tmp_path_factory: pytest.TempPathFactory) -> BaselineSlot[VerifyResult]:
+    return BaselineSlot(tmp_path_factory.mktemp('gate_baseline'))
+
+
+@pytest.fixture(scope='module')
+def gate_tests_baseline_slot(tmp_path_factory: pytest.TempPathFactory) -> BaselineSlot[VerifyResult]:
+    return BaselineSlot(tmp_path_factory.mktemp('gate_tests_baseline'))
+
+
+@pytest_asyncio.fixture
+async def recorded(gate_baseline_slot: BaselineSlot[VerifyResult], monkeypatch: pytest.MonkeyPatch) -> Recorded:
+    """The workspace at the seed HEAD after one recorded gate, and that gate's result."""
+    async def build(root: Path) -> VerifyResult:
+        GateWorkspace.seed(root)
+        return await (await GateWorkspace.attach(root, monkeypatch)).recorded_gate()
+
+    return await _checkout(gate_baseline_slot, build, monkeypatch)
+
+
+@pytest_asyncio.fixture
+async def tests_recorded(
+    gate_tests_baseline_slot: BaselineSlot[VerifyResult], monkeypatch: pytest.MonkeyPatch,
+) -> Recorded:
+    """The workspace at the seed HEAD after recording its tests and then one recorded gate, and that gate's result."""
+    async def build(root: Path) -> VerifyResult:
+        GateWorkspace.seed(root)
+        gate = await GateWorkspace.attach(root, monkeypatch)
+        await gate.record_tests()
+        return await gate.recorded_gate()
+
+    return await _checkout(gate_tests_baseline_slot, build, monkeypatch)
+
+
+async def _checkout(
+    slot: BaselineSlot[VerifyResult], build: Callable[[Path], Awaitable[VerifyResult]], monkeypatch: pytest.MonkeyPatch,
+) -> Recorded:
+    baseline = await slot.checkout(build)
+    return Recorded(await GateWorkspace.attach(slot.directory, monkeypatch), baseline)
 
 
 @pytest.mark.xdist_group(_BASELINE_GROUP)
