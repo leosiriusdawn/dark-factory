@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Iterable, Mapping, Sequence
@@ -30,6 +31,14 @@ from orchestrator.agents.harness_guidance import WAIT_PATTERN_REMINDER
 from orchestrator.agents.landed_sha_searches import LandedShaSearches, already_merged_step
 from orchestrator.agents.memory_recall import MemoryRecall
 from orchestrator.agents.metadata_list_block import MetadataListBlock
+from orchestrator.agents.related_tasks import (
+    Caller,
+    DependencyFacts,
+    ReadFailed,
+    RelatedTaskReads,
+    dependency_refs,
+    render_dependency_line,
+)
 from orchestrator.agents.review_briefing import (
     ReviewSubject,
     amendment_scope_section,
@@ -482,6 +491,11 @@ def _caller_agent_id(task_id: str | None, role: str) -> str:
     return f'claude-task-{task_id}-{role}' if task_id else f'claude-{role}'
 
 
+def _caller(scope: BriefingScope, role: str) -> Caller:
+    """Who a dispatch about *scope* by *role* asks the task store as."""
+    return Caller(_caller_agent_id(scope.task_id, role), scope.task_id)
+
+
 def _plan_scope(plan: dict, task_id: str | None) -> BriefingScope:
     """Scope a post-planning role from the plan it was handed.
 
@@ -613,6 +627,9 @@ class BriefingAssembler:
         self.config = config
         self.project_id = config.fused_memory.project_id
         self._memory_recall = MemoryRecall(config.fused_memory.url, self.project_id)
+        self._related_tasks = RelatedTaskReads(
+            self._memory_recall.call_tool, self.project_id, config.project_root,
+        )
 
     def _agent_identity(self, task_id: str | None, role: str) -> str:
         agent_id = _caller_agent_id(task_id, role)
@@ -631,10 +648,11 @@ class BriefingAssembler:
         include_files: bool = True,
     ) -> str:
         """The memory, identity and ``# Task`` header a task-scoped briefing opens with."""
+        dependencies = None
         if context is None:
-            context = await self._get_memory_context(BriefingScope.from_task(task), role)
+            context, dependencies = await self._task_context(task, role)
         identity = self._agent_identity(task.get('id'), role)
-        task_block = self._format_task(task, include_files=include_files)
+        task_block = self._format_task(task, include_files=include_files, dependencies=dependencies)
         return f'{context}\n\n{identity}\n\n# Task\n\n{task_block}'
 
     async def build_architect_prompt(
@@ -1187,7 +1205,7 @@ instead.
         """
         scope = _plan_scope(plan, task_id)
         if context is None:
-            context = await self._get_memory_context(scope, 'implementer')
+            context = await self._get_memory_context(scope, 'implementer', landed_paths=scope.files)
 
         identity = self._agent_identity(scope.task_id, 'implementer')
 
@@ -1337,7 +1355,7 @@ Before writing any new code, walk the pending steps in plan order:
         """
         scope = _plan_scope(plan, task_id)
         if context is None:
-            context = await self._get_memory_context(scope, 'implementer')
+            context = await self._get_memory_context(scope, 'implementer', landed_paths=scope.files)
 
         identity = self._agent_identity(scope.task_id, 'implementer')
 
@@ -1435,7 +1453,7 @@ This task holds locks for the following modules:
         """
         scope = _plan_scope(plan, task_id)
         if context is None:
-            context = await self._get_memory_context(scope, 'debugger')
+            context = await self._get_memory_context(scope, 'debugger', landed_paths=scope.files)
 
         identity = self._agent_identity(scope.task_id, 'debugger')
         verify_attempt = _format_verify_attempt(attempt_context) if attempt_context else ''
@@ -1551,13 +1569,14 @@ This task holds locks for the following modules:
         a ruling and the defect-test retirements; the task block already lists
         the declared defects.
         """
+        dependencies = None
         if context is None:
-            context = await self._get_memory_context(BriefingScope.from_task(subject.task), 'reviewer')
+            context, dependencies = await self._task_context(subject.task, 'reviewer')
         prompt = render_context_complete_review(
             reviewer_type=reviewer_type,
             subject=subject,
             context=context,
-            task_block=self._format_task(subject.task, include_test_strategy=True),
+            task_block=self._format_task(subject.task, include_test_strategy=True, dependencies=dependencies),
             amendment_suggestions=amendment_suggestions,
         )
         metadata = _task_metadata(subject.task)
@@ -1589,7 +1608,7 @@ This task holds locks for the following modules:
         """Build prompt for the completion judge agent."""
         scope = _plan_scope(plan, task_id)
         if context is None:
-            context = await self._get_memory_context(scope, 'judge')
+            context = await self._get_memory_context(scope, 'judge', landed_paths=scope.files)
 
         identity = self._agent_identity(scope.task_id, 'judge')
 
@@ -1724,7 +1743,7 @@ where the previous agent left off.
         prompt claims nothing about the plan's progress.
         """
         scope = _plan_scope(plan, task_id)
-        context = await self._get_memory_context(scope, 'implementer')
+        context = await self._get_memory_context(scope, 'implementer', landed_paths=scope.files)
         identity = self._agent_identity(scope.task_id, 'implementer')
         return f"""\
 {context}
@@ -1837,9 +1856,31 @@ Handle this escalation, then call `resolve_issue` with a summary.
             lines.append(f'- **Suggested action:** {escalation["suggested_action"]}')
         return chr(10).join(lines)
 
-    async def _get_memory_context(self, scope: BriefingScope, role: str) -> str:
-        """The ``# Context`` block for a dispatch about *scope* by *role*."""
-        return await self._memory_recall.context_block(scope, _caller_agent_id(scope.task_id, role))
+    async def _get_memory_context(
+        self, scope: BriefingScope, role: str, *, landed_paths: Sequence[str] = (),
+    ) -> str:
+        """The ``# Context`` block for a dispatch about *scope* by *role*, then its ``# Related tasks`` section.
+
+        *landed_paths* are the files whose recent landings the section lists;
+        only the plan-briefed roles pass them.
+        """
+        caller = _caller(scope, role)
+        context, related = await asyncio.gather(
+            self._memory_recall.context_block(scope, caller.agent_id),
+            self._related_tasks.related_section(landed_paths, caller),
+        )
+        return f'{context}\n\n{related}' if related else context
+
+    async def _task_context(
+        self, task: Mapping[str, Any], role: str,
+    ) -> tuple[str, DependencyFacts | ReadFailed | None]:
+        """The memory context for a task-scoped dispatch, read alongside the live facts of the task's dependencies."""
+        scope = BriefingScope.from_task(task)
+        context, dependencies = await asyncio.gather(
+            self._get_memory_context(scope, role),
+            self._related_tasks.dependency_facts(dependency_refs(task), _caller(scope, role)),
+        )
+        return context, dependencies
 
     def _format_prior_proposal(self, task: dict) -> str:
         """Format the most recent dry-run block-time proposal, if any.
@@ -1915,6 +1956,7 @@ A prior block-time investigation concluded the following; verify against the cur
     def _format_task(
         self, task: Mapping[str, Any], *,
         include_files: bool = True, include_test_strategy: bool = False,
+        dependencies: DependencyFacts | ReadFailed | None = None,
     ) -> str:
         """Format a task dict as readable text.
 
@@ -1930,6 +1972,8 @@ A prior block-time investigation concluded the following; verify against the cur
                 rendered. Only the context-complete reviewer passes it, so
                 ``review.reviewer_briefing`` stays the one switch that turns
                 that briefing change on and off (task 5369).
+            dependencies: The dependencies' live facts as read for this
+                dispatch; None (nothing read) prints the bare ids.
 
         Appends the task's own ``metadata.delivered_checks`` as a capability-gate
         section via :func:`_format_delivered_checks` (task 5359) — the gate
@@ -1976,10 +2020,9 @@ A prior block-time investigation concluded the following; verify against the cur
             lines.append(f'**Test strategy:** {task["testStrategy"]}')
         if include_files and metadata.get('files'):
             lines.append(f'**Files:** {", ".join(metadata["files"])}')
-        deps = task.get('dependencies', [])
-        if deps:
-            dep_ids = [str(d.get('id', d)) if isinstance(d, dict) else str(d) for d in deps]
-            lines.append(f'**Dependencies:** {", ".join(dep_ids)}')
+        dependency_line = render_dependency_line(dependency_refs(task), dependencies, self.project_id)
+        if dependency_line:
+            lines.append(dependency_line)
         body = '\n'.join(lines) if lines else json.dumps(dict(task), indent=2)
         blocks = (
             body,

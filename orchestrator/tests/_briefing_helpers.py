@@ -17,20 +17,45 @@ underscore so the importing files read unchanged at every call site; the
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 MEMORY_TRANSPORT = 'orchestrator.agents.memory_recall.mcp_call'
-"""The one patch target for answering briefing memory recall in a test.
+"""The one patch target for answering every fused-memory call a briefing makes in a test.
 
-It is the network boundary, so patching it lets the real recall, parse,
-filter, render and compose pipeline run.
+It is the network boundary for memory recall and for the briefing's
+task-store reads (``get_task_facts``, ``search_tasks``,
+``find_tasks_by_landed_files``) alike, so patching it lets the real recall,
+parse, filter, render and compose pipeline run.
 """
 
 
 def memory_transport(mock):
-    """Answer every memory call the briefing makes with *mock*."""
+    """Answer every fused-memory call the briefing makes with *mock*."""
     return patch(MEMORY_TRANSPORT, new=mock)
+
+
+def answering_by_tool(
+    replies: Mapping[str, dict | BaseException], default: dict | BaseException | None = None,
+) -> AsyncMock:
+    """A transport answering each ``tools/call`` by its tool name.
+
+    A dict value is the tool's payload, put on the wire as its text block; an
+    exception value is raised. Any tool *replies* does not name gets *default*,
+    an empty ``search`` reply when none is given. Answering by name rather than
+    by call order keeps a reply from being consumed by the wrong tool when a
+    briefing makes task-store reads alongside its memory calls.
+    """
+    fallback = {'results': []} if default is None else default
+
+    async def answer(url, method, params, **kwargs):
+        reply = replies.get(params.get('name'), fallback)
+        if isinstance(reply, BaseException):
+            raise reply
+        return _tool_text_envelope(reply, None)
+
+    return AsyncMock(side_effect=answer)
 
 
 def _result(
