@@ -157,7 +157,7 @@ async def record_declared_links(
     registry: DeclaredLinkRegistry | None,
     journal: WriteJournal | None,
     *,
-    episode_uuid: str,
+    episode_uuid: str | None,
     project_id: str,
     links: Sequence[DeclaredLink],
     write_op_id: str | None,
@@ -167,21 +167,22 @@ async def record_declared_links(
 
     A failure here costs the links, never the episode that already landed: it
     is logged at WARNING and journaled as a failed ``declared_link_registry``
-    backend op under the write's ``write_op_id``.
+    backend op under the write's ``write_op_id``. An episode uuid the write
+    result did not carry, or an unopened registry, is the same kind of loss.
     """
     if not links:
         return
     payload = {'episode_uuid': episode_uuid, 'links': len(links)}
-    if registry is None:
-        logger.warning(
-            'Declared links of episode %s not kept: the declared link registry is not open',
-            episode_uuid,
+    if registry is None or not episode_uuid:
+        unkeepable = (
+            'registry not open' if registry is None else 'no episode uuid in the write result'
         )
+        logger.warning('Declared links of episode %s not kept: %s', episode_uuid, unkeepable)
         if journal is not None:
             await journal.log_backend_op(
                 write_op_id=write_op_id, causation_id=causation_id,
                 backend=_BACKEND, operation='record', payload=payload,
-                success=False, error='registry not open',
+                success=False, error=unkeepable,
             )
         return
     try:

@@ -75,6 +75,10 @@ from fused_memory.services.classification_fallback_alarm import (
     journal_params,
 )
 from fused_memory.services.corroboration_commentary import is_corroboration_commentary
+from fused_memory.services.declared_link_registry import (
+    DeclaredLinkRegistry,
+    record_declared_links,
+)
 from fused_memory.services.durable_queue import (
     DeadLetterEvent,
     DurableWriteQueue,
@@ -183,6 +187,8 @@ _POOL_RELEASE_TIMEOUT = 0.5
 # A cut at this budget abandons only that compaction; the connection still shuts (shared/src/shared/async_sqlite_base.py::AtomicConnection.close).
 _SHADOW_CLOSE_TIMEOUT = 0.5
 
+_REGISTRY_CLOSE_TIMEOUT = 0.5
+
 # The durable-queue group_id prefix of a project's Mem0 writes; its Graphiti
 # writes use the bare project_id. Written by _dual_write_callback, read by
 # _project_id_from_queue_group_id.
@@ -210,6 +216,7 @@ class MemoryService:
         recon_journal: ReconciliationJournal | None = None,
         recon_ledger: ReconLedgerStore | None = None,
         planned_registry: PlannedEpisodeRegistry | None = None,
+        declared_link_registry: DeclaredLinkRegistry | None = None,
         mem0_retry_policy: Mem0RetryPolicy = DEFAULT_MEM0_RETRY_POLICY,
         queue_clock: Callable[[], float] = time.time,
     ):
@@ -267,6 +274,7 @@ class MemoryService:
         self._write_journal = write_journal
         self.taskmaster = taskmaster
         self.planned_episode_registry = planned_registry
+        self.declared_link_registry = declared_link_registry
         # Public: recon's O4 handoff reads flags through it (task 6137).
         self.overreach_shadow: OverreachShadow | None = None
         # Constructor-only: GraphMutations (merge invalidation) and MemoryReads
@@ -379,7 +387,7 @@ class MemoryService:
         )
 
     async def initialize(self) -> None:
-        """Open the backends, the planned registry, the overreach shadow, the billing alarm's restored state and the queue store's schema; start nothing."""
+        """Open the backends, the planned and declared-link registries, the overreach shadow, the billing alarm's restored state and the queue store's schema; start nothing."""
         await self._graphiti.initialize(
             llm_client=build_llm_client(
                 self.config,
@@ -395,6 +403,9 @@ class MemoryService:
                 data_dir=self.config.queue.data_dir,
             )
             await self.planned_episode_registry.initialize()
+        if self.declared_link_registry is None:
+            self.declared_link_registry = DeclaredLinkRegistry(data_dir=self.config.queue.data_dir)
+            await self.declared_link_registry.initialize()
 
         try:
             self.overreach_shadow = await open_overreach_shadow(
@@ -492,6 +503,8 @@ class MemoryService:
             ('write_journal', self._write_journal, _SUBCLOSE_TIMEOUT),
             ('event_buffer', self._events.buffer, _SUBCLOSE_TIMEOUT),
             ('planned_episode_registry', self.planned_episode_registry, _SUBCLOSE_TIMEOUT),
+            # Every record commits per call, so a cut abandons only the WAL checkpoint.
+            ('declared_link_registry', self.declared_link_registry, _REGISTRY_CLOSE_TIMEOUT),
             ('classifier', self.classifier, _POOL_RELEASE_TIMEOUT),
             ('router', self.router, _POOL_RELEASE_TIMEOUT),
         )
@@ -779,6 +792,11 @@ class MemoryService:
 
         # from_graphiti tolerates a None or malformed result.
         real_uuid = EpisodeWriteResult.from_graphiti(result).episode_uuid
+        await record_declared_links(
+            self.declared_link_registry, self._write_journal,
+            episode_uuid=real_uuid, project_id=envelope.project_id, links=value.declared_links,
+            write_op_id=envelope.write_op_id, causation_id=envelope.causation_id,
+        )
         # The only record tying the enqueue-time correlation id to the node
         # created. Memory writes carry no correlation id.
         if isinstance(value, QueuedEpisodeWrite):
@@ -1024,8 +1042,10 @@ class MemoryService:
         wire: ``None`` never considered (the derived scan runs), ``[]``
         considered and none apply (a declaration of the empty set), ``[...]``
         declared. The precedence is ``declared > derived > none``; there is no
-        metadata rung, as this method takes no metadata. A malformed list
-        raises ``InputValidationError`` from ``resolve_referents``; a
+        metadata rung, as this method takes no metadata. Its task links and
+        relation words ride the queued write into the declared link registry,
+        under the episode graphiti_core mints. A malformed list
+        raises ``InputValidationError`` before anything is enqueued; a
         contradicting declaration is refused at the tool boundary by
         ``server/entities_gate.py``, not here.
         """
@@ -1043,6 +1063,10 @@ class MemoryService:
 
         # Outside the journaled block, so an InputValidationError is not
         # absorbed as an enqueue failure.
+        declaration = (
+            Declaration() if declared_referents is None
+            else parse_declaration(declared_referents, group_id=scope.graphiti_group_id)
+        )
         resolution = resolve_referents(
             declared=declared_referents,
             metadata=None,
@@ -1078,6 +1102,7 @@ class MemoryService:
                     unverified_claim=unverified_claim,
                     reference_time=reference_time,
                     referents=DecodedReferents.from_resolution(resolution),
+                    declared_links=declaration.task_links,
                 ),
                 callback=QueueCallback.DUAL_WRITE_EPISODE,
             )
@@ -1254,6 +1279,7 @@ class MemoryService:
                             source_description=f'add_memory:{resolved_category.value}',
                             memory_category=resolved_category.value,
                             referents=graphiti_referents,
+                            declared_links=declaration.task_links,
                             unverified_claim=unverified_claim,
                         ),
                         callback=QueueCallback.REFRESH_ENTITY_SUMMARIES,

@@ -272,7 +272,7 @@ async def test_a_graph_memory_keeps_its_link_under_the_minted_episode(graph_serv
     episode_uuid, _ = await _execute(svc, fake)
 
     assert await link_registry.links_for_episodes([episode_uuid]) == {
-        episode_uuid: (DeclaredLink(Referent('3127', project_id=_PROJECT), Relation.FIX),),
+        episode_uuid: (DeclaredLink(Referent(number='3127', project_id=_PROJECT), Relation.FIX),),
     }
 
 
@@ -288,7 +288,7 @@ async def test_an_episode_with_a_bare_declaration_records_no_relation(graph_serv
     episode_uuid, _ = await _execute(svc, fake)
 
     assert await link_registry.links_for_episodes([episode_uuid]) == {
-        episode_uuid: (DeclaredLink(Referent('3127', project_id=_PROJECT), None),),
+        episode_uuid: (DeclaredLink(Referent(number='3127', project_id=_PROJECT), None),),
     }
 
 
@@ -349,9 +349,9 @@ async def test_initialize_opens_a_registry_when_none_is_injected(build_memory_se
 
         registry = svc.declared_link_registry
         assert isinstance(registry, DeclaredLinkRegistry)
-        await registry.record('ep-1', [DeclaredLink(Referent('7'))], project_id=_PROJECT)
+        await registry.record('ep-1', [DeclaredLink(Referent(number='7'))], project_id=_PROJECT)
         assert await registry.links_for_episodes(['ep-1']) == {
-            'ep-1': (DeclaredLink(Referent('7', project_id=_PROJECT), None),),
+            'ep-1': (DeclaredLink(Referent(number='7', project_id=_PROJECT), None),),
         }
     finally:
         await svc.close()
