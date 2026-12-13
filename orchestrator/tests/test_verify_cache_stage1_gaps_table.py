@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import pytest
@@ -34,10 +34,10 @@ from orchestrator.verify_cache.observation_store import (
     observation_dir,
 )
 from orchestrator.verify_cache.stage1.gaps_table import (
+    GapsTableBuilder,
     GapsTableRow,
     ToolGap,
     WorkerSession,
-    gaps_table,
 )
 from orchestrator.verify_cache.stage1.passes import ReadPasses, read_store
 from orchestrator.verify_cache.stage1.sites import site_text
@@ -60,8 +60,20 @@ def _read(store: ObservationStore) -> ReadPasses:
 
 
 def _table(store: ObservationStore, records: Sequence[Record]) -> tuple[GapsTableRow, ...]:
-    observed_pass(store, PassSpec(observations={MODULE: records}))
-    return gaps_table(_read(store))
+    return _table_of(store, {MODULE: records})
+
+
+def _table_of(store: ObservationStore, observations: Mapping[str, Sequence[Record]]) -> tuple[GapsTableRow, ...]:
+    observed_pass(store, PassSpec(observations=observations))
+    return _rows(store)
+
+
+def _rows(store: ObservationStore) -> tuple[GapsTableRow, ...]:
+    read = _read(store)
+    builder = GapsTableBuilder()
+    for module in read.modules:
+        builder.add(module)
+    return builder.rows(read.tables_seconds)
 
 
 def _ref(test: str) -> TestRef:
@@ -77,6 +89,20 @@ class TestRow33:
         assert row.site_text == site_text(SPAWNER)
         assert row.tests == frozenset({_ref(T)})
         assert row.seconds == 3.0
+
+    def test_a_gap_at_one_site_in_two_modules_is_one_row_with_both_modules_tests(
+        self, store: ObservationStore,
+    ) -> None:
+        not_final = (child(SPAWNER, trace=ChildTrace.NOT_FINAL),)
+        observations = {
+            MODULE: (observed_test(T, seconds=1.0, children=not_final),),
+            'shared': (observed_test(T, seconds=2.5, children=not_final),),
+        }
+        [row] = _table_of(store, observations)
+        assert row.gap is ToolGap.CHILD_NOT_FINAL
+        assert row.site == SPAWNER
+        assert row.tests == frozenset({_ref(T), TestRef('shared', T)})
+        assert row.seconds == 3.5
 
 
 class TestGapKinds:
@@ -152,7 +178,7 @@ class TestGapKinds:
     ) -> None:
         run_dir = observed_pass(store, PassSpec(observations={MODULE: (observed_test(T, seconds=2.0),)}))
         write_observations(run_dir, MODULE, (observed_test(T2, seconds=5.0),), worker_header=header('gw1', **failure))
-        [row] = gaps_table(_read(store))
+        [row] = _rows(store)
         assert row.gap is ToolGap.OBSERVER_FAILURE
         assert row.site == WorkerSession(MODULE, 'gw1')
         assert row.tests == frozenset({_ref(T2)})
@@ -164,7 +190,7 @@ class TestGapKinds:
         [path] = observation_dir(run_dir, PassRun.FIRST, MODULE).iterdir()
         with path.open('a') as stream:
             stream.write('{"record": "te')
-        [row] = gaps_table(_read(store))
+        [row] = _rows(store)
         assert row.gap is ToolGap.OBSERVER_FAILURE
         assert row.site == WorkerSession(MODULE, 'gw0')
         assert row.tests == frozenset({_ref(T)})
