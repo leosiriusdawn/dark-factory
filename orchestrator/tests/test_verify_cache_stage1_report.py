@@ -82,7 +82,7 @@ from orchestrator.verify_cache.observed_pass import NO_LONGER_OBSERVED_AFTER
 from orchestrator.verify_cache.registry import Registry, registry_db_path
 from orchestrator.verify_cache.source_model import RULE_VERSION
 from orchestrator.verify_cache.stage1.home_switch import HOME_SWITCH_GUARD
-from orchestrator.verify_cache.stage1.keying_run import KeyingProgress
+from orchestrator.verify_cache.stage1.keying_run import KeyingLimits, KeyingProgress
 from orchestrator.verify_cache.stage1.passes import (
     ModuleObservations,
     NoProducer,
@@ -123,7 +123,12 @@ from orchestrator.verify_cache.stage1_report import (
     report_record_path,
     run_report,
 )
-from orchestrator.verify_cache.stage1_report_limits import FILING_CAP
+from orchestrator.verify_cache.stage1_report_limits import (
+    FILING_CAP,
+    KEY_FILES_PER_MODULE_DEFAULT,
+    KEY_PAIRS_PER_RUN_DEFAULT,
+    LANDINGS_PER_RUN_DEFAULT,
+)
 from orchestrator.verify_cache.stage1_states import STATE_TEXT, SectionState
 from orchestrator.verify_evidence import UnitTier
 
@@ -1221,7 +1226,9 @@ class TestCli:
     def config_path(self, layout: Layout, server_url: str, monkeypatch: pytest.MonkeyPatch) -> Path:
         monkeypatch.setenv('ORCH_PROJECT_ROOT', str(layout.lane))
         path = layout.lane / 'dark-factory-orchestrator.yaml'
-        path.write_text(yaml.safe_dump({'project_root': str(layout.lane), 'fused_memory': {'url': server_url}}))
+        path.write_text(yaml.safe_dump({
+            'project_root': str(layout.lane), 'fused_memory': {'url': server_url}, 'git': {'main_branch': _main_ref(layout)},
+        }))
         return path
 
     def _invoke(self, config_path: Path, *options: str) -> Result:
@@ -1268,3 +1275,50 @@ class TestCli:
     def test_a_malformed_pass_record_exits_1(self, layout: Layout, config_path: Path) -> None:
         _a_malformed_pass(layout)
         assert self._invoke(config_path).exit_code == EXIT_COULD_NOT_READ
+
+    def test_the_pairs_budget_reaches_the_keying_run(
+        self, layout: Layout, config_path: Path,
+    ) -> None:
+        _keyed_scene(layout)
+        result = self._invoke(
+            config_path, '--key-pairs-per-run', '1', '--landings-per-run', '1', '--key-files-per-module', '1',
+        )
+        assert result.exit_code == 0, result.output
+        assert any('pairs keyed this run: 1; pairs remaining: 1' in line for line in result.output.splitlines())
+        keying = _last_run(layout)['keying']
+        assert (keying['pairs_keyed'], keying['pairs_remaining']) == (1, 1)
+
+    @pytest.mark.parametrize(
+        ('options', 'limits'),
+        [
+            (
+                ('--key-pairs-per-run', '3', '--landings-per-run', '4', '--key-files-per-module', '5'),
+                KeyingLimits(3, 4, 5),
+            ),
+            ((), KeyingLimits(KEY_PAIRS_PER_RUN_DEFAULT, LANDINGS_PER_RUN_DEFAULT, KEY_FILES_PER_MODULE_DEFAULT)),
+        ],
+        ids=['given', 'default'],
+    )
+    def test_each_keying_option_reaches_the_report_inputs_or_takes_its_default(
+        self, layout: Layout, config_path: Path, monkeypatch: pytest.MonkeyPatch,
+        options: tuple[str, ...], limits: KeyingLimits,
+    ) -> None:
+        reached: list[ReportInputs] = []
+
+        async def capturing(inputs: ReportInputs) -> int:
+            reached.append(inputs)
+            return 0
+
+        monkeypatch.setattr(stage1_report, 'run_report', capturing)
+        result = self._invoke(config_path, *options)
+        assert result.exit_code == 0, result.output
+        [inputs] = reached
+        assert inputs.keying == limits
+        assert inputs.runs_db == runs_db_of(layout.checkout)
+        assert inputs.main_ref == _main_ref(layout)
+
+    @pytest.mark.parametrize('option', ['--key-pairs-per-run', '--landings-per-run', '--key-files-per-module'])
+    def test_a_zero_keying_budget_is_refused(self, config_path: Path, option: str) -> None:
+        result = self._invoke(config_path, option, '0')
+        assert result.exit_code == 2
+        assert option in result.output

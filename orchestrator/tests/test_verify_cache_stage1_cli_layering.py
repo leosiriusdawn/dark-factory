@@ -59,3 +59,10 @@ def test_importing_the_stage1_report_appends_the_checkout_root_the_cli_must_not(
 
     assert effect['stage1_loaded'] is True
     assert effect['added'] == [effect['checkout']]
+
+
+def test_importing_the_section_states_leaves_the_stage1_package_unloaded_and_sys_path_unchanged(tmp_path: Path):
+    effect = _import_effect('orchestrator.verify_cache.stage1_states', tmp_path)
+
+    assert effect['stage1_loaded'] is False
+    assert effect['added'] == []
