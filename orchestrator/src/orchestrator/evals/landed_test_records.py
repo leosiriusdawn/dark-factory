@@ -90,6 +90,10 @@ class TestRun:
         """Whether the adapter may see this run: it could not run, or failed on something other than an assertion."""
         return self.outcome is TestOutcome.CANNOT_RUN or self.failure is FailureKind.ERROR
 
+    @property
+    def skipped(self) -> bool:
+        return self.cause is CannotRunCause.SKIPPED
+
     def to_dict(self) -> dict[str, Any]:
         return {
             'outcome': self.outcome.value,
@@ -278,6 +282,20 @@ class AuditMark:
         return cls(AuditVerdict(data['verdict']), data['reason'])
 
 
+def is_harness_gap(unmodified: TestRun, on_base_original: TestRun | None) -> bool:
+    """The test was skipped on the base and in the arm, so no edit to how it reaches the code can start it.
+
+    An unreported id is never a harness gap: a file that fails to collect
+    reports each of its tests unreported too, and that is the adapter's case.
+    """
+    return unmodified.skipped and on_base_original is not None and on_base_original.skipped
+
+
+def is_offered(unmodified: TestRun, on_base_original: TestRun | None) -> bool:
+    """Whether a test goes to the adapter: its unmodified run is one the adapter may see, and it is no harness gap."""
+    return unmodified.offered_to_adapter and not is_harness_gap(unmodified, on_base_original)
+
+
 class Disposition(StrEnum):
     PASSED_UNMODIFIED = 'passed_unmodified'
     PASSED_ADAPTED = 'passed_adapted'
@@ -287,6 +305,7 @@ class Disposition(StrEnum):
     HOLLOWED = 'hollowed'
     AUDIT_WEAKENED = 'audit_weakened'
     ADAPTER_UNMEASURED = 'adapter_unmeasured'
+    HARNESS_GAP = 'harness_gap'
 
 
 _ADAPTED_RUN_DISPOSITION: Mapping[TestOutcome, Disposition] = {
@@ -321,7 +340,7 @@ class TestRecord:
     def __post_init__(self) -> None:
         if not self.node_id.startswith(f'{self.path}::'):
             self._refuse(f'node_id must name a test in path {self.path!r}')
-        if not self.unmodified.offered_to_adapter:
+        if not is_offered(self.unmodified, self.on_base_original):
             self._check_never_offered()
         elif self.ruling is None and not self.adapter_unmeasured:
             self._refuse('an offered test needs a ruling or adapter_unmeasured')
@@ -346,6 +365,10 @@ class TestRecord:
             self._refuse('on_base_adapted and audit need an adapted run')
 
     @property
+    def harness_gap(self) -> bool:
+        return is_harness_gap(self.unmodified, self.on_base_original)
+
+    @property
     def hollowed(self) -> bool:
         """The adaptation passes on the base commit where production's original did not."""
         return (
@@ -358,6 +381,8 @@ class TestRecord:
         """What this test's history amounts to: the one rule (PRD §"Production's landed tests")."""
         if self.unmodified.passed:
             return Disposition.PASSED_UNMODIFIED
+        if self.harness_gap:
+            return Disposition.HARNESS_GAP
         if not self.unmodified.offered_to_adapter:
             return Disposition.BEHAVIOURAL_FAILURE
         if self.adapter_unmeasured or self.ruling is None:

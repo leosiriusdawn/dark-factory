@@ -44,6 +44,7 @@ from orchestrator.evals.landed_test_records import (
     TestRecord,
     TestRun,
     classify_run,
+    is_offered,
     landed_tests_path,
     load_arm_record,
     save_arm_record,
@@ -301,21 +302,18 @@ async def _check_over_base(
         return TaskCheck(task.task_id, TaskOutcome.BASE_UNPROVISIONED)
     modules = deps.resolve_modules(config, list(production.sources))
     base = _TreeRunner(base_tree, config, modules, deps.run_ids)
-    originals = await base.run([node_id for node_id, _ in production.node_ids])
+    on_base = await base.run([node_id for node_id, _ in production.node_ids])
     arms = []
     for cell in task.cells:
-        arm = await check_arm(cell, production, config, deps)
-        arms.append(await _sanity(arm, base, production.sources, originals))
+        arm = await check_arm(cell, production, config, deps, on_base=on_base)
+        arms.append(await _sanity(arm, base, production.sources))
     return TaskCheck(task.task_id, TaskOutcome.CHECKED, tuple(arms))
 
 
-async def _sanity(
-    arm: ArmRecord, base: _TreeRunner, originals: Mapping[str, str], on_base: Mapping[str, TestRun],
-) -> ArmRecord:
-    """*arm* with each test's original base run, and each adapted test re-run on the base in its adapted text."""
-    tests = tuple(replace(test, on_base_original=on_base[test.node_id]) for test in arm.tests)
+async def _sanity(arm: ArmRecord, base: _TreeRunner, originals: Mapping[str, str]) -> ArmRecord:
+    """*arm* with each adapted test re-run on the base in its adapted text."""
     rounds: dict[int, list[TestRecord]] = {}
-    for test in tests:
+    for test in arm.tests:
         if test.adapted_round is not None:
             rounds.setdefault(test.adapted_round, []).append(test)
     on_base_adapted: dict[str, TestRun] = {}
@@ -324,7 +322,7 @@ async def _sanity(
         on_base_adapted.update(await _run_with_texts(base, texts, originals, [test.node_id for test in adapted]))
     return replace(arm, tests=tuple(
         replace(test, on_base_adapted=on_base_adapted[test.node_id]) if test.node_id in on_base_adapted else test
-        for test in tests
+        for test in arm.tests
     ))
 
 
@@ -407,24 +405,30 @@ def _audit_marks(answer: Scored[AuditAnswer] | Unmeasured, items: Sequence[Audit
 
 async def check_arm(
     cell: ShadowCell, production: ProductionTests, config: OrchestratorConfig, deps: LandedTestDeps,
+    *, on_base: Mapping[str, TestRun],
 ) -> ArmRecord:
-    """*cell*'s record: production's tests run unmodified in its blinded tree, then adapted (PRD steps 2 to 4)."""
+    """*cell*'s record: production's tests run unmodified in its blinded tree, then adapted (PRD steps 2 to 4).
+
+    *on_base* is each original test's run on the base commit; a test with
+    none there is never a harness gap.
+    """
     overlay = production.files.overlay
     tree = await materialise_blinded_tree(config.project_root, _tip_sha(cell), overlay, deps.scratch_root)
     try:
-        return await _check_tree(cell, production, tree, config, deps)
+        return await _check_tree(cell, production, on_base, tree, config, deps)
     finally:
         await release_blinded_tree(tree)
 
 
 async def _check_tree(
-    cell: ShadowCell, production: ProductionTests, tree: Path, config: OrchestratorConfig, deps: LandedTestDeps,
+    cell: ShadowCell, production: ProductionTests, on_base: Mapping[str, TestRun], tree: Path,
+    config: OrchestratorConfig, deps: LandedTestDeps,
 ) -> ArmRecord:
     if not await deps.provision(tree, config):
         return _arm_record(cell, production, unmeasured=ArmUnmeasured.PROVISIONING_FAILED)
     modules = deps.resolve_modules(config, list(production.sources))
     arm = _ArmRun(_TreeRunner(tree, config, modules, deps.run_ids), deps.adapter, production.sources)
-    await arm.run(production.node_ids)
+    await arm.run(production.node_ids, on_base)
     return _arm_record(
         cell, production,
         tests=arm.records(), adaptations=tuple(arm.adaptations), adapter_cost_usd=arm.adapter_cost_usd,
@@ -494,6 +498,7 @@ class _Progress:
     node_id: str
     path: str
     unmodified: TestRun
+    on_base_original: TestRun | None
     ruling: AdapterRuling | None = None
     adapter_unmeasured: bool = False
     adapted: TestRun | None = None
@@ -509,7 +514,7 @@ class _Progress:
         if self.adapter_unmeasured:
             return False
         if self.ruling is None:
-            return self.unmodified.offered_to_adapter
+            return is_offered(self.unmodified, self.on_base_original)
         return self.ruling.verdict is AdapterVerdict.ADAPTED and not self.latest_run.ran
 
     def ruled(self, ruling: AdapterRuling, run: TestRun | None, round_: int) -> _Progress:
@@ -522,6 +527,7 @@ class _Progress:
             node_id=self.node_id,
             path=self.path,
             unmodified=self.unmodified,
+            on_base_original=self.on_base_original,
             ruling=self.ruling,
             adapter_unmeasured=self.adapter_unmeasured,
             adapted=self.adapted,
@@ -544,9 +550,11 @@ class _ArmRun:
     def records(self) -> tuple[TestRecord, ...]:
         return tuple(progress.to_record() for progress in self._progress.values())
 
-    async def run(self, node_ids: Sequence[tuple[str, str]]) -> None:
+    async def run(self, node_ids: Sequence[tuple[str, str]], on_base: Mapping[str, TestRun]) -> None:
         unmodified = await self._runner.run([node_id for node_id, _ in node_ids])
-        self._progress = {node_id: _Progress(node_id, path, unmodified[node_id]) for node_id, path in node_ids}
+        self._progress = {
+            node_id: _Progress(node_id, path, unmodified[node_id], on_base.get(node_id)) for node_id, path in node_ids
+        }
         for round_ in range(1, MAX_ADAPTER_ROUNDS + 1):
             offered = [progress for progress in self._progress.values() if progress.awaiting_adapter]
             if not offered:

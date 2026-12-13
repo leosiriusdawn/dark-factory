@@ -485,12 +485,21 @@ The parameters the task left open, fixed here:
   id, an `ImportError`/`ModuleNotFoundError` raised in the test, or a `TypeError` from Python
   call binding (a missing or unexpected argument, a wrong positional count, multiple values for
   one argument). Fail: everything else, split into assertion failures (`AssertionError`, a
-  rewritten `assert`, pytest's `Failed:`) and other errors.
+  rewritten `assert`, pytest's `Failed:`) and other errors. A **harness gap** is a test skipped
+  both on the base commit and in the arm's unmodified run: it never started, for a reason
+  outside the code, so no edit to how it reaches the code can start it. It is never offered to
+  the adapter and is counted apart, outside every share. An unreported id is never a harness
+  gap: the node-id runner reports each test of a file that fails to collect (a module-scope
+  import of a renamed name, the case the adapter exists for) as an unreported id with no detail
+  (measured 2026-12-13). A test the project's pytest `addopts` deselect (`large`, `host`)
+  therefore stays "cannot run" and is offered, though no edit can start it; clearing the marker
+  filter instead would run `host` tests, which touch the deployed machine. *(Amended
+  2026-12-13, before any result existed, on review.)*
 - **Adapter.** A Claude opus agent at effort high, in a blinded copy of the arm's tree: the
   tree is exported into an opaque directory and re-initialised as a fresh one-commit repo with
   a neutral author and message. It has read-only tools and no MCP, and is never told the
   model, candidate, cell or any review artifact. Round 1 offers tests that cannot run or failed
-  with a non-assertion error. An assertion failure is never offered ("the adapter never edits a
+  with a non-assertion error, never a harness gap. An assertion failure is never offered ("the adapter never edits a
   test in response to an assertion failure"). Later rounds, at most 3 rounds in all, offer only
   tests still unable to run. A test's first run that is not "cannot run" freezes its result.
 - **Sanity.** Every task's original production tests also run once on the base commit. An
@@ -504,10 +513,10 @@ The parameters the task left open, fixed here:
   with no measured audit is UNAUDITED. An unmeasured audit is never read as clean.
 - **Report.** Per arm against the control (`shadow_eval.consequence_implementer`, the
   incumbent implementer control, unless `--control` names another), on the tasks both have
-  records for: shares of production's tests passing unmodified, passing after adaptation
+  records for: shares of production's tests, harness gaps excluded, passing unmodified, passing after adaptation
   (unmodified plus accepted adaptations, with the adaptation-only share beside it), not
   portable, and behavioural failure. Still-cannot-run, hollowed, weakened and
-  adapter-unmeasured tests are counted apart, beside the count of tests that already pass on
+  adapter-unmeasured tests are counted apart, as are harness gaps, beside the count of tests that already pass on
   the base. Not portable is never a failure. Pilot figures per arm: tests that ran unmodified,
   tests the adapter adapted, tests not portable, and the audit's weakened share.
 - **Records.** Each arm's record is stored beside its cell's result as

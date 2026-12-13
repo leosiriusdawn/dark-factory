@@ -2,8 +2,9 @@
 
 The report's shares, its weakened ceiling and its tags are pre-registered in
 plans/live-shadow-eval-prd.md §"Production's landed tests (task 11772)".
-Every share is of all production tests on the tasks an arm and the control
-both measured; not portable sits in the denominator and is never a failure.
+Every share is of the production tests the harness ran on the tasks an arm
+and the control both measured: a harness gap is counted apart, and not
+portable sits in the denominator and is never a failure.
 :func:`line_shares` is the one summary of a record set, used by every line
 here and by the C5 report's landed-tests column.
 """
@@ -37,7 +38,7 @@ _NO_FIGURE = '-'
 _COLUMNS = (
     'arm', 'tasks', 'tests', 'unmod', 'adapt', 'adapt only', 'np', 'fail',
     'ctl unmod', 'ctl adapt', 'ctl np', 'ctl fail',
-    'cannot run', 'hollowed', 'weakened', 'adapter unmeasured', 'base pass',
+    'cannot run', 'hollowed', 'weakened', 'adapter unmeasured', 'harness gap', 'base pass',
     'ran unmod', 'adapted', 'unmeasured arms', 'tag',
 )
 
@@ -62,7 +63,12 @@ class LandedTestShares:
 
     @property
     def tests(self) -> int:
-        return sum(self.counts.values())
+        """The tests the harness ran, every share's denominator: each disposition but a harness gap."""
+        return sum(count for disposition, count in self.counts.items() if disposition is not Disposition.HARNESS_GAP)
+
+    @property
+    def harness_gaps(self) -> int:
+        return self.count(Disposition.HARNESS_GAP)
 
     @property
     def pass_unmodified(self) -> float | None:
@@ -92,6 +98,7 @@ class LandedTestShares:
     def to_dict(self) -> dict[str, Any]:
         return {
             'tests': self.tests,
+            'harness_gaps': self.harness_gaps,
             'tasks': self.tasks,
             'counts': {disposition.value: count for disposition, count in self.counts.items()},
             'base_pass': self.base_pass,
@@ -328,8 +335,8 @@ def _preamble(report: LandedTestReport) -> list[str]:
     lines = [
         f"Production's landed tests, per arm against the control {report.control}",
         f'Pre-registered: {PREREGISTRATION}',
-        'Shares are of all production tests on the tasks an arm and the control both measured; '
-        'not portable is never a failure.',
+        'Shares are of the production tests the harness ran on the tasks an arm and the control both measured; '
+        'harness gaps are counted apart, and not portable is never a failure.',
         f'Landed tasks with records: {report.tasks}',
         f'Audit: {audit.audited} measured, {audit.weakened} weakened ({_percent(audit.weakened_share)}), '
         f'ceiling {report.weakened_ceiling:.0%}' + (f': {audit.tag.value}' if audit.tag else ''),
@@ -368,6 +375,7 @@ def _row(
         'hollowed': str(shares.count(Disposition.HOLLOWED)),
         'weakened': str(shares.count(Disposition.AUDIT_WEAKENED)),
         'adapter unmeasured': str(shares.count(Disposition.ADAPTER_UNMEASURED)),
+        'harness gap': str(shares.harness_gaps),
         'base pass': str(shares.base_pass),
         'ran unmod': str(shares.ran_unmodified),
         'adapted': str(shares.adapted),

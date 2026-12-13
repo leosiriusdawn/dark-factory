@@ -40,6 +40,9 @@ ERROR_FAILED = TestRun(TestOutcome.FAILED, failure=FailureKind.ERROR, detail='At
 IMPORT_CANNOT_RUN = TestRun(
     TestOutcome.CANNOT_RUN, cause=CannotRunCause.IMPORT, detail="ImportError: cannot import name 'mul'",
 )
+SKIPPED = classify_run(NodeIdResult('skipped'))
+UNREPORTED = classify_run(NodeIdResult('error'))
+COLLECTION_ERROR = classify_run(NodeIdResult('error', 'collection failure'))
 
 ADAPTED = AdapterRuling(NODE_ID, AdapterVerdict.ADAPTED, reason='mul is named multiply here')
 LEFT_AS_IS = AdapterRuling(NODE_ID, AdapterVerdict.LEFT_AS_IS, reason='real behavioural difference')
@@ -172,6 +175,30 @@ class TestDisposition:
         assert record.disposition is Disposition.NOT_PORTABLE
         assert record.ruling is not None
         assert record.ruling.internal == 'calc._CACHE'
+
+    def test_a_test_skipped_on_the_base_and_in_the_arm_is_a_harness_gap_needing_no_ruling(self):
+        record = _record(unmodified=SKIPPED, on_base_original=SKIPPED)
+
+        assert record.harness_gap
+        assert record.disposition is Disposition.HARNESS_GAP
+
+    def test_a_ruling_on_a_harness_gap_is_refused(self):
+        with pytest.raises(ValueError, match='ruling'):
+            _record(unmodified=SKIPPED, on_base_original=SKIPPED, ruling=LEFT_AS_IS)
+
+    @pytest.mark.parametrize(
+        ('arm', 'base'),
+        [(SKIPPED, None), (SKIPPED, COLLECTION_ERROR), (SKIPPED, UNREPORTED), (UNREPORTED, UNREPORTED),
+         (UNREPORTED, SKIPPED)],
+    )
+    def test_anything_but_a_skip_on_both_is_no_harness_gap_and_is_offered(self, arm, base):
+        with pytest.raises(ValueError, match='ruling'):
+            _record(unmodified=arm, on_base_original=base)
+
+        record = _record(unmodified=arm, on_base_original=base, ruling=NOT_PORTABLE)
+
+        assert not record.harness_gap
+        assert record.disposition is Disposition.NOT_PORTABLE
 
     def test_an_unmeasured_adapter_is_its_own_disposition(self):
         record = _record(unmodified=IMPORT_CANNOT_RUN, adapter_unmeasured=True)

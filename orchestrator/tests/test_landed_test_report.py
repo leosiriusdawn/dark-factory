@@ -98,6 +98,13 @@ def not_portable() -> TestRecord:
     )
 
 
+SKIPPED = TestRun(TestOutcome.CANNOT_RUN, cause=CannotRunCause.SKIPPED)
+
+
+def harness_gap() -> TestRecord:
+    return TestRecord(_id(), PATH, SKIPPED, on_base_original=SKIPPED)
+
+
 def adapter_unmeasured() -> TestRecord:
     return TestRecord(_id(), PATH, CANNOT_RUN, on_base_original=CANNOT_RUN, adapter_unmeasured=True)
 
@@ -167,6 +174,18 @@ class TestPerArmShares:
 
         alpha = _line(report, ALPHA).arm
         assert (alpha.not_portable, alpha.behavioural_failure, alpha.pass_after_adaptation) == (1.0, 0.0, 0.0)
+
+    def test_a_harness_gap_is_counted_apart_and_outside_every_share(self):
+        shares = line_shares([arm(ALPHA, 't1', passed_unmodified(), behavioural_failure(), harness_gap())])
+
+        assert (shares.tests, shares.harness_gaps) == (2, 1)
+        assert (shares.pass_unmodified, shares.behavioural_failure) == (0.5, 0.5)
+        assert shares.to_dict()['harness_gaps'] == 1
+        report = build_landed_test_report(
+            [arm(CONTROL, 't1', passed_unmodified()), arm(ALPHA, 't1', passed_unmodified(), harness_gap())],
+            control=CONTROL,
+        )
+        assert landed_table_rows(render_text(report))[ALPHA]['harness gap'] == '1'
 
     def test_the_pilot_figures_count_tests_that_ran_unmodified_were_adapted_or_were_not_portable(self):
         alpha = _line(build_landed_test_report(_records(), control=CONTROL), ALPHA).arm

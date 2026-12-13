@@ -168,7 +168,7 @@ def candidate_cell(rig: LandedRig) -> ShadowCell:
 
 async def _check(rig: LandedRig, cell: ShadowCell, deps: LandedTestDeps) -> ArmRecord:
     production = ProductionTests.of(await landed_test_files(rig.root, rig.reference_sha))
-    return await check_arm(cell, production, _config(rig.root), deps)
+    return await check_arm(cell, production, _config(rig.root), deps, on_base={})
 
 
 def _by_id(record: ArmRecord) -> dict[str, TestRecord]:
@@ -435,6 +435,36 @@ class TestCheckTaskSanity:
         assert checked.arms == ()
         assert adapter.requests == []
         assert list(scratch.iterdir()) == []
+
+
+HARNESS_GAP_TESTS = (
+    'import pytest\n\n\n'
+    "@pytest.mark.skip(reason='needs the host')\n"
+    'def test_on_host():\n    from calc import mul\n    assert mul(2, 3) == 6\n\n\n'
+    'def test_mul():\n    from calc import mul\n    assert mul(2, 3) == 6\n'
+)
+TEST_ON_HOST = f'{TEST_PATH}::test_on_host'
+MUL_NOT_PORTABLE = AdapterAnswer(
+    edits=(), rulings=(AdapterRuling(TEST_MUL, AdapterVerdict.NOT_PORTABLE, 'no mul here', internal='calc.mul'),),
+)
+
+
+@runs_real_pytest
+class TestCheckTaskHarnessGap:
+    async def test_a_test_skipped_on_the_base_and_in_the_arm_is_a_harness_gap_never_offered(self, tmp_path, scratch):
+        rig = build_landed_rig(tmp_path / RIG_DIR, production_tests={TEST_PATH: HARNESS_GAP_TESTS})
+        adapter = ScriptedAdapter({1: MUL_NOT_PORTABLE})
+
+        checked = await check_task(_task(rig, candidate_cell(rig)), _config(rig.root), _deps(scratch, adapter))
+
+        tests = _by_id(_arm(checked.arms, CANDIDATE_CELL))
+        on_host = tests[TEST_ON_HOST]
+        assert (on_host.unmodified.cause, on_host.on_base_original and on_host.on_base_original.cause) == (
+            CannotRunCause.SKIPPED, CannotRunCause.SKIPPED,
+        )
+        assert (on_host.ruling, on_host.disposition) == (None, Disposition.HARNESS_GAP)
+        assert tests[TEST_MUL].disposition is Disposition.NOT_PORTABLE
+        assert [_offered_ids(request) for request in adapter.requests] == [[TEST_MUL]]
 
 
 TS_TEST = 'pkg/tests/calc.test.ts'
