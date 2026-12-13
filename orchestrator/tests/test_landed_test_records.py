@@ -7,6 +7,7 @@ below are copied from shapes measured with pytest on 2026-12-13.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -307,6 +308,13 @@ class TestArmRecord:
 
         assert ArmRecord.from_dict(json.loads(json.dumps(record.to_dict()))) == record
         assert record.unmeasured == 'provisioning_failed'
+
+    def test_a_record_is_complete_unless_unmeasured_or_holding_an_adapter_unmeasured_test(self):
+        record = replace(_full_arm_record(), tests=(_record(unmodified=PASSED),))
+        unmeasured = replace(record, tests=(), adaptations=(), unmeasured=ArmUnmeasured.PROVISIONING_FAILED)
+        adapter_unmeasured = replace(record, tests=(_record(unmodified=IMPORT_CANNOT_RUN, adapter_unmeasured=True),))
+
+        assert (record.complete, unmeasured.complete, adapter_unmeasured.complete) == (True, False, False)
 
     def test_an_unmeasured_record_holds_no_test_outcomes(self):
         with pytest.raises(ValueError, match='unmeasured'):

@@ -687,6 +687,32 @@ class TestRunLandedTestCheck:
         assert len(adapter.requests) == 1
         assert _stored_record(candidate).adapter_cost_usd == ADAPTER_ROUND_COST_USD
 
+    async def test_an_unmeasured_or_unreadable_record_is_checked_again_without_force(self, tmp_path, scratch):
+        rig = build_landed_rig(tmp_path / RIG_DIR)
+        project = make_project(tmp_path)
+        control, candidate = _seed_rig_arms(project, rig)
+        assert control.result_path is not None and candidate.result_path is not None
+        for path, text in (
+            (landed_tests_path(control.result_path), '{not json'),
+            (
+                landed_tests_path(candidate.result_path),
+                json.dumps(replace(_bare_record(candidate), unmeasured=ArmUnmeasured.PROVISIONING_FAILED).to_dict()),
+            ),
+        ):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding='utf-8')
+        adapter = ScriptedAdapter({1: RENAMED_TO_MULTIPLY})
+
+        run = await run_landed_test_check(
+            landed_population(project.store, PROJECT_ID), _config(rig.root), _deps(scratch, adapter),
+        )
+
+        assert (sorted(run.written), run.kept) == (
+            sorted(landed_tests_path(cell.result_path) for cell in (control, candidate) if cell.result_path), (),
+        )
+        assert len(adapter.requests) == 1
+        assert [_stored_record(cell).complete for cell in (control, candidate)] == [True, True]
+
     async def test_a_task_whose_landed_change_has_no_test_file_is_reported_and_writes_no_record(
         self, tmp_path, scratch,
     ):

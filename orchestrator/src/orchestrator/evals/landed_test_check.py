@@ -38,6 +38,7 @@ from orchestrator.evals.landed_test_records import (
     AdapterRuling,
     AdapterVerdict,
     ArmRecord,
+    ArmRecordLoadError,
     ArmUnmeasured,
     AuditMark,
     AuditVerdict,
@@ -243,6 +244,10 @@ class LandedTestRun:
     audited: tuple[Path, ...]
 
     @property
+    def checked(self) -> tuple[str, ...]:
+        return self._task_ids(TaskOutcome.CHECKED)
+
+    @property
     def without_landed_tests(self) -> tuple[str, ...]:
         return self._task_ids(TaskOutcome.NO_LANDED_TESTS)
 
@@ -257,18 +262,21 @@ class LandedTestRun:
 async def run_landed_test_check(
     population: LandedPopulation, config: OrchestratorConfig, deps: LandedTestDeps, *, force: bool = False,
 ) -> LandedTestRun:
-    """Check each task's arms that have no record yet (every arm when *force*), then audit every stored record.
+    """Check each task's arms without a complete record (every arm when *force*), then audit every stored record.
 
-    Each task's records are written as it finishes; the audit then fills the
-    marks each stored record lacks and rewrites only the records it changed.
+    A record that is unmeasured, holds an adapter-unmeasured test, or cannot
+    be read is checked again, as a missing one is, so a transient failure is
+    never sticky. Each task's records are written as it finishes; the audit
+    then fills the marks each stored record lacks and rewrites only the
+    records it changed.
     """
     checks: list[TaskCheck] = []
     written: list[Path] = []
     kept: list[Path] = []
     for task in population.tasks:
-        recorded = {cell.cell_id for cell in task.cells if landed_tests_path(_result_path(cell)).exists()}
-        kept.extend(landed_tests_path(_result_path(cell)) for cell in task.cells if cell.cell_id in recorded and not force)
-        pending = tuple(cell for cell in task.cells if force or cell.cell_id not in recorded)
+        keep = {cell.cell_id for cell in task.cells if not force and _has_complete_record(cell)}
+        kept.extend(landed_tests_path(_result_path(cell)) for cell in task.cells if cell.cell_id in keep)
+        pending = tuple(cell for cell in task.cells if cell.cell_id not in keep)
         if not pending:
             continue
         checked = await check_task(replace(task, cells=pending), config, deps)
@@ -279,9 +287,25 @@ async def run_landed_test_check(
     return LandedTestRun(tuple(checks), population.skipped, tuple(written), tuple(kept), audited)
 
 
+def _has_complete_record(cell: ShadowCell) -> bool:
+    try:
+        record = load_arm_record(_result_path(cell))
+    except ArmRecordLoadError:
+        return False
+    return record is not None and record.complete
+
+
+def _readable_record(result_path: Path) -> ArmRecord | None:
+    """The record stored beside *result_path*; None when there is none or it cannot be read (the report names it)."""
+    try:
+        return load_arm_record(result_path)
+    except ArmRecordLoadError:
+        return None
+
+
 async def _audit_stored(population: LandedPopulation, auditor: TestAuditor) -> tuple[Path, ...]:
     result_paths = [_result_path(cell) for task in population.tasks for cell in task.cells]
-    stored = [(path, record) for path in result_paths if (record := load_arm_record(path)) is not None]
+    stored = [(path, record) for path in result_paths if (record := _readable_record(path)) is not None]
     audited = await audit_records([record for _, record in stored], auditor)
     return tuple(
         save_arm_record(after, path) for (path, before), after in zip(stored, audited, strict=True) if after != before

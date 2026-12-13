@@ -772,7 +772,7 @@ LANDED_TESTS_SCRATCH = 'landed-tests'
               help='Check only the first N landed tasks, in landing order (default: every landed task).')
 @click.option('--control', default=None,
               help='The arm every other arm is set against (default: shadow_eval.consequence_implementer).')
-@click.option('--force', is_flag=True, help='Re-check arms that already have a record.')
+@click.option('--force', is_flag=True, help='Re-check arms that already have a complete record.')
 @click.option('--report-only', is_flag=True, help='Report the stored records without running the check.')
 @click.option('--json', 'as_json', is_flag=True, help='Emit the report as JSON.')
 def eval_shadow_landed_tests_cmd(config, limit_tasks, control, force, report_only, as_json):
@@ -802,7 +802,8 @@ def eval_shadow_landed_tests_cmd(config, limit_tasks, control, force, report_onl
     if population.tasks and not report_only:
         run = asyncio.run(_run_landed_test_check(population, config, force=force))
         click.echo(
-            f'landed-tests: checked {len(run.tasks)} task(s); records written {len(run.written)}, '
+            f'landed-tests: checked {len(run.checked)} task(s), no landed tests {len(run.without_landed_tests)}, '
+            f'base unprovisioned {len(run.base_unprovisioned)}; records written {len(run.written)}, '
             f'kept {len(run.kept)}, audited {len(run.audited)}',
             err=True,
         )

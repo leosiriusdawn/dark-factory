@@ -479,6 +479,11 @@ class ArmRecord:
     def _refuse(self, invariant: str) -> None:
         raise ValueError(f'ArmRecord {self.cell_id!r}: {invariant}')
 
+    @property
+    def complete(self) -> bool:
+        """Nothing in it is unmeasured: its tree provisioned, and the adapter answered for every test it was offered."""
+        return self.unmeasured is None and not any(test.adapter_unmeasured for test in self.tests)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             'project_id': self.project_id,

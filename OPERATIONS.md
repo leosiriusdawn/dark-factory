@@ -4384,8 +4384,10 @@ procedure is pre-registered in `plans/live-shadow-eval-prd.md`
 §"Production's landed tests (task 11772)"; `--limit-tasks 10` is its pilot.
 The check spends usage through one campaign usage gate. Each arm's record
 sits beside its cell's result as `<result stem>.landed-tests.json`. A re-run
-skips an arm that has one unless `--force` is given, and `--report-only`
-reads the records without running anything. Because it reads stored records
+skips an arm whose record is complete unless `--force` is given. A record that
+is unmeasured, holds a test the adapter left unmeasured, or cannot be read is
+checked again by the next run without `--force`. `--report-only` reads the
+records without running anything. Because it reads stored records
 only, `--report-only` cannot show the gaps a run met: skipped cells, tasks
 without landed tests, and tasks whose base commit failed to provision.
 Blinded trees are made under

@@ -301,7 +301,7 @@ def test_landed_tests_with_an_unmeasured_arm_record_exits_1_in_both_forms(projec
     assert json.loads(as_json.stdout)['complete'] is False
 
 
-def test_landed_tests_without_a_landed_cell_runs_the_check_on_nothing_and_reports_zero_tasks(project, tmp_path):
+def test_landed_tests_with_no_landed_cell_skips_the_check_and_reports_zero_tasks(project, tmp_path):
     seed_tipped_cell(project, candidate=CONTROL, reference_kind=ReferenceKind.NONE)
     seed_tipped_cell(project, reference_kind=ReferenceKind.NONE)
 
@@ -342,6 +342,7 @@ def test_landed_tests_a_task_whose_base_fails_to_provision_is_listed_and_exits_1
     assert result.exit_code == 1, result.output
     data = json.loads(result.stdout)
     assert (data['base_unprovisioned'], data['complete']) == ([landed_rig.TASK_ID], False)
+    assert 'checked 0 task(s), no landed tests 0, base unprovisioned 1;' in result.stderr
     for cell in cells:
         assert cell.result_path is not None
         assert not landed_tests_path(cell.result_path).exists()

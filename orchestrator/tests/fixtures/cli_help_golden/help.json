@@ -322,7 +322,7 @@
       ],
       [
         "--force",
-        "Re-check arms that already have a record."
+        "Re-check arms that already have a complete record."
       ],
       [
         "--report-only",

@@ -527,8 +527,11 @@ The parameters the task left open, fixed here:
   the base. Not portable is never a failure. Pilot figures per arm: tests that ran unmodified,
   tests the adapter adapted, tests not portable, and the audit's weakened share.
 - **Records.** Each arm's record is stored beside its cell's result as
-  `<result stem>.landed-tests.json`. A run is resumable: an arm with a record is skipped unless
-  forced, and the audit fills only missing marks.
+  `<result stem>.landed-tests.json`. A run is resumable: an arm whose record is complete is
+  skipped unless forced. A record that is unmeasured (its tree failed to provision), holds a
+  test the adapter left unmeasured, or cannot be read is checked again on the next run, as a
+  missing one is, so a transient failure is never sticky. The audit fills only missing or
+  unmeasured marks.
 
 ## Resolved design decisions
 
