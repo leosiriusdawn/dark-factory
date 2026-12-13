@@ -5,10 +5,20 @@ when that directory is on ``PYTHONPATH`` (``shared/src/shared/agent_pytest_recor
 and imports the standard library and pytest only, so it loads under any
 interpreter the agent runs pytest with. It needs pytest 7 or later.
 
-A session records only when ``DF_AGENT_PYTEST_RECORD_DIR`` names a directory
-and the process is not an xdist worker. Workers load this module too, so the
-module-level hook only registers a recorder object, on the controller, which
-sees every test through the reports the workers forward.
+At configure, every session that loads this module first removes the
+recorder's own env from ``os.environ`` (``DF_AGENT_PYTEST_RECORD_DIR`` and this
+directory's ``PYTHONPATH`` entry, the rule of
+``shared.agent_pytest_recording.without_agent_pytest_recording``), so the tests
+see the env of an unrecorded run and no child process records. A session then
+records only when that env named a record dir, the process is not an xdist
+worker, and ``PYTEST_CURRENT_TEST`` is unset (it is not nested in a test).
+Workers load this module too, so the module-level hook only registers a
+recorder object, on the controller, which sees every test through the reports
+the workers forward.
+
+The recorder never raises and never prints. When a hook fails (a session file
+it cannot write, say), it stops recording that session and appends
+``{"run_key", "error"}`` to ``<record dir>/write-errors.jsonl``, if it can.
 
 THE SESSION FILE. ``<record dir>/<run_key>.jsonl``, one JSON object per line,
 each line appended and closed on its own, so a killed session keeps every line
@@ -38,6 +48,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 _RECORD_DIR_ENV = 'DF_AGENT_PYTEST_RECORD_DIR'
+_WRITE_ERRORS = 'write-errors.jsonl'
 _RECORDER_NAME = 'df_agent_pytest_session_recorder'
 _PHASES = ('setup', 'call', 'teardown')
 _PRECEDENCE = ('fail', 'error', 'skip', 'pass')
@@ -46,23 +57,63 @@ _GIT_TIMEOUT_SECONDS = 10
 
 
 def pytest_configure(config: Any) -> None:
-    record_dir = os.environ.get(_RECORD_DIR_ENV)
-    if not record_dir or hasattr(config, 'workerinput'):
+    record_dir = os.environ.pop(_RECORD_DIR_ENV, None)
+    _drop_own_pythonpath_entry()
+    if not record_dir or hasattr(config, 'workerinput') or 'PYTEST_CURRENT_TEST' in os.environ:
         return
     config.pluginmanager.register(_SessionRecorder(config, record_dir), _RECORDER_NAME)
+
+
+def _drop_own_pythonpath_entry() -> None:
+    pythonpath = os.environ.get('PYTHONPATH')
+    if not pythonpath:
+        return
+    entries = pythonpath.split(os.pathsep)
+    own = os.path.dirname(os.path.abspath(__file__))
+    kept = [entry for entry in entries if entry != own]
+    if kept == entries:
+        return
+    if kept:
+        os.environ['PYTHONPATH'] = os.pathsep.join(kept)
+    else:
+        del os.environ['PYTHONPATH']
 
 
 class _SessionRecorder:
     def __init__(self, config: Any, record_dir: str) -> None:
         self._config = config
         self._record_dir = record_dir
+        self._run_key: str | None = None
         self._path: str | None = None
+        self._stopped = False
         self._pending: dict[str, dict[str, Any]] = {}
         self._collect_errors: set[str] = set()
 
     def pytest_sessionstart(self, session: Any) -> None:
         del session
-        run_key = uuid.uuid4().hex
+        self._guarded(self._start)
+
+    def pytest_runtest_logreport(self, report: Any) -> None:
+        self._guarded(self._on_test_report, report)
+
+    def pytest_collectreport(self, report: Any) -> None:
+        self._guarded(self._on_collect_report, report)
+
+    def pytest_sessionfinish(self, session: Any, exitstatus: Any) -> None:
+        del session
+        self._guarded(self._append, {'kind': 'finish', 'exitstatus': int(exitstatus)})
+
+    def _guarded(self, hook: Any, *args: Any) -> None:
+        if self._stopped:
+            return
+        try:
+            hook(*args)
+        except Exception as exc:
+            self._stopped = True
+            _note_write_error(self._record_dir, self._run_key, exc)
+
+    def _start(self) -> None:
+        run_key = self._run_key = uuid.uuid4().hex
         self._path = os.path.join(self._record_dir, f'{run_key}.jsonl')
         params = self._config.invocation_params
         invocation_dir = str(params.dir)
@@ -79,7 +130,7 @@ class _SessionRecorder:
             'dirty_files': None if toplevel is None else _dirty_files(toplevel),
         })
 
-    def pytest_runtest_logreport(self, report: Any) -> None:
+    def _on_test_report(self, report: Any) -> None:
         state = self._pending.setdefault(report.nodeid, {'outcome': 'pass', 'seconds': 0.0, 'detail': None})
         outcome = _phase_outcome(report)
         state['seconds'] += float(getattr(report, 'duration', 0.0) or 0.0)
@@ -90,7 +141,7 @@ class _SessionRecorder:
             del self._pending[report.nodeid]
             self._append({'kind': 'test', 'nodeid': report.nodeid, **state})
 
-    def pytest_collectreport(self, report: Any) -> None:
+    def _on_collect_report(self, report: Any) -> None:
         if not report.failed or not report.nodeid or report.nodeid in self._collect_errors:
             return
         self._collect_errors.add(report.nodeid)
@@ -102,15 +153,19 @@ class _SessionRecorder:
             'detail': _detail(report),
         })
 
-    def pytest_sessionfinish(self, session: Any, exitstatus: Any) -> None:
-        del session
-        self._append({'kind': 'finish', 'exitstatus': int(exitstatus)})
-
     def _append(self, line: dict[str, Any]) -> None:
         if self._path is None:
             return
         with open(self._path, 'a', encoding='utf-8') as handle:
             handle.write(json.dumps(line) + '\n')
+
+
+def _note_write_error(record_dir: str, run_key: str | None, exc: Exception) -> None:
+    try:
+        with open(os.path.join(record_dir, _WRITE_ERRORS), 'a', encoding='utf-8') as handle:
+            handle.write(json.dumps({'run_key': run_key, 'error': f'{type(exc).__name__}: {exc}'}) + '\n')
+    except Exception:
+        pass
 
 
 def _phase_outcome(report: Any) -> str:

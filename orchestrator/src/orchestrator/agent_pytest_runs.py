@@ -41,6 +41,7 @@ __all__ = ['ingest_record_dir', 'open_record_dir']
 logger = logging.getLogger(__name__)
 
 _RECORD_ROOT = ('.task', 'agent-pytest')
+_WRITE_ERRORS = 'write-errors.jsonl'
 
 
 def open_record_dir(worktree: Path) -> Path | None:
@@ -66,7 +67,9 @@ def ingest_record_dir(
     """Store every pytest session in *record_dir* that ran in *worktree*. Never raises."""
     try:
         owner = _Owner(worktree.resolve(), task_id, agent_session_id, agent_role)
-        stored = [_store_session(path, owner, db_path) for path in sorted(record_dir.glob('*.jsonl'))]
+        _report_write_errors(record_dir / _WRITE_ERRORS, owner)
+        session_files = sorted(path for path in record_dir.glob('*.jsonl') if path.name != _WRITE_ERRORS)
+        stored = [_store_session(path, owner, db_path) for path in session_files]
         if all(stored):
             shutil.rmtree(record_dir)
     except Exception:
@@ -89,6 +92,17 @@ class _SessionFile:
     header: dict[str, Any]
     tests: list[dict[str, Any]]
     exit_status: int | None
+
+
+def _report_write_errors(path: Path, owner: _Owner) -> None:
+    if not path.exists():
+        return
+    *complete, _ = path.read_text(encoding='utf-8').split('\n')
+    for line in _parsed_lines(path, complete):
+        logger.warning(
+            'agent_pytest_runs: task %s (%s) pytest session %s stopped recording: %s',
+            owner.task_id, owner.agent_role, line.get('run_key'), line.get('error'),
+        )
 
 
 def _store_session(path: Path, owner: _Owner, db_path: Path) -> bool:
