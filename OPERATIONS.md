@@ -2994,13 +2994,26 @@ session:
 - Warm-lane GC reclaim (`_run_warm_lane_gc_reclaim`) defers for each whole
   leg, 46 to 149 min per passing leg. That is the wait task 4189 removed for
   ephemeral lanes, and a local merge verify on this lane has always imposed
-  it.
+  it. Reclaim is the only relief `_warm_lane_disk_admission_blocked` has, so
+  under hard disk pressure during a leg, warm-lane admission blocks until the
+  leg releases `_merge-verify` (reclaim returns 127). Under `prefer_remote`
+  that exposure is new, about once per drift check, where before only a rare
+  local verify raised it.
 - The local host slot is held about 8 to 10 min longer per promote, for the
   copy and prune (task 6696 ruling 2).
 - Promote cadence now follows the drift cadence and drift passes. A replay of
   2026-12-04 to 2026-12-13 gives 6 promotes and a maximum lag of 82 landings;
   two failed checks in a row are what let the lag reach 82.
 - The promote runs in the drift legs' own task, never on the landing path.
+- The warm base can step back to older build inputs. A drift leg offers its
+  sample, which can be older than the base's stamp when a landing verified in
+  `_merge-verify` promoted the base while the leg waited for its slot. The
+  promote-by-need rule compares stamp and built commit by difference, not by
+  order, and `refresh-warm-base.sh` checks only that the commit is on main. So
+  if `Cargo.lock`, the toolchain file or cargo config changed between the two,
+  the base holds the sample's older build until the next promote. It needs a
+  local landing in that window and a build-input change, so it is rare under
+  `prefer_remote`.
 
 **Drift-check outcomes** (task 11000). The drift check runs one landed
 commit's full gate on the dispatching host and on a remote. It benches no host

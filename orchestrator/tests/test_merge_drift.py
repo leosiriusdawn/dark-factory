@@ -913,7 +913,9 @@ class TestDriftCheckLocalLegRunsWarm:
 
 _RECORDING_REFRESH_SCRIPT = """#!/usr/bin/env bash
 lane="$(dirname "$1")"
-if flock -n "${lane}.lock" true; then word=free; else word=held; fi
+flock -n -E 75 "${lane}.lock" true
+rc=$?
+case $rc in 0) word=free;; 75) word=held;; *) word="error-$rc";; esac
 echo "$word $*" >> "${lane}.refresh-calls"
 """
 
@@ -947,6 +949,8 @@ async def _persistent_lane_drift_scene(tmp_path: Path, verifier_results: list[Ve
     script.parent.mkdir(parents=True, exist_ok=True)
     script.write_text(_RECORDING_REFRESH_SCRIPT)
     script.chmod(0o755)
+    subprocess.run(['git', 'add', 'scripts/refresh-warm-base.sh'], cwd=repo, check=True)
+    subprocess.run(['git', 'commit', '-q', '-m', 'add recording refresh script'], cwd=repo, check=True)
     await commit_seed_script(repo, CURRENT_LOCKING_SEED_SCRIPT)
     git_ops = GitOps(
         persistent_lane_pool_git_config(base_target_dir=tmp_path / 'base'), repo,
