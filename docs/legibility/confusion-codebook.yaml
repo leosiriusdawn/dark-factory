@@ -1679,6 +1679,13 @@ entries:
     manifested_phase: recon
     note: 'The recon session checked task 6430''s metadata.files against main and found the path does not exist, which is the premise-verification gap this entry names. The digest does not show who filed the task, so origin phase is unknown. Partial match: the digest records a single not_found signal and does not show the task being dispatched on the bad premise.'
     evidence_quote: get_task 6430 metadata.files; git cat-file -e main:<path> -> does not exist. main..task/11256 = 0 commits; no dependents
+  - date: '2026-12-11'
+    project: dark_factory
+    session: a19077b0-a6bb-4a4c-a1d3-c715934d3289
+    origin_phase: unknown
+    manifested_phase: implement
+    note: The task named 'decision 9' of plans/deep-merge-ahead-prd.md, but the agent found that decision 9 is a different decision and that the only thrash statement is a different row. The agent corrected the premise on the task, so a task filed against a false premise reached dispatch.
+    evidence_quote: '**Premise correction:** the task puts the thrash-ladder note on "decision 9" of `plans/deep-merge-ahead-prd.md`. Decision 9 is actually "CAS staleness aborts the walk". The only thrash statement in that PRD is the boundary-test row "Deep fails never feed thrash guard", so the note goes beside that row.'
   last_seen_runs:
   - census-dark_factory-20261024
   - census-dark_factory-20261210
@@ -4598,6 +4605,14 @@ entries:
     manifested_phase: unknown
     invariant_violated: one-fact-one-home
     note: Partial fit. The agent superseded a shared-memory note recommending the importorskip approach, then explicitly left a related older note from task 6747 (recommending the Any-returning importlib approach) untouched, so a contradicted verdict stays live. The digest does not show the phase in which either note was written.
+  - date: '2026-12-11'
+    project: dark_factory
+    session: eff0ca18-77c7-4f65-918d-680513432a90
+    origin_phase: unknown
+    manifested_phase: unknown
+    invariant_violated: one-fact-one-home
+    note: The task description holds a superseded premise and its correction side by side because the correction tool can only append. Later readers see both, which matches the entry's stale, contradicted verdicts left unreconciled.
+    evidence_quote: The correction tool can only add entries, so the stale one stays in the task description with the new one beside it, and later readers will see both.
 - id: entry-cand-20260721-1
   title: Deferred MCP tool called before ToolSearch discovery guesses params and fails validation
   severity: medium
@@ -11347,6 +11362,13 @@ entries:
     manifested_phase: unknown
     note: The task worktree has no .venv, so the interpreter path fails with exit 127 (command-not-found in a task worktree). The digest does not show the phase, so both phases are unknown. The agent's fallback to the main checkout's .venv suggests it recognised the missing venv.
     evidence_quote: '.venv/bin/python: No such file or directory'
+  - date: '2026-12-11'
+    project: dark_factory
+    session: cca0a41e-c69c-4315-a85d-e70ebf2382e2
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Orchestrated task-worktree session hits ModuleNotFoundError on a fused_memory package path while the worktree has no .venv, matching the title's mechanism. The digest does not establish the phase, so both phases are unknown.
+    evidence_quote: 'ModuleNotFoundError: No module named ''fused_memory.maintenance.reembed''; ls: cannot access ''.venv'': No such file or directory'
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -31546,6 +31568,13 @@ entries:
     manifested_phase: unknown
     note: The digest's three guard trips are test-source and docstring lines (an assert line, a docstring, and a prose sentence), not runtime guard refusals. The detector counted source text as a guard trip, which is the mechanism this entry names. The entry's title cites the token 'blocked:' while this digest matches on 'done_gate_missing_files', so the match is on mechanism rather than exact token.
     evidence_quote: (record 44) [done_gate_missing_files] +    assert len(_pending_l1s(run, 'done_gate_missing_files')) == 1
+  - date: '2026-12-11'
+    project: dark_factory
+    session: cc119f68-5a06-4fff-ae49-22427434bc52
+    origin_phase: implement
+    manifested_phase: implement
+    note: The guard-trip detector recorded source/test-diff text containing the guard token 'done_gate_missing_files' as guard trips. The title names the token 'blocked:', so this is a match on the same counting mechanism with a different token.
+    evidence_quote: (record 51) [done_gate_missing_files] ...d)))\n    payload['error'] = 'other'\n    assert rejection.payload['error'] == 'done_gate_missing_files'
   filed_tickets:
   - ticket: tkt_0RXZ3MRRATKSWGCCHMAWYBMKKQ
     project_root: /home/leo/src/dark-factory
@@ -31943,6 +31972,41 @@ entries:
     manifested_phase: recon
     note: The sole not_found signal is a command-not-found phrase quoted from a recon agent's prose describing the __fallback__ profile, not an actual failed shell command, which is the mechanism this entry names.
     evidence_quote: '[command not found] ...s''s __fallback__ profile, which runs bare pytest/ruff/pyright — all fail with \"command not found\"'
+  - date: '2026-12-11'
+    project: dark_factory
+    session: 4d505628-6944-41d4-9207-9342a79a2198
+    origin_phase: implement
+    manifested_phase: implement
+    note: The not_found signal fired on source-code text being written in the session (f-string cause_hint literals and a grep-style condition at records 541, 547 and 589), not on a failed command. tool_error is 0. Only record 60 (wc on .task/iterations.jsonl) and record 87 (ModuleNotFoundError at RED collection) reflect real command output.
+    evidence_quote: '(record 547) [no such file or directory] cause_hint=f"[Errno 2] No such file or directory: ''{other_path}''",'
+  - date: '2026-12-11'
+    project: dark_factory
+    session: cc119f68-5a06-4fff-ae49-22427434bc52
+    origin_phase: implement
+    manifested_phase: implement
+    note: The not_found signal fired on 'does not exist' text from the task's own descriptive prose about a module the agent was about to write, not on a failed command. The title's exact token is command-not-found text, so this is a close match on the same mechanism.
+    evidence_quote: (record 33) [does not exist] ..._rejection`, `TRANSIENT_ERROR_TYPES` from `orchestrator.tool_rejection` (module does not exist yet).
+  - date: '2026-12-11'
+    project: dark_factory
+    session: a19077b0-a6bb-4a4c-a1d3-c715934d3289
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The not_found signal fired on 'does not exist' phrasing that appears inside quoted documentation prose (a PRD table row and a docstring), not on an actual failed lookup or command.
+    evidence_quote: (record 537) [does not exist] Returns the SHA on success, or None when the ref does not exist or
+  - date: '2026-12-11'
+    project: dark_factory
+    session: 387738c9-5449-494c-a624-210f8b5f1885
+    origin_phase: recon
+    manifested_phase: recon
+    note: The not_found signal fired on a recorded recon note that quotes a prior 'File does not exist' result, not on a failed tool call in this session. The codebook title names documentation prose as the source; here the quoted text comes from a recon journal record, but the mechanism (the signal matching quoted text instead of an actual failed command) is the same.
+    evidence_quote: '[does not exist] ...ot-video/docs/mass-task-reset-2026-04-21-findings.md this cycle returned "File does not exist". NOT met.'
+  - date: '2026-12-11'
+    project: dark_factory
+    session: a5921a63-20ab-4e42-a24b-abe418611eb0
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: 'The digest''s only signal is not_found: 1 with tool_error: 0. The matched text is a quoted memory record about a ModuleNotFoundError, not a failed command in this session.'
+    evidence_quote: '[modulenotfounderror] ...ith `from playwright.sync_api import Page` added to the conftest it failed with ModuleNotFoundError: No module named ''playwright''. So conftest fixtures that take pytest-playwright''s `page` must leave it unannotated.'
 candidates:
 - id: cand-20260715-1
   title: Recon remediation cycles timeout on fused-memory I/O
