@@ -1367,16 +1367,7 @@ class TestLocalRunnerBundle:
         (task_files None) reaches run_scoped as no files at all (task 7466).
         """
         run_scoped = AsyncMock(return_value=_make_pass_result())
-        config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
-        config.merge_verify_workspace = False
-        runner = LocalRunner(
-            merge_wt=MagicMock(),
-            config=config,
-            module_configs=[MagicMock()],  # type: ignore[list-item]
-            task_files=None,
-            run_scoped=run_scoped,
-            run_unscoped=AsyncMock(return_value=MagicMock(broken=False)),
-        )
+        runner = _make_local_runner(run_scoped=run_scoped)
 
         await runner.run_merge_verify('abc123', _make_spec())
 
