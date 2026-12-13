@@ -37,7 +37,6 @@ async def test_a_forked_scene_rebases_onto_main_with_no_git_configuration_outsid
     assert workflow.worktree is not None
 
     assert await git_ops.rebase_onto_main(workflow.worktree) is True
-    task_head = scene_git(workflow.worktree, 'rev-parse', 'HEAD')
-    assert scene_git(config.project_root, 'merge-base', 'main', task_head) == scene_git(
+    assert scene_git(workflow.worktree, 'rev-parse', 'HEAD~1') == scene_git(
         config.project_root, 'rev-parse', 'main',
     )
