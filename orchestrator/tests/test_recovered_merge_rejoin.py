@@ -17,11 +17,11 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
 
 import pytest
 from _orch_helpers import wait_responsive
 from _park_test_helpers import make_task
+from _rejoin_workflow_rig import RejoinWorkflowRig
 from _startup_harness import (
     CONTENT_CONFLICT_OUTCOME,
     MERGE_SCREEN_OUTCOME,
@@ -32,7 +32,6 @@ from _startup_harness import (
     rejoin_scene,
     run_startup_steps,
 )
-from _workflow_helpers import _make
 from shared.merge_rejoin_record import (
     MERGE_REJOIN_METADATA_KEY,
     MergeRejoinRecord,
@@ -42,6 +41,7 @@ from shared.merge_rejoin_record import (
 
 from orchestrator.background_service import BackgroundService
 from orchestrator.claimant_lease import lease_claimant_run_id
+from orchestrator.merge_rejoin import RejoinStep
 from orchestrator.module_charter import derive_modules
 from orchestrator.workflow import WorkflowOutcome
 
@@ -53,6 +53,7 @@ _PINNED = '41'
 _JOURNALLED = ['a.py']
 _DECLARED = ['a.py', 'b.py']
 _WAITING_HOLD_DEFECT = 'review:10216:8d4800a3ff46'
+_STAMPED_LONG_AGO = '2020-01-01T00:00:00+00:00'
 
 
 def _row(status: str = 'in-progress', **metadata: Any) -> dict:
@@ -162,21 +163,19 @@ class TestRow20AFixableFailureRejoinsTheWorkflow:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         scene, request = await _stamped(tmp_path)
-        project_root = scene.harness.git_ops.project_root
-        f = _make(worktree=request.worktree, project_root=project_root, task_id=_TID)
-        wf = f.wf
-        wf.task['metadata'] = dict(scene.session.row(_TID)['metadata'])
-        wf.git_ops.is_ancestor = scene.harness.git_ops.is_ancestor
-        f.artifacts.write_plan({'task_id': _TID, 'title': 'T', 'files': _DECLARED, 'steps': []})
-        plan = AsyncMock(side_effect=AssertionError('a rejoin must not plan'))
-        merge_and_finalise = AsyncMock(return_value=WorkflowOutcome.DONE)
-        monkeypatch.setattr(wf, '_plan', plan)
-        monkeypatch.setattr(wf, '_merge_and_finalise', merge_and_finalise)
+        rig = RejoinWorkflowRig(
+            worktree=request.worktree, project_root=scene.harness.git_ops.project_root,
+            escalations_dir=tmp_path / 'workflow-escalations', monkeypatch=monkeypatch,
+            task_files=_DECLARED, task_id=_TID, is_ancestor=scene.harness.git_ops.is_ancestor,
+        )
+        rig.wf.task['metadata'] = dict(scene.session.row(_TID)['metadata'])
+        rig.artifacts.write_plan({'task_id': _TID, 'title': 'T', 'files': _DECLARED, 'steps': []})
 
-        assert await wf._resume_rejoin_if_stamped(_TID) == WorkflowOutcome.DONE
+        assert await rig.run() == WorkflowOutcome.DONE
 
-        merge_and_finalise.assert_awaited_once_with(_TID)
-        plan.assert_not_called()
+        rig.plan.assert_not_called()
+        assert [r.task_files for r in rig.requests] == [_DECLARED]
+        assert [e['step'] for e in rig.rejoin_events()] == [RejoinStep.ENTERED_MERGE_PHASE.value]
 
 
 @pytest.mark.asyncio
@@ -231,9 +230,17 @@ async def test_row22_a_shutdown_while_draining_leaves_the_task_for_the_next_star
 async def test_row23_a_rejoin_left_undispatched_too_long_files_one_l1_and_keeps_the_hold(
     tmp_path: Path,
 ) -> None:
-    scene, _request = await _stamped(tmp_path)
+    scene, request = await _stamped(tmp_path)
+    scene.harness._merge_store.remove(request.request_id)
+    record = _record(scene)
+    assert record.stamp is not None
+    long_ago = record.stamp.model_copy(update={'stamped_at': _STAMPED_LONG_AGO})
+    scene.session.row(_TID)['metadata'][MERGE_REJOIN_METADATA_KEY] = (
+        MergeRejoinRecord(count=record.count, stamp=long_ago).to_metadata()
+    )
+    scene = await scene.restarted()
     h = scene.harness
-    h.config.merge_rejoin.max_wait_secs = 1e-6
+    await h._recover_pending_merges()
     h._build_lifecycle_registry()
     assert h._lifecycle is not None
     [wait] = [
