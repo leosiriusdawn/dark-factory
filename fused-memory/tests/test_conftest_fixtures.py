@@ -27,6 +27,7 @@ from _fm_helpers import (
 )
 from _graphiti_fake import FakeGraphitiClient
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_virtual_clock import virtual_clock_test
 
 from fused_memory.backends.graphiti_client import (
     INCOMPLETE_SHORT_READ,
@@ -564,7 +565,7 @@ class TestMakeBackendOverFakeGraphiti:
 
         assert backend.identity_lock_held('g') is False
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_its_identity_lock_is_shared_across_the_tests_hold_namespace(
         self, mock_config, make_backend_over_fake_graphiti,
     ):
