@@ -1,11 +1,11 @@
-"""The coordinator's synchronous notify entry points and its phase-edge rule (task 5388).
+"""The coordinator's synchronous notify entry points (task 5388).
 
-The workflow reports raw machine moves and the merge lane reports settled
-requests from synchronous code, so ``notify_transition`` and
-``notify_merge_finalized`` return at once and do their work in a trigger task
-the coordinator owns. Which moves are
-phase edges is the pure ``phase_edges`` rule; ``SHAPE_TRIGGERS`` still decides
-which edge opens which shape.
+The workflow reports raw machine moves, the merge lane settled requests and
+production's steward its L0s, all from synchronous code. So each notify door
+returns at once and never raises, and it spawns a trigger task the
+coordinator owns only for a move that opens an enabled shape, a landing, or
+an L0 the steward shape pairs (task 13289). The phase-edge rule itself is
+tested in test_shadow_open_decision.py.
 
 An implementer cell runs production's plan as it stood at the PLAN -> EXECUTE
 edge, so ``notify_transition`` reads that plan inside the workflow's own call
@@ -20,7 +20,8 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from typing import Any, cast
 
 import pytest
 import pytest_asyncio
@@ -41,6 +42,7 @@ from orchestrator.event_store import EventType
 from orchestrator.run_store import ShadowCell, ShadowCellQuery
 from orchestrator.shadow_run_contract import CellRunOutcome, RunEnd
 from orchestrator.shadow_types import ReferenceKind, ShadowCellState, ShadowShape, ShadowStormCause
+from orchestrator.steward_session_mode import StewardSessionMode
 from orchestrator.workflow_types import StewardResolved, WorkflowState
 
 _S = ShadowCellState
@@ -173,6 +175,18 @@ class TestNotifiesAreSynchronousAndSafe:
         await rig.coordinator.join()
 
         assert returned == [None, None]
+
+    async def test_a_door_that_cannot_read_its_input_returns_none_and_schedules_nothing(self, rig, tmp_path):
+        no_mode = steward_l0(worktree=tmp_path, production_mode=cast(StewardSessionMode, 'neither'))
+        returned: list[object] = []
+
+        added = _tasks_added_by(lambda: returned.extend([
+            rig.coordinator.notify_steward_l0(no_mode),
+            rig.coordinator.notify_merge_finalized(cast(Mapping[str, Any], None)),
+        ]))
+
+        assert returned == [None, None]
+        assert added == set()
 
     async def test_a_notify_after_close_has_begun_does_nothing(self, rig):
         await rig.coordinator.aclose()

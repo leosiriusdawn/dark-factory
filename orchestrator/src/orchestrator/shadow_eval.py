@@ -196,6 +196,17 @@ def _base_sha_of(task: Mapping[str, Any]) -> str | None:
     return sha.strip() if isinstance(sha, str) and sha.strip() else None
 
 
+def _landing_of(payload: Mapping[str, Any]) -> tuple[str, ShadowReference] | None:
+    """The task a merge_finalized payload landed and what it landed; None if it landed nothing. Never raises."""
+    try:
+        finalized = MergeFinalized.from_payload(payload)
+        reference = finalized.reference()
+    except Exception:
+        logger.warning('shadow coordinator: unreadable merge_finalized payload %r', payload)
+        return None
+    return None if reference is None else (finalized.task_id, reference)
+
+
 @dataclass(frozen=True)
 class _StormSnapshot:
     """The store's view a storm evaluation reads: the pause row and the window's cells."""
@@ -361,17 +372,10 @@ class ShadowCoordinator:
         ``shadow_eval.enabled``: cells opened while shadow eval was on still
         settle after it is switched off.
         """
-        try:
-            finalized = MergeFinalized.from_payload(payload)
-        except Exception:
-            logger.warning('shadow coordinator: unreadable merge_finalized payload %r', payload)
+        landing = _landing_of(payload)
+        if landing is None:
             return
-        reference = finalized.reference()
-        if reference is None:
-            return
-        self._spawn_trigger(
-            'shadow-merge-finalized', lambda: self._settle_task(finalized.task_id, reference),
-        )
+        self._spawn_trigger('shadow-merge-finalized', lambda: self._settle_task(*landing))
 
     def notify_steward_l0(self, l0: StewardL0) -> None:
         """Production's steward is handing *l0* to its agent: pair it. Returns at once; never raises.
@@ -985,15 +989,8 @@ class ShadowCoordinator:
 
     async def on_merge_finalized(self, payload: Mapping[str, Any]) -> list[str]:
         """Settle the task's awaiting cells against a landing; the cell ids settled."""
-        try:
-            finalized = MergeFinalized.from_payload(payload)
-        except ValueError:
-            logger.warning('shadow coordinator: unreadable merge_finalized payload %r', payload)
-            return []
-        reference = finalized.reference()
-        if reference is None:
-            return []
-        return await self._settle_task(finalized.task_id, reference)
+        landing = _landing_of(payload)
+        return [] if landing is None else await self._settle_task(*landing)
 
     async def settle_observed(self) -> list[str]:
         """Settle every awaiting cell whose reference is observable now; the cell ids settled.
