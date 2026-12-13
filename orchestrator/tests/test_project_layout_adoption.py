@@ -46,7 +46,12 @@ from shared.project_layout import (
 from orchestrator import b3_gate, sandbox_soak
 from orchestrator import resume_age_bound as rab
 from orchestrator.cli import main as orchestrator_cli
-from orchestrator.config import FusedMemoryConfig, OrchestratorConfig, load_config
+from orchestrator.config import (
+    FusedMemoryConfig,
+    OrchestratorConfig,
+    census_config_keys,
+    load_config,
+)
 from orchestrator.config_census_ignore import read_task_statuses
 from orchestrator.evals.prompt_opt.__main__ import cli as prompt_opt_cli
 from orchestrator.evals.reviewer_trial.__main__ import cli as reviewer_trial_cli
@@ -142,6 +147,14 @@ class TestTheProjectIdIsTheRootRule:
         })
         assert config.fused_memory.project_id == 'some_dir'
 
+    def test_the_census_does_not_call_a_checked_top_level_project_id_dropped(
+        self, monkeypatch, tmp_path,
+    ):
+        root = tmp_path / 'some-dir'
+        _load(monkeypatch, root, {'project_id': 'some_dir'})
+        census = census_config_keys(root / 'dark-factory-orchestrator.yaml')
+        assert census.unknown == []
+
     def test_the_derived_id_follows_a_reassigned_project_root(self, monkeypatch, tmp_path):
         config = _load(monkeypatch, tmp_path / 'x' / 'Know-Live', {})
         other = tmp_path / 'other-dir'
@@ -158,6 +171,14 @@ class TestTheProjectIdIsTheRootRule:
         message = str(excinfo.value)
         assert 'declared_x' in message
         assert 'some_dir' in message
+
+    def test_a_refused_assignment_is_not_rolled_back(self, monkeypatch, tmp_path):
+        config = _load(monkeypatch, tmp_path / 'some-dir', {})
+        with pytest.raises(ValidationError):
+            config.fused_memory = FusedMemoryConfig(project_id='declared_x')
+        assert config.fused_memory.project_id == 'declared_x'
+        with pytest.raises(ValidationError, match='declared_x'):
+            config.max_concurrent_tasks = 3
 
     def test_the_derived_id_survives_the_reload_round_trip(self, monkeypatch, tmp_path):
         config = _load(monkeypatch, tmp_path / 'x' / 'Know-Live', {})

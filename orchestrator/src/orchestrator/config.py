@@ -4611,6 +4611,11 @@ class UnlimitedHolderLocksConfig(BaseModel):
 # --- Top-level ---
 
 
+# The one top-level key no field models that the loader still checks
+# (OrchestratorConfig._reject_a_disagreeing_top_level_project_id).
+TOP_LEVEL_PROJECT_ID_KEY = 'project_id'
+
+
 def _require_root_project_id(key: str, declared: str, project_root: Path) -> None:
     derived = project_id_for_root(project_root)
     if declared != derived:
@@ -7048,7 +7053,8 @@ class OrchestratorConfig(BaseSettings):
         A declared id must equal it. A derived one is re-derived, so it follows
         a reassigned ``project_root``. The submodel is replaced by a copy,
         never mutated, so an instance shared with another config keeps its own
-        id.
+        id. Pydantic does not roll back a refused assignment: the instance keeps
+        the declared id and refuses every later assignment, so discard it.
         """
         derived = project_id_for_root(self.project_root)
         current = self.fused_memory.project_id
@@ -7075,8 +7081,10 @@ class OrchestratorConfig(BaseSettings):
         instance, not a dict, which leaves this check inert there.
         """
         config = handler(data)
-        if isinstance(data, dict) and data.get('project_id'):
-            _require_root_project_id('project_id', str(data['project_id']), config.project_root)
+        if isinstance(data, dict) and data.get(TOP_LEVEL_PROJECT_ID_KEY):
+            _require_root_project_id(
+                TOP_LEVEL_PROJECT_ID_KEY, str(data[TOP_LEVEL_PROJECT_ID_KEY]), config.project_root,
+            )
         return config
 
     @model_validator(mode='after')
@@ -7532,6 +7540,7 @@ def _walk_unknown_keys(
 
     Classification happens at this ONE site (INV-5), so the loud consumers
     (WARNING/L2) and the informational one (check-config) can never disagree.
+    A top-level ``TOP_LEVEL_PROJECT_ID_KEY`` is neither: the loader checks it.
     """
     fields_lower = {
         name.lower(): (name, field) for name, field in model_cls.model_fields.items()
@@ -7543,6 +7552,8 @@ def _walk_unknown_keys(
         dotted = f'{prefix}{key_name}'
         match = fields_lower.get(key_lower)
         if match is None:
+            if not prefix and key_name == TOP_LEVEL_PROJECT_ID_KEY:
+                continue
             if key_lower.startswith(_CENSUS_RESERVED_PREFIXES):
                 ignored.append(ConfigIgnoredKey(dotted, 'reserved_prefix', None))
             elif (
