@@ -10,6 +10,7 @@ rule that says what a test's history amounts to.
 from __future__ import annotations
 
 import difflib
+import json
 import math
 import re
 from collections.abc import Mapping
@@ -17,6 +18,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, TypeVar
+
+from shared.safe_io import atomic_write_text
 
 from orchestrator.verify import NodeIdResult
 
@@ -484,6 +487,13 @@ class ArmRecord:
 def landed_tests_path(result_path: Path) -> Path:
     """Where a cell's landed-test record sits: beside its result, named after it."""
     return result_path.with_name(f'{result_path.stem}{_LANDED_TESTS_SUFFIX}')
+
+
+def save_arm_record(record: ArmRecord, result_path: Path) -> Path:
+    """Write *record* beside the cell result at *result_path*, atomically; the path written."""
+    path = landed_tests_path(result_path)
+    atomic_write_text(path, json.dumps(record.to_dict(), indent=2), mkdir=True)
+    return path
 
 
 def _require_non_blank(owner: str, name: str, value: str) -> None:

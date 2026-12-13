@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import datetime
+from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -36,15 +38,20 @@ from orchestrator.evals.landed_test_records import (
     TestRecord,
     TestRun,
     classify_run,
+    landed_tests_path,
+    save_arm_record,
 )
 from orchestrator.evals.landed_test_trees import (
     LandedTestFiles,
+    landed_test_files,
     materialise_blinded_tree,
     node_ids_in,
     release_blinded_tree,
     write_overlay,
 )
 from orchestrator.evals.measurement import Unmeasured
+from orchestrator.run_store import RunStore, ShadowCellQuery
+from orchestrator.shadow_types import ReferenceKind, ShadowCellState, ShadowShape
 from orchestrator.verify import provision_merge_tree, run_node_id_results
 
 if TYPE_CHECKING:
@@ -92,6 +99,209 @@ class ProductionTests:
             node_ids=tuple((node_id, path) for path, ids in parsed.items() for node_id in ids.ids),
             unparseable=tuple(path for path, ids in parsed.items() if ids.parse_error is not None),
         )
+
+
+class SkipReason(StrEnum):
+    """Why a landed cell of the population is counted but not checked."""
+
+    NO_TIP = 'no_tip'
+    NO_RESULT_PATH = 'no_result_path'
+
+
+@dataclass(frozen=True)
+class SkippedCell:
+    cell_id: str
+    task_id: str
+    candidate: str
+    reason: SkipReason
+
+
+@dataclass(frozen=True)
+class LandedTask:
+    """One landed task: the base and reference its cells share, and the cells the check can run."""
+
+    task_id: str
+    base_sha: str
+    reference_sha: str
+    cells: tuple[ShadowCell, ...]
+
+
+@dataclass(frozen=True)
+class LandedPopulation:
+    tasks: tuple[LandedTask, ...]
+    skipped: tuple[SkippedCell, ...]
+
+
+def landed_population(store: RunStore, project_id: str, *, limit_tasks: int | None = None) -> LandedPopulation:
+    """The first *limit_tasks* landed tasks (all when None), by their earliest landed implementer cell's settle."""
+    if limit_tasks is not None and limit_tasks < 1:
+        raise ValueError(f'limit_tasks must be None or at least 1 (got {limit_tasks!r})')
+    query = ShadowCellQuery(project_id, states=frozenset({ShadowCellState.SETTLED}), shape=ShadowShape.IMPLEMENTER)
+    landed = [cell for cell in store.find_shadow_cells(query) if cell.reference_kind is ReferenceKind.LANDED]
+    by_task: dict[str, list[ShadowCell]] = {}
+    for cell in sorted(landed, key=_landing_order):
+        by_task.setdefault(cell.task_id, []).append(cell)
+    chosen = list(by_task.values())[:limit_tasks]
+    return LandedPopulation(
+        tasks=tuple(_landed_task(cells) for cells in chosen),
+        skipped=tuple(
+            SkippedCell(cell.cell_id, cell.task_id, cell.candidate, reason)
+            for cells in chosen for cell in cells if (reason := _skip_reason(cell)) is not None
+        ),
+    )
+
+
+def _landing_order(cell: ShadowCell) -> tuple[datetime, str]:
+    if cell.settled_at is None:
+        raise ValueError(f'settled shadow cell {cell.cell_id!r} has no settled_at, so it has no landing order')
+    return cell.settled_at, cell.cell_id
+
+
+def _skip_reason(cell: ShadowCell) -> SkipReason | None:
+    if cell.tip_sha is None:
+        return SkipReason.NO_TIP
+    if cell.result_path is None:
+        return SkipReason.NO_RESULT_PATH
+    return None
+
+
+def _landed_task(cells: Sequence[ShadowCell]) -> LandedTask:
+    first = cells[0]
+    for cell in cells[1:]:
+        for name in ('base_sha', 'reference_sha'):
+            if getattr(cell, name) != getattr(first, name):
+                raise ValueError(
+                    f'task {first.task_id!r}: cells {first.cell_id!r} and {cell.cell_id!r} disagree on {name} '
+                    f'({getattr(first, name)!r} vs {getattr(cell, name)!r})'
+                )
+    return LandedTask(
+        task_id=first.task_id,
+        base_sha=first.base_sha,
+        reference_sha=_reference_sha(first),
+        cells=tuple(cell for cell in cells if _skip_reason(cell) is None),
+    )
+
+
+class TaskOutcome(StrEnum):
+    CHECKED = 'checked'
+    NO_LANDED_TESTS = 'no_landed_tests'
+    BASE_UNPROVISIONED = 'base_unprovisioned'
+
+
+@dataclass(frozen=True)
+class TaskCheck:
+    """One task's check: its outcome and, when checked, each arm's record."""
+
+    task_id: str
+    outcome: TaskOutcome
+    arms: tuple[ArmRecord, ...] = ()
+
+
+@dataclass(frozen=True)
+class LandedTestRun:
+    """What one run of the check did: the tasks it checked, the cells it skipped, and the records it wrote or kept."""
+
+    tasks: tuple[TaskCheck, ...]
+    skipped: tuple[SkippedCell, ...]
+    written: tuple[Path, ...]
+    kept: tuple[Path, ...]
+
+    @property
+    def without_landed_tests(self) -> tuple[str, ...]:
+        return tuple(task.task_id for task in self.tasks if task.outcome is TaskOutcome.NO_LANDED_TESTS)
+
+
+async def run_landed_test_check(
+    population: LandedPopulation, config: OrchestratorConfig, deps: LandedTestDeps, *, force: bool = False,
+) -> LandedTestRun:
+    """Check each task's arms that have no record yet (every arm when *force*), writing each record as it lands."""
+    checks: list[TaskCheck] = []
+    written: list[Path] = []
+    kept: list[Path] = []
+    for task in population.tasks:
+        recorded = {cell.cell_id for cell in task.cells if landed_tests_path(_result_path(cell)).exists()}
+        kept.extend(landed_tests_path(_result_path(cell)) for cell in task.cells if cell.cell_id in recorded and not force)
+        pending = tuple(cell for cell in task.cells if force or cell.cell_id not in recorded)
+        if not pending:
+            continue
+        checked = await check_task(replace(task, cells=pending), config, deps)
+        checks.append(checked)
+        result_paths = {cell.cell_id: _result_path(cell) for cell in pending}
+        written.extend(save_arm_record(arm, result_paths[arm.cell_id]) for arm in checked.arms)
+    return LandedTestRun(tuple(checks), population.skipped, tuple(written), tuple(kept))
+
+
+def _result_path(cell: ShadowCell) -> Path:
+    if cell.result_path is None:
+        raise ValueError(f'shadow cell {cell.cell_id!r} has no result_path to keep its record beside')
+    return cell.result_path
+
+
+async def check_task(task: LandedTask, config: OrchestratorConfig, deps: LandedTestDeps) -> TaskCheck:
+    """Each of *task*'s arms checked, with production's originals and each arm's adaptations run on the base (PRD step 7)."""
+    landed = await landed_test_files(config.project_root, task.reference_sha)
+    if not landed.tests and not landed.unsupported:
+        return TaskCheck(task.task_id, TaskOutcome.NO_LANDED_TESTS)
+    production = ProductionTests.of(landed)
+    base_tree = await materialise_blinded_tree(config.project_root, task.base_sha, landed.overlay, deps.scratch_root)
+    try:
+        return await _check_over_base(task, landed, production, base_tree, config, deps)
+    finally:
+        await release_blinded_tree(base_tree)
+
+
+async def _check_over_base(
+    task: LandedTask, landed: LandedTestFiles, production: ProductionTests, base_tree: Path,
+    config: OrchestratorConfig, deps: LandedTestDeps,
+) -> TaskCheck:
+    if not await deps.provision(base_tree, config):
+        return TaskCheck(task.task_id, TaskOutcome.BASE_UNPROVISIONED)
+    modules = deps.resolve_modules(config, list(production.sources))
+    base = _TreeRunner(base_tree, config, modules, deps.run_ids)
+    originals = await base.run([node_id for node_id, _ in production.node_ids])
+    arms = []
+    for cell in task.cells:
+        arm = await check_arm(cell, landed, config, deps)
+        arms.append(await _sanity(arm, base, production.sources, originals))
+    return TaskCheck(task.task_id, TaskOutcome.CHECKED, tuple(arms))
+
+
+async def _sanity(
+    arm: ArmRecord, base: _TreeRunner, originals: Mapping[str, str], on_base: Mapping[str, TestRun],
+) -> ArmRecord:
+    """*arm* with each test's original base run, and each adapted test re-run on the base in its adapted text."""
+    tests = tuple(replace(test, on_base_original=on_base[test.node_id]) for test in arm.tests)
+    rounds: dict[int, list[TestRecord]] = {}
+    for test in tests:
+        if test.adapted_round is not None:
+            rounds.setdefault(test.adapted_round, []).append(test)
+    on_base_adapted: dict[str, TestRun] = {}
+    for round_, adapted in sorted(rounds.items()):
+        texts = {test.path: adapted_source(arm, test.path, round_, originals[test.path]) for test in adapted}
+        on_base_adapted.update(await _run_with_texts(base, texts, originals, [test.node_id for test in adapted]))
+    return replace(arm, tests=tuple(
+        replace(test, on_base_adapted=on_base_adapted[test.node_id]) if test.node_id in on_base_adapted else test
+        for test in tests
+    ))
+
+
+async def _run_with_texts(
+    runner: _TreeRunner, texts: Mapping[str, str], originals: Mapping[str, str], node_ids: Sequence[str],
+) -> dict[str, TestRun]:
+    """*node_ids* run with *texts* written over production's files, which are restored after."""
+    try:
+        for path, text in texts.items():
+            runner.write(path, text)
+        return await runner.run(node_ids)
+    finally:
+        for path in texts:
+            runner.write(path, originals[path])
+
+
+def adapted_source(record: ArmRecord, path: str, round_: int, original: str) -> str:
+    """The text of *path* a test adapted in *round_* ran against: its latest adaptation by then, else *original*."""
+    by_then = [adaptation for adaptation in record.adaptations if adaptation.path == path and adaptation.round <= round_]
+    return max(by_then, key=lambda adaptation: adaptation.round).adapted if by_then else original
 
 
 async def check_arm(
