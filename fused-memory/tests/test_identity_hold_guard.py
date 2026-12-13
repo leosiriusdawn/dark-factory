@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -25,9 +26,11 @@ def test_a_test_runs_in_its_own_namespace() -> None:
 
 def test_a_production_bind_is_aborted_and_recorded() -> None:
     name = hold_name(PRODUCTION_NAMESPACE, 'g')
-    with guarding_production_holds() as record:
-        with pytest.raises(ProductionIdentityHoldBound, match=name) as caught:
-            try_hold(name)
+    with (
+        guarding_production_holds() as record,
+        pytest.raises(ProductionIdentityHoldBound, match=re.escape(name)) as caught,
+    ):
+        try_hold(name)
     assert caught.value.address == name
     holder = find_holder(name)
     assert holder is None or holder.pid != os.getpid()
@@ -44,9 +47,8 @@ def test_a_test_namespace_bind_succeeds_and_records_nothing() -> None:
 
 def test_an_inner_guard_keeps_its_records_from_the_outer_guard() -> None:
     with guarding_production_holds() as outer:
-        with guarding_production_holds() as inner:
-            with pytest.raises(ProductionIdentityHoldBound):
-                try_hold(hold_name(PRODUCTION_NAMESPACE, 'g'))
+        with guarding_production_holds() as inner, pytest.raises(ProductionIdentityHoldBound):
+            try_hold(hold_name(PRODUCTION_NAMESPACE, 'g'))
         assert inner == [hold_name(PRODUCTION_NAMESPACE, 'g')]
     assert outer == []
 
