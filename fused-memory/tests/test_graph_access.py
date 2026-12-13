@@ -601,6 +601,27 @@ class TestOpenFalkorGraphAccess:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize('password', ['p', '', None])
+    async def test_it_connects_exactly_as_graphiti_backend_initialize_does(
+        self, mock_config, monkeypatch, password,
+    ):
+        connect = record_offline_connects(monkeypatch, fake_falkordb())
+        monkeypatch.setattr(graphiti_client, 'Graphiti', MagicMock(return_value=AsyncMock()))
+        mock_config.llm.providers.openai.api_key = ''
+        mock_config.graphiti.falkordb.uri = 'redis://falkor-host:6390'
+        mock_config.graphiti.falkordb.password = password
+        mock_config.graphiti.falkordb.socket_timeout_seconds = 12.5
+
+        await GraphitiBackend(mock_config, registered_graph_ids=()).initialize(
+            skip_maintenance=True,
+        )
+        async with self._opened(mock_config.graphiti.falkordb):
+            pass
+
+        backend_connect, opener_connect = connect.call_args_list
+        assert opener_connect == backend_connect
+
+    @pytest.mark.asyncio
     async def test_opening_provisions_no_index(self, monkeypatch):
         connection = fake_falkordb({'g': HangingRawGraph()})
         record_offline_connects(monkeypatch, connection)
