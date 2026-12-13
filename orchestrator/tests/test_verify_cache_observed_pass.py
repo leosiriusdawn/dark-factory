@@ -63,6 +63,7 @@ from orchestrator.verify_cache.observed_pass import (
     RerunResult,
     observe_run,
 )
+from orchestrator.verify_cache.plain_every import PLAIN_EVERY_DEFAULT
 
 _START = datetime(2026, 12, 11, 4, 0, tzinfo=UTC)
 _EVERY_HOURS = 24.0
@@ -1283,6 +1284,21 @@ class TestCli:
         assert result.exit_code == 2
         assert '--every-hours' in result.output
 
+    @pytest.mark.parametrize('every', ['1', '-3'])
+    def test_observe_run_refuses_a_plain_every_that_would_never_observe_or_means_nothing(
+        self, tmp_path: Path, every: str,
+    ) -> None:
+        config_path = tmp_path / 'dark-factory-orchestrator.yaml'
+        config_path.write_text(yaml.safe_dump({'project_root': str(tmp_path)}))
+        result = CliRunner().invoke(
+            main,
+            ['verify-cache', 'observe-run', '--every-hours', '24', '--plain-every', every, '--config', str(config_path)],
+        )
+        assert result.exit_code == 2
+        assert '--plain-every' in result.output
+        assert 'No such option' not in result.output
+        assert every in result.output
+
     def test_observe_run_inside_the_interval_of_a_usable_pass_only_says_so(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -1367,3 +1383,12 @@ class TestCommittedLaneEntry:
 
         assert parsed.command is verify_cache_observe_run_cmd
         assert parsed.params['every_hours'] == 24
+        assert parsed.params['plain_every'] == PLAIN_EVERY_DEFAULT == 7
+
+    def test_the_committed_line_with_plain_every_zero_parses_to_never(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        [entry] = _committed_observe_entries(monkeypatch)
+        monkeypatch.chdir(REPO_ROOT / entry.cwd)
+
+        parsed = _parsed_without_running(_program_argv(f'{entry.command} --plain-every 0'))
+
+        assert parsed.params['plain_every'] == 0
