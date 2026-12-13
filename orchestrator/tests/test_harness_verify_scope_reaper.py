@@ -237,8 +237,10 @@ def _neutralise_heavy_startup(harness: Harness) -> None:
     assert harness._lifecycle is not None
     harness._lifecycle.start_all = AsyncMock()
     harness._lifecycle.stop_all = AsyncMock()
-    # Startup step 1c0a reads rejoin stamps through the Scheduler.
-    harness.scheduler._mcp_session = HermeticMcpSession()
+    # Startup step 1c0a reads rejoin stamps through the Scheduler; a caller's
+    # own task store (test_scheduled_deploy_hold_e2e's) is kept.
+    if harness.scheduler._mcp_session is None:
+        harness.scheduler._mcp_session = HermeticMcpSession()
 
     harness._dismiss_stale_escalations = AsyncMock()
     harness._rehydrate_merge_halt = AsyncMock()

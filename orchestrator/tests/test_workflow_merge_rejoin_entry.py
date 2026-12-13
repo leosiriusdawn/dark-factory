@@ -81,7 +81,7 @@ class _Scene:
         wf._sync_worktree_venvs = AsyncMock()  # type: ignore[method-assign]
         self.artifacts = TaskArtifacts.for_task(self.worktree, wf.task_id)
         self.artifacts.init(wf.task_id, 'T', 'd', base_commit=self.head)
-        wf.escalation_queue = EscalationQueue(tmp_path / 'escalations')
+        wf.escalation_queue = self.escalations = EscalationQueue(tmp_path / 'escalations')
         wf.event_store = self.event_store = MagicMock()
         wf.config.unblock_auto.enabled = False
         wf.config.max_merge_retries = 1
@@ -91,7 +91,7 @@ class _Scene:
         wf.config.steward_completion_timeout = 0.1
         wf.scheduler.get_task = AsyncMock(side_effect=self._live_row)
         wf._recover_if_already_merged = AsyncMock(return_value=None)  # type: ignore[method-assign]
-        wf._plan = AsyncMock(return_value=WorkflowOutcome.DONE)  # type: ignore[method-assign]
+        wf._plan = self.plan = AsyncMock(return_value=WorkflowOutcome.DONE)  # type: ignore[method-assign]
         wf.git_ops.is_ancestor = AsyncMock(side_effect=self._is_ancestor)
         wf.git_ops.merge_tree_conflicts = AsyncMock(
             return_value=SimpleNamespace(clean=True, conflicted_paths=[]),
@@ -162,10 +162,10 @@ class _Scene:
         ]
 
     def rejoin_writes(self, calls: list[Any] | None = None) -> list[dict]:
-        calls = self.f.update_task.call_args_list if calls is None else calls
+        chosen = self.f.update_task.call_args_list if calls is None else calls
         payloads = [
             (call.args[1] if len(call.args) > 1 else call.kwargs.get('metadata'), call.kwargs)
-            for call in calls
+            for call in chosen
         ]
         return [
             metadata[MERGE_REJOIN_METADATA_KEY] for metadata, kwargs in payloads
@@ -193,9 +193,9 @@ class TestAStampWithItsWorkEntersTheMergePhase:
         outcome = await scene.run()
 
         assert outcome == WorkflowOutcome.DONE
-        scene.wf._plan.assert_not_called()
+        scene.plan.assert_not_called()
         assert [r.task_files for r in scene.requests] == [PLAN_FILES]
-        assert [esc.summary for esc in scene.wf.escalation_queue.get_by_task(scene.wf.task_id)] == []
+        assert [esc.summary for esc in scene.escalations.get_by_task(scene.wf.task_id)] == []
 
     async def test_the_stamp_is_consumed_before_the_submit_and_the_count_kept(
         self, scene: _Scene,
@@ -251,7 +251,7 @@ class TestAStampWithoutItsWorkFallsThroughToTheFullPipeline:
 
         await scene.run()
 
-        scene.wf._plan.assert_awaited_once()
+        scene.plan.assert_awaited_once()
         assert scene.requests == []
         assert scene.rejoin_writes() == [_consumed_count_one()]
         assert scene.wf.task['metadata'][MERGE_REJOIN_METADATA_KEY] == _consumed_count_one()
@@ -275,7 +275,7 @@ async def test_a_stamped_train_member_parks_instead_of_submitting(scene: _Scene)
 
     assert outcome == WorkflowOutcome.MERGE_DEFERRED
     scene.wf._enter_merge_deferred.assert_awaited_once()
-    scene.wf._plan.assert_not_called()
+    scene.plan.assert_not_called()
     assert scene.requests == []
 
 
@@ -301,7 +301,7 @@ class TestNoStampLeavesTheMergeRetryFastPathAlone:
         outcome = await scene.run()
 
         assert outcome == WorkflowOutcome.DONE
-        scene.wf._plan.assert_not_called()
+        scene.plan.assert_not_called()
         assert [r.task_files for r in scene.requests] == [PLAN_FILES]
         assert scene.rejoin_writes() == []
         assert scene.rejoin_events() == []

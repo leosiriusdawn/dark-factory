@@ -5167,6 +5167,7 @@ class TestWarmLaneDfPreferredScripts:
 class TestMergeRejoinConfig:
     """``merge_rejoin.max_wait_secs`` bounds how long a rejoin stamp's hold waits for dispatch (plans/one-merge-request-per-task-prd.md D19)."""
 
+    @pytest.mark.usefixtures('code_default_config')
     def test_the_default_wait_is_six_hours(self) -> None:
         assert OrchestratorConfig().merge_rejoin.max_wait_secs == 21600
 

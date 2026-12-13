@@ -31,6 +31,7 @@ from _startup_harness import (
 from _workflow_helpers import _make
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord
 
+from orchestrator.background_service import BackgroundService
 from orchestrator.module_charter import derive_modules
 from orchestrator.workflow import WorkflowOutcome
 
@@ -177,8 +178,9 @@ class TestRow21AnUnfixableOrBoundedFailureBlocks:
         assert MERGE_REJOIN_METADATA_KEY not in scene.session.row(_TID)['metadata']
 
     async def test_a_task_at_the_rejoin_bound_blocks_and_files_one_l1(self, tmp_path: Path) -> None:
-        at_bound = MergeRejoinRecord(count=2).to_metadata()
-        scene = await rejoin_scene(tmp_path, [_row(**{MERGE_REJOIN_METADATA_KEY: at_bound})])
+        row = _row()
+        row['metadata'][MERGE_REJOIN_METADATA_KEY] = MergeRejoinRecord(count=2).to_metadata()
+        scene = await rejoin_scene(tmp_path, [row])
         request = await _recovered(scene)
 
         await _settle(scene, request, CONTENT_CONFLICT_OUTCOME)
@@ -219,7 +221,10 @@ async def test_row23_a_rejoin_left_undispatched_too_long_files_one_l1_and_keeps_
     h.config.merge_rejoin.max_wait_secs = 1e-6
     h._build_lifecycle_registry()
     assert h._lifecycle is not None
-    [wait] = [service for service in h._lifecycle.services if service.name == 'rejoin-wait']
+    [wait] = [
+        service for service in h._lifecycle.services
+        if isinstance(service, BackgroundService) and service.name == 'rejoin-wait'
+    ]
 
     await wait.pass_fn()
     await wait.pass_fn()

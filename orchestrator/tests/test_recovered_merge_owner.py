@@ -18,7 +18,6 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
-from orchestrator.merge_rejoin import RejoinStep, RejoinWrite
 from shared.merge_rejoin_record import RejoinKind, RejoinStamp
 
 from orchestrator.event_store import EventType
@@ -34,6 +33,7 @@ from orchestrator.merge_lane import (
     QueuedBranch,
     WaiterRecord,
 )
+from orchestrator.merge_rejoin import RejoinStep, RejoinWrite
 from orchestrator.recovered_merge_owner import (
     REJOIN_ON,
     RecoveredMergeOwner,
