@@ -546,7 +546,7 @@ class Production:
     """One repo and the production task run in it, with or without a shadow coordinator."""
 
     def __init__(self, root: Path, base: OrchestratorConfig, agents: LiveAgents) -> None:
-        self.repo = root / 'repo'
+        self.repo = root / PROJECT_ID
         self.config = base.model_copy(update={'project_root': self.repo})
         self.git_ops = GitOps(self.config.git, self.repo)
         self.worktree = self.git_ops.worktree_base / TASK_ID
@@ -686,8 +686,8 @@ class LiveShadow:
 
     def production(self, name: str, base: OrchestratorConfig) -> Production:
         root = self._tmp / name
-        seed_repo(root / 'repo')
         production = Production(root, base, self.agents)
+        seed_repo(production.repo)
         production.cut_worktree()
         return production
 

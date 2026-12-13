@@ -322,7 +322,7 @@ class GateWorkspace:
     def add_remote_host(self, *, interpreter: str = INTERPRETER, modes: VerifyCacheConfig = _HOST_OFF) -> RemoteHost:
         """Create host R: a second checkout of the repo, outside it, running under *interpreter* and
         verifying under the loaded config with its own host *modes*. A workspace has room for one."""
-        checkout = self.repo.parent / 'remote'
+        checkout = self.repo.parent / 'remote' / self.repo.name
         workspace_git(self.repo, 'worktree', 'add', '-q', '--detach', str(checkout))
         pin_interpreter(checkout, interpreter)
         return RemoteHost(checkout, modes, self.loaded.model_copy(update={'project_root': checkout}))

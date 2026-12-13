@@ -21,6 +21,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import pytest_asyncio
+from _named_project_root import named_project_root
 from _shadow_coordinator_doubles import FakeRunner
 from _steward_shadow_doubles import steward_cell, steward_l0
 from escalation.queue import Escalation, EscalationQueue
@@ -98,11 +99,8 @@ class _Scheduler:
 
 
 @pytest.fixture
-def tmp_path(tmp_path: Path) -> Path:
-    """A per-test directory named for the project, so it can serve as that project's root."""
-    root = tmp_path / _PROJECT
-    root.mkdir()
-    return root
+def project_root(tmp_path: Path) -> Path:
+    return named_project_root(tmp_path, _PROJECT)
 
 
 def _config(project_root: Path, **fields: Any) -> OrchestratorConfig:
@@ -152,7 +150,7 @@ def _build(
 class TestBuild:
     @pytest.mark.parametrize('missing', ['run_store', 'event_store', 'cost_store'])
     async def test_a_missing_store_builds_nothing_and_says_which(
-        self, tmp_path, run_store, event_store, costs, caplog, missing,
+        self, project_root, run_store, event_store, costs, caplog, missing,
     ):
         stores: dict[str, Any] = {
             'run_store': run_store, 'event_store': event_store, 'cost_store': costs,
@@ -160,7 +158,7 @@ class TestBuild:
         stores[missing] = None
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.shadow_wiring'):
-            built = _build(_config(tmp_path), **stores)
+            built = _build(_config(project_root), **stores)
 
         assert built is None
         assert any(
@@ -171,8 +169,7 @@ class TestBuild:
     async def test_a_project_without_an_eval_stratum_builds_nothing(
         self, tmp_path, run_store, event_store, costs, caplog,
     ):
-        unrelated_root = tmp_path.parent / 'unrelated_project'
-        unrelated_root.mkdir()
+        unrelated_root = named_project_root(tmp_path, 'unrelated_project')
         config = _config(unrelated_root)
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.shadow_wiring'):
@@ -182,9 +179,9 @@ class TestBuild:
         assert any('unrelated_project' in record.getMessage() for record in caplog.records)
 
     async def test_builds_a_coordinator_while_shadow_eval_is_disabled(
-        self, tmp_path, run_store, event_store, costs,
+        self, project_root, run_store, event_store, costs,
     ):
-        config = _config(tmp_path)
+        config = _config(project_root)
         assert config.shadow_eval.enabled is False
 
         built = _build(config, run_store=run_store, event_store=event_store, cost_store=costs)
@@ -194,9 +191,9 @@ class TestBuild:
         assert built.run_id == _RUN_ID
 
     async def test_a_hot_reloaded_enable_reaches_the_coordinator(
-        self, tmp_path, run_store, event_store, costs,
+        self, project_root, run_store, event_store, costs,
     ):
-        config = _config(tmp_path, shadow_eval=ShadowEvalConfig(
+        config = _config(project_root, shadow_eval=ShadowEvalConfig(
             enabled=False, shapes=[ShadowShape.IMPLEMENTER], sample_rate=0.0,
         ))
         built = _build(config, run_store=run_store, event_store=event_store, cost_store=costs)
@@ -214,9 +211,9 @@ class TestBuild:
         assert after.reason is ShadowSkipReason.SAMPLED_OUT
 
     async def test_the_live_task_read_is_the_schedulers(
-        self, tmp_path, run_store, event_store, costs,
+        self, project_root, run_store, event_store, costs,
     ):
-        config = _config(tmp_path, shadow_eval=ShadowEvalConfig(
+        config = _config(project_root, shadow_eval=ShadowEvalConfig(
             enabled=True, shapes=[ShadowShape.IMPLEMENTER],
         ))
         scheduler = _Scheduler()
@@ -232,7 +229,7 @@ class TestBuild:
         assert scheduler.reads == [_TASK]
 
     async def test_the_runner_borrows_the_harness_usage_gate(
-        self, tmp_path, run_store, event_store, costs, monkeypatch,
+        self, project_root, run_store, event_store, costs, monkeypatch,
     ):
         built_with: list[dict[str, Any]] = []
 
@@ -245,7 +242,7 @@ class TestBuild:
         gate = MagicMock(spec=UsageGate)
 
         built = _build(
-            _config(tmp_path), run_store=run_store, event_store=event_store, cost_store=costs,
+            _config(project_root), run_store=run_store, event_store=event_store, cost_store=costs,
             usage_gate=gate,
         )
 
@@ -254,9 +251,9 @@ class TestBuild:
         assert built_with[0]['usage_gate'] is gate
 
     async def test_without_an_escalation_queue_a_steward_trigger_is_shape_disabled(
-        self, tmp_path, run_store, event_store, costs,
+        self, tmp_path, project_root, run_store, event_store, costs,
     ):
-        config = _config(tmp_path, shadow_eval=ShadowEvalConfig(
+        config = _config(project_root, shadow_eval=ShadowEvalConfig(
             enabled=True, shapes=[ShadowShape.STEWARD], sample_rate=0.0,
         ))
         built = _build(config, run_store=run_store, event_store=event_store, cost_store=costs)
@@ -269,9 +266,9 @@ class TestBuild:
 
     @pytest.mark.medium
     async def test_with_an_escalation_queue_a_steward_trigger_reaches_the_open_gates(
-        self, tmp_path, run_store, event_store, costs,
+        self, tmp_path, project_root, run_store, event_store, costs,
     ):
-        config = _config(tmp_path, shadow_eval=ShadowEvalConfig(
+        config = _config(project_root, shadow_eval=ShadowEvalConfig(
             enabled=True, shapes=[ShadowShape.STEWARD], sample_rate=0.0,
         ))
         built = _build(
@@ -316,14 +313,14 @@ async def _production_steward_route(config: OrchestratorConfig, task: dict) -> R
 
 
 class TestStewardShapeDeps:
-    def test_no_escalation_queue_wires_no_steward_shape_and_says_so(self, tmp_path, caplog):
+    def test_no_escalation_queue_wires_no_steward_shape_and_says_so(self, project_root, caplog):
         with caplog.at_level(logging.INFO, logger='orchestrator.shadow_wiring'):
-            deps = steward_shape_deps(_config(tmp_path), escalation_queue=None, usage_gate=None)
+            deps = steward_shape_deps(_config(project_root), escalation_queue=None, usage_gate=None)
 
         assert deps is None
         assert any('steward' in record.getMessage() for record in caplog.records)
 
-    def test_the_escalation_read_answers_from_the_queue(self, tmp_path):
+    def test_the_escalation_read_answers_from_the_queue(self, tmp_path, project_root):
         queue = EscalationQueue(tmp_path / 'escalations')
         escalation = Escalation(
             id=queue.make_id(_TASK), task_id=_TASK, agent_role='implementer',
@@ -331,25 +328,25 @@ class TestStewardShapeDeps:
         )
         queue.submit(escalation)
 
-        deps = steward_shape_deps(_config(tmp_path), escalation_queue=queue, usage_gate=None)
+        deps = steward_shape_deps(_config(project_root), escalation_queue=queue, usage_gate=None)
 
         assert deps is not None
         read = deps.read_escalation(escalation.id)
         assert read is not None and read.id == escalation.id
         assert read.summary == 'needs a ruling'
 
-    def test_the_head_read_is_the_eval_worktree_head_read(self, tmp_path):
+    def test_the_head_read_is_the_eval_worktree_head_read(self, tmp_path, project_root):
         deps = steward_shape_deps(
-            _config(tmp_path), escalation_queue=EscalationQueue(tmp_path / 'escalations'),
+            _config(project_root), escalation_queue=EscalationQueue(tmp_path / 'escalations'),
             usage_gate=None,
         )
 
         assert deps is not None
         assert deps.read_head is read_worktree_head
 
-    def test_the_lineage_runner_is_a_steward_shadow_runner(self, tmp_path):
+    def test_the_lineage_runner_is_a_steward_shadow_runner(self, tmp_path, project_root):
         deps = steward_shape_deps(
-            _config(tmp_path), escalation_queue=EscalationQueue(tmp_path / 'escalations'),
+            _config(project_root), escalation_queue=EscalationQueue(tmp_path / 'escalations'),
             usage_gate=None,
         )
 
@@ -358,8 +355,8 @@ class TestStewardShapeDeps:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('arm', ['fresh_per_l0', 'resume'])
-    async def test_an_arm_runs_as_the_claude_steward_production_would_route(self, tmp_path, arm):
-        config = _config(tmp_path, models=ModelsConfig(steward='sonnet'))
+    async def test_an_arm_runs_as_the_claude_steward_production_would_route(self, tmp_path, project_root, arm):
+        config = _config(project_root, models=ModelsConfig(steward='sonnet'))
         task = {'id': _TASK, 'metadata': {}}
         deps = steward_shape_deps(
             config, escalation_queue=EscalationQueue(tmp_path / 'escalations'), usage_gate=None,
@@ -377,11 +374,11 @@ class TestStewardShapeDeps:
         assert candidate.model == 'sonnet'
 
     @pytest.mark.parametrize('arm', ['fresh_per_l0', 'resume'])
-    def test_an_arm_runs_on_a_policy_rules_turn_cap(self, tmp_path, arm):
+    def test_an_arm_runs_on_a_policy_rules_turn_cap(self, tmp_path, project_root, arm):
         rule = RoutingRule(
             id='steward-turns', match=RuleMatch(role=['steward']), set=RuleSet(max_turns=7),
         )
-        config = _config(tmp_path, routing=_config(tmp_path).routing.model_copy(update={'rules': [rule]}))
+        config = _config(project_root, routing=_config(project_root).routing.model_copy(update={'rules': [rule]}))
         task = {'id': _TASK, 'metadata': {}}
         deps = steward_shape_deps(
             config, escalation_queue=EscalationQueue(tmp_path / 'escalations'), usage_gate=None,
@@ -395,8 +392,8 @@ class TestStewardShapeDeps:
         assert config.max_turns.steward != 7
 
     @pytest.mark.asyncio
-    async def test_a_task_model_override_for_the_steward_is_honoured(self, tmp_path):
-        config = _config(tmp_path)
+    async def test_a_task_model_override_for_the_steward_is_honoured(self, tmp_path, project_root):
+        config = _config(project_root)
         task = {'id': _TASK, 'metadata': {'model_overrides': {'steward': 'haiku'}}}
         deps = steward_shape_deps(
             config, escalation_queue=EscalationQueue(tmp_path / 'escalations'), usage_gate=None,
@@ -473,7 +470,7 @@ class TestRunnerDispatch:
 
     @pytest.fixture
     def bind(
-        self, tmp_path, run_store, event_store, costs, monkeypatch, calls,
+        self, project_root, run_store, event_store, costs, monkeypatch, calls,
     ) -> Callable[..., _Bound]:
         """Build a coordinator, every shape runner recording; returns the deps it bound."""
         for runner in (*_ROUTED.values(), StewardShadowRunner):
@@ -488,7 +485,7 @@ class TestRunnerDispatch:
 
             monkeypatch.setattr(shadow_wiring, 'ShadowCoordinatorDeps', capture)
             built = _build(
-                _config(tmp_path), run_store=run_store, event_store=event_store, cost_store=costs,
+                _config(project_root), run_store=run_store, event_store=event_store, cost_store=costs,
                 escalation_queue=escalation_queue,
             )
             assert built is not None
@@ -552,8 +549,8 @@ class TestRunnerDispatch:
 
 
 class TestIncumbentNames:
-    def test_each_shape_is_scored_against_the_production_role_it_replaces(self, tmp_path):
-        config = _config(tmp_path, models=ModelsConfig(architect='opus', implementer='sonnet'))
+    def test_each_shape_is_scored_against_the_production_role_it_replaces(self, project_root):
+        config = _config(project_root, models=ModelsConfig(architect='opus', implementer='sonnet'))
 
         assert incumbent_names(config) == {
             ShadowShape.IMPLEMENTER: 'sonnet',
@@ -568,8 +565,8 @@ class TestProductionPlanReader:
         """Where production's workflow keeps the task's plan, whatever lane it ran in."""
         return TaskArtifacts.for_task(git_ops.worktree_base / lane, _TASK).artifact_path('plan.json')
 
-    def test_reads_productions_plan_without_touching_it(self, tmp_path):
-        git_ops = GitOps(_config(tmp_path).git, tmp_path)
+    def test_reads_productions_plan_without_touching_it(self, project_root):
+        git_ops = GitOps(_config(project_root).git, project_root)
         path = self._plan_path(git_ops, 'lane-3')
         path.parent.mkdir(parents=True)
         path.write_text(json.dumps(_PLAN))
@@ -580,8 +577,8 @@ class TestProductionPlanReader:
         assert plan == _PLAN
         assert (path.read_bytes(), path.stat().st_mtime_ns) == before
 
-    def test_no_plan_on_disk_is_none(self, tmp_path):
-        git_ops = GitOps(_config(tmp_path).git, tmp_path)
+    def test_no_plan_on_disk_is_none(self, project_root):
+        git_ops = GitOps(_config(project_root).git, project_root)
 
         assert production_plan_reader(git_ops)(_TASK) is None
 
