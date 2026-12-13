@@ -187,7 +187,7 @@ async def _home_hold(read: StoreRead, tables: Tables, tree: Path) -> str | None:
 def _filed_rows(tables: Tables, home_hold: str | None) -> list[DefectRow]:
     """Every fileable row of tables 1 and 3, with its hold; unfileable rows are printed only."""
     defects = [row.to_defect_row(hold=home_hold if row.home_only else None) for row in tables.defects if row.fileable]
-    flags = [row.to_defect_row() for row in tables.flags if row.site is not None]
+    flags = [row.to_defect_row() for row in tables.flags if row.fileable]
     return [*defects, *flags]
 
 
@@ -312,7 +312,6 @@ def _gaps_line(row: GapsTableRow) -> str:
 
 
 def _flags_line(row: FlagsTableRow) -> str:
-    site = row.site.anchor if row.site is not None else row.tests[0].ref.test
     per_test = '; '.join(
         f'{test.ref.test} only observed {test.only_observed_passes}, unobserved too {test.unobserved_too_passes}'
         f'{test.window_text}{", more likely a flake" if test.likely_flake else ""}'
@@ -320,7 +319,7 @@ def _flags_line(row: FlagsTableRow) -> str:
     )
     state = f'; held: {row.hold}' if row.hold else ''
     unfiled = f'; not filed: {row.unfileable_reason}' if row.unfileable_reason else ''
-    return f'  {site}: {_counted(len(row.tests), row.seconds)}; {per_test}{state}{unfiled}'
+    return f'  {row.site_text}: {_counted(len(row.tests), row.seconds)}; {per_test}{state}{unfiled}'
 
 
 def _filing_lines(filing: FilingOutcome) -> Iterator[str]:
