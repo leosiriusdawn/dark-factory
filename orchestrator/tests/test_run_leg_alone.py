@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import logging
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,7 @@ pytestmark = [pytest.mark.medium, pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOU
 
 _BAD_LINT = 'test ! -e pkg/bad_lint.txt'
 _BAD_TYPE = 'test ! -e pkg/bad_type.txt'
+_DISK_FULL = "echo 'OSError: [Errno 28] No space left on device' >&2; exit 1"
 
 
 def _tree(tmp_path: Path, *bad: str) -> Path:
@@ -79,3 +81,22 @@ class TestRunLegAlone:
         assert run.verdict is LegVerdict.NO_VERDICT
         assert run.verify is not None
         assert run.verify.timed_out
+
+    def test_a_leg_that_hits_a_full_disk_gives_no_verdict_with_its_run(self, tmp_path: Path) -> None:
+        run = _run(_tree(tmp_path), _module(lint_command=_DISK_FULL), Leg.LINT)
+
+        assert run.verdict is LegVerdict.NO_VERDICT
+        assert run.verify is not None
+        assert run.verify.category == 'disk_full'
+
+    def test_a_run_that_raises_gives_no_verdict_and_no_run(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        tree = _tree(tmp_path)
+        unreachable = tree.with_name('tree\0nul')
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.verify'):
+            run = asyncio.run(run_leg_alone(unreachable, make_config(tree), _module(), Leg.LINT))
+
+        assert run == LegAloneRun(verdict=LegVerdict.NO_VERDICT, verify=None)
+        assert [r.exc_info[0] for r in caplog.records if r.exc_info] == [ValueError]

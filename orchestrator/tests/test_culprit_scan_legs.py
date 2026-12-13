@@ -46,6 +46,9 @@ FLAKY = Check(CheckKind.TEST, None, probe_id('flaky'))
 #: A lint leg that fails the first time it runs in a tree and passes after.
 _FLAKY_LINT = 'test -e pkg/.lint-ran || { touch pkg/.lint-ran; exit 1; }'
 
+#: A lint leg that fails as a full disk does, an infra-transient category.
+_DISK_FULL_LINT = "echo 'OSError: [Errno 28] No space left on device' >&2; exit 1"
+
 
 def _pkg_with(**overrides: str | float | None) -> dict[str, ModuleConfig]:
     """The repo's ``pkg`` module with *overrides* applied."""
@@ -109,6 +112,17 @@ class TestRunTreeLegs:
 
         assert dict(run.statuses) == {LINT: ERROR}
         assert run.problem is None
+        assert scan_worktrees(git_ops) == ()
+
+    def test_a_leg_that_hits_a_full_disk_is_an_error_and_is_not_rerun(self, tmp_path: Path) -> None:
+        repo = init_scan_repo(tmp_path / 'repo')
+        commit = repo.git('rev-parse', 'HEAD')
+
+        run, git_ops = run_repo_tree(repo, commit, [LINT], modules=_pkg_with(lint_command=_DISK_FULL_LINT))
+
+        assert dict(run.statuses) == {LINT: ERROR}
+        assert dict(run.confirm) == {}
+        assert run.failure is None
         assert scan_worktrees(git_ops) == ()
 
     def test_a_failing_leg_is_run_a_second_time(self, tmp_path: Path) -> None:
