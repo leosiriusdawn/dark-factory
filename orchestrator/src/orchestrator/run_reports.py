@@ -29,7 +29,8 @@ class TaskReport:
     steward_invocations: int = 0
     completed_at: str = ''
     # Block-context surfacing for the per-task retry cap.  Populated by
-    # _run_slot from the TerminalReport returned by workflow.run() (TR-1)
+    # orchestrator/src/orchestrator/harness.py::Harness._run_slot
+    # from the TerminalReport returned by workflow.run() (TR-1)
     # when the outcome is REQUEUED (harmless/empty on DONE paths).
     #
     # Task 3068 made block_reason/block_phase DURABLE: both are now emitted on
@@ -41,12 +42,15 @@ class TaskReport:
     block_detail: str = ''
     block_phase: str = ''
     # ``TerminalReport.block_category``: the escalation taxonomy of a
-    # ``_mark_blocked`` exit, read by ``_maybe_auto_eval``'s trigger.
+    # ``orchestrator/src/orchestrator/workflow.py::TaskWorkflow._mark_blocked``
+    # exit, read by the trigger of
+    # ``orchestrator/src/orchestrator/harness.py::Harness._maybe_auto_eval``.
     block_category: str = ''
     # Task 2988 (PRD ε / W3): whether a REQUEUED outcome counts against the
     # per-task requeue cap.  Mapped from ``TerminalReport.counts_against_
     # requeue_cap`` in _run_slot and passed to
-    # ``scheduler.record_requeue(counts_against_cap=...)`` in _apply_retry_cap.
+    # ``scheduler.record_requeue(counts_against_cap=...)`` in
+    # ``orchestrator/src/orchestrator/harness.py::Harness._apply_retry_cap``.
     # Defaults True so DONE paths and any report built without it keep the
     # pre-2988 counting behaviour.
     counts_against_requeue_cap: bool = True
