@@ -813,7 +813,7 @@ def make_backend_over_fake_graphiti():
         backend.client = fake  # type: ignore[assignment]
         backend._client_for = MagicMock(return_value=fake)  # type: ignore[method-assign]  # debt: task 12925
         backend._driver_for = MagicMock(return_value=None)  # type: ignore[method-assign]  # debt: task 12925
-        install_identity_mocks(backend, config=config)  # type: ignore[arg-type]
+        install_identity_mocks(backend, config=config)  # type: ignore[arg-type]  # debt: ticket tkt_0RY2YT03FD99KQ3GWMGXFSRZJ8
         return backend
 
     return _factory
