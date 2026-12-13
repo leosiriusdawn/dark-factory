@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shlex
 import shutil
 from collections.abc import Awaitable, Callable, Coroutine
 from pathlib import Path
@@ -65,7 +66,7 @@ async def reply_once_stalled(
         return await reading
 
 
-async def stalled_store_read_reply(project_root: str) -> dict[str, Any]:
+async def stalled_store_read_reply(project_root: str, deadline_s: float = 1.0) -> dict[str, Any]:
     stalled = asyncio.Event()
 
     async def stalled_read(**_: Any) -> dict[str, Any]:
@@ -74,7 +75,7 @@ async def stalled_store_read_reply(project_root: str) -> dict[str, Any]:
             await asyncio.Event().wait()
         raise AssertionError('the stalled read was never meant to finish')
 
-    deadline = ReadDeadline(deadline_s=1.0, retry_after_s=2.0)
+    deadline = ReadDeadline(deadline_s=deadline_s, retry_after_s=2.0)
     return await reply_once_stalled(call_get_task(stalled_read, project_root, deadline), stalled, deadline)
 
 
@@ -83,7 +84,7 @@ def slow_git_on_path(monkeypatch: pytest.MonkeyPatch, bin_dir: Path, delay_s: fl
     assert real_git is not None
     bin_dir.mkdir(parents=True, exist_ok=True)
     shim = bin_dir / 'git'
-    shim.write_text(f'#!/bin/sh\nsleep {delay_s}\nexec {real_git} "$@"\n')
+    shim.write_text(f'#!/bin/sh\nsleep {shlex.quote(str(delay_s))}\nexec {shlex.quote(real_git)} "$@"\n')
     shim.chmod(0o755)
     monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
 
@@ -105,16 +106,18 @@ async def test_a_stalled_store_read_answers_read_deadline_exceeded_naming_the_st
     assert reply['loop_overshoot_s'] == 0.0
 
 
-@pytest.mark.timing(reason='the get_task read deadline expiring is the behaviour under test')
+@pytest.mark.timing(
+    reason='a real slow git stands in for a starved host; on the held clock its length cannot change the verdict',
+)
 @pytest.mark.asyncio
 async def test_a_slow_git_resolve_cannot_move_where_the_stalled_read_deadline_expires(
     tmp_path, monkeypatch,
 ):
     """Guards this file's harness, not get_task: reply_once_stalled counts the deadline from the fake's stall, so a return to a wall-clock deadline fails here every run instead of flaking under load (task 13814)."""
     _init_git_repo(tmp_path / 'repo')
-    slow_git_on_path(monkeypatch, tmp_path / 'bin', delay_s=2.0)
+    slow_git_on_path(monkeypatch, tmp_path / 'bin', delay_s=0.1)
 
-    reply = await stalled_store_read_reply(str(tmp_path / 'repo'))
+    reply = await stalled_store_read_reply(str(tmp_path / 'repo'), deadline_s=0.05)
 
     assert reply['stage'] == 'task_store.read_row'
     assert 'resolve_project_root' in [done['stage'] for done in reply['completed_stages']]
