@@ -35,7 +35,12 @@ from orchestrator.merge_lane import (
     QueuedBranch,
     is_merge_worker_shutdown,
 )
-from orchestrator.merge_rejoin import RejoinStep, RejoinWrite, emit_task_rejoined_merge
+from orchestrator.merge_rejoin import (
+    RejoinStampUnwritten,
+    RejoinStep,
+    RejoinWrite,
+    emit_task_rejoined_merge,
+)
 from orchestrator.stranded_verified_green import (
     DURABLE_MERGE_FAILURE_STATUSES,
     SUCCESS_TRANSIENT_MERGE_STATUSES,
@@ -132,7 +137,9 @@ class OutcomeTasks(Protocol):
     def is_actively_held(self, tid: str, /) -> bool: ...
     async def get_status(self, tid: str, /) -> str | None: ...
     async def clear_claim_then_set_status(self, tid: str, status: TaskStatus, /) -> None: ...
-    async def stamp_rejoin_then_pend(self, tid: str, stamp: RejoinStamp, /) -> RejoinWrite: ...
+    async def stamp_rejoin_then_pend(self, tid: str, stamp: RejoinStamp, /) -> RejoinWrite:
+        """Raises :class:`RejoinStampUnwritten` when the stamp did not land; any other raise came after it landed."""
+        ...
 
 
 class ScheduleCoro(Protocol):
@@ -326,7 +333,7 @@ class RecoveredMergeOwner:
         )
         try:
             written = await self.tasks.stamp_rejoin_then_pend(tid, stamp)
-        except Exception:
+        except RejoinStampUnwritten:
             logger.warning(
                 'Task %s: the rejoin stamp for recovered merge request %s did not '
                 'reach the store; blocking instead', tid, request.request_id, exc_info=True,
@@ -335,11 +342,18 @@ class RecoveredMergeOwner:
                 'The rejoin stamp did not reach the store, so the task did not '
                 'rejoin its workflow.',
             ))
-        if written is RejoinWrite.BOUND_REACHED:
-            return await self._block_and_escalate(request, outcome, extra_lines=(
-                f'The task already rejoined its workflow {MAX_REJOINS_BETWEEN_LANDINGS} '
-                'times since it last landed, the rejoin bound, so it is blocked instead.',
-            ))
+        except Exception:
+            logger.warning(
+                'Task %s: the rejoin stamp for recovered merge request %s landed, but '
+                'pending the task raised; the stranded sweep pends the stamped row',
+                tid, request.request_id, exc_info=True,
+            )
+        else:
+            if written is RejoinWrite.BOUND_REACHED:
+                return await self._block_and_escalate(request, outcome, extra_lines=(
+                    f'The task already rejoined its workflow {MAX_REJOINS_BETWEEN_LANDINGS} '
+                    'times since it last landed, the rejoin bound, so it is blocked instead.',
+                ))
         self._hand_hold_to_stamp(request, stamp)
         emit_task_rejoined_merge(self.event_store, task_id=tid, stamp=stamp, step=RejoinStep.STAMPED)
         return Settled.REJOINED

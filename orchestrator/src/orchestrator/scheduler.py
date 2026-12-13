@@ -2890,6 +2890,7 @@ class Scheduler:
         At the rejoin bound nothing is written. A stamp that does not reach the
         store raises :class:`RejoinStampUnwritten` before any status write, so a
         pended task always carries its stamp (plans/one-merge-request-per-task-prd.md D18).
+        Any other raise comes from the claim clear or the pend, after the stamp landed.
         """
         read = await self.read_task(task_id)
         if not isinstance(read, TaskFound):
@@ -2897,9 +2898,13 @@ class Scheduler:
         record = MergeRejoinRecord.from_metadata(read.task.get('metadata') or {}).rejoined(stamp)
         if record is None:
             return RejoinWrite.BOUND_REACHED
-        if not await self.update_task(
-            task_id, {MERGE_REJOIN_METADATA_KEY: record.to_metadata()}, metadata_mode='merge',
-        ):
+        try:
+            written = await self.update_task(
+                task_id, {MERGE_REJOIN_METADATA_KEY: record.to_metadata()}, metadata_mode='merge',
+            )
+        except Exception as exc:
+            raise RejoinStampUnwritten(task_id, f'update_task raised {exc!r:.300}') from exc
+        if not written:
             raise RejoinStampUnwritten(task_id, 'update_task failed or was refused')
         await self.clear_claim_then_set_status(task_id, TaskStatus.PENDING)
         return RejoinWrite.PENDED

@@ -2670,7 +2670,10 @@ naming the request, its outcome kind, reason, branch tip, files and
 `stamped_at`, and a `count` of rejoins since the task last landed. The stamp
 is written before the task is moved to `pending`. The count is bounded at 2;
 a third fixable failure before a landing blocks the task and files the L1
-instead. The record is reset when the task goes `done`.
+instead. A stamp that does not reach the store also blocks the task and files
+the L1. A pend that fails after the stamp landed does not: the task has
+rejoined, its hold passes to the stamp, and the stranded sweep pends the
+stamped `in-progress` row. The record is reset when the task goes `done`.
 
 **The workflow side.** On its next dispatch the workflow consumes the stamp
 (the count is kept). If the worktree still contains the stamped tip and the

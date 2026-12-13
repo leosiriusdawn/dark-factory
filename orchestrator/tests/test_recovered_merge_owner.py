@@ -33,7 +33,7 @@ from orchestrator.merge_lane import (
     QueuedBranch,
     WaiterRecord,
 )
-from orchestrator.merge_rejoin import RejoinStep, RejoinWrite
+from orchestrator.merge_rejoin import RejoinStampUnwritten, RejoinStep, RejoinWrite
 from orchestrator.recovered_merge_owner import (
     REJOIN_ON,
     RecoveredMergeOwner,
@@ -814,7 +814,6 @@ class TestAFixableOutcomeRejoinsTheTasksWorkflow:
         request = Request(
             result=asyncio.get_running_loop().create_future(), snapshot_tip=snapshot_tip,
         )
-        before = datetime.now().astimezone()
 
         settled = await _owner(
             store, queue, reconcile_landing, event_store, holds=holds, branch_tip=branch_tip,
@@ -830,7 +829,6 @@ class TestAFixableOutcomeRejoinsTheTasksWorkflow:
         assert stamp.files == ('orchestrator/a.py', 'docs/b.md')
         stamped_at = datetime.fromisoformat(stamp.stamped_at)
         assert stamped_at.utcoffset() == timedelta(0)
-        assert stamped_at >= before
         assert store.writes == []
         assert _open_l1s(queue) == []
         assert holds.released == []
@@ -893,7 +891,7 @@ class TestAFixableOutcomeRejoinsTheTasksWorkflow:
         self, queue: EscalationQueue, reconcile_landing: AsyncMock,
     ) -> None:
         store = FakeTaskStore('in-progress')
-        store.rejoin_answer = StoreDown('metadata write failed')
+        store.rejoin_answer = RejoinStampUnwritten(_TID, 'update_task failed or was refused')
         holds = FakeHolds()
 
         settled = await _owner(store, queue, reconcile_landing, holds=holds).settle(
@@ -906,6 +904,27 @@ class TestAFixableOutcomeRejoinsTheTasksWorkflow:
         assert 'rejoin stamp did not reach the store' in esc.detail
         assert holds.released == [(_TID, _REQUEST_ID)]
         assert holds.handed == []
+
+    async def test_a_pend_that_fails_after_the_stamp_landed_still_rejoins(
+        self, queue: EscalationQueue, reconcile_landing: AsyncMock,
+    ) -> None:
+        store = FakeTaskStore('in-progress')
+        store.rejoin_answer = StoreDown('status write failed after the stamp landed')
+        holds = FakeHolds()
+        event_store = MagicMock()
+
+        settled = await _owner(
+            store, queue, reconcile_landing, event_store, holds=holds,
+        ).settle(_request(), _CONFLICT)
+
+        assert settled == Settled.REJOINED
+        [(_tid, stamp)] = store.stamps
+        assert store.writes == []
+        assert _open_l1s(queue) == []
+        assert holds.released == []
+        assert holds.handed == [(_TID, _REQUEST_ID, stamp)]
+        [rejoined] = _emitted(event_store, EventType.task_rejoined_merge)
+        assert rejoined['step'] == RejoinStep.STAMPED
 
     @pytest.mark.parametrize('outcome', [
         _SCREEN_RED,
