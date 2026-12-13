@@ -161,7 +161,7 @@ class AdapterRuling:
             _require_non_blank('AdapterRuling', name, getattr(self, name))
         names_internal = bool(self.internal.strip())
         if self.verdict is AdapterVerdict.NOT_PORTABLE and not names_internal:
-            raise ValueError(f'AdapterRuling {self.node_id!r}: not_portable must name its internal (got {self.internal!r})')
+            raise ValueError(f'AdapterRuling: not_portable must name an internal ({self.node_id!r}, got {self.internal!r})')
         if self.verdict is not AdapterVerdict.NOT_PORTABLE and self.internal:
             raise ValueError(
                 f'AdapterRuling {self.node_id!r}: only not_portable names an internal (got {self.internal!r})'
