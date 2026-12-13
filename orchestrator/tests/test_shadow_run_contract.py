@@ -145,6 +145,7 @@ def test_a_run_that_did_not_complete_needs_no_measurement():
 
 def test_a_steward_cell_request_carries_its_l0():
     candidate = get_config_by_name('glm-5.3-endpoint')
+    assert candidate is not None
     steward_cell = _cell(ShadowShape.STEWARD, escalation_id='esc-4242-1')
 
     with pytest.raises(ValueError, match='CellRequest'):
@@ -153,6 +154,7 @@ def test_a_steward_cell_request_carries_its_l0():
 
 def test_a_phase_cell_request_carries_no_l0(tmp_path):
     candidate = get_config_by_name('glm-5.3-endpoint')
+    assert candidate is not None
     phase_cell = _cell(ShadowShape.ARCHITECT)
 
     with pytest.raises(ValueError, match='CellRequest'):
