@@ -680,6 +680,24 @@ async def test_rename_failure_does_not_block_redo(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_a_worktree_probe_failure_after_release_still_records_the_redo(tmp_path: Path):
+    f = _make(project_root=tmp_path / 'proj')
+    unreadable_base = MagicMock()
+    unreadable_base.__truediv__.return_value.exists.side_effect = PermissionError(
+        'worktree base unreadable',
+    )
+    f.harness.git_ops.worktree_base = unreadable_base
+
+    await f.harness._maybe_auto_eval(f.assignment, _make_report())
+
+    [dispatched] = _auto_eval_events(f)
+    assert dispatched.kwargs['task_id'] == 'redo-1'
+    assert dispatched.kwargs['data']['rename_succeeded'] is False
+    assert _auto_eval_skipped_events(f) == []
+    assert f.harness._auto_eval_redo_task_ids == {'redo-1'}
+
+
+@pytest.mark.asyncio
 async def test_no_worktree_no_rename(tmp_path: Path):
     f = _make(project_root=tmp_path / 'proj', worktree_exists=False)
     await f.harness._maybe_auto_eval(f.assignment, _make_report())

@@ -2282,7 +2282,7 @@ class Harness:
         self.cost_store: CostStore | None = None
 
         # Auto-eval — process-local set of redo task ids dispatched during
-        # this run. Used by the daily-budget query in ``_maybe_auto_eval``.
+        # this run. Used by the daily-budget query in ``_dispatch_auto_eval_redo``.
         self._auto_eval_redo_task_ids: set[str] = set()
 
         # Singleton lock — held for the duration of run()
@@ -11321,7 +11321,7 @@ class Harness:
     async def _find_prior_auto_eval_redos(self, original_id: str) -> list[str]:
         """Find active auto-eval redo siblings spawned from ``original_id``.
 
-        Used by ``_maybe_auto_eval`` to supersede stale redo attempts before
+        Used by ``_dispatch_auto_eval_redo`` to supersede stale redo attempts before
         dispatching a new one, so at most one live redo per ``spawned_from``
         survives at a time. Best-effort: fails open to ``[]`` on any error
         since this is housekeeping/dedupe, not a dispatch-blocking check.
@@ -11358,7 +11358,7 @@ class Harness:
         """Re-check prior-redo candidates immediately before cancelling them.
 
         ``candidate_ids`` is normally the snapshot ``_find_prior_auto_eval_redos``
-        returned at the *start* of ``_maybe_auto_eval`` — several awaits
+        returned just after ``_dispatch_auto_eval_redo``'s budget check — several awaits
         (submit_task + a status flip) before the cancel loop actually runs.
         This re-check closes two hazards in that window (task 2075 review
         amendment):
@@ -11523,16 +11523,11 @@ class Harness:
                     assignment, report, block.optimistic_path,
                 )
             except Exception as exc:
-                try:
-                    self._emit_auto_eval_skipped(
-                        assignment.task_id, report, block,
-                        AutoEvalSkip(AutoEvalSkipReason.HOOK_RAISED),
-                        error=type(exc).__name__,
-                    )
-                except Exception:
-                    logger.exception(
-                        'Task %s: auto_eval_skipped emit failed', assignment.task_id,
-                    )
+                self._emit_auto_eval_skipped(
+                    assignment.task_id, report, block,
+                    AutoEvalSkip(AutoEvalSkipReason.HOOK_RAISED),
+                    error=type(exc).__name__,
+                )
                 raise
         if skip is not None:
             self._emit_auto_eval_skipped(assignment.task_id, report, block, skip)
@@ -11695,10 +11690,10 @@ class Harness:
 
         # Only now that the redo is released: set the original's worktree +
         # branch aside under new_branch for forensic comparison.
-        old_path = self.git_ops.worktree_base / original_id
         renamed = False
-        if old_path.exists():
-            try:
+        try:
+            old_path = self.git_ops.worktree_base / original_id
+            if old_path.exists():
                 await self.git_ops.rename_worktree(
                     old_path=old_path,
                     new_path=self.git_ops.worktree_base / new_branch,
@@ -11706,12 +11701,12 @@ class Harness:
                     new_branch=new_branch,
                 )
                 renamed = True
-            except Exception as exc:
-                logger.warning(
-                    'Task %s: auto-eval rename failed (%s) — continuing '
-                    'without rename',
-                    original_id, exc,
-                )
+        except Exception as exc:
+            logger.warning(
+                'Task %s: auto-eval rename failed (%s) — continuing '
+                'without rename',
+                original_id, exc,
+            )
 
         # Supersede prior redo siblings now that the replacement redo is
         # confirmed created — at most one live redo per spawned_from should
