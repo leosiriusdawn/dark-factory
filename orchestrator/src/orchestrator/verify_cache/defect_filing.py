@@ -15,7 +15,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, NamedTuple, Protocol, TypeVar
+from typing import Any, BinaryIO, NamedTuple, Protocol, TypeVar
 
 from shared.finding_key import finding_key, normalise_anchor
 from shared.mcp_envelope import write_failure_reason
@@ -349,6 +349,15 @@ class FilingInProgress(Exception):
         super().__init__(f'another defect filing attempt holds {lock_path}; this attempt filed nothing')
 
 
+class FilingLockUnavailable(Exception):
+    """The instrument's run-record lock could not be taken; raised before any call to the task server."""
+
+    def __init__(self, lock_path: Path, why: str) -> None:
+        self.lock_path = lock_path
+        self.why = why
+        super().__init__(f'the defect filing lock {lock_path} could not be taken: {why}; this attempt called nothing')
+
+
 def read_run_record(project_root: Path, instrument: Instrument) -> RunRecord:
     path = run_record_path(project_root, instrument)
     absent = object()
@@ -533,19 +542,29 @@ async def file_rows(
 
 @contextmanager
 def _sole_attempt(run: FilingRun) -> Iterator[None]:
-    """Hold the instrument's run-record lock for one attempt, or raise FilingInProgress at once."""
+    """Hold the instrument's run-record lock for one attempt, or raise FilingInProgress or
+    FilingLockUnavailable at once; an error raised while the lock is held passes through unwrapped."""
     record_path = run_record_path(run.project_root, run.instrument)
     lock_path = record_path.with_name(f'{record_path.name}.lock')
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock_path, 'ab') as handle:
+    with _opened_lock(lock_path) as handle:
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise FilingInProgress(lock_path) from exc
+        except OSError as exc:
+            raise FilingLockUnavailable(lock_path, f'{type(exc).__name__}: {exc}') from exc
         try:
             yield
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _opened_lock(lock_path: Path) -> BinaryIO:
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        return open(lock_path, 'ab')
+    except OSError as exc:
+        raise FilingLockUnavailable(lock_path, f'{type(exc).__name__}: {exc}') from exc
 
 
 async def _file(
