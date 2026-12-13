@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 from _stage1_report_fixtures import (
@@ -18,8 +18,17 @@ from _stage1_report_fixtures import (
     observed_test,
     path_access,
 )
-from df_access_classes import Connection, Row
-from df_observation_file import FixtureWork, FunctionId, ModuleOwner, PackageOwner, Phase, Record
+from df_access_classes import Connection, Row, UnixSocket
+from df_observation_file import (
+    ChildAccess,
+    FixtureWork,
+    FunctionId,
+    ModuleOwner,
+    ObservedAccess,
+    PackageOwner,
+    Phase,
+    Record,
+)
 
 from orchestrator.verify_cache.defect_filing import ChildReadSite, CodeSite, DefectTable
 from orchestrator.verify_cache.observation_store import ObservationStore, TestRef
@@ -74,6 +83,22 @@ def _ref(test: str, module: str = 'orchestrator') -> TestRef:
     return TestRef(module, test)
 
 
+def _unix_socket(path: str | None) -> ObservedAccess:
+    """A connection to the unix socket at *path* (None for an abstract or unnamed one), made at THING_READ."""
+    address = UnixSocket(None if path is None else PurePosixPath(path))
+    return ObservedAccess(address, THING_READ, Row.OTHER_CONNECTION)
+
+
+def _ran(program: str, row: Row) -> ChildAccess:
+    """A child's exec of *program*, which the trace records as a read of the program's own path."""
+    return child_read(program, row, program=None)
+
+
+def _exec_row(program: str) -> Row:
+    """The row the observed pass gives the exec of a test program: the in-tree script is tracked."""
+    return Row.TRACKED_FILE if program.startswith('{tree}') else Row.PLATFORM
+
+
 class TestRow28:
     def test_a_read_under_home_is_one_home_only_row_and_a_platform_read_is_none(
         self, store: ObservationStore, tree: Path, home: Path,
@@ -113,8 +138,9 @@ class TestSiteRule:
         self, store: ObservationStore, tree: Path, home: Path, program: str, path: str, expected: ChildReadSite,
     ) -> None:
         filled = {'home': home, 'tree': tree}
+        ran = _ran(program.format(**filled), _exec_row(program))
         read = child_read(path.format(**filled), Row.UNLISTED_OUTSIDE_PATH, program.format(**filled))
-        records = (observed_test(T, children=(child(THING_READ, accesses=(read,)),)),)
+        records = (observed_test(T, children=(child(THING_READ, accesses=(ran, read)),)),)
         [row] = _table(store, tree, home, records)
         assert row.site == expected
 
@@ -173,6 +199,38 @@ class TestSiteRule:
         assert path in row.site_text
 
 
+class TestProgramAnchor:
+    """A child's program is anchored repo-relative only when it is tracked, its file name otherwise (contract §13)."""
+
+    @pytest.mark.parametrize(
+        ('program', 'exec_row', 'expected'),
+        [
+            ('{tree}/.venv/bin/python', Row.TOOLCHAIN, ChildReadSite('python', '/srv/x')),
+            ('{tree}/build/tool', Row.UNTRACKED_STATE, ChildReadSite('tool', '/srv/x')),
+            ('{tree}/scripts/run.sh', None, ChildReadSite('run.sh', '/srv/x')),
+        ],
+        ids=['toolchain-in-tree', 'untracked-in-tree', 'exec-not-seen'],
+    )
+    def test_an_untracked_program_in_the_tree_is_its_file_name(
+        self, store: ObservationStore, tree: Path, home: Path, program: str, exec_row: Row | None,
+        expected: ChildReadSite,
+    ) -> None:
+        filled = program.format(tree=tree)
+        ran = () if exec_row is None else (_ran(filled, exec_row),)
+        read = child_read('/srv/x', Row.UNLISTED_OUTSIDE_PATH, filled)
+        records = (observed_test(T, children=(child(THING_READ, accesses=(*ran, read)),)),)
+        assert expected in {row.site for row in _table(store, tree, home, records)}
+
+    def test_a_tracked_program_in_the_tree_is_repo_relative(
+        self, store: ObservationStore, tree: Path, home: Path,
+    ) -> None:
+        program = f'{tree}/scripts/run.sh'
+        read = child_read('/srv/x', Row.UNLISTED_OUTSIDE_PATH, program)
+        records = (observed_test(T, children=(child(THING_READ, accesses=(_ran(program, Row.TRACKED_FILE), read)),)),)
+        [row] = _table(store, tree, home, records)
+        assert row.site == ChildReadSite('scripts/run.sh', '/srv/x')
+
+
 class TestTreeUnderHome:
     """The lane's tree is a worktree of the main checkout, and both sit under the user's home on this host."""
 
@@ -204,8 +262,9 @@ class TestTreeUnderHome:
         program: str, path: str, expected: ChildReadSite,
     ) -> None:
         filled = {'home': home, 'tree': nested_tree, 'main': main_checkout}
+        ran = _ran(program.format(**filled), _exec_row(program))
         read = child_read(path.format(**filled), Row.UNLISTED_OUTSIDE_PATH, program.format(**filled))
-        records = (observed_test(T, children=(child(THING_READ, accesses=(read,)),)),)
+        records = (observed_test(T, children=(child(THING_READ, accesses=(ran, read)),)),)
         [row] = _table(store, nested_tree, home, records, main_checkout=main_checkout)
         assert row.site == expected
 
@@ -240,6 +299,15 @@ class TestTreeUnderHome:
         [row] = _table(store, nested_tree, home, records, main_checkout=main_checkout)
         assert row.home_only
 
+    @pytest.mark.parametrize('socket', ['{tree}/run/app.sock', '{main}/run/app.sock'], ids=['in-tree', 'in-main-checkout'])
+    def test_a_unix_socket_inside_the_repository_is_not_home_only(
+        self, store: ObservationStore, nested_tree: Path, main_checkout: Path, home: Path, socket: str,
+    ) -> None:
+        filled = socket.format(tree=nested_tree, main=main_checkout)
+        records = (observed_test(T, accesses=(_unix_socket(filled),)),)
+        [row] = _table(store, nested_tree, home, records, main_checkout=main_checkout)
+        assert not row.home_only
+
 
 class TestRows:
     def test_two_tests_at_one_site_are_one_row_with_their_seconds_summed(
@@ -269,6 +337,17 @@ class TestRows:
         records = (observed_test(T, accesses=(connection('10.0.0.1', 443, Row.OTHER_CONNECTION, THING_READ),)),)
         [row] = _table(store, tree, home, records)
         assert row.site == CodeSite('orchestrator/src/orchestrator/x.py::Thing.read')
+        assert not row.home_only
+
+    def test_a_unix_socket_under_home_is_home_only(self, store: ObservationStore, tree: Path, home: Path) -> None:
+        records = (observed_test(T, accesses=(_unix_socket(f'{home}/.gnupg/S.gpg-agent'),)),)
+        [row] = _table(store, tree, home, records)
+        assert row.site == CodeSite('orchestrator/src/orchestrator/x.py::Thing.read')
+        assert row.home_only
+
+    def test_an_abstract_unix_socket_is_not_home_only(self, store: ObservationStore, tree: Path, home: Path) -> None:
+        records = (observed_test(T, accesses=(_unix_socket(None),)),)
+        [row] = _table(store, tree, home, records)
         assert not row.home_only
 
     def test_rows_are_selected_by_their_class_alone(self, store: ObservationStore, tree: Path, home: Path) -> None:
@@ -322,3 +401,15 @@ class TestToDefectRow:
         assert '/srv/data/0' in statement
         assert '/srv/data/49' not in statement
         assert 'more' in statement
+
+    def test_the_statement_describes_an_abstract_socket_as_such(
+        self, store: ObservationStore, tree: Path, home: Path,
+    ) -> None:
+        [row] = _table(store, tree, home, (observed_test(T, accesses=(_unix_socket(None),)),))
+        statement = row.to_defect_row(hold=None).statement
+        assert 'abstract' in statement
+        assert 'None' not in statement
+
+    def test_the_statement_names_a_named_socket_s_path(self, store: ObservationStore, tree: Path, home: Path) -> None:
+        [row] = _table(store, tree, home, (observed_test(T, accesses=(_unix_socket('/run/app.sock'),)),))
+        assert 'unix socket /run/app.sock' in row.to_defect_row(hold=None).statement
