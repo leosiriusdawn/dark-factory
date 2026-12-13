@@ -1,0 +1,316 @@
+"""GraphitiBackend.identity_lock / identity_lock_held / identity_locks (tasks 9194, 13035).
+
+The public hold over GraphitiBackend's in-process lock registry and the
+host-wide identity hold behind it: re-entry refusal, child-task inheritance,
+bounded waits and the busy holder, canonical keys, sorted multi-group
+acquisition and the hold's namespace.
+
+Every case runs on the virtual clock and contends in-process only, so a
+bounded wait expires only while the loop is idle and never under host load.
+Cross-process contention is in test_identity_lock_cross_process.py.
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+
+import pytest
+from _fm_helpers import identity_lock_held_by_another_task
+from _width_guards import empty_registry_guard
+from shared.testing_virtual_clock import virtual_clock_test
+
+from fused_memory.backends.graphiti_client import GraphitiBackend
+from fused_memory.backends.identity_holds import (
+    default_namespace,
+    find_holder,
+    hold_name,
+    scoped_namespace,
+    try_hold,
+)
+from fused_memory.backends.identity_lock import IdentityLockBusy, IdentityLockReentry
+
+_HANG_GUARD_S = 5
+
+
+class TestIdentityLock:
+    """GraphitiBackend.identity_lock(group_id, *, timeout): the public context
+    manager every in-process identity mutator holds (task 9194, C6/D8).
+
+    Every case runs on the virtual clock, so a bounded wait expires only while
+    the loop is idle and never under host load. ``asyncio.timeout(_HANG_GUARD_S)``
+    wraps each body as a hang guard against a deadlocking implementation.
+    """
+
+    @virtual_clock_test
+    async def test_the_hold_is_visible_inside_and_gone_after_a_normal_exit(
+        self, mock_config, make_backend,
+    ):
+        backend = make_backend(mock_config)
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with backend.identity_lock('g1', timeout=None):
+                assert backend.identity_lock_held('g1') is True
+                assert backend.identity_lock_held('g2') is False
+            assert backend.identity_lock_held('g1') is False
+            async with backend.identity_lock('g1', timeout=0.01):
+                assert backend.identity_lock_held('g1') is True
+
+    @virtual_clock_test
+    async def test_the_hold_is_released_when_the_body_raises(self, mock_config, make_backend):
+        backend = make_backend(mock_config)
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            with pytest.raises(ValueError, match='body failed'):
+                async with backend.identity_lock('g1', timeout=None):
+                    raise ValueError('body failed')
+            assert backend.identity_lock_held('g1') is False
+            async with backend.identity_lock('g1', timeout=0.01):
+                pass
+
+    @virtual_clock_test
+    async def test_re_entry_by_the_holding_task_raises_instead_of_deadlocking(
+        self, mock_config, make_backend,
+    ):
+        backend = make_backend(mock_config)
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with backend.identity_lock('g1', timeout=None):
+                with pytest.raises(IdentityLockReentry) as exc_info:
+                    async with backend.identity_lock('g1', timeout=1.0):
+                        pass
+                assert exc_info.value.group_id == 'g1'
+                assert backend.identity_lock_held('g1') is True
+
+    @virtual_clock_test
+    async def test_a_child_task_under_the_hold_inherits_it_and_re_entry_raises(
+        self, mock_config, make_backend,
+    ):
+        backend = make_backend(mock_config)
+        seen: dict[str, object] = {}
+
+        async def child():
+            seen['held'] = backend.identity_lock_held('g1')
+            try:
+                async with backend.identity_lock('g1', timeout=1.0):
+                    seen['error'] = None
+            except Exception as exc:
+                seen['error'] = exc
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with backend.identity_lock('g1', timeout=None):
+                await asyncio.gather(child())
+
+        assert seen['held'] is True
+        assert isinstance(seen['error'], IdentityLockReentry)
+
+    @virtual_clock_test
+    async def test_the_holder_helper_surfaces_its_holders_reentry_instead_of_hanging(
+        self, mock_config, make_backend,
+    ):
+        backend = make_backend(mock_config)
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with backend.identity_lock('g1', timeout=None):
+                with pytest.raises(IdentityLockReentry):
+                    async with identity_lock_held_by_another_task(backend, 'g1'):
+                        pass
+
+    @virtual_clock_test
+    async def test_a_bounded_wait_on_a_held_lock_raises_identity_lock_busy(
+        self, mock_config, make_backend,
+    ):
+        backend = make_backend(mock_config)
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with identity_lock_held_by_another_task(backend, 'g1'):
+                with pytest.raises(IdentityLockBusy) as exc_info:
+                    async with backend.identity_lock('g1', timeout=0.01):
+                        pass
+            async with backend.identity_lock('g1', timeout=0.01):
+                assert backend.identity_lock_held('g1') is True
+
+        busy = exc_info.value
+        assert busy.group_id == 'g1'
+        assert busy.waited_s == pytest.approx(0.01)
+        assert busy.holder_pid == os.getpid()
+        assert 'g1' in str(busy)
+        assert f'pid {os.getpid()}' in str(busy)
+        assert 'durable-queue' not in str(busy)
+
+    @virtual_clock_test
+    async def test_both_spellings_of_a_group_name_one_hold(self, mock_config, make_backend):
+        backend = make_backend(mock_config)
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with backend.identity_lock('know-live', timeout=None):
+                assert backend.identity_lock_held('know_live') is True
+                with pytest.raises(IdentityLockReentry):
+                    async with backend.identity_lock('know_live', timeout=1.0):
+                        pass
+
+    @virtual_clock_test
+    @pytest.mark.parametrize('bad_timeout', [0, -1.0, True, 'x'])
+    async def test_a_timeout_that_is_not_none_or_a_positive_number_is_refused(
+        self, mock_config, make_backend, bad_timeout,
+    ):
+        backend = make_backend(mock_config)
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            with pytest.raises(ValueError) as exc_info:
+                async with backend.identity_lock('g1', timeout=bad_timeout):
+                    pass
+
+        assert repr(bad_timeout) in str(exc_info.value)
+        assert backend.identity_lock_held('g1') is False
+
+    @virtual_clock_test
+    @pytest.mark.parametrize('good_timeout', [None, 0.5])
+    async def test_none_and_a_positive_number_are_accepted(
+        self, mock_config, make_backend, good_timeout,
+    ):
+        backend = make_backend(mock_config)
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with backend.identity_lock('g1', timeout=good_timeout):
+                assert backend.identity_lock_held('g1') is True
+
+
+class TestIdentityLocks:
+    """GraphitiBackend.identity_locks(group_ids, *, timeout): several groups
+    held at once, entered in sorted canonical order (task 9194)."""
+
+    @virtual_clock_test
+    async def test_every_named_group_is_held_and_duplicates_are_entered_once(
+        self, mock_config, make_backend,
+    ):
+        backend = make_backend(mock_config)
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with backend.identity_locks(['b', 'a', 'b'], timeout=1.0):
+                assert backend.identity_lock_held('a') is True
+                assert backend.identity_lock_held('b') is True
+            assert backend.identity_lock_held('a') is False
+            assert backend.identity_lock_held('b') is False
+
+    @virtual_clock_test
+    async def test_two_spellings_of_one_group_are_deduped_after_canonicalization(
+        self, mock_config, make_backend,
+    ):
+        backend = make_backend(mock_config)
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with backend.identity_locks(['know-live', 'know_live'], timeout=1.0):
+                assert backend.identity_lock_held('know_live') is True
+
+    @virtual_clock_test
+    async def test_opposite_orders_both_wait_on_the_first_sorted_group(
+        self, mock_config, make_backend,
+    ):
+        backend = make_backend(mock_config)
+        inside = {'P': asyncio.Event(), 'Q': asyncio.Event()}
+
+        async def take(label: str, groups: list[str]):
+            async with backend.identity_locks(groups, timeout=2.0):
+                inside[label].set()
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with identity_lock_held_by_another_task(backend, 'a'):
+                p = asyncio.create_task(take('P', ['a', 'b']))
+                q = asyncio.create_task(take('Q', ['b', 'a']))
+                for _ in range(5):
+                    await asyncio.sleep(0)
+                assert not inside['P'].is_set()
+                assert not inside['Q'].is_set()
+                async with backend.identity_lock('b', timeout=0.01):
+                    pass
+            results = await asyncio.gather(p, q, return_exceptions=True)
+
+        assert not any(isinstance(r, IdentityLockBusy) for r in results), results
+        assert results == [None, None]
+        assert inside['P'].is_set() and inside['Q'].is_set()
+
+
+class TestHostWideHold:
+    """identity_lock also takes the group's host-wide hold, in the backend's namespace."""
+
+    @virtual_clock_test
+    async def test_the_host_wide_name_is_held_inside_and_free_after_a_normal_exit(
+        self, mock_config, make_backend,
+    ):
+        backend = make_backend(mock_config)
+        name = hold_name(default_namespace(), 'g1')
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with backend.identity_lock('g1', timeout=None):
+                assert try_hold(name) is None
+                holder = find_holder(name)
+                assert holder is not None and holder.pid == os.getpid()
+
+        probe = try_hold(name)
+        assert probe is not None
+        probe.release()
+
+    @virtual_clock_test
+    async def test_the_host_wide_name_is_free_after_a_raising_body(
+        self, mock_config, make_backend,
+    ):
+        backend = make_backend(mock_config)
+        name = hold_name(default_namespace(), 'g1')
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            with pytest.raises(ValueError, match='body failed'):
+                async with backend.identity_lock('g1', timeout=None):
+                    raise ValueError('body failed')
+
+        probe = try_hold(name)
+        assert probe is not None
+        probe.release()
+
+    @virtual_clock_test
+    async def test_an_explicit_hold_namespace_names_the_hold(self, mock_config):
+        namespace = f'{default_namespace()}-x'
+        backend = GraphitiBackend(
+            mock_config,
+            registered_graph_ids=(),
+            width_guard=empty_registry_guard(mock_config),
+            hold_namespace=namespace,
+        )
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with backend.identity_lock('g1', timeout=None):
+                assert try_hold(hold_name(namespace, 'g1')) is None
+                default_probe = try_hold(hold_name(default_namespace(), 'g1'))
+                assert default_probe is not None
+                default_probe.release()
+
+    @virtual_clock_test
+    async def test_the_default_namespace_is_resolved_at_construction(
+        self, mock_config, make_backend,
+    ):
+        built_under = default_namespace()
+        backend = make_backend(mock_config)
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            with scoped_namespace(f'{built_under}-y'):
+                async with backend.identity_lock('g1', timeout=None):
+                    assert try_hold(hold_name(built_under, 'g1')) is None
+                    later_probe = try_hold(hold_name(f'{built_under}-y', 'g1'))
+                    assert later_probe is not None
+                    later_probe.release()
+
+    @virtual_clock_test
+    async def test_two_backends_on_one_namespace_share_the_held_set(
+        self, mock_config, make_backend,
+    ):
+        backend_a = make_backend(mock_config)
+        backend_b = make_backend(mock_config)
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with backend_a.identity_lock('g1', timeout=None):
+                assert backend_b.identity_lock_held('g1') is True
+
+
+def test_identity_lock_busy_requires_its_holder() -> None:
+    no_holder: dict[str, int] = {}
+    with pytest.raises(TypeError, match='holder_pid'):
+        IdentityLockBusy('g', 0.1, **no_holder)
