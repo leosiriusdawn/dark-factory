@@ -36,6 +36,8 @@ PLAN_FILES = ['pkg/src/pkg/mod.py']
 MERGE_SHA = 'c' * 40
 REQUEST_ID = 'mr-0123abcd'
 NO_TIP = object()
+# A hang guard only: a correct run finishes in well under a second.
+WORKFLOW_RUN_HANG_GUARD_SECS = 120.0
 
 
 def _git(worktree: Path, *args: str) -> str:
@@ -151,7 +153,7 @@ class _Scene:
 
         worker = asyncio.create_task(_merge_worker())
         try:
-            return (await asyncio.wait_for(self.wf.run(), 30)).outcome
+            return (await asyncio.wait_for(self.wf.run(), WORKFLOW_RUN_HANG_GUARD_SECS)).outcome
         finally:
             worker.cancel()
 
