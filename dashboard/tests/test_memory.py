@@ -1526,3 +1526,99 @@ class TestGetCuratorState:
             f'Expected mcp_tool_call called twice (once per URL), '
             f'got {mock_call.call_count}'
         )
+
+
+# ── referent-source counts (task 3674) ─────────────────────────
+
+
+_REFERENT_WINDOW = {
+    'since': '2026-12-06T00:00:00+00:00',
+    'until': '2026-12-13T00:00:00+00:00',
+    'unit': 'writes',
+    'sources': ['declared', 'metadata', 'derived', 'none'],
+    'projects': [{
+        'project_id': 'dark_factory',
+        'writes': {'declared': 1, 'metadata': 0, 'derived': 2, 'none': 1},
+        'unrecorded': 0, 'recorded': 4,
+        'undeclared_fraction': 0.75, 'none_fraction': 0.25,
+    }],
+}
+
+
+class TestGetReferentSourceCounts:
+    async def test_it_asks_the_tool_for_the_window_and_returns_its_answer(self):
+        from dashboard.data.memory import get_referent_source_counts
+
+        config = _make_test_config(fused_memory_urls=['http://localhost:18765'])
+        with patch(
+            'dashboard.data.memory.mcp_tool_call', new=AsyncMock(return_value=_REFERENT_WINDOW),
+        ) as mock_call:
+            async with httpx.AsyncClient() as client:
+                result = await get_referent_source_counts(client, config, timeout=3.0, hours=168)
+
+        assert result == _REFERENT_WINDOW
+        [call] = mock_call.call_args_list
+        assert call.args[2:] == ('get_referent_source_counts', {'hours': 168})
+        assert call.kwargs['timeout'] == 3.0
+
+    async def test_every_url_failing_is_the_offline_shape(self):
+        from dashboard.data.memory import get_referent_source_counts
+
+        config = _make_test_config(
+            fused_memory_urls=['http://localhost:18765', 'http://localhost:18766'],
+        )
+        with patch(
+            'dashboard.data.memory.mcp_tool_call',
+            new=AsyncMock(side_effect=httpx.ConnectError('refused')),
+        ) as mock_call:
+            async with httpx.AsyncClient() as client:
+                result = await get_referent_source_counts(client, config, timeout=3.0, hours=168)
+
+        assert result['offline'] is True
+        assert 'refused' in result['error']
+        assert mock_call.call_count == 2
+
+
+class TestReferentSourceDatum:
+    MEASURED_AT = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
+
+    def test_a_good_answer_is_a_fresh_datum_of_the_payload(self):
+        from dashboard.data.memory import (
+            REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
+            referent_source_datum,
+        )
+
+        datum = referent_source_datum(_REFERENT_WINDOW, measured_at=self.MEASURED_AT)
+
+        assert datum == Datum(
+            _REFERENT_WINDOW, self.MEASURED_AT, DatumState.FRESH, None,
+            REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
+        )
+
+    def test_an_offline_answer_is_unknown_with_its_error(self):
+        from dashboard.data.memory import (
+            REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
+            referent_source_datum,
+        )
+
+        datum = referent_source_datum(
+            {'offline': True, 'error': 'http://x: ConnectError: refused'},
+            measured_at=self.MEASURED_AT,
+        )
+
+        assert datum == unknown_datum(
+            'http://x: ConnectError: refused', REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
+        )
+
+    def test_a_tool_error_is_unknown_never_a_fresh_empty_reading(self):
+        from dashboard.data.memory import (
+            REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
+            referent_source_datum,
+        )
+
+        datum = referent_source_datum(
+            {'error': 'no journal', 'error_type': 'WriteJournalUnavailable'},
+            measured_at=self.MEASURED_AT,
+        )
+
+        assert datum == unknown_datum('no journal', REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS)
