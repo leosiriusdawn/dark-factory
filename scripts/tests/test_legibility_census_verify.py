@@ -671,6 +671,19 @@ def test_default_verify_fn_attaches_an_in_tree_remediation(tmp_path, absolute):
     assert cluster["remediation"] == {"path": "docs/guide.md", "change": "Document X"}
 
 
+def test_default_verify_fn_fails_an_abstaining_cluster_closed_and_warns_its_reason(tmp_path, caplog):
+    root = _tree_with_guide(tmp_path)
+    reason = "Read of docs/guide.md was permission-denied"
+
+    with caplog.at_level(logging.WARNING, logger="legibility.census"):
+        result = _verify_one(root, json.dumps({"verified": None, "reason": reason}))
+
+    assert result["verified"] == []
+    [cluster] = result["rejected"]
+    assert "verdict" not in cluster, "an abstention is no verdict: the cluster failed closed"
+    assert any(reason in record.getMessage() for record in caplog.records if record.levelno == logging.WARNING)
+
+
 def test_default_verify_fn_drops_a_nonexistent_remediation_path_loudly(tmp_path, caplog):
     root = _tree_with_guide(tmp_path)
     with caplog.at_level(logging.WARNING, logger="legibility.census"):

@@ -88,6 +88,18 @@ def test_parse_verdict_rejects_a_non_bool_verified(tree: Path, offered) -> None:
     assert repr(offered) in str(excinfo.value)
 
 
+def test_parse_verdict_reports_a_null_verified_as_an_abstention_carrying_its_reason(tree: Path) -> None:
+    reason = "Read of pkg/mod.py was permission-denied"
+
+    with pytest.raises(verdict.VerdictError) as excinfo:
+        _parse({**_FULL_RAW, "verified": None, "reason": reason}, tree)
+
+    message = str(excinfo.value)
+    assert "abstain" in message
+    assert "could not check" in message
+    assert reason in message
+
+
 def test_parse_verdict_rejects_an_absent_verified(tree: Path) -> None:
     raw = {k: v for k, v in _FULL_RAW.items() if k != "verified"}
 

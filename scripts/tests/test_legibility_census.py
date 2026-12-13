@@ -4790,6 +4790,22 @@ def test_run_census_still_alarms_when_one_all_rejected_cluster_got_no_verdict(tm
     assert _run_record(kwargs)["mass_rejection"] == {"offered": 3}
 
 
+def test_run_census_alarms_when_the_real_verifier_abstains_on_every_cluster(tmp_path):
+    """A verifier that could not read the tree says so with a null
+    `verified`; every cluster fails closed with no Verdict, so the run is
+    flagged -- the 2026-08-03 sandbox-denial shape, replied as abstentions."""
+    fake_escalate_fn = _make_fake_escalate_fn()
+    abstention = json.dumps({"verified": None, "reason": "could not read the tree: permission denied"})
+    kwargs = _real_verifier_kwargs(tmp_path, lambda title: abstention, escalate_fn=fake_escalate_fn)
+
+    _done(census_run.run_census(**kwargs))
+
+    [escalation] = fake_escalate_fn.calls
+    assert escalation["level"] == logging.WARNING
+    assert "systemic" in escalation["detail"].lower()
+    assert _run_record(kwargs)["mass_rejection"] == {"offered": 3}
+
+
 def test_run_census_does_not_warn_when_some_cluster_verifies(tmp_path, caplog):
     """The detector must not fire on an ordinary run — a partial rejection
     is the normal case and must stay quiet, or the warning is noise that
