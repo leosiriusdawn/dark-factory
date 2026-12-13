@@ -177,9 +177,10 @@ def wrap_command(
 
     Fail-open: when the preference is ``none`` or resolves to no available
     backend, logs and returns ``inner_cmd`` unchanged.
-    A set *canon_root* binds *cwd* there ahead of the sandbox helper, so a
+    A set *canon_root* binds *cwd* there ahead of the landlock helper, so a
     sandboxed session sees the lane at CANON (PRD C8 decision 7); a bwrap
-    failure is then a failed launch.
+    failure is then a failed launch. The bwrap backend gets no bind: its own
+    read-only root would cover the submount, so it logs and wraps as before.
     """
     preferred = _checked_preferred()
     if preferred == 'none':
@@ -189,9 +190,15 @@ def wrap_command(
     if resolved == 'none':
         logger.warning('sandbox backend=%s resolved to none — running unsandboxed', preferred)
         return inner_cmd
-    return [
-        *session_bind_prefix(canon_root, cwd),
-        *build_wrapped_command(
-            resolved, inner_cmd, cwd, writable_modules, writable_extras=writable_extras or (),
-        ),
-    ]
+    wrapped = build_wrapped_command(
+        resolved, inner_cmd, cwd, writable_modules, writable_extras=writable_extras or (),
+    )
+    if not canon_root:
+        return wrapped
+    if resolved != 'landlock':
+        logger.warning(
+            'sandbox backend=%s gets no bind of the lane at build_canon.root=%s; only landlock does',
+            resolved, canon_root,
+        )
+        return wrapped
+    return [*session_bind_prefix(canon_root, cwd), *wrapped]

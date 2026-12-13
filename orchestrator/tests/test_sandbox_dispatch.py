@@ -489,3 +489,18 @@ class TestCanonSessionBind:
         inner = ['claude', '--print']
 
         assert sandbox_dispatch.wrap_command(inner, tmp_path, ['mod'], canon_root=_CANON) == inner
+
+    def test_the_bwrap_backend_gets_no_bind_and_says_so(self, monkeypatch, tmp_path, caplog):
+        fake_sandbox_probes(monkeypatch, landlock_ok=False, bwrap_ok=True)
+        sandbox_dispatch.set_backend('bwrap')
+        inner = ['claude', '--print']
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.agents.sandbox_dispatch'):
+            wrapped = sandbox_dispatch.wrap_command(inner, tmp_path, ['mod'], canon_root=_CANON)
+
+        assert wrapped == bwrap.build_bwrap_command(inner, tmp_path, ['mod'], writable_extras=[])
+        warnings = [
+            r.getMessage() for r in caplog.records
+            if r.name == 'orchestrator.agents.sandbox_dispatch' and r.levelno == logging.WARNING
+        ]
+        assert any('bwrap' in message and _CANON in message for message in warnings), warnings
