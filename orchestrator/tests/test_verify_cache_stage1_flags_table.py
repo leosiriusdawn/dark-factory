@@ -100,6 +100,7 @@ class TestFileability:
         row = _only_row(store, tree)
         assert row.hold is None
         assert row.unfileable_reason is None
+        assert row.fileable
 
     @pytest.mark.parametrize(
         ('flagged_days', 'running'),
@@ -175,23 +176,26 @@ class TestAnchor:
     ) -> None:
         _pass(store, 0, only=[P1])
         row = _only_row(store, tmp_path / 'empty')
-        assert row.site is None
+        assert not row.fileable
         assert row.unfileable_reason is not None
         assert 'tests/test_a.py' in row.unfileable_reason
+        assert row.site_text == P1
 
     def test_a_flagged_file_node_is_anchored_at_its_module(self, store: ObservationStore, tree: Path) -> None:
         _pass(store, 0, only=['tests/test_a.py'])
         row = _only_row(store, tree)
         assert row.site == CodeSite('orchestrator/tests/test_a.py')
         assert row.unfileable_reason is None
+        assert row.fileable
 
     def test_an_anchor_f1_refuses_is_not_fileable_rather_than_raised(self, store: ObservationStore, tree: Path) -> None:
         (tree / MODULE / 'test_b.py').write_text('')
         _pass(store, 0, only=['tests/../test_b.py::test_z'])
         row = _only_row(store, tree)
-        assert row.site is None
+        assert not row.fileable
         assert row.unfileable_reason is not None
         assert '..' in row.unfileable_reason
+        assert 'F1 cannot write this code site' in row.unfileable_reason
 
 
 class TestToDefectRow:
@@ -205,6 +209,12 @@ class TestToDefectRow:
         assert filed.seconds == 2.0
         assert filed.hold == row.hold
         assert 'observ' in filed.statement
+
+    def test_a_row_that_is_not_fileable_refuses_to_become_an_f1_row(self, store: ObservationStore, tmp_path: Path) -> None:
+        _pass(store, 0, only=[P1])
+        row = _only_row(store, tmp_path / 'empty')
+        with pytest.raises(ValueError, match='not fileable'):
+            row.to_defect_row()
 
 
 class TestUnobservedTooList:

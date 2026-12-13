@@ -23,23 +23,19 @@ from orchestrator.verify_cache.defect_filing import (
 )
 from orchestrator.verify_cache.observation_store import TestRef
 from orchestrator.verify_cache.stage1 import sites
+from orchestrator.verify_cache.stage1.anchors import (
+    UnanchorableChildRead,
+    UnanchorableCodeSite,
+    child_read_site,
+    code_site,
+)
 from orchestrator.verify_cache.stage1.passes import ChargedWork, ReadPasses, seconds_by_test, works
 
 #: How many accesses a filed row's statement lists before it counts the rest.
 STATEMENT_ACCESSES = 10
 _UNKNOWN_PROGRAM = 'unknown-program'
 
-
-@dataclass(frozen=True)
-class UnanchorableChildRead:
-    """A file a child reads whose site F1 cannot write as an anchor, with F1's refusal."""
-
-    program: str
-    path: str
-    refusal: str
-
-
-TableSite = DefectSite | PackageOwner | UnanchorableChildRead
+TableSite = DefectSite | PackageOwner | UnanchorableCodeSite | UnanchorableChildRead
 
 
 @dataclass(frozen=True)
@@ -78,8 +74,8 @@ class DefectsTableRow:
         match self.site:
             case PackageOwner():
                 return f'{sites.site_text(self.site)} has no repository anchor to file at (contract §13)'
-            case UnanchorableChildRead(refusal=refusal):
-                return f'F1 cannot write this child read as a site: {refusal}'
+            case UnanchorableCodeSite() | UnanchorableChildRead():
+                return self.site.reason
             case _ if not self.tests:
                 return "no test was charged with this site's work (a collection-time load no test ran a function of)"
             case _:
@@ -90,6 +86,8 @@ class DefectsTableRow:
         match self.site:
             case PackageOwner():
                 return sites.site_text(self.site)
+            case UnanchorableCodeSite(anchor=anchor):
+                return anchor
             case UnanchorableChildRead(program=program, path=path):
                 return f'child {program} reading {path}'
             case CodeSite() | ChildReadSite():
@@ -196,7 +194,7 @@ def _sited_defects(work: ChargedWork, paths: _Paths) -> Iterator[tuple[TableSite
             assert child_access.row is not None
             access = child_access.access
             if isinstance(access, PathAccess):
-                site = _child_read_site(paths.program(child_access.program, child, tracked), paths.read_path(access.path))
+                site = child_read_site(paths.program(child_access.program, child, tracked), paths.read_path(access.path))
                 yield site, DefectAccess(access, child_access.row)
             elif child.site is not None:
                 yield _anchor(child.site), DefectAccess(access, child_access.row)
@@ -211,20 +209,13 @@ def _tracked_files(child: ChildObservation) -> frozenset[PurePosixPath]:
     )
 
 
-def _child_read_site(program: str, path: str) -> ChildReadSite | UnanchorableChildRead:
-    try:
-        return ChildReadSite(program, path)
-    except ValueError as exc:
-        return UnanchorableChildRead(program, path, str(exc))
-
-
 def _is_defect(row: Row | None) -> bool:
     return row is not None and row.access_class is AccessClass.DEFECT
 
 
-def _anchor(site: Site) -> DefectSite | PackageOwner:
+def _anchor(site: Site) -> CodeSite | UnanchorableCodeSite | PackageOwner:
     match site:
         case FunctionId() | ModuleOwner():
-            return CodeSite(sites.site_text(site))
+            return code_site(sites.site_text(site))
         case PackageOwner():
             return site
