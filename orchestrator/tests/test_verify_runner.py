@@ -1141,13 +1141,17 @@ class TestErrorPaths:
 # ---------------------------------------------------------------------------
 
 
-def _make_local_runner(*, run_scoped=None, run_unscoped=None):
+def _make_local_runner(
+    *,
+    run_scoped=None,
+    run_unscoped=None,
+    task_files: tuple[str, ...] | None = None,
+):
     """Build a LocalRunner with injected fake callables."""
     merge_wt = MagicMock()
     config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
     config.merge_verify_workspace = False
     module_configs = []
-    task_files = None
     run_scoped = run_scoped or AsyncMock(return_value=VerifyResult(
         passed=True, test_output='', lint_output='', type_output='', summary='ok',
     ))
@@ -1367,7 +1371,7 @@ class TestLocalRunnerBundle:
         (task_files None) reaches run_scoped as no files at all (task 7466).
         """
         run_scoped = AsyncMock(return_value=_make_pass_result())
-        runner = _make_local_runner(run_scoped=run_scoped)
+        runner = _make_local_runner(run_scoped=run_scoped, task_files=None)
 
         await runner.run_merge_verify('abc123', _make_spec())
 
