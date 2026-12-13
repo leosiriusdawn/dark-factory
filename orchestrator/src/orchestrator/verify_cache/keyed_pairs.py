@@ -282,7 +282,12 @@ def record_path(main_checkout: Path, pass_directory: Path) -> Path:
 
 
 def keyed_directory(main_checkout: Path) -> Path:
-    return main_checkout / 'data' / 'verify_cache' / 'report' / 'keyed'
+    return report_directory(main_checkout) / 'keyed'
+
+
+def report_directory(main_checkout: Path) -> Path:
+    """Where the stage-1 report keeps its derived records, under the main checkout's untracked data."""
+    return main_checkout / 'data' / 'verify_cache' / 'report'
 
 
 class RecordAbsentKind(StrEnum):
