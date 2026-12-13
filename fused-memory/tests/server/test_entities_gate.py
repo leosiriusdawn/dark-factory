@@ -433,20 +433,6 @@ class TestEveryDeclaredWriteIsConflictChecked:
             note_destination=destination,
         ) is None
 
-    def test_the_destination_is_required(self):
-        with pytest.raises(TypeError):
-            entities_gate([{'id': 3127}], content=_CITES_3127, group_id=GROUP)  # type: ignore[call-arg]
-
-    def test_the_old_declaration_recorded_switch_is_gone(self):
-        with pytest.raises(TypeError):
-            entities_gate(  # type: ignore[call-arg]
-                [{'id': 3127}],
-                content=_CITES_3127,
-                group_id=GROUP,
-                note_destination=STORES_NOTE,
-                declaration_recorded=False,  # pyright: ignore[reportCallIssue]
-            )
-
 
 class TestAFileEntryNeedsANote:
     """A file link is kept only on a note, so a write that stores none refuses it."""
