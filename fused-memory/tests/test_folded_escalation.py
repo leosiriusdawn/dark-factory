@@ -1152,6 +1152,14 @@ _MIGRATED_FILERS: tuple[_Filer, ...] = (
         1,
     ),
     _Filer(
+        'overtaken_claim_alarms',
+        'fused_memory.maintenance.overtaken_claim_alarms',
+        lambda m, root: m.AlarmFiler(root)(
+            m.Alarm(anchor=m.BACKLOG_ANCHOR, summary='s', detail={}),
+        ),
+        1,
+    ),
+    _Filer(
         'ticket_janitor curation-backlog',
         'fused_memory.middleware.ticket_janitor',
         _curation_backlog,
