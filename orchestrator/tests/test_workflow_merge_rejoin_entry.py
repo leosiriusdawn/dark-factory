@@ -117,11 +117,7 @@ class _Scene:
         return {'id': task_id, 'metadata': dict(self.wf.task.get('metadata') or {})}
 
     async def _is_ancestor(self, ancestor: str, descendant: str) -> bool:
-        rc = subprocess.run(
-            ['git', 'merge-base', '--is-ancestor', ancestor, descendant],
-            cwd=self.worktree, capture_output=True,
-        ).returncode
-        return rc == 0
+        return descendant == self.head and ancestor == self.head
 
     def stamped(self, *, tip: object = None, plan_files: list[str] | None = PLAN_FILES,
                 **metadata: Any) -> None:
