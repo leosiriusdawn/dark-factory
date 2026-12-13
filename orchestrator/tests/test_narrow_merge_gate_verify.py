@@ -156,7 +156,9 @@ class TestSceneHermeticity:
         scene = _Scene(tmp_path)
         rebased = scene.rebased({'docs/n.md': 'n\n'})
 
-        assert rebased.rebased_sha != rebased.verified
+        in_worktree = ('-C', str(rebased.worktree))
+        committer = scene.repo.git(*in_worktree, 'log', '-1', '--format=%ce', rebased.rebased_sha)
+        assert scene.repo.git(*in_worktree, 'config', '--show-scope', 'user.email') == f'local\t{committer}'
 
 
 def _full(reason: MissReason, path: str | None = None) -> tuple[MergeGateResolution, GateMiss, None]:
