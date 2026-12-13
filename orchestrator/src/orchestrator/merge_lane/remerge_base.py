@@ -116,12 +116,13 @@ def _owner_refusal(
 
 def _newest_live_base(
     main_sha: str, dead_bases: Container[str], frontier: Sequence[InflightEntry],
-) -> RemergeBase:
-    """Walk *frontier* newest to oldest to the first entry with no refusal.
+) -> tuple[RemergeBase, InflightEntry | None]:
+    """Walk *frontier* newest to oldest to the first entry with no refusal:
+    its successor base, and that entry as the anchor's owner.
 
     With none, the reason is the newest refusal's, or NO_TIP when nothing
-    was refused.  A base equal to *main_sha* ends the walk: it and every
-    entry below it have landed.
+    was refused, and there is no owner.  A base equal to *main_sha* ends the
+    walk: it and every entry below it have landed.
     """
     newest_refusal: RemergeReason | None = None
     for at in reversed(range(len(frontier))):
@@ -132,9 +133,24 @@ def _newest_live_base(
             break
         refusal = _owner_refusal(at, main_sha, dead_bases, frontier)
         if refusal is None:
-            return RemergeBase(base, RemergeReason.LIVE_TIP)
+            return RemergeBase(base, RemergeReason.LIVE_TIP), frontier[at]
         newest_refusal = newest_refusal or refusal
-    return RemergeBase(None, newest_refusal or RemergeReason.NO_TIP)
+    return RemergeBase(None, newest_refusal or RemergeReason.NO_TIP), None
+
+
+def _anchor_and_owner(
+    main_sha: str,
+    dead_bases: Container[str],
+    frontier: Sequence[InflightEntry],
+    *,
+    permit_available: bool,
+) -> tuple[RemergeBase, InflightEntry | None]:
+    """:func:`choose_remerge_base`'s anchor, and the entry that owns it; no
+    owner when the anchor falls to main."""
+    anchor, owner = _newest_live_base(main_sha.strip(), dead_bases, frontier)
+    if anchor.speculative and not permit_available:
+        return RemergeBase(None, RemergeReason.NO_PERMIT), None
+    return anchor, owner
 
 
 def choose_remerge_base(
@@ -151,9 +167,9 @@ def choose_remerge_base(
     *frontier* is ordered oldest first.  A live tip still falls to main when
     no permit is available, since a stacked item must hold one.
     """
-    anchor = _newest_live_base(main_sha.strip(), dead_bases, frontier)
-    if anchor.speculative and not permit_available:
-        return RemergeBase(None, RemergeReason.NO_PERMIT)
+    anchor, _owner = _anchor_and_owner(
+        main_sha, dead_bases, frontier, permit_available=permit_available,
+    )
     return anchor
 
 
@@ -260,13 +276,9 @@ class DispatchAnchor:
             )
 
 
-def _owner_pending(anchor: RemergeBase, frontier: Sequence[InflightEntry]) -> bool:
-    """Whether the entry *anchor* stacks on is still deciding its successor base."""
-    return anchor.speculative and any(
-        undecided_build(entry) is not None
-        for entry in frontier
-        if entry_successor_base(entry) == anchor.tip
-    )
+def _owner_pending(owner: InflightEntry | None) -> bool:
+    """Whether the anchor's *owner* is still deciding its successor base."""
+    return owner is not None and undecided_build(owner) is not None
 
 
 def dispatch_anchor(
@@ -286,8 +298,8 @@ def dispatch_anchor(
     never acquires.
     """
     permit_available = _live_permit(item.permit) is not None or ledger.slot_available > 0
-    anchor = choose_remerge_base(
+    anchor, owner = _anchor_and_owner(
         main_sha, dead_bases, frontier, permit_available=permit_available,
     )
     restack = anchor.tip is not None and not tree_contains(item.base_sha, anchor.tip, frontier)
-    return DispatchAnchor(anchor, restack, tip_pending=_owner_pending(anchor, frontier))
+    return DispatchAnchor(anchor, restack, tip_pending=_owner_pending(owner))
