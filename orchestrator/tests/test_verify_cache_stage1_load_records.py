@@ -80,6 +80,7 @@ SAMPLE = (
 
 @pytest.fixture
 def head_graph(tmp_path: Path) -> DefinitionGraph:
+    (tmp_path / 'git').mkdir()
     repo = FixtureRepo.create(tmp_path / 'git')
     head = repo.commit_on_main(_FILES, 'seed')
     return build_graph(head, GitCli(repo.checkout), PartStore(tmp_path / 'parts.db'), now=NOW)

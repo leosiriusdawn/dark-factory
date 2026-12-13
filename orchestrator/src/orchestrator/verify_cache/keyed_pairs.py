@@ -231,7 +231,7 @@ class LoadOwner:
 
 @dataclass(frozen=True)
 class LoadRecordSummary:
-    """One module's comparison of the load records of each module content recorded more than once."""
+    """A pass's module contents recorded more than once, across its workers and modules, and how their load records differ."""
 
     compared: int
     differing: int
@@ -252,13 +252,13 @@ class KeyedPass:
     sample: Sample
     trees: Mapping[str, KeyedTree | UnreadableTree]
     blocked_at_load: Mapping[TestRef, frozenset[LoadOwner]] | None = None
-    load_records: Mapping[str, LoadRecordSummary] | None = None
+    load_records: LoadRecordSummary | None = None
     next_pass_differs: Mapping[TestRef, tuple[str, ...]] | None = None
     second_run_differs: Mapping[TestRef, tuple[str, ...]] | None = None
     rule_version: int = RULE_VERSION
 
     def __post_init__(self) -> None:
-        for name in ('trees', 'blocked_at_load', 'load_records', 'next_pass_differs', 'second_run_differs'):
+        for name in ('trees', 'blocked_at_load', 'next_pass_differs', 'second_run_differs'):
             value = getattr(self, name)
             if value is not None:
                 object.__setattr__(self, name, MappingProxyType(dict(value)))
@@ -408,14 +408,11 @@ def _record_json(record: KeyedPass) -> dict[str, object]:
             for ref, owners in record.blocked_at_load.items()
         ],
         'load_records': None if record.load_records is None else {
-            module: {
-                'compared': summary.compared,
-                'differing': summary.differing,
-                'by_field': dict(summary.by_field),
-                'without_object_id': summary.without_object_id,
-                'package_loads': summary.package_loads,
-            }
-            for module, summary in record.load_records.items()
+            'compared': record.load_records.compared,
+            'differing': record.load_records.differing,
+            'by_field': dict(record.load_records.by_field),
+            'without_object_id': record.load_records.without_object_id,
+            'package_loads': record.load_records.package_loads,
         },
         'next_pass_differs': by_test(record.next_pass_differs, str),
         'second_run_differs': by_test(record.second_run_differs, str),
@@ -450,7 +447,7 @@ def _record_from_json(payload: object, where: str) -> KeyedPass:
         commit: _tree_from_json(value, tests, places, f'{where}.trees.{commit}')
         for commit, value in typed_field(fields, 'trees', dict, where).items()
     }
-    load_records = optional_field(fields, 'load_records', dict, where)
+    load_records = fields['load_records']
     blocked = _by_test(fields, 'blocked_at_load', tests, where)
     return KeyedPass(
         sample=sample,
@@ -459,9 +456,7 @@ def _record_from_json(payload: object, where: str) -> KeyedPass:
             ref: frozenset(_owner(entry, f'{where}.blocked_at_load') for entry in entries)
             for ref, entries in blocked.items()
         },
-        load_records=None if load_records is None else {
-            module: _load_summary(value, f'{where}.load_records.{module}') for module, value in load_records.items()
-        },
+        load_records=None if load_records is None else _load_summary(load_records, f'{where}.load_records'),
         next_pass_differs=_differs(fields, 'next_pass_differs', tests, where),
         second_run_differs=_differs(fields, 'second_run_differs', tests, where),
         rule_version=typed_field(fields, 'rule_version', int, where),

@@ -330,7 +330,7 @@ class TestRecord:
         record = dataclasses.replace(
             _record(),
             blocked_at_load={REF_T: frozenset({LoadOwner(OwnerKind.MODULE, 'pkg/a.py'), LoadOwner(OwnerKind.PACKAGE, 'yaml')})},
-            load_records={MODULE: LoadRecordSummary(compared=3, differing=1, by_field={'accesses': 1}, without_object_id=2, package_loads=4)},
+            load_records=LoadRecordSummary(compared=3, differing=1, by_field={'accesses': 1}, without_object_id=2, package_loads=4),
             next_pass_differs={REF_T: ('executed',), REF_U: ()},
             second_run_differs={REF_U: ('accesses', 'executed')},
         )
