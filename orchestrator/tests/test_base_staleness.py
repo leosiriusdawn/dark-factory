@@ -91,8 +91,7 @@ class TestBaseStalenessInvariants:
     def test_value_is_frozen(self):
         staleness = BaseStaleness(base=BASE, main=MAIN, distance_commits=1)
 
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            staleness.main = BASE  # type: ignore[misc]
+        pytest.raises(dataclasses.FrozenInstanceError, setattr, staleness, 'main', BASE)
 
 
 @pytest.fixture
