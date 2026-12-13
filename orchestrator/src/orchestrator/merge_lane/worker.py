@@ -209,6 +209,7 @@ from orchestrator.merge_lane.remerge_base import (
     entry_bases,
     entry_successor_base,
     frontier_tip,
+    pending_successor_base,
 )
 from orchestrator.merge_lane.request_ledger import (
     RequestLedger,
@@ -13164,15 +13165,31 @@ class SpeculativeMergeWorker:
         finalize.  A raw cancel of the loop leaves the head's verify running,
         owned by the deque; a parked gate is pre-empted by
         :meth:`_run_verifier_loop`.
+
+        An in-flight chain build deciding its successor base also ends the
+        wait, so an item parked behind it (``AnchorPending``, task 12569) is
+        re-dispatched at once; the poll slice stays as the backstop, costing
+        one re-dispatch attempt per slice while a decision is undone.
         """
         head = self._inflight[0]
         while (task := head.pending_task) is not None and not task.done():
-            await asyncio.wait({task}, timeout=self._verify_dispatch.VERIFY_ABANDON_POLL_SECS)
+            await asyncio.wait(
+                {task, *self._undecided_successor_bases()},
+                timeout=self._verify_dispatch.VERIFY_ABANDON_POLL_SECS,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
             if next(iter(self._inflight), None) is not head:
                 return True
             if not task.done() and self._dispatch_opportunity_exists():
                 return True
         return False
+
+    def _undecided_successor_bases(self) -> set[asyncio.Future[None]]:
+        """The in-flight entries' chain builds still deciding their successor base."""
+        return {
+            pending for entry in self._inflight
+            if (pending := pending_successor_base(entry)) is not None
+        }
 
     async def _await_host_for_parked_item(self) -> None:
         """Poll until a host is free for the item parked in the redispatch park, the
