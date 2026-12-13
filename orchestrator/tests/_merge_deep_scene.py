@@ -44,7 +44,7 @@ from typing import Any, Literal, TypedDict
 
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
-from _merge_lane_fakes import lane_scene_config
+from _merge_lane_fakes import lane_scene_config, pinned_batch_size
 from _merge_queue_harness import finalize_through_gate
 
 from orchestrator.config import DepthRow, GitConfig, MergeDeepConfig, OrchestratorConfig
@@ -166,13 +166,16 @@ def _make_config(
 
     ``chain_cap`` defaults to 0 — α's shipped kill switch — so a test that wants
     the deep path must opt in explicitly, exactly as an operator would.  The cap
-    is only the switch; a *chain_cap* of 2 or more also pins the one-row depth
-    table ``[(0.0, chain_cap)]``, which bounds every chain at *chain_cap* items.
+    is only the switch; a *chain_cap* of 2 or more also pins the batch size at
+    *chain_cap* items (``pinned_batch_size``) and the one-row depth table
+    ``[(0.0, chain_cap)]``.
     """
+    extra = {'merge_evidence': pinned_batch_size(chain_cap)} if chain_cap >= 2 else {}
     return lane_scene_config(
         repo,
         git_config or _make_spec_git_config(),
         merge_deep=_deep_config(chain_cap),
+        **extra,
     )
 
 

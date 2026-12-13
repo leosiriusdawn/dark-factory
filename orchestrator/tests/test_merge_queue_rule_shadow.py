@@ -40,7 +40,7 @@ class TestTheShadowPlan:
     async def test_the_owner_records_the_rules_plan_and_the_depth_table_sizes_the_batch(
         self, tmp_path: Path,
     ) -> None:
-        scene = deep_scene(tmp_path)
+        scene = deep_scene(tmp_path, merge_evidence=MergeEvidenceConfig())
         reqs = await _requests(scene, *_BATCH)
         async with running(scene, _all_pass()) as run:
             run.put(*reqs.values())
@@ -60,7 +60,7 @@ class TestTheShadowPlan:
         assert plan['cost'] == pytest.approx(batch_cost(4, 0, _START, costs, scanning=False))
 
     async def test_a_dispatch_the_deep_policy_did_not_size_records_no_plan(self, tmp_path: Path) -> None:
-        scene = deep_scene(tmp_path)
+        scene = deep_scene(tmp_path, merge_evidence=MergeEvidenceConfig())
         scene.config.merge_deep.chain_cap = 0
         request = await task_request(scene, 'S')
         async with running(scene, _all_pass()) as run:
@@ -71,7 +71,7 @@ class TestTheShadowPlan:
         assert row['rule_plan'] is None
 
     async def test_the_snapshot_shows_the_rates(self, tmp_path: Path) -> None:
-        scene = deep_scene(tmp_path)
+        scene = deep_scene(tmp_path, merge_evidence=MergeEvidenceConfig())
         async with running(scene, _all_pass()) as run:
             rates = run.lane.snapshot()['rates']
 
@@ -81,7 +81,7 @@ class TestTheShadowPlan:
     async def test_a_later_batch_is_planned_at_rates_that_count_the_earlier_outcomes(
         self, tmp_path: Path,
     ) -> None:
-        scene = deep_scene(tmp_path)
+        scene = deep_scene(tmp_path, merge_evidence=MergeEvidenceConfig())
         first = await _requests(scene, *_BATCH)
         second = await _requests(scene, 'C', 'D1', 'D2', 'D3')
         async with running(scene, _all_pass()) as run:

@@ -24,6 +24,7 @@ from _merge_lane_fakes import (
     TreeScanRunner,
     TreeVerdict,
     passes,
+    pinned_batch_size,
 )
 from shared.merge_evidence import Check, CheckKind, Evidence, VerdictFacts
 
@@ -56,8 +57,9 @@ _LEG_CATEGORY = {Leg.LINT: 'lint_error', Leg.TYPE: 'type_error'}
 _EVERY_ROW = 100_000
 
 
-def scan_on() -> MergeEvidenceConfig:
-    return MergeEvidenceConfig(scan='on')
+def scan_on(size: int = 4) -> MergeEvidenceConfig:
+    """Scanning on, every batch pinned at *size* members (``pinned_batch_size``; the deep scene's default cap)."""
+    return pinned_batch_size(size, scan='on')
 
 
 def _red_result(test_id: str, files: frozenset[str]) -> VerifyResult:
