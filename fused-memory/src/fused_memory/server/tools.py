@@ -3630,7 +3630,9 @@ def create_mcp_server(
         existing entry at high similarity
         (error_type=ProceduralKnowledgeNearDuplicateWriteRejected). For either,
         override with metadata={'allow_near_duplicate': True} only when the
-        content is genuinely distinct. The topic-cluster guard (1) covers
+        content is genuinely distinct. A correction that declares
+        metadata={'supersedes': [<id>]} passes both guards, as triage stores
+        it standalone. The topic-cluster guard (1) covers
         writes with an explicit category='procedural_knowledge' OR
         category='preferences_and_norms'; the cosine near-duplicate guard (2)
         remains scoped to an explicit category='procedural_knowledge' write
@@ -4115,7 +4117,15 @@ def create_mcp_server(
         # cosine block's behaviour for procedural_knowledge stays provably
         # unchanged (same truth table, same call count, order of the pure
         # boolean reads is immaterial since none of them has a side effect).
-        dup_guard_base_exempt = not triage_enabled and not allow_near_duplicate
+        #
+        # A declared supersession is exempt for the reason triage stores it
+        # (write_triage.declares_supersession): a correction restates the
+        # record it retires, so resemblance to that record is expected.
+        dup_guard_base_exempt = (
+            not triage_enabled
+            and not allow_near_duplicate
+            and not caller_declares_supersession
+        )
         if (
             dup_guard_base_exempt
             and category in _TOPIC_GUARD_GATED_CATEGORIES
