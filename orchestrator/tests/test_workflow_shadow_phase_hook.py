@@ -232,10 +232,14 @@ class TestRawMovesReachTheSink:
         assert [s.new.value for s in sink.seen] == entered_phases(run.store)
         for move in sink.seen:
             assert move.phase_rows_at_call[-1] == ('phase_enter', move.new.value)
+        first = sink.seen[0]
+        assert (first.task_id, first.prev, first.new) == (TASK_ID, PLAN, EXECUTE)
+        assert first.phase_rows_at_call == (('phase_exit', 'plan'), ('phase_enter', 'execute'))
+        assert first.plan_on_disk is True
 
 
 class TestASinkCannotBreakARun:
-    async def test_a_raising_sink_is_logged_and_the_run_is_unchanged(
+    async def test_a_raising_sink_is_logged_and_the_run_matches_one_without_a_sink(
         self, tmp_path, monkeypatch, caplog,
     ):
         raising = RaisingSink()
@@ -245,28 +249,12 @@ class TestASinkCannotBreakARun:
             )
         plain = await _run(tmp_path / 'plain', monkeypatch, plan=_initial_plan())
 
+        assert plain.workflow.shadow_coordinator is None
         assert observed.report.outcome == plain.report.outcome
         assert phase_rows(observed.store) == phase_rows(plain.store)
         assert raising.calls == len(entered_phases(observed.store))
-        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        warnings = [
+            r for r in caplog.records
+            if r.name == 'orchestrator.workflow' and r.levelno == logging.WARNING
+        ]
         assert any(r.exc_info and r.exc_info[0] is RuntimeError for r in warnings)
-
-
-class TestNoSinkIsTheOldBehaviour:
-    async def test_without_a_sink_the_events_are_identical(self, tmp_path, monkeypatch):
-        observed, _ = await _recorded_run(tmp_path / 'with', monkeypatch, plan=_initial_plan())
-        plain = await _run(tmp_path / 'without', monkeypatch, plan=_initial_plan())
-
-        assert plain.workflow.shadow_coordinator is None
-        assert phase_rows(plain.store) == phase_rows(observed.store)
-
-
-async def test_a_run_from_an_initial_plan_reports_leaving_planning_after_both_phase_rows(
-    tmp_path, monkeypatch,
-):
-    _, sink = await _recorded_run(tmp_path / 'initial-plan', monkeypatch, plan=_initial_plan())
-
-    first = sink.seen[0]
-    assert (first.task_id, first.prev, first.new) == (TASK_ID, PLAN, EXECUTE)
-    assert first.phase_rows_at_call == (('phase_exit', 'plan'), ('phase_enter', 'execute'))
-    assert first.plan_on_disk is True
