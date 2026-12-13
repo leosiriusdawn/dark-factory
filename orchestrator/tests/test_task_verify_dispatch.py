@@ -42,6 +42,7 @@ from _verify_artifact_fixtures import (
 )
 from _verify_cache_fixtures import TEST_CODE
 from _verify_cache_units import record_entry, unit_key
+from shared.project_layout import verify_outcomes_db
 
 from orchestrator import task_verify_dispatch
 from orchestrator.cold_fallback import ColdFallbackSite, ShortfallReason
@@ -55,6 +56,7 @@ from orchestrator.config import (
 )
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
+from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.task_priority import UNKNOWN_PRIORITY, TaskPriority
 from orchestrator.task_verify_dispatch import (
     CrossCheck,
@@ -80,6 +82,7 @@ from orchestrator.verify_cache.registry import Registry
 from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
 from orchestrator.verify_hosts import HostPool
+from orchestrator.verify_outcome_store import NodeExecution, Outcome, run_identity
 from orchestrator.verify_plan import (
     ScopeKind,
     derive_verify_plan,
@@ -981,6 +984,21 @@ class TestRemoteLeg:
         assert spec.task_files == (_A_PY,)
         assert spec.attempt_id == 1
         assert spec.tip_sha == h.tip
+
+    async def test_a_remote_run_records_the_scopes_base_and_the_remote_reason(self, tmp_path: Path) -> None:
+        db = verify_outcomes_db(tmp_path)
+        passing = NodeExecution('orchestrator/tests/test_a.py::test_passes', Outcome.PASS, 0.25)
+        verdict = dataclasses.replace(_result(True), leg_outcomes=(LegOutcomes.of('orchestrator', None, [passing]),))
+        h = _harness(
+            tmp_path, _ORCH_ONLY, transport=_Transport(verify=_answers(verdict)), runner_kwargs={'outcomes_db': db},
+        )
+
+        result = await h.call()
+
+        assert result.run_key is not None
+        run = run_identity(db, result.run_key)
+        assert run is not None
+        assert (run.runner, run.sha, run.base_sha, run.dispatch_reason) == ('laptop', h.tip, h.base, 'remote')
 
     async def test_each_turn_runs_on_a_fresh_runner(self, tmp_path: Path) -> None:
         h = _harness(tmp_path, _ORCH_ONLY, transport=_Transport(verify=_answers(_result(True))))
