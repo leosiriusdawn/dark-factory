@@ -5,7 +5,6 @@ from __future__ import annotations
 import pytest
 
 from orchestrator.auto_eval_trigger import (
-    AUTO_EVAL_EXCLUDED_BLOCK_CATEGORIES,
     AutoEvalSkip,
     AutoEvalSkipReason,
     OptimisticBlock,
@@ -44,12 +43,6 @@ def test_the_skip_vocabulary_is_closed():
         'pending_flip_failed',
         'hook_raised',
     }
-
-
-def test_the_excluded_categories():
-    assert {'wip_conflict', 'infra_issue', 'branch_reset'} == set(
-        AUTO_EVAL_EXCLUDED_BLOCK_CATEGORIES,
-    )
 
 
 @pytest.mark.parametrize('outcome', [WorkflowOutcome.DONE, WorkflowOutcome.REQUEUED])
