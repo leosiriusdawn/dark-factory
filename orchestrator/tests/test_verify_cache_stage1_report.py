@@ -207,14 +207,13 @@ class TestStates:
     async def test_a_malformed_pass_record_exits_1_names_it_files_nothing_and_records_could_not_read(
         self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
     ) -> None:
-        run_dir = observed_pass(layout.store, PassSpec(observations={MODULE: (observed_test(T),)}))
-        (run_dir / 'pass.json').write_text('{"format": 2}')
+        pass_json = _a_malformed_pass(layout)
         status, lines = await _report(layout, server_url, capsys)
         assert status == EXIT_COULD_NOT_READ == 1
-        assert any(str(run_dir / 'pass.json') in line for line in lines)
+        assert any(pass_json in line for line in lines)
         assert fake.calls() == ()
         record = _last_run(layout)
-        assert any(str(run_dir / 'pass.json') in reason for reason in record['read']['failure'])
+        assert any(pass_json in reason for reason in record['read']['failure'])
         assert record['read']['passes'] == []
         assert record['read']['tables_pass'] is None
         assert set(record['sections']) == {'table_1', 'table_2', 'table_3', 'failed_unobserved_too', 'table_4'}
@@ -559,7 +558,7 @@ class TestFiling:
 
 
 def _an_empty_store(layout: Layout) -> str:
-    """Leave the store empty; the report's body then ends at Table 4's heading, which this returns."""
+    """Leave the store empty; the report's body then includes Table 4's heading, its last section heading, which this returns."""
     return HEADINGS[-1]
 
 
@@ -719,7 +718,6 @@ class TestCli:
         tree.mkdir()
         (tree / '.git').write_text('not a pointer\n')
         monkeypatch.setenv('ORCH_PROJECT_ROOT', str(tree))
-        monkeypatch.delenv('ORCH_CONFIG_PATH', raising=False)
         path = tmp_path / 'config.yaml'
         path.write_text(yaml.safe_dump({'project_root': str(tree), 'fused_memory': {'url': server_url}}))
         result = self._invoke(path)
@@ -732,6 +730,5 @@ class TestCli:
         assert fake.calls() == ()
 
     def test_a_malformed_pass_record_exits_1(self, layout: Layout, config_path: Path) -> None:
-        run_dir = observed_pass(layout.store, PassSpec(observations={MODULE: (observed_test(T),)}))
-        (run_dir / 'pass.json').write_text('{"format": 2}')
+        _a_malformed_pass(layout)
         assert self._invoke(config_path).exit_code == EXIT_COULD_NOT_READ
