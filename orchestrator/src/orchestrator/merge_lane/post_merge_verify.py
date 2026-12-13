@@ -44,7 +44,7 @@ from orchestrator.merge_lane.verify_failure_outcome import (
     red_verify_outcome,
     verify_hit_enospc,
 )
-from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts
+from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts, RunnerReason
 from orchestrator.narrow_gate_class import MergeGateResolution
 from orchestrator.narrow_gate_plan import NarrowGateDecision, planned_commands
 from orchestrator.verify import (
@@ -503,18 +503,15 @@ class _PostMergeVerify:
         return await self._pass_outcome(verify)
 
     async def _task_files(self) -> tuple[str, ...] | None:
-        """The verify's task files: the request's own, else derived on THIS host.
+        """The verify's scope, decided once, here on the dispatching host.
 
-        Mechanism 5b: when Lever C is on and task_files was not supplied, the
-        scope is derived on the DISPATCHING host (which has a fresh main), so
-        the spec ships a faithful non-None task_files and the remote never
-        derives it against its own possibly-stale main.  Lever C off keeps the
-        local-only path byte-identical.
+        The scope is the request's own files, else ``_derive_task_files_from_git``
+        against this host's fresh main.  None (no diff, or git failed) is the
+        full gate, which every leg then runs (verify_runner.py::LocalRunner).
+        No leg derives a scope of its own.
         """
         if self.req.task_files is not None:
             return tuple(self.req.task_files)
-        if not self.req.config.enabled_verify_runners:
-            return None
         derived = await _derive_task_files_from_git(self.merge_wt, self.req.config)
         return tuple(derived) if derived else None
 
@@ -569,10 +566,12 @@ class _PostMergeVerify:
         *,
         verify_cache: CacheAccess | None = None,
         narrow_gate: NarrowGateDecision | None = None,
+        dispatch_reason: RunnerReason | None = None,
     ) -> LocalRunner:
         """The local scoped + unscoped bundle; outside the cache unless given *verify_cache*,
         so the cross-check's trust anchor always runs, and on the full gate unless given *narrow_gate*.
-        It carries the dispatch's chain task ids when they are known."""
+        It carries the dispatch's chain task ids when known, and *dispatch_reason* when given: the
+        primary gate gets none, as its merge_verify row carries runner_reason under its run_key."""
         members = None if self.dispatch_facts is None else self.dispatch_facts.members
         return LocalRunner(
             self.merge_wt, self.req.config, self.effective_module_configs, task_files,
@@ -584,6 +583,7 @@ class _PostMergeVerify:
             verify_cache=verify_cache,
             narrow_gate=narrow_gate,
             chain_task_ids=None if members is None else members.task_ids,
+            dispatch_reason=dispatch_reason,
         )
 
     def _holds_merge_lane_lease(self) -> bool:
@@ -800,7 +800,7 @@ class _PostMergeVerify:
         return CrossCheck(
             git_ops=self.git_ops, req=self.req, merge_wt=self.merge_wt,
             merge_sha=self.merge_sha, spec=spec, remote=remote,
-            trust_anchor=self._local_runner(task_files),
+            trust_anchor=self._local_runner(task_files, dispatch_reason=RunnerReason.CROSS_CHECK),
             event_store=self.event_store, escalation_queue=self.escalation_queue,
             halt_hook=self.halt_hook, quarantine_divergent=self.quarantine_divergent,
             record_observation=self._record_observation,

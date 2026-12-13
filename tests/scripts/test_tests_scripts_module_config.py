@@ -471,8 +471,9 @@ def test_min_module_budget_is_derived_from_the_measured_worst_run() -> None:
 
     (iii) The derivation is NON-DEGENERATE for this suite. ``min_budget``
         floors to the nearest 100s, so a cheap suite derives a floor of ZERO:
-        ``test_module_verify_budgets.py`` documents exactly that case for
-        sampler (``min_budget(22.49) == 0``), where the corresponding budget
+        ``test_module_verify_budgets.py`` documents that case, which held for
+        sampler (``min_budget(22.49) == 0``) until task 5280 re-measured it,
+        and where the corresponding budget
         assertion becomes VACUOUSLY true. At this suite's measured cost it does
         not degenerate, and this pins that — so assertion (b) of
         ``test_tests_scripts_module_carries_its_own_tight_verify_budget`` below
@@ -512,7 +513,7 @@ def test_min_module_budget_is_derived_from_the_measured_worst_run() -> None:
         f'MEASURED_SUITE_WORST_SECS={MEASURED_SUITE_WORST_SECS} (task 3703). '
         'min_budget floors to the nearest 100s, so a worst run under 50s '
         'derives a ZERO floor — the degenerate case test_module_verify_budgets.py '
-        'records for sampler (min_budget(22.49) == 0), where the >= floor '
+        'documents (sampler was in it, min_budget(22.49) == 0, until task 5280), where the >= floor '
         'assertion passes for ANY declared budget. This suite measures far above '
         'that, so a zero here means the measurement was lost, not that the suite '
         'got cheap'

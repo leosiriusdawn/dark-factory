@@ -75,7 +75,8 @@ from shared.scheduler_state import RequeueCooldown
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import reviewers_for
 from orchestrator.config import OrchestratorConfig
-from orchestrator.harness import Harness, TaskReport
+from orchestrator.harness import Harness
+from orchestrator.run_reports import TaskReport
 from orchestrator.scheduler import RequeueRecord, TaskAssignment
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome

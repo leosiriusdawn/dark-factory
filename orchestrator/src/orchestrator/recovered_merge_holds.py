@@ -1,16 +1,20 @@
-"""Restores at start-up the file holds of tasks whose merge request was recovered from the journal, and ends each when its request settles (task 10093)."""
+"""Restores at start-up the file hold of each task whose recovered merge request (task 10093) or rejoin stamp (plans/one-merge-request-per-task-prd.md D19) owns it, and ends each hold when its owner does."""
 
 from __future__ import annotations
 
 import enum
 import logging
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING, Protocol
 
+from shared.merge_rejoin_record import RejoinStamp
 from shared.task_statuses import TaskStatus
 
 from orchestrator.event_store import EventType
 from orchestrator.module_charter import derive_modules
+from orchestrator.restored_hold import RestoredHold, RestoredHoldKind
 
 if TYPE_CHECKING:
     from orchestrator.event_store import EventStore
@@ -23,8 +27,10 @@ __all__ = [
     'HoldShortfall',
     'HoldTasks',
     'LockRestoreReason',
+    'OverdueRejoin',
     'RecoveredMergeHolds',
     'RestorableRequest',
+    'STAMP_HOLD_STATUSES',
 ]
 
 
@@ -32,6 +38,7 @@ class LockRestoreReason(enum.StrEnum):
     """The ``reason`` of a ``lock_acquired`` that restores a hold."""
 
     RECOVERED_MERGE = 'recovered_merge'
+    REJOIN_STAMP = 'rejoin_stamp'
 
 
 class HoldShortfall(enum.StrEnum):
@@ -39,7 +46,47 @@ class HoldShortfall(enum.StrEnum):
 
     CONTESTED = 'contested'
     STATUS_UNREAD = 'status_unread'
+    STAMPS_UNREAD = 'stamps_unread'
     RAISED = 'raised'
+
+_STAMP_VOID_STATUSES: frozenset[str] = frozenset({TaskStatus.DONE, TaskStatus.CANCELLED})
+#: The statuses whose task keeps the hold its rejoin stamp owns: all but done and cancelled.
+STAMP_HOLD_STATUSES: tuple[str, ...] = tuple(sorted(s for s in TaskStatus if s not in _STAMP_VOID_STATUSES))
+
+
+@dataclass(frozen=True)
+class _RequestOwner:
+    request_id: str
+
+    kind = RestoredHoldKind.RECOVERED_REQUEST
+    waiting_since = None
+
+
+@dataclass(frozen=True)
+class _StampOwner:
+    stamp: RejoinStamp
+
+    kind = RestoredHoldKind.WAITING_FOR_START
+
+    @property
+    def request_id(self) -> str:
+        return self.stamp.request_id
+
+    @property
+    def waiting_since(self) -> datetime:
+        return datetime.fromisoformat(self.stamp.stamped_at)
+
+
+_Owner = _RequestOwner | _StampOwner
+
+
+@dataclass(frozen=True)
+class OverdueRejoin:
+    """A stamp-owned hold whose task has waited longer than the rejoin wait bound for its dispatch."""
+
+    task_id: str
+    stamp: RejoinStamp
+    age_secs: float
 
 
 class _Outcome(Protocol):
@@ -64,15 +111,17 @@ class HoldTasks(Protocol):
         self, ids: list[str] | None = ...,
     ) -> tuple[dict[str, str], Exception | None]: ...
     def restore_hold(
-        self, task_id: str, modules: list[str], /, *, reason: str,
+        self, task_id: str, modules: list[str], /, *, reason: str, kind: RestoredHoldKind,
+        waiting_since: datetime | None = ...,
     ) -> UncontestedAcquisition: ...
-    def holds_restored(self, tid: str, /) -> bool: ...
+    def restored_hold(self, tid: str, /) -> RestoredHold | None: ...
+    def mark_restored_hold_waiting(self, task_id: str, since: datetime, /) -> bool: ...
     def release_restored_hold(self, task_id: str, /) -> bool: ...
     async def flush_state_snapshot(self) -> None: ...
 
 
 class RecoveredMergeHolds:
-    """Which task's locks are the restored hold of which recovered request."""
+    """Which task's locks are the restored hold of which recovered request or rejoin stamp."""
 
     def __init__(
         self, tasks: HoldTasks, *, lock_depth: int, event_store: EventStore | None,
@@ -80,21 +129,130 @@ class RecoveredMergeHolds:
         self._tasks = tasks
         self._lock_depth = lock_depth
         self._event_store = event_store
-        self._restored: dict[str, str] = {}
+        self._owners: dict[str, _Owner] = {}
 
     def holds(self, task_id: str, request_id: str) -> bool:
         """True while *task_id*'s locks are this request's restored hold, never again once it was dispatched."""
         return (
-            self._restored.get(task_id) == request_id
-            and self._tasks.holds_restored(task_id)
+            self._owners.get(task_id) == _RequestOwner(request_id)
+            and self._tasks.restored_hold(task_id) is not None
         )
 
     def release(self, task_id: str, request_id: str) -> None:
         """End this request's restored hold; a task dispatched since keeps whatever its workflows left."""
-        if self._restored.get(task_id) != request_id:
+        if self._owners.get(task_id) != _RequestOwner(request_id):
             return
-        del self._restored[task_id]
-        self._tasks.release_restored_hold(task_id)
+        self._release_owned(task_id)
+
+    def hand_to_stamp(self, task_id: str, request_id: str, stamp: RejoinStamp) -> None:
+        """Make *stamp* the owner of this request's restored hold, which it keeps until the task is dispatched."""
+        if self._owners.get(task_id) != _RequestOwner(request_id):
+            return
+        owner = _StampOwner(stamp)
+        self._owners[task_id] = owner
+        self._tasks.mark_restored_hold_waiting(task_id, owner.waiting_since)
+
+    def stamp_owned(self, task_id: str) -> RejoinStamp | None:
+        """The stamp that owns *task_id*'s still-undispatched hold, if one does."""
+        owner = self._owners.get(task_id)
+        if isinstance(owner, _StampOwner) and self._tasks.restored_hold(task_id) is not None:
+            return owner.stamp
+        return None
+
+    def stamp_owned_ids(self) -> list[str]:
+        return [tid for tid, owner in self._owners.items() if isinstance(owner, _StampOwner)]
+
+    def overdue_rejoins(self, now: datetime, max_wait_secs: float) -> list[OverdueRejoin]:
+        """Each stamp-owned hold, waiting for a start and under no claim, whose task has waited longer than *max_wait_secs*."""
+        overdue: list[OverdueRejoin] = []
+        for tid, owner in self._owners.items():
+            if not isinstance(owner, _StampOwner) or not self._waits_unclaimed(tid):
+                continue
+            age = (now - owner.waiting_since).total_seconds()
+            if age > max_wait_secs:
+                overdue.append(OverdueRejoin(tid, owner.stamp, age))
+        return overdue
+
+    def forget_ended(self) -> None:
+        """Drop each owner whose restored hold has ended: a confirmed start or a release ended it."""
+        for tid in [tid for tid in self._owners if self._tasks.restored_hold(tid) is None]:
+            del self._owners[tid]
+
+    def release_void(self, statuses: Mapping[str, str]) -> None:
+        """End each stamp-owned hold whose task *statuses* read done or cancelled: nothing is left to rejoin.
+
+        A hold under an unconfirmed claim cannot be released yet, so it keeps
+        its owner and a later pass retries it.
+        """
+        for tid, owner in list(self._owners.items()):
+            void = isinstance(owner, _StampOwner) and statuses.get(tid) in _STAMP_VOID_STATUSES
+            if void and self._release_owned(tid):
+                logger.info(
+                    'Task %s is %s: released the hold its rejoin stamp for %s owned',
+                    tid, statuses[tid], owner.request_id,
+                )
+
+    def _release_owned(self, tid: str) -> bool:
+        """Release *tid*'s restored hold and drop its owner once it has ended; True if this released it."""
+        released = self._tasks.release_restored_hold(tid)
+        if released or self._tasks.restored_hold(tid) is None:
+            del self._owners[tid]
+        return released
+
+    def _waits_unclaimed(self, tid: str) -> bool:
+        restored = self._tasks.restored_hold(tid)
+        return (
+            restored is not None
+            and restored.kind.waits_for_start
+            and restored.under_claim is None
+        )
+
+    async def restore_from_stamps(
+        self, stamped: Iterable[tuple[str, RejoinStamp]] | Exception,
+    ) -> None:
+        """Re-take, for each task in ``STAMP_HOLD_STATUSES``, the files of the rejoin stamp no journalled request already restored.
+
+        Never raises: a failure restores less, so start-up goes on, and emits a
+        ``recovered_merge_hold_incomplete`` naming its cause.
+        """
+        if isinstance(stamped, Exception):
+            logger.warning('Rejoin stamps could not be read: no hold restored from them (%r)', stamped)
+            self._report_shortfall(
+                None, None, HoldShortfall.STAMPS_UNREAD, unheld=(), error=repr(stamped),
+            )
+            return
+        wanted = [
+            (tid, _StampOwner(stamp), keys)
+            for tid, stamp in stamped
+            if tid not in self._owners
+            and (keys := self._derive(tid, stamp.request_id, list(stamp.files))) is not None
+        ]
+        if not wanted:
+            return
+        statuses, unread = await self._read_statuses([tid for tid, _owner, _keys in wanted])
+        restored = False
+        for tid, owner, keys in wanted:
+            if unread is not None:
+                self._report_shortfall(
+                    tid, owner.request_id, HoldShortfall.STATUS_UNREAD, unheld=keys, error=unread,
+                )
+            elif statuses.get(tid) in STAMP_HOLD_STATUSES:
+                restored |= self._take_contained(tid, owner, keys, LockRestoreReason.REJOIN_STAMP)
+        if restored:
+            await self._flush_snapshot()
+
+    def _derive(self, task_id: str, request_id: str, files: list[str]) -> list[str] | None:
+        """*files*' lock keys, or None when there are none or deriving them raised."""
+        try:
+            keys = derive_modules(files, self._lock_depth, task_id=task_id)
+        except Exception as exc:
+            logger.warning(
+                'Task %s: deriving the lock keys for %s raised; no hold restored',
+                task_id, request_id, exc_info=True,
+            )
+            self._report_shortfall(task_id, request_id, HoldShortfall.RAISED, unheld=(), error=repr(exc))
+            return None
+        return keys or None
 
     async def restore(self, requests: Iterable[RestorableRequest]) -> None:
         """Re-take each in-progress task's journalled files for its unfinished request.
@@ -109,12 +267,17 @@ class RecoveredMergeHolds:
         if unread is not None:
             for request, keys in wanted:
                 self._report_shortfall(
-                    request, HoldShortfall.STATUS_UNREAD, unheld=keys, error=unread,
+                    request.task_id, request.request_id, HoldShortfall.STATUS_UNREAD,
+                    unheld=keys, error=unread,
                 )
             return
         restored = False
         for request, keys in wanted:
-            restored |= self._restore_contained(request, keys, statuses.get(request.task_id))
+            if self._restorable(request, statuses.get(request.task_id)):
+                restored |= self._take_contained(
+                    request.task_id, _RequestOwner(request.request_id), keys,
+                    LockRestoreReason.RECOVERED_MERGE,
+                )
         if restored:
             await self._flush_snapshot()
 
@@ -123,18 +286,9 @@ class RecoveredMergeHolds:
     ) -> list[tuple[RestorableRequest, list[str]]]:
         wanted: list[tuple[RestorableRequest, list[str]]] = []
         for request in requests:
-            try:
-                keys = derive_modules(
-                    request.task_files or [], self._lock_depth, task_id=request.task_id,
-                )
-                if keys and not request.result.done():
-                    wanted.append((request, keys))
-            except Exception as exc:
-                logger.warning(
-                    'Recovered merge request %s: deriving its task\'s lock keys '
-                    'raised; no hold restored', request.request_id, exc_info=True,
-                )
-                self._report_shortfall(request, HoldShortfall.RAISED, unheld=(), error=repr(exc))
+            keys = self._derive(request.task_id, request.request_id, request.task_files or [])
+            if keys is not None and not request.result.done():
+                wanted.append((request, keys))
         return wanted
 
     async def _read_statuses(self, ids: list[str]) -> tuple[dict[str, str], str | None]:
@@ -155,22 +309,7 @@ class RecoveredMergeHolds:
             return {}, repr(error)
         return statuses, None
 
-    def _restore_contained(
-        self, request: RestorableRequest, keys: list[str], status: str | None,
-    ) -> bool:
-        try:
-            return self._restore_one(request, keys, status)
-        except Exception as exc:
-            logger.warning(
-                'Task %s: restoring the hold of recovered merge request %s raised',
-                request.task_id, request.request_id, exc_info=True,
-            )
-            self._report_shortfall(request, HoldShortfall.RAISED, unheld=keys, error=repr(exc))
-            return False
-
-    def _restore_one(
-        self, request: RestorableRequest, keys: list[str], status: str | None,
-    ) -> bool:
+    def _restorable(self, request: RestorableRequest, status: str | None) -> bool:
         tid = request.task_id
         if status != TaskStatus.IN_PROGRESS:
             logger.info(
@@ -184,29 +323,46 @@ class RecoveredMergeHolds:
                 'task %s restores no hold', request.request_id, tid,
             )
             return False
+        return True
+
+    def _take_contained(
+        self, tid: str, owner: _Owner, keys: list[str], reason: LockRestoreReason,
+    ) -> bool:
+        try:
+            return self._take(tid, owner, keys, reason)
+        except Exception as exc:
+            logger.warning(
+                'Task %s: restoring the hold %s owns raised', tid, owner.request_id, exc_info=True,
+            )
+            self._report_shortfall(
+                tid, owner.request_id, HoldShortfall.RAISED, unheld=keys, error=repr(exc),
+            )
+            return False
+
+    def _take(self, tid: str, owner: _Owner, keys: list[str], reason: LockRestoreReason) -> bool:
         acquisition = self._tasks.restore_hold(
-            tid, keys, reason=LockRestoreReason.RECOVERED_MERGE,
+            tid, keys, reason=reason, kind=owner.kind, waiting_since=owner.waiting_since,
         )
         if acquisition.acquired:
-            self._restored[tid] = request.request_id
+            self._owners[tid] = owner
             logger.info(
-                'Task %s re-took %s for recovered merge request %s',
-                tid, list(acquisition.acquired), request.request_id,
+                'Task %s re-took %s for %s (%s)',
+                tid, list(acquisition.acquired), owner.request_id, reason.value,
             )
         if acquisition.contested:
             unheld = list(dict.fromkeys(blocker.module for blocker in acquisition.contested))
             logger.warning(
-                'Task %s could not re-take %s for recovered merge request %s: '
-                'another task holds or parks them', tid, unheld, request.request_id,
+                'Task %s could not re-take %s for %s: another task holds or parks them',
+                tid, unheld, owner.request_id,
             )
             self._report_shortfall(
-                request, HoldShortfall.CONTESTED, unheld=unheld,
+                tid, owner.request_id, HoldShortfall.CONTESTED, unheld=unheld,
                 restored=acquisition.acquired, blockers=acquisition.contested,
             )
         return bool(acquisition.acquired)
 
     def _report_shortfall(
-        self, request: RestorableRequest, cause: HoldShortfall, *,
+        self, task_id: str | None, request_id: str | None, cause: HoldShortfall, *,
         unheld: Sequence[str], restored: Sequence[str] = (),
         blockers: Sequence[Blocker] = (), error: str | None = None,
     ) -> None:
@@ -214,9 +370,9 @@ class RecoveredMergeHolds:
             return
         self._event_store.emit(
             EventType.recovered_merge_hold_incomplete,
-            task_id=request.task_id,
+            task_id=task_id,
             data={
-                'request_id': request.request_id,
+                'request_id': request_id,
                 'cause': cause,
                 'restored': sorted(restored),
                 'unheld': sorted(unheld),

@@ -158,8 +158,7 @@ class TestAFirstPartyModulesLoadIsItsOwn:
 
     def test_loads_at_collection_say_so(self, collector: Collector) -> None:
         for path in ('pkg/a.py', 'pkg/b.py', 'test_inner.py'):
-            assert the_load_of(collector.loads, path).triggered_in == df_test_observer.COLLECTION
-        assert df_test_observer.COLLECTION == 'collection'
+            assert the_load_of(collector.loads, path).triggered_in == df_observation_file.COLLECTION
 
     def test_a_load_during_a_test_names_the_test_and_its_work_is_not_the_tests(self, collector: Collector) -> None:
         lazy = the_load_of(collector.loads, 'pkg/lazy.py')
@@ -311,7 +310,7 @@ class TestEveryRecordOfOneContentIsKept:
 
     def test_a_reload_is_a_second_record_kept_beside_the_first(self, collector: Collector) -> None:
         mods = loads_of(collector.loads, 'pkg/mod.py')
-        assert [record.triggered_in for record in mods] == [df_test_observer.COLLECTION, 'test_inner.py::test_reload']
+        assert [record.triggered_in for record in mods] == [df_observation_file.COLLECTION, 'test_inner.py::test_reload']
         for record in mods:
             assert ('pkg/mod.py', 'helper') in names(record.functions)
 
@@ -520,7 +519,7 @@ class TestALibrarysWorkIsThePackages:
         [extpkg] = _owned_by(collector.loads, PackageOwner('extpkg'))
         assert _listing(paths['root']) in _accesses(extpkg)
         assert _listing(paths['later']) in _accesses(extpkg)
-        assert extpkg.triggered_in == df_test_observer.COLLECTION
+        assert extpkg.triggered_in == df_observation_file.COLLECTION
 
     def test_a_library_loaded_by_a_library_has_no_record_of_its_own(self, run: tuple[Collector, dict[str, str]]) -> None:
         collector, _ = run

@@ -42,7 +42,7 @@ from orchestrator.merge_lane.post_merge_verify import (
 from orchestrator.merge_lane.reverify_gate_decision import DecidedGate
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
 from orchestrator.merge_lane.verify_failure_outcome import TRANSIENT_INFRA_REASON_PREFIX
-from orchestrator.merge_verify_facts import ChainMembers, MergeVerifyDispatchFacts
+from orchestrator.merge_verify_facts import ChainMembers, MergeVerifyDispatchFacts, RunnerReason
 from orchestrator.narrow_gate_class import MergeGateResolution, MissReason
 from orchestrator.narrow_gate_plan import NarrowGateDecision
 from orchestrator.verify import (
@@ -721,6 +721,44 @@ class TestTheChainReachesEveryLocalVerify:
 
         assert outcome is None
         assert recorder.handed_a_chain and not any(recorder.handed_a_chain)
+
+
+class _ReasonRecorder:
+    """A passing scoped verify that records whether, and which, dispatch reason it was handed."""
+
+    def __init__(self) -> None:
+        self.reasons: list[str | None] = []
+        self.handed_a_reason: list[bool] = []
+
+    async def __call__(self, *_args: Any, **options: Any) -> VerifyResult:
+        self.handed_a_reason.append('dispatch_reason' in options)
+        self.reasons.append(options.get('dispatch_reason'))
+        return passes().result
+
+
+@pytest.mark.asyncio
+class TestTheTrustAnchorIsRecordedAsACrossCheck:
+    """Task 12335: the per-test outcome store tells the land-time trust anchor from a primary run."""
+
+    async def test_the_trust_anchor_hands_run_scoped_the_cross_check_reason(self, scene: _Scene) -> None:
+        recorder = _ReasonRecorder()
+
+        outcome = await scene.verify(
+            FakeVerifier(delegates_to(recorder)), runner=FakeRemoteRunner('laptop'),
+        )
+
+        assert outcome is None
+        assert recorder.handed_a_reason == [True]
+        assert recorder.reasons == [RunnerReason.CROSS_CHECK]
+        assert RunnerReason.CROSS_CHECK == 'cross_check'
+
+    async def test_the_primary_local_gate_hands_run_scoped_no_reason(self, scene: _Scene) -> None:
+        recorder = _ReasonRecorder()
+
+        outcome = await scene.verify(FakeVerifier(delegates_to(recorder)))
+
+        assert outcome is None
+        assert recorder.handed_a_reason and not any(recorder.handed_a_reason)
 
 
 _HOMES = {

@@ -84,10 +84,12 @@ WHAT THIS CHECK PROVABLY DOES NOT COVER
     to the sweep_toolcall_xml_leak incident this whole module exists
     because of;
   * raw Cypher/SQL built inside a STRING LITERAL is invisible to a
-    call-shaped AST check -- ``migrate_cross_graph_leak.py``'s graph
-    ``DETACH DELETE`` is classified a non-candidate by this detector. It is
-    guarded by hand, so greenness is unaffected, but this check would not
-    have caught it if it were not;
+    call-shaped AST check. ``migrate_cross_graph_leak.py`` issues no raw
+    graph write of its own: its REKEY write is
+    ``fused-memory/src/fused_memory/maintenance/cross_graph_move.py::rekey_node_in_place``.
+    Raw graph write call sites in operator code are dispositioned instead by
+    ``fused-memory/tests/test_identity_write_census.py::PINNED``, each as held
+    under the MAINTENANCE identity lock or as not identity-class, with a reason;
   * ``cgl_eta_auto_apply_impl.py`` is a deliberate NON-candidate: its only
     mutation is ``migrate_cross_graph_leak.run()`` reached through
     ``importlib``, so it inherits migrate's guard and needs no allowlist

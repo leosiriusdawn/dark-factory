@@ -59,7 +59,7 @@ its own layer:
   floors on `_build_fallback_config`'s rescoped output. Its reason reaches
   `VerifyResult.plan` only through
   `orchestrator/src/orchestrator/verify.py::_executed_fallback_plan`'s
-  `pytest_reason`, because
+  `pytest_rewrite`, because
   `orchestrator/src/orchestrator/verify.py::_safe_derive_executed_fallback_plan`
   reconciles the decision derived without its floor.
 
@@ -140,3 +140,6 @@ declared no files.
   the whole configured `test_command`, not that subproject's suite alone.
 - The module-config branch.
 - `force_workspace` and `merge_verify_workspace`.
+- The tests-only task selection (task 8400, `docs/tests-only-task-selection.md`).
+  It acts only where this floor did not fire and the fallback runs the
+  configured `test_command` verbatim.

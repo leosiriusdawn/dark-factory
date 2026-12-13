@@ -486,7 +486,7 @@ def _scheduler(root: Path, url: str, clock: FakeClock, state_dir: Path) -> Sched
 
 @contextlib.asynccontextmanager
 async def open_rig(tmp_path: Path, factory_root: Path) -> AsyncIterator[TriggerChainRig]:
-    root = seed_repo(tmp_path / 'project').resolve()
+    root = seed_repo(tmp_path / PROJECT_ID).resolve()
     state_dir = tmp_path / 'fused-memory-state'
     state_dir.mkdir()
     server = LiveFusedMemory(root, state_dir)

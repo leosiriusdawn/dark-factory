@@ -372,8 +372,11 @@ def test_the_autouse_pin_hides_a_roster_at_the_default_path(tmp_path, monkeypatc
         '      p:\n'
         '        git_remote: verify-box-p\n'
     )
+    project_root = tmp_path / 'p'
+    project_root.mkdir()
+    monkeypatch.setenv('ORCH_PROJECT_ROOT', str(project_root))
     yaml_path = tmp_path / 'orch.yaml'
-    yaml_path.write_text('fused_memory: {project_id: p}\n')
+    yaml_path.write_text('{}\n')
 
     assert load_config(yaml_path).verify_runners == []
     assert roster_file_path(os.environ) != default_roster
@@ -389,7 +392,7 @@ def test_a_load_that_strips_the_pin_fails_rather_than_reading_the_operators_rost
     """A test that rebuilds its environment without ORCH_VERIFY_HOSTS_FILE is refused."""
     monkeypatch.delenv('ORCH_VERIFY_HOSTS_FILE')
     yaml_path = tmp_path / 'orch.yaml'
-    yaml_path.write_text('fused_memory: {project_id: p}\n')
+    yaml_path.write_text('{}\n')
 
     with pytest.raises(AssertionError, match="operator's roster file"):
         load_config(yaml_path)

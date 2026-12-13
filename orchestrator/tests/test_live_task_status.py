@@ -29,7 +29,9 @@ from orchestrator.agents.live_task_status import (
     TaskRef,
     TaskStatusEntry,
     combine_task_facts,
+    lookup_fields_defect,
     parse_task_facts,
+    parse_task_ref,
     render_live_task_status,
 )
 
@@ -483,3 +485,63 @@ class TestRenderUnread:
             '- could not be read for part of the recalled memory: '
             'no task store configured; task facts join failed: RuntimeError: boom',
         ]
+
+
+class TestEntryRules:
+    @pytest.mark.parametrize(('value', 'expected'), [
+        ('dark_factory:3651', TaskRef('dark_factory', '3651')),
+        ('reify:12', TaskRef('reify', '12')),
+    ])
+    def test_a_ref_splits_at_the_first_colon(self, value, expected):
+        assert parse_task_ref(value, 'tasks[0].ref') == expected
+
+    @pytest.mark.parametrize('value', ['3651', ':3651', 'dark_factory:', '', None, 3651])
+    def test_a_value_that_is_not_a_project_id_ref_is_refused_by_name(self, value):
+        with pytest.raises(ValueError) as refused:
+            parse_task_ref(value, 'tasks[0].ref')
+
+        message = str(refused.value)
+        assert 'tasks[0].ref' in message
+        assert "is not a 'project:id' ref" in message
+        assert repr(value) in message
+
+    @pytest.mark.parametrize(('lookup', 'status', 'reason'), [
+        (Lookup.FOUND, 'done', None),
+        (Lookup.NO_SUCH_TASK, None, None),
+        (Lookup.COULD_NOT_CHECK, None, 'project not registered'),
+    ])
+    def test_the_well_formed_lookup_shapes_have_no_defect(self, lookup, status, reason):
+        assert lookup_fields_defect(lookup, status, reason) is None
+
+    @pytest.mark.parametrize(('lookup', 'status', 'reason', 'rule', 'offending'), [
+        (Lookup.FOUND, None, None, 'status is set iff FOUND', 'status=None'),
+        (Lookup.NO_SUCH_TASK, 'done', None, 'status is set iff FOUND', "status='done'"),
+        (Lookup.COULD_NOT_CHECK, None, None, 'reason is set iff COULD_NOT_CHECK', 'reason=None'),
+        (Lookup.FOUND, 'done', 'stale', 'reason is set iff COULD_NOT_CHECK', "reason='stale'"),
+    ])
+    def test_a_broken_shape_names_its_rule_and_the_offending_value(self, lookup, status, reason, rule, offending):
+        defect = lookup_fields_defect(lookup, status, reason)
+
+        assert defect is not None
+        assert rule in defect
+        assert offending in defect
+
+    @pytest.mark.parametrize('reason', [None, 'project not registered'])
+    @pytest.mark.parametrize('status', [None, 'done'])
+    @pytest.mark.parametrize('lookup', list(Lookup))
+    def test_an_entry_is_constructible_iff_its_lookup_fields_have_no_defect(self, lookup, status, reason):
+        defect = lookup_fields_defect(lookup, status, reason)
+
+        def build() -> TaskStatusEntry:
+            return TaskStatusEntry(
+                ref=TaskRef('dark_factory', '3651'), binding=Binding.STRUCTURAL, lookup=lookup,
+                status=status, title='Short title', reason=reason,
+                waits_on=(), finished_how=None, finished_commit=None,
+            )
+
+        if defect is None:
+            assert build().lookup is lookup
+        else:
+            with pytest.raises(ValueError) as refused:
+                build()
+            assert defect in str(refused.value)

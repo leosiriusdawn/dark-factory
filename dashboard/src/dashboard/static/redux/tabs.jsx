@@ -35,7 +35,7 @@ const {
   attemptCount, attemptsOver, attemptsHistory, worstP95Over, projectAttempts, totalHint,
   projectLandingRate, landingRateCaption, landingRateReading,
 } = window.DF_MERGE_QUEUE;
-const { writeQueue, queueHint, newestHourOps, opsTotals, opsCaption, opsTotalText, planRoute, planRouteText, planRouteHealth } = window.DF_MEMORY_READINGS;
+const { writeQueue, queueHint, newestHourOps, opsTotals, opsCaption, opsTotalText, planRoute, planRouteText, planRouteHealth, referentSourceCounts, referentSourceNames, referentWritesText, referentSourceRows } = window.DF_MEMORY_READINGS;
 // The one health -> tone mapping the Overview's rows read too — system_health.js.
 const { healthTone } = window.DF_SYSTEM_HEALTH;
 // PerfTab reads the served cards, and why a tile over them is empty — performance_cards.js.
@@ -587,6 +587,7 @@ function PerfTab({ projectFilter }) {
 function MemoryTab({ projectFilter, onNavigate }) {
   const queue = writeQueue(DF);
   const route = planRoute(DF);
+  const referentCounts = referentSourceCounts(DF);
   const projects = Object.entries(DF.MEMORY_STATUS.projects).filter(([pid]) => projectFilter.length === 0 || projectFilter.includes(pid));
   return (
     <div className="grid cols-12" style={{ gap: 12 }}>
@@ -684,6 +685,27 @@ function MemoryTab({ projectFilter, onNavigate }) {
                   </tr>
                 );
               })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="col-span-12 panel">
+        <DatumPanelHead title="Referent declarations · last 7d" datum={referentCounts}
+            reading={sourceWindow => referentWritesText(sourceWindow, projectFilter)} />
+        <div className="panel-body flush">
+          <table className="tbl">
+            <thead><tr><th>Project</th>{referentSourceNames(referentCounts).map(source => <th key={source} className="num">{source}</th>)}<th className="num">unrecorded</th><th className="num">undeclared</th><th className="num">none %</th></tr></thead>
+            <tbody>
+              {referentSourceRows(referentCounts, projectFilter).map(r => (
+                <tr key={r.project_id}>
+                  <td className="mono" style={{ color: 'var(--fg-1)' }}>{r.project_id}</td>
+                  {r.buckets.map(([source, count]) => <td key={source} className="num">{fmtCount(count)}</td>)}
+                  <td className="num">{fmtCount(r.unrecorded)}</td>
+                  <td className="num mono">{r.undeclared_text}</td>
+                  <td className="num mono">{r.none_text}</td>
+                </tr>
+              ))}
             </tbody>
           </table>
         </div>

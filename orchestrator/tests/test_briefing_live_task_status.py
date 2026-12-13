@@ -22,8 +22,10 @@ from _briefing_helpers import (
     _mcp_search_envelope,
     _node,
     _result,
+    _tool_text_envelope,
     memory_transport,
 )
+from _related_tasks_helpers import landed_files_reply, similar_tasks_reply, task_facts_reply
 from _task_facts_helpers import (
     LIVE_HEADER,
     LIVE_LABEL,
@@ -52,12 +54,23 @@ def _ref(briefing: BriefingAssembler, task_id: str) -> str:
     return f'{normalize_project_id(briefing.project_id)}:{task_id}'
 
 
+_TASK_STORE_REPLIES = {
+    'get_task_facts': _tool_text_envelope(task_facts_reply(), None),
+    'search_tasks': _tool_text_envelope(similar_tasks_reply(), None),
+    'find_tasks_by_landed_files': _tool_text_envelope(landed_files_reply(indexed_through=None), None),
+}
+"""Empty task-store replies, so the briefing's task-store reads never consume a search reply."""
+
+
 def _answering(search_replies: list[dict], entity_reply: dict) -> AsyncMock:
-    """Answer each search in turn with the next of *search_replies*, and get_entity with *entity_reply*."""
+    """Answer each search in turn with the next of *search_replies*, get_entity with *entity_reply*, and the task store empty."""
     searches = iter(search_replies)
 
     async def dispatch(_url, _method, params, **_kwargs):
-        return entity_reply if params['name'] == 'get_entity' else next(searches)
+        name = params['name']
+        if name in _TASK_STORE_REPLIES:
+            return _TASK_STORE_REPLIES[name]
+        return entity_reply if name == 'get_entity' else next(searches)
 
     return AsyncMock(side_effect=dispatch)
 

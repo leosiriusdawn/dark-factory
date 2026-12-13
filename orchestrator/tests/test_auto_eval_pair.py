@@ -156,8 +156,6 @@ def git_repo(tmp_path: Path) -> Path:
     root = tmp_path / 'repo'
     root.mkdir()
     repo = LandingRepo.init(root)
-    repo.git('config', 'user.email', 'test@test.com')
-    repo.git('config', 'user.name', 'Test')
     repo.commit('chore: initial commit', {'README.md': '# Test\n'})
     return root
 

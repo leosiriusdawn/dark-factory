@@ -43,7 +43,7 @@ from _merge_deep_scene import (
     place_and_build,
 )
 from _merge_deep_scene import git_repo as git_repo
-from _merge_lane_fakes import FakeVerifier, VerifyScript, hangs_until, passes
+from _merge_lane_fakes import FakeVerifier, VerifyScript, fails, hangs_until, passes
 from _orch_helpers import DEEP_LANDING_SCENE_TEST_TIMEOUT
 from _poll_responsive import poll_responsive
 
@@ -242,6 +242,40 @@ async def _add_worktree(s: _Scene, path: Path, commit: str) -> None:
     assert rc == 0, err
 
 
+async def _registered_worktrees(s: _Scene) -> set[str]:
+    rc, out, err = await _run(['git', 'worktree', 'list', '--porcelain'], cwd=s.repo)
+    assert rc == 0, err
+    return {line.removeprefix('worktree ') for line in out.splitlines() if line.startswith('worktree ')}
+
+
+async def _adopted_after_its_own_red(s: _Scene, tmp_path: Path) -> RealMergeItem:
+    """H (401), whose own real verify came back red and disposed of its
+    worktree, adopted by its stacked follower T's (402) green."""
+    h_release = asyncio.Event()
+    s.verifier.then(VerifyScript(
+        result=fails(category='test_failure', summary='own verify red').result,
+        release=h_release,
+    ))
+    h = await _merged(s, '401')
+    h.merge_wt = tmp_path / '_merge-401-verify'
+    await _add_worktree(s, h.merge_wt, _commit(h))
+    t = await _merged(s, '402', onto=_commit(h))
+    lease = _local_lease()
+    h_slot = s.frontier.append(h, lease=lease)
+    h_entry = h_slot.entry
+    assert h_entry is not None
+    h_verify = asyncio.ensure_future(s.worker.verify_dispatch.run_inflight_verify(
+        h, lease, entry_slot=h_slot, verify_wt=h_entry.verify_wt,
+    ))
+    h_entry.verify_task = h_verify
+    h_release.set()
+    assert (await h_verify).outcome is not None
+    assert not h.merge_wt.exists(), 'premise: the red verify disposed of its worktree'
+    await _run_green_tip(s, s.frontier.append(t))
+    assert h_entry.lands_on_vouch
+    return h
+
+
 async def _remerged_commit(s: _Scene, item: RealMergeItem, onto: str) -> str:
     """A new merge commit of *item*'s tree onto *onto*: a re-merge mints a new commit."""
     tree = await _rev_parse(s.repo, f'{_commit(item)}^{{tree}}')
@@ -372,6 +406,39 @@ class TestAStackedGreenAdoptsWhatItContains:
         assert _outcome(a).status == 'blocked'
         assert not x_worktree.exists(), "the cascade releases the adopted entry's worktree"
         assert s.adv == []
+
+    @pytest.mark.defect('followup:11000:deeptip-worktree-missing-1')
+    async def test_a_head_whose_own_red_is_declined_lands_after_main_moves(
+        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An adopted head's own declined red verdict already disposed of the
+        worktree it verified in; once main moves before the CAS, its rebase
+        needs a worktree that exists (task 13017)."""
+        s = await _scene(git_repo, tmp_path, monkeypatch)
+        h = await _adopted_after_its_own_red(s, tmp_path)
+        registered = await _registered_worktrees(s)
+        await _land_outside_the_stack(s.repo)
+        assert await s.frontier.finalize_in_order(heads=1) == [True]
+        assert _outcome(h).status == 'done', _outcome(h)
+        verified_sha, _, landing_wt = s.adv[0]
+        assert verified_sha == _commit(h)
+        assert landing_wt not in (None, h.merge_wt), 'H lands from a worktree its red did not dispose of'
+        assert await _registered_worktrees(s) <= registered, 'the landing leaks no worktree it made'
+
+    async def test_the_worktree_made_for_a_declined_red_is_released_when_its_landing_raises(
+        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        s = await _scene(git_repo, tmp_path, monkeypatch)
+        await _adopted_after_its_own_red(s, tmp_path)
+        registered = await _registered_worktrees(s)
+
+        async def _advance_faults(_ordinal: int) -> None:
+            raise RuntimeError('advance_main faulted')
+
+        _spy_advance_main(s.git_ops, monkeypatch, hook=_advance_faults)
+        with pytest.raises(RuntimeError, match='advance_main faulted'):
+            await s.frontier.finalize_in_order(heads=1)
+        assert await _registered_worktrees(s) <= registered, 'the faulted landing leaks no worktree it made'
 
 
 @dataclass(frozen=True)

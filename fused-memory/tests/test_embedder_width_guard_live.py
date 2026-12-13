@@ -45,7 +45,7 @@ from fused_memory.embedder.width_probes import (
 from fused_memory.embedder.width_sweep import WidthSweep
 from fused_memory.middleware.curator_types import CandidateTask
 from fused_memory.middleware.task_curator import CorpusSearchError, TaskCurator
-from fused_memory.models.scope import ORCHESTRATOR_CONFIG_NAME, Scope
+from fused_memory.models.scope import Scope
 
 pytestmark = [
     pytest.mark.integration,
@@ -201,10 +201,9 @@ def _live_collection(name: str, *, size: int):
         client.close()
 
 
-def _declared_root(tmp_path: Path, project_id: str) -> ProjectRegistry:
-    root = tmp_path / 'b6_registry_root'
+def _registry_root(tmp_path: Path, project_id: str) -> ProjectRegistry:
+    root = tmp_path / project_id
     root.mkdir()
-    (root / ORCHESTRATOR_CONFIG_NAME).write_text(f'project_id: {project_id}\n')
     return ProjectRegistry(primary_root=str(root))
 
 
@@ -213,7 +212,7 @@ class TestB6CollectionWidth:
     async def test_a_wide_curator_corpus_refuses_a_narrow_curator(self, mock_config, tmp_path, caplog):
         project_id = f'test_6800_b6_{uuid.uuid4().hex[:8]}'
         collection = f'task_curator_{project_id}'
-        registry = _declared_root(tmp_path, project_id)
+        registry = _registry_root(tmp_path, project_id)
         assert list(registry.projects()) == [project_id]
         config = _config(mock_config, width=NARROW)
         embedder = MagicMock()

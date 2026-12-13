@@ -1101,7 +1101,7 @@ class ShadowPhaseSink(Protocol):
 
     The workflow reports each raw ``prev -> new`` move, self-moves included,
     and applies no shadow policy: which moves are phase edges is the
-    listener's decision (``orchestrator/shadow_eval.py::phase_edges``).
+    listener's decision (``orchestrator/shadow_open_policy.py::phase_edges``).
     """
 
     def notify_transition(self, task_id: str, prev: WorkflowState, new: WorkflowState) -> None: ...

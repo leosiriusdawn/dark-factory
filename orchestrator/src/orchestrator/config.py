@@ -23,6 +23,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    ModelWrapValidatorHandler,
     PrivateAttr,
     TypeAdapter,
     ValidationError,
@@ -71,7 +72,6 @@ from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 from orchestrator.offline_lane_names import LEGACY_COMMANDS, command_key, name_slug
-from orchestrator.routing import DEFAULT_ALLOWED_MODELS, DEFAULT_LADDER
 from orchestrator.shadow_types import ShadowShape
 from orchestrator.steward_session_mode import StewardSessionMode
 from orchestrator.task_priority import PRIORITY_TIERS
@@ -79,6 +79,7 @@ from orchestrator.verify_admission_gate import AdmissionOrder
 from orchestrator.verify_cache.modes import CacheMode, VerifyRole, forced_off, most_conservative
 from orchestrator.verify_cancel import check_watchdog_heartbeat_timeout
 from orchestrator.verify_host_roster_file import RosterFileError, load_roster, roster_file_path
+from orchestrator.verify_selection import SelectorMode
 
 logger = logging.getLogger(__name__)
 
@@ -554,6 +555,24 @@ class RoutingRule(BaseModel):
     set: RuleSet = Field(default_factory=RuleSet)
 
 
+# The CODE-DEFAULT Claude-backend allowlist (task beta): what a config that
+# specifies no routing.allowed_models falls back to. It deliberately carries
+# no fable alias, because admission is a per-config operator decision rather
+# than a code default that would silently apply to every project the factory
+# operates. An operator config MAY admit one (dark-factory's own does), and
+# orchestrator/src/orchestrator/routing.py::probe_models unions in
+# FABLE_CANDIDATE_MODEL either way, so the candidate is exercised even where a
+# config has not admitted it.
+DEFAULT_ALLOWED_MODELS: tuple[str, ...] = ('haiku', 'sonnet', 'opus')
+
+# Default model ladder (weakest -> strongest), used by the resolver (task
+# epsilon) for ladder-relative rule bumps (RoutingRule.set.model == '+N',
+# clamped at the top). Distinct from DEFAULT_ALLOWED_MODELS: the ladder is an
+# ORDER consulted only for relative bumps, while the allowlist is an
+# unordered admission set consulted at every resolution layer.
+DEFAULT_LADDER: tuple[str, ...] = ('haiku', 'sonnet', 'opus')
+
+
 class RoutingConfig(BaseModel):
     """Model allowlist + policy-rule table (tasks beta/epsilon,
     plans/adaptive-model-routing-prd.md).
@@ -561,13 +580,12 @@ class RoutingConfig(BaseModel):
     ``allowed_models`` is the fail-fast admission list enforced by
     ``OrchestratorConfig._validate_models_in_allowlist`` against every
     claude-backend role's configured model string (``models.<role>`` and
-    ``unblock_auto.model``). Defaults from ``routing.DEFAULT_ALLOWED_MODELS``
-    — the PRD-named "allowlist home" — so this schema and its default stay
-    single-sourced.
+    ``unblock_auto.model``). Defaults from ``DEFAULT_ALLOWED_MODELS``, so
+    this schema and its default stay single-sourced.
 
     ``ladder`` orders models weakest -> strongest for ladder-relative rule
-    bumps (``RuleSet.model == '+N'``); defaults from
-    ``routing.DEFAULT_LADDER``. ``per_model_daily_ceiling_usd`` is an
+    bumps (``RuleSet.model == '+N'``); defaults from ``DEFAULT_LADDER``.
+    ``per_model_daily_ceiling_usd`` is an
     optional per-model trailing-24h USD spend ceiling (task epsilon
     invariant 6) — empty by default, so the ceiling check never trips and
     ``_invoke`` never issues the extra cost_store read at stock config.
@@ -1931,7 +1949,8 @@ class FusedMemoryConfig(BaseModel):
         default='',
         description=(
             'Empty means derived from project_root by OrchestratorConfig '
-            '(shared.project_id.project_id_for_root); a declared value wins.'
+            '(shared.project_id.project_id_for_root); a declared value must '
+            'equal it.'
         ),
     )
     config_path: str = Field(default='fused-memory/config/config.yaml')
@@ -3447,6 +3466,19 @@ class ChronicFlakeConfig(BaseModel):
     )
 
 
+class MergeRejoinConfig(BaseModel):
+    """How long a rejoin stamp's file hold waits for its task's dispatch before an L1 (plans/one-merge-request-per-task-prd.md D19)."""
+
+    max_wait_secs: float = Field(
+        default=21600,
+        gt=0,
+        description=(
+            'Seconds a stamp-owned file hold may wait for its task to be dispatched '
+            'before one merge_request_stuck L1 is filed; the hold is kept either way.'
+        ),
+    )
+
+
 class FlakeLedgerConfig(BaseModel):
     """Flake-ledger health sweep: kill switch, cadence and thresholds (task 3792).
 
@@ -4608,6 +4640,21 @@ class UnlimitedHolderLocksConfig(BaseModel):
 # --- Top-level ---
 
 
+# The one top-level key no field models that the loader still checks
+# (OrchestratorConfig._reject_a_disagreeing_top_level_project_id).
+TOP_LEVEL_PROJECT_ID_KEY = 'project_id'
+
+
+def _require_root_project_id(key: str, declared: str, project_root: Path) -> None:
+    derived = project_id_for_root(project_root)
+    if declared != derived:
+        raise ValueError(
+            f'{key} {declared!r} disagrees with {derived!r}, the project_id of '
+            f'project_root {project_root} (shared.project_id.project_id_for_root); '
+            f"a project's id is never declared — rename the directory or drop {key}"
+        )
+
+
 # The roles whose agents run under OrchestratorConfig.env_overrides.
 ENV_OVERRIDE_ROLES: frozenset[str] = frozenset({'implementer', 'debugger'})
 
@@ -5419,8 +5466,8 @@ class OrchestratorConfig(BaseSettings):
             'Block phases that trigger auto-eval. Merge/infra failures are '
             'excluded — they are unlikely to differ on the full path; '
             'infra-class block categories are excluded by '
-            'orchestrator/src/orchestrator/harness.py::'
-            '_AUTO_EVAL_EXCLUDED_BLOCK_CATEGORIES whatever their phase.'
+            'orchestrator/src/orchestrator/auto_eval_trigger.py::'
+            'AUTO_EVAL_EXCLUDED_BLOCK_CATEGORIES whatever their phase.'
         ),
     )
     shadow_eval: ShadowEvalConfig = Field(default_factory=ShadowEvalConfig)
@@ -6448,6 +6495,8 @@ class OrchestratorConfig(BaseSettings):
     # When a no-module-config fallback verify's test slot runs nothing, True lets it
     # pass and False fails it as no_tests_ran; see docs/fallback-test-floor.md.
     verify_allow_no_tests_ran: bool = Field(default=False)
+    # Task-role pytest narrowing for tests-only diffs; see docs/tests-only-task-selection.md.
+    verify_task_tests_only_selection: SelectorMode = Field(default=SelectorMode.OFF)
 
     # Fused memory
     fused_memory: FusedMemoryConfig = Field(default_factory=FusedMemoryConfig)
@@ -6572,6 +6621,7 @@ class OrchestratorConfig(BaseSettings):
 
     # Flake-ledger health sweep (task 3792), plans/flake-ledger-prd.md §5.6.
     flake_ledger: FlakeLedgerConfig = Field(default_factory=FlakeLedgerConfig)
+    merge_rejoin: MergeRejoinConfig = Field(default_factory=MergeRejoinConfig)
 
     # Zero-progress requeue backstop (task 3068). An absent stanza in
     # orchestrator.yaml yields the ENABLED-by-default instance — this is the
@@ -6832,6 +6882,11 @@ class OrchestratorConfig(BaseSettings):
     # _unknown_key_census above; read through `ignored_key_census`.
     _ignored_key_census: list[ConfigIgnoredKey] | None = PrivateAttr(default=None)
 
+    # The fused_memory.project_id this model last derived from project_root.
+    # A current id equal to it was derived, so it follows a reassigned root;
+    # any other non-empty id was declared, and must equal the root rule.
+    _derived_fused_memory_project_id: str = PrivateAttr(default='')
+
     @field_validator('project_root', mode='after')
     @classmethod
     def _resolve_project_root(cls, v: Path) -> Path:
@@ -7023,20 +7078,44 @@ class OrchestratorConfig(BaseSettings):
 
     @model_validator(mode='after')
     def _derive_fused_memory_project_id(self) -> 'OrchestratorConfig':
-        """Fill an empty ``fused_memory.project_id`` from ``project_root``.
+        """Set ``fused_memory.project_id`` to the ``project_root`` rule.
 
-        Same sentinel idiom as ``_default_verify_admission_slots_dir``. The
-        submodel is replaced by a copy, never mutated, so an instance shared
-        with another config keeps its own id.
+        A declared id must equal it. A derived one is re-derived, so it follows
+        a reassigned ``project_root``. The submodel is replaced by a copy,
+        never mutated, so an instance shared with another config keeps its own
+        id. Pydantic does not roll back a refused assignment: the instance keeps
+        the declared id and refuses every later assignment, so discard it.
         """
-        if not self.fused_memory.project_id:
-            derived = project_id_for_root(self.project_root)
+        derived = project_id_for_root(self.project_root)
+        current = self.fused_memory.project_id
+        if current and current != self._derived_fused_memory_project_id:
+            _require_root_project_id('fused_memory.project_id', current, self.project_root)
+        if current != derived:
             object.__setattr__(
                 self,
                 'fused_memory',
                 self.fused_memory.model_copy(update={'project_id': derived}),
             )
+        self._derived_fused_memory_project_id = derived
         return self
+
+    @model_validator(mode='wrap')
+    @classmethod
+    def _reject_a_disagreeing_top_level_project_id(
+        cls, data: Any, handler: ModelWrapValidatorHandler['OrchestratorConfig'],
+    ) -> 'OrchestratorConfig':
+        """Refuse a top-level ``project_id`` other than the ``project_root`` rule.
+
+        ``extra='ignore'`` drops the key before any after-validator sees it,
+        so only the raw input carries it. On assignment ``data`` is the model
+        instance, not a dict, which leaves this check inert there.
+        """
+        config = handler(data)
+        if isinstance(data, dict) and data.get(TOP_LEVEL_PROJECT_ID_KEY):
+            _require_root_project_id(
+                TOP_LEVEL_PROJECT_ID_KEY, str(data[TOP_LEVEL_PROJECT_ID_KEY]), config.project_root,
+            )
+        return config
 
     @model_validator(mode='after')
     def _claimant_knobs_keep_the_liveness_rule(self) -> 'OrchestratorConfig':
@@ -7491,6 +7570,7 @@ def _walk_unknown_keys(
 
     Classification happens at this ONE site (INV-5), so the loud consumers
     (WARNING/L2) and the informational one (check-config) can never disagree.
+    A top-level ``TOP_LEVEL_PROJECT_ID_KEY`` is neither: the loader checks it.
     """
     fields_lower = {
         name.lower(): (name, field) for name, field in model_cls.model_fields.items()
@@ -7502,6 +7582,8 @@ def _walk_unknown_keys(
         dotted = f'{prefix}{key_name}'
         match = fields_lower.get(key_lower)
         if match is None:
+            if not prefix and key_name == TOP_LEVEL_PROJECT_ID_KEY:
+                continue
             if key_lower.startswith(_CENSUS_RESERVED_PREFIXES):
                 ignored.append(ConfigIgnoredKey(dotted, 'reserved_prefix', None))
             elif (
@@ -7873,6 +7955,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     _submodel_leaf_paths('chronic_flake', ChronicFlakeConfig),
     # Flake-ledger health sweep (task 3792): every leaf is read per sweep tick.
     _submodel_leaf_paths('flake_ledger', FlakeLedgerConfig),
+    # Read at each rejoin-wait pass (rejoin_wait.py::RejoinWaitPass).
+    _submodel_leaf_paths('merge_rejoin', MergeRejoinConfig),
     # Zero-progress requeue backstop (task 3068) — same whole-submodel-group
     # idiom.  Green-tier deliberately: an operator must be able to retune the
     # threshold or silence a noisy detector WITHOUT a fleet restart, because a
@@ -8103,6 +8187,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         'verify_cold_preprovision_command',
         # Read fresh off the config at each fallback verify; decides one verdict only.
         'verify_allow_no_tests_ran',
+        # Read fresh at each fallback task verify; decides that verify's pytest scope only.
+        'verify_task_tests_only_selection',
         # Per-land remote-green cross-check gate (task 2822, fix b) — green-tier
         # unlike its restart-only merge_verify_workspace/merge_verify_breadth
         # siblings: it only ever ADDS a second-opinion local verify, so flipping

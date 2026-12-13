@@ -250,7 +250,7 @@ taskmaster:
 # pruned once at startup (services/journal_retention.py) and write_ops again every
 # prune_interval_seconds (services/write_ops_retention.py); nothing re-reads
 # these values after startup, so a changed leaf is correctly reported
-# restart_required by mcp__escalation__reload_config.
+# restart_required by mcp__fused-memory__reload_config.
 #
 # backend_ops (task 5551) is the Layer-2 half of each write, so it ages out at
 # write_retention_days. At startup it shares prune_max_rows_per_run and
@@ -786,23 +786,31 @@ link_heal:
 #   storm_window_seconds: 3600.0
 
 # identity_lock:
-#   # Bound on the wait for the per-group_id write-time-identity lock, taken by
-#   # merge_entities, rename_entity, delete_entity, reassign_edge,
-#   # ensure_entity_node and the cross-graph moves. Bounded because the
-#   # episode-ingest queue worker holds that lock across a full LLM extraction.
-#   # On expiry an MCP tool returns an IdentityLockBusy refusal naming the
-#   # group and changes nothing; the cross-graph moves, which scripts call
-#   # in-process, raise IdentityLockBusy before touching any graph. Raise it if
-#   # you see that refusal under heavy ingest; lower it to fail faster.
-#   # Green-tier: reload_config applies it to the next call.
+#   # Bounds on the wait for the per-group_id write-time-identity lock, which
+#   # the episode-ingest queue worker holds across a full LLM extraction.
+#   # All three are green-tier: reload_config applies them to the next call.
+#   # Descriptions: OPERATIONS.md §6 "Config reload vs restart" and
+#   # config/schema.py::IdentityLockConfig.
+#   #
+#   # INTERACTIVE bound: MCP tools (merge_entities, rename_entity,
+#   # delete_entity, reassign_edge, ensure_entity_node) and reconciliation.
+#   # On expiry an MCP tool returns an IdentityLockBusy refusal and changes
+#   # nothing. Raise it if you see that refusal under heavy ingest.
 #   acquire_timeout_seconds: 5.0
+#   # MAINTENANCE bound: the cross-graph moves, which scripts call in-process.
+#   # They raise IdentityLockBusy on expiry, and acquire_timeout_seconds does
+#   # NOT govern them; raise this key if they hit it.
+#   maintenance_acquire_timeout_seconds: 300.0
+#   # Budget for one MAINTENANCE hold; an overrun logs a WARNING on release.
+#   # Reported, not enforced.
+#   maintenance_max_hold_seconds: 60.0
 
 # Deterministic auto-consolidation of Mem0 near-duplicate clusters (task 5237,
 # plans/memory-auto-consolidation-prd.md). Recon Stage 1 proposes a cluster, a
 # pure predicate rules on it, and a passing cluster is consolidated WITH NO
 # HUMAN IN THE LOOP. All twenty-one leaves are green-tier hot-reloadable: they
 # are registered in `config/reload.py::RELOADABLE_FIELDS`, which is the
-# authoritative list, and `mcp__escalation__reload_config` applies a change to
+# authoritative list, and `mcp__fused-memory__reload_config` applies a change to
 # any of them to a RUNNING server with no restart.
 #
 # DURING AN INCIDENT the knob you want is `consolidation_auto.enabled: false`

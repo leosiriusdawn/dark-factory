@@ -306,6 +306,39 @@
     ],
     "usage": "[OPTIONS] COMMAND [ARGS]..."
   },
+  "eval-shadow landed-tests": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set)."
+      ],
+      [
+        "--limit-tasks INTEGER RANGE",
+        "Check only the first N landed tasks, in landing order (default: every landed task).  [x>=1]"
+      ],
+      [
+        "--control TEXT",
+        "The arm every other arm is set against (default: shadow_eval.consequence_implementer)."
+      ],
+      [
+        "--force",
+        "Re-check arms that already have a complete record."
+      ],
+      [
+        "--report-only",
+        "Report the stored records without running the check."
+      ],
+      [
+        "--json",
+        "Emit the report as JSON."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
   "eval-shadow report": {
     "options": [
       [
@@ -514,7 +547,11 @@
       ],
       [
         "--every-hours FLOAT RANGE",
-        "How long a usable observed pass stays current before the next is due.  [x>0; required]"
+        "How long a usable pass of either kind, observed or plain, stays current before the next is due.  [x>0; required]"
+      ],
+      [
+        "--plain-every INTEGER",
+        "One due pass in this many runs plain, without the observer, as the baseline for what observing costs; 0 means never.  [default: 7]"
       ],
       [
         "--help",
@@ -545,6 +582,23 @@
       [
         "--registry PATH",
         "The registry the recordings are written to (default: the registry of the tree's main checkout)."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
+  "verify-cache report": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Its project_root is the observed tree."
+      ],
+      [
+        "--file-every-hours FLOAT RANGE",
+        "At most 10 defect tasks are filed per this many hours; the report's own window (24) when omitted.  [x>0]"
       ],
       [
         "--help",

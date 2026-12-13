@@ -73,6 +73,7 @@ from orchestrator.verify_cmd import (
 from orchestrator.verify_plan import (
     FileKind,
     PlannedRun,
+    PytestSlotRewrite,
     ScopeKind,
     VerifyPlan,
     _is_conftest,
@@ -87,6 +88,7 @@ from orchestrator.verify_plan import (
     scope_prefix_to_keyword,
     with_artifact_consumer_modules,
 )
+from orchestrator.verify_selection import SelectionReason
 
 # The real config command strings this suite exercises live in
 # `_verify_config_corpus.py` (one definition site, shared with test_verify_cmd.py
@@ -419,6 +421,57 @@ class TestPlannedRun:
         assert d['scope_kind'] == 'skipped'
         assert d['reason'] == 'task-1852: bare-fallback data module, no real suite to run'
         json.dumps(d)  # D3: must not raise.
+
+
+class TestPytestSlotRewrite:
+    """Task 8400: one value type for every execution-layer rewrite of a pytest slot."""
+
+    @staticmethod
+    def _file_scoped_run() -> PlannedRun:
+        return PlannedRun(
+            module_prefix='.',
+            cmd=parse_config_command('pytest -q tests/test_old.py'),
+            scope_kind=ScopeKind.FILE_SCOPED,
+            reason='pytest: file-scoped to touched test file(s)',
+            scoped_targets=('tests/test_old.py',),
+            kept_by=(('tests/test_old.py', SelectionReason.TOUCHED_KEPT),),
+        )
+
+    def test_rewrite_without_targets_widens_to_full_suite(self):
+        run = self._file_scoped_run()
+        rewrite = PytestSlotRewrite('pytest: widened for a marker deselection')
+        assert rewrite.applied_to(run) == run.widened_to_full_suite('pytest: widened for a marker deselection')
+
+    def test_rewrite_with_targets_file_scopes_to_exactly_them(self):
+        run = self._file_scoped_run()
+        rewrite = PytestSlotRewrite(
+            'pytest: tests-only selection',
+            scoped_targets=('tests/test_a.py', 'tests/test_reader.py'),
+            kept_by=(
+                ('tests/test_a.py', SelectionReason.TOUCHED_KEPT),
+                ('tests/test_reader.py', SelectionReason.REPO_WIDE_KEPT),
+            ),
+        )
+        applied = rewrite.applied_to(run)
+        assert applied.scope_kind is ScopeKind.FILE_SCOPED
+        assert applied.reason == 'pytest: tests-only selection'
+        assert applied.scoped_targets == ('tests/test_a.py', 'tests/test_reader.py')
+        assert applied.kept_by == rewrite.kept_by
+        assert applied.module_prefix == run.module_prefix
+        assert applied.cmd == run.cmd
+
+    def test_kept_by_naming_an_unscoped_target_is_refused(self):
+        with pytest.raises(ValueError, match='kept_by') as raised:
+            PytestSlotRewrite(
+                'pytest: tests-only selection',
+                scoped_targets=('tests/test_a.py',),
+                kept_by=(('tests/test_stray.py', SelectionReason.REPO_WIDE_KEPT),),
+            )
+        assert 'tests/test_stray.py' in str(raised.value)
+
+    def test_reason_outside_the_pytest_slot_is_refused(self):
+        with pytest.raises(ValueError, match="'lint: oops'"):
+            PytestSlotRewrite('lint: oops')
 
 
 class TestVerifyPlan:

@@ -155,8 +155,6 @@ async def test_pair_gate_judges_a_reopen_by_the_landing_commits_committer_date(
 ) -> None:
     (tmp_path / 'repo').mkdir()
     repo = LandingRepo.init(tmp_path / 'repo')
-    repo.git('config', 'user.email', 'test@test.com')
-    repo.git('config', 'user.name', 'Test')
     repo.env['GIT_COMMITTER_DATE'] = '2026-12-03T10:00:00+00:00'
     landing = repo.commit_empty('redo 2700 lands')
     wired = _wired_pair_gate(mock_orch_config)

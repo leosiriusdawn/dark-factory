@@ -205,7 +205,7 @@ memory write.
 
 | Shape | Trigger | Candidate runs… | Shared with production | Primary outcome (paired vs production) |
 |---|---|---|---|---|
-| `implementer` | the PLAN → working-phase edge on the production task (`shadow_eval.py::phase_edges`) | the implementer, on production's plan.json, at `branch_base_sha` | plan, base | `tests_pass`, `review_blocking_issues`, `iterations`, `cost_usd` to terminal |
+| `implementer` | the PLAN → working-phase edge on the production task (`shadow_open_policy.py::phase_edges`) | the implementer, on production's plan.json, at `branch_base_sha` | plan, base | `tests_pass`, `review_blocking_issues`, `iterations`, `cost_usd` to terminal |
 | `architect` | `phase_enter(PLAN)` | the architect, live, plan-only | base, briefing | `terminal_kind` split, `plan_quality` (judge, secondary) |
 | `architect-consequence` | as `architect`, then on the candidate plan | leg 1: candidate architect; leg 2: the **incumbent** implementer on the candidate's plan | base, implementer | leg-2 `tests_pass`, `review_blocking_issues`, `iterations`, `cost_usd`; judge secondary |
 | `end-to-end` | `phase_enter(PLAN)` | candidate architect **and** candidate implementer | base | as `implementer`, plus $/done |
@@ -217,7 +217,7 @@ implementer; only the plan differs.
 **Amended 2026-11-25 (Leo, task 5388). The implementer trigger is an edge, not the first
 `phase_exit(PLAN)`.** The workflow reports every raw state-machine move to the coordinator as
 `notify_transition(task_id, prev, new)` and applies no shadow policy. The coordinator's pure
-`shadow_eval.py::phase_edges(prev, new)` turns a move into phase edges, and `SHAPE_TRIGGERS`
+`shadow_open_policy.py::phase_edges(prev, new)` turns a move into phase edges, and `SHAPE_TRIGGERS`
 stays the one map from an edge to a shape. Two moves are therefore not exits of PLAN:
 - the task-start PLAN → PLAN self-move, which re-enters PLAN, so the raw first
   `phase_exit(PLAN)` opens nothing;
@@ -411,6 +411,135 @@ puts back, from the base config, what the corpus profile pins differently:
 Kept different from production on purpose, and the same for every arm, the control
 included: the judge runs after each iteration, and memory and escalation tools are off
 (decision 9).
+
+### Production's landed tests (task 11772) — pre-registered 2026-12-13
+
+This procedure was fixed on 2026-12-13, before any result existed. The code points here for
+every parameter below; a change to one is a change to this section first.
+
+Leo's ruling, 2026-11-25: "Yes" to running production's landed tests against each
+candidate's code. His reasoning, stated ahead of any results:
+
+> "If the tests are to a specified interface, then they should be reasonably portable across
+> implementations. If they're intrusive, then they almost certainly won't be. I'm inclined to
+> say now, ahead of any results, that it's permissible for a blinded LLM to fix up the tests so
+> that their spirit is preserved but their details are aligned with the details of the
+> implementation being tested, if necessary."
+
+The procedure, as the task states it:
+
+1. **Population.** Sampled tasks whose production run landed (merge_finalized done, or a train
+   landing). For each arm with a finished cell, the control included, take the test files
+   production's landed change added or modified.
+2. **Step one, unmodified.** Put those test files into a copy of the arm's final tree,
+   replacing the arm's own versions of the same files, and run them once. Per test: pass, fail,
+   or cannot run (collection, import or signature error).
+3. **Step two, adapted**, only for tests that cannot run or that fail. A blinded adapter (an LLM
+   that sees the production tests and the arm's code, with no model name, candidate name or
+   review artifact) may change HOW a test reaches the code: imports, names, call signatures,
+   fixtures and setup. It may NOT change WHAT a test asserts: expected values, the behaviour
+   checked, or the cases covered. It must output, per test, one of: adapted (with the exact
+   edit and why), not portable (the test reaches an internal that this implementation does not
+   have; say which), or left as is (the failure is a real behavioural difference).
+4. **No iterating to green.** The adapter may re-run to clear collection, import and signature
+   errors only. Once a test runs, its result stands; the adapter never edits a test in response
+   to an assertion failure.
+5. **The same treatment for every arm.** The control goes through exactly the same two steps,
+   by the same adapter, blind. Production's tests were written beside an opus implementation,
+   so they are likely to fit the opus control and the Fable arms more closely than other
+   families; unmodified and adapted results are reported separately so that effect is visible.
+6. **Audit.** A second blinded reader from another model family (gpt-6.2-sol through codex on
+   the ChatGPT login, never the API key) checks a sample of adapted tests against the originals
+   and marks any whose assertion was weakened. The weakened share is reported; above a stated
+   share the adapted column is reported as unreliable.
+7. **Sanity.** Adapted tests must still fail on the base commit wherever the originals did; a
+   test that passes on the base commit after adaptation has been hollowed out and is discarded
+   and counted.
+8. **Report**, per arm against the control on the same tasks: share of production's tests
+   passing unmodified; share passing after adaptation; share not portable; share failing as a
+   real behavioural difference. Not portable is never counted as a failure.
+
+**Pilot first.** Before running it on the whole campaign, steps 1 to 8 run on the first 10
+landed sampled tasks, reporting how many production tests ran unmodified per arm, how many
+needed adaptation, how many were not portable, and the audit's weakened share. Leo decides
+from the pilot whether the check is worth running on everything.
+
+The parameters the task left open, fixed here:
+
+- **Population.** Implementer-shape cells (the shape the control runs in) settled with
+  `reference_kind=landed` and a kept `tip_sha`. A task's landed change is the first-parent diff
+  `reference_sha^1..reference_sha`: every task, train members included, lands as its own
+  `Merge task/<id> into main` commit. "First N landed tasks" means tasks ordered by their
+  earliest landed cell's `settled_at`. The pilot is literally the first 10 such tasks; a task
+  whose landed change carries no test file still counts as one of them and is reported as
+  such. A task whose base commit fails to provision also counts: it is reported by id and
+  makes the report incomplete. It writes no record, so the next run checks it again. Cells
+  with no kept tip or no result path are counted, never dropped.
+- **Test files.** Files the landed change added or modified that sit under a `tests` or `test`
+  directory, or are named `conftest.py`, `test_*.py` or `*_test.py`, are overlaid, replacing
+  the arm's versions. Tests are the pytest functions in the `test_*.py` and `*_test.py` files:
+  module-level `test_*` functions and `test_*` methods of `Test*` classes; a function's
+  parametrizations count as one test. Non-Python test files are counted as unsupported: this
+  check runs pytest only.
+- **Outcomes.** Pass. Cannot run: a junit error (collection or setup), a skip, an unreported
+  id, an `ImportError`/`ModuleNotFoundError` raised in the test, or a `TypeError` from Python
+  call binding (a missing or unexpected argument, a wrong positional count, multiple values for
+  one argument). Fail: everything else, split into assertion failures (`AssertionError`, a
+  rewritten `assert`, pytest's `Failed:`) and other errors. A **harness gap** is a test skipped
+  both on the base commit and in the arm's unmodified run: it never started, for a reason
+  outside the code, so no edit to how it reaches the code can start it. It is never offered to
+  the adapter and is counted apart, outside every share. An unreported id is never a harness
+  gap: the node-id runner reports each test of a file that fails to collect (a module-scope
+  import of a renamed name, the case the adapter exists for) as an unreported id with no detail
+  (measured 2026-12-13). A test the project's pytest `addopts` deselect (`large`, `host`)
+  therefore stays "cannot run" and is offered, though no edit can start it; clearing the marker
+  filter instead would run `host` tests, which touch the deployed machine. *(Amended
+  2026-12-13, before any result existed, on review.)*
+- **Adapter.** A Claude opus agent at effort high, in a blinded copy of the arm's tree: the
+  tree is exported into an opaque directory and re-initialised as a fresh one-commit repo with
+  a neutral author and message. It has read-only tools and no MCP, and is never told the
+  model, candidate, cell or any review artifact. Round 1 offers tests that cannot run or failed
+  with a non-assertion error, never a harness gap. An assertion failure is never offered ("the
+  adapter never edits a test in response to an assertion failure"). Later rounds, at most 3
+  rounds in all, offer only tests still unable to run. A test's first run that is not "cannot
+  run" freezes its result. Each round shows the offered tests' files and every other Python file
+  the landed change overlaid (`conftest.py`, helpers), and the adapter may edit any of them:
+  "fixtures and setup" often live there. *(Amended 2026-12-13, before any result existed, on
+  review: the first version offered the test files alone.)*
+- **Blinding.** What each reader is handed is blinded: no request carries the model, candidate
+  or cell, and the adapter's working directory is a blinded tree. The filesystem is not
+  confined. The adapter's read-only tools accept absolute paths, and the OS sandbox confines
+  writes only. Its tree sits under `<project_root>-eval-worktrees/landed-tests/`, beside that
+  root's `agent-transcripts/` and eval fixture worktrees, which can name candidates. codex loads
+  the MCP servers in `~/.codex/config.toml`.
+  Neither reader is told to look outside its directory. *(Stated 2026-12-13 on review, before
+  any result: the first version called the blinding structural, which overstated it.)*
+- **Sanity.** Every task's original production tests also run once on the base commit. Each
+  adapted test runs on the base again with every file as it stood when the test was re-run in
+  the arm. An adapted test that passes on the base where the original did not pass is hollowed:
+  discarded and counted.
+- **Audit.** gpt-6.2-sol on codex under the ChatGPT login: the codex child's `OPENAI_API_KEY`,
+  `CODEX_API_KEY` and `CODEX_ACCESS_TOKEN` are stripped. It is blinded the same way. It audits
+  a stable 50% hash sample of adapted tests (sha256 of task id, cell id and test id), so a
+  later, wider run re-uses every pilot audit. Each audited test is shown with its own file and
+  every support file the adapter changed by its round, original beside adapted. Weakened tests
+  are rejected. When more than 10% of measured audits are weakened the adapted column is
+  reported UNRELIABLE; an adapted column with no measured audit is UNAUDITED. An unmeasured
+  audit is never read as clean.
+- **Report.** Per arm against the control (`shadow_eval.consequence_implementer`, the
+  incumbent implementer control, unless `--control` names another), on the tasks both have
+  records for: shares of production's tests, harness gaps excluded, passing unmodified, passing after adaptation
+  (unmodified plus accepted adaptations, with the adaptation-only share beside it), not
+  portable, and behavioural failure. Still-cannot-run, hollowed, weakened and
+  adapter-unmeasured tests are counted apart, as are harness gaps, beside the count of tests that already pass on
+  the base. Not portable is never a failure. Pilot figures per arm: tests that ran unmodified,
+  tests the adapter adapted, tests not portable, and the audit's weakened share.
+- **Records.** Each arm's record is stored beside its cell's result as
+  `<result stem>.landed-tests.json`. A run is resumable: an arm whose record is complete is
+  skipped unless forced. A record that is unmeasured (its tree failed to provision), holds a
+  test the adapter left unmeasured, or cannot be read is checked again on the next run, as a
+  missing one is, so a transient failure is never sticky. The audit fills only missing or
+  unmeasured marks.
 
 ## Resolved design decisions
 
@@ -818,7 +947,7 @@ cell with the exception class in `reason`).
 > - **`on_phase(task, phase: WorkflowState, entering)`** takes the task record, because the
 >   open decision needs the stratum and `branch_base_sha`.
 > - **`should_open` is async:** it gathers a store snapshot (`OpenInputs`). The pure part is
->   `shadow_eval.py::decide_open`. Two skip reasons were added: `unknown_candidate` and
+>   `shadow_open_policy.py::decide_open`. Two skip reasons were added: `unknown_candidate` and
 >   `no_base_sha`. A resolver that raises is still `unknown_candidate`, logged at ERROR, and
 >   its skip carries `resolver_error`.
 > - **The open snapshot and the insert share one lock** per coordinator, so `max_concurrent`
@@ -938,7 +1067,9 @@ tag it omits the dollar figure rather than printing it bare); `terminal_kind` sp
 Machine form: `--json` emits the same rows, `cost_basis` included so a machine consumer can also
 tell a measured cost from a modelled one. Each workflow cell's result JSON also carries
 `active_secs`, `waited_secs` and `verify_wall_secs` (task 11768); the report does not show
-them yet, and they are carried for report task 5392.
+them yet, and they are carried for report task 5392. Each `eval-shadow report` line also carries
+its cells' landed-test shares, and `orchestrator eval-shadow landed-tests` prints the
+per-arm-vs-control view of §"Production's landed tests (task 11772)".
 
 ### C6 — config (`ShadowEvalConfig`, green-tier hot-reloadable, under `shadow_eval:`)
 
@@ -1156,9 +1287,9 @@ for the reason vocabulary). Per-leaf capability→evidence bindings:
   > - **Leg 2** runs through `orchestrator/src/orchestrator/evals/shadow_runner.py::ConsequenceShadowRunner`,
   >   with the incumbent named by `orchestrator/src/orchestrator/config.py::ShadowEvalConfig.consequence_implementer`.
   > - **A candidate opens only the shapes that put its `EvalConfig.role` under test**
-  >   (`orchestrator/src/orchestrator/shadow_eval.py::shape_admits`).
+  >   (`orchestrator/src/orchestrator/shadow_open_policy.py::shape_admits`).
   > - **Leg 2 is not re-sampled:** it inherits leg 1's draw
-  >   (`orchestrator/src/orchestrator/shadow_eval.py::_sampled_out`).
+  >   (`orchestrator/src/orchestrator/shadow_open_policy.py::_sampled_out`).
   > - **The consequence report line's `terminal_kind` split** is taken over the candidate's leg-1
   >   population, joined to leg 2 by `parent_cell_id`
   >   (`orchestrator/src/orchestrator/evals/shadow_report.py::_leg_one_terminal_kinds`).
@@ -1192,9 +1323,9 @@ for the reason vocabulary). Per-leaf capability→evidence bindings:
   >   candidate's model, backend and effort. Pairing a candidate with an incumbent for the other
   >   role is the consequence instrument, not this one.
   > - **The admitted roles** are implementer and architect; a judge-role candidate opens no
-  >   end-to-end cell (`orchestrator/src/orchestrator/shadow_eval.py::shape_admits`).
+  >   end-to-end cell (`orchestrator/src/orchestrator/shadow_open_policy.py::shape_admits`).
   > - **An unlisted candidate is refused by the open gate**
-  >   (`orchestrator/src/orchestrator/shadow_eval.py::_shape_disabled`): every shape offers every
+  >   (`orchestrator/src/orchestrator/shadow_open_policy.py::_shape_disabled`): every shape offers every
   >   candidate to the gate, so the refusal is a named `shadow_cell_skipped`, never a silent no-op.
   > - **The architect candidate's endpoint env** reaches the cell's architect through
   >   `role_env_overrides['architect']`, layered in
@@ -1247,6 +1378,18 @@ and resolving the escalation re-runs the check and re-escalates.
   `orchestrator/src/orchestrator/evals/tasks_hard_v2/README.md`'s existing table (`evals/tasks/`
   has no README, and a one-line marker does not justify creating one). **Signal:** the four
   documents carry the dated pointers; no restated contract (INV-9). Prereqs: ε2.
+
+**Later additions**
+
+- **Production's landed tests** *(task **11772**, after task 11768)*. The pre-registered check
+  of §"Production's landed tests (task 11772)", in five modules under
+  `orchestrator/src/orchestrator/evals/`: `landed_test_records.py` (typed values and the one
+  disposition rule), `landed_test_trees.py` (landed test files, test ids, blinded trees),
+  `landed_test_llm.py` (the blinded adapter and auditor), `landed_test_check.py` (the
+  procedure) and `landed_test_report.py` (the per-arm-vs-control report). **Signal:** for a
+  seeded task, a candidate that renamed one function fails production's test unmodified and
+  passes after an adaptation whose recorded edit changes only the call; an adaptation that
+  changes an expected value is rejected by the sanity or audit step.
 
 ## Out of scope
 

@@ -20,6 +20,7 @@ from typing import Any
 
 import pytest
 from _git_fixtures import README_SEED, seed_repo
+from _merge_intake_fixtures import RecordingLifecycle
 from _merge_lane_fakes import lane_scene_config, make_lane, running_lane
 from _merge_pool_fixtures import PriorityTable, drain_picks
 from test_merge_lane_coalesce_admission import _TrainHooks
@@ -30,15 +31,12 @@ from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.halt import HaltState
 from orchestrator.merge_lane.intake import MERGE_LANES
 from orchestrator.merge_lane.intake_buffers import (
-    MERGE_WORKER_SHUTDOWN_REASON,
-    IntakeLifecycle,
     MergeIntake,
     RelaneRefused,
-    resolved_with_shutdown,
-    survives_restart,
 )
 from orchestrator.merge_lane.lane_assignment import LaneAssignment
 from orchestrator.merge_lane.pool_order import PoolEntry, PoolRanker, order_pool
+from orchestrator.merge_lane.queue_store import MergeQueueStore
 from orchestrator.merge_lane.types import (
     DecidedItem,
     ItemLifecycleState,
@@ -59,60 +57,6 @@ _GIT = GitConfig(
     push_after_advance=False,
 )
 State = ItemLifecycleState
-
-
-class RecordingLifecycle:
-    """The lifecycle port over a plain registry, recording every hop it was asked for."""
-
-    def __init__(self) -> None:
-        self.states: dict[str, ItemLifecycleState] = {}
-        self.live: dict[str, MergeRequest] = {}
-        self.hops: list[tuple[str, ItemLifecycleState, ItemLifecycleState]] = []
-
-    def current(self, request_id: str) -> ItemLifecycleState | None:
-        return self.states.get(request_id)
-
-    def register(self, request: MergeRequest, initial: ItemLifecycleState) -> str:
-        assert request.request_id not in self.states, request.request_id
-        self.states[request.request_id] = initial
-        self.live[request.request_id] = request
-        return request.request_id
-
-    def advance_if_at(
-        self, request_id: str, from_state: ItemLifecycleState, to_state: ItemLifecycleState,
-        *, live_obj: MergeRequest | None = None,
-    ) -> bool:
-        if self.states.get(request_id) != from_state:
-            return False
-        self.note_transition(request_id, from_state, to_state, live_obj=live_obj)
-        return True
-
-    def note_transition(
-        self, request_id: str, from_state: ItemLifecycleState, to_state: ItemLifecycleState,
-        *, live_obj: MergeRequest | None = None,
-    ) -> None:
-        self.hops.append((request_id, from_state, to_state))
-        self.states[request_id] = to_state
-        if live_obj is not None:
-            self.live[request_id] = live_obj
-
-    def live_request(self, request_id: str) -> MergeRequest | None:
-        return self.live.get(request_id)
-
-    def retire(self, request_id: str) -> None:
-        current = self.states.get(request_id)
-        if current is not None and current != ItemLifecycleState.TERMINAL:
-            self.note_transition(request_id, current, ItemLifecycleState.TERMINAL)
-        self.live.pop(request_id, None)
-
-    def port(self) -> IntakeLifecycle:
-        return IntakeLifecycle(
-            current=self.current,
-            register=self.register,
-            advance_if_at=self.advance_if_at,
-            note_transition=self.note_transition,
-            live_request=self.live_request,
-        )
 
 
 @dataclasses.dataclass
@@ -143,6 +87,7 @@ def scene(tmp_path: Path) -> Scene:
 
 def build_scene(
     tmp_path: Path, *, assert_merger_owns: Callable[[str], None], repo: Path | None = None,
+    merge_store: MergeQueueStore | None = None,
     **pool: Any,
 ) -> Scene:
     """*pool* passes merge_pool, task_priority, now and note_pick through to the intake."""
@@ -160,7 +105,7 @@ def build_scene(
         lifecycle=lifecycle.port(),
         halt=halt,
         admission_halted=lambda: admission[0],
-        merge_store=None,
+        merge_store=merge_store,
         event_store=events,
         escalation_queue=None,
         git_ops=lambda: git_ops,
@@ -361,6 +306,26 @@ async def test_a_distinct_twin_of_a_live_request_is_coalesced_as_already_merged(
     assert coalesced_sources(scene) == ['duplicate_submission']
 
 
+async def test_a_coalesced_twin_leaves_the_live_originals_journal_record(
+    tmp_path: Path,
+) -> None:
+    store = MergeQueueStore(tmp_path / 'merge_queue.json')
+    scene = build_scene(tmp_path, assert_merger_owns=any_writer, merge_store=store)
+    original = request(scene, '101')
+    store.admit(original)
+    scene.lifecycle.register(original, State.VERIFYING)
+    twin = request(scene, '101', request_id=original.request_id)
+    store.admit(twin)
+
+    scene.intake.buffer_owned_request(twin)
+    await asyncio.sleep(0)
+
+    assert [record.request_id for record in store.load()] == [original.request_id]
+    original.result.set_result(MergeOutcome('done'))
+    await asyncio.sleep(0)
+    assert store.load() == []
+
+
 async def test_a_redrain_of_the_live_original_leaves_its_future_pending(
     scene: Scene,
 ) -> None:
@@ -469,43 +434,6 @@ async def test_the_suffix_state_starts_empty_and_remembers_main(scene: Scene) ->
     scene.intake.note_main_sha('a' * 40)
 
     assert scene.intake.last_known_main_sha == 'a' * 40
-
-
-# ---------------------------------------------------------------------------
-# (h) Which requests come back on the next start
-# ---------------------------------------------------------------------------
-
-
-SettleFuture = Callable[[asyncio.Future[MergeOutcome]], object]
-
-
-@pytest.mark.parametrize(('settle', 'shut_down', 'survives'), [
-    pytest.param(lambda fut: None, False, False, id='still-pending'),
-    pytest.param(lambda fut: fut.cancel(), False, True, id='cancelled'),
-    pytest.param(
-        lambda fut: fut.set_result(MergeOutcome('blocked', reason=MERGE_WORKER_SHUTDOWN_REASON)),
-        True, True, id='shutdown-outcome',
-    ),
-    pytest.param(
-        lambda fut: fut.set_result(MergeOutcome('blocked', reason='merge conflict')),
-        False, False, id='other-blocked-outcome',
-    ),
-    pytest.param(
-        lambda fut: fut.set_result(MergeOutcome('done')), False, False, id='done-outcome',
-    ),
-    pytest.param(
-        lambda fut: fut.set_exception(RuntimeError('merger error')), False, False,
-        id='exception-set',
-    ),
-])
-async def test_only_a_cancelled_or_shut_down_request_survives_a_restart(
-    settle: SettleFuture, shut_down: bool, survives: bool,
-) -> None:
-    result: asyncio.Future[MergeOutcome] = asyncio.get_running_loop().create_future()
-    settle(result)
-
-    assert resolved_with_shutdown(result) is shut_down
-    assert survives_restart(result) is survives
 
 
 # ---------------------------------------------------------------------------

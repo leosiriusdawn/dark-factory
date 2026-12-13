@@ -35,7 +35,7 @@ from shared.usage_gate import UsageGate
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import IMPLEMENTER
-from orchestrator.config import FusedMemoryConfig, OrchestratorConfig, SandboxConfig
+from orchestrator.config import OrchestratorConfig, SandboxConfig
 from orchestrator.overrides import OverrideStore
 from orchestrator.reserve_work_class import admit_tiers_problem, task_work_class
 from orchestrator.review_checkpoint import ReviewOutcome
@@ -233,7 +233,7 @@ class TestTaskRoles:
                 task_id='4242', task={'id': '4242', 'title': 'T', 'priority': 'low'}, modules=[],
             ),
             config=OrchestratorConfig(
-                project_root=tmp_path, fused_memory=FusedMemoryConfig(project_id=PROJECT),
+                project_root=tmp_path / PROJECT,
                 sandbox=SandboxConfig(enabled=False),
             ),
             git_ops=MagicMock(),

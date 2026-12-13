@@ -89,8 +89,9 @@ from _orch_helpers import (
 )
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.project_id import project_id_for_root
 
-from orchestrator.config import FusedMemoryConfig, GitConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.flake_ledger import (
     FlakeCallSite,
     FlakeVerdict,
@@ -200,9 +201,6 @@ _SPAWNS_PER_FIXTURE_COMMIT = 2
 # caller-supplied git_overrides sets.
 _DEFAULT_INFRA_GIT_OVERRIDES: dict[str, Any] = {'offline_lane_infra_enabled': True}
 
-# The project id a red pass's flake-ledger rows are written under.
-_PROJECT_ID = 'offline_lane_infra_integration'
-
 # ---------------------------------------------------------------------------
 # Shared end-to-end scaffolding (prerequisite P1)
 # ---------------------------------------------------------------------------
@@ -311,13 +309,12 @@ def _build_infra_worker(
     worker's own default seam, which IB3-IB6 run over their committed stub;
     a red-path row (:func:`_red_infra_lane`) also passes the fake task store,
     a real escalation queue and the clock it spaces passes with. The config is
-    real, with a declared project id, so a red pass's flake-ledger write
+    real, so its project id derives from the repo root and a red pass's flake-ledger write
     succeeds.
     """
     config = OrchestratorConfig(
         project_root=git_ops.project_root,
         git=GitConfig(**(git_overrides if git_overrides is not None else _DEFAULT_INFRA_GIT_OVERRIDES)),
-        fused_memory=FusedMemoryConfig(project_id=_PROJECT_ID),
     )
     return OfflineLaneWorker(
         git_ops,
@@ -1475,7 +1472,7 @@ async def test_ib3_a_confirmed_infra_red_is_held_then_a_spaced_reproduction_file
 
     first = await _drive_infra_pass(lane, 'red')
 
-    reproduction = (_X, FlakeVerdict.fails_in_isolation, FlakeCallSite.offline_lane, _PROJECT_ID)
+    reproduction = (_X, FlakeVerdict.fails_in_isolation, FlakeCallSite.offline_lane, project_id_for_root(git_ops.project_root))
     assert first.outcome == _intersected(reproduced=[_X])
     assert first.effect['tasks_filed'] == []
     assert lane.client.submitted == []

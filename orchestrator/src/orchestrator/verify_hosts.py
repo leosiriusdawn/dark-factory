@@ -15,6 +15,8 @@ from collections.abc import Awaitable, Callable, Iterator, Sequence, Set
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Protocol
 
+from shared.project_layout import verify_outcomes_db
+
 from orchestrator.deployed_sha import DeployedSha, resolve_code_checkout
 from orchestrator.verify import admission_policy
 from orchestrator.verify_admission_gate import AdmissionGate, AdmissionPolicy
@@ -148,6 +150,7 @@ def remote_runner_for(
         deployed_sha=deployed_sha,
         code_checkout=code_checkout,
         watchdog_heartbeat_timeout_secs=runner_config.watchdog_heartbeat_timeout_secs,
+        outcomes_db=verify_outcomes_db(config.project_root),
     )
 
 

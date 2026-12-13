@@ -33,6 +33,11 @@ from _mem0_intent_fixtures import (
     set_mem0_intent_write_method,
 )
 
+from fused_memory.backends.mem0_client import Mem0Backend
+from fused_memory.embedder.scope import ProjectRegistry, ScopeRules
+from fused_memory.embedder.width import ContainerFamily
+from fused_memory.embedder.width_guard import EmbedderWidthGuard
+from fused_memory.embedder.width_probes import ProbeOutcome, WidthProbeResult
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import Mem0WriteState, render_add_memory_message
 from fused_memory.models.scope import Scope
@@ -284,6 +289,25 @@ class _IntentDroppingJournal(WriteJournal):
 _DEFERRED_CONTENT = 'always pin dependencies exactly, the full untruncated text ' * 5
 
 
+async def _mem0_behind_an_unverified_width(config, project_id: str) -> Mem0Backend:
+    """A real Mem0Backend whose guard holds, for *project_id*'s collection, an unknown verdict that never falls due."""
+    guard = EmbedderWidthGuard(
+        ScopeRules.from_config(config, ProjectRegistry(primary_root='')),
+        configured_width=config.embedder.dimensions,
+        clock=lambda: 0.0,
+    )
+
+    async def unknown_probe() -> WidthProbeResult:
+        return WidthProbeResult(ProbeOutcome.UNKNOWN, cause='ConnectError: qdrant down')
+
+    await guard.check(
+        ContainerFamily.QDRANT_MEM0,
+        Scope(project_id=project_id).mem0_collection_name(config.mem0.collection_prefix),
+        unknown_probe,
+    )
+    return Mem0Backend(config, width_guard=guard)
+
+
 class TestAddMemoryTransientDeferral:
     @pytest.mark.asyncio
     async def test_a_rate_limited_write_is_queued_for_retry(
@@ -362,6 +386,35 @@ class TestAddMemoryTransientDeferral:
         assert result.stores_pending_retry == []
         (intent,) = await recovery_journal.get_mem0_intents()
         assert intent['status'] == 'failed'
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('explore:20261212T175152:1')
+    async def test_an_unverified_embedder_width_is_queued_for_retry(
+        self, mock_config, build_memory_service, recovery_journal
+    ):
+        project_id = 'dark_factory'
+        mem0 = await _mem0_behind_an_unverified_width(mock_config, project_id)
+        svc = await _start_with_mocked_backends(build_memory_service(
+            mock_config,
+            write_journal=recovery_journal,
+            **{**_mocked_backends(), 'mem0': mem0},
+        ))
+        try:
+            result = await svc.add_memory(
+                content=_DEFERRED_CONTENT,
+                category='procedural_knowledge',
+                project_id=project_id,
+            )
+
+            assert result.stores_pending_retry == [SourceStore.mem0]
+            assert result.store_errors == {}
+            assert result.mem0_write_state is Mem0WriteState.PENDING_RETRY
+            (intent,) = await recovery_journal.get_mem0_intents()
+            assert intent['status'] == 'retrying'
+            assert intent['attempts'] == 1
+            assert intent['reason'].startswith('width_unverified')
+        finally:
+            await svc.close()
 
     @pytest.mark.asyncio
     async def test_no_durable_intent_means_no_pending_claim(

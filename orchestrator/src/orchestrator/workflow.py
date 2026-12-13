@@ -59,6 +59,7 @@ from shared.defects import PlanCheck
 from shared.dependency_ref import DependencyRef
 from shared.mcp_envelope import tool_write_failure
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
+from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, RejoinStamp
 from shared.prompt_artifact import PromptArtifactStore, default_artifacts_root
 from shared.quality_series.rows import CharterClass
 from shared.task_claimant import compose_claimant_run_id
@@ -261,6 +262,7 @@ from orchestrator.merge_lane.unmeasured_delivery import (
     diagnose_unmeasured_branch,
     find_work_on_sibling_ref,
 )
+from orchestrator.merge_rejoin import FallThroughCause, RejoinStep, emit_task_rejoined_merge
 from orchestrator.merger_failure import merger_failure_report
 from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
 from orchestrator.narrow_gate_delta import train_exclusions
@@ -3421,6 +3423,13 @@ class TaskWorkflow:
             if recovery == WorkflowOutcome.DONE:
                 return recovery
 
+            # A recovered merge request's fixable failure sent this task back
+            # (plans/one-merge-request-per-task-prd.md D18); it outranks the
+            # merge-retry obligation below, which it clears.
+            _rejoined = await self._resume_rejoin_if_stamped(branch_name)
+            if _rejoined is not None:
+                return _rejoined
+
             # ── Durable merge-retry resume (task 2795) ────────────────
             # If a merge-phase escalation was resolved via `resume`, _requeue
             # stamped metadata.merge_retry_pending and returned REQUEUED for an
@@ -4518,6 +4527,89 @@ class TaskWorkflow:
         )
         await self._clear_merge_retry_pending()
         return await self._merge_and_finalise(branch_name)
+
+    async def _resume_rejoin_if_stamped(self, branch_name: str) -> WorkflowOutcome | None:
+        """Enter the merge phase for a task a recovered merge request sent back with a ``merge_rejoin`` stamp.
+
+        Any ``merge_retry_pending`` is cleared and the stamp consumed before
+        anything else runs. A consume the store does not land requeues the
+        task (``RequeueCause.REJOIN_STAMP_UNCONSUMED``, cap-counted) with the
+        stamp kept, so a stamp never outlives the rejoin it was read for.
+        After a landed consume the task enters the merge phase, or, without
+        its work or plan, runs the full pipeline (returns None); the
+        ``task_rejoined_merge`` event names which
+        (plans/one-merge-request-per-task-prd.md D18).
+        """
+        record = self._merge_rejoin_record()
+        if record is None or record.stamp is None:
+            return None
+        await self._clear_merge_retry_pending()
+        plan = self.artifacts.read_plan() if self.artifacts is not None else {}
+        cause = await self._rejoin_fall_through_cause(record.stamp, plan)
+        if not await self._consume_rejoin_stamp(record):
+            return await self._exit_requeued(
+                reason=f'merge_rejoin stamp from {record.stamp.request_id} not consumed',
+                detail='The task store did not land the merge_rejoin stamp consume; '
+                       'the stamp is kept for the next dispatch.',
+                api_error_status=None,
+                requeue_cause=RequeueCause.REJOIN_STAMP_UNCONSUMED,
+            )
+        emit_task_rejoined_merge(
+            self.event_store, task_id=self.task_id, stamp=record.stamp,
+            step=RejoinStep.ENTERED_MERGE_PHASE if cause is None else RejoinStep.FELL_THROUGH,
+            cause=cause,
+        )
+        if cause is not None:
+            logger.warning(
+                'Task %s: merge_rejoin stamp from %s consumed without its %s; '
+                'running the full pipeline', self.task_id, record.stamp.request_id, cause.value,
+            )
+            return None
+        self.plan = plan
+        return await self._merge_and_finalise(branch_name)
+
+    def _merge_rejoin_record(self) -> MergeRejoinRecord | None:
+        try:
+            return MergeRejoinRecord.from_metadata(self.task.get('metadata') or {})
+        except ValidationError:
+            logger.warning(
+                'Task %s: malformed %s record ignored', self.task_id, MERGE_REJOIN_METADATA_KEY,
+                exc_info=True,
+            )
+            return None
+
+    async def _rejoin_fall_through_cause(
+        self, stamp: RejoinStamp, plan: dict,
+    ) -> FallThroughCause | None:
+        if stamp.tip is None or not await self._worktree_contains(stamp.tip):
+            return FallThroughCause.WORK_MISSING
+        if not plan:
+            return FallThroughCause.NO_PLAN
+        if not plan.get('files'):
+            return FallThroughCause.PLAN_HAS_NO_FILES
+        return None
+
+    async def _worktree_contains(self, commit: str) -> bool:
+        head = await self._get_head_commit()
+        return bool(head) and await self.git_ops.is_ancestor(commit, head)
+
+    async def _consume_rejoin_stamp(self, record: MergeRejoinRecord) -> bool:
+        """Clear the stamp and keep the count; True only when the write landed, which memory follows."""
+        consumed = record.consumed().to_metadata()
+        try:
+            written = await self.scheduler.update_task(
+                self.task_id, {MERGE_REJOIN_METADATA_KEY: consumed},
+            )
+        except Exception:
+            logger.warning(
+                'Task %s: could not consume the merge_rejoin stamp', self.task_id, exc_info=True,
+            )
+            return False
+        if not written:
+            logger.warning('Task %s: the merge_rejoin stamp consume was not written', self.task_id)
+            return False
+        self._mutable_task_metadata()[MERGE_REJOIN_METADATA_KEY] = consumed
+        return True
 
     async def _rebase_before_enqueue(self) -> bool:
         """Phase 1 of the merge phase: rebase onto main before enqueueing.

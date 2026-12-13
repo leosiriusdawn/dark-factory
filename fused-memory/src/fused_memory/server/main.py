@@ -45,6 +45,7 @@ from fused_memory.recon_state.audit_trail_rotation import (  # noqa: E402  # deb
 from fused_memory.reconciliation.consolidation_gate import (  # noqa: E402
     closure_exists_probe,
 )
+from fused_memory.server.add_memory_replay import AddMemoryReplay  # noqa: E402  # debt: task 10130
 from fused_memory.server.background_loops import (  # noqa: E402  # debt: task 10130
     CHECKPOINT_INTERVAL,
     backfill_followup_holds_at_startup,
@@ -1023,6 +1024,9 @@ async def run_server():
         embedder_probe=embedder_probe,
         width_sweep=width_sweep,
         read_deadline=ReadDeadline.from_config(config.server),
+        add_memory_replay=AddMemoryReplay.from_config(
+            config.write_journal, config.server, journal=write_journal,
+        ),
     )
 
     # The ToolManager.call_tool wrappers, in the ONE order that works. The

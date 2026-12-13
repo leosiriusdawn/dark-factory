@@ -23,7 +23,8 @@ from _orch_helpers import (
 )
 
 from orchestrator.config import OrchestratorConfig
-from orchestrator.harness import Harness, TaskReport
+from orchestrator.harness import Harness
+from orchestrator.run_reports import TaskReport
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.slot_lease import SlotLease
 from orchestrator.workflow import WorkflowMetrics, WorkflowOutcome

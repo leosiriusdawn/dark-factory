@@ -31,6 +31,7 @@ from shared.scheduler_state import (
     PinQueueEntry,
     RequeueCooldown,
     SchedulerStateSnapshot,
+    StartFirstEntry,
     read_scheduler_state_checked,
 )
 
@@ -41,6 +42,7 @@ _SNAPSHOT_KEYS = {
     'pin_reservations',
     'effective_priorities',
     'pin_queue',
+    'start_first_queue',
     'overrides',
     'current_holders',
     'held_by_task',
@@ -84,6 +86,9 @@ def _populated() -> SchedulerStateSnapshot:
         pin_reservations={'P': ParkRecord(modules=('pin/mod', 'pin/other'), installed_at=_INSTALLED_AT)},
         effective_priorities={'T3': 'high'},
         pin_queue=(PinQueueEntry(task_id='P', order=1),),
+        start_first_queue=(
+            StartFirstEntry(task_id='R', kind='waiting_for_start', waiting_since=_INSTALLED_AT),
+        ),
         overrides={
             'T1': OverrideRecord(
                 boost_tier='high',
@@ -131,6 +136,7 @@ class TestEmpty:
             'pin_reservations': {},
             'effective_priorities': {},
             'pin_queue': [],
+            'start_first_queue': [],
             'overrides': {},
             'current_holders': {},
             'held_by_task': {},
@@ -179,6 +185,11 @@ class TestWireShape:
 
     def test_pin_queue(self) -> None:
         assert _populated().to_json()['pin_queue'] == [{'task_id': 'P', 'order': 1}]
+
+    def test_start_first_queue(self) -> None:
+        assert _populated().to_json()['start_first_queue'] == [
+            {'task_id': 'R', 'kind': 'waiting_for_start', 'waiting_since': _INSTALLED_AT},
+        ]
 
     def test_override_record(self) -> None:
         assert _populated().to_json()['overrides'] == {

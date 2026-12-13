@@ -37,10 +37,21 @@ from _merge_lane_fakes import (
     running_lane,
     stopped,
 )
-from _scan_scene import T, red_on, scan_on, scan_rows, scan_runner, scanning
+from _scan_scene import (
+    T,
+    observations,
+    red_leg_on,
+    red_on,
+    scan_on,
+    scan_rows,
+    scan_runner,
+    scanning,
+    seed_scanned_trees,
+)
 from shared.merge_evidence import Check, CheckKind
 
 from orchestrator.git_ops import GitOps
+from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane import MergeRequest
 from orchestrator.merge_lane.batch_state import BatchState
 from orchestrator.merge_lane.culprit_scan import (
@@ -52,7 +63,9 @@ from orchestrator.merge_lane.culprit_scan import (
     ScanVerdict,
 )
 from orchestrator.merge_lane.ports import escalation_port
+from orchestrator.merge_lane.scan_lane import AUTO_OFF_TASK_ID
 from orchestrator.merge_lane.types import MergeBlockCategory
+from orchestrator.verify_evidence import Leg
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
@@ -127,6 +140,36 @@ class TestAScanConvictsTheCulprit:
         assert isinstance(after_scan, dict)
         for name in ('S', 'B1', 'B3'):
             assert after_scan[name] == tips[reqs[name].request_id], name
+        landed = {row['request_id']: row['kind'] for row in batch_rows(scene, 'landed')}
+        assert {name: landed[reqs[name].request_id] for name in ('S', 'B1', 'B3')} == dict.fromkeys(
+            ('S', 'B1', 'B3'), 'cleared',
+        )
+
+
+class TestARedLegIsScanned:
+    """Row 21: a batch red on a type-check leg alone is scanned, and the member that broke the leg is blocked."""
+
+    async def test_the_member_failing_the_leg_on_its_own_tree_is_blocked_and_the_others_land(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = deep_scene(tmp_path)
+        reqs = await _requests(scene, *_BATCH)
+        verifier = TreeKeyedVerifier(red_leg_on(Leg.TYPE, 'B2'))
+        type_check = Check(CheckKind.TYPE, 'orchestrator', None)
+        async with scanning(scene, verifier, scan_runner(scene, 'B2', check=type_check)) as run:
+            run.put(*reqs.values())
+            outcomes = {name: await run.run.outcome(request) for name, request in reqs.items()}
+
+        assert {name: out.status for name, out in outcomes.items()} == {
+            'S': 'done', 'B1': 'done', 'B2': 'blocked', 'B3': 'done',
+        }
+        assert outcomes['B2'].block_category is MergeBlockCategory.POST_MERGE_VERIFY
+        assert frozenset({'B2.txt'}) not in _verified_trees(verifier)
+
+        (row,) = scan_rows(scene)
+        assert row['outcome'] == 'applied'
+        scanned = {(s['check']['kind'], s['check']['module']) for tree in row['trees'] for s in tree['statuses']}
+        assert scanned == {('type', 'orchestrator')}
         landed = {row['request_id']: row['kind'] for row in batch_rows(scene, 'landed')}
         assert {name: landed[reqs[name].request_id] for name in ('S', 'B1', 'B3')} == dict.fromkeys(
             ('S', 'B1', 'B3'), 'cleared',
@@ -412,3 +455,30 @@ class TestSnapshotEvidence:
             evidence = run.lane.snapshot()['evidence']
 
         assert (evidence['scanning'], evidence['scan_queue']) == (False, [])
+
+
+class TestAutoOffByTheTreeCost:
+    """Row 32: under scan: auto, scanned trees dearer than scan_max_tree_cost turn scanning off.
+
+    A red batch then takes the fallback unscanned, and one L1 asks for scan to be set on or off.
+    """
+
+    async def test_a_red_batch_takes_the_fallback_and_one_l1_is_filed(self, tmp_path: Path) -> None:
+        scene = deep_scene(tmp_path)
+        seed_scanned_trees(scene, trees=20, tree_secs=1000.0, verify_secs=1000.0)
+        reqs = await _requests(scene, *_BATCH)
+        escalations = RecordingEscalations(open_once_filed=True)
+        async with scanning(
+            scene, TreeKeyedVerifier(red_on(T, 'B2')), scan_runner(scene, 'B2'),
+            merge_evidence=MergeEvidenceConfig(scan='auto'), escalation_queue=escalations,
+        ) as run:
+            run.put(*reqs.values())
+            statuses = await _statuses(run, reqs)
+
+        assert statuses['B2'] == 'blocked'
+        [alone] = batch_rows(scene, 'alone')
+        assert (alone['reason'], alone['scanning']) == ('unscannable', False)
+        assert sorted(alone['request_ids']) == sorted(_ids(reqs, *_BATCH))
+        assert [row['observation_id'] for row in scan_rows(scene)] == ['earlier-red']
+        assert len([e for e in escalations.filed if e.task_id == AUTO_OFF_TASK_ID]) == 1
+        assert observations(scene, 'S')[0]['rule_plan']['scanning'] is False

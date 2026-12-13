@@ -18,10 +18,14 @@ from fused_memory.services.write_journal import WriteJournal
 _COMPLETE = ReadCompleteness(complete=True, incomplete_kind=None)
 
 
-def graph_double() -> MagicMock:
-    """A Graphiti double holding a real identity lock, with a canned answer for every call a mutator awaits."""
+def graph_double(config: FusedMemoryConfig | None = None) -> MagicMock:
+    """A Graphiti double holding a real identity lock, with a canned answer for every call a mutator awaits.
+
+    Pass *config* when the test tunes its identity-lock bounds, so the double
+    reads them as the backend reads the shared config in production.
+    """
     graphiti = MagicMock()
-    install_identity_mocks(graphiti)
+    install_identity_mocks(graphiti, config=config)
     graphiti.update_edge = AsyncMock(
         return_value={'uuid': 'test-uuid', 'fact': 'updated', 'refreshed_nodes': []}
     )

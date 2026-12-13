@@ -57,7 +57,7 @@ from orchestrator.mcp.escalation_recorder import (
     write_recorder_snapshot,
 )
 from orchestrator.run_store import ShadowCell
-from orchestrator.shadow_eval import RunEnd
+from orchestrator.shadow_run_contract import RunEnd
 from orchestrator.shadow_steward import (
     RecordedCall,
     StewardCellResult,

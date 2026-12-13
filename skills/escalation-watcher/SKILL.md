@@ -778,9 +778,27 @@ carries the brief. Check "Always ask — keyed on record content" below first: i
     2026-12-10). Then `resume`. A file the plan asks to edit, or any doubt, still goes to Leo (Leo,
     2026-12-10, esc-7316-9 and esc-6269-4; precedent 12803). Gate task 13557 reviews how often this
     happens on 2027-01-10.
+17. Amending a task's OWN not-yet-delivered `delivered_checks` entry when the descriptor predates a
+    refactor that landed after it was written, so the right design cannot satisfy it (line 13 covers
+    a dependency's check; this line covers the blocked task's own). Repath or re-pattern the check
+    when all three hold, each verified by you:
+    - the architect or implementer shows that the old form could only be met by a duplicate
+      definition or a matching-only edit (a comment, a dead constant);
+    - the new form is absent on `main` (`git grep` at `main`, so the check cannot pass vacuously)
+      and sits at the site the design actually uses;
+    - the check still asserts what it meant.
 
-Lines 11, 12, 14, 15 and 16 are exceptions to the always-ask list below: 11, 12, 14 and 16 to the
-scope-change class, 15 to pin-queue placement. Cancelling a task WITH
+    You may also DROP a check whose capability is already on `main`, delivered by another task.
+    Name that task and commit in the amendment, and verify the capability yourself; any rewording
+    of it would pass vacuously. Re-send the task's whole `delivered_checks` list with only the
+    change, add a dated `delivered_checks_amendment` note, and edit the capability-manifest sidecar
+    to match (a dropped check becomes `kind: manual` with its reason), as a docs-only commit. Then
+    `resume`. A check whose capability is missing from `main`, or any doubt about meaning, still
+    goes to Leo (Leo, 2026-12-13, solar_challenge_platform esc-460-3, esc-1237-3, esc-1280-3 and
+    esc-2678-3).
+
+Lines 11, 12, 14, 15, 16 and 17 are exceptions to the always-ask list below: 11, 12, 14, 16 and 17
+to the scope-change class, 15 to pin-queue placement. Cancelling a task WITH
 dependents still goes to Leo.
 
 #### Always ask — keyed on record content

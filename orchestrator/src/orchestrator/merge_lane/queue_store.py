@@ -37,11 +37,15 @@ Design highlights
   journal, not just the malformed one.
 * Keyed by ``request_id`` so ``record()`` is idempotent on redispatch (updates
   in place) and ``remove()`` is O(1) on terminal.
+* Admission happens at the queue's put (``JournaledMergeQueue``, task 4839),
+  not at lane buffering, and the store owns the terminal removal
+  (``MergeQueueStore.admit``).
 """
 
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 from dataclasses import asdict, dataclass, fields
@@ -58,6 +62,7 @@ from orchestrator.merge_lane.types import (
     InFlightMergeRegistry,
     MergeOutcome,
     MergeRequest,
+    OperatorMergeCancel,
     QueuedBranch,
     TerminalOutcomeRecord,
     WaiterRecord,
@@ -71,6 +76,72 @@ if TYPE_CHECKING:
     from orchestrator.merge_lane.landed_outbox import LandedRow
 
 logger = logging.getLogger('orchestrator.merge_lane')
+
+
+# ---------------------------------------------------------------------------
+# Survival policy: which settled requests the journal keeps for the next start
+# ---------------------------------------------------------------------------
+
+
+MERGE_WORKER_SHUTDOWN_REASON = 'Merge worker shutting down'
+"""The reason :func:`is_merge_worker_shutdown` matches."""
+
+
+def is_merge_worker_shutdown(outcome: MergeOutcome) -> bool:
+    """Whether *outcome* is the merge worker's graceful-stop / crash outcome.
+
+    stop() and the _merger_loop finally block resolve a still-live request with
+    it. Such a request comes back on the next start; see :func:`survives_restart`.
+    """
+    return outcome.status == 'blocked' and outcome.reason == MERGE_WORKER_SHUTDOWN_REASON
+
+
+def resolved_with_shutdown(result: asyncio.Future[MergeOutcome]) -> bool:
+    """Whether *result* was resolved with :func:`is_merge_worker_shutdown`'s outcome.
+
+    A pending, cancelled or exception-set Future was not.
+    """
+    if not result.done() or result.cancelled() or result.exception() is not None:
+        return False
+    return is_merge_worker_shutdown(result.result())
+
+
+def cancelled_by_operator(result: asyncio.Future[MergeOutcome]) -> bool:
+    """Whether *result* was cancelled with an :class:`OperatorMergeCancel` message.
+
+    A cancelled Future's ``result()`` raises a ``CancelledError`` carrying the
+    message ``cancel()`` was given.
+    """
+    if not result.cancelled():
+        return False
+    try:
+        result.result()
+    except asyncio.CancelledError as error:
+        return OperatorMergeCancel.carried_by(error) is not None
+    return False
+
+
+def survives_restart(result: asyncio.Future[MergeOutcome]) -> bool:
+    """Whether the request settled through *result* comes back on the next start.
+
+    It does when *result* was :func:`resolved_with_shutdown`, or cancelled by
+    anything but an operator (a shutdown cancels a waiter bare): its branch is
+    still live, so the durable journal keeps it and the next start restores it.
+
+    Every other terminal does not. An operator's cancel
+    (:func:`cancelled_by_operator`) abandons the merge, so the journal drops
+    it rather than replay it at the next start.  Nor does a ``done``,
+    ``superseded`` or other ``blocked`` outcome (drop-guard, ENOSPC, merge
+    conflict, merger error, verification error, chain-generation bound), or
+    an exception. Those failures are deterministic, so keeping them would
+    retry them on every restart and grow ``merge_queue.json`` without bound.
+    A Future still pending has settled nothing and does not count. A true
+    process crash never asks: the journal entry recorded at admission simply
+    stays.
+    """
+    if result.cancelled():
+        return not cancelled_by_operator(result)
+    return resolved_with_shutdown(result)
 
 
 # ---------------------------------------------------------------------------
@@ -176,10 +247,78 @@ class MergeQueueStore:
         # the file — they just update the cache and write it out atomically.
         # This keeps blocking I/O off the hot merge-drain path (suggestion 3).
         self._cache: dict[str, Any] = self._load_raw()
+        # Each admitted, unsettled request_id -> the result Future that owns
+        # its record: the one admitted under that id most recently.  One map
+        # per journal, so the harness's queue and the worker's intake share it.
+        self._record_owners: dict[str, asyncio.Future[MergeOutcome]] = {}
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+
+    def admit(self, req: MergeRequest) -> None:
+        """Journal *req* as accepted by the lane, and remove it at its final terminal.
+
+        ``req.result`` becomes the owner of the id's record: when the owner
+        settles, the record is removed unless the request
+        :func:`survives_restart`.  A Future admitted earlier under the same
+        id is displaced and settles without touching the record, so a
+        resubmission (a recovered request whose crashed worker never settled
+        the original Future) owns the record it re-recorded.  Idempotent:
+        re-admitting the owner re-records it and registers no second removal.
+        A train is not journaled.
+
+        Fail-open: a journal fault is logged at WARNING and never reaches the
+        caller, so admission can never fail or stall an enqueue.
+        """
+        if isinstance(req, GroupMergeRequest):
+            return
+        self._record_fail_open(req)
+        if self._record_owners.get(req.request_id) is req.result:
+            return
+        try:
+            req.result.add_done_callback(
+                functools.partial(self._settle_admitted, req.request_id),
+            )
+            self._record_owners[req.request_id] = req.result
+        except Exception:
+            logger.warning(
+                'merge_queue_store: could not register the terminal removal of %s',
+                req.request_id,
+                exc_info=True,
+            )
+
+    def rerecord_admitted(self, req: MergeRequest) -> None:
+        """Re-record *req* when it is admitted and unsettled (a relane); else write nothing.
+
+        Fail-open, as :meth:`admit` is.
+        """
+        if req.request_id in self._record_owners:
+            self._record_fail_open(req)
+
+    def _record_fail_open(self, req: MergeRequest) -> None:
+        try:
+            self.record(req)
+        except Exception:
+            logger.warning(
+                'merge_queue_store: could not journal %s', req.request_id, exc_info=True,
+            )
+
+    def _settle_admitted(
+        self, request_id: str, result: asyncio.Future[MergeOutcome],
+    ) -> None:
+        if self._record_owners.get(request_id) is not result:
+            return
+        del self._record_owners[request_id]
+        try:
+            if not survives_restart(result):
+                self.remove(request_id)
+        except Exception:
+            logger.warning(
+                'merge_queue_store: could not remove settled %s from the journal',
+                request_id,
+                exc_info=True,
+            )
 
     def record(self, req: MergeRequest) -> None:  # type: ignore[type-arg]
         """Persist *req*'s serializable identity.
@@ -229,8 +368,8 @@ class MergeQueueStore:
         A legacy record whose module set could not be recovered reconstructs
         to ``[]`` with the loud "unrecoverable" WARNING from
         :func:`_reconstruct_module_configs`.  That recovered request is then
-        re-journaled by ``merge_lane/intake_buffers.py::MergeIntake.
-        buffer_owned_request``.  Writing a plain ``[]`` there would rewrite an
+        re-journaled by :meth:`admit` when recovery re-enqueues it.  Writing a
+        plain ``[]`` there would rewrite an
         UNKNOWN module set as an AUTHORITATIVE EMPTY one — collapsing the very
         ``None``-vs-``[]`` distinction this design rests on — so on the NEXT
         crash+recovery the ``prefixes == []`` early-return would fire and the
@@ -368,6 +507,26 @@ class MergeQueueStore:
             )
         except OSError as exc:
             logger.warning('merge_queue_store: failed to save journal: %s', exc)
+
+
+class JournaledMergeQueue(asyncio.Queue[MergeRequest | None]):
+    """The lane's merge queue, durable from acceptance.
+
+    Every :class:`MergeRequest` put on it is admitted to *store*
+    (:meth:`MergeQueueStore.admit`) as it is queued; ``put`` delegates to
+    :meth:`put_nowait`, so both paths admit.  A worker requeue re-puts a
+    request already admitted, which re-admits it idempotently.  ``stop()``'s
+    ``None`` sentinel, the one non-request item, passes through un-journaled.
+    """
+
+    def __init__(self, store: MergeQueueStore) -> None:
+        super().__init__()
+        self._store = store
+
+    def put_nowait(self, item: MergeRequest | None) -> None:
+        if isinstance(item, MergeRequest):
+            self._store.admit(item)
+        super().put_nowait(item)
 
 
 # ---------------------------------------------------------------------------

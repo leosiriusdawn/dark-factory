@@ -132,6 +132,11 @@ class EventType(StrEnum):
     # unheld: [keys] (empty when underivable), blockers: [{module, owner, kind}],
     # error: repr of what failed, or None}
     recovered_merge_hold_incomplete = 'recovered_merge_hold_incomplete'
+    # A recovered merge request's fixable failure sent its task back to its own
+    # workflow at the merge phase; written only by
+    # orchestrator/src/orchestrator/merge_rejoin.py::emit_task_rejoined_merge.
+    # data: {request_id, outcome_kind, step, cause (None unless step is fell_through)}
+    task_rejoined_merge = 'task_rejoined_merge'
     # Durable persist of the plan-tightened lock set on the success branch of
     # handle_blast_radius_expansion. Payload: {files, released, acquired,
     # persisted: bool}. Complements lock_released (reason='plan_refinement')
@@ -981,6 +986,9 @@ class EventType(StrEnum):
     # redo task dispatched on the full-architect path so the optimistic
     # path's outcome can be ground-truthed against a baseline.
     auto_eval_dispatched = 'auto_eval_dispatched'
+    # One decision event per optimistic-path block the auto-eval hook declined
+    # or failed to dispatch, its reason from auto_eval_trigger.AutoEvalSkipReason.
+    auto_eval_skipped = 'auto_eval_skipped'
 
     # Retry cap — per-task REQUEUED counter exceeded; emitted once per
     # cap-exhaustion event by Scheduler.trigger_retry_cap_exhausted.

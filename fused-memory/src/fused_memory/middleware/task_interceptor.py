@@ -51,6 +51,7 @@ from fused_memory.backends.defect_records import (
     DefectWriteRefused,
     require_creation_floor,
 )
+from fused_memory.backends.landed_files_index import LandedFilesQuery, LandedFilesResult
 from fused_memory.backends.metadata_lookup import DEFAULT_LOOKUP_LIMIT
 from fused_memory.backends.sqlite_task_backend import task_timestamp_now
 from fused_memory.backends.task_backend_errors import (
@@ -173,6 +174,7 @@ from fused_memory.middleware.host_half_successor import (
     file_host_half_successor,
     unexecuted_host_half,
 )
+from fused_memory.middleware.landed_files_writer import index_merged_completion
 from fused_memory.middleware.live_task_write_guard import (
     FileFindingFn,
     guarded_recon_task_write,
@@ -2475,6 +2477,19 @@ class TaskInterceptor:
                     host_paths=host_paths,
                 ),
                 name=f'host-half-successor-{task_id}',
+            )
+
+        # 5d. Index the files a merged completion landed (PRD
+        # plans/fused-recall-relations-and-routes-prd.md C5), after the status
+        # write and outside _write_lock; a failure is only logged and is left
+        # for scripts/rebuild_task_landed_files.py.
+        if status == 'done' and resolved_provenance is not None and interceptor_write_succeeded(result):
+            await self._run_shielded_post_write(
+                index_merged_completion(
+                    tm, project_root, int(task_id), resolved_provenance,
+                    tag=tag, git_runner=self._git_runner,
+                ),
+                name=f'landed-files-{task_id}',
             )
 
         # 6. Targeted reconciliation for trigger statuses (fire-and-forget)
@@ -7169,6 +7184,13 @@ class TaskInterceptor:
         """Pure read of the backend's task facts; no events, no journal entry."""
         tm = await self._ensure_taskmaster()
         return await tm.get_task_facts(ids, project_root)
+
+    async def find_tasks_by_landed_files(
+        self, project_root: str, query: LandedFilesQuery,
+    ) -> LandedFilesResult:
+        """Pure read of the backend's landed-files index (PRD C5); no events, no journal entry."""
+        tm = await self._ensure_taskmaster()
+        return await tm.find_tasks_by_landed_files(project_root, query)
 
     async def get_statuses_fresh(
         self,

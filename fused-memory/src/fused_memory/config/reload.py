@@ -229,9 +229,11 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset({
     # NOTE the bar gates on a SELF-REPORTED agent_id, so it deters misuse by
     # cooperating callers rather than enforcing a security boundary.
     'entity_mint.allowed_agent_prefixes',
-    # Read live per call by MemoryService and cross_graph_move and passed as
-    # the timeout argument to GraphitiBackend.identity_lock (task 9194).
+    # All three identity-lock bounds are read live per call by
+    # GraphitiBackend.bounded_identity_locks (tasks 9194, 13035).
     'identity_lock.acquire_timeout_seconds',
+    'identity_lock.maintenance_acquire_timeout_seconds',
+    'identity_lock.maintenance_max_hold_seconds',
     # Mint-path storm-alarm knobs, read live off the shared config by
     # MemoryService.ensure_entity_node and passed INTO StormCounter.record() on
     # every call, for exactly the reason spelled out for the mem0_update storm

@@ -136,6 +136,18 @@ class TestServerConfigReadDeadline:
             ServerConfig.model_validate({field: value})
 
 
+class TestServerConfigAddMemoryResponseDeadline:
+    """ServerConfig.add_memory_response_deadline_seconds feeds server/add_memory_replay.py."""
+
+    def test_default_sits_below_the_claude_code_client_floor(self):
+        assert ServerConfig().add_memory_response_deadline_seconds == 30.0
+
+    @pytest.mark.parametrize('value', [0, -1.0])
+    def test_non_positive_value_is_rejected(self, value):
+        with pytest.raises(ValidationError):
+            ServerConfig.model_validate({'add_memory_response_deadline_seconds': value})
+
+
 class TestServerConfigGracefulShutdownTimeout:
     """Tests for ServerConfig.graceful_shutdown_timeout field (survey finding D1).
 
@@ -1421,6 +1433,26 @@ class TestIdentityLockConfig:
     def test_an_override_is_accepted(self):
         assert IdentityLockConfig(acquire_timeout_seconds=0.25).acquire_timeout_seconds == 0.25
 
+    def test_default_maintenance_acquire_timeout_is_300s(self):
+        assert IdentityLockConfig().maintenance_acquire_timeout_seconds == 300.0
+
+    def test_default_maintenance_max_hold_is_60s(self):
+        assert IdentityLockConfig().maintenance_max_hold_seconds == 60.0
+
+    @pytest.mark.parametrize(
+        'leaf', ['maintenance_acquire_timeout_seconds', 'maintenance_max_hold_seconds'],
+    )
+    @pytest.mark.parametrize('bad', [0, -1])
+    def test_a_non_positive_maintenance_bound_is_rejected(self, leaf, bad):
+        with pytest.raises(ValidationError):
+            IdentityLockConfig(**{leaf: bad})
+
+    @pytest.mark.parametrize(
+        'leaf', ['maintenance_acquire_timeout_seconds', 'maintenance_max_hold_seconds'],
+    )
+    def test_a_small_positive_maintenance_bound_is_accepted(self, leaf):
+        assert getattr(IdentityLockConfig(**{leaf: 0.25}), leaf) == 0.25
+
     def test_top_level_field_with_default_factory(self, tmp_path, monkeypatch):
         """CONFIG_PATH is pinned at a missing file so this asserts on the
         schema default, not on the shipped YAML (see TestEntityMintConfig)."""
@@ -1428,6 +1460,8 @@ class TestIdentityLockConfig:
         cfg = FusedMemoryConfig()
         assert isinstance(cfg.identity_lock, IdentityLockConfig)
         assert cfg.identity_lock.acquire_timeout_seconds == 5.0
+        assert cfg.identity_lock.maintenance_acquire_timeout_seconds == 300.0
+        assert cfg.identity_lock.maintenance_max_hold_seconds == 60.0
 
     def test_field_is_bare_submodel_not_optional(self):
         """Bare, so config/reload.py's _iter_leaves reaches the leaf and it
@@ -4796,6 +4830,47 @@ class TestWriteJournalConfig:
             'RED: a 0-day horizon deletes every row of its table at each startup; '
             'the rejection must name the field'
         )
+
+    def test_add_memory_replay_window_has_a_one_hour_default(self):
+        from fused_memory.config.schema import WriteJournalConfig
+
+        assert WriteJournalConfig().add_memory_replay_window_seconds == 3600.0
+
+    @pytest.mark.parametrize('value', [0, -1.0])
+    def test_a_non_positive_add_memory_replay_window_is_rejected(self, value):
+        from fused_memory.config.schema import WriteJournalConfig
+
+        with pytest.raises(ValidationError) as excinfo:
+            WriteJournalConfig.model_validate({'add_memory_replay_window_seconds': value})
+        assert 'add_memory_replay_window_seconds' in str(excinfo.value)
+
+    def test_a_replay_window_outliving_its_records_is_rejected(self):
+        from fused_memory.config.schema import WriteJournalConfig
+
+        with pytest.raises(ValidationError) as excinfo:
+            WriteJournalConfig.model_validate(
+                {
+                    'idempotent_ops_retention_days': 0.01,
+                    'add_memory_replay_window_seconds': 3600,
+                }
+            )
+        message = str(excinfo.value)
+        assert 'add_memory_replay_window_seconds' in message, (
+            'RED: a replay record pruned before its window ends lets a retry '
+            'write twice; the rejection must name both fields'
+        )
+        assert 'idempotent_ops_retention_days' in message
+
+    def test_a_replay_window_equal_to_the_retention_is_accepted(self):
+        from fused_memory.config.schema import WriteJournalConfig
+
+        section = WriteJournalConfig.model_validate(
+            {
+                'idempotent_ops_retention_days': 0.5,
+                'add_memory_replay_window_seconds': 0.5 * 86400,
+            }
+        )
+        assert section.add_memory_replay_window_seconds == 43200.0
 
     def test_search_rows_outlive_task_read_rows(self):
         section = FusedMemoryConfig().write_journal

@@ -604,6 +604,7 @@ class InflightVerifyRun:
                     merge_commit=self._merge_commit,
                     tree=entry.tree if entry is not None else None,
                     facts=facts,
+                    rule_plan=entry.rule_plan if entry is not None else None,
                 )
         return facts, observation_id
 

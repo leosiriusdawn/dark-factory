@@ -25,6 +25,7 @@ from shared.junit_cases import CaseOutcome
 
 from orchestrator.config import OrchestratorConfig, VerifyCacheConfig
 from orchestrator.git_ops import GitOps
+from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.leg_timings import LegCaseTimings
 from orchestrator.task_verify_run import (
     prepare_task_verify_worktree,
@@ -33,6 +34,7 @@ from orchestrator.task_verify_run import (
 from orchestrator.verify_cache.modes import CacheMode
 from orchestrator.verify_cache.registry import registry_db_path
 from orchestrator.verify_evidence import UnitOutcome, module_leg_name
+from orchestrator.verify_outcome_store import Outcome
 from orchestrator.verify_runner import result_to_dict
 from orchestrator.verify_spec_shared import VerifyCommand
 
@@ -77,6 +79,25 @@ async def test_run_task_verify_on_a_fresh_worktree_persists_logs_and_strips_path
         persisted = sorted(p.name for p in (wt / '.task' / 'verify').iterdir())
         assert persisted, 'the cold .task/ invariant must enable attempt-log persistence'
         assert all(name.startswith('attempt-1.') for name in persisted), persisted
+    finally:
+        await git_ops.cleanup_merge_worktree(wt)
+
+
+@pytest.mark.defect('review:12335:3c4264628ad3')
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+@pytest.mark.asyncio
+async def test_a_runners_task_verify_whose_test_command_writes_no_junit_ships_no_legs(
+    tmp_path: Path,
+) -> None:
+    repo, head_sha = seed_verify_repo(tmp_path)
+    config = OrchestratorConfig(project_root=repo, verify_cold_preprovision_command='')
+    git_ops = GitOps(config.git, repo)
+    wt = await git_ops.create_ephemeral_verify_worktree(head_sha)
+    try:
+        result = await run_task_verify_on_worktree(wt, config, task_verify_spec(head_sha, 'true'))
+
+        assert result.passed, result.summary
+        assert result.leg_outcomes == ()
     finally:
         await git_ops.cleanup_merge_worktree(wt)
 
@@ -171,6 +192,45 @@ async def test_a_runners_task_verify_ships_its_test_legs_timings(
         ]
         assert leg.table.rows_below_floor == 1
         assert 'junit_reports' not in result_to_dict(result)
+    finally:
+        await git_ops.cleanup_merge_worktree(wt)
+
+
+_OUTCOME_TESTS = (
+    'import pytest\n\n\n'
+    "@pytest.fixture\ndef broken():\n    raise RuntimeError('setup broke')\n\n\n"
+    'def test_passes() -> None:\n    pass\n\n\n'
+    "def test_fails() -> None:\n    assert 1 == 2, 'one is not two'\n\n\n"
+    'def test_setup_errors(broken) -> None:\n    pass\n'
+)
+
+
+@pytest.mark.large
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+@pytest.mark.asyncio
+async def test_a_runners_task_verify_ships_its_test_legs_outcomes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv('PYTHONPATH', raising=False)
+    repo, _base, _tip = seed_task_branch_repo(tmp_path)
+    head_sha = _commit_task_file(repo, _OUTCOME_TESTS)
+    config = OrchestratorConfig(project_root=repo, verify_cold_preprovision_command='')
+    git_ops = GitOps(config.git, repo)
+    wt = await git_ops.create_ephemeral_verify_worktree(head_sha)
+    try:
+        result = await run_task_verify_on_worktree(wt, config, _real_pytest_spec(head_sha))
+
+        assert not result.passed, result.summary
+        assert result.leg_outcomes is not None, result.test_output
+        (leg,) = result.leg_outcomes
+        assert isinstance(leg, LegOutcomes)
+        assert (leg.leg, leg.segment) == (VERIFY_MODULE, None)
+        assert [node_id for node_id, _seconds in leg.passed] == [f'{VERIFY_TASK_FILE}::test_passes']
+        assert sorted((e.node_id, e.outcome, e.exc_type, e.message) for e in leg.non_passing) == [
+            (f'{VERIFY_TASK_FILE}::test_fails', Outcome.FAIL, 'AssertionError', 'AssertionError: one is not two'),
+            (f'{VERIFY_TASK_FILE}::test_setup_errors', Outcome.ERROR, 'RuntimeError', 'RuntimeError: setup broke'),
+        ]
+        assert 'leg_outcomes' in result_to_dict(result)
     finally:
         await git_ops.cleanup_merge_worktree(wt)
 

@@ -22,18 +22,25 @@ from _shadow_report_seed import (
     PROJECT_ID,
     UNREVIEWED_METRICS,
     SeededProject,
+    failing_landed_test,
     make_project,
+    not_portable_landed_test,
+    passing_landed_test,
     seed_cell,
     seed_consequence_chain,
     seed_production_cost,
     seed_scored_cell,
+    seed_tipped_cell,
     seed_two_lines,
     table_header,
     table_row,
     table_rows,
+    write_landed_record,
 )
 from shared.project_layout import runs_db
 
+from orchestrator.evals.landed_test_records import ArmRecord, landed_tests_path
+from orchestrator.evals.landed_test_report import line_shares
 from orchestrator.evals.results import ResultStore
 from orchestrator.evals.shadow_report import (
     LineTag,
@@ -44,7 +51,7 @@ from orchestrator.evals.shadow_report import (
     read_shadow_report,
     render_text,
 )
-from orchestrator.shadow_eval import CellEndReason
+from orchestrator.shadow_run_contract import CellEndReason
 from orchestrator.shadow_types import CostBasis, ReferenceKind, ShadowCellState, ShadowShape
 
 _AFTER_OPEN = OPENED_AT + timedelta(hours=1)
@@ -474,7 +481,7 @@ class TestRenderText:
 _LINE_KEYS = {
     'shape', 'candidate', 'incumbent', 'cost_basis', 'pairs', 'unpaired', 'unreviewed',
     'cap_excluded', 'stuck', 'expired', 'failed', 'primary_outcome', 'candidate_cost', 'incumbent_cost',
-    'terminal_kind', 'leg_one_ended', 'tags', 'result_missing',
+    'terminal_kind', 'leg_one_ended', 'tags', 'result_missing', 'landed_tests', 'landed_tests_unreadable',
 }
 _COST_KEYS = {'usd_per_usable', 'usd_imputed', 'credits_per_usable', 'cost_basis'}
 
@@ -729,3 +736,77 @@ class TestEndToEnd:
 
         [line] = report.lines
         assert (line.pairs, line.unpaired) == (0, 1)
+
+
+_LANDED_COLUMN = 'landed unmod/adapt/np/fail'
+
+
+def _seed_landed_line(project: SeededProject) -> list[ArmRecord]:
+    """Two paired CANDIDATE cells with landed-test records, an unreviewed one with a record, and a bare OTHER_CANDIDATE cell."""
+    first, second = (seed_tipped_cell(project) for _ in range(2))
+    records = [
+        write_landed_record(first, passing_landed_test('test_mul'), failing_landed_test('test_div')),
+        write_landed_record(second, passing_landed_test('test_mul'), not_portable_landed_test('test_table')),
+    ]
+    unreviewed = seed_tipped_cell(project, metrics=UNREVIEWED_METRICS)
+    write_landed_record(unreviewed, failing_landed_test('test_mul'))
+    seed_scored_cell(project, candidate=OTHER_CANDIDATE)
+    return records
+
+
+class TestLandedTests:
+    @pytest.mark.asyncio
+    async def test_a_line_carries_the_landed_test_shares_of_its_paired_cells_only(self, project):
+        records = _seed_landed_line(project)
+
+        line = _line(await _report(project, n_min=_N_MIN), CANDIDATE)
+
+        assert line.landed_tests == line_shares(records)
+        assert line.landed_tests is not None
+        assert (line.landed_tests.tests, line.landed_tests.pass_unmodified) == (4, 0.5)
+
+    @pytest.mark.asyncio
+    async def test_a_line_whose_cells_have_no_record_carries_none(self, project):
+        _seed_landed_line(project)
+
+        line = _line(await _report(project, n_min=_N_MIN), OTHER_CANDIDATE)
+
+        assert line.landed_tests is None
+
+    @pytest.mark.asyncio
+    async def test_the_json_form_carries_a_landed_tests_block_per_line(self, project):
+        records = _seed_landed_line(project)
+
+        payload = json.loads(json.dumps((await _report(project, n_min=_N_MIN)).to_dict()))
+
+        by_candidate = {line['candidate']: line for line in payload['lines']}
+        assert by_candidate[CANDIDATE]['landed_tests'] == json.loads(json.dumps(line_shares(records).to_dict()))
+        assert by_candidate[OTHER_CANDIDATE]['landed_tests'] is None
+
+    @pytest.mark.asyncio
+    async def test_the_table_prints_the_unmod_adapt_np_fail_shares_or_a_dash(self, project):
+        _seed_landed_line(project)
+
+        text = render_text(await _report(project, n_min=_N_MIN))
+
+        assert table_row(text, CANDIDATE)[_LANDED_COLUMN] == '50.0%/50.0%/25.0%/25.0%'
+        assert table_row(text, OTHER_CANDIDATE)[_LANDED_COLUMN] == '-'
+
+    @pytest.mark.asyncio
+    async def test_an_unreadable_record_is_a_visible_gap_on_its_line_not_a_traceback(self, project):
+        _seed_landed_line(project)
+        broken = seed_tipped_cell(project)
+        assert broken.result_path is not None
+        landed_tests_path(broken.result_path).write_text('{"tests": []}', encoding='utf-8')
+
+        report = await _report(project, n_min=_N_MIN)
+        text = render_text(report)
+
+        line = _line(report, CANDIDATE)
+        assert line.landed_tests is None
+        assert [gap.cell_id for gap in line.landed_tests_unreadable] == [broken.cell_id]
+        assert 'landed_tests_unreadable' in [tag.value for tag in line.tags]
+        assert table_row(text, CANDIDATE)[_LANDED_COLUMN] == '?'
+        assert f'landed_tests_unreadable: cell {broken.cell_id}' in text
+        payload = {line['candidate']: line for line in json.loads(json.dumps(report.to_dict()))['lines']}
+        assert [gap['cell_id'] for gap in payload[CANDIDATE]['landed_tests_unreadable']] == [broken.cell_id]

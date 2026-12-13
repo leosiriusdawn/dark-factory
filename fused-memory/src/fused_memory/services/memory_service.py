@@ -727,7 +727,9 @@ class MemoryService:
                 backend='graphiti',
                 operation='add_episode',
                 # The durable half of the referent telemetry, from the same
-                # decode as the in-process counter above.
+                # decode as the in-process counter above. Its one reader is
+                # services/referent_telemetry.py, which keys off group_id and
+                # referent_source: rename either in both places.
                 payload={
                     'content': value.content[:200],
                     'group_id': group_id,
@@ -1137,7 +1139,7 @@ class MemoryService:
         ``defer_transient_mem0_failure=False`` is for callers that need the Mem0
         id synchronously because they act on it in the same call: a transient
         failure is then reported failed, not queued, and is safe to re-run
-        (an openai error proves nothing persisted, per
+        (a transient failure proves nothing persisted, per
         ``mem0_write_retry.classify_transient_provider_failure``).
         """
         scope = Scope(project_id=project_id, agent_id=agent_id, session_id=session_id)
