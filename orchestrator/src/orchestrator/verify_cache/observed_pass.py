@@ -176,25 +176,40 @@ class _Due:
 
 
 def _decide(
-    records: Sequence[PassRecord], starts: Sequence[PassStart], interval: timedelta, now: datetime, plain_every: int,
+    stored: Sequence[StoredPass], starts: Sequence[PassStart], interval: timedelta, now: datetime, plain_every: int,
 ) -> _NotDue | _BoundReached | _Due:
     """Whether a pass is due at *now*, and of which kind: not while this command's newest usable pass of
     either kind is inside *interval*, and not when MAX_STARTS_PER_INTERVAL passes of either kind already
     started inside it without one. The audit's records count for none."""
-    ours = [record for record in records if record.writer is Writer.OBSERVE_RUN]
-    usable = [record for record in ours if isinstance(usability(record), Usable)]
+    ours = [
+        each for each in stored
+        if each.record.writer is Writer.OBSERVE_RUN and isinstance(usability(each.record), Usable)
+    ]
+    usable = [each.record for each in ours]
     if usable and now < usable[-1].started_at + interval:
         return _NotDue(usable[-1].started_at + interval)
     recent = tuple(start.started_at for start in starts if now - interval < start.started_at <= now)
     if len(recent) >= MAX_STARTS_PER_INTERVAL:
         return _BoundReached(recent, recent[-MAX_STARTS_PER_INTERVAL] + interval)
-    return _Due(_due_kind(usable, plain_every))
+    return _Due(_due_kind(usable, frozenset(each.directory for each in ours), starts, plain_every))
 
 
-def _due_kind(usable: Sequence[PassRecord], plain_every: int) -> Observed:
-    """The one rule for which due pass runs plain: when *plain_every* is not PLAIN_NEVER and the
-    plain_every - 1 newest usable passes of this command (*usable*, oldest first) were all observed."""
+def _due_kind(
+    usable: Sequence[PassRecord], usable_dirs: frozenset[Path], starts: Sequence[PassStart], plain_every: int,
+) -> Observed:
+    """The one rule for which due pass runs plain, given this command's *usable* passes (oldest first), the
+    directories holding them, and every pass start (oldest first).
+
+    Never when *plain_every* is PLAIN_NEVER; not when the two newest starts were both plain attempts whose
+    directories hold no usable record, so a plain pass that keeps failing cannot stop observation; otherwise
+    when the plain_every - 1 newest usable passes were all observed.
+    """
     if plain_every == PLAIN_NEVER:
+        return Observed.YES
+    newest_two = starts[-2:]
+    if len(newest_two) == 2 and all(
+        start.observed is Observed.NO and start.directory not in usable_dirs for start in newest_two
+    ):
         return Observed.YES
     window = usable[-(plain_every - 1):]
     if len(window) == plain_every - 1 and all(record.observed is Observed.YES for record in window):
@@ -384,7 +399,7 @@ async def _observe(inputs: ObservedPassInputs, seams: ObservedPassSeams, started
     store = _usable_store(inputs.store)
     stored, starts = _history(store)
     records = tuple(each.record for each in stored)
-    decision = _decide(records, starts, inputs.interval, started_at, inputs.plain_every)
+    decision = _decide(stored, starts, inputs.interval, started_at, inputs.plain_every)
     if isinstance(decision, _NotDue):
         say(f'the pass is not due: the newest usable one is inside the interval; next due {_iso(decision.next_due)}')
         return 0
