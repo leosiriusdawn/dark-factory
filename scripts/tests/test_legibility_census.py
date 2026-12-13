@@ -4723,6 +4723,73 @@ def test_run_census_warns_and_escalates_when_every_cluster_is_rejected(tmp_path,
     assert kwargs["census_state_path"].exists()
 
 
+_VERIFIER_OPENER = "You are the periodic-census verifier"
+
+
+def _real_verifier_kwargs(tmp_path, reply_for_title, *, escalate_fn):
+    """run_census kwargs over the three novel clusters, verified by the REAL
+    census_verify.build_verify_fn; each verify prompt is answered with
+    ``reply_for_title(title)`` for the cluster title it names."""
+
+    def response_fn(prompt, model):
+        if prompt.startswith(_VERIFIER_OPENER):
+            [title] = [title for title in _THREE_NOVEL_TITLES if f'"{title}"' in prompt]
+            return reply_for_title(title)
+        return _three_novel_invoke(prompt, model)
+
+    fake_invoke = make_fake_invoke(response_fn)
+    return _run_census_kwargs(
+        tmp_path,
+        invoke=fake_invoke,
+        batch_source=[_three_novel_batch()],
+        verify_fn=census_verify.build_verify_fn(str(tmp_path), fake_invoke),
+        synthesize_fn=_make_fake_synthesize_fn(),
+        submit_fn=_make_fake_submit_fn(),
+        escalate_fn=escalate_fn,
+        status_fetcher=_make_fake_status_fetcher(0),
+        commit=_make_fake_commit(),
+    )
+
+
+def _json_refutation(title):
+    return json.dumps({"verified": False, "reason": f"read docs/guide.md: the text claimed by {title} is absent"})
+
+
+def test_run_census_stays_quiet_when_the_real_verifier_refutes_every_cluster_with_reasons(tmp_path):
+    """A reasoned refutation is the verifier WORKING: a call that refutes
+    every cluster with a Verdict is no sign of a systemic failure."""
+    kwargs = _real_verifier_kwargs(tmp_path, _json_refutation, escalate_fn=_poison("escalate_fn"))
+
+    _done(census_run.run_census(**kwargs))
+
+    assert _run_record(kwargs)["mass_rejection"] is None
+    assert "## Verification" not in kwargs["report_path"].read_text(encoding="utf-8")
+
+
+def test_run_census_still_alarms_when_one_all_rejected_cluster_got_no_verdict(tmp_path):
+    """Refutations do not vouch for a cluster whose reply failed to parse:
+    it failed closed, which is how a partial systemic failure presents."""
+    fake_escalate_fn = _make_fake_escalate_fn()
+
+    def reply_for_title(title):
+        if title == _THREE_NOVEL_TITLES[2]:
+            return "I looked around but I am not sure what to say about this one."
+        return _json_refutation(title)
+
+    kwargs = _real_verifier_kwargs(tmp_path, reply_for_title, escalate_fn=fake_escalate_fn)
+
+    _done(census_run.run_census(**kwargs))
+
+    [escalation] = fake_escalate_fn.calls
+    assert escalation["level"] == logging.WARNING
+    assert "rejected" in escalation["summary"]
+    detail = escalation["detail"].lower()
+    assert "systemic" in detail
+    assert re.search(r"\b1\b", detail), "how many clusters got no verdict"
+    assert re.search(r"\b2\b", detail), "how many were refuted with reasons"
+    assert _run_record(kwargs)["mass_rejection"] == {"offered": 3}
+
+
 def test_run_census_does_not_warn_when_some_cluster_verifies(tmp_path, caplog):
     """The detector must not fire on an ordinary run — a partial rejection
     is the normal case and must stay quiet, or the warning is noise that
@@ -10583,10 +10650,12 @@ def _queue_codebook(*, pair_b: bool = False) -> dict:
     return cb
 
 
-def _queue_verify_fn(*, verified_titles=(), raise_on_queue=False):
+def _queue_verify_fn(*, verified_titles=(), raise_on_queue=False, refuting_verdict=None):
     """Verifies *verified_titles* unremediated at the row-5 anchor and rejects
-    every other title; with *raise_on_queue*, a call offering any backlog
-    cluster hits the headroom cap instead. Records each call in ``.calls``."""
+    every other title, bare (failed closed) or, with *refuting_verdict*,
+    refuted with that Verdict; with *raise_on_queue*, a call offering any
+    backlog cluster hits the headroom cap instead. Records each call in
+    ``.calls``."""
     calls = []
 
     def verify_fn(clusters, *, model):
@@ -10597,7 +10666,10 @@ def _queue_verify_fn(*, verified_titles=(), raise_on_queue=False):
             )
         verified = [cluster for cluster in clusters if cluster["title"] in verified_titles]
         result = _verifying_unremediated_at_the_row5_anchor(verified, model=model)
-        result["rejected"] = [cluster for cluster in clusters if cluster["title"] not in verified_titles]
+        result["rejected"] = [
+            cluster if refuting_verdict is None else {**cluster, "verdict": refuting_verdict}
+            for cluster in clusters if cluster["title"] not in verified_titles
+        ]
         return result
 
     verify_fn.calls = calls
@@ -10770,6 +10842,15 @@ def test_a_queue_whose_every_representative_is_rejected_is_flagged_and_escalated
     section = _report_section(kwargs["report_path"].read_text(encoding="utf-8"), "Adjudication")
     [notice] = [line for line in section.splitlines() if "ALL 10" in line]
     assert "REJECTED" in notice and "systemic" in notice.lower()
+
+
+def test_a_queue_whose_every_representative_is_refuted_with_reasons_is_not_flagged(tmp_path):
+    kwargs = _queue_kwargs(tmp_path, verify_fn=_queue_verify_fn(refuting_verdict=_REFUTING_VERDICT))
+
+    _done(census_run.run_census(**kwargs))
+
+    assert _run_record(kwargs)["adjudication"]["mass_rejection"] is None
+    assert kwargs["effects"].escalate_fn.calls == []
 
 
 def test_a_queue_with_a_verified_representative_is_not_flagged(tmp_path):
