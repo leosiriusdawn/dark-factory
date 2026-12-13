@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import shutil
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -44,19 +47,33 @@ async def call_get_task(
     return answer.structured_content
 
 
-@pytest.mark.timing(reason='the get_task read deadline expiring is the behaviour under test')
-@pytest.mark.asyncio
-async def test_a_stalled_store_read_answers_read_deadline_exceeded_naming_the_stage(tmp_path):
-    _init_git_repo(tmp_path)
-
+async def stalled_store_read_reply(project_root: str) -> dict[str, Any]:
     async def stalled_read(**_: Any) -> dict[str, Any]:
         with mark_stage('task_store.read_row'):
             await asyncio.Event().wait()
         raise AssertionError('the stalled read was never meant to finish')
 
-    reply = await call_get_task(
-        stalled_read, str(tmp_path), ReadDeadline(deadline_s=1.0, retry_after_s=2.0),
+    return await call_get_task(
+        stalled_read, project_root, ReadDeadline(deadline_s=1.0, retry_after_s=2.0),
     )
+
+
+def slow_git_on_path(monkeypatch: pytest.MonkeyPatch, bin_dir: Path, delay_s: float) -> None:
+    real_git = shutil.which('git')
+    assert real_git is not None
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    shim = bin_dir / 'git'
+    shim.write_text(f'#!/bin/sh\nsleep {delay_s}\nexec {real_git} "$@"\n')
+    shim.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
+
+
+@pytest.mark.timing(reason='the get_task read deadline expiring is the behaviour under test')
+@pytest.mark.asyncio
+async def test_a_stalled_store_read_answers_read_deadline_exceeded_naming_the_stage(tmp_path):
+    _init_git_repo(tmp_path)
+
+    reply = await stalled_store_read_reply(str(tmp_path))
 
     assert reply['error_type'] == 'ReadDeadlineExceeded'
     assert reply['operation'] == 'get_task'
@@ -64,6 +81,20 @@ async def test_a_stalled_store_read_answers_read_deadline_exceeded_naming_the_st
     assert reply['deadline_s'] == 1.0
     assert reply['retry_safe'] is True
     assert reply['retry_after_s'] == 2.0
+    assert 'resolve_project_root' in [done['stage'] for done in reply['completed_stages']]
+
+
+@pytest.mark.timing(reason='the get_task read deadline expiring is the behaviour under test')
+@pytest.mark.asyncio
+async def test_a_stalled_store_read_is_named_even_when_resolving_the_root_outlasts_the_deadline(
+    tmp_path, monkeypatch,
+):
+    _init_git_repo(tmp_path / 'repo')
+    slow_git_on_path(monkeypatch, tmp_path / 'bin', delay_s=2.0)
+
+    reply = await stalled_store_read_reply(str(tmp_path / 'repo'))
+
+    assert reply['stage'] == 'task_store.read_row'
     assert 'resolve_project_root' in [done['stage'] for done in reply['completed_stages']]
 
 
