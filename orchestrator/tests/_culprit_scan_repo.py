@@ -45,6 +45,7 @@ from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import culprit_scan
 from orchestrator.merge_lane.culprit_scan import ScanInput, ScanMember, TreeRun
+from orchestrator.verify_evidence import COMMAND_FIELD_BY_LEG
 
 __all__ = [
     'Batch',
@@ -249,18 +250,19 @@ def _prefixes(lib: bool) -> tuple[str, ...]:
     return ('pkg', 'lib') if lib else ('pkg',)
 
 
-def _module_commands(prefix: str) -> dict[str, str]:
-    """The ``orchestrator.yaml`` commands of module *prefix*; each leg reads the tree it runs in."""
-    return {
-        'test_command': 'pytest',
-        'lint_command': f'test ! -e {prefix}/bad_lint.txt',
-        'type_check_command': f'test ! -e {prefix}/bad_type.txt',
-    }
+def _module_config(prefix: str) -> ModuleConfig:
+    """Module *prefix*; each of its legs reads the tree it runs in."""
+    return ModuleConfig(
+        prefix=prefix,
+        test_command='pytest',
+        lint_command=f'test ! -e {prefix}/bad_lint.txt',
+        type_check_command=f'test ! -e {prefix}/bad_type.txt',
+    )
 
 
 def module_configs(*, lib: bool = False) -> dict[str, ModuleConfig]:
     """The repo's modules, as ``OrchestratorConfig.module_configs_or_empty`` gives them."""
-    return {prefix: ModuleConfig(prefix=prefix, **_module_commands(prefix)) for prefix in _prefixes(lib)}
+    return {prefix: _module_config(prefix) for prefix in _prefixes(lib)}
 
 
 def make_config(repo: Path, *, preprovision_command: str = '') -> OrchestratorConfig:
@@ -286,7 +288,9 @@ def write_project_config(root: Path, *, lib: bool = False) -> Path:
     """
     for prefix in _prefixes(lib):
         (root / prefix).mkdir(parents=True, exist_ok=True)
-        (root / prefix / 'orchestrator.yaml').write_text(yaml.safe_dump(_module_commands(prefix)), encoding='utf-8')
+        module = _module_config(prefix)
+        commands = {name: getattr(module, name) for name in COMMAND_FIELD_BY_LEG.values()}
+        (root / prefix / 'orchestrator.yaml').write_text(yaml.safe_dump(commands), encoding='utf-8')
     path = root / 'dark-factory-orchestrator.yaml'
     path.write_text(yaml.safe_dump({
         'project_root': str(root),

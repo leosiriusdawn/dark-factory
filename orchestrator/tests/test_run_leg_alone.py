@@ -64,7 +64,7 @@ class TestRunLegAlone:
 
         assert run.verdict is LegVerdict.PASSED
         assert run.verify is not None
-        assert [u.unit for u in run.verify.units] == ['module:pkg:type']
+        assert [u.unit for u in run.verify.units or ()] == ['module:pkg:type']
 
     def test_a_module_with_no_command_for_the_leg_gives_no_verdict(self, tmp_path: Path) -> None:
         run = _run(_tree(tmp_path), _module(type_check_command=None), Leg.TYPE)
