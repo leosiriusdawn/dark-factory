@@ -1162,18 +1162,43 @@ async def release_chain_build_lane(
 async def drift_check_lane(git_ops: GitOps, merge_commit: str) -> AsyncIterator[Path]:
     """The worktree the drift check's local leg verifies *merge_commit* in.
 
-    Where a warm-lane pool is configured it is a CoW-seeded ``_driftcheck-<hex>``
-    throwaway, never silently cold: an unseedable one raises
-    :class:`~orchestrator.git_ops.WarmSeedUnavailable` and the caller defers.
-    With no pool it is the cold ``_merge-<hex>`` throwaway, held under its lane
-    flock against the periodic reap (task 3018), which must close before the
-    cleanup.  Pinned by orchestrator/tests/test_merge_liveness.py::TestDriftCheckLane
+    - A warm-lane pool and a persistent merge lane: the persistent
+      ``_merge-verify`` lane, reset to *merge_commit* and held under the
+      persistent-lane lease (task 13703). A lane with no ``target/`` builds it
+      there (orchestrator/src/orchestrator/cold_fallback.py's module
+      docstring). While a leg holds this lane, warm-lane GC reclaim defers
+      (OPERATIONS.md, "The local leg promotes the warm base").
+    - A pool and no persistent lane: a CoW-seeded ``_driftcheck-<hex>``
+      throwaway, never silently cold. An unseedable one raises
+      :class:`~orchestrator.git_ops.WarmSeedUnavailable` and the caller defers.
+    - No pool: the cold ``_merge-<hex>`` throwaway, held under its lane flock
+      against the periodic reap (task 3018), which must close before the
+      cleanup.
+
+    Pinned by orchestrator/tests/test_merge_liveness.py::TestDriftCheckLane
     and orchestrator/tests/test_merge_drift.py::TestDriftCheckHoldsLaneLease.
     """
-    if git_ops.pool_in_use():
-        async with git_ops.warm_ephemeral_worktree(WorktreeKind.DRIFT_CHECK, merge_commit) as wt:
-            yield wt
-        return
+    if not git_ops.pool_in_use():
+        lane = _cold_drift_lane(git_ops, merge_commit)
+    elif git_ops.config.persistent_merge_worktree:
+        lane = _persistent_drift_lane(git_ops, merge_commit)
+    else:
+        lane = git_ops.warm_ephemeral_worktree(WorktreeKind.DRIFT_CHECK, merge_commit)
+    async with lane as wt:
+        yield wt
+
+
+@contextlib.asynccontextmanager
+async def _persistent_drift_lane(git_ops: GitOps, merge_commit: str) -> AsyncIterator[Path]:
+    """Reset first, lease second, as the local merge verify does: the reset
+    takes the same lane flock itself."""
+    wt = await git_ops.reset_persistent_merge_worktree(merge_commit)
+    async with git_ops.merge_verify_lease():
+        yield wt
+
+
+@contextlib.asynccontextmanager
+async def _cold_drift_lane(git_ops: GitOps, merge_commit: str) -> AsyncIterator[Path]:
     wt = await git_ops.create_ephemeral_verify_worktree(merge_commit)
     try:
         async with git_ops.merge_verify_lease(lane_dir=wt):
