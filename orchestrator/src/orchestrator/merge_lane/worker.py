@@ -147,6 +147,7 @@ from orchestrator.merge_lane.intake import (
 )
 from orchestrator.merge_lane.intake_buffers import (
     IntakeLifecycle,
+    MergeArrivalQueue,
     MergeIntake,
     RelaneRefused,
     answers_to,
@@ -195,6 +196,7 @@ from orchestrator.merge_lane.post_merge_verify import (
 )
 from orchestrator.merge_lane.queue_store import (
     MERGE_WORKER_SHUTDOWN_REASON,
+    MergeQueueStore,
     resolved_with_shutdown,
 )
 from orchestrator.merge_lane.rebased_head import (
@@ -5036,14 +5038,14 @@ class SpeculativeMergeWorker:
     def __init__(
         self,
         git_ops: GitOps,
-        queue: asyncio.Queue[MergeRequest],
+        queue: MergeArrivalQueue,
         event_store: EventStore | None = None,
         on_merge_landed: Callable[[str, str, str], Awaitable[object]] | None = None,
         speculation_depth: int = _MERGE_AHEAD_BOUND,
         escalation_queue: Any = None,
         train_callback_factory: TrainCallbackFactory | None = None,
         merge_ready_predicate: MergeReadyPredicate | None = None,
-        merge_store: Any = None,
+        merge_store: MergeQueueStore | None = None,
         scheduler: Any = None,
         mcp: Any = None,
         usage_gate: Any = None,
@@ -5104,7 +5106,7 @@ class SpeculativeMergeWorker:
         # Durable journal (task 1772): the MergeQueueStore the intake re-admits
         # each buffered request to; the store removes a request at its final
         # terminal.  None-safe so bare-worker tests (no store) are unaffected.
-        self._merge_store: Any = merge_store
+        self._merge_store = merge_store
         # K = number of verify runners; sizes both caps so speculation depth
         # and merger-ahead bound track runner count as a single knob (PRD D4).
         # Default = _MERGE_AHEAD_BOUND (1) → byte-identical to prior behaviour.
@@ -5802,7 +5804,8 @@ class SpeculativeMergeWorker:
         # whether or not the journal keeps the entry: it keeps a bare cancel's
         # and drops an operator cancel's
         # (orchestrator/src/orchestrator/merge_lane/queue_store.py::survives_restart).
-        # Only the shutdown outcome keeps it: the request comes back after the restart.
+        # Only the shutdown outcome keeps the batch state: the request comes back
+        # after the restart.
         request = _request_of(retired)
         self._gate_retries.pop(request.task_id, None)
         if not resolved_with_shutdown(request.result):

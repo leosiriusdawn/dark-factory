@@ -34,6 +34,7 @@ from orchestrator.merge_lane.pool_order import (
     pick_next,
 )
 from orchestrator.merge_lane.ports import NULL_FINALIZED_SINK, MergeFinalizedSink
+from orchestrator.merge_lane.queue_store import MergeQueueStore
 from orchestrator.merge_lane.types import (
     GroupMergeRequest,
     ItemLifecycleState,
@@ -51,6 +52,13 @@ from orchestrator.task_priority import TaskPriority, TaskPriorityLookup
 logger = logging.getLogger('orchestrator.merge_lane')
 
 _COALESCE_LIVE_ORIGINAL_SENTINEL_PREFIX = '__merge_coalesce_live_original__'
+
+MergeArrivalQueue = asyncio.Queue[MergeRequest | None] | asyncio.Queue[MergeRequest]
+"""The queue the lane drains arrivals from, which ``stop()``'s ``None`` sentinel also wakes.
+
+The harness's ``merge_lane/queue_store.py::JournaledMergeQueue`` declares that
+``None``; a queue declared to hold requests only is accepted too.
+"""
 
 
 class LifecycleHop(Protocol):
@@ -262,12 +270,12 @@ class MergeIntake:
     def __init__(
         self,
         *,
-        queue: asyncio.Queue[MergeRequest],
+        queue: MergeArrivalQueue,
         lanes: tuple[str, ...],
         lifecycle: IntakeLifecycle,
         halt: HaltState,
         admission_halted: Callable[[], bool],
-        merge_store: Any,
+        merge_store: MergeQueueStore | None,
         event_store: EventStore | None,
         escalation_queue: Any,
         git_ops: Callable[[], GitOps],
@@ -303,7 +311,7 @@ class MergeIntake:
         # it (MergeQueueStore.admit, idempotent), which also journals a request
         # put on a plain queue.  None-safe so bare-worker tests (no store) are
         # unaffected.
-        self._merge_store: Any = merge_store
+        self._merge_store = merge_store
         self._event_store = event_store
         self._escalation_queue: Any = escalation_queue
         self._assert_merger_owns = assert_merger_owns

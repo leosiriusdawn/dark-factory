@@ -509,21 +509,21 @@ class MergeQueueStore:
             logger.warning('merge_queue_store: failed to save journal: %s', exc)
 
 
-class JournaledMergeQueue(asyncio.Queue[MergeRequest]):
+class JournaledMergeQueue(asyncio.Queue[MergeRequest | None]):
     """The lane's merge queue, durable from acceptance.
 
     Every :class:`MergeRequest` put on it is admitted to *store*
     (:meth:`MergeQueueStore.admit`) as it is queued; ``put`` delegates to
     :meth:`put_nowait`, so both paths admit.  A worker requeue re-puts a
-    request already admitted, which re-admits it idempotently.  Anything else,
-    such as ``stop()``'s ``None`` sentinel, passes through un-journaled.
+    request already admitted, which re-admits it idempotently.  ``stop()``'s
+    ``None`` sentinel, the one non-request item, passes through un-journaled.
     """
 
     def __init__(self, store: MergeQueueStore) -> None:
         super().__init__()
         self._store = store
 
-    def put_nowait(self, item: MergeRequest) -> None:
+    def put_nowait(self, item: MergeRequest | None) -> None:
         if isinstance(item, MergeRequest):
             self._store.admit(item)
         super().put_nowait(item)

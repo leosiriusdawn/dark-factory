@@ -195,14 +195,19 @@ async def test_admitting_a_request_the_journal_cannot_serialize_does_not_raise(
     assert journaled(store) == {}
 
 
-async def test_admitting_into_an_unwritable_journal_does_not_raise(tmp_path: Path) -> None:
+async def test_an_unwritable_journal_still_admits_and_removes_at_the_terminal(
+    tmp_path: Path,
+) -> None:
     journal_dir = tmp_path / 'data'
     store = MergeQueueStore(journal_dir / 'merge_queue.json')
     journal_dir.write_text('a regular file where the journal directory should be')
     req = make_request(tmp_path, '106')
 
     store.admit(req)
+    assert journaled(store) == {req.request_id: ('normal', 'a' * 40)}
+
     await settle_and_yield(req, lambda fut: fut.set_result(MergeOutcome('done')))
+    assert journaled(store) == {}
 
 
 async def test_a_train_is_not_journaled(tmp_path: Path, store: MergeQueueStore) -> None:
@@ -398,7 +403,7 @@ async def test_the_shutdown_sentinel_is_not_journaled(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(('settle', 'shut_down', 'survives'), [
     pytest.param(lambda fut: None, False, False, id='still-pending'),
-    pytest.param(lambda fut: fut.cancel(), False, True, id='cancelled'),
+    pytest.param(lambda fut: fut.cancel(), False, True, id='bare-cancel'),
     pytest.param(
         lambda fut: fut.cancel(OperatorMergeCancel('mr-x')), False, False,
         id='operator-cancelled',
@@ -419,7 +424,7 @@ async def test_the_shutdown_sentinel_is_not_journaled(tmp_path: Path) -> None:
         id='exception-set',
     ),
 ])
-async def test_only_a_cancelled_or_shut_down_request_survives_a_restart(
+async def test_only_a_bare_cancel_or_a_shutdown_survives_a_restart(
     settle: SettleFuture, shut_down: bool, survives: bool,
 ) -> None:
     result: asyncio.Future[MergeOutcome] = asyncio.get_running_loop().create_future()
