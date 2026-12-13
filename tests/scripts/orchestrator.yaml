@@ -318,7 +318,12 @@ test_command: "uv run --project shared pytest tests/scripts/ --tb=short -q --tim
 lint_command: "uv run --project shared ruff check tests/scripts/ && python3 tests/scripts/raw_envelope_literal_guard.py tests/scripts && uv run --project shared python tests/scripts/git_history_census.py tests/scripts"
 type_check_command: "uv run --project shared pyright tests/scripts/"
 
-# Per-module verify budget. MEASUREMENT PROVENANCE — every recorded run, the
+# Per-module verify budget. The module-independent rules (per-command scope,
+# cold cascade, retries, the full gather, sizing, the ceiling floor,
+# raise-together) are in docs/module-verify-budgets.md; this block keeps what
+# is tests/scripts' own.
+#
+# MEASUREMENT PROVENANCE — every recorded run, the
 # inconvenient ones included, LABELLED by which command produced it. That
 # labelling is load-bearing and was added by task 3703: the 105-127s figures
 # are a DIFFERENT command, and crediting them was half of what let the owning
@@ -462,14 +467,14 @@ type_check_command: "uv run --project shared pyright tests/scripts/"
 # ~2 min") was left standing in the root yaml until it was off by an order of
 # magnitude.
 #
-# RAISE-TOGETHER RULE. Whenever a re-measure (the selfcheck dry-run of the
-# ARCHIVE row above) moves W, raise BOTH the value declared below, to the
-# larger of the two gated floors,
+# RAISE-TOGETHER RULE (docs/module-verify-budgets.md, rule (g)). Whenever a
+# re-measure (the selfcheck dry-run of the ARCHIVE row above) moves W, raise
+# BOTH the value declared below, to the larger of the two gated floors,
 # max(min_leg_budget_for_ceiling(W, ceiling), MIN_MODULE_BUDGET_SECS), and
 # MEASURED_SUITE_WORST_SECS in
 # tests/scripts/test_tests_scripts_module_config.py, from which
-# MIN_MODULE_BUDGET_SECS follows BY DERIVATION (min_budget: ~2x the worst run,
-# floored to the nearest 100s) — never quietly widen one without the other.
+# MIN_MODULE_BUDGET_SECS follows BY DERIVATION (min_budget) — never quietly
+# widen one without the other.
 #   IT HAS NOW FIRED ONCE, and this records how it was discharged (task 4320).
 #   The re-measurement moved MEASURED_SUITE_WORST_SECS 233.50 -> 397.47, the
 #   derived floor followed 400 -> 700 with no hand edit, and the then-declared
@@ -493,36 +498,16 @@ type_check_command: "uv run --project shared pyright tests/scripts/"
 # the honest green path cannot clear surfaces nothing but false infra_timeouts;
 # it holds here, scoped to a suite whose real cost is known.
 #
-# verify_command_timeout_secs is a PER-COMMAND budget
-# (skills/orchestrate/references/project-setup.md:150), so this bounds the TEST
-# leg on its own — not the sum of test+lint+type.
+# verify_cold_command_timeout_secs deliberately unset: a cold verify does NOT
+# inherit this warm value; see docs/module-verify-budgets.md, rule (b). This
+# file's commands run VERBATIM under merge_verify_breadth: "full", so a merge
+# cold verify takes config.merge_verify_cold_command_timeout_secs first.
 #
-# verify_cold_command_timeout_secs is deliberately left UNSET here: this suite
-# has no build step whose cold cost would justify a separate cold budget. An
-# unset module cold knob falls through to
-# config.verify_cold_command_timeout_secs (set in
-# dark-factory-orchestrator.yaml) — per the
-# verify._resolve_verify_timeout cascade, cited by SYMBOL, not file:line, since
-# a prior numeric pin here had already rotted onto unrelated code within a week
-# of being written — NOT to the budget below, which is the warm budget only. Under
-# a merge-role cold verify (this file's commands run VERBATIM under
-# merge_verify_breadth: "full", noted above), the cascade instead consults
-# config.merge_verify_cold_command_timeout_secs FIRST: that value ships
-# from the package-bundled orchestrator/src/orchestrator/defaults.yaml, not
-# dark-factory-orchestrator.yaml, so it stays invisible to a reader checking
-# only the root config — the same defaults.yaml-shadows-root blind spot
-# test_tests_scripts_module_config.py::
-# test_tests_scripts_is_a_registered_module_config already records for
-# lock_depth.
-#
-# CEILING FLOOR (task 8402; generalised by task 9396). This leg runs tests
-# holding the sweep ceiling, the longest anchored per-test ceiling they spell:
-# shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT.
-# A budget below W + that ceiling kills the leg before a member's backstop
-# fires, turning an attributable hang into a retried infra_timeout. min_budget(W)
-# is ~2W and this floor ~W + that ceiling, so this floor binds only while W
-# stays below about that ceiling; the key below declares the larger of the two,
-# which at today's W is this one. Gated by
+# CEILING FLOOR (task 8402; generalised by task 9396; rule (f)). This leg
+# runs tests holding the sweep ceiling,
+# shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT,
+# the longest anchored per-test ceiling they spell; at today's W this floor is
+# the larger of the two. Gated by
 # tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry.
 # Task 13236 raised this key with the sweep ceiling, 1800 -> 2340; the gate above owns W and the floor.
 verify_command_timeout_secs: 3100

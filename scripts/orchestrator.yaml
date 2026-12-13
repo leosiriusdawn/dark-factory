@@ -432,6 +432,9 @@ type_check_command: "uv run --project shared pyright scripts/"
 
 # PER-MODULE VERIFY BUDGET (task 3458, closing the gap this file recorded as
 # knowingly-open above — see the CLOSURE RECORD in the COST DELTA block).
+# The module-independent rules (per-command scope, cold cascade, retries, the
+# full gather, sizing, the ceiling floor, raise-together) are in
+# docs/module-verify-budgets.md; this block keeps what is scripts' own.
 #
 # (1) MEASUREMENT PROVENANCE — every run this budget is sized against, so a
 # later reader sees the whole measured set, not the convenient half.
@@ -512,15 +515,9 @@ type_check_command: "uv run --project shared pyright scripts/"
 # (~2.6x its 233.50s worst of two runs) — kept identical across the two
 # sibling configs deliberately, not coincidentally.
 #
-# (3) SCOPE: this is a PER-COMMAND budget. It bounds the TEST leg on its own,
-# not test+lint+type summed — each leg is timed independently by
-# verify._resolve_verify_timeout / run_verification. The type leg is
-# separately measured above (TYPE block): 46.3s / 42.1s when this text was
-# written against the then-declared `npx pyright scripts/`, and 83.1s / 27.61s
-# / 33.15s for the `uv run --project shared pyright scripts/` that task 4358
-# replaced it with — the numbers moved, but the point they support did not,
-# since even the worst of them is well inside this per-command budget. Lint
-# was not separately timed but is orders of magnitude cheaper than either.
+# (3) SCOPE: the budget bounds the TEST leg on its own (rule (a)). The type
+# leg is separately measured above (TYPE block) and, at its worst, is well
+# inside it; lint is orders of magnitude cheaper than either.
 #
 # (4) HOW MUCH THIS ACTUALLY BUYS, stated plainly rather than oversold: a
 # narrowing under the repo-root ceiling,
@@ -537,28 +534,18 @@ type_check_command: "uv run --project shared pyright scripts/"
 # dedupe-by-command guard in verify.run_full_verification, a fix of a
 # different class from a yaml budget.
 #
-# (5) verify_cold_command_timeout_secs is DELIBERATELY LEFT UNSET — no build
-# step on this module to budget for. Per verify._resolve_verify_timeout's
-# cascade, an unset module cold knob does NOT inherit this warm value: a cold
-# verify falls through to the repo-root
-# dark-factory-orchestrator.yaml::verify_cold_command_timeout_secs, and a
-# merge-cold verify falls through first to
-# config.merge_verify_cold_command_timeout_secs (shipped by the
-# package-bundled orchestrator/src/orchestrator/defaults.yaml, not overridden
-# by the root yaml). This asymmetry is deliberate, not an oversight, and is
-# GATED — not merely asserted here — by
-# tests/scripts/test_scripts_module_config.py::
+# (5) verify_cold_command_timeout_secs deliberately unset: a cold verify does
+# NOT inherit this warm value; see docs/module-verify-budgets.md, rule (b).
+# GATED by tests/scripts/test_scripts_module_config.py::
 # test_scripts_module_cold_verify_falls_through_to_the_root_cold_ceiling.
 #
-# (6) RAISE-TOGETHER RULE. Whenever a re-measure (the selfcheck dry-run of
-# (1)) moves W, re-record MEASURED_SUITE_WORST_SECS in
+# (6) RAISE-TOGETHER RULE (rule (g)). Whenever a re-measure (the selfcheck
+# dry-run of (1)) moves W, re-record MEASURED_SUITE_WORST_SECS in
 # tests/scripts/test_scripts_module_config.py and, in the SAME commit, raise
 # the value declared below to the larger of the two gated floors,
 # max(min_leg_budget_for_ceiling(W, ceiling), MIN_MODULE_BUDGET_SECS).
-# MIN_MODULE_BUDGET_SECS follows BY DERIVATION (min_budget: ~2x the worst run,
-# floored to the nearest 100s), so it is not a separate thing to raise. Never
-# quietly widen one without the other; that guard exists specifically to make
-# a silent widening impossible.
+# MIN_MODULE_BUDGET_SECS follows BY DERIVATION (min_budget), so it is not a
+# separate thing to raise.
 #   IT HAS FIRED TWICE, each time in the same change:
 #   - task 11825: MEASURED_SUITE_WORST_SECS 930.59 -> 1219.31 and the budget
 #     below 2400 -> 2500; the derived floor followed 1800 -> 2400 with no
@@ -575,16 +562,11 @@ type_check_command: "uv run --project shared pyright scripts/"
 # (point (5) above), and, for the CEILING FLOOR below, by
 # tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry.
 #
-# CEILING FLOOR (task 11825; generalised by task 9396). This leg runs tests
-# holding the sweep ceiling, the longest anchored per-test ceiling they spell:
-# shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT.
-# A budget below W + that ceiling kills the leg before a member's backstop
-# fires, turning an attributable hang into a retried infra_timeout. min_budget(W)
-# is ~2W, rounded DOWN to the 100s, and this floor ~W + that ceiling, rounded
-# UP; the key below declares the larger of the two. Which one binds depends on
-# W: this floor binds only while W is below about that ceiling plus 100s, and
-# min_budget binds above it. Paragraph (2) holds the arithmetic at the current
-# W. Gated by
+# CEILING FLOOR (task 11825; generalised by task 9396; rule (f)). This leg
+# runs tests holding the sweep ceiling,
+# shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT,
+# the longest anchored per-test ceiling they spell. Paragraph (2) holds the
+# arithmetic at the current W. Gated by
 # tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry.
 # Task 13236 raised this key with the sweep ceiling, 1800 -> 2340; the gate above owns W and the floor.
 verify_command_timeout_secs: 4100
