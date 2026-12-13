@@ -22,18 +22,12 @@ from orchestrator.verify_cache.defect_filing import (
     DefectTable,
 )
 from orchestrator.verify_cache.observation_store import TestRef
+from orchestrator.verify_cache.stage1 import sites
 from orchestrator.verify_cache.stage1.passes import ChargedWork, ReadPasses, seconds_by_test, works
 
 #: How many accesses a filed row's statement lists before it counts the rest.
 STATEMENT_ACCESSES = 10
 _UNKNOWN_PROGRAM = 'unknown-program'
-
-
-@dataclass(frozen=True)
-class LibraryPackage:
-    """A site in a library package, which has no repository anchor to file at (contract §13)."""
-
-    name: str
 
 
 @dataclass(frozen=True)
@@ -45,7 +39,7 @@ class UnanchorableChildRead:
     refusal: str
 
 
-TableSite = DefectSite | LibraryPackage | UnanchorableChildRead
+TableSite = DefectSite | PackageOwner | UnanchorableChildRead
 
 
 @dataclass(frozen=True)
@@ -82,8 +76,8 @@ class DefectsTableRow:
     @property
     def unfileable_reason(self) -> str | None:
         match self.site:
-            case LibraryPackage(name=name):
-                return f'library package {name} has no repository anchor to file at (contract §13)'
+            case PackageOwner():
+                return f'{sites.site_text(self.site)} has no repository anchor to file at (contract §13)'
             case UnanchorableChildRead(refusal=refusal):
                 return f'F1 cannot write this child read as a site: {refusal}'
             case _ if not self.tests:
@@ -94,8 +88,8 @@ class DefectsTableRow:
     @property
     def site_text(self) -> str:
         match self.site:
-            case LibraryPackage(name=name):
-                return f'library package {name}'
+            case PackageOwner():
+                return sites.site_text(self.site)
             case UnanchorableChildRead(program=program, path=path):
                 return f'child {program} reading {path}'
             case CodeSite() | ChildReadSite():
@@ -228,11 +222,9 @@ def _is_defect(row: Row | None) -> bool:
     return row is not None and row.access_class is AccessClass.DEFECT
 
 
-def _anchor(site: Site) -> DefectSite | LibraryPackage:
+def _anchor(site: Site) -> DefectSite | PackageOwner:
     match site:
-        case FunctionId(path=path, qualname=qualname):
-            return CodeSite(f'{path}::{qualname}')
-        case ModuleOwner(path=path):
-            return CodeSite(path)
-        case PackageOwner(name=name):
-            return LibraryPackage(name)
+        case FunctionId() | ModuleOwner():
+            return CodeSite(sites.site_text(site))
+        case PackageOwner():
+            return site

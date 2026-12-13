@@ -15,14 +15,12 @@ from df_observation_file import (
     ChildObservation,
     ChildRoute,
     ChildTrace,
-    FunctionId,
-    ModuleOwner,
     ObservationFile,
-    PackageOwner,
     Site,
 )
 
 from orchestrator.verify_cache.observation_store import TestRef
+from orchestrator.verify_cache.stage1 import sites
 from orchestrator.verify_cache.stage1.passes import (
     ChargedWork,
     ModuleObservations,
@@ -69,12 +67,8 @@ class GapsTableRow:
                 return 'no site'
             case WorkerSession(module=module, worker=worker):
                 return f'{module} worker {worker}'
-            case FunctionId(path=path, qualname=qualname):
-                return f'{path}::{qualname}'
-            case ModuleOwner(path=path):
-                return path
-            case PackageOwner(name=name):
-                return f'library package {name}'
+            case site:
+                return sites.site_text(site)
 
 
 @dataclass(frozen=True)
@@ -100,7 +94,7 @@ def gaps_table(read: ReadPasses) -> tuple[GapsTableRow, ...]:
         GapsTableRow(gap, site, frozenset(tests[gap, site]), _summed(tests[gap, site], seconds), tuple(found))
         for (gap, site), found in details.items()
     )
-    return tuple(sorted(rows, key=lambda row: (-row.seconds, row.gap.value, repr(row.site))))
+    return tuple(sorted(rows, key=lambda row: (-row.seconds, row.gap.value, row.site_text)))
 
 
 def _summed(tests: set[TestRef], seconds: Mapping[TestRef, float]) -> float:

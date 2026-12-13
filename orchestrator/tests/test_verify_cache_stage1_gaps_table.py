@@ -40,6 +40,7 @@ from orchestrator.verify_cache.stage1.gaps_table import (
     gaps_table,
 )
 from orchestrator.verify_cache.stage1.passes import ReadPasses, read_store
+from orchestrator.verify_cache.stage1.sites import site_text
 
 SPAWNER = FunctionId('orchestrator/src/orchestrator/run.py', 'Runner.spawn', 7)
 T = 'tests/test_x.py::test_t'
@@ -73,6 +74,7 @@ class TestRow33:
         [row] = _table(store, records)
         assert row.gap is ToolGap.CHILD_NOT_FINAL
         assert row.site == SPAWNER
+        assert row.site_text == site_text(SPAWNER)
         assert row.tests == frozenset({_ref(T)})
         assert row.seconds == 3.0
 
@@ -195,3 +197,16 @@ class TestTableShape:
             observed_test(T2, seconds=4.0, children=(child(SPAWNER, trace=ChildTrace.MISSING),)),
         )
         assert [row.gap for row in _table(store, records)] == [ToolGap.CHILD_TRACE_MISSING, ToolGap.CHILD_NOT_FINAL]
+
+    def test_rows_of_equal_seconds_and_gap_come_in_site_text_order(self, store: ObservationStore) -> None:
+        records = (
+            observed_test(
+                T,
+                unplaced=(UnplacedAccess('Read relative path data.txt', SPAWNER, 'no working directory'),),
+                accesses=(path_access('/srv/data', Row.UNLISTED_OUTSIDE_PATH, None),),
+            ),
+        )
+        rows = _table(store, records)
+        assert [(row.gap, row.seconds) for row in rows] == [(ToolGap.UNPLACED_ACCESS, rows[0].seconds)] * 2
+        assert [row.site for row in rows] == [None, SPAWNER]
+        assert [row.site_text for row in rows] == sorted(row.site_text for row in rows)
