@@ -356,3 +356,15 @@ class TestToDefectRow:
         assert '/srv/data/0' in statement
         assert '/srv/data/49' not in statement
         assert 'more' in statement
+
+    def test_the_statement_describes_an_abstract_socket_as_such(
+        self, store: ObservationStore, tree: Path, home: Path,
+    ) -> None:
+        [row] = _table(store, tree, home, (observed_test(T, accesses=(_unix_socket(None),)),))
+        statement = row.to_defect_row(hold=None).statement
+        assert 'abstract' in statement
+        assert 'None' not in statement
+
+    def test_the_statement_names_a_named_socket_s_path(self, store: ObservationStore, tree: Path, home: Path) -> None:
+        [row] = _table(store, tree, home, (observed_test(T, accesses=(_unix_socket('/run/app.sock'),)),))
+        assert 'unix socket /run/app.sock' in row.to_defect_row(hold=None).statement
