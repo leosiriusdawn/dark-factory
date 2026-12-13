@@ -36,6 +36,7 @@ import asyncio
 import contextlib
 import fcntl
 import logging
+import math
 import os
 import re
 import time
@@ -50,6 +51,8 @@ from _merge_lane_fakes import (
     FakeClock,
     FakeVerifier,
     RecordingEscalations,
+    VerifyScript,
+    delegates_to,
     fails,
     hangs_until,
     lane_finalizing,
@@ -73,7 +76,8 @@ from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 
 if TYPE_CHECKING:
     from orchestrator.merge_lane import MergeLane
-    from orchestrator.merge_lane.types import RealMergeItem
+    from orchestrator.merge_lane.types import DiskGuardOutcome, RealMergeItem
+    from orchestrator.verify import VerifyResult
     from orchestrator.verify_runner import HostLease
 
 pytestmark = pytest.mark.medium
@@ -742,6 +746,33 @@ class _FirstPollCountingClock(_ProbeSuspendingClock):
         if self.content_probes_at_first_poll is None:
             self.content_probes_at_first_poll = len(self.content_probes)
         return await super().wait_for_any(aws, timeout)
+
+
+class _PollCountingClock(FakeClock):
+    """A ``FakeClock`` that counts the abort poll's completed waits: each
+    ``wait_for_any`` return is one, for the reason ``_FirstPollCountingClock``
+    gives.
+    """
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.polls_returned = 0
+        self.poll_bell = asyncio.Event()
+
+    async def wait_for_any(
+        self, aws: Collection[asyncio.Future[Any]], timeout: float,
+    ) -> set[asyncio.Future[Any]]:
+        done = await super().wait_for_any(aws, timeout)
+        self.polls_returned += 1
+        self.poll_bell.set()
+        return done
+
+    async def await_polls(self, n: int) -> None:
+        """Wait until *n* more abort polls have completed, counting rather than one-shot."""
+        target = self.polls_returned + n
+        while self.polls_returned < target:
+            self.poll_bell.clear()
+            await self.poll_bell.wait()
 
 
 class _SeedWalkHoldingClock(FakeClock):
@@ -2289,6 +2320,17 @@ def _local_lease() -> Any:
     return HostLease(name='local', runner=fake_local, is_local=True)
 
 
+def _hang_that_starts_lane_time(clock: FakeClock) -> VerifyScript:
+    """A verify script that starts lane time only once its verify is in its hang."""
+
+    async def _hang(*_args: object, **_kwargs: object) -> VerifyResult:
+        clock.tick = _LANE_SECS_PER_READING
+        await asyncio.Event().wait()
+        raise AssertionError('unreachable: nothing sets the hang event')
+
+    return delegates_to(_hang)
+
+
 async def _strike_dead_verifies(
     worker: Any,
     verifier: FakeVerifier,
@@ -2301,8 +2343,9 @@ async def _strike_dead_verifies(
 ) -> None:
     """Leave *task_id* with *strikes* real consecutive no-progress aborts.
 
-    Each strike is a verify that hangs on a moving lane clock until the
-    no-progress budget aborts and re-queues it; the re-queued request is
+    Each strike is a verify in its hang: lane time stands still until the
+    strike's verify is in its hang, then moves an hour per reading until the
+    no-progress budget aborts and re-queues it. The re-queued request is
     drained, and the clock, the abort-poll cadence and the verifier's record
     of what it verified are put back afterwards.
     """
@@ -2311,9 +2354,9 @@ async def _strike_dead_verifies(
     dispatcher = worker.verify_dispatch
     poll, tick = dispatcher.VERIFY_ABANDON_POLL_SECS, clock.tick
     dispatcher.VERIFY_ABANDON_POLL_SECS = 0.02
-    clock.tick = _LANE_SECS_PER_READING
     for strike in range(strikes):
-        verifier.then(hangs_until(asyncio.Event()))
+        clock.tick = 0.0
+        verifier.then(_hang_that_starts_lane_time(clock))
         req, item = await _make_merged_item(
             git_ops, config, f'{task_id}-strike-{strike}', f'strike{strike}.py',
             f's={strike}\n', task_id=task_id,
@@ -2332,6 +2375,60 @@ async def _strike_dead_verifies(
     verifier.verify_calls.clear()
     verifier.entered_count = 0
     assert dispatcher.dead_verify_aborts(task_id) == strikes
+
+
+class _SlowToStartVerifier(FakeVerifier):
+    """A ``FakeVerifier`` whose verifies are slow to start, measured in abort polls.
+
+    ``ensure_disk_space`` is the first step of the launched verify task, so
+    holding it for *polls* completed abort polls is a verify a loaded host
+    has not yet brought to ``run_scoped``.
+    """
+
+    def __init__(self, clock: _PollCountingClock, polls: int) -> None:
+        super().__init__()
+        self.clock = clock
+        self.polls = polls
+        self.held = 0
+
+    async def ensure_disk_space(
+        self,
+        git_ops: Any,
+        merge_wt: Path,
+        min_free_bytes: int,
+        task_id: str,
+        keep_worktrees: Collection[Path] | None = None,
+    ) -> DiskGuardOutcome:
+        self.held += 1
+        await self.clock.await_polls(self.polls)
+        return await super().ensure_disk_space(
+            git_ops, merge_wt, min_free_bytes, task_id, keep_worktrees,
+        )
+
+
+@pytest.mark.asyncio
+class TestStrikeDeadVerifies:
+    """``_strike_dead_verifies`` lands each strike on a verify that is in its
+    hang (task 13846), however long the verify takes to get there."""
+
+    async def test_a_strike_lands_on_a_verify_however_slow_it_is_to_start(
+        self, git_ops: GitOps, config: OrchestratorConfig,
+    ) -> None:
+        from orchestrator.merge_lane.verify_dispatch import VerifyDispatcher
+
+        budget = VerifyDispatcher.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS
+        polls = math.ceil(budget / _LANE_SECS_PER_READING) + 1
+        clock = _PollCountingClock()
+        verifier = _SlowToStartVerifier(clock, polls)
+        q: asyncio.Queue[MergeRequest] = asyncio.Queue()
+        worker = make_lane(git_ops, q, verifier=verifier, clock=clock)
+
+        await _strike_dead_verifies(
+            worker, verifier, clock, q, git_ops, config, 'slow-start', 2,
+        )
+
+        assert verifier.held == 2
+        assert verifier.next_script('slow-start') is verifier.default
 
 
 def _held_lane_reset(warm_path: Path, holder_pgid: int) -> Any:
