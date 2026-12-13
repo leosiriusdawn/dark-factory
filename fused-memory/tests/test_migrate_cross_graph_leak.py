@@ -30,6 +30,7 @@ from _store_mutation_preflight_contract import (
 
 from fused_memory.backends.graph_access import GraphHandle
 from fused_memory.backends.graphiti_client import GraphitiBackend
+from fused_memory.backends.identity_lock import IdentityLockBusy
 from fused_memory.maintenance.cross_graph_move import (
     CreateResult,
     SubgraphEdgeResult,
@@ -1134,6 +1135,29 @@ class TestRunApplyRekeyAndGuard:
             'uuid': 'u-rekey', 'disposition': _mod.REKEY, 'applied': True, 'blocked': False,
         }]
         assert report['exit_code'] == 0
+
+    @pytest.mark.asyncio
+    async def test_a_busy_rekey_graph_blocks_that_node_naming_the_holder(
+        self, make_graphiti, tmp_path, monkeypatch,
+    ):
+        rekey_node = _classified_node(
+            'u-rekey', source_graph='know_live', target_graph='know_live',
+            disposition=_mod.REKEY,
+        )
+        manifest_path = self._write_manifest(tmp_path, [rekey_node], {'know_live': 1})
+        busy = IdentityLockBusy('know_live', 0.2, holder_pid=4242)
+        rekey_mock = AsyncMock(side_effect=busy)
+        monkeypatch.setattr(_mod, 'rekey_node_in_place', rekey_mock)
+        graphiti = make_graphiti({'know_live': _make_graph_mock(ro_pages=[[]])})
+
+        report = await _mod.run(_args(apply=True, manifest=str(manifest_path)), graphiti)
+
+        rekey_mock.assert_awaited_once_with(graphiti, 'u-rekey', 'know_live', 'know_live')
+        assert report['apply_results'] == [{
+            'uuid': 'u-rekey', 'disposition': _mod.REKEY, 'applied': False, 'blocked': True,
+            'error': str(busy),
+        }]
+        assert report['exit_code'] != 0
 
     @pytest.mark.asyncio
     async def test_move_or_merge_with_source_equals_target_is_refused(
@@ -2377,7 +2401,7 @@ class TestRunApplyStoreMutationPreflight:
         assert {r['uuid'] for r in report['apply_results'] if r['applied']} == {
             'u-move', 'u-merge', 'u-rekey',
         }
-        mocks['rekey'].assert_awaited_once()
+        mocks['rekey'].assert_awaited_once_with(graphiti, 'u-rekey', 'reify', 'dark_factory')
         mocks['create'].assert_awaited_once()
         mocks['recreate'].assert_awaited_once()
         assert mocks['delete'].await_count == 2

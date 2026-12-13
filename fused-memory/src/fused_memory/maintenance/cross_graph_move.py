@@ -1713,6 +1713,35 @@ async def delete_source_node(graphiti: Any, uuid: str, source_graph: str) -> Non
         )
 
 
+async def rekey_node_in_place(
+    graphiti: Any, uuid: str, source_graph: str, new_group_id: str,
+) -> None:
+    """Rewrite ``group_id`` to *new_group_id* on Entity *uuid* in *source_graph*,
+    its incident RELATES_TO edges and its incoming MENTIONS links.
+
+    Only ``SET``, never ``CREATE`` or ``DETACH DELETE``, so no window opens in
+    which the node's only copy can be lost. Holds *source_graph*, the one graph
+    it writes, as a MAINTENANCE caller; *new_group_id* is a property value.
+    """
+    async with graphiti.bounded_identity_locks(
+        (source_graph,), caller=IdentityCaller.MAINTENANCE,
+    ):
+        graph = graphiti.graph_access.graph(source_graph)
+        params = {'uuid': uuid, 'gid': new_group_id}
+        await graph.query(
+            'MATCH (n:Entity {uuid: $uuid}) SET n.group_id = $gid',
+            params, op='rekey_node_in_place',
+        )
+        await graph.query(
+            'MATCH (n:Entity {uuid: $uuid})-[e:RELATES_TO]-(m:Entity) SET e.group_id = $gid',
+            params, op='rekey_node_in_place',
+        )
+        await graph.query(
+            'MATCH (ep:Episodic)-[e:MENTIONS]->(n:Entity {uuid: $uuid}) SET e.group_id = $gid',
+            params, op='rekey_node_in_place',
+        )
+
+
 @dataclass
 class EpisodeCreateResult:
     """Result of a ``create_moved_episode`` call (Phase A: episode-only create).
