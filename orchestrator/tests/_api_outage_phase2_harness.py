@@ -280,7 +280,7 @@ class _WorkflowFactory:
         wf = real_build_workflow(**{
             **kwargs,
             'steward_factory': self._stewards.get(member.task_id),
-            'initial_plan': one_step_plan(member.task_id) if member.starts_planned else None,
+            'initial_plan': one_step_plan(assignment) if member.starts_planned else None,
             'task_verify': self._verify,
         })
         self._sequence += 1

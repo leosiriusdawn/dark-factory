@@ -38,9 +38,10 @@ import pytest
 from _orch_helpers import HermeticMcpSession
 from escalation.queue import EscalationQueue
 from shared.task_statuses import TaskStatus
+from shared.task_text_fingerprint import task_text_fingerprint
 
 from orchestrator.agents.invoke import AgentResult
-from orchestrator.artifacts import ReviewAggregation, TaskArtifacts
+from orchestrator.artifacts import PLAN_TASK_TEXT_FP_KEY, ReviewAggregation, TaskArtifacts
 from orchestrator.config import OrchestratorConfig, TranscriptArchiveConfig
 from orchestrator.harness import Harness
 from orchestrator.run_reports import TaskReport
@@ -337,10 +338,12 @@ def cast_assignment(
     )
 
 
-def one_step_plan(task_id: str) -> dict:
+def one_step_plan(assignment: TaskAssignment) -> dict:
+    """A one-step plan for *assignment*, authored against its current task text."""
+    task = assignment.task
     return {
-        'task_id': task_id,
-        'title': f'task {task_id}',
+        'task_id': assignment.task_id,
+        'title': f'task {assignment.task_id}',
         'files': [],
         'analysis': 'provider-outage simulation',
         'prerequisites': [],
@@ -348,6 +351,7 @@ def one_step_plan(task_id: str) -> dict:
             'id': 'step-1', 'type': 'impl', 'description': 'do the work', 'status': 'pending',
             'commit': None, 'prerequisites': [], 'files': [],
         }],
+        PLAN_TASK_TEXT_FP_KEY: task_text_fingerprint(task.get('description'), task.get('details')),
     }
 
 
