@@ -10,7 +10,6 @@ import dataclasses
 import json
 import logging
 import os
-import subprocess
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, date, datetime, timedelta
@@ -307,12 +306,6 @@ async def _real_pytest_scene(
         yield scene
 
 
-def _merge_base(worktree: Path) -> str:
-    return subprocess.run(
-        ['git', '-C', str(worktree), 'merge-base', 'main', 'HEAD'], check=True, capture_output=True, text=True,
-    ).stdout.strip()
-
-
 def _non_passing_rows(db: Path) -> list[NonPassingExecution]:
     now = datetime.now(UTC)
     rows = non_passing(db, since=now - timedelta(hours=1), until=now + timedelta(hours=1))
@@ -341,7 +334,8 @@ class TestThroughTheInProcessRemote:
             assert result.passed, result.summary
             assert result.run_key is not None
             assert run_identity(db, result.run_key) == RunIdentity(
-                result.run_key, Stage.TASK, LAPTOP, scene.task_id, 1, scene.tip, _merge_base(scene.worktree), None,
+                result.run_key, Stage.TASK, LAPTOP, scene.task_id, 1, scene.tip,
+                await scene.harness.git_ops.merge_base_with_main(scene.tip), None,
                 dispatch_reason='remote',
             )
             since, until = _window()
