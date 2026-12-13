@@ -1188,7 +1188,7 @@ class TestFiguresI19:
         assert any(STATE_TEXT[SectionState.INPUT_UNREADABLE] in line and HEAD in line for line in table_4), table_4
         assert _last_run(layout)['sections']['table_4']['state'] == 'input_unreadable'
 
-    async def test_a_keyed_record_that_cannot_be_written_prints_input_unreadable_and_exits_0(
+    async def test_a_keyed_record_that_cannot_be_written_prints_figures_failed_and_exits_0(
         self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
     ) -> None:
         _keyed_scene(layout)
@@ -1198,12 +1198,13 @@ class TestFiguresI19:
         status, lines = await _report(layout, server_url, capsys)
         assert status == 0
         table_4 = _section(lines, TABLE_4_HEADING)
-        assert any(STATE_TEXT[SectionState.INPUT_UNREADABLE] in line for line in table_4[1:]), table_4
+        assert any(STATE_TEXT[SectionState.FIGURES_FAILED] in line for line in table_4[1:]), table_4
+        assert not any(STATE_TEXT[SectionState.INPUT_UNREADABLE] in line for line in table_4[1:]), table_4
         assert any('Table 1' in line for line in lines)
         record = _last_run(layout)
         for name in ('table_4', *FIGURE_SECTIONS):
-            assert record['sections'][name]['state'] == 'input_unreadable', name
-        assert record['keying']['state'] == 'input_unreadable'
+            assert record['sections'][name]['state'] == 'figures_failed', name
+        assert record['keying']['state'] == 'figures_failed'
         assert record['keying']['failure']
         assert blocked.is_file()
 

@@ -186,7 +186,8 @@ FilingOutcome = FilingAttempted | FilingNotAttempted | FilingInterrupted
 
 @dataclass(frozen=True)
 class FiguresNotMeasured:
-    """Why no figure was measured: the passes could not be read, or the figures' input could not be (*reason*)."""
+    """Why no figure was measured (*reason*): the passes could not be read, the figures' input could not be, or
+    the figures failed otherwise."""
 
     state: SectionState
     reason: str
@@ -242,14 +243,18 @@ def _read_tables(inputs: ReportInputs) -> tuple[StoreRead, Tables]:
 
 
 async def _figures(inputs: ReportInputs, read: NoProducer | ReadPasses) -> Figures | FiguresNotMeasured:
-    """The figures, measured off the event loop (INV-8); an input they could not read is a state, never an exit."""
+    """The figures, measured off the event loop (INV-8); a failure is a state, never an exit. A git tree that
+    could not be read is INPUT_UNREADABLE. Every other read is a typed state inside the figures, so an OSError or
+    a graph part store error reaching here is not about reading input: writing what the figures keep, say."""
     figure_inputs = FigureInputs(
         inputs.tree, inputs.main_checkout, inputs.runs_db, inputs.keying, inputs.now, inputs.main_ref,
     )
     try:
         return await asyncio.to_thread(measure_figures, figure_inputs, read)
-    except (GraphBuildError, TreeReadError, PartStoreError, OSError) as exc:
+    except (GraphBuildError, TreeReadError) as exc:
         return FiguresNotMeasured(SectionState.INPUT_UNREADABLE, f'{type(exc).__name__}: {exc}')
+    except (PartStoreError, OSError) as exc:
+        return FiguresNotMeasured(SectionState.FIGURES_FAILED, f'{type(exc).__name__}: {exc}')
 
 
 async def _home_hold(read: StoreRead, tables: Tables, tree: Path) -> str | None:
