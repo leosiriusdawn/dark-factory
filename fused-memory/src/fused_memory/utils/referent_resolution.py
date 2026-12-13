@@ -399,6 +399,17 @@ def local_referent(referent: Referent, *, group_id: str) -> Referent:
     return referent
 
 
+def qualified_referent(referent: Referent, *, project_id: str) -> Referent:
+    """*referent* with its project spelled out: an own-project one takes *project_id*.
+
+    The one home of how a declared link is stored, so the notes keys and the
+    graph registry name the same task the same way.
+    """
+    if referent.project_id:
+        return referent
+    return Referent(kind=referent.kind, number=referent.number, project_id=project_id)
+
+
 _ASCII_DIGITS = frozenset('0123456789')
 
 

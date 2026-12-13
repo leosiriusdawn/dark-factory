@@ -36,6 +36,7 @@ from fused_memory.utils.referent_resolution import (
     Relation,
     _conflicting_referents,
     parse_declaration,
+    qualified_referent,
     resolve_referents,
     union_links,
 )
@@ -2289,6 +2290,18 @@ class TestUnionLinks:
 
     def test_an_empty_union_is_empty(self):
         assert union_links([]) == ()
+
+
+class TestQualifiedReferent:
+    """How a declared link is stored: the project is always spelled out."""
+
+    def test_an_own_project_referent_takes_the_writes_project(self):
+        assert qualified_referent(_TASK_3127, project_id=GROUP) == Referent(
+            number='3127', project_id=GROUP,
+        )
+
+    def test_a_foreign_referent_keeps_its_project(self):
+        assert qualified_referent(_REIFY_132, project_id=GROUP) == _REIFY_132
 
 
 class TestDeclarationToEntities:

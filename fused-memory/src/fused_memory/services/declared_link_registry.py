@@ -28,7 +28,7 @@ from shared.async_sqlite_base import (
 from fused_memory.services.journaled_ops import journaled_backend_call
 from fused_memory.services.write_journal import WriteJournal
 from fused_memory.utils.canonical_labels import Referent
-from fused_memory.utils.referent_resolution import DeclaredLink, Relation
+from fused_memory.utils.referent_resolution import DeclaredLink, Relation, qualified_referent
 
 logger = logging.getLogger(__name__)
 
@@ -114,16 +114,11 @@ class DeclaredLinkRegistry:
         Idempotent: a repeat call replaces each ``(episode, task)`` row.
         """
         created_at = datetime.now(UTC).isoformat()
-        rows = [
-            (
-                episode_uuid,
-                link.referent.project_id or project_id,
-                link.referent.number,
-                link.relation.value if link.relation is not None else None,
-                created_at,
-            )
-            for link in links
-        ]
+        rows = []
+        for link in links:
+            referent = qualified_referent(link.referent, project_id=project_id)
+            relation = link.relation.value if link.relation is not None else None
+            rows.append((episode_uuid, referent.project_id, referent.number, relation, created_at))
         async with self._require_access().write() as db:
             await db.executemany(
                 'INSERT OR REPLACE INTO declared_links '

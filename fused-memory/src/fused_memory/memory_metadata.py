@@ -95,12 +95,13 @@ from fused_memory.topic_slug import (
 # It moved to ``utils/validation.py`` so the delete_memory guards, recon_report's
 # citation gate and citation_verifier's forwarding-pointer guard all answer
 # "is this a canonical full UUID" from ONE definition (INV-5).
-from fused_memory.utils.canonical_labels import Referent, parse_node_name
+from fused_memory.utils.canonical_labels import parse_node_name
 from fused_memory.utils.referent_resolution import (
     Declaration,
     DeclaredLink,
     Relation,
     is_repo_relative_path,
+    qualified_referent,
 )
 from fused_memory.utils.validation import is_full_uuid
 
@@ -812,8 +813,7 @@ def stamp_declaration(
     if declaration is None:
         return
     refs = [
-        (Referent(kind=link.referent.kind, number=link.referent.number,
-                  project_id=link.referent.project_id or project_id).node_name, link.relation)
+        (qualified_referent(link.referent, project_id=project_id).node_name, link.relation)
         for link in declaration.task_links
     ]
     if refs:
