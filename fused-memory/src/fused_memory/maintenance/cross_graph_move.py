@@ -48,6 +48,7 @@ from typing import Any
 
 from fused_memory.backends.graph_access import GraphHandle, paged_ro_query
 from fused_memory.backends.graphiti_client import IdentityCaller, NodeNotFoundError
+from fused_memory.backends.identity_lock import HANDOFF_GAP_S
 from fused_memory.backends.relates_to_schema import (
     CROSS_GRAPH_REASSERTED_PROPERTIES,
     cross_graph_property_map,
@@ -1270,11 +1271,19 @@ async def recreate_subgraph_relationships(graphiti: Any, specs: list[dict]) -> S
     caller, and starts its next spec only while loop elapsed plus the slowest
     spec so far is within ``identity_lock.maintenance_max_hold_seconds``, read
     live. A chunk's first spec always runs, so a single spec slower than the
-    budget still overruns, and the release reports it. Releasing between
-    chunks is safe: the dedupe spans the whole batch, every write is guarded
-    by a presence probe in its target graph (so a re-run recreates nothing
-    twice either), and a relationship a writer adds to an already-processed
-    source copy is caught by ``delete_source_node``'s re-check.
+    budget still overruns, and the release reports it.
+
+    Between chunks Phase B holds nothing for ``identity_lock.HANDOFF_GAP_S``,
+    so a caller waiting on the host-wide holds gets in at the boundary:
+    another process's INTERACTIVE or reconciliation caller, or its queue
+    worker's acquire. The gap does not serve the γ claim gate of
+    plans/fm-cross-process-identity-exclusion-prd.md, which polls at
+    ``queue.foreign_hold_poll_seconds``, so a gated worker defers through a
+    whole Phase B (PRD D4). Releasing between chunks is safe: the dedupe
+    spans the whole batch, every write is guarded by a presence probe in its
+    target graph (so a re-run recreates nothing twice either), and a
+    relationship a writer adds to an already-processed source copy is caught
+    by ``delete_source_node``'s re-check.
 
     Raises:
         A single edge's or link's embedding read or CREATE failing is
@@ -1294,6 +1303,8 @@ async def recreate_subgraph_relationships(graphiti: Any, specs: list[dict]) -> S
                 touched, caller=IdentityCaller.MAINTENANCE,
             ):
                 await _recreate_chunk(graphiti, pending, batch, result)
+            if pending:
+                await asyncio.sleep(HANDOFF_GAP_S)
     except Exception as exc:
         exc.partial_result = result  # type: ignore[attr-defined]
         raise
