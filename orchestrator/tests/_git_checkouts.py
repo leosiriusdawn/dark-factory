@@ -10,11 +10,12 @@ import subprocess
 from pathlib import Path
 
 
-def git(*args: str, cwd: Path) -> None:
-    """Run one git command in *cwd*, failing loudly."""
-    subprocess.run(
+def git(*args: str, cwd: Path) -> str:
+    """Run one git command in *cwd*, failing loudly; its stripped stdout."""
+    done = subprocess.run(
         ['git', *args], cwd=str(cwd), check=True, capture_output=True, text=True,
     )
+    return done.stdout.strip()
 
 
 def main_checkout_with_lane(root: Path) -> tuple[Path, Path]:
