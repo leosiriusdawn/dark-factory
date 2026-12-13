@@ -158,6 +158,28 @@ class TestWrites:
             (AmendmentClaim.REOPENED, WriteOutcome.ADOPTED, 'amend-2'),
         ]
 
+    def test_write_rows_hold_every_outcome_with_its_detail_oldest_first(self, ledger):
+        run_id = ledger.begin_run(started_at=T0)
+        ledger.record_write(
+            run_id, KEY, AmendmentClaim.OVERTAKEN, WriteOutcome.STALE_INPUT,
+            parent_id='note-1', amendment_id=None, detail='status: judged done, now pending', at=T0,
+        )
+        ledger.record_write(
+            run_id, KEY, AmendmentClaim.OVERTAKEN, WriteOutcome.WRITTEN,
+            parent_id='note-1', amendment_id='amend-1', at=T0 + timedelta(hours=1),
+        )
+        ledger.record_write(
+            run_id, FILE_KEY, AmendmentClaim.OVERTAKEN, WriteOutcome.FAILED,
+            parent_id='note-2', amendment_id=None, detail='NearDuplicate', at=T0,
+        )
+
+        rows = ledger.write_rows(KEY)
+
+        assert [(row.outcome, row.amendment_id, row.detail) for row in rows] == [
+            (WriteOutcome.STALE_INPUT, None, 'status: judged done, now pending'),
+            (WriteOutcome.WRITTEN, 'amend-1', ''),
+        ]
+
     def test_ledgered_amendment_ids_are_per_parent(self, ledger):
         run_id = ledger.begin_run(started_at=T0)
         ledger.record_write(
