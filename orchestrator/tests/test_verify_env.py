@@ -9,9 +9,12 @@ orchestrator/src/orchestrator/verify.py::_target_subprocess_env.
 """
 
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+from shared.agent_pytest_recording import RECORD_DIR_ENV, RECORDER_DIR, with_agent_pytest_recording
 
 from orchestrator import verify
 from orchestrator.verify import _target_subprocess_env
@@ -94,6 +97,18 @@ class TestTargetSubprocessEnvScrub:
         assert "VIRTUAL_ENV" not in env
         assert f"{ORCH_VENV}/bin" not in env["PATH"].split(os.pathsep)
         assert "/home/leo/.cargo/bin" in env["PATH"].split(os.pathsep)
+
+    def test_the_agent_pytest_recording_env_is_scrubbed_and_ambient_pythonpath_kept(self, monkeypatch):
+        fake_environ = with_agent_pytest_recording(
+            {"PATH": "/usr/bin", "PYTHONPATH": "/ambient/entry"}, Path("/tmp/agent-pytest/k")
+        )
+        monkeypatch.setattr(verify.os, "environ", fake_environ)
+
+        env = _target_subprocess_env(None)
+
+        assert RECORD_DIR_ENV not in env
+        assert str(RECORDER_DIR) not in env.get("PYTHONPATH", "").split(os.pathsep)
+        assert "/ambient/entry" in env["PYTHONPATH"].split(os.pathsep)
 
     def test_noop_when_no_virtual_env_active(self, monkeypatch):
         # If the orchestrator is launched without a venv (no VIRTUAL_ENV), the
@@ -309,3 +324,24 @@ class TestAccountPoolScrub:
         assert rc == 0, out
         assert not timed_out
         assert "absent|openai-probe" in out
+
+    @pytest.mark.large
+    @pytest.mark.asyncio
+    async def test_a_verify_leg_in_an_agent_env_does_not_record_as_the_agent(self, tmp_path, monkeypatch):
+        repo = tmp_path / "repo"
+        (repo / "tests").mkdir(parents=True)
+        (repo / "tests" / "test_ok.py").write_text("def test_ok():\n    assert True\n")
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        record_dir = tmp_path / "record"
+        record_dir.mkdir()
+        for name in ("PYTEST_CURRENT_TEST", "PYTEST_XDIST_WORKER", "PYTEST_ADDOPTS"):
+            monkeypatch.delenv(name, raising=False)
+        for name, value in with_agent_pytest_recording(os.environ, record_dir).items():
+            monkeypatch.setenv(name, value)
+
+        rc, out, timed_out = await verify._run_cmd(
+            f"{sys.executable} -m pytest -q -p no:cacheprovider tests", repo, timeout=120.0,
+        )
+
+        assert (rc, timed_out) == (0, False), out
+        assert list(record_dir.glob("*.jsonl")) == []
