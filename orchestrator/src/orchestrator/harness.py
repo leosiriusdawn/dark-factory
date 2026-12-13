@@ -11516,9 +11516,24 @@ class Harness:
         )
         if block is None:
             return
-        skip = block.static_skip or await self._dispatch_auto_eval_redo(
-            assignment, report, block.optimistic_path,
-        )
+        skip = block.static_skip
+        if skip is None:
+            try:
+                skip = await self._dispatch_auto_eval_redo(
+                    assignment, report, block.optimistic_path,
+                )
+            except Exception as exc:
+                try:
+                    self._emit_auto_eval_skipped(
+                        assignment.task_id, report, block,
+                        AutoEvalSkip(AutoEvalSkipReason.HOOK_RAISED),
+                        error=type(exc).__name__,
+                    )
+                except Exception:
+                    logger.exception(
+                        'Task %s: auto_eval_skipped emit failed', assignment.task_id,
+                    )
+                raise
         if skip is not None:
             self._emit_auto_eval_skipped(assignment.task_id, report, block, skip)
 
@@ -11528,19 +11543,20 @@ class Harness:
         report: TaskReport,
         block: OptimisticBlock,
         skip: AutoEvalSkip,
+        error: str | None = None,
     ) -> None:
-        if self.event_store:
-            self.event_store.emit(
-                EventType.auto_eval_skipped,
-                task_id=str(task_id),
-                data={
-                    'reason': skip.reason.value,
-                    'optimistic_path': block.optimistic_path,
-                    'block_phase': report.block_phase,
-                    'block_category': report.block_category,
-                    'redo_task_id': skip.redo_task_id,
-                },
-            )
+        if not self.event_store:
+            return
+        data = {
+            'reason': skip.reason.value,
+            'optimistic_path': block.optimistic_path,
+            'block_phase': report.block_phase,
+            'block_category': report.block_category,
+            'redo_task_id': skip.redo_task_id,
+        }
+        if error is not None:
+            data['error'] = error
+        self.event_store.emit(EventType.auto_eval_skipped, task_id=str(task_id), data=data)
 
     async def _dispatch_auto_eval_redo(
         self, assignment, report: TaskReport, optimistic_path: str,
