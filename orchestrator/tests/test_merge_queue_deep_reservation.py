@@ -24,6 +24,7 @@ from typing import Any
 
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
+from _lane_scene_reads import landed_task_files, parked_behind_a_build
 from _merge_deep_scene import _permit_census, _spy_chain_lane_release
 from _merge_lane_fakes import (
     FakeClock,
@@ -134,19 +135,7 @@ def _reservations(lane: MergeLane) -> list[dict[str, Any]]:
 
 
 async def _landed_task_files(scene: _Scene) -> list[str]:
-    """The task files main's first-parent history added, oldest first."""
-    _, log, _ = await _run(
-        ['git', 'log', '--first-parent', '--reverse', '--format=%H', 'main'],
-        cwd=scene.git_ops.project_root,
-    )
-    landed: list[str] = []
-    for sha in log.split()[1:]:
-        _, names, _ = await _run(
-            ['git', 'diff', '--name-only', '--diff-filter=A', f'{sha}^1', sha],
-            cwd=scene.git_ops.project_root,
-        )
-        landed.extend(n.removesuffix('.txt') for n in names.split() if n.endswith('.txt'))
-    return landed
+    return await landed_task_files(scene.git_ops.project_root)
 
 
 class _FirstVerifyScripted(FakeVerifier):
@@ -775,15 +764,6 @@ async def _lane_time_passes(run: _Lane, secs: float) -> None:
 _AWAITING_DISPATCH = ('awaiting_verify', 'awaiting_host')
 
 
-def _parked_for_the_build(caplog: pytest.LogCaptureFixture, task_id: str) -> bool:
-    """Whether *task_id*'s dispatch was parked behind an undecided chain build (task 12569)."""
-    return any(
-        record.getMessage().startswith(f'Task {task_id}: ')
-        and 'parked until the build decides' in record.getMessage()
-        for record in caplog.records
-    )
-
-
 class TestDTheLookAheadWaitsForTheChainDecision:
     """D: the merger's look-ahead waits until S's dispatch has decided its chain."""
 
@@ -1367,7 +1347,6 @@ class TestHTheChainBuildsInsideTheVerifyTask:
 
     async def test_a_head_alone_chains_while_a_second_entry_waits_for_its_build(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-        caplog: pytest.LogCaptureFixture,
     ) -> None:
         """Epsilon (task 8527): H was merged and S stacked on it while chains
         were off. A reload turns them on before H dispatches, alone in the
@@ -1382,7 +1361,6 @@ class TestHTheChainBuildsInsideTheVerifyTask:
             chain_reservation_timeout_secs=1e9, depth_table=[DepthRow(0.0, 3)],
         )
         scene = _scene(tmp_path, monkeypatch, merge_deep=deep)
-        caplog.set_level(logging.INFO, logger='orchestrator.merge_lane')
         reqs = await _requests(scene, 'H', 'S', 'F1', 'F2')
         build_entered, release_build = asyncio.Event(), asyncio.Event()
         release_h, release_s, s_entered = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -1419,7 +1397,7 @@ class TestHTheChainBuildsInsideTheVerifyTask:
 
             await allocator.release(remote_lease)
             await _until(
-                lambda: s_entered.is_set() or _parked_for_the_build(caplog, 'S'),
+                lambda: s_entered.is_set() or parked_behind_a_build(lane) > 0,
                 label="S's dispatch on the freed host met H's undecided build",
             )
             await _lane_time_passes(run, 300)

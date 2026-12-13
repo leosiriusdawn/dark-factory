@@ -76,6 +76,9 @@ READS_ONLY_THROWAWAY_REPOS: Mapping[str, str] = {
     'orchestrator/tests/_amendment_delivery_scene.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/_dispatch_base_scene.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/_landing_git_scenarios.py': 'LandingRepo wraps the tmp_path git_repo fixture',
+    'orchestrator/tests/_lane_scene_reads.py': (
+        "landed_task_files reads only the repo root its caller passes, a lane scene's tmp_path repo"
+    ),
     'orchestrator/tests/test_atomic_train_merge.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_branch_base.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_branch_stack.py': _SEEDS_ITS_OWN_REPO,
@@ -110,7 +113,6 @@ READS_ONLY_THROWAWAY_REPOS: Mapping[str, str] = {
     'orchestrator/tests/test_merge_lane_ratchet_commit_gate.py': (
         '_Repo.seeded builds its repo under tmp_path'
     ),
-    'orchestrator/tests/test_merge_lane_stacked_dispatch.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_merge_queue.py': 'GitOps over the tmp_path git_repo fixture',
     'orchestrator/tests/test_merge_queue_build_chain.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_merge_queue_chain_intact.py': _SEEDS_ITS_OWN_REPO,

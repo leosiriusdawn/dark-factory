@@ -245,6 +245,7 @@ from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
 from orchestrator.merge_lane.types import (
     CHAIN_FAULT_REASONS,
     NO_DEEP_PLACEMENT,
+    AnchorPending,
     CapPermit,
     ChainPlan,
     ChainResult,
@@ -271,6 +272,7 @@ from orchestrator.merge_lane.types import (
     MergeOutcome,
     MergeReadyPredicate,
     MergeRequest,
+    NoHost,
     OperatorMergeCancel,
     OutcomeKind,
     ParkedDispatch,
@@ -5644,6 +5646,11 @@ class SpeculativeMergeWorker:
         # dashboard via snapshot()['metrics'].  No SQLite persistence needed —
         # θ reads the live readout and the dashboard shows the live snapshot.
         self._merge_metrics: MergeMetrics = MergeMetrics()
+        # Task 12569: dispatches that started no verify, by ParkedDispatch.reason,
+        # surfaced as snapshot()['parked_dispatches'].
+        self._parked_dispatches: dict[str, int] = dict.fromkeys(
+            (NoHost.reason, AnchorPending.reason), 0,
+        )
         # Per-request drift base: request_id → main_position (landing count) at
         # the moment the request entered the merger.  Popped on clean landing
         # or conflict detection.  Mirrors the _cas_retries / _gate_retries
@@ -9203,6 +9210,9 @@ class SpeculativeMergeWorker:
           restart_drain: {admission_halted, admission_halt_reason,
             verifies_in_flight} (task 5371) — the admission halt and every merge
             verify a restart would kill, from :meth:`_verifies_in_flight`.
+          parked_dispatches: {no_host, anchor_pending} (task 12569) — how many
+            dispatches since the worker started produced no verify and parked
+            their item on the redispatch park, by :class:`ParkedDispatch` reason.
           owned_merge_worktrees: sorted resolved absolute path strings for this
             worker's merge-worktree liveness ledger (the paths
             _touch_owned_merge_worktrees heartbeats).  Read by
@@ -9524,6 +9534,7 @@ class SpeculativeMergeWorker:
             ),
             # task 7720: the lane-buffered links each deep chain holds.
             'chain_reservations': self._chain_reservations.snapshot(),
+            'parked_dispatches': dict(self._parked_dispatches),
             # θ=1993 additive key: merger-side speculation state (from
             # self._speculation_controller.snapshot()) plus
             # inflight_speculative — the count of speculative items now owned
@@ -16281,6 +16292,7 @@ class SpeculativeMergeWorker:
     def _park_undispatched(self, parked: ParkedDispatch, *, front: bool) -> None:
         """Park the item a dispatch that started no verify produced on the redispatch park."""
         item = parked.item
+        self._parked_dispatches[parked.reason] += 1
         self._note_transition(
             item.request.request_id, ItemLifecycleState.DISPATCHING,
             ItemLifecycleState.REDISPATCH_PARKED, live_obj=item,

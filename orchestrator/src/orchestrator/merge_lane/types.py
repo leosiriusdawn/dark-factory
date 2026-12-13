@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeGuard, assert_never
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeAlias, TypeGuard, assert_never
 
 from shared.branch_names import bare_queued_branch_id, canonical_queued_branch_name
 from shared.merge_evidence import MergeEvidenceViolation, VerdictFacts
@@ -2416,9 +2416,11 @@ class ParkedDispatch:
 
     ``item`` is what the dispatch produced, so a dispatch-time re-merge's
     replacement rather than the item it superseded, and its merger-ahead cap
-    is already released.
+    is already released.  ``reason`` names the kind on the wire: the worker
+    counts its parks by it (``snapshot()['parked_dispatches']``).
     """
 
+    reason: ClassVar[str]
     item: RealMergeItem
 
     def __post_init__(self) -> None:
@@ -2433,12 +2435,16 @@ class ParkedDispatch:
 class NoHost(ParkedDispatch):
     """``VerifyDispatcher.dispatch`` found no free verify host: park ``item``."""
 
+    reason = 'no_host'
+
 
 @dataclass(frozen=True)
 class AnchorPending(ParkedDispatch):
     """``item``'s live anchor is still building its planned chain, so its
     successor base is undecided: park ``item``, holding its permit, with no
     lease and no re-merge, until the build decides (task 12569)."""
+
+    reason = 'anchor_pending'
 
 
 @dataclass

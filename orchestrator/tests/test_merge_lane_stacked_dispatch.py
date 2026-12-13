@@ -14,13 +14,13 @@ import asyncio
 import collections
 import contextlib
 import dataclasses
-import logging
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
 from _git_fixtures import seed_repo
+from _lane_scene_reads import landed_task_files, parked_behind_a_build
 from _merge_deep_scene import _external_main_bump
 from _merge_lane_fakes import (
     FakeRemoteRunner,
@@ -44,7 +44,7 @@ from _merge_lane_fakes import (
 from _merge_worker_drive import make_merge_request
 from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, wait_responsive
 from _spec_lane_scene import until
-from _stacked_repo import git, rev_parse
+from _stacked_repo import rev_parse
 
 from orchestrator.config import DepthRow, GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
@@ -212,25 +212,6 @@ def _scene(tmp_path: Path, *, merge_deep: MergeDeepConfig | None = None) -> _Sce
         config=config,
         events=_RecordingEvents(tmp_path / 'events.db', 'stacked-dispatch'),
         escalations=RecordingEscalations(),
-    )
-
-
-async def _landed_task_files(repo: Path) -> list[str]:
-    """The task files main's first-parent history added, oldest first."""
-    landed: list[str] = []
-    log = await git(repo, 'log', '--first-parent', '--reverse', '--format=%H', 'main')
-    for sha in log.split()[1:]:
-        names = await git(repo, 'diff', '--name-only', '--diff-filter=A', f'{sha}^1', sha)
-        landed.extend(n.removesuffix('.txt') for n in names.split() if n.endswith('.txt'))
-    return landed
-
-
-def _parked_for_the_build(caplog: pytest.LogCaptureFixture, task_id: str) -> bool:
-    """Whether *task_id*'s dispatch was parked behind an undecided chain build (task 12569)."""
-    return any(
-        record.getMessage().startswith(f'Task {task_id}: ')
-        and 'parked until the build decides' in record.getMessage()
-        for record in caplog.records
     )
 
 
@@ -538,13 +519,12 @@ class TestADispatchBesideAnUnbuiltChainAnchorsOnItsTip:
     """
 
     async def test_the_waiting_verify_runs_on_the_built_chain_tip(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+        self, tmp_path: Path,
     ) -> None:
         scene = _scene(tmp_path, merge_deep=MergeDeepConfig(
             chain_cap=0, depth_table=[DepthRow(0.0, 3)], chain_build_timeout_secs=300,
             chain_reservation_timeout_secs=1e9,
         ))
-        caplog.set_level(logging.INFO, logger='orchestrator.merge_lane')
         h, s, f1, f2 = [await scene.request(name) for name in ('H', 'S', 'F1', 'F2')]
         everyone = (h, s, f1, f2)
         build_entered, release_build = asyncio.Event(), asyncio.Event()
@@ -574,7 +554,7 @@ class TestADispatchBesideAnUnbuiltChainAnchorsOnItsTip:
             await run.reaches(build_entered, "H's chain build stalled in its first merge", *everyone)
             await allocator.release(local_lease)
             await run.lane_run.until(
-                lambda: _parked_for_the_build(caplog, 'S'),
+                lambda: parked_behind_a_build(lane) > 0,
                 label="S parked behind H's undecided build", unresolved=everyone,
             )
             lane.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 3600
@@ -610,6 +590,6 @@ class TestADispatchBesideAnUnbuiltChainAnchorsOnItsTip:
             assert {req.task_id: req.result.result().status for req in everyone} == dict.fromkeys(
                 ('H', 'S', 'F1', 'F2'), 'done',
             )
-            assert await _landed_task_files(scene.repo) == ['H', 'F1', 'F2', 'S']
+            assert await landed_task_files(scene.repo) == ['H', 'F1', 'F2', 'S']
             assert local.verified.count('S') == 1
             assert scene.events.of(EventType.merge_verify_cancelled, 'H') == []
