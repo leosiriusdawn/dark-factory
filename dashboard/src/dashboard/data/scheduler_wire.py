@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Any
 
@@ -39,6 +39,8 @@ _ROW_REQUIRED = (frozenset(ROW_DEFAULTS) - {'lock_ix'}) | {'lock_set', 'project'
 _MODULE_REQUIRED = frozenset(MODULE_DEFAULTS) | {'path'}
 _PIN_REQUIRED = frozenset({'project', 'project_root'})
 
+_Describe = Callable[[Mapping[str, Any]], str]
+
 
 class _PathTable:
     """Each distinct path once, in first-seen order, and the index it was given."""
@@ -59,10 +61,10 @@ class _RootTable:
     def __init__(self) -> None:
         self._roots: dict[str, str] = {}
 
-    def hoist(self, entry: Mapping[str, Any], *, describe: str) -> dict[str, Any]:
+    def hoist(self, entry: Mapping[str, Any], *, describe: _Describe) -> dict[str, Any]:
         project = entry['project']
         if not isinstance(project, str):
-            raise ValueError(f'{describe} has project {project!r}, not a str')
+            raise ValueError(f'{describe(entry)} has project {project!r}, not a str')
         root = entry['project_root']
         known = self._roots.setdefault(project, root)
         if known != root:
@@ -73,10 +75,9 @@ class _RootTable:
         return dict(self._roots)
 
 
-def _require_keys(entry: Mapping[str, Any], required: Iterable[str], *, describe: str) -> None:
-    missing = sorted(set(required) - entry.keys())
-    if missing:
-        raise ValueError(f'{describe} lacks {missing}')
+def _require_keys(entry: Mapping[str, Any], required: frozenset[str], *, describe: _Describe) -> None:
+    if not required <= entry.keys():
+        raise ValueError(f'{describe(entry)} lacks {sorted(required - entry.keys())}')
 
 
 def _omit_defaults(entry: Mapping[str, Any], defaults: Mapping[str, Any]) -> dict[str, Any]:
@@ -96,24 +97,22 @@ def _describe_pin(pin: Mapping[str, Any]) -> str:
 
 
 def _compact_module(module: Mapping[str, Any], paths: _PathTable) -> dict[str, Any]:
-    _require_keys(module, _MODULE_REQUIRED, describe=_describe_module(module))
+    _require_keys(module, _MODULE_REQUIRED, describe=_describe_module)
     entry = {k: v for k, v in module.items() if k != 'path'}
     entry['path_ix'] = paths.index_of(module['path'])
     return _omit_defaults(entry, MODULE_DEFAULTS)
 
 
 def _compact_row(row: Mapping[str, Any], paths: _PathTable, roots: _RootTable) -> dict[str, Any]:
-    describe = _describe_row(row)
-    _require_keys(row, _ROW_REQUIRED, describe=describe)
-    entry = roots.hoist(row, describe=describe)
+    _require_keys(row, _ROW_REQUIRED, describe=_describe_row)
+    entry = roots.hoist(row, describe=_describe_row)
     entry['lock_ix'] = [paths.index_of(path) for path in entry.pop('lock_set')]
     return _omit_defaults(entry, ROW_DEFAULTS)
 
 
 def _compact_pin(pin: Mapping[str, Any], roots: _RootTable) -> dict[str, Any]:
-    describe = _describe_pin(pin)
-    _require_keys(pin, _PIN_REQUIRED, describe=describe)
-    return roots.hoist(pin, describe=describe)
+    _require_keys(pin, _PIN_REQUIRED, describe=_describe_pin)
+    return roots.hoist(pin, describe=_describe_pin)
 
 
 def compact_scheduler(
@@ -144,3 +143,32 @@ def compact_scheduler(
         'row_defaults': copy.deepcopy(dict(ROW_DEFAULTS)),
         'module_defaults': copy.deepcopy(dict(MODULE_DEFAULTS)),
     }
+
+
+class CompactionMemo:
+    """compact_scheduler over the last input lists it was given, compacted again only when one is a different object.
+
+    dashboard/src/dashboard/data/scheduler.py::get_scheduler_snapshot's TTL
+    cache hands every poll inside one fill the same lists, so one compaction
+    serves them all. The lists are taken as snapshots: one changed in place
+    after it was compacted is not seen. Each call gets its own top-level
+    containers, but the entries inside them are shared between calls and must
+    not be mutated.
+    """
+
+    def __init__(self) -> None:
+        self._last: tuple[tuple[object, ...], dict[str, Any]] | None = None
+
+    def compact(
+        self,
+        *,
+        rows: Sequence[Mapping[str, Any]],
+        modules: Sequence[Mapping[str, Any]],
+        pin_queue: Sequence[Mapping[str, Any]],
+    ) -> dict[str, Any]:
+        inputs = (rows, modules, pin_queue)
+        last = self._last
+        if last is None or any(new is not old for new, old in zip(inputs, last[0], strict=True)):
+            last = (inputs, compact_scheduler(rows=rows, modules=modules, pin_queue=pin_queue))
+            self._last = last
+        return {key: copy.copy(value) for key, value in last[1].items()}

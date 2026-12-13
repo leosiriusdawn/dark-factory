@@ -925,6 +925,28 @@ def test_shape_scheduler_top_level_lists_are_shallow_copies():
     assert len(paused_projects) == 1, 'paused_projects must not be mutated by caller'
 
 
+def test_shape_scheduler_compacts_one_snapshots_lists_once():
+    """Every poll inside one snapshot-cache fill gets the same lists, and is served one compaction."""
+    from dashboard.data.redux_api import shape_scheduler
+
+    rows = [_full_row('1'), _full_row('2', lock_set=('src/b.py',))]
+    modules = [_full_module('src/a.py')]
+    pin_queue = [_full_pin('1', 0)]
+
+    def served():
+        return shape_scheduler(
+            rows=rows, modules=modules, pin_queue=pin_queue, events_by_task={},
+            offline_projects=[], degraded_projects=[], paused_projects=[],
+            recovery_events={}, snapshot_at=None,
+        )['SCHEDULER']
+
+    first, second = served(), served()
+
+    assert first == second
+    assert all(a is b for a, b in zip(first['rows'], second['rows'], strict=True))
+    assert first['rows'] is not second['rows']
+
+
 # ---------------------------------------------------------------------------
 # step-13: GET /api/v2/dashboard/scheduler envelope shape
 # ---------------------------------------------------------------------------

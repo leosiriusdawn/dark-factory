@@ -13,7 +13,12 @@ from typing import Any
 import pytest
 from _scheduler_wire_node import expand_scheduler_wire
 
-from dashboard.data.scheduler_wire import MODULE_DEFAULTS, ROW_DEFAULTS, compact_scheduler
+from dashboard.data.scheduler_wire import (
+    MODULE_DEFAULTS,
+    ROW_DEFAULTS,
+    CompactionMemo,
+    compact_scheduler,
+)
 
 ALPHA_ROOT = '/srv/projects/alpha'
 BETA_ROOT = '/srv/projects/beta'
@@ -313,6 +318,46 @@ def test_compacting_the_same_inputs_twice_gives_equal_results():
     second = compact_scheduler(rows=rows, modules=modules, pin_queue=pins)
 
     assert first == second
+
+
+# -- 4b. One compaction per snapshot -----------------------------------------
+
+
+def test_the_memo_compacts_the_same_input_lists_once():
+    memo = CompactionMemo()
+    rows, modules, pins = _rows(), _modules(), _pins()
+
+    first = memo.compact(rows=rows, modules=modules, pin_queue=pins)
+    second = memo.compact(rows=rows, modules=modules, pin_queue=pins)
+
+    assert first == compact_scheduler(rows=rows, modules=modules, pin_queue=pins)
+    assert all(a is b for a, b in zip(first['rows'], second['rows'], strict=True))
+    assert all(a is b for a, b in zip(first['modules'], second['modules'], strict=True))
+
+
+def test_the_memo_compacts_again_when_any_input_is_a_different_list():
+    memo = CompactionMemo()
+    rows, modules, pins = _rows(), _modules(), _pins()
+    memo.compact(rows=rows, modules=modules, pin_queue=pins)
+
+    assert memo.compact(rows=[_beta_row()], modules=modules, pin_queue=pins)['rows'] == [
+        _by_task(_compact(), '201'),
+    ]
+    assert memo.compact(rows=rows, modules=[], pin_queue=pins)['modules'] == []
+    assert memo.compact(rows=rows, modules=[], pin_queue=[])['pin_queue'] == []
+
+
+def test_the_memo_hands_each_call_its_own_top_level_containers():
+    memo = CompactionMemo()
+    rows, modules, pins = _rows(), _modules(), _pins()
+    first = memo.compact(rows=rows, modules=modules, pin_queue=pins)
+    for value in first.values():
+        if isinstance(value, list):
+            value.append('sentinel')
+        else:
+            value['sentinel'] = True
+
+    assert memo.compact(rows=rows, modules=modules, pin_queue=pins) == _compact()
 
 
 # -- 5. Invariants refused loudly ---------------------------------------------
