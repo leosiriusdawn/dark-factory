@@ -159,6 +159,7 @@ class AmendmentRow:
     outcome: WriteOutcome
     amendment_id: str | None
     recorded_at: datetime
+    detail: str = ''
 
 
 class OvertakenClaimsLedger:
@@ -281,13 +282,12 @@ class OvertakenClaimsLedger:
                 ),
             )
 
-    def amendment_history(self, key: ClaimKey) -> tuple[AmendmentRow, ...]:
-        """The amendments standing for *key* (written or adopted), oldest first."""
-        landed = tuple(sorted(outcome.value for outcome in LANDED_OUTCOMES))
+    def write_rows(self, key: ClaimKey) -> tuple[AmendmentRow, ...]:
+        """Every write attempt for *key*, whatever its outcome, oldest first."""
         rows = self._conn.execute(
-            f'SELECT claim, outcome, amendment_id, recorded_at FROM writes WHERE {_KEY_MATCH} '
-            f'AND outcome IN ({", ".join("?" for _ in landed)}) ORDER BY recorded_at, id',
-            (*_key_values(key), *landed),
+            'SELECT claim, outcome, amendment_id, recorded_at, detail FROM writes '
+            f'WHERE {_KEY_MATCH} ORDER BY recorded_at, id',
+            _key_values(key),
         )
         return tuple(
             AmendmentRow(
@@ -295,9 +295,14 @@ class OvertakenClaimsLedger:
                 outcome=WriteOutcome(row['outcome']),
                 amendment_id=row['amendment_id'],
                 recorded_at=datetime.fromisoformat(row['recorded_at']),
+                detail=row['detail'],
             )
             for row in rows
         )
+
+    def amendment_history(self, key: ClaimKey) -> tuple[AmendmentRow, ...]:
+        """The amendments standing for *key* (written or adopted), oldest first."""
+        return tuple(row for row in self.write_rows(key) if row.outcome in LANDED_OUTCOMES)
 
     def ledgered_amendment_ids(self, project_id: str, parent_id: str) -> frozenset[str]:
         rows = self._conn.execute(
