@@ -24,7 +24,6 @@ from orchestrator.verify_cache.stage1 import sites
 from orchestrator.verify_cache.stage1.passes import (
     ChargedWork,
     ModuleObservations,
-    ReadPasses,
 )
 
 
@@ -76,22 +75,27 @@ class _Gap:
     detail: str
 
 
-def gaps_table(read: ReadPasses) -> tuple[GapsTableRow, ...]:
-    """Table 2 of *read*'s tables pass: one row per gap and site, largest summed seconds first."""
-    tests: defaultdict[tuple[ToolGap, GapSite], set[TestRef]] = defaultdict(set)
-    details: defaultdict[tuple[ToolGap, GapSite], dict[str, None]] = defaultdict(dict)
-    seconds = read.tables_seconds
-    for module in read.modules:
+class GapsTableBuilder:
+    """Table 2 of the tables pass, accumulated one module at a time; its rows are summed once every module is in."""
+
+    def __init__(self) -> None:
+        self._tests: defaultdict[tuple[ToolGap, GapSite], set[TestRef]] = defaultdict(set)
+        self._details: defaultdict[tuple[ToolGap, GapSite], dict[str, None]] = defaultdict(dict)
+
+    def add(self, module: ModuleObservations) -> None:
         found = [(work.tests, gap) for work in module.works for gap in _work_gaps(work)]
         found += [(_file_tests(module.module, observed), gap) for observed in module.files for gap in _file_gaps(module, observed)]
         for charged, gap in found:
-            tests[gap.gap, gap.site].update(charged)
-            details[gap.gap, gap.site][gap.detail] = None
-    rows = (
-        GapsTableRow(gap, site, frozenset(tests[gap, site]), _summed(tests[gap, site], seconds), tuple(found))
-        for (gap, site), found in details.items()
-    )
-    return tuple(sorted(rows, key=lambda row: (-row.seconds, row.gap.value, row.site_text)))
+            self._tests[gap.gap, gap.site].update(charged)
+            self._details[gap.gap, gap.site][gap.detail] = None
+
+    def rows(self, seconds: Mapping[TestRef, float]) -> tuple[GapsTableRow, ...]:
+        """One row per gap and site, largest summed *seconds* first."""
+        rows = (
+            GapsTableRow(gap, site, frozenset(self._tests[gap, site]), _summed(self._tests[gap, site], seconds), tuple(found))
+            for (gap, site), found in self._details.items()
+        )
+        return tuple(sorted(rows, key=lambda row: (-row.seconds, row.gap.value, row.site_text)))
 
 
 def _summed(tests: set[TestRef], seconds: Mapping[TestRef, float]) -> float:

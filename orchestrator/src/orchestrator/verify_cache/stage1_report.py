@@ -41,8 +41,8 @@ from orchestrator.verify_cache.observation_store import (
 )
 from orchestrator.verify_cache.observed_pass import say
 from orchestrator.verify_cache.stage1.defects_table import (
+    DefectsTableBuilder,
     DefectsTableRow,
-    defects_table,
 )
 from orchestrator.verify_cache.stage1.flags_table import (
     FlagsTableRow,
@@ -50,8 +50,8 @@ from orchestrator.verify_cache.stage1.flags_table import (
     unobserved_too_list,
 )
 from orchestrator.verify_cache.stage1.gaps_table import (
+    GapsTableBuilder,
     GapsTableRow,
-    gaps_table,
 )
 from orchestrator.verify_cache.stage1.home_switch import HOME_SWITCH_GUARD, holds_home_switch
 from orchestrator.verify_cache.stage1.passes import (
@@ -160,9 +160,14 @@ async def run_report(inputs: ReportInputs) -> int:
 def _tables(read: StoreRead, inputs: ReportInputs) -> Tables:
     if not isinstance(read, ReadPasses):
         return Tables()
+    defects = DefectsTableBuilder(tree=inputs.tree, home=inputs.home, main_checkout=inputs.main_checkout)
+    gaps = GapsTableBuilder()
+    for module in read.modules:
+        defects.add(module)
+        gaps.add(module)
     return Tables(
-        defects=defects_table(read, tree=inputs.tree, home=inputs.home, main_checkout=inputs.main_checkout),
-        gaps=gaps_table(read),
+        defects=defects.rows(read.tables_seconds),
+        gaps=gaps.rows(read.tables_seconds),
         flags=flags_table(read, inputs.tree),
         unobserved_too=unobserved_too_list(read),
     )

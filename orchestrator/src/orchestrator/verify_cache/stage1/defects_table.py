@@ -29,7 +29,7 @@ from orchestrator.verify_cache.stage1.anchors import (
     child_read_site,
     code_site,
 )
-from orchestrator.verify_cache.stage1.passes import ChargedWork, ReadPasses
+from orchestrator.verify_cache.stage1.passes import ChargedWork, ModuleObservations
 
 #: How many accesses a filed row's statement lists before it counts the rest.
 STATEMENT_ACCESSES = 10
@@ -154,18 +154,27 @@ class _Paths:
                 return False
 
 
-def defects_table(read: ReadPasses, *, tree: Path, home: Path, main_checkout: Path) -> tuple[DefectsTableRow, ...]:
-    """Table 1 of *read*'s tables pass: one row per site, largest summed seconds first."""
-    paths = _Paths(PurePosixPath(tree), PurePosixPath(main_checkout), PurePosixPath(home))
-    tests: defaultdict[TableSite, set[TestRef]] = defaultdict(set)
-    accesses: defaultdict[TableSite, dict[DefectAccess, None]] = defaultdict(dict)
-    for module in read.modules:
+class DefectsTableBuilder:
+    """Table 1 of the tables pass, accumulated one module at a time; its rows are summed once every module is in."""
+
+    def __init__(self, *, tree: Path, home: Path, main_checkout: Path) -> None:
+        self._paths = _Paths(PurePosixPath(tree), PurePosixPath(main_checkout), PurePosixPath(home))
+        self._tests: defaultdict[TableSite, set[TestRef]] = defaultdict(set)
+        self._accesses: defaultdict[TableSite, dict[DefectAccess, None]] = defaultdict(dict)
+
+    def add(self, module: ModuleObservations) -> None:
         for work in module.works:
-            for site, access in _sited_defects(work, paths):
-                tests[site].update(work.tests)
-                accesses[site][access] = None
-    rows = (_row(site, frozenset(tests[site]), tuple(found), read.tables_seconds, paths) for site, found in accesses.items())
-    return tuple(sorted(rows, key=lambda row: (-row.seconds, row.site_text)))
+            for site, access in _sited_defects(work, self._paths):
+                self._tests[site].update(work.tests)
+                self._accesses[site][access] = None
+
+    def rows(self, seconds: Mapping[TestRef, float]) -> tuple[DefectsTableRow, ...]:
+        """One row per site, largest summed *seconds* first."""
+        rows = (
+            _row(site, frozenset(self._tests[site]), tuple(found), seconds, self._paths)
+            for site, found in self._accesses.items()
+        )
+        return tuple(sorted(rows, key=lambda row: (-row.seconds, row.site_text)))
 
 
 def _row(
