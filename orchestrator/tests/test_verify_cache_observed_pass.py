@@ -681,7 +681,7 @@ class TestRerun:
         assert harness.run() == 0
         assert harness.legs.modules.count('beta') == 1
         [record] = harness.records()
-        assert ModulePass('beta', CpuTimes(1.0, 0.5), EndedBy.TIMEOUT, False) in record.modules
+        assert ModulePass('beta', CpuTimes(1.0, 0.5), EndedBy.TIMEOUT, False, wall_seconds=60.0) in record.modules
         assert [call.refs for call in harness.rerun.calls] == [(named,)]
 
     def test_a_pass_with_no_observed_failure_reruns_nothing(self, harness: _Harness) -> None:
