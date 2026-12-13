@@ -13,8 +13,9 @@ All four prerequisite legs are LANDED and BEHAVIOUR-FROZEN for this batch:
       never emit per-item outcomes.  Unit coverage: test_merge_queue_build_chain.py.
   γ (3185) — deep-tip verify dispatch (``_deep_chain_placement``,
       ``chain_items`` telemetry).  Its halving depth policy was replaced by
-      ζ (8528): ``merge_lane/chain_policy.py``'s depth table.  Unit coverage:
-      test_merge_queue_deep_dispatch.py, test_merge_lane_chain_policy.py.
+      ζ (8528)'s depth table, and that by the batch rule (task 11055,
+      ``plans/merge-pool-batches-prd.md`` 6.5).  Unit coverage:
+      test_merge_queue_deep_dispatch.py, test_merge_lane_batch_rule.py.
   δ (3186) — prefix landing on tip pass: the in-order CAS walk, head-verify
       cancellation with a clean lease release, stale-CAS abort, and
       ``landed_via_chain``.  Unit coverage: test_merge_queue_deep_landing.py.
@@ -334,7 +335,9 @@ from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane import worker as merge_queue
+from orchestrator.merge_lane.batch_rule import Caps, Kind, plan_batch
 from orchestrator.merge_lane.ports import ProductionVerifier, VerifyPort
+from orchestrator.merge_lane.rule_rates import start_rates
 from orchestrator.merge_lane.types import (
     CapPermit,
     InflightEntry,
@@ -357,6 +360,19 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from orchestrator.verify import VerifyResult
 
 # ── worker / verifier helpers ────────────────────────────────────────────────
+
+
+def _rule_depth(settings: MergeEvidenceConfig, queue_len: int) -> int:
+    """The items the batch rule puts in a batch of new requests, at *settings*' start rates.
+
+    *queue_len* counts the dispatching request and the new ones waiting
+    behind it; scanning is off in these scenes.
+    """
+    plan = plan_batch(
+        Kind.NEW, [Kind.NEW] * (queue_len - 1), start_rates(settings),
+        caps=Caps.of(settings), scanning=False,
+    )
+    return plan.new + plan.cleared
 
 
 def _make_worker(
@@ -1888,8 +1904,9 @@ class _GateScene:
     # ── the hot-reload seam (step-14): row 10 ───────────────────────────────
 
     def reload_cap(self, chain_cap: int) -> dict:
-        """Flip ``merge_deep.chain_cap``, and the one-row depth table
-        ``[(0.0, chain_cap)]`` with it, through the REAL ``config.apply_reload``.
+        """Flip ``merge_deep.chain_cap``, and the batch size pinned at
+        *chain_cap* (``pinned_batch_size``) with it, through the REAL
+        ``config.apply_reload``.
 
         Returns the reload disposition dict verbatim, so the caller asserts on
         ``reloaded`` / ``applied`` / ``restart_required`` rather than on this
@@ -2399,7 +2416,7 @@ class TestRow11TimeoutMargin:
         fall back to the general cold budget) would be invisible to a test that
         only ever measured one depth.
 
-        Same scene, same config, one queued item — ``choose_depth`` sizes a
+        Same scene, same config, one queued item — the batch rule sizes a
         one-item queue at depth 1, so this is the ALWAYS-ON arm.
         """
         captured = _capture_verify_timeouts(monkeypatch)
@@ -2646,12 +2663,12 @@ class TestRow11TimeoutMargin:
 # So the verdict here is CONTENT-KEYED: red iff the tree that actually ran
 # contains item 3's file.  Every number below is then a CONSEQUENCE of that
 # one fact plus the shipped policy, and the row's assertions cross-check each
-# sized round against ``chain_policy.choose_depth`` evaluated on the live queue
-# and on the window ``chain_policy.on_tip_result`` replays — so a walk that
-# happened to produce the right list for the wrong reason still fails.
+# sized round against the batch rule (``batch_rule.plan_batch``) evaluated on
+# the live queue at the scene's pinned rates — so a walk that happened to
+# produce the right list for the wrong reason still fails.
 #
 # THE MEASURED WALK (8 items, item 3 = task 103 genuinely red, cap=6 with the
-# one-row table [(0.0, 6)]).  A red
+# batch size pinned at six, B2).  A red
 # tip sends its owner and every link to an un-chained verify of its own tree
 # before any of them may be chained again (task 10617), and the pipeline
 # re-dispatches the requeued head first:
@@ -2735,7 +2752,7 @@ class TestRow3RedChainIsolatesTheBadItem:
         """Drive the queue to rest, re-dispatching the head until it resolves.
 
         Returns the scene, the per-round 1-indexed queue length observed AT
-        DISPATCH (the input ``choose_depth`` was actually evaluated on),
+        DISPATCH (the input the batch rule was actually evaluated on),
         and the at-rest permit census taken before the first round.
 
         *after_round*, when given, is called with each round's record the
@@ -2817,8 +2834,6 @@ class TestRow3RedChainIsolatesTheBadItem:
              un-chained verify and blocks through the ordinary path; the two
              items the red chain never held then chain together and land.
         """
-        from orchestrator.merge_lane.batch_rule import Caps, Kind, plan_batch
-        from orchestrator.merge_lane.rule_rates import start_rates
         from orchestrator.merge_lane.types import InflightStatus
         from orchestrator.merge_verify_facts import ChainDepthReason
 
@@ -2853,10 +2868,7 @@ class TestRow3RedChainIsolatesTheBadItem:
                 predicted.append(None)
                 predicted_reasons.append(None)
             else:
-                plan = plan_batch(
-                    Kind.NEW, [Kind.NEW] * (qlen - 1), rates, caps=Caps.of(settings), scanning=False,
-                )
-                k = plan.new + plan.cleared
+                k = _rule_depth(settings, qlen)
                 predicted.append(None if k < 2 else k)
                 predicted_reasons.append(
                     ChainDepthReason.cost_rule(pass_estimate=1 - rates.defect_rate, queue_depth=qlen),
@@ -3162,12 +3174,6 @@ class TestRow8DeepFailsNeverFeedTheThrashLadder:
         the depths really were deep, no outcome was rendered, no durable row
         was written, no future resolved, and no request moved in its lane.
         """
-        from orchestrator.merge_lane.chain_policy import (
-            ChainPolicyState,
-            choose_depth,
-            on_tip_result,
-        )
-
         scene = await self._pair(
             git_repo, tmp_path, monkeypatch, db_name='gate-row8-pair.db',
         )
@@ -3179,15 +3185,12 @@ class TestRow8DeepFailsNeverFeedTheThrashLadder:
         assert set(first_links).isdisjoint(second_links), (
             f'round 2 chained a member of round 1\'s red chain: {second_links!r}'
         )
-        table = scene.config.merge_deep.depth_table
-        first, _ = choose_depth(ChainPolicyState(), 1 + _ROW8_FOLLOWERS, table)
-        second, _ = choose_depth(
-            on_tip_result(ChainPolicyState(), first, False),
-            1 + _ROW8_FOLLOWERS - len(first_links), table,
-        )
+        settings = scene.config.merge_evidence
+        first = _rule_depth(settings, 1 + _ROW8_FOLLOWERS)
+        second = _rule_depth(settings, 1 + _ROW8_FOLLOWERS - len(first_links))
         expected = [first, second]
         assert scene.depths == expected, (
-            f'the pair must chain at the policy-selected depths {expected!r}; '
+            f'the pair must chain at the rule-selected depths {expected!r}; '
             f'got {scene.depths!r}'
         )
         assert all(d is not None and d >= 4 for d in scene.depths), (
@@ -4593,8 +4596,6 @@ class TestRow4ConflictTruncatesSilently:
         as a permit or lane violation).  And the round's ``chain_depth_reason``
         is still the policy's own: it sized the chain, the build truncated it.
         """
-        from orchestrator.merge_lane.batch_rule import Caps, Kind, plan_batch
-        from orchestrator.merge_lane.rule_rates import start_rates
         from orchestrator.merge_lane.types import ItemLifecycleState
         from orchestrator.merge_verify_facts import ChainDepthReason
 
@@ -4647,10 +4648,7 @@ class TestRow4ConflictTruncatesSilently:
         )
         settings = scene.config.merge_evidence
         rates = start_rates(settings)
-        rule = plan_batch(
-            Kind.NEW, [Kind.NEW] * len(followers), rates, caps=Caps.of(settings), scanning=False,
-        )
-        target = rule.new + rule.cleared
+        target = _rule_depth(settings, 1 + len(followers))
         assert target >= 2, (
             'the rule must want a chain here, or the truncation below is '
             'not what declined the round'
@@ -4995,18 +4993,20 @@ class TestDeepGateCapstone:
         )
         _conserved(r9)
 
-        # ── R10: hot-reload the table 6 -> 32, then a twelve-item chain that
-        #    truncates ────────────────────────────────────────────────────────
+        # ── R10: hot-reload the cap and batch size 6 -> 32, then a twelve-item
+        #    chain that truncates ───────────────────────────────────────────────
         reload_result = scene.reload_cap(_CAPSTONE_RELOADED_CAP)
         assert reload_result['reloaded'] is True, f'apply_reload refused: {reload_result!r}'
         assert 'merge_deep.chain_cap' in reload_result['applied'], (
             f'chain_cap must be a GREEN-tier leaf; got {reload_result!r}'
         )
-        assert 'merge_deep.depth_table' in reload_result['applied'], (
-            f'the deeper chain below comes from the table, not from the cap, so '
-            f'depth_table must be a GREEN-tier leaf too; got {reload_result!r}'
+        assert {'merge_evidence.max_fresh', 'merge_evidence.max_total'} <= set(
+            reload_result['applied'],
+        ), (
+            f'the deeper chain below comes from the batch caps, not from the '
+            f'cap, so they must be GREEN-tier leaves too; got {reload_result!r}'
         )
-        assert scene.config.merge_deep.depth_table == [(0.0, _CAPSTONE_RELOADED_CAP)]
+        assert scene.config.merge_evidence.max_fresh == _CAPSTONE_RELOADED_CAP
         assert reload_result['restart_required'] == {}, (
             f'no restart may be required for a green-tier leaf; got '
             f'{reload_result!r}'

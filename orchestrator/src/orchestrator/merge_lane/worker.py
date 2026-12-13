@@ -75,11 +75,6 @@ from orchestrator.main_probe_turns import MainProbeTurns
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane.batch_rule import Candidate, Caps, Kind, RulePlan, plan_members
 from orchestrator.merge_lane.batch_state import AloneReason, BatchState
-from orchestrator.merge_lane.chain_policy import (
-    ChainPolicyState,
-    on_tip_result,
-    seed_from_rows,
-)
 from orchestrator.merge_lane.chain_reservation import ChainReservations
 from orchestrator.merge_lane.coalesce_unwind import restore_pre_stack_tips
 from orchestrator.merge_lane.contained_entries import (
@@ -386,11 +381,6 @@ When the branch tip advances during verify (tip-advanced pathology), the worker
 auto-chains a gen-(n+1) MergeRequest for the delta.  After this many consecutive
 advances the chain is broken and the request is escalated to humans via a 'blocked'
 outcome using the :data:`POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX`.  Not configurable."""
-
-#: How many of the newest ``merge_verify`` rows seed the deep chain policy's
-#: pass-estimate window at start: room for the retry attempts and unsized rows
-#: orchestrator/src/orchestrator/merge_lane/chain_policy.py::seed_from_rows skips.
-CHAIN_POLICY_SEED_ROWS = 300
 
 _DEAD_BASE_COMMITS_CAP = 256
 """FIFO cap for the INV-3 dead-base ledger (``_dead_base_commits``).
@@ -4746,14 +4736,9 @@ def select_probe_depth(
 
 # ── deep merge-ahead (PRD γ, task 3185): the SECOND second-slot policy ───────
 #
-# Whether a dispatch may chain at all.  How deep it chains is
-# merge_lane/chain_policy.py; the stateful side is
-# SpeculativeMergeWorker._deep_chain_placement and _note_tip_result.
-
-
-def _is_code_verdict(out: object) -> bool:
-    """Whether a verify's result is a verdict about the code; a low-disk skip is not."""
-    return not (isinstance(out, MergeOutcome) and out.verify_skipped)
+# Whether a dispatch may chain at all.  Which requests ride with it is the
+# batch rule's (merge_lane/batch_rule.py, plans/merge-pool-batches-prd.md 6.5),
+# asked by SpeculativeMergeWorker._deep_chain_placement.
 
 
 def may_chain(*, speculative: bool, frontier_depth: int | None) -> bool:
@@ -5690,10 +5675,6 @@ class SpeculativeMergeWorker:
         # speculative items (see _probe_verify_placement); a non-speculative
         # (head trust-anchor) dispatch never consumes a probe round.
         self._probe_round_counter: int = 0
-        # The deep policy's pass-estimate window (merge_lane/chain_policy.py).
-        # In memory only: seed_chain_policy() refills it from the event store
-        # at start, and _note_tip_result() appends each sized verdict.
-        self._chain_policy: ChainPolicyState = ChainPolicyState()
 
     # ── MQ-reliability kappa (task 2169): ItemLifecycle chokepoint helpers ──
     # register/transition/retire an item's lifecycle state + the lockstep
@@ -6537,9 +6518,6 @@ class SpeculativeMergeWorker:
                 ),
                 build_planned_chain=lambda item, plan: self._build_planned_chain(item, plan),
                 decide_successor_base=lambda slot: self._decide_lookahead(slot.entry),
-                note_tip_result=lambda reason, depth, out: self._note_tip_result(
-                    reason, depth, out,
-                ),
                 note_verdict=self._note_verdict,
                 send_alone=lambda rid: self._batch_state.verify_alone(
                     [rid], red_set=None, reason=AloneReason.VERIFY_RAISED,
@@ -7523,24 +7501,6 @@ class SpeculativeMergeWorker:
         n_failed = sum(1 for passed in self._recent_verify_outcomes if not passed)
         return n_failed / len(self._recent_verify_outcomes)
 
-    # ── deep merge-ahead chain policy (task 8528) ────────────────────────────
-    #
-    # The stateful side of merge_lane/chain_policy.py: these hold the live
-    # ChainPolicyState and do nothing else.
-
-    def _note_tip_result(
-        self,
-        reason: ChainDepthReason | None,
-        built_depth: int,
-        out: MergeOutcome | None,
-    ) -> None:
-        """Fold the verdict of one verify over *built_depth* items into the
-        chain policy, when the deep policy sized the round (*reason*, its
-        dispatch-time decision) and *out* is a verdict about the code."""
-        if reason is None or not _is_code_verdict(out):
-            return
-        self._chain_policy = on_tip_result(self._chain_policy, built_depth, out is None)
-
     @property
     def batch_state(self) -> BatchState:
         """The lane's batch state, read by the batch rule, the scans and tests (task 11051)."""
@@ -7551,22 +7511,6 @@ class SpeculativeMergeWorker:
         if self._merge_store is None:
             return set()
         return {record.request_id for record in self._merge_store.load()}
-
-    def seed_chain_policy(self) -> None:
-        """Fill the chain policy's pass-estimate window from the newest
-        ``merge_verify`` rows of every run; a no-op without an event store."""
-        if self._event_store is None:
-            return
-        try:
-            rows = self._event_store.fetch_recent_events_by_type(
-                EventType.merge_verify, limit=CHAIN_POLICY_SEED_ROWS,
-            )
-            self._chain_policy = seed_from_rows(row['data'] for row in rows)
-        except Exception:
-            logger.warning(
-                'merge_queue: seeding the deep chain policy failed; its window '
-                'starts empty', exc_info=True,
-            )
 
     def _available_built_depth(self) -> int:
         """Return the deepest already-built speculative cumulative stack depth.
@@ -7800,10 +7744,8 @@ class SpeculativeMergeWorker:
         (it must never pop, transition, or resolve). The chain's candidates are
         RESERVED from the snapshot to the round's end instead (task 7720,
         :mod:`~orchestrator.merge_lane.chain_reservation`), so no other consumer
-        takes one. This method touches neither
-        ``_verifier_queue`` nor ``_inflight`` nor the chain policy, which
-        changes only by a VERDICT (:meth:`_note_tip_result`), not by a dispatch
-        decision.
+        takes one. This method touches neither ``_verifier_queue`` nor
+        ``_inflight``.
 
         Returns:
             A :class:`DeepPlacement`.  A non-``None`` ``plan`` has its
@@ -10343,7 +10285,6 @@ class SpeculativeMergeWorker:
         # Reset supervisor state for this invocation.
         self._live_loops = {'merger', 'verifier'}
         self._loops_finished.clear()
-        self.seed_chain_policy()
         self._batch_state.rebuild(self._recovered_request_ids())
         self._rate_window.refresh()
         self._scan_queue.start()

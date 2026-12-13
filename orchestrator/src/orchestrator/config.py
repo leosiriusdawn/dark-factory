@@ -13,7 +13,6 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import timedelta
-from itertools import pairwise
 from pathlib import Path, PurePosixPath
 from types import UnionType
 from typing import Annotated, Any, Literal, NamedTuple, Union, get_args, get_origin
@@ -1644,15 +1643,6 @@ class VerifyCacheConfig(BaseModel):
         return type(self).model_validate({**self.model_dump(), fields.mode: mode})
 
 
-class DepthRow(NamedTuple):
-    """One ``merge_deep.depth_table`` row: chain ``depth`` items when the
-    rolling per-item pass estimate is at least ``min_pass_estimate``.
-    """
-
-    min_pass_estimate: float
-    depth: int
-
-
 class MergeDeepConfig(BaseModel):
     """Deep merge-ahead chains (task 3183, plans/deep-merge-ahead-prd.md α).
 
@@ -1664,10 +1654,10 @@ class MergeDeepConfig(BaseModel):
     shipped default) means no chain code runs on any dispatch path, so
     behaviour is byte-identical to pre-PRD merging — the ``probe_fraction=0.0``
     precedent in :class:`SpeculationProbeConfig`. Any positive value turns
-    chains on and bounds nothing. Depth comes from ``depth_table`` through the
-    rolling per-item pass estimate, and every member of a failed chain next
-    verifies alone; plans/merge-lane-policy-prd.md D6/D7 is the one canonical
-    narrative for both, deliberately not restated here.
+    chains on and bounds nothing. The batch rule of
+    plans/merge-pool-batches-prd.md 6.5 sizes and fills each batch, within the
+    caps in ``merge_evidence`` (task 11055); that PRD is the one canonical
+    narrative, deliberately not restated here.
 
     ``chain_build_timeout_secs`` bounds one chain build (lane acquisition plus
     the merges) in the dispatched item's verify task
@@ -1689,25 +1679,10 @@ class MergeDeepConfig(BaseModel):
             'Kill switch for deep merge-ahead chains. 0 (the default) disables '
             'the feature entirely: no chain is ever built, so merge behaviour is '
             'byte-identical to pre-task-3183 behaviour. Any positive value turns '
-            'chains on; it does not bound chain depth, which depth_table sets. '
-            'Must be >= 0; a negative cap is rejected at load rather than '
-            'reaching dispatch. See plans/merge-lane-policy-prd.md D6/D7.'
-        ),
-    )
-    depth_table: list[DepthRow] = Field(
-        default_factory=lambda: [
-            DepthRow(0.992, 12), DepthRow(0.990, 11), DepthRow(0.988, 10), DepthRow(0.984, 9),
-            DepthRow(0.979, 8), DepthRow(0.972, 7), DepthRow(0.959, 6), DepthRow(0.934, 5),
-            DepthRow(0.876, 4), DepthRow(0.75, 3),
-        ],
-        description=(
-            'Chain depth by rolling per-item pass estimate: the first row whose '
-            'min_pass_estimate the estimate meets gives the depth, and an '
-            'estimate below every row chains nothing (depth 1). Rows are '
-            '[min_pass_estimate, depth] pairs, thresholds in [0, 1] and depths '
-            '>= 2, both strictly descending. A [0.0, N] row always chains N. '
-            'The default puts each depth where it starts to cost fewer verifies '
-            'per item than the depth below. See plans/merge-lane-policy-prd.md D7.'
+            'chains on; it does not bound the batch, which the batch rule sizes '
+            'within the merge_evidence caps. Must be >= 0; a negative cap is '
+            'rejected at load rather than reaching dispatch. See '
+            'plans/merge-pool-batches-prd.md 6.5.'
         ),
     )
     chain_build_timeout_secs: float = Field(
@@ -1730,40 +1705,6 @@ class MergeDeepConfig(BaseModel):
             'with a WARNING. Read live at each chain\'s confirm; must be > 0.'
         ),
     )
-
-    @field_validator('depth_table', mode='after')
-    @classmethod
-    def _validate_depth_table(cls, table: list[DepthRow]) -> list[DepthRow]:
-        if not table:
-            raise ValueError(
-                'depth_table must not be empty: depth 1 is the implicit else-row '
-                'and chain_cap: 0 is the only kill switch'
-            )
-        out_of_range = [row for row in table if not 0.0 <= row.min_pass_estimate <= 1.0]
-        if out_of_range:
-            raise ValueError(
-                f'depth_table thresholds must lie in [0, 1]; offending rows: {out_of_range!r}'
-            )
-        too_shallow = [row for row in table if row.depth < 2]
-        if too_shallow:
-            raise ValueError(
-                f'depth_table depths must be >= 2 (depth 1 is the implicit '
-                f'else-row); offending rows: {too_shallow!r}'
-            )
-        descending = (
-            ('thresholds', [
-                later for earlier, later in pairwise(table)
-                if later.min_pass_estimate >= earlier.min_pass_estimate
-            ]),
-            ('depths', [later for earlier, later in pairwise(table) if later.depth >= earlier.depth]),
-        )
-        for label, unordered in descending:
-            if unordered:
-                raise ValueError(
-                    f'depth_table {label} must be strictly descending; offending '
-                    f'rows: {unordered!r}'
-                )
-        return table
 
 
 class MergeScreenConfig(BaseModel):
@@ -7976,10 +7917,10 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     # hot-reloadable with no separate RELOADABLE_FIELDS edit.
     _submodel_leaf_paths('speculation_probe', SpeculationProbeConfig),
     # Deep merge-ahead chains (task 3183, PRD alpha, decision #7) — a new
-    # dedicated submodel, same whole-submodel-group idiom: chain_cap,
-    # depth_table and any later knob are green-tier hot-reloadable with no
-    # separate RELOADABLE_FIELDS edit, so chains can be turned on, retuned or
-    # killed (chain_cap -> 0) without a restart. See MergeDeepConfig.
+    # dedicated submodel, same whole-submodel-group idiom: chain_cap (the kill
+    # switch; the batch rule sizes batches) and any later knob are green-tier
+    # hot-reloadable with no separate RELOADABLE_FIELDS edit, so chains can be
+    # turned on or killed (chain_cap -> 0) without a restart. See MergeDeepConfig.
     _submodel_leaf_paths('merge_deep', MergeDeepConfig),
     # The merge screen (task 7919): read per screen, so its kill switch applies live.
     _submodel_leaf_paths('merge_screen', MergeScreenConfig),

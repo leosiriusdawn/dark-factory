@@ -34,7 +34,7 @@ from _merge_lane_fakes import (
     worktree_tree,
 )
 
-from orchestrator.config import DepthRow, MergeDeepConfig
+from orchestrator.config import MergeDeepConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import AdvanceOutcome, GitOps
 from orchestrator.merge_lane import MergeLane, MergeRequest
@@ -88,7 +88,7 @@ def deep_scene(
     repo = seed_repo(tmp_path / 'repo', README_SEED)
     deep = MergeDeepConfig(
         chain_cap=chain_cap, chain_build_timeout_secs=300.0,
-        chain_reservation_timeout_secs=1e9, depth_table=[DepthRow(0.0, chain_cap)],
+        chain_reservation_timeout_secs=1e9,
     )
     config = lane_scene_config(
         repo, INTAKE_GIT, verify_host_policy='prefer_remote', verify_cross_check_remote_green=False,

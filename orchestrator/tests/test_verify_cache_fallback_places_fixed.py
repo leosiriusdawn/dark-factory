@@ -1,5 +1,6 @@
-"""The five fall-back places of plans/verify-result-cache-prd-a7-per-test.md A7.8 stay
-fixed, read through the verify cache's source model (task 13313)."""
+"""The fall-back places of plans/verify-result-cache-prd-a7-per-test.md A7.8 stay
+fixed, read through the verify cache's source model (task 13313). B2's function,
+MergeDeepConfig._validate_depth_table, was removed with the depth table (task 11055)."""
 
 from __future__ import annotations
 
@@ -13,9 +14,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 FIXED_FUNCTIONS = (
     pytest.param('fused-memory/tests/_fm_httpx_leaks.py', 'track_async_httpx_clients', id='B1'),
-    pytest.param(
-        'orchestrator/src/orchestrator/config.py', 'MergeDeepConfig._validate_depth_table', id='B2',
-    ),
     pytest.param(
         'fused-memory/src/fused_memory/services/mem0_write_retry.py',
         'Mem0RetryPolicy.__post_init__',

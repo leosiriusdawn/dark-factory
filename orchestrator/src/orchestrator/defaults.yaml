@@ -716,15 +716,13 @@ git:
 
 # Deep merge-ahead chains (task 3183).  chain_cap is the KILL SWITCH only:
 # 0 (shipped default) is byte-identical to pre-PRD merge behaviour, and any
-# positive value turns chains on without bounding them.  depth_table sets the
-# depth: the first [min_pass_estimate, depth] row the rolling per-item pass
-# estimate meets, else 1 (task 8528).  Green-tier hot-reloadable, so
-# enable/retune/kill never needs a restart; set the switch with
-# scripts/merge-deep-set-cap.sh.  Policy: plans/merge-lane-policy-prd.md D6/D7.
+# positive value turns chains on without bounding them.  The batch rule
+# (plans/merge-pool-batches-prd.md 6.5, task 11055) sizes and fills each batch,
+# within the caps under merge_evidence.  Green-tier hot-reloadable, so
+# enable/kill never needs a restart; set the switch with
+# scripts/merge-deep-set-cap.sh.
 merge_deep:
   chain_cap: 0
-  depth_table: [[0.992, 12], [0.990, 11], [0.988, 10], [0.984, 9], [0.979, 8],
-                [0.972, 7], [0.959, 6], [0.934, 5], [0.876, 4], [0.75, 3]]
   # Chain-build deadline (s); above reify's measured whole-process build p99 (~1230 s).
   chain_build_timeout_secs: 1800
   # How long a built chain's links stay reserved for its tip verify (s).

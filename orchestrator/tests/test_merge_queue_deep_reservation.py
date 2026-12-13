@@ -48,7 +48,7 @@ from _merge_lane_fakes import (
 from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, MERGE_RESULT_TIMEOUT, wait_responsive
 from test_merge_lane_coalesce_admission import _TrainHooks
 
-from orchestrator.config import DepthRow, GitConfig, MergeDeepConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane import MergeLane, MergeOutcome, MergeRequest, QueuedBranch
@@ -103,7 +103,6 @@ def _deep(chain_cap: int = 3, *, reservation_timeout: float = 1e9) -> MergeDeepC
     return MergeDeepConfig(
         chain_cap=chain_cap, chain_build_timeout_secs=300.0,
         chain_reservation_timeout_secs=reservation_timeout,
-        depth_table=[DepthRow(0.0, max(chain_cap, 2))],
     )
 
 
@@ -1362,7 +1361,7 @@ class TestHTheChainBuildsInsideTheVerifyTask:
         tip first would adopt H (task 10995), a different landing path."""
         deep = MergeDeepConfig(
             chain_cap=0, chain_build_timeout_secs=300,
-            chain_reservation_timeout_secs=1e9, depth_table=[DepthRow(0.0, 3)],
+            chain_reservation_timeout_secs=1e9,
         )
         scene = _scene(tmp_path, monkeypatch, merge_deep=deep, merge_evidence=pinned_batch_size(3))
         reqs = await _requests(scene, 'H', 'S', 'F1', 'F2')

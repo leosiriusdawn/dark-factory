@@ -196,10 +196,12 @@ class TestClearedRequestsRide:
         assert set(statuses.values()) == {'done'}
         assert {row['request_id'] for row in batch_rows(scene, 'cleared')} == {reqs['B2'].request_id, reqs['B3'].request_id}
         assert chain_items(scene, 'C') == [2]
-        assert chain_depth_reasons(scene, 'C')[0]['queue_depth'] == 4
+        [reason] = chain_depth_reasons(scene, 'C')
+        assert reason is not None and reason['queue_depth'] == 4
         [row] = observations(scene, 'C')
         assert _plan_ids(row) == _own_members(row) == [later['C'].request_id, later['D'].request_id]
         [while_c_verified] = [observed for owner, _files, observed in verifier.calls if owner == 'C']
+        assert isinstance(while_c_verified, tuple)
         assert [(task, cleared) for task, _state, cleared in while_c_verified] == [('B2', True), ('B3', True)]
         assert chain_items(scene, 'B2') == [sum(cleared_front)]
 

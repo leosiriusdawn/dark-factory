@@ -37,7 +37,7 @@ from _merge_lane_fakes import (
 from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, wait_responsive
 from shared.merge_evidence import Check, CheckKind, Evidence, NoEvidence, VerdictFacts
 
-from orchestrator.config import DepthRow, GitConfig, MergeDeepConfig
+from orchestrator.config import GitConfig, MergeDeepConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
@@ -53,7 +53,7 @@ _GIT = GitConfig(
 )
 _DEEP = MergeDeepConfig(
     chain_cap=3, chain_build_timeout_secs=300,
-    chain_reservation_timeout_secs=1e9, depth_table=[DepthRow(0.0, 3)],
+    chain_reservation_timeout_secs=1e9,
 )
 _BATCHES = ('H', 'K', 'S', 'F1', 'F2')
 _FAILING_ID = 'tests/test_solo.py::test_breaks'

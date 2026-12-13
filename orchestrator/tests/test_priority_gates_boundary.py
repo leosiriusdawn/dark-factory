@@ -35,7 +35,6 @@ from _poll_responsive import poll_responsive
 from escalation.queue import EscalationQueue
 
 from orchestrator.config import (
-    DepthRow,
     GitConfig,
     MergeDeepConfig,
     OrchestratorConfig,
@@ -220,7 +219,7 @@ class _LaneScene:
         self.git_ops = GitOps(_GIT, self.repo)
         self.config = lane_scene_config(
             self.repo, _GIT,
-            merge_deep=MergeDeepConfig(chain_cap=0, depth_table=[DepthRow(0.0, 2)]),
+            merge_deep=MergeDeepConfig(chain_cap=0),
             merge_train_coalesce_enabled=False, verify_host_policy='prefer_local',
         )
         self.store = EventStore(root / 'events.db', 'run-9940-lane')

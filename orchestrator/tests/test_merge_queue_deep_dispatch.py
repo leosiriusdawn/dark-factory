@@ -1,19 +1,19 @@
-"""Deep merge-ahead γ — deep-tip verify dispatch + the chain policy (tasks 3185, 8528).
+"""Deep merge-ahead γ — deep-tip verify dispatch, sized by the batch rule (tasks 3185, 11055).
 
 PRD: ``plans/deep-merge-ahead-prd.md`` task γ (Phase 2 vertical slice).
 Capability sidecar: ``plans/deep-merge-ahead-prd.capability-manifest.yaml``.
 
 γ is the FIRST production caller of β's ``build_chain`` (task 3184).  It adds
 the dispatch-side half of deep merge-ahead: a slot-2 gate that builds a chain,
-redirects the verify onto the chain TIP, and records a pass/fail into the chain
-policy (task 8528: ``merge_lane/chain_policy.py``, which replaced γ's halving
-state machine).  It deliberately does NOT land anything — δ (task 3186) owns the
+and redirects the verify onto the chain TIP; the batch rule
+(``plans/merge-pool-batches-prd.md`` 6.5, task 11055) picks the chain's members.
+It deliberately does NOT land anything — δ (task 3186) owns the
 in-order prefix CAS walk.  See this module's step-17 class for the soundness
 fence that keeps a tip verdict out of ``_finalize_inflight``'s CAS advance.
 
 Step → coverage map:
-  task 8528   — the pure depth policy is test_merge_lane_chain_policy.py;
-                here, its worker seam, boundary rows 7 and 8 and seeding
+  task 11055  — the pure rule is test_merge_lane_batch_rule.py; here, its
+                placement seam and boundary row 7
   step-11 RED — ``_deep_chain_placement`` gate + kill-switch zero-cost proof
   step-13 RED — the bounded ``build_chain`` call (timeout, empty, truncated)
   step-15 RED — the dispatch REDIRECT (verify ``chain.tip`` in ``chain.lane``)
@@ -65,7 +65,6 @@ from _merge_deep_scene import (
     _spy_chain_lane_release,
     _spy_post_merge_verify,
     _StubRemoteAllocator,
-    _verify_row,
     _worktree_names,
     place_and_build,
 )
@@ -84,8 +83,8 @@ from test_merge_queue_deep_reservation import _request as _reservation_request
 from test_merge_queue_deep_reservation import _running as _running_lane
 from test_merge_queue_deep_reservation import _scene as _reservation_scene
 
-from orchestrator.config import DepthRow, MergeDeepConfig, OrchestratorConfig
-from orchestrator.event_store import EventStore, EventType
+from orchestrator.config import MergeDeepConfig, OrchestratorConfig
+from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane import liveness as merge_liveness
@@ -132,20 +131,6 @@ def _asked(reason: ChainDepthReason | None) -> ChainDepthReason:
     """*reason*, which must exist: a guard declined before the policy was asked."""
     assert reason is not None, 'a guard declined before the deep policy was asked'
     return reason
-
-
-def _seed_window(
-    worker: SpeculativeMergeWorker, db_dir: Path, verdicts, *, extra_rows=(),
-) -> EventStore:
-    """Attach a real event store holding one sized k=1 ``merge_verify`` row per
-    verdict, oldest first, then *extra_rows*, and seed the worker's policy from it."""
-    store = EventStore(db_dir / 'events.db', run_id='seed-run')
-    rows = [_verify_row(passed, merge_sha=f'seed{n}') for n, passed in enumerate(verdicts)]
-    for n, row in enumerate([*rows, *extra_rows]):
-        store.emit(EventType.merge_verify, task_id=f'seed{n}', data=row)
-    worker._event_store = store
-    worker.seed_chain_policy()
-    return store
 
 
 def _owns_merge_worktree(worker: SpeculativeMergeWorker, wt: Path) -> bool:
@@ -1957,7 +1942,6 @@ def _set_depth(config: OrchestratorConfig, depth: int) -> None:
     """Reload the deep knobs in place: batches of up to *depth* items, or off at 0."""
     config.merge_deep.chain_cap = depth
     if depth >= 2:
-        config.merge_deep.depth_table = [DepthRow(0.0, depth)]
         for leaf, value in pinned_batch_size(depth).model_dump().items():
             setattr(config.merge_evidence, leaf, value)
 
@@ -2406,7 +2390,7 @@ class TestDeepDispatchRoundsIntegration:
 
 def _row7_deep() -> MergeDeepConfig:
     return MergeDeepConfig(
-        chain_cap=6, chain_build_timeout_secs=300, depth_table=[DepthRow(0.0, 4)],
+        chain_cap=6, chain_build_timeout_secs=300,
     )
 
 

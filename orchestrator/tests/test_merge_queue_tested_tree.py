@@ -27,7 +27,7 @@ from _merge_lane_fakes import (
 )
 from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, wait_responsive
 
-from orchestrator.config import DepthRow, GitConfig, MergeDeepConfig
+from orchestrator.config import GitConfig, MergeDeepConfig
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps
 
@@ -39,7 +39,7 @@ _GIT = GitConfig(
 )
 _DEEP = MergeDeepConfig(
     chain_cap=3, chain_build_timeout_secs=300,
-    chain_reservation_timeout_secs=1e9, depth_table=[DepthRow(0.0, 3)],
+    chain_reservation_timeout_secs=1e9,
 )
 _NAMES = ('H', 'S', 'F1', 'F2', 'X')
 

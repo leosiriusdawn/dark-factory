@@ -40,7 +40,6 @@ from _poll_responsive import poll_responsive
 from shared.scheduler_state import SchedulerStateSnapshot
 
 from orchestrator.config import (
-    DepthRow,
     GitConfig,
     MergeDeepConfig,
     OrchestratorConfig,
@@ -83,9 +82,7 @@ class _Scene:
         self.repo = seed_repo(root / 'repo')
         self.git_ops = GitOps(_GIT, self.repo)
         self.config = lane_scene_config(
-            self.repo, _GIT, merge_deep=MergeDeepConfig(
-                chain_cap=chain_cap, depth_table=[DepthRow(0.0, max(chain_cap, 2))],
-            ),
+            self.repo, _GIT, merge_deep=MergeDeepConfig(chain_cap=chain_cap),
             merge_train_coalesce_enabled=False, verify_host_policy='prefer_local',
         )
         self.db_path = root / 'events.db'
