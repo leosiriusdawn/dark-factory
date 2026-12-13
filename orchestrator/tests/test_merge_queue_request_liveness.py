@@ -51,6 +51,8 @@ from _merge_lane_fakes import (
     FakeClock,
     FakeVerifier,
     RecordingEscalations,
+    VerifyScript,
+    delegates_to,
     fails,
     hangs_until,
     lane_finalizing,
@@ -75,6 +77,7 @@ from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 if TYPE_CHECKING:
     from orchestrator.merge_lane import MergeLane
     from orchestrator.merge_lane.types import RealMergeItem
+    from orchestrator.verify import VerifyResult
     from orchestrator.verify_runner import HostLease
 
 pytestmark = pytest.mark.medium
@@ -2290,6 +2293,17 @@ def _local_lease() -> Any:
     return HostLease(name='local', runner=fake_local, is_local=True)
 
 
+def _hang_that_starts_lane_time(clock: FakeClock) -> VerifyScript:
+    """A verify script that starts lane time only once its verify is in its hang."""
+
+    async def _hang(*_args: object, **_kwargs: object) -> VerifyResult:
+        clock.tick = _LANE_SECS_PER_READING
+        await asyncio.Event().wait()
+        raise AssertionError('unreachable: nothing sets the hang event')
+
+    return delegates_to(_hang)
+
+
 async def _strike_dead_verifies(
     worker: Any,
     verifier: FakeVerifier,
@@ -2302,8 +2316,9 @@ async def _strike_dead_verifies(
 ) -> None:
     """Leave *task_id* with *strikes* real consecutive no-progress aborts.
 
-    Each strike is a verify that hangs on a moving lane clock until the
-    no-progress budget aborts and re-queues it; the re-queued request is
+    Each strike is a verify in its hang: lane time stands still until the
+    strike's verify is in its hang, then moves an hour per reading until the
+    no-progress budget aborts and re-queues it. The re-queued request is
     drained, and the clock, the abort-poll cadence and the verifier's record
     of what it verified are put back afterwards.
     """
@@ -2312,9 +2327,9 @@ async def _strike_dead_verifies(
     dispatcher = worker.verify_dispatch
     poll, tick = dispatcher.VERIFY_ABANDON_POLL_SECS, clock.tick
     dispatcher.VERIFY_ABANDON_POLL_SECS = 0.02
-    clock.tick = _LANE_SECS_PER_READING
     for strike in range(strikes):
-        verifier.then(hangs_until(asyncio.Event()))
+        clock.tick = 0.0
+        verifier.then(_hang_that_starts_lane_time(clock))
         req, item = await _make_merged_item(
             git_ops, config, f'{task_id}-strike-{strike}', f'strike{strike}.py',
             f's={strike}\n', task_id=task_id,
