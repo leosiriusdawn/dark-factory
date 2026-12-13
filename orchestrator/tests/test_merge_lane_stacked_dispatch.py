@@ -14,6 +14,7 @@ import asyncio
 import collections
 import contextlib
 import dataclasses
+import logging
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -43,9 +44,9 @@ from _merge_lane_fakes import (
 from _merge_worker_drive import make_merge_request
 from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, wait_responsive
 from _spec_lane_scene import until
-from _stacked_repo import rev_parse
+from _stacked_repo import git, rev_parse
 
-from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
+from orchestrator.config import DepthRow, GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, MergeResult, MergeVerifyLeaseHeld
 from orchestrator.merge_lane import MergeLane, MergeRequest
@@ -138,11 +139,26 @@ class _ScriptedHeadHost(FakeRemoteRunner):
 
 
 class _MergeCountingGitOps(GitOps):
-    """A real GitOps that counts the lane's merges per branch."""
+    """A real GitOps that counts the lane's merges per branch, and can hold the
+    next chain-build merge."""
 
     def __init__(self, config: GitConfig, project_root: Path) -> None:
         super().__init__(config, project_root)
         self.merges: collections.Counter[str] = collections.Counter()
+        self.chain_merge_gate: tuple[asyncio.Event, asyncio.Event] | None = None
+
+    def hold_next_chain_merge(self, entered: asyncio.Event, release: asyncio.Event) -> None:
+        """Hold the next ``merge_branch_into_worktree`` call, which only a chain
+        build makes, setting *entered* and waiting for *release*."""
+        self.chain_merge_gate = (entered, release)
+
+    async def merge_branch_into_worktree(self, worktree: Path, branch: str) -> MergeResult:
+        gate, self.chain_merge_gate = self.chain_merge_gate, None
+        if gate is not None:
+            entered, release = gate
+            entered.set()
+            await release.wait()
+        return await super().merge_branch_into_worktree(worktree, branch)
 
     async def merge_to_main(
         self, worktree: Path, branch: str, base_sha: str | None = None,
@@ -181,20 +197,40 @@ class _Scene:
         )
 
 
-def _scene(tmp_path: Path) -> _Scene:
+def _scene(tmp_path: Path, *, merge_deep: MergeDeepConfig | None = None) -> _Scene:
+    deep = MergeDeepConfig(chain_cap=0) if merge_deep is None else merge_deep
     repo = seed_repo(tmp_path / 'repo')
     config = lane_scene_config(
         repo, _GIT, verify_host_policy='prefer_remote', verify_cross_check_remote_green=False,
-        merge_deep=MergeDeepConfig(chain_cap=0), verify_cold_preprovision_command='',
+        merge_deep=deep, verify_cold_preprovision_command='',
     )
-    assert config.merge_deep.chain_cap == 0, (
-        f'the operational yaml switched deep chains on in the scene: {config.merge_deep!r}'
+    assert config.merge_deep.model_dump() == deep.model_dump(), (
+        f'the operational yaml changed deep chains in the scene: {config.merge_deep!r}'
     )
     return _Scene(
         git_ops=_MergeCountingGitOps(_GIT, repo),
         config=config,
         events=_RecordingEvents(tmp_path / 'events.db', 'stacked-dispatch'),
         escalations=RecordingEscalations(),
+    )
+
+
+async def _landed_task_files(repo: Path) -> list[str]:
+    """The task files main's first-parent history added, oldest first."""
+    landed: list[str] = []
+    log = await git(repo, 'log', '--first-parent', '--reverse', '--format=%H', 'main')
+    for sha in log.split()[1:]:
+        names = await git(repo, 'diff', '--name-only', '--diff-filter=A', f'{sha}^1', sha)
+        landed.extend(n.removesuffix('.txt') for n in names.split() if n.endswith('.txt'))
+    return landed
+
+
+def _parked_for_the_build(caplog: pytest.LogCaptureFixture, task_id: str) -> bool:
+    """Whether *task_id*'s dispatch was parked behind an undecided chain build (task 12569)."""
+    return any(
+        record.getMessage().startswith(f'Task {task_id}: ')
+        and 'parked until the build decides' in record.getMessage()
+        for record in caplog.records
     )
 
 
@@ -264,8 +300,9 @@ async def _running(
     scene: _Scene, local: _ScriptsPerTask, *gates: asyncio.Event,
     head_verdict: VerifyResult = _GREEN,
     remote_after_head: Sequence[VerifyScript] = (),
+    speculation_depth: int = 3,
 ) -> AsyncIterator[_Run]:
-    """A running lane at speculation depth 3; every one of *gates* is
+    """A running lane at *speculation_depth*; every one of *gates* is
     released before the lane stops, whatever the body did.
 
     The remote's first verify, the head's, ends as *head_verdict* once
@@ -279,7 +316,7 @@ async def _running(
     queue: asyncio.Queue[Any] = asyncio.Queue()
     lane = make_lane(
         scene.git_ops, queue, verifier=local, clock=healthy_verify_clock(),
-        speculation_depth=3, remote_runners=[remote],
+        speculation_depth=speculation_depth, remote_runners=[remote],
         event_store=scene.events, escalation_queue=scene.escalations,
     )
     async with running_lane(lane) as lane_run:
@@ -487,3 +524,92 @@ class TestAMergeWithNothingInFlightIsBuiltOnMain:
             landed = await wait_responsive(x.result, timeout=MERGE_GATE_BARRIER_TIMEOUT, label='X landed')
             assert landed.status == 'done', landed
             assert await run.anchor_reason('X', run.release_a) == 'no_tip'
+
+
+class TestADispatchBesideAnUnbuiltChainAnchorsOnItsTip:
+    """Task 12569: H dispatches alone on head-host once chains are switched on,
+    reserving F1 and F2, and its build stalls in its first merge. S, built on
+    H's own commit while chains were off, gets a free local host meanwhile.
+    It waits for H's build without a lease, is woken by the build's decision
+    rather than by a poll, and verifies on H's chain tip.
+
+    S's verify is held until H's chain has landed: a green S on the chain tip
+    first would adopt H and its links (task 10995), a different landing path.
+    """
+
+    async def test_the_waiting_verify_runs_on_the_built_chain_tip(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _scene(tmp_path, merge_deep=MergeDeepConfig(
+            chain_cap=0, depth_table=[DepthRow(0.0, 3)], chain_build_timeout_secs=300,
+            chain_reservation_timeout_secs=1e9,
+        ))
+        caplog.set_level(logging.INFO, logger='orchestrator.merge_lane')
+        h, s, f1, f2 = [await scene.request(name) for name in ('H', 'S', 'F1', 'F2')]
+        everyone = (h, s, f1, f2)
+        build_entered, release_build = asyncio.Event(), asyncio.Event()
+        s_entered, release_s = asyncio.Event(), asyncio.Event()
+        local = _ScriptsPerTask({'S': [hangs_until(release_s, entered=s_entered)]})
+        async with _running(scene, local, release_s, release_build, speculation_depth=1) as run:
+            lane = run.lane
+            lane.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
+            allocator = lane.ensure_host_allocator(scene.config)
+            local_lease = allocator.acquire_local(lambda: None)
+            remote_lease = allocator.acquire_remote()
+            assert local_lease is not None and remote_lease is not None
+            for req in everyone:
+                run.put(req)
+            await run.lane_run.until(
+                lambda: (
+                    lane_state(lane, s.request_id) in _BUILT_AWAITING_A_HOST
+                    and lane.unfrozen_suffix() == (f1.request_id, f2.request_id)
+                ),
+                label='H and S merged and waiting for a host, F1 and F2 buffered',
+                unresolved=everyone,
+            )
+
+            scene.config.merge_deep.chain_cap = 3
+            scene.git_ops.hold_next_chain_merge(build_entered, release_build)
+            await allocator.release(remote_lease)
+            await run.reaches(build_entered, "H's chain build stalled in its first merge", *everyone)
+            await allocator.release(local_lease)
+            await run.lane_run.until(
+                lambda: _parked_for_the_build(caplog, 'S'),
+                label="S parked behind H's undecided build", unresolved=everyone,
+            )
+            lane.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 3600
+
+            assert slot_states(lane)['local'] == 'free'
+            assert 'S' not in local.verified
+            assert scene.events.of(EventType.speculative_discard, 'S') == []
+            assert scene.events.of(EventType.verdict_voided, 'S') == []
+
+            release_build.set()
+            await run.reaches(run.a_entered, "H's chain tip verifying on head-host", *everyone)
+            await run.reaches(s_entered, 'S verifying on local, woken by the build', *everyone)
+
+            assert await _contains(scene.git_ops, local.worktree_of('S'), run.remote.calls[0]), (
+                "S was not built on H's chain tip"
+            )
+            discards = [
+                row['data']['reason'] for row in scene.events.of(EventType.speculative_discard, 'S')
+            ]
+            assert discards == ['not_on_live_tip']
+            assert run.divergence_alarms() == []
+            run.assert_accounting_clean()
+
+            run.release_a.set()
+            await run.lane_run.until(
+                lambda: all(req.result.done() for req in (h, f1, f2)),
+                label="H's chain landed on H's own verdict", unresolved=(s,),
+            )
+            assert [req.result.result().landed_via_chain for req in (h, f1, f2)] == [1, 1, 1]
+            assert await run.anchor_reason('S', release_s) == 'live_tip'
+            await run.lane_run.until(lambda: s.result.done(), label='S landed')
+
+            assert {req.task_id: req.result.result().status for req in everyone} == dict.fromkeys(
+                ('H', 'S', 'F1', 'F2'), 'done',
+            )
+            assert await _landed_task_files(scene.repo) == ['H', 'F1', 'F2', 'S']
+            assert local.verified.count('S') == 1
+            assert scene.events.of(EventType.merge_verify_cancelled, 'H') == []
