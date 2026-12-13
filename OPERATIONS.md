@@ -2675,7 +2675,11 @@ instead. The record is reset when the task goes `done`.
 **The workflow side.** On its next dispatch the workflow consumes the stamp
 (the count is kept). If the worktree still contains the stamped tip and the
 plan lists files, it goes straight to the merge phase, skipping planning,
-execution and review. Otherwise it runs the full pipeline.
+execution and review. Otherwise it runs the full pipeline. A consume the task
+store does not land (the write is refused or raises) requeues the task with
+cause `rejoin_stamp_unconsumed`, the stamp kept, and enters neither the merge
+phase nor the full pipeline. That requeue counts against the requeue cap, so a
+store that keeps refusing ends at the cap's block.
 
 **The event.** Each step emits `task_rejoined_merge` with `step`:
 `stamped` (the owner wrote the stamp), `entered_merge_phase`, or
@@ -2686,14 +2690,25 @@ execution and review. Otherwise it runs the full pipeline.
 from startup until it is dispatched again, so no other task takes them in
 between. The stamp owns that hold, and a restart restores it from the stamp
 (`lock_acquired` with reason `rejoin_stamp`). At dispatch the task's own
-files are added to the held ones; nothing is released. The hold ends early
-only if the task goes `done` or `cancelled`.
+files are added to the held ones; nothing is released. One status rule
+decides the hold, in a running process and across a restart alike: it is
+kept while the task is anything but `done` or `cancelled`.
+
+A hold a stamp owns waits for a start, and everywhere counts as nobody being
+on the task: `Scheduler.held_task_ids` and `Scheduler.is_actively_held` leave
+it out (ruling esc-10216-5). So the claimant lease does not stamp the row, the
+dispatch gate does not refuse it, and the stranded sweep may set a stamped
+`in-progress` row `pending` once no live claimant remains. Its locks stay in
+the lock table. A hold restored for a request still in the queue counts as
+held, as before.
 
 **The wait bound.** `merge_rejoin.max_wait_secs` (default 21600, six hours;
 green tier, read at each pass) bounds how long a stamped task may wait for
 its dispatch. The `rejoin-wait` service runs on
 `stranded_reconcile_interval_secs` and files one `merge_request_stuck` L1
-from `harness-rejoin-wait` per overdue stamp. The hold is kept. The key is
+from `harness-rejoin-wait` per overdue stamp. The L1 states the row's live
+status and its claimant (run id and heartbeat, or none), read just before
+filing. The hold is kept. The key is
 deliberately absent from project yaml until every orchestrator has restarted
 on this code.
 
