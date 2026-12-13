@@ -136,7 +136,7 @@ def test_tabs_binds_the_referent_readers(tabs_jsx_code):
     )
     assert destructure
     bound = set(re.findall(r'\w+', destructure.group(1)))
-    assert {'referentSourceCounts', 'referentSourceRows'} <= bound
+    assert {'referentSourceCounts', 'referentSourceNames', 'referentSourceRows'} <= bound
 
 
 def test_the_referent_panel_reads_the_served_rows(memory_tab_code):
@@ -147,6 +147,25 @@ def test_the_referent_panel_reads_the_served_rows(memory_tab_code):
     )
     assert re.search(r'referentSourceCounts\(\s*DF\s*\)', memory_tab_code), (
         'MemoryTab does not read the referent window through referentSourceCounts(DF)'
+    )
+
+
+@pytest.mark.parametrize('source', ['declared', 'metadata', 'derived'])
+def test_the_referent_panel_spells_no_source_of_its_own(memory_tab_code, source):
+    """The bucket columns follow the served ``sources``, never a client copy of the vocabulary."""
+    panel = _referent_panel(memory_tab_code)
+    assert re.search(r'referentSourceNames\(\s*referentCounts\s*\)', panel), (
+        f'the referent panel does not head its bucket columns from referentSourceNames:\n{panel}'
+    )
+    assert not re.search(rf'\b{source}\b', panel), (
+        f'the referent panel re-spells the source {source!r} instead of reading the served list'
+    )
+
+
+def test_the_referent_panel_reading_follows_the_project_filter(memory_tab_code):
+    panel = _referent_panel(memory_tab_code)
+    assert re.search(r'referentWritesText\(\s*\w+\s*,\s*projectFilter\s*\)', panel), (
+        f'the referent panel head sums every project over a filtered table:\n{panel}'
     )
 
 

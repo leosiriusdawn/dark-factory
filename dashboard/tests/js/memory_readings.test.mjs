@@ -48,6 +48,7 @@ const {
   planRouteText,
   planRouteHealth,
   referentSourceCounts,
+  referentSourceNames,
   referentWritesText,
   referentSourceRows,
 } = readings;
@@ -502,7 +503,8 @@ test('referentSourceRows: one row per project, sorted, carrying the served count
   const rows = referentSourceRows(referentSourceCounts(referentData(referentReading('fresh', REFERENT_WINDOW))), []);
   assert.deepEqual(rows.map(r => r.project_id), ['dark_factory', 'quiet', 'reify']);
   assert.deepEqual(rows[0], {
-    project_id: 'dark_factory', declared: 3, metadata: 0, derived: 1, none: 0,
+    project_id: 'dark_factory',
+    buckets: [['declared', 3], ['metadata', 0], ['derived', 1], ['none', 0]],
     unrecorded: 2, recorded: 4, undeclared_text: '25%', none_text: '0%',
   });
   assert.equal(rows[2].undeclared_text, '100%');
@@ -521,6 +523,30 @@ test('referentSourceRows: a non-empty project filter keeps only the named projec
   assert.deepEqual(referentSourceRows(counts, ['reify']).map(r => r.project_id), ['reify']);
 });
 
-test('referentWritesText: the panel reading is every project\'s recorded writes', () => {
+test('referentSourceRows: the buckets follow the SERVED sources, so a new source gets a cell', () => {
+  const window5 = {
+    ...REFERENT_WINDOW,
+    sources: [...REFERENT_WINDOW.sources, 'inferred'],
+    projects: [referentProject('reify', { none: 4, inferred: 2 }, { recorded: 6 })],
+  };
+  const [row] = referentSourceRows(referentSourceCounts(referentData(referentReading('fresh', window5))), []);
+  assert.deepEqual(row.buckets.map(([source]) => source), window5.sources);
+  assert.deepEqual(row.buckets.at(-1), ['inferred', 2]);
+});
+
+test('referentSourceNames: the served vocabulary in its order; a hole has none', () => {
+  assert.deepEqual(
+    referentSourceNames(referentSourceCounts(referentData(referentReading('fresh', REFERENT_WINDOW)))),
+    ['declared', 'metadata', 'derived', 'none'],
+  );
+  assert.deepEqual(referentSourceNames(referentSourceCounts(referentData(referentReading('unknown')))), []);
+});
+
+test('referentWritesText: with no filter the panel reading is every project\'s recorded writes', () => {
   assert.equal(referentWritesText(REFERENT_WINDOW), '8 writes');
+  assert.equal(referentWritesText(REFERENT_WINDOW, []), '8 writes');
+});
+
+test('referentWritesText: a project filter sums only the projects the table shows', () => {
+  assert.equal(referentWritesText(REFERENT_WINDOW, ['reify']), '4 writes');
 });

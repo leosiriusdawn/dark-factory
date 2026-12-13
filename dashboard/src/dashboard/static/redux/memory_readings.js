@@ -181,23 +181,33 @@ function formatFraction(fraction) {
   return fraction === null || fraction === undefined ? MEMORY_EM_DASH : Math.round(fraction * 100) + '%';
 }
 
-// The panel head's reading: every project's recorded writes in the window.
-function referentWritesText(window) {
-  return formatOpsCount(window.projects.reduce((sum, p) => sum + p.recorded, 0)) + ' writes';
+// The panel shows one project row per filtered project; an empty filter shows all.
+function referentProjectShown(projectFilter) {
+  return p => projectFilter.length === 0 || projectFilter.includes(p.project_id);
+}
+
+// The served source vocabulary, in the server's order, so the panel's bucket
+// columns follow REFERENT_SOURCES rather than a client copy; a hole has none.
+function referentSourceNames(counts) {
+  return viewOfMemoryDatum(counts).isHole ? [] : counts.value.sources;
+}
+
+// The panel head's reading: the recorded writes of the projects the table shows.
+function referentWritesText(sourceWindow, projectFilter = []) {
+  const shown = sourceWindow.projects.filter(referentProjectShown(projectFilter));
+  return formatOpsCount(shown.reduce((sum, p) => sum + p.recorded, 0)) + ' writes';
 }
 
 function referentSourceRows(counts, projectFilter) {
   if (viewOfMemoryDatum(counts).isHole) return [];
+  const sources = counts.value.sources;
   return counts.value.projects
-    .filter(p => projectFilter.length === 0 || projectFilter.includes(p.project_id))
+    .filter(referentProjectShown(projectFilter))
     .slice()
     .sort((a, b) => (a.project_id < b.project_id ? -1 : a.project_id > b.project_id ? 1 : 0))
     .map(p => ({
       project_id: p.project_id,
-      declared: p.writes.declared,
-      metadata: p.writes.metadata,
-      derived: p.writes.derived,
-      none: p.writes.none,
+      buckets: sources.map(source => [source, p.writes[source]]),
       unrecorded: p.unrecorded,
       recorded: p.recorded,
       undeclared_text: formatFraction(p.undeclared_fraction),
@@ -221,6 +231,7 @@ const MEMORY_READINGS_API = {
   newestHourOps,
   referentSourceCounts,
   formatFraction,
+  referentSourceNames,
   referentWritesText,
   referentSourceRows,
 };
