@@ -20,6 +20,7 @@ from shared.cost_store import CostStore
 
 from orchestrator.evals.landed_test_report import (
     LandedTestShares,
+    UnreadableRecord,
     headline_shares,
     line_shares,
     read_arm_records,
@@ -49,6 +50,7 @@ __all__ = [
 
 UNMEASURED_KIND = 'unmeasured'
 _NO_FIGURE = '-'
+_UNREADABLE_FIGURE = '?'
 _COLUMN_GAP = '  '
 _COLUMNS = (
     'shape', 'candidate', 'incumbent', 'pairs', 'unpaired', 'unreviewed', 'cap_excluded',
@@ -63,6 +65,7 @@ _LEG_ONE_PREFIX = 'leg1_'
 class LineTag(StrEnum):
     UNDERPOWERED = 'UNDERPOWERED'
     RESULT_MISSING = 'result_missing'
+    LANDED_TESTS_UNREADABLE = 'landed_tests_unreadable'
 
 
 class UnsettledEnd(StrEnum):
@@ -235,6 +238,7 @@ class ReportLine:
     leg_one_ended: _EndCounts
     result_missing: tuple[MissingResult, ...]
     landed_tests: LandedTestShares | None
+    landed_tests_unreadable: tuple[UnreadableRecord, ...]
     n_min: int
 
     @property
@@ -246,6 +250,7 @@ class ReportLine:
         flagged = (
             (LineTag.UNDERPOWERED, self.pairs < self.n_min),
             (LineTag.RESULT_MISSING, bool(self.result_missing)),
+            (LineTag.LANDED_TESTS_UNREADABLE, bool(self.landed_tests_unreadable)),
         )
         return tuple(tag for tag, raised in flagged if raised)
 
@@ -276,6 +281,7 @@ class ReportLine:
             'tags': [tag.value for tag in self.tags],
             'result_missing': [gap.to_dict() for gap in self.result_missing],
             'landed_tests': None if self.landed_tests is None else self.landed_tests.to_dict(),
+            'landed_tests_unreadable': [gap.to_dict() for gap in self.landed_tests_unreadable],
         }
 
 
@@ -546,6 +552,7 @@ def _summarise_line(
     pairs = [r for r in scored if r.paired]
     unreviewed = sum(r.unreviewed for r in scored)
     ends = Counter(end for cell in cells if (end := _unsettled_end(cell)) is not None)
+    landed = read_arm_records(pair.cell for pair in pairs)
     return ReportLine(
         key=key,
         unpaired=len(scored) - len(pairs) - unreviewed,
@@ -562,15 +569,10 @@ def _summarise_line(
         terminal_kinds=split.counts,
         leg_one_ended=split.leg_one_ended,
         result_missing=(*(r for r in read if isinstance(r, MissingResult)), *split.missing),
-        landed_tests=_landed_tests(pairs),
+        landed_tests=line_shares(landed.records) if landed.records and not landed.unreadable else None,
+        landed_tests_unreadable=landed.unreadable,
         n_min=n_min,
     )
-
-
-def _landed_tests(pairs: Sequence[_ScoredCell]) -> LandedTestShares | None:
-    """The landed-test shares of the paired cells' records, None when no paired cell has one."""
-    records = read_arm_records(pair.cell for pair in pairs)
-    return line_shares(records) if records else None
 
 
 def _candidate_cost(basis: CostBasis, pairs: Sequence[_ScoredCell]) -> CostPerUsable:
@@ -603,7 +605,7 @@ def render_text(report: ShadowReport) -> str:
         sections.append(_aligned([_COLUMNS, *(_row_cells(line) for line in report.lines)]))
     else:
         sections.append('no shadow cells match')
-    trailer = _missing_trailer(report)
+    trailer = [*_missing_trailer(report), *_unreadable_landed_trailer(report)]
     if trailer:
         sections.append('\n'.join(trailer))
     return '\n\n'.join(sections) + '\n'
@@ -643,9 +645,16 @@ def _row_cells(line: ReportLine) -> tuple[str, ...]:
             *(f'{kind}:{count}' for kind, count in line.terminal_kinds),
             *(f'{_LEG_ONE_PREFIX}{end.value}:{count}' for end, count in line.leg_one_ended),
         )),
-        _NO_FIGURE if line.landed_tests is None else headline_shares(line.landed_tests),
+        _landed_figure(line),
         _joined(tag.value for tag in line.tags),
     )
+
+
+def _landed_figure(line: ReportLine) -> str:
+    """The landed-test shares, '?' when a paired cell's record could not be read, '-' when no pair has one."""
+    if line.landed_tests_unreadable:
+        return _UNREADABLE_FIGURE
+    return _NO_FIGURE if line.landed_tests is None else headline_shares(line.landed_tests)
 
 
 def _difference(primary: PairedDifference) -> str:
@@ -680,6 +689,14 @@ def _aligned(rows: Sequence[Sequence[str]]) -> str:
         ).rstrip()
         for row in rows
     )
+
+
+def _unreadable_landed_trailer(report: ShadowReport) -> list[str]:
+    return [
+        f'landed_tests_unreadable: cell {gap.cell_id} task {gap.task_id} ({gap.candidate}) {gap.path}: {gap.detail}'
+        for line in report.lines
+        for gap in line.landed_tests_unreadable
+    ]
 
 
 def _missing_trailer(report: ShadowReport) -> list[str]:

@@ -15,12 +15,14 @@ from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from orchestrator.evals.landed_test_records import (
     AdapterVerdict,
     ArmRecord,
+    ArmRecordLoadError,
     Disposition,
     TestRecord,
     load_arm_record,
@@ -202,6 +204,34 @@ class LandedTestLine:
 
 
 @dataclass(frozen=True)
+class UnreadableRecord:
+    """A cell whose stored landed-test record could not be read, so none of its tests is counted."""
+
+    cell_id: str
+    task_id: str
+    candidate: str
+    path: Path
+    detail: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            'cell_id': self.cell_id,
+            'task_id': self.task_id,
+            'candidate': self.candidate,
+            'path': str(self.path),
+            'detail': self.detail,
+        }
+
+
+@dataclass(frozen=True)
+class StoredRecords:
+    """The records stored beside a set of cells' results, and the cells whose record could not be read."""
+
+    records: tuple[ArmRecord, ...]
+    unreadable: tuple[UnreadableRecord, ...]
+
+
+@dataclass(frozen=True)
 class LandedTestReport:
     """Every arm against the control; ``tasks`` counts the distinct tasks any measured record covers."""
 
@@ -216,11 +246,12 @@ class LandedTestReport:
     skipped: tuple[SkippedCell, ...] = ()
     without_landed_tests: tuple[str, ...] = ()
     base_unprovisioned: tuple[str, ...] = ()
+    unreadable: tuple[UnreadableRecord, ...] = ()
 
     @property
     def complete(self) -> bool:
-        """No arm record is unmeasured, and no task's base commit failed to provision."""
-        return not self.unmeasured and not self.base_unprovisioned
+        """No arm record is unmeasured or unreadable, and no task's base commit failed to provision."""
+        return not self.unmeasured and not self.base_unprovisioned and not self.unreadable
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -240,14 +271,15 @@ class LandedTestReport:
             ],
             'without_landed_tests': list(self.without_landed_tests),
             'base_unprovisioned': list(self.base_unprovisioned),
+            'unreadable': [gap.to_dict() for gap in self.unreadable],
         }
 
 
 def build_landed_test_report(
     records: Sequence[ArmRecord], *, control: str, weakened_ceiling: float = WEAKENED_CEILING,
-    run: LandedTestRun | None = None,
+    run: LandedTestRun | None = None, unreadable: Sequence[UnreadableRecord] = (),
 ) -> LandedTestReport:
-    """Each non-control arm against *control* on their common tasks, with the audit block and the run's gaps."""
+    """Each non-control arm against *control* on their common tasks, with the audit block and every gap."""
     by_arm = _measured_by_arm(records)
     unmeasured = Counter(record.candidate for record in records if record.unmeasured is not None)
     audit = audit_summary(records, weakened_ceiling)
@@ -268,6 +300,7 @@ def build_landed_test_report(
         skipped=() if run is None else run.skipped,
         without_landed_tests=() if run is None else run.without_landed_tests,
         base_unprovisioned=() if run is None else run.base_unprovisioned,
+        unreadable=tuple(unreadable),
     )
 
 
@@ -314,10 +347,21 @@ def _tag_value(tag: AuditTag | None) -> str | None:
     return None if tag is None else tag.value
 
 
-def read_arm_records(cells: Iterable[ShadowCell]) -> tuple[ArmRecord, ...]:
-    """The landed-test record beside each cell's result, for the cells that have one."""
-    records = (load_arm_record(cell.result_path) for cell in cells if cell.result_path is not None)
-    return tuple(record for record in records if record is not None)
+def read_arm_records(cells: Iterable[ShadowCell]) -> StoredRecords:
+    """The landed-test record beside each cell's result, for the cells that have one, and each that cannot be read."""
+    records: list[ArmRecord] = []
+    unreadable: list[UnreadableRecord] = []
+    for cell in cells:
+        if cell.result_path is None:
+            continue
+        try:
+            record = load_arm_record(cell.result_path)
+        except ArmRecordLoadError as e:
+            unreadable.append(UnreadableRecord(cell.cell_id, cell.task_id, cell.candidate, e.path, e.detail))
+            continue
+        if record is not None:
+            records.append(record)
+    return StoredRecords(tuple(records), tuple(unreadable))
 
 
 def render_text(report: LandedTestReport) -> str:
@@ -346,6 +390,11 @@ def _preamble(report: LandedTestReport) -> list[str]:
         lines.append(f'Incomplete: unmeasured arm records: {detail}')
     if report.base_unprovisioned:
         lines.append(f'Incomplete: tasks whose base commit failed to provision: {", ".join(report.base_unprovisioned)}')
+    lines.extend(
+        f'Incomplete: unreadable record of cell {gap.cell_id} ({gap.candidate}, task {gap.task_id}) {gap.path}: '
+        f'{gap.detail}'
+        for gap in report.unreadable
+    )
     if report.skipped:
         detail = ', '.join(f'{skip.cell_id} ({skip.candidate}, task {skip.task_id}): {skip.reason.value}'
                            for skip in report.skipped)

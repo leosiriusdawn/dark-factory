@@ -529,12 +529,27 @@ def save_arm_record(record: ArmRecord, result_path: Path) -> Path:
     return path
 
 
+class ArmRecordLoadError(Exception):
+    """A stored landed-test record could not be read: malformed, or written under another schema."""
+
+    def __init__(self, path: Path, detail: str) -> None:
+        super().__init__(f'{path}: {detail}')
+        self.path = path
+        self.detail = detail
+
+
 def load_arm_record(result_path: Path) -> ArmRecord | None:
-    """The record stored beside the cell result at *result_path*, or None when there is none."""
+    """The record stored beside the cell result at *result_path*, None when there is none.
+
+    One that cannot be read raises :class:`ArmRecordLoadError` naming it.
+    """
     path = landed_tests_path(result_path)
     if not path.exists():
         return None
-    return ArmRecord.from_dict(json.loads(path.read_text(encoding='utf-8')))
+    try:
+        return ArmRecord.from_dict(json.loads(path.read_text(encoding='utf-8')))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        raise ArmRecordLoadError(path, f'{type(e).__name__}: {e}') from e
 
 
 def _require_non_blank(owner: str, name: str, value: str) -> None:

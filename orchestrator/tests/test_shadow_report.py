@@ -39,7 +39,7 @@ from _shadow_report_seed import (
 )
 from shared.project_layout import runs_db
 
-from orchestrator.evals.landed_test_records import ArmRecord
+from orchestrator.evals.landed_test_records import ArmRecord, landed_tests_path
 from orchestrator.evals.landed_test_report import line_shares
 from orchestrator.evals.results import ResultStore
 from orchestrator.evals.shadow_report import (
@@ -481,7 +481,7 @@ class TestRenderText:
 _LINE_KEYS = {
     'shape', 'candidate', 'incumbent', 'cost_basis', 'pairs', 'unpaired', 'unreviewed',
     'cap_excluded', 'stuck', 'expired', 'failed', 'primary_outcome', 'candidate_cost', 'incumbent_cost',
-    'terminal_kind', 'leg_one_ended', 'tags', 'result_missing', 'landed_tests',
+    'terminal_kind', 'leg_one_ended', 'tags', 'result_missing', 'landed_tests', 'landed_tests_unreadable',
 }
 _COST_KEYS = {'usd_per_usable', 'usd_imputed', 'credits_per_usable', 'cost_basis'}
 
@@ -791,3 +791,22 @@ class TestLandedTests:
 
         assert table_row(text, CANDIDATE)[_LANDED_COLUMN] == '50.0%/50.0%/25.0%/25.0%'
         assert table_row(text, OTHER_CANDIDATE)[_LANDED_COLUMN] == '-'
+
+    @pytest.mark.asyncio
+    async def test_an_unreadable_record_is_a_visible_gap_on_its_line_not_a_traceback(self, project):
+        _seed_landed_line(project)
+        broken = seed_tipped_cell(project)
+        assert broken.result_path is not None
+        landed_tests_path(broken.result_path).write_text('{"tests": []}', encoding='utf-8')
+
+        report = await _report(project, n_min=_N_MIN)
+        text = render_text(report)
+
+        line = _line(report, CANDIDATE)
+        assert line.landed_tests is None
+        assert [gap.cell_id for gap in line.landed_tests_unreadable] == [broken.cell_id]
+        assert 'landed_tests_unreadable' in [tag.value for tag in line.tags]
+        assert table_row(text, CANDIDATE)[_LANDED_COLUMN] == '?'
+        assert f'landed_tests_unreadable: cell {broken.cell_id}' in text
+        payload = {line['candidate']: line for line in json.loads(json.dumps(report.to_dict()))['lines']}
+        assert [gap['cell_id'] for gap in payload[CANDIDATE]['landed_tests_unreadable']] == [broken.cell_id]

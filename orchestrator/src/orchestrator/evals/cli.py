@@ -780,8 +780,8 @@ def eval_shadow_landed_tests_cmd(config, limit_tasks, control, force, report_onl
 
     The procedure is pre-registered in plans/live-shadow-eval-prd.md
     §"Production's landed tests (task 11772)". Exits 1 when an arm's record
-    is unmeasured or a task's base commit failed to provision, in either
-    form, so a short table never reads as a complete measurement.
+    is unmeasured or unreadable or a task's base commit failed to provision,
+    in either form, so a short table never reads as a complete measurement.
     """
     from orchestrator.evals.landed_test_check import landed_population
     from orchestrator.evals.landed_test_report import (
@@ -806,10 +806,12 @@ def eval_shadow_landed_tests_cmd(config, limit_tasks, control, force, report_onl
             f'kept {len(run.kept)}, audited {len(run.audited)}',
             err=True,
         )
+    stored = read_arm_records(cell for task in population.tasks for cell in task.cells)
     report = build_landed_test_report(
-        read_arm_records(cell for task in population.tasks for cell in task.cells),
+        stored.records,
         control=control or config.shadow_eval.consequence_implementer,
         run=run,
+        unreadable=stored.unreadable,
     )
     if as_json:
         click.echo(json.dumps(report.to_dict(), indent=2))

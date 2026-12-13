@@ -32,11 +32,13 @@ from orchestrator.evals.landed_test_records import (
     TestOutcome,
     TestRecord,
     TestRun,
+    landed_tests_path,
     save_arm_record,
 )
 from orchestrator.evals.landed_test_report import (
     WEAKENED_CEILING,
     AuditTag,
+    StoredRecords,
     build_landed_test_report,
     line_shares,
     read_arm_records,
@@ -337,4 +339,22 @@ class TestReadArmRecords:
         assert with_record.result_path is not None
         save_arm_record(stored, with_record.result_path)
 
-        assert read_arm_records([with_record, without_record, no_result]) == (stored,)
+        assert read_arm_records([with_record, without_record, no_result]) == StoredRecords((stored,), ())
+
+    def test_an_unreadable_record_is_a_gap_naming_its_cell_and_makes_the_report_incomplete(self, tmp_path):
+        readable = build_cell(cell_id='cell-readable', result_path=tmp_path / 'results' / 'one.json')
+        broken = build_cell(cell_id='cell-broken', candidate=ALPHA, result_path=tmp_path / 'results' / 'two.json')
+        stored = replace(arm(CONTROL, readable.task_id, passed_unmodified()), cell_id=readable.cell_id)
+        assert readable.result_path is not None and broken.result_path is not None
+        save_arm_record(stored, readable.result_path)
+        landed_tests_path(broken.result_path).write_text('{not json', encoding='utf-8')
+
+        read = read_arm_records([readable, broken])
+        report = build_landed_test_report(read.records, control=CONTROL, unreadable=read.unreadable)
+
+        assert read.records == (stored,)
+        (gap,) = read.unreadable
+        assert (gap.cell_id, gap.candidate, gap.path) == ('cell-broken', ALPHA, landed_tests_path(broken.result_path))
+        assert report.complete is False
+        assert report.to_dict()['unreadable'][0]['cell_id'] == 'cell-broken'
+        assert f'Incomplete: unreadable record of cell cell-broken ({ALPHA}' in render_text(report)

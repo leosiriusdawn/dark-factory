@@ -4390,9 +4390,13 @@ only, `--report-only` cannot show the gaps a run met: skipped cells, tasks
 without landed tests, and tasks whose base commit failed to provision.
 Blinded trees are made under
 `<project_root>-eval-worktrees/landed-tests/` and removed after each arm. The
-command exits 1 when an arm's record is unmeasured or a task's base commit
-failed to provision, and, like `report`, when the project has no `runs.db`. Each `report` line also shows its paired cells'
-landed-test shares in the `landed unmod/adapt/np/fail` column.
+command exits 1 when an arm's record is unmeasured or unreadable, or a task's
+base commit failed to provision, and, like `report`, when the project has no
+`runs.db`. Each `report` line also shows its paired cells' landed-test shares
+in the `landed unmod/adapt/np/fail` column. When one of those records cannot
+be read (malformed, or written under an older schema) the column shows `?`,
+the line is tagged `landed_tests_unreadable`, and a trailer line names the
+record and why.
 
 **Storm escape.** The coordinator pauses itself, and files one escalation,
 when the daily budget, the failure streak, the cost ratio or an unreadable

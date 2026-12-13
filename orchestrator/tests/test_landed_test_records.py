@@ -15,6 +15,7 @@ from orchestrator.evals.landed_test_records import (
     AdapterRuling,
     AdapterVerdict,
     ArmRecord,
+    ArmRecordLoadError,
     ArmUnmeasured,
     AuditMark,
     AuditVerdict,
@@ -28,6 +29,8 @@ from orchestrator.evals.landed_test_records import (
     TestRun,
     classify_run,
     landed_tests_path,
+    load_arm_record,
+    save_arm_record,
 )
 from orchestrator.verify import NodeIdResult
 
@@ -285,7 +288,7 @@ def _full_arm_record() -> ArmRecord:
         project_id='demo', task_id='42', cell_id='cell-1', candidate='implementer-x',
         base_sha='a' * 40, reference_sha='b' * 40, tip_sha='c' * 40,
         tests=tests, adaptations=(adaptation,), unsupported_files=('pkg/tests/fixtures/data.json',),
-        adapter_cost_usd=1.25, audit_cost_usd=0.5,
+        adapter_cost_usd=1.25, audit_cost_usd=0.5, production_sources={TEST_PATH: 'from calc import mul\n'},
     )
 
 
@@ -333,6 +336,31 @@ class TestArmRecord:
 
         changed = [line for line in diff.splitlines() if line[:1] in '+-' and line[:3] not in ('+++', '---')]
         assert changed == ['-from calc import mul', '+from calc import multiply as mul']
+
+
+class TestLoadArmRecord:
+    def test_a_saved_record_loads_and_a_cell_without_one_loads_none(self, tmp_path):
+        result = tmp_path / 'cell-1.json'
+        record = _full_arm_record()
+
+        save_arm_record(record, result)
+
+        assert load_arm_record(result) == record
+        assert load_arm_record(tmp_path / 'cell-2.json') is None
+
+    @pytest.mark.parametrize(
+        'stored', ['{not json', '[]', json.dumps({'project_id': 'demo'})],
+        ids=['malformed', 'not-an-object', 'older-schema'],
+    )
+    def test_an_unreadable_record_raises_one_typed_error_naming_its_path(self, tmp_path, stored):
+        result = tmp_path / 'cell-1.json'
+        landed_tests_path(result).write_text(stored, encoding='utf-8')
+
+        with pytest.raises(ArmRecordLoadError) as raised:
+            load_arm_record(result)
+
+        assert raised.value.path == landed_tests_path(result)
+        assert str(landed_tests_path(result)) in str(raised.value)
 
 
 def test_landed_tests_path_sits_beside_the_result():
