@@ -31,8 +31,6 @@ from orchestrator.verify_cache.keyed_pairs import (
     TreeRef,
     TreeRole,
     UnreadableTree,
-    read_record,
-    windows,
 )
 from orchestrator.verify_cache.landing_places import (
     Landing,
@@ -600,7 +598,7 @@ def measure_figures(inputs: FigureInputs, read: ReadPasses | NoProducer) -> Figu
         return _every_figure(progress, spec, Unproduced('an observed pass'))
     if not isinstance(progress, KeyingProgress):
         return _every_figure(progress, spec, NoUsablePass(_unusable_reasons(observed[-1])))
-    records = _keyed_windows(observed, progress, inputs.main_checkout, spec)
+    records = _keyed_windows(observed, progress)
     return Figures(
         progress=progress,
         sample=spec,
@@ -630,20 +628,17 @@ def _unusable_reasons(stored: StoredPass) -> tuple[str, ...]:
     return usability.missing if isinstance(usability, Unusable) else ()
 
 
-def _keyed_windows(
-    observed: Sequence[StoredPass], progress: KeyingProgress, main_checkout: Path, spec: SampleSpec,
-) -> list[KeyedWindow]:
-    verifies = progress.events.verifies if isinstance(progress.events, MergeVerifies) else ()
+def _keyed_windows(observed: Sequence[StoredPass], progress: KeyingProgress) -> list[KeyedWindow]:
+    """Each window of the keying run with the record it left, so no record is decoded twice in one run."""
     by_directory = {stored.directory: stored for stored in observed}
-    found = []
-    for window in windows(observed, verifies):
-        record = read_record(main_checkout, window.pass_directory, spec)
-        found.append(KeyedWindow(
+    return [
+        KeyedWindow(
             window,
-            record if isinstance(record, KeyedPass) else None,
+            progress.records.get(window.pass_directory.name),
             bool(second_run_modules(by_directory[window.pass_directory])),
-        ))
-    return found
+        )
+        for window in progress.windows
+    ]
 
 
 def _unreadable_trees(records: Sequence[KeyedWindow]) -> tuple[str, ...]:

@@ -16,6 +16,7 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path, PurePosixPath
+from types import MappingProxyType
 from typing import Protocol
 
 from orchestrator.verify_cache.definition_graph import DefinitionGraph, GraphBuildError, TreeReader
@@ -93,8 +94,9 @@ class NothingToKey:
 @dataclass(frozen=True)
 class KeyingProgress:
     """One run: the units keyed and still due, the landings computed and still due, what the merge verifies read
-    gave, the first-parent line the landings were read from (or why it could not be walked), each record found
-    malformed and rebuilt, and each observation file that could not be read."""
+    gave, the first-parent line the landings were read from (or why it could not be walked), the usable observed
+    passes' windows and their records as the run left them (by pass directory name, so the figures decode no
+    record again), each record found malformed and rebuilt, and each observation file that could not be read."""
 
     units_keyed: int
     units_remaining: int
@@ -102,8 +104,13 @@ class KeyingProgress:
     landings_remaining: int
     events: MergeVerifyRead
     landings_line: Landings | NotOnLine
+    windows: tuple[PassWindow, ...]
+    records: Mapping[str, KeyedPass]
     rebuilt: tuple[str, ...] = ()
     unreadable_observations: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'records', MappingProxyType(dict(self.records)))
 
 
 KeyingRun = KeyingProgress | NothingToKey
@@ -178,6 +185,8 @@ def advance(
         landings_remaining=landings.remaining,
         events=events,
         landings_line=landings.line,
+        windows=found,
+        records=run.records,
         rebuilt=rebuilt,
         unreadable_observations=tuple(run.unreadable),
     )
