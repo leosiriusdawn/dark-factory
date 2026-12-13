@@ -11,6 +11,7 @@ import copy
 from typing import Any
 
 import pytest
+from _scheduler_wire_node import expand_scheduler_wire
 
 from dashboard.data.scheduler_wire import MODULE_DEFAULTS, ROW_DEFAULTS, compact_scheduler
 
@@ -381,3 +382,17 @@ def test_a_pin_whose_project_is_not_a_str_is_refused_naming_it(project):
 
     with pytest.raises(ValueError, match=repr(project)):
         _compact(pin_queue=pins)
+
+
+# -- Round trip through the client's decoder ----------------------------------
+
+
+@pytest.mark.large
+def test_the_client_decoder_restores_the_legacy_rows_modules_and_pins_exactly():
+    rows, modules, pins = _rows(), _modules(), _pins()
+
+    expanded = expand_scheduler_wire(compact_scheduler(rows=rows, modules=modules, pin_queue=pins))
+
+    assert expanded['rows'] == rows
+    assert expanded['modules'] == modules
+    assert expanded['pin_queue'] == pins
