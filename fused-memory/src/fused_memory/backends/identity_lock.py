@@ -67,6 +67,23 @@ class IdentityLockReentry(RuntimeError):
         self.group_id = group_id
 
 
+class IdentityLockOrder(RuntimeError):
+    """A task holding identity groups asked for one that sorts at or below them.
+
+    Two tasks taking groups in different orders can deadlock, so every task
+    takes groups in ascending order; ``held`` is what it already held, sorted.
+    """
+
+    def __init__(self, group_id: str, held: tuple[str, ...]) -> None:
+        super().__init__(
+            f'identity lock for group {group_id!r} requested while holding {list(held)!r}; '
+            'groups must be taken in ascending order, so take them together through '
+            'identity_locks'
+        )
+        self.group_id = group_id
+        self.held = held
+
+
 def _validate_timeout(timeout: float | None) -> None:
     if timeout is not None and (
         isinstance(timeout, bool) or not isinstance(timeout, int | float) or not timeout > 0
@@ -108,16 +125,42 @@ async def _acquire_in_process(lock: asyncio.Lock, group: str, deadline: _Deadlin
         raise IdentityLockBusy(group, deadline.waited(), holder_pid=os.getpid()) from None
 
 
-async def _hold_host_wide(name: str, group: str, deadline: _Deadline) -> Hold:
+def _refuse_reentry_or_disorder(
+    namespace: str, groups: list[str], held: frozenset[tuple[str, str]],
+) -> None:
+    for group in groups:
+        if (namespace, group) in held:
+            raise IdentityLockReentry(group)
+    held_in_namespace = tuple(sorted(g for ns, g in held if ns == namespace))
+    for group in groups:
+        if held_in_namespace and group <= held_in_namespace[-1]:
+            raise IdentityLockOrder(group, held_in_namespace)
+
+
+def _try_hold_all(names: dict[str, str]) -> tuple[list[Hold], str | None]:
+    """Every name's hold, or none of them and the group that refused."""
+    holds: list[Hold] = []
+    with contextlib.ExitStack() as taken:
+        for group, name in names.items():
+            hold = try_hold(name)
+            if hold is None:
+                return [], group
+            taken.callback(hold.release)
+            holds.append(hold)
+        taken.pop_all()
+    return holds, None
+
+
+async def _hold_all_host_wide(names: dict[str, str], deadline: _Deadline) -> list[Hold]:
     while True:
-        hold = try_hold(name)
-        if hold is not None:
-            return hold
+        holds, refused = _try_hold_all(names)
+        if refused is None:
+            return holds
         remaining = deadline.remaining()
         if remaining is not None and remaining <= 0:
-            holder = await asyncio.to_thread(find_holder, name)
+            holder = await asyncio.to_thread(find_holder, names[refused])
             raise IdentityLockBusy(
-                group, deadline.waited(), holder_pid=None if holder is None else holder.pid,
+                refused, deadline.waited(), holder_pid=None if holder is None else holder.pid,
             )
         pause = _POLL_S * random.uniform(0.5, 1.5)
         await asyncio.sleep(pause if remaining is None else min(pause, remaining))
@@ -131,33 +174,37 @@ async def hold_groups(
     lock_for: Callable[[str], asyncio.Lock],
     timeout: float | None,
 ) -> AsyncIterator[None]:
-    """Hold every canonical group in *groups*: its in-process lock, then its host-wide hold.
+    """Hold every canonical group in *groups*: the in-process locks in sorted order,
+    then the host-wide holds all-or-none.
 
     Both halves wait under one deadline of *timeout* seconds (None waits
     unbounded); on expiry :class:`IdentityLockBusy` names the holder and
-    nothing stays acquired.  Re-entry by the holding task, or a task spawned
-    under its hold, raises :class:`IdentityLockReentry`.
+    nothing stays acquired.  Before anything is acquired, re-entry by the
+    holding task (or a task spawned under its hold) raises
+    :class:`IdentityLockReentry`, and a group sorting at or below one the task
+    already holds raises :class:`IdentityLockOrder`.
+
+    The empty group, which legacy durable-queue rows still carry, has no
+    host-wide name (identity_holds.hold_name refuses it), so it is held
+    in-process only.
     """
-    (group,) = groups
+    ordered = sorted(set(groups))
     _validate_timeout(timeout)
     held = _HELD.get()
-    if (namespace, group) in held:
-        raise IdentityLockReentry(group)
+    _refuse_reentry_or_disorder(namespace, ordered, held)
+    names = {group: hold_name(namespace, group) for group in ordered if group}
     deadline = _Deadline(timeout)
-    name = hold_name(namespace, group)
-    lock = lock_for(group)
-    await _acquire_in_process(lock, group, deadline)
-    try:
-        hold = await _hold_host_wide(name, group, deadline)
+    async with contextlib.AsyncExitStack() as stack:
+        for group in ordered:
+            lock = lock_for(group)
+            await _acquire_in_process(lock, group, deadline)
+            stack.callback(lock.release)
+        for hold in await _hold_all_host_wide(names, deadline):
+            stack.callback(hold.release)
+        token = _HELD.set(held | {(namespace, group) for group in ordered})
+        _names_held_by_this_process.update(names.values())
         try:
-            token = _HELD.set(held | {(namespace, group)})
-            _names_held_by_this_process.add(name)
-            try:
-                yield
-            finally:
-                _HELD.reset(token)
-                _names_held_by_this_process.discard(name)
+            yield
         finally:
-            hold.release()
-    finally:
-        lock.release()
+            _HELD.reset(token)
+            _names_held_by_this_process.difference_update(names.values())

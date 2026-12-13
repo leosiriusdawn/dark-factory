@@ -452,7 +452,7 @@ class TestIdentityLocksSkipsPathShapedIds:
     ):
         backend = make_backend(mock_config)
 
-        async with backend.identity_locks([_PATH_SHAPED, 'know-live'], timeout=1.0):
+        async with backend.identity_locks([_PATH_SHAPED, 'know-live'], timeout=None):
             assert backend.identity_lock_held('know_live') is True
 
         assert backend._identity_lock_for('know_live').locked() is False

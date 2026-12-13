@@ -303,6 +303,17 @@ class TestHostWideHold:
                     later_probe.release()
 
     @virtual_clock_test
+    async def test_the_empty_group_of_legacy_queue_rows_is_held_in_process_only(
+        self, mock_config, make_backend,
+    ):
+        backend = make_backend(mock_config)
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with backend.identity_lock('', timeout=None):
+                assert backend.identity_lock_held('') is True
+                assert backend._identity_lock_for('').locked() is True
+
+    @virtual_clock_test
     async def test_two_backends_on_one_namespace_share_the_held_set(
         self, mock_config, make_backend,
     ):

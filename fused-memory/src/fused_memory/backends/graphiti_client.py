@@ -147,7 +147,7 @@ from fused_memory.models.enums import MemoryCategory
 from fused_memory.models.scope import configured_known_projects_map
 from fused_memory.utils.async_utils import gather_or_raise
 from fused_memory.utils.toolcall_xml_leak import has_toolcall_xml_leak
-from fused_memory.utils.validation import canonicalize_project_id
+from fused_memory.utils.validation import canonicalize_project_id, is_path_shaped_name
 
 logger = logging.getLogger(__name__)
 
@@ -1600,21 +1600,21 @@ class GraphitiBackend:
         """Whether the current task holds :meth:`identity_lock` for the group."""
         return held_here(self._hold_namespace, group_id)
 
-    @_canonicalize_group_args
-    @contextlib.asynccontextmanager
-    async def identity_locks(
+    def identity_locks(
         self, group_ids: Iterable[str], *, timeout: float | None,
-    ) -> AsyncIterator[None]:
-        """Hold :meth:`identity_lock` for every group, each wait bounded by *timeout*.
+    ) -> contextlib.AbstractAsyncContextManager[None]:
+        """Hold :meth:`identity_lock` for every group at once, under one deadline of *timeout*.
 
-        Groups are entered in sorted canonical order, which is what keeps two
-        multi-group callers from deadlocking.  Duplicates are dropped after
-        canonicalization, so two spellings of one group take its lock once.
+        Path-shaped ids are skipped: no writer in any process can lock one, so
+        skipping it gives up no exclusion.  The rest are canonicalized and
+        deduplicated, their in-process locks taken in sorted order and their
+        host-wide holds all-or-none, which keeps two multi-group callers from
+        deadlocking.
         """
-        async with contextlib.AsyncExitStack() as stack:
-            for group_id in sorted(set(group_ids)):
-                await stack.enter_async_context(self.identity_lock(group_id, timeout=timeout))
-            yield
+        groups = [canonicalize_project_id(g) for g in group_ids if not is_path_shaped_name(g)]
+        return hold_groups(
+            self._hold_namespace, groups, lock_for=self._identity_lock_for, timeout=timeout,
+        )
 
     def _index_provision_lock_for(self, group_id: str) -> asyncio.Lock:
         """Return the per-graph index-provisioning lock, creating it lazily.
