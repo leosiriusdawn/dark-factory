@@ -413,3 +413,18 @@ class TestAStrandedRowWithAStampIsPendedKeepingItsHold:
 
         assert scene.session.row(_TID)['status'] == 'pending'
         await _starts_the_task(scene)
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('review:10216:d4944251cf02')
+async def test_a_stamped_row_set_blocked_before_a_restart_has_its_hold_restored(
+    tmp_path: Path,
+) -> None:
+    scene, request = await _stamped(tmp_path)
+    scene.harness._merge_store.remove(request.request_id)
+    scene.session.set_status(_TID, 'blocked')
+
+    scene = await scene.restarted()
+    await scene.harness._recover_pending_merges()
+
+    assert _held(scene) == _keys(scene, _JOURNALLED)
