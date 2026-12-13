@@ -1,7 +1,8 @@
 """Hold a task's identity groups, in-process and host-wide, under one deadline.
 
-The in-process half is the caller's per-group asyncio.Lock (``lock_for``); the
-host-wide half is the group's identity hold (backends/identity_holds.py), polled
+The in-process half is the caller's per-group asyncio.Lock (``lock_for``, which
+for a GraphitiBackend is :func:`in_process_lock`, shared by every backend of
+one namespace in this process); the host-wide half is the group's identity hold (backends/identity_holds.py), polled
 on the event loop so no thread ever blocks. GraphitiBackend's identity-lock
 methods are the public face of this module (plans/fm-cross-process-identity-exclusion-prd.md β).
 """
@@ -14,6 +15,7 @@ import json
 import logging
 import os
 import random
+import weakref
 from collections.abc import AsyncIterator, Callable, Iterable
 from contextvars import ContextVar
 from typing import Final
@@ -28,6 +30,9 @@ _HELD: ContextVar[frozenset[tuple[str, str]]] = ContextVar(
     'held_identity_groups', default=frozenset(),
 )
 _names_held_by_this_process: set[str] = set()
+_in_process_locks: weakref.WeakValueDictionary[tuple[str, str], asyncio.Lock] = (
+    weakref.WeakValueDictionary()
+)
 
 
 def _describe_holder(holder_pid: int | None) -> str:
@@ -96,6 +101,22 @@ def _validate_timeout(timeout: float | None) -> None:
             f'identity_lock timeout must be None or a positive number of seconds, '
             f'got {timeout!r}'
         )
+
+
+def in_process_lock(namespace: str, group: str) -> asyncio.Lock:
+    """The in-process lock of *group* in *namespace*, one per process.
+
+    Keyed like the held set and the host-wide holds, so two backends of one
+    namespace wait on each other's in-process half rather than each sitting on
+    its own while it waits on the other's host-wide hold.  A lock nobody holds,
+    waits on or references is dropped and recreated on next use.
+    """
+    key = (namespace, group)
+    lock = _in_process_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _in_process_locks[key] = lock
+    return lock
 
 
 def held_here(namespace: str, group: str) -> bool:

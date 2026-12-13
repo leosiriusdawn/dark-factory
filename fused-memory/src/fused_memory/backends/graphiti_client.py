@@ -78,7 +78,12 @@ from fused_memory.backends.graph_access import (
     paged_ro_query,
 )
 from fused_memory.backends.identity_holds import default_namespace
-from fused_memory.backends.identity_lock import foreign_hold, held_here, hold_groups
+from fused_memory.backends.identity_lock import (
+    foreign_hold,
+    held_here,
+    hold_groups,
+    in_process_lock,
+)
 from fused_memory.backends.llm_clients import (
     CategoryRoutedLLMClient,
     ExplicitEffortOpenAIClient,
@@ -651,6 +656,15 @@ class AmbiguousEntityError(Exception):
         self.name = name
         self.group_id = group_id
         self.uuids = tuple(uuids)
+
+
+def lock_groups(group_ids: Iterable[str]) -> list[str]:
+    """The groups an identity-lock call on *group_ids* holds: canonical, deduplicated, sorted.
+
+    Path-shaped ids are skipped: no writer in any process can lock one, so
+    skipping it gives up no exclusion.
+    """
+    return sorted({canonicalize_project_id(g) for g in group_ids if not is_path_shaped_name(g)})
 
 
 class IdentityCaller(StrEnum):
@@ -1367,9 +1381,8 @@ class GraphitiBackend:
         self._index_provision_timeout: float = self._read_timeout
         self._indexed_graphs: set[str] = set()
         self._cloned_drivers: dict[str, GraphDriver] = {}
-        self._identity_locks: dict[str, asyncio.Lock] = {}
         # Guards ensure_indices' read-diff-write critical section, one Lock per
-        # graph.  Deliberately SEPARATE from _identity_locks: asyncio.Lock is not
+        # graph.  Deliberately SEPARATE from the identity locks: asyncio.Lock is not
         # reentrant, and γ's first-write choke point provisions from a write
         # path that may already hold identity_lock(group_id) —
         # reusing that lock would deadlock rather than serialize.
@@ -1520,7 +1533,7 @@ class GraphitiBackend:
         and the base ``self.client``.
 
         ``_group_clients`` is unbounded and never evicted, mirroring
-        ``_cloned_drivers``/``_identity_locks`` above — safe because
+        ``_cloned_drivers`` above — safe because
         *group_id* is always a project_id, so cardinality is bounded by the
         (small, fixed) number of projects, not by request volume. If
         *group_id* ever becomes an ephemeral/per-session value, this cache
@@ -1563,27 +1576,23 @@ class GraphitiBackend:
 
     @_canonicalize_group_args
     def _identity_lock_for(self, group_id: str) -> asyncio.Lock:
-        """Return the per-group_id write-time-identity lock, creating it lazily.
+        """Return the group's in-process write-time-identity lock in this backend's namespace.
 
-        Mirrors the DurableWriteQueue._group_locks idiom (durable_queue.py:136,
-        259-260): one asyncio.Lock per group_id, created on first access and
-        cached thereafter so repeated calls for the same group_id return the
-        exact same Lock instance.
+        One asyncio.Lock per (namespace, group_id) in the process
+        (``identity_lock.in_process_lock``), shared by every backend of the
+        namespace, so two backends never each sit on their own lock while waiting
+        on the other's host-wide hold.
 
-        This registry is SEPARATE from DurableWriteQueue._group_locks, which
-        only guards _claim_next — not _process_item/add_episode — so with
+        It is SEPARATE from DurableWriteQueue._group_locks, which only guards
+        _claim_next — not _process_item/add_episode — so with
         workers_per_group > 1 two add_episode calls for the same group can run
         concurrently and would race on entity-name resolution without their
         own lock.
 
-        The private registry under :meth:`identity_lock`, which is how every
+        The private seam under :meth:`identity_lock`, which is how every
         caller holds it.
         """
-        lock = self._identity_locks.get(group_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._identity_locks[group_id] = lock
-        return lock
+        return in_process_lock(self._hold_namespace, group_id)
 
     @_canonicalize_group_args
     def identity_lock(
@@ -1624,15 +1633,13 @@ class GraphitiBackend:
     ) -> contextlib.AbstractAsyncContextManager[None]:
         """Hold :meth:`identity_lock` for every group at once, under one deadline of *timeout*.
 
-        Path-shaped ids are skipped: no writer in any process can lock one, so
-        skipping it gives up no exclusion.  The rest are canonicalized and
-        deduplicated, their in-process locks taken in sorted order and their
-        host-wide holds all-or-none, which keeps two multi-group callers from
-        deadlocking.
+        The groups held are :func:`lock_groups` of *group_ids*.  Their
+        in-process locks are taken in sorted order and their host-wide holds
+        all-or-none, which keeps two multi-group callers from deadlocking.
         """
-        groups = [canonicalize_project_id(g) for g in group_ids if not is_path_shaped_name(g)]
         return hold_groups(
-            self._hold_namespace, groups, lock_for=self._identity_lock_for, timeout=timeout,
+            self._hold_namespace, lock_groups(group_ids),
+            lock_for=self._identity_lock_for, timeout=timeout,
         )
 
     @contextlib.asynccontextmanager
@@ -1642,42 +1649,47 @@ class GraphitiBackend:
         """:meth:`identity_locks` under the caller class's bound, read live from ``config.identity_lock``.
 
         INTERACTIVE (MCP tools, reconciliation) waits ``acquire_timeout_seconds``;
-        MAINTENANCE (cross-graph moves, raw maintenance sites) waits
-        ``maintenance_acquire_timeout_seconds`` and, when its hold outlasts
-        ``maintenance_max_hold_seconds`` on the loop clock, logs
-        ``identity_hold_overrun`` on release.  The overrun is reported, not enforced.
+        MAINTENANCE (the maintenance/cross_graph_move.py moves, and the raw
+        maintenance sites once δ of plans/fm-cross-process-identity-exclusion-prd.md
+        puts them under the lock) waits ``maintenance_acquire_timeout_seconds``
+        and, when its hold outlasts ``maintenance_max_hold_seconds`` on the loop
+        clock, logs ``identity_hold_overrun`` naming the :func:`lock_groups` it
+        held, on release.  The overrun is reported, not enforced.  Any other
+        *caller* raises ValueError before anything is held.
         """
-        if caller is IdentityCaller.QUEUE_WORKER:
-            raise ValueError(
-                'bounded_identity_locks refuses caller queue_worker: the durable-queue '
-                'worker holds identity_lock(group_id, timeout=None) at its one call site '
-                '(MemoryService._execute_graphiti_write), and γ of '
-                'plans/fm-cross-process-identity-exclusion-prd.md bounds its host-wide wait'
-            )
-        groups = sorted(set(group_ids))
         bounds = self.config.identity_lock
-        timeout = (
-            bounds.acquire_timeout_seconds
-            if caller is IdentityCaller.INTERACTIVE
-            else bounds.maintenance_acquire_timeout_seconds
-        )
+        match caller:
+            case IdentityCaller.INTERACTIVE:
+                timeout, reports_overrun = bounds.acquire_timeout_seconds, False
+            case IdentityCaller.MAINTENANCE:
+                timeout, reports_overrun = bounds.maintenance_acquire_timeout_seconds, True
+            case IdentityCaller.QUEUE_WORKER:
+                raise ValueError(
+                    'bounded_identity_locks refuses caller queue_worker: the durable-queue '
+                    'worker holds identity_lock(group_id, timeout=None) at its one call site '
+                    '(MemoryService._execute_graphiti_write), and γ of '
+                    'plans/fm-cross-process-identity-exclusion-prd.md bounds its host-wide wait'
+                )
+            case _:
+                raise ValueError(
+                    f'bounded_identity_locks: unknown caller {caller!r}; expected an IdentityCaller'
+                )
+        groups = lock_groups(group_ids)
         async with self.identity_locks(groups, timeout=timeout):
             loop = asyncio.get_running_loop()
             started = loop.time()
             try:
                 yield
             finally:
-                if caller is IdentityCaller.MAINTENANCE:
-                    self._report_hold_overrun(groups, loop.time() - started, caller)
+                if reports_overrun:
+                    self._report_hold_overrun(groups, loop.time() - started)
 
-    def _report_hold_overrun(
-        self, groups: list[str], held_s: float, caller: IdentityCaller,
-    ) -> None:
+    def _report_hold_overrun(self, groups: list[str], held_s: float) -> None:
         max_hold_s = self.config.identity_lock.maintenance_max_hold_seconds
         if held_s <= max_hold_s:
             return
         logger.warning('identity_hold_overrun: %s', json.dumps({
-            'caller': caller.value,
+            'caller': IdentityCaller.MAINTENANCE.value,
             'groups': groups,
             'held_s': held_s,
             'max_hold_s': max_hold_s,
@@ -5466,7 +5478,7 @@ class GraphitiBackend:
           FalkorDB's error wording (D2).
         * **Serialized per graph.**  The read-diff-write section runs under a
           per-``group_id`` ``asyncio.Lock`` (``_index_provision_locks``, an
-          in-process registry separate from ``_identity_locks``; see ``__init__``
+          in-process registry separate from the identity locks; see ``__init__``
           for why reusing the identity lock would deadlock).  Without it two
           concurrent calls for one graph both observe the same pre-write ``actual``
           and both issue the whole plan, so the loser collects ~30

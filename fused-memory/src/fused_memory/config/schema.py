@@ -3879,9 +3879,11 @@ class IdentityLockConfig(BaseModel):
         description=(
             'The MAINTENANCE caller class\'s bound on both halves of '
             'backends/graphiti_client.py::GraphitiBackend.bounded_identity_locks: '
-            'the maintenance/cross_graph_move.py moves and the raw maintenance '
-            'sites. On expiry the call refuses with IdentityLockBusy and touches '
-            'nothing. Green-tier hot-reloadable: read live per call.'
+            'the maintenance/cross_graph_move.py moves (and, once δ of '
+            'plans/fm-cross-process-identity-exclusion-prd.md puts them under the '
+            'lock, the raw maintenance sites). On expiry the call refuses with '
+            'IdentityLockBusy and touches nothing. Green-tier hot-reloadable: read '
+            'live per call.'
         ),
     )
     maintenance_max_hold_seconds: float = Field(

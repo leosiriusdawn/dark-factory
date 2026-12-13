@@ -13,9 +13,11 @@ nothing; cross-process contention is in test_identity_lock_cross_process.py.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import os
+from typing import Any
 
 import pytest
 from _fm_helpers import identity_lock_held_by_another_task
@@ -38,6 +40,24 @@ from fused_memory.backends.identity_lock import (
 )
 
 _HANG_GUARD_S = 5
+
+
+_VIRTUAL_PROBE_BOUND_S = 0.01
+
+
+async def _busy_for_another_task(backend: GraphitiBackend, group: str) -> bool:
+    """Whether a short bounded identity_lock(group), taken by a task outside every hold, refuses.
+
+    Call it only on the virtual clock, where the bound expires only while the loop is idle.
+    """
+    async def probe() -> bool:
+        try:
+            async with backend.identity_lock(group, timeout=_VIRTUAL_PROBE_BOUND_S):
+                return False
+        except IdentityLockBusy:
+            return True
+
+    return await asyncio.create_task(probe(), context=contextvars.Context())
 
 
 class TestIdentityLock:
@@ -315,7 +335,7 @@ class TestHostWideHold:
         async with asyncio.timeout(_HANG_GUARD_S):
             async with backend.identity_lock('', timeout=None):
                 assert backend.identity_lock_held('') is True
-                assert backend._identity_lock_for('').locked() is True
+                assert await _busy_for_another_task(backend, '') is True
 
     @virtual_clock_test
     async def test_two_backends_on_one_namespace_share_the_held_set(
@@ -327,6 +347,29 @@ class TestHostWideHold:
         async with asyncio.timeout(_HANG_GUARD_S):
             async with backend_a.identity_lock('g1', timeout=None):
                 assert backend_b.identity_lock_held('g1') is True
+
+    @virtual_clock_test
+    async def test_two_backends_on_one_namespace_never_cross_wait(
+        self, mock_config, make_backend,
+    ):
+        backend_a = make_backend(mock_config)
+        backend_b = make_backend(mock_config)
+        a_held = asyncio.Event()
+
+        async def nests_ascending() -> str:
+            async with backend_a.identity_lock('a', timeout=None):
+                a_held.set()
+                await asyncio.sleep(0.1)
+                async with backend_b.identity_lock('b', timeout=1.0):
+                    return 'entered'
+
+        async def takes_both() -> str:
+            await a_held.wait()
+            async with backend_b.identity_locks(['a', 'b'], timeout=None):
+                return 'entered'
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            assert await asyncio.gather(nests_ascending(), takes_both()) == ['entered', 'entered']
 
 
 
@@ -536,7 +579,7 @@ class TestBoundedIdentityLocks:
                     pass
 
         assert backend.identity_lock_held('g1') is False
-        assert backend._identity_lock_for('g1').locked() is False
+        assert await _busy_for_another_task(backend, 'g1') is False
         _assert_free_host_wide('g1')
 
     @virtual_clock_test
@@ -575,11 +618,34 @@ class TestBoundedIdentityLocks:
 
         assert _overrun_records(caplog) == []
 
+    @virtual_clock_test
+    async def test_an_overrun_names_the_groups_it_held(self, mock_config, make_backend, caplog):
+        backend = make_backend(mock_config)
+        mock_config.identity_lock.maintenance_max_hold_seconds = 1.0
 
-def test_identity_lock_busy_requires_its_holder() -> None:
-    no_holder: dict[str, int] = {}
-    with pytest.raises(TypeError, match='holder_pid'):
-        IdentityLockBusy('g', 0.1, **no_holder)
+        with caplog.at_level(logging.WARNING):
+            async with asyncio.timeout(_HANG_GUARD_S):
+                async with backend.bounded_identity_locks(
+                    ['know-live', '-home-leo-src-x', 'know_live'], caller=IdentityCaller.MAINTENANCE,
+                ):
+                    await asyncio.sleep(2.0)
+
+        (overrun,) = _overrun_records(caplog)
+        assert overrun['groups'] == ['know_live']
+
+    @virtual_clock_test
+    async def test_a_caller_outside_the_caller_classes_is_refused_before_anything_is_held(
+        self, mock_config, make_backend,
+    ):
+        untyped_caller_view: Any = make_backend(mock_config)
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            with pytest.raises(ValueError, match="unknown caller 'nobody'"):
+                async with untyped_caller_view.bounded_identity_locks(['g1'], caller='nobody'):
+                    pass
+
+        assert untyped_caller_view.identity_lock_held('g1') is False
+        _assert_free_host_wide('g1')
 
 
 class TestForeignHold:
@@ -606,7 +672,7 @@ class TestForeignHold:
             async with identity_lock_held_by_another_task(backend, 'g1'):
                 assert backend.foreign_hold('g1') is False
                 assert try_hold(hold_name(default_namespace(), 'g1')) is None
-                assert backend._identity_lock_for('g1').locked() is True
+                assert await _busy_for_another_task(backend, 'g1') is True
 
     @pytest.mark.medium
     @pytest.mark.parametrize('asked_as', ['know_live', 'know-live'])

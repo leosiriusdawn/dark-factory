@@ -31,6 +31,7 @@ import pytest
 from _fm_helpers import extract_params
 from _graph_access_fake import FakeGraphAccess
 from _width_guards import empty_registry_guard
+from shared.testing_virtual_clock import virtual_clock_test
 
 from fused_memory.backends.graphiti_client import GraphitiBackend, IdentityCaller
 from fused_memory.utils.validation import PathShapedProjectIdError
@@ -452,7 +453,7 @@ class TestIdentityLocksSkipsPathShapedIds:
     """identity_locks and bounded_identity_locks drop a path-shaped id and hold its
     canonical siblings (task 13035)."""
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     @pytest.mark.parametrize('hold', [
         lambda backend, ids: backend.identity_locks(ids, timeout=None),
         lambda backend, ids: backend.bounded_identity_locks(ids, caller=IdentityCaller.INTERACTIVE),
@@ -465,7 +466,8 @@ class TestIdentityLocksSkipsPathShapedIds:
         async with hold(backend, [_PATH_SHAPED, 'know-live']):
             assert backend.identity_lock_held('know_live') is True
 
-        assert backend._identity_lock_for('know_live').locked() is False
+        async with backend.identity_lock('know_live', timeout=0.01):
+            pass
 
 
 class TestIdentityLockKeyAgreement:

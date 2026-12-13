@@ -41,7 +41,7 @@ from openai import RateLimitError
 from pydantic import BaseModel
 from shared.project_layout import tasks_db
 
-from fused_memory.backends import identity_holds
+from fused_memory.backends import identity_holds, identity_lock
 from fused_memory.backends.graphiti_client import (
     INCOMPLETE_KINDS,
     GraphitiBackend,
@@ -214,9 +214,9 @@ def install_identity_mocks(
     test of the lock would pass vacuously. Call this immediately after
     constructing such a mock (before returning it from a fixture) to install:
 
-      - ``_identity_lock_for``: a real lazy per-group_id ``asyncio.Lock``
-        registry (same group_id -> same Lock instance across calls), mirroring
-        ``GraphitiBackend._identity_lock_for``, so a test can probe
+      - ``_identity_lock_for``: the real in-process lock of each group in the
+        current test's hold namespace (``identity_lock.in_process_lock``), as
+        ``GraphitiBackend._identity_lock_for`` returns it, so a test can probe
         ``mock_graphiti._identity_lock_for(gid).locked()``.
       - ``identity_lock``, ``identity_lock_held``, ``identity_locks``,
         ``bounded_identity_locks`` and ``foreign_hold``: the REAL GraphitiBackend methods bound over
@@ -235,17 +235,11 @@ def install_identity_mocks(
             Mutated in place; nothing is returned.
         config: The config the double's bounded accessor reads, or None.
     """
-    locks: dict[str, asyncio.Lock] = {}
-
-    def _lock_for(group_id: str) -> asyncio.Lock:
-        lock = locks.get(group_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            locks[group_id] = lock
-        return lock
-
-    mock_graphiti._identity_lock_for = MagicMock(side_effect=_lock_for)
-    mock_graphiti._hold_namespace = identity_holds.default_namespace()
+    namespace = identity_holds.default_namespace()
+    mock_graphiti._identity_lock_for = MagicMock(
+        side_effect=functools.partial(identity_lock.in_process_lock, namespace),
+    )
+    mock_graphiti._hold_namespace = namespace
     mock_graphiti.identity_lock = functools.partial(GraphitiBackend.identity_lock, mock_graphiti)
     mock_graphiti.identity_lock_held = functools.partial(
         GraphitiBackend.identity_lock_held, mock_graphiti,
