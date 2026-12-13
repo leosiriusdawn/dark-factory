@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _git_fixtures import LIB_VARIABLE_SEED, seed_repo
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.artifacts import TaskArtifacts
@@ -22,7 +23,7 @@ SCENE_TASK_ID = '42'
 
 def scene_git(cwd: Path, *argv: str) -> str:
     return subprocess.run(
-        ['git', '-c', 'user.email=t@t', '-c', 'user.name=t', *argv],
+        ['git', *argv],
         cwd=cwd, check=True, capture_output=True, text=True,
     ).stdout.strip()
 
@@ -35,10 +36,7 @@ def scene_commit(cwd: Path, name: str) -> None:
 
 def task_scene_config(tmp_path: Path) -> OrchestratorConfig:
     """A one-commit repo on main under *tmp_path*, and the config a TaskWorkflow over it runs under."""
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    scene_git(repo, 'init', '-q', '-b', 'main')
-    scene_commit(repo, 'lib.py')
+    repo = seed_repo(tmp_path / 'repo', LIB_VARIABLE_SEED)
     return OrchestratorConfig(
         project_root=repo,
         max_concurrent_tasks=1,
