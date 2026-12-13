@@ -52,7 +52,9 @@ Design notes
   render_systemd_unit.py::render_unit: __REPO_ROOT__/__UV_PATH__ are
   substituted with --repo-root/--uv-path, and this host's ENV_POLICY host-local
   values are kept from the installed unit, so host paths and extra project roots
-  raise no false alarm. Each directive the render declares and the unit file
+  raise no false alarm. An Environment= line is compared as systemd reads it,
+  so a re-quoted host-local line is not a difference either
+  (``systemd_unit_parity.directive_difference``). Each directive the render declares and the unit file
   lacks is a ``[render-missing]`` entry, each one the other way a
   ``[render-extra]`` entry; a comparison that could not be made (no readable
   template, no uv, a renderer refusal) is ``[render-unverified]``. All three are

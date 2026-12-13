@@ -196,13 +196,20 @@ def _directives_in_order(text: str) -> list[UnitDirective]:
     ]
 
 
+def _reading(directive: UnitDirective) -> tuple[str, str, str | tuple[str, ...]]:
+    """What systemd reads from *directive*: an ``Environment=`` value as its words, any other verbatim."""
+    if directive.key == "Environment":
+        return (directive.section, directive.key, environment_words(directive.value))
+    return (directive.section, directive.key, directive.value)
+
+
 def _surplus(ours: list[UnitDirective], theirs: list[UnitDirective]) -> tuple[UnitDirective, ...]:
     """The occurrences in *ours* beyond what *theirs* declares, in *ours*' order."""
-    unmatched = collections.Counter(theirs)
+    unmatched = collections.Counter(_reading(directive) for directive in theirs)
     surplus: list[UnitDirective] = []
     for directive in ours:
-        if unmatched[directive]:
-            unmatched[directive] -= 1
+        if unmatched[_reading(directive)]:
+            unmatched[_reading(directive)] -= 1
         else:
             surplus.append(directive)
     return tuple(surplus)
@@ -217,6 +224,9 @@ def directive_difference(expected_text: str, actual_text: str) -> DirectiveDiffe
     value is one ``missing`` and one ``extra`` entry. ``missing`` is what only
     *expected_text* declares and ``extra`` what only *actual_text* declares,
     each in its own side's order: sections and keys by first appearance.
+    An ``Environment=`` value is compared as the words systemd reads from it
+    (``environment_words``), so ``Environment="A=1"`` and ``Environment=A=1``
+    are the same directive; every other value is compared verbatim.
 
     Unlike ``Drift``, which pairs one key's two values for ``run_parity``, this
     keeps every occurrence, which is what a directive repeated on purpose

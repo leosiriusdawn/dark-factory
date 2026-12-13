@@ -754,3 +754,29 @@ def test_entries_come_in_the_file_order_of_their_own_side():
         _directive("Service", "Restart", "always"),
         _directive("Unit", "Before", "c"),
     )
+
+
+def test_an_environment_line_respelled_the_way_systemd_reads_it_the_same_is_no_difference():
+    actual = _BASE_UNIT.replace("Environment=A=1", 'Environment="A=1"')
+
+    difference = parity.directive_difference(_BASE_UNIT, actual)
+
+    assert difference == parity.DirectiveDifference(missing=(), extra=())
+
+
+def test_an_environment_line_systemd_reads_differently_is_still_a_difference():
+    actual = _BASE_UNIT.replace("Environment=A=1", 'Environment="A=1 B=2"')
+
+    difference = parity.directive_difference(_BASE_UNIT, actual)
+
+    assert difference.missing == (_directive("Service", "Environment", "A=1"),)
+    assert difference.extra == (_directive("Service", "Environment", '"A=1 B=2"'),)
+
+
+def test_quotes_on_a_key_other_than_environment_are_part_of_its_value():
+    actual = _BASE_UNIT.replace("Description=x", 'Description="x"')
+
+    difference = parity.directive_difference(_BASE_UNIT, actual)
+
+    assert difference.missing == (_directive("Unit", "Description", "x"),)
+    assert difference.extra == (_directive("Unit", "Description", '"x"'),)

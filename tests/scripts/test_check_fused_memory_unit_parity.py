@@ -2042,6 +2042,17 @@ def test_host_local_project_roots_are_preserved_by_the_render_not_reported():
     assert (difference.missing, difference.extra) == ((), ())
 
 
+def test_a_quoted_spelling_of_the_preserved_roots_is_no_render_drift():
+    """systemd reads the quoted line as the same assignment, so the render must too."""
+    unquoted = f"Environment={_PRESERVED_NAME}={_MULTI_ROOTS}"
+    installed = _multi_root_unit().replace(unquoted, f'Environment="{_PRESERVED_NAME}={_MULTI_ROOTS}"')
+    assert installed != _multi_root_unit()
+
+    difference = _render_drift(installed)
+
+    assert (difference.missing, difference.extra) == ((), ())
+
+
 def test_a_unit_without_the_embedder_start_line_reports_exactly_that_line_missing():
     """The 2026-12-06 shape: required keys all present, task 6797's embedder line absent."""
     installed = _without_line(_render_fused_unit(), _RENDERED_EMBEDDER_UP_LINE)
