@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 from _stage1_report_fixtures import (
@@ -18,8 +18,16 @@ from _stage1_report_fixtures import (
     observed_test,
     path_access,
 )
-from df_access_classes import Connection, Row
-from df_observation_file import FixtureWork, FunctionId, ModuleOwner, PackageOwner, Phase, Record
+from df_access_classes import Connection, Row, UnixSocket
+from df_observation_file import (
+    FixtureWork,
+    FunctionId,
+    ModuleOwner,
+    ObservedAccess,
+    PackageOwner,
+    Phase,
+    Record,
+)
 
 from orchestrator.verify_cache.defect_filing import ChildReadSite, CodeSite, DefectTable
 from orchestrator.verify_cache.observation_store import ObservationStore, TestRef
@@ -72,6 +80,12 @@ def _table(
 
 def _ref(test: str, module: str = 'orchestrator') -> TestRef:
     return TestRef(module, test)
+
+
+def _unix_socket(path: str | None) -> ObservedAccess:
+    """A connection to the unix socket at *path* (None for an abstract or unnamed one), made at THING_READ."""
+    address = UnixSocket(None if path is None else PurePosixPath(path))
+    return ObservedAccess(address, THING_READ, Row.OTHER_CONNECTION)
 
 
 class TestRow28:
@@ -240,6 +254,15 @@ class TestTreeUnderHome:
         [row] = _table(store, nested_tree, home, records, main_checkout=main_checkout)
         assert row.home_only
 
+    @pytest.mark.parametrize('socket', ['{tree}/run/app.sock', '{main}/run/app.sock'], ids=['in-tree', 'in-main-checkout'])
+    def test_a_unix_socket_inside_the_repository_is_not_home_only(
+        self, store: ObservationStore, nested_tree: Path, main_checkout: Path, home: Path, socket: str,
+    ) -> None:
+        filled = socket.format(tree=nested_tree, main=main_checkout)
+        records = (observed_test(T, accesses=(_unix_socket(filled),)),)
+        [row] = _table(store, nested_tree, home, records, main_checkout=main_checkout)
+        assert not row.home_only
+
 
 class TestRows:
     def test_two_tests_at_one_site_are_one_row_with_their_seconds_summed(
@@ -269,6 +292,17 @@ class TestRows:
         records = (observed_test(T, accesses=(connection('10.0.0.1', 443, Row.OTHER_CONNECTION, THING_READ),)),)
         [row] = _table(store, tree, home, records)
         assert row.site == CodeSite('orchestrator/src/orchestrator/x.py::Thing.read')
+        assert not row.home_only
+
+    def test_a_unix_socket_under_home_is_home_only(self, store: ObservationStore, tree: Path, home: Path) -> None:
+        records = (observed_test(T, accesses=(_unix_socket(f'{home}/.gnupg/S.gpg-agent'),)),)
+        [row] = _table(store, tree, home, records)
+        assert row.site == CodeSite('orchestrator/src/orchestrator/x.py::Thing.read')
+        assert row.home_only
+
+    def test_an_abstract_unix_socket_is_not_home_only(self, store: ObservationStore, tree: Path, home: Path) -> None:
+        records = (observed_test(T, accesses=(_unix_socket(None),)),)
+        [row] = _table(store, tree, home, records)
         assert not row.home_only
 
     def test_rows_are_selected_by_their_class_alone(self, store: ObservationStore, tree: Path, home: Path) -> None:
