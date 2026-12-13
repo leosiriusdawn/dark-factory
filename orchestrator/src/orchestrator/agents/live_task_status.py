@@ -12,6 +12,7 @@ from shared.elision import word_boundary_head
 from shared.project_id import normalize_project_id
 
 __all__ = [
+    'ITEM_JOIN',
     'TASK_FACTS_KEY',
     'Binding',
     'FactsUnavailable',
@@ -20,7 +21,9 @@ __all__ = [
     'TaskRef',
     'TaskStatusEntry',
     'combine_task_facts',
+    'lookup_fields_defect',
     'parse_task_facts',
+    'parse_task_ref',
     'render_live_task_status',
     'short_commit',
     'titled_label',
@@ -82,10 +85,15 @@ def _entry_defect(entry: TaskStatusEntry) -> str | None:
         return f'the ref and every waits_on ref are TaskRefs (got {refs!r})'
     if not isinstance(entry.binding, Binding) or not isinstance(entry.lookup, Lookup):
         return f'binding and lookup are enum members (got {entry.binding!r}, {entry.lookup!r})'
-    if (entry.reason is not None) != (entry.lookup is Lookup.COULD_NOT_CHECK):
-        return f'reason is set iff COULD_NOT_CHECK (lookup={entry.lookup}, reason={entry.reason!r})'
-    if (entry.status is not None) != (entry.lookup is Lookup.FOUND):
-        return f'status is set iff FOUND (lookup={entry.lookup}, status={entry.status!r})'
+    return lookup_fields_defect(entry.lookup, entry.status, entry.reason)
+
+
+def lookup_fields_defect(lookup: Lookup, status: str | None, reason: str | None) -> str | None:
+    """C3's rule that status is set iff FOUND and reason iff COULD_NOT_CHECK: the broken rule with the offending values, or None."""
+    if (reason is not None) != (lookup is Lookup.COULD_NOT_CHECK):
+        return f'reason is set iff COULD_NOT_CHECK (lookup={lookup}, reason={reason!r})'
+    if (status is not None) != (lookup is Lookup.FOUND):
+        return f'status is set iff FOUND (lookup={lookup}, status={status!r})'
     return None
 
 
@@ -159,7 +167,7 @@ def _entry(value: object, where: str) -> TaskStatusEntry:
     entry = _mapping(value, where)
     finished_how, finished_commit = _finished_parts(entry.get('finished'), f'{where}.finished')
     return TaskStatusEntry(
-        ref=_ref(entry.get('ref'), f'{where}.ref'),
+        ref=parse_task_ref(entry.get('ref'), f'{where}.ref'),
         binding=_member(Binding, entry, 'binding', where),
         lookup=_member(Lookup, entry, 'lookup', where),
         status=_optional_text(entry, 'status', where),
@@ -176,7 +184,7 @@ def _waits_on(value: object, where: str) -> WaitsOn:
         raise TypeError(f'{where} is not a list: {value!r}')
     waiting = [_mapping(item, f'{where}[{index}]') for index, item in enumerate(value)]
     return tuple(
-        (_ref(item.get('ref'), f'{where}[{index}].ref'), _text(item, 'status', f'{where}[{index}]'))
+        (parse_task_ref(item.get('ref'), f'{where}[{index}].ref'), _text(item, 'status', f'{where}[{index}]'))
         for index, item in enumerate(waiting)
     )
 
@@ -200,7 +208,7 @@ def _read_at(value: object) -> datetime:
     return read_at
 
 
-def _ref(value: object, where: str) -> TaskRef:
+def parse_task_ref(value: object, where: str) -> TaskRef:
     if isinstance(value, str):
         project_id, colon, task_id = value.partition(':')
         if colon and project_id and task_id:
@@ -310,7 +318,7 @@ def _merged_ambiguous(fields: Sequence[LiveTaskFacts], tasks: Sequence[TaskStatu
 TITLE_LIMIT = 60
 """The most characters of a task's title the block shows, as fused-memory's renderer does."""
 
-_ITEM_JOIN = ' · '
+ITEM_JOIN = ' · '
 _MENTIONED_HEADING = 'mentioned in the text only, check the title'
 
 
@@ -421,7 +429,7 @@ def _line_if(heading: str, items: Sequence[str]) -> Iterator[str]:
 
 
 def _line(heading: str, items: Sequence[str]) -> str:
-    return f'- {heading}: {_ITEM_JOIN.join(items)}'
+    return f'- {heading}: {ITEM_JOIN.join(items)}'
 
 
 def _trailing_lines(facts: LiveTaskFacts) -> Iterator[str]:
