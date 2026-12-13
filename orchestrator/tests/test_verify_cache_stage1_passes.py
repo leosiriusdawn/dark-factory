@@ -457,7 +457,7 @@ class TestFlaggedSeconds:
         assert str(_alpha_file(middle)) in unknown.reason
 
 
-def test_flags_are_not_needed_to_read_a_pass(store: ObservationStore) -> None:
+def test_a_pass_flagging_a_test_it_did_not_observe_is_still_the_tables_pass(store: ObservationStore) -> None:
     observed_pass(store, _one_test_pass(flags=Flags(failed_only_observed=frozenset({TestRef('alpha', 'x')}))))
     read, _ = _read(store)
     assert read.tables_pass is not None

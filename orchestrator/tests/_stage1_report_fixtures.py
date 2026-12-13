@@ -1,8 +1,9 @@
-"""Builders for the stage-1 report's fixture stores, written through the real writers.
+"""Builders for what the stage-1 report reads, each written through its real writer.
 
 A pass record goes in through ObservationStore.start_pass and write_record, and each
 module's first-run observation files through df_observation_file.ObservationWriter, so a test
-reads back exactly what an observed pass would have left. Imports no test module.
+reads back exactly what an observed pass would have left. A pass's head commit, whose tree
+says whether it holds the home switch, is built through git. Imports no test module.
 """
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 
+from _scene_git import git
 from df_access_classes import Access, Connection, PathAccess, PathAccessKind, Row
 from df_observation_file import (
     COLLECTION,
@@ -51,6 +53,7 @@ from orchestrator.verify_cache.observation_store import (
     Writer,
     observation_dir,
 )
+from orchestrator.verify_cache.stage1.home_switch import HOME_SWITCH_GUARD
 
 STARTED = datetime(2026, 12, 9, 3, 0, tzinfo=UTC)
 HEAD = 'a' * 40
@@ -211,3 +214,13 @@ def audit_pass(store: ObservationStore, started_at: datetime = STARTED) -> Path:
     modules = (ModulePass('alpha', CpuTimes(1.0, 0.0), EndedBy.EXIT, True),)
     store.write_record(run_dir, PassRecord(HEAD, Observed.NO, started_at, modules, writer=Writer.AUDIT))
     return run_dir
+
+
+def commit_home_switch_guard(repo: Path) -> str:
+    """Commit the home switch's guard into *repo*; the new head's sha."""
+    guard = repo / HOME_SWITCH_GUARD
+    guard.parent.mkdir(parents=True, exist_ok=True)
+    guard.write_text('def test_masked():\n    pass\n')
+    git(repo, 'add', HOME_SWITCH_GUARD)
+    git(repo, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-m', 'the home switch')
+    return git(repo, 'rev-parse', 'HEAD')

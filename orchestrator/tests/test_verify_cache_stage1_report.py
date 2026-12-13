@@ -7,7 +7,6 @@ import functools
 import gc
 import json
 import shutil
-import subprocess
 import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -20,6 +19,7 @@ import pytest
 import yaml
 from _fake_task_server import FakeTaskServer
 from _git_checkouts import main_checkout_with_lane
+from _scene_git import git
 from _stage1_report_fixtures import (
     HEAD,
     STARTED,
@@ -27,6 +27,7 @@ from _stage1_report_fixtures import (
     PassSpec,
     child,
     child_read,
+    commit_home_switch_guard,
     observed_load,
     observed_pass,
     observed_test,
@@ -289,6 +290,12 @@ class TestStates:
         assert str(path) in unknown['reason']
 
 
+def _write_test_file(layout: Layout) -> None:
+    test_file = layout.lane / MODULE / 'tests' / 'test_x.py'
+    test_file.parent.mkdir(parents=True, exist_ok=True)
+    test_file.write_text('')
+
+
 def _measured_pass(layout: Layout) -> None:
     flagged = TestRef(MODULE, T2)
     records = (
@@ -297,9 +304,7 @@ def _measured_pass(layout: Layout) -> None:
     )
     flags = Flags(failed_only_observed=frozenset({flagged}), failed_unobserved_too=frozenset({TestRef(MODULE, T)}))
     observed_pass(layout.store, PassSpec(observations={MODULE: records}, flags=flags))
-    test_file = layout.lane / MODULE / 'tests' / 'test_x.py'
-    test_file.parent.mkdir(parents=True)
-    test_file.write_text('')
+    _write_test_file(layout)
 
 
 @pytest.mark.asyncio
@@ -363,23 +368,10 @@ class TestRows:
 # --- filing, holds, the run record and row 48 ---------------------------------------------------
 
 
-def _git(repo: Path, *args: str) -> str:
-    done = subprocess.run(
-        ['git', '-c', 'user.email=t@t', '-c', 'user.name=t', *args],
-        cwd=repo, check=True, capture_output=True, text=True,
-    )
-    return done.stdout.strip()
-
-
 def _heads(layout: Layout) -> tuple[str, str]:
     """The lane's head without the home switch's guard, then a commit adding it."""
-    without = _git(layout.lane, 'rev-parse', 'HEAD')
-    guard = layout.lane / HOME_SWITCH_GUARD
-    guard.parent.mkdir(parents=True)
-    guard.write_text('def test_masked():\n    pass\n')
-    _git(layout.lane, 'add', HOME_SWITCH_GUARD)
-    _git(layout.lane, 'commit', '-m', 'the home switch')
-    return without, _git(layout.lane, 'rev-parse', 'HEAD')
+    without = git(layout.lane, 'rev-parse', 'HEAD')
+    return without, commit_home_switch_guard(layout.lane)
 
 
 def _site_key(anchor: str, table: DefectTable, layout: Layout) -> str:
@@ -389,12 +381,6 @@ def _site_key(anchor: str, table: DefectTable, layout: Layout) -> str:
 
 def _read_at(path: str, site: FunctionId, seconds: float, test: str = T) -> Record:
     return observed_test(test, seconds=seconds, accesses=(path_access(path, Row.UNLISTED_OUTSIDE_PATH, site),))
-
-
-def _write_test_file(layout: Layout) -> None:
-    test_file = layout.lane / MODULE / 'tests' / 'test_x.py'
-    test_file.parent.mkdir(parents=True, exist_ok=True)
-    test_file.write_text('')
 
 
 def _last_run(layout: Layout) -> dict[str, Any]:
