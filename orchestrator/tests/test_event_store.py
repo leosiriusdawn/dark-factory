@@ -7,14 +7,14 @@ import logging
 import sqlite3
 from collections.abc import Callable
 from contextlib import closing
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TypedDict
 
 import pytest
 from _train_landing_events import emit_attributed_train_landing, emit_coalesced_train_landing
 
-from orchestrator.event_store import EventStore, EventType, MergeFinalizedKey
+from orchestrator.event_store import EventStore, EventType, MergeFinalizedKey, TrainLanding
 
 
 def _query_all(db_path: Path) -> list[dict]:
@@ -1310,6 +1310,26 @@ class TestLatestTrainLanding:
         landing = store_b.latest_train_landing('5387', cross_run=True)
         assert landing is not None
         assert (landing.run_id, landing.merge_sha) == ('run-A', _SHA_U)
+
+    @pytest.mark.parametrize(
+        ('field', 'value', 'named'),
+        [
+            ('merge_sha', '', 'blank merge_sha'),
+            ('landed_at', datetime(2026, 12, 1), 'is naive'),
+            ('members', ('5388',), "omit task '5387'"),
+        ],
+        ids=['blank_sha', 'naive_landed_at', 'members_omit_task'],
+    )
+    def test_a_train_landing_refuses_an_inconsistent_value(
+        self, field: str, value: object, named: str,
+    ) -> None:
+        fields: dict[str, object] = {
+            'task_id': '5387', 'train_id': 't', 'merge_sha': _SHA_U, 'members': ('5387',),
+            'landed_at': datetime(2026, 12, 1, tzinfo=UTC), 'run_id': 'run-A',
+        }
+
+        with pytest.raises(ValueError, match=named):
+            TrainLanding(**{**fields, field: value})
 
     @_CROSS_RUN
     def test_an_unreadable_store_reads_as_a_miss_by_default(
