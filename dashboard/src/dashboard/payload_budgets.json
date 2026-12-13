@@ -180,6 +180,11 @@
           "budget_bytes": 9600000,
           "task": "10139",
           "reason": "Measured 2026-11-15 10:27Z against the live dashboard (127.0.0.1:8080): 7,644,790 bytes with no query. 7,256 rows and 10,748 modules, against 4,953 and 8,278. Organic growth since task 5824's 2026-10-15 measurement, with the field mix unchanged. Dominant fields: SCHEDULER.rows[].lock_set 23%, rows[].title 13%, modules[].path 8%. This number GRANDFATHERS an unhealthy size; it is not an endorsement of it."
+        },
+        {
+          "budget_bytes": 10500000,
+          "task": "13852",
+          "reason": "Organic growth: 9,609,505 bytes measured 2026-12-10, against the 9,600,000 budget set by task 10139, with the field mix unchanged. Dominant fields: SCHEDULER.rows[].lock_set 18.8%, rows[].title 14.7%, modules[].path 6.7%. A re-measure on 2026-12-13 read 9,707,203 bytes. A small raise now, with the real shrink filed as task 13850 (owner ruling esc-13423-1: small raise plus shrink). This number GRANDFATHERS an unhealthy size; it is not an endorsement of it."
         }
       ]
     },
