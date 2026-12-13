@@ -268,7 +268,8 @@ class TestEveryGateStillApplies:
 
     async def test_a_main_health_fix_scoped_pass_skips_the_members(self, tmp_path: Path) -> None:
         rig = _rig(tmp_path, [
-            _row('90'), _row('30', 'low', metadata={'main_health_signature': 'sig-1'}),
+            _row('90', 'low', metadata={'main_health_signature': 'sig-1'}),
+            _row('30', 'critical', metadata={'main_health_signature': 'sig-2'}),
         ])
         held = rig.member('90', _T0)
         rig.scheduler.finish_startup()
