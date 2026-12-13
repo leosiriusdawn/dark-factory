@@ -4531,9 +4531,13 @@ class TaskWorkflow:
     async def _resume_rejoin_if_stamped(self, branch_name: str) -> WorkflowOutcome | None:
         """Enter the merge phase for a task a recovered merge request sent back with a ``merge_rejoin`` stamp.
 
-        The stamp is consumed and any ``merge_retry_pending`` cleared either
-        way. Without its work or plan the task runs the full pipeline (returns
-        None) and the ``task_rejoined_merge`` event names the cause
+        Any ``merge_retry_pending`` is cleared and the stamp consumed before
+        anything else runs. A consume the store does not land requeues the
+        task (``RequeueCause.REJOIN_STAMP_UNCONSUMED``, cap-counted) with the
+        stamp kept, so a stamp never outlives the rejoin it was read for.
+        After a landed consume the task enters the merge phase, or, without
+        its work or plan, runs the full pipeline (returns None); the
+        ``task_rejoined_merge`` event names which
         (plans/one-merge-request-per-task-prd.md D18).
         """
         record = self._merge_rejoin_record()
@@ -4542,7 +4546,14 @@ class TaskWorkflow:
         await self._clear_merge_retry_pending()
         plan = self.artifacts.read_plan() if self.artifacts is not None else {}
         cause = await self._rejoin_fall_through_cause(record.stamp, plan)
-        await self._consume_rejoin_stamp(record)
+        if not await self._consume_rejoin_stamp(record):
+            return await self._exit_requeued(
+                reason=f'merge_rejoin stamp from {record.stamp.request_id} not consumed',
+                detail='The task store did not land the merge_rejoin stamp consume; '
+                       'the stamp is kept for the next dispatch.',
+                api_error_status=None,
+                requeue_cause=RequeueCause.REJOIN_STAMP_UNCONSUMED,
+            )
         emit_task_rejoined_merge(
             self.event_store, task_id=self.task_id, stamp=record.stamp,
             step=RejoinStep.ENTERED_MERGE_PHASE if cause is None else RejoinStep.FELL_THROUGH,
@@ -4582,8 +4593,8 @@ class TaskWorkflow:
         head = await self._get_head_commit()
         return bool(head) and await self.git_ops.is_ancestor(commit, head)
 
-    async def _consume_rejoin_stamp(self, record: MergeRejoinRecord) -> None:
-        """Best-effort: clear the stamp and keep the count; memory follows only a confirmed write."""
+    async def _consume_rejoin_stamp(self, record: MergeRejoinRecord) -> bool:
+        """Clear the stamp and keep the count; True only when the write landed, which memory follows."""
         consumed = record.consumed().to_metadata()
         try:
             written = await self.scheduler.update_task(
@@ -4594,11 +4605,12 @@ class TaskWorkflow:
             logger.warning(
                 'Task %s: could not consume the merge_rejoin stamp', self.task_id, exc_info=True,
             )
-            return
+            return False
         if not written:
             logger.warning('Task %s: the merge_rejoin stamp consume was not written', self.task_id)
-            return
+            return False
         self._mutable_task_metadata()[MERGE_REJOIN_METADATA_KEY] = consumed
+        return True
 
     async def _rebase_before_enqueue(self) -> bool:
         """Phase 1 of the merge phase: rebase onto main before enqueueing.
