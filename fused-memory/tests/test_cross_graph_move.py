@@ -26,8 +26,10 @@ from _graph_access_fake import FakeGraphAccess, HangingRawGraph, with_backend_bu
 from _relates_to_doubles import EdgeFixture, answer_edge_read, written_edge_properties
 from shared.testing_virtual_clock import virtual_clock_test
 
+from fused_memory.backends import identity_lock
 from fused_memory.backends.graph_access import GraphHandle
 from fused_memory.backends.graphiti_client import IdentityCaller, NodeNotFoundError
+from fused_memory.backends.identity_holds import default_namespace
 from fused_memory.backends.identity_lock import IdentityLockBusy, IdentityLockReentry
 from fused_memory.backends.relates_to_schema import CROSS_GRAPH_REASSERTED_PROPERTIES
 from fused_memory.embedder.width import ContainerFamily, EmbedderWidthMismatch
@@ -3753,7 +3755,8 @@ class TestPhaseBReleasesBetweenSpecsWithinTheMaintenanceHoldBudget:
         assert _overrun_records(caplog) == []
 
     @virtual_clock_test
-    async def test_a_waiting_caller_enters_while_specs_remain(self, mock_config, make_backend):
+    async def test_a_same_process_waiter_enters_at_a_chunk_boundary(self, mock_config, make_backend):
+        """Its competitor shares identity_lock.in_process_lock, so this covers the FIFO asyncio.Lock handoff only."""
         writes: list[tuple[str, dict]] = []
         backend = self._backend(make_backend, mock_config, {
             'g_src': _CostlySourceGraph(_chain_edges(4)),
@@ -3775,6 +3778,53 @@ class TestPhaseBReleasesBetweenSpecsWithinTheMaintenanceHoldBudget:
         assert result.edges_recreated == 3
         assert len(writes_when_entered) == 1
         assert 0 < writes_when_entered[0] < len(writes)
+
+    @virtual_clock_test
+    @pytest.mark.defect('review:13037:9c327f4a35a8')
+    async def test_a_host_wide_waiter_enters_at_a_chunk_boundary(self, mock_config, make_backend):
+        writes: list[tuple[str, dict]] = []
+        backend = self._backend(make_backend, mock_config, {
+            'g_src': _CostlySourceGraph(_chain_edges(4)),
+            'g_tgt': _recording_target('g_tgt', writes),
+        }, max_hold_s=2.5 * SPEC_COST_S)
+        writes_when_entered: list[int] = []
+
+        async def compete_as_another_process() -> None:
+            async with identity_lock.hold_groups(
+                default_namespace(), ['g_tgt'],
+                lock_for=lambda _group: asyncio.Lock(), timeout=100 * SPEC_COST_S,
+            ):
+                writes_when_entered.append(len(writes))
+
+        phase_b = asyncio.create_task(recreate_subgraph_relationships(backend, _chain_specs(4)))
+        await asyncio.sleep(SPEC_COST_S / 2)
+        competitor = asyncio.create_task(compete_as_another_process())
+        result = await phase_b
+        await competitor
+
+        assert result.edges_recreated == 3
+        assert len(writes_when_entered) == 1
+        assert 0 < writes_when_entered[0] < len(writes)
+
+    @virtual_clock_test
+    @pytest.mark.parametrize(('max_hold_s', 'boundaries'), [
+        pytest.param(2.5 * SPEC_COST_S, 1, id='two-chunks'),
+        pytest.param(100 * SPEC_COST_S, 0, id='one-chunk'),
+    ])
+    async def test_phase_b_stays_out_one_handoff_gap_per_chunk_boundary(
+        self, mock_config, make_backend, max_hold_s, boundaries,
+    ):
+        backend = self._backend(make_backend, mock_config, {
+            'g_src': _CostlySourceGraph(_chain_edges(4)),
+            'g_tgt': _recording_target('g_tgt', []),
+        }, max_hold_s=max_hold_s)
+        loop = asyncio.get_running_loop()
+
+        started = loop.time()
+        await recreate_subgraph_relationships(backend, _chain_specs(4))
+        elapsed = loop.time() - started
+
+        assert elapsed == pytest.approx(4 * SPEC_COST_S + boundaries * identity_lock.HANDOFF_GAP_S)
 
     @virtual_clock_test
     async def test_a_shared_edge_split_across_chunks_is_recreated_once(
