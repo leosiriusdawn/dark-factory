@@ -116,3 +116,42 @@ def test_the_retired_reads_are_gone(memory_tab_code, retired):
         f'MemoryTab still reads `{retired}`, which /memory and /memory-graphs no '
         'longer serve — it would render undefined silently.'
     )
+
+
+_REFERENT_PANEL_TITLE = 'Referent declarations · last 7d'
+
+
+def _referent_panel(code: str) -> str:
+    """The grid cell holding the referent-declarations panel; raises on a miss."""
+    head = code.find(f'title="{_REFERENT_PANEL_TITLE}"')
+    assert head != -1, f'MemoryTab renders no DatumPanelHead titled {_REFERENT_PANEL_TITLE!r}'
+    start = code.rfind('className="col-span-', 0, head)
+    end = code.find('className="col-span-', head)
+    return code[start:] if end == -1 else code[start:end]
+
+
+def test_tabs_binds_the_referent_readers(tabs_jsx_code):
+    destructure = re.search(
+        r'const\s*\{([^}]*)\}\s*=\s*window\.DF_MEMORY_READINGS\s*;', tabs_jsx_code,
+    )
+    assert destructure
+    bound = set(re.findall(r'\w+', destructure.group(1)))
+    assert {'referentSourceCounts', 'referentSourceRows'} <= bound
+
+
+def test_the_referent_panel_reads_the_served_rows(memory_tab_code):
+    panel = _referent_panel(memory_tab_code)
+    assert 'DatumPanelHead' in panel
+    assert re.search(r'referentSourceRows\(', panel), (
+        f'the referent panel does not read its rows through referentSourceRows:\n{panel}'
+    )
+    assert re.search(r'referentSourceCounts\(\s*DF\s*\)', memory_tab_code), (
+        'MemoryTab does not read the referent window through referentSourceCounts(DF)'
+    )
+
+
+def test_the_referent_panel_derives_no_fraction_of_its_own(memory_tab_code):
+    """The server derives every fraction; the panel only renders served text."""
+    panel = _referent_panel(memory_tab_code)
+    arithmetic = re.findall(r'\b(?:declared|none|recorded)\b\s*[-+/*]|[-+/*]\s*\w*\.(?:declared|none|recorded)\b', panel)
+    assert not arithmetic, f'the referent panel computes over the counts itself: {arithmetic}'
