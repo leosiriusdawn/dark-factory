@@ -11,6 +11,7 @@ test whose re-run is not "cannot run" is frozen.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -22,6 +23,9 @@ from orchestrator.config import ModuleConfig, OrchestratorConfig, resolve_module
 from orchestrator.evals.landed_test_llm import (
     AdapterAnswer,
     AdaptRequest,
+    AuditAnswer,
+    AuditItem,
+    AuditRequest,
     OfferedTest,
     TestAdapter,
     TestAuditor,
@@ -33,12 +37,15 @@ from orchestrator.evals.landed_test_records import (
     AdapterVerdict,
     ArmRecord,
     ArmUnmeasured,
+    AuditMark,
+    AuditVerdict,
     FileAdaptation,
     FileEdit,
     TestRecord,
     TestRun,
     classify_run,
     landed_tests_path,
+    load_arm_record,
     save_arm_record,
 )
 from orchestrator.evals.landed_test_trees import (
@@ -49,7 +56,7 @@ from orchestrator.evals.landed_test_trees import (
     release_blinded_tree,
     write_overlay,
 )
-from orchestrator.evals.measurement import Unmeasured
+from orchestrator.evals.measurement import Scored, Unmeasured
 from orchestrator.run_store import RunStore, ShadowCellQuery
 from orchestrator.shadow_types import ReferenceKind, ShadowCellState, ShadowShape
 from orchestrator.verify import provision_merge_tree, run_node_id_results
@@ -60,6 +67,8 @@ if TYPE_CHECKING:
 
 #: Pre-registered: the adapter gets at most this many rounds per arm.
 MAX_ADAPTER_ROUNDS = 3
+#: Pre-registered: the share of adapted tests the auditor sees, by a stable hash (:func:`audit_sampled`).
+AUDIT_SAMPLE_PERCENT = 50
 
 Provision = Callable[[Path, OrchestratorConfig], Awaitable[bool]]
 ResolveModules = Callable[[OrchestratorConfig, Sequence[str]], Sequence[ModuleConfig]]
@@ -199,12 +208,13 @@ class TaskCheck:
 
 @dataclass(frozen=True)
 class LandedTestRun:
-    """What one run of the check did: the tasks it checked, the cells it skipped, and the records it wrote or kept."""
+    """What one run did: the tasks it checked, the cells it skipped, and the records it wrote, kept or audited."""
 
     tasks: tuple[TaskCheck, ...]
     skipped: tuple[SkippedCell, ...]
     written: tuple[Path, ...]
     kept: tuple[Path, ...]
+    audited: tuple[Path, ...]
 
     @property
     def without_landed_tests(self) -> tuple[str, ...]:
@@ -214,7 +224,11 @@ class LandedTestRun:
 async def run_landed_test_check(
     population: LandedPopulation, config: OrchestratorConfig, deps: LandedTestDeps, *, force: bool = False,
 ) -> LandedTestRun:
-    """Check each task's arms that have no record yet (every arm when *force*), writing each record as it lands."""
+    """Check each task's arms that have no record yet (every arm when *force*), then audit every stored record.
+
+    Each task's records are written as it finishes; the audit then fills the
+    marks each stored record lacks and rewrites only the records it changed.
+    """
     checks: list[TaskCheck] = []
     written: list[Path] = []
     kept: list[Path] = []
@@ -228,7 +242,17 @@ async def run_landed_test_check(
         checks.append(checked)
         result_paths = {cell.cell_id: _result_path(cell) for cell in pending}
         written.extend(save_arm_record(arm, result_paths[arm.cell_id]) for arm in checked.arms)
-    return LandedTestRun(tuple(checks), population.skipped, tuple(written), tuple(kept))
+    audited = await _audit_stored(population, deps.auditor)
+    return LandedTestRun(tuple(checks), population.skipped, tuple(written), tuple(kept), audited)
+
+
+async def _audit_stored(population: LandedPopulation, auditor: TestAuditor) -> tuple[Path, ...]:
+    result_paths = [_result_path(cell) for task in population.tasks for cell in task.cells]
+    stored = [(path, record) for path in result_paths if (record := load_arm_record(path)) is not None]
+    audited = await audit_records([record for _, record in stored], auditor)
+    return tuple(
+        save_arm_record(after, path) for (path, before), after in zip(stored, audited, strict=True) if after != before
+    )
 
 
 def _result_path(cell: ShadowCell) -> Path:
@@ -300,8 +324,66 @@ async def _run_with_texts(
 
 def adapted_source(record: ArmRecord, path: str, round_: int, original: str) -> str:
     """The text of *path* a test adapted in *round_* ran against: its latest adaptation by then, else *original*."""
+    adaptation = _adaptation_by(record, path, round_)
+    return original if adaptation is None else adaptation.adapted
+
+
+def _adaptation_by(record: ArmRecord, path: str, round_: int) -> FileAdaptation | None:
     by_then = [adaptation for adaptation in record.adaptations if adaptation.path == path and adaptation.round <= round_]
-    return max(by_then, key=lambda adaptation: adaptation.round).adapted if by_then else original
+    return max(by_then, key=lambda adaptation: adaptation.round, default=None)
+
+
+def audit_sampled(task_id: str, cell_id: str, node_id: str) -> bool:
+    """Whether the auditor sees this adapted test: a sha256 sample of the triple, so adding records changes nothing."""
+    digest = hashlib.sha256('\0'.join((task_id, cell_id, node_id)).encode('utf-8')).hexdigest()
+    return int(digest, 16) % 100 < AUDIT_SAMPLE_PERCENT
+
+
+async def audit_records(records: Sequence[ArmRecord], auditor: TestAuditor) -> tuple[ArmRecord, ...]:
+    """*records* with a mark on each sampled adapted test lacking a measured one, and the audit's cost added.
+
+    One request per arm and file, each item in the text its test ran
+    against. An unmeasured answer marks its items unmeasured, which a later
+    call audits again. Records with nothing due are returned unchanged.
+    """
+    return tuple([await _audit_arm(record, auditor) for record in records])
+
+
+async def _audit_arm(record: ArmRecord, auditor: TestAuditor) -> ArmRecord:
+    by_file: dict[str, list[AuditItem]] = {}
+    for test in record.tests:
+        item = _audit_item(record, test)
+        if item is not None:
+            by_file.setdefault(test.path, []).append(item)
+    if not by_file:
+        return record
+    marks: dict[str, AuditMark] = {}
+    cost = 0.0
+    for items in by_file.values():
+        answer = await auditor.audit(AuditRequest(tuple(items)))
+        cost += answer.cost_usd
+        marks.update(_audit_marks(answer, items))
+    return replace(
+        record,
+        tests=tuple(replace(test, audit=marks[test.node_id]) if test.node_id in marks else test for test in record.tests),
+        audit_cost_usd=record.audit_cost_usd + cost,
+    )
+
+
+def _audit_item(record: ArmRecord, test: TestRecord) -> AuditItem | None:
+    """The audit item for *test* when one is due: adapted, sampled, edited by its round, and not measured yet."""
+    if test.adapted_round is None or (test.audit is not None and test.audit.measured):
+        return None
+    adaptation = _adaptation_by(record, test.path, test.adapted_round)
+    if adaptation is None or not audit_sampled(record.task_id, record.cell_id, test.node_id):
+        return None
+    return AuditItem(test.node_id, test.path, adaptation.original, adaptation.adapted)
+
+
+def _audit_marks(answer: Scored[AuditAnswer] | Unmeasured, items: Sequence[AuditItem]) -> dict[str, AuditMark]:
+    if isinstance(answer, Unmeasured):
+        return {item.node_id: AuditMark(AuditVerdict.UNMEASURED, answer.reason) for item in items}
+    return {item.node_id: answer.value.marks[item.node_id] for item in items}
 
 
 async def check_arm(

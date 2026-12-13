@@ -496,6 +496,14 @@ def save_arm_record(record: ArmRecord, result_path: Path) -> Path:
     return path
 
 
+def load_arm_record(result_path: Path) -> ArmRecord | None:
+    """The record stored beside the cell result at *result_path*, or None when there is none."""
+    path = landed_tests_path(result_path)
+    if not path.exists():
+        return None
+    return ArmRecord.from_dict(json.loads(path.read_text(encoding='utf-8')))
+
+
 def _require_non_blank(owner: str, name: str, value: str) -> None:
     if not value.strip():
         raise ValueError(f'{owner}: {name} must be non-blank (got {value!r})')
