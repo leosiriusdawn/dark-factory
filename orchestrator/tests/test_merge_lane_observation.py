@@ -218,12 +218,33 @@ class TestBlocker:
     def test_a_red_test_leg_with_no_test_id(self, red: VerifyResult) -> None:
         assert _failing(red).blocker is ScanBlocker.NO_IDS
 
-    def test_test_checks_and_a_red_leg(self) -> None:
+    def test_test_checks_and_a_red_leg_can_be_scanned(self) -> None:
         red = _result(
             test_output=_failed_lines(ID_X), units=(_unit('m1', Leg.LINT, UnitOutcome.RAN_RED),),
         )
 
-        assert _failing(red).blocker is ScanBlocker.LEG_RED
+        assert _failing(red).blocker is None
+
+    def test_a_red_leg_alone_can_be_scanned(self) -> None:
+        red = _result(
+            category='lint_error',
+            failing_test_ids_by_module={'m1': []},
+            units=(_unit('m1', Leg.TEST, UnitOutcome.RAN_GREEN), _unit('m1', Leg.LINT, UnitOutcome.RAN_RED)),
+        )
+
+        failing = _failing(red)
+
+        assert failing.checks == (Check(CheckKind.LINT, 'm1', None),)
+        assert failing.blocker is None
+        assert failing.complete is True
+
+    def test_the_unscoped_gate_stays_a_blocker_beside_a_red_leg(self) -> None:
+        red = _result(
+            category=UNSCOPED_TYPECHECK_FAILED_CATEGORY, summary='shared',
+            units=(_unit('m1', Leg.TYPE, UnitOutcome.RAN_RED),),
+        )
+
+        assert _failing(red).blocker is ScanBlocker.UNSCOPED_GATE
 
     def test_test_checks_only_can_be_scanned(self) -> None:
         assert _failing(_result(test_output=_failed_lines(ID_X))).blocker is None
