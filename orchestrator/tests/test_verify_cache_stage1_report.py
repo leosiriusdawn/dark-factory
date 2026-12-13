@@ -6,7 +6,7 @@ import fcntl
 import functools
 import json
 import subprocess
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -41,6 +41,8 @@ from orchestrator.verify_cache.defect_filing import (
     CodeSite,
     DefectRow,
     DefectTable,
+    Filed,
+    FilingRun,
     Instrument,
     file_rows,
     read_run_record,
@@ -545,6 +547,33 @@ class TestFiling:
         assert str(record) in filing['why_not']
         assert filing['submitted'] == 0
         assert record.read_text() == '{not json'
+
+    async def test_a_value_error_after_submissions_is_recorded_as_interrupted_not_as_not_attempted(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        observed_pass(layout.store, PassSpec(observations={MODULE: (_read_at('/srv/data', THING_READ, 2.0),)}))
+
+        async def submits_then_fails(
+            rows: Sequence[DefectRow], cap: int, since_last_filing_hours: float, run: FilingRun,
+        ) -> Filed:
+            await file_rows(server_url, rows, cap, since_last_filing_hours, run)
+            raise ValueError('an invariant F1 checks after submitting broke')
+
+        status = await run_report(replace(_inputs(layout, server_url), filer=submits_then_fails))
+        lines = capsys.readouterr().out.splitlines()
+        assert status == 0
+        assert fake.submitted_keys() == (_site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),)
+        assert not any(line.startswith('# Filing: not attempted') for line in lines)
+        assert any(
+            line.startswith('# Filing: interrupted')
+            and 'ValueError' in line and 'an invariant F1 checks after submitting broke' in line
+            for line in lines
+        )
+        filing = _last_run(layout)['filing']
+        assert filing['attempted'] is True
+        assert filing['why_not'] is None
+        assert filing['submitted'] is None
+        assert 'ValueError' in filing['interrupted']
 
     async def test_an_unreachable_server_is_printed_and_recorded_with_exit_0(
         self, layout: Layout, capsys: pytest.CaptureFixture[str],
