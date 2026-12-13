@@ -2399,24 +2399,21 @@ class TestSpeculativeMergeWorker:
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue, verifier=FakeVerifier())
         worker_task = asyncio.create_task(worker.run())
+        try:
+            lane_run = LaneRun(worker_task)
+            req_n = _make_request('am-n', 'am-n', wt_n, config)
+            req_n1 = _make_request('am-n1', 'am-n1', wt_n1, config)
+            await queue.put(req_n)
+            await queue.put(req_n1)
 
-        req_n = _make_request('am-n', 'am-n', wt_n, config)
-        req_n1 = _make_request('am-n1', 'am-n1', wt_n1, config)
-        await queue.put(req_n)
-        await queue.put(req_n1)
+            outcome_n = await lane_run.outcome(req_n, timeout=None)
+            outcome_n1 = await lane_run.outcome(req_n1, timeout=None)
 
-        outcome_n = await wait_responsive(
-            req_n.result, timeout=RESPONSIVE_WAIT_WALL_CAP, label='am-n: MergeOutcome',
-        )
-        outcome_n1 = await wait_responsive(
-            req_n1.result, timeout=RESPONSIVE_WAIT_WALL_CAP, label='am-n1: MergeOutcome',
-        )
-
-        assert outcome_n.status == 'done', f'N: {outcome_n}'
-        assert outcome_n1.status == 'already_merged', f'N+1: {outcome_n1}'
-
-        await worker.stop()
-        await worker_task
+            assert outcome_n.status == 'done', f'N: {outcome_n}'
+            assert outcome_n1.status == 'already_merged', f'N+1: {outcome_n1}'
+        finally:
+            await worker.stop()
+            await worker_task
 
     async def test_unknown_branch_emits_terminal_merge_attempt(
         self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
