@@ -8559,8 +8559,8 @@ class Scheduler:
     def _unclaim(self, task_id: str) -> list[str]:
         """Undo a :meth:`_claim` that never became a dispatch: free its keys and its started mark; returns the keys withdrawn.
 
-        Emits no lock event, since no ``lock_acquired`` was emitted for the
-        claim, and arms no cooldown.  The keys go through
+        Emits no lock event, leaving any announcement to its caller
+        (:meth:`put_back` announces the keys it withdrew), and arms no cooldown.  The keys go through
         ``lock_table.withdraw_acquire``, which also drops a keyless gate's
         entry and leaves a successor relation in force, since
         ``lock_table.release`` is reserved to :meth:`release`
@@ -8583,17 +8583,35 @@ class Scheduler:
         A dispatch over a restored hold gives back only the keys it added and
         leaves the hold as it was before the claim, as a refused claim does
         (:meth:`_unclaim`); any other dispatch is released with no requeue cooldown.
+        A task no longer dispatched has nothing left to restore the hold over,
+        so it is released instead.
         """
         if restored_hold is None:
             self.release(task_id)
             return
+        if task_id not in self._dispatched:
+            logger.warning(
+                'put_back: %s is no longer dispatched; releasing it rather than '
+                'restoring its hold %r', task_id, restored_hold,
+            )
+            self.release(task_id)
+            return
         self._restored_holds[task_id] = restored_hold
         withdrawn = self._unclaim(task_id)
-        self._dispatched_priority.pop(task_id, None)
         if withdrawn:
             self._emit_lock_event(
                 EventType.lock_released, task_id=task_id, modules=withdrawn, reason='put_back',
             )
+        self._end_dispatch_bookkeeping(task_id)
+
+    def _end_dispatch_bookkeeping(self, task_id: str) -> None:
+        """Drop what a dispatch of *task_id* left outside the lock table, once its locks are given back.
+
+        Shared by :meth:`release` and :meth:`put_back`: the task's tier stops
+        counting against the per-tier caps, and any EASY-backfill grant is
+        settled (task 3823 / PRD C7) against the hold just recorded as ended.
+        """
+        self._dispatched_priority.pop(task_id, None)
         self._settle_backfill_grant(task_id)
 
     async def _confirm_claim(
@@ -9677,7 +9695,6 @@ class Scheduler:
         it would strand this task's module locks.
         """
         self._dispatched.discard(task_id)
-        self._dispatched_priority.pop(task_id, None)
         self._restored_holds.pop(task_id, None)
         # Consume this task's pending transient-cooldown stamp (task 3317 /
         # PRD contract C3).  UNCONDITIONAL and ahead of the `requeued` branch:
@@ -9712,10 +9729,9 @@ class Scheduler:
         # released hours ago.  The whole contract turns on callers telling 0.0
         # from None, so a permanent 0.0 is the worst output this API can give.
         self._hold_history.forget(task_id)
-        # Settle any EASY-backfill grant (task 3823 / PRD C7) AFTER the release
-        # has been recorded above, so the hold this judges is the one the
-        # predictor just closed.
-        self._settle_backfill_grant(task_id)
+        # AFTER the release has been recorded above, so a backfill grant is
+        # judged against the hold the predictor just closed.
+        self._end_dispatch_bookkeeping(task_id)
         self._emit_reservations_restored(restored_pairs)
 
     # --- Public liveness accessors (task 2235, W10-α) ---

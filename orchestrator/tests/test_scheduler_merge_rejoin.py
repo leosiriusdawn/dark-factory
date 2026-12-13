@@ -570,6 +570,20 @@ class TestAPutBackUndoesTheDispatch:
         assert scheduler.lock_table.held_modules(_REJOINER) == restored
         assert _REJOINER in scheduler.held_task_ids()
 
+    async def test_a_put_back_after_a_release_restores_no_hold(self, tmp_path: Path) -> None:
+        scheduler, _session, _store = _dispatch_rig(tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+        _restore(scheduler)
+        scheduler.finish_startup()
+        assignment = await scheduler.acquire_next()
+        assert assignment is not None and assignment.restored_hold is not None
+        scheduler.release(_REJOINER)
+
+        scheduler.put_back(_REJOINER, assignment.restored_hold)
+
+        assert scheduler.restored_hold(_REJOINER) is None
+        assert scheduler.lock_table.held_modules(_REJOINER) == frozenset()
+        assert not scheduler.is_dispatched(_REJOINER)
+
     async def test_a_put_back_with_no_restored_hold_releases_every_key(self, tmp_path: Path) -> None:
         scheduler, _session, store = _dispatch_rig(tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
         scheduler.finish_startup()
