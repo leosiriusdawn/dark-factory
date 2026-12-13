@@ -102,6 +102,7 @@ from orchestrator.flake_ledger import (
     FlakeSuppression,
     FlakeVerdict,
 )
+from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
 from orchestrator.main_tip_sweep_cadence import SweepSeedMode
 from orchestrator.narrow_gate_class import (
@@ -4065,22 +4066,53 @@ def _record_leg_outcomes(
     writing one leaves no row behind.
     """
     try:
-        results = _junit_testcase_results(report)
-        if results is None:
+        executions = _report_executions(report, worktree=worktree, module_prefix=module_prefix)
+        if executions is None:
             return
         verify_outcome_store.record_leg(
             db_path, run,
-            leg=module_prefix or verify_evidence.GLOBAL_MODULE,
+            leg=_outcome_leg(module_prefix),
             segment=segment_label,
-            executions=junit_executions.leg_executions(
-                results, worktree=worktree, module_prefix=module_prefix,
-            ),
+            executions=executions,
             recorded_at=datetime.now(UTC),
         )
     except Exception:  # observability may not fail a verify
         logger.warning(
             '_record_leg_outcomes: could not record %s into %s', report, db_path, exc_info=True,
         )
+
+
+def leg_outcomes_of(reports: Iterable[JunitReportRef], *, worktree: Path) -> tuple[LegOutcomes, ...] | None:
+    """Each of *reports* that parsed, as the per-test outcomes a runner host ships.
+
+    () when no leg wrote a junit report: a lint-only verify, a test command
+    that is not a structured pytest, or a leg killed before writing its report.
+    None only when a report was written and none parsed. Never raises: a
+    report that cannot be converted warns and contributes nothing.
+    """
+    written = tuple(report for report in reports if report.path.is_file())
+    legs: list[LegOutcomes] = []
+    for report in written:
+        try:
+            executions = _report_executions(report.path, worktree=worktree, module_prefix=report.module_prefix)
+            if executions is not None:
+                legs.append(LegOutcomes.of(_outcome_leg(report.module_prefix), report.segment_label, executions))
+        except Exception:  # observability may not fail a verify
+            logger.warning('leg_outcomes_of: could not read the junit report %s', report.path, exc_info=True)
+    return tuple(legs) if legs or not written else None
+
+
+def _report_executions(
+    report: Path, *, worktree: Path, module_prefix: str | None,
+) -> list[verify_outcome_store.NodeExecution] | None:
+    results = _junit_testcase_results(report)
+    if results is None:
+        return None
+    return junit_executions.leg_executions(results, worktree=worktree, module_prefix=module_prefix)
+
+
+def _outcome_leg(module_prefix: str | None) -> str:
+    return module_prefix or verify_evidence.GLOBAL_MODULE
 
 
 def _write_json_artifact(path: Path, payload: dict, caller: str) -> 'Path | None':
@@ -5829,6 +5861,10 @@ class VerifyResult:
     # None when the run was not eligible to record; off-wire because a runner records no rows.
     run_key: str | None = remote_gate.off_wire_field(default=None, compare=False)
     case_timings: tuple[LegCaseTimings, ...] | None = field(default=None, compare=False)
+    # Task 12335: set on a runner host by leg_outcomes_of, () when no leg wrote a junit report;
+    # None from a host predating the field, or junit reports that were written and none parsed.
+    # Consumed and dropped by orchestrator/src/orchestrator/verify_runner.py::RemoteRunner._recorded.
+    leg_outcomes: tuple[LegOutcomes, ...] | None = field(default=None, compare=False)
     # Task 5411: the narrow merge gate this verdict ran, or None for every other verify.
     narrow_gate: MergeGateResolution | None = None
     # Task 10736: lane facts of a remote task verify (plans/task-verify-lanes-prd.md
@@ -10812,6 +10848,7 @@ async def run_scoped_verification(
     only_modules: frozenset[str] | None = None,
     only_units: frozenset[str] | None = None,
     chain_task_ids: tuple[str, ...] | None = None,
+    dispatch_reason: str | None = None,
 ) -> VerifyResult:
     """Run verification scoped to specific subprojects and optionally to task files.
 
@@ -10821,7 +10858,8 @@ async def run_scoped_verification(
     verify outcome store (verify_outcome_store.py) under a fresh run key, which
     the result carries as ``run_key`` and the archived plan as ``'run_key'``.
     *chain_task_ids* (role ``'merge'`` only) names the merge chain the run
-    verifies. Any other verify records nothing and returns ``run_key`` None.
+    verifies. *dispatch_reason* records why its dispatcher ran it here.
+    Any other verify records nothing and returns ``run_key`` None.
 
     *only_modules* (role ``'task'`` only) makes the module-config branch run only the
     executed modules it names, each exactly as the full plan scopes it, and run them
@@ -10903,6 +10941,7 @@ async def run_scoped_verification(
             worktree, config,
             run_key=verify_outcome_store.new_run_key(),
             role=role, task_id=task_id, attempt_id=attempt_id, chain_task_ids=chain_task_ids,
+            dispatch_reason=dispatch_reason,
         )
     scoped_verify = _run_scoped_verification_body(
         worktree, config, module_configs, task_files,
@@ -10934,6 +10973,7 @@ async def _outcome_run(
     task_id: str,
     attempt_id: int | None,
     chain_task_ids: tuple[str, ...] | None,
+    dispatch_reason: str | None,
 ) -> verify_outcome_store.RunIdentity | None:
     """The identity a recorded verify's rows carry; None, recording nothing, when it cannot be built.
 
@@ -10957,6 +10997,7 @@ async def _outcome_run(
             sha=sha,
             base_sha=base_sha,
             chain_task_ids=chain_task_ids,
+            dispatch_reason=dispatch_reason,
         )
     except (TypeError, ValueError):  # observability may not fail a verify
         logger.warning('_outcome_run: verify run %s records nothing', run_key, exc_info=True)
