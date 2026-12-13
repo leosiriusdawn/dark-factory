@@ -116,7 +116,12 @@ from orchestrator.auto_eval_pair import (
     commit_committed_at,
 )
 from orchestrator.auto_eval_redo import redo_submit_text
-from orchestrator.auto_eval_trigger import AUTO_EVAL_EXCLUDED_BLOCK_CATEGORIES
+from orchestrator.auto_eval_trigger import (
+    AutoEvalSkip,
+    AutoEvalSkipReason,
+    OptimisticBlock,
+    optimistic_block,
+)
 from orchestrator.background_service import (
     DEFAULT_BACKOFF_SECS,
     BackgroundService,
@@ -580,7 +585,7 @@ _STRANDED_MERGE_RESUBMIT_GRACE_S: float = MERGE_REQUEST_RESUBMIT_GRACE_S
 #                       cancelling mid-review discards that work.
 #   'merge-deferred' — train-parked (PRD § 9.8); its worktree is owned by
 #                       the group-merge worker, not safe to reclaim here.
-# This narrower set gates the actual cancel dispatch in _maybe_auto_eval via
+# This narrower set gates the actual cancel dispatch in _dispatch_auto_eval_redo via
 # _filter_cancellable_redos, which re-checks each candidate's CURRENT status
 # immediately before cancelling — closing the race window between the
 # initial _find_prior_auto_eval_redos snapshot and the cancel loop (a
@@ -11493,21 +11498,56 @@ class Harness:
     async def _maybe_auto_eval(
         self, assignment, report: TaskReport,
     ) -> None:
-        """Dispatch an auto-eval redo when the optimistic path blocked.
+        """Account for every optimistic-path block: dispatch a full-path redo or record why not.
 
-        Triggers when:
-        - ``report.outcome`` is BLOCKED.
-        - The original task carries ``metadata.optimistic_path`` (set by
-          Lever B or Lever C).
-        - The original task is NOT itself an auto-eval redo.
-        - ``report.block_phase`` is in ``config.auto_eval_phases``.
-        - ``report.block_category`` is not in
-          ``AUTO_EVAL_EXCLUDED_BLOCK_CATEGORIES``. ``auto_eval_phases``
-          excludes merge/infra failures as "unlikely to differ on the full
-          path", but a worktree conflict, a verify-infra failure or a branch
-          reset blocks from a working phase (a setup-time conflict reads as
-          ``plan``); the category is what tells them apart.
-        - The 24h auto-eval USD budget has not been exhausted.
+        With ``auto_eval_enabled``, each block that
+        ``orchestrator/src/orchestrator/auto_eval_trigger.py::optimistic_block``
+        reports as a trigger emits exactly one of ``auto_eval_dispatched`` /
+        ``auto_eval_skipped``; any other call emits nothing.
+        """
+        if not getattr(self.config, 'auto_eval_enabled', False):
+            return
+        block = optimistic_block(
+            outcome=report.outcome,
+            block_phase=report.block_phase,
+            block_category=report.block_category,
+            task_metadata=assignment.task.get('metadata') or {},
+            eligible_phases=self.config.auto_eval_phases,
+        )
+        if block is None:
+            return
+        skip = block.static_skip or await self._dispatch_auto_eval_redo(
+            assignment, report, block.optimistic_path,
+        )
+        if skip is not None:
+            self._emit_auto_eval_skipped(assignment.task_id, report, block, skip)
+
+    def _emit_auto_eval_skipped(
+        self,
+        task_id: str,
+        report: TaskReport,
+        block: OptimisticBlock,
+        skip: AutoEvalSkip,
+    ) -> None:
+        if self.event_store:
+            self.event_store.emit(
+                EventType.auto_eval_skipped,
+                task_id=str(task_id),
+                data={
+                    'reason': skip.reason.value,
+                    'optimistic_path': block.optimistic_path,
+                    'block_phase': report.block_phase,
+                    'block_category': report.block_category,
+                    'redo_task_id': skip.redo_task_id,
+                },
+            )
+
+    async def _dispatch_auto_eval_redo(
+        self, assignment, report: TaskReport, optimistic_path: str,
+    ) -> AutoEvalSkip | None:
+        """Submit and release a full-path redo of an optimistic-path block.
+
+        Returns None once the redo is dispatched, else the reason it was not.
 
         A sibling task is submitted via ``submit_task(planning_mode=True)``
         (curator dedupe bypass) with ``metadata.force_full_path=True`` to
@@ -11527,21 +11567,7 @@ class Harness:
         siblings are deliberately left alone — see
         ``_AUTO_EVAL_SUPERSEDE_SAFE_STATUSES``.
         """
-        if not getattr(self.config, 'auto_eval_enabled', False):
-            return
-        if report.outcome != WorkflowOutcome.BLOCKED:
-            return
-        if report.block_phase not in self.config.auto_eval_phases:
-            return
-        if report.block_category in AUTO_EVAL_EXCLUDED_BLOCK_CATEGORIES:
-            return
-
         task_metadata = (assignment.task.get('metadata') or {})
-        optimistic_path = str(task_metadata.get('optimistic_path') or '')
-        if not optimistic_path:
-            return
-        if task_metadata.get('auto_eval_redo'):
-            return
 
         # Daily budget check — skip the redo when exhausted.
         used = await self._auto_eval_budget_used_24h()
@@ -11551,7 +11577,7 @@ class Harness:
                 'skipping redo',
                 assignment.task_id, used, self.config.auto_eval_redo_budget_usd,
             )
-            return
+            return AutoEvalSkip(AutoEvalSkipReason.BUDGET_EXHAUSTED)
 
         original_id = assignment.task_id
 
@@ -11603,7 +11629,7 @@ class Harness:
                 'flip (%r) — aborting redo',
                 original_id, outcome,
             )
-            return
+            return AutoEvalSkip(AutoEvalSkipReason.SUBMIT_PRODUCED_NO_REDO)
 
         # Flip the new task from deferred → pending so the scheduler picks
         # it up on the next tick. Scheduler.set_task_status retries transient
@@ -11631,7 +11657,9 @@ class Harness:
                 'redo task %s: %s; original not renamed',
                 original_id, exc, new_task_id, disposition,
             )
-            return
+            return AutoEvalSkip(
+                AutoEvalSkipReason.PENDING_FLIP_FAILED, redo_task_id=str(new_task_id),
+            )
 
         # Cross-reference the new id back onto the original task.
         # ``task_metadata`` is the dispatch-time snapshot, so only the owned
@@ -11727,6 +11755,7 @@ class Harness:
             original_id, new_task_id, renamed, used,
             len(cancellable_redo_ids), cancellable_redo_ids,
         )
+        return None
 
     async def _auto_eval_budget_used_24h(self) -> float:
         """Sum cost_usd from invocations table for known auto-eval redo

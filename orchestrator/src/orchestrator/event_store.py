@@ -986,6 +986,9 @@ class EventType(StrEnum):
     # redo task dispatched on the full-architect path so the optimistic
     # path's outcome can be ground-truthed against a baseline.
     auto_eval_dispatched = 'auto_eval_dispatched'
+    # One decision event per optimistic-path block the auto-eval hook declined
+    # or failed to dispatch, its reason from auto_eval_trigger.AutoEvalSkipReason.
+    auto_eval_skipped = 'auto_eval_skipped'
 
     # Retry cap — per-task REQUEUED counter exceeded; emitted once per
     # cap-exhaustion event by Scheduler.trigger_retry_cap_exhausted.
