@@ -38,7 +38,7 @@ orchestrator eval-shadow report [--shape implementer|architect|architect-consequ
 — prints, per candidate and shape, the **paired** delta against the incumbent over the
 cells settled so far: pair count, the shape's primary outcome with a bootstrap CI, cost per
 usable outcome, the decline split (`terminal_kind`), and the cap-excluded / unreferenced /
-expired counts. Every line traces to rows in one record store; nothing is derived from
+expired counts, then a secondary all-settled line of usable over every settled cell. Every line traces to rows in one record store; nothing is derived from
 transcripts or logs.
 
 **Named consumers (G1):**
@@ -269,6 +269,11 @@ question. `end-to-end` is the live confirm stage, opened only for a survivor can
    production run that ends blocked or cancelled settles nothing: a drain or hard cancel at
    shutdown, or a block later unblocked. Such a task is routinely re-dispatched and lands;
    of 666 cancelled runs counted for task 5388's plan amendment, 631 were shutdown cancels.
+   A train landing is a landing too (task 7995): a coalesced or declared train member named in
+   `train_merged.member_task_ids` under `merge_commit_sha`, or an attributed solo passer
+   (`verdict` `attributed`, `merge_sha`), read by
+   `event_store.py::EventStore.latest_train_landing`. It has no live notice, so the
+   `settle_observed` sweep or the completion catch-up settles it; the newest landing wins.
    A cell whose task neither lands nor is cancelled expires at `settle_deadline`.
 5. **Settle.** Score per shape (contract C4), write `settled_at`, save the `EvalResult`,
    emit `shadow_cell_settled`. A cell whose production task has no terminal event by
@@ -569,6 +574,22 @@ The parameters the task left open, fixed here:
    production does not land, the cell is scored on what does not need a reference
    (verify gates, review outcome, plan structure, `terminal_kind`) and tagged
    `reference_kind=none`; it is never scored as a pass or a fail by default.
+
+   *Amended 2026-12-13 (task 7995).*
+   (a) A run's `CANCELLED`/`BLOCKED` is not the task's end (Life of a cell, step 4: 631 of
+   666 cancelled runs were shutdown cancels), so only a cancelled task record settles `none`.
+   (b) Reference validity for the paired lines: no landing class is excluded, including a
+   landing on another base or after a re-plan. The pairing reads only that production landed
+   (`evals/shadow_report.py::_PRODUCTION_USABLE_ON_A_PAIR`), never the landed diff. Such a
+   landing is production's actual outcome as decision 5 defines it, and holding the plan and
+   base fixed is the incumbent control's job (Leo's 2026-11-25 ruling in decision 12).
+   (c) The one consumer that reads the reference diff, the landed-test check, excludes a
+   union-train reference by the named rule `train_union_reference` (§"Production's landed
+   tests (task 11772)", item 1).
+   (d) Measured sizes (Open question 4): of the 1,030 implementer entries of
+   2026-10-18..2026-11-17, 23.2% landed after a blocked or cancelled run, 22.8% after a
+   re-plan and 12.8% through a union train; in 2026-11-06..2026-12-05 the shares are 27.8%,
+   28.8% and 0%. Gate 5393 may rule a further named exclusion if a class is large.
 5. **Pairing is within task.** Every report statistic is a paired difference
    (candidate cell minus production's own metrics for the same task, read through the two
    accessors leaf α builds — `RunStore.get_task_outcome` over `task_results` for the outcome
@@ -983,15 +1004,17 @@ cell with the exception class in `reason`).
 >     row 5 needs. Per task it reads the event store once and the live record at most once.
 >     An absent record (a deleted task) is not a cancellation: its cells expire;
 >   - a late-reference catch-up when a run completes. It settles the cell against a landing
->     recorded since the cell opened, read from the event store, else `reference_kind=none`
+>     recorded since the cell opened, read from the event store (the sweep and the catch-up
+>     both read `merge_finalized` and `train_merged`), else `reference_kind=none`
 >     when the task's live record is `cancelled`. It never reads a run outcome from
 >     `task_results`.
 > - **Who writes `settled_at`:** only a transition into `settled`/`expired`
 >   (`ShadowCellState.stamps_settled_at`, enforced in `run_store.py::RunStore.advance_shadow_cell`),
 >   whose only callers are the settle path and `expire`. This structural rule replaces the
 >   list of writer names in the ordering invariants above.
-> - **Only `done`/`done_wip_recovery` with a `merge_sha` is a landing.** `superseded` and the
->   retryable merge states settle nothing.
+> - **A landing is `done`/`done_wip_recovery` with a `merge_sha`, or a train landing**
+>   (task 7995, `EventStore.latest_train_landing`). `superseded` and the retryable merge states
+>   settle nothing on their own; a superseded train member settles on its train's landing.
 > - **`expire(now)` returns `ExpireSweep(expired, deferred)`,** capped at `EXPIRE_BATCH_LIMIT`.
 > - **The storm pause is durable:** it is the `shadow_storm` row in runs.db, and the open
 >   gate reads that row. `storm_state()` returns an advisory `StormState(paused, cause,
@@ -1081,6 +1104,14 @@ tell a measured cost from a modelled one. Each workflow cell's result JSON also 
 them yet, and they are carried for report task 5392. Each `eval-shadow report` line also carries
 its cells' landed-test shares, and `orchestrator eval-shadow landed-tests` prints the
 per-arm-vs-control view of §"Production's landed tests (task 11772)".
+
+All-settled section (task 7995), printed after the paired table, which stays the headline.
+Its title is "all settled cells, referenced or not: usable over decided, unreviewed counted
+apart (the paired table above is the headline)" and its columns are `candidate`,
+`incumbent`, `settled`, `unreviewed`, `usable` and `usable/decided`. It counts every
+readable settled cell of the line, referenced or not, by C4's verdict; its rate is usable
+over decided, where decided is settled minus unreviewed. `--json` carries it on each line as
+`all_settled` `{settled, unreviewed, usable, usable_rate}`.
 
 ### C6 — config (`ShadowEvalConfig`, green-tier hot-reloadable, under `shadow_eval:`)
 
@@ -1441,6 +1472,22 @@ Resolved at decompose on 2026-09-11 are struck through with their resolution; th
 4. **Settle-deadline default.** 168 h assumes production lands within a week; long
    `merge-deferred` holds may exceed it. **Suggested resolution:** keep 168 h, count
    `expired` in the report, revisit after κ2.
+
+   **Expected yield (measured 2026-12-13, task 7995).** Population: tasks whose first
+   `phase_enter` execute fell in the window; a task pairs when it lands, directly or through a
+   train, within 168 h of that entry.
+
+   | window (UTC, end exclusive) | n | paired | all-settled | pre-5388 rule | cells per 12 pairs (now / pre-5388) | landed after 168 h (median) | union-train share |
+   |---|---|---|---|---|---|---|---|
+   | 2026-10-18 – 2026-11-18 | 1,030 | 0.875 | 0.876 | 0.643 | 14 / 19 | 8.3% (199.7 h) | 12.8% |
+   | 2026-11-06 – 2026-12-06 | 1,179 | 0.965 | 0.966 | 0.687 | 13 / 18 | 1.2% (259.1 h) | 0% |
+
+   No landing in either window was an attributed solo passer. Without train landings, which
+   the settle rule did not read before task 7995, the first window's paired yield is 0.747.
+   Gate 5393 sizes the campaign from the paired yield. Script:
+   `plans/live-shadow-eval-settle-yield-2026-12/measure_yield.py`, run as
+   `.venv/bin/python -I plans/live-shadow-eval-settle-yield-2026-12/measure_yield.py
+   --window-start 2026-11-06 --window-end 2026-12-06`.
 5. ~~**Cross-project report aggregation.**~~ **RESOLVED** in θ1, task 5389: per-project
    `orchestrator eval-shadow report --config <project yaml>`, no merged view; the reasoning
    is in the θ1 CLI commit message.
