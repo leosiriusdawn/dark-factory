@@ -207,5 +207,6 @@ class TestTableShape:
             ),
         )
         rows = _table(store, records)
+        assert [(row.gap, row.seconds) for row in rows] == [(ToolGap.UNPLACED_ACCESS, rows[0].seconds)] * 2
         assert [row.site for row in rows] == [None, SPAWNER]
         assert [row.site_text for row in rows] == sorted(row.site_text for row in rows)
