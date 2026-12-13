@@ -815,7 +815,7 @@ def test_a_dropin_over_a_clean_unit_is_not_parity(
 
     # Precondition: the file layer genuinely has nothing to report, so the
     # exit 1 below can only be coming from the drop-in.
-    assert mod.find_drift(_CLEAN_UNIT) == []
+    assert mod.find_drift(installed.read_text(encoding="utf-8")) == []
 
     rc = mod.main(_render_argv(installed))
 
@@ -823,6 +823,7 @@ def test_a_dropin_over_a_clean_unit_is_not_parity(
     out = captured.out + captured.err
     assert rc == 1, out
     assert "[override]" in out
+    assert "[render-" not in out
     assert str(dropin) in out
     # Checked against the UNTAGGED text: LOG_TAG is literally
     # "fused_memory_unit_parity", so a bare `"parity" not in out` can never
@@ -969,7 +970,7 @@ def test_fix_does_not_report_success_while_an_override_applies(
     # Precondition: WITHOUT the drop-in this exact input returns 0 — pinned by
     # ::test_main_fix_rewrites_file. So a 1 below is the drop-in's doing.
     assert "Environment=MEM0_TELEMETRY=false" in mod.find_drift(
-        _DRIFTED_WITH_HOST_SPECIFIC
+        installed.read_text(encoding="utf-8")
     )
 
     rc = mod.main(_render_argv(installed, "--fix"))
@@ -1829,8 +1830,15 @@ _GATE_UV_PATH = "/srv/fake/uv"
 def test_gate_hands_the_checker_the_repo_root_and_uv_section_4_rendered_with(
     tmp_path: pathlib.Path,
 ):
-    """END-TO-END: what section 4 installs, section 11 reports at parity."""
-    repo = _section_4_repo(tmp_path)
+    """END-TO-END: what section 4 installs, section 11 reports at parity.
+
+    Both halves can fail. The uv is on no PATH. The repo is reached through a
+    symlink, which setup-host.sh's `cd ... && pwd` keeps: section 4 renders the
+    link path, while the checker's own --repo-root default resolves its
+    __file__ to the real one, so only a checker handed $REPO_ROOT matches.
+    """
+    repo = tmp_path / "repo-link"
+    repo.symlink_to(_section_4_repo(tmp_path), target_is_directory=True)
     unit_dir = _gate_unit_dir(tmp_path)
     rendered = run_section(
         tmp_path,
