@@ -7,7 +7,9 @@ One ``create_mcp_server`` over a REAL ``MemoryService`` and a REAL task store:
   writes and answers the declaring-notes scroll; write triage is off;
 - the task store is ``_hermetic_task_stack.hermetic_task_stack``'s real
   ``SqliteTaskBackend`` and ``TaskInterceptor``, rooted at a git repository on
-  ``main``, which ``known_projects`` maps :data:`PROJECT` to.
+  ``main``, which ``known_projects`` maps :data:`PROJECT` to. It also
+  registers :data:`OTHER_PROJECT`, whose tasks the same backend files under a
+  root of their own, for cross-project links.
 
 :meth:`OvertakenClaimsHarness.tool_caller` is the fake MCP transport, so every
 port call runs the server's own tools. :meth:`OvertakenClaimsHarness.census`
@@ -48,6 +50,7 @@ from fused_memory.services.memory_reads import SearchResults
 from fused_memory.utils.referent_resolution import parse_declaration
 
 PROJECT = 'dark_factory'
+OTHER_PROJECT = 'reify'
 COLLECTION_PREFIX = 'overtaken_claims_test'
 
 
@@ -114,6 +117,7 @@ class OvertakenClaimsHarness:
     mem0: NotesMem0
     stack: HermeticTaskStack
     repo: Path
+    roots: Mapping[str, str]
 
     @property
     def root(self) -> str:
@@ -174,24 +178,28 @@ class OvertakenClaimsHarness:
     def rewrite_note(self, memory_id: str, text: str) -> None:
         self.mem0.points[(PROJECT, memory_id)]['data'] = text
 
-    async def add_task(self, title: str) -> str:
-        return await self.stack.file_task(title)
+    async def add_task(self, title: str, *, project: str = PROJECT) -> str:
+        added = await self.stack.backend.add_task(project_root=self.roots[project], title=title)
+        return added['id']
 
-    def ref(self, task_id: str | int) -> str:
-        return f'{PROJECT}:{task_id}'
+    def ref(self, task_id: str | int, *, project: str = PROJECT) -> str:
+        return f'{project}:{task_id}'
 
-    def finish_task(self, task_id: str, *, how: str = 'merged', commit: str | None = None) -> None:
+    def finish_task(
+        self, task_id: str, *, how: str = 'merged', commit: str | None = None, project: str = PROJECT,
+    ) -> None:
         """Close the task done with a completion record of kind *how*."""
         provenance = {'kind': how, 'commit': commit or 'a' * 40}
         write_task_out_of_band(
-            self.root, task_id, status='done', metadata=json.dumps({'done_provenance': provenance}),
+            self.roots[project], task_id, status='done',
+            metadata=json.dumps({'done_provenance': provenance}),
         )
 
-    def cancel_task(self, task_id: str) -> None:
-        write_task_out_of_band(self.root, task_id, status='cancelled', metadata='{}')
+    def cancel_task(self, task_id: str, *, project: str = PROJECT) -> None:
+        write_task_out_of_band(self.roots[project], task_id, status='cancelled', metadata='{}')
 
-    def reopen_task(self, task_id: str, *, status: str = 'pending') -> None:
-        write_task_out_of_band(self.root, task_id, status=status, metadata='{}')
+    def reopen_task(self, task_id: str, *, status: str = 'pending', project: str = PROJECT) -> None:
+        write_task_out_of_band(self.roots[project], task_id, status=status, metadata='{}')
 
     def commit(self, path: str, text: str, at: datetime, message: str = 'change') -> str:
         return commit_file(self.repo, path, text, at, message)
@@ -217,7 +225,9 @@ async def overtaken_claims_harness(
     repo = tmp_path / 'project'
     _init_git_repo(repo)
     root = str(repo.resolve())
-    known_projects = {PROJECT: root}
+    other = tmp_path / OTHER_PROJECT
+    other.mkdir()
+    known_projects = {PROJECT: root, OTHER_PROJECT: str(other.resolve())}
     mock_config.write_triage.enabled = False
     mem0 = NotesMem0()
     service = build_memory_service(
@@ -231,4 +241,6 @@ async def overtaken_claims_harness(
     async with hermetic_task_stack(
         Path(root), memory_service=service, known_projects=known_projects,
     ) as stack:
-        yield OvertakenClaimsHarness(mem0=mem0, stack=stack, repo=Path(root))
+        yield OvertakenClaimsHarness(
+            mem0=mem0, stack=stack, repo=Path(root), roots=dict(known_projects),
+        )
