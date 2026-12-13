@@ -7,15 +7,15 @@ What a runner is handed (``CellRequest``), what it reports
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from _steward_shadow_doubles import steward_l0, steward_result
+from _shadow_report_seed import build_cell
+from _steward_shadow_doubles import steward_cell, steward_l0, steward_result
 
 from orchestrator.evals.configs import get_config_by_name
 from orchestrator.evals.metrics import EvalMetrics
-from orchestrator.run_store import ShadowCell
 from orchestrator.shadow_run_contract import (
     CellEndReason,
     CellRequest,
@@ -24,33 +24,21 @@ from orchestrator.shadow_run_contract import (
     run_end_change,
     runner_raised_reason,
 )
-from orchestrator.shadow_types import CostBasis, ShadowCellState, ShadowShape
+from orchestrator.shadow_types import ShadowCellState, ShadowShape
 
 _S = ShadowCellState
 _TIP_SHA = 'c' * 40
-_OPENED_AT = datetime(2026, 10, 19, 12, 0, tzinfo=UTC)
-_RUN_ENDED_AT = _OPENED_AT + timedelta(hours=1)
+_RUN_ENDED_AT = datetime(2026, 10, 19, 13, 0, tzinfo=UTC)
 _RESULT = Path('/tmp/result.json')
 
 
-def _cell(shape: ShadowShape, **overrides) -> ShadowCell:
-    fields = {
-        'cell_id': '01JCELLAAAAAAAAAAAAAAAAAAA',
-        'project_id': 'dark_factory',
-        'task_id': '4242',
-        'shape': shape,
-        'candidate': 'glm-5.3-endpoint',
-        'incumbent': 'claude-opus-high',
-        'stratum': ('df', 'feature', 'full'),
-        'base_sha': 'a' * 40,
-        'state': ShadowCellState.OPENED,
-        'cost_basis': CostBasis.METERED,
-        'configured_model': 'MiniMax-M3.1-Flash',
-        'opened_at': _OPENED_AT,
-        'settle_deadline': _OPENED_AT + timedelta(hours=168),
-    }
-    fields.update(overrides)
-    return ShadowCell(**fields)
+# The shadow_cells.reason each unfinished run persists; a new RunEnd must add its spelling here.
+_PERSISTED_REASON = {
+    RunEnd.USAGE_CAP: 'usage_cap',
+    RunEnd.CREDITS_EXHAUSTED: 'credits_exhausted',
+    RunEnd.PROVIDER_LIMIT: 'provider_limit',
+    RunEnd.STUCK: 'stuck',
+}
 
 
 @pytest.mark.parametrize(
@@ -67,26 +55,6 @@ def test_the_run_end_change_carries_the_outcomes_tip(run):
     assert run_end_change(outcome, _RUN_ENDED_AT).tip_sha == _TIP_SHA
 
 
-def test_a_stuck_run_is_cap_excluded_as_stuck_keeping_its_cost_and_served_model():
-    outcome = CellRunOutcome(
-        end=RunEnd.STUCK, cost_usd=1.25, cost_credits=40.0, served_model='glm-5.3',
-    )
-
-    change = run_end_change(outcome, datetime(2026, 12, 11, tzinfo=UTC))
-
-    assert change.state is _S.CAP_EXCLUDED
-    assert change.reason == CellEndReason.STUCK.value == 'stuck'
-    assert (change.cost_usd, change.cost_credits, change.served_model) == (1.25, 40.0, 'glm-5.3')
-
-
-class TestProviderLimit:
-    def test_a_provider_limit_run_is_cap_excluded_by_its_own_reason(self):
-        change = run_end_change(CellRunOutcome(RunEnd.PROVIDER_LIMIT), datetime(2026, 12, 8, tzinfo=UTC))
-
-        assert change.state is _S.CAP_EXCLUDED
-        assert change.reason == 'provider_limit'
-
-
 @pytest.mark.parametrize(
     'end', [end for end in RunEnd if end is not RunEnd.COMPLETED], ids=lambda end: end.value,
 )
@@ -99,7 +67,7 @@ def test_every_run_that_did_not_complete_is_cap_excluded_by_its_own_reason(end):
 
     assert change.state is _S.CAP_EXCLUDED
     assert change.at == _RUN_ENDED_AT
-    assert change.reason == CellEndReason(end.value).value
+    assert change.reason == CellEndReason(end.value).value == _PERSISTED_REASON[end]
     assert (change.cost_usd, change.cost_credits, change.served_model, change.tip_sha) == (
         0.5, 12.0, 'glm-5.3', _TIP_SHA,
     )
@@ -146,16 +114,16 @@ def test_a_run_that_did_not_complete_needs_no_measurement():
 def test_a_steward_cell_request_carries_its_l0():
     candidate = get_config_by_name('glm-5.3-endpoint')
     assert candidate is not None
-    steward_cell = _cell(ShadowShape.STEWARD, escalation_id='esc-4242-1')
+    steward = steward_cell(escalation_id='esc-4242-1')
 
     with pytest.raises(ValueError, match='CellRequest'):
-        CellRequest(cell=steward_cell, task={'id': '4242'}, candidate=candidate)
+        CellRequest(cell=steward, task={'id': '4242'}, candidate=candidate)
 
 
 def test_a_phase_cell_request_carries_no_l0(tmp_path):
     candidate = get_config_by_name('glm-5.3-endpoint')
     assert candidate is not None
-    phase_cell = _cell(ShadowShape.ARCHITECT)
+    phase_cell = build_cell(state=ShadowCellState.OPENED, shape=ShadowShape.ARCHITECT)
 
     with pytest.raises(ValueError, match='CellRequest'):
         CellRequest(
