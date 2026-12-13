@@ -60,6 +60,7 @@ from orchestrator.verify_cache.stage1.passes import (
     ReadFailure,
     ReadPasses,
     StoreRead,
+    UnknownSeconds,
     read_store,
 )
 from orchestrator.verify_cache.stage1_report_limits import FILING_CAP
@@ -243,6 +244,8 @@ def render(report: Report) -> Iterator[str]:
     yield from _section('Table 2: where the observer could not see', _tables_state(read), read, _from_tables_pass)
     yield from (_gaps_line(row) for row in report.tables.gaps)
     yield from _section('Table 3: fails only under observation', _flags_state(read), read, _from_every_pass)
+    if isinstance(read, ReadPasses):
+        yield from (_unknown_seconds_line(unknown) for unknown in read.unknown_seconds)
     yield from (_flags_line(row) for row in report.tables.flags)
     yield from _section(
         'Failed unobserved too, in the newest observed pass (not filed)', _flags_state(read), read, _from_newest_pass,
@@ -251,6 +254,11 @@ def render(report: Report) -> Iterator[str]:
     yield 'Table 4: On the widest key'
     yield f'  {STATE_TEXT[_TABLE_4_STATE]}'
     yield from _filing_lines(report.filing)
+
+
+def _unknown_seconds_line(unknown: UnknownSeconds) -> str:
+    tests = '; '.join(f'{ref.module}: {ref.test}' for ref in sorted(unknown.tests))
+    return f'  seconds unknown, counted 0, for {tests}: {unknown.reason}'
 
 
 def _tables_state(read: NoProducer | ReadPasses) -> SectionState:
