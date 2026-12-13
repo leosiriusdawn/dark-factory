@@ -438,12 +438,23 @@ For each gate with real work, in this order:
    so a second call for the same (project, topic) writes a SECOND canonical" —
    i.e. a THIRD on an already-duplicated topic. Repair that by hand instead:
    `update_memory` to fold the new content in, THEN
-   `delete_memory(replacement_memory_id=<survivor>)`. If the survivor has
-   children its fold is refused: supersede it with a new canonical instead of
-   folding in place. Fold BEFORE deleting —
+   `delete_memory(replacement_memory_id=<survivor>)`. Fold BEFORE deleting —
    `topic_anchor.py::select_canonical_payload` tie-breaks on most-recent
    `created_at`, so the newer duplicate is what the read path is already serving
    and may carry content the older one lacks.
+   **If the survivor has children**, its fold is refused
+   (`ParentContentAmendRefused`), so replace it instead, in this order:
+   1. Clear `canonical` on BOTH the survivor and the duplicate, each with a
+      metadata-only `update_memory(metadata_delete_keys=['canonical'])`,
+      which the parent gate admits. The canonical-uniqueness check has no
+      exemption for `supersedes`, so a new canonical added while either still
+      claims the topic lands as one more canonical under the default warn
+      mode, and is refused with `CanonicalUniquenessViolation` under
+      `memory_metadata.enforce`.
+   2. `add_memory` the new canonical with the folded content, stamped `topic`,
+      `canonical: true` and `supersedes: [<survivor>, <duplicate>]`.
+   3. `delete_memory(<duplicate>, replacement_memory_id=<the new record>)`.
+      Never name the superseded survivor as the replacement.
 2. **Record the disposition on the gate task** (append to its `details`).
    Safe-append protocol: fetch the current text, compose the full replacement
    locally, resend, then read back and **byte-compare the original prefix** —

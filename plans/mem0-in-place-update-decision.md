@@ -998,13 +998,18 @@ superseded record with `x_superseded_by` through a metadata-only patch, which th
 parent. `content_amend_contract.is_removal_only` checks it mechanically on every record: the new
 text is the stored text with spans removed, an interior cut is replaced by `[REDACTED]` or
 `[REDACTED: <label>]`, and nothing is added (`RedactionAddsText` otherwise). A redaction of a
-parent is logged at WARNING with its children, agent and reason. Its journal row carries
-`redaction=True` and no `content_before`, because that pre-image is the secret being removed.
+parent is logged at WARNING with its children, agent, reason and the number of characters cut. Its
+journal row carries `redaction=True` and `redaction_removed_chars` and no `content_before`, because
+that pre-image is the secret being removed. The count shows the scale of the cut, head and tail cuts
+included, without carrying any removed text.
 
-**Callers audited.** Every in-repo caller of `update_memory` is metadata-only except two.
-`scripts/sweep_uuid_prefixes.py` amends content and already reports a returned refusal per record.
-`fused-memory/scripts/tag_cgl_eta_rehome_scope.py` writes the raw backend over a one-shot population
-that is already tagged, so it is inert. Neither changes.
+**Callers audited.** Every in-repo caller of `update_memory` is metadata-only except two that pass
+content. `scripts/sweep_uuid_prefixes.py` already reports a returned refusal per record.
+`fused-memory/scripts/amend_stale_resume_cwd_records.py` is verify-only: both of its targets are
+demoted to `skip:verify_only` before any write, so no write is reachable. One more script writes
+content without calling `update_memory`: `fused-memory/scripts/tag_cgl_eta_rehome_scope.py` writes
+the raw backend over a one-shot population that is already tagged, so it is inert. None of the
+three changes.
 
 **Known residual.** mem0's own `AsyncMemory.update` writes the previous text into its history
 database (`persist_history` defaults on), so a redaction removes a secret from the live record but
