@@ -43,6 +43,7 @@ class RejoinWaitPass:
     _alerted: set[tuple[str, str]] = field(default_factory=set, init=False)
 
     async def run_pass(self) -> None:
+        self.holds.forget_ended()
         statuses = await self._read_statuses()
         if statuses is None:
             return

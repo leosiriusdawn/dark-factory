@@ -30,6 +30,7 @@ __all__ = [
     'OverdueRejoin',
     'RecoveredMergeHolds',
     'RestorableRequest',
+    'STAMP_HOLD_STATUSES',
 ]
 
 
@@ -48,8 +49,9 @@ class HoldShortfall(enum.StrEnum):
     STAMPS_UNREAD = 'stamps_unread'
     RAISED = 'raised'
 
-_STAMP_RESTORE_STATUSES: frozenset[str] = frozenset({TaskStatus.PENDING, TaskStatus.IN_PROGRESS})
 _STAMP_VOID_STATUSES: frozenset[str] = frozenset({TaskStatus.DONE, TaskStatus.CANCELLED})
+#: The statuses whose task keeps the hold its rejoin stamp owns: all but done and cancelled.
+STAMP_HOLD_STATUSES: tuple[str, ...] = tuple(sorted(s for s in TaskStatus if s not in _STAMP_VOID_STATUSES))
 
 
 @dataclass(frozen=True)
@@ -134,8 +136,7 @@ class RecoveredMergeHolds:
         """End this request's restored hold; a task dispatched since keeps whatever its workflows left."""
         if self._owners.get(task_id) != _RequestOwner(request_id):
             return
-        del self._owners[task_id]
-        self._tasks.release_restored_hold(task_id)
+        self._release_owned(task_id)
 
     def hand_to_stamp(self, task_id: str, request_id: str, stamp: RejoinStamp) -> None:
         """Make *stamp* the owner of this request's restored hold, which it keeps until the task is dispatched."""
@@ -155,34 +156,54 @@ class RecoveredMergeHolds:
         return [tid for tid, owner in self._owners.items() if isinstance(owner, _StampOwner)]
 
     def overdue_rejoins(self, now: datetime, max_wait_secs: float) -> list[OverdueRejoin]:
-        """Each stamp-owned hold whose task has waited for dispatch longer than *max_wait_secs*; a dispatched task's hold is forgotten."""
+        """Each stamp-owned hold, waiting for a start and under no claim, whose task has waited longer than *max_wait_secs*."""
         overdue: list[OverdueRejoin] = []
-        for tid, owner in list(self._owners.items()):
-            if not isinstance(owner, _StampOwner):
-                continue
-            if self._tasks.restored_hold(tid) is None:
-                del self._owners[tid]
+        for tid, owner in self._owners.items():
+            if not isinstance(owner, _StampOwner) or not self._waits_unclaimed(tid):
                 continue
             age = (now - datetime.fromisoformat(owner.stamp.stamped_at)).total_seconds()
             if age > max_wait_secs:
                 overdue.append(OverdueRejoin(tid, owner.stamp, age))
         return overdue
 
+    def forget_ended(self) -> None:
+        """Drop each owner whose restored hold has ended: a confirmed start or a release ended it."""
+        for tid in [tid for tid in self._owners if self._tasks.restored_hold(tid) is None]:
+            del self._owners[tid]
+
     def release_void(self, statuses: Mapping[str, str]) -> None:
-        """End each stamp-owned hold whose task *statuses* read done or cancelled: nothing is left to rejoin."""
+        """End each stamp-owned hold whose task *statuses* read done or cancelled: nothing is left to rejoin.
+
+        A hold under an unconfirmed claim cannot be released yet, so it keeps
+        its owner and a later pass retries it.
+        """
         for tid, owner in list(self._owners.items()):
-            if isinstance(owner, _StampOwner) and statuses.get(tid) in _STAMP_VOID_STATUSES:
-                del self._owners[tid]
-                if self._tasks.release_restored_hold(tid):
-                    logger.info(
-                        'Task %s is %s: released the hold its rejoin stamp for %s owned',
-                        tid, statuses[tid], owner.request_id,
-                    )
+            void = isinstance(owner, _StampOwner) and statuses.get(tid) in _STAMP_VOID_STATUSES
+            if void and self._release_owned(tid):
+                logger.info(
+                    'Task %s is %s: released the hold its rejoin stamp for %s owned',
+                    tid, statuses[tid], owner.request_id,
+                )
+
+    def _release_owned(self, tid: str) -> bool:
+        """Release *tid*'s restored hold and drop its owner once it has ended; True if this released it."""
+        released = self._tasks.release_restored_hold(tid)
+        if released or self._tasks.restored_hold(tid) is None:
+            del self._owners[tid]
+        return released
+
+    def _waits_unclaimed(self, tid: str) -> bool:
+        restored = self._tasks.restored_hold(tid)
+        return (
+            restored is not None
+            and restored.kind is RestoredHoldKind.WAITING_FOR_START
+            and restored.under_claim is None
+        )
 
     async def restore_from_stamps(
         self, stamped: Iterable[tuple[str, RejoinStamp]] | Exception,
     ) -> None:
-        """Re-take, for each pending or in-progress task, the files of the rejoin stamp no journalled request already restored.
+        """Re-take, for each task in ``STAMP_HOLD_STATUSES``, the files of the rejoin stamp no journalled request already restored.
 
         Never raises: a failure restores less, so start-up goes on, and emits a
         ``recovered_merge_hold_incomplete`` naming its cause.
@@ -208,7 +229,7 @@ class RecoveredMergeHolds:
                 self._report_shortfall(
                     tid, owner.request_id, HoldShortfall.STATUS_UNREAD, unheld=keys, error=unread,
                 )
-            elif statuses.get(tid) in _STAMP_RESTORE_STATUSES:
+            elif statuses.get(tid) in STAMP_HOLD_STATUSES:
                 restored |= self._take_contained(tid, owner, keys, LockRestoreReason.REJOIN_STAMP)
         if restored:
             await self._flush_snapshot()

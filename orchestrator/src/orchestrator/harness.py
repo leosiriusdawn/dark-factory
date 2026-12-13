@@ -235,7 +235,7 @@ from orchestrator.project_slice_weight import ensure_project_slice_weight
 from orchestrator.provenance_conflict import ProvenanceConflictSink
 from orchestrator.ptodo_liveness_sweep import run_ptodo_liveness_pass
 from orchestrator.quarantine_provenance import QuarantineOutcome
-from orchestrator.recovered_merge_holds import RecoveredMergeHolds
+from orchestrator.recovered_merge_holds import STAMP_HOLD_STATUSES, RecoveredMergeHolds
 from orchestrator.recovered_merge_owner import RecoveredMergeOwner
 from orchestrator.recovery_emission import (
     STREAK_CHARGING_SITES,
@@ -14309,7 +14309,7 @@ class Harness:
         stamped, unread = await SchedulerChronicFlakeTaskClient(
             self.scheduler, self.config.project_root,
         ).find_tasks_by_metadata(
-            MERGE_REJOIN_METADATA_KEY, None, ['pending', 'in-progress'], include_value=True,
+            MERGE_REJOIN_METADATA_KEY, None, list(STAMP_HOLD_STATUSES), include_value=True,
         )
         await holds.restore_from_stamps(unread if unread is not None else pending_stamps(stamped))
         logger.info(
