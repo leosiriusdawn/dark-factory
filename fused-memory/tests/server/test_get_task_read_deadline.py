@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _fm_git_repos import _init_git_repo
 from fastmcp import Client
+from shared.testing_held_loop_clock import held_loop_clock, step_held_loop_clock
 
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.middleware.task_text_write_guard import text_fp_of
@@ -47,15 +48,34 @@ async def call_get_task(
     return answer.structured_content
 
 
+async def reply_once_stalled(
+    read: Coroutine[Any, Any, dict[str, Any]],
+    stalled: asyncio.Event,
+    deadline: ReadDeadline,
+) -> dict[str, Any]:
+    """Await *read* with its deadline counted only from the moment its fake signals *stalled*."""
+    with held_loop_clock():
+        reading = asyncio.ensure_future(read)
+        stall_reached = asyncio.ensure_future(stalled.wait())
+        await asyncio.wait({reading, stall_reached}, return_when=asyncio.FIRST_COMPLETED)
+        if not stall_reached.done():
+            stall_reached.cancel()
+            return reading.result()
+        await step_held_loop_clock(deadline.deadline_s)
+        return await reading
+
+
 async def stalled_store_read_reply(project_root: str) -> dict[str, Any]:
+    stalled = asyncio.Event()
+
     async def stalled_read(**_: Any) -> dict[str, Any]:
         with mark_stage('task_store.read_row'):
+            stalled.set()
             await asyncio.Event().wait()
         raise AssertionError('the stalled read was never meant to finish')
 
-    return await call_get_task(
-        stalled_read, project_root, ReadDeadline(deadline_s=1.0, retry_after_s=2.0),
-    )
+    deadline = ReadDeadline(deadline_s=1.0, retry_after_s=2.0)
+    return await reply_once_stalled(call_get_task(stalled_read, project_root, deadline), stalled, deadline)
 
 
 def slow_git_on_path(monkeypatch: pytest.MonkeyPatch, bin_dir: Path, delay_s: float) -> None:
@@ -82,6 +102,7 @@ async def test_a_stalled_store_read_answers_read_deadline_exceeded_naming_the_st
     assert reply['retry_safe'] is True
     assert reply['retry_after_s'] == 2.0
     assert 'resolve_project_root' in [done['stage'] for done in reply['completed_stages']]
+    assert reply['loop_overshoot_s'] == 0.0
 
 
 @pytest.mark.timing(reason='the get_task read deadline expiring is the behaviour under test')
@@ -96,6 +117,7 @@ async def test_a_stalled_store_read_is_named_even_when_resolving_the_root_outlas
 
     assert reply['stage'] == 'task_store.read_row'
     assert 'resolve_project_root' in [done['stage'] for done in reply['completed_stages']]
+    assert reply['loop_overshoot_s'] == 0.0
 
 
 @pytest.mark.timing(reason='the get_task read deadline expiring is the behaviour under test')
@@ -106,14 +128,18 @@ async def test_a_stalled_journal_write_answers_read_deadline_exceeded_naming_jou
     async def prompt_read(**_: Any) -> dict[str, Any]:
         return dict(TASK)
 
+    stalled = asyncio.Event()
+
     async def stalled_log_write_op(**_: Any) -> None:
+        stalled.set()
         await asyncio.Event().wait()
 
     journal = MagicMock(spec=WriteJournal)
     journal.log_write_op = AsyncMock(side_effect=stalled_log_write_op)
 
-    reply = await call_get_task(
-        prompt_read, str(tmp_path), ReadDeadline(deadline_s=1.0, retry_after_s=2.0), journal,
+    deadline = ReadDeadline(deadline_s=1.0, retry_after_s=2.0)
+    reply = await reply_once_stalled(
+        call_get_task(prompt_read, str(tmp_path), deadline, journal), stalled, deadline,
     )
 
     assert reply['error_type'] == 'ReadDeadlineExceeded'
@@ -122,6 +148,7 @@ async def test_a_stalled_journal_write_answers_read_deadline_exceeded_naming_jou
         'resolve_project_root',
         'task_store',
     ]
+    assert reply['loop_overshoot_s'] == 0.0
 
 
 @pytest.mark.asyncio
