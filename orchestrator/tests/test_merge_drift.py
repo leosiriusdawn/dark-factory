@@ -967,7 +967,7 @@ class _GatedPromote:
     entered: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
     gate: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
 
-    async def __call__(self, *_args: Any) -> None:
+    async def promote(self, *_args: Any) -> None:
         self.entered.set()
         await self.gate.wait()
 
@@ -1014,7 +1014,7 @@ class TestAPassingLocalLegPromotesTheWarmBase:
         lane = tmp_path / '_merge-verify'
         promote = _GatedPromote()
         git_ops = _persistent_lane_git_ops(lane)
-        git_ops.promote_warm_base_if_due = AsyncMock(side_effect=promote)
+        git_ops.promote_warm_base_if_due = AsyncMock(side_effect=promote.promote)
         scene = _DriftScene.build(tmp_path, git_ops=git_ops)
 
         legs = await scene.land(scene.check(FakeVerifier()), _laptop_verdict())
