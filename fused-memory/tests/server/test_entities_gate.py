@@ -444,7 +444,7 @@ class TestEveryDeclaredWriteIsConflictChecked:
                 content=_CITES_3127,
                 group_id=GROUP,
                 note_destination=STORES_NOTE,
-                declaration_recorded=False,
+                declaration_recorded=False,  # pyright: ignore[reportCallIssue]
             )
 
 

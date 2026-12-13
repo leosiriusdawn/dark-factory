@@ -22,6 +22,7 @@ fake cannot re-cross what the real backends keep apart:
 
 from __future__ import annotations
 
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -1042,7 +1043,7 @@ TASK_REF = f'{PROJECT_ID}:3127'
 
 
 def _linked(relation=None):
-    meta = {'task_links': [TASK_REF]}
+    meta: dict[str, Any] = {'task_links': [TASK_REF]}
     if relation is not None:
         meta['task_link_relations'] = {TASK_REF: relation}
     return meta
@@ -1078,6 +1079,7 @@ class TestTheCanonicalCarriesItsGroupsLinks:
         await call_execute(svc, group_ids=[M1, M2, M3])
 
         declaration = _canonical_declaration(svc)
+        assert declaration is not None
         assert _links_by_task(declaration) == {(PROJECT_ID, '3127'): Relation.BLOCKER}
         assert declaration.file_paths == ('scripts/x.py',)
 
@@ -1099,6 +1101,7 @@ class TestTheCanonicalCarriesItsGroupsLinks:
         await call_execute(svc, group_ids=[M1, M2])
 
         declaration = _canonical_declaration(svc)
+        assert declaration is not None
         assert _links_by_task(declaration) == {(PROJECT_ID, '3127'): Relation.FIX}
         assert declaration.file_paths == ()
 
