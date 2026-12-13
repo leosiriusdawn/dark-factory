@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import functools
 import json
 import subprocess
 from collections.abc import Callable, Iterator
@@ -41,6 +42,7 @@ from orchestrator.verify_cache.defect_filing import (
     DefectRow,
     DefectTable,
     Instrument,
+    file_rows,
     read_run_record,
     row_key,
     run_record_path,
@@ -120,7 +122,7 @@ def _inputs(layout: Layout, url: str, *, now: datetime = NOW) -> ReportInputs:
         tree=layout.lane,
         store=layout.store,
         main_checkout=layout.checkout,
-        base_url=url,
+        filer=functools.partial(file_rows, url),
         file_every_hours=24.0,
         now=now,
         home=layout.home,

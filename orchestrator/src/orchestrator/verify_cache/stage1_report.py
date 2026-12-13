@@ -23,12 +23,12 @@ from shared.safe_io import atomic_write_text
 from orchestrator.verify_cache.defect_filing import (
     DefectRow,
     Filed,
+    Filer,
     FilingInProgress,
     FilingRun,
     FilingState,
     Instrument,
     RunRecordUnreadable,
-    file_rows,
     run_record_path,
 )
 from orchestrator.verify_cache.observation_store import (
@@ -96,12 +96,12 @@ STATE_TEXT: Mapping[SectionState, str] = MappingProxyType({
 @dataclass(frozen=True)
 class ReportInputs:
     """What one report run reads and where it files: the observed tree, its store and main checkout, the
-    task server, the filing window, the time it runs at, and the user's home for writing a child read's site."""
+    filer, the filing window, the time it runs at, and the user's home for writing a child read's site."""
 
     tree: Path
     store: ObservationStore | StoreMissing
     main_checkout: Path
-    base_url: str
+    filer: Filer
     file_every_hours: float
     now: datetime
     home: Path
@@ -193,7 +193,7 @@ async def _file(inputs: ReportInputs, tables: Tables, home_hold: str | None) -> 
     run = FilingRun(inputs.main_checkout, Instrument.REPORT, _run_id(inputs.now), inputs.now, area_rule)
     try:
         rows = _filed_rows(tables, home_hold)
-        return FilingAttempted(await file_rows(inputs.base_url, rows, FILING_CAP, inputs.file_every_hours, run))
+        return FilingAttempted(await inputs.filer(rows, FILING_CAP, inputs.file_every_hours, run))
     except ValueError as exc:
         return FilingNotAttempted(f'F1 refused the rows: {exc}')
     except FilingInProgress as exc:

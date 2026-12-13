@@ -102,7 +102,7 @@ from orchestrator.verify_cache.defect_filing import (
     CodeSite,
     DefectRow,
     DefectTable,
-    Filed,
+    Filer,
     FilingInProgress,
     FilingRun,
     Instrument,
@@ -815,12 +815,6 @@ async def _attributed(site: Site, confirmed: tuple[str, ...], runner: SuiteRunne
 
 
 # --- one census run ------------------------------------------------------------------
-
-
-class Filer(Protocol):
-    async def __call__(
-        self, rows: Sequence[DefectRow], cap: int, since_last_filing_hours: float, run: FilingRun,
-    ) -> Filed: ...
 
 
 @dataclass(frozen=True)

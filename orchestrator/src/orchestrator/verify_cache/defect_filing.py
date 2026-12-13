@@ -494,6 +494,14 @@ def _iso(moment: datetime | None) -> str | None:
 # --- one filing attempt -----------------------------------------------------
 
 
+class Filer(Protocol):
+    """file_rows with its task server bound: what an instrument calls to file its rows."""
+
+    async def __call__(
+        self, rows: Sequence[DefectRow], cap: int, since_last_filing_hours: float, run: FilingRun,
+    ) -> Filed: ...
+
+
 async def file_rows(
     base_url: str,
     rows: Sequence[DefectRow],
