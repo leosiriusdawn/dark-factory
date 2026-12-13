@@ -34,9 +34,10 @@ RECORD_FORMAT = 3
 _RECORD_NAME = 'pass.json'
 _NOTES_NAME = 'store.log'
 _STARTED_NAME = 'started.json'
-_STARTED_FORMAT = 1
+_STARTED_FORMAT = 2
 FALLBACK_PREFIX = 'df-verify-cache-audit-'
-OBSERVED_PASS_PREFIX = 'observed-'
+#: Names observe-run's pass directories, of either kind; 'observed-' since before a pass could be plain.
+OBSERVE_RUN_PASS_PREFIX = 'observed-'
 
 _FORMAT_1_KEYS = frozenset({'format', 'head', 'observed', 'started_at', 'modules'})
 _OLDER_RECORD_KEYS = {1: _FORMAT_1_KEYS, 2: _FORMAT_1_KEYS | {'observation'}}
@@ -48,7 +49,7 @@ _SECOND_RUN_KEYS = frozenset({'modules', 'not_run', 'left_observations'})
 _FLAG_NAMES = ('failed_only_observed', 'failed_unobserved_too', 'rerun_without_verdict', 'no_longer_observed')
 _OBSERVATION_KEYS = frozenset({'shim', 'left_observations', 'second', *_FLAG_NAMES})
 _FORMAT_2_OBSERVATION_KEYS = _OBSERVATION_KEYS | {'not_run'}
-_STARTED_KEYS = frozenset({'format', 'started_at'})
+_STARTED_KEYS_BY_FORMAT = {1: frozenset({'format', 'started_at'}), _STARTED_FORMAT: frozenset({'format', 'started_at', 'observed'})}
 
 _E = TypeVar('_E', bound=StrEnum)
 
@@ -371,7 +372,7 @@ def _names(fields: Mapping[str, object], name: str, where: str) -> frozenset[str
 
 @dataclass(frozen=True)
 class Usable:
-    """An observed pass usable as a sample: *usable* of its *modules* completed and left observations, more than half."""
+    """A usable pass: *usable* of its *modules* completed, and left observations when observed, more than half."""
 
     usable: int
     modules: int
@@ -379,21 +380,17 @@ class Usable:
 
 @dataclass(frozen=True)
 class Unusable:
-    """A pass not usable as an observed sample; ``missing`` gives one line per module that did not count, or why none could."""
+    """A pass not usable; ``missing`` gives one line per module that did not count, or why none could."""
 
     missing: tuple[str, ...]
 
 
 def usability(record: PassRecord) -> Usable | Unusable:
-    """The one definition of a usable observed pass: more than half of all the audit's modules, run or not,
-    completed their first observed session and left observations.
+    """The one definition of a usable pass of either kind: more than half of all the audit's modules, run
+    or not, completed their (first) session and, when the pass was observed, left observations.
     """
-    observation = record.observation
-    if observation is None:
-        return Unusable(('not an observed pass',))
-    uncounted = [
-        reason for module in record.modules if (reason := _why_not_counted(module, observation.left_observations))
-    ]
+    left = None if record.observation is None else record.observation.left_observations
+    uncounted = [reason for module in record.modules if (reason := _why_not_counted(module, left))]
     not_run = [f'{module.module}: not run ({module.reason.value})' for module in record.not_run]
     total = len(record.modules) + len(record.not_run)
     if total == 0:
@@ -404,10 +401,18 @@ def usability(record: PassRecord) -> Usable | Unusable:
     return Unusable((*uncounted, *not_run))
 
 
-def _why_not_counted(module: ModulePass, left_observations: Iterable[str]) -> str | None:
+def observed_usability(record: PassRecord) -> Usable | Unusable:
+    """Whether *record* is a usable observed pass: never when it is not observed, else its usability."""
+    if record.observed is not Observed.YES:
+        return Unusable(('not an observed pass',))
+    return usability(record)
+
+
+def _why_not_counted(module: ModulePass, left_observations: Iterable[str] | None) -> str | None:
+    """Why *module* does not count toward its pass; *left_observations* is None for a plain pass, which needs none."""
     if not module.completed:
         return f'{module.module}: did not complete (ended by {module.ended.value})'
-    if module.module not in left_observations:
+    if left_observations is not None and module.module not in left_observations:
         return f'{module.module}: left no observations'
     return None
 
@@ -499,6 +504,24 @@ class StoredPass:
 
 
 @dataclass(frozen=True)
+class PassStart:
+    """One observe-run pass's start marker: its run directory, when it started its test legs, and its kind."""
+
+    directory: Path
+    started_at: datetime
+    observed: Observed
+
+
+@dataclass(frozen=True)
+class PlainPass:
+    """A usable plain pass of observe-run: the baseline for what observing costs, module by module."""
+
+    head: str
+    started_at: datetime
+    modules: tuple[ModulePass, ...]
+
+
+@dataclass(frozen=True)
 class ObservationStore:
     """The store's root: one sub-directory per audit run or observed pass, a detect's or an observed pass's holding its pass record."""
 
@@ -528,21 +551,40 @@ class ObservationStore:
         """Remove every run directory last modified more than RETENTION before *now*, each on its own."""
         return _prune(self.root, now)
 
-    def start_observed_pass(self, started_at: datetime) -> Path:
-        """A new directory for an observed pass about to start its test legs, marked with its start."""
-        run_dir = make_run_directory(self.root, started_at, OBSERVED_PASS_PREFIX)
-        marker = {'format': _STARTED_FORMAT, 'started_at': started_at.astimezone(UTC).isoformat()}
+    def start_pass(self, started_at: datetime, observed: Observed) -> Path:
+        """A new directory for an observe-run pass of kind *observed* about to start its test legs, marked with its start."""
+        run_dir = make_run_directory(self.root, started_at, OBSERVE_RUN_PASS_PREFIX)
+        marker = {
+            'format': _STARTED_FORMAT,
+            'started_at': started_at.astimezone(UTC).isoformat(),
+            'observed': observed.value,
+        }
         atomic_write_text(run_dir / _STARTED_NAME, json.dumps(marker) + '\n')
         return run_dir
 
-    def observed_pass_starts(self) -> tuple[datetime, ...]:
-        """When each observed pass in the store started its test legs, oldest first, whether or not it finished."""
+    def pass_starts(self) -> tuple[PassStart, ...]:
+        """Each observe-run pass in the store that started its test legs, oldest first, whether or not it finished."""
         markers = [
             Path(entry.path) / _STARTED_NAME
             for entry in _sub_directories(self.root)
-            if entry.name.startswith(OBSERVED_PASS_PREFIX)
+            if entry.name.startswith(OBSERVE_RUN_PASS_PREFIX)
         ]
-        return tuple(sorted(_read_start(path) for path in markers if path.is_file()))
+        starts = (_read_start(path) for path in markers if path.is_file())
+        return tuple(sorted(starts, key=lambda start: start.started_at))
+
+    def nearest_plain_pass(self, at: datetime) -> PlainPass | None:
+        """The usable plain pass of observe-run whose start is nearest *at*, the earlier on a tie; None when there is none."""
+        plain = [
+            stored.record
+            for stored in self.passes()
+            if stored.record.observed is Observed.NO
+            and stored.record.writer is Writer.OBSERVE_RUN
+            and isinstance(usability(stored.record), Usable)
+        ]
+        if not plain:
+            return None
+        nearest = min(plain, key=lambda record: (abs(record.started_at - at), record.started_at))
+        return PlainPass(nearest.head, nearest.started_at, nearest.modules)
 
 
 @dataclass(frozen=True)
@@ -568,16 +610,27 @@ def _read_record(path: Path) -> PassRecord:
         raise MalformedPassRecord(f'{path}: {exc}') from exc
 
 
-def _read_start(path: Path) -> datetime:
+def _read_start(path: Path) -> PassStart:
+    """The start marker at *path*; a format-1 marker is an observed pass's, from before a pass could be plain."""
     where = 'StartedPass'
     try:
-        fields = wire_fields(json.loads(path.read_text(encoding='utf-8')), _STARTED_KEYS, where)
+        payload = json.loads(path.read_text(encoding='utf-8'))
+        fields = wire_fields(payload, _STARTED_KEYS_BY_FORMAT[_declared_start_format(payload)], where)
         found_format = typed_field(fields, 'format', int, where)
-        if found_format != _STARTED_FORMAT:
-            raise ValueError(f'{where}.format is {found_format}; this reader reads format {_STARTED_FORMAT}')
-        return _aware_time(fields, 'started_at', where)
+        if found_format not in _STARTED_KEYS_BY_FORMAT:
+            raise ValueError(f'{where}.format is {found_format}; this reader reads formats {sorted(_STARTED_KEYS_BY_FORMAT)}')
+        observed = Observed.YES if found_format == 1 else _member(Observed, fields, 'observed', where)
+        return PassStart(path.parent, _aware_time(fields, 'started_at', where), observed)
     except (TypeError, ValueError) as exc:
         raise MalformedPassRecord(f'{path}: {exc}') from exc
+
+
+def _declared_start_format(payload: object) -> int:
+    """The marker format whose keys *payload* must have: the one it declares when known, else the current one."""
+    found = payload.get('format') if isinstance(payload, dict) else None
+    if isinstance(found, int) and not isinstance(found, bool) and found in _STARTED_KEYS_BY_FORMAT:
+        return found
+    return _STARTED_FORMAT
 
 
 @dataclass(frozen=True)

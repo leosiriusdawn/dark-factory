@@ -48,17 +48,20 @@ from orchestrator.verify_cache.observation_store import (
     PassObservation,
     PassRecord,
     PassRun,
+    PassStart,
     RunDirectory,
     SecondRun,
     Shim,
     ShimBuilt,
     ShimNotBuilt,
+    StoredPass,
     StoreMissing,
     TestRef,
     Unusable,
     Usable,
     Writer,
     observation_dir,
+    observed_usability,
     usability,
 )
 
@@ -161,14 +164,15 @@ class _Due:
 
 
 def _decide(
-    records: Sequence[PassRecord], starts: Sequence[datetime], interval: timedelta, now: datetime,
+    records: Sequence[PassRecord], starts: Sequence[PassStart], interval: timedelta, now: datetime,
 ) -> _NotDue | _BoundReached | _Due:
-    """Whether a pass is due at *now*: not while the newest usable one is inside *interval*, and not
-    when MAX_STARTS_PER_INTERVAL passes already started inside it without one."""
-    usable = [record for record in records if isinstance(usability(record), Usable)]
+    """Whether a pass is due at *now*: not while this command's newest usable one is inside *interval*, and
+    not when MAX_STARTS_PER_INTERVAL passes already started inside it without one. The audit's records count for none."""
+    ours = [record for record in records if record.writer is Writer.OBSERVE_RUN]
+    usable = [record for record in ours if isinstance(usability(record), Usable)]
     if usable and now < usable[-1].started_at + interval:
         return _NotDue(usable[-1].started_at + interval)
-    recent = tuple(start for start in starts if now - interval < start <= now)
+    recent = tuple(start.started_at for start in starts if now - interval < start.started_at <= now)
     if len(recent) >= MAX_STARTS_PER_INTERVAL:
         return _BoundReached(recent, recent[-MAX_STARTS_PER_INTERVAL] + interval)
     return _Due()
@@ -241,7 +245,7 @@ def _sampled_twice(record: PassRecord) -> bool:
     observation = record.observation
     if observation is None or observation.second is None or not observation.second.left_observations:
         return False
-    return isinstance(usability(record), Usable)
+    return isinstance(observed_usability(record), Usable)
 
 
 def observed_env(
@@ -336,7 +340,8 @@ async def observe_run(inputs: ObservedPassInputs, seams: ObservedPassSeams) -> i
 
 async def _observe(inputs: ObservedPassInputs, seams: ObservedPassSeams, started_at: datetime) -> int:
     store = _usable_store(inputs.store)
-    records, starts = _history(store)
+    stored, starts = _history(store)
+    records = tuple(each.record for each in stored)
     decision = _decide(records, starts, inputs.interval, started_at)
     if isinstance(decision, _NotDue):
         say(f'the observed pass is not due: the newest usable one is inside the interval; next due {_iso(decision.next_due)}')
@@ -383,9 +388,9 @@ def _usable_store(store: ObservationStore | StoreMissing) -> ObservationStore:
     return store
 
 
-def _history(store: ObservationStore) -> tuple[tuple[PassRecord, ...], tuple[datetime, ...]]:
+def _history(store: ObservationStore) -> tuple[tuple[StoredPass, ...], tuple[PassStart, ...]]:
     try:
-        return store.records(), store.observed_pass_starts()
+        return store.passes(), store.pass_starts()
     except (MalformedPassRecord, OSError) as exc:
         raise _CouldNotRun(f'the store {store.root} cannot be read: {exc}') from exc
 
@@ -394,7 +399,7 @@ def _start_pass(store: ObservationStore, started_at: datetime) -> Path:
     """The new pass's directory, marked started, once the store is pruned; problems pruning go to its store.log."""
     pruned = store.prune(started_at)
     try:
-        run_dir = store.start_observed_pass(started_at)
+        run_dir = store.start_pass(started_at, Observed.YES)
     except OSError as exc:
         raise _CouldNotRun(f'no pass can start in the store {store.root}: {exc}') from exc
     notes = RunDirectory(run_dir, started_at, store)
@@ -697,7 +702,7 @@ def check_observed_pass(store: ObservationStore | StoreMissing) -> CheckFinding:
     if not observed:
         return CheckFinding(CheckVerdict.NOT_YET, (f'no observed pass in the store {store.root} yet',))
     newest = observed[-1]
-    verdict = usability(newest)
+    verdict = observed_usability(newest)
     if isinstance(verdict, Usable):
         reason = f'the newest observed pass is usable: {verdict.usable} of {verdict.modules} modules'
         return CheckFinding(CheckVerdict.PASS, (reason,), newest.head, newest.started_at, verdict.usable)

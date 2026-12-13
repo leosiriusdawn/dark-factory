@@ -1,6 +1,6 @@
 """Builders for the stage-1 report's fixture stores, written through the real writers.
 
-A pass record goes in through ObservationStore.start_observed_pass and write_record, and each
+A pass record goes in through ObservationStore.start_pass and write_record, and each
 module's first-run observation files through df_observation_file.ObservationWriter, so a test
 reads back exactly what an observed pass would have left. Imports no test module.
 """
@@ -178,7 +178,7 @@ def observed_pass(store: ObservationStore, spec: PassSpec) -> Path:
     Each module of ``spec.observations`` ran and completed unless named in ``spec.incomplete``,
     and left observations unless named in ``spec.silent``; its records are written as one worker's file.
     """
-    run_dir = store.start_observed_pass(spec.started_at)
+    run_dir = store.start_pass(spec.started_at, Observed.YES)
     modules = tuple(
         ModulePass(
             module,
