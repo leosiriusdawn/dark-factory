@@ -98,6 +98,8 @@ import logging
 import sys
 from typing import Any
 
+from fused_memory.backends.graphiti_client import IdentityCaller
+from fused_memory.backends.identity_lock import IdentityLockBusy
 from fused_memory.backends.mem0_client import (
     DEFAULT_SCROLL_MAX_PAGES,
     ScrollPageBudgetExhausted,
@@ -871,24 +873,29 @@ async def merge_collection(
 
 async def delete_junk_key(graphiti: Any, key: str, node_count: int) -> str:
     """GRAPH.DELETE the *key* graph (removes it from GRAPH.LIST) -- but ONLY
-    when its live *node_count* is exactly 0.
+    when it holds no node.
 
-    Guards against destroying a key that unexpectedly still holds data: a
-    non-zero count returns 'UNRESOLVED' without ever calling ``.delete()``
-    (deletion blocked, no data loss). Best-effort: a raising ``.delete()``
-    is caught and reported as UNRESOLVED rather than propagating.
+    A non-zero *node_count* returns 'UNRESOLVED' without ever calling
+    ``.delete()``. Otherwise the key's MAINTENANCE identity lock is taken, and
+    a busy holder raises IdentityLockBusy before anything is deleted. Under
+    the hold the graph is counted again, so the emptiness that licenses the
+    delete is decided where no writer can add a node. The recount and the
+    delete are best-effort: a non-zero recount, or a raising one, or a
+    raising ``.delete()``, returns 'UNRESOLVED'.
     """
     if node_count > 0:
         return 'UNRESOLVED'
-    graph = graphiti.graph_access.graph(key)
-    try:
-        await graph.delete(op='delete_junk_key')
-    except Exception as e:
-        logger.warning(
-            "consolidate_namespace_families: failed to GRAPH.DELETE junk key '%s': %s",
-            key, e,
-        )
-        return 'UNRESOLVED'
+    async with graphiti.bounded_identity_locks((key,), caller=IdentityCaller.MAINTENANCE):
+        try:
+            if await count_graph_nodes(graphiti, key) > 0:
+                return 'UNRESOLVED'
+            await graphiti.graph_access.graph(key).delete(op='delete_junk_key')
+        except Exception as e:
+            logger.warning(
+                "consolidate_namespace_families: failed to GRAPH.DELETE junk key '%s': %s",
+                key, e,
+            )
+            return 'UNRESOLVED'
     return 'DELETE'
 
 
@@ -1154,6 +1161,7 @@ async def _consolidate(
     # --- 3. Guarded junk-key deletion (JUNK_KEYS + emptied siblings) --------
     junk_key_items: list[dict] = []
     for key in (*JUNK_KEYS, *GRAPH_FAMILY_ALIASES.keys()):
+        refusal: dict = {}
         try:
             node_count = await count_graph_nodes(graphiti, key)
         except Exception as e:
@@ -1182,7 +1190,19 @@ async def _consolidate(
                 source='maintenance',
                 project_id=None,
             ) as op:
-                disposition = await delete_junk_key(graphiti, key, node_count)
+                try:
+                    disposition = await delete_junk_key(graphiti, key, node_count)
+                except IdentityLockBusy as busy:
+                    # Another writer holds the key's graph: nothing was
+                    # deleted. Loud but local, like every per-key failure.
+                    logger.warning(
+                        "consolidate_namespace_families: junk key '%s' not deleted -- "
+                        'its identity lock is held by pid %s (waited %.3fs); '
+                        'reporting UNRESOLVED.',
+                        key, busy.holder_pid, busy.waited_s,
+                    )
+                    disposition = 'UNRESOLVED'
+                    refusal = {'refused_by_pid': busy.holder_pid}
                 _journal_disposition(op, disposition)
         else:
             disposition = 'DELETE' if node_count == 0 else 'UNRESOLVED'
@@ -1190,6 +1210,7 @@ async def _consolidate(
             'key': key,
             'node_count': node_count,
             'disposition': disposition,
+            **refusal,
         })
 
     # --- 4. Guarded empty-collection deletion (EMPTY_COLLECTION_CLEANUP) ---
