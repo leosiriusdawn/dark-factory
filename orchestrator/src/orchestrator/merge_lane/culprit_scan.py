@@ -20,7 +20,7 @@ import contextlib
 import logging
 import sys
 import time
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
 from pathlib import Path
@@ -214,7 +214,7 @@ def scan_input(
 
 @dataclass(frozen=True)
 class FailureEvidence:
-    """The verify result of a tree's first failing run."""
+    """The first run's verify result of a check that failed on both of a tree's runs."""
 
     category: str
     cause_hint: str | None
@@ -223,7 +223,10 @@ class FailureEvidence:
 
 @dataclass(frozen=True)
 class TreeRun:
-    """One tree's runs: ``statuses`` of the first, ``confirm`` of the second run of what failed."""
+    """One tree's runs: ``statuses`` of the first, ``confirm`` of the second run of what failed.
+
+    ``failure`` is the evidence of the first check that failed both runs; None when none did.
+    """
 
     tree: str
     statuses: Mapping[Check, CheckStatus]
@@ -568,11 +571,12 @@ async def _tree_work(
             if worktree is None or problem is not None:
                 return problem or TreeProblem.PROVISION_FAILED
             mapping = mapper(worktree)
-            progress.statuses, progress.failure = await _run_checks(env, worktree, checks, mapping)
+            progress.statuses, failed_runs = await _run_checks(env, worktree, checks, mapping)
         failed = [c for c, status in progress.statuses.items() if status is CheckStatus.FAIL]
         if failed:
             async with gate.alone(), budget.work():
                 progress.confirm, _ = await _run_checks(env, worktree, failed, mapping)
+        progress.failure = _confirmed(failed_runs, progress.confirm)
     return None
 
 
@@ -597,7 +601,15 @@ async def _prepare(env: _Env, spec: _TreeSpec, worktree: Path | None) -> TreePro
     return None
 
 
-_Ran = tuple[dict[Check, CheckStatus], FailureEvidence | None]
+@dataclass(frozen=True)
+class _FailedRun:
+    """The checks one verify of a run failed, a test module's or a leg's, and that verify's evidence."""
+
+    checks: tuple[Check, ...]
+    evidence: FailureEvidence
+
+
+_Ran = tuple[dict[Check, CheckStatus], tuple[_FailedRun, ...]]
 
 
 async def _run_checks(
@@ -605,14 +617,22 @@ async def _run_checks(
 ) -> _Ran:
     """One run of *checks* on *worktree*, in the merge role: the tests, then the legs; statuses in *checks* order.
 
-    The failure is the tests' run's, else the first failing leg's.
+    The failed runs are the test modules' in run order, then the legs'.
     """
     tests = [check for check in checks if check.kind is CheckKind.TEST]
     legs = [check for check in checks if check.kind is not CheckKind.TEST]
-    test_statuses, test_failure = await _run_tests(env, worktree, tests, mapping)
-    leg_statuses, leg_failure = await _run_legs(env, worktree, legs)
+    test_statuses, test_failed = await _run_tests(env, worktree, tests, mapping)
+    leg_statuses, leg_failed = await _run_legs(env, worktree, legs)
     statuses = test_statuses | leg_statuses
-    return {check: statuses[check] for check in checks}, test_failure or leg_failure
+    return {check: statuses[check] for check in checks}, test_failed + leg_failed
+
+
+def _confirmed(failed_runs: Sequence[_FailedRun], confirm: Mapping[Check, CheckStatus]) -> FailureEvidence | None:
+    """The evidence of the first failed run with a check the second run failed too; None when none has one."""
+    return next(
+        (run.evidence for run in failed_runs if any(confirm.get(c) is CheckStatus.FAIL for c in run.checks)),
+        None,
+    )
 
 
 async def _run_tests(env: _Env, worktree: Path, checks: Sequence[Check], mapping: Mapping[Check, _Target]) -> _Ran:
@@ -631,12 +651,12 @@ async def _run_tests(env: _Env, worktree: Path, checks: Sequence[Check], mapping
         NodeIdGroup(module=env.module_configs[prefix], qualified_by_id={c.test_id or '': q for c, q in by_check.items()})
         for prefix, by_check in groups.items()
     ])
-    failure: FailureEvidence | None = None
+    failed: list[_FailedRun] = []
     for group_run in group_runs:
         group = groups[group_run.module]
         statuses.update(await _group_statuses(env, worktree, group_run, group))
-        failure = failure or _failure_of(group_run, statuses, group)
-    return statuses, failure
+        failed.extend(_failed_run(group_run.verify, statuses, group))
+    return statuses, tuple(failed)
 
 
 async def _group_statuses(
@@ -657,19 +677,17 @@ def _status_of(result: NodeIdResult, held: NodeIdCollection | None) -> CheckStat
     return CheckStatus.ABSENT if held is NodeIdCollection.NOT_IN_FILE else CheckStatus.ERROR
 
 
-def _failure_of(
-    group_run: NodeIdGroupRun, statuses: Mapping[Check, CheckStatus], group: Mapping[Check, str],
-) -> FailureEvidence | None:
-    verify = group_run.verify
-    if verify is None or not any(statuses[c] is CheckStatus.FAIL for c in group):
-        return None
-    return _evidence(verify)
-
-
-def _evidence(verify: VerifyResult) -> FailureEvidence:
-    return FailureEvidence(
+def _failed_run(
+    verify: VerifyResult | None, statuses: Mapping[Check, CheckStatus], checks: Iterable[Check],
+) -> tuple[_FailedRun, ...]:
+    """*verify*'s failed run of the *checks* it ran, when it failed one; else none."""
+    failing = tuple(c for c in checks if statuses[c] is CheckStatus.FAIL)
+    if verify is None or not failing:
+        return ()
+    evidence = FailureEvidence(
         category=verify.category, cause_hint=verify.cause_hint or None, report=verify.failure_report(),
     )
+    return (_FailedRun(failing, evidence),)
 
 
 _STATUS_OF_LEG_VERDICT: Mapping[LegVerdict, CheckStatus] = MappingProxyType({
@@ -678,14 +696,13 @@ _STATUS_OF_LEG_VERDICT: Mapping[LegVerdict, CheckStatus] = MappingProxyType({
 
 
 async def _run_legs(env: _Env, worktree: Path, legs: Sequence[Check]) -> _Ran:
-    """Each leg check run alone on *worktree*, serially, in order; the failure is the first failing leg's."""
+    """Each leg check run alone on *worktree*, serially, in order."""
     statuses: dict[Check, CheckStatus] = {}
-    failure: FailureEvidence | None = None
+    failed: list[_FailedRun] = []
     for check in legs:
         statuses[check], verify = await _run_leg(env, worktree, check)
-        if failure is None and verify is not None and statuses[check] is CheckStatus.FAIL:
-            failure = _evidence(verify)
-    return statuses, failure
+        failed.extend(_failed_run(verify, statuses, (check,)))
+    return statuses, tuple(failed)
 
 
 async def _run_leg(env: _Env, worktree: Path, check: Check) -> tuple[CheckStatus, VerifyResult | None]:

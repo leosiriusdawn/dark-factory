@@ -41,6 +41,7 @@ LINT = Check(CheckKind.LINT, 'pkg', None)
 TYPE = Check(CheckKind.TYPE, 'pkg', None)
 LIB_LINT = Check(CheckKind.LINT, 'lib', None)
 T = Check(CheckKind.TEST, None, probe_id('t'))
+FLAKY = Check(CheckKind.TEST, None, probe_id('flaky'))
 
 #: A lint leg that fails the first time it runs in a tree and passes after.
 _FLAKY_LINT = 'test -e pkg/.lint-ran || { touch pkg/.lint-ran; exit 1; }'
@@ -118,6 +119,7 @@ class TestRunTreeLegs:
 
         assert dict(run.statuses) == {LINT: FAIL}
         assert dict(run.confirm) == {LINT: PASS}
+        assert run.failure is None
         assert scan_worktrees(git_ops) == ()
 
     def test_a_test_and_a_leg_on_one_tree_the_failure_is_the_tests(self, tmp_path: Path) -> None:
@@ -131,6 +133,18 @@ class TestRunTreeLegs:
         assert run.failure is not None
         assert run.failure.category == 'test_failure'
         assert 'test_t' in run.failure.report
+        assert scan_worktrees(git_ops) == ()
+
+    def test_the_failure_is_the_confirmed_legs_not_a_flaky_tests(self, tmp_path: Path) -> None:
+        repo = init_scan_repo(tmp_path / 'repo')
+        commit = repo.commit_root({'pkg/bad_lint.txt': 'breaks the lint leg\n'})
+
+        run, git_ops = run_repo_tree(repo, commit, [FLAKY, LINT])
+
+        assert dict(run.statuses) == {FLAKY: FAIL, LINT: FAIL}
+        assert dict(run.confirm) == {FLAKY: PASS, LINT: FAIL}
+        assert run.failure is not None
+        assert run.failure.category == 'lint_error'
         assert scan_worktrees(git_ops) == ()
 
 
