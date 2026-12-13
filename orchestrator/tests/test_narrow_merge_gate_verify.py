@@ -157,7 +157,7 @@ class TestSceneHermeticity:
         rebased = scene.rebased({'docs/n.md': 'n\n'})
 
         in_worktree = ('-C', str(rebased.worktree))
-        committer = scene.repo.git(*in_worktree, 'log', '-1', '--format=%ce', rebased.rebased_sha)
+        committer = scene.repo.git(*in_worktree, 'show', '-s', '--format=%ce', rebased.rebased_sha)
         assert scene.repo.git(*in_worktree, 'config', '--show-scope', 'user.email') == f'local\t{committer}'
 
 
