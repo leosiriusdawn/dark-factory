@@ -1240,3 +1240,42 @@ async def test_a_non_trigger_emits_neither_event(
 
     assert _auto_eval_events(f) == []
     assert _auto_eval_skipped_events(f) == []
+
+
+def _raise_on_budget_read(f: _Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def _cost_db_gone() -> float:
+        raise RuntimeError('cost db gone')
+
+    monkeypatch.setattr(f.harness, '_auto_eval_budget_used_24h', _cost_db_gone)
+
+
+@pytest.mark.asyncio
+async def test_a_hook_raise_after_the_trigger_is_recorded_then_re_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    f = _make(project_root=tmp_path / 'proj')
+    _raise_on_budget_read(f, monkeypatch)
+
+    with pytest.raises(RuntimeError, match='cost db gone'):
+        await f.harness._maybe_auto_eval(f.assignment, _make_report())
+
+    [skipped] = _auto_eval_skipped_events(f)
+    assert skipped.kwargs['task_id'] == 'orig-task'
+    assert skipped.kwargs['data']['reason'] == 'hook_raised'
+    assert skipped.kwargs['data']['error'] == 'RuntimeError'
+    assert _auto_eval_events(f) == []
+    assert [c for c in f.submit_calls if c[0] == 'submit_task'] == []
+
+
+@pytest.mark.asyncio
+async def test_the_trigger_is_evaluated_before_any_io(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    f = _make(project_root=tmp_path / 'proj')
+    _raise_on_budget_read(f, monkeypatch)
+
+    await f.harness._maybe_auto_eval(
+        f.assignment, _make_report(outcome=WorkflowOutcome.DONE),
+    )
+
+    assert f.event_emit.call_args_list == []
