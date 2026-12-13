@@ -15471,17 +15471,17 @@ class SpeculativeMergeWorker:
                 self._retire_item(req.request_id)
                 return False
 
-            landing = await self._landing_worktree(entry, vr, merge_commit)
-            self._note_rebased_head_cleared(item)
-            # ── Step 5: CAS advance_main ──────────────────────────────────
-            advanced = await self._advance_candidate(entry, LandingCandidate(
-                item=item, sha=merge_commit, merge_wt=landing.merge_wt,
-                spec_warm=landing.spec_warm, warm_results=_warm_results,
-                verified_commit=merge_commit,
-                own_verify_passed=own_verify_passed(vr, lands_on_vouch=entry.lands_on_vouch),
-                chain_vouch=chain_links_vouch(vr, entry.vouch),
-                typecheck_coverage=landing_typecheck_coverage(vr, entry.vouch),
-            ))
+            async with self._landing_worktree(entry, vr, merge_commit) as landing:
+                self._note_rebased_head_cleared(item)
+                # ── Step 5: CAS advance_main ──────────────────────────────
+                advanced = await self._advance_candidate(entry, LandingCandidate(
+                    item=item, sha=merge_commit, merge_wt=landing.merge_wt,
+                    spec_warm=landing.spec_warm, warm_results=_warm_results,
+                    verified_commit=merge_commit,
+                    own_verify_passed=own_verify_passed(vr, lands_on_vouch=entry.lands_on_vouch),
+                    chain_vouch=chain_links_vouch(vr, entry.vouch),
+                    typecheck_coverage=landing_typecheck_coverage(vr, entry.vouch),
+                ))
             return advanced
 
         finally:
@@ -16029,21 +16029,30 @@ class SpeculativeMergeWorker:
         await self._release_or_cleanup(candidate.merge_wt, spec_warm=candidate.spec_warm)
         return merge_wt
 
+    @contextlib.asynccontextmanager
     async def _landing_worktree(
         self, entry: InflightEntry, vr: InflightVerifyResult | None, merge_commit: str,
-    ) -> HeldWorktree:
-        """The worktree *entry* lands from.  A red verdict declined for a vouch
-        took its own worktree with it (``merge_lane/post_merge_verify.py::_PostMergeVerify``),
-        so that entry lands from a fresh one at its verified commit (task 13017).
+    ) -> AsyncIterator[HeldWorktree]:
+        """The worktree *entry* lands from; a red verdict declined for a vouch
+        has what its verify handed back released and lands from a fresh one at
+        its verified commit, released here if the landing raises (task 13017).
+
+        That red took its own worktree with it
+        (``merge_lane/post_merge_verify.py::_PostMergeVerify``).
         """
         handed_wt, handed_warm = self._handed_back_worktree(entry, vr)
-        if vr is not None and vr.outcome is not None:
-            await self._release_or_cleanup(handed_wt, spec_warm=handed_warm)
-            fresh = await self._git_ops.create_ephemeral_verify_worktree(merge_commit)
-            self._register_owned_merge_worktree(fresh)
-            return HeldWorktree(fresh, spec_warm=False)
-        assert handed_wt is not None
-        return HeldWorktree(handed_wt, handed_warm)
+        if vr is None or vr.outcome is None:
+            assert handed_wt is not None
+            yield HeldWorktree(handed_wt, handed_warm)
+            return
+        await self._release_or_cleanup(handed_wt, spec_warm=handed_warm)
+        fresh = await self._git_ops.create_ephemeral_verify_worktree(merge_commit)
+        self._register_owned_merge_worktree(fresh)
+        try:
+            yield HeldWorktree(fresh, spec_warm=False)
+        except BaseException:
+            await self._cleanup_owned_merge_worktree(fresh)
+            raise
 
     @staticmethod
     def _handed_back_worktree(

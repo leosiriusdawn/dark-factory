@@ -429,7 +429,7 @@ class TestAStackedGreenAdoptsWhatItContains:
         self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         s = await _scene(git_repo, tmp_path, monkeypatch)
-        h = await _adopted_after_its_own_red(s, tmp_path)
+        await _adopted_after_its_own_red(s, tmp_path)
         registered = await _registered_worktrees(s)
 
         async def _advance_faults(_ordinal: int) -> None:
