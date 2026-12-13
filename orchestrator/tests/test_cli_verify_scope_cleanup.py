@@ -243,6 +243,7 @@ class TestARunWhoseCleanupFailsStillExitsThroughTheErrorContract:
 
 _CHILD_EXIT_BOUND_SECS = 60
 _LEG_TAIL = 'sleep 300'
+_SPAWNER_LINGER_SECS = 2
 # Ignoring SIGTERM keeps the run blocked on its leg until the watchdog's
 # SIGKILL, which its os._exit follows at once: the main thread's own
 # scope-run close never gets to run first.
@@ -293,7 +294,10 @@ class _RealVerifyTask:
         self.orphan_pidfile = tmp_path / 'orphan.pid'
         self._stderr_file = tmp_path / 'verify-task.stderr'
         self._fake = fake
-        test_command = f'{orphan_command(self.orphan_pidfile)}; {leg_tail}'
+        test_command = (
+            f'{orphan_command(self.orphan_pidfile, spawner_linger_secs=_SPAWNER_LINGER_SECS)}; '
+            f'{leg_tail}'
+        )
         with self._stderr_file.open('wb') as stderr:
             self.child = subprocess.Popen(
                 [sys.executable, '-c', 'from orchestrator.cli import main; main()',

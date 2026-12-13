@@ -155,9 +155,13 @@ def fresh_unit() -> str:
     return verify_scope_unit_name(FAKE_SCOPE_TAG, uuid.uuid4().hex[:12])
 
 
-def orphan_command(pidfile: Path) -> str:
-    """A ``sleep 300`` that escapes its spawner's /proc tree but stays in the scope's group."""
-    return f'( sleep 300 >/dev/null 2>&1 & echo $! > {shlex.quote(str(pidfile))} )'
+def orphan_command(pidfile: Path, *, spawner_linger_secs: int = 0) -> str:
+    """A ``sleep 300`` that escapes its spawner's /proc tree but stays in the scope's group.
+
+    With a linger, the orphan escapes that tree only once the spawning subshell exits.
+    """
+    linger = f'; sleep {spawner_linger_secs}' if spawner_linger_secs else ''
+    return f'( sleep 300 >/dev/null 2>&1 & echo $! > {shlex.quote(str(pidfile))}{linger} )'
 
 
 def launch_scope(unit: str, command: str) -> None:
