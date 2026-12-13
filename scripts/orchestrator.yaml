@@ -206,23 +206,18 @@ test_command: "uv run --project shared pytest tests/scripts/ scripts/tests/ --tb
 # honestly declarable value: anything tighter risks red-walling this very
 # verification pass under load.
 #
-# THE DUPLICATE-RUN COST IS NOT RESOLVED BY THIS CHANGE. tests/scripts/ still
-# executes twice per full verify — once from this config and once from the
-# tests/scripts config — for the two structural reasons recorded in
-# tests/scripts/orchestrator.yaml's KNOWN COST block: run_full_verification
-# does not dedupe by command, and workflow._resolve_module_configs dedupes by
-# mc.prefix. That remains task 3383's, whose real fix is a dedupe-by-command
-# guard in run_full_verification — production code of a different class from a
-# yaml command edit. Note 3383's own "BYTE-IDENTICAL test_commands" framing is
-# now stale (these two commands differ); its substance survives unchanged.
-#
-# "Not resolved" UNDERSTATES it if read alone, so read it with the COST DELTA
-# block above: a full verify now collects tests/scripts/ twice AND
-# scripts/tests/ once, so this change did not merely leave the duplication in
-# place — it raised the absolute per-verify wall-clock (~+25%, measured) on top
-# of it. The duplicated leg is the smaller of the two trees by test count, but
-# it is duplicated on every review checkpoint, main-tip sweep and merge
-# full-verify, which is what makes 3383 worth doing rather than merely tidy.
+# THE DUPLICATE RUN, CLOSED (task 5280, discharging task 3383). The union made
+# a full verify collect tests/scripts/ twice, once here and once under the
+# tests/scripts config, and scripts/tests/ once (~+25% wall-clock, COST DELTA
+# above). A command-string dedupe could not catch it: the two commands differ.
+# A full-breadth pass (verify.run_full_verification, and the merge gate at
+# merge_verify_breadth "full") now drops a pytest target another listed module
+# owns from the leg that reaches into it, so tests/scripts/ runs only under
+# its own leg there
+# (orchestrator/src/orchestrator/full_breadth_targets.py::drop_foreign_test_targets;
+# gated by tests/scripts/test_full_breadth_tree_ownership.py). The task-role
+# arm-3 floor still runs the declared union, which is what WHY A UNION AND NOT A
+# SWAP requires. A task-role diff touching both prefixes is not deduped.
 
 # LINT IS DECLARED DELIBERATELY (task 3445).
 #
@@ -528,11 +523,8 @@ type_check_command: "uv run --project shared pyright scripts/"
 # than this one can. Nothing tighter is honestly declarable here without
 # risking the green path itself, because an observed HONEST GREEN run has
 # measured tests/scripts/test_scripts_module_config.py::
-# MEASURED_SUITE_WORST_SECS. THE DUPLICATE-RUN COST IS STILL NOT RESOLVED BY
-# THIS CHANGE — tests/scripts/ still executes twice per full verify (see "THE DUPLICATE-RUN
-# COST IS NOT RESOLVED BY THIS CHANGE" above); that remains task 3383's
-# dedupe-by-command guard in verify.run_full_verification, a fix of a
-# different class from a yaml budget.
+# MEASURED_SUITE_WORST_SECS. A full-breadth pass no longer runs tests/scripts/
+# twice (see THE DUPLICATE RUN, CLOSED, above).
 #
 # (5) verify_cold_command_timeout_secs deliberately unset: a cold verify does
 # NOT inherit this warm value; see docs/module-verify-budgets.md, rule (b).

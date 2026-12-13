@@ -1589,17 +1589,21 @@ def test_scripts_full_suite_pytest_covers_scripts_tests(
         f'and {_VACUOUS_PASS}'
     )
 
-    # The command that FULL_SUITE slot runs is mc.test_command VERBATIM — which
-    # is also what (2) and (3) render — so asserting on the DECLARED value here
-    # covers all three paths from one place.
+    # The command that FULL_SUITE slot runs is mc.test_command less any target
+    # another listed module owns (verify.py prunes a full-breadth pass through
+    # orchestrator/src/orchestrator/full_breadth_targets.py::
+    # drop_foreign_test_targets, task 5280). OWN_TESTS_DIR is this module's own
+    # tree and is never pruned, and (2) and (3) render the declared value, so
+    # asserting on the DECLARED value here covers all three paths from one place.
     declared_targets = _pytest_targets(mc.test_command)
     assert _dir_key(OWN_TESTS_DIR) in _dir_keys(declared_targets), (
         f'{MODULE_PREFIX}/orchestrator.yaml declares test_command='
         f'{mc.test_command!r}, whose pytest targets are {declared_targets!r} — '
         f'{OWN_TESTS_DIR!r} is not among them (task 3460). '
-        f'verify_plan._derive_full_suite_runs runs this value VERBATIM and '
-        f'unscoped under merge-role merge_verify_breadth="full", so every test '
-        f'module under {OWN_TESTS_DIR} is ungated on the merge path too'
+        f'verify_plan._derive_full_suite_runs runs this value, less targets '
+        f'another listed module owns, unscoped under merge-role '
+        f'merge_verify_breadth="full", so every test module under '
+        f'{OWN_TESTS_DIR} is ungated on the merge path too'
     )
 
     # (5) NON-REGRESSION — why this is a UNION and not a SWAP. See the
@@ -1882,10 +1886,11 @@ def test_scripts_module_carries_its_own_measured_verify_budget(
     ``MEASURED_SUITE_WORST_SECS``, and nothing much tighter than the gated
     floors on that figure is declarable without manufacturing infra_timeout
     on the green path under load — the same failure this task exists to
-    prevent, one level down. The duplicate-run cost that inflates the
-    measured figure (tests/scripts/ collected twice per full verify) is task 3383's
-    dedupe-by-command guard in verify.run_full_verification, not something a
-    yaml budget can fix.
+    prevent, one level down. The duplicate run that inflated the measured
+    figure (tests/scripts/ collected twice per full verify) is closed in
+    full-breadth passes by
+    ``orchestrator/src/orchestrator/full_breadth_targets.py::drop_foreign_test_targets``
+    (task 5280), not by a yaml budget.
 
     (d) exercises the REAL precedence mechanism
     (``verify._resolve_verify_timeout``) rather than restating it, so the

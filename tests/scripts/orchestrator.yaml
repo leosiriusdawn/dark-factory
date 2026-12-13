@@ -86,8 +86,8 @@ test_command: "uv run --project shared pytest tests/scripts/ --tb=short -q --tim
 # test_skills_py_ruff_probe_is_collected_by_a_registered_module_config_test_command
 # fails if that happens. It deliberately does NOT assert that THIS config is
 # the carrier — scripts/orchestrator.yaml's test_command collects tests/scripts/
-# too, and task 3383's pending dedupe-by-command fix will legitimately change
-# that arrangement — only that SOME registered module config still carries it.
+# too, and a full-breadth pass now runs it only under this leg (task 5280) —
+# only that SOME registered module config still carries it.
 #
 # That is only HALF the gate, and the other half is not this config's to keep:
 # collecting the probe's PATH is worthless if the probe stops globbing skills/.
@@ -119,50 +119,19 @@ test_command: "uv run --project shared pytest tests/scripts/ --tb=short -q --tim
 # at this suite" was FALSE in its first clause, which is precisely the coverage
 # gap task 3460 closed.
 #
-# THE COST SURVIVES, in narrowed form. `scripts` and `tests/scripts` both still
-# run tests/scripts/ under a full verify, so THIS suite still executes twice —
-# only the second command is now a superset rather than a copy. Both legs run it
-# parallel, so the duplicated work is one parallel run of this suite: see the
-# PARALLEL runs in the MEASUREMENT PROVENANCE block below. The two dedupe layers
-# still each miss it for a different reason, cited by SYMBOL rather than by
-# file:line: the pins this block previously carried (verify.py:4735,
-# workflow.py:3558) were BOTH
-# stale at the time of writing — run_full_verification had drifted ~510 lines
-# and `seen[mc.prefix]` ~100, and each pin landed on unrelated code, so the
-# rot was compounding exactly as scripts/orchestrator.yaml's LINT block records
-# for its own inherited pins.
-#
-#   * verify.run_full_verification asyncio.gathers over module_configs.values()
-#     with NO dedupe by command, so on every review checkpoint,
-#     run_main_tip_sweep and merge full-verify, `scripts` and `tests/scripts`
-#     both collect tests/scripts/ CONCURRENTLY in one worktree — two pytest
-#     processes sharing the worktree-root .pytest_cache and
-#     tests/scripts/__pycache__.
-#   * workflow._resolve_module_configs dedupes by `mc.prefix` (`seen[mc.prefix]
-#     = mc`), not by command, so a SCOPED verify whose touched files span both
-#     scripts/ and tests/scripts/ also runs it twice.
-#
-# That cuts against this file's own premise — the budget below was re-sized
-# (task 4320; the CEILING FLOOR since task 8402) for a 2.91x
-# run-to-run spread attributed to host oversubscription, and duplicate
-# execution is itself a contributor to that oversubscription.
-#   CORRECTED IN PLACE (task 4320): this paragraph said "the 600s budget below
-#   ... a ~39% run-to-run spread". Both figures moved when the suite was
-#   re-measured — the budget to 1000s and the measured band to 2.91x
-#   (136.37s -> 397.47s on byte-identical input) — and the point they support is
-#   unchanged and now stronger, not weaker.
-#
-# OWNED BY TASK 3383, not by this file and not by task 3460. It is documented
-# rather than fixed because the real fix is a dedupe-by-command guard in
-# run_full_verification — production code of a different class from a yaml
-# command edit, and outside the locks of every task that has touched these two
-# configs. Note 3383's own framing ("BYTE-IDENTICAL test_commands") is now
-# STALE while its substance is unchanged: the duplication is a property of two
-# module configs collecting the same directory, not of the two command strings
-# matching, so a dedupe keyed on string equality would no longer catch it.
-# Recording this keeps the cost measured and visible — the same standard this
-# file applies to its timeout budgets — instead of leaving a silent 2x for
-# someone to rediscover under load.
+# THE DUPLICATE RUN, CLOSED (task 5280, discharging task 3383). Both
+# `scripts` and `tests/scripts` collect tests/scripts/, so a full verify ran
+# this suite twice: verify.run_full_verification gathered every module with no
+# dedupe, and workflow._resolve_module_configs dedupes by `mc.prefix`, not by
+# what a command collects. A command-string dedupe could not catch it, since
+# the two commands differ. A full-breadth pass (verify.run_full_verification,
+# and the merge gate at merge_verify_breadth "full") now drops a pytest target
+# another listed module owns from the leg that reaches into it, so tests/scripts/
+# runs once there, under this leg with this leg's flags
+# (orchestrator/src/orchestrator/full_breadth_targets.py::drop_foreign_test_targets;
+# gated by tests/scripts/test_full_breadth_tree_ownership.py). Still not
+# deduped: a task-role verify whose diff touches both scripts/ production code
+# and a tests/scripts/ file, where the scripts leg's arm-3 floor runs the union.
 
 # ALL THREE commands are declared DELIBERATELY, not incidentally.
 #
