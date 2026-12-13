@@ -2,6 +2,10 @@
 
 - ``parse_unit_directives`` turns a unit file into
   ``{section: {key: [value, ...]}}``, joining backslash continuations first.
+- ``directive_difference`` is how two unit texts' directives differ: a
+  per-section multiset difference over that parse, as ``UnitDirective``
+  entries in a ``DirectiveDifference``. The fused-memory checker compares the
+  installed unit with a fresh render of its template through it.
 - ``environment_assignments`` reads a section's ``Environment=`` lines the way
   systemd does, as ordered ``(VAR, value)`` pairs with repeats kept. Each
   line is split by ``environment_words``.
@@ -51,6 +55,7 @@ both contexts these scripts run in:
   prepend/append modes do.
 """
 
+import collections
 import dataclasses
 import enum
 import pathlib
@@ -161,6 +166,63 @@ def parse_unit_directives(text: str) -> dict[str, dict[str, list[str]]]:
             continue
         sections[current].setdefault(key.strip(), []).append(value.strip())
     return sections
+
+
+@dataclasses.dataclass(frozen=True)
+class UnitDirective:
+    """One ``Key=Value`` directive, and the section that declares it."""
+
+    section: str
+    key: str
+    value: str
+
+
+@dataclasses.dataclass(frozen=True)
+class DirectiveDifference:
+    """What one unit text declares that another does not, one entry per occurrence."""
+
+    missing: tuple[UnitDirective, ...]
+    extra: tuple[UnitDirective, ...]
+
+
+def _directives_in_order(text: str) -> list[UnitDirective]:
+    return [
+        UnitDirective(section, key, value)
+        for section, keys in parse_unit_directives(text).items()
+        for key, values in keys.items()
+        for value in values
+    ]
+
+
+def _surplus(ours: list[UnitDirective], theirs: list[UnitDirective]) -> tuple[UnitDirective, ...]:
+    """The occurrences in *ours* beyond what *theirs* declares, in *ours*' order."""
+    unmatched = collections.Counter(theirs)
+    surplus: list[UnitDirective] = []
+    for directive in ours:
+        if unmatched[directive]:
+            unmatched[directive] -= 1
+        else:
+            surplus.append(directive)
+    return tuple(surplus)
+
+
+def directive_difference(expected_text: str, actual_text: str) -> DirectiveDifference:
+    """Compare two unit texts as per-section multisets of ``Key=Value`` directives.
+
+    Both sides go through ``parse_unit_directives``, so order, comments, blank
+    lines and backslash continuations make no difference. A directive declared
+    more often on one side is reported once per surplus occurrence; a changed
+    value is one ``missing`` and one ``extra`` entry. ``missing`` is what only
+    *expected_text* declares and ``extra`` what only *actual_text* declares,
+    each in its own side's order: sections and keys by first appearance.
+
+    Unlike ``Drift``, which pairs one key's two values for ``run_parity``, this
+    keeps every occurrence, which is what a directive repeated on purpose
+    (``ExecStartPre=``, ``Environment=``) needs.
+    """
+    expected = _directives_in_order(expected_text)
+    actual = _directives_in_order(actual_text)
+    return DirectiveDifference(missing=_surplus(expected, actual), extra=_surplus(actual, expected))
 
 
 def environment_assignments(
