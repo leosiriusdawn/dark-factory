@@ -195,6 +195,23 @@ class TestAdvance:
             three: LandingPlaces(two, three, added=(), removed=(PLACE_M,)),
         }
 
+    @pytest.mark.defect('review:13330:ea5bc213446c')
+    def test_a_later_head_drops_the_landings_before_it_from_the_record(self, repo: FixtureRepo, tmp_path: Path) -> None:
+        base = repo.commit_on_main({'pkg/m.py': PLAIN}, 'base')
+        repo.commit_on_main({'a.txt': '1'}, 'one')
+        two = repo.commit_on_main({'a.txt': '2'}, 'two')
+        three = repo.commit_on_main({'a.txt': '3'}, 'three')
+        main = tmp_path / 'main'
+        git = GitCli(repo.checkout)
+        advance_landings(git, _parts(tmp_path), main, base, three, limit=5, now=NOW)
+
+        later = advance_landings(git, _parts(tmp_path), main, two, three, limit=5, now=NOW)
+
+        assert (later.computed, later.remaining) == (0, 0)
+        stored = read_landings(main)
+        assert isinstance(stored, LandingsRecord)
+        assert set(stored.landings) == {three}
+
     def test_a_head_off_the_line_computes_nothing_and_says_so(self, repo: FixtureRepo, tmp_path: Path) -> None:
         tip = repo.commit_on_main({'pkg/m.py': PLAIN}, 'base')
         side = commit(repo.lane, 'side', {'side.txt': 'x'})

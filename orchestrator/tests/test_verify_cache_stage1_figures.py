@@ -56,7 +56,14 @@ from orchestrator.verify_cache.keyed_pairs import (
     read_record,
     record_path,
 )
-from orchestrator.verify_cache.landing_places import LandingPlaces, UnreadableLanding, landings_path
+from orchestrator.verify_cache.landing_places import (
+    Landing,
+    LandingPlaces,
+    LandingsRecord,
+    UnreadableLanding,
+    landings_path,
+    read_landings,
+)
 from orchestrator.verify_cache.merge_verified_trees import EventsUnreadable, MergeVerifies, NoEvents
 from orchestrator.verify_cache.observation_store import (
     ObservationStore,
@@ -78,6 +85,7 @@ from orchestrator.verify_cache.stage1.passes import NoProducer, ReadPasses, read
 from orchestrator.verify_cache.stage1_figures import (
     KEY_HELD_HEADING,
     KEYING_HEADING,
+    LANDINGS_HEADING,
     LIMITS,
     LIMITS_HEADING,
     PLACE_MARK_SHARE,
@@ -746,29 +754,58 @@ class TestWidestKeyTable:
         assert isinstance(widest_key_table([KeyedWindow(_window('p1', H0), None)]), NotYetKeyed)
 
 
+CC, DD = 'cc' * 20, 'dd' * 20
+_LINE = (Landing(H0, CC), Landing(CC, A), Landing(A, B))
+_STORED_SORTED = {
+    A: LandingPlaces(CC, A, (R,), ()),
+    B: UnreadableLanding(A, B, 'git could not diff'),
+    CC: LandingPlaces(H0, CC, (P,), (Q,)),
+}
+
+
+def _keyed_at_cc() -> list[KeyedWindow]:
+    record = _record(
+        {H0: KeyedTree({T1: _keys('k1')}), CC: KeyedTree({T1: _keys('k1', P), T2: _keys('k2', P)})},
+        {T1: 2.0, T2: 3.0},
+    )
+    return [KeyedWindow(_window('p1', H0, CC), record)]
+
+
+@pytest.mark.defect('review:13330:ea5bc213446c')
 class TestPlacesPerLanding:
-    def test_each_added_place_carries_the_sampled_seconds_reaching_it_at_the_landing_or_not_yet_keyed(self) -> None:
-        record = _record(
-            {H0: KeyedTree({T1: _keys('k1')}), L1: KeyedTree({T1: _keys('k1', P), T2: _keys('k2', P)})},
-            {T1: 2.0, T2: 3.0},
-        )
-        landed = [
-            LandingPlaces(H0, L1, (P,), (Q,)),
-            LandingPlaces(L1, L2, (R,), ()),
-            UnreadableLanding(L2, L3, 'git could not diff'),
-        ]
+    def test_rows_follow_the_lines_order_not_the_stored_order(self) -> None:
+        assert list(_STORED_SORTED) == sorted(_STORED_SORTED)
 
-        figure = _measured(places_per_landing(landed, [KeyedWindow(_window('p1', H0, L1), record)]), LandingsFigure)
+        figure = _measured(places_per_landing(_LINE, _STORED_SORTED, _keyed_at_cc()), LandingsFigure)
 
-        assert [row.landing for row in figure.rows] == landed
+        assert [row.landing.commit for row in figure.rows] == [CC, A, B]
         assert figure.rows[0].added == (AddedPlace(P, 5.0),)
         assert figure.rows[1].added == (AddedPlace(R, NotYetKeyed()),)
         assert figure.rows[2].added == ()
+        assert figure.not_yet_keyed == 0
+
+    def test_a_stored_landing_not_on_the_line_is_not_listed(self) -> None:
+        stored = {**_STORED_SORTED, DD: LandingPlaces('ee' * 20, DD, (P,), ())}
+
+        figure = _measured(places_per_landing(_LINE, stored, _keyed_at_cc()), LandingsFigure)
+
+        assert [row.landing.commit for row in figure.rows] == [CC, A, B]
+
+    def test_line_landings_not_stored_are_not_listed_and_are_counted(self) -> None:
+        stored = {CC: _STORED_SORTED[CC]}
+
+        figure = _measured(places_per_landing(_LINE, stored, _keyed_at_cc()), LandingsFigure)
+
+        assert [row.landing.commit for row in figure.rows] == [CC]
+        assert figure.not_yet_keyed == 2
+
+    def test_a_line_with_none_of_its_landings_stored_is_not_yet_keyed(self) -> None:
+        assert isinstance(places_per_landing(_LINE, {DD: LandingPlaces(CC, DD, (), ())}, _keyed_at_cc()), NotYetKeyed)
 
     def test_with_no_landing_the_figure_is_unproduced(self) -> None:
         record = _record({H0: KeyedTree({T1: _keys('k1')})}, {T1: 2.0})
 
-        assert isinstance(places_per_landing([], [KeyedWindow(_window('p1', H0), record)]), Unproduced)
+        assert isinstance(places_per_landing([], {}, [KeyedWindow(_window('p1', H0), record)]), Unproduced)
 
 
 def _every_figure(figures: Figures) -> list[object]:
@@ -926,6 +963,57 @@ class TestRow44:
             same = _measured(figures.same_key[variant, SampleKind.CONSECUTIVE_PASSES], SameKeyFigure)
             assert _tally(same.by_field['executed'].modules[MODULE]) == (1, 1, 2.0, 2.0)
         assert not [line for line in figure_lines(figures) if _FILING.search(line)]
+
+
+def _unsorted_landings(scene: Scene) -> tuple[str, list[str]]:
+    """The seed, then landings on main until their shas, in landing order, are not in sorted order."""
+    seed = scene.repo.commit_on_main(_SEED, 'seed')
+    shas: list[str] = []
+    while len(shas) < 3 or shas == sorted(shas):
+        shas.append(scene.commit(f'landing-{len(shas)}'))
+    return seed, shas
+
+
+def _commit_order(body: Sequence[str], commits: Sequence[str]) -> list[str]:
+    printed = [(index, commit) for index, line in enumerate(body) for commit in commits if line.startswith(f'  {commit}')]
+    return [commit for _, commit in sorted(printed)]
+
+
+@pytest.mark.medium
+@pytest.mark.defect('review:13330:ea5bc213446c')
+class TestLandingsFollowTheLine:
+    def test_landings_are_listed_oldest_first_across_runs(self, tmp_path: Path) -> None:
+        scene = Scene.create(tmp_path)
+        seed, shas = _unsorted_landings(scene)
+        observed_pass_at(scene.store, _spec(TEST_T, F), seed, T0)
+        write_merge_verifies(scene.runs_db, [])
+
+        first = _figures(scene, _limits(landings=2))
+
+        early = _measured(first.landings, LandingsFigure)
+        assert [row.landing.commit for row in early.rows] == shas[:2]
+        assert early.not_yet_keyed == len(shas) - 2
+        body = _sections(list(figure_lines(first)))[LANDINGS_HEADING]
+        assert _carries(body, f'{STATE_TEXT[SectionState.NOT_YET_KEYED]}: {len(shas) - 2} landings')
+
+        second = _figures(scene)
+
+        late = _measured(second.landings, LandingsFigure)
+        assert [row.landing.commit for row in late.rows] == shas
+        assert late.not_yet_keyed == 0
+        assert _commit_order(_sections(list(figure_lines(second)))[LANDINGS_HEADING], shas) == shas
+
+    def test_landings_before_the_oldest_pass_still_held_are_not_listed(self, tmp_path: Path) -> None:
+        two = _two_passes(tmp_path)
+        _figures(two.scene)
+        shutil.rmtree(two.p1)
+
+        figure = _measured(_figures(two.scene).landings, LandingsFigure)
+
+        assert [row.landing.commit for row in figure.rows] == [two.c]
+        stored = read_landings(two.scene.repo.checkout)
+        assert isinstance(stored, LandingsRecord)
+        assert set(stored.landings) == {two.c}
 
 
 def _with_second_run(tmp_path: Path) -> Scene:
