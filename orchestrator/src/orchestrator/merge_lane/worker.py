@@ -2036,19 +2036,19 @@ async def classify_and_merge(
 
 async def build_chain(
     git_ops: GitOps,
-    queue_snapshot: Sequence[MergeRequest],
+    members: Sequence[MergeRequest],
     head_merge_commit: str,
     *,
-    cap: int,
-    target_depth: int,
     verify_is_local: bool = True,
 ) -> ChainResult:
-    """Speculatively merge a prefix of the queue onto the frozen head's tip.
+    """Speculatively merge *members* onto the dispatching item's merge commit.
 
-    Merges up to ``min(len(queue_snapshot), cap, target_depth)`` items, in
-    submission order, sequentially into ONE scratch worktree, truncating at
-    the first item that is refused (a train, or a branch stacked on an
-    unlanded base) or does not merge cleanly.  Mirrors the free-function
+    Merges every member it is given, in that order, sequentially into ONE
+    scratch worktree, truncating at the first member that is refused (a
+    train, or a branch stacked on an unlanded base) or does not merge
+    cleanly.  The members are what the placement chose from the pool (the
+    batch rule of ``plans/merge-pool-batches-prd.md`` 6.5, task 11055): in
+    pool order, and not necessarily adjacent in it.  Mirrors the free-function
     convention of :func:`classify_and_merge` (collaborators injected rather
     than reached for).
 
@@ -2064,14 +2064,9 @@ async def build_chain(
     zero-link result all mapped to "no chain this round" (today's adjacent
     verify) rather than to a failure.  The gate ALSO hoists α's kill switch
     above this call — at the shipped ``chain_cap`` default of 0 it returns
-    before the O(n) queue scan, so nothing here is reached at all, and
-    ``depth <= 0`` short-circuiting below is a second, independent guard
-    rather than the load-bearing one.
-
-    Note the UNIT CONVERSION at that seam: the caller's policy counts ITEMS
-    IN THE CHAIN (the dispatching item is #1) while ``cap``/``target_depth``
-    here count ADDITIONAL LINKS BEYOND ``head_merge_commit``, so the gate
-    passes ``d - 1`` for both.
+    before the O(n) queue scan, so nothing here is reached at all, and the
+    empty-members short circuit below is a second, independent guard rather
+    than the load-bearing one.
 
     Building a chain still LANDS nothing here.  A green tip's links land one
     layer up, by :meth:`SpeculativeMergeWorker._land_chain_prefix` (task 3186,
@@ -2109,21 +2104,13 @@ async def build_chain(
 
     Args:
         git_ops: Live :class:`~orchestrator.git_ops.GitOps` instance.
-        queue_snapshot: The unfrozen suffix in pick order, from
-            :meth:`SpeculativeMergeWorker.chain_snapshot`.
-        head_merge_commit: The base to stack on — the frozen prefix tip, from
-            :meth:`SpeculativeMergeWorker.frozen_prefix_tip` (which returns
-            ``main_sha`` when nothing is verifying).  The acquired lane is
+        members: The requests to merge, in the order to merge them: the
+            plan's links, the batch's members after the dispatching item.
+        head_merge_commit: The base to stack on — the dispatching item's
+            merge commit.  The acquired lane is
             confirmed to be checked out there before anything is merged;
             otherwise the result is empty with
             ``truncated_reason='lane_base_mismatch'``.
-        cap: Hard ceiling on the links: the depth *d* that
-            :func:`~orchestrator.merge_lane.chain_policy.choose_depth` chose
-            via :meth:`SpeculativeMergeWorker._deep_chain_placement`, minus
-            one (the plan's ``depth - 1``).  ``chain_cap`` bounds nothing here; it is only the kill
-            switch, read before this call.  Keyword-only, so a call site can
-            never transpose it with *target_depth*.
-        target_depth: How deep this round actually wants to go.
         verify_is_local: Whether the chain tip will be verified on this host,
             from the dispatch's host lease.  It decides which lane the chain is
             built in; see
@@ -2135,10 +2122,10 @@ async def build_chain(
         :func:`~orchestrator.merge_lane.liveness.release_chain_build_lane`; an
         empty result never holds one.
     """
-    depth = min(len(queue_snapshot), cap, target_depth)
-    if depth <= 0:
-        # Kill switch / nothing to do: return BEFORE touching git — no lane
-        # acquisition, no subprocess.
+    depth = len(members)
+    if depth == 0:
+        # Nothing to do: return BEFORE touching git — no lane acquisition, no
+        # subprocess.
         return ChainResult(links=[], tip=head_merge_commit)
 
     # Wall-clock for the whole build, reported on the summary line below; the
@@ -2147,12 +2134,12 @@ async def build_chain(
     started = time.monotonic()
 
     # Exactly one lane for the whole chain (invariant 2 above).  `config` is
-    # read off the snapshot rather than taken as a parameter: every
+    # read off the members rather than taken as a parameter: every
     # MergeRequest carries one, and that is the established idiom (see
     # merge_liveness._acquire_warm_verify_worktree).
     try:
         lane, warm = await acquire_chain_build_lane(
-            git_ops, queue_snapshot[0].config, head_merge_commit,
+            git_ops, members[0].config, head_merge_commit,
             verify_is_local=verify_is_local,
         )
     except BaseException as exc:
@@ -2169,7 +2156,7 @@ async def build_chain(
     truncated_at: str | None = None
     truncated_reason: ChainTruncationReason | None = None
     try:
-        chainable = queue_snapshot[:depth]
+        chainable = members
         lane_head = await _lane_head(lane)
         if lane_head != head_merge_commit:
             # Invariant 3.  No early return: the empty `links` takes the one
@@ -2180,7 +2167,7 @@ async def build_chain(
                 lane.name, lane_head, head_merge_commit, depth,
             )
             chainable = ()
-            truncated_at = queue_snapshot[0].task_id
+            truncated_at = members[0].task_id
             truncated_reason = 'lane_base_mismatch'
         for req in chainable:
             # ── DO NOT EMIT AN OUTCOME FOR `truncated_at` ────────────────
@@ -2199,8 +2186,7 @@ async def build_chain(
             # else.
             refusal = await _link_refusal(git_ops, req)
             if refusal is not None:
-                # Truncate rather than skip past it — see the contiguous-prefix
-                # note below.
+                # Truncate rather than skip past it — see the prefix note below.
                 truncated_at = req.task_id
                 truncated_reason = refusal
                 break
@@ -2208,11 +2194,10 @@ async def build_chain(
             # branch_prefix handling matches the sequential path exactly.
             res = await git_ops.merge_branch_into_worktree(lane, req.branch.bare_id)
             if not res.success or res.merge_commit is None:
-                # Truncate. Do NOT retry, and do NOT skip past this item to try
-                # later ones: the chain must be a contiguous PREFIX of the
-                # queue, because δ lands `links` in order through the existing
-                # CAS advance and a hole would break the in-order /
-                # frozen-prefix invariant.
+                # Truncate. Do NOT retry, and do NOT skip past this member to
+                # try later ones: the chain must be a PREFIX of the members,
+                # because δ lands `links` in order through the existing CAS
+                # advance and a hole would break the in-order invariant.
                 truncated_at = req.task_id
                 # Deliberately NOT collapsed into one reason: a textual
                 # conflict is an expected, benign chain outcome (the replay
@@ -5939,8 +5924,8 @@ class SpeculativeMergeWorker:
 
         The tip-PASS exit used to be a third such caller and is NOT one any
         more: δ adopts there, because the cumulative tree that went green is a
-        verified SUPERSET of every contiguous-prefix member, so the whole
-        prefix lands through :meth:`_finalize_inflight`'s in-order CAS walk.
+        verified SUPERSET of every member of its chain, so the whole
+        chain lands through :meth:`_finalize_inflight`'s in-order CAS walk.
         A future edit that re-adds a requeue on that arm would double-land the
         prefix — queued AND landed is exactly what this recipe's three effects
         exist to make impossible.
@@ -7039,8 +7024,8 @@ class SpeculativeMergeWorker:
         path, whereas ``build_chain`` performs real sequential ``git merge``es
         and truncates on actual textual conflict — a strictly stronger and
         more accurate test.  Applying clique-minimality would reorder the
-        chain away from pool order and break the contiguous in-order
-        prefix property δ's CAS walk depends on.
+        batch's members away from pool order, the order δ's CAS walk lands
+        them in.
 
         **Lane halts ARE honored**, unlike :meth:`unfrozen_suffix` (which
         reports the whole buffer region regardless): an item in a halted lane
@@ -7944,8 +7929,6 @@ class SpeculativeMergeWorker:
                     self._git_ops,
                     plan.links,
                     plan.base,
-                    cap=plan.depth - 1,
-                    target_depth=plan.depth - 1,
                     verify_is_local=plan.verify_is_local,
                 )
         except TimeoutError:
@@ -7977,7 +7960,7 @@ class SpeculativeMergeWorker:
             # already claimed its own expiry as TimeoutError, so nothing but an
             # external cancel can reach this frame as a CancelledError.
             logger.warning(
-                'deep chain build exceeded %.0fs for %s (target_depth=%d) -- '
+                'deep chain build exceeded %.0fs for %s (depth=%d) -- '
                 'falling back to the adjacent verify',
                 chain_build_timeout_secs, item.request.task_id, plan.depth,
             )

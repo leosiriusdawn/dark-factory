@@ -1585,25 +1585,23 @@ class ChainResult:
     §Contract, task β).
 
     Returned by :func:`orchestrator.merge_lane.worker.build_chain`, which
-    sequentially merges queued items in submission order onto the frozen
-    head's merge commit inside ONE scratch worktree, truncating at the first
-    item refused or not merging cleanly.  Sibling of the ``classify_and_merge`` sum type
+    sequentially merges the members it is given, in their order, onto the
+    dispatching item's merge commit inside ONE scratch worktree, truncating
+    at the first member refused or not merging cleanly.  Sibling of the ``classify_and_merge`` sum type
     (:class:`MergedOk` / :class:`Decided`) — same family, one level up: those
     describe a single item's merge, this describes a whole speculative chain.
 
     Field semantics:
 
-    * ``links`` — ``(task_id, merge_commit)`` in LAND order.  A contiguous
-      PREFIX of the queue snapshot: never a subset with a hole, because δ
-      lands these in order through the existing CAS advance and a hole would
-      break the in-order / frozen-prefix invariant.
+    * ``links`` — ``(task_id, merge_commit)`` in LAND order.  A PREFIX of
+      the members the build was given, in their order: never a subset with a
+      hole, because δ lands these in order through the existing CAS advance
+      and a hole would break the in-order invariant.
     * ``tip`` — the SHA the chain ends at.  Equals ``head_merge_commit`` when
       ``links`` is empty, so a zero-link result still names a verifiable tip.
-    * ``truncated_at`` — ``task_id`` of the first item that did NOT chain, or
-      ``None``.  **A depth stop is NOT a truncation**: when the walk stopped
-      because it reached ``target_depth``/``cap``, or ran the whole snapshot
-      clean, ``truncated_at`` is ``None``.  On ``'lane_base_mismatch'`` it
-      names the snapshot's FIRST item, which was never attempted.
+    * ``truncated_at`` — ``task_id`` of the first member that did NOT chain,
+      or ``None`` when every member merged.  On ``'lane_base_mismatch'`` it
+      names the FIRST member, which was never attempted.
     * ``truncated_reason`` — ``'conflict'`` (genuine textual conflict — an
       expected, benign chain outcome), ``'train_request'`` (a
       :class:`GroupMergeRequest`, which ``_do_train_merge`` owns),
