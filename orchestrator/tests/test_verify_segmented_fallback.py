@@ -23,12 +23,15 @@ from __future__ import annotations
 
 import pathlib
 import re
-from typing import Literal
+from typing import Literal, NamedTuple
 
 import pytest
+import pytest_asyncio
+from _shared_baseline import SharedOutcome
 from _verify_config_corpus import DF_CONFIG_PATH, load_config_scalar
 
 from orchestrator.defect_tests_config import DefectTestsConfig, DefectTestsMode
+from orchestrator.verify import VerifyResult
 from orchestrator.verify_cmd import (
     ChainSegment,
     parse_config_command,
@@ -925,6 +928,31 @@ class TestRunVerificationSegmentChainedTestWiring:
         assert len([c for c in calls if 'pyright' in c['cmd']]) == 1
 
 
+_DriverOutcome = tuple[VerifyResult, list[dict], list]
+
+
+class _DriverRun(NamedTuple):
+    """One driver run shared by a class's tests: read-only, so copy before sorting or mutating."""
+
+    result: VerifyResult
+    calls: list[dict]
+    runs: list
+    directory: pathlib.Path
+
+
+class _ArchivedRun(NamedTuple):
+    """The default archiving run shared by a class's tests: read-only."""
+
+    result: VerifyResult
+    calls: list[dict]
+    archive_root: pathlib.Path
+
+
+def _runs_per_role(tmp_path_factory: pytest.TempPathFactory, name: str) -> dict[str, tuple[SharedOutcome[_DriverOutcome], pathlib.Path]]:
+    """An empty shared outcome and its directory for each segmented-path role."""
+    return {role: (SharedOutcome(), tmp_path_factory.mktemp(f'{name}_{role}')) for role in ('task', 'background')}
+
+
 class TestSegmentsAreDashNCapped:
     """An operator's configured `-n` cap must reach each SEGMENT (task 3478).
 
@@ -964,6 +992,21 @@ class TestSegmentsAreDashNCapped:
         'verify_admission_enabled': True,
         'verify_admission_pytest_n': '4',
     }
+
+    @pytest.fixture
+    def role(self) -> str:
+        return 'task'
+
+    @pytest.fixture(scope='class')
+    def capped_runs(self, tmp_path_factory):
+        return _runs_per_role(tmp_path_factory, 'capped')
+
+    @pytest_asyncio.fixture
+    async def capped_run(self, capped_runs, role) -> _DriverRun:
+        """``_run_capped`` in *role* with its default arguments, run once per class by the first test that asks."""
+        outcome, directory = capped_runs[role]
+        result, calls, runs = await outcome.get(lambda: self._run_capped(directory, role=role))
+        return _DriverRun(result, calls, runs, directory)
 
     @staticmethod
     async def _run_capped(tmp_path, *, role: str = 'task', **overrides):
@@ -1142,6 +1185,21 @@ class TestTheSerialRecoveryRoundTripStaysUncapped:
     # ENV_TRANSIENT and arms the serial retry — which is the only way to reach
     # the round trip under test.
     _XDIST_VANISHED = "ModuleNotFoundError: No module named 'xdist'"
+
+    @pytest.fixture
+    def role(self) -> str:
+        return 'task'
+
+    @pytest.fixture(scope='class')
+    def recovering_runs(self, tmp_path_factory):
+        return _runs_per_role(tmp_path_factory, 'recovering')
+
+    @pytest_asyncio.fixture
+    async def recovering_run(self, recovering_runs, role) -> _DriverRun:
+        """``_run_recovering`` in *role*, run once per class by the first test that asks."""
+        outcome, directory = recovering_runs[role]
+        result, calls, runs = await outcome.get(lambda: self._run_recovering(directory, role=role))
+        return _DriverRun(result, calls, runs, directory)
 
     @classmethod
     async def _run_recovering(cls, tmp_path, *, role: str = 'task'):
@@ -1942,6 +2000,17 @@ class TestSegmentedTaskLegsArchivePerSegmentJunit:
     warned about cannot arise, and only segments that actually ran are
     archived.
     """
+
+    @pytest.fixture(scope='class')
+    def archiving_holder(self, tmp_path_factory):
+        return SharedOutcome(), tmp_path_factory.mktemp('archiving')
+
+    @pytest_asyncio.fixture
+    async def archiving_run(self, archiving_holder) -> _ArchivedRun:
+        """``_run_archiving`` with its default arguments, run once per class by the first test that asks."""
+        outcome, directory = archiving_holder
+        result, calls, archive_root = await outcome.get(lambda: self._run_archiving(directory))
+        return _ArchivedRun(result, calls, archive_root)
 
     @staticmethod
     async def _run_archiving(tmp_path, *, blow_budget_after=None):
