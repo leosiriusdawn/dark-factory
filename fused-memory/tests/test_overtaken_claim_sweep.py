@@ -15,20 +15,24 @@ injected clock.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 import pytest_asyncio
-from _overtaken_claims_harness import OTHER_PROJECT, PROJECT, overtaken_claims_harness
+from _overtaken_claims_harness import (
+    JUDGE_SENTENCE,
+    OTHER_PROJECT,
+    PROJECT,
+    ScriptedAsker,
+    overtaken_claims_harness,
+)
 
 from fused_memory.config.schema import OvertakenClaimsConfig, OvertakenClaimsWrites
-from fused_memory.maintenance.link_adjudicator import AdjudicationFailure, ShardReply
+from fused_memory.maintenance.link_adjudicator import AdjudicationFailure
 from fused_memory.maintenance.overtaken_claim_adjudicator import (
     AdjudicatorIdentity,
-    ClaimShard,
     FileMarkerItem,
     TaskLinkItem,
     configured_claim_adjudicator,
@@ -62,7 +66,7 @@ pytestmark = pytest.mark.medium
 T0 = datetime(2026, 11, 1, 12, tzinfo=UTC)
 NOW = datetime(2026, 12, 1, 3, tzinfo=UTC)
 NOTE_TEXT = 'The merge lane stays parked until its blocker lands.'
-SENTENCE = 'The parked merge lane this note describes was released when its blocker landed.'
+SENTENCE = JUDGE_SENTENCE
 FILE_TEXT = 'src/a.py parses only the v1 header.'
 PATH = 'src/a.py'
 
@@ -70,37 +74,6 @@ SHADOW = OvertakenClaimsConfig(projects=[PROJECT])
 WRITING = OvertakenClaimsConfig(projects=[PROJECT], writes=OvertakenClaimsWrites(task_link=True))
 
 Calls = list[tuple[str, dict[str, Any]]]
-
-
-class ScriptedAsker:
-    """Records each shard; answers *verdict* with :data:`SENTENCE` for every item, or fails."""
-
-    def __init__(
-        self,
-        *,
-        verdict: ClaimVerdict = ClaimVerdict.OVERTAKEN,
-        fail: bool = False,
-        during: Callable[[], None] | None = None,
-    ) -> None:
-        self.shards: list[ClaimShard] = []
-        self._verdict = verdict
-        self._fail = fail
-        self._during = during
-
-    @property
-    def items(self) -> list[TaskLinkItem | FileMarkerItem]:
-        return [item for shard in self.shards for item in shard.items]
-
-    async def __call__(self, shard: ClaimShard) -> ShardReply:
-        self.shards.append(shard)
-        if self._during is not None:
-            self._during()
-        if self._fail:
-            return ShardReply(success=False, detail='the judge CLI is down')
-        return ShardReply(success=True, structured_output={'verdicts': [
-            {'id': item.item_id, 'verdict': self._verdict.value, 'sentence': SENTENCE}
-            for item in shard.items
-        ]})
 
 
 class RecordingFiler:

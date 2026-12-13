@@ -14,6 +14,7 @@ One ``create_mcp_server`` over a REAL ``MemoryService`` and a REAL task store:
 :meth:`OvertakenClaimsHarness.tool_caller` is the fake MCP transport, so every
 port call runs the server's own tools. :meth:`OvertakenClaimsHarness.census`
 is the production ``QdrantDeclaringNotesCensus`` over the fake's scroll.
+:class:`ScriptedAsker` stands in for the judge's CLI call.
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ import json
 import os
 import subprocess
 import uuid
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -40,8 +41,17 @@ from _out_of_band_task_writes import write_task_out_of_band
 from shared.task_timestamp import format_task_timestamp
 
 from fused_memory.backends.landed_files_index import Landing
+from fused_memory.maintenance.link_adjudicator import ShardReply
 from fused_memory.maintenance.link_heal_store import ToolCaller
-from fused_memory.maintenance.overtaken_claim_candidates import QdrantDeclaringNotesCensus
+from fused_memory.maintenance.overtaken_claim_adjudicator import (
+    ClaimShard,
+    FileMarkerItem,
+    TaskLinkItem,
+)
+from fused_memory.maintenance.overtaken_claim_candidates import (
+    ClaimVerdict,
+    QdrantDeclaringNotesCensus,
+)
 from fused_memory.memory_metadata import FILE_LINKS_KEY, TASK_LINKS_KEY, stamp_declaration
 from fused_memory.models.enums import MemoryCategory
 from fused_memory.models.scope import Scope
@@ -87,6 +97,47 @@ class NotesMem0(FakeMem0):
             in_collection = Scope(project_id=project_id).mem0_collection_name(COLLECTION_PREFIX)
             if in_collection == collection_name and _declares_a_link(payload):
                 yield SimpleNamespace(id=memory_id, payload=dict(payload))
+
+
+JUDGE_SENTENCE = (
+    'The parked merge lane this note describes was released when its blocker landed.'
+)
+
+
+class ScriptedAsker:
+    """Records each shard; answers *verdict* with *sentence* for every item, or fails.
+
+    *during* runs inside each call, between judging and writing.
+    """
+
+    def __init__(
+        self,
+        *,
+        verdict: ClaimVerdict = ClaimVerdict.OVERTAKEN,
+        sentence: str = JUDGE_SENTENCE,
+        fail: bool = False,
+        during: Callable[[], None] | None = None,
+    ) -> None:
+        self.shards: list[ClaimShard] = []
+        self._verdict = verdict
+        self._sentence = sentence
+        self._fail = fail
+        self._during = during
+
+    @property
+    def items(self) -> list[TaskLinkItem | FileMarkerItem]:
+        return [item for shard in self.shards for item in shard.items]
+
+    async def __call__(self, shard: ClaimShard) -> ShardReply:
+        self.shards.append(shard)
+        if self._during is not None:
+            self._during()
+        if self._fail:
+            return ShardReply(success=False, detail='the judge CLI is down')
+        return ShardReply(success=True, structured_output={'verdicts': [
+            {'id': item.item_id, 'verdict': self._verdict.value, 'sentence': self._sentence}
+            for item in shard.items
+        ]})
 
 
 def _mock_graphiti() -> MagicMock:
