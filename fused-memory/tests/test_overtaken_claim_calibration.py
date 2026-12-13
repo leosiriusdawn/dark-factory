@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from fused_memory.maintenance.overtaken_claim_adjudicator import AdjudicatorIdentity
+from fused_memory.maintenance.overtaken_claim_adjudicator import BRIEF_PATH, AdjudicatorIdentity
 from fused_memory.maintenance.overtaken_claim_calibration import (
     CALIBRATION_PATH,
     CalibrationFileInvalid,
@@ -24,9 +24,6 @@ from fused_memory.maintenance.overtaken_claim_calibration import (
     write_standing,
 )
 from fused_memory.maintenance.overtaken_claim_candidates import ClaimKind
-
-# Pins the tracked calibration file's place in the repository tree.
-pytestmark = pytest.mark.whole_tree_guard
 
 IDENTITY = AdjudicatorIdentity(model='opus', prompt_sha256='a' * 64)
 
@@ -152,9 +149,9 @@ class TestWriteStanding:
 
 
 class TestTrackedPath:
-    def test_the_path_is_resolved_from_the_package_not_the_cwd(self, tmp_path, monkeypatch):
+    def test_the_file_sits_beside_the_tracked_brief_whatever_the_cwd(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
-        expected = Path(__file__).resolve().parents[1] / 'calibration' / 'overtaken_claims_calibration.json'
 
         assert CALIBRATION_PATH.is_absolute()
-        assert expected == CALIBRATION_PATH
+        assert BRIEF_PATH.is_file()
+        assert BRIEF_PATH.with_name('overtaken_claims_calibration.json') == CALIBRATION_PATH

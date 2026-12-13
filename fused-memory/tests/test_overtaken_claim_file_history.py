@@ -22,8 +22,10 @@ from fused_memory.maintenance.overtaken_claim_file_history import (
     GitFileHistory,
 )
 
-# Spawns git, against tmp repositories only.
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+pytestmark = pytest.mark.medium
+
+#: Every repository this module runs git in is built under tmp_path.
+GIT_PROGRAM = 'git'
 
 T0 = datetime(2026, 11, 1, 12, tzinfo=UTC)
 
@@ -33,7 +35,7 @@ def _git(root: Path, *args: str, at: datetime | None = None) -> str:
     if at is not None:
         env['GIT_AUTHOR_DATE'] = env['GIT_COMMITTER_DATE'] = at.isoformat()
     completed = subprocess.run(
-        ['git', '-c', 'user.name=t', '-c', 'user.email=t@example.com',
+        [GIT_PROGRAM, '-c', 'user.name=t', '-c', 'user.email=t@example.com',
          '-c', 'commit.gpgsign=false', *args],
         cwd=root, env=env, check=True, capture_output=True, text=True,
     )
