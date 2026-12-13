@@ -23,6 +23,7 @@ from _graph_access_fake import (
     with_backend_budgets,
 )
 from _import_closure import SRC, modules_loaded_by_importing
+from _offline_falkor_connects import record_offline_connects
 from pydantic import ValidationError
 
 from fused_memory.backends import graphiti_client, paged_read
@@ -572,12 +573,6 @@ class TestOpenFalkorGraphAccess:
     """Budgeted graph access over one FalkorDB connection, for tools without a GraphitiBackend."""
 
     @staticmethod
-    def _connect(monkeypatch, connection: MagicMock) -> MagicMock:
-        connect = MagicMock(return_value=connection)
-        monkeypatch.setattr(graphiti_client, 'FalkorDB', connect)
-        return connect
-
-    @staticmethod
     def _opened(falkordb: FalkorDBProviderConfig | None = None):
         return graphiti_client.open_falkor_graph_access(
             falkordb or FalkorDBProviderConfig(),
@@ -592,7 +587,7 @@ class TestOpenFalkorGraphAccess:
     async def test_it_connects_to_the_uris_address_with_the_configured_password_and_socket_timeout(
         self, monkeypatch, password, expected,
     ):
-        connect = self._connect(monkeypatch, fake_falkordb())
+        connect = record_offline_connects(monkeypatch, fake_falkordb())
         falkordb = FalkorDBProviderConfig(
             uri='redis://falkor-host:6390', password=password, socket_timeout_seconds=12.5,
         )
@@ -607,7 +602,7 @@ class TestOpenFalkorGraphAccess:
     @pytest.mark.asyncio
     async def test_opening_provisions_no_index(self, monkeypatch):
         connection = fake_falkordb({'g': HangingRawGraph()})
-        self._connect(monkeypatch, connection)
+        record_offline_connects(monkeypatch, connection)
 
         async with self._opened():
             await asyncio.sleep(0)
@@ -618,7 +613,7 @@ class TestOpenFalkorGraphAccess:
     async def test_reads_run_on_the_read_budget_and_writes_on_the_write_budget(
         self, monkeypatch,
     ):
-        self._connect(monkeypatch, fake_falkordb({'g': HangingRawGraph()}))
+        record_offline_connects(monkeypatch, fake_falkordb({'g': HangingRawGraph()}))
 
         async with self._opened() as access:
             with pytest.raises(TimeoutError) as read:
@@ -635,7 +630,7 @@ class TestOpenFalkorGraphAccess:
         self, monkeypatch, body_raises,
     ):
         connection = fake_falkordb()
-        self._connect(monkeypatch, connection)
+        record_offline_connects(monkeypatch, connection)
 
         expectation = (
             pytest.raises(RuntimeError, match='body failed')

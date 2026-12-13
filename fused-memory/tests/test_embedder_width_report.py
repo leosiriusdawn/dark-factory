@@ -21,11 +21,10 @@ from _graph_access_fake import (
     fake_falkordb,
     with_backend_budgets,
 )
+from _offline_falkor_connects import record_offline_connects
 from qdrant_client.models import Distance, VectorParams
 from redis.exceptions import ResponseError
 from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV
-
-from fused_memory.backends import graphiti_client
 
 pytestmark = pytest.mark.whole_tree_guard
 
@@ -207,8 +206,7 @@ async def test_live_stores_connect_to_the_given_falkordb_and_bound_writes_by_the
     mock_config, monkeypatch,
 ):
     connection = fake_falkordb({'g': HangingRawGraph()})
-    connect = MagicMock(return_value=connection)
-    monkeypatch.setattr(graphiti_client, 'FalkorDB', connect)
+    connect = record_offline_connects(monkeypatch, connection)
     configured = mock_config.model_copy(deep=True)
     configured.graphiti.falkordb.password = 'p'
     configured.graphiti.falkordb.socket_timeout_seconds = 12.5

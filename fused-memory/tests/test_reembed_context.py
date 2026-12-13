@@ -5,14 +5,13 @@ from __future__ import annotations
 import contextlib
 from collections.abc import AsyncIterator
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 from _graph_access_fake import HangingRawGraph, fake_falkordb, with_backend_budgets
+from _offline_falkor_connects import record_offline_connects
 from _reembed_fixtures import scripted_graph_access
 from qdrant_client import AsyncQdrantClient
 
-from fused_memory.backends import graphiti_client
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.maintenance.reembed.context import (
     EngineStores,
@@ -97,8 +96,7 @@ async def test_engine_stores_connect_to_the_given_falkordb_on_the_configured_bud
     mock_config, monkeypatch,
 ):
     connection = fake_falkordb({'g': HangingRawGraph()})
-    connect = MagicMock(return_value=connection)
-    monkeypatch.setattr(graphiti_client, 'FalkorDB', connect)
+    connect = record_offline_connects(monkeypatch, connection)
     configured = mock_config.model_copy(deep=True)
     configured.graphiti.falkordb.uri = 'redis://config-host:7001'
     configured.graphiti.falkordb.password = 'p'
