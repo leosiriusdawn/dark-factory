@@ -12,6 +12,7 @@ from fused_memory.content_amend_contract import (
     is_removal_only,
     parent_content_amend_refused,
     redaction_adds_text,
+    removed_char_count,
 )
 
 _PARENT = '05ba0405-0000-4000-8000-000000000001'
@@ -76,6 +77,25 @@ class TestRemovalOnlyRefuses:
 
     def test_a_label_spanning_a_newline_is_literal_added_text(self):
         assert is_removal_only('claim secret', 'claim [REDACTED: api\ntoken]') is False
+
+
+class TestRemovedCharCount:
+    @pytest.mark.parametrize(
+        ('before', 'after', 'removed'),
+        [
+            pytest.param('the tool is broken', 'the tool is broken', 0, id='unchanged'),
+            pytest.param('The tool works only on Tuesdays', 'The tool works', 17, id='tail-cut'),
+            pytest.param(
+                'deploy uses token sk-FAKE-123 for the api',
+                'deploy uses token [REDACTED: verified working] for the api',
+                len('sk-FAKE-123'),
+                id='marker-label-is-not-kept-text',
+            ),
+            pytest.param('every word of this is secret', '[REDACTED]', 28, id='whole-text-marker'),
+        ],
+    )
+    def test_counts_the_stored_characters_a_removal_cuts(self, before, after, removed):
+        assert removed_char_count(before, after) == removed
 
 
 class TestParentRefusalEnvelope:

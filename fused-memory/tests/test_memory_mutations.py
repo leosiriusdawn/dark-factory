@@ -1032,9 +1032,11 @@ class TestRedactionEscape:
         [warning] = _warnings_naming(caplog, _DM_PARENT)
         assert _DM_CHILD_A in warning.getMessage()
         assert _DM_CHILD_B in warning.getMessage()
+        assert f'cutting {len(_SECRET)} character(s)' in warning.getMessage()
         rows = await family.update_rows()
         [write_row], _ = rows
         assert write_row['params']['redaction'] is True
+        assert write_row['params']['redaction_removed_chars'] == len(_SECRET)
         assert 'content_before' not in json.dumps(rows, default=str)
         assert _SECRET not in json.dumps(rows, default=str)
 
@@ -1070,6 +1072,24 @@ class TestRedactionEscape:
 
         assert result['status'] == 'updated'
         assert family.points.points[_DM_PARENT]['data'] == 'deploy uses token'
+        [write_row], _ = await family.update_rows()
+        assert write_row['params']['redaction_removed_chars'] == len(_SECRET_TEXT) - len('deploy uses token')
+
+    @pytest.mark.asyncio
+    async def test_a_redaction_of_a_parent_behind_a_truncated_scan_lands_as_at_least(
+        self, children, caplog,
+    ):
+        mutations, mem0 = children([], count=1)
+
+        with caplog.at_level(logging.WARNING, logger=memory_mutations.logger.name):
+            result = await mutations.update_memory(
+                _DM_PARENT, project_id='test', content='original', reason='x', redaction=True,
+            )
+
+        assert result['status'] == 'updated'
+        mem0.update.assert_awaited_once()
+        [warning] = _warnings_naming(caplog, _DM_PARENT)
+        assert 'at least' in warning.getMessage()
 
     @pytest.mark.asyncio
     async def test_a_redaction_of_a_childless_record_lands_without_a_parent_warning(

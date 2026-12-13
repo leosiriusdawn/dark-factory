@@ -36,6 +36,15 @@ def is_removal_only(before: str, after: str) -> bool:
     return True
 
 
+def removed_char_count(before: str, after: str) -> int:
+    """How many characters of *before* a removal-only *after* cuts out.
+
+    A marker and its label are not kept text, so the count is the scale of
+    the cut whatever the labels say; it carries none of the removed text.
+    """
+    return len(before) - sum(len(segment) for segment in REDACTION_MARKER.split(after))
+
+
 def parent_content_amend_refused(
     memory_id: str, child_ids: Sequence[str], *, truncated: bool,
 ) -> dict:
