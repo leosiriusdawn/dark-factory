@@ -470,20 +470,37 @@ under heavy concurrent verify load the store can miss legs. That covers:
   `task_verify_dispatch`'s local path), stage `task`;
 - local merge verifies through `verify_runner.py::LocalRunner` under
   `merge_verify_breadth: full`, the remote cross-check's local trust anchor
-  included, stage `merge`.
+  included, stage `merge`;
+- remote verifies, under the remote runner's own configured name (task
+  12335). The runner host ships each junit leg's per-test outcomes back in
+  the verdict (`VerifyResult.leg_outcomes`), and the dispatcher's
+  `verify_runner.py::RemoteRunner` records every verdict it parses, a
+  no-verdict included, whenever the dispatch has an archive target: task
+  verifies from `task_verify_dispatch`, merge verifies from the merge pool,
+  and host preflights (stage `merge`, `task_id` `preflight`). The drift
+  probes and the verdict-parity harness pass no archive and record nothing.
+  A host that predates task 12335 ships no outcomes: its verdict stands, its
+  run key has no `verify_run` row, and the dispatcher logs one WARNING.
 
-Nothing else writes rows yet: remote and laptop runners (and so host
-preflights, which dispatch only to remote runners), on-main probes, the
-history leg (`merge_lane/history_leg.py`), the merge-lane gates that call
+Nothing else writes rows yet: on-main probes, the history leg
+(`merge_lane/history_leg.py`), the merge-lane gates that call
 `run_verification` directly, and the CLI `verify-merge` path. Their absence
-from the store is not evidence a verify did not run. Every row's `runner` is
-`local` today.
+from the store is not evidence a verify did not run.
+
+**The wire cost.** A passing or skipped case crosses as a `[node id,
+seconds]` pair, a failure or error as a full row with its exception type and
+first-line message. That is about 140 bytes a case, mostly the node id,
+measured on archived reports on 2026-12-13: 6.9 MB for the largest
+orchestrator merge leg (49,153 cases, whose gzipped junit is 1.0 MB), 0.48 MB
+for a 3,477-case task-role orchestrator leg, and 0.23 MB for the median
+task-role leg (1,280 cases). The dispatcher parses the verdict and writes its
+rows off the event loop, then drops the outcomes from the result it returns.
 
 **Tables and keys.**
 
 | Table | One row per | Key |
 |---|---|---|
-| `verify_run` | recorded verify run: `stage`, `runner`, `task_id`, `attempt` (1 for a merge verify), `sha` (the worktree HEAD), `base_sha` (task stage only: `git merge-base <main> HEAD`), `chain_task_ids` (merge stage: JSON array of the chain's task ids), `recorded_at` (its first leg) | `run_key` (unique), `id` |
+| `verify_run` | recorded verify run: `stage`, `runner` (`local` or a remote runner's name), `task_id`, `attempt` (1 for a merge verify), `sha` (the verified commit), `base_sha` (task stage only: `git merge-base <main> HEAD`), `chain_task_ids` (merge stage: JSON array of the chain's task ids), `dispatch_reason` (below), `recorded_at` (its first leg) | `run_key` (unique), `id` |
 | `test_file` | test file, repo-relative path | `id`; `path` unique |
 | `test_node` | test, repo-relative pytest node id, its `file` and `function` (the node id without its `[param]` suffix) | `id`; `node_id` unique |
 | `test_day` | test × UTC day × stage × runner × leg, with summed counters | `(test, day, stage, runner, leg)` |
@@ -493,6 +510,27 @@ from the store is not evidence a verify did not run. Every row's `runner` is
 `leg` is the leg's module prefix (`orchestrator`, `tests/scripts`, …), or
 `__global__` for a leg with none. `segment` is the segment label of a
 segmented leg, NULL otherwise. Every timestamp is UTC ISO-8601.
+
+**Why a run ran where it ran.** `verify_run.dispatch_reason` is in its
+dispatcher's own vocabulary (task 12335):
+
+- Task stage: `task_verify_dispatch.py::DispatchReason`. `remote` is the
+  remote run; a local run carries why it ran locally (`not_eligible`,
+  `no_host`, `local_granted_first`, `dirty_tree`, `runner_unavailable`, …),
+  and a parity re-run of a remote verdict is `cross_check` or `red_confirm`.
+  NULL under `verify_task_host_policy: local`.
+- Merge stage: `merge_verify_facts.py::RunnerReason`. A remote run carries
+  its dispatch's reason (`prefer_remote_free`, `retry_held_host`, …), and the
+  land-time local trust anchor that re-verifies a remote green is
+  `cross_check`. NULL on a primary local merge run, whose `merge_verify` row
+  carries `runner_reason` under the same `run_key`, and on a host preflight.
+
+So a cross-checked verdict is two runs at one `sha`: the remote one and a
+`local` one with reason `cross_check`. To count each verdict once, leave the
+re-runs out of joins on `verify_run`, `test_file_run` and `test_non_passing`
+with `(r.dispatch_reason IS NULL OR r.dispatch_reason NOT IN ('cross_check',
+'red_confirm'))`. `test_day` has no run column, so its per-day aggregate
+cannot be split by reason: its `local` rows include the re-runs.
 
 **Counters.** `executions` counts every testcase, skips included; `failures`,
 `errors` and `skips` count those outcomes; `seconds` sums junit time (setup,
@@ -516,10 +554,13 @@ as `run_key`, and in `workflow_verify` and `merge_verify` event data as
 `run_key`. The key is None exactly when the run was not eligible to record
 (no `archive_root` or no `task_id`). A key with no `verify_run` row means no
 leg reached the store: no report was written (no attempt id, `scoped` merge
-breadth, a killed leg), it did not parse, or the write failed. The key is off
-the remote wire, so a remote verdict's events carry None. A task-role red
+breadth, a killed leg, a host that ships no outcomes), it did not parse, or
+the write failed. The dispatcher mints a remote run's key, so the key never
+crosses the wire and the remote verdict's events carry it; a remote
+no-verdict's archived `no-verdict` record carries it too. A task-role red
 emits no `workflow_verify` row, so for it the archived plan's `run_key` is the
-join to the store.
+join to the store. A remote run archives no plan: join it by `task_id`,
+`attempt` and `sha`.
 
 **The queries.** Read them through the API
 (`verify_outcome_store.node_totals`, `file_last_runs`, `file_run_totals`,
@@ -566,9 +607,9 @@ WHERE np.recorded_at >= '2026-12-08' ORDER BY np.recorded_at, np.id;"
 `test_day` at most about 190-250k rows a day, `test_file_run` about 50k,
 `test_non_passing` about 30, `verify_run` about 7.5k a month. That is about
 0.4-0.5 GB a month for local runs alone, and up to about 1.2-1.5 GB a month
-once remote runners record. Nothing prunes the store yet: the verify-logs cap
-and `verify.py::_prune_archive` do not touch it, and its retention policy is
-task 13392.
+with remote runners recording. Nothing prunes the store yet: the verify-logs
+cap and `verify.py::_prune_archive` do not touch it, and its retention policy
+is task 13392.
 
 ### Per-leg pytest temp roots (tasks 10939, 11079)
 
