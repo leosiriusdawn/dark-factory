@@ -2,6 +2,9 @@
 
 Part 1: the bounded incremental keying run. Each run keys at most a budget of (usable observed pass, commit)
 pairs, newest pass's head first, stores them in the pass's record, and leaves the rest for the next run.
+
+Part 2: the figures as pure functions over KeyedPass and landing records built in memory, and the state each
+figure takes when there is nothing to measure.
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any, TypeVar
 
 import pytest
 from _scene_git import git
@@ -31,16 +35,24 @@ from df_observation_file import FunctionId, ModuleOwner, ObservationFile, Record
 from orchestrator.merge_test_schedule.git_reads import GitCli
 from orchestrator.verify_cache.keyed_pairs import (
     KeyedPass,
+    KeyedTree,
     LoadOwner,
+    LoadRecordSummary,
     OwnerKind,
+    PassWindow,
+    Population,
     RecordAbsent,
+    Sample,
     SampleSpec,
+    TestKeys,
+    TreeRef,
+    TreeRole,
     UnreadableTree,
     keyed_directory,
     read_record,
     record_path,
 )
-from orchestrator.verify_cache.landing_places import landings_path
+from orchestrator.verify_cache.landing_places import LandingPlaces, UnreadableLanding, landings_path
 from orchestrator.verify_cache.merge_verified_trees import EventsUnreadable, MergeVerifies, NoEvents
 from orchestrator.verify_cache.observation_store import (
     ObservationStore,
@@ -48,7 +60,7 @@ from orchestrator.verify_cache.observation_store import (
     StoredPass,
     TestRef,
 )
-from orchestrator.verify_cache.source_model import RULE_VERSION
+from orchestrator.verify_cache.source_model import RULE_VERSION, FallbackReason, Place
 from orchestrator.verify_cache.stage1 import keying_run
 from orchestrator.verify_cache.stage1.keying_run import (
     KeyingLimits,
@@ -58,7 +70,35 @@ from orchestrator.verify_cache.stage1.keying_run import (
     advance,
 )
 from orchestrator.verify_cache.stage1.passes import NoProducer, ReadPasses, read_store
-from orchestrator.verify_cache.stage1_figures import FigureInputs, measure_figures
+from orchestrator.verify_cache.stage1_figures import (
+    PLACE_MARK_SHARE,
+    AddedPlace,
+    BlockedAtLoadFigure,
+    FigureInputs,
+    Figures,
+    InputUnreadable,
+    KeyedWindow,
+    KeyHeldFigure,
+    KeyVariant,
+    LandingsFigure,
+    LoadRecordsFigure,
+    Measure,
+    ModuleShares,
+    NotYetKeyed,
+    NoUsablePass,
+    SameKeyFigure,
+    SampleKind,
+    Share,
+    Unproduced,
+    WidestKeyTable,
+    blocked_at_load,
+    differing_load_records,
+    key_held,
+    measure_figures,
+    places_per_landing,
+    same_key_different_inputs,
+    widest_key_table,
+)
 
 T0 = datetime(2026, 12, 9, 3, 0, tzinfo=UTC)
 DAY = timedelta(days=1)
@@ -439,3 +479,347 @@ def _inputs(scene: Scene, limits: KeyingLimits) -> FigureInputs:
         tree=scene.repo.lane, main_checkout=scene.repo.checkout, runs_db=scene.runs_db, keying=limits, now=NOW,
         main_ref=scene.main_ref,
     )
+
+
+# Part 2: the figures over records built in memory.
+
+H0, A, B, H1 = 'h0' * 20, 'aa' * 20, 'bb' * 20, 'h1' * 20
+L1, L2, L3 = 'l1' * 20, 'l2' * 20, 'l3' * 20
+T1, T2, T3 = TestRef(MODULE, 'tests/test_1.py::t'), TestRef(MODULE, 'tests/test_2.py::t'), TestRef(MODULE, 'tests/test_3.py::t')
+B1 = TestRef('beta', 'tests/test_b.py::t')
+_F = TypeVar('_F')
+P = Place('pkg/m.py', 'f', FallbackReason.COMPUTED_GETATTR)
+Q = Place('pkg/m.py', 'g', FallbackReason.EVAL)
+R = Place('pkg/n.py', 'h', FallbackReason.VARS)
+
+
+def _keys(narrow: str, *places: Place, worker: str | None = None, imports: str | None = None) -> TestKeys:
+    return TestKeys(narrow, worker or f'{narrow}-w', imports or f'{narrow}-i', frozenset(places))
+
+
+def _window(name: str, head: str, *verifies: str, next_head: str | None = None) -> PassWindow:
+    closing = () if next_head is None else (TreeRef(TreeRole.NEXT_HEAD, next_head),)
+    trees = (TreeRef(TreeRole.HEAD, head), *(TreeRef(TreeRole.MERGE_VERIFY, commit) for commit in verifies), *closing)
+    return PassWindow(Path('/store') / name, head, T0, trees)
+
+
+def _record(
+    trees: dict[str, KeyedTree | UnreadableTree],
+    seconds: dict[TestRef, float],
+    population: dict[str, Population] | None = None,
+    **summaries: Any,
+) -> KeyedPass:
+    if population is None:
+        population = {
+            module: Population(
+                sum(ref.module == module for ref in seconds),
+                sum(value for ref, value in seconds.items() if ref.module == module),
+            )
+            for module in {ref.module for ref in seconds}
+        }
+    return KeyedPass(Sample(SPEC, population, seconds), trees, **summaries)
+
+
+def _measured(figure: object, kind: type[_F]) -> _F:
+    assert isinstance(figure, kind), figure
+    return figure
+
+
+def _tally(share: Share) -> tuple[float, float, float, float]:
+    return (share.part.tests, share.whole.tests, share.part.seconds, share.whole.seconds)
+
+
+class TestKeyHeld:
+    def test_a_merge_verify_counts_a_test_held_when_its_key_equals_the_heads(self) -> None:
+        record = _record(
+            {H0: KeyedTree({T1: _keys('k1'), T2: _keys('k2')}), A: KeyedTree({T1: _keys('k1'), T2: _keys('k2x')})},
+            {T1: 2.0, T2: 3.0},
+        )
+
+        figure = _measured(key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.NARROW), KeyHeldFigure)
+
+        assert _tally(figure.held.modules[MODULE]) == (1, 2, 2.0, 5.0)
+        assert (figure.passes, figure.merge_verifies, figure.unreadable) == (1, 1, ())
+        assert figure.rule_version == RULE_VERSION
+
+    def test_each_merge_verify_is_compared_with_the_previous_tree_of_its_window(self) -> None:
+        record = _record(
+            {H0: KeyedTree({T1: _keys('k0')}), A: KeyedTree({T1: _keys('k1')}), B: KeyedTree({T1: _keys('k1')})},
+            {T1: 2.0},
+        )
+
+        figure = _measured(key_held([KeyedWindow(_window('p1', H0, A, B), record)], KeyVariant.NARROW), KeyHeldFigure)
+
+        assert _tally(figure.held.modules[MODULE]) == (1, 2, 2.0, 4.0)
+        assert figure.merge_verifies == 2
+
+    def test_an_unreadable_previous_tree_is_passed_over_for_the_last_readable_one(self) -> None:
+        record = _record(
+            {H0: KeyedTree({T1: _keys('k0')}), A: UnreadableTree('a: gone'), B: KeyedTree({T1: _keys('k0')})},
+            {T1: 2.0},
+        )
+
+        figure = _measured(key_held([KeyedWindow(_window('p1', H0, A, B), record)], KeyVariant.NARROW), KeyHeldFigure)
+
+        assert _tally(figure.held.modules[MODULE]) == (1, 1, 2.0, 2.0)
+        assert (figure.merge_verifies, figure.unreadable) == (1, ('a: gone',))
+
+    def test_each_variant_compares_its_own_key(self) -> None:
+        record = _record(
+            {
+                H0: KeyedTree({T1: _keys('k', P, worker='w0', imports='i')}),
+                A: KeyedTree({T1: _keys('k', P, worker='w1', imports='i')}),
+            },
+            {T1: 2.0},
+        )
+        windows = [KeyedWindow(_window('p1', H0, A), record)]
+
+        held = {
+            variant: _measured(key_held(windows, variant), KeyHeldFigure).held.pooled.part.tests
+            for variant in KeyVariant
+        }
+
+        assert held == {KeyVariant.NARROW: 1, KeyVariant.WIDEST_WORKER: 0, KeyVariant.WIDEST_IMPORTS: 1}
+
+    def test_the_pooled_share_weights_each_module_by_its_population_not_its_sample(self) -> None:
+        record = _record(
+            {H0: KeyedTree({T1: _keys('k1'), B1: _keys('b')}), A: KeyedTree({T1: _keys('k1'), B1: _keys('b2')})},
+            {T1: 1.0, B1: 1.0},
+            population={MODULE: Population(10, 100.0), 'beta': Population(30, 20.0)},
+        )
+
+        pooled = _measured(
+            key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.NARROW), KeyHeldFigure,
+        ).held.pooled
+
+        assert pooled.ratio(Measure.COUNT) == pytest.approx(10 / 40)
+        assert pooled.ratio(Measure.SECONDS) == pytest.approx(100 / 120)
+
+    def test_the_tests_on_the_widest_key_are_those_reaching_a_place_at_the_merge_verify(self) -> None:
+        record = _record(
+            {H0: KeyedTree({T1: _keys('k1'), T2: _keys('k2')}), A: KeyedTree({T1: _keys('k1', P), T2: _keys('k2')})},
+            {T1: 2.0, T2: 3.0},
+        )
+
+        figure = _measured(key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.WIDEST_WORKER), KeyHeldFigure)
+
+        assert _tally(figure.on_widest.modules[MODULE]) == (1, 2, 2.0, 5.0)
+
+    def test_without_a_merge_verify_in_any_window_the_figure_is_unproduced(self) -> None:
+        record = _record({H0: KeyedTree({T1: _keys('k1')})}, {T1: 2.0})
+
+        assert isinstance(key_held([KeyedWindow(_window('p1', H0), record)], KeyVariant.NARROW), Unproduced)
+
+    def test_a_merge_verify_not_yet_keyed_leaves_the_figure_not_yet_keyed(self) -> None:
+        record = _record({H0: KeyedTree({T1: _keys('k1')})}, {T1: 2.0})
+
+        assert isinstance(key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.NARROW), NotYetKeyed)
+        assert isinstance(key_held([KeyedWindow(_window('p1', H0, A), None)], KeyVariant.NARROW), NotYetKeyed)
+
+    def test_merge_verifies_whose_trees_could_not_be_read_leave_the_figure_unreadable(self) -> None:
+        record = _record({H0: KeyedTree({T1: _keys('k1')}), A: UnreadableTree('a: gone')}, {T1: 2.0})
+
+        found = key_held([KeyedWindow(_window('p1', H0, A), record)], KeyVariant.NARROW)
+
+        assert isinstance(found, InputUnreadable)
+        assert 'a: gone' in found.error
+
+
+class TestSameKeyDifferentInputs:
+    def test_tests_whose_key_held_to_the_next_pass_are_counted_by_the_fields_that_differ(self) -> None:
+        record = _record(
+            {
+                H0: KeyedTree({T1: _keys('k1'), T2: _keys('k2'), T3: _keys('k3')}),
+                H1: KeyedTree({T1: _keys('k1'), T2: _keys('k2x'), T3: _keys('k3')}),
+            },
+            {T1: 2.0, T2: 3.0, T3: 5.0},
+            next_pass_differs={T1: ('executed',), T2: ('executed',), T3: ()},
+        )
+
+        figure = _measured(
+            same_key_different_inputs(
+                [KeyedWindow(_window('p1', H0, next_head=H1), record)], KeyVariant.NARROW, SampleKind.CONSECUTIVE_PASSES,
+            ),
+            SameKeyFigure,
+        )
+
+        assert set(figure.by_field) == {'executed'}
+        assert _tally(figure.by_field['executed'].modules[MODULE]) == (1, 3, 2.0, 10.0)
+        assert _tally(figure.any_field.modules[MODULE]) == (1, 3, 2.0, 10.0)
+        assert figure.passes == 1
+
+    def test_the_second_run_is_its_own_sample(self) -> None:
+        record = _record(
+            {H0: KeyedTree({T1: _keys('k1'), T2: _keys('k2')})},
+            {T1: 2.0, T2: 3.0},
+            second_run_differs={T1: ('executed', 'worker_loaded'), T2: ()},
+        )
+        windows = [KeyedWindow(_window('p1', H0), record, second_run=True)]
+
+        second = _measured(same_key_different_inputs(windows, KeyVariant.NARROW, SampleKind.SECOND_RUN), SameKeyFigure)
+
+        assert _tally(second.by_field['worker_loaded'].modules[MODULE]) == (1, 2, 2.0, 5.0)
+        assert isinstance(
+            same_key_different_inputs(windows, KeyVariant.NARROW, SampleKind.CONSECUTIVE_PASSES), Unproduced,
+        )
+
+    def test_a_comparison_not_yet_made_leaves_the_figure_not_yet_keyed(self) -> None:
+        record = _record({H0: KeyedTree({T1: _keys('k1')})}, {T1: 2.0})
+        windows = [KeyedWindow(_window('p1', H0, next_head=H1), record, second_run=True)]
+
+        for kind in SampleKind:
+            assert isinstance(same_key_different_inputs(windows, KeyVariant.NARROW, kind), NotYetKeyed)
+
+
+class TestLoadSummaries:
+    def test_blocked_at_load_reads_the_newest_passes_sampled_tests(self) -> None:
+        older = _record({H0: KeyedTree({T1: _keys('k1')})}, {T1: 2.0}, blocked_at_load={})
+        newest = _record(
+            {H1: KeyedTree({T1: _keys('k1'), T2: _keys('k2')})},
+            {T1: 2.0, T2: 3.0},
+            blocked_at_load={T2: frozenset({LoadOwner(OwnerKind.MODULE, 'pkg/m.py')})},
+        )
+        windows = [KeyedWindow(_window('p1', H0), older), KeyedWindow(_window('p2', H1), newest)]
+
+        figure = _measured(blocked_at_load(windows), BlockedAtLoadFigure)
+
+        assert _tally(figure.blocked.modules[MODULE]) == (1, 2, 3.0, 5.0)
+        assert figure.blocked.pooled.ratio(Measure.SECONDS) == pytest.approx(3 / 5)
+
+    def test_the_newest_passes_head_not_yet_keyed_leaves_both_summaries_not_yet_keyed(self) -> None:
+        older = _record({H0: KeyedTree({T1: _keys('k1')})}, {T1: 2.0}, blocked_at_load={})
+        windows = [KeyedWindow(_window('p1', H0), older), KeyedWindow(_window('p2', H1), None)]
+
+        assert isinstance(blocked_at_load(windows), NotYetKeyed)
+        assert isinstance(differing_load_records(windows), NotYetKeyed)
+
+    def test_differing_load_records_reads_the_newest_passes_summary(self) -> None:
+        summary = LoadRecordSummary(4, 1, {'globals_after': 1}, 0, 2)
+        record = _record({H0: KeyedTree({T1: _keys('k1')})}, {T1: 2.0}, blocked_at_load={}, load_records=summary)
+
+        figure = _measured(differing_load_records([KeyedWindow(_window('p1', H0), record)]), LoadRecordsFigure)
+
+        assert figure.summary == summary
+
+
+class TestWidestKeyTable:
+    def test_rows_are_the_places_a_sampled_test_reaches_at_the_head_scaled_and_largest_first(self) -> None:
+        record = _record(
+            {H0: KeyedTree(
+                {T1: _keys('k1', P), T2: _keys('k2', Q), T3: _keys('k3')}, places_in_tree=5,
+            )},
+            {T1: 1.0, T2: 9.0, T3: 10.0},
+            population={MODULE: Population(40, 200.0)},
+        )
+
+        table = _measured(widest_key_table([KeyedWindow(_window('p1', H0), record)]), WidestKeyTable)
+
+        assert [(row.place, row.module, row.tests) for row in table.rows] == [(Q, MODULE, 1), (P, MODULE, 1)]
+        assert [row.seconds for row in table.rows] == pytest.approx([90.0, 10.0])
+        assert [row.share for row in table.rows] == pytest.approx([0.45, 0.05])
+        assert [row.marked for row in table.rows] == [True, False]
+        assert table.unreached == 3
+
+    def test_a_place_reaching_the_mark_share_of_a_modules_test_time_is_marked(self) -> None:
+        record = _record(
+            {H0: KeyedTree({T1: _keys('k1', P), T2: _keys('k2')}, places_in_tree=1)},
+            {T1: 1.0, T2: 9.0},
+        )
+
+        table = _measured(widest_key_table([KeyedWindow(_window('p1', H0), record)]), WidestKeyTable)
+
+        assert PLACE_MARK_SHARE == 0.10
+        assert [(row.share, row.marked) for row in table.rows] == [(pytest.approx(0.10), True)]
+
+    def test_the_newest_passes_head_not_yet_keyed_leaves_the_table_not_yet_keyed(self) -> None:
+        assert isinstance(widest_key_table([KeyedWindow(_window('p1', H0), None)]), NotYetKeyed)
+
+
+class TestPlacesPerLanding:
+    def test_each_added_place_carries_the_sampled_seconds_reaching_it_at_the_landing_or_not_yet_keyed(self) -> None:
+        record = _record(
+            {H0: KeyedTree({T1: _keys('k1')}), L1: KeyedTree({T1: _keys('k1', P), T2: _keys('k2', P)})},
+            {T1: 2.0, T2: 3.0},
+        )
+        landed = [
+            LandingPlaces(H0, L1, (P,), (Q,)),
+            LandingPlaces(L1, L2, (R,), ()),
+            UnreadableLanding(L2, L3, 'git could not diff'),
+        ]
+
+        figure = _measured(places_per_landing(landed, [KeyedWindow(_window('p1', H0, L1), record)]), LandingsFigure)
+
+        assert [row.landing for row in figure.rows] == landed
+        assert figure.rows[0].added == (AddedPlace(P, 5.0),)
+        assert figure.rows[1].added == (AddedPlace(R, NotYetKeyed()),)
+        assert figure.rows[2].added == ()
+
+    def test_with_no_landing_the_figure_is_unproduced(self) -> None:
+        record = _record({H0: KeyedTree({T1: _keys('k1')})}, {T1: 2.0})
+
+        assert isinstance(places_per_landing([], [KeyedWindow(_window('p1', H0), record)]), Unproduced)
+
+
+def _every_figure(figures: Figures) -> list[object]:
+    return [
+        *figures.key_held.values(), *figures.same_key.values(), figures.blocked, figures.load_records,
+        figures.widest_key_table, figures.landings,
+    ]
+
+
+@pytest.mark.medium
+class TestFigureStates:
+    def test_with_no_producer_every_figure_is_unproduced(self, tmp_path: Path) -> None:
+        figures = measure_figures(_inputs(Scene.create(tmp_path), _limits()), NoProducer())
+
+        assert all(isinstance(figure, Unproduced) for figure in _every_figure(figures))
+        assert set(figures.key_held) == set(KeyVariant)
+        assert set(figures.same_key) == {(variant, kind) for variant in KeyVariant for kind in SampleKind}
+
+    def test_with_only_an_unusable_observed_pass_every_figure_names_its_reasons(self, tmp_path: Path) -> None:
+        scene = Scene.create(tmp_path)
+        h0 = scene.repo.commit_on_main(_SEED, 'seed')
+        observed_pass_at(scene.store, _spec(TEST_T, F, incomplete=True), h0, T0)
+        read = read_store(scene.store, lambda module: None)
+        assert isinstance(read, ReadPasses)
+
+        figures = measure_figures(_inputs(scene, _limits()), read)
+
+        states = _every_figure(figures)
+        assert all(isinstance(figure, NoUsablePass) and figure.reasons for figure in states), states
+
+    def test_without_a_runs_db_only_the_merge_verify_figure_is_unproduced(self, tmp_path: Path) -> None:
+        two = _two_passes(tmp_path)
+        two.scene.runs_db.unlink()
+        read = read_store(two.scene.store, lambda module: None)
+        assert isinstance(read, ReadPasses)
+
+        figures = measure_figures(_inputs(two.scene, _limits()), read)
+
+        assert all(isinstance(figure, Unproduced) for figure in figures.key_held.values())
+        assert isinstance(figures.blocked, BlockedAtLoadFigure)
+        assert isinstance(figures.widest_key_table, WidestKeyTable)
+
+    def test_an_unreadable_runs_db_leaves_the_merge_verify_figure_unreadable_naming_it(self, tmp_path: Path) -> None:
+        two = _two_passes(tmp_path)
+        two.scene.runs_db.write_bytes(b'this is not a database' * 100)
+        read = read_store(two.scene.store, lambda module: None)
+        assert isinstance(read, ReadPasses)
+
+        figures = measure_figures(_inputs(two.scene, _limits()), read)
+
+        for figure in figures.key_held.values():
+            assert isinstance(figure, InputUnreadable)
+            assert figure.source == str(two.scene.runs_db)
+
+    def test_a_keyed_store_measures_every_figure_from_its_records(self, tmp_path: Path) -> None:
+        two = _two_passes(tmp_path)
+        read = read_store(two.scene.store, lambda module: None)
+        assert isinstance(read, ReadPasses)
+
+        figures = measure_figures(_inputs(two.scene, _limits()), read)
+
+        held = _measured(figures.key_held[KeyVariant.NARROW], KeyHeldFigure)
+        assert (held.passes, held.merge_verifies) == (2, 3)
+        assert isinstance(held.held, ModuleShares)
+        assert isinstance(figures.landings, LandingsFigure)
