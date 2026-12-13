@@ -49,6 +49,9 @@ BRANCH = f'task/{TASK_ID}'
 WORK_PATH = 'pkg/feature.py'
 OTHER_PATH = 'pkg/helper.py'
 
+#: The commit identity every repository :meth:`LandingRepo.init` creates holds.
+REPO_IDENTITY = (('user.email', 'test@test.com'), ('user.name', 'Test'))
+
 
 def numbered_lines(prefix: str, count: int, *, start: int = 0) -> str:
     """Return *count* unique, non-blank lines.
@@ -86,13 +89,20 @@ class LandingRepo:
         the bootstrap invocation on its own, and ``git init`` only ever
         writes into its own ``cwd``, so no upward escape is possible even in
         the one call the pre-flight cannot cover.
+
+        The new repository carries its own ``user.name``/``user.email``, so a
+        commit never depends on the user's git configuration
+        (``docs/test-environment.md``).
         """
         proc = subprocess.run(
             ['git', 'init', '-b', 'main'], cwd=str(root), capture_output=True,
             env=git_env_with_ceiling(root), text=True, check=False,
         )
         assert proc.returncode == 0, f'git init failed: {proc.stderr.strip()}'
-        return cls(root)
+        repo = cls(root)
+        for key, value in REPO_IDENTITY:
+            repo.git('config', key, value)
+        return repo
 
     def git(self, *args: str, check: bool = True) -> str:
         proc = subprocess.run(

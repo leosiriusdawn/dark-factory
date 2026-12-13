@@ -135,8 +135,8 @@ from orchestrator.digest import (
 )
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
-from orchestrator.harness import TaskReport
 from orchestrator.review_checkpoint import ReviewCheckpoint
+from orchestrator.run_reports import TaskReport
 from orchestrator.run_store import RunStore
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.verify import VerifyResult

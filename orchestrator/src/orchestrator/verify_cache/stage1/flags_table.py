@@ -22,6 +22,7 @@ from orchestrator.verify_cache.observed_pass import (
     no_longer_observed,
     only_observed_streak,
 )
+from orchestrator.verify_cache.stage1.anchors import UnanchorableCodeSite, code_site
 from orchestrator.verify_cache.stage1.passes import ReadPasses
 
 _PARAMETRISATION = re.compile(r'\[.*\]$')
@@ -54,22 +55,57 @@ class FlaggedTest:
 
 
 @dataclass(frozen=True)
-class FlagsTableRow:
-    """One test function's parametrisations: its anchor (None when the tree holds no file of it), why
-    it is not fileable, and the hold that keeps it from filing until the observed pass stops observing it."""
+class NoTestFile:
+    """The tree holds none of the files a flagged test could live in, so the row has no anchor."""
 
-    site: CodeSite | None
+    paths: tuple[str, ...]
+
+    @property
+    def reason(self) -> str:
+        return f'the tree holds no test file {" or ".join(self.paths)}'
+
+
+FlagSite = CodeSite | UnanchorableCodeSite | NoTestFile
+
+
+@dataclass(frozen=True)
+class FlagsTableRow:
+    """One test function's parametrisations: its site, which says whether F1 can file it and why not,
+    and the hold that keeps it from filing until the observed pass stops observing it."""
+
+    site: FlagSite
     tests: tuple[FlaggedTest, ...]
     hold: str | None
-    unfileable_reason: str | None
 
     @property
     def seconds(self) -> float:
         return sum(test.seconds for test in self.tests)
 
+    @property
+    def unfileable_reason(self) -> str | None:
+        match self.site:
+            case CodeSite():
+                return None
+            case UnanchorableCodeSite() | NoTestFile():
+                return self.site.reason
+
+    @property
+    def fileable(self) -> bool:
+        return self.unfileable_reason is None
+
+    @property
+    def site_text(self) -> str:
+        """The anchor, or the first test's id when the tree holds no file to anchor it at."""
+        match self.site:
+            case CodeSite(anchor=anchor) | UnanchorableCodeSite(anchor=anchor):
+                return anchor
+            case NoTestFile():
+                return self.tests[0].ref.test
+
     def to_defect_row(self) -> DefectRow:
-        if self.site is None:
-            raise ValueError(f'a row with no anchor is not fileable: {self.unfileable_reason}')
+        reason = self.unfileable_reason
+        if reason is not None or not isinstance(self.site, CodeSite):
+            raise ValueError(f'a row at {self.site_text} is not fileable: {reason}')
         return DefectRow(
             site=self.site,
             table=DefectTable.FAILS_ONLY_UNDER_OBSERVATION,
@@ -121,9 +157,8 @@ def _row(
     tree: Path,
 ) -> FlagsTableRow:
     tests = tuple(_flagged(ref, records, flagged_seconds.get(ref, 0.0)) for ref in refs)
-    site, unfileable = _anchor(refs[0], tree)
     hold = None if filed_now.intersection(refs) else _hold(refs, records)
-    return FlagsTableRow(site, tests, hold, unfileable)
+    return FlagsTableRow(_anchor(refs[0], tree), tests, hold)
 
 
 def _flagged(ref: TestRef, records: tuple[PassRecord, ...], seconds: float) -> FlaggedTest:
@@ -149,21 +184,13 @@ def _function_of(test: str) -> str:
     return _PARAMETRISATION.sub('', test)
 
 
-def _anchor(ref: TestRef, tree: Path) -> tuple[CodeSite | None, str | None]:
+def _anchor(ref: TestRef, tree: Path) -> FlagSite:
+    """The test function's frame in the first candidate file the tree holds, or the module for a node with
+    no member (a collection error)."""
     candidates = PytestNode(ref.module, _function_of(ref.test)).repo_nodeids
     for nodeid in candidates:
         path, _, member = nodeid.partition(_NODE_SEPARATOR)
         if (tree / path).is_file():
-            return _code_site(path, member.replace(_NODE_SEPARATOR, '.'))
-    files = ' or '.join(nodeid.partition(_NODE_SEPARATOR)[0] for nodeid in candidates)
-    return None, f'the tree holds no test file {files}'
-
-
-def _code_site(path: str, member: str) -> tuple[CodeSite | None, str | None]:
-    """The test function's frame, or the module for a node with no member (a collection error);
-    an anchor F1 refuses is a reason the row is not fileable, never an exception out of the table."""
-    anchor = f'{path}{_NODE_SEPARATOR}{member}' if member else path
-    try:
-        return CodeSite(anchor), None
-    except ValueError as exc:
-        return None, str(exc)
+            dotted = member.replace(_NODE_SEPARATOR, '.')
+            return code_site(f'{path}{_NODE_SEPARATOR}{dotted}' if dotted else path)
+    return NoTestFile(tuple(nodeid.partition(_NODE_SEPARATOR)[0] for nodeid in candidates))

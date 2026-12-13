@@ -73,6 +73,7 @@ function endpointsFor(win) {
     '/api/v2/dashboard/invariants':                   { 'INVARIANTS': PLAIN },
     '/api/v2/dashboard/memory':                       { 'MEMORY_STATUS': PLAIN },
     '/api/v2/dashboard/memory-graphs':                { 'MEMORY_OPS': PLAIN },
+    '/api/v2/dashboard/referent-sources':             { 'REFERENT_SOURCE_COUNTS': PLAIN },
     '/api/v2/dashboard/recon':                        { 'RECON_STATE': PLAIN, 'AGENTS': PLAIN },
     [`/api/v2/dashboard/merge-queue?window=${w}`]:    { 'MERGE_QUEUE': PLAIN },
     [`/api/v2/dashboard/costs?window=${w}`]:          { 'COSTS': PLAIN },
@@ -265,6 +266,7 @@ window.DF_DATA = {
     wal: { status: 'offline', reason: null, rows: [] },
   },
   MEMORY_OPS: { labels: [], reads: [], writes: [], other: [], total: [], by_operation: [], totals: null, newest_hour_total: null },
+  REFERENT_SOURCE_COUNTS: null,
   RECON_STATE: {
     buffer: { buffered_count: 0, oldest_event_age_seconds: null },
     burst_state: [],

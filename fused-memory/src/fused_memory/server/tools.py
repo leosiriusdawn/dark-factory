@@ -324,6 +324,10 @@ from fused_memory.services.read_telemetry import (
     summarize_task_search,
     task_search_params,
 )
+from fused_memory.services.referent_telemetry import (
+    DEFAULT_WINDOW_HOURS,
+    read_referent_source_window,
+)
 from fused_memory.services.rejected_writes import RejectingGate, SubmittedWrite
 from fused_memory.services.store_records import metadata_row_text
 from fused_memory.services.supersession_mark import mark_superseded
@@ -8697,6 +8701,38 @@ def create_mcp_server(
             'account_count': gate.account_count,
             'registries': registries,
         }
+
+    @mcp.tool()
+    @mcp_tool_errors()
+    async def get_referent_source_counts(
+        project_id: str | None = None, hours: int = DEFAULT_WINDOW_HOURS,
+    ) -> dict[str, Any]:
+        """Per-project counts of how each Graphiti write's referents were resolved, over the last ``hours``.
+
+        The four buckets are the sources in
+        ``utils/referent_resolution.py::ReferentSource``. The unit is distinct
+        WRITES, so a retried write counts once; that differs from
+        ``EpisodeIdentityReconciler.counts.referent_sources``, which counts
+        attempts in this process only. ``unrecorded`` counts journal rows that
+        name no known source. ``undeclared_fraction`` and ``none_fraction`` are
+        over ``recorded`` and are null when nothing was recorded. A sustained
+        ``none_fraction`` of 1.0 means the referent plumbing has regressed
+        (INV-4). ``hours`` is bounded 1..744; omit ``project_id`` for every
+        project.
+        """
+        if project_id is not None:
+            project_id, err = _canonicalize_project_id_arg(project_id)
+            if err:
+                return err
+        if write_journal is None:
+            return {
+                'error': 'referent telemetry has no write journal to read on this server',
+                'error_type': 'WriteJournalUnavailable',
+            }
+        window = await read_referent_source_window(
+            write_journal.db_path, until=datetime.now(UTC), hours=hours, project_id=project_id,
+        )
+        return window.to_wire()
 
     @mcp.tool()
     @mcp_tool_errors()

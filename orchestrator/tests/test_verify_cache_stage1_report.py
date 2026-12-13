@@ -65,8 +65,9 @@ from orchestrator.verify_cache.registry import Registry, registry_db_path
 from orchestrator.verify_cache.stage1.home_switch import HOME_SWITCH_GUARD
 from orchestrator.verify_cache.stage1_report import (
     EXIT_COULD_NOT_READ,
-    NO_PRODUCER_TEXT,
+    STATE_TEXT,
     ReportInputs,
+    SectionState,
     report_record_path,
     run_report,
 )
@@ -157,7 +158,7 @@ class TestRow43:
         assert status == 0
         for heading in HEADINGS:
             section = _section(lines, heading)
-            assert any(NO_PRODUCER_TEXT in line for line in section[1:]), (heading, section)
+            assert any(STATE_TEXT[SectionState.NO_PRODUCER] in line for line in section[1:]), (heading, section)
 
     async def test_every_line_is_lane_inert(
         self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
@@ -186,9 +187,9 @@ class TestStates:
         assert status == 0
         for heading in ('Table 1', 'Table 2'):
             section = _section(lines, heading)
-            assert any('no observed pass is usable' in line for line in section)
+            assert any(STATE_TEXT[SectionState.NO_USABLE_PASS] in line for line in section)
             assert any('did not complete' in line for line in section)
-            assert not any(NO_PRODUCER_TEXT in line for line in section)
+            assert not any(STATE_TEXT[SectionState.NO_PRODUCER] in line for line in section)
 
     async def test_each_measured_section_names_the_passes_it_read(
         self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
@@ -274,7 +275,7 @@ class TestRows:
         assert '9.0' in table_1[large]
         table_3 = _section(lines, 'Table 3')
         assert any('orchestrator/tests/test_x.py:test_t2' in line for line in table_3)
-        assert any(NO_PRODUCER_TEXT in line for line in _section(lines, 'Table 4')[1:])
+        assert any(STATE_TEXT[SectionState.NO_PRODUCER] in line for line in _section(lines, 'Table 4')[1:])
 
     async def test_the_failed_unobserved_too_list_follows_table_3_with_each_test_s_module(
         self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
@@ -499,6 +500,27 @@ class TestFiling:
         assert fake.submitted_keys() == (_site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),)
         assert _last_run(layout)['filing']['attempted'] is True
 
+    async def test_a_code_site_f1_refuses_is_printed_not_filed_beside_a_filed_row(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        refused = _read_at('/srv/x', FunctionId('orchestrator/../x.py', 'f', 1), 1.0, T2)
+        lines = await _report_beside_a_filed_row(layout, server_url, capsys, refused)
+        assert any('..' in line and 'not filed:' in line and 'F1 cannot write' in line for line in lines)
+        assert fake.submitted_keys() == (_site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),)
+        assert _last_run(layout)['filing']['attempted'] is True
+
+    async def test_a_table_3_row_whose_file_the_tree_lacks_is_printed_not_filed_beside_a_filed_row(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        flags = Flags(failed_only_observed=frozenset({TestRef(MODULE, T2)}))
+        records = (_read_at('/srv/data', THING_READ, 2.0), observed_test(T2))
+        observed_pass(layout.store, PassSpec(observations={MODULE: records}, flags=flags))
+        status, lines = await _report(layout, server_url, capsys)
+        assert status == 0
+        assert any('test_t2' in line and 'not filed:' in line and 'no test file' in line for line in lines)
+        assert fake.submitted_keys() == (_site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),)
+        assert _last_run(layout)['filing']['attempted'] is True
+
     async def test_rows_f1_refuses_are_printed_and_recorded_as_not_filed_and_the_exit_is_0(
         self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
     ) -> None:
@@ -707,6 +729,15 @@ class TestRunRecord:
         assert f1_record == run_record_path(layout.checkout, Instrument.REPORT)
         assert json.loads(f1_record.read_text())['last_filing_at'] is not None
 
+    async def test_passes_none_usable_record_tables_1_and_2_as_no_usable_pass(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        observed_pass(layout.store, PassSpec(observations={MODULE: (observed_test(T),)}, incomplete=frozenset({MODULE})))
+        await _report(layout, server_url, capsys)
+        sections = _last_run(layout)['sections']
+        assert sections['table_1']['state'] == 'no_usable_pass'
+        assert sections['table_2']['state'] == 'no_usable_pass'
+
     async def test_a_section_s_seconds_count_each_test_once_however_many_sites_it_reaches(
         self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
     ) -> None:
@@ -776,7 +807,7 @@ class TestCli:
     def test_an_empty_store_exits_0_and_says_no_producer_has_written(self, config_path: Path) -> None:
         result = self._invoke(config_path)
         assert result.exit_code == 0, result.output
-        assert NO_PRODUCER_TEXT in result.output
+        assert STATE_TEXT[SectionState.NO_PRODUCER] in result.output
 
     @pytest.mark.parametrize(('options', 'hours'), [(('--file-every-hours', '6'), 6.0), ((), 24.0)], ids=['6', 'default'])
     def test_the_filing_window_reaches_the_filing_attempt(

@@ -1,11 +1,7 @@
 """Model routing: allowlist + fail-fast validation + per-account availability
 probe + the layered route resolver.
 
-Task beta (Phase-1 substrate of plans/adaptive-model-routing-prd.md). This
-module is the PRD-named "allowlist home": ``DEFAULT_ALLOWED_MODELS`` is the
-source of truth for ``OrchestratorConfig.routing``'s default (see
-``config.py``'s ``RoutingConfig`` submodel and its
-``_validate_models_in_allowlist`` cross-field validator).
+Task beta is the Phase-1 substrate of plans/adaptive-model-routing-prd.md.
 
 Task epsilon adds ``resolve_route`` -- the single layered authority for
 (model, effort, budget_usd, max_turns) at every LLM invocation, adopted by
@@ -13,15 +9,9 @@ Task epsilon adds ``resolve_route`` -- the single layered authority for
 docstring for the layer precedence.
 
 Kept import-light at module top (stdlib, plus the stdlib-only
-``orchestrator.implementer_brief_variant`` and ``shared.routing_split``) so
-``config.py`` can ``from orchestrator.routing import DEFAULT_ALLOWED_MODELS``
-with no circular
-import; heavier imports (e.g. ``shared.cli_invoke.invoke_claude_agent``) are
-deferred to inside the functions that need them. ``OrchestratorConfig`` is
-imported under ``TYPE_CHECKING`` only (never at runtime) for the same
-reason -- ``config.py`` already imports FROM this module at its own top
-level, so a runtime `from orchestrator.config import OrchestratorConfig`
-here would create a circular import.
+``orchestrator.implementer_brief_variant`` and ``shared.routing_split``);
+heavier imports (e.g. ``shared.cli_invoke.invoke_claude_agent``) are deferred
+to inside the functions that need them.
 """
 
 from __future__ import annotations
@@ -45,22 +35,6 @@ if TYPE_CHECKING:
     from orchestrator.config import ModelsConfig, OrchestratorConfig, RoutingRule
 
 logger = logging.getLogger(__name__)
-
-# The CODE-DEFAULT Claude-backend allowlist (task beta): what a config that
-# specifies no routing.allowed_models falls back to. It deliberately carries
-# no fable alias, because admission is a per-config operator decision rather
-# than a code default that would silently apply to every project the factory
-# operates. An operator config MAY admit one (dark-factory's own does), and
-# probe_models unions in FABLE_CANDIDATE_MODEL either way, so the candidate
-# is exercised even where a config has not admitted it.
-DEFAULT_ALLOWED_MODELS: tuple[str, ...] = ('haiku', 'sonnet', 'opus')
-
-# Default model ladder (weakest -> strongest), used by the resolver (task
-# epsilon) for ladder-relative rule bumps (RoutingRule.set.model == '+N',
-# clamped at the top). Distinct from DEFAULT_ALLOWED_MODELS: the ladder is an
-# ORDER consulted only for relative bumps, while the allowlist is an
-# unordered admission set consulted at every resolution layer.
-DEFAULT_LADDER: tuple[str, ...] = ('haiku', 'sonnet', 'opus')
 
 # The ADMITTED Fable literal: the string the live evals dispatch
 # (orchestrator.evals.reviewer_trial.variants::VARIANT_FABLE51_SOLO) and the

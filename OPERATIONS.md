@@ -3934,13 +3934,29 @@ a bind change is restart-only in both processes (the orchestrator's
   escalation is open. Resolves and refusals do not count toward it.
   Reload-safe for the same per-`record()` reason as the `mem0_update` storm
   leaves above.
-- `identity_lock.acquire_timeout_seconds` — the bound (default 5.0 s) on the
-  wait for the per-`group_id` write-identity lock, taken by `merge_entities`,
-  `rename_entity`, `delete_entity`, `reassign_edge`, `ensure_entity_node` and
-  the cross-graph moves. On expiry an MCP tool returns an `IdentityLockBusy`
-  refusal naming the group and changes nothing. The cross-graph moves, which
-  scripts call in-process, raise `IdentityLockBusy` before touching any graph.
-  Read per call, so a reload applies from the next call.
+- `identity_lock.acquire_timeout_seconds` — the INTERACTIVE bound (default
+  5.0 s) on the wait for the per-`group_id` write-identity lock, taken
+  in-process and host-wide by `merge_entities`, `rename_entity`,
+  `delete_entity`, `reassign_edge` and `ensure_entity_node`. On expiry an MCP
+  tool returns an `IdentityLockBusy` refusal naming the group and the holder's
+  pid, and changes nothing. Until γ of
+  `plans/fm-cross-process-identity-exclusion-prd.md` bounds the durable-queue
+  worker's host-wide wait, a refusal naming the server's own pid
+  `(this process)` while a maintenance script runs usually means the worker
+  holds the group in-process while it queues behind the script's host-wide
+  hold. The script is the real blocker:
+  `fused_memory.backends.identity_holds.held_names()` lists every host-wide
+  hold with its holder.
+- `identity_lock.maintenance_acquire_timeout_seconds` — the MAINTENANCE bound
+  (default 300 s) on the same wait, for the cross-graph moves. Scripts call
+  them in-process, and on expiry they raise `IdentityLockBusy`, naming the
+  holder's pid, before touching any graph.
+- `identity_lock.maintenance_max_hold_seconds` — the budget (default 60 s)
+  for one MAINTENANCE hold. A hold that lasts longer logs one
+  `identity_hold_overrun: <json>` WARNING on release, naming the groups, the
+  hold time and the pid. It is reported, not enforced.
+
+  All three are read per call, so a reload applies from the next call.
 - `reconciliation.live_workflow_max_worktree_age_hours` — the age (default
   168 h, 7 days) past which a registered task worktree whose branch has no
   recent own commit counts as stale (task 4341). Staleness downgrades
@@ -4421,6 +4437,35 @@ paired line per candidate. It exits 1 when any settled cell is tagged
 `result_missing` (see below), so a short table never reads as a complete
 measurement. It also exits 1, with an error message, when the project has no
 `runs.db` or the shape is unsupported.
+
+**Landed tests.** `orchestrator eval-shadow landed-tests [--limit-tasks N]
+[--control NAME] [--force] [--report-only] [--json]`
+(`orchestrator/src/orchestrator/evals/cli.py::eval_shadow_landed_tests_cmd`;
+takes the usual `--config`). For each landed implementer cell, it runs the
+test files production's landed change added or modified in that cell's kept
+tree. A blinded Claude adapter may repair how a test reaches the code, and
+gpt-6.2-sol on codex, under the ChatGPT login, audits a sample of those
+adaptations. It then prints each arm against the control, which is
+`shadow_eval.consequence_implementer` unless `--control` names another. The
+procedure is pre-registered in `plans/live-shadow-eval-prd.md`
+§"Production's landed tests (task 11772)"; `--limit-tasks 10` is its pilot.
+The check spends usage through one campaign usage gate. Each arm's record
+sits beside its cell's result as `<result stem>.landed-tests.json`. A re-run
+skips an arm whose record is complete unless `--force` is given. A record that
+is unmeasured, holds a test the adapter left unmeasured, or cannot be read is
+checked again by the next run without `--force`. `--report-only` reads the
+records without running anything. Because it reads stored records
+only, `--report-only` cannot show the gaps a run met: skipped cells, tasks
+without landed tests, and tasks whose base commit failed to provision.
+Blinded trees are made under
+`<project_root>-eval-worktrees/landed-tests/` and removed after each arm. The
+command exits 1 when an arm's record is unmeasured or unreadable, or a task's
+base commit failed to provision, and, like `report`, when the project has no
+`runs.db`. Each `report` line also shows its paired cells' landed-test shares
+in the `landed unmod/adapt/np/fail` column. When one of those records cannot
+be read (malformed, or written under an older schema) the column shows `?`,
+the line is tagged `landed_tests_unreadable`, and a trailer line names the
+record and why.
 
 **Storm escape.** The coordinator pauses itself, and files one escalation,
 when the daily budget, the failure streak, the cost ratio or an unreadable

@@ -953,6 +953,28 @@ class TestIdentityLockLeafIsGreenTier:
         assert d.applied_candidates[path] == {'old': old, 'new': 1.5}
         assert path not in d.restart_required
 
+    @pytest.mark.parametrize(
+        'leaf', ['maintenance_acquire_timeout_seconds', 'maintenance_max_hold_seconds'],
+    )
+    def test_the_maintenance_leaf_is_allowlisted(self, leaf):
+        assert f'identity_lock.{leaf}' in RELOADABLE_FIELDS
+
+    @pytest.mark.parametrize(
+        'leaf', ['maintenance_acquire_timeout_seconds', 'maintenance_max_hold_seconds'],
+    )
+    def test_a_changed_maintenance_value_lands_in_applied_candidates(self, leaf):
+        live = FusedMemoryConfig()
+        fresh = FusedMemoryConfig()
+        path = f'identity_lock.{leaf}'
+        old = getattr(live.identity_lock, leaf)
+        assert old != 1.5
+        object.__setattr__(fresh.identity_lock, leaf, 1.5)
+
+        d = diff_config(live, fresh)
+
+        assert d.applied_candidates[path] == {'old': old, 'new': 1.5}
+        assert path not in d.restart_required
+
 
 class TestWriteTriagePerCategoryLeafIsGreenTierAndAtomic:
     """The per-category cutoff map (task 3357), reloaded as ONE leaf.

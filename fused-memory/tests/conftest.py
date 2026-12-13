@@ -370,6 +370,27 @@ def _isolate_fm_data_dir(monkeypatch, tmp_path):
     monkeypatch.setenv('DARK_FACTORY_DATA_DIR', str(tmp_path / 'data'))
 
 
+@pytest.fixture(autouse=True)
+def _identity_hold_namespace():
+    """Run each test in its own identity-hold namespace, never the live server's (task 13035).
+
+    Every backend built during the test resolves this namespace, and the guard
+    aborts any production-namespace bind before the kernel sees it. A recorded
+    bind fails the test even if the code under test swallowed the exception.
+    The imports are function-local: a module-level one here would need an
+    ``E402`` suppression, which ``scripts/inline_suppressions.py`` refuses.
+    """
+    from _identity_hold_children import fresh_test_namespace
+    from _identity_hold_guard import guarding_production_holds
+
+    from fused_memory.backends.identity_holds import scoped_namespace
+
+    with guarding_production_holds() as production_binds, scoped_namespace(fresh_test_namespace()):
+        yield
+    if production_binds:
+        pytest.fail(f'test bound production identity holds: {production_binds!r}')
+
+
 @pytest.fixture
 def code_default_config(monkeypatch, tmp_path):
     """Resolve ``FusedMemoryConfig()`` from the SCHEMA alone, on request.
@@ -792,7 +813,7 @@ def make_backend_over_fake_graphiti():
         backend.client = fake  # type: ignore[assignment]
         backend._client_for = MagicMock(return_value=fake)  # type: ignore[method-assign]  # debt: task 12925
         backend._driver_for = MagicMock(return_value=None)  # type: ignore[method-assign]  # debt: task 12925
-        install_identity_mocks(backend)  # type: ignore[arg-type]
+        install_identity_mocks(backend, config=config)  # type: ignore[arg-type]  # debt: ticket tkt_0RY2YT03FD99KQ3GWMGXFSRZJ8
         return backend
 
     return _factory

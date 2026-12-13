@@ -20,6 +20,7 @@ from _stage1_report_fixtures import (
 )
 from df_access_classes import Connection, Row, UnixSocket
 from df_observation_file import (
+    COLLECTION,
     ChildAccess,
     FixtureWork,
     FunctionId,
@@ -34,10 +35,10 @@ from orchestrator.verify_cache.defect_filing import ChildReadSite, CodeSite, Def
 from orchestrator.verify_cache.observation_store import ObservationStore, TestRef
 from orchestrator.verify_cache.stage1.defects_table import (
     DefectsTableRow,
-    LibraryPackage,
     defects_table,
 )
 from orchestrator.verify_cache.stage1.passes import ReadPasses, read_store
+from orchestrator.verify_cache.stage1.sites import site_text
 
 THING_READ = FunctionId('orchestrator/src/orchestrator/x.py', 'Thing.read', 10)
 OTHER = FunctionId('orchestrator/src/orchestrator/y.py', 'other', 3)
@@ -99,6 +100,17 @@ def _exec_row(program: str) -> Row:
     return Row.TRACKED_FILE if program.startswith('{tree}') else Row.PLATFORM
 
 
+def _read_in_call(site: FunctionId) -> tuple[Record, ...]:
+    """Test T, whose own call of *site* read /srv/data."""
+    return (observed_test(T, accesses=(path_access('/srv/data', Row.UNLISTED_OUTSIDE_PATH, site),)),)
+
+
+def _read_in_load(owner: ModuleOwner | PackageOwner, triggered_in: str = COLLECTION) -> tuple[Record, ...]:
+    """Test T, and a load of *owner* triggered in *triggered_in* that read /srv/data."""
+    access = path_access('/srv/data', Row.UNLISTED_OUTSIDE_PATH, owner)
+    return (observed_test(T), observed_load(owner, triggered_in, accesses=(access,)))
+
+
 class TestRow28:
     def test_a_read_under_home_is_one_home_only_row_and_a_platform_read_is_none(
         self, store: ObservationStore, tree: Path, home: Path,
@@ -149,6 +161,7 @@ class TestSiteRule:
         records = (observed_test(T, children=(child(THING_READ, accesses=(reach,)),)),)
         [row] = _table(store, tree, home, records)
         assert row.site == CodeSite('orchestrator/src/orchestrator/x.py::Thing.read')
+        assert row.site_text == site_text(THING_READ)
         assert not row.home_only
 
     def test_a_package_load_is_a_library_row_that_is_not_fileable(
@@ -160,7 +173,8 @@ class TestSiteRule:
             observed_load(owner, T, accesses=(path_access('/srv/yaml.conf', Row.UNLISTED_OUTSIDE_PATH, owner),)),
         )
         [row] = _table(store, tree, home, records)
-        assert row.site == LibraryPackage('yaml')
+        assert row.site == owner
+        assert row.site_text == site_text(owner)
         assert not row.fileable
         assert row.unfileable_reason is not None
         assert 'library package' in row.unfileable_reason
@@ -196,6 +210,25 @@ class TestSiteRule:
         assert row.unfileable_reason is not None
         assert 'F1 cannot write this child read as a site' in row.unfileable_reason
         assert program_text in row.site_text
+        assert path in row.site_text
+
+    @pytest.mark.parametrize(
+        ('records', 'path'),
+        [
+            (_read_in_call(FunctionId('orchestrator/../x.py', 'f', 1)), 'orchestrator/../x.py'),
+            (_read_in_call(FunctionId('orchestrator/src/orchestrator/x.py', '', 1)), 'orchestrator/src/orchestrator/x.py'),
+            (_read_in_call(FunctionId('orchestrator/src/orchestrator/x.py', 'A::b', 1)), 'orchestrator/src/orchestrator/x.py'),
+            (_read_in_load(ModuleOwner('/srv/conf.py', None), T), '/srv/conf.py'),
+        ],
+        ids=['dot-dot-segment', 'no-member', 'two-separators', 'absolute-module'],
+    )
+    def test_a_code_site_f1_refuses_is_a_row_that_is_not_fileable(
+        self, store: ObservationStore, tree: Path, home: Path, records: tuple[Record, ...], path: str,
+    ) -> None:
+        [row] = _table(store, tree, home, records)
+        assert not row.fileable
+        assert row.unfileable_reason is not None
+        assert 'F1 cannot write' in row.unfileable_reason
         assert path in row.site_text
 
 
@@ -393,6 +426,25 @@ class TestToDefectRow:
         records = (observed_test(T, accesses=(path_access('/srv/data', Row.UNLISTED_OUTSIDE_PATH, THING_READ),)),)
         [row] = _table(store, tree, home, records)
         assert row.to_defect_row(hold=None).hold is None
+
+    @pytest.mark.parametrize(
+        'records',
+        [
+            _read_in_call(FunctionId('orchestrator/../x.py', 'f', 1)),
+            _read_in_load(ModuleOwner('/srv/conf.py', None), T),
+            _read_in_load(ModuleOwner('orchestrator/src/orchestrator/conf.py', None)),
+            (observed_test(T, children=(child(THING_READ, accesses=(child_read('/srv/x', Row.UNLISTED_OUTSIDE_PATH, '/opt/my tool'),)),)),),
+            _read_in_load(PackageOwner('yaml'), T),
+        ],
+        ids=['refused-code-site', 'refused-module', 'collection-load-no-test-was-charged-with', 'refused-child-read', 'library-package'],
+    )
+    def test_a_row_that_is_not_fileable_refuses_to_become_an_f1_row(
+        self, store: ObservationStore, tree: Path, home: Path, records: tuple[Record, ...],
+    ) -> None:
+        [row] = _table(store, tree, home, records)
+        assert not row.fileable
+        with pytest.raises(ValueError, match='not fileable'):
+            row.to_defect_row(hold=None)
 
     def test_the_statement_lists_a_bounded_number_of_accesses(self, store: ObservationStore, tree: Path, home: Path) -> None:
         accesses = tuple(path_access(f'/srv/data/{index}', Row.UNLISTED_OUTSIDE_PATH, THING_READ) for index in range(50))

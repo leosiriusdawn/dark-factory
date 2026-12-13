@@ -31,14 +31,13 @@ contention with the γ/W6 normalization work landing in graphiti_client.py
 concurrently (PRD G4). Every budget's ``op`` names the public function that
 was running; a private helper takes it from its caller.
 
-Every public mutator holds ``GraphitiBackend.identity_locks`` over each
-project graph it touches. The hold is in-process only: scripts run in their own processes,
-and the cross-process design is gate σ.
+Every public mutator holds each project graph it touches, in-process and
+host-wide, through ``GraphitiBackend.bounded_identity_locks`` as a MAINTENANCE
+caller, bounded by ``identity_lock.maintenance_acquire_timeout_seconds``.
 """
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import types
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -46,28 +45,14 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from fused_memory.backends.graph_access import GraphHandle
-from fused_memory.backends.graphiti_client import NodeNotFoundError
+from fused_memory.backends.graphiti_client import IdentityCaller, NodeNotFoundError
 from fused_memory.backends.relates_to_schema import (
     CROSS_GRAPH_REASSERTED_PROPERTIES,
     cross_graph_property_map,
 )
 from fused_memory.embedder.width import ContainerFamily, require_vector_width
-from fused_memory.utils.validation import is_path_shaped_name
 
 logger = logging.getLogger(__name__)
-
-
-def _identity_locks(graphiti: Any, *graphs: str) -> contextlib.AbstractAsyncContextManager[None]:
-    """``graphiti.identity_locks`` over *graphs*, bounded by the live config.
-
-    A path-shaped leak graph is skipped: ``identity_lock`` refuses path-shaped
-    ids, as every writer does, so no in-process holder can lock it and skipping
-    it gives up no serialization.
-    """
-    project_graphs = tuple(g for g in graphs if not is_path_shaped_name(g))
-    return graphiti.identity_locks(
-        project_graphs, timeout=graphiti.config.identity_lock.acquire_timeout_seconds,
-    )
 
 
 # falkordb.query_result.ResultSetScalarTypes.VALUE_VECTORF32 -- the compact-
@@ -557,7 +542,9 @@ async def create_moved_node(
             hitting this should route *uuid* through ``merge_foreign_duplicate``
             instead.
     """
-    async with _identity_locks(graphiti, source_graph, target_graph):
+    async with graphiti.bounded_identity_locks(
+        (source_graph, target_graph), caller=IdentityCaller.MAINTENANCE,
+    ):
         outcome = await _create_entity_in_target(
             graphiti, uuid, source_graph, target_graph,
             op='create_moved_node', rewrite_group_id=rewrite_group_id,
@@ -885,7 +872,9 @@ async def move_entity_across_graphs(
             op='move_entity_across_graphs', expected_width=expected_width, target_graph=target_graph,
         ))
 
-    async with _identity_locks(graphiti, source_graph, target_graph):
+    async with graphiti.bounded_identity_locks(
+        (source_graph, target_graph), caller=IdentityCaller.MAINTENANCE,
+    ):
         outcome = await _create_entity_in_target(
             graphiti, uuid, source_graph, target_graph,
             op='move_entity_across_graphs', rewrite_group_id=rewrite_group_id,
@@ -1317,7 +1306,9 @@ async def recreate_subgraph_relationships(graphiti: Any, specs: list[dict]) -> S
     result = SubgraphEdgeResult()
     touched = [spec[end] for spec in specs for end in ('source_graph', 'target_graph')]
     try:
-        async with _identity_locks(graphiti, *touched):
+        async with graphiti.bounded_identity_locks(
+            touched, caller=IdentityCaller.MAINTENANCE,
+        ):
             await _recreate_subgraph_relationships_batch(
                 graphiti, specs, result, op='recreate_subgraph_relationships',
             )
@@ -1708,7 +1699,9 @@ async def delete_source_node(graphiti: Any, uuid: str, source_graph: str) -> Non
     Returns:
         None.
     """
-    async with _identity_locks(graphiti, source_graph):
+    async with graphiti.bounded_identity_locks(
+        (source_graph,), caller=IdentityCaller.MAINTENANCE,
+    ):
         source = graphiti.graph_access.graph(source_graph)
         await source.query(
             'MATCH (n:Entity {uuid: $uuid}) DETACH DELETE n',
@@ -1806,7 +1799,9 @@ async def create_moved_episode(
         NodeNotFoundError: if no Episodic node with *uuid* exists in
             *source_graph* (and it is also absent from *target_graph*).
     """
-    async with _identity_locks(graphiti, source_graph, target_graph):
+    async with graphiti.bounded_identity_locks(
+        (source_graph, target_graph), caller=IdentityCaller.MAINTENANCE,
+    ):
         source = graphiti.graph_access.graph(source_graph)
         target = graphiti.graph_access.graph(target_graph)
 
@@ -1917,7 +1912,9 @@ async def delete_source_episode(graphiti: Any, uuid: str, source_graph: str) -> 
     Returns:
         None.
     """
-    async with _identity_locks(graphiti, source_graph):
+    async with graphiti.bounded_identity_locks(
+        (source_graph,), caller=IdentityCaller.MAINTENANCE,
+    ):
         source = graphiti.graph_access.graph(source_graph)
         await source.query(
             'MATCH (n:Episodic {uuid: $uuid}) DETACH DELETE n',
@@ -2036,7 +2033,9 @@ async def merge_foreign_duplicate(
         recreate silently matched nothing -- see
         ``_read_relates_to_edge_uuids``) rather than a tautology.
     """
-    async with _identity_locks(graphiti, wrong_graph, home_graph):
+    async with graphiti.bounded_identity_locks(
+        (wrong_graph, home_graph), caller=IdentityCaller.MAINTENANCE,
+    ):
         wrong = graphiti.graph_access.graph(wrong_graph)
         home = graphiti.graph_access.graph(home_graph)
 

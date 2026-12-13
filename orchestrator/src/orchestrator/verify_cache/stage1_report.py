@@ -66,7 +66,6 @@ from orchestrator.verify_cache.stage1_report_limits import FILING_CAP
 from orchestrator.verify_cache.tree_objects import TreeReadError
 
 EXIT_COULD_NOT_READ = 1
-NO_PRODUCER_TEXT = 'no producer has written here'
 REPORT_RECORD_FORMAT = 1
 _DETAILS_SHOWN = 3
 
@@ -86,11 +85,12 @@ class SectionState(StrEnum):
 
 
 STATE_TEXT: Mapping[SectionState, str] = MappingProxyType({
-    SectionState.NO_PRODUCER: NO_PRODUCER_TEXT,
+    SectionState.NO_PRODUCER: 'no producer has written here',
     SectionState.NO_USABLE_PASS: 'no observed pass is usable',
     SectionState.MEASURED: 'measured',
     SectionState.COULD_NOT_READ: 'could not read what the passes wrote',
 })
+_TABLE_4_STATE = SectionState.NO_PRODUCER
 
 
 @dataclass(frozen=True)
@@ -187,7 +187,7 @@ async def _home_hold(read: StoreRead, tables: Tables, tree: Path) -> str | None:
 def _filed_rows(tables: Tables, home_hold: str | None) -> list[DefectRow]:
     """Every fileable row of tables 1 and 3, with its hold; unfileable rows are printed only."""
     defects = [row.to_defect_row(hold=home_hold if row.home_only else None) for row in tables.defects if row.fileable]
-    flags = [row.to_defect_row() for row in tables.flags if row.site is not None]
+    flags = [row.to_defect_row() for row in tables.flags if row.fileable]
     return [*defects, *flags]
 
 
@@ -241,7 +241,7 @@ def render(report: Report) -> Iterator[str]:
     )
     yield from (f'  {ref.module}: {ref.test}' for ref in report.tables.unobserved_too)
     yield 'Table 4: On the widest key'
-    yield f'  {NO_PRODUCER_TEXT}'
+    yield f'  {STATE_TEXT[_TABLE_4_STATE]}'
     yield from _filing_lines(report.filing)
 
 
@@ -312,7 +312,6 @@ def _gaps_line(row: GapsTableRow) -> str:
 
 
 def _flags_line(row: FlagsTableRow) -> str:
-    site = row.site.anchor if row.site is not None else row.tests[0].ref.test
     per_test = '; '.join(
         f'{test.ref.test} only observed {test.only_observed_passes}, unobserved too {test.unobserved_too_passes}'
         f'{test.window_text}{", more likely a flake" if test.likely_flake else ""}'
@@ -320,7 +319,7 @@ def _flags_line(row: FlagsTableRow) -> str:
     )
     state = f'; held: {row.hold}' if row.hold else ''
     unfiled = f'; not filed: {row.unfileable_reason}' if row.unfileable_reason else ''
-    return f'  {site}: {_counted(len(row.tests), row.seconds)}; {per_test}{state}{unfiled}'
+    return f'  {row.site_text}: {_counted(len(row.tests), row.seconds)}; {per_test}{state}{unfiled}'
 
 
 def _filing_lines(filing: FilingOutcome) -> Iterator[str]:
@@ -427,7 +426,7 @@ def _sections(report: Report) -> dict[str, SectionRecord]:
         'failed_unobserved_too': SectionRecord(
             _flags_state(read), len(tables.unobserved_too), len(tables.unobserved_too), 0.0,
         ),
-        'table_4': SectionRecord(SectionState.NO_PRODUCER, 0, 0, 0.0),
+        'table_4': SectionRecord(_TABLE_4_STATE, 0, 0, 0.0),
     }
 
 

@@ -633,7 +633,9 @@ def verify_cache_report_cmd(config: OrchestratorConfig, file_every_hours: float)
     from orchestrator.verify_cache.observed_pass import say
     from orchestrator.verify_cache.stage1_report import (
         EXIT_COULD_NOT_READ,
+        STATE_TEXT,
         ReportInputs,
+        SectionState,
         run_report,
     )
 
@@ -641,7 +643,7 @@ def verify_cache_report_cmd(config: OrchestratorConfig, file_every_hours: float)
     try:
         main_checkout = main_checkout_of(tree)
     except CheckoutRootError as exc:
-        say(f'could not read what the passes wrote: no main checkout for {tree}: {exc}')
+        say(f'{STATE_TEXT[SectionState.COULD_NOT_READ]}: no main checkout for {tree}: {exc}')
         sys.exit(EXIT_COULD_NOT_READ)
     inputs = ReportInputs(
         tree=tree,

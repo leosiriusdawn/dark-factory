@@ -85,8 +85,9 @@ from orchestrator.evals.shadow_runner import (
 from orchestrator.evals.snapshots import cleanup_eval_worktree, eval_worktree_root
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, _run
-from orchestrator.harness import TaskReport, task_report_from_run
+from orchestrator.harness import task_report_from_run
 from orchestrator.implementer_brief_variant import ImplementerBriefVariant
+from orchestrator.run_reports import TaskReport
 from orchestrator.run_store import RunStore, ShadowCell, ShadowCellQuery
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.shadow_eval import ShadowCoordinator

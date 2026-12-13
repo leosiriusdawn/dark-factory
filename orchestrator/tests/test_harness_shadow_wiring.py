@@ -35,8 +35,9 @@ from orchestrator import harness as harness_mod
 from orchestrator.background_service import BackgroundService, LifecycleService, ManagedService
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore
-from orchestrator.harness import Harness, TaskReport, task_report_from_run
+from orchestrator.harness import Harness, task_report_from_run
 from orchestrator.requeue_cause import RequeueCause
+from orchestrator.run_reports import TaskReport
 from orchestrator.run_store import RunStore, ShadowCell
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.shadow_eval import ShadowCoordinator

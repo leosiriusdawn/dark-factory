@@ -4917,23 +4917,18 @@ class TestSpeculativeMergeWorker:
             queue.put_nowait(req_n1)
             queue.put_nowait(req_n2)
 
-            # Wait for both N+1 and N+2 to sit in the verifier queue — proves the
-            # two-deep speculative prefetch ran (only possible at K=2).
-            # 30s (not the file's more common 15s poll budget): under heavy
-            # `-n auto` host load the real git-subprocess merges backing N+1/N+2
-            # can exceed 15s wall-clock with no logic fault (mirrors the sibling
-            # test_chain_invalidated_pre_rebased_n2_verify_runs).  The assertion
-            # — N+1 and N+2 must both reach the verifier queue — is unchanged.
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline:
-                if worker._verifier_queue.qsize() >= 2:
-                    break
-                await asyncio.sleep(0.05)
-            else:
-                pytest.fail(
-                    'N+1 and N+2 did not both appear in the verifier queue within '
-                    '30 s.  N+2 must be speculatively prefetched after N+1 (K=2).'
-                )
+            # Wait, with no deadline, until N+1 and N+2 are both on the verifier
+            # queue: their progress is git merges, which a starved host slows
+            # without bound. Both waiting proves the two-deep speculative
+            # prefetch ran, which only K=2 allows.
+            await LaneRun(worker_task).until(
+                lambda: all(
+                    lane_state(worker, req.request_id) == 'awaiting_verify'
+                    for req in (req_n1, req_n2)
+                ),
+                label='sf-n1 and sf-n2 awaiting verify behind gated sf-n (K=2)',
+                unresolved=(req_n, req_n1, req_n2),
+            )
 
             # Release gate → N passes verify → main advances; N+1 and N+2 land in
             # order on the advanced tree.
@@ -5039,24 +5034,17 @@ class TestSpeculativeMergeWorker:
             queue.put_nowait(req_n1)
             queue.put_nowait(req_n2)
 
-            # 30 s (not the file's more common 15 s poll budget) to match this
-            # same test's own wait_for(..., timeout=30) calls below: under
-            # heavy host load the real git-subprocess merges backing N+1/N+2
-            # can occasionally exceed 15 s wall-clock with no logic fault
-            # (observed flake: attempt-1 timed out at 15 s while 667/668
-            # sibling tests passed; the identical scenario passed repeatedly
-            # in isolation and full-file reruns). The assertion itself —
-            # N+1 and N+2 must both reach the verifier queue — is unchanged.
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline:
-                if worker._verifier_queue.qsize() >= 2:
-                    break
-                await asyncio.sleep(0.05)
-            else:
-                pytest.fail(
-                    'N+1 and N+2 did not both appear in the verifier queue within '
-                    '30 s.  N+2 must be speculatively prefetched after N+1 (K=2).'
-                )
+            # Wait, with no deadline, until N+1 and N+2 are both on the verifier
+            # queue: their progress is git merges, which a starved host slows
+            # without bound.
+            await LaneRun(worker_task).until(
+                lambda: all(
+                    lane_state(worker, req.request_id) == 'awaiting_verify'
+                    for req in (req_n1, req_n2)
+                ),
+                label='pr-n1 and pr-n2 awaiting verify behind gated pr-n (K=2)',
+                unresolved=(req_n, req_n1, req_n2),
+            )
 
             gate_open.set()
             outcome_n = await wait_responsive(req_n.result, label='pr-n: MergeOutcome')
@@ -5156,21 +5144,17 @@ class TestSpeculativeMergeWorker:
             queue.put_nowait(req_n1)
             queue.put_nowait(req_n2)
 
-            # 30s (not the file's more common 15s poll budget): under heavy
-            # `-n auto` host load the real git-subprocess merges backing N+1/N+2
-            # can exceed 15s wall-clock with no logic fault (mirrors the sibling
-            # test_chain_invalidated_pre_rebased_n2_verify_runs).  The assertion
-            # — N+1 and N+2 must both reach the verifier queue — is unchanged.
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline:
-                if worker._verifier_queue.qsize() >= 2:
-                    break
-                await asyncio.sleep(0.05)
-            else:
-                pytest.fail(
-                    'N+1 and N+2 did not both appear in the verifier queue within '
-                    '30 s.  N+2 must be speculatively prefetched after N+1 is built.'
-                )
+            # Wait, with no deadline, until N+1 and N+2 are both on the verifier
+            # queue: their progress is git merges, which a starved host slows
+            # without bound.
+            await LaneRun(worker_task).until(
+                lambda: all(
+                    lane_state(worker, req.request_id) == 'awaiting_verify'
+                    for req in (req_n1, req_n2)
+                ),
+                label='prb-n1 and prb-n2 awaiting verify behind gated prb-n (K=2)',
+                unresolved=(req_n, req_n1, req_n2),
+            )
 
             gate_open.set()
             outcome_n = await wait_responsive(req_n.result, label='prb-n: MergeOutcome')

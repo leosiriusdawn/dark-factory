@@ -4,8 +4,8 @@ test session (plans/verify-result-cache-prd-a7-per-test.md A7.7, leaf H1).
 
 The switch and the toolchain lookup are pure seams tested here directly. The session mask is
 driven through in-process inner sessions (``medium``), so row 47 runs in the merge gate; only
-the ``uv run`` check spawns a nested session (``large``), because it must inherit the real
-environment.
+the ``uv run`` and ``cargo`` checks spawn nested sessions (``large``), because they must inherit
+the real environment.
 """
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from df_test_environment import EMPTY_HOME_ENV, empty_home_requested, toolchain_
 
 _UV_NAMES = ('UV_CACHE_DIR', 'UV_PYTHON_INSTALL_DIR', 'UV_CONFIG_FILE')
 _GIT_CONFIG_NAMES = ('GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM')
-_RECORDED = ('HOME', 'XDG_CONFIG_HOME', *_GIT_CONFIG_NAMES, *_UV_NAMES)
+_RECORDED = ('HOME', 'XDG_CONFIG_HOME', *_GIT_CONFIG_NAMES, *_UV_NAMES, 'RUSTUP_HOME')
 
 _RECORDER = (
     'import json\n'
@@ -151,6 +151,15 @@ def test_uv_runs_under_the_masked_home():
     record('uv', ran=ran, cache=_uv('cache', 'dir'), python=_uv('python', 'dir'))
 """
 
+_CARGO_RUN_PROBE = _RECORDER + """
+import subprocess
+
+
+def test_cargo_runs_under_the_masked_home():
+    done = subprocess.run(['cargo', '--version'], capture_output=True, text=True, check=False)
+    record('cargo', ran={'returncode': done.returncode, 'stdout': done.stdout, 'stderr': done.stderr})
+"""
+
 
 class _ArmsLikeATestRoot:
     """Arms the inner session as every test root does, cut to the one isolation fixture under
@@ -203,6 +212,7 @@ def test_toolchain_names_already_set_are_kept_verbatim_and_nothing_is_asked(tmp_
         'UV_CACHE_DIR': str(tmp_path / 'cache'),
         'UV_PYTHON_INSTALL_DIR': str(tmp_path / 'python'),
         'UV_CONFIG_FILE': str(tmp_path / 'uv.toml'),
+        'RUSTUP_HOME': str(tmp_path / 'rustup'),
     }
     failing_uv = _fake_uv(tmp_path / 'bin', 'exit 97\n')
     environ = {
@@ -245,6 +255,43 @@ def test_no_uv_config_file_is_exported_when_none_exists(tmp_path: Path) -> None:
     }
 
     assert 'UV_CONFIG_FILE' not in toolchain_dirs(environ)
+
+
+@pytest.mark.parametrize('rustup_home', [None, ''])
+def test_rustups_home_under_home_is_exported_when_rustup_home_is_unset(
+    tmp_path: Path, rustup_home: str | None,
+) -> None:
+    home = tmp_path / 'home'
+    _empty_dir(home / '.rustup')
+    environ = {**_uv_dirs_preset(tmp_path), 'HOME': str(home)}
+    if rustup_home is not None:
+        environ['RUSTUP_HOME'] = rustup_home
+
+    assert toolchain_dirs(environ)['RUSTUP_HOME'] == str(home / '.rustup')
+
+
+def test_a_set_rustup_home_wins_over_a_rustup_dir_under_home(tmp_path: Path) -> None:
+    home = tmp_path / 'home'
+    _empty_dir(home / '.rustup')
+    elsewhere = str(tmp_path / 'elsewhere')
+    environ = {**_uv_dirs_preset(tmp_path), 'HOME': str(home), 'RUSTUP_HOME': elsewhere}
+
+    assert toolchain_dirs(environ)['RUSTUP_HOME'] == elsewhere
+
+
+@pytest.mark.parametrize('home', ['empty', 'unset', 'relative'])
+def test_no_rustup_home_is_exported_without_a_rustup_dir_under_an_absolute_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, home: str,
+) -> None:
+    environ = _uv_dirs_preset(tmp_path)
+    if home == 'empty':
+        environ['HOME'] = str(_empty_dir(tmp_path / 'home'))
+    elif home == 'relative':
+        monkeypatch.chdir(tmp_path)
+        _empty_dir(tmp_path / 'relative-home' / '.rustup')
+        environ['HOME'] = 'relative-home'
+
+    assert 'RUSTUP_HOME' not in toolchain_dirs(environ)
 
 
 def test_without_a_uv_to_ask_neither_uv_dir_is_exported(tmp_path: Path) -> None:
@@ -470,6 +517,23 @@ def test_uv_run_works_inside_a_masked_test_and_leaves_the_home_empty(
     assert seen['ran']['stdout'] == 'uv-ran', seen
     assert seen['cache']['stdout'] == outer_cache, seen
     assert seen['python']['stdout'] == outer_python, seen
+    assert seen['home_entries'] == [], seen
+
+
+@pytest.mark.large
+def test_cargo_runs_inside_a_masked_test(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    if shutil.which('cargo') is None:
+        pytest.skip('cargo not on PATH')
+    monkeypatch.setenv(EMPTY_HOME_ENV, '1')
+    root = tmp_path / 'cargo_run'
+
+    result = run_nested_pytest(root, {'conftest.py': _ARMING_CONFTEST, 'test_cargo_probe.py': _CARGO_RUN_PROBE})
+
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    seen = _records(root)['cargo']
+    assert seen['ran']['returncode'] == 0, seen
+    assert seen['ran']['stdout'].startswith('cargo '), seen
     assert seen['home_entries'] == [], seen
 
 

@@ -72,7 +72,6 @@ from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 from orchestrator.offline_lane_names import LEGACY_COMMANDS, command_key, name_slug
-from orchestrator.routing import DEFAULT_ALLOWED_MODELS, DEFAULT_LADDER
 from orchestrator.shadow_types import ShadowShape
 from orchestrator.steward_session_mode import StewardSessionMode
 from orchestrator.task_priority import PRIORITY_TIERS
@@ -556,6 +555,24 @@ class RoutingRule(BaseModel):
     set: RuleSet = Field(default_factory=RuleSet)
 
 
+# The CODE-DEFAULT Claude-backend allowlist (task beta): what a config that
+# specifies no routing.allowed_models falls back to. It deliberately carries
+# no fable alias, because admission is a per-config operator decision rather
+# than a code default that would silently apply to every project the factory
+# operates. An operator config MAY admit one (dark-factory's own does), and
+# orchestrator/src/orchestrator/routing.py::probe_models unions in
+# FABLE_CANDIDATE_MODEL either way, so the candidate is exercised even where a
+# config has not admitted it.
+DEFAULT_ALLOWED_MODELS: tuple[str, ...] = ('haiku', 'sonnet', 'opus')
+
+# Default model ladder (weakest -> strongest), used by the resolver (task
+# epsilon) for ladder-relative rule bumps (RoutingRule.set.model == '+N',
+# clamped at the top). Distinct from DEFAULT_ALLOWED_MODELS: the ladder is an
+# ORDER consulted only for relative bumps, while the allowlist is an
+# unordered admission set consulted at every resolution layer.
+DEFAULT_LADDER: tuple[str, ...] = ('haiku', 'sonnet', 'opus')
+
+
 class RoutingConfig(BaseModel):
     """Model allowlist + policy-rule table (tasks beta/epsilon,
     plans/adaptive-model-routing-prd.md).
@@ -563,13 +580,12 @@ class RoutingConfig(BaseModel):
     ``allowed_models`` is the fail-fast admission list enforced by
     ``OrchestratorConfig._validate_models_in_allowlist`` against every
     claude-backend role's configured model string (``models.<role>`` and
-    ``unblock_auto.model``). Defaults from ``routing.DEFAULT_ALLOWED_MODELS``
-    — the PRD-named "allowlist home" — so this schema and its default stay
-    single-sourced.
+    ``unblock_auto.model``). Defaults from ``DEFAULT_ALLOWED_MODELS``, so
+    this schema and its default stay single-sourced.
 
     ``ladder`` orders models weakest -> strongest for ladder-relative rule
-    bumps (``RuleSet.model == '+N'``); defaults from
-    ``routing.DEFAULT_LADDER``. ``per_model_daily_ceiling_usd`` is an
+    bumps (``RuleSet.model == '+N'``); defaults from ``DEFAULT_LADDER``.
+    ``per_model_daily_ceiling_usd`` is an
     optional per-model trailing-24h USD spend ceiling (task epsilon
     invariant 6) — empty by default, so the ceiling check never trips and
     ``_invoke`` never issues the extra cost_store read at stock config.
