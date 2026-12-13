@@ -1,0 +1,2 @@
+[pytest11]
+df_agent_pytest_recorder = _df_agent_pytest_recorder
