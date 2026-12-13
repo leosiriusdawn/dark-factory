@@ -619,11 +619,12 @@ class TestFiling:
         assert status == 0
         assert fake.submitted_keys() == (_site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),)
         assert not any(line.startswith('# Filing: not attempted') for line in lines)
-        assert any(line.startswith('# Filing: interrupted') for line in lines)
+        assert any(line.startswith('# Filing: interrupted') and str(record_dir) in line for line in lines)
         filing = _last_run(layout)['filing']
         assert filing['attempted'] is True
         assert filing['submitted'] is None
-        assert filing['interrupted']
+        assert filing['interrupted'].startswith(('FileExistsError', 'NotADirectoryError'))
+        assert str(record_dir) in filing['interrupted']
 
     async def test_an_unreachable_server_is_printed_and_recorded_with_exit_0(
         self, layout: Layout, capsys: pytest.CaptureFixture[str],

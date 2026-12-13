@@ -24,12 +24,10 @@ from orchestrator.verify_cache.defect_filing import (
     DefectRow,
     Filed,
     Filer,
-    FilingInProgress,
-    FilingLockUnavailable,
+    FilingNotStarted,
     FilingRun,
     FilingState,
     Instrument,
-    RunRecordUnreadable,
     check_attempt,
     run_record_path,
 )
@@ -210,12 +208,8 @@ async def _attempt(inputs: ReportInputs, rows: list[DefectRow], run: FilingRun) 
     """Call the filer on rows it accepts; only F1's typed pre-call failures mean nothing reached the server."""
     try:
         return FilingAttempted(await inputs.filer(rows, FILING_CAP, inputs.file_every_hours, run))
-    except FilingInProgress as exc:
-        return FilingNotAttempted(f'another filing attempt is in progress: {exc}')
-    except RunRecordUnreadable as exc:
-        return FilingNotAttempted(f'the filing run record is unreadable: {exc}')
-    except FilingLockUnavailable as exc:
-        return FilingNotAttempted(f'the filing lock could not be taken: {exc}')
+    except FilingNotStarted as exc:
+        return FilingNotAttempted(str(exc))
     except (OSError, ValueError) as exc:
         return FilingInterrupted(f'{type(exc).__name__}: {exc}')
 

@@ -21,6 +21,7 @@ from orchestrator.verify_cache.defect_filing import (
     Filed,
     FilingInProgress,
     FilingLockUnavailable,
+    FilingNotStarted,
     FilingRun,
     FilingState,
     Instrument,
@@ -413,6 +414,7 @@ class TestOneAttemptAtATime:
         assert isinstance(running, Filed)
         assert running.counts()[FilingState.FILED] == CAP
         assert isinstance(overlapping, FilingInProgress)
+        assert isinstance(overlapping, FilingNotStarted)
         assert later.server_answered is True
         assert len(fake.calls('submit_task')) == CAP
         record = read_run_record(tmp_path, Instrument.REPORT)
@@ -453,6 +455,7 @@ class TestRefusedBeforeAnyCall:
             await _attempt(server.url, _numbered_rows(2), _run(tmp_path, T0))
 
         assert str(record_dir) in str(unavailable.value)
+        assert isinstance(unavailable.value, FilingNotStarted)
         assert fake.calls() == ()
 
     @pytest.mark.parametrize(('rows', 'cap', 'hours', 'match'), [
@@ -813,4 +816,5 @@ class TestLookupFact:
             await _attempt(server.url, _numbered_rows(2), _run(tmp_path, T0))
 
         assert str(path) in str(unreadable.value)
+        assert isinstance(unreadable.value, FilingNotStarted)
         assert fake.calls() == ()

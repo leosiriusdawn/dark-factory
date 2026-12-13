@@ -103,10 +103,9 @@ from orchestrator.verify_cache.defect_filing import (
     DefectRow,
     DefectTable,
     Filer,
-    FilingInProgress,
+    FilingNotStarted,
     FilingRun,
     Instrument,
-    RunRecordUnreadable,
     file_rows,
 )
 from orchestrator.verify_cache.observation_store import (
@@ -1134,7 +1133,7 @@ async def _file(
     run = FilingRun(inputs.main_checkout, Instrument.CENSUS, record.census_id, now, load_area_map(inputs.main_checkout))
     try:
         filed = await filer(rows, FILING_CAP, FILING_INTERVAL_HOURS, run)
-    except (FilingInProgress, RunRecordUnreadable) as exc:
+    except FilingNotStarted as exc:
         say(f'filing skipped: {exc}')
         return
     counts = ', '.join(f'{state}: {count}' for state, count in filed.counts().items())

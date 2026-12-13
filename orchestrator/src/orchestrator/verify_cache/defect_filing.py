@@ -334,22 +334,26 @@ class RunRecord:
     dropped: Mapping[str, DroppedEntry] = field(default_factory=dict)
 
 
-class RunRecordUnreadable(Exception):
+class FilingNotStarted(Exception):
+    """An attempt that stopped before any call to the task server; it filed and resolved nothing."""
+
+
+class RunRecordUnreadable(FilingNotStarted):
     def __init__(self, path: Path, why: str) -> None:
         self.path = path
         self.why = why
-        super().__init__(f'the defect filing run record {path} cannot be read: {why}')
+        super().__init__(f'the defect filing run record {path} is unreadable: {why}')
 
 
-class FilingInProgress(Exception):
+class FilingInProgress(FilingNotStarted):
     """Another attempt by the same instrument holds its run record; this attempt filed nothing."""
 
     def __init__(self, lock_path: Path) -> None:
         self.lock_path = lock_path
-        super().__init__(f'another defect filing attempt holds {lock_path}; this attempt filed nothing')
+        super().__init__(f'another defect filing attempt is in progress and holds {lock_path}; this attempt filed nothing')
 
 
-class FilingLockUnavailable(Exception):
+class FilingLockUnavailable(FilingNotStarted):
     """The instrument's run-record lock could not be taken; raised before any call to the task server."""
 
     def __init__(self, lock_path: Path, why: str) -> None:
@@ -522,8 +526,9 @@ async def file_rows(
 
     An attempt whose key lookup the task server did not answer files and
     resolves nothing. Either way the run record says whether it answered.
-    An attempt begun while another by the same instrument runs raises
-    FilingInProgress before any call.
+    Raises FilingNotStarted (FilingInProgress, FilingLockUnavailable or
+    RunRecordUnreadable) before any call, when the attempt filed nothing;
+    any other error may follow submissions.
     """
     keyed = _checked(rows, cap, since_last_filing_hours, run)
     with _sole_attempt(run):
