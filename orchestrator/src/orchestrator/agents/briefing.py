@@ -491,6 +491,11 @@ def _caller_agent_id(task_id: str | None, role: str) -> str:
     return f'claude-task-{task_id}-{role}' if task_id else f'claude-{role}'
 
 
+def _caller(scope: BriefingScope, role: str) -> Caller:
+    """Who a dispatch about *scope* by *role* asks the task store as."""
+    return Caller(_caller_agent_id(scope.task_id, role), scope.task_id)
+
+
 def _plan_scope(plan: dict, task_id: str | None) -> BriefingScope:
     """Scope a post-planning role from the plan it was handed.
 
@@ -1859,10 +1864,10 @@ Handle this escalation, then call `resolve_issue` with a summary.
         *landed_paths* are the files whose recent landings the section lists;
         only the plan-briefed roles pass them.
         """
-        caller = Caller(_caller_agent_id(scope.task_id, role), scope.task_id)
+        caller = _caller(scope, role)
         context, related = await asyncio.gather(
             self._memory_recall.context_block(scope, caller.agent_id),
-            self._related_tasks.related_section(scope.task_id, landed_paths, caller),
+            self._related_tasks.related_section(landed_paths, caller),
         )
         return f'{context}\n\n{related}' if related else context
 
@@ -1871,10 +1876,9 @@ Handle this escalation, then call `resolve_issue` with a summary.
     ) -> tuple[str, DependencyFacts | ReadFailed | None]:
         """The memory context for a task-scoped dispatch, read alongside the live facts of the task's dependencies."""
         scope = BriefingScope.from_task(task)
-        caller = Caller(_caller_agent_id(scope.task_id, role), scope.task_id)
         context, dependencies = await asyncio.gather(
             self._get_memory_context(scope, role),
-            self._related_tasks.dependency_facts(dependency_refs(task), caller),
+            self._related_tasks.dependency_facts(dependency_refs(task), _caller(scope, role)),
         )
         return context, dependencies
 

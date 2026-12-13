@@ -145,6 +145,30 @@ class TestDependencyLine:
         )
 
     @pytest.mark.asyncio
+    async def test_ref_the_reply_leaves_out_is_marked_not_answered(self, tmp_path):
+        reply = task_facts_reply(
+            fact_entry('dark_factory:7403', title='Short title'),
+            fact_entry('reify:132', status='in-progress', title='Reify work'),
+        )
+        line = await _dependency_line(as_text(reply), tmp_path, refs=('7403', '7404', 'reify:132'))
+        assert line == (
+            '**Dependencies:** 7403 "Short title" (done) · reify:132 "Reify work" (in-progress)'
+            ' · 7404 (not answered)'
+        )
+
+    @pytest.mark.asyncio
+    async def test_qualified_ref_in_the_own_project_counts_as_answered(self, tmp_path):
+        reply = task_facts_reply(fact_entry('dark_factory:7403', title='Short title'))
+        line = await _dependency_line(as_text(reply), tmp_path, refs=('dark_factory:7403',))
+        assert line == '**Dependencies:** 7403 "Short title" (done)'
+
+    @pytest.mark.asyncio
+    async def test_reply_without_read_at_still_titles_the_line(self, tmp_path):
+        reply = {'tasks': [fact_entry('dark_factory:7403', title='Short title')]}
+        line = await _dependency_line(as_text(reply), tmp_path, refs=('7403',))
+        assert line == '**Dependencies:** 7403 "Short title" (done)'
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(('reply', 'reason'), [
         (MemoryFailure.TIMEOUT, 'timeout'),
         (MemoryFailure.TRANSPORT, 'transport'),
@@ -182,14 +206,14 @@ SIMILAR_HEADER = (
 
 async def _similar_section(reply: str | MemoryFailure, tmp_path: Path) -> str:
     call_tool = FakeCallTool({'search_tasks': reply})
-    return await _reads(call_tool, tmp_path).related_section('9000', (), CALLER)
+    return await _reads(call_tool, tmp_path).related_section((), CALLER)
 
 
 class TestSimilarTasks:
     @pytest.mark.asyncio
     async def test_one_search_tasks_call_by_similar_to(self, tmp_path):
         call_tool = FakeCallTool({'search_tasks': as_text(similar_tasks_reply())})
-        await _reads(call_tool, tmp_path).related_section('9000', (), CALLER)
+        await _reads(call_tool, tmp_path).related_section((), CALLER)
         assert [name for name, _, _ in call_tool.calls] == ['search_tasks']
         assert call_tool.calls_to('search_tasks') == [{
             'project_root': str(tmp_path),
@@ -241,9 +265,17 @@ class TestSimilarTasks:
         assert block.startswith(f'**Most similar other tasks** could not be read: {reason}')
 
     @pytest.mark.asyncio
+    async def test_degraded_reply_without_an_error_is_not_none_found(self, tmp_path):
+        section = await _similar_section(as_text({'results': [], 'degraded': True}), tmp_path)
+        assert section == (
+            '# Related tasks\n\n**Most similar other tasks** could not be read: '
+            'the task corpus could not be searched (degraded reply)'
+        )
+
+    @pytest.mark.asyncio
     async def test_no_task_makes_no_call(self, tmp_path):
         call_tool = FakeCallTool()
-        assert await _reads(call_tool, tmp_path).related_section(None, (), CALLER) == ''
+        assert await _reads(call_tool, tmp_path).related_section((), Caller('claude-steward', None)) == ''
         assert call_tool.calls == []
 
 
@@ -261,7 +293,7 @@ def _landed_call_tool(landed_reply: str | MemoryFailure) -> FakeCallTool:
 
 
 async def _landed_section(landed_reply: str | MemoryFailure, tmp_path: Path) -> str:
-    return await _reads(_landed_call_tool(landed_reply), tmp_path).related_section('9000', LANDED_PATHS, CALLER)
+    return await _reads(_landed_call_tool(landed_reply), tmp_path).related_section(LANDED_PATHS, CALLER)
 
 
 def _landed_block(section: str) -> str:
@@ -276,7 +308,7 @@ class TestLandedChanges:
     @pytest.mark.asyncio
     async def test_one_find_tasks_by_landed_files_call(self, tmp_path):
         call_tool = _landed_call_tool(as_text(landed_files_reply()))
-        await _reads(call_tool, tmp_path).related_section('9000', LANDED_PATHS, CALLER)
+        await _reads(call_tool, tmp_path).related_section(LANDED_PATHS, CALLER)
         assert call_tool.calls_to('find_tasks_by_landed_files') == [{
             'paths': ['scripts/readout.py', 'scripts/x.py'],
             'project_root': str(tmp_path),
@@ -344,7 +376,7 @@ class TestLandedChanges:
     @pytest.mark.asyncio
     async def test_no_paths_make_no_landed_call(self, tmp_path):
         call_tool = _landed_call_tool(as_text(landed_files_reply()))
-        section = await _reads(call_tool, tmp_path).related_section('9000', (), CALLER)
+        section = await _reads(call_tool, tmp_path).related_section((), CALLER)
         assert call_tool.calls_to('find_tasks_by_landed_files') == []
         assert LANDED_LABEL not in section
 
@@ -367,7 +399,7 @@ class TestLandedChanges:
             return replies[tool_name]
 
         reads = RelatedTaskReads(call_tool, project_id=PROJECT, project_root=tmp_path, clock=lambda: NOW)
-        await reads.related_section('9000', LANDED_PATHS, CALLER)
+        await reads.related_section(LANDED_PATHS, CALLER)
         assert most_in_flight == 2
 
 

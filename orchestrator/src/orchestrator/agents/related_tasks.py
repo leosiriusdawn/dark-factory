@@ -89,7 +89,6 @@ class DependencyFact:
 
 @dataclass(frozen=True)
 class DependencyFacts:
-    read_at: datetime
     facts: tuple[DependencyFact, ...]
 
 
@@ -162,10 +161,9 @@ class RelatedTaskReads:
         reply = await self._call_tool('get_task_facts', arguments, f'Task-store read of dependencies {list(refs)}')
         return _parsed('get_task_facts', reply, _dependency_facts)
 
-    async def related_section(
-        self, task_id: str | None, landed_paths: Sequence[str], caller: Caller,
-    ) -> str:
-        """The '# Related tasks' section for the dispatched task *task_id*; '' when there is no task."""
+    async def related_section(self, landed_paths: Sequence[str], caller: Caller) -> str:
+        """The '# Related tasks' section for the caller's task; '' when the caller has no task."""
+        task_id = caller.task_id
         if task_id is None:
             return ''
         similar_read = self._similar_tasks(task_id, caller)
@@ -235,7 +233,6 @@ def _malformed(tool_name: str, defect: str) -> ReadFailed:
 
 def _dependency_facts(payload: Mapping[str, Any]) -> DependencyFacts:
     return DependencyFacts(
-        read_at=_aware_time(payload.get('read_at'), 'read_at'),
         facts=tuple(_dependency_fact(entry, f'tasks[{i}]') for i, entry in enumerate(_list(payload, 'tasks'))),
     )
 
@@ -362,7 +359,30 @@ def render_dependency_line(
     if not facts.facts:
         return f'{bare} (title and status could not be read: the reply named none of them)'
     project = normalize_project_id(project_id)
-    return f'{DEPENDENCIES_LABEL} {ITEM_JOIN.join(_dependency_item(fact, project) for fact in facts.facts)}'
+    answered = {_normalized(fact.ref) for fact in facts.facts}
+    unanswered = [ref for ref in refs if _requested_ref(ref, project) not in answered]
+    items = [
+        *(_dependency_item(fact, project) for fact in facts.facts),
+        *(f'{_requested_label(ref, project)} (not answered)' for ref in unanswered),
+    ]
+    return f'{DEPENDENCIES_LABEL} {ITEM_JOIN.join(items)}'
+
+
+def _normalized(ref: TaskRef) -> TaskRef:
+    return TaskRef(normalize_project_id(ref.project_id), ref.task_id)
+
+
+def _requested_ref(ref: str, project: str) -> TaskRef | None:
+    """*ref* as the task store names it: a bare id is in *project*; None for a ref no task could have."""
+    try:
+        return _normalized(parse_task_ref(ref, 'dependency') if ':' in ref else TaskRef(project, ref))
+    except ValueError:
+        return None
+
+
+def _requested_label(ref: str, project: str) -> str:
+    requested = _requested_ref(ref, project)
+    return ref if requested is None else titled_label(requested, None, project)
 
 
 def _dependency_item(fact: DependencyFact, project: str) -> str:
