@@ -1234,7 +1234,7 @@ async def _mentions_link_already_in_target(
 
 
 async def recreate_subgraph_relationships(graphiti: Any, specs: list[dict]) -> SubgraphEdgeResult:
-        """Phase B of the three-phase apply: recreate in each spec's target every
+    """Phase B of the three-phase apply: recreate in each spec's target every
     RELATES_TO edge and Episodic MENTIONS link incident to *specs*, and record
     each source copy's relationships for Phase C.
 
