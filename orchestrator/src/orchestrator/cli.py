@@ -628,6 +628,7 @@ def verify_cache_report_cmd(config: OrchestratorConfig, file_every_hours: float)
 
     from shared.project_layout import CheckoutRootError, main_checkout_of
 
+    from orchestrator.verify_cache.defect_filing import file_rows
     from orchestrator.verify_cache.observation_store import store_of
     from orchestrator.verify_cache.observed_pass import say
     from orchestrator.verify_cache.stage1_report import (
@@ -646,7 +647,7 @@ def verify_cache_report_cmd(config: OrchestratorConfig, file_every_hours: float)
         tree=tree,
         store=store_of(tree),
         main_checkout=main_checkout,
-        base_url=config.fused_memory.url,
+        filer=functools.partial(file_rows, config.fused_memory.url),
         file_every_hours=file_every_hours,
         now=datetime.now(UTC),
         home=Path.home(),

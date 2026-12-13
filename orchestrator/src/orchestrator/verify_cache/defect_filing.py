@@ -15,7 +15,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, NamedTuple, Protocol, TypeVar
+from typing import Any, BinaryIO, NamedTuple, Protocol, TypeVar
 
 from shared.finding_key import finding_key, normalise_anchor
 from shared.mcp_envelope import write_failure_reason
@@ -334,19 +334,32 @@ class RunRecord:
     dropped: Mapping[str, DroppedEntry] = field(default_factory=dict)
 
 
-class RunRecordUnreadable(Exception):
+class FilingNotStarted(Exception):
+    """An attempt that stopped before any call to the task server; it filed and resolved nothing."""
+
+
+class RunRecordUnreadable(FilingNotStarted):
     def __init__(self, path: Path, why: str) -> None:
         self.path = path
         self.why = why
-        super().__init__(f'the defect filing run record {path} cannot be read: {why}')
+        super().__init__(f'the defect filing run record {path} is unreadable: {why}')
 
 
-class FilingInProgress(Exception):
+class FilingInProgress(FilingNotStarted):
     """Another attempt by the same instrument holds its run record; this attempt filed nothing."""
 
     def __init__(self, lock_path: Path) -> None:
         self.lock_path = lock_path
-        super().__init__(f'another defect filing attempt holds {lock_path}; this attempt filed nothing')
+        super().__init__(f'another defect filing attempt is in progress and holds {lock_path}; this attempt filed nothing')
+
+
+class FilingLockUnavailable(FilingNotStarted):
+    """The instrument's run-record lock could not be taken; raised before any call to the task server."""
+
+    def __init__(self, lock_path: Path, why: str) -> None:
+        self.lock_path = lock_path
+        self.why = why
+        super().__init__(f'the defect filing lock {lock_path} could not be taken: {why}; this attempt called nothing')
 
 
 def read_run_record(project_root: Path, instrument: Instrument) -> RunRecord:
@@ -494,6 +507,14 @@ def _iso(moment: datetime | None) -> str | None:
 # --- one filing attempt -----------------------------------------------------
 
 
+class Filer(Protocol):
+    """file_rows with its task server bound: what an instrument calls to file its rows."""
+
+    async def __call__(
+        self, rows: Sequence[DefectRow], cap: int, since_last_filing_hours: float, run: FilingRun,
+    ) -> Filed: ...
+
+
 async def file_rows(
     base_url: str,
     rows: Sequence[DefectRow],
@@ -505,11 +526,11 @@ async def file_rows(
 
     An attempt whose key lookup the task server did not answer files and
     resolves nothing. Either way the run record says whether it answered.
-    An attempt begun while another by the same instrument runs raises
-    FilingInProgress before any call.
+    Raises FilingNotStarted (FilingInProgress, FilingLockUnavailable or
+    RunRecordUnreadable) before any call, when the attempt filed nothing;
+    any other error may follow submissions.
     """
-    keyed = _keyed_rows(rows, run)
-    _check_limits(cap, since_last_filing_hours)
+    keyed = _checked(rows, cap, since_last_filing_hours, run)
     with _sole_attempt(run):
         record = read_run_record(run.project_root, run.instrument)
         window = _Window(record.last_filing_at, run.at, since_last_filing_hours, cap)
@@ -526,19 +547,29 @@ async def file_rows(
 
 @contextmanager
 def _sole_attempt(run: FilingRun) -> Iterator[None]:
-    """Hold the instrument's run-record lock for one attempt, or raise FilingInProgress at once."""
+    """Hold the instrument's run-record lock for one attempt, or raise FilingInProgress or
+    FilingLockUnavailable at once; an error raised while the lock is held passes through unwrapped."""
     record_path = run_record_path(run.project_root, run.instrument)
     lock_path = record_path.with_name(f'{record_path.name}.lock')
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock_path, 'ab') as handle:
+    with _opened_lock(lock_path) as handle:
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise FilingInProgress(lock_path) from exc
+        except OSError as exc:
+            raise FilingLockUnavailable(lock_path, f'{type(exc).__name__}: {exc}') from exc
         try:
             yield
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _opened_lock(lock_path: Path) -> BinaryIO:
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        return open(lock_path, 'ab')
+    except OSError as exc:
+        raise FilingLockUnavailable(lock_path, f'{type(exc).__name__}: {exc}') from exc
 
 
 async def _file(
@@ -574,6 +605,19 @@ def _in_flight(
         key: entry for key, entry in tickets.items()
         if key not in found and (entry.ticket is not None or key in keyed)
     }
+
+
+def check_attempt(rows: Sequence[DefectRow], cap: int, since_last_filing_hours: float, run: FilingRun) -> None:
+    """Raise ValueError when file_rows would refuse these rows or limits; takes no lock and calls nothing."""
+    _checked(rows, cap, since_last_filing_hours, run)
+
+
+def _checked(
+    rows: Sequence[DefectRow], cap: int, since_last_filing_hours: float, run: FilingRun,
+) -> dict[str, DefectRow]:
+    keyed = _keyed_rows(rows, run)
+    _check_limits(cap, since_last_filing_hours)
+    return keyed
 
 
 def _keyed_rows(rows: Sequence[DefectRow], run: FilingRun) -> dict[str, DefectRow]:

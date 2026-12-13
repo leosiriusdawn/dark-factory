@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import fcntl
+import functools
 import json
+import shutil
 import subprocess
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -32,6 +35,7 @@ from df_access_classes import Row
 from df_observation_file import ChildTrace, FunctionId, ModuleOwner, PackageOwner, Record
 from shared.finding_area import load_area_map
 from shared.project_layout import main_checkout_of
+from shared.testing_mcp_stub import StubMcpServer
 from shared.testing_sockets import refused_port
 
 from orchestrator.cli import main
@@ -40,7 +44,10 @@ from orchestrator.verify_cache.defect_filing import (
     CodeSite,
     DefectRow,
     DefectTable,
+    Filed,
+    FilingRun,
     Instrument,
+    file_rows,
     read_run_record,
     row_key,
     run_record_path,
@@ -120,7 +127,7 @@ def _inputs(layout: Layout, url: str, *, now: datetime = NOW) -> ReportInputs:
         tree=layout.lane,
         store=layout.store,
         main_checkout=layout.checkout,
-        base_url=url,
+        filer=functools.partial(file_rows, url),
         file_every_hours=24.0,
         now=now,
         home=layout.home,
@@ -320,6 +327,22 @@ def _write_test_file(layout: Layout) -> None:
 
 def _last_run(layout: Layout) -> dict[str, Any]:
     return json.loads(report_record_path(layout.checkout).read_text())
+
+
+@contextmanager
+def _serving_then_breaking(fake: FakeTaskServer, record_dir: Path) -> Iterator[StubMcpServer]:
+    """Serve *fake*; once it has served submit_task, *record_dir* is a file, so F1's next record write fails."""
+
+    def handler(name: str, arguments: Mapping[str, Any]) -> Mapping[str, Any]:
+        answer = fake.handler(name, arguments)
+        if name == 'submit_task':
+            if record_dir.is_dir():
+                shutil.rmtree(record_dir)
+            record_dir.write_text('')
+        return answer
+
+    with StubMcpServer(stateful=False, tools=handler) as server:
+        yield server
 
 
 THING_ANCHOR = 'orchestrator/src/orchestrator/x.py::Thing.read'
@@ -543,6 +566,65 @@ class TestFiling:
         assert str(record) in filing['why_not']
         assert filing['submitted'] == 0
         assert record.read_text() == '{not json'
+
+    async def test_a_value_error_after_submissions_is_recorded_as_interrupted_not_as_not_attempted(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        observed_pass(layout.store, PassSpec(observations={MODULE: (_read_at('/srv/data', THING_READ, 2.0),)}))
+
+        async def submits_then_fails(
+            rows: Sequence[DefectRow], cap: int, since_last_filing_hours: float, run: FilingRun,
+        ) -> Filed:
+            await file_rows(server_url, rows, cap, since_last_filing_hours, run)
+            raise ValueError('an invariant F1 checks after submitting broke')
+
+        status = await run_report(replace(_inputs(layout, server_url), filer=submits_then_fails))
+        lines = capsys.readouterr().out.splitlines()
+        assert status == 0
+        assert fake.submitted_keys() == (_site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),)
+        assert not any(line.startswith('# Filing: not attempted') for line in lines)
+        assert any(
+            line.startswith('# Filing: interrupted')
+            and 'ValueError' in line and 'an invariant F1 checks after submitting broke' in line
+            for line in lines
+        )
+        filing = _last_run(layout)['filing']
+        assert filing['attempted'] is True
+        assert filing['why_not'] is None
+        assert filing['submitted'] is None
+        assert 'ValueError' in filing['interrupted']
+
+    async def test_an_f1_record_directory_that_is_a_file_is_recorded_as_not_attempted_and_calls_nothing(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        observed_pass(layout.store, PassSpec(observations={MODULE: (_read_at('/srv/data', THING_READ, 2.0),)}))
+        record_dir = run_record_path(layout.checkout, Instrument.REPORT).parent
+        record_dir.parent.mkdir(parents=True, exist_ok=True)
+        record_dir.write_text('')
+        status, lines = await _report(layout, server_url, capsys)
+        assert status == 0
+        assert fake.calls() == ()
+        assert any(line.startswith('# Filing: not attempted:') for line in lines)
+        filing = _last_run(layout)['filing']
+        assert filing['attempted'] is False
+        assert str(record_dir) in filing['why_not']
+
+    async def test_an_os_error_after_submissions_is_recorded_as_interrupted_not_as_not_attempted(
+        self, layout: Layout, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        observed_pass(layout.store, PassSpec(observations={MODULE: (_read_at('/srv/data', THING_READ, 2.0),)}))
+        record_dir = run_record_path(layout.checkout, Instrument.REPORT).parent
+        with _serving_then_breaking(fake, record_dir) as server:
+            status, lines = await _report(layout, server.url, capsys)
+        assert status == 0
+        assert fake.submitted_keys() == (_site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),)
+        assert not any(line.startswith('# Filing: not attempted') for line in lines)
+        assert any(line.startswith('# Filing: interrupted') and str(record_dir) in line for line in lines)
+        filing = _last_run(layout)['filing']
+        assert filing['attempted'] is True
+        assert filing['submitted'] is None
+        assert filing['interrupted'].startswith(('FileExistsError', 'NotADirectoryError'))
+        assert str(record_dir) in filing['interrupted']
 
     async def test_an_unreachable_server_is_printed_and_recorded_with_exit_0(
         self, layout: Layout, capsys: pytest.CaptureFixture[str],
