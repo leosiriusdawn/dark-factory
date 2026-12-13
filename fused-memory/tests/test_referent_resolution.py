@@ -2219,7 +2219,7 @@ class TestResolverStaysRelationAndFileFree:
             content='',
             group_id=GROUP,
         )
-        assert resolution.referents == (Referent('5'),)
+        assert resolution.referents == (Referent(number='5'),)
         assert resolution.source == 'declared'
 
     def test_a_files_only_declaration_resolves_to_no_referent(self):
@@ -2273,12 +2273,12 @@ class TestDeclarationToEntities:
         [
             Declaration(),
             Declaration(task_links=(DeclaredLink(_TASK_3127),)),
-            Declaration(task_links=(DeclaredLink(Referent('0132'), Relation.RELEVANT),)),
+            Declaration(task_links=(DeclaredLink(Referent(number='0132'), Relation.RELEVANT),)),
             Declaration(
                 task_links=(
                     DeclaredLink(_TASK_3127, Relation.BLOCKER),
                     DeclaredLink(_REIFY_132, Relation.CAUSE),
-                    DeclaredLink(Referent('7', project_id='reify')),
+                    DeclaredLink(Referent(number='7', project_id='reify')),
                 ),
                 file_paths=('orchestrator/src/orchestrator/verify.py', 'a..b.py'),
             ),

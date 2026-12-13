@@ -58,8 +58,9 @@ canonical_labels whose shape it copies.
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Literal, get_args
 
 from fused_memory.utils.canonical_labels import (
@@ -77,16 +78,37 @@ from fused_memory.utils.validation import (
     validate_project_id,
 )
 
+
+class Relation(StrEnum):
+    """How a memory leans on a task it declares. The only spelling of the four words in fused-memory."""
+
+    BLOCKER = 'blocker'  # what this memory says holds only until the task finishes
+    CAUSE = 'cause'  # the task introduced what this memory describes
+    FIX = 'fix'  # the task is meant to remove the problem this memory describes
+    RELEVANT = 'relevant'  # related; nothing in the memory leans on the task
+
+
+#: The most file entries one declaration may carry.
+MAX_FILE_LINKS = 10
+
+_RELATION_WORDS = ', '.join(repr(word.value) for word in Relation)
+
 #: Remediation text for a rejected ``declared`` entry. Single-sourced here and
 #: folded into the raised message, following ``require_full_uuid``
 #: (validation.py): an exception has no room for a separate structured key, so
 #: the accepted shape has to travel with the error itself.
 _DECLARED_REFERENT_HINT = (
-    "Each declared referent must be a dict of the shape {'kind': 'task', "
-    "'id': <digits>, 'project_id': <optional project key>} — 'kind' and "
-    "'project_id' are optional and default to 'task' and the local project. "
-    "'id' must be the task number's digits (an int, or a string of ASCII "
-    'digits), never a label like "Task 3127" and never a bool.'
+    'Each declared entry is a dict of one of two shapes. A task entry is '
+    "{'kind': 'task', 'id': <digits>, 'project_id': <optional project key>, "
+    "'relation': <optional relation word>} — 'kind' and 'project_id' are "
+    "optional and default to 'task' and the local project. 'id' must be the "
+    'task number\'s digits (an int, or a string of ASCII digits), never a label '
+    'like "Task 3127" and never a bool. '
+    f"'relation' is one of {_RELATION_WORDS}, and one task takes at most one "
+    'relation word. A file entry is '
+    "{'kind': 'file', 'path': <repo-relative path>}: a file in the write's "
+    "project, with no leading '/' and no '..' segment, and at most "
+    f'{MAX_FILE_LINKS} file entries per write.'
 )
 
 
@@ -119,11 +141,19 @@ def render_referent_declaration_guidance() -> str:
         "category=..., project_id=..., agent_id=..., entities=[{'kind': 'task', 'id': 3127}])`"
     )
 
-#: The complete set of keys a declared entry may carry. Closed deliberately:
-#: an unrecognized key ('projectId') would otherwise be silently ignored and
-#: resolve to an OWN-project referent — a confidently wrong answer about which
-#: project a fact belongs to.
-_DECLARED_ENTRY_KEYS = frozenset({'kind', 'id', 'project_id'})
+#: The complete set of keys a declared TASK entry may carry. Closed
+#: deliberately: an unrecognized key ('projectId') would otherwise be silently
+#: ignored and resolve to an OWN-project referent — a confidently wrong answer
+#: about which project a fact belongs to.
+_TASK_ENTRY_KEYS = frozenset({'kind', 'id', 'project_id', 'relation'})
+
+#: The complete set of keys a declared FILE entry may carry, closed for the
+#: same reason.
+_FILE_ENTRY_KEYS = frozenset({'kind', 'path'})
+
+#: The ``kind`` that marks a file entry. Never a ``canonical_labels`` kind, so
+#: :class:`Referent` stays free of files.
+_FILE_KIND = 'file'
 
 #: The CLOSED vocabulary of resolution sources, in precedence order (strongest
 #: first). :data:`REFERENT_SOURCES` below is its runtime form, and states why
@@ -160,6 +190,59 @@ REFERENT_SOURCES: tuple[str, ...] = get_args(ReferentSource)
 #: would stay ``.append()``-able on an object that is evidence for destructive
 #: graph surgery.
 ReferentSet = tuple[Referent, ...]
+
+
+@dataclass(frozen=True)
+class DeclaredLink:
+    """One declared task link: the task, and the relation claimed, if any."""
+
+    referent: Referent
+    #: None: the memory is about the task, no relation claimed.
+    relation: Relation | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class Declaration:
+    """Everything one ``entities`` declaration says: task links and file paths."""
+
+    task_links: tuple[DeclaredLink, ...] = ()
+    #: The memory describes these files as they stood when written.
+    file_paths: tuple[str, ...] = ()
+
+    def to_entities(self) -> list[dict]:
+        """Render the declaration in the ``entities`` wire shape :func:`parse_declaration` reads.
+
+        ``project_id`` is explicit only for a foreign referent; ids are their
+        verbatim digit strings, so '0132' survives.
+        """
+        entities: list[dict] = []
+        for link in self.task_links:
+            entry: dict = {'kind': link.referent.kind, 'id': link.referent.number}
+            if link.referent.project_id:
+                entry['project_id'] = link.referent.project_id
+            if link.relation is not None:
+                entry['relation'] = link.relation.value
+            entities.append(entry)
+        entities.extend({'kind': _FILE_KIND, 'path': path} for path in self.file_paths)
+        return entities
+
+
+def union_links(links: Iterable[DeclaredLink]) -> tuple[DeclaredLink, ...]:
+    """Merge links to the same task, in first-seen order.
+
+    The one home of the union rule: an absent relation claims nothing, one
+    distinct relation word is kept, and two distinct words disagree, so the
+    relation is dropped and the bare link kept.
+    """
+    words: dict[Referent, set[Relation]] = {}
+    for link in links:
+        claimed = words.setdefault(link.referent, set())
+        if link.relation is not None:
+            claimed.add(link.relation)
+    return tuple(
+        DeclaredLink(referent, next(iter(claimed)) if len(claimed) == 1 else None)
+        for referent, claimed in words.items()
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -236,7 +319,7 @@ def _local_project(group_id: str) -> str:
     """The canonical project id *group_id* names, or ``''`` if it names none.
 
     The single site for "is this qualifier actually US?", shared by
-    :func:`_declared_referents` and :func:`_metadata_referents` so the
+    :func:`parse_declaration` and :func:`_metadata_referents` so the
     self-qualified reclassification cannot drift between them. Two copies of
     the rule is the lockstep duplication this module's docstring forbids under
     INV-5 — and is demonstrably how the metadata path came to skip it.
@@ -480,21 +563,187 @@ def _declared_number(entry: dict) -> str:
     return number
 
 
-def _declared_referents(declared: list[dict], *, group_id: str) -> ReferentSet:
-    """Parse the caller's explicit referent entries into a referent set.
+def _declared_task_referent(entry: dict, *, local_project: str) -> Referent:
+    """Parse one task entry's referent, or raise :class:`InputValidationError`.
 
-    Entry shape is ``{'kind': 'task', 'id': <digits>, 'project_id': <optional>}``.
     ``kind`` defaults to ``'task'`` — the same default :class:`Referent` itself
     carries, so canonical_labels stays the single site for it.
 
-    A ``project_id`` equal to the canonicalized *group_id* is RECLASSIFIED to
-    an own-project referent, mirroring ``scan_content``'s self-qualified
-    reclassification EXACTLY. Without that, a self-qualified declaration could
-    never compare equal to the scanned form and the conflict check would fire
-    on a caller who was right.
+    A ``project_id`` equal to *local_project* is RECLASSIFIED to an own-project
+    referent, mirroring ``scan_content``'s self-qualified reclassification
+    EXACTLY. Without that, a self-qualified declaration could never compare
+    equal to the scanned form and the conflict check would fire on a caller who
+    was right.
 
-    De-duplicated on ``(kind, project_id, number)`` with first-seen order
-    preserved — the same key and the same discipline ``scan_content`` uses.
+    The ``kind``/``project_id`` type checks are deliberately SEPARATE from the
+    ``except ValueError`` around the :class:`Referent` construction rather than
+    folded into it; the inline comment at the ``kind`` check states why that
+    two-layer defence is load-bearing rather than redundant.
+    """
+    number = _declared_number(entry)
+
+    # Checked BEFORE the Referent(...) construction below, not folded into
+    # the `except ValueError` around it: __post_init__'s membership test
+    # `self.kind not in KIND_LABELS` raises TypeError for an UNHASHABLE
+    # kind, and TypeError is not a ValueError, so that handler structurally
+    # cannot convert it. The two layers are deliberate, not redundant — and
+    # a str kind must still fall through to __post_init__ so the
+    # unregistered-kind message keeps naming KIND_LABELS and where to add
+    # one. (bool needs no separate check: it is not a str.)
+    kind = entry.get('kind', 'task')
+    if not isinstance(kind, str):
+        raise InputValidationError(
+            f'declared referent {_safe_repr(entry)} has a non-string kind '
+            f'{_safe_repr(kind)}. {_DECLARED_REFERENT_HINT}'
+        )
+
+    # Read the RAW value and type-check it BEFORE the `or ''`
+    # normalization. Validating the post-`or` value would still let every
+    # FALSY non-str — 0, [], {}, False — through as an OWN-project
+    # referent: the identical silently-wrong-project outcome the unknown-key
+    # ('projectId') rejection in parse_declaration guards against, arriving through
+    # a different door. None and '' stay accepted as legitimate absence.
+    raw_project = entry.get('project_id')
+    if raw_project is not None and not isinstance(raw_project, str):
+        raise InputValidationError(
+            f'declared referent {_safe_repr(entry)} has a non-string '
+            f'project_id {_safe_repr(raw_project)}. {_DECLARED_REFERENT_HINT}'
+        )
+    raw_project = raw_project or ''
+    try:
+        project_id = canonicalize_project_id(raw_project) if raw_project else ''
+    except PathShapedProjectIdError as exc:
+        # Never canonicalized: normalizing a mangled path would mint a
+        # NEW, wrong canonical key (RCA §4), and the referent would then
+        # confidently name a project that does not exist.
+        raise InputValidationError(
+            f'declared referent {_safe_repr(entry)} has a path-shaped '
+            f'project_id: {exc} {_DECLARED_REFERENT_HINT}'
+        ) from exc
+    # canonicalize_project_id is a NORMALIZER, not a validator — it says so
+    # itself and defers the charset allowlist to validate_project_id. Left
+    # at just the normalize, '   ', 'foo bar', '..' and 'x;y' all passed
+    # through verbatim and minted a FOREIGN referent naming a project that
+    # cannot exist ('   :132'), reaching a consumer that performs
+    # destructive edge surgery keyed on node_name.
+    #
+    # validate_project_id, not a fresh charset test here: it is already THE
+    # site for the allowlist (require_project_id is a thin raise-wrapper
+    # over it), and a second copy is the lockstep duplication INV-5 forbids.
+    # Its error is re-raised WRAPPED rather than propagated bare so this
+    # rejection names the offending entry and carries the remediation hint,
+    # exactly like every other rejection in this TOTAL contract.
+    #
+    # Deliberately NOT length-capped: validation.py enforces charset and
+    # non-emptiness only, and inventing a cap at this site would fork the
+    # rule. If a cap is ever wanted it belongs there.
+    if project_id and (err := validate_project_id(project_id)):
+        raise InputValidationError(
+            f'declared referent {_safe_repr(entry)} has an invalid '
+            f'project_id {_safe_repr(raw_project)}: {err["error"]} '
+            f'{_DECLARED_REFERENT_HINT}'
+        )
+    # A task-VOCABULARY qualifier is not a project id. canonical_labels
+    # refuses it in BOTH parse_node_name and scan_content, so without this
+    # the declared path was the ONE source that accepted it — and
+    # {'id': 2500, 'project_id': 'task'} minted a FOREIGN 'task:2500'
+    # node while the identical spelling resolved to the LOCAL 'Task 2500'
+    # through the other two paths. That is the source-invariance break
+    # this module's docstring forbids, arriving on the identity axis: a
+    # consumer keyed on node_name would perform edge surgery against a
+    # node that cannot exist. Same failure shape the metadata bridge was
+    # fixed for in b2cfe5518f, through the remaining path.
+    #
+    # REJECTED, not reclassified to the local project. On the other two
+    # paths the input is an ambiguous STRING a parser must disambiguate,
+    # and 'Task: 2500' is claimed as a local label BEFORE the qualified
+    # pattern ever sees it. Here 'task' arrives in a field explicitly
+    # named project_id — a category error, not a spelling — and this
+    # path's contract is TOTAL loudness on malformed entries. Silently
+    # rewriting the caller's own assertion is the silent degradation the
+    # rest of this function exists to avoid.
+    if project_id and is_task_vocabulary_qualifier(project_id):
+        raise InputValidationError(
+            f'declared referent {_safe_repr(entry)} has a task-vocabulary '
+            f'word as its project_id ({_safe_repr(raw_project)}); that is '
+            'task vocabulary, not a project key. Omit project_id for an '
+            f'own-project referent, or name a real project. '
+            f'{_DECLARED_REFERENT_HINT}'
+        )
+    if project_id and local_project and project_id == local_project:
+        project_id = ''
+
+    try:
+        referent = Referent(
+            kind=kind,
+            number=number,
+            project_id=project_id,
+        )
+    except ValueError as exc:
+        # An unregistered kind. Re-raised as InputValidationError so δ's
+        # boundary sees ONE exception type, preserving __post_init__'s
+        # message, which already names the registered kinds and where to
+        # add one.
+        raise InputValidationError(
+            f'declared referent {_safe_repr(entry)} is invalid: {exc} '
+            f'{_DECLARED_REFERENT_HINT}'
+        ) from exc
+    return referent
+
+
+def _declared_relation(entry: dict) -> Relation | None:
+    """The entry's relation word, None when absent, or raise."""
+    raw = entry.get('relation')
+    if raw is None:
+        return None
+    if isinstance(raw, str) and raw in Relation._value2member_map_:
+        return Relation(raw)
+    raise InputValidationError(
+        f'declared referent {_safe_repr(entry)} has relation {_safe_repr(raw)}, '
+        f'which is not one of {_RELATION_WORDS}. {_DECLARED_REFERENT_HINT}'
+    )
+
+
+def _declared_path(entry: dict) -> str:
+    """The file entry's repo-relative path, or raise."""
+    if unknown := set(entry) - _FILE_ENTRY_KEYS:
+        raise InputValidationError(
+            f'declared file {_safe_repr(entry)} has unrecognized key(s) '
+            f'{sorted(unknown, key=str)}. {_DECLARED_REFERENT_HINT}'
+        )
+    path = entry.get('path')
+    if (
+        not isinstance(path, str)
+        or not path.strip()
+        or path.startswith('/')
+        or '..' in path.split('/')
+    ):
+        raise InputValidationError(
+            f'declared file {_safe_repr(entry)} needs a non-empty repo-relative '
+            f"'path' with no leading '/' and no '..' segment. {_DECLARED_REFERENT_HINT}"
+        )
+    return path
+
+
+def _merged_relation(
+    entry: dict, stated: Relation | None, other: Relation | None
+) -> Relation | None:
+    """One task's relation across two of its entries; two distinct words raise."""
+    if stated is None or other is None or stated == other:
+        return stated or other
+    raise InputValidationError(
+        f'declared referent {_safe_repr(entry)} gives the task a second relation '
+        f'word: {other.value!r} and {stated.value!r}. {_DECLARED_REFERENT_HINT}'
+    )
+
+
+def parse_declaration(declared: list[dict], *, group_id: str) -> Declaration:
+    """Parse the caller's explicit ``entities`` into a :class:`Declaration`.
+
+    The single parser of both entry shapes (:data:`_DECLARED_REFERENT_HINT`).
+    Task links and file paths each keep first-seen order and are de-duplicated:
+    the same task twice collapses to one link, an absent relation merges with a
+    stated one, and two distinct relation words raise.
 
     A malformed entry RAISES :class:`InputValidationError`; it is never
     dropped and never smuggled into ``.conflicts``. Dropping would flip
@@ -507,15 +756,11 @@ def _declared_referents(declared: list[dict], *, group_id: str) -> ReferentSet:
     That contract is TOTAL, not best-effort: EVERY malformed entry — wrong
     container, non-dict element, unknown key, bad ``id``, bad ``kind`` TYPE,
     bad ``project_id`` TYPE, unregistered ``kind``, path-shaped ``project_id``,
-    task-VOCABULARY ``project_id``, charset-invalid ``project_id``
-    — leaves this function as exactly ``InputValidationError``, so δ's
-    ``except InputValidationError`` gate catches all of them. ``declared`` is
+    task-VOCABULARY ``project_id``, charset-invalid ``project_id``, a relation
+    outside :class:`Relation`, a bad path, too many file entries — leaves this
+    function as exactly ``InputValidationError``, so the gate's
+    ``except InputValidationError`` catches all of them. ``declared`` is
     caller-supplied JSON off an MCP tool argument, so every shape is reachable.
-
-    The ``kind``/``project_id`` type checks are deliberately SEPARATE from the
-    ``except ValueError`` around the :class:`Referent` construction rather than
-    folded into it; the inline comment at the ``kind`` check states why that
-    two-layer defence is load-bearing rather than redundant.
     """
     if not isinstance(declared, list):
         raise InputValidationError(
@@ -524,135 +769,45 @@ def _declared_referents(declared: list[dict], *, group_id: str) -> ReferentSet:
         )
     local_project = _local_project(group_id)
 
-    referents: list[Referent] = []
-    seen: set[tuple[str, str, str]] = set()
+    relations: dict[Referent, Relation | None] = {}
+    paths: dict[str, None] = {}
+    file_entries = 0
     for entry in declared:
         if not isinstance(entry, dict):
             raise InputValidationError(
                 f'declared referent {_safe_repr(entry)} is not a dict. '
                 f'{_DECLARED_REFERENT_HINT}'
             )
-        if unknown := set(entry) - _DECLARED_ENTRY_KEYS:
+        if entry.get('kind') == _FILE_KIND:
+            file_entries += 1
+            if file_entries > MAX_FILE_LINKS:
+                raise InputValidationError(
+                    f'a declaration carries more than {MAX_FILE_LINKS} file '
+                    f'entries. {_DECLARED_REFERENT_HINT}'
+                )
+            paths[_declared_path(entry)] = None
+            continue
+        if unknown := set(entry) - _TASK_ENTRY_KEYS:
             # Rejected, not ignored: 'projectId' would otherwise resolve
             # silently to an own-project referent.
             raise InputValidationError(
                 f'declared referent {_safe_repr(entry)} has unrecognized '
-                f'key(s) {sorted(unknown)}. {_DECLARED_REFERENT_HINT}'
+                f'key(s) {sorted(unknown, key=str)}. {_DECLARED_REFERENT_HINT}'
             )
-        number = _declared_number(entry)
+        referent = _declared_task_referent(entry, local_project=local_project)
+        relation = _declared_relation(entry)
+        if referent in relations:
+            relation = _merged_relation(entry, relation, relations[referent])
+        relations[referent] = relation
+    return Declaration(
+        task_links=tuple(DeclaredLink(referent, relation) for referent, relation in relations.items()),
+        file_paths=tuple(paths),
+    )
 
-        # Checked BEFORE the Referent(...) construction below, not folded into
-        # the `except ValueError` around it: __post_init__'s membership test
-        # `self.kind not in KIND_LABELS` raises TypeError for an UNHASHABLE
-        # kind, and TypeError is not a ValueError, so that handler structurally
-        # cannot convert it. The two layers are deliberate, not redundant — and
-        # a str kind must still fall through to __post_init__ so the
-        # unregistered-kind message keeps naming KIND_LABELS and where to add
-        # one. (bool needs no separate check: it is not a str.)
-        kind = entry.get('kind', 'task')
-        if not isinstance(kind, str):
-            raise InputValidationError(
-                f'declared referent {_safe_repr(entry)} has a non-string kind '
-                f'{_safe_repr(kind)}. {_DECLARED_REFERENT_HINT}'
-            )
 
-        # Read the RAW value and type-check it BEFORE the `or ''`
-        # normalization. Validating the post-`or` value would still let every
-        # FALSY non-str — 0, [], {}, False — through as an OWN-project
-        # referent: the identical silently-wrong-project outcome the unknown-key
-        # ('projectId') rejection above already guards against, arriving through
-        # a different door. None and '' stay accepted as legitimate absence.
-        raw_project = entry.get('project_id')
-        if raw_project is not None and not isinstance(raw_project, str):
-            raise InputValidationError(
-                f'declared referent {_safe_repr(entry)} has a non-string '
-                f'project_id {_safe_repr(raw_project)}. {_DECLARED_REFERENT_HINT}'
-            )
-        raw_project = raw_project or ''
-        try:
-            project_id = canonicalize_project_id(raw_project) if raw_project else ''
-        except PathShapedProjectIdError as exc:
-            # Never canonicalized: normalizing a mangled path would mint a
-            # NEW, wrong canonical key (RCA §4), and the referent would then
-            # confidently name a project that does not exist.
-            raise InputValidationError(
-                f'declared referent {_safe_repr(entry)} has a path-shaped '
-                f'project_id: {exc} {_DECLARED_REFERENT_HINT}'
-            ) from exc
-        # canonicalize_project_id is a NORMALIZER, not a validator — it says so
-        # itself and defers the charset allowlist to validate_project_id. Left
-        # at just the normalize, '   ', 'foo bar', '..' and 'x;y' all passed
-        # through verbatim and minted a FOREIGN referent naming a project that
-        # cannot exist ('   :132'), reaching a consumer that performs
-        # destructive edge surgery keyed on node_name.
-        #
-        # validate_project_id, not a fresh charset test here: it is already THE
-        # site for the allowlist (require_project_id is a thin raise-wrapper
-        # over it), and a second copy is the lockstep duplication INV-5 forbids.
-        # Its error is re-raised WRAPPED rather than propagated bare so this
-        # rejection names the offending entry and carries the remediation hint,
-        # exactly like every other rejection in this TOTAL contract.
-        #
-        # Deliberately NOT length-capped: validation.py enforces charset and
-        # non-emptiness only, and inventing a cap at this site would fork the
-        # rule. If a cap is ever wanted it belongs there.
-        if project_id and (err := validate_project_id(project_id)):
-            raise InputValidationError(
-                f'declared referent {_safe_repr(entry)} has an invalid '
-                f'project_id {_safe_repr(raw_project)}: {err["error"]} '
-                f'{_DECLARED_REFERENT_HINT}'
-            )
-        # A task-VOCABULARY qualifier is not a project id. canonical_labels
-        # refuses it in BOTH parse_node_name and scan_content, so without this
-        # the declared path was the ONE source that accepted it — and
-        # {'id': 2500, 'project_id': 'task'} minted a FOREIGN 'task:2500'
-        # node while the identical spelling resolved to the LOCAL 'Task 2500'
-        # through the other two paths. That is the source-invariance break
-        # this module's docstring forbids, arriving on the identity axis: a
-        # consumer keyed on node_name would perform edge surgery against a
-        # node that cannot exist. Same failure shape the metadata bridge was
-        # fixed for in b2cfe5518f, through the remaining path.
-        #
-        # REJECTED, not reclassified to the local project. On the other two
-        # paths the input is an ambiguous STRING a parser must disambiguate,
-        # and 'Task: 2500' is claimed as a local label BEFORE the qualified
-        # pattern ever sees it. Here 'task' arrives in a field explicitly
-        # named project_id — a category error, not a spelling — and this
-        # path's contract is TOTAL loudness on malformed entries. Silently
-        # rewriting the caller's own assertion is the silent degradation the
-        # rest of this function exists to avoid.
-        if project_id and is_task_vocabulary_qualifier(project_id):
-            raise InputValidationError(
-                f'declared referent {_safe_repr(entry)} has a task-vocabulary '
-                f'word as its project_id ({_safe_repr(raw_project)}); that is '
-                'task vocabulary, not a project key. Omit project_id for an '
-                f'own-project referent, or name a real project. '
-                f'{_DECLARED_REFERENT_HINT}'
-            )
-        if project_id and local_project and project_id == local_project:
-            project_id = ''
-
-        try:
-            referent = Referent(
-                kind=kind,
-                number=number,
-                project_id=project_id,
-            )
-        except ValueError as exc:
-            # An unregistered kind. Re-raised as InputValidationError so δ's
-            # boundary sees ONE exception type, preserving __post_init__'s
-            # message, which already names the registered kinds and where to
-            # add one.
-            raise InputValidationError(
-                f'declared referent {_safe_repr(entry)} is invalid: {exc} '
-                f'{_DECLARED_REFERENT_HINT}'
-            ) from exc
-        key = (referent.kind, referent.project_id, referent.number)
-        if key in seen:
-            continue
-        seen.add(key)
-        referents.append(referent)
-    return tuple(referents)
+def _declared_referents(declared: list[dict], *, group_id: str) -> ReferentSet:
+    """The task referents of a declaration, free of relations and files."""
+    return tuple(link.referent for link in parse_declaration(declared, group_id=group_id).task_links)
 
 
 def _metadata_referents(metadata: dict | None, *, group_id: str) -> ReferentSet:
@@ -660,7 +815,7 @@ def _metadata_referents(metadata: dict | None, *, group_id: str) -> ReferentSet:
 
     A SELF-qualified value — one whose qualifier is the local project — is
     RECLASSIFIED to an own-project referent, exactly as ``scan_content`` and
-    :func:`_declared_referents` do. All THREE paths now apply the same rule
+    :func:`parse_declaration` do. All THREE paths now apply the same rule
     through the same :func:`_local_project` helper, and that is load-bearing:
     a spelling must denote the SAME node whichever source wins, so ``.source``
     selects the AUTHORITY, never the IDENTITY. Without it a downstream verifier
@@ -676,7 +831,7 @@ def _metadata_referents(metadata: dict | None, *, group_id: str) -> ReferentSet:
 
     An unusable value — or an unusable CONTAINER, ``None`` included — is
     DROPPED, never raised on. This is asymmetric with the
-    ``declared`` path (which raises — see :func:`_declared_referents`) and the
+    ``declared`` path (which raises — see :func:`parse_declaration`) and the
     asymmetry is deliberate: ``declared`` is an explicit caller assertion,
     while ``metadata`` is ambient harness state the writer may not control, and
     failing a write over odd ambient metadata would lose memories for no gain.
@@ -794,7 +949,7 @@ def resolve_referents(
 
     Raises:
         InputValidationError: On a malformed ``declared`` entry (see
-            :func:`_declared_referents`), or on a non-str ``group_id`` /
+            :func:`parse_declaration`), or on a non-str ``group_id`` /
             ``content``.
 
     ``known_project_ids`` was deliberately ABSENT for the PRD's δ/ε batch,
