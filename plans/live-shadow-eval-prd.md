@@ -412,6 +412,106 @@ Kept different from production on purpose, and the same for every arm, the contr
 included: the judge runs after each iteration, and memory and escalation tools are off
 (decision 9).
 
+### Production's landed tests (task 11772) — pre-registered 2026-12-13
+
+This procedure was fixed on 2026-12-13, before any result existed. The code points here for
+every parameter below; a change to one is a change to this section first.
+
+Leo's ruling, 2026-11-25: "Yes" to running production's landed tests against each
+candidate's code. His reasoning, stated ahead of any results:
+
+> "If the tests are to a specified interface, then they should be reasonably portable across
+> implementations. If they're intrusive, then they almost certainly won't be. I'm inclined to
+> say now, ahead of any results, that it's permissible for a blinded LLM to fix up the tests so
+> that their spirit is preserved but their details are aligned with the details of the
+> implementation being tested, if necessary."
+
+The procedure, as the task states it:
+
+1. **Population.** Sampled tasks whose production run landed (merge_finalized done, or a train
+   landing). For each arm with a finished cell, the control included, take the test files
+   production's landed change added or modified.
+2. **Step one, unmodified.** Put those test files into a copy of the arm's final tree,
+   replacing the arm's own versions of the same files, and run them once. Per test: pass, fail,
+   or cannot run (collection, import or signature error).
+3. **Step two, adapted**, only for tests that cannot run or that fail. A blinded adapter (an LLM
+   that sees the production tests and the arm's code, with no model name, candidate name or
+   review artifact) may change HOW a test reaches the code: imports, names, call signatures,
+   fixtures and setup. It may NOT change WHAT a test asserts: expected values, the behaviour
+   checked, or the cases covered. It must output, per test, one of: adapted (with the exact
+   edit and why), not portable (the test reaches an internal that this implementation does not
+   have; say which), or left as is (the failure is a real behavioural difference).
+4. **No iterating to green.** The adapter may re-run to clear collection, import and signature
+   errors only. Once a test runs, its result stands; the adapter never edits a test in response
+   to an assertion failure.
+5. **The same treatment for every arm.** The control goes through exactly the same two steps,
+   by the same adapter, blind. Production's tests were written beside an opus implementation,
+   so they are likely to fit the opus control and the Fable arms more closely than other
+   families; unmodified and adapted results are reported separately so that effect is visible.
+6. **Audit.** A second blinded reader from another model family (gpt-6.2-sol through codex on
+   the ChatGPT login, never the API key) checks a sample of adapted tests against the originals
+   and marks any whose assertion was weakened. The weakened share is reported; above a stated
+   share the adapted column is reported as unreliable.
+7. **Sanity.** Adapted tests must still fail on the base commit wherever the originals did; a
+   test that passes on the base commit after adaptation has been hollowed out and is discarded
+   and counted.
+8. **Report**, per arm against the control on the same tasks: share of production's tests
+   passing unmodified; share passing after adaptation; share not portable; share failing as a
+   real behavioural difference. Not portable is never counted as a failure.
+
+**Pilot first.** Before running it on the whole campaign, steps 1 to 8 run on the first 10
+landed sampled tasks, reporting how many production tests ran unmodified per arm, how many
+needed adaptation, how many were not portable, and the audit's weakened share. Leo decides
+from the pilot whether the check is worth running on everything.
+
+The parameters the task left open, fixed here:
+
+- **Population.** Implementer-shape cells (the shape the control runs in) settled with
+  `reference_kind=landed` and a kept `tip_sha`. A task's landed change is the first-parent diff
+  `reference_sha^1..reference_sha`: every task, train members included, lands as its own
+  `Merge task/<id> into main` commit. "First N landed tasks" means tasks ordered by their
+  earliest landed cell's `settled_at`. The pilot is literally the first 10 such tasks; a task
+  whose landed change carries no test file still counts as one of them and is reported as
+  such. Cells with no kept tip or no result path are counted, never dropped.
+- **Test files.** Files the landed change added or modified that sit under a `tests` or `test`
+  directory, or are named `conftest.py`, `test_*.py` or `*_test.py`, are overlaid, replacing
+  the arm's versions. Tests are the pytest functions in the `test_*.py` and `*_test.py` files:
+  module-level `test_*` functions and `test_*` methods of `Test*` classes; a function's
+  parametrizations count as one test. Non-Python test files are counted as unsupported: this
+  check runs pytest only.
+- **Outcomes.** Pass. Cannot run: a junit error (collection or setup), a skip, an unreported
+  id, an `ImportError`/`ModuleNotFoundError` raised in the test, or a `TypeError` from Python
+  call binding (a missing or unexpected argument, a wrong positional count, multiple values for
+  one argument). Fail: everything else, split into assertion failures (`AssertionError`, a
+  rewritten `assert`, pytest's `Failed:`) and other errors.
+- **Adapter.** A Claude opus agent at effort high, in a blinded copy of the arm's tree: the
+  tree is exported into an opaque directory and re-initialised as a fresh one-commit repo with
+  a neutral author and message. It has read-only tools and no MCP, and is never told the
+  model, candidate, cell or any review artifact. Round 1 offers tests that cannot run or failed
+  with a non-assertion error. An assertion failure is never offered ("the adapter never edits a
+  test in response to an assertion failure"). Later rounds, at most 3 rounds in all, offer only
+  tests still unable to run. A test's first run that is not "cannot run" freezes its result.
+- **Sanity.** Every task's original production tests also run once on the base commit. An
+  adapted test that passes on the base where the original did not pass is hollowed: discarded
+  and counted.
+- **Audit.** gpt-6.2-sol on codex under the ChatGPT login: the codex child's `OPENAI_API_KEY`,
+  `CODEX_API_KEY` and `CODEX_ACCESS_TOKEN` are stripped. It is blinded the same way. It audits
+  a stable 50% hash sample of adapted tests (sha256 of task id, cell id and test id), so a
+  later, wider run re-uses every pilot audit. Weakened tests are rejected. When more than 10%
+  of measured audits are weakened the adapted column is reported UNRELIABLE; an adapted column
+  with no measured audit is UNAUDITED. An unmeasured audit is never read as clean.
+- **Report.** Per arm against the control (`shadow_eval.consequence_implementer`, the
+  incumbent implementer control, unless `--control` names another), on the tasks both have
+  records for: shares of production's tests passing unmodified, passing after adaptation
+  (unmodified plus accepted adaptations, with the adaptation-only share beside it), not
+  portable, and behavioural failure. Still-cannot-run, hollowed, weakened and
+  adapter-unmeasured tests are counted apart, beside the count of tests that already pass on
+  the base. Not portable is never a failure. Pilot figures per arm: tests that ran unmodified,
+  tests the adapter adapted, tests not portable, and the audit's weakened share.
+- **Records.** Each arm's record is stored beside its cell's result as
+  `<result stem>.landed-tests.json`. A run is resumable: an arm with a record is skipped unless
+  forced, and the audit fills only missing marks.
+
 ## Resolved design decisions
 
 1. **(Leo) Live paired shadow replaces the frozen corpus as the capability instrument.**
@@ -938,7 +1038,9 @@ tag it omits the dollar figure rather than printing it bare); `terminal_kind` sp
 Machine form: `--json` emits the same rows, `cost_basis` included so a machine consumer can also
 tell a measured cost from a modelled one. Each workflow cell's result JSON also carries
 `active_secs`, `waited_secs` and `verify_wall_secs` (task 11768); the report does not show
-them yet, and they are carried for report task 5392.
+them yet, and they are carried for report task 5392. Each `eval-shadow report` line also carries
+its cells' landed-test shares, and `orchestrator eval-shadow landed-tests` prints the
+per-arm-vs-control view of §"Production's landed tests (task 11772)".
 
 ### C6 — config (`ShadowEvalConfig`, green-tier hot-reloadable, under `shadow_eval:`)
 
@@ -1247,6 +1349,18 @@ and resolving the escalation re-runs the check and re-escalates.
   `orchestrator/src/orchestrator/evals/tasks_hard_v2/README.md`'s existing table (`evals/tasks/`
   has no README, and a one-line marker does not justify creating one). **Signal:** the four
   documents carry the dated pointers; no restated contract (INV-9). Prereqs: ε2.
+
+**Later additions**
+
+- **Production's landed tests** *(task **11772**, after task 11768)*. The pre-registered check
+  of §"Production's landed tests (task 11772)", in five modules under
+  `orchestrator/src/orchestrator/evals/`: `landed_test_records.py` (typed values and the one
+  disposition rule), `landed_test_trees.py` (landed test files, test ids, blinded trees),
+  `landed_test_llm.py` (the blinded adapter and auditor), `landed_test_check.py` (the
+  procedure) and `landed_test_report.py` (the per-arm-vs-control report). **Signal:** for a
+  seeded task, a candidate that renamed one function fails production's test unmodified and
+  passes after an adaptation whose recorded edit changes only the call; an adaptation that
+  changes an expected value is rejected by the sanity or audit step.
 
 ## Out of scope
 
