@@ -1686,6 +1686,68 @@ class TestReferentSourceDatum:
         assert datum.reason is not None
         assert 'writes' in datum.reason
 
+    @pytest.mark.defect('review:3674:d3f36b9135b7')
+    @pytest.mark.parametrize('entry', [
+        pytest.param(
+            {**_REFERENT_WINDOW['projects'][0], 'writes': {}}, id='empty-writes',
+        ),
+        pytest.param(
+            {**_REFERENT_WINDOW['projects'][0], 'writes': {'declared': 1, 'derived': 2, 'none': 1}},
+            id='a-served-source-without-a-count',
+        ),
+        pytest.param(
+            {k: v for k, v in _REFERENT_WINDOW['projects'][0].items() if k != 'unrecorded'},
+            id='entry-without-unrecorded',
+        ),
+        pytest.param(
+            {**_REFERENT_WINDOW['projects'][0], 'recorded': None}, id='recorded-not-an-int',
+        ),
+    ])
+    def test_a_project_entry_missing_a_rendered_count_is_unknown(self, entry):
+        from dashboard.data.memory import referent_source_datum
+
+        datum = referent_source_datum(
+            {**_REFERENT_WINDOW, 'projects': [entry]}, measured_at=self.MEASURED_AT,
+        )
+
+        assert datum.state is DatumState.UNKNOWN
+        assert datum.value is None
+        assert datum.reason is not None
+        assert repr(entry) in datum.reason
+
+    @pytest.mark.defect('review:3674:d3f36b9135b7')
+    @pytest.mark.parametrize('sources', [
+        pytest.param(None, id='no-sources'),
+        pytest.param('declared', id='sources-not-a-list'),
+        pytest.param(['declared', 3], id='a-source-not-a-name'),
+    ])
+    def test_an_answer_without_a_sources_list_of_names_is_unknown(self, sources):
+        from dashboard.data.memory import referent_source_datum
+
+        datum = referent_source_datum(
+            {**_REFERENT_WINDOW, 'sources': sources}, measured_at=self.MEASURED_AT,
+        )
+
+        assert datum.state is DatumState.UNKNOWN
+        assert datum.value is None
+        assert datum.reason is not None
+        assert 'sources' in datum.reason
+
+    def test_a_fifth_served_source_is_gated_like_the_four(self):
+        from dashboard.data.memory import referent_source_datum
+        entry = _REFERENT_WINDOW['projects'][0]
+
+        datum = referent_source_datum(
+            {
+                **_REFERENT_WINDOW,
+                'sources': [*_REFERENT_WINDOW['sources'], 'inferred'],
+                'projects': [{**entry, 'writes': {**entry['writes'], 'inferred': 2}}],
+            },
+            measured_at=self.MEASURED_AT,
+        )
+
+        assert datum.state is DatumState.FRESH
+
     def test_an_empty_projects_list_is_still_a_fresh_measurement(self):
         from dashboard.data.memory import (
             REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,

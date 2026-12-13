@@ -639,6 +639,17 @@ async def get_referent_source_counts(
 
 REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS = 60
 _NO_SHAPELESS_ENTRY = object()
+_REFERENT_ENTRY_TOTALS = ('unrecorded', 'recorded')
+
+
+def _is_whole_referent_entry(entry: Any, sources: list[str]) -> bool:
+    """Whether *entry* carries an int per served source in ``writes``, and both totals."""
+    if not (isinstance(entry, Mapping) and isinstance(entry.get('writes'), Mapping)):
+        return False
+    writes = entry['writes']
+    return all(isinstance(writes.get(source), int) for source in sources) and all(
+        isinstance(entry.get(total), int) for total in _REFERENT_ENTRY_TOTALS
+    )
 
 
 def referent_source_datum(
@@ -648,9 +659,10 @@ def referent_source_datum(
 
     An offline fan-out, a tool error, an older server without the tool (whose
     'Unknown tool' text ``_extract_tool_result`` reads as ``{}``) or any answer
-    without a projects list of objects carrying ``writes`` is ``unknown``: the
-    client readers (``static/redux/memory_readings.js::referentSourceRows``)
-    dereference exactly those fields, so a skewed deploy must not blank the tab.
+    whose projects do not each carry an int ``writes`` count per served source
+    plus ``unrecorded`` and ``recorded`` is ``unknown``: the client readers
+    (``static/redux/memory_readings.js::referentSourceRows``) render every one
+    of those counts, so a skewed deploy must not blank the tab.
     """
     if raw.get('offline') or 'error' in raw:
         return unknown_datum(
@@ -663,16 +675,20 @@ def referent_source_datum(
             'get_referent_source_counts returned no projects list: fused-memory predates task 3674',
             REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
         )
+    sources = raw.get('sources')
+    if not (isinstance(sources, list) and all(isinstance(source, str) for source in sources)):
+        return unknown_datum(
+            f'get_referent_source_counts returned no sources list of names: {sources!r}',
+            REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
+        )
     shapeless = next(
-        (
-            entry for entry in projects
-            if not (isinstance(entry, Mapping) and isinstance(entry.get('writes'), Mapping))
-        ),
+        (entry for entry in projects if not _is_whole_referent_entry(entry, sources)),
         _NO_SHAPELESS_ENTRY,
     )
     if shapeless is not _NO_SHAPELESS_ENTRY:
         return unknown_datum(
-            f'get_referent_source_counts project entry carries no writes object: {shapeless!r}',
+            'get_referent_source_counts project entry lacks an int writes count per source, '
+            f'unrecorded or recorded: {shapeless!r}',
             REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
         )
     return Datum(
