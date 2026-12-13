@@ -31,7 +31,14 @@ from orchestrator.agents.harness_guidance import WAIT_PATTERN_REMINDER
 from orchestrator.agents.landed_sha_searches import LandedShaSearches, already_merged_step
 from orchestrator.agents.memory_recall import MemoryRecall
 from orchestrator.agents.metadata_list_block import MetadataListBlock
-from orchestrator.agents.related_tasks import Caller, RelatedTaskReads
+from orchestrator.agents.related_tasks import (
+    Caller,
+    DependencyFacts,
+    ReadFailed,
+    RelatedTaskReads,
+    dependency_refs,
+    render_dependency_line,
+)
 from orchestrator.agents.review_briefing import (
     ReviewSubject,
     amendment_scope_section,
@@ -636,10 +643,11 @@ class BriefingAssembler:
         include_files: bool = True,
     ) -> str:
         """The memory, identity and ``# Task`` header a task-scoped briefing opens with."""
+        dependencies = None
         if context is None:
-            context = await self._get_memory_context(BriefingScope.from_task(task), role)
+            context, dependencies = await self._task_context(task, role)
         identity = self._agent_identity(task.get('id'), role)
-        task_block = self._format_task(task, include_files=include_files)
+        task_block = self._format_task(task, include_files=include_files, dependencies=dependencies)
         return f'{context}\n\n{identity}\n\n# Task\n\n{task_block}'
 
     async def build_architect_prompt(
@@ -1556,13 +1564,14 @@ This task holds locks for the following modules:
         a ruling and the defect-test retirements; the task block already lists
         the declared defects.
         """
+        dependencies = None
         if context is None:
-            context = await self._get_memory_context(BriefingScope.from_task(subject.task), 'reviewer')
+            context, dependencies = await self._task_context(subject.task, 'reviewer')
         prompt = render_context_complete_review(
             reviewer_type=reviewer_type,
             subject=subject,
             context=context,
-            task_block=self._format_task(subject.task, include_test_strategy=True),
+            task_block=self._format_task(subject.task, include_test_strategy=True, dependencies=dependencies),
             amendment_suggestions=amendment_suggestions,
         )
         metadata = _task_metadata(subject.task)
@@ -1857,6 +1866,18 @@ Handle this escalation, then call `resolve_issue` with a summary.
         )
         return f'{context}\n\n{related}' if related else context
 
+    async def _task_context(
+        self, task: Mapping[str, Any], role: str,
+    ) -> tuple[str, DependencyFacts | ReadFailed | None]:
+        """The memory context for a task-scoped dispatch, read alongside the live facts of the task's dependencies."""
+        scope = BriefingScope.from_task(task)
+        caller = Caller(_caller_agent_id(scope.task_id, role), scope.task_id)
+        context, dependencies = await asyncio.gather(
+            self._get_memory_context(scope, role),
+            self._related_tasks.dependency_facts(dependency_refs(task), caller),
+        )
+        return context, dependencies
+
     def _format_prior_proposal(self, task: dict) -> str:
         """Format the most recent dry-run block-time proposal, if any.
 
@@ -1931,6 +1952,7 @@ A prior block-time investigation concluded the following; verify against the cur
     def _format_task(
         self, task: Mapping[str, Any], *,
         include_files: bool = True, include_test_strategy: bool = False,
+        dependencies: DependencyFacts | ReadFailed | None = None,
     ) -> str:
         """Format a task dict as readable text.
 
@@ -1946,6 +1968,8 @@ A prior block-time investigation concluded the following; verify against the cur
                 rendered. Only the context-complete reviewer passes it, so
                 ``review.reviewer_briefing`` stays the one switch that turns
                 that briefing change on and off (task 5369).
+            dependencies: The dependencies' live facts as read for this
+                dispatch; None (nothing read) prints the bare ids.
 
         Appends the task's own ``metadata.delivered_checks`` as a capability-gate
         section via :func:`_format_delivered_checks` (task 5359) — the gate
@@ -1992,10 +2016,9 @@ A prior block-time investigation concluded the following; verify against the cur
             lines.append(f'**Test strategy:** {task["testStrategy"]}')
         if include_files and metadata.get('files'):
             lines.append(f'**Files:** {", ".join(metadata["files"])}')
-        deps = task.get('dependencies', [])
-        if deps:
-            dep_ids = [str(d.get('id', d)) if isinstance(d, dict) else str(d) for d in deps]
-            lines.append(f'**Dependencies:** {", ".join(dep_ids)}')
+        dependency_line = render_dependency_line(dependency_refs(task), dependencies, self.project_id)
+        if dependency_line:
+            lines.append(dependency_line)
         body = '\n'.join(lines) if lines else json.dumps(dict(task), indent=2)
         blocks = (
             body,
