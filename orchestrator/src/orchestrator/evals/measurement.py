@@ -58,6 +58,8 @@ class MeasurementStage(StrEnum):
     SYNTHESIZER = 'synthesizer'
     LABEL_PROPOSER = 'label_proposer'
     WORKFLOW = 'workflow'
+    LANDED_TEST_ADAPTER = 'landed_test_adapter'
+    LANDED_TEST_AUDITOR = 'landed_test_auditor'
 
 
 def _eval_role(stage: MeasurementStage) -> str:
