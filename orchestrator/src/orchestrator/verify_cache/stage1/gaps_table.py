@@ -20,6 +20,7 @@ from df_observation_file import (
 )
 
 from orchestrator.verify_cache.observation_store import TestRef
+from orchestrator.verify_cache.stage1 import sites
 from orchestrator.verify_cache.stage1.passes import (
     ChargedWork,
     ModuleObservations,
@@ -27,7 +28,6 @@ from orchestrator.verify_cache.stage1.passes import (
     seconds_by_test,
     works,
 )
-from orchestrator.verify_cache.stage1.sites import site_text
 
 
 class ToolGap(StrEnum):
@@ -68,7 +68,7 @@ class GapsTableRow:
             case WorkerSession(module=module, worker=worker):
                 return f'{module} worker {worker}'
             case site:
-                return site_text(site)
+                return sites.site_text(site)
 
 
 @dataclass(frozen=True)

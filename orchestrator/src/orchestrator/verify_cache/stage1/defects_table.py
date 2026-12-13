@@ -22,8 +22,8 @@ from orchestrator.verify_cache.defect_filing import (
     DefectTable,
 )
 from orchestrator.verify_cache.observation_store import TestRef
+from orchestrator.verify_cache.stage1 import sites
 from orchestrator.verify_cache.stage1.passes import ChargedWork, ReadPasses, seconds_by_test, works
-from orchestrator.verify_cache.stage1.sites import site_text
 
 #: How many accesses a filed row's statement lists before it counts the rest.
 STATEMENT_ACCESSES = 10
@@ -77,7 +77,7 @@ class DefectsTableRow:
     def unfileable_reason(self) -> str | None:
         match self.site:
             case PackageOwner():
-                return f'{site_text(self.site)} has no repository anchor to file at (contract §13)'
+                return f'{sites.site_text(self.site)} has no repository anchor to file at (contract §13)'
             case UnanchorableChildRead(refusal=refusal):
                 return f'F1 cannot write this child read as a site: {refusal}'
             case _ if not self.tests:
@@ -89,7 +89,7 @@ class DefectsTableRow:
     def site_text(self) -> str:
         match self.site:
             case PackageOwner():
-                return site_text(self.site)
+                return sites.site_text(self.site)
             case UnanchorableChildRead(program=program, path=path):
                 return f'child {program} reading {path}'
             case CodeSite() | ChildReadSite():
@@ -225,6 +225,6 @@ def _is_defect(row: Row | None) -> bool:
 def _anchor(site: Site) -> DefectSite | PackageOwner:
     match site:
         case FunctionId() | ModuleOwner():
-            return CodeSite(site_text(site))
+            return CodeSite(sites.site_text(site))
         case PackageOwner():
             return site
