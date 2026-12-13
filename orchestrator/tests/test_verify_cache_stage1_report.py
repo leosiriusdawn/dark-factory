@@ -680,6 +680,25 @@ class TestCli:
         assert result.exit_code == 2
         assert '--file-every-hours' in result.output
 
+    def test_a_project_root_with_no_main_checkout_exits_1_with_one_lane_inert_line(
+        self, tmp_path: Path, server_url: str, fake: FakeTaskServer, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        tree = tmp_path / 'tree'
+        tree.mkdir()
+        (tree / '.git').write_text('not a pointer\n')
+        monkeypatch.setenv('ORCH_PROJECT_ROOT', str(tree))
+        monkeypatch.delenv('ORCH_CONFIG_PATH', raising=False)
+        path = tmp_path / 'config.yaml'
+        path.write_text(yaml.safe_dump({'project_root': str(tree), 'fused_memory': {'url': server_url}}))
+        result = self._invoke(path)
+        assert result.exit_code == EXIT_COULD_NOT_READ, result.output
+        assert isinstance(result.exception, SystemExit), result.exception
+        lines = result.stdout.splitlines()
+        assert lines
+        assert all(line.startswith('# ') and '::' not in line for line in lines)
+        assert any('could not read what the passes wrote' in line and 'no main checkout for' in line for line in lines)
+        assert fake.calls() == ()
+
     def test_a_malformed_pass_record_exits_1(self, layout: Layout, config_path: Path) -> None:
         run_dir = observed_pass(layout.store, PassSpec(observations={MODULE: (observed_test(T),)}))
         (run_dir / 'pass.json').write_text('{"format": 2}')
