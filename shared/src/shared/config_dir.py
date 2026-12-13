@@ -32,17 +32,19 @@ from shared.proc_liveness import pid_alive
 
 logger = logging.getLogger(__name__)
 
-def _home_claude_dir() -> Path:
-    return Path.home() / '.claude'
+def _home_claude_dir(environ: Mapping[str, str] = os.environ) -> Path:
+    home = Path(environ['HOME']) if environ.get('HOME') else Path.home()
+    return home / '.claude'
 
 
 def ambient_config_dir(environ: Mapping[str, str] = os.environ) -> Path:
     """The config dir a Claude CLI child invoked with no ``config_dir`` writes its transcript under.
 
     ``invoke_claude_agent`` builds that child's env from ``agent_subprocess_env``,
-    which inherits ``CLAUDE_CONFIG_DIR``; unset or empty means the CLI default.
+    which inherits ``CLAUDE_CONFIG_DIR``; unset or empty means the CLI default,
+    ``.claude`` under *environ*'s ``HOME`` (this process's home when that is unset).
     """
-    return Path(environ['CLAUDE_CONFIG_DIR']) if environ.get('CLAUDE_CONFIG_DIR') else _home_claude_dir()
+    return Path(environ['CLAUDE_CONFIG_DIR']) if environ.get('CLAUDE_CONFIG_DIR') else _home_claude_dir(environ)
 
 # Files to symlink from ~/.claude/ into the per-task config dir.
 # Provides settings/hooks without duplicating config.

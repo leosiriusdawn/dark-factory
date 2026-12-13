@@ -921,10 +921,12 @@ class TestAmbientConfigDir:
     def test_returns_the_inherited_claude_config_dir(self):
         assert ambient_config_dir({'CLAUDE_CONFIG_DIR': '/x/cfg'}) == Path('/x/cfg')
 
-    def test_falls_back_to_home_claude_when_unset(self, tmp_path, monkeypatch):
+    def test_falls_back_to_home_claude_when_unset(self, tmp_path):
+        assert ambient_config_dir({'HOME': str(tmp_path)}) == tmp_path / '.claude'
+
+    def test_treats_an_empty_value_as_unset(self, tmp_path):
+        assert ambient_config_dir({'CLAUDE_CONFIG_DIR': '', 'HOME': str(tmp_path)}) == tmp_path / '.claude'
+
+    def test_a_mapping_without_home_falls_back_to_the_process_home(self, tmp_path, monkeypatch):
         monkeypatch.setenv('HOME', str(tmp_path))
         assert ambient_config_dir({}) == tmp_path / '.claude'
-
-    def test_treats_an_empty_value_as_unset(self, tmp_path, monkeypatch):
-        monkeypatch.setenv('HOME', str(tmp_path))
-        assert ambient_config_dir({'CLAUDE_CONFIG_DIR': ''}) == tmp_path / '.claude'
