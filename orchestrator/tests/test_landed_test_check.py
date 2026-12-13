@@ -45,6 +45,7 @@ from _landed_test_rig import (
 )
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT, env_resolving_running_interpreter
 from _shadow_report_seed import (
+    LANDED_SHA,
     PROJECT_ID,
     SETTLED_AT,
     SeededProject,
@@ -52,6 +53,7 @@ from _shadow_report_seed import (
     make_project,
     seed_cell,
 )
+from _train_landing_events import emit_attributed_train_landing, emit_coalesced_train_landing
 
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.evals.landed_test_check import (
@@ -91,6 +93,7 @@ from orchestrator.evals.landed_test_records import (
 )
 from orchestrator.evals.landed_test_trees import landed_test_files
 from orchestrator.evals.measurement import MeasurementStage, Unmeasured, UnmeasuredCause
+from orchestrator.event_store import EventStore
 from orchestrator.run_store import ShadowCell
 from orchestrator.shadow_types import ReferenceKind, ShadowCellState, ShadowShape
 from orchestrator.verify import NodeIdResult, run_node_id_results
@@ -601,6 +604,66 @@ class TestLandedPopulation:
             landed_population(project.store, PROJECT_ID)
 
         assert 'cell-one' in str(raised.value) and 'cell-two' in str(raised.value)
+
+    @staticmethod
+    def _train_events(project: SeededProject) -> EventStore:
+        return EventStore(project.store.db_path, 'run-train')
+
+    @staticmethod
+    def _skips(population) -> set[tuple[str, str, str]]:
+        return {(skip.cell_id, skip.task_id, skip.reason) for skip in population.skipped}
+
+    @pytest.mark.parametrize('tip', ['task-z', 'task-a'], ids=['non_tip_member', 'tip'])
+    def test_a_union_train_reference_is_skipped_by_the_named_rule(self, tmp_path, tip):
+        project = make_project(tmp_path)
+        _seed_landed(project, 'cell-a1', 'task-a', 1)
+        _seed_landed(project, 'cell-a2', 'task-a', 2)
+        _seed_landed(project, 'cell-b', 'task-b', 3)
+        emit_coalesced_train_landing(
+            self._train_events(project), tip=tip, members=['task-a', 'task-z'], sha=LANDED_SHA,
+        )
+
+        population = landed_population(project.store, PROJECT_ID)
+
+        assert [task.task_id for task in population.tasks] == ['task-b']
+        assert self._skips(population) == {
+            ('cell-a1', 'task-a', 'train_union_reference'), ('cell-a2', 'task-a', 'train_union_reference'),
+        }
+
+    def test_an_attributed_passer_stays_in_the_population(self, tmp_path):
+        project = make_project(tmp_path)
+        _seed_landed(project, 'cell-a', 'task-a', 1)
+        emit_attributed_train_landing(self._train_events(project), task_id='task-a', sha=LANDED_SHA)
+
+        population = landed_population(project.store, PROJECT_ID)
+
+        assert [task.task_id for task in population.tasks] == ['task-a']
+        assert population.skipped == ()
+
+    def test_a_union_train_at_another_sha_leaves_the_task_in(self, tmp_path):
+        project = make_project(tmp_path)
+        _seed_landed(project, 'cell-a', 'task-a', 1)
+        emit_coalesced_train_landing(
+            self._train_events(project), tip='task-z', members=['task-a', 'task-z'], sha='9' * 40,
+        )
+
+        population = landed_population(project.store, PROJECT_ID)
+
+        assert [task.task_id for task in population.tasks] == ['task-a']
+        assert population.skipped == ()
+
+    def test_a_union_train_task_takes_no_limit_slot(self, tmp_path):
+        project = make_project(tmp_path)
+        _seed_landed(project, 'cell-a', 'task-a', 1)
+        _seed_landed(project, 'cell-b', 'task-b', 2)
+        emit_coalesced_train_landing(
+            self._train_events(project), tip='task-z', members=['task-a', 'task-z'], sha=LANDED_SHA,
+        )
+
+        population = landed_population(project.store, PROJECT_ID, limit_tasks=1)
+
+        assert [task.task_id for task in population.tasks] == ['task-b']
+        assert self._skips(population) == {('cell-a', 'task-a', 'train_union_reference')}
 
 
 _ARM_FIELDS = (
