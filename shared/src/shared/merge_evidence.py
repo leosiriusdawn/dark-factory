@@ -54,7 +54,6 @@ class ScanBlocker(StrEnum):
     UNSCOPED_GATE = 'unscoped_gate'
     NO_CHECKS = 'no_checks'
     NO_IDS = 'no_ids'
-    LEG_RED = 'leg_red'
 
 
 class MergeEvidenceViolation(ValueError):

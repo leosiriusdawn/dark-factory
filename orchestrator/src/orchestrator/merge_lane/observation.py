@@ -27,6 +27,7 @@ from shared.merge_evidence import (
 
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.merge_lane.batch_rule import RulePlan
+from orchestrator.merge_lane.culprit_scan import LEG_OF_CHECK_KIND
 from orchestrator.merge_lane.tested_tree import TestedTree
 from orchestrator.merge_lane.types import MergeOutcome
 from orchestrator.merge_lane.verify_failure_outcome import infra_red
@@ -59,7 +60,7 @@ VerdictSink = Callable[[VerdictFacts, VerifyResult], None]
 _SESSION_TRUNCATED = 'session_truncated'
 _LEG_WITHOUT_VERDICT_PREFIX = 'leg_without_verdict:'
 
-_CHECK_KIND_OF_LEG = {Leg.LINT: CheckKind.LINT, Leg.TYPE: CheckKind.TYPE}
+_CHECK_KIND_OF_LEG = {leg: kind for kind, leg in LEG_OF_CHECK_KIND.items()}
 
 
 def verdict_facts(result: VerifyResult, *, duration_secs: float, host: str) -> VerdictFacts:
@@ -123,8 +124,6 @@ def _blocker(result: VerifyResult, *, has_tests: bool, has_legs: bool) -> ScanBl
         return ScanBlocker.NO_CHECKS
     if not has_tests and _test_leg_red(result):
         return ScanBlocker.NO_IDS
-    if has_legs:
-        return ScanBlocker.LEG_RED
     return None
 
 
