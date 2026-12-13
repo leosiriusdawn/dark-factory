@@ -8,7 +8,7 @@ OPERATIONS.md, "The per-test outcome store".
 
 Two contracts, as in orchestrator/src/orchestrator/flake_ledger.py:
 
-1. Writes go only through :func:`record_leg`.
+1. Writes go only through :func:`record_leg` and :func:`record_worktree_session`.
 2. No public entry point raises. A store failure logs a warning naming the db
    and answers ``False`` or ``None``, so recording can never fail a verify.
 """
@@ -43,13 +43,17 @@ __all__ = [
     'RunIdentity',
     'RunStamp',
     'Stage',
+    'WorktreeSession',
+    'WorktreeSessionRecord',
     'file_last_runs',
     'file_run_totals',
     'new_run_key',
     'node_totals',
     'non_passing',
     'record_leg',
+    'record_worktree_session',
     'run_identity',
+    'worktree_sessions',
 ]
 
 logger = logging.getLogger(__name__)
@@ -124,6 +128,17 @@ CREATE TABLE IF NOT EXISTS test_non_passing (
 );
 CREATE INDEX IF NOT EXISTS idx_test_non_passing_recorded_at ON test_non_passing(recorded_at);
 CREATE INDEX IF NOT EXISTS idx_test_non_passing_test ON test_non_passing(test);
+
+CREATE TABLE IF NOT EXISTS worktree_session (
+    run               INTEGER PRIMARY KEY REFERENCES verify_run(id),
+    agent_session_id  TEXT,
+    agent_role        TEXT    NOT NULL,
+    args              TEXT    NOT NULL,   -- JSON array
+    invocation_dir    TEXT    NOT NULL,
+    rootdir           TEXT    NOT NULL,
+    dirty_files       TEXT,               -- JSON array, NULL when unknown
+    exit_status       INTEGER
+);
 """
 
 _ID_LOOKUP_CHUNK = 500
@@ -135,6 +150,7 @@ LOCAL_RUNNER = 'local'
 class Stage(StrEnum):
     TASK = 'task'
     MERGE = 'merge'
+    WORKTREE = 'worktree'
 
 
 class Outcome(StrEnum):
@@ -188,6 +204,20 @@ class RunIdentity:
             raise ValueError(
                 f'run {self.run_key}: a merge-stage run has no base sha, got base_sha={self.base_sha!r}'
             )
+        if self.stage is Stage.WORKTREE:
+            self._require_no_dispatcher()
+
+    def _require_no_dispatcher(self) -> None:
+        dispatcher_fields = {
+            'chain_task_ids': self.chain_task_ids,
+            'base_sha': self.base_sha,
+            'dispatch_reason': self.dispatch_reason,
+        }
+        for name, value in dispatcher_fields.items():
+            if value is not None:
+                raise ValueError(f'run {self.run_key}: a worktree-stage run has no {name}, got {name}={value!r}')
+        if self.attempt != 0:
+            raise ValueError(f'run {self.run_key}: a worktree-stage run has attempt 0, got attempt={self.attempt!r}')
 
 
 @dataclass(frozen=True)
@@ -218,6 +248,37 @@ class NodeExecution:
     def function(self) -> str:
         file, separator, rest = self.node_id.partition('::')
         return file + separator + rest.partition('[')[0]
+
+
+@dataclass(frozen=True)
+class WorktreeSession:
+    """What an agent's own pytest session in its task worktree was: who ran it, how, and on what tree."""
+
+    agent_session_id: str | None
+    agent_role: str
+    args: tuple[str, ...]
+    invocation_dir: str
+    rootdir: str
+    #: Tracked files differing from HEAD at session start; ``None`` when git could not say.
+    dirty_files: tuple[str, ...] | None
+    #: pytest's exit status; ``None`` when the session never finished.
+    exit_status: int | None
+
+    def __post_init__(self) -> None:
+        if not self.agent_role:
+            raise ValueError(f'a worktree session needs an agent_role, got {self.agent_role!r}')
+        object.__setattr__(self, 'args', tuple(self.args))
+        if self.dirty_files is not None:
+            object.__setattr__(self, 'dirty_files', tuple(self.dirty_files))
+
+
+@dataclass(frozen=True)
+class WorktreeSessionRecord:
+    run_key: str
+    task_id: str | None
+    sha: str | None
+    recorded_at: datetime
+    session: WorktreeSession
 
 
 @dataclass(frozen=True)
@@ -323,7 +384,9 @@ def record_leg(
     """
     try:
         recorded = list(executions)
-        _require_types(run, recorded)
+        _require_types('record_leg', run, recorded)
+        if run.stage is Stage.WORKTREE:
+            raise ValueError(f'run {run.run_key}: a worktree-stage run is written only with its session')
         moment = _utc(recorded_at)
         with closing(_open(db_path)) as conn, conn:
             conn.execute('BEGIN IMMEDIATE')
@@ -334,6 +397,44 @@ def record_leg(
         logger.warning(
             'verify_outcome_store: recording leg %r of run %s into %s failed',
             leg, getattr(run, 'run_key', run), db_path, exc_info=True,
+        )
+        return False
+
+
+def record_worktree_session(
+    db_path: Path,
+    run: RunIdentity,
+    session: WorktreeSession,
+    *,
+    leg: str,
+    executions: Iterable[NodeExecution],
+    recorded_at: datetime,
+) -> bool:
+    """Record one agent pytest session in its worktree, once per run key; ``False`` when nothing could be written.
+
+    A session already recorded under *run*'s key answers ``True`` and adds
+    nothing, so a repeated ingestion never double-counts.
+    """
+    try:
+        recorded = list(executions)
+        _require_types('record_worktree_session', run, recorded)
+        if run.stage is not Stage.WORKTREE:
+            raise ValueError(f'run {run.run_key}: a worktree session needs a worktree-stage run, got {run.stage}')
+        if not isinstance(session, WorktreeSession):
+            raise TypeError(f'record_worktree_session needs a WorktreeSession, got {type(session).__name__}')
+        moment = _utc(recorded_at)
+        with closing(_open(db_path)) as conn, conn:
+            conn.execute('BEGIN IMMEDIATE')
+            if _session_recorded(conn, run):
+                return True
+            run_id = _upsert_run(conn, run, _stamp(moment))
+            _insert_session(conn, run_id, session)
+            _write_leg(conn, run, run_id, leg, None, recorded, moment)
+        return True
+    except Exception:
+        logger.warning(
+            'verify_outcome_store: recording worktree session %s into %s failed',
+            getattr(run, 'run_key', run), db_path, exc_info=True,
         )
         return False
 
@@ -446,6 +547,41 @@ def non_passing(
     return _read(db_path, 'non_passing', read)
 
 
+def worktree_sessions(
+    db_path: Path, *, since: datetime, until: datetime, task_id: str | None = None,
+) -> list[WorktreeSessionRecord] | None:
+    """Every agent worktree session recorded in [since, until], oldest first, optionally of one task."""
+
+    def read(conn: sqlite3.Connection) -> list[WorktreeSessionRecord]:
+        rows = conn.execute(
+            """
+            SELECT r.run_key, r.task_id, r.sha, r.recorded_at, s.agent_session_id, s.agent_role,
+                   s.args, s.invocation_dir, s.rootdir, s.dirty_files, s.exit_status
+            FROM worktree_session s
+            JOIN verify_run r ON r.id = s.run
+            WHERE r.recorded_at BETWEEN :since AND :until
+              AND (:task_id IS NULL OR r.task_id = :task_id)
+            ORDER BY r.recorded_at, r.id
+            """,
+            {'since': _stamp(since), 'until': _stamp(until), 'task_id': task_id},
+        )
+        return [
+            WorktreeSessionRecord(
+                run_key, row_task_id, sha, datetime.fromisoformat(recorded_at),
+                WorktreeSession(
+                    agent_session_id, agent_role, tuple(json.loads(args)), invocation_dir, rootdir,
+                    None if dirty is None else tuple(json.loads(dirty)), exit_status,
+                ),
+            )
+            for (
+                run_key, row_task_id, sha, recorded_at, agent_session_id, agent_role,
+                args, invocation_dir, rootdir, dirty, exit_status,
+            ) in rows
+        ]
+
+    return _read(db_path, 'worktree_sessions', read)
+
+
 def run_identity(db_path: Path, run_key: str) -> RunIdentity | None:
     """The identity recorded under *run_key*; ``None`` when no leg of that run was recorded."""
 
@@ -497,12 +633,12 @@ def _read(db_path: Path, what: str, read: Callable[[sqlite3.Connection], _T]) ->
         return None
 
 
-def _require_types(run: object, executions: Sequence[object]) -> None:
+def _require_types(writer: str, run: object, executions: Sequence[object]) -> None:
     if not isinstance(run, RunIdentity):
-        raise TypeError(f'record_leg needs a RunIdentity, got {type(run).__name__}')
+        raise TypeError(f'{writer} needs a RunIdentity, got {type(run).__name__}')
     strays = [e for e in executions if not isinstance(e, NodeExecution)]
     if strays:
-        raise TypeError(f'record_leg needs NodeExecutions, got {strays[:3]!r}')
+        raise TypeError(f'{writer} needs NodeExecutions, got {strays[:3]!r}')
 
 
 def _utc(moment: datetime) -> datetime:
@@ -575,6 +711,35 @@ def _upsert_run(conn: sqlite3.Connection, run: RunIdentity, stamp: str) -> int:
         raise ValueError(f'run key {run.run_key} is recorded as {stored!r}, not {run!r}')
     (run_id,) = conn.execute('SELECT id FROM verify_run WHERE run_key = ?', (run.run_key,)).fetchone()
     return run_id
+
+
+def _session_recorded(conn: sqlite3.Connection, run: RunIdentity) -> bool:
+    row = conn.execute(
+        'SELECT 1 FROM worktree_session s JOIN verify_run r ON r.id = s.run WHERE r.run_key = ?',
+        (run.run_key,),
+    ).fetchone()
+    if row is None:
+        return False
+    stored = _identity_under(conn, run.run_key)
+    if stored != run:
+        raise ValueError(f'run key {run.run_key} is recorded as {stored!r}, not {run!r}')
+    return True
+
+
+def _insert_session(conn: sqlite3.Connection, run_id: int, session: WorktreeSession) -> None:
+    conn.execute(
+        """
+        INSERT INTO worktree_session
+            (run, agent_session_id, agent_role, args, invocation_dir, rootdir, dirty_files, exit_status)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            run_id, session.agent_session_id, session.agent_role, json.dumps(list(session.args)),
+            session.invocation_dir, session.rootdir,
+            None if session.dirty_files is None else json.dumps(list(session.dirty_files)),
+            session.exit_status,
+        ),
+    )
 
 
 def _write_leg(
