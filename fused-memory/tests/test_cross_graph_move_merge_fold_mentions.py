@@ -23,8 +23,8 @@ from _falkor_index_live import live_backends, scratch_graphs
 from _fm_falkor_live import falkor_skipif
 from _graph_access_fake import FakeGraphAccess
 from _relates_to_doubles import EdgeFixture, answer_edge_read
+from falkordb.query_result import ResultSetScalarTypes
 
-from fused_memory.maintenance import cross_graph_move
 from fused_memory.maintenance.cross_graph_move import (
     SubgraphEdgeResult,
     recreate_subgraph_relationships,
@@ -35,6 +35,7 @@ HOME_GRAPH = 'fold_home'
 ENTITY_UUID = 'entity-fold-0001'
 OTHER_ENTITY_UUID = 'entity-fold-0002'
 CO_MOVED_EPISODE = 'episode-co-moved-0001'
+SECOND_CO_MOVED_EPISODE = 'episode-co-moved-0003'
 ABSENT_EPISODE = 'episode-absent-0002'
 LINK_UUID = 'mention-fold-0001'
 SECOND_LINK_UUID = 'mention-fold-0002'
@@ -71,10 +72,15 @@ def _merge_spec(uuid: str, wrong_graph: str, home_graph: str) -> dict:
     return {'uuid': uuid, 'disposition': 'MERGE', 'source_graph': wrong_graph, 'target_graph': home_graph}
 
 
+_ABSENT_EMBEDDING_COMPACT_REPLY = [[], [[[ResultSetScalarTypes.VALUE_NULL.value, None]]], []]
+
+
 class _WrongGraph:
     """The wrong graph: Entity ENTITY_UUID with its incoming MENTIONS links and RELATES_TO edges.
 
-    *mentions* are (stored link properties, mentioning episode uuid) pairs.
+    *mentions* are (stored link properties, mentioning episode uuid) pairs,
+    answered as ``mention_rows``. The edges store no ``fact_embedding``, so a
+    fold would copy them without one.
     """
 
     def __init__(
@@ -82,7 +88,7 @@ class _WrongGraph:
         mentions: Sequence[tuple[Mapping[str, Any], str | None]],
         edges: Sequence[EdgeFixture] = (),
     ) -> None:
-        self.mentions = list(mentions)
+        self.mention_rows: list[list[Any]] = [[dict(props), episode] for props, episode in mentions]
         self.edges = tuple(edges)
         self.ro_query = AsyncMock(side_effect=self._ro_query)
         self.query = AsyncMock()
@@ -93,8 +99,11 @@ class _WrongGraph:
         if 'RELATES_TO' in cypher:
             return answer_edge_read(cypher, *self.edges)
         if 'MENTIONS' in cypher:
-            return MagicMock(result_set=[[dict(props), episode] for props, episode in self.mentions])
+            return MagicMock(result_set=self.mention_rows)
         raise AssertionError(f'the wrong-graph double cannot answer {cypher!r}')
+
+    async def execute_command(self, *args: Any) -> list[Any]:
+        return _ABSENT_EMBEDDING_COMPACT_REPLY
 
 
 @dataclass(frozen=True)
@@ -109,7 +118,8 @@ class _HomeGraph:
 
     A MENTIONS CREATE links an episode it holds, unless *create_matches* is
     False (the episode vanished between read and write, so the MATCH finds
-    nothing) or *create_error* is raised instead.
+    nothing) or *create_errors* names an error to raise for that episode.
+    The MENTIONS read raises *mention_read_error* when one is given.
     """
 
     def __init__(
@@ -119,21 +129,24 @@ class _HomeGraph:
         linked: Sequence[str] = (),
         relates_to_uuids: Sequence[str] = (),
         create_matches: bool = True,
-        create_error: Exception | None = None,
+        create_errors: Mapping[str, Exception] | None = None,
+        mention_read_error: Exception | None = None,
     ) -> None:
         self.episodes = set(episodes)
         self.linked = set(linked)
         self.relates_to_uuids = list(relates_to_uuids)
         self.create_matches = create_matches
-        self.create_error = create_error
+        self.create_errors = dict(create_errors or {})
+        self.mention_read_error = mention_read_error
         self.mention_writes: list[_MentionWrite] = []
-        self.edge_writes: list[str] = []
         self.ro_query = AsyncMock(side_effect=self._ro_query)
         self.query = AsyncMock(side_effect=self._query)
 
     async def _ro_query(self, cypher: str, params: dict | None = None, *args: Any, **kwargs: Any) -> MagicMock:
         params = params or {}
         if 'MENTIONS' in cypher:
+            if self.mention_read_error is not None:
+                raise self.mention_read_error
             linked = self.linked if params.get('entity_uuid') == ENTITY_UUID else set()
             return MagicMock(result_set=[
                 [episode, int(episode in linked)]
@@ -147,15 +160,12 @@ class _HomeGraph:
         params = params or {}
         if 'CREATE' in cypher and 'MENTIONS' in cypher:
             return self._create_mention(params)
-        if 'CREATE' in cypher and 'RELATES_TO' in cypher:
-            self.edge_writes.append(params['props']['uuid'])
-            return MagicMock(relationships_created=1)
         raise AssertionError(f'the home double accepts no write {cypher!r}')
 
     def _create_mention(self, params: dict) -> MagicMock:
-        if self.create_error is not None:
-            raise self.create_error
         episode_uuid, entity_uuid = params['episode_uuid'], params['entity_uuid']
+        if episode_uuid in self.create_errors:
+            raise self.create_errors[episode_uuid]
         if not (self.create_matches and episode_uuid in self.episodes and entity_uuid == ENTITY_UUID):
             return MagicMock(relationships_created=0)
         self.mention_writes.append(_MentionWrite(episode_uuid, entity_uuid, dict(params['props'])))
@@ -178,17 +188,11 @@ def merge_phase_b(mock_config, make_backend):
     return run
 
 
-@pytest.fixture
-def fixed_fact_embedding(monkeypatch, mock_config):
-    """Every source vector reads back as one 2-wide embedding, and the configured width is 2."""
-    mock_config.embedder.dimensions = 2
-    monkeypatch.setattr(
-        cross_graph_move, '_read_compact_vector', AsyncMock(return_value='[0.5, 0.25]'),
-    )
-
-
-def _fold_warnings(caplog) -> list[str]:
-    return [record.getMessage() for record in caplog.records if 'MERGE fold' in record.getMessage()]
+def _fold_messages(caplog, level: int) -> list[str]:
+    return [
+        record.getMessage() for record in caplog.records
+        if record.levelno == level and 'MERGE fold' in record.getMessage()
+    ]
 
 
 @pytest.mark.asyncio
@@ -219,44 +223,55 @@ async def test_only_the_link_whose_episode_is_absent_from_home_is_censused(merge
     assert result.mentions_recreated == 1
     assert result.merge_mentions_dropped == 1
     assert result.merge_mentions_dropped_uuids == [ABSENT_EPISODE]
-    [warning] = _fold_warnings(caplog)
+    [warning] = _fold_messages(caplog, logging.WARNING)
     assert ABSENT_EPISODE in warning
     assert CO_MOVED_EPISODE not in warning
 
 
 @pytest.mark.asyncio
-async def test_an_episode_already_mentioning_the_home_copy_gets_no_second_link(merge_phase_b):
+async def test_an_episode_already_mentioning_the_home_copy_gets_no_second_link(merge_phase_b, caplog):
     home = _HomeGraph(episodes=[CO_MOVED_EPISODE], linked=[CO_MOVED_EPISODE])
 
-    result = await merge_phase_b(_WrongGraph([(_link(LINK_UUID), CO_MOVED_EPISODE)]), home)
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        result = await merge_phase_b(_WrongGraph([(_link(LINK_UUID), CO_MOVED_EPISODE)]), home)
 
     assert home.mention_writes == []
     assert result.mentions_recreated == 0
     assert result.merge_mentions_dropped == 0
     assert result.merge_mentions_dropped_uuids == []
+    [already_carried] = _fold_messages(caplog, logging.INFO)
+    assert LINK_UUID in already_carried
 
 
 @pytest.mark.asyncio
-async def test_two_links_from_one_episode_collapse_to_one_home_link(merge_phase_b):
+async def test_two_links_from_one_episode_collapse_to_one_home_link(merge_phase_b, caplog):
     home = _HomeGraph(episodes=[CO_MOVED_EPISODE])
     wrong = _WrongGraph([
         (_link(LINK_UUID), CO_MOVED_EPISODE),
         (_link(SECOND_LINK_UUID), CO_MOVED_EPISODE),
     ])
 
-    result = await merge_phase_b(wrong, home)
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        result = await merge_phase_b(wrong, home)
 
-    assert len(home.mention_writes) == 1
+    assert [write.props['uuid'] for write in home.mention_writes] == [LINK_UUID]
     assert result.mentions_recreated == 1
     assert result.merge_mentions_dropped == 0
+    [already_carried] = _fold_messages(caplog, logging.INFO)
+    assert SECOND_LINK_UUID in already_carried
+    assert LINK_UUID not in already_carried
 
 
 @pytest.mark.asyncio
-async def test_a_failing_link_create_is_blocked_and_the_edge_fold_still_lands(
-    merge_phase_b, fixed_fact_embedding,
-):
-    home = _HomeGraph(episodes=[CO_MOVED_EPISODE], create_error=RuntimeError('home write refused'))
-    wrong = _WrongGraph([(_link(LINK_UUID), CO_MOVED_EPISODE)], edges=[UNIQUE_WRONG_EDGE])
+async def test_a_failing_link_create_is_blocked_and_the_next_link_still_lands(merge_phase_b):
+    home = _HomeGraph(
+        episodes=[CO_MOVED_EPISODE, SECOND_CO_MOVED_EPISODE],
+        create_errors={CO_MOVED_EPISODE: RuntimeError('home write refused')},
+    )
+    wrong = _WrongGraph([
+        (_link(LINK_UUID), CO_MOVED_EPISODE),
+        (_link(SECOND_LINK_UUID), SECOND_CO_MOVED_EPISODE),
+    ])
 
     result = await merge_phase_b(wrong, home)
 
@@ -268,9 +283,10 @@ async def test_a_failing_link_create_is_blocked_and_the_edge_fold_still_lands(
         'episode_uuid': CO_MOVED_EPISODE,
     }
     assert 'home write refused' in blocked['reason']
-    assert home.edge_writes == [EDGE_UUID]
-    assert result.edges_recreated == 1
-    assert result.mentions_recreated == 0
+    assert home.mention_writes == [
+        _MentionWrite(SECOND_CO_MOVED_EPISODE, ENTITY_UUID, _link(SECOND_LINK_UUID)),
+    ]
+    assert result.mentions_recreated == 1
 
 
 @pytest.mark.asyncio
@@ -293,6 +309,34 @@ async def test_a_link_with_a_null_episode_uuid_is_censused_as_unknown(merge_phas
     assert home.mention_writes == []
     assert result.merge_mentions_dropped == 1
     assert result.merge_mentions_dropped_uuids == ['<unknown>']
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_link_read_row_fails_loudly_before_any_mutation(merge_phase_b):
+    home = _HomeGraph(episodes=[CO_MOVED_EPISODE])
+    wrong = _WrongGraph([], edges=[UNIQUE_WRONG_EDGE])
+    wrong.mention_rows = [[LINK_UUID, CO_MOVED_EPISODE]]
+
+    with pytest.raises(ValueError, match=LINK_UUID):
+        await merge_phase_b(wrong, home)
+
+    home.query.assert_not_awaited()
+    wrong.query.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_failing_home_link_read_raises_with_the_partial_result_before_any_mutation(merge_phase_b):
+    home = _HomeGraph(episodes=[CO_MOVED_EPISODE], mention_read_error=RuntimeError('home read refused'))
+    wrong = _WrongGraph([(_link(LINK_UUID), CO_MOVED_EPISODE)], edges=[UNIQUE_WRONG_EDGE])
+
+    with pytest.raises(RuntimeError, match='home read refused') as excinfo:
+        await merge_phase_b(wrong, home)
+
+    partial = getattr(excinfo.value, 'partial_result', None)
+    assert isinstance(partial, SubgraphEdgeResult)
+    assert (partial.edges_recreated, partial.mentions_recreated, partial.blocked) == (0, 0, [])
+    home.query.assert_not_awaited()
+    wrong.query.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------

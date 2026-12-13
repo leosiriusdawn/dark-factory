@@ -1547,9 +1547,9 @@ def _tally_mention_copy(
     result.mentions_skipped += 1
     logger.warning(
         'recreate_subgraph_relationships: MENTIONS link uuid=%s '
-        'silently skipped -- episode uuid=%s not present in '
-        'target_graph=%s (entity_uuid=%s)',
-        mention_uuid, episode_uuid, graph, entity_uuid,
+        'silently skipped -- episode uuid=%s or entity uuid=%s not '
+        'matched in graph=%s',
+        mention_uuid, episode_uuid, entity_uuid, graph,
     )
 
 
@@ -1639,7 +1639,7 @@ async def _fold_merge_spec(
     mentions = await _read_incoming_mentions(wrong, uuid, op=_PHASE_B_OP)
     known_episodes = [m.episode_uuid for m in mentions if m.episode_uuid is not None]
     home_state = await _home_mention_state(home, uuid, known_episodes, op=_PHASE_B_OP)
-    to_fold, dropped = _partition_merge_mentions(mentions, home_state)
+    partition = _partition_merge_mentions(mentions, home_state)
     wrong_edges_by_uuid = {
         edge.uuid: edge for edge in await _read_incident_edges(wrong, uuid, op=_PHASE_B_OP)
     }
@@ -1650,10 +1650,11 @@ async def _fold_merge_spec(
     ]
 
     await _fold_merge_edges(graphiti, wrong, home, unique_edges, result)
-    for mention in to_fold:
+    for mention in partition.to_fold:
         await _fold_mention(home, mention, uuid, result)
+    _log_already_carried_mentions(partition.already_carried, uuid, wrong_graph, home_graph)
     _census_merge_mentions(
-        result, batch, [m.episode_uuid for m in dropped], uuid, wrong_graph, home_graph,
+        result, batch, [m.episode_uuid for m in partition.dropped], uuid, wrong_graph, home_graph,
     )
 
 
@@ -1686,17 +1687,28 @@ async def _home_mention_state(
     return {episode_uuid: links > 0 for episode_uuid, links in result.result_set or []}
 
 
+@dataclass(frozen=True)
+class _MergeMentionPartition:
+    """A MERGE wrong copy's incoming links, split by what the fold does with each."""
+
+    to_fold: tuple[_SourceMention, ...]
+    already_carried: tuple[_SourceMention, ...]
+    dropped: tuple[_SourceMention, ...]
+
+
 def _partition_merge_mentions(
     mentions: Sequence[_SourceMention], home_state: Mapping[str, bool],
-) -> tuple[list[_SourceMention], list[_SourceMention]]:
-    """Split a wrong copy's links into (to fold onto home, dropped).
+) -> _MergeMentionPartition:
+    """Split a wrong copy's links by what the fold does with each.
 
     A link folds when its episode is in home and does not mention the home
     copy yet; only the first link per episode does, as in
-    ``GraphitiBackend.redirect_node_mentions``. A link is dropped when its
-    episode is null or not in home. Any other link is already carried.
+    ``fused_memory/backends/graphiti_client.py::GraphitiBackend.redirect_node_mentions``.
+    A link is dropped when its episode is null or not in home. Any other link
+    is already carried: its (episode, entity) pair is or will be linked in home.
     """
     to_fold: list[_SourceMention] = []
+    already_carried: list[_SourceMention] = []
     dropped: list[_SourceMention] = []
     taken: set[str] = set()
     for mention in mentions:
@@ -1706,7 +1718,9 @@ def _partition_merge_mentions(
         elif not home_state[episode_uuid] and episode_uuid not in taken:
             taken.add(episode_uuid)
             to_fold.append(mention)
-    return to_fold, dropped
+        else:
+            already_carried.append(mention)
+    return _MergeMentionPartition(tuple(to_fold), tuple(already_carried), tuple(dropped))
 
 
 async def _fold_merge_edges(
@@ -1750,6 +1764,26 @@ async def _fold_mention(
             result, exc, mention_uuid=mention.uuid, episode_uuid=mention.episode_uuid,
             entity_uuid=entity_uuid, graph=home.name,
         )
+
+
+def _log_already_carried_mentions(
+    mentions: Sequence[_SourceMention], uuid: str, wrong_graph: str, home_graph: str,
+) -> None:
+    """Name the MERGE wrong copy's links whose (episode, entity) pair home keeps through another link.
+
+    No provenance is lost, but Phase C destroys these link objects, so their
+    uuids are logged rather than dropped silently.
+    """
+    if not mentions:
+        return
+    logger.info(
+        'recreate_subgraph_relationships: MERGE fold -- %d incoming MENTIONS '
+        'link(s) onto wrong copy uuid=%s in wrong_graph=%s not carried: their '
+        'episode already mentions the home copy in home_graph=%s through '
+        'another link. Link uuid(s): %s',
+        len(mentions), uuid, wrong_graph, home_graph,
+        ', '.join(str(mention.uuid) for mention in mentions),
+    )
 
 
 def _census_merge_mentions(
