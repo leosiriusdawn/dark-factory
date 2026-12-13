@@ -233,7 +233,7 @@ class TestClosedVocabulary:
         assert {r.value for r in RunnerReason} == {
             'prefer_remote_free', 'remote_busy', 'remote_quarantined',
             'local_only_rule', 'gate_on_head_host', 'retry_held_host',
-            'prefer_local_free', 'local_busy',
+            'prefer_local_free', 'local_busy', 'cross_check',
         }
 
     def test_base_relation_values(self) -> None:

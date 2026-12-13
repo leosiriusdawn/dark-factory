@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeGuard, assert_never
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeAlias, TypeGuard, assert_never
 
 from shared.branch_names import bare_queued_branch_id, canonical_queued_branch_name
 from shared.merge_evidence import MergeEvidenceViolation, VerdictFacts
@@ -2295,6 +2295,12 @@ class InflightEntry:
     rule_plan      : the batch rule's shadow plan for this dispatch, recorded
                      on its ``merge_observation`` row; ``None`` when the deep
                      policy was not asked (task 11053).
+    successor_base_decided: done once this dispatch's planned chain build
+                     returned, built or degraded, or once its verify task
+                     ended first (task 12569); ``None`` when the dispatch
+                     planned no chain, so it exists iff :attr:`chain_plan`
+                     does.  Until it is done the successor base is provisional
+                     (remerge_base.py::undecided_build).
     """
 
     item: SpeculativeItem
@@ -2319,6 +2325,7 @@ class InflightEntry:
     verdict_facts: VerdictFacts | None = None
     chain_plan: ChainPlan | None = None
     rule_plan: RulePlan | None = None
+    successor_base_decided: asyncio.Future[None] | None = None
 
     @property
     def lands_on_vouch(self) -> bool:
@@ -2384,7 +2391,8 @@ class InflightEntry:
 
         A passthrough entry (immediate-outcome delivery, no real verify) must
         wrap a DECIDED item — i.e. passthrough_outcome is set only when the
-        wrapped item is a :class:`DecidedItem` (task ο).
+        wrapped item is a :class:`DecidedItem` (task ο).  A planned chain and
+        its build decision exist together (task 12569).
         """
         if self.passthrough_outcome is not None and not isinstance(self.item, DecidedItem):
             raise ValueError(
@@ -2392,25 +2400,51 @@ class InflightEntry:
                 f'passthrough_outcome={self.passthrough_outcome!r} on an item of type '
                 f'{type(self.item).__name__}',
             )
+        if (self.chain_plan is None) != (self.successor_base_decided is None):
+            plan = None if self.chain_plan is None else f'base {self.chain_plan.base!r}'
+            raise ValueError(
+                'InflightEntry.successor_base_decided exists iff chain_plan does; got '
+                f'task={self.item.request.task_id!r} chain_plan={plan} '
+                f'successor_base_decided={self.successor_base_decided!r}',
+            )
 
 
 @dataclass(frozen=True)
-class NoHost:
-    """``VerifyDispatcher.dispatch`` found no free verify host: park ``item``.
+class ParkedDispatch:
+    """``VerifyDispatcher.dispatch`` started no verify, so the loop parks
+    ``item`` on the redispatch park.
 
     ``item`` is what the dispatch produced, so a dispatch-time re-merge's
     replacement rather than the item it superseded, and its merger-ahead cap
-    is already released.
+    is already released.  ``reason`` names the kind on the wire: the worker
+    counts its parks by it (``snapshot()['parked_dispatches']``).
     """
 
+    reason: ClassVar[str]
     item: RealMergeItem
 
     def __post_init__(self) -> None:
         if self.item.cap_permit is not None:
             raise ValueError(
-                'NoHost.item must hold no cap_permit: dispatch released it; got '
+                f'{type(self).__name__}.item must hold no cap_permit: dispatch released it; got '
                 f'task={self.item.request.task_id!r} cap_permit={self.item.cap_permit!r}',
             )
+
+
+@dataclass(frozen=True)
+class NoHost(ParkedDispatch):
+    """``VerifyDispatcher.dispatch`` found no free verify host: park ``item``."""
+
+    reason = 'no_host'
+
+
+@dataclass(frozen=True)
+class AnchorPending(ParkedDispatch):
+    """``item``'s live anchor is still building its planned chain, so its
+    successor base is undecided: park ``item``, holding its permit, with no
+    lease and no re-merge, until the build decides (task 12569)."""
+
+    reason = 'anchor_pending'
 
 
 @dataclass

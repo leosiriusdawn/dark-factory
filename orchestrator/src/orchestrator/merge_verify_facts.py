@@ -1,4 +1,5 @@
-"""The typed dispatch facts a ``merge_verify`` row carries.
+"""The typed dispatch facts a ``merge_verify`` row carries, and the reason a land-time
+trust anchor records in the per-test outcome store.
 
 Rationale: ``plans/merge-lane-policy-prd.md`` D10.
 """
@@ -30,6 +31,10 @@ class RunnerReason(StrEnum):
     PREFER_LOCAL_FREE = 'prefer_local_free'
     #: Policy ``prefer_local`` overflowed to a remote.
     LOCAL_BUSY = 'local_busy'
+    #: The land-time local trust anchor re-verifying a remote green (task
+    #: 2822).  Recorded in the per-test outcome store, never on a
+    #: merge_verify row.
+    CROSS_CHECK = 'cross_check'
 
 
 class BaseRelation(StrEnum):

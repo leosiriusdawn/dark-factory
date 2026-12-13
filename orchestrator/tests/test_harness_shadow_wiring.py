@@ -24,6 +24,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
+from _named_project_root import named_project_root
 from _run_slot_driver import build_slot_harness
 from escalation.queue import EscalationQueue
 from shared.cost_store import CostStore
@@ -32,7 +33,7 @@ from shared.usage_gate import UsageGate
 
 from orchestrator import harness as harness_mod
 from orchestrator.background_service import BackgroundService, LifecycleService, ManagedService
-from orchestrator.config import FusedMemoryConfig, OrchestratorConfig
+from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness, TaskReport, task_report_from_run
 from orchestrator.requeue_cause import RequeueCause
@@ -60,8 +61,13 @@ _TASK = '5388'
 _COMPLETED_AT = '2026-12-08T13:00:00+00:00'
 
 
-def _config(tmp_path: Path) -> OrchestratorConfig:
-    return OrchestratorConfig(project_root=tmp_path, fused_memory=FusedMemoryConfig(project_id=_PROJECT))
+@pytest.fixture
+def project_root(tmp_path: Path) -> Path:
+    return named_project_root(tmp_path, _PROJECT)
+
+
+def _config(project_root: Path) -> OrchestratorConfig:
+    return OrchestratorConfig(project_root=project_root)
 
 
 def _assignment() -> TaskAssignment:
@@ -111,9 +117,9 @@ async def costs(tmp_path: Path):
 
 
 @pytest.fixture
-def run_harness(tmp_path: Path, costs: CostStore) -> Harness:
+def run_harness(tmp_path: Path, project_root: Path, costs: CostStore) -> Harness:
     """A slot harness holding this run's real stores, as run() leaves them before 1b."""
-    harness = build_slot_harness(_config(tmp_path), task_id=_TASK)
+    harness = build_slot_harness(_config(project_root), task_id=_TASK)
     harness._run_id = _RUN_ID
     harness._run_store = RunStore(tmp_path / 'runs.db')
     harness.event_store = EventStore(tmp_path / 'runs.db', _RUN_ID)
@@ -195,8 +201,8 @@ class TestTaskReportFromRun:
 
 
 class TestRegistration:
-    def test_shadow_eval_starts_before_the_merge_worker_and_settle_sweeps(self, tmp_path):
-        harness = build_slot_harness(_config(tmp_path), task_id=_TASK)
+    def test_shadow_eval_starts_before_the_merge_worker_and_settle_sweeps(self, project_root):
+        harness = build_slot_harness(_config(project_root), task_id=_TASK)
         harness._build_lifecycle_registry()
         assert harness._lifecycle is not None
 
@@ -325,8 +331,8 @@ class TestShadowSettleService:
         assert row is not None
         assert (row.state, row.reference_kind) == (ShadowCellState.SETTLED, ReferenceKind.NONE)
 
-    async def test_a_pass_without_a_coordinator_does_nothing(self, tmp_path):
-        harness = build_slot_harness(_config(tmp_path), task_id=_TASK)
+    async def test_a_pass_without_a_coordinator_does_nothing(self, project_root):
+        harness = build_slot_harness(_config(project_root), task_id=_TASK)
 
         await _settle_pass(harness).pass_fn()
 
@@ -387,8 +393,8 @@ class TestSlotWiring:
 
         assert report is not None and report.outcome is WorkflowOutcome.CANCELLED
 
-    async def test_without_a_coordinator_the_workflow_gets_none(self, tmp_path):
-        harness = build_slot_harness(_config(tmp_path), task_id=_TASK)
+    async def test_without_a_coordinator_the_workflow_gets_none(self, project_root):
+        harness = build_slot_harness(_config(project_root), task_id=_TASK)
         builds = _WorkflowBuilds(AsyncMock(return_value=_done()))
 
         with builds.patching:
@@ -426,9 +432,9 @@ class TestStewardFactory:
         coordinator.notify_steward_ended.assert_called_once()
 
     async def test_without_a_coordinator_the_steward_has_no_shadow_sink(
-        self, tmp_path, monkeypatch,
+        self, tmp_path, project_root, monkeypatch,
     ):
-        harness = build_slot_harness(_config(tmp_path), task_id=_TASK)
+        harness = build_slot_harness(_config(project_root), task_id=_TASK)
         steward_class = MagicMock()
         monkeypatch.setattr(harness_mod, 'TaskSteward', steward_class)
         factory = await self._factory(harness, tmp_path)

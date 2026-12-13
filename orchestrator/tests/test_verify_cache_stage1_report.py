@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import fcntl
+import functools
 import json
+import shutil
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -32,6 +35,7 @@ from df_access_classes import Row
 from df_observation_file import ChildTrace, FunctionId, ModuleOwner, PackageOwner, Record
 from shared.finding_area import load_area_map
 from shared.project_layout import main_checkout_of
+from shared.testing_mcp_stub import StubMcpServer
 from shared.testing_sockets import refused_port
 
 from orchestrator.cli import main
@@ -40,7 +44,10 @@ from orchestrator.verify_cache.defect_filing import (
     CodeSite,
     DefectRow,
     DefectTable,
+    Filed,
+    FilingRun,
     Instrument,
+    file_rows,
     read_run_record,
     row_key,
     run_record_path,
@@ -120,7 +127,7 @@ def _inputs(layout: Layout, url: str, *, now: datetime = NOW) -> ReportInputs:
         tree=layout.lane,
         store=layout.store,
         main_checkout=layout.checkout,
-        base_url=url,
+        filer=functools.partial(file_rows, url),
         file_every_hours=24.0,
         now=now,
         home=layout.home,
@@ -204,15 +211,26 @@ class TestStates:
         [newest] = [line for line in _section(lines, 'Failed unobserved too')[1:] if 'observed pass started' in line]
         assert newest_head in newest and HEAD not in newest, newest
 
-    async def test_a_malformed_pass_record_exits_1_names_it_and_files_nothing(
+    async def test_a_malformed_pass_record_exits_1_names_it_files_nothing_and_records_could_not_read(
         self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
     ) -> None:
-        run_dir = observed_pass(layout.store, PassSpec(observations={MODULE: (observed_test(T),)}))
-        (run_dir / 'pass.json').write_text('{"format": 2}')
+        pass_json = _a_malformed_pass(layout)
         status, lines = await _report(layout, server_url, capsys)
         assert status == EXIT_COULD_NOT_READ == 1
-        assert any(str(run_dir / 'pass.json') in line for line in lines)
+        assert any(pass_json in line for line in lines)
         assert fake.calls() == ()
+        record = _last_run(layout)
+        assert any(pass_json in reason for reason in record['read']['failure'])
+        assert record['read']['passes'] == []
+        assert record['read']['tables_pass'] is None
+        assert set(record['sections']) == {'table_1', 'table_2', 'table_3', 'failed_unobserved_too', 'table_4'}
+        for section in record['sections'].values():
+            assert section == {'state': 'could_not_read', 'rows': 0, 'tests': 0, 'seconds': 0.0}
+        filing = record['filing']
+        assert filing['attempted'] is False
+        assert filing['why_not'] == 'could not read what the passes wrote'
+        assert filing['submitted'] == 0
+        assert filing['counts'] == {}
 
     async def test_an_observation_file_of_another_format_exits_1_names_it_and_files_nothing(
         self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
@@ -309,6 +327,22 @@ def _write_test_file(layout: Layout) -> None:
 
 def _last_run(layout: Layout) -> dict[str, Any]:
     return json.loads(report_record_path(layout.checkout).read_text())
+
+
+@contextmanager
+def _serving_then_breaking(fake: FakeTaskServer, record_dir: Path) -> Iterator[StubMcpServer]:
+    """Serve *fake*; once it has served submit_task, *record_dir* is a file, so F1's next record write fails."""
+
+    def handler(name: str, arguments: Mapping[str, Any]) -> Mapping[str, Any]:
+        answer = fake.handler(name, arguments)
+        if name == 'submit_task':
+            if record_dir.is_dir():
+                shutil.rmtree(record_dir)
+            record_dir.write_text('')
+        return answer
+
+    with StubMcpServer(stateful=False, tools=handler) as server:
+        yield server
 
 
 THING_ANCHOR = 'orchestrator/src/orchestrator/x.py::Thing.read'
@@ -513,6 +547,85 @@ class TestFiling:
         assert filing['attempted'] is False
         assert 'in progress' in filing['why_not']
 
+    async def test_an_unreadable_filing_run_record_is_printed_and_recorded_with_exit_0_and_no_call(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        observed_pass(layout.store, PassSpec(observations={MODULE: (_read_at('/srv/data', THING_READ, 2.0),)}))
+        record = run_record_path(layout.checkout, Instrument.REPORT)
+        record.parent.mkdir(parents=True)
+        record.write_text('{not json')
+        status, lines = await _report(layout, server_url, capsys)
+        assert status == 0
+        assert fake.calls() == ()
+        assert any(
+            line.startswith('# Filing: not attempted:') and 'unreadable' in line and str(record) in line for line in lines
+        )
+        filing = _last_run(layout)['filing']
+        assert filing['attempted'] is False
+        assert 'unreadable' in filing['why_not']
+        assert str(record) in filing['why_not']
+        assert filing['submitted'] == 0
+        assert record.read_text() == '{not json'
+
+    async def test_a_value_error_after_submissions_is_recorded_as_interrupted_not_as_not_attempted(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        observed_pass(layout.store, PassSpec(observations={MODULE: (_read_at('/srv/data', THING_READ, 2.0),)}))
+
+        async def submits_then_fails(
+            rows: Sequence[DefectRow], cap: int, since_last_filing_hours: float, run: FilingRun,
+        ) -> Filed:
+            await file_rows(server_url, rows, cap, since_last_filing_hours, run)
+            raise ValueError('an invariant F1 checks after submitting broke')
+
+        status = await run_report(replace(_inputs(layout, server_url), filer=submits_then_fails))
+        lines = capsys.readouterr().out.splitlines()
+        assert status == 0
+        assert fake.submitted_keys() == (_site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),)
+        assert not any(line.startswith('# Filing: not attempted') for line in lines)
+        assert any(
+            line.startswith('# Filing: interrupted')
+            and 'ValueError' in line and 'an invariant F1 checks after submitting broke' in line
+            for line in lines
+        )
+        filing = _last_run(layout)['filing']
+        assert filing['attempted'] is True
+        assert filing['why_not'] is None
+        assert filing['submitted'] is None
+        assert 'ValueError' in filing['interrupted']
+
+    async def test_an_f1_record_directory_that_is_a_file_is_recorded_as_not_attempted_and_calls_nothing(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        observed_pass(layout.store, PassSpec(observations={MODULE: (_read_at('/srv/data', THING_READ, 2.0),)}))
+        record_dir = run_record_path(layout.checkout, Instrument.REPORT).parent
+        record_dir.parent.mkdir(parents=True, exist_ok=True)
+        record_dir.write_text('')
+        status, lines = await _report(layout, server_url, capsys)
+        assert status == 0
+        assert fake.calls() == ()
+        assert any(line.startswith('# Filing: not attempted:') for line in lines)
+        filing = _last_run(layout)['filing']
+        assert filing['attempted'] is False
+        assert str(record_dir) in filing['why_not']
+
+    async def test_an_os_error_after_submissions_is_recorded_as_interrupted_not_as_not_attempted(
+        self, layout: Layout, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        observed_pass(layout.store, PassSpec(observations={MODULE: (_read_at('/srv/data', THING_READ, 2.0),)}))
+        record_dir = run_record_path(layout.checkout, Instrument.REPORT).parent
+        with _serving_then_breaking(fake, record_dir) as server:
+            status, lines = await _report(layout, server.url, capsys)
+        assert status == 0
+        assert fake.submitted_keys() == (_site_key(THING_ANCHOR, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, layout),)
+        assert not any(line.startswith('# Filing: not attempted') for line in lines)
+        assert any(line.startswith('# Filing: interrupted') and str(record_dir) in line for line in lines)
+        filing = _last_run(layout)['filing']
+        assert filing['attempted'] is True
+        assert filing['submitted'] is None
+        assert filing['interrupted'].startswith(('FileExistsError', 'NotADirectoryError'))
+        assert str(record_dir) in filing['interrupted']
+
     async def test_an_unreachable_server_is_printed_and_recorded_with_exit_0(
         self, layout: Layout, capsys: pytest.CaptureFixture[str],
     ) -> None:
@@ -526,8 +639,42 @@ class TestFiling:
         assert filing['lookup_failure']
 
 
+def _an_empty_store(layout: Layout) -> str:
+    """Leave the store empty; the report's body then includes Table 4's heading, its last section heading, which this returns."""
+    return HEADINGS[-1]
+
+
+def _a_malformed_pass(layout: Layout) -> str:
+    """Write a pass whose pass.json is of another format; the report's body then names that file, which this returns."""
+    run_dir = observed_pass(layout.store, PassSpec(observations={MODULE: (observed_test(T),)}))
+    pass_json = run_dir / 'pass.json'
+    pass_json.write_text('{"format": 2}')
+    return str(pass_json)
+
+
 @pytest.mark.asyncio
 class TestRunRecord:
+    @pytest.mark.parametrize(
+        ('arrange', 'expected'),
+        [(_an_empty_store, 0), (_a_malformed_pass, EXIT_COULD_NOT_READ)],
+        ids=['read', 'could-not-read'],
+    )
+    async def test_a_run_record_that_cannot_be_written_is_printed_and_the_exit_is_unchanged(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+        arrange: Callable[[Layout], str], expected: int,
+    ) -> None:
+        body = arrange(layout)
+        blocked = report_record_path(layout.checkout).parent
+        blocked.parent.mkdir(parents=True, exist_ok=True)
+        blocked.write_text('')
+        status, lines = await _report(layout, server_url, capsys)
+        assert status == expected
+        [warning] = [index for index, line in enumerate(lines) if line.startswith('# the run record was not written:')]
+        assert all(line.startswith('# ') and '::' not in line for line in lines)
+        assert any(body in line for line in lines[:warning])
+        assert blocked.is_file()
+        assert not report_record_path(layout.checkout).exists()
+
     async def test_the_run_record_holds_what_was_read_each_section_and_the_filing(
         self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
     ) -> None:
@@ -646,7 +793,24 @@ class TestCli:
         assert result.exit_code == 2
         assert '--file-every-hours' in result.output
 
+    def test_a_project_root_with_no_main_checkout_exits_1_with_one_lane_inert_line(
+        self, tmp_path: Path, server_url: str, fake: FakeTaskServer, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        tree = tmp_path / 'tree'
+        tree.mkdir()
+        (tree / '.git').write_text('not a pointer\n')
+        monkeypatch.setenv('ORCH_PROJECT_ROOT', str(tree))
+        path = tmp_path / 'config.yaml'
+        path.write_text(yaml.safe_dump({'project_root': str(tree), 'fused_memory': {'url': server_url}}))
+        result = self._invoke(path)
+        assert result.exit_code == EXIT_COULD_NOT_READ, result.output
+        assert isinstance(result.exception, SystemExit), result.exception
+        lines = result.stdout.splitlines()
+        assert lines
+        assert all(line.startswith('# ') and '::' not in line for line in lines)
+        assert any('could not read what the passes wrote' in line and 'no main checkout for' in line for line in lines)
+        assert fake.calls() == ()
+
     def test_a_malformed_pass_record_exits_1(self, layout: Layout, config_path: Path) -> None:
-        run_dir = observed_pass(layout.store, PassSpec(observations={MODULE: (observed_test(T),)}))
-        (run_dir / 'pass.json').write_text('{"format": 2}')
+        _a_malformed_pass(layout)
         assert self._invoke(config_path).exit_code == EXIT_COULD_NOT_READ

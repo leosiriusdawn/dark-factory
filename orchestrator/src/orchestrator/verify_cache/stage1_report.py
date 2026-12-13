@@ -23,12 +23,12 @@ from shared.safe_io import atomic_write_text
 from orchestrator.verify_cache.defect_filing import (
     DefectRow,
     Filed,
-    FilingInProgress,
+    Filer,
+    FilingNotStarted,
     FilingRun,
     FilingState,
     Instrument,
-    RunRecordUnreadable,
-    file_rows,
+    check_attempt,
     run_record_path,
 )
 from orchestrator.verify_cache.observation_store import (
@@ -96,12 +96,12 @@ STATE_TEXT: Mapping[SectionState, str] = MappingProxyType({
 @dataclass(frozen=True)
 class ReportInputs:
     """What one report run reads and where it files: the observed tree, its store and main checkout, the
-    task server, the filing window, the time it runs at, and the user's home for writing a child read's site."""
+    filer, the filing window, the time it runs at, and the user's home for writing a child read's site."""
 
     tree: Path
     store: ObservationStore | StoreMissing
     main_checkout: Path
-    base_url: str
+    filer: Filer
     file_every_hours: float
     now: datetime
     home: Path
@@ -125,7 +125,12 @@ class FilingNotAttempted:
     why: str
 
 
-FilingOutcome = FilingAttempted | FilingNotAttempted
+@dataclass(frozen=True)
+class FilingInterrupted:
+    why: str
+
+
+FilingOutcome = FilingAttempted | FilingNotAttempted | FilingInterrupted
 
 
 @dataclass(frozen=True)
@@ -187,19 +192,26 @@ def _filed_rows(tables: Tables, home_hold: str | None) -> list[DefectRow]:
 
 
 async def _file(inputs: ReportInputs, tables: Tables, home_hold: str | None) -> FilingOutcome:
-    """File tables 1 and 3. F1 refuses a row or a row set with ValueError before its lock and before any
-    call, so that refusal is a filing not attempted, never a crash (I19)."""
+    """File tables 1 and 3, never crashing (I19). A refusal found before any call is a filing not
+    attempted; a failure once the attempt began is a filing interrupted, since it may already have submitted."""
     area_rule = await asyncio.to_thread(load_area_map, inputs.tree)
     run = FilingRun(inputs.main_checkout, Instrument.REPORT, _run_id(inputs.now), inputs.now, area_rule)
     try:
         rows = _filed_rows(tables, home_hold)
-        return FilingAttempted(await file_rows(inputs.base_url, rows, FILING_CAP, inputs.file_every_hours, run))
+        check_attempt(rows, FILING_CAP, inputs.file_every_hours, run)
     except ValueError as exc:
         return FilingNotAttempted(f'F1 refused the rows: {exc}')
-    except FilingInProgress as exc:
-        return FilingNotAttempted(f'another filing attempt is in progress: {exc}')
-    except RunRecordUnreadable as exc:
-        return FilingNotAttempted(f'the filing run record is unreadable: {exc}')
+    return await _attempt(inputs, rows, run)
+
+
+async def _attempt(inputs: ReportInputs, rows: list[DefectRow], run: FilingRun) -> FilingOutcome:
+    """Call the filer on rows it accepts; only F1's typed pre-call failures mean nothing reached the server."""
+    try:
+        return FilingAttempted(await inputs.filer(rows, FILING_CAP, inputs.file_every_hours, run))
+    except FilingNotStarted as exc:
+        return FilingNotAttempted(str(exc))
+    except (OSError, ValueError) as exc:
+        return FilingInterrupted(f'{type(exc).__name__}: {exc}')
 
 
 def _run_id(now: datetime) -> str:
@@ -312,10 +324,16 @@ def _flags_line(row: FlagsTableRow) -> str:
 
 
 def _filing_lines(filing: FilingOutcome) -> Iterator[str]:
-    if isinstance(filing, FilingNotAttempted):
-        yield f'Filing: not attempted: {filing.why}'
-        return
-    filed = filing.filed
+    match filing:
+        case FilingNotAttempted(why=why):
+            yield f'Filing: not attempted: {why}'
+        case FilingInterrupted(why=why):
+            yield f'Filing: interrupted after it began; tasks may have been submitted: {why}'
+        case FilingAttempted(filed=filed):
+            yield from _filed_lines(filed)
+
+
+def _filed_lines(filed: Filed) -> Iterator[str]:
     answered = 'answered' if filed.server_answered else f'did not answer: {filed.lookup_failure}'
     yield f'Filing: the task server {answered}; submitted {filed.submitted}'
     counts = filed.counts()
@@ -430,15 +448,26 @@ def _counts(
 
 
 def _filing_json(filing: FilingOutcome) -> dict[str, object]:
-    if isinstance(filing, FilingNotAttempted):
-        return {
-            'attempted': False, 'why_not': filing.why, 'server_answered': None, 'lookup_failure': None,
-            'submitted': 0, 'counts': {},
-        }
-    filed = filing.filed
+    match filing:
+        case FilingNotAttempted(why=why):
+            return {
+                'attempted': False, 'why_not': why, 'interrupted': None, 'server_answered': None,
+                'lookup_failure': None, 'submitted': 0, 'counts': {},
+            }
+        case FilingInterrupted(why=why):
+            return {
+                'attempted': True, 'why_not': None, 'interrupted': why, 'server_answered': None,
+                'lookup_failure': None, 'submitted': None, 'counts': {},
+            }
+        case FilingAttempted(filed=filed):
+            return _filed_json(filed)
+
+
+def _filed_json(filed: Filed) -> dict[str, object]:
     return {
         'attempted': True,
         'why_not': None,
+        'interrupted': None,
         'server_answered': filed.server_answered,
         'lookup_failure': filed.lookup_failure,
         'submitted': filed.submitted,

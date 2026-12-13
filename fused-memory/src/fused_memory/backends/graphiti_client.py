@@ -16,7 +16,6 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, TypedDict, TypeVar
-from urllib.parse import urlparse
 
 import httpx
 from falkordb.asyncio import FalkorDB
@@ -129,8 +128,10 @@ from fused_memory.backends.sdk_client_lifecycle import close_wrapped_sdk_clients
 from fused_memory.backends.sdk_request_timeout import bounded_openai_embedder
 from fused_memory.backends.timeout_budget import await_within
 from fused_memory.config.env_precedence import warn_if_ambient_base_url_is_overridden
+from fused_memory.config.falkordb_endpoints import FalkorEndpoint
 from fused_memory.config.schema import (
     ExtractionRouteConfig,
+    FalkorDBProviderConfig,
     FusedMemoryConfig,
     OpenAIProviderConfig,
 )
@@ -1205,6 +1206,31 @@ class _MultiTenantFalkorDriver(FalkorDriver):
         return cloned
 
 
+def _driver_connected_to(falkordb: FalkorDBProviderConfig) -> _MultiTenantFalkorDriver:
+    """A driver on the server *falkordb*'s URI addresses, with its password (empty means none) and socket timeout."""
+    endpoint = FalkorEndpoint.from_uri(falkordb.uri)
+    return _MultiTenantFalkorDriver(
+        host=endpoint.host,
+        port=endpoint.port,
+        password=falkordb.password or None,
+        socket_timeout=falkordb.socket_timeout_seconds,
+    )
+
+
+@contextlib.asynccontextmanager
+async def open_falkor_graph_access(
+    falkordb: FalkorDBProviderConfig, *, read_budget_s: float, write_budget_s: float,
+) -> AsyncIterator[GraphAccess]:
+    """Budgeted graph access over one FalkorDB connection whose driver provisions no index, for tools that need no GraphitiBackend; the connection is closed on exit."""
+    driver = _driver_connected_to(falkordb)
+    try:
+        yield FalkorGraphAccess(
+            driver, read_budget_s=read_budget_s, write_budget_s=write_budget_s,
+        )
+    finally:
+        await driver.client.aclose()
+
+
 # The one copy of the ``uuid=`` contract that ``GraphitiBackend.add_episode``
 # carries to its caller — interpolated into BOTH failure messages that seam
 # emits (the content-discard warning and the translated not-found), and pointed
@@ -1795,16 +1821,7 @@ class GraphitiBackend:
                 'derived from group_id at request time',
                 falkor_cfg.database,
             )
-        parsed = urlparse(falkor_cfg.uri)
-        host = parsed.hostname or 'localhost'
-        port = parsed.port or 6379
-
-        driver = _MultiTenantFalkorDriver(
-            host=host,
-            port=port,
-            password=falkor_cfg.password,
-            socket_timeout=falkor_cfg.socket_timeout_seconds,
-        )
+        driver = _driver_connected_to(falkor_cfg)
 
         # --- Cross-encoder (reranker) ---
         # Shared across the base client and every per-group client (see
@@ -1866,7 +1883,8 @@ class GraphitiBackend:
             except Exception:
                 logger.warning('Startup identity-integrity scan failed', exc_info=True)
 
-        logger.info(f'GraphitiBackend initialized (FalkorDB {host}:{port})')
+        endpoint = FalkorEndpoint.from_uri(falkor_cfg.uri)
+        logger.info(f'GraphitiBackend initialized (FalkorDB {endpoint.host}:{endpoint.port})')
 
     def _require_client(self) -> Graphiti:
         if self.client is None:

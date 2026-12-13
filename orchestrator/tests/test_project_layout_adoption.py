@@ -46,7 +46,12 @@ from shared.project_layout import (
 from orchestrator import b3_gate, sandbox_soak
 from orchestrator import resume_age_bound as rab
 from orchestrator.cli import main as orchestrator_cli
-from orchestrator.config import OrchestratorConfig, load_config
+from orchestrator.config import (
+    FusedMemoryConfig,
+    OrchestratorConfig,
+    census_config_keys,
+    load_config,
+)
 from orchestrator.config_census_ignore import read_task_statuses
 from orchestrator.evals.prompt_opt.__main__ import cli as prompt_opt_cli
 from orchestrator.evals.reviewer_trial.__main__ import cli as reviewer_trial_cli
@@ -111,17 +116,69 @@ class TestEscalationQueueDirIsTheLayoutValue:
         assert config.escalation.queue_dir == ESCALATION_QUEUE_RELPATH
 
 
-class TestFusedMemoryProjectIdDerivesFromRoot:
+class TestTheProjectIdIsTheRootRule:
     def test_an_omitted_project_id_derives_from_the_root_basename(self, monkeypatch, tmp_path):
         root = tmp_path / 'x' / 'Know-Live'
         config = _load(monkeypatch, root, {})
         assert config.fused_memory.project_id == 'know_live'
         assert config.fused_memory.project_id == project_id_for_root(root)
 
-    def test_a_declared_project_id_wins(self, monkeypatch, tmp_path):
-        root = tmp_path / 'reify-fix-3'
-        config = _load(monkeypatch, root, {'fused_memory': {'project_id': 'reify'}})
-        assert config.fused_memory.project_id == 'reify'
+    def test_a_disagreeing_fused_memory_project_id_is_refused_naming_both_ids(
+        self, monkeypatch, tmp_path,
+    ):
+        with pytest.raises(ValidationError) as excinfo:
+            _load(monkeypatch, tmp_path / 'some-dir', {'fused_memory': {'project_id': 'declared_x'}})
+        message = str(excinfo.value)
+        assert 'declared_x' in message
+        assert 'some_dir' in message
+
+    def test_a_disagreeing_top_level_project_id_is_refused_naming_both_ids(
+        self, monkeypatch, tmp_path,
+    ):
+        with pytest.raises(ValidationError) as excinfo:
+            _load(monkeypatch, tmp_path / 'some-dir', {'project_id': 'declared_x'})
+        message = str(excinfo.value)
+        assert 'declared_x' in message
+        assert 'some_dir' in message
+
+    def test_an_agreeing_declaration_loads(self, monkeypatch, tmp_path):
+        config = _load(monkeypatch, tmp_path / 'some-dir', {
+            'project_id': 'some_dir', 'fused_memory': {'project_id': 'some_dir'},
+        })
+        assert config.fused_memory.project_id == 'some_dir'
+
+    def test_the_census_does_not_call_a_checked_top_level_project_id_dropped(
+        self, monkeypatch, tmp_path,
+    ):
+        root = tmp_path / 'some-dir'
+        _load(monkeypatch, root, {'project_id': 'some_dir'})
+        census = census_config_keys(root / 'dark-factory-orchestrator.yaml')
+        assert census.unknown == []
+
+    def test_the_derived_id_follows_a_reassigned_project_root(self, monkeypatch, tmp_path):
+        config = _load(monkeypatch, tmp_path / 'x' / 'Know-Live', {})
+        other = tmp_path / 'other-dir'
+        other.mkdir()
+
+        config.project_root = other
+
+        assert config.fused_memory.project_id == project_id_for_root(other) == 'other_dir'
+
+    def test_assigning_a_disagreeing_fused_memory_is_refused(self, monkeypatch, tmp_path):
+        config = _load(monkeypatch, tmp_path / 'some-dir', {})
+        with pytest.raises(ValidationError) as excinfo:
+            config.fused_memory = FusedMemoryConfig(project_id='declared_x')
+        message = str(excinfo.value)
+        assert 'declared_x' in message
+        assert 'some_dir' in message
+
+    def test_a_refused_assignment_is_not_rolled_back(self, monkeypatch, tmp_path):
+        config = _load(monkeypatch, tmp_path / 'some-dir', {})
+        with pytest.raises(ValidationError):
+            config.fused_memory = FusedMemoryConfig(project_id='declared_x')
+        assert config.fused_memory.project_id == 'declared_x'
+        with pytest.raises(ValidationError, match='declared_x'):
+            config.max_concurrent_tasks = 3
 
     def test_the_derived_id_survives_the_reload_round_trip(self, monkeypatch, tmp_path):
         config = _load(monkeypatch, tmp_path / 'x' / 'Know-Live', {})

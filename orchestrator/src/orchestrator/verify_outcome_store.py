@@ -33,6 +33,7 @@ from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
 
 __all__ = [
     'LOCAL_RUNNER',
+    'NON_PASSING_OUTCOMES',
     'FileLastRun',
     'FileRunTotals',
     'NodeExecution',
@@ -66,7 +67,8 @@ CREATE TABLE IF NOT EXISTS verify_run (
     sha             TEXT,
     base_sha        TEXT,
     chain_task_ids  TEXT,   -- JSON array of task ids, NULL when unknown or not a merge
-    recorded_at     TEXT    NOT NULL
+    recorded_at     TEXT    NOT NULL,
+    dispatch_reason TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_verify_run_recorded_at ON verify_run(recorded_at);
 
@@ -142,7 +144,7 @@ class Outcome(StrEnum):
     SKIP = 'skip'
 
 
-_NON_PASSING = frozenset({Outcome.FAIL, Outcome.ERROR})
+NON_PASSING_OUTCOMES = frozenset({Outcome.FAIL, Outcome.ERROR})
 
 
 def new_run_key() -> str:
@@ -159,10 +161,19 @@ class RunIdentity:
     sha: str | None
     base_sha: str | None
     chain_task_ids: tuple[str, ...] | None
+    #: Why the run ran on its runner, in its dispatcher's own vocabulary.
+    dispatch_reason: str | None = None
 
     def __post_init__(self) -> None:
         if not self.run_key:
             raise ValueError(f'a verify run needs a run_key, got {self.run_key!r}')
+        if self.dispatch_reason is not None:
+            if not self.dispatch_reason:
+                raise ValueError(
+                    f'run {self.run_key}: a dispatch reason is a non-empty string or None, '
+                    f'got {self.dispatch_reason!r}'
+                )
+            object.__setattr__(self, 'dispatch_reason', str.__str__(self.dispatch_reason))
         object.__setattr__(self, 'stage', Stage(self.stage))
         if self.attempt < 0:
             raise ValueError(f'run {self.run_key}: attempt must be non-negative, got {self.attempt!r}')
@@ -193,7 +204,7 @@ class NodeExecution:
         object.__setattr__(self, 'outcome', Outcome(self.outcome))
         if not math.isfinite(self.seconds) or self.seconds < 0:
             raise ValueError(f'{self.node_id}: seconds must be finite and non-negative, got {self.seconds!r}')
-        if self.outcome not in _NON_PASSING and (self.exc_type is not None or self.message is not None):
+        if self.outcome not in NON_PASSING_OUTCOMES and (self.exc_type is not None or self.message is not None):
             raise ValueError(
                 f'{self.node_id}: a {self.outcome} carries no failure summary, '
                 f'got exc_type={self.exc_type!r}, message={self.message!r}'
@@ -257,6 +268,7 @@ class NonPassingExecution:
     sha: str | None
     base_sha: str | None
     chain_task_ids: tuple[str, ...] | None
+    dispatch_reason: str | None
     node_id: str
     outcome: Outcome
     exc_type: str | None
@@ -408,7 +420,7 @@ def non_passing(
         rows = conn.execute(
             """
             SELECT r.run_key, r.task_id, r.attempt, np.leg, np.segment, r.stage, r.runner,
-                   r.sha, r.base_sha, r.chain_task_ids, n.node_id, np.outcome,
+                   r.sha, r.base_sha, r.chain_task_ids, r.dispatch_reason, n.node_id, np.outcome,
                    np.exc_type, np.message, np.recorded_at
             FROM test_non_passing np
             JOIN verify_run r ON r.id = np.run
@@ -422,12 +434,12 @@ def non_passing(
         return [
             NonPassingExecution(
                 run_key, task_id, attempt, leg, segment, Stage(stage), runner, sha, base_sha,
-                _chain_from_json(chain), node, Outcome(outcome), exc_type, message,
+                _chain_from_json(chain), dispatch_reason, node, Outcome(outcome), exc_type, message,
                 datetime.fromisoformat(recorded_at),
             )
             for (
                 run_key, task_id, attempt, leg, segment, stage, runner, sha, base_sha,
-                chain, node, outcome, exc_type, message, recorded_at,
+                chain, dispatch_reason, node, outcome, exc_type, message, recorded_at,
             ) in rows
         ]
 
@@ -458,10 +470,22 @@ def _open(db_path: Path) -> sqlite3.Connection:
     conn = _connect(db_path)
     try:
         conn.executescript(_SCHEMA)
+        _add_dispatch_reason_column(conn)
     except BaseException:
         conn.close()
         raise
     return conn
+
+
+def _add_dispatch_reason_column(conn: sqlite3.Connection) -> None:
+    columns = {name for _, name, *_ in conn.execute('PRAGMA table_info(verify_run)')}
+    if 'dispatch_reason' in columns:
+        return
+    try:
+        conn.execute('ALTER TABLE verify_run ADD COLUMN dispatch_reason TEXT')
+    except sqlite3.OperationalError as exc:
+        if 'duplicate column name' not in str(exc):
+            raise
 
 
 def _read(db_path: Path, what: str, read: Callable[[sqlite3.Connection], _T]) -> _T | None:
@@ -518,27 +542,32 @@ def _chain_from_json(text: str | None) -> tuple[str, ...] | None:
 
 def _identity_under(conn: sqlite3.Connection, run_key: str) -> RunIdentity | None:
     row = conn.execute(
-        'SELECT stage, runner, task_id, attempt, sha, base_sha, chain_task_ids '
+        'SELECT stage, runner, task_id, attempt, sha, base_sha, chain_task_ids, dispatch_reason '
         'FROM verify_run WHERE run_key = ?',
         (run_key,),
     ).fetchone()
     if row is None:
         return None
-    stage, runner, task_id, attempt, sha, base_sha, chain = row
-    return RunIdentity(run_key, Stage(stage), runner, task_id, attempt, sha, base_sha, _chain_from_json(chain))
+    stage, runner, task_id, attempt, sha, base_sha, chain, dispatch_reason = row
+    return RunIdentity(
+        run_key, Stage(stage), runner, task_id, attempt, sha, base_sha, _chain_from_json(chain),
+        dispatch_reason,
+    )
 
 
 def _upsert_run(conn: sqlite3.Connection, run: RunIdentity, stamp: str) -> int:
     conn.execute(
         """
         INSERT INTO verify_run
-            (run_key, stage, runner, task_id, attempt, sha, base_sha, chain_task_ids, recorded_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (run_key, stage, runner, task_id, attempt, sha, base_sha, chain_task_ids,
+             recorded_at, dispatch_reason)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (run_key) DO NOTHING
         """,
         (
             run.run_key, str(run.stage), run.runner, run.task_id, run.attempt,
             run.sha, run.base_sha, _chain_to_json(run.chain_task_ids), stamp,
+            run.dispatch_reason,
         ),
     )
     stored = _identity_under(conn, run.run_key)
@@ -599,7 +628,7 @@ def _write_leg(
         [
             (run_id, node_ids[e.node_id], leg, segment, str(e.outcome), e.exc_type, e.message, stamp)
             for e in executions
-            if e.outcome in _NON_PASSING
+            if e.outcome in NON_PASSING_OUTCOMES
         ],
     )
 

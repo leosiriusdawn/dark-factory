@@ -7,14 +7,17 @@ count there is a reader's contract, not an internal.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import sqlite3
+from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from shared.project_layout import verify_outcomes_db
 
+from orchestrator.merge_verify_facts import RunnerReason
 from orchestrator.verify_hosts import HostPool
 from orchestrator.verify_outcome_store import (
     LOCAL_RUNNER,
@@ -394,3 +397,83 @@ class TestRecordLegInputs:
 
 def test_the_local_runner_is_the_host_pools_local_name() -> None:
     assert HostPool.local_name == LOCAL_RUNNER
+
+
+_FAILING = NodeExecution(f'{_FILE}::test_fails', Outcome.FAIL, 0.2, 'AssertionError', 'assert 1 == 2')
+
+
+class TestDispatchReason:
+    def test_a_recorded_reason_reads_back_on_the_run_and_its_non_passing_rows(self, db: Path) -> None:
+        run = dataclasses.replace(_task_run(), dispatch_reason='cross_check')
+        _record(db, run, [_FAILING, NodeExecution(_PLAIN, Outcome.ERROR, 0.1, 'RuntimeError', 'boom')])
+
+        identity = run_identity(db, run.run_key)
+        assert identity == run
+        assert identity is not None and identity.dispatch_reason == 'cross_check'
+        rows = non_passing(db, since=_AT, until=_AT)
+        assert rows is not None
+        assert [r.dispatch_reason for r in rows] == ['cross_check', 'cross_check']
+
+    def test_a_run_built_without_a_reason_reads_back_none(self, db: Path) -> None:
+        run = _task_run()
+        _record(db, run, [_FAILING])
+
+        identity = run_identity(db, run.run_key)
+        assert identity is not None and identity.dispatch_reason is None
+        rows = non_passing(db, since=_AT, until=_AT)
+        assert rows is not None
+        assert [r.dispatch_reason for r in rows] == [None]
+
+    def test_a_str_enum_reason_is_recorded_as_its_plain_string(self, db: Path) -> None:
+        run = dataclasses.replace(_merge_run(), dispatch_reason=RunnerReason.PREFER_REMOTE_FREE)
+        assert type(run.dispatch_reason) is str
+        _record(db, run, _green(_PLAIN))
+
+        identity = run_identity(db, run.run_key)
+        assert identity is not None
+        assert identity.dispatch_reason == 'prefer_remote_free'
+        assert type(identity.dispatch_reason) is str
+        again = dataclasses.replace(run, dispatch_reason='prefer_remote_free')
+        _record(db, again, _green(f'{_FILE}::test_other'), leg='other')
+
+    def test_an_empty_reason_is_refused_naming_the_run_and_the_value(self) -> None:
+        key = new_run_key()
+        with pytest.raises(ValueError, match=f"{key}.*''"):
+            RunIdentity(key, Stage.TASK, 'local', 't1', 1, _TASK_SHA, _BASE_SHA, None, dispatch_reason='')
+
+
+_STORE_12332_VERIFY_RUN_DDL = """\
+CREATE TABLE verify_run (
+    id              INTEGER PRIMARY KEY,
+    run_key         TEXT    NOT NULL UNIQUE,
+    stage           TEXT    NOT NULL,
+    runner          TEXT    NOT NULL,
+    task_id         TEXT,
+    attempt         INTEGER NOT NULL,
+    sha             TEXT,
+    base_sha        TEXT,
+    chain_task_ids  TEXT,
+    recorded_at     TEXT    NOT NULL
+);
+"""
+
+
+class TestStoreCreatedBeforeTheDispatchReason:
+    def test_an_old_run_reads_back_without_a_reason_and_a_new_run_records_one(self, db: Path) -> None:
+        db.parent.mkdir(parents=True, exist_ok=True)
+        old_key = new_run_key()
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.executescript(_STORE_12332_VERIFY_RUN_DDL)
+            conn.execute(
+                'INSERT INTO verify_run (run_key, stage, runner, task_id, attempt, sha, base_sha, '
+                'chain_task_ids, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (old_key, 'task', 'local', 't1', 1, _TASK_SHA, _BASE_SHA, None, _AT.isoformat()),
+            )
+
+        assert run_identity(db, old_key) == RunIdentity(
+            old_key, Stage.TASK, 'local', 't1', 1, _TASK_SHA, _BASE_SHA, None, dispatch_reason=None
+        )
+        new = dataclasses.replace(_task_run(), dispatch_reason='remote')
+        assert record_leg(db, new, leg='pkg', segment=None, executions=_green(_PLAIN), recorded_at=_AT) is True
+        identity = run_identity(db, new.run_key)
+        assert identity is not None and identity.dispatch_reason == 'remote'

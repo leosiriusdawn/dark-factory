@@ -38,7 +38,7 @@ from _merge_lane_fakes import (
 )
 from _merge_pool_fixtures import drain_picks
 from _merge_queue_harness import drive_verify_and_advance
-from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT
+from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT, stop_merge_worker
 from _orch_helpers import (
     MERGE_GATE_BARRIER_TIMEOUT,
     MERGE_RESULT_TIMEOUT,
@@ -7980,15 +7980,13 @@ class TestPushHook:
         worker_task = asyncio.create_task(worker.run())
 
         push_mock = AsyncMock(return_value='pushed')
-        with patch.object(git_ops, 'push_main', push_mock):
-            req = _make_request('spec-push', 'spec-push', worktree, config)
-            await queue.put(req)
-            result = await wait_responsive(req.result, label='spec-push: MergeOutcome')
-
-        await worker.stop()
-        worker_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await worker_task
+        try:
+            with patch.object(git_ops, 'push_main', push_mock):
+                req = _make_request('spec-push', 'spec-push', worktree, config)
+                await queue.put(req)
+                result = await LaneRun(worker_task).outcome(req, timeout=None)
+        finally:
+            await stop_merge_worker(worker, worker_task)
 
         assert result.status == 'done'
         assert result.push_status == 'pushed'
@@ -19825,7 +19823,7 @@ class TestSoftCancelMidVerify:
           - return False without advancing main.
 
         The blocked verify is never released, so a drive whose abort poll
-        misses the detach fails at the wait bound instead of hanging.
+        misses the detach is a real hang, left to the per-test timeout.
         """
         wt = await _make_branch_with_file(
             git_ops, 'sc-a', 'sc_a.py', 'y = 2\n',
@@ -19880,17 +19878,15 @@ class TestSoftCancelMidVerify:
         ):
             task = asyncio.create_task(drive_verify_and_advance(worker, item))
             # Wait until the blocking verify has started.
-            await wait_responsive(
-                verify_started.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT, label='verify_started',
-            )
+            await LaneRun(task).reaches(verify_started, label='verify_started', unresolved=(req,))
 
             # Simulate sole-waiter detach: cancels req.result.
             registry.detach(req.branch.bare_id, req.request_id)
 
             # The mock verify is never released: the drive returns only if the
-            # abort poll cancels it, and one that never notices the detach
-            # fails at the bound instead of hanging.
-            result = await wait_responsive(task, label='the abandoned verify is aborted')
+            # abort poll cancels it, and one that never notices the detach is
+            # a real hang, left to the per-test timeout.
+            result = await task
 
         # (a) result must be False — no advance.
         assert result is False, (
@@ -20888,16 +20884,15 @@ class TestOperatorHalt:
             caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'),
         ):
             task = asyncio.create_task(drive_verify_and_advance(worker, item))
-            await wait_responsive(
-                verify_started.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT, label='verify_started',
-            )
+            await LaneRun(task).reaches(verify_started, label='verify_started', unresolved=(req,))
 
             # Operator halt while the verify is in flight.
             worker.operator_halt('operator halt test')
 
             # The mock verify is never released: the drive returns only if the
-            # abort poll cancels it on the halt.
-            result = await wait_responsive(task, label='the halted verify is aborted')
+            # abort poll cancels it on the halt. A drive that never notices the
+            # halt is a real hang, left to the per-test timeout.
+            result = await task
 
         # (a) no advance.
         assert result is False, f'Expected False after operator-halt abort; got {result!r}'
@@ -20975,9 +20970,7 @@ class TestOperatorHalt:
             side_effect=_blocking_verify,
         ):
             task = asyncio.create_task(drive_verify_and_advance(worker, item))
-            await wait_responsive(
-                verify_started.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT, label='verify_started',
-            )
+            await LaneRun(task).reaches(verify_started, label='verify_started', unresolved=(req,))
 
             # Automatic WIP halt while the verify is in flight.
             worker.halt_for_wip('wip halt regression')
@@ -20996,7 +20989,7 @@ class TestOperatorHalt:
 
             # Let the verify run to completion — proves it was never aborted.
             release_event.set()
-            result = await asyncio.wait_for(task, timeout=30)
+            result = await task
 
         assert completed, 'verify must run to completion under an automatic WIP halt'
         assert result is True, 'verify completion must advance main (no abort)'

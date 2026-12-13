@@ -209,6 +209,7 @@ from orchestrator.merge_lane.remerge_base import (
     entry_bases,
     entry_successor_base,
     frontier_tip,
+    undecided_build,
 )
 from orchestrator.merge_lane.request_ledger import (
     RequestLedger,
@@ -244,6 +245,7 @@ from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
 from orchestrator.merge_lane.types import (
     CHAIN_FAULT_REASONS,
     NO_DEEP_PLACEMENT,
+    AnchorPending,
     CapPermit,
     ChainPlan,
     ChainResult,
@@ -273,6 +275,7 @@ from orchestrator.merge_lane.types import (
     NoHost,
     OperatorMergeCancel,
     OutcomeKind,
+    ParkedDispatch,
     PendingGate,
     QueuedBranch,
     RealMergeItem,
@@ -5643,6 +5646,11 @@ class SpeculativeMergeWorker:
         # dashboard via snapshot()['metrics'].  No SQLite persistence needed —
         # θ reads the live readout and the dashboard shows the live snapshot.
         self._merge_metrics: MergeMetrics = MergeMetrics()
+        # Task 12569: dispatches that started no verify, by ParkedDispatch.reason,
+        # surfaced as snapshot()['parked_dispatches'].
+        self._parked_dispatches: dict[str, int] = dict.fromkeys(
+            (NoHost.reason, AnchorPending.reason), 0,
+        )
         # Per-request drift base: request_id → main_position (landing count) at
         # the moment the request entered the merger.  Popped on clean landing
         # or conflict detection.  Mirrors the _cas_retries / _gate_retries
@@ -9202,6 +9210,9 @@ class SpeculativeMergeWorker:
           restart_drain: {admission_halted, admission_halt_reason,
             verifies_in_flight} (task 5371) — the admission halt and every merge
             verify a restart would kill, from :meth:`_verifies_in_flight`.
+          parked_dispatches: {no_host, anchor_pending} (task 12569) — how many
+            dispatches since the worker started produced no verify and parked
+            their item on the redispatch park, by :class:`ParkedDispatch` reason.
           owned_merge_worktrees: sorted resolved absolute path strings for this
             worker's merge-worktree liveness ledger (the paths
             _touch_owned_merge_worktrees heartbeats).  Read by
@@ -9523,6 +9534,7 @@ class SpeculativeMergeWorker:
             ),
             # task 7720: the lane-buffered links each deep chain holds.
             'chain_reservations': self._chain_reservations.snapshot(),
+            'parked_dispatches': dict(self._parked_dispatches),
             # θ=1993 additive key: merger-side speculation state (from
             # self._speculation_controller.snapshot()) plus
             # inflight_speculative — the count of speculative items now owned
@@ -12780,11 +12792,12 @@ class SpeculativeMergeWorker:
                     )
                     continue
 
-                if isinstance(dispatched, NoHost):
-                    # No host available: park what the dispatch produced on the
-                    # redispatch park's front (it came off the front, or the
-                    # park was empty).
-                    self._park_unhosted(dispatched, front=True)
+                if isinstance(dispatched, ParkedDispatch):
+                    # No host available, or the live anchor's chain build is
+                    # undecided (task 12569): park what the dispatch produced
+                    # on the redispatch park's front (it came off the front,
+                    # or the park was empty).
+                    self._park_undispatched(dispatched, front=True)
                     fill_done = True
                     break
                 entry = dispatched
@@ -13115,12 +13128,13 @@ class SpeculativeMergeWorker:
                     )
                     continue
 
-                if isinstance(dispatched, NoHost):
-                    # No host: park what the dispatch produced BEHIND the park.
-                    # This arm may be reached with the park non-empty (a rebased
-                    # head waiting for a host, task 8525), and a queue item is
+                if isinstance(dispatched, ParkedDispatch):
+                    # No host, or an undecided anchor build (task 12569): park
+                    # what the dispatch produced BEHIND the park.  This arm
+                    # may be reached with the park non-empty (a rebased head
+                    # waiting for a host, task 8525), and a queue item is
                     # newer than every parked one.
-                    self._park_unhosted(dispatched, front=False)
+                    self._park_undispatched(dispatched, front=False)
                     continue
                 entry = dispatched
 
@@ -13162,15 +13176,31 @@ class SpeculativeMergeWorker:
         finalize.  A raw cancel of the loop leaves the head's verify running,
         owned by the deque; a parked gate is pre-empted by
         :meth:`_run_verifier_loop`.
+
+        An in-flight chain build deciding its successor base also ends the
+        wait, so an item parked behind it (``AnchorPending``, task 12569) is
+        re-dispatched at once; the poll slice stays as the backstop, costing
+        one re-dispatch attempt per slice while a decision is undone.
         """
         head = self._inflight[0]
         while (task := head.pending_task) is not None and not task.done():
-            await asyncio.wait({task}, timeout=self._verify_dispatch.VERIFY_ABANDON_POLL_SECS)
+            await asyncio.wait(
+                {task, *self._undecided_builds()},
+                timeout=self._verify_dispatch.VERIFY_ABANDON_POLL_SECS,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
             if next(iter(self._inflight), None) is not head:
                 return True
             if not task.done() and self._dispatch_opportunity_exists():
                 return True
         return False
+
+    def _undecided_builds(self) -> set[asyncio.Future[None]]:
+        """The in-flight entries' chain builds still deciding their successor base."""
+        return {
+            pending for entry in self._inflight
+            if (pending := undecided_build(entry)) is not None
+        }
 
     async def _await_host_for_parked_item(self) -> None:
         """Poll until a host is free for the item parked in the redispatch park, the
@@ -16259,22 +16289,23 @@ class SpeculativeMergeWorker:
             )
         return entry
 
-    def _park_unhosted(self, no_host: NoHost, *, front: bool) -> None:
-        """Park the item a hostless dispatch produced on the redispatch park."""
-        item = no_host.item
+    def _park_undispatched(self, parked: ParkedDispatch, *, front: bool) -> None:
+        """Park the item a dispatch that started no verify produced on the redispatch park."""
+        item = parked.item
+        self._parked_dispatches[parked.reason] += 1
         self._note_transition(
             item.request.request_id, ItemLifecycleState.DISPATCHING,
             ItemLifecycleState.REDISPATCH_PARKED, live_obj=item,
         )
         self._intake.request_redispatch(item, front=front)
 
-    async def _dispatch_deciding(self, item: SpeculativeItem) -> InflightEntry | NoHost:
+    async def _dispatch_deciding(self, item: SpeculativeItem) -> InflightEntry | ParkedDispatch:
         """:meth:`VerifyDispatcher.dispatch`, publishing to a merger held on *item* (task
         7720) what *item*'s successors stack on: the dispatched entry's chain
         tip, else its own commit, which a dispatch-time re-merge replaced
         after the merger queued it. None on a raise, or when the entry built
-        no commit. A :class:`NoHost` return decides nothing, since the item
-        dispatches again later.
+        no commit. A :class:`ParkedDispatch` return decides nothing, since the
+        item dispatches again later.
 
         The decision is published here, at dispatch, unless the dispatch
         reserved a chain (task 7824). Then its verify task publishes it once
@@ -16287,7 +16318,7 @@ class SpeculativeMergeWorker:
         except BaseException:
             self._lookahead_hold.decide(rid, None)
             raise
-        if isinstance(dispatched, NoHost):
+        if isinstance(dispatched, ParkedDispatch):
             return dispatched
         if dispatched.chain_plan is None:
             self._decide_lookahead(dispatched)

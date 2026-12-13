@@ -7,6 +7,7 @@ claim is checked against what the report actually asked the stores.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 from pathlib import Path
@@ -15,10 +16,17 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fm_helpers import load_script_module
-from _graph_access_fake import FakeGraphAccess
+from _graph_access_fake import (
+    FakeGraphAccess,
+    HangingRawGraph,
+    fake_falkordb,
+    with_backend_budgets,
+)
+from _offline_falkor_connects import record_offline_connects
 from qdrant_client.models import Distance, VectorParams
 from redis.exceptions import ResponseError
 from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV
+from shared.testing_virtual_clock import virtual_clock_test
 
 pytestmark = pytest.mark.whole_tree_guard
 
@@ -193,3 +201,29 @@ def test_any_failure_to_finish_the_report_exits_three_naming_its_cause(roots, ca
         'ok': False, 'report_failed': True,
         'error_type': 'ConnectionError', 'error': 'qdrant refused the connection',
     }
+
+
+@virtual_clock_test
+async def test_live_stores_connect_to_the_given_falkordb_and_bound_writes_by_the_read_budget(
+    mock_config, monkeypatch,
+):
+    connection = fake_falkordb({'g': HangingRawGraph()})
+    connect = record_offline_connects(monkeypatch, connection)
+    configured = mock_config.model_copy(deep=True)
+    configured.graphiti.falkordb.password = 'p'
+    configured.graphiti.falkordb.socket_timeout_seconds = 12.5
+    config = with_backend_budgets(configured, read_s=0.05, write_s=0.08)
+
+    async with report.open_live_stores(
+        'redis://scratch-host:6380', 'http://127.0.0.1:9', config=config,
+    ) as stores:
+        connect.assert_called_once_with(
+            host='scratch-host', port=6380, password='p', socket_timeout=12.5,
+        )
+        with pytest.raises(TimeoutError) as write:
+            await asyncio.wait_for(
+                stores.graph_access.graph('g').query('CREATE (n)', op='probe'), timeout=5,
+            )
+
+    assert str(write.value) == 'Graphiti probe timed out after 0.05s'
+    connection.aclose.assert_awaited_once()

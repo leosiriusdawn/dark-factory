@@ -151,7 +151,7 @@ class DispatchRemerge:
     remerge: Callable[[MergeRequest, float | None, RemergeClaim], Awaitable[SpeculativeItem]]
     """``(req, started_monotonic, claim)``: re-merge *req* onto the claim's anchor."""
     dispatch_anchor: Callable[[RealMergeItem, str], DispatchAnchor]
-    """(item, main_sha): the base policy for *item* and whether its tree lacks the live tip (merge_lane/remerge_base.py::dispatch_anchor)"""
+    """(item, main_sha): the base policy for *item*, whether its tree lacks the live tip, and whether that tip is still provisional (``tip_pending``, task 12569) (merge_lane/remerge_base.py::dispatch_anchor)"""
 
 
 @dataclass(frozen=True)

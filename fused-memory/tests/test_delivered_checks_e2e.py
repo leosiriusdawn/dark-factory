@@ -49,6 +49,7 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 import yaml
+from _manifest_stamping_envelope import sole_sidecar_report
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from orchestrator.config import OrchestratorConfig
@@ -455,9 +456,14 @@ async def _verify_row1_stamp(server, project_root: Path) -> tuple[str, str]:
 
     expected_sidecar_rel = re.sub(r'\.md$', '', _PRD_PATH) + '.capability-manifest.yaml'
     assert result['manifest_stamping'] == {
-        'path': expected_sidecar_rel,
-        'stamped': [_PRODUCER_LABEL],
-        'missing_labels': [],
+        'sidecars': [
+            {
+                'path': expected_sidecar_rel,
+                'stamped': [_PRODUCER_LABEL],
+                'missing_labels': [],
+                'errors': [],
+            },
+        ],
         'errors': [],
     }
 
@@ -717,9 +723,14 @@ class TestManualOnlySidecar:
         result = await _commit_planning(server, project_root, [producer_id, dependent_id])
         expected_sidecar_rel = re.sub(r'\.md$', '', _MANUAL_PRD_PATH) + '.capability-manifest.yaml'
         assert result['manifest_stamping'] == {
-            'path': expected_sidecar_rel,
-            'stamped': [_PRODUCER_LABEL],
-            'missing_labels': [],
+            'sidecars': [
+                {
+                    'path': expected_sidecar_rel,
+                    'stamped': [_PRODUCER_LABEL],
+                    'missing_labels': [],
+                    'errors': [],
+                },
+            ],
             'errors': [],
         }
 
@@ -809,7 +820,7 @@ class TestMalformedSidecar:
 
         result = await _commit_planning(server, project_root, [producer_id, dependent_id])
 
-        manifest_stamping = result['manifest_stamping']
+        manifest_stamping = sole_sidecar_report(result['manifest_stamping'])
         assert manifest_stamping['stamped'] == [], manifest_stamping
         errors = manifest_stamping['errors']
         assert len(errors) == 1, errors
@@ -894,14 +905,14 @@ class TestPolarityRefusal:
         )
 
         # The refusal is named, with the diagnosis code a reader can act on.
-        errors = result['manifest_stamping']['errors']
+        errors = sole_sidecar_report(result['manifest_stamping'])['errors']
         joined = ' '.join(errors)
         assert 'inverted_cap' in joined, f'got {errors!r}'
         assert 'vacuous_present' in joined, f'got {errors!r}'
 
         # The stamp itself survives — a descriptor defect does not invalidate
         # the decompose session's record of which task owns the label.
-        assert result['manifest_stamping']['stamped'] == [_PRODUCER_LABEL]
+        assert sole_sidecar_report(result['manifest_stamping'])['stamped'] == [_PRODUCER_LABEL]
 
         # THE POINT: the unsatisfiable check never reached the producer, so
         # the dependent is not gated on it.
@@ -943,7 +954,7 @@ class TestPolarityRefusal:
             server, project_root, [producer_id, dependent_id],
         )
 
-        errors = result['manifest_stamping']['errors']
+        errors = sole_sidecar_report(result['manifest_stamping'])['errors']
         joined = ' '.join(errors)
         assert 'filename_cap' in joined, f'got {errors!r}'
         assert 'filename_shaped' in joined, f'got {errors!r}'
@@ -981,7 +992,7 @@ class TestPolarityRefusal:
             server, project_root, [producer_id, dependent_id],
         )
 
-        joined = ' '.join(result['manifest_stamping']['errors'])
+        joined = ' '.join(sole_sidecar_report(result['manifest_stamping'])['errors'])
         assert 'existing_file_cap' in joined, joined
         assert 'vacuous_present' in joined, joined
         producer_task = await _get_task(server, project_root, producer_id)
@@ -1015,7 +1026,7 @@ class TestPolarityRefusal:
             server, project_root, [producer_id, dependent_id],
         )
 
-        assert result['manifest_stamping']['errors'] == []
+        assert sole_sidecar_report(result['manifest_stamping'])['errors'] == []
         producer_task = await _get_task(server, project_root, producer_id)
         checks = producer_task['metadata']['delivered_checks']
         assert [
@@ -1048,7 +1059,7 @@ class TestPolarityRefusal:
             server, project_root, [producer_id, dependent_id],
         )
 
-        stamping = result['manifest_stamping']
+        stamping = sole_sidecar_report(result['manifest_stamping'])
         assert stamping['errors'] == [], stamping
         assert [
             (entry['name'], entry['code'], entry['substitute']['paths'])
@@ -1090,9 +1101,14 @@ class TestPolarityRefusal:
 
         expected_sidecar_rel = re.sub(r'\.md$', '', _PRD_PATH) + '.capability-manifest.yaml'
         assert result['manifest_stamping'] == {
-            'path': expected_sidecar_rel,
-            'stamped': [_PRODUCER_LABEL],
-            'missing_labels': [],
+            'sidecars': [
+                {
+                    'path': expected_sidecar_rel,
+                    'stamped': [_PRODUCER_LABEL],
+                    'missing_labels': [],
+                    'errors': [],
+                },
+            ],
             'errors': [],
         }
         assert 'delivered_check_warnings' not in result

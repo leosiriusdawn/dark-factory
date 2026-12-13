@@ -279,7 +279,7 @@ def _checks_from_wire(row: Mapping[str, Any], at: str, key: str) -> tuple[Check,
 
 
 def _evidence_to_wire(evidence: FailureEvidence) -> dict[str, Any]:
-    return {'category': evidence.category, 'cause_hint': evidence.cause_hint, 'report': evidence.report}
+    return {'category': str(evidence.category), 'cause_hint': evidence.cause_hint, 'report': evidence.report}
 
 
 def _evidence_from_wire(data: object, at: str) -> FailureEvidence:

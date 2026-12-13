@@ -65,7 +65,6 @@ from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import (
-    FusedMemoryConfig,
     GitConfig,
     OrchestratorConfig,
     PsiAdmissionConfig,
@@ -547,7 +546,7 @@ class Production:
     """One repo and the production task run in it, with or without a shadow coordinator."""
 
     def __init__(self, root: Path, base: OrchestratorConfig, agents: LiveAgents) -> None:
-        self.repo = root / 'repo'
+        self.repo = root / PROJECT_ID
         self.config = base.model_copy(update={'project_root': self.repo})
         self.git_ops = GitOps(self.config.git, self.repo)
         self.worktree = self.git_ops.worktree_base / TASK_ID
@@ -673,7 +672,6 @@ class LiveShadow:
             'max_concurrent_tasks': 1,
             'git': GitConfig(main_branch='main', branch_prefix='task/', remote='origin',
                              worktree_dir='.worktrees'),
-            'fused_memory': FusedMemoryConfig(project_id=PROJECT_ID),
             'test_command': TRUE_GATES['test'],
             'lint_command': TRUE_GATES['lint'],
             'type_check_command': TRUE_GATES['typecheck'],
@@ -682,12 +680,14 @@ class LiveShadow:
         }
         if sandbox is not None:
             fields['sandbox'] = sandbox
-        return OrchestratorConfig(project_root=self._tmp, **fields)
+        project_root = self._tmp / PROJECT_ID
+        project_root.mkdir(exist_ok=True)
+        return OrchestratorConfig(project_root=project_root, **fields)
 
     def production(self, name: str, base: OrchestratorConfig) -> Production:
         root = self._tmp / name
-        seed_repo(root / 'repo')
         production = Production(root, base, self.agents)
+        seed_repo(production.repo)
         production.cut_worktree()
         return production
 

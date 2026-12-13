@@ -305,7 +305,7 @@ def briefing(tmp_path: Path) -> BriefingAssembler:
     The suite's one shared ``briefing``, so no test module imports one.
     """
     config = OrchestratorConfig(
-        project_root=tmp_path,
+        project_root=tmp_path / 'dark-factory',
         git=GitConfig(
             main_branch='main',
             branch_prefix='task/',

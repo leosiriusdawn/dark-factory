@@ -23,6 +23,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    ModelWrapValidatorHandler,
     PrivateAttr,
     TypeAdapter,
     ValidationError,
@@ -1932,7 +1933,8 @@ class FusedMemoryConfig(BaseModel):
         default='',
         description=(
             'Empty means derived from project_root by OrchestratorConfig '
-            '(shared.project_id.project_id_for_root); a declared value wins.'
+            '(shared.project_id.project_id_for_root); a declared value must '
+            'equal it.'
         ),
     )
     config_path: str = Field(default='fused-memory/config/config.yaml')
@@ -4622,6 +4624,21 @@ class UnlimitedHolderLocksConfig(BaseModel):
 # --- Top-level ---
 
 
+# The one top-level key no field models that the loader still checks
+# (OrchestratorConfig._reject_a_disagreeing_top_level_project_id).
+TOP_LEVEL_PROJECT_ID_KEY = 'project_id'
+
+
+def _require_root_project_id(key: str, declared: str, project_root: Path) -> None:
+    derived = project_id_for_root(project_root)
+    if declared != derived:
+        raise ValueError(
+            f'{key} {declared!r} disagrees with {derived!r}, the project_id of '
+            f'project_root {project_root} (shared.project_id.project_id_for_root); '
+            f"a project's id is never declared — rename the directory or drop {key}"
+        )
+
+
 # The roles whose agents run under OrchestratorConfig.env_overrides.
 ENV_OVERRIDE_ROLES: frozenset[str] = frozenset({'implementer', 'debugger'})
 
@@ -6849,6 +6866,11 @@ class OrchestratorConfig(BaseSettings):
     # _unknown_key_census above; read through `ignored_key_census`.
     _ignored_key_census: list[ConfigIgnoredKey] | None = PrivateAttr(default=None)
 
+    # The fused_memory.project_id this model last derived from project_root.
+    # A current id equal to it was derived, so it follows a reassigned root;
+    # any other non-empty id was declared, and must equal the root rule.
+    _derived_fused_memory_project_id: str = PrivateAttr(default='')
+
     @field_validator('project_root', mode='after')
     @classmethod
     def _resolve_project_root(cls, v: Path) -> Path:
@@ -7040,20 +7062,44 @@ class OrchestratorConfig(BaseSettings):
 
     @model_validator(mode='after')
     def _derive_fused_memory_project_id(self) -> 'OrchestratorConfig':
-        """Fill an empty ``fused_memory.project_id`` from ``project_root``.
+        """Set ``fused_memory.project_id`` to the ``project_root`` rule.
 
-        Same sentinel idiom as ``_default_verify_admission_slots_dir``. The
-        submodel is replaced by a copy, never mutated, so an instance shared
-        with another config keeps its own id.
+        A declared id must equal it. A derived one is re-derived, so it follows
+        a reassigned ``project_root``. The submodel is replaced by a copy,
+        never mutated, so an instance shared with another config keeps its own
+        id. Pydantic does not roll back a refused assignment: the instance keeps
+        the declared id and refuses every later assignment, so discard it.
         """
-        if not self.fused_memory.project_id:
-            derived = project_id_for_root(self.project_root)
+        derived = project_id_for_root(self.project_root)
+        current = self.fused_memory.project_id
+        if current and current != self._derived_fused_memory_project_id:
+            _require_root_project_id('fused_memory.project_id', current, self.project_root)
+        if current != derived:
             object.__setattr__(
                 self,
                 'fused_memory',
                 self.fused_memory.model_copy(update={'project_id': derived}),
             )
+        self._derived_fused_memory_project_id = derived
         return self
+
+    @model_validator(mode='wrap')
+    @classmethod
+    def _reject_a_disagreeing_top_level_project_id(
+        cls, data: Any, handler: ModelWrapValidatorHandler['OrchestratorConfig'],
+    ) -> 'OrchestratorConfig':
+        """Refuse a top-level ``project_id`` other than the ``project_root`` rule.
+
+        ``extra='ignore'`` drops the key before any after-validator sees it,
+        so only the raw input carries it. On assignment ``data`` is the model
+        instance, not a dict, which leaves this check inert there.
+        """
+        config = handler(data)
+        if isinstance(data, dict) and data.get(TOP_LEVEL_PROJECT_ID_KEY):
+            _require_root_project_id(
+                TOP_LEVEL_PROJECT_ID_KEY, str(data[TOP_LEVEL_PROJECT_ID_KEY]), config.project_root,
+            )
+        return config
 
     @model_validator(mode='after')
     def _claimant_knobs_keep_the_liveness_rule(self) -> 'OrchestratorConfig':
@@ -7508,6 +7554,7 @@ def _walk_unknown_keys(
 
     Classification happens at this ONE site (INV-5), so the loud consumers
     (WARNING/L2) and the informational one (check-config) can never disagree.
+    A top-level ``TOP_LEVEL_PROJECT_ID_KEY`` is neither: the loader checks it.
     """
     fields_lower = {
         name.lower(): (name, field) for name, field in model_cls.model_fields.items()
@@ -7519,6 +7566,8 @@ def _walk_unknown_keys(
         dotted = f'{prefix}{key_name}'
         match = fields_lower.get(key_lower)
         if match is None:
+            if not prefix and key_name == TOP_LEVEL_PROJECT_ID_KEY:
+                continue
             if key_lower.startswith(_CENSUS_RESERVED_PREFIXES):
                 ignored.append(ConfigIgnoredKey(dotted, 'reserved_prefix', None))
             elif (
