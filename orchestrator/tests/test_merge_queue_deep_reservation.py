@@ -40,6 +40,7 @@ from _merge_lane_fakes import (
     lane_state,
     make_lane,
     passes,
+    pinned_batch_size,
     raises,
     real_paced_verify_clock,
     running_lane,
@@ -76,10 +77,13 @@ def _scene(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *,
     merge_deep: MergeDeepConfig, **overrides: Any,
 ) -> _Scene:
+    """A scene whose batches are pinned at *merge_deep*'s chain cap (at least two),
+    unless *overrides* name ``merge_evidence``."""
     repo = seed_repo(tmp_path / 'repo', _SEED)
+    size = pinned_batch_size(max(merge_deep.chain_cap, 2))
     config = lane_scene_config(
         repo, _GIT, verify_host_policy='prefer_remote', verify_cross_check_remote_green=False,
-        merge_deep=merge_deep, **overrides,
+        merge_deep=merge_deep, **{'merge_evidence': size, **overrides},
     )
     assert config.merge_deep.model_dump() == merge_deep.model_dump(), (
         'the operational yaml merged into the scene config: '
@@ -738,7 +742,7 @@ async def _running(
     lane = make_lane(
         scene.git_ops, queue, verifier=verifier, clock=clock,
         speculation_depth=speculation_depth, remote_runners=remotes,
-        event_store=scene.events,
+        event_store=scene.events, merge_evidence=scene.config.merge_evidence,
     )
     async with running_lane(lane, stop_timeout=stop_timeout) as lane_run:
         yield _Lane(lane, queue, clock, lane_run)
@@ -1360,7 +1364,7 @@ class TestHTheChainBuildsInsideTheVerifyTask:
             chain_cap=0, chain_build_timeout_secs=300,
             chain_reservation_timeout_secs=1e9, depth_table=[DepthRow(0.0, 3)],
         )
-        scene = _scene(tmp_path, monkeypatch, merge_deep=deep)
+        scene = _scene(tmp_path, monkeypatch, merge_deep=deep, merge_evidence=pinned_batch_size(3))
         reqs = await _requests(scene, 'H', 'S', 'F1', 'F2')
         build_entered, release_build = asyncio.Event(), asyncio.Event()
         release_h, release_s, s_entered = asyncio.Event(), asyncio.Event(), asyncio.Event()

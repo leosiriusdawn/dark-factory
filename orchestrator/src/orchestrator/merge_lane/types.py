@@ -1707,8 +1707,8 @@ class DeepPlacement:
     """What the deep gate decided for one dispatch: the chain it planned and
     reserved, if any, and why the policy chose its depth (``None`` when it
     was not asked). The dispatch's verify task builds *plan*. *rule_plan* is
-    the batch rule's plan for the same dispatch, recorded in shadow (task
-    11053); ``None`` when the policy was not asked.
+    the batch rule's plan for the same dispatch, which *plan*'s links follow
+    (tasks 11053, 11055); ``None`` when the rule was not asked.
     """
 
     plan: ChainPlan | None
@@ -2292,9 +2292,9 @@ class InflightEntry:
                      and read there to defer the look-ahead decision to the
                      build; it holds only the reserved links. ``None`` when
                      the dispatch planned no chain.
-    rule_plan      : the batch rule's shadow plan for this dispatch, recorded
-                     on its ``merge_observation`` row; ``None`` when the deep
-                     policy was not asked (task 11053).
+    rule_plan      : the batch rule's plan for this dispatch, recorded
+                     on its ``merge_observation`` row; ``None`` when the rule
+                     was not asked (tasks 11053, 11055).
     successor_base_decided: done once this dispatch's planned chain build
                      returned, built or degraded, or once its verify task
                      ended first (task 12569); ``None`` when the dispatch

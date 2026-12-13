@@ -169,8 +169,8 @@ class TestClearedRequestsRide:
         """Row 38: S's green batch lands S and B1, and the advance for B2 fails its CAS, so B2
         and B3 are cleared and return to the pool. C and D arrived while S's batch verified;
         the priority pool reads C, B2, D, B3. At q 0.14 with scanning off a new front takes
-        only the new ones, so C batches D past the cleared B2, and B2 and B3 stay buffered
-        in their places, to batch later."""
+        only the new ones, so C batches D past the cleared B2 (all four were waiting at its
+        dispatch); B2 and B3 stay cleared outside C's batch, and B2 batches B3 later."""
         assert _size(Kind.NEW, [Kind.CLEARED, Kind.NEW, Kind.CLEARED]) == (2, 0)
         cleared_front = _size(Kind.CLEARED, [Kind.CLEARED])
         scene = deep_scene(
@@ -196,10 +196,11 @@ class TestClearedRequestsRide:
         assert set(statuses.values()) == {'done'}
         assert {row['request_id'] for row in batch_rows(scene, 'cleared')} == {reqs['B2'].request_id, reqs['B3'].request_id}
         assert chain_items(scene, 'C') == [2]
+        assert chain_depth_reasons(scene, 'C')[0]['queue_depth'] == 4
         [row] = observations(scene, 'C')
         assert _plan_ids(row) == _own_members(row) == [later['C'].request_id, later['D'].request_id]
         [while_c_verified] = [observed for owner, _files, observed in verifier.calls if owner == 'C']
-        assert while_c_verified == (('B2', True), ('B3', True))
+        assert [(task, cleared) for task, _state, cleared in while_c_verified] == [('B2', True), ('B3', True)]
         assert chain_items(scene, 'B2') == [sum(cleared_front)]
 
     async def test_a_cleared_request_whose_branch_moved_is_sized_as_new(self, tmp_path: Path) -> None:
@@ -227,9 +228,9 @@ class TestClearedRequestsRide:
         assert chain_items(scene, 'B2') == [1]
 
 
-def _cleared_waiting(run: Running) -> tuple[tuple[str, bool], ...]:
-    """B2's and B3's task ids while they wait, each with whether it is cleared, in snapshot order."""
+def _cleared_waiting(run: Running) -> tuple[tuple[str, str, bool], ...]:
+    """B2's and B3's task ids, each with its state and whether it is cleared, in snapshot order."""
     return tuple(
-        (entry['task_id'], entry['cleared_at'] is not None) for entry in run.lane.snapshot()['entries']
-        if entry['task_id'] in {'B2', 'B3'} and entry['state'] == 'queued'
+        (entry['task_id'], entry['state'], entry['cleared_at'] is not None) for entry in run.lane.snapshot()['entries']
+        if entry['task_id'] in {'B2', 'B3'}
     )

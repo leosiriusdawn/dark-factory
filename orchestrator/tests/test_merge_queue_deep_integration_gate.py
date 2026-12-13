@@ -332,6 +332,7 @@ from shared.task_metadata import RetryLedger
 
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps, _run
+from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane import worker as merge_queue
 from orchestrator.merge_lane.ports import ProductionVerifier, VerifyPort
 from orchestrator.merge_lane.types import (
@@ -360,17 +361,19 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 def _make_worker(
     git_ops: GitOps, *, verifier: VerifyPort = merge_queue.PRODUCTION_VERIFIER,
-    queue: asyncio.Queue | None = None,
+    queue: asyncio.Queue | None = None, merge_evidence: MergeEvidenceConfig | None = None,
 ) -> SpeculativeMergeWorker:
     """Build a bare SpeculativeMergeWorker for unit tests (no harness wiring).
 
     *verifier* is the lane's injected ``VerifyPort``.  It defaults to the
     production one, so a caller that states no verdict of its own is
     byte-identical to before the parameter existed.  *queue* is the worker's
-    outer queue, fresh when omitted.
+    outer queue, fresh when omitted.  *merge_evidence* sizes its batches; a
+    scene's ``_make_config`` pins it at the chain cap.
     """
     return SpeculativeMergeWorker(
         git_ops, asyncio.Queue() if queue is None else queue, verifier=verifier,
+        merge_evidence=merge_evidence,
     )
 
 
@@ -2092,6 +2095,7 @@ async def _make_gate_scene(
     worker = _make_worker(
         git_ops, verifier=_scene_verifier(verdict, real_local, verdict_log),
         queue=queue,
+        merge_evidence=config.merge_evidence,
     )
     worker._event_store = store
     scene = _GateScene(git_ops, config, worker, repo, store, db_path, queue)
@@ -2805,14 +2809,15 @@ class TestRow3RedChainIsolatesTheBadItem:
 
           1. DEPTHS.  A member of a red chain that has not yet verified alone
              dispatches un-chained and is offered to no chain as a link; every
-             other round's depth is exactly
-             ``choose_depth(window_before, queue_len_at_dispatch, table)``.
-             Cross-checking against the pure policy — rather than against a
-             list of literals alone — is what distinguishes the mechanism from
-             "the fixture happened to produce these numbers".
+             other round's depth is exactly the batch rule's
+             (``batch_rule.plan_batch``) over the requests waiting at dispatch,
+             at the scene's pinned rates.  Cross-checking against the pure rule
+             — rather than against a list of literals alone — is what
+             distinguishes the mechanism from "the fixture happened to produce
+             these numbers".
           2. REASONS.  A marked member's round records no depth reason, and
-             every other round records exactly ``choose_depth``'s, over the
-             window ``on_tip_result`` folds from the sized rounds alone.
+             every other round records the rule's ``cost_rule`` reason; under
+             the B2 pin a red batch does not move it.
           3. THE CLEAN MEMBERS LAND ALONE.  Items 1 to 5 each land on
              their own un-chained round, in order, one main commit each, and
              none carries ``landed_via_chain``.
@@ -2820,13 +2825,10 @@ class TestRow3RedChainIsolatesTheBadItem:
              un-chained verify and blocks through the ordinary path; the two
              items the red chain never held then chain together and land.
         """
-        from orchestrator.merge_lane.chain_policy import (
-            ChainPolicyState,
-            TipVerdict,
-            choose_depth,
-            on_tip_result,
-        )
+        from orchestrator.merge_lane.batch_rule import Caps, Kind, plan_batch
+        from orchestrator.merge_lane.rule_rates import start_rates
         from orchestrator.merge_lane.types import InflightStatus
+        from orchestrator.merge_verify_facts import ChainDepthReason
 
         scene, queue_lens, _permits = await self._walk(
             git_repo, tmp_path, monkeypatch, db_name='gate-row3-walk.db',
@@ -2844,8 +2846,8 @@ class TestRow3RedChainIsolatesTheBadItem:
         assert depths == [6, None, None, None, None, None, None, 2], (
             f'the walk moved: {depths!r}'
         )
-        table = scene.config.merge_deep.depth_table
-        window = ChainPolicyState()
+        settings = scene.config.merge_evidence
+        rates = start_rates(settings)
         not_yet_alone: set[str] = set()
         predicted, predicted_reasons = [], []
         for rec, qlen in zip(rounds, queue_lens, strict=True):
@@ -2859,11 +2861,14 @@ class TestRow3RedChainIsolatesTheBadItem:
                 predicted.append(None)
                 predicted_reasons.append(None)
             else:
-                k, reason = choose_depth(window, qlen, table)
+                plan = plan_batch(
+                    Kind.NEW, [Kind.NEW] * (qlen - 1), rates, caps=Caps.of(settings), scanning=False,
+                )
+                k = plan.new + plan.cleared
                 predicted.append(None if k < 2 else k)
-                predicted_reasons.append(reason)
-                passed = rec['outcome'] is not None and rec['outcome'].status == 'done'
-                window = on_tip_result(window, 1 + len(links), passed)
+                predicted_reasons.append(
+                    ChainDepthReason.cost_rule(pass_estimate=1 - rates.defect_rate, queue_depth=qlen),
+                )
             not_yet_alone.discard(head)
             if rec['result'].status is InflightStatus.REQUEUED:
                 not_yet_alone |= {head, *links}
@@ -2881,11 +2886,7 @@ class TestRow3RedChainIsolatesTheBadItem:
         assert [r is not None for r in reasons] == [
             True, False, False, False, False, False, False, True,
         ], f'the sized rounds moved: {reasons!r}'
-        assert window.recent == (TipVerdict(6, False), TipVerdict(2, True)), (
-            "no member's solo verdict fed the pass estimate"
-        )
-        assert reasons[-1].basis is ChainDepthBasis.PASS_ESTIMATE
-        assert reasons[-1].pass_estimate == 0.0, 'the red six-item tip alone'
+        assert reasons[-1].pass_estimate == 1.0, 'the B2 pin: a red batch does not move the rates'
 
         # ── 3. the clean members land alone, unchained ──────────────────────
         alone_landings = [
@@ -3857,10 +3858,9 @@ class TestRow7KillSwitchByteIdentity:
             f'{transcript[1]["events"]!r}'
         )
         reason = transcript[1]['chain_depth_reason']
-        assert reason is not None and reason['basis'] == 'pass_estimate', (
-            f'the policy must have sized the red deep round off the window '
-            f'round 1 fed (this is exactly what the golden proves cap=0 never '
-            f'does); got {reason!r}'
+        assert reason is not None and reason['basis'] == 'cost_rule', (
+            f'the batch rule must have sized the red deep round (this is '
+            f'exactly what the golden proves cap=0 never does); got {reason!r}'
         )
 
 
@@ -4129,8 +4129,8 @@ class TestBoundaryRowsComposed:
         assert resumed['chain'] is not None
         assert [tid for tid, _mc in resumed['chain'].links] == never_chained[1:]
         reason = resumed['dispatch_facts'].chain_depth_reason
-        assert (reason.basis, reason.pass_estimate) == (ChainDepthBasis.PASS_ESTIMATE, 0.0), (
-            'the window holds the red four-item tip alone'
+        assert (reason.basis, reason.pass_estimate) == (ChainDepthBasis.COST_RULE, 1.0), (
+            'under the B2 pin a red batch does not move the size'
         )
         for tid in never_chained:
             assert scene.reqs[tid].result.result().landed_via_chain == 1
@@ -4601,8 +4601,10 @@ class TestRow4ConflictTruncatesSilently:
         as a permit or lane violation).  And the round's ``chain_depth_reason``
         is still the policy's own: it sized the chain, the build truncated it.
         """
-        from orchestrator.merge_lane.chain_policy import ChainPolicyState, choose_depth
+        from orchestrator.merge_lane.batch_rule import Caps, Kind, plan_batch
+        from orchestrator.merge_lane.rule_rates import start_rates
         from orchestrator.merge_lane.types import ItemLifecycleState
+        from orchestrator.merge_verify_facts import ChainDepthReason
 
         followers = list(_gate_followers(3))
         scene = await _make_gate_scene(
@@ -4651,18 +4653,21 @@ class TestRow4ConflictTruncatesSilently:
             f'skip ahead" is unfalsifiable; got '
             f'{[r.task_id for r in built["queue_snapshot"]]!r}'
         )
-        target, reason = choose_depth(
-            ChainPolicyState(), 1 + len(followers), scene.config.merge_deep.depth_table,
+        settings = scene.config.merge_evidence
+        rates = start_rates(settings)
+        rule = plan_batch(
+            Kind.NEW, [Kind.NEW] * len(followers), rates, caps=Caps.of(settings), scanning=False,
         )
+        target = rule.new + rule.cleared
         assert target >= 2, (
-            'the policy must want a chain here, or the truncation below is '
+            'the rule must want a chain here, or the truncation below is '
             'not what declined the round'
         )
-        assert rec['dispatch_facts'].chain_depth_reason == reason, (
-            'the declined round still records why the policy sized it'
-        )
+        assert rec['dispatch_facts'].chain_depth_reason == ChainDepthReason.cost_rule(
+            pass_estimate=1 - rates.defect_rate, queue_depth=1 + len(followers),
+        ), 'the declined round still records why the rule sized it'
         assert (built['cap'], built['target_depth']) == (target - 1, target - 1), (
-            f'the build is bounded by the policy function\'s own depth, '
+            f'the build is bounded by the rule\'s own size, '
             f'converted from ITEMS to LINKS-BEYOND-THE-BASE; got '
             f'{(built["cap"], built["target_depth"])!r}'
         )

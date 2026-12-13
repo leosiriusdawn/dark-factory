@@ -77,7 +77,6 @@ from orchestrator.merge_lane.batch_rule import Candidate, Caps, Kind, RulePlan, 
 from orchestrator.merge_lane.batch_state import AloneReason, BatchState
 from orchestrator.merge_lane.chain_policy import (
     ChainPolicyState,
-    choose_depth,
     on_tip_result,
     seed_from_rows,
 )
@@ -4781,6 +4780,12 @@ def may_chain(*, speculative: bool, frontier_depth: int | None) -> bool:
     return speculative or frontier_depth == 0
 
 
+def _rule_links(plan: RulePlan, snapshot: tuple[MergeRequest, ...]) -> tuple[MergeRequest, ...]:
+    """The requests of *snapshot* that *plan* batches behind its front, in pool order."""
+    by_id = {request.request_id: request for request in snapshot}
+    return tuple(by_id[member.request_id] for member in plan.members[1:])
+
+
 @dataclasses.dataclass(frozen=True)
 class _ClaimedVerify:
     """A running verify an adoption claimed: its entry, its task, and the
@@ -7782,13 +7787,17 @@ class SpeculativeMergeWorker:
              re-chained into the same tree would ping-pong forever.  Sits
              AFTER the kill switch so the stock path still pays nothing, and
              BEFORE the queue scan so an alone request pays no O(n) walk either.
-          3. ``(d, reason) = choose_depth(...)``
-             (:mod:`~orchestrator.merge_lane.chain_policy`): the depth table
-             over the rolling pass estimate, bounded by the queue.
-             ``d < 2`` plans nothing.  ``snapshot`` is bound ONCE; its first
-             ``d - 1`` requests become the links of the :class:`ChainPlan`
-             the verify task builds, reserved here, synchronously, and the
-             reservation is what keeps them valid until the build (task 7824).
+          3. the batch rule (``plans/merge-pool-batches-prd.md`` 6.5,
+             :meth:`_rule_plan`) over the chainable pool: ``snapshot`` is
+             bound ONCE, and what :meth:`chain_snapshot` excludes is not a
+             candidate.  The rule picks the members, front first and then in
+             pool order, not necessarily adjacent; a plan with no member after
+             the front plans nothing, and a rule that raises plans nothing and
+             records no reason (B4: a free host and a dispatchable request
+             always dispatch).  The members after the front become the links
+             of the :class:`ChainPlan` the verify task builds, reserved here,
+             synchronously, and the reservation is what keeps them valid until
+             the build (task 7824).
 
         *verify_is_local* is the dispatch's host-lease locality.  It picks the
         lane the chain is built in (and its tip verified in): a warm ``_spec-``
@@ -7824,19 +7833,24 @@ class SpeculativeMergeWorker:
             # generic-exception path.
             return NO_DEEP_PLACEMENT
         snapshot = self.chain_snapshot()
-        d, reason = choose_depth(self._chain_policy, 1 + len(snapshot), deep.depth_table)
-        rule_plan = self._shadow_rule_plan(item, snapshot)
-        if d < 2:
+        rule_plan = self._rule_plan(item, snapshot)
+        if rule_plan is None:
+            return NO_DEEP_PLACEMENT
+        reason = ChainDepthReason.cost_rule(
+            pass_estimate=1 - rule_plan.rates.defect_rate, queue_depth=1 + len(snapshot),
+        )
+        links = _rule_links(rule_plan, snapshot)
+        if not links:
             return DeepPlacement(plan=None, depth_reason=reason, rule_plan=rule_plan)
-        plan = self._reserve_chain(item, snapshot, d, verify_is_local=verify_is_local)
+        plan = self._reserve_chain(item, links, verify_is_local=verify_is_local)
         return DeepPlacement(plan=plan, depth_reason=reason, rule_plan=rule_plan)
 
-    def _shadow_rule_plan(self, item: RealMergeItem, snapshot: tuple[MergeRequest, ...]) -> RulePlan | None:
-        """The batch rule's plan for this dispatch, recorded in shadow beside the depth table's (task 11053).
+    def _rule_plan(self, item: RealMergeItem, snapshot: tuple[MergeRequest, ...]) -> RulePlan | None:
+        """The batch rule's plan for this dispatch over *snapshot* (tasks 11053, 11055).
 
         A waiting request counts as cleared when the batch state holds a cleared
         tip for it; its branch is not read, because this placement is synchronous
-        (task 7824). A raise is logged and gives None: the shadow never steers a dispatch.
+        (task 7824). A raise is logged and gives None, so the dispatch goes alone (B4).
         """
         try:
             self._rate_window.refresh()
@@ -7851,25 +7865,20 @@ class SpeculativeMergeWorker:
                 caps=Caps.of(self._merge_evidence), scanning=self._scan_queue.scanning,
             )
         except Exception:
-            logger.exception('merge lane: the batch rule\'s shadow plan for %s raised', item.request.task_id)
+            logger.exception('merge lane: the batch rule\'s plan for %s raised', item.request.task_id)
             return None
 
     def _reserve_chain(
-        self, item: RealMergeItem, snapshot: tuple[MergeRequest, ...], d: int,
+        self, item: RealMergeItem, links: tuple[MergeRequest, ...],
         *, verify_is_local: bool,
     ) -> ChainPlan | None:
-        """Plan a *d*-item chain from *item* over *snapshot* and reserve its
-        links provisionally; ``None`` when *item* has no merge commit."""
-        # UNIT CONVERSION. *d* counts ITEMS IN THE CHAIN, with the dispatching
-        # item as #1; build_chain counts ADDITIONAL LINKS BEYOND the base it is
-        # handed, and the base here IS the dispatching item's merge commit.
-        # Hence `d - 1`, which is >= 1 because the caller builds only at d >= 2.
-        #
-        # The base is the DISPATCHING ITEM's merge commit, never
-        # frozen_prefix_tip(): the chain must be a contiguous continuation of
-        # the queue THROUGH this item, and seeding at the frozen tip would skip
-        # it -- a hole that breaks the in-order prefix property δ's CAS walk
-        # depends on.
+        """Plan a chain of *links* behind *item* and reserve them provisionally;
+        ``None`` when *item* has no merge commit."""
+        # The links are the rule's members after the front, in pool order; the
+        # base is the DISPATCHING ITEM's merge commit, never
+        # frozen_prefix_tip(): the chain must run THROUGH this item, and seeding
+        # at the frozen tip would skip it -- a hole that breaks the in-order
+        # landing δ's CAS walk depends on.
         base = item.merge_result.merge_commit
         if base is None:
             # Unreachable in practice -- a RealMergeItem only exists for a
@@ -7878,7 +7887,7 @@ class SpeculativeMergeWorker:
             # than assert: this is the OPTIONAL deep path, and it must never be
             # the thing that crashes a dispatch.
             return None
-        plan = ChainPlan(links=snapshot[:d - 1], base=base, verify_is_local=verify_is_local)
+        plan = ChainPlan(links=links, base=base, verify_is_local=verify_is_local)
         self._chain_reservations.reserve_candidates(item.request, plan.links)
         return plan
 
