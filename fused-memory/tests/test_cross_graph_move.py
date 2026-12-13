@@ -26,11 +26,8 @@ from _relates_to_doubles import EdgeFixture, answer_edge_read, written_edge_prop
 from shared.testing_virtual_clock import virtual_clock_test
 
 from fused_memory.backends.graph_access import GraphHandle
-from fused_memory.backends.graphiti_client import (
-    IdentityLockBusy,
-    IdentityLockReentry,
-    NodeNotFoundError,
-)
+from fused_memory.backends.graphiti_client import NodeNotFoundError
+from fused_memory.backends.identity_lock import IdentityLockBusy, IdentityLockReentry
 from fused_memory.backends.relates_to_schema import CROSS_GRAPH_REASSERTED_PROPERTIES
 from fused_memory.embedder.width import ContainerFamily, EmbedderWidthMismatch
 from fused_memory.maintenance import cross_graph_move
@@ -3267,8 +3264,9 @@ _PATH_SHAPED_SOURCE_DELETES = [
 
 
 class TestEveryCrossGraphMutatorHoldsItsGraphsIdentityLocks:
-    """C6 / row 14: each public mutator holds GraphitiBackend.identity_locks over
-    every graph it touches, bounded by identity_lock.acquire_timeout_seconds.
+    """C6 / row 14: each public mutator holds every graph it touches through
+    GraphitiBackend.bounded_identity_locks as a MAINTENANCE caller, bounded by
+    identity_lock.maintenance_acquire_timeout_seconds.
 
     Runs on the virtual clock, so a bounded wait never expires under host load.
     """
@@ -3280,7 +3278,8 @@ class TestEveryCrossGraphMutatorHoldsItsGraphsIdentityLocks:
     ):
         graphs = _every_lock_test_graph()
         backend = _backend_over(make_backend, mock_config, graphs)
-        backend.config.identity_lock.acquire_timeout_seconds = 0.01
+        backend.config.identity_lock.maintenance_acquire_timeout_seconds = 0.01
+        backend.config.identity_lock.acquire_timeout_seconds = _HANG_GUARD_S * 2
         last = sorted(touched)[-1]
 
         async with asyncio.timeout(_HANG_GUARD_S):
@@ -3342,7 +3341,7 @@ class TestEveryCrossGraphMutatorHoldsItsGraphsIdentityLocks:
         for raw in graphs.values():
             raw.ro_query = AsyncMock(side_effect=already_moved)
         backend = _backend_over(make_backend, mock_config, graphs)
-        backend.config.identity_lock.acquire_timeout_seconds = 30
+        backend.config.identity_lock.maintenance_acquire_timeout_seconds = 30
 
         async with asyncio.timeout(_HANG_GUARD_S):
             async with identity_lock_held_by_another_task(backend, 'g_a'):
@@ -3369,7 +3368,7 @@ class TestEveryCrossGraphMutatorHoldsItsGraphsIdentityLocks:
     ):
         graphs = {name: _untouched_graph() for name in (_PATH_SHAPED_GRAPH, 'dark_factory', 'g_a')}
         backend = _backend_over(make_backend, mock_config, graphs)
-        backend.config.identity_lock.acquire_timeout_seconds = 0.01
+        backend.config.identity_lock.maintenance_acquire_timeout_seconds = 0.01
 
         async with asyncio.timeout(_HANG_GUARD_S):
             async with identity_lock_held_by_another_task(backend, 'dark_factory'):

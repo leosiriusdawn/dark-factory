@@ -3867,13 +3867,29 @@ a bind change is restart-only in both processes (the orchestrator's
   escalation is open. Resolves and refusals do not count toward it.
   Reload-safe for the same per-`record()` reason as the `mem0_update` storm
   leaves above.
-- `identity_lock.acquire_timeout_seconds` — the bound (default 5.0 s) on the
-  wait for the per-`group_id` write-identity lock, taken by `merge_entities`,
-  `rename_entity`, `delete_entity`, `reassign_edge`, `ensure_entity_node` and
-  the cross-graph moves. On expiry an MCP tool returns an `IdentityLockBusy`
-  refusal naming the group and changes nothing. The cross-graph moves, which
-  scripts call in-process, raise `IdentityLockBusy` before touching any graph.
-  Read per call, so a reload applies from the next call.
+- `identity_lock.acquire_timeout_seconds` — the INTERACTIVE bound (default
+  5.0 s) on the wait for the per-`group_id` write-identity lock, taken
+  in-process and host-wide by `merge_entities`, `rename_entity`,
+  `delete_entity`, `reassign_edge` and `ensure_entity_node`. On expiry an MCP
+  tool returns an `IdentityLockBusy` refusal naming the group and the holder's
+  pid, and changes nothing. Until γ of
+  `plans/fm-cross-process-identity-exclusion-prd.md` bounds the durable-queue
+  worker's host-wide wait, a refusal naming the server's own pid
+  `(this process)` while a maintenance script runs usually means the worker
+  holds the group in-process while it queues behind the script's host-wide
+  hold. The script is the real blocker:
+  `fused_memory.backends.identity_holds.held_names()` lists every host-wide
+  hold with its holder.
+- `identity_lock.maintenance_acquire_timeout_seconds` — the MAINTENANCE bound
+  (default 300 s) on the same wait, for the cross-graph moves. Scripts call
+  them in-process, and on expiry they raise `IdentityLockBusy`, naming the
+  holder's pid, before touching any graph.
+- `identity_lock.maintenance_max_hold_seconds` — the budget (default 60 s)
+  for one MAINTENANCE hold. A hold that lasts longer logs one
+  `identity_hold_overrun: <json>` WARNING on release, naming the groups, the
+  hold time and the pid. It is reported, not enforced.
+
+  All three are read per call, so a reload applies from the next call.
 - `reconciliation.live_workflow_max_worktree_age_hours` — the age (default
   168 h, 7 days) past which a registered task worktree whose branch has no
   recent own commit counts as stale (task 4341). Staleness downgrades

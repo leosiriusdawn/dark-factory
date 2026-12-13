@@ -1433,6 +1433,26 @@ class TestIdentityLockConfig:
     def test_an_override_is_accepted(self):
         assert IdentityLockConfig(acquire_timeout_seconds=0.25).acquire_timeout_seconds == 0.25
 
+    def test_default_maintenance_acquire_timeout_is_300s(self):
+        assert IdentityLockConfig().maintenance_acquire_timeout_seconds == 300.0
+
+    def test_default_maintenance_max_hold_is_60s(self):
+        assert IdentityLockConfig().maintenance_max_hold_seconds == 60.0
+
+    @pytest.mark.parametrize(
+        'leaf', ['maintenance_acquire_timeout_seconds', 'maintenance_max_hold_seconds'],
+    )
+    @pytest.mark.parametrize('bad', [0, -1])
+    def test_a_non_positive_maintenance_bound_is_rejected(self, leaf, bad):
+        with pytest.raises(ValidationError):
+            IdentityLockConfig(**{leaf: bad})
+
+    @pytest.mark.parametrize(
+        'leaf', ['maintenance_acquire_timeout_seconds', 'maintenance_max_hold_seconds'],
+    )
+    def test_a_small_positive_maintenance_bound_is_accepted(self, leaf):
+        assert getattr(IdentityLockConfig(**{leaf: 0.25}), leaf) == 0.25
+
     def test_top_level_field_with_default_factory(self, tmp_path, monkeypatch):
         """CONFIG_PATH is pinned at a missing file so this asserts on the
         schema default, not on the shipped YAML (see TestEntityMintConfig)."""
@@ -1440,6 +1460,8 @@ class TestIdentityLockConfig:
         cfg = FusedMemoryConfig()
         assert isinstance(cfg.identity_lock, IdentityLockConfig)
         assert cfg.identity_lock.acquire_timeout_seconds == 5.0
+        assert cfg.identity_lock.maintenance_acquire_timeout_seconds == 300.0
+        assert cfg.identity_lock.maintenance_max_hold_seconds == 60.0
 
     def test_field_is_bare_submodel_not_optional(self):
         """Bare, so config/reload.py's _iter_leaves reaches the leaf and it

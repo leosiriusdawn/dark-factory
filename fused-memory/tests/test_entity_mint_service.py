@@ -39,7 +39,8 @@ from _graph_mutations_fixtures import build_graph_mutations, graph_double
 from _injected_backends import injected_backends
 from shared.testing_virtual_clock import virtual_clock_test
 
-from fused_memory.backends.graphiti_client import _PROVENANCE_RANK_ORDER, IdentityLockBusy
+from fused_memory.backends.graphiti_client import _PROVENANCE_RANK_ORDER
+from fused_memory.backends.identity_lock import IdentityLockBusy
 
 _PROJECT = 'dark_factory'
 _NAME = 'Task 3222'
@@ -68,7 +69,7 @@ def service(build_memory_service, mock_config, known_projects):
     injected_backends(svc).graphiti._mint_entity_node = AsyncMock(return_value='uuid-new')
     injected_backends(svc).graphiti.ensure_entity_node = AsyncMock(return_value='uuid-unreached')
     injected_backends(svc).graphiti.merge_entities = AsyncMock()
-    install_identity_mocks(injected_backends(svc).graphiti)
+    install_identity_mocks(injected_backends(svc).graphiti, config=svc.config)
     return svc
 
 
@@ -427,9 +428,9 @@ class TestEntityMintStormAlarm:
         return {_PROJECT: '/tmp/df-root'}
 
     @pytest.fixture
-    def graphiti(self):
+    def graphiti(self, mock_config):
         """Every exact-name pre-read answers no match, so every call mints."""
-        return graph_double()
+        return graph_double(config=mock_config)
 
     @pytest.fixture
     def stormy(self, mock_config, graphiti, known_projects, monkeypatch):
