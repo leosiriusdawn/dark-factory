@@ -13,14 +13,13 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
+from _identity_hold_children import finish, read_line, reap
 from _identity_lock_processes import (
     FOREIGN_WAIT_PREFIX,
-    finish,
     first_line,
     outcomes,
     read_events,
-    read_line,
-    reap,
+    reap_fresh,
     release,
     spawn_role,
 )
@@ -30,7 +29,7 @@ from fused_memory.backends.identity_holds import default_namespace, held_names, 
 pytestmark = [pytest.mark.medium]
 
 _REFUSE_BOUND_S = '0.2'
-_WAIT_BOUND_S = '60'
+_UNREACHED_BOUND_S = '60'
 _CANCEL_AFTER_S = '0.3'
 _PROBE_ATTEMPTS = 10_000
 
@@ -87,19 +86,14 @@ def _take_free(name: str) -> None:
     pytest.fail(f'{name!r} stayed bound for {_PROBE_ATTEMPTS} attempts')
 
 
-def _did_not_overlap(lines: list[str], *labels: str) -> bool:
-    """Whether each label's enter is followed directly by its own exit."""
-    pairs = list(zip(lines[::2], lines[1::2], strict=True))
-    return sorted(pairs) == sorted((f'{label} enter', f'{label} exit') for label in labels)
-
-
+@pytest.mark.timing(reason='the MAINTENANCE acquire bound expiring is the refusal under test')
 def test_row1_a_bounded_move_refuses_naming_the_other_process(
     spawn: Spawn, ns: str, events: Path,
 ) -> None:
     holder = _holder(spawn, ns, 'g', events)
 
     mover = spawn('move', ns, 'g', str(events), 'M', _REFUSE_BOUND_S)
-    assert reap(mover) == 0
+    assert reap_fresh(mover) == 0
     (outcome,) = outcomes(finish(mover))
 
     assert outcome['outcome'] == 'busy'
@@ -115,7 +109,7 @@ def test_row2_a_waiting_move_runs_after_the_hold_and_never_interleaves(
     spawn: Spawn, ns: str, events: Path,
 ) -> None:
     holder = _holder(spawn, ns, 'g', events)
-    mover = spawn('move', ns, 'g', str(events), 'M', _WAIT_BOUND_S)
+    mover = spawn('move', ns, 'g', str(events), 'M', _UNREACHED_BOUND_S)
 
     assert first_line(mover).startswith(FOREIGN_WAIT_PREFIX)
     _end_hold(holder)
@@ -132,14 +126,17 @@ def test_row3_a_killed_holder_leaves_no_hold(spawn: Spawn, ns: str, events: Path
     reap(holder)
 
     assert hold_name(ns, 'g') not in [name for name, _ in held_names(ns)]
-    mover = spawn('move', ns, 'g', str(events), 'M', _REFUSE_BOUND_S)
-    assert reap(mover) == 0
+    mover = spawn('move', ns, 'g', str(events), 'M', _UNREACHED_BOUND_S)
+    assert reap_fresh(mover) == 0
     assert outcomes(finish(mover)) == [{'outcome': 'done'}]
 
 
-def _requesters(spawn: Spawn, ns: str, events: Path) -> list[subprocess.Popen[str]]:
-    first = spawn('request', ns, str(events), 'R1', 'g1', 'g2')
-    second = spawn('request', ns, str(events), 'R2', 'g2', 'g1')
+def _requesters(
+    spawn: Spawn, ns: str, events: Path, inside: str,
+) -> list[subprocess.Popen[str]]:
+    """R1 asking for g1 then g2 and R2 for g2 then g1, both ready; *inside* is the request role's."""
+    first = spawn('request', ns, str(events), 'R1', inside, 'g1', 'g2')
+    second = spawn('request', ns, str(events), 'R2', inside, 'g2', 'g1')
     for requester in (first, second):
         assert outcomes(first_line(requester)) == [{'outcome': 'ready'}]
     return [first, second]
@@ -151,23 +148,28 @@ def _all_done(requesters: list[subprocess.Popen[str]]) -> None:
         assert outcomes(finish(requester))[-1] == {'outcome': 'done'}
 
 
-def test_row4a_opposite_orders_both_complete_without_overlapping(
+def test_row4a_opposite_orders_exclude_each_other_and_both_complete(
     spawn: Spawn, ns: str, events: Path,
 ) -> None:
-    requesters = _requesters(spawn, ns, events)
+    first, second = _requesters(spawn, ns, events, 'pause')
 
-    for requester in requesters:
-        release(requester)
-    _all_done(requesters)
+    release(first)
+    assert outcomes(read_line(first)) == [{'outcome': 'entered'}]
+    release(second)
+    assert read_line(second).startswith(FOREIGN_WAIT_PREFIX)
+    release(first)
+    assert outcomes(read_line(second)) == [{'outcome': 'entered'}]
+    release(second)
+    _all_done([first, second])
 
-    assert _did_not_overlap(read_events(events), 'R1', 'R2')
+    assert read_events(events) == ['R1 enter', 'R1 exit', 'R2 enter', 'R2 exit']
 
 
 def test_row4b_waiting_requesters_do_not_sit_on_the_free_group(
     spawn: Spawn, ns: str, events: Path,
 ) -> None:
     holder = _holder(spawn, ns, 'g2', events)
-    requesters = _requesters(spawn, ns, events)
+    requesters = _requesters(spawn, ns, events, 'through')
 
     for requester in requesters:
         release(requester)
@@ -177,14 +179,13 @@ def test_row4b_waiting_requesters_do_not_sit_on_the_free_group(
     _end_hold(holder)
     _all_done(requesters)
 
-    assert _did_not_overlap(read_events(events)[2:], 'R1', 'R2')
 
-
+@pytest.mark.timing(reason='the acquire bound expiring on a second backend is the refusal under test')
 def test_row5_two_backends_in_one_process_exclude_each_other(
     spawn: Spawn, ns: str, events: Path,
 ) -> None:
     child = spawn('two_backends', ns, 'g', str(events), _REFUSE_BOUND_S)
-    assert reap(child) == 0
+    assert reap_fresh(child) == 0
     waits, reenters = outcomes(finish(child))
 
     assert waits['outcome'] == 'busy'
@@ -202,7 +203,7 @@ def test_row6_a_lower_group_under_a_hold_is_refused_and_left_free(
     spawn: Spawn, ns: str, events: Path,
 ) -> None:
     child = spawn('order', ns, str(events))
-    assert reap(child) == 0
+    assert reap_fresh(child) == 0
 
     assert outcomes(finish(child)) == [{
         'outcome': 'refused',
@@ -213,6 +214,7 @@ def test_row6_a_lower_group_under_a_hold_is_refused_and_left_free(
     }]
 
 
+@pytest.mark.timing(reason='the cancellation deadline cutting an unbounded wait short is the behaviour under test')
 def test_row7_a_cancelled_wait_leaks_nothing_and_holds_nothing(
     spawn: Spawn, ns: str, events: Path,
 ) -> None:

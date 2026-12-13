@@ -26,17 +26,28 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
-from _identity_hold_children import finish, read_line, reap, spawn_python
+from _graph_access_fake import FakeGraphAccess
+from _identity_hold_children import read_line, reap, spawn_python
+from _width_guards import empty_registry_guard
+
+from fused_memory.backends.graphiti_client import GraphitiBackend
+from fused_memory.backends.identity_holds import hold_name, try_hold
+from fused_memory.backends.identity_lock import (
+    IdentityLockBusy,
+    IdentityLockOrder,
+    IdentityLockReentry,
+)
+from fused_memory.config.schema import FusedMemoryConfig
+from fused_memory.maintenance.cross_graph_move import delete_source_node
 
 __all__ = [
+    'CHILD_START_BUDGET_S',
     'FOREIGN_WAIT_PREFIX',
     'child_main',
-    'finish',
     'first_line',
     'outcomes',
     'read_events',
-    'read_line',
-    'reap',
+    'reap_fresh',
     'release',
     'spawn_role',
 ]
@@ -66,6 +77,11 @@ def spawn_role(role: str, *args: str) -> subprocess.Popen[str]:
 def first_line(child: subprocess.Popen[str]) -> str:
     """The child's first line, with room for its interpreter to import the backend."""
     return read_line(child, budget=CHILD_START_BUDGET_S)
+
+
+def reap_fresh(child: subprocess.Popen[str]) -> int:
+    """Reap a child whose first line was never read, with room for its interpreter's start-up."""
+    return reap(child, budget=CHILD_START_BUDGET_S)
 
 
 def release(child: subprocess.Popen[str]) -> None:
@@ -128,13 +144,9 @@ def _wait_for_parent() -> None:
     sys.stdin.readline()
 
 
-def _backend(ns: str, events_path: str, label: str, groups: list[str], **bounds: float) -> Any:
-    from _graph_access_fake import FakeGraphAccess
-    from _width_guards import empty_registry_guard
-
-    from fused_memory.backends.graphiti_client import GraphitiBackend
-    from fused_memory.config.schema import FusedMemoryConfig
-
+def _backend(
+    ns: str, events_path: str, label: str, groups: list[str], **bounds: float,
+) -> GraphitiBackend:
     config = FusedMemoryConfig()
     for leaf, value in bounds.items():
         setattr(config.identity_lock, leaf, value)
@@ -148,7 +160,7 @@ def _backend(ns: str, events_path: str, label: str, groups: list[str], **bounds:
     )
 
 
-def _busy_outcome(busy: Any) -> dict[str, Any]:
+def _busy_outcome(busy: IdentityLockBusy) -> dict[str, Any]:
     return {
         'outcome': 'busy',
         'error': type(busy).__name__,
@@ -170,9 +182,6 @@ async def _hold(ns: str, group: str, events_path: str, label: str) -> None:
 
 async def _move(ns: str, group: str, events_path: str, label: str, bound: str) -> None:
     """argv: ns group events label bound. delete_source_node under a MAINTENANCE bound."""
-    from fused_memory.backends.identity_lock import IdentityLockBusy
-    from fused_memory.maintenance.cross_graph_move import delete_source_node
-
     _echo_foreign_waits()
     backend = _backend(
         ns, events_path, label, [group], maintenance_acquire_timeout_seconds=float(bound),
@@ -185,22 +194,27 @@ async def _move(ns: str, group: str, events_path: str, label: str, bound: str) -
     _emit({'outcome': 'done'})
 
 
-async def _request(ns: str, events_path: str, label: str, *groups: str) -> None:
-    """argv: ns events label group... Prints ready, waits for go, then holds every group."""
+async def _request(ns: str, events_path: str, label: str, inside: str, *groups: str) -> None:
+    """argv: ns events label inside group... Prints ready, waits for go, then holds every group.
+
+    *inside* is ``pause`` to print entered and wait for a second go inside the
+    hold, or ``through`` to leave the hold at once.
+    """
     _echo_foreign_waits()
     backend = _backend(ns, events_path, label, list(groups))
     _emit({'outcome': 'ready'})
     _wait_for_parent()
     async with backend.identity_locks(groups, timeout=None):
         append_event(events_path, label, 'enter')
+        if inside == 'pause':
+            _emit({'outcome': 'entered'})
+            _wait_for_parent()
         append_event(events_path, label, 'exit')
     _emit({'outcome': 'done'})
 
 
 async def _two_backends(ns: str, group: str, events_path: str, bound: str) -> None:
     """argv: ns group events bound. Backends A and B of one process contend for *group*."""
-    from fused_memory.backends.identity_lock import IdentityLockBusy, IdentityLockReentry
-
     backend_a = _backend(ns, events_path, 'A', [group])
     backend_b = _backend(ns, events_path, 'B', [group])
     entered, done = asyncio.Event(), asyncio.Event()
@@ -230,9 +244,6 @@ async def _two_backends(ns: str, group: str, events_path: str, bound: str) -> No
 
 async def _order(ns: str, events_path: str) -> None:
     """argv: ns events. Holding 'b', asks for 'a'; reports the refusal and whether 'a' stayed free."""
-    from fused_memory.backends.identity_holds import hold_name, try_hold
-    from fused_memory.backends.identity_lock import IdentityLockOrder
-
     backend = _backend(ns, events_path, 'O', ['a', 'b'])
     async with backend.identity_lock('b', timeout=None):
         try:
