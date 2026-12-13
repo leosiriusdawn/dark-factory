@@ -55,15 +55,13 @@ async def _write_graph(stores: EngineStores, name: str) -> None:
             ]},
             op=_OP,
         )
-    listed = await graph.ro_query('MATCH (n:Entity) RETURN n.uuid, id(n)', op=_OP)
-    node_id = {uuid: internal for uuid, internal in listed.result_set}
     edges = [
-        (node_id[f'n{i:05d}'], node_id[f'n{(i + step) % NODES:05d}'])
-        for i in range(NODES) for step in range(1, OUT_DEGREE + 1)
-    ] + [(node_id[f'n{i:05d}'], node_id[f'n{(i + 1) % NODES:05d}']) for i in range(PARALLEL)]
+        (i, (i + step) % NODES) for i in range(NODES) for step in range(1, OUT_DEGREE + 1)
+    ] + [(i, (i + 1) % NODES) for i in range(PARALLEL)]
     for start in range(0, len(edges), _BATCH):
         await graph.query(
-            'UNWIND $rows AS row MATCH (a) WHERE id(a) = row.a MATCH (b) WHERE id(b) = row.b '
+            'MATCH (n:Entity) WITH n ORDER BY n.uuid WITH collect(n) AS nodes '
+            'UNWIND $rows AS row WITH nodes[row.a] AS a, nodes[row.b] AS b, row '
             'CREATE (a)-[:RELATES_TO {uuid: row.uuid, fact: row.fact, fact_embedding: vecf32(row.v)}]->(b)',
             {'rows': [
                 {'a': a, 'b': b, 'uuid': f'e{k:06d}', 'fact': f'fact {k // TEXT_RUN}', 'v': [float(k % 5 + 1)] * W}
