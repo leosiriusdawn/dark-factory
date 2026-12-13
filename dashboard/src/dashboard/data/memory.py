@@ -638,6 +638,7 @@ async def get_referent_source_counts(
 
 
 REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS = 60
+_NO_SHAPELESS_ENTRY = object()
 
 
 def referent_source_datum(
@@ -645,13 +646,33 @@ def referent_source_datum(
 ) -> Datum[dict[str, Any]]:
     """The referent-source window as one Datum: the one normaliser of that answer.
 
-    An offline fan-out or a tool error is ``unknown`` carrying the error text
-    verbatim, so an unreadable journal is a hole, never a fresh reading of zero
-    projects.
+    An offline fan-out, a tool error, an older server without the tool (whose
+    'Unknown tool' text ``_extract_tool_result`` reads as ``{}``) or any answer
+    without a projects list of objects carrying ``writes`` is ``unknown``: the
+    client readers (``static/redux/memory_readings.js::referentSourceRows``)
+    dereference exactly those fields, so a skewed deploy must not blank the tab.
     """
     if raw.get('offline') or 'error' in raw:
         return unknown_datum(
             raw.get('error') or 'get_referent_source_counts reported offline without an error',
+            REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
+        )
+    projects = raw.get('projects')
+    if not isinstance(projects, list):
+        return unknown_datum(
+            'get_referent_source_counts returned no projects list: fused-memory predates task 3674',
+            REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
+        )
+    shapeless = next(
+        (
+            entry for entry in projects
+            if not (isinstance(entry, Mapping) and isinstance(entry.get('writes'), Mapping))
+        ),
+        _NO_SHAPELESS_ENTRY,
+    )
+    if shapeless is not _NO_SHAPELESS_ENTRY:
+        return unknown_datum(
+            f'get_referent_source_counts project entry carries no writes object: {shapeless!r}',
             REFERENT_SOURCES_FRESHNESS_BOUND_SECONDS,
         )
     return Datum(
