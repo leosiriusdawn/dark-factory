@@ -519,3 +519,71 @@ class TestAClaimOverAWaitingHold:
         assert record is not None
         assert (record.kind, record.under_claim) == (RestoredHoldKind.WAITING_FOR_START, None)
         assert scheduler.lock_table.held_modules(_REJOINER) == restored
+
+
+@pytest.mark.asyncio
+@pytest.mark.real_dispatch_row_refresh
+class TestAPutBackUndoesTheDispatch:
+    async def test_a_put_back_over_a_waiting_hold_keeps_its_keys_and_waits_again(
+        self, tmp_path: Path,
+    ) -> None:
+        scheduler, _session, store = _dispatch_rig(tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+        restored = _restore(scheduler)
+        scheduler.finish_startup()
+        assignment = await scheduler.acquire_next()
+        assert assignment is not None and assignment.restored_hold is not None
+        assert assignment.restored_hold.under_claim == restored
+
+        scheduler.put_back(_REJOINER, assignment.restored_hold)
+
+        assert scheduler.lock_table.held_modules(_REJOINER) == restored
+        record = scheduler.restored_hold(_REJOINER)
+        assert record is not None
+        assert (record.kind, record.waiting_since, record.under_claim) == (
+            RestoredHoldKind.WAITING_FOR_START, _WAIT_START, None,
+        )
+        assert _REJOINER not in scheduler.held_task_ids()
+        assert not scheduler.is_dispatched(_REJOINER)
+        assert _lock_events(store, 'lock_released', _REJOINER) == [
+            {'modules': sorted(_task_keys(scheduler) - restored), 'reason': 'put_back'},
+        ]
+
+        again = await scheduler.acquire_next()
+
+        assert again is not None and again.task_id == _REJOINER
+        assert scheduler.lock_table.held_modules(_REJOINER) == restored | _task_keys(scheduler)
+
+    async def test_a_put_back_over_a_recovered_request_hold_restores_it_as_it_was(
+        self, tmp_path: Path,
+    ) -> None:
+        scheduler, _session, _store = _dispatch_rig(tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+        restored = _restore(scheduler, RestoredHoldKind.RECOVERED_REQUEST)
+        scheduler.finish_startup()
+        assignment = await scheduler.acquire_next()
+        assert assignment is not None and assignment.restored_hold is not None
+
+        scheduler.put_back(_REJOINER, assignment.restored_hold)
+
+        record = scheduler.restored_hold(_REJOINER)
+        assert record is not None
+        assert (record.kind, record.under_claim) == (RestoredHoldKind.RECOVERED_REQUEST, None)
+        assert scheduler.lock_table.held_modules(_REJOINER) == restored
+        assert _REJOINER in scheduler.held_task_ids()
+
+    async def test_a_put_back_with_no_restored_hold_releases_every_key(self, tmp_path: Path) -> None:
+        scheduler, _session, store = _dispatch_rig(tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)])
+        scheduler.finish_startup()
+        assignment = await scheduler.acquire_next()
+        assert assignment is not None and assignment.restored_hold is None
+
+        scheduler.put_back(_REJOINER, None)
+
+        assert scheduler.lock_table.held_modules(_REJOINER) == frozenset()
+        assert [event['modules'] for event in _lock_events(store, 'lock_released', _REJOINER)] == [
+            sorted(_task_keys(scheduler)),
+        ]
+        assert not scheduler.is_dispatched(_REJOINER)
+
+        again = await scheduler.acquire_next()
+
+        assert again is not None and again.task_id == _REJOINER
