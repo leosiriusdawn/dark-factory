@@ -11,14 +11,30 @@ named in ``refuse_metadata_for`` is answered with a structured validation
 refusal and also leaves the row unchanged. ``find_tasks_by_metadata`` answers a
 presence lookup (no ``value``) from the same table, one page, with each row's
 ``matched_value`` when ``include_value`` is set.
+
+``set_task_claimant`` is applied too: each of ``claimant_run_id`` and
+``heartbeat_at`` present in the arguments is written to the row, a null one
+clears it, and an omitted one is left untouched. ``get_task`` and ``get_tasks``
+then answer with the lease, so a real ``Scheduler``'s dispatch gate and its
+ground-truth read see it.
+
+``before_reply`` maps a tool name to an async hook that runs with the call's
+arguments before that tool is answered. It is the seam for something happening
+during a read, such as a status change during ``Scheduler._confirm_claim``'s
+``get_task`` re-read, or for holding a lease stamp back until a later moment.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 
 from _scheduler_pass_scenario import TaskStoreMcpSession
+
+#: The lease fields ``set_task_claimant`` writes; each is applied only when sent.
+_CLAIMANT_FIELDS = ('claimant_run_id', 'heartbeat_at')
+
+ReplyHook = Callable[[dict], Awaitable[None]]
 
 
 class AppliedWritesTaskStoreSession(TaskStoreMcpSession):
@@ -29,15 +45,20 @@ class AppliedWritesTaskStoreSession(TaskStoreMcpSession):
         refuse_done_for: Iterable[str] = (),
         refuse_metadata_for: Iterable[str] = (),
         external_statuses: dict[str, str] | None = None,
+        before_reply: dict[str, ReplyHook] | None = None,
     ) -> None:
         super().__init__(tasks, external_statuses or {})
         self._refuse_done_for = frozenset(refuse_done_for)
         self._refuse_metadata_for = frozenset(refuse_metadata_for)
+        self.before_reply: dict[str, ReplyHook] = dict(before_reply or {})
 
     def row(self, task_id: str) -> dict:
         return self._table[task_id]
 
     async def call_tool(self, name: str, arguments: dict, timeout: float = 30) -> dict:
+        hook = self.before_reply.get(name)
+        if hook is not None:
+            await hook(arguments)
         if name == 'find_tasks_by_metadata' and name not in self.failing:
             self.calls.append((name, json.loads(json.dumps(arguments))))
             return self._metadata_matches(arguments)
@@ -48,6 +69,14 @@ class AppliedWritesTaskStoreSession(TaskStoreMcpSession):
             return self._apply_status(arguments, reply)
         if name == 'update_task':
             return self._apply_metadata(arguments, reply)
+        if name == 'set_task_claimant':
+            return self._apply_claimant(arguments, reply)
+        return reply
+
+    def _apply_claimant(self, arguments: dict, reply: dict) -> dict:
+        task_id = str(arguments['id'])
+        sent = {field: arguments[field] for field in _CLAIMANT_FIELDS if field in arguments}
+        self._table[task_id] = {**self._table[task_id], **sent}
         return reply
 
     def _metadata_matches(self, arguments: dict) -> dict:
