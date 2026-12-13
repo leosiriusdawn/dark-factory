@@ -978,6 +978,7 @@ def _validate_update_memory_arms(
     metadata_delete_keys: list[str] | None,
     metadata_mode: str,
     reason: str | None,
+    redaction: bool = False,
 ) -> dict[str, str] | None:
     """Validate ``update_memory``'s arm arguments — §5(a) guard steps 5-7.
 
@@ -1027,6 +1028,13 @@ def _validate_update_memory_arms(
 
     has_patch = bool(metadata_patch)
     has_delete = bool(metadata_delete_keys)
+
+    if redaction and content is None:
+        return _err(
+            'update_memory: `redaction` was set without `content`. A redaction '
+            'is a content amend that only cuts text out; pass the redacted text '
+            'as `content`, or drop `redaction` for a metadata-only update.'
+        )
 
     if content is not None and not str(content).strip():
         # Amending a record to whitespace destroys it as surely as deleting it,
@@ -6385,6 +6393,7 @@ def create_mcp_server(
         agent_id: str | None = None,
         session_id: str | None = None,
         metadata: dict | None = None,
+        redaction: bool = False,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Amend a Mem0 memory's content and/or patch its metadata IN PLACE.
@@ -6430,6 +6439,14 @@ def create_mcp_server(
         metadata is fixable by reshaping the patch, a canonical collision is
         not, and its message names the incumbent record to go look at.
 
+        A CONTENT amend of a record that has children (records whose
+        metadata.parent_id names it) is refused, RETURNED as error_type
+        ParentContentAmendRefused carrying `child_ids`, `truncated` and
+        `remedy`: the children were judged against the current text. Correct
+        it with add_memory(..., metadata={'supersedes': ['<id>']}).
+        Metadata-only updates stay allowed. Rationale: the "a parent's text is
+        frozen" addendum in plans/mem0-in-place-update-decision.md.
+
         A content amend that names a task carries add_memory's ``task_facts``
         field.
 
@@ -6455,6 +6472,11 @@ def create_mcp_server(
             agent_id: Which agent is updating (optional, auto-derived from MCP context)
             session_id: Session context (optional, auto-derived from MCP context)
             metadata: Optional key-value pairs (may contain _causation_id for recon)
+            redaction: Only for cutting a secret or a leaked fragment out of
+                the text, and allowed on a record with children. Requires
+                `content`, which must be the stored text with spans removed:
+                an interior cut replaced by [REDACTED: <what>], nothing added
+                (error_type RedactionAddsText otherwise). Logged.
         """
         # (1) Identity first — nothing downstream can gate an unresolved agent_id.
         agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
@@ -6539,6 +6561,7 @@ def create_mcp_server(
             metadata_delete_keys=metadata_delete_keys,
             metadata_mode=metadata_mode,
             reason=reason,
+            redaction=redaction,
         ):
             return err
 
@@ -6555,6 +6578,7 @@ def create_mcp_server(
             session_id=session_id,
             causation_id=causation_id,
             _source=source,
+            redaction=redaction,
         )
         if content is None or not isinstance(reply, dict) or 'error_type' in reply:
             return reply
