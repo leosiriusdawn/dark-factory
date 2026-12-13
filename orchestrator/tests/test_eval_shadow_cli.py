@@ -101,7 +101,7 @@ def test_the_json_form_parses_and_carries_the_tables_lines(project, tmp_path):
     ]
 
 
-def test_the_cli_prints_the_all_settled_section_after_the_paired_table(project, tmp_path):
+def test_the_cli_prints_the_all_settled_line_in_text_and_json(project, tmp_path):
     seed_two_lines(project)
     seed_scored_cell(project, reference_kind=ReferenceKind.NONE, cost_usd=1.0)
     config = str(write_config(tmp_path, project.project_root, 3))

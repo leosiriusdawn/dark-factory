@@ -560,7 +560,7 @@ async def test_a_train_landing_recorded_while_the_cell_ran_settles_it_at_complet
 
 @pytest.mark.parametrize('afterwards', ['lands_through_a_train', 'record_cancelled'])
 @pytest.mark.asyncio
-async def test_a_cancelled_run_redispatched_and_landed_through_a_train_settles_landed(rig, afterwards):
+async def test_a_cancelled_run_settles_on_what_the_task_does_next(rig, afterwards):
     def cancel_production_run(request) -> None:
         task_id = request.cell.task_id
         _record_production_outcome(rig, task_id, START + timedelta(hours=1))
@@ -588,12 +588,19 @@ async def test_a_cancelled_run_redispatched_and_landed_through_a_train_settles_l
     assert (row.state, row.reference_kind, row.reference_sha) == (_S.SETTLED, *expected)
 
 
+@pytest.mark.parametrize('newer', ['train', 'direct'])
 @pytest.mark.asyncio
-async def test_the_newer_of_a_direct_and_a_train_landing_is_the_reference(rig):
+async def test_the_newer_of_a_direct_and_a_train_landing_is_the_reference(rig, newer):
     train_sha = 'e' * 40
     cell = await _awaiting_cell(rig)
-    _record_landing(rig, '5387')
-    emit_attributed_train_landing(rig.events, task_id='5387', sha=train_sha)
+    if newer == 'train':
+        _record_landing(rig, '5387')
+        emit_attributed_train_landing(rig.events, task_id='5387', sha=train_sha)
+        expected_sha = train_sha
+    else:
+        emit_attributed_train_landing(rig.events, task_id='5387', sha=train_sha)
+        _record_landing(rig, '5387')
+        expected_sha = _SHA
 
     assert await rig.coordinator.settle_observed() == [cell.cell_id]
-    _assert_settled_landed(rig, [cell.cell_id], train_sha)
+    _assert_settled_landed(rig, [cell.cell_id], expected_sha)
